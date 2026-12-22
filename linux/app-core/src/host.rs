@@ -328,6 +328,11 @@ pub(crate) fn ram_reading(text: &str) -> Option<(u64, u64)> {
     (total > 0 && available <= total).then_some((total, available))
 }
 
+/// This PC's memory now, all of it and what is available, in bytes. `None` where the kernel doesn't say.
+pub fn ram_now(context: &Context) -> Option<(u64, u64)> {
+    ram_reading(&fs::read_to_string(&context.meminfo).ok()?)
+}
+
 pub fn available_ram(context: &Context) -> u64 {
     meminfo_bytes(context, "MemAvailable")
 }

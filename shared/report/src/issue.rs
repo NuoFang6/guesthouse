@@ -15,10 +15,12 @@ pub const MOST_LINK_CHARS: usize = 6000;
 /// The facts worth a line in the Windows host's issue, in the order they read best.
 const FACTS: [&str; 6] =
     [summary::KIND, summary::VERSION, summary::HOST, summary::OS, summary::CARD, summary::MACHINE];
-/// The facts worth a line in the Linux host's issue, in the order they read best.
-const FACTS_WITH_WORDS: [&str; 9] = [
+/// The facts worth a line in an issue that has what the user wrote, in the order they read best. A
+/// host leaves out what it has no word for.
+const FACTS_WITH_WORDS: [&str; 10] = [
     summary::KIND,
     summary::VERSION,
+    summary::OS,
     summary::CARD,
     summary::DRIVER,
     summary::DISTRO,

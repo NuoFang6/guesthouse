@@ -1,332 +1,225 @@
-//! Storage tab: Disk resize/move, Shared Folders with Browse/Read-Only, Snapshots, and Drive setup.
+//! The Windows app's Storage page: the disk, the folders shared with the machine and its snapshots, or
+//! for a machine on a physical drive what the service found on it. The folders wait in the window's
+//! note of unsaved changes, which saves them; the rest is done when it is pressed.
 
+use crate::areas::PageCx;
 use crate::components::{
-    BtnKind, card, card_header, clickable_btn, notice_banner, pill_badge, setting_row, stepper,
-    text_field_box, toggle_switch,
+    BtnKind, Section, chip, clickable_btn, notice_banner, row_words, section, section_block, setting_row,
+    stepper, toggle_switch,
 };
-use crate::model::{MachineVm, UiAction};
-use crate::text_input::{FieldFocus, TextFieldId};
+use crate::model::{MachineVm, SharedFolderVm, SnapshotVm, StorageVm, UiAction};
+use crate::tabs::page_column;
+use crate::text_input::TextFieldId;
 use crate::theme::Palette;
-use gpui::{Div, IntoElement, ParentElement, SharedString, Styled, div, px};
+use gpui::{AnyElement, Div, IntoElement, ParentElement, SharedString, Styled, div, px};
 
-/// Renders the Storage tab without misplaced installer or machine lifecycle actions.
-pub fn render_storage(
-    m: &MachineVm,
-    focus: &FieldFocus,
-    p: &Palette,
-    on_focus_field: impl Fn(TextFieldId, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
-    emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
-) -> Div {
+/// A disk grows by this much at a time, and to no more than the most, both in GB.
+const DISK_STEP: i32 = 16;
+const DISK_MOST: u32 = 2048;
+/// The least size offered for a disk whose own isn't known, and for any disk.
+const DISK_UNKNOWN: u32 = 24;
+const DISK_LEAST: u32 = 16;
+
+const LABEL_WIDTH: f32 = 220.0;
+
+/// Draws the Storage page.
+pub(crate) fn render_storage(m: &MachineVm, cx: &PageCx) -> Div {
+    let p = cx.p;
     let st = &m.storage;
-
     if m.is_drive {
-        return render_drive_storage(st, p, emit_clone);
+        return page_column().child(partitions(st, p)).child(on_its_system(st, cx));
     }
-
-    let e_disk_dec = emit_clone();
-    let e_disk_inc = emit_clone();
-    let e_grow = emit_clone();
-    let e_move = emit_clone();
-    let e_move_def = emit_clone();
-    let e_add_share = emit_clone();
-    let e_undo_sh = emit_clone();
-    let e_save_sh = emit_clone();
-    let e_take_snap = emit_clone();
-
-    let min_disk = st.disk_current_gb.unwrap_or(24).max(16);
-    let mut disk_card = card(p)
-        .child(card_header("Virtual Disk & Location", None, p))
-        .child(setting_row(
-            "Disk capacity (GB)",
-            &st.disk_current_label,
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(stepper(
-                    "st-disk-step",
-                    &format!("{} GB", st.disk_gb),
-                    st.can_edit && st.disk_gb > min_disk,
-                    st.can_edit && st.disk_gb < 2048,
-                    p,
-                    move |_, w, cx| e_disk_dec(UiAction::StorageDeltaDisk(-16), w, cx),
-                    move |_, w, cx| e_disk_inc(UiAction::StorageDeltaDisk(16), w, cx),
-                ))
-                .child(clickable_btn(
-                    "st-grow",
-                    "Grow Disk",
-                    BtnKind::Primary,
-                    st.can_grow,
-                    p,
-                    move |_, w, cx| e_grow(UiAction::GrowDisk, w, cx),
-                ))
-                .into_any_element(),
-            p,
-        ))
-        .child(setting_row(
-            "Disk folder",
-            &st.disk_folder,
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .child(clickable_btn(
-                    "st-move",
-                    "Move...",
-                    BtnKind::Secondary,
-                    st.can_move,
-                    p,
-                    move |_, w, cx| e_move(UiAction::MoveDisks, w, cx),
-                ))
-                .child(clickable_btn(
-                    "st-move-default",
-                    "Default Place",
-                    BtnKind::Secondary,
-                    st.can_move,
-                    p,
-                    move |_, w, cx| e_move_def(UiAction::MoveDisksDefault, w, cx),
-                ))
-                .into_any_element(),
-            p,
-        ));
-
-    if let Some(prob) = &st.disk_problem {
-        disk_card = disk_card.child(notice_banner(prob, true, p));
-    }
-
-    let mut shares_card = card(p).child(
-        div()
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(card_header("Shared Folders", Some("VirtioFS"), p))
-            .child(clickable_btn(
-                "st-add-share",
-                "Add Folder...",
-                BtnKind::Secondary,
-                st.can_edit,
-                p,
-                move |_, w, cx| e_add_share(UiAction::AddSharedFolder, w, cx),
-            )),
-    );
-
-    if st.shares.is_empty() {
-        shares_card = shares_card.child(
-            div().text_size(px(12.0)).text_color(p.muted).child("No host folders shared with this machine."),
-        );
-    } else {
-        for sh in &st.shares {
-            let idx = sh.index;
-            let e_br = emit_clone();
-            let e_ro = emit_clone();
-            let e_rm = emit_clone();
-            shares_card = shares_card.child(setting_row(
-                &sh.name,
-                if sh.host_path.is_empty() { "No folder chosen yet" } else { &sh.host_path },
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(clickable_btn(
-                        SharedString::from(format!("st-br-share-{idx}")),
-                        "Browse...",
-                        BtnKind::Secondary,
-                        st.can_edit,
-                        p,
-                        move |_, w, cx| e_br(UiAction::BrowseShareRow(idx), w, cx),
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(div().text_size(px(11.5)).text_color(p.subtext).child("Read-only"))
-                            .child(toggle_switch(
-                                SharedString::from(format!("st-ro-share-{idx}")),
-                                sh.read_only,
-                                st.can_edit,
-                                p,
-                                move |_, w, cx| e_ro(UiAction::ToggleShareReadOnly(idx), w, cx),
-                            )),
-                    )
-                    .child(clickable_btn(
-                        SharedString::from(format!("st-rm-share-{idx}")),
-                        "Remove",
-                        BtnKind::Ghost,
-                        st.can_edit,
-                        p,
-                        move |_, w, cx| e_rm(UiAction::RemoveSharedFolder(idx.to_string()), w, cx),
-                    ))
-                    .into_any_element(),
-                p,
-            ));
-        }
-    }
-
-    if let Some(prob) = &st.shares_problem {
-        shares_card = shares_card.child(notice_banner(prob, true, p));
-    }
-
-    shares_card = shares_card.child(
-        div()
-            .w_full()
-            .flex()
-            .justify_end()
-            .gap(px(8.0))
-            .child(clickable_btn(
-                "st-undo",
-                "Undo",
-                BtnKind::Secondary,
-                st.dirty && st.can_edit && !st.saving,
-                p,
-                move |_, w, cx| e_undo_sh(UiAction::UndoMachineSettings, w, cx),
-            ))
-            .child(clickable_btn(
-                "st-save",
-                if st.saving { "Saving..." } else { "Save Folders" },
-                BtnKind::Primary,
-                st.dirty && st.can_edit && !st.saving,
-                p,
-                move |_, w, cx| e_save_sh(UiAction::SaveStorage, w, cx),
-            )),
-    );
-
-    let mut snap_card = card(p).child(card_header("Snapshots", Some("Saved disk states"), p)).child(
-        div()
-            .w_full()
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .child(div().flex_1().child(text_field_box(
-                "st-snap-name",
-                TextFieldId::SnapshotName,
-                &st.snapshot_name_input,
-                "Snapshot label (e.g. Clean state)",
-                focus,
-                p,
-                on_focus_field,
-            )))
-            .child(clickable_btn(
-                "st-take-snap",
-                if st.snapshot_busy { "Saving..." } else { "Save Snapshot" },
-                BtnKind::Primary,
-                st.can_snapshot && !st.snapshot_busy,
-                p,
-                move |_, w, cx| e_take_snap(UiAction::TakeSnapshot, w, cx),
-            )),
-    );
-
-    for snap in &st.snapshots {
-        let s_restore = snap.name.clone();
-        let s_del = snap.name.clone();
-        let e_res = emit_clone();
-        let e_del = emit_clone();
-        snap_card = snap_card.child(setting_row(
-            &snap.name,
-            &format!("{} · {}", snap.created_label, snap.size_label),
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .child(clickable_btn(
-                    SharedString::from(format!("st-restore-{}", snap.name)),
-                    "Restore",
-                    BtnKind::Secondary,
-                    st.can_rollback && !st.snapshot_busy,
-                    p,
-                    move |_, w, cx| e_res(UiAction::RestoreSnapshot(s_restore.clone()), w, cx),
-                ))
-                .child(clickable_btn(
-                    SharedString::from(format!("st-del-snap-{}", snap.name)),
-                    "Delete",
-                    BtnKind::Danger,
-                    !st.snapshot_busy,
-                    p,
-                    move |_, w, cx| e_del(UiAction::DeleteSnapshot(s_del.clone()), w, cx),
-                ))
-                .into_any_element(),
-            p,
-        ));
-    }
-
-    div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(12.0))
-        .child(disk_card)
-        .child(shares_card)
-        .child(snap_card)
+    page_column().child(disk(st, cx)).child(shared_folders(st, cx)).child(snapshots(st, cx))
 }
 
-fn render_drive_storage(
-    st: &crate::model::StorageVm,
-    p: &Palette,
-    emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
-) -> Div {
-    let e_setup = emit_clone();
-    let e_remove = emit_clone();
-    let e_recheck = emit_clone();
+/// A row's controls side by side.
+fn controls() -> Div {
+    div().flex().flex_wrap().items_center().justify_end().gap(px(6.0))
+}
 
-    let summary_card = card(p)
-        .child(card_header("Physical Drive Partitions", None, p))
-        .child(
-            div().text_size(px(13.0)).text_color(p.text).child(st.drive_summary.clone().unwrap_or_default()),
-        )
-        .child(
-            div()
-                .text_size(px(12.0))
-                .text_color(p.subtext)
-                .child("No virtual disk, snapshots, or shared folders."),
-        );
+fn button(
+    id: impl Into<SharedString>,
+    label: &str,
+    enabled: bool,
+    action: UiAction,
+    cx: &PageCx,
+) -> AnyElement {
+    let p = cx.p;
+    clickable_btn(id, label, BtnKind::Secondary, enabled, p, cx.on(action)).into_any_element()
+}
 
-    let (fg, bg) = match st.drive_check_tone {
+fn problem(why: Option<&String>, p: &Palette) -> Option<Div> {
+    why.map(|why| section_block(p).child(notice_banner(why, true, p)))
+}
+
+/// Why nothing in a section can be changed now: what the machine must be off for.
+fn locked(st: &StorageVm, to: &str) -> String {
+    if st.can_edit { String::new() } else { format!("The machine must be off to {to}.") }
+}
+
+fn disk(st: &StorageVm, cx: &PageCx) -> Section {
+    let p = cx.p;
+    // A disk never shrinks.
+    let least = st.disk_current_gb.unwrap_or(DISK_UNKNOWN).max(DISK_LEAST);
+    let size = controls()
+        .child(stepper(
+            "st-disk-step",
+            &format!("{} GB", st.disk_gb),
+            st.can_edit && st.disk_gb > least,
+            st.can_edit && st.disk_gb < DISK_MOST,
+            p,
+            cx.on(UiAction::StorageDeltaDisk(-DISK_STEP)),
+            cx.on(UiAction::StorageDeltaDisk(DISK_STEP)),
+        ))
+        .child(clickable_btn(
+            "st-grow",
+            "Grow Disk",
+            BtnKind::Primary,
+            st.can_grow,
+            p,
+            cx.on(UiAction::GrowDisk),
+        ));
+    let folder = controls()
+        .child(button("st-move", "Move…", st.can_move, UiAction::MoveDisks, cx))
+        .child(button("st-move-default", "Default Place", st.can_move, UiAction::MoveDisksDefault, cx));
+    section("Disk", p)
+        .note(&locked(st, "change its disk"))
+        .child(setting_row("Virtual Disk", &st.disk_current_label, size.into_any_element(), p))
+        .child(setting_row("Disk Folder", &st.disk_folder, folder.into_any_element(), p))
+        .children(problem(st.disk_problem.as_ref(), p))
+}
+
+fn shared_folders(st: &StorageVm, cx: &PageCx) -> Section {
+    let p = cx.p;
+    let mut out = section("Shared Folders", p)
+        .note(&format!(
+            "Folders of this PC that the machine sees over VirtioFS. {}",
+            locked(st, "change them")
+        ))
+        .right(button("st-add-share", "Add Folder…", st.can_edit, UiAction::AddSharedFolder, cx));
+    if st.shares.is_empty() {
+        out = out.child(section_block(p).child(row_words("No shared folders yet", "", p)));
+    }
+    out.children(st.shares.iter().map(|share| folder_row(share, st.can_edit, cx)))
+        .children(problem(st.shares_problem.as_ref(), p))
+}
+
+fn folder_row(share: &SharedFolderVm, can_edit: bool, cx: &PageCx) -> Div {
+    let p = cx.p;
+    let n = share.index;
+    let read_only = toggle_switch(
+        SharedString::from(format!("st-ro-share-{n}")),
+        share.read_only,
+        can_edit,
+        p,
+        cx.on(UiAction::ToggleShareReadOnly(n)),
+    );
+    let path = if share.host_path.is_empty() { "No folder chosen yet" } else { &share.host_path };
+    let end = controls()
+        .child(button(format!("st-br-share-{n}"), "Browse…", can_edit, UiAction::BrowseShareRow(n), cx))
+        .child(button(
+            format!("st-rm-share-{n}"),
+            "Remove",
+            can_edit,
+            UiAction::RemoveSharedFolder(n.to_string()),
+            cx,
+        ))
+        .child(div().ml(px(8.0)).text_size(px(12.5)).text_color(p.subtext).child("Read Only"))
+        .child(read_only);
+    setting_row(&share.name, path, end.into_any_element(), p)
+}
+
+fn snapshots(st: &StorageVm, cx: &PageCx) -> Section {
+    let p = cx.p;
+    let label = cx.text_field(
+        "st-snap-name",
+        TextFieldId::SnapshotName,
+        &st.snapshot_name_input,
+        "Such as Clean state",
+    );
+    let take = controls().child(div().w(px(LABEL_WIDTH)).child(label)).child(clickable_btn(
+        "st-take-snap",
+        if st.snapshot_busy { "Saving…" } else { "Save Snapshot" },
+        BtnKind::Primary,
+        st.can_snapshot && !st.snapshot_busy,
+        p,
+        cx.on(UiAction::TakeSnapshot),
+    ));
+    section("Snapshots", p)
+        .note(&format!(
+            "Saved states of the disk, to go back to. {}",
+            locked(st, "save one or go back to one")
+        ))
+        .child(setting_row("New Snapshot", "Give it a name to save it.", take.into_any_element(), p))
+        .children(st.snapshots.iter().map(|snapshot| snapshot_row(snapshot, st, cx)))
+}
+
+fn snapshot_row(snapshot: &SnapshotVm, st: &StorageVm, cx: &PageCx) -> Div {
+    let p = cx.p;
+    let name = &snapshot.name;
+    let end = controls()
+        .child(button(
+            format!("st-restore-{name}"),
+            "Restore",
+            st.can_rollback && !st.snapshot_busy,
+            UiAction::RestoreSnapshot(name.clone()),
+            cx,
+        ))
+        .child(clickable_btn(
+            SharedString::from(format!("st-del-snap-{name}")),
+            "Delete",
+            BtnKind::Danger,
+            !st.snapshot_busy,
+            p,
+            cx.on(UiAction::DeleteSnapshot(name.clone())),
+        ));
+    let about = format!("{} · {}", snapshot.created_label, snapshot.size_label);
+    setting_row(name, &about, end.into_any_element(), p)
+}
+
+/// What a machine on a physical drive runs from.
+fn partitions(st: &StorageVm, p: &Palette) -> Section {
+    let summary = st.drive_summary.as_deref().unwrap_or_default();
+    section("Physical Drive", p)
+        .note("A machine on a drive has no virtual disk, snapshots or shared folders.")
+        .child(section_block(p).child(row_words("Partitions", summary, p)))
+}
+
+/// What Guesthouse has put in the system on the drive, and what puts it there or takes it out.
+fn on_its_system(st: &StorageVm, cx: &PageCx) -> Section {
+    let p = cx.p;
+    // How the check came out, as the host counts it: supported, not known, not supported.
+    let (words, fill) = match st.drive_check_tone {
         1 => (p.green, p.green_bg),
         2 => (p.amber, p.amber_bg),
         3 => (p.red, p.red_bg),
         _ => (p.subtext, p.surface0),
     };
-
-    let mut setup_card = card(p).child(card_header("Guesthouse in its system", None, p));
-    if let Some(badge) = &st.drive_check_badge {
-        setup_card = setup_card.child(pill_badge(badge, fg, bg, true));
-    }
-    if let Some(line) = &st.drive_check_line {
-        setup_card = setup_card.child(div().text_size(px(12.5)).text_color(p.subtext).child(line.clone()));
-    }
-    setup_card = setup_card.child(
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(8.0))
-            .child(clickable_btn(
-                "st-drv-setup",
-                "Set up for Guesthouse...",
-                BtnKind::Primary,
-                st.drive_can_setup,
-                p,
-                move |_, w, cx| e_setup(UiAction::AskDriveSetup { remove: false }, w, cx),
-            ))
-            .child(clickable_btn(
-                "st-drv-remove",
-                "Remove Guesthouse...",
-                BtnKind::Secondary,
-                st.drive_can_remove,
-                p,
-                move |_, w, cx| e_remove(UiAction::AskDriveSetup { remove: true }, w, cx),
-            ))
-            .child(clickable_btn(
-                "st-drv-recheck",
-                "Look Again",
-                BtnKind::Secondary,
-                st.drive_can_recheck,
-                p,
-                move |_, w, cx| e_recheck(UiAction::RecheckDrive, w, cx),
-            )),
+    let badge =
+        st.drive_check_badge.as_ref().map(|badge| chip(p).bg(fill).text_color(words).child(badge.clone()));
+    let ask = |remove| UiAction::AskDriveSetup { remove };
+    let end = controls().children(badge).child(button(
+        "st-drv-recheck",
+        "Look Again",
+        st.drive_can_recheck,
+        UiAction::RecheckDrive,
+        cx,
+    ));
+    let set_up = clickable_btn(
+        "st-drv-setup",
+        "Set Up for Guesthouse…",
+        BtnKind::Primary,
+        st.drive_can_setup,
+        p,
+        cx.on(ask(false)),
     );
-
-    div().w_full().min_w_0().flex().flex_col().gap(px(12.0)).child(summary_card).child(setup_card)
+    let remove = button("st-drv-remove", "Remove Guesthouse…", st.drive_can_remove, ask(true), cx);
+    section("Guesthouse in Its System", p)
+        .child(setting_row(
+            "What Is Installed",
+            st.drive_check_line.as_deref().unwrap_or_default(),
+            end.into_any_element(),
+            p,
+        ))
+        .child(section_block(p).child(controls().child(remove).child(set_up)))
 }

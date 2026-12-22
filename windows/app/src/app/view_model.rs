@@ -1,14 +1,13 @@
 //! Maps live backend [`Main`] state into pure [`guesthouse_ui::AppModel`] snapshots.
 
-use guesthouse_basics::words::memory_as_given as say_memory;
-use guesthouse_control::{Card, HyperV, Machine, NetworkMode, State, Support, System};
+use guesthouse_control::{Card, HyperV, Machine, NetworkMode, SnapshotInfo, State, Support, System};
 use guesthouse_ui::{
     AppModel, ConsoleVm, CredentialsVm, GuestKind, HardwareDraftVm, MachineIcon, MachineStatus, MachineVm,
     NetworkDraftVm, PortForwardVm, RemoteDeviceVm, ServiceView, SharedFolderVm, SharingVm, SnapshotVm,
     StorageVm, ToastVm,
 };
 
-use super::app_modals_vm::{dialog_vm, palette_vm, report_vm, settings_vm};
+use super::app_modals_vm::{dialog_vm, palette_vm, report_vm, settings_vm, update_news};
 use super::ui_actions::tab_for_section;
 use super::{ConsoleState, Kind, Main, now_ms};
 use crate::palette;
@@ -40,21 +39,26 @@ pub fn build(main: &Main) -> AppModel {
     sorted.sort_by_key(|m| state_sort_rank(m.state));
     let machines: Vec<MachineVm> = sorted.iter().map(|m| machine_vm(main, m)).collect();
 
-    let (title_version, news) = (
-        main.status()
-            .map(|s| format!("v{}", s.version))
-            .unwrap_or_else(|| format!("v{}", guesthouse_control::WINDOWS_VERSION)),
-        main.news.as_ref().map(|n| n.text.clone()),
-    );
+    let title_version = main
+        .status()
+        .map(|s| format!("v{}", s.version))
+        .unwrap_or_else(|| format!("v{}", guesthouse_control::WINDOWS_VERSION));
+    let (news, news_button, news_busy) = match update_news(main) {
+        Some(news) => (Some(news.words), news.button.map(str::to_owned), news.busy),
+        None => (None, None, false),
+    };
 
     AppModel {
         title_version,
-        sidebar_open: main.sidebar_open,
+        machine_bar: main.preferences.machine_bar,
         active_tab: tab_for_section(main.section),
         selected_machine: main.selected.clone().or_else(|| machines.first().map(|m| m.name.clone())),
         service,
         machines,
+        all_machines: main.all_machines,
         news,
+        news_button,
+        news_busy,
         more_menu_open: main.more_menu_open,
         theme: main.theme,
         accent: main.accent,
@@ -72,11 +76,14 @@ pub fn build(main: &Main) -> AppModel {
     }
 }
 
+/// What stands in for a machine's page. All Machines has every machine, whether the selected one has
+/// an owner or not, so nothing stands in for it.
 fn service_view(main: &Main) -> ServiceView {
     match &main.seen {
         Ok(_) => {
             if let Some(m) = main.machine()
                 && m.needs_owner
+                && !main.all_machines
             {
                 ServiceView::NeedsOwner {
                     note: format!(
@@ -132,11 +139,10 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         (Card::Default, None) => ("Default GPU".into(), "Assigned at start".into()),
         (Card::Named(n), None) => (n.clone(), "Assigned at start".into()),
     };
-    let net_sum = match &m.network_mode {
-        NetworkMode::Shared => "Shared NAT".into(),
-        NetworkMode::Bridged { adapter } => format!("Bridged · {adapter}"),
+    let forwards = match m.forwards.len() {
+        1 => "1 port forward".to_owned(),
+        many => format!("{many} port forwards"),
     };
-    let net_det = format!("{} · {} fwds", m.address.as_deref().unwrap_or("No IP yet"), m.forwards.len());
 
     let activity_lines: Vec<String> = if is_selected {
         let all: Vec<String> = main.log.iter().map(|l| l.text.clone()).collect();
@@ -220,26 +226,20 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         console: Some(console),
         graphics_summary: gfx_sum,
         graphics_detail: gfx_det,
+        specs: crate::specs::of(m),
+        // The service doesn't say how much memory this PC has or how much a machine holds, and the
+        // app reads neither, so there is no card for it.
+        memory: None,
         preview_image,
         preview_age,
-        compute_summary: format!("{} · {} vCPU", say_memory(m.memory_mb), m.processors),
-        compute_detail: m
-            .size_gb
-            .map(|gb| format!("Disk {gb} GB max"))
-            .unwrap_or_else(|| "Physical drive".into()),
-        network_summary: net_sum,
-        network_detail: net_det,
-        access_summary: if m.remote_view { "Remote View On".into() } else { "Remote View Off".into() },
-        access_detail: if m.allow_mcp { "MCP Allowed".into() } else { "MCP Off".into() },
+        network_detail: format!("{} · {forwards}", m.address.as_deref().unwrap_or("No IP yet")),
         needs_restart_banner: m.problem.clone().or_else(|| {
-            (!main.restart_line_closed && matches!(main.hyper_v(), HyperV::RestartPending))
-                .then(|| crate::hyper_v::HOME_LINE.to_owned())
+            matches!(main.hyper_v(), HyperV::RestartPending).then(|| crate::hyper_v::RESTART_LINE.to_owned())
         }),
         install_step: if m.state == State::Installing { m.working.clone() } else { None },
         install_detail: None,
         can_cancel_install: m.state == State::Installing,
         can_delete: m.state == State::Off && !m.needs_owner,
-        can_assign_owner: m.needs_owner,
         activity_lines,
         log_problem_count,
         can_watch_again: is_selected && main.rewatch,
@@ -444,6 +444,16 @@ fn network_vm(main: &Main, m: &Machine) -> NetworkDraftVm {
     }
 }
 
+/// What a snapshot is called in the window, which asks for it by this name: its label, and its ID too
+/// where `all` has another of that label, as the service lets a label be used again.
+pub(super) fn snapshot_name(all: &[SnapshotInfo], snapshot: &SnapshotInfo) -> String {
+    if all.iter().filter(|other| other.label == snapshot.label).count() > 1 {
+        format!("{} (ID {})", snapshot.label, snapshot.id)
+    } else {
+        snapshot.label.clone()
+    }
+}
+
 fn storage_vm(main: &Main, m: &Machine) -> StorageVm {
     let draft = main.draft.as_ref().filter(|d| d.machine == m.name);
     let can_edit = m.state == State::Off && !m.needs_owner;
@@ -470,11 +480,13 @@ fn storage_vm(main: &Main, m: &Machine) -> StorageVm {
             })
             .collect()
     };
-    let snapshots = m
-        .snapshots
-        .iter()
+    // The service numbers them as they're taken, so the newest has the highest number.
+    let mut newest_first: Vec<&SnapshotInfo> = m.snapshots.iter().collect();
+    newest_first.sort_by_key(|s| std::cmp::Reverse(s.id));
+    let snapshots = newest_first
+        .into_iter()
         .map(|s| SnapshotVm {
-            name: s.label.clone(),
+            name: snapshot_name(&m.snapshots, s),
             created_label: if s.current { "Current state".into() } else { format!("ID {}", s.id) },
             size_label: "Snapshot".into(),
         })

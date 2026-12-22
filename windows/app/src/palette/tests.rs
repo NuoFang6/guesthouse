@@ -56,7 +56,7 @@ fn keys(list: &[Entry]) -> Vec<&str> {
 }
 
 fn offered(here: Here, machines: Option<&[Machine]>, can_look: bool) -> Vec<Entry> {
-    entries(&Now { here, machines, addressed: &everyone, can_look })
+    entries(&Now { here, machines, addressed: &everyone, can_look, machine_bar: true })
 }
 
 #[test]
@@ -77,9 +77,10 @@ fn on_a_running_machines_page_its_own_actions_come_first_then_the_others_then_th
             "go:build-box",
             "stop:build-box",
             "go:office",
-            "home",
+            "all",
             "new",
             "settings",
+            "bar",
             "report",
             "look",
         ]
@@ -101,10 +102,21 @@ fn only_what_can_be_done_now_is_offered() {
     // Off: Start and no Stop; running: Stop and no Start; stopping: neither, as Stop now isn't offered.
     machines[0].state = State::Stopping;
     machines[1].working = Some("Taking a snapshot".into());
-    let list = offered(Here::Home, Some(&machines), false);
+    let list = offered(Here::Elsewhere, Some(&machines), false);
     assert_eq!(
         keys(&list),
-        ["go:gaming", "go:media", "go:build-box", "stop:build-box", "go:office", "new", "settings", "report"]
+        [
+            "go:gaming",
+            "go:media",
+            "go:build-box",
+            "stop:build-box",
+            "go:office",
+            "all",
+            "new",
+            "settings",
+            "bar",
+            "report"
+        ]
     );
     for entry in &list {
         assert!(!entry.name.contains("Delete") && !entry.name.contains("Stop now"), "{}", entry.name);
@@ -114,11 +126,16 @@ fn only_what_can_be_done_now_is_offered() {
     machines[0].state = State::Running;
     machines[0].set_up = false;
     let nowhere = |_: &Machine| false;
-    let list = entries(&Now { here: Home, machines: Some(&machines), addressed: &everyone, can_look: false });
+    let list = offered(Here::Elsewhere, Some(&machines), false);
     assert!(!keys(&list).contains(&"screen:gaming"), "not set up");
     machines[0].set_up = true;
-    let list =
-        entries(&Now { here: Here::Home, machines: Some(&machines), addressed: &nowhere, can_look: false });
+    let list = entries(&Now {
+        here: Here::Elsewhere,
+        machines: Some(&machines),
+        addressed: &nowhere,
+        can_look: false,
+        machine_bar: true,
+    });
     assert!(!keys(&list).contains(&"screen:gaming"), "no address");
     let mut ubuntu = machine("u", System::Linux, State::Running);
     ubuntu.address = Some("172.24.80.31".into());
@@ -132,26 +149,43 @@ fn only_what_can_be_done_now_is_offered() {
             "section Overview:u",
             "section Network:u",
             "section Storage:u",
-            "home",
+            "all",
             "new",
             "settings",
+            "bar",
             "report"
         ],
         "an Ubuntu guest has a screen and no Remote View"
     );
     // A failed machine starts again, as its button does.
     let failed = [machine("f", System::Windows, State::Failed)];
-    assert!(keys(&offered(Here::Home, Some(&failed), false)).contains(&"start:f"));
+    assert!(keys(&offered(Here::Elsewhere, Some(&failed), false)).contains(&"start:f"));
 }
-
-use Here::Home;
 
 #[test]
 fn with_the_service_away_only_the_apps_own_are_offered() {
-    assert_eq!(keys(&offered(Home, None, true)), ["settings", "report", "look"]);
+    assert_eq!(keys(&offered(Here::Elsewhere, None, true)), ["settings", "report", "look"]);
     assert_eq!(keys(&offered(Here::Elsewhere, None, false)), ["settings", "report"]);
-    // A page that isn't a machine's offers Home, and New machine with the service there.
-    assert_eq!(keys(&offered(Here::Elsewhere, Some(&[]), false)), ["home", "new", "settings", "report"]);
+    // With the service there and no machine, New Machine is offered, and no All Machines or bar.
+    assert_eq!(keys(&offered(Here::Elsewhere, Some(&[]), false)), ["new", "settings", "report"]);
+}
+
+#[test]
+fn the_bars_entry_says_what_it_does_now() {
+    let machines = machines();
+    let named = |machine_bar| {
+        let now = Now {
+            here: Here::Elsewhere,
+            machines: Some(&machines),
+            addressed: &everyone,
+            can_look: false,
+            machine_bar,
+        };
+        entries(&now).into_iter().find(|entry| entry.key == "bar").unwrap()
+    };
+    assert_eq!(named(true).name, "Hide Machine Bar");
+    assert_eq!(named(false).name, "Show Machine Bar");
+    assert_eq!(named(false).steps, [Step::MachineBar]);
 }
 
 #[test]
@@ -189,6 +223,8 @@ fn a_query_finds_entries_by_the_starts_of_their_words_in_three_runs() {
     assert_eq!(found("report"), ["report"]);
     assert_eq!(found("updates"), ["look"]);
     assert_eq!(found("new"), ["new"]);
+    assert_eq!(found("all"), ["all"]);
+    assert_eq!(found("bar"), ["bar"]);
     // The middle of a word isn't its start.
     assert!(found("aming").is_empty());
     assert!(found("delete").is_empty());
@@ -246,5 +282,8 @@ fn a_machine_that_needs_an_owner_is_only_gone_to() {
     let machines: Vec<Machine> =
         machines().into_iter().map(|machine| Machine { needs_owner: true, ..machine }).collect();
     let list = offered(Here::Machine("gaming".into(), Section::Overview), Some(&machines), false);
-    assert_eq!(keys(&list), ["go:media", "go:build-box", "go:office", "home", "new", "settings", "report"]);
+    assert_eq!(
+        keys(&list),
+        ["go:media", "go:build-box", "go:office", "all", "new", "settings", "bar", "report"]
+    );
 }

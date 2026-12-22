@@ -220,7 +220,7 @@ pub fn launch(app: &mut App, machine: String, program: String) {
         app.set_toast("This Windows program is no longer in Mac Applications. Add it again in Osmose.", true);
         return;
     };
-    app.selected = Some(id.clone());
+    app.show_machine(id);
     app.tab = TabId::Apps;
     if entry.is_busy() && !entry.is_running() && entry.state != "starting" {
         app.set_toast("Wait until Windows is running or resume the machine, then try again.", true);

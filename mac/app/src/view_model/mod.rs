@@ -5,15 +5,20 @@ pub mod devices;
 pub mod dialogs;
 pub mod display;
 pub mod library;
+pub mod memory;
 pub mod network;
 pub mod new_machine;
+pub mod specs;
 pub mod storage;
 
 use std::path::PathBuf;
 
 use guesthouse_mcp_core::config::{bundled_mcp_binary_name, find_bundled_mcp, mcp_config_json};
 use guesthouse_ui::model::SettingsVm;
-use guesthouse_ui::{AppModel, BackdropMode, HostText, ServiceView, TabId, ThemeFlavor, ToastVm};
+use guesthouse_ui::{
+    AppModel, BackdropMode, HostText, MachineStatus, MachineVm, PaletteVm, ServiceView, TabId, ThemeFlavor,
+    ToastVm,
+};
 
 use crate::app::App;
 use crate::app::palette::{PaletteInput, build_palette};
@@ -33,12 +38,46 @@ pub fn keep_to_offered_tabs(app: &mut App) {
     }
 }
 
+/// Where the agent stands, which is the page's own words until it answers.
+pub fn service(app: &App) -> ServiceView {
+    if app.agent_needs_approval {
+        ServiceView::NeedsOwner {
+            note: "Allow Guesthouse in System Settings → Login Items so it can start machines.".into(),
+            action_label: "Open Login Items".into(),
+            busy: false,
+        }
+    } else if app.agent_connected {
+        ServiceView::Ready
+    } else if let Some(err) = &app.agent_error {
+        ServiceView::ServiceAway { reason: err.clone(), retry_label: "Reconnect".into() }
+    } else {
+        ServiceView::Connecting
+    }
+}
+
+/// The command palette over `machines`, the list as the window has it.
+fn palette(app: &App, machines: &[MachineVm]) -> PaletteVm {
+    build_palette(PaletteInput {
+        query: &app.palette_query,
+        open: app.palette_open,
+        selected: app.palette_selected,
+        machines,
+        active_machine: app.current().and_then(|now| machines.iter().find(|m| m.id == now.machine.id)),
+        tabs: &tabs(app),
+        machine_bar: app.prefs.machine_bar,
+    })
+}
+
 pub fn build(app: &App) -> AppModel {
     let mut machines: Vec<_> = app.machines.iter().map(|entry| library::machine_vm(app, entry)).collect();
 
     for (vm, entry) in machines.iter_mut().zip(&app.machines) {
+        let disk = storage::main_disk_bytes(&entry.machine);
+        vm.specs = specs::of(&entry.machine, disk);
+        let set_to = (vm.status == MachineStatus::Off).then_some(entry.machine.memory_mb);
+        vm.memory = app.telemetry.as_ref().and_then(|now| memory::share(now, &vm.id, set_to));
         display::fill(app, entry, &mut vm.areas.display);
-        storage::fill(app, entry, &mut vm.areas.storage);
+        storage::fill(app, entry, disk, &mut vm.areas.storage);
         network::fill(app, entry, &mut vm.areas.network);
         devices::fill(app, entry, &mut vm.areas.devices);
     }
@@ -55,37 +94,16 @@ pub fn build(app: &App) -> AppModel {
         AppSurface::Solid => BackdropMode::Solid,
     };
 
-    let active = app.current().and_then(|current| machines.iter().find(|m| m.id == current.machine.id));
-    let palette = build_palette(PaletteInput {
-        query: &app.palette_query,
-        open: app.palette_open,
-        selected: app.palette_selected,
-        machines: &machines,
-        active_machine: active,
-    });
+    let palette = palette(app, &machines);
 
     let bundle = app.shell.bundle_info();
     let mcp = find_bundled_mcp(None).unwrap_or_else(|| PathBuf::from(bundled_mcp_binary_name()));
-    let service = if app.agent_needs_approval {
-        ServiceView::NeedsOwner {
-            note: "Allow Guesthouse in System Settings → Login Items so it can start machines.".into(),
-            action_label: "Open Login Items".into(),
-            busy: false,
-        }
-    } else if app.agent_connected {
-        ServiceView::Ready
-    } else if let Some(err) = &app.agent_error {
-        ServiceView::ServiceAway { reason: err.clone(), retry_label: "Reconnect".into() }
-    } else {
-        ServiceView::Connecting
-    };
-
     let mut model = AppModel {
         title_version: format!("v{}", bundle.version),
-        sidebar_open: app.sidebar_open,
+        machine_bar: app.prefs.machine_bar,
         active_tab: app.tab,
         selected_machine: app.current().map(|e| e.machine.id.clone()),
-        service,
+        service: service(app),
         machines,
         news: app.updates.banner(),
         news_button: app.updates.banner_button(),
@@ -117,6 +135,7 @@ pub fn build(app: &App) -> AppModel {
         tabs: Some(tabs(app)),
         path_request: app.path.as_ref().map(|(req, _)| req.clone()),
         areas_only: true,
+        all_machines: app.all_machines,
         ..AppModel::default()
     };
     new_machine::fill(app, &mut model.areas.new_machine);

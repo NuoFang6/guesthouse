@@ -57,7 +57,10 @@ pub struct Preferences {
     pub theme: ThemeFlavor,
     pub accent: AccentColor,
     pub backdrop: BackdropMode,
+    /// The custom theme's colors. Each is a color: one that's half typed stays out (`keep_colors`).
     pub custom_theme: CustomThemeColors,
+    /// The machine bar shows at the foot of a machine's page.
+    pub machine_bar: bool,
 }
 
 impl Default for Preferences {
@@ -69,6 +72,7 @@ impl Default for Preferences {
             accent: AccentColor::Blue,
             backdrop: BackdropMode::FrostedGlass,
             custom_theme: CustomThemeColors::default(),
+            machine_bar: true,
         }
     }
 }
@@ -98,9 +102,18 @@ impl Preferences {
             preferences.backdrop = backdrop;
         }
         if let Some(Ok(custom)) = fields.get("custom_theme").map(CustomThemeColors::deserialize) {
-            preferences.custom_theme = custom;
+            preferences.keep_colors(&custom);
+        }
+        if let Some(on) = fields.get("machine_bar").and_then(serde_json::Value::as_bool) {
+            preferences.machine_bar = on;
         }
         preferences
+    }
+
+    /// Keeps each of `typed` that is a color, and leaves the last good one of each that isn't yet, so
+    /// the file never holds half a color for the next start to read.
+    pub fn keep_colors(&mut self, typed: &CustomThemeColors) {
+        self.custom_theme = typed.or_last(&self.custom_theme);
     }
 
     /// The settings kept in `folder`, or the default when there are none yet.
@@ -135,6 +148,7 @@ mod tests {
         assert_eq!(default.theme, ThemeFlavor::System);
         assert_eq!(default.accent, AccentColor::Blue);
         assert_eq!(default.backdrop, BackdropMode::FrostedGlass);
+        assert!(default.machine_bar, "the machine bar shows until it's hidden");
     }
 
     #[test]
@@ -149,6 +163,7 @@ mod tests {
                 accent: AccentColor::Blue,
                 backdrop: BackdropMode::FrostedGlass,
                 custom_theme: CustomThemeColors::default(),
+                machine_bar: true,
             }
         );
         let read = Preferences::parse(
@@ -176,6 +191,7 @@ mod tests {
                 text: "#ffffff".into(),
                 accent: "#cba6f7".into(),
             },
+            machine_bar: false,
         };
         chosen.write(&folder).unwrap();
         assert_eq!(Preferences::read(&folder), chosen);
@@ -184,8 +200,40 @@ mod tests {
         assert!(text.contains(r#""accent": "mauve""#), "{text}");
         assert!(text.contains(r#""backdrop": "subtle""#), "{text}");
         assert!(text.contains("#101018"), "{text}");
+        assert!(text.contains(r#""machine_bar": false"#), "{text}");
         assert!(!folder.join(format!("{FILE}.new")).exists(), "the step's own file is renamed over it");
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_file_from_before_the_machine_bar_shows_it_and_drops_the_sidebars_choice() {
+        let read = Preferences::parse(r#"{"theme": "light", "sidebar_open": false, "sidebar": "narrow"}"#);
+        assert_eq!(read, Preferences { theme: ThemeFlavor::Light, ..Preferences::default() });
+        assert!(read.machine_bar, "a hidden sidebar isn't a hidden bar");
+        let written = serde_json::to_string(&read).unwrap();
+        assert!(!written.contains("sidebar"), "{written}");
+        // One that isn't on or off is on, and leaves the rest as they were written.
+        let read = Preferences::parse(r#"{"machine_bar": "off", "accent": "mauve"}"#);
+        assert_eq!(read, Preferences { accent: AccentColor::Mauve, ..Preferences::default() });
+        assert!(!Preferences::parse(r#"{"machine_bar": false}"#).machine_bar);
+    }
+
+    #[test]
+    fn a_half_typed_color_is_never_kept() {
+        let mut preferences = Preferences::default();
+        let last = preferences.custom_theme.clone();
+        let mut typed = CustomThemeColors { bg: "#1".into(), text: "#ff00aa".into(), ..last.clone() };
+        preferences.keep_colors(&typed);
+        assert_eq!(preferences.custom_theme.bg, last.bg, "the last good one stays");
+        assert_eq!(preferences.custom_theme.text, "#ff00aa", "and the others are kept as they come");
+        typed.bg = "#102030".into();
+        preferences.keep_colors(&typed);
+        assert_eq!(preferences.custom_theme, typed);
+        // A file that was left with one, by an app from before, starts with a color in its place.
+        let read =
+            Preferences::parse(r##"{"custom_theme": {"bg": "#12", "accent": "#00ff00", "text": ""}}"##);
+        let expected = CustomThemeColors { accent: "#00ff00".into(), ..CustomThemeColors::default() };
+        assert_eq!(read.custom_theme, expected);
     }
 
     #[test]

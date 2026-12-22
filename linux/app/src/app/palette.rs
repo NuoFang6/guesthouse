@@ -1,4 +1,5 @@
-//! Ctrl+K: the command palette. Each machine to go to, and what can be done to the one shown.
+//! Ctrl+K: the command palette. Each machine to go to, what can be done to the one shown, and the
+//! app's own pages and commands.
 
 use super::App;
 use guesthouse_app_core::tasks::State;
@@ -21,6 +22,9 @@ pub struct Command {
 }
 
 const MACHINE: &str = "machine:";
+const ALL_MACHINES: &str = "all-machines";
+const SETTINGS: &str = "settings";
+const MACHINE_BAR: &str = "machine-bar";
 
 impl App {
     /// The commands the query matches, in the order shown.
@@ -66,8 +70,14 @@ impl App {
             subtitle: String::new(),
             enabled: true,
         };
+        // With no machine there is no page of them, and no bar on one, as in the title bar's menus.
+        if !self.machines.is_empty() {
+            all.push(app(ALL_MACHINES, "All Machines"));
+            let turn = if self.machine_bar { "Hide Machine Bar" } else { "Show Machine Bar" };
+            all.push(app(MACHINE_BAR, turn));
+        }
         all.push(app("new", "New Machine"));
-        all.push(app("settings", "Settings"));
+        all.push(app(SETTINGS, "Settings"));
         all.push(app("updates", "Check for Updates"));
         all.retain(|command| query.is_empty() || command.title.to_lowercase().contains(&query));
         all
@@ -82,19 +92,23 @@ impl App {
         }
     }
 
+    /// Runs the marked command. Nothing with no palette open: there is no mark to go by.
     pub fn palette_run_selected(&mut self) {
-        let at = self.palette.as_ref().map_or(0, |palette| palette.at);
+        let Some(at) = self.palette.as_ref().map(|palette| palette.at) else { return };
         if let Some(command) = self.palette_commands().get(at).filter(|command| command.enabled) {
             let key = command.key.clone();
             self.palette_run(&key);
         }
     }
 
+    /// Closes the palette and does what `key`'s command says. One that opens a page turns to it from
+    /// whatever shows, Settings too; any other leaves the page under the palette as it is.
     pub fn palette_run(&mut self, key: &str) {
         self.palette = None;
         let current = self.current().map(|entry| entry.machine.id.clone());
         if let Some(id) = key.strip_prefix(MACHINE) {
             self.selected = Some(id.to_owned());
+            self.show_machine();
             crate::view_model::keep_to_offered_tabs(self);
             return;
         }
@@ -104,8 +118,10 @@ impl App {
             ("pause", Some(id)) => self.power_machine(&id, PowerAsk::Pause),
             ("continue", Some(id)) => self.power_machine(&id, PowerAsk::Continue),
             ("screen", Some(id)) => self.open_screen(&id),
+            (ALL_MACHINES, _) => self.show_all_machines(true),
+            (MACHINE_BAR, _) => self.toggle_machine_bar(),
             ("new", _) => crate::actions::new_machine::open(self),
-            ("settings", _) => self.settings_open = true,
+            (SETTINGS, _) => self.settings_open = true,
             ("updates", _) => self.check_for_updates(true),
             _ => {}
         }

@@ -1,8 +1,9 @@
-//! The window's own minimize, maximize and close buttons, in the app's style: compact rounded hover
-//! shapes inset from the window's edge, thin-line glyphs, close in the danger colour on hover. The
-//! drawing is the same on every OS. What differs stays outside: which buttons there are and on which
-//! side (`ButtonLayout`), and how a press reaches the window (the `hook` the titlebar passes: click
-//! handlers on Linux, `WindowControlArea` hit-test regions on Windows, so Snap Layouts still work).
+//! The window's own minimize, maximize and close buttons: thin-line glyphs that light up under the
+//! pointer, close in red. On Windows they are as its own are, square and as tall as the title bar, in
+//! the window's corner; on Linux they are rounded and stand in from the edge, as its desktops' are.
+//! Which there are and on which side is `ButtonLayout`'s, and how a press reaches the window is the
+//! `hook` the title bar passes: click handlers on Linux, `WindowControlArea` hit-test regions on
+//! Windows, so that Snap Layouts still works.
 
 use crate::theme::Palette;
 use gpui::{
@@ -55,8 +56,29 @@ impl ButtonLayout {
     }
 }
 
-const BUTTON_W: f32 = 32.0;
-const BUTTON_H: f32 = 28.0;
+/// A button's size, the space to the next and its corners.
+#[derive(Clone, Copy)]
+struct Shape {
+    width: f32,
+    /// `None` is the title bar's.
+    height: Option<f32>,
+    gap: f32,
+    corner: f32,
+}
+
+const SHAPE: Shape = if cfg!(windows) {
+    Shape { width: 46.0, height: None, gap: 0.0, corner: 0.0 }
+} else {
+    Shape { width: 32.0, height: Some(28.0), gap: 4.0, corner: 14.0 }
+};
+/// Windows' own red under its close button, in every theme.
+const CLOSE_RED: u32 = 0xe81123ff;
+
+/// How much of the title bar `count` buttons take.
+pub(crate) fn taken(count: usize) -> f32 {
+    count as f32 * SHAPE.width + count.saturating_sub(1) as f32 * SHAPE.gap
+}
+
 /// Glyphs are drawn in a box this wide, centred in the button.
 const GLYPH: f32 = 10.0;
 
@@ -68,7 +90,7 @@ pub fn window_buttons(
     p: &Palette,
     hook: &dyn Fn(WindowButton, Stateful<Div>) -> Stateful<Div>,
 ) -> Div {
-    let mut row = div().flex().flex_shrink_0().items_center().gap(px(4.0));
+    let mut row = div().h_full().flex().flex_shrink_0().items_center().gap(px(SHAPE.gap));
     for &button in buttons {
         row = row.child(hook(button, window_button(button, maximized, p)));
     }
@@ -82,28 +104,32 @@ fn window_button(button: WindowButton, maximized: bool, p: &Palette) -> Stateful
         WindowButton::Close => "win-close",
     };
     let close = button == WindowButton::Close;
-    let (rest_fg, hover_fg, hover_bg) =
-        if close { (p.subtext, p.on_accent, p.red) } else { (p.subtext, p.text, p.hover_bg) };
-    div()
-        .id(id)
-        .w(px(BUTTON_W))
-        .h(px(BUTTON_H))
-        .flex_shrink_0()
-        // The hover style is what makes the window draw again when the pointer comes and goes.
-        .hover(|s| s.opacity(1.0))
-        .child(
-            canvas(
-                |_, _, _| {},
-                move |bounds, _, window, _| {
-                    let hovered = bounds.contains(&window.mouse_position());
-                    if hovered {
-                        window.paint_quad(fill(bounds, hover_bg).corner_radii(px(7.0)));
-                    }
-                    paint_glyph(button, maximized, bounds, if hovered { hover_fg } else { rest_fg }, window);
-                },
-            )
-            .size_full(),
+    let (rest_fg, hover_fg, hover_bg) = if close {
+        (p.subtext, gpui::rgba(0xffffffff), gpui::rgba(CLOSE_RED))
+    } else {
+        (p.subtext, p.text, p.surface1)
+    };
+    let button_box = div().id(id).w(px(SHAPE.width));
+    match SHAPE.height {
+        Some(height) => button_box.h(px(height)),
+        None => button_box.h_full(),
+    }
+    .flex_shrink_0()
+    // The hover style is what makes the window draw again when the pointer comes and goes.
+    .hover(|s| s.opacity(1.0))
+    .child(
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let hovered = bounds.contains(&window.mouse_position());
+                if hovered {
+                    window.paint_quad(fill(bounds, hover_bg).corner_radii(px(SHAPE.corner)));
+                }
+                paint_glyph(button, maximized, bounds, if hovered { hover_fg } else { rest_fg }, window);
+            },
         )
+        .size_full(),
+    )
 }
 
 /// The glyph's thin lines, inside a `GLYPH`-wide box at the centre of `bounds`.

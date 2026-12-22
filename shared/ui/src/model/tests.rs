@@ -63,8 +63,6 @@ fn a_host_that_says_nothing_gets_the_windows_words() {
     let host = AppModel::default().host;
     assert_eq!(host, HostText::windows());
     assert_eq!(host.autostart_title, "Launch with Windows");
-    assert_eq!(host.service_pill.as_deref(), Some("Service"));
-    assert_eq!(HostText::linux().service_pill, None);
 }
 
 #[test]
@@ -173,25 +171,9 @@ fn a_picked_icon_keeps_what_was_picked_and_a_word_this_build_does_not_know_is_th
 
 #[test]
 fn a_tile_is_its_colour_with_its_glyph_in_white_but_dark_on_yellow() {
-    let tile = MachineIcon { glyph: MachineGlyph::Gamepad, tint: MachineTint::Mauve }.tile_svg();
+    let tile = MachineIcon { glyph: MachineGlyph::Gamepad, tint: MachineTint::Mauve }.tile_svg(32.0, 9.0);
     assert!(tile.contains("fill='#8839ef'") && tile.contains("stroke='#ffffff'"));
-    let yellow = MachineIcon { glyph: MachineGlyph::Disc, tint: MachineTint::Yellow }.tile_svg();
+    let yellow = MachineIcon { glyph: MachineGlyph::Disc, tint: MachineTint::Yellow }.tile_svg(32.0, 9.0);
     assert!(yellow.contains("stroke='#4c4f69'"));
     assert!(glyph_svg(MachineGlyph::Code, 0x5c5f77).contains("stroke='#5c5f77'"));
-}
-
-#[test]
-fn the_titlebar_never_duplicates_machine_buttons() {
-    let mut model = AppModel {
-        service: ServiceView::Ready,
-        machines: vec![machine("a", MachineStatus::Running)],
-        ..AppModel::default()
-    };
-    assert!(!model.titlebar_has_machine_buttons());
-    model.active_tab = TabId::Storage;
-    assert!(!model.titlebar_has_machine_buttons());
-    model.machines[0].status = MachineStatus::Off;
-    assert!(!model.titlebar_has_machine_buttons());
-    model.machines.clear();
-    assert!(!model.titlebar_has_machine_buttons());
 }

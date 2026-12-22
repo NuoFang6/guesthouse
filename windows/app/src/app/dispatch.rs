@@ -53,7 +53,7 @@ impl Main {
                         self.enter(name, Section::Overview);
                     } else {
                         self.pending_open = Some(name);
-                        self.page = Page::Home;
+                        self.page = self.resting_page();
                         self.retry_service();
                     }
                 }
@@ -70,6 +70,7 @@ impl Main {
                     && section.offered(system)
                 {
                     self.section = section;
+                    self.leave_for(false);
                     if section == Section::Overview {
                         self.refresh_selected_preview(true);
                     }
@@ -156,9 +157,9 @@ impl Main {
             }
             Message::SignIn => self.ask(Job::Account),
             Message::Screen => {
-                // SAFETY: a plain call with ASFW_ANY.
-                unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX) };
-                self.ask(Job::View)
+                if let Some(name) = self.selected.clone() {
+                    self.open_screen(name);
+                }
             }
             Message::Console => self.open_console(),
             Message::Reconnect => {
@@ -334,11 +335,14 @@ impl Main {
                     let _ = self.jobs.send(job);
                 }
             }
-            Message::NewsClosed => self.news = None,
+            Message::NewsDone(id) if id == self.news_id => self.news = None,
+            Message::NewsDone(_) => {}
             Message::OpenSettings => {
                 if self.live {
                     self.opens_at_sign_in = crate::system::opens_at_sign_in();
                 }
+                // A color left half typed the last time is the kept one again.
+                self.custom_theme = self.preferences.custom_theme.clone();
                 self.go(Page::AppSettings);
             }
             Message::SetLookByItself(on) => self.prefer(|preferences| preferences.look_by_itself = on),
@@ -390,9 +394,9 @@ impl Main {
                 };
                 self.open_page(&link);
             }
-            Message::Licences => {
+            Message::Licenses => {
                 if self.live
-                    && let Err(words) = crate::system::open_licences()
+                    && let Err(words) = crate::system::open_licenses()
                 {
                     self.tell(words, true);
                 }
@@ -430,7 +434,6 @@ impl Main {
                     self.restart_windows();
                 }
             }
-            Message::RestartLineClosed => self.restart_line_closed = true,
             Message::OpenPalette => {
                 if self.palette.is_none() && !self.asking() {
                     self.palette = Some(Palette::default());

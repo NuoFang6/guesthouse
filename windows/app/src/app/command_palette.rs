@@ -19,8 +19,9 @@ impl Main {
     /// What the palette offers now, in its own order.
     pub fn palette_entries(&self) -> Vec<Entry> {
         let here = match (self.page, self.machine()) {
-            (Page::Home, _) if self.seen.is_ok() => Here::Home,
-            (Page::Machine, Some(machine)) => Here::Machine(machine.name.clone(), self.section),
+            (Page::Machine, Some(machine)) if !self.all_machines => {
+                Here::Machine(machine.name.clone(), self.section)
+            }
             _ => Here::Elsewhere,
         };
         palette::entries(&Now {
@@ -28,25 +29,27 @@ impl Main {
             machines: self.status().map(|status| status.machines.as_slice()),
             addressed: &|machine| address(machine).is_some(),
             can_look: self.updates.can_look(),
+            machine_bar: self.preferences.machine_bar,
         })
     }
 
-    /// What the palette lists now for what's typed, at most [`palette::MOST_SHOWN`] of them, and
-    /// how many it found in all.
-    pub fn palette_found(&self) -> (Vec<Entry>, usize) {
+    /// What the palette lists now for what's typed.
+    pub fn palette_found(&self) -> Vec<Entry> {
         let query = self.palette.as_ref().map(|palette| palette.query.as_str()).unwrap_or_default();
-        let mut found = palette::matching(&self.palette_entries(), query);
-        let all = found.len();
-        found.truncate(palette::MOST_SHOWN);
-        (found, all)
+        palette::matching(&self.palette_entries(), query)
     }
 
     /// Runs the palette's entry `key`, if it's still one it offers now, as what can be done may
     /// have changed since it was listed: it closes, and each of the entry's steps is the message
     /// its button sends.
+    ///
+    /// Nothing is run with the palette closed: the second press of a double click on Stop would turn
+    /// the machine off at once.
     pub(super) fn run_palette(&mut self, key: &str) {
-        let entry = self.palette_found().0.into_iter().find(|entry| entry.key == key);
-        self.palette = None;
+        let entry = self.palette_entries().into_iter().find(|entry| entry.key == key);
+        if self.palette.take().is_none() {
+            return;
+        }
         let Some(entry) = entry else {
             self.tell("That can't be done now.", true);
             return;
@@ -58,8 +61,12 @@ impl Main {
                 Step::Start => Message::Start,
                 Step::Stop => Message::Stop,
                 Step::Screen => Message::Screen,
-                Step::Home => {
-                    self.go(Page::Home);
+                Step::AllMachines => {
+                    self.leave_for(true);
+                    continue;
+                }
+                Step::MachineBar => {
+                    self.toggle_machine_bar();
                     continue;
                 }
                 Step::NewMachine => Message::NewMachine,
@@ -71,9 +78,9 @@ impl Main {
         }
     }
 
-    /// Moves the palette's highlight.
+    /// Moves the palette's highlight, or runs what's highlighted.
     pub(super) fn palette_key(&mut self, key: palette::Key) {
-        let (found, _) = self.palette_found();
+        let found = self.palette_found();
         let Some(at) = self.palette.as_ref().map(|palette| palette.at.min(found.len().saturating_sub(1)))
         else {
             return;

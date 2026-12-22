@@ -1,326 +1,208 @@
-//! Sharing tab: Remote View pairing/device permissions and MCP access.
+//! The Windows app's Sharing page: Remote View, which shows the machine on other devices, the devices
+//! paired for it with what each may do, and what local AI tools may do.
 
+use crate::areas::PageCx;
 use crate::components::{
-    BtnKind, card, card_header, clickable_btn, notice_banner, pill_badge, setting_row, toggle_switch,
+    BtnKind, Section, chip, clickable_btn, notice_banner, row_words, section, section_block, setting_row,
+    toggle_switch,
 };
-use crate::model::{HostText, MachineVm, UiAction};
-use crate::theme::Palette;
-use gpui::{Div, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, px};
+use crate::model::{MachineVm, RemoteDeviceVm, SharingVm, UiAction};
+use crate::tabs::page_column;
+use crate::theme::monospace_family;
+use gpui::{AnyElement, Div, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, px};
 
-/// Renders the Sharing tab (Remote View pairing + per-device permissions + MCP access).
-pub fn render_sharing(
-    host: &HostText,
-    m: &MachineVm,
-    p: &Palette,
-    emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
-) -> Div {
+/// The code two people compare when a device is paired.
+const CODE_TEXT: f32 = 22.0;
+
+/// Draws the Sharing page.
+pub(crate) fn render_sharing(m: &MachineVm, cx: &PageCx) -> Div {
+    let p = cx.p;
     let sh = &m.sharing;
-    let name_rv = m.name.clone();
-    let name_pin = m.name.clone();
-    let name_mcp = m.name.clone();
-    let addr_copy = sh.rv_address.clone();
-    let fp_copy = sh.rv_fingerprint.clone();
-    let mcp_cfg = sh.mcp_config_snippet.clone();
+    let devices = (!sh.rv_devices.is_empty()).then(|| {
+        let rows = sh.rv_devices.iter().enumerate();
+        section("Paired Devices", p)
+            .note("What each device may do while it views this machine.")
+            .children(rows.map(|(n, device)| device_row(n, device, cx)))
+    });
+    page_column().child(remote_view(m, cx)).children(devices).child(ai_tools(m, cx))
+}
 
-    let e_rv = emit_clone();
-    let e_pin = emit_clone();
-    let e_stop_pair = emit_clone();
-    let e_accept = emit_clone();
-    let e_decline = emit_clone();
-    let e_addr = emit_clone();
-    let e_fp = emit_clone();
-    let e_mcp = emit_clone();
-    let e_copy_mcp = emit_clone();
+fn copy(id: &'static str, label: &str, text: &str, cx: &PageCx) -> AnyElement {
+    let p = cx.p;
+    let copy = cx.on(UiAction::CopyText(text.to_owned()));
+    clickable_btn(id, label, BtnKind::Secondary, true, p, copy).into_any_element()
+}
 
-    let mut rv_card = card(p).child(card_header("Remote View", Some(&sh.rv_status), p)).child(setting_row(
-        "Allow Remote View connections",
-        "Stream this machine's screen to paired devices on your network.",
-        toggle_switch("sh-rv-toggle", sh.rv_enabled, sh.rv_toggle_enabled, p, move |_, w, cx| {
-            e_rv(UiAction::ToggleRemoteView(name_rv.clone()), w, cx)
-        })
-        .into_any_element(),
+fn remote_view(m: &MachineVm, cx: &PageCx) -> Section {
+    let p = cx.p;
+    let sh = &m.sharing;
+    let allow = toggle_switch(
+        "sh-rv-toggle",
+        sh.rv_enabled,
+        sh.rv_toggle_enabled,
         p,
-    ));
+        cx.on(UiAction::ToggleRemoteView(m.name.clone())),
+    );
+    // Under the switch, as they are about it: why it was refused, who has the screen, what waits.
+    let notes: Vec<Div> = [&sh.rv_note, &sh.rv_viewer_note, &sh.rv_held_note]
+        .into_iter()
+        .flatten()
+        .map(|note| notice_banner(note, false, p))
+        .collect();
+    let address = sh.rv_address.as_ref().map(|address| {
+        setting_row("Connection Address", address, copy("sh-copy-addr", "Copy", address, cx), p)
+    });
+    let fingerprint = sh
+        .rv_fingerprint
+        .as_ref()
+        .map(|print| setting_row("Host Fingerprint", print, copy("sh-copy-fp", "Copy", print, cx), p));
+    section("Remote View", p)
+        .note(&sh.rv_status)
+        .child(setting_row(
+            "Allow Remote View Connections",
+            "Streams this machine's screen to paired devices on your network.",
+            allow.into_any_element(),
+            p,
+        ))
+        .children((!notes.is_empty()).then(|| section_block(p).children(notes)))
+        .children(pairing(sh, &m.name, cx))
+        .children(address)
+        .children(fingerprint)
+}
 
-    if let Some(viewer_note) = &sh.rv_viewer_note {
-        rv_card = rv_card.child(notice_banner(viewer_note, false, p));
+/// Where pairing stands: a device that waits for an answer, pairing that is open, or what opens it.
+fn pairing(sh: &SharingVm, machine: &str, cx: &PageCx) -> Option<Div> {
+    let p = cx.p;
+    let status = sh.rv_pairing_status.as_deref();
+    let button = |id, label, kind, enabled, action| clickable_btn(id, label, kind, enabled, p, cx.on(action));
+    if let Some((device, code)) = &sh.rv_pending_device {
+        let answers = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_end()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .mr(px(10.0))
+                    .text_size(px(CODE_TEXT))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.accent)
+                    .child(code.clone()),
+            )
+            .child(button("sh-rv-decline", "Decline", BtnKind::Danger, true, UiAction::DeclineRemotePairing))
+            .child(button("sh-rv-accept", "Accept", BtnKind::Primary, true, UiAction::AcceptRemotePairing));
+        let check = "Check that this code matches the one shown on the device before you accept.";
+        let about = status.map_or(check.to_owned(), |left| format!("{check} {left}."));
+        return Some(setting_row(&format!("{device} Wants to Pair"), &about, answers.into_any_element(), p));
     }
-    if let Some(held) = &sh.rv_held_note {
-        rv_card = rv_card.child(notice_banner(held, false, p));
+    if sh.rv_pairing_open {
+        let stop =
+            button("sh-rv-stop-pair", "Stop Pairing", BtnKind::Secondary, true, UiAction::StopRemotePairing);
+        let about = status.unwrap_or("Enter the PIN on the viewing device.");
+        return Some(setting_row("Pairing Is Open", about, stop.into_any_element(), p));
     }
+    if sh.rv_enabled && sh.rv_can_open_pairing {
+        let label = if sh.rv_pin_busy { "Opening…" } else { "Pair Device" };
+        let ask = UiAction::RequestRemotePin(machine.to_owned());
+        let open = button("sh-rv-gen-pin", label, BtnKind::Secondary, !sh.rv_pin_busy, ask);
+        return Some(setting_row("Pairing", status.unwrap_or_default(), open.into_any_element(), p));
+    }
+    status.map(|status| section_block(p).child(row_words("Pairing", status, p)))
+}
 
-    if let Some((dev_name, code)) = &sh.rv_pending_device {
-        rv_card = rv_card.child(
+/// A paired device, and under it a switch for each thing it may do.
+fn device_row(n: usize, device: &RemoteDeviceVm, cx: &PageCx) -> Div {
+    let p = cx.p;
+    let remove = clickable_btn(
+        SharedString::from(format!("sh-dev-rm-{n}")),
+        "Remove",
+        BtnKind::Danger,
+        true,
+        p,
+        cx.on(UiAction::RemoveRemoteDevice(device.fingerprint.clone())),
+    );
+    let head = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(12.0))
+        .child(row_words(&device.name, &device.line, p).flex_1().min_w_0())
+        .child(remove);
+    let allowed = device.permissions.iter().enumerate().map(|(at, (what, label, now))| {
+        let turn = UiAction::ToggleRemotePermission {
+            fingerprint: device.fingerprint.clone(),
+            what: what.clone(),
+            on: !now,
+        };
+        let id = SharedString::from(format!("sh-dev-{n}-perm-{at}"));
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(div().text_size(px(13.0)).text_color(p.subtext).child(label.clone()))
+            .child(toggle_switch(id, *now, true, p, cx.on(turn)))
+    });
+    section_block(p)
+        .child(head)
+        .child(div().w_full().flex().flex_wrap().gap_x(px(22.0)).gap_y(px(10.0)).children(allowed))
+}
+
+fn ai_tools(m: &MachineVm, cx: &PageCx) -> Section {
+    let p = cx.p;
+    let sh = &m.sharing;
+    let allow = toggle_switch(
+        "sh-mcp-toggle",
+        sh.mcp_enabled,
+        sh.mcp_can_toggle,
+        p,
+        cx.on(UiAction::ToggleMcp(m.name.clone())),
+    );
+    let clients = sh.mcp_clients.iter().map(|(name, found)| {
+        let (words, fill, state) =
+            if *found { (p.green, p.green_bg, "Detected") } else { (p.muted, p.surface0, "Not found") };
+        chip(p).bg(fill).text_color(words).child(format!("{name}: {state}"))
+    });
+    section("AI Tools", p)
+        .note("They reach the machine through the Model Context Protocol (MCP).")
+        .child(setting_row("Allow MCP Control", &cx.model.host.mcp_note, allow.into_any_element(), p))
+        .children((!sh.mcp_clients.is_empty()).then(|| {
+            section_block(p)
+                .child(row_words("Clients on This PC", "", p))
+                .child(div().flex().flex_wrap().gap(px(6.0)).children(clients))
+        }))
+        .children((!sh.mcp_config_snippet.is_empty()).then(|| config(&sh.mcp_config_snippet, cx)))
+}
+
+/// What to put in a client's own settings so that it finds the machines: shown, and copied whole.
+fn config(text: &str, cx: &PageCx) -> Div {
+    let p = cx.p;
+    let lines =
+        text.lines().map(|line| div().child(if line.is_empty() { " ".to_owned() } else { line.to_owned() }));
+    section_block(p)
+        .child(
             div()
-                .rounded(px(8.0))
-                .bg(p.surface0)
-                .border_1()
-                .border_color(p.accent)
-                .p(px(12.0))
+                .w_full()
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(p.subtext)
-                                .child(format!("{dev_name} wants to pair — compare code")),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(22.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(p.accent)
-                                .child(code.clone()),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(clickable_btn(
-                            "sh-rv-accept",
-                            "Accept",
-                            BtnKind::Primary,
-                            true,
-                            p,
-                            move |_, w, cx| e_accept(UiAction::AcceptRemotePairing, w, cx),
-                        ))
-                        .child(clickable_btn(
-                            "sh-rv-decline",
-                            "Decline",
-                            BtnKind::Danger,
-                            true,
-                            p,
-                            move |_, w, cx| e_decline(UiAction::DeclineRemotePairing, w, cx),
-                        )),
-                ),
-        );
-    } else if sh.rv_pairing_open {
-        let status = sh
-            .rv_pairing_status
-            .as_deref()
-            .unwrap_or("Pairing is open — enter the PIN on the viewing device.");
-        rv_card = rv_card.child(
+                .gap(px(12.0))
+                .child(row_words("Client Config", "For an MCP client's own settings.", p).flex_1().min_w_0())
+                .child(copy("sh-copy-mcp", "Copy Config", text, cx)),
+        )
+        .child(
             div()
-                .rounded(px(8.0))
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .rounded(px(14.0))
                 .bg(p.surface0)
-                .border_1()
-                .border_color(p.accent)
-                .p(px(12.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .child(div().text_size(px(12.5)).text_color(p.text).child(status.to_string()))
-                .child(clickable_btn(
-                    "sh-rv-stop-pair",
-                    "Stop Pairing",
-                    BtnKind::Secondary,
-                    true,
-                    p,
-                    move |_, w, cx| e_stop_pair(UiAction::StopRemotePairing, w, cx),
-                )),
-        );
-    } else if sh.rv_enabled && sh.rv_can_open_pairing {
-        rv_card = rv_card.child(div().flex().items_center().gap(px(8.0)).child(clickable_btn(
-            "sh-rv-gen-pin",
-            if sh.rv_pin_busy { "Opening..." } else { "Pair Device" },
-            BtnKind::Secondary,
-            !sh.rv_pin_busy,
-            p,
-            move |_, w, cx| e_pin(UiAction::RequestRemotePin(name_pin.clone()), w, cx),
-        )));
-    }
-
-    if !sh.rv_pairing_open
-        && let Some(ps) = &sh.rv_pairing_status
-    {
-        rv_card = rv_card.child(div().text_size(px(11.5)).text_color(p.muted).child(ps.clone()));
-    }
-
-    if let Some(addr) = addr_copy {
-        let addr_display = addr.clone();
-        rv_card = rv_card.child(setting_row(
-            "Connection address",
-            &addr_display,
-            clickable_btn("sh-copy-addr", "Copy", BtnKind::Secondary, true, p, move |_, w, cx| {
-                e_addr(UiAction::CopyText(addr.clone()), w, cx)
-            })
-            .into_any_element(),
-            p,
-        ));
-    }
-    if let Some(fp) = fp_copy {
-        let fp_display = fp.clone();
-        rv_card = rv_card.child(setting_row(
-            "Host fingerprint",
-            &fp_display,
-            clickable_btn("sh-copy-fp", "Copy", BtnKind::Secondary, true, p, move |_, w, cx| {
-                e_fp(UiAction::CopyText(fp.clone()), w, cx)
-            })
-            .into_any_element(),
-            p,
-        ));
-    }
-
-    if !sh.rv_devices.is_empty() {
-        rv_card = rv_card.child(
-            div()
-                .pt(px(4.0))
-                .border_t_1()
-                .border_color(p.border)
-                .text_size(px(12.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text)
-                .child("Paired Devices"),
-        );
-        for (d_idx, dev) in sh.rv_devices.iter().enumerate() {
-            let fp_rm = dev.fingerprint.clone();
-            let e_rm = emit_clone();
-            let mut dev_box = div()
-                .rounded(px(8.0))
-                .bg(p.surface0)
-                .border_1()
-                .border_color(p.border)
-                .p(px(10.0))
+                .px(px(14.0))
+                .py(px(10.0))
+                .font_family(monospace_family())
+                .text_size(px(12.0))
+                .text_color(p.subtext)
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(1.0))
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.text)
-                                        .child(dev.name.clone()),
-                                )
-                                .child(
-                                    div().text_size(px(11.5)).text_color(p.subtext).child(dev.line.clone()),
-                                ),
-                        )
-                        .child(clickable_btn(
-                            SharedString::from(format!("sh-dev-rm-{d_idx}")),
-                            "Remove",
-                            BtnKind::Danger,
-                            true,
-                            p,
-                            move |_, w, cx| e_rm(UiAction::RemoveRemoteDevice(fp_rm.clone()), w, cx),
-                        )),
-                );
-
-            for (p_idx, (what, label, on)) in dev.permissions.iter().enumerate() {
-                let fp_p = dev.fingerprint.clone();
-                let what_s = what.clone();
-                let next_on = !*on;
-                let e_perm = emit_clone();
-                dev_box = dev_box.child(setting_row(
-                    label,
-                    "",
-                    toggle_switch(
-                        SharedString::from(format!("sh-dev-{d_idx}-perm-{p_idx}")),
-                        *on,
-                        true,
-                        p,
-                        move |_, w, cx| {
-                            e_perm(
-                                UiAction::ToggleRemotePermission {
-                                    fingerprint: fp_p.clone(),
-                                    what: what_s.clone(),
-                                    on: next_on,
-                                },
-                                w,
-                                cx,
-                            )
-                        },
-                    )
-                    .into_any_element(),
-                    p,
-                ));
-            }
-            rv_card = rv_card.child(dev_box);
-        }
-    }
-
-    if let Some(note) = &sh.rv_note {
-        rv_card = rv_card.child(notice_banner(note, false, p));
-    }
-
-    let mut mcp_card = card(p)
-        .child(card_header("Model Context Protocol (MCP)", Some(&sh.mcp_status), p))
-        .child(setting_row(
-            "Allow MCP control",
-            &host.mcp_note,
-            toggle_switch("sh-mcp-toggle", sh.mcp_enabled, sh.mcp_can_toggle, p, move |_, w, cx| {
-                e_mcp(UiAction::ToggleMcp(name_mcp.clone()), w, cx)
-            })
-            .into_any_element(),
-            p,
-        ));
-
-    if !sh.mcp_clients.is_empty() {
-        let mut pills = div().flex().flex_wrap().items_center().gap(px(6.0));
-        for (client_name, installed) in &sh.mcp_clients {
-            pills = pills.child(pill_badge(
-                &format!("{client_name}: {}", if *installed { "Detected" } else { "Not found" }),
-                if *installed { p.green } else { p.muted },
-                if *installed { p.green_bg } else { p.surface0 },
-                *installed,
-            ));
-        }
-        mcp_card = mcp_card.child(pills);
-    }
-
-    if !mcp_cfg.is_empty() {
-        let cfg_text = mcp_cfg.clone();
-        mcp_card = mcp_card.child(
-            div()
-                .rounded(px(8.0))
-                .bg(p.surface0)
-                .border_1()
-                .border_color(p.border)
-                .p(px(10.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(11.5))
-                        .text_color(p.subtext)
-                        .overflow_hidden()
-                        .child(cfg_text),
-                )
-                .child(clickable_btn(
-                    "sh-copy-mcp",
-                    "Copy Config",
-                    BtnKind::Secondary,
-                    true,
-                    p,
-                    move |_, w, cx| e_copy_mcp(UiAction::CopyText(mcp_cfg.clone()), w, cx),
-                )),
-        );
-    }
-
-    div().w_full().min_w_0().flex().flex_col().gap(px(12.0)).child(rv_card).child(mcp_card)
+                .children(lines),
+        )
 }

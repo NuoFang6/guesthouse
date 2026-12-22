@@ -89,6 +89,9 @@ pub struct Prefs {
     pub accent: guesthouse_ui::AccentColor,
     pub custom_colors: guesthouse_ui::CustomThemeColors,
     pub surface: AppSurface,
+    /// The bar of machines at the bottom of a machine's page. A file from before it has none, which
+    /// is on.
+    pub machine_bar: bool,
     pub show_in_menu_bar: bool,
     pub auto_check_updates: bool,
     pub quit_behavior: QuitBehavior,
@@ -109,6 +112,7 @@ impl Default for Prefs {
             accent: guesthouse_ui::AccentColor::default(),
             custom_colors: guesthouse_ui::CustomThemeColors::default(),
             surface: AppSurface::Frosted,
+            machine_bar: true,
             show_in_menu_bar: true,
             auto_check_updates: true,
             quit_behavior: QuitBehavior::Ask,
@@ -132,6 +136,8 @@ impl Prefs {
             .ok()
             .and_then(|s| serde_json::from_str::<Self>(&s).ok())
             .unwrap_or_default();
+        // An older app kept a color while it was half typed. The theme starts from its own there.
+        prefs.custom_colors = prefs.custom_colors.or_last(&guesthouse_ui::CustomThemeColors::default());
         let suite = Some(screen_defaults_suite(custom_support_dir));
         prefs.show_screen_statistics =
             shell.defaults_get_bool(suite, "showScreenStatistics", prefs.show_screen_statistics);

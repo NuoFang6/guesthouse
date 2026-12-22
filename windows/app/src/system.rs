@@ -471,25 +471,25 @@ pub fn install_folder() -> Option<PathBuf> {
     folder.join("uninstall.exe").is_file().then(|| folder.to_path_buf())
 }
 
-/// Opens the licences of what's installed with Guesthouse, `THIRD-PARTY.md` in the install folder,
+/// Opens the licenses of what's installed with Guesthouse, `THIRD-PARTY.md` in the install folder,
 /// in Notepad, as Windows may have nothing else for a .md file. A build of the repo has no install
 /// folder, so the repo's own file is opened in the browser. Returns words for the person when it
 /// couldn't.
-pub fn open_licences() -> Result<(), String> {
+pub fn open_licenses() -> Result<(), String> {
     let Some(file) =
         install_folder().map(|folder| folder.join("THIRD-PARTY.md")).filter(|file| file.is_file())
     else {
-        return open_link(LICENCES_PAGE);
+        return open_link(LICENSES_PAGE);
     };
     Command::new("notepad.exe")
         .arg(&file)
         .spawn()
         .map(drop)
-        .map_err(|error| format!("Notepad didn't open: {error}. The licences are in {}", file.display()))
+        .map_err(|error| format!("Notepad didn't open: {error}. The licenses are in {}", file.display()))
 }
 
-/// The licences of what Guesthouse is built with, in the repo.
-const LICENCES_PAGE: &str = "https://github.com/ruxnlabs/guesthouse/blob/main/THIRD-PARTY.md";
+/// The licenses of what Guesthouse is built with, in the repo.
+const LICENSES_PAGE: &str = "https://github.com/ruxnlabs/guesthouse/blob/main/THIRD-PARTY.md";
 
 /// Where Windows keeps what opens when this user signs in, and the app's name there.
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";

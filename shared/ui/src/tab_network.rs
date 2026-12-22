@@ -1,205 +1,140 @@
-//! Network tab: master network toggle, Shared/Bridged mode, Hyper-V/restart prompt, and port forwards.
+//! The Windows app's Network page: whether and how the machine is connected, with what bridging needs
+//! of Hyper-V, and the port forwards. What is changed here waits in the window's note of unsaved
+//! changes, which saves it.
 
+use crate::areas::PageCx;
 use crate::components::{
-    BtnKind, DivWhenExt, card, card_header, clickable_btn, notice_banner, setting_row, text_field_box,
-    toggle_switch,
+    BtnKind, Section, clickable_btn, notice_banner, row_words, section, section_block, segmented,
+    setting_block, setting_row, toggle_switch,
 };
-use crate::model::{AppModel, MachineVm, UiAction};
-use crate::text_input::{FieldFocus, TextFieldId};
-use crate::theme::Palette;
-use gpui::{
-    CursorStyle, Div, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
-};
+use crate::model::{MachineVm, NetworkDraftVm, PortForwardVm, UiAction};
+use crate::tabs::{page_column, start};
+use crate::text_input::TextFieldId;
+use gpui::{Div, IntoElement, ParentElement, SharedString, Styled, div, px};
 
-/// Renders the Network tab.
-pub fn render_network(
-    _model: &AppModel,
-    m: &MachineVm,
-    focus: &FieldFocus,
-    p: &Palette,
-    on_focus_field: impl Fn(TextFieldId, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
-    emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
-) -> Div {
+/// Room for a port's five digits, or the field's name while it is empty.
+const PORT_WIDTH: f32 = 104.0;
+/// The protocols a forward can have, in the order their choice shows them.
+const PROTOCOLS: [&str; 2] = ["TCP", "UDP"];
+
+const HYPER_V_OFF: &str = "Bridged networking needs Windows' Hyper-V virtual switch, which is off.";
+const HYPER_V_RESTART: &str =
+    "Hyper-V was turned on. Restart Windows to finish setting up bridged networking.";
+
+/// Draws the Network page.
+pub(crate) fn render_network(m: &MachineVm, cx: &PageCx) -> Div {
+    let p = cx.p;
     let net = &m.network;
-    let e_toggle_net = emit_clone();
-    let e_hv = emit_clone();
-    let e_restart = emit_clone();
-    let e_proto = emit_clone();
-    let e_add_fwd = emit_clone();
-    let e_undo = emit_clone();
-    let e_save = emit_clone();
-
-    let mut mode_chips = div().flex().flex_wrap().items_center().gap(px(6.0));
-    for (id, label) in &net.modes {
-        let active = *id == net.selected_mode;
-        let id_val = id.clone();
-        let e_mode = emit_clone();
-        let mut chip = div()
-            .id(SharedString::from(format!("net-mode-{}", id)))
-            .px(px(10.0))
-            .py(px(6.0))
-            .rounded(px(7.0))
-            .border_1()
-            .text_size(px(12.0))
-            .when(active, |d| d.bg(p.accent_bg).border_color(p.accent).text_color(p.text))
-            .when(!active, |d| d.bg(p.surface0).border_color(p.border).text_color(p.subtext))
-            .child(label.clone());
-        if net.can_edit && net.enabled {
-            chip = chip
-                .cursor(CursorStyle::PointingHand)
-                .on_click(move |_, w, cx| e_mode(UiAction::SelectNetworkMode(id_val.clone()), w, cx));
-        }
-        mode_chips = mode_chips.child(chip);
+    let mut forwards = section("Port Forwards", p).note("From a port of this PC to a port of the machine.");
+    if net.forwards.is_empty() {
+        forwards = forwards.child(section_block(p).child(row_words("No port forwards yet", "", p)));
     }
+    page_column().child(connection(m, cx)).child(
+        forwards
+            .children(net.forwards.iter().map(|forward| forward_row(forward, net.can_edit, cx)))
+            .child(new_forward(net, cx))
+            .children(
+                net.forwards_problem.as_ref().map(|why| section_block(p).child(notice_banner(why, true, p))),
+            ),
+    )
+}
 
-    let mut mode_card = card(p)
-        .child(card_header("Networking", Some(&m.network_detail), p))
+fn connection(m: &MachineVm, cx: &PageCx) -> Section {
+    let p = cx.p;
+    let net = &m.network;
+    let adapter = toggle_switch(
+        "net-master-toggle",
+        net.enabled,
+        net.can_edit,
+        p,
+        cx.on(UiAction::ToggleNetworkEnabled),
+    );
+    let labels: Vec<&str> = net.modes.iter().map(|(_, label)| label.as_str()).collect();
+    let chosen = net.modes.iter().position(|(id, _)| *id == net.selected_mode);
+    let modes = segmented("net-mode", &labels, chosen, net.can_edit && net.enabled, p, |n| {
+        cx.on(UiAction::SelectNetworkMode(net.modes[n].0.clone()))
+    });
+    let about = if net.selected_mode == "shared" {
+        "Uses this PC's internet connection."
+    } else {
+        "Appears as its own device on the network of this adapter."
+    };
+    section("Connection", p)
+        .note(if net.can_edit { "" } else { "The machine must be off to change its network." })
+        .right(div().pr(px(6.0)).text_size(px(12.5)).text_color(p.muted).child(m.network_detail.clone()))
         .child(setting_row(
-            "Network adapter",
-            "Connect this virtual machine to virtual networking.",
-            toggle_switch("net-master-toggle", net.enabled, net.can_edit, p, move |_, w, cx| {
-                e_toggle_net(UiAction::ToggleNetworkEnabled, w, cx)
-            })
-            .into_any_element(),
+            "Network Adapter",
+            "Connects this machine to a network.",
+            adapter.into_any_element(),
             p,
         ))
-        .child(mode_chips);
+        // As many choices as this PC has adapters to bridge to, so they go under the words.
+        .child(setting_block("Mode", about, start(modes), p))
+        .children(hyper_v(net, cx))
+}
 
-    if net.restart_pending {
-        let note = net
-            .hyper_v_note
-            .as_deref()
-            .unwrap_or("Hyper-V was enabled. Restart Windows to finish setting up bridged networking.");
-        mode_card = mode_card.child(notice_banner(note, false, p)).child(clickable_btn(
-            "net-restart-win",
-            "Restart Windows",
-            BtnKind::Primary,
-            true,
-            p,
-            move |_, w, cx| e_restart(UiAction::RestartWindows, w, cx),
-        ));
+/// What bridging waits for: Hyper-V, or the restart that finishes turning it on.
+fn hyper_v(net: &NetworkDraftVm, cx: &PageCx) -> Option<Div> {
+    let p = cx.p;
+    let (otherwise, button) = if net.restart_pending {
+        let restart = cx.on(UiAction::RestartWindows);
+        (
+            HYPER_V_RESTART,
+            clickable_btn("net-restart-win", "Restart Windows…", BtnKind::Primary, true, p, restart),
+        )
     } else if net.hyper_v_needed {
-        let note = net
-            .hyper_v_note
-            .as_deref()
-            .unwrap_or("Direct / bridged networking requires enabling the Hyper-V virtual switch.");
-        mode_card = mode_card.child(notice_banner(note, false, p)).child(clickable_btn(
-            "net-enable-hv",
-            if net.hyper_v_busy { "Enabling Hyper-V..." } else { "Turn on Hyper-V" },
-            BtnKind::Primary,
-            !net.hyper_v_busy,
-            p,
-            move |_, w, cx| e_hv(UiAction::EnableHyperV, w, cx),
-        ));
-    }
-
-    let mut fwd_list = div().w_full().flex().flex_col().gap(px(6.0));
-    if net.forwards.is_empty() {
-        fwd_list = fwd_list
-            .child(div().text_size(px(12.0)).text_color(p.muted).child("No port forwards configured."));
+        let label = if net.hyper_v_busy { "Turning On Hyper-V…" } else { "Turn On Hyper-V…" };
+        let turn_on = cx.on(UiAction::EnableHyperV);
+        (HYPER_V_OFF, clickable_btn("net-enable-hv", label, BtnKind::Primary, !net.hyper_v_busy, p, turn_on))
     } else {
-        for fwd in &net.forwards {
-            let fwd_id = fwd.id.clone();
-            let e_rm = emit_clone();
-            fwd_list = fwd_list.child(
-                div()
-                    .w_full()
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .rounded(px(7.0))
-                    .bg(p.surface0)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_size(px(12.5)).text_color(p.text).child(format!(
-                        "{}  Host :{}  →  Guest :{}",
-                        fwd.protocol.to_uppercase(),
-                        fwd.host_port,
-                        fwd.guest_port
-                    )))
-                    .child(clickable_btn(
-                        SharedString::from(format!("net-rm-{}", fwd.id)),
-                        "Remove",
-                        BtnKind::Ghost,
-                        net.can_edit,
-                        p,
-                        move |_, w, cx| e_rm(UiAction::RemovePortForward(fwd_id.clone()), w, cx),
-                    )),
-            );
-        }
-    }
+        return None;
+    };
+    let note = net.hyper_v_note.as_deref().unwrap_or(otherwise);
+    Some(setting_row("Bridged Networking", note, button.into_any_element(), p))
+}
 
-    let mut fwd_card =
-        card(p).child(card_header("Port Forwards", Some("Host → Guest"), p)).child(fwd_list).child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(clickable_btn(
-                    "net-proto",
-                    &net.new_protocol.to_uppercase(),
-                    BtnKind::Secondary,
-                    net.can_edit,
-                    p,
-                    move |_, w, cx| e_proto(UiAction::CycleForwardProtocol, w, cx),
-                ))
-                .child(div().w(px(110.0)).child(text_field_box(
-                    "net-host-port",
-                    TextFieldId::PortForwardHost,
-                    &net.new_host_port,
-                    "Host port",
-                    focus,
-                    p,
-                    on_focus_field.clone(),
-                )))
-                .child(div().w(px(110.0)).child(text_field_box(
-                    "net-guest-port",
-                    TextFieldId::PortForwardGuest,
-                    &net.new_guest_port,
-                    "Guest port",
-                    focus,
-                    p,
-                    on_focus_field,
-                )))
-                .child(clickable_btn(
-                    "net-add-fwd",
-                    "Add Rule",
-                    BtnKind::Secondary,
-                    net.can_edit && !net.new_host_port.is_empty() && !net.new_guest_port.is_empty(),
-                    p,
-                    move |_, w, cx| e_add_fwd(UiAction::AddPortForward, w, cx),
-                )),
-        );
-
-    if let Some(prob) = &net.forwards_problem {
-        fwd_card = fwd_card.child(notice_banner(prob, true, p));
-    }
-
-    fwd_card = fwd_card.child(
-        div()
-            .w_full()
-            .flex()
-            .justify_end()
-            .gap(px(8.0))
-            .child(clickable_btn(
-                "net-undo",
-                "Undo",
-                BtnKind::Secondary,
-                net.dirty && net.can_edit && !net.saving,
-                p,
-                move |_, w, cx| e_undo(UiAction::UndoMachineSettings, w, cx),
-            ))
-            .child(clickable_btn(
-                "net-save",
-                if net.saving { "Saving..." } else { "Save Network" },
-                BtnKind::Primary,
-                net.dirty && net.can_edit && !net.saving,
-                p,
-                move |_, w, cx| e_save(UiAction::SaveNetwork, w, cx),
-            )),
+fn forward_row(forward: &PortForwardVm, can_edit: bool, cx: &PageCx) -> Div {
+    let p = cx.p;
+    let remove = clickable_btn(
+        SharedString::from(format!("net-rm-{}", forward.id)),
+        "Remove",
+        BtnKind::Secondary,
+        can_edit,
+        p,
+        cx.on(UiAction::RemovePortForward(forward.id.clone())),
     );
+    let ports = format!("{} {} → {}", forward.protocol.to_uppercase(), forward.host_port, forward.guest_port);
+    setting_row(&ports, "", remove.into_any_element(), p)
+}
 
-    div().w_full().min_w_0().flex().flex_col().gap(px(12.0)).child(mode_card).child(fwd_card)
+/// The forward being typed: its protocol, its two ports and the button that adds it.
+fn new_forward(net: &NetworkDraftVm, cx: &PageCx) -> Div {
+    let p = cx.p;
+    let port = |id: &'static str, field, value: &str, name: &str| {
+        div().w(px(PORT_WIDTH)).child(cx.text_field(id, field, value, name))
+    };
+    let chosen = PROTOCOLS.iter().position(|name| net.new_protocol.eq_ignore_ascii_case(name));
+    // Of two, the one that isn't chosen is the next.
+    let protocol = segmented("net-proto", &PROTOCOLS, chosen, net.can_edit, p, |_| {
+        cx.on(UiAction::CycleForwardProtocol)
+    });
+    let ready = net.can_edit && !net.new_host_port.is_empty() && !net.new_guest_port.is_empty();
+    let controls = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_end()
+        .gap(px(6.0))
+        .child(protocol)
+        .child(port("net-host-port", TextFieldId::PortForwardHost, &net.new_host_port, "Host port"))
+        .child(port("net-guest-port", TextFieldId::PortForwardGuest, &net.new_guest_port, "Guest port"))
+        .child(clickable_btn(
+            "net-add-fwd",
+            "Add Rule",
+            BtnKind::Secondary,
+            ready,
+            p,
+            cx.on(UiAction::AddPortForward),
+        ));
+    setting_row("New Port Forward", "", controls.into_any_element(), p)
 }

@@ -17,10 +17,15 @@ impl Main {
     pub(super) fn handle_ui_action(&mut self, action: UiAction) {
         match action {
             UiAction::CloseWindow | UiAction::MinimizeWindow | UiAction::MaximizeOrRestoreWindow => {}
-            UiAction::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
+            UiAction::ToggleMachineBar => self.toggle_machine_bar(),
             UiAction::SelectMachine(name) => {
                 self.more_menu_open = false;
+                self.leave_for(false);
                 self.enter(name, self.section);
+            }
+            UiAction::ShowAllMachines(all) => {
+                self.more_menu_open = false;
+                self.leave_for(all);
             }
             UiAction::SelectTab(guesthouse_ui::TabId::Plugins) => {}
             UiAction::SelectTab(tab) => {
@@ -30,13 +35,13 @@ impl Main {
                     && let Some(first) =
                         self.status().and_then(|s| view_model::preferred_machine_name(&s.machines))
                 {
-                    self.page = Page::Machine;
                     self.select(Some(first));
                 }
+                self.leave_for(false);
             }
-            UiAction::StartMachine(_) => self.ask(Job::Start),
-            UiAction::StopMachine(_) => self.ask(Job::Stop),
-            UiAction::OpenScreen(_) => self.update(Message::Screen),
+            UiAction::StartMachine(name) => self.ask_of(name, Job::Start),
+            UiAction::StopMachine(name) => self.ask_of(name, Job::Stop),
+            UiAction::OpenScreen(name) => self.open_screen(name),
             UiAction::ToggleMoreMenu => self.more_menu_open = !self.more_menu_open,
             UiAction::CloseMoreMenu => self.more_menu_open = false,
             UiAction::OpenNewMachine => {
@@ -61,11 +66,11 @@ impl Main {
                 self.more_menu_open = false;
                 self.update(Message::OpenPalette);
             }
-            UiAction::CloseModal => self.close_active_modal(),
-            UiAction::DismissToast | UiAction::DismissNews => {
-                self.news = None;
-                self.restart_line_closed = true;
-            }
+            UiAction::CloseModal => self.close_the_open_one(),
+            // The line that Windows has to restart isn't a message, and stays until it has.
+            UiAction::DismissToast => self.news = None,
+            // The page's news is a newer Guesthouse, which Settings goes on saying is out.
+            UiAction::DismissNews => self.updates_step(update::Input::PutAside),
             UiAction::CopyText(text) => self.update(Message::Copy(text)),
             UiAction::BrowseInstallerIso => self.browse(),
             UiAction::BrowseSharedFolder => self.browse_folder(FolderFor::Form),
@@ -78,7 +83,7 @@ impl Main {
                 } else {
                     guesthouse_ui::CustomThemeColors::dark_preset()
                 };
-                self.prefer(|p| p.custom_theme = next);
+                self.set_colors(|colors| *colors = next);
             }
             UiAction::ToggleAppAutostart => self.set_sign_in(!self.opens_at_sign_in),
             UiAction::ToggleAutoUpdate => {
@@ -93,7 +98,9 @@ impl Main {
             UiAction::DownloadUpdate => self.updates_step(update::Input::Download),
             UiAction::CancelUpdate => self.updates_step(update::Input::Cancel),
             UiAction::LaterUpdate => self.updates_step(update::Input::PutAside),
-            UiAction::ApplyUpdate => self.install(false),
+            // The news has one button, for the next step: the download, and then the install.
+            UiAction::ApplyUpdate if self.updates.ready() => self.install(false),
+            UiAction::ApplyUpdate => self.updates_step(update::Input::Download),
             UiAction::OpenReleaseNotes => {
                 let ver = self
                     .updates
@@ -102,7 +109,7 @@ impl Main {
                     .unwrap_or_else(|| guesthouse_control::WINDOWS_VERSION.to_owned());
                 self.update(Message::ReleaseNotes(ver));
             }
-            UiAction::OpenLicences => self.update(Message::Licences),
+            UiAction::OpenLicences => self.update(Message::Licenses),
             UiAction::RunAssignOwner => self.make_mine(),
             UiAction::RetryService => self.retry_service(),
             UiAction::OpenConsole => self.open_console(),
@@ -115,7 +122,7 @@ impl Main {
                 self.more_menu_open = false;
                 self.deleting = Some(name);
             }
-            UiAction::CancelInstall(_) => self.ask(Job::Stop),
+            UiAction::CancelInstall(name) => self.ask_of(name, Job::Stop),
             UiAction::ToggleRemoteView(_) => self.toggle_remote_view(),
             UiAction::RequestRemotePin(_) => self.ask_remote_view(Ask::OpenPairing),
             UiAction::StopRemotePairing => self.ask_remote_view(Ask::StopPairing),
@@ -209,8 +216,8 @@ impl Main {
                 }
             }
             UiAction::TakeSnapshot => self.update(Message::TakeSnapshot),
-            UiAction::RestoreSnapshot(label) => self.prompt_snapshot(&label, true),
-            UiAction::DeleteSnapshot(label) => self.prompt_snapshot(&label, false),
+            UiAction::RestoreSnapshot(name) => self.prompt_snapshot(&name, true),
+            UiAction::DeleteSnapshot(name) => self.prompt_snapshot(&name, false),
             UiAction::SelectNewSystem(idx) => {
                 if let Some(choice) = CHOICES.get(idx).copied() {
                     self.choose(choice);
@@ -290,11 +297,15 @@ impl Main {
         self.follow_remote_view();
     }
 
-    fn close_active_modal(&mut self) {
-        self.palette = None;
+    /// Closes what's on top, and only that: a question is answered with no, then the palette, then
+    /// the sheet, then Settings, which is the page under them.
+    fn close_the_open_one(&mut self) {
         self.more_menu_open = false;
-        self.answer_active_dialog(false);
-        if matches!(self.page, Page::New | Page::Report | Page::AppSettings) {
+        if self.asking() {
+            self.answer_active_dialog(false);
+        } else if self.palette.is_some() {
+            self.palette = None;
+        } else {
             self.back();
         }
     }
@@ -400,15 +411,12 @@ impl Main {
         self.pending_fwd_guest.clear();
     }
 
-    fn prompt_snapshot(&mut self, label: &str, revert: bool) {
+    fn prompt_snapshot(&mut self, name: &str, revert: bool) {
         let Some(machine) = self.machine() else { return };
-        let Some(snap) = machine.snapshots.iter().find(|s| s.label == label) else { return };
-        self.snapshot_ask = Some(SnapshotAsk {
-            machine: machine.name.clone(),
-            id: snap.id,
-            label: snap.label.clone(),
-            revert,
-        });
+        let all = &machine.snapshots;
+        let Some(snap) = all.iter().find(|s| view_model::snapshot_name(all, s) == name) else { return };
+        self.snapshot_ask =
+            Some(SnapshotAsk { machine: machine.name.clone(), id: snap.id, label: name.to_owned(), revert });
     }
 
     fn apply_text_change(&mut self, field: TextFieldId, value: String) {
@@ -429,10 +437,10 @@ impl Main {
             TextFieldId::PortForwardGuest => self.pending_fwd_guest = value,
             TextFieldId::ReportNote => self.report.what = value,
             TextFieldId::ReportContact => self.report.contact = value,
-            TextFieldId::CustomBgColor => self.prefer(|p| p.custom_theme.bg = value),
-            TextFieldId::CustomSurfaceColor => self.prefer(|p| p.custom_theme.surface = value),
-            TextFieldId::CustomTextColor => self.prefer(|p| p.custom_theme.text = value),
-            TextFieldId::CustomAccentColor => self.prefer(|p| p.custom_theme.accent = value),
+            TextFieldId::CustomBgColor => self.set_colors(|colors| colors.bg = value),
+            TextFieldId::CustomSurfaceColor => self.set_colors(|colors| colors.surface = value),
+            TextFieldId::CustomTextColor => self.set_colors(|colors| colors.text = value),
+            TextFieldId::CustomAccentColor => self.set_colors(|colors| colors.accent = value),
             // The areas' fields: this app shows none of the areas.
             TextFieldId::Display(_)
             | TextFieldId::Storage(_)

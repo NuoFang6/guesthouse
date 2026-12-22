@@ -1,17 +1,13 @@
-//! The Display area, drawn: the cards it puts on a machine's tabs. The Display tab has the Display
-//! and Viewer cards, the Overview the GPU card, the Advanced tab the Graphics card, as the GTK app's
-//! settings put them.
+//! The Display area, drawn: its cards, on the tabs `placement.rs` gives them.
 
-pub(crate) mod rows;
-
-use super::display::{CardVm, DisplayAction, DisplayArea, DisplayRow};
+use super::display::{CardVm, DisplayAction, DisplayArea, DisplayField, DisplayRow, RateVm};
 use super::placement::CardId;
+use super::rows::{Explain, RowText, choice_row, note_row, row, section_line, switch_row, titled};
 use super::{Cards, PageCx};
-use crate::areas::display::RateVm;
+use crate::components::{BtnKind, Section, clickable_btn, row_words};
 use crate::model::{TabId, UiAction};
 use crate::text_input::TextFieldId;
 use gpui::{Div, IntoElement, ParentElement, Styled, div, px};
-use rows::{Explain, RowText, card_line, choice_row, note_row, row, switch_row, titled_card};
 
 fn act(action: DisplayAction) -> UiAction {
     UiAction::Display(action)
@@ -34,8 +30,8 @@ pub(crate) fn sections(tab: TabId, area: &DisplayArea, cx: &PageCx, out: &mut Ca
 }
 
 /// The Display card: the screen's size and rate, HDR and the driver.
-fn display_card(area: &DisplayArea, cx: &PageCx, explain: &Explain) -> Div {
-    let mut out = titled_card(cx, "Display", "");
+fn display_card(area: &DisplayArea, cx: &PageCx, explain: &Explain) -> Section {
+    let mut out = titled(cx, "Screen", "");
     if let Some(screen) = &area.screen {
         let sizes = cx.choices("display-screen", &screen.sizes, screen.chosen, screen.can_edit, |n| {
             act(DisplayAction::ChooseScreenSize(n))
@@ -52,28 +48,29 @@ fn display_card(area: &DisplayArea, cx: &PageCx, explain: &Explain) -> Div {
     out
 }
 
-/// The rate's chips, and under them the custom rate's field with its Apply button.
+/// The rates, and under them the custom rate's field with its Apply button.
 fn rate_row(rate: &RateVm, cx: &PageCx, explain: &Explain) -> Div {
-    let chips = cx.choices("display-rate", &rate.labels, rate.chosen, rate.can_edit, |n| {
+    let rates = cx.choices("display-rate", &rate.labels, rate.chosen, rate.can_edit, |n| {
         act(DisplayAction::ChooseRate(n))
     });
     let custom = rate.custom.as_ref().map(|value| {
         div()
             .w_full()
+            .mt(px(8.0))
             .flex()
             .items_center()
             .gap(px(8.0))
-            .child(div().text_size(px(12.5)).text_color(cx.p.subtext).child("Custom Rate"))
+            .child(row_words("Custom Rate", "", cx.p))
             .child(div().w(px(120.0)).child(cx.text_field(
                 "display-custom-rate",
-                TextFieldId::Display(super::display::DisplayField::CustomRate),
+                TextFieldId::Display(DisplayField::CustomRate),
                 value,
                 "Hz",
             )))
-            .child(crate::components::clickable_btn(
+            .child(clickable_btn(
                 "display-custom-apply",
                 "Apply",
-                crate::components::BtnKind::Secondary,
+                BtnKind::Secondary,
                 rate.can_edit,
                 cx.p,
                 cx.on(act(DisplayAction::ApplyCustomRate)),
@@ -82,20 +79,21 @@ fn rate_row(rate: &RateVm, cx: &PageCx, explain: &Explain) -> Div {
     });
     let text =
         RowText { id: "refresh-rate", title: "Refresh Rate", subtitle: &rate.subtitle, info: &rate.info };
-    let mut below = div().w_full().flex().flex_col().gap(px(8.0)).child(chips);
+    // From the start, so the track is as wide as its choices and not as the card.
+    let mut below = div().w_full().flex().flex_col().items_start().child(rates);
     if let Some(custom) = custom {
         below = below.child(custom);
     }
     // Under the field, where the person is looking: the range, or why a rate was refused.
     if let Some(note) = &rate.note {
-        below = below.child(card_line(cx, note, rate.note_is_error));
+        below = below.child(section_line(cx, note, rate.note_is_error).pb_0());
     }
     row(cx, text, explain, None, Some(below.into_any_element()))
 }
 
 /// A card of rows, with its title and note.
-fn card_of(vm: &CardVm<DisplayRow>, cx: &PageCx, explain: &Explain) -> Div {
-    let mut out = titled_card(cx, &vm.title, &vm.note);
+fn card_of(vm: &CardVm<DisplayRow>, cx: &PageCx, explain: &Explain) -> Section {
+    let mut out = titled(cx, &vm.title, &vm.note);
     for each in &vm.rows {
         out = out.child(display_row(each, cx, explain));
     }

@@ -6,12 +6,12 @@
 //!     cargo run -p guesthouse-ui --example preview
 //! ```
 //!
-//! `GUESTHOUSE_APP_PREVIEW` names the state (`fixture.rs` lists them), `GUESTHOUSE_APP_THEME` is
+//! `GUESTHOUSE_APP_PREVIEW` names the state (`fixture/mod.rs` lists them), `GUESTHOUSE_APP_THEME` is
 //! `dark`, `light`, `custom` or `system`, `GUESTHOUSE_APP_SECTION` the tab a machine's page opens on
 //! (`Overview`, `Sharing` or `Remote View`, `Hardware`, `Network`, `Storage`, and the Linux app's
 //! `Display`, `Devices`, `Apps`, `Advanced`), and
 //! `GUESTHOUSE_APP_BACKDROP` `frosted`, `subtle` or `solid`. Whatever is pressed is printed and goes
-//! nowhere; the window's own state (tabs, the sidebar, the palette) changes as in the app.
+//! nowhere; the window's own state (tabs, menus, the machine bar) changes as in the app.
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod fixture;

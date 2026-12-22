@@ -383,7 +383,7 @@ fn a_profile_writes_cores_memory_and_pinning_and_is_chosen_while_they_stay() {
 }
 
 #[test]
-fn an_icon_picked_on_its_card_is_saved_shown_in_the_sidebar_and_reset_to_the_kind_s() {
+fn an_icon_picked_on_its_card_is_saved_shown_in_the_library_and_reset_to_the_kind_s() {
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));
     let windows = MachineIcon::default_for(GuestKind::Windows);

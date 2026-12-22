@@ -469,6 +469,8 @@ fn made_it(app: &mut App, made: Result<(Box<Machine>, Option<&'static str>), Str
                 app.machines.push(LibraryEntry::new(*machine));
             }
             app.selected = Some(id.clone());
+            // New Machine opens over All Machines and Settings too: the page is the new machine's.
+            app.show_machine();
             match action {
                 // From All Settings: the machine's own settings, from their first tab.
                 None if then_settings => {

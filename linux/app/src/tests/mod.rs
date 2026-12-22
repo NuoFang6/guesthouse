@@ -3,6 +3,7 @@
 //! (`Jobs::held`): a test sees what was asked, and runs them when it chooses (`run_jobs`), against
 //! the scratch store only. Each area has its own file here.
 
+mod all_machines;
 mod devices;
 mod dialogs;
 mod display;
@@ -10,8 +11,11 @@ mod gpu_loss;
 mod library;
 mod network;
 mod new_machine;
+mod overview;
+mod palette;
 mod printers;
 mod quiet;
+mod settings;
 mod shell;
 mod storage;
 mod updates;

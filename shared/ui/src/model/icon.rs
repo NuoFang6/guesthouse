@@ -268,19 +268,19 @@ impl MachineIcon {
         }
     }
 
-    /// The whole tile as an SVG picture: the filled square with a soft light at its top, and the
-    /// glyph. It is drawn three times the size it shows at, so it stays sharp on a dense screen.
-    pub fn tile_svg(self) -> String {
+    /// The whole tile as an SVG picture `size` points wide: the fill with a soft light at its top, and
+    /// the glyph. `corner` is its corners' radius of 32: 9 is the tile's own, 16 makes it round.
+    pub fn tile_svg(self, size: f32, corner: f32) -> String {
         let fill = self.tint.rgb();
         let ink = self.tint.glyph_rgb();
         let path = self.glyph.path();
         format!(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='96' height='96' viewBox='0 0 32 32'>\
+            "<svg xmlns='http://www.w3.org/2000/svg' width='{size}' height='{size}' viewBox='0 0 32 32'>\
              <defs><linearGradient id='l' x1='0' y1='0' x2='0' y2='1'>\
              <stop offset='0' stop-color='#ffffff' stop-opacity='0.22'/>\
              <stop offset='1' stop-color='#ffffff' stop-opacity='0'/></linearGradient></defs>\
-             <rect width='32' height='32' rx='9' fill='#{fill:06x}'/>\
-             <rect width='32' height='32' rx='9' fill='url(#l)'/>\
+             <rect width='32' height='32' rx='{corner}' fill='#{fill:06x}'/>\
+             <rect width='32' height='32' rx='{corner}' fill='url(#l)'/>\
              <g transform='translate(7 7) scale(1.125)' fill='none' stroke='#{ink:06x}' stroke-width='{STROKE}' \
              stroke-linecap='round' stroke-linejoin='round'><path d='{path}'/></g></svg>"
         )

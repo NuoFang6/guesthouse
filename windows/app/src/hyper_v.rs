@@ -166,11 +166,12 @@ pub fn shown(
     })
 }
 
-/// Under the line that says a restart is needed, here and on Home.
+/// Under the line that says a restart is needed.
 pub const RESTART_MORE: &str = "Restarting asks each running machine to shut down first. Until then, machines stay on the shared network.";
 
-/// The line on Home while Windows has to restart to finish turning Hyper-V on.
-pub const HOME_LINE: &str = "Hyper-V is turned on. Windows has to restart before a machine can be bridged.";
+/// The line on a machine's Overview while Windows has to restart to finish turning Hyper-V on.
+pub const RESTART_LINE: &str =
+    "Hyper-V is turned on. Windows has to restart before a machine can be bridged.";
 
 /// The question asked before Hyper-V is turned on: its title, what it says, and its buttons.
 pub const ASK_TITLE: &str = "Turn on Hyper-V?";

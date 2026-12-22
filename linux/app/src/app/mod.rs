@@ -10,6 +10,8 @@
 mod jobs;
 mod library;
 pub(crate) mod logs;
+mod look;
+mod machine_bar;
 mod message;
 mod palette;
 mod questions;
@@ -27,14 +29,13 @@ use crate::shell::notify::Notifier;
 use crate::shell::prefs::{self, Look};
 use crate::shell::sleep::SleepGuard;
 use crate::shell::tray::Tray;
-use guesthouse_app_core::app_windows::open_windows::OpenProgram;
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::log::write_log;
 use guesthouse_app_core::machine::{Machine, load};
 use guesthouse_app_core::machine_use::{Counters, Use};
 use guesthouse_app_core::settings::{Fields, read_prefs, write_prefs};
 use guesthouse_app_core::tasks::Status;
-use guesthouse_ui::{AppModel, TabId, UiImage};
+use guesthouse_ui::{AppModel, CustomThemeColors, TabId, UiImage};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
@@ -44,8 +45,6 @@ pub struct Entry {
     /// As its file was last read or saved.
     pub machine: Machine,
     pub status: Status,
-    /// The programs with app windows open, as its viewer says.
-    pub open: Vec<OpenProgram>,
     /// The last picture its screen left, and when it was written.
     pub picture: Option<(SystemTime, Arc<UiImage>)>,
     /// What its QEMU had taken at the last look, and from that and the look before, what it takes now.
@@ -62,7 +61,6 @@ impl Entry {
         Self {
             machine,
             status: Status::default(),
-            open: Vec::new(),
             picture: None,
             counters: None,
             taking: None,
@@ -117,18 +115,26 @@ pub struct App {
     /// False until the first read of the store answers.
     pub loaded: bool,
     pub load_errors: Vec<String>,
-    /// The id of the machine the window shows.
+    /// The id of the machine whose pages the window shows.
     pub selected: Option<String>,
     pub tab: TabId,
-    pub sidebar_open: bool,
+    /// All Machines shows in place of the machine's page.
+    pub all_machines: bool,
+    /// Whether the machine bar is on each machine's page (`machine_bar.rs`).
+    pub machine_bar: bool,
     pub more_menu_open: bool,
     /// Changed to scroll the page to its end once (`AppModel::page_to_end`).
     pub page_to_end: u64,
     /// The token the window made for the screen about to open (`UiAction::ActivationToken`).
     pub activation_token: Option<String>,
+    /// Settings shows in place of a machine's page or All Machines, whichever it was opened over. A
+    /// sheet can be open over it.
     pub settings_open: bool,
     pub palette: Option<palette::Palette>,
+    /// The look, its custom colors as they stand in their fields.
     pub look: Look,
+    /// The custom colors as each last was one (`look.rs`).
+    good_colors: CustomThemeColors,
     pub toast: Option<Toast>,
     /// The banner over the page: a newer release, machines that couldn't be read.
     pub news: Option<String>,
@@ -137,6 +143,8 @@ pub struct App {
     pub sign_in_shown: Option<String>,
     /// A VM runs in every slot, so no machine can start.
     pub vm_running: bool,
+    /// This PC's memory at the last look, all of it and what was available, in bytes.
+    pub ram: Option<(u64, u64)>,
     pub watch: refresh::Watch,
     /// The app's own saves of machine files, so a look begun before one isn't taken over it.
     pub writes: u64,
@@ -181,8 +189,10 @@ pub struct Start {
 impl App {
     pub fn new(start: Start) -> Self {
         let prefs = read_prefs(&start.context);
+        let look = prefs::look_here(&prefs);
         Self {
-            look: prefs::look_here(&prefs),
+            good_colors: look.custom.clone(),
+            look,
             starts_at_login: crate::shell::login::starts_at_login(&start.context.paths),
             context: start.context,
             jobs: start.jobs,
@@ -191,7 +201,8 @@ impl App {
             load_errors: Vec::new(),
             selected: start.machine,
             tab: TabId::Overview,
-            sidebar_open: true,
+            all_machines: false,
+            machine_bar: prefs::wants_machine_bar(&prefs),
             more_menu_open: false,
             page_to_end: 0,
             activation_token: None,
@@ -206,6 +217,7 @@ impl App {
             question: None,
             sign_in_shown: None,
             vm_running: false,
+            ram: None,
             watch: refresh::Watch::default(),
             writes: 0,
             updates: updates::Updates::default(),
@@ -273,7 +285,7 @@ impl App {
         self.machines.iter_mut().find(|entry| entry.machine.id == id)
     }
 
-    /// The machine the window shows: the chosen one, or the first.
+    /// The machine whose pages the window shows: the chosen one, or the first.
     pub fn current(&self) -> Option<&Entry> {
         self.selected.as_deref().and_then(|id| self.entry(id)).or_else(|| self.machines.first())
     }

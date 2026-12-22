@@ -63,7 +63,7 @@ impl Main {
         if !self.live {
             if let Ok(status) = &mut self.seen {
                 status.bridging.hyper_v = HyperV::RestartPending;
-                status.bridging.reason = Some(crate::hyper_v::HOME_LINE.to_owned());
+                status.bridging.reason = Some(crate::hyper_v::RESTART_LINE.to_owned());
             }
             let (words, bad) = crate::hyper_v::ended_words(None);
             self.tell(words, bad);
@@ -222,47 +222,13 @@ impl Main {
         {
             self.report.machine = self.selected.clone().filter(|name| {
                 self.page == Page::Machine
+                    && !self.all_machines
                     && self
                         .status()
                         .is_some_and(|status| reportable(&status.machines).any(|m| &m.name == name))
             });
         }
         self.go(Page::Report);
-    }
-
-    pub(super) fn go(&mut self, page: Page) {
-        match page {
-            Page::New | Page::Report
-                if matches!(self.page, Page::Home | Page::Machine | Page::AppSettings) =>
-            {
-                self.back_to = self.page
-            }
-            Page::AppSettings if matches!(self.page, Page::Home | Page::Machine) => {
-                self.settings_back = self.page
-            }
-            _ => {}
-        }
-        self.page = page;
-    }
-
-    pub(super) fn back(&mut self) {
-        self.page = match self.page {
-            Page::Home | Page::Machine => Page::Home,
-            Page::New | Page::Report => self.back_to,
-            Page::AppSettings => self.settings_back,
-        };
-    }
-
-    pub(super) fn enter(&mut self, name: String, section: Section) {
-        let exists = self.status().is_some_and(|status| status.machines.iter().any(|m| m.name == name));
-        if !exists {
-            return;
-        }
-        self.section = section;
-        self.page = Page::Machine;
-        if self.selected.as_ref() != Some(&name) {
-            self.select(Some(name));
-        }
     }
 
     pub(super) fn asked(&self) -> Asked {
@@ -289,15 +255,37 @@ impl Main {
 
     pub(super) fn tell(&mut self, text: impl Into<String>, bad: bool) {
         self.news = Some(News { text: text.into(), bad });
-    }
-
-    pub(super) fn ask(&mut self, job: impl FnOnce(String) -> Job) {
-        if !self.live {
+        self.news_id += 1;
+        if bad || !self.live {
             return;
         }
+        let (id, window) = (self.news_id, self.window.clone());
+        let _ = std::thread::Builder::new().name("news".into()).spawn(move || {
+            std::thread::sleep(NEWS_LASTS);
+            let _ = window.tell(Message::NewsDone(id));
+        });
+    }
+
+    /// Asks the service for `job` on the selected machine.
+    pub(super) fn ask(&mut self, job: impl FnOnce(String) -> Job) {
         if let Some(name) = self.selected.clone() {
+            self.ask_of(name, job);
+        }
+    }
+
+    /// Asks the service for `job` on the machine `name`, which All Machines shows with the others
+    /// and needn't be the selected one.
+    pub(super) fn ask_of(&mut self, name: String, job: impl FnOnce(String) -> Job) {
+        if self.live {
             let _ = self.jobs.send(job(name));
         }
+    }
+
+    /// Opens the machine `name`'s screen, and lets its window come in front of this one.
+    pub(super) fn open_screen(&mut self, name: String) {
+        // SAFETY: a plain call with ASFW_ANY.
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX) };
+        self.ask_of(name, Job::View);
     }
 
     pub(super) fn select(&mut self, name: Option<String>) {
@@ -363,17 +351,10 @@ impl Main {
         }
         match &self.selected {
             Some(name) if !names.contains(name) => {
+                // All Machines, if it shows, goes on showing the ones that are left.
                 self.select(preferred);
                 if names.is_empty() {
-                    if self.page == Page::Machine {
-                        self.page = Page::Home;
-                    }
-                    if self.back_to == Page::Machine {
-                        self.back_to = Page::Home;
-                    }
-                    if self.settings_back == Page::Machine {
-                        self.settings_back = Page::Home;
-                    }
+                    self.turn_pages(Page::Machine, Page::Welcome);
                 }
             }
             Some(_) if self.rewatch && was_away => self.select(self.selected.clone()),
@@ -382,11 +363,11 @@ impl Main {
             }
             Some(_) => {}
             None => {
+                // The first machine there is has its own page shown.
                 if let Some(first) = preferred {
+                    self.all_machines = false;
                     self.select(Some(first));
-                    if self.page == Page::Home {
-                        self.page = Page::Machine;
-                    }
+                    self.turn_pages(Page::Welcome, Page::Machine);
                 }
             }
         }
@@ -677,6 +658,16 @@ impl Main {
                 true,
             );
         }
+    }
+
+    /// Changes the custom theme's colors. The window is shown them as they're typed, and draws the
+    /// last good one of any that isn't a color yet. That's also the one that's kept, so the next
+    /// start never reads half a color.
+    pub(super) fn set_colors(&mut self, change: impl FnOnce(&mut CustomThemeColors)) {
+        let mut typed = self.custom_theme.clone();
+        change(&mut typed);
+        self.prefer(|preferences| preferences.keep_colors(&typed));
+        self.custom_theme = typed;
     }
 
     pub(super) fn set_sign_in(&mut self, on: bool) {

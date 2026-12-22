@@ -5,10 +5,10 @@
 
 use guesthouse_app_core::actions::rebooted;
 use guesthouse_app_core::actions::running_tools::owed;
-use guesthouse_app_core::app_windows::open_windows::{OpenProgram, open_in};
 use guesthouse_app_core::context::Context;
+use guesthouse_app_core::host::ram_now;
 use guesthouse_app_core::log::write_log;
-use guesthouse_app_core::machine::{Kind, Machine, load_all};
+use guesthouse_app_core::machine::{Machine, load_all};
 use guesthouse_app_core::machine_use::{self, Counters};
 use guesthouse_app_core::pause::{left_paused, reconcile};
 use guesthouse_app_core::process_stat::Seen;
@@ -64,11 +64,11 @@ pub struct Report {
     pub vm_running: bool,
     /// Throwaway copies that had run and stopped, and were deleted as they were made to be.
     pub deleted: Vec<String>,
-    /// The programs with app windows open, of each running Windows machine that has any.
-    pub open_windows: BTreeMap<String, Vec<OpenProgram>>,
     /// Each picture written since the last look: when, and its PNG.
     pub pictures: BTreeMap<String, (SystemTime, Vec<u8>)>,
-    /// What the kernel had counted for each running machine's QEMU, and when it was read.
+    /// This PC's memory, all of it and what is available, in bytes.
+    pub ram: Option<(u64, u64)>,
+    /// What the kernel had counted for each machine's QEMU, a paused one's too, and when it was read.
     pub counters: BTreeMap<String, (Instant, Counters)>,
     /// What this PC has got since each running Windows machine's start, that its next start brings it.
     pub waiting: BTreeMap<String, String>,
@@ -125,15 +125,6 @@ pub fn look(context: &Context, asked: Asked) -> Report {
     let paused = |machine: &&&Machine| checked && left_paused(context, machine, slot_of(machine));
     let restarted = |machine: &&&Machine| checked && rebooted(context, slot_of(machine));
     let idle = !statuses.values().any(|found| found.busy);
-    let open_windows = machines
-        .iter()
-        .filter(|machine| machine.kind == Kind::Windows)
-        .filter_map(|machine| {
-            let found = statuses.get(&machine.id).filter(|found| found.state == State::Running)?;
-            let open = open_in(context, slots::number(found.slot?));
-            (!open.is_empty()).then(|| (machine.id.clone(), open))
-        })
-        .collect();
     let new_picture = |machine: &Machine| {
         let file = thumbnail_file(context, machine);
         let written = fs::metadata(&file).and_then(|found| found.modified()).ok()?;
@@ -143,8 +134,7 @@ pub fn look(context: &Context, asked: Asked) -> Report {
         Some((machine.id.clone(), (written, fs::read(&file).ok()?)))
     };
     let counted = |(id, found): (&String, &Status)| {
-        let qemu = found.qemu.filter(|_| found.state == State::Running)?;
-        Some((id.clone(), (Instant::now(), machine_use::read(context, qemu.pid)?)))
+        Some((id.clone(), (Instant::now(), machine_use::read(context, found.qemu?.pid)?)))
     };
     let waiting = |machine: &Machine| {
         let running = statuses[&machine.id].state == State::Running;
@@ -159,6 +149,7 @@ pub fn look(context: &Context, asked: Asked) -> Report {
         })
         .collect();
     Report {
+        ram: ram_now(context),
         counters: statuses.iter().filter_map(counted).collect(),
         waiting: machines.iter().filter_map(waiting).collect(),
         tools_owed: running
@@ -168,7 +159,6 @@ pub fn look(context: &Context, asked: Asked) -> Report {
             .collect(),
         logs,
         pictures: machines.iter().filter_map(new_picture).collect(),
-        open_windows,
         paused: running.iter().filter(paused).map(|machine| (**machine).clone()).collect(),
         rebooted: running.iter().filter(restarted).map(|machine| (**machine).clone()).collect(),
         left: if checked && idle && !machines.is_empty() { all_leftovers(context) } else { BTreeMap::new() },

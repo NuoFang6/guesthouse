@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use std::thread;
 
 use guesthouse_core::report::{self, bundle, collect};
+use guesthouse_report_core::issue::issue_link_with_words;
+use guesthouse_report_core::summary;
 use guesthouse_ui::areas::dialogs::{DialogsAction, DialogsField, Key, MacUiAction, PowerAsk};
 
 use crate::actions::library;
@@ -25,6 +27,15 @@ pub struct DialogsState {
     pub report_description: String,
     pub report_contact: String,
     pub report_saved: Option<String>,
+    /// The link to a new issue about the report that was saved.
+    pub report_issue: Option<String>,
+}
+
+/// A report in its file.
+pub struct SavedReport {
+    pub archive: PathBuf,
+    /// The link to a new issue about it, filled in.
+    pub issue: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,16 +47,11 @@ const KINDS: [&str; 6] = ["wont-start", "crashed", "picture", "slow", "install-f
 
 pub fn act(app: &mut App, action: DialogsAction) {
     match action {
-        DialogsAction::Key(key) => match key {
-            Key::NewMachine => {}
-            Key::MachineSettings => app.settings_open = true,
-            Key::Quit => {
-                if !super::work::hold_close(app) && app.should_allow_close() {
-                    app.closing.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
-            Key::Shortcuts => app.areas.dialogs.open = Some(OpenSheet::Shortcuts),
-        },
+        DialogsAction::Key(key) => pressed(app, key),
+        DialogsAction::Import => {
+            app.more_menu_open = false;
+            super::new_machine::choose_bundle(app);
+        }
         DialogsAction::OpenAbout => {
             app.more_menu_open = false;
             app.areas.dialogs.open = Some(OpenSheet::About);
@@ -75,8 +81,32 @@ pub fn act(app: &mut App, action: DialogsAction) {
             app.areas.dialogs.report_guest_logs = !app.areas.dialogs.report_guest_logs;
         }
         DialogsAction::SaveReport => start_report_bundle(app),
+        DialogsAction::OpenReportIssue => {
+            if let Some(link) = &app.areas.dialogs.report_issue {
+                app.shell.open_url(link);
+            }
+        }
         DialogsAction::Mac(mac) => act_mac(app, mac),
         _ => {}
+    }
+}
+
+/// The window's keys. The palette lists them, and makes way for what they open.
+fn pressed(app: &mut App, key: Key) {
+    if key != Key::Quit {
+        app.palette_open = false;
+    }
+    match key {
+        // Nothing filled in on a sheet is thrown away.
+        Key::NewMachine if super::sheet_open(app) => {}
+        Key::NewMachine => super::new_machine::open(app),
+        Key::MachineSettings => app.settings_open = true,
+        Key::Quit => {
+            if !super::work::hold_close(app) && app.should_allow_close() {
+                app.closing.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        Key::Shortcuts => app.areas.dialogs.open = Some(OpenSheet::Shortcuts),
     }
 }
 
@@ -86,6 +116,7 @@ fn start_report_bundle(app: &mut App) {
     }
     app.areas.dialogs.report_busy = true;
     app.areas.dialogs.report_saved = None;
+    app.areas.dialogs.report_issue = None;
     let st = &app.areas.dialogs;
     let chosen_machine = app.machines.get(st.report_machine);
     let req = report::Request {
@@ -108,16 +139,32 @@ fn start_report_bundle(app: &mut App) {
         .name("bug-report".into())
         .spawn(move || {
             let gathered = collect::collect(&req, &places);
-            let res = bundle::prepare(&req, &gathered, &places)
-                .map(|prep| Some(prep.archive.to_string_lossy().into_owned()));
-            let _ = tx.send(AppMsg::JobFinished {
-                label: "Bug Report".into(),
-                machine: None,
-                install_info: None,
-                result: res,
-            });
+            let made = bundle::prepare(&req, &gathered, &places)
+                .map(|made| SavedReport { issue: issue_link(&made), archive: made.archive });
+            let _ = tx.send(AppMsg::ReportMade(made));
         })
         .ok();
+}
+
+/// A link to a new issue with the report's name, its facts and what the person wrote. An issue is
+/// public, so the words are the report's own, which have the names of the person, the Mac and the
+/// machines taken out. No line of a log goes in: the agent's log names machines by their folders.
+pub(crate) fn issue_link(made: &bundle::Prepared) -> String {
+    let name = made.folder.file_name().unwrap_or_default().to_string_lossy();
+    let words = made.summary.get(summary::DESCRIPTION).unwrap_or_default();
+    issue_link_with_words(&name, &made.summary, words, &[])
+}
+
+/// The report is in its file, or why it isn't.
+pub fn report_made(app: &mut App, made: Result<SavedReport, String>) {
+    app.areas.dialogs.report_busy = false;
+    let told = made.map(|SavedReport { archive, issue }| {
+        let archive = archive.to_string_lossy().into_owned();
+        app.areas.dialogs.report_saved = Some(archive.clone());
+        app.areas.dialogs.report_issue = Some(issue);
+        Some(archive)
+    });
+    super::work::report(app, "Bug Report", told);
 }
 
 /// Leaves the ready page of the shown machine's finished install for good.

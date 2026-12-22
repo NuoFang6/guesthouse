@@ -6,7 +6,7 @@
 
 use guesthouse_control::System;
 
-/// The part of a machine's page that shows, chosen in the bar under the title bar.
+/// The part of a machine's page that shows, chosen in the title bar's tabs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Section {
     /// Where it stands, how to reach it, and its log.
@@ -25,7 +25,7 @@ impl Section {
     pub const ALL: [Section; 5] =
         [Section::Overview, Section::RemoteView, Section::Hardware, Section::Network, Section::Storage];
 
-    /// The section's name, in its bar and as its heading.
+    /// The section's name, in the palette. The tabs have the window's own (`tab_for_section`).
     pub fn label(self) -> &'static str {
         match self {
             Section::Overview => "Overview",
@@ -55,7 +55,7 @@ impl Section {
 /// being resized is drawn again only when it crosses one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Layout {
-    /// How many machines' cards Home has across.
+    /// How many machines' cards fit side by side.
     pub columns: usize,
     /// Wide enough for two cards side by side on a machine's page.
     pub wide: bool,
@@ -64,10 +64,10 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// The least width of a machine's card on Home, and the gap between cards.
+    /// The least width of a machine's card, and the gap between cards.
     const CARD: f64 = 300.0;
     const GAP: f64 = 18.0;
-    /// The width of Home's margins, both sides.
+    /// The width of the page's margins, both sides.
     const MARGINS: f64 = 80.0;
 
     /// The layout of a window `width` wide, in WinUI's units.
@@ -100,7 +100,7 @@ mod tests {
     }
 
     #[test]
-    fn home_has_as_many_cards_across_as_fit_from_one_to_six() {
+    fn as_many_cards_go_across_as_fit_from_one_to_six() {
         assert_eq!(Layout::of(760.0).columns, 2);
         assert_eq!(Layout::of(1180.0).columns, 3);
         assert_eq!(Layout::of(1920.0).columns, 5);

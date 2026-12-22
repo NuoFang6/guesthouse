@@ -41,6 +41,7 @@ pub enum AppMsg {
     QuitAfterFired,
     /// Work run off the loop thread finished, or the window was asked to close meanwhile.
     Work(crate::actions::work::Msg),
+    ReportMade(Result<crate::actions::dialogs::SavedReport, String>),
     WindowsProgress(guesthouse_core::install::windows::get::Progress),
     JobFinished {
         label: String,

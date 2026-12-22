@@ -14,6 +14,7 @@ use guesthouse_app_core::host_drives::{HostDrive, OtherMachines, can_open, drive
 use guesthouse_app_core::machine::{Kind, Machine};
 use guesthouse_app_core::snapshots::{Snapshot, list_snapshots};
 use guesthouse_app_core::tasks::{State, Status};
+use guesthouse_ui::TabId;
 use guesthouse_ui::areas::placement::{CardId, shows_any};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -87,7 +88,9 @@ pub fn keep_up(app: &mut App) {
     started.iter().for_each(|id| {
         app.areas.new_machine.unstarted.remove(id);
     });
-    if !shows_any(app.tab, &[CardId::Disk, CardId::Copies, CardId::VirtualDisks, CardId::HostDrives]) {
+    // Overview says the disk's size and has the snapshots, beside the machine's screen.
+    let cards = [CardId::Disk, CardId::Copies, CardId::VirtualDisks, CardId::HostDrives];
+    if app.tab != TabId::Overview && !shows_any(app.tab, &cards) {
         return;
     }
     let Some(entry) = app.current() else { return };

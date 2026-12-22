@@ -154,7 +154,7 @@ pub struct SnapshotsVm {
     pub auto: Option<AutoSnapshotVm>,
     /// A snapshot before every start, where the host takes them.
     pub each_start: Option<EachStartVm>,
-    /// `None` while the disk is read.
+    /// The newest first, as Overview names the first. `None` while the disk is read.
     pub snapshots: Option<Vec<SnapshotRowVm>>,
     pub can_take: bool,
     /// Go Back and Delete can require a stopped machine even when taking is allowed.

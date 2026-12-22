@@ -1,159 +1,120 @@
-//! How the titlebar fits the window's width without clipping numbered pill tabs or window controls.
+//! How the title bar fits the window's width: full words while they fit, then closer together, then
+//! an icon for the pill at its left, and at last a strip of tabs that scrolls.
 
-use super::Chrome;
-use crate::model::{AppModel, MachineStatus};
+/// The space between the bar's three parts.
+pub const GAP: f32 = 12.0;
+/// A pill's words are this far from its ends.
+pub const PILL_PAD: f32 = 13.0;
+/// The chevron of the pill that lists the machines, with the space before it.
+pub const CHEVRON: f32 = 17.0;
+/// The widest and the narrowest a machine's name gets there.
+const NAME_MOST: f32 = 180.0;
+const NAME_LEAST: f32 = 70.0;
 
-pub const DRAG_GAP: f32 = 20.0;
-pub const DRAG_GAP_TIGHT: f32 = 10.0;
-pub const GAP: f32 = 6.0;
-pub const GAP_TIGHT: f32 = 4.0;
-pub const TAB_PAD: f32 = 11.0;
-pub const TAB_PAD_TIGHT: f32 = 7.0;
-pub const SQUARE: f32 = 28.0;
-pub const TAB_ROW_HEIGHT: f32 = 40.0;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How close the tabs stand.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Fit {
-    pub tight: bool,
-    pub tab_row: bool,
+    pub tab_pad: f32,
+    pub tab_text: f32,
+    /// The pill at the left shows words, not an icon.
+    pub words: bool,
+    /// The widest the machine's name may be there.
+    pub name: f32,
+    /// The tabs don't all fit, and scroll.
+    pub scrolls: bool,
 }
 
-impl Fit {
-    pub const FULL: Self = Self { tight: false, tab_row: false };
+/// The widths the bar has to place.
+pub struct Parts<'a> {
+    pub width: f32,
+    /// What stands left of the pill and right of the tabs, whatever the fit.
+    pub left: f32,
+    pub right: f32,
+    /// The pill as an icon.
+    pub icon: f32,
+    /// The pill's words, and whether they are a machine's name, which can be cut short.
+    pub pill: f32,
+    pub named: bool,
+    /// The tabs' words together, at a text size.
+    pub tabs: &'a dyn Fn(f32) -> f32,
+    pub tab_count: usize,
 }
 
-fn text_w(text: &str, size: f32) -> f32 {
-    text.chars().count() as f32 * size * 0.6
-}
-
-pub fn brand(status: Option<&MachineStatus>) -> &'static str {
-    if status == Some(&MachineStatus::Paused) { "Paused" } else { "Guesthouse" }
-}
-
-fn buttons_w(n: usize) -> f32 {
-    match n {
-        0 => 0.0,
-        n => n as f32 * 32.0 + (n as f32 - 1.0) * 4.0,
+impl Parts<'_> {
+    fn strip(&self, pad: f32, text: f32) -> f32 {
+        if self.tab_count == 0 {
+            return 0.0;
+        }
+        6.0 + (self.tabs)(text) + self.tab_count as f32 * 2.0 * pad
     }
-}
 
-pub fn tabs_w(model: &AppModel, tight: bool) -> f32 {
-    let tabs = model.tabs();
-    let pad = if tight { TAB_PAD_TIGHT } else { TAB_PAD };
-    let num_w = if tight { 0.0 } else { 20.0 };
-    let labels: f32 = tabs.iter().map(|t| text_w(t.label(), 12.0) + num_w + 2.0 * pad).sum();
-    8.0 + labels + 2.0 * tabs.len().saturating_sub(1) as f32
-}
-
-/// Only Search and `···` live on the right of the titlebar (zero duplicated machine buttons, #1049).
-fn actions_w(model: &AppModel, tight: bool) -> f32 {
-    let gap = if tight { GAP_TIGHT } else { GAP };
-    let search = if tight {
-        SQUARE
-    } else {
-        let shortcut = if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl+K" };
-        22.0 + text_w("Search", 12.0) + 8.0 + text_w(shortcut, 10.5)
-    };
-    let more = if model.current_machine().is_some() || model.areas.dialogs.menu { SQUARE + gap } else { 0.0 };
-    search + more
-}
-
-fn caption_w(chrome: &Chrome) -> f32 {
-    #[cfg(windows)]
-    if !super::APP_BUTTONS_ON_WINDOWS {
-        return 8.0 + 3.0 * 46.0;
+    pub fn fit(&self) -> Fit {
+        let around = if self.named { PILL_PAD + 11.0 + CHEVRON } else { 2.0 * PILL_PAD };
+        for (tab_pad, tab_text) in [(13.0, 13.0), (9.0, 12.5)] {
+            let left =
+                self.width - self.left - self.right - 2.0 * GAP - self.strip(tab_pad, tab_text) - around;
+            let whole = self.pill.min(NAME_MOST);
+            // A name is cut a little before the tabs are pulled together.
+            let least = if self.named { whole.min(NAME_LEAST) } else { whole };
+            if left >= least {
+                return Fit { tab_pad, tab_text, words: true, name: left.min(NAME_MOST), scrolls: false };
+            }
+        }
+        let (tab_pad, tab_text) = (8.0, 12.5);
+        let used = self.left + self.icon + self.right + 2.0 * GAP + self.strip(tab_pad, tab_text);
+        Fit { tab_pad, tab_text, words: false, name: 0.0, scrolls: used > self.width }
     }
-    match chrome.buttons.right.len() {
-        0 => 12.0,
-        n => buttons_w(n) + 16.0,
-    }
-}
-
-fn left_w(model: &AppModel, chrome: &Chrome, left_buttons: bool, tight: bool) -> f32 {
-    let buttons = if left_buttons && !chrome.buttons.left.is_empty() {
-        buttons_w(chrome.buttons.left.len()) + 8.0
-    } else {
-        0.0
-    };
-    let version = if !tight && !model.title_version.is_empty() {
-        8.0 + 16.0 + text_w(&model.title_version, 10.5)
-    } else {
-        0.0
-    };
-    let fleet = if !model.machines.is_empty() { 112.0 } else { 0.0 };
-    let left_pad = if cfg!(target_os = "macos") { 86.0 } else { 22.0 };
-    left_pad
-        + buttons
-        + 28.0
-        + 8.0
-        + text_w(brand(model.current_machine().map(|m| &m.status)), 14.0)
-        + version
-        + fleet
-}
-
-pub fn fit(model: &AppModel, chrome: &Chrome, left_buttons: bool) -> Fit {
-    let avail_full = chrome.width - left_w(model, chrome, left_buttons, false) - caption_w(chrome);
-    if tabs_w(model, false) + 2.0 * DRAG_GAP + actions_w(model, false) <= avail_full {
-        return Fit::FULL;
-    }
-    let avail_tight = chrome.width - left_w(model, chrome, left_buttons, true) - caption_w(chrome);
-    if tabs_w(model, true) + 2.0 * DRAG_GAP_TIGHT + actions_w(model, true) <= avail_tight {
-        return Fit { tight: true, tab_row: false };
-    }
-    let tight = DRAG_GAP + actions_w(model, false) > avail_full;
-    Fit { tight, tab_row: true }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::MachineVm;
-    use crate::window_buttons::{ButtonLayout, WindowButton};
 
-    fn linux_model() -> AppModel {
-        let mut model = AppModel {
-            tabs: Some(crate::areas::placement::tabs()),
-            title_version: "v0.20.1".into(),
-            ..AppModel::default()
-        };
-        model.machines.push(MachineVm { name: "w11".into(), ..MachineVm::default() });
-        model.selected_machine = Some("w11".into());
-        model
+    /// About what the system fonts draw these at.
+    fn words(size: f32, labels: &[&str]) -> f32 {
+        labels.iter().map(|label| label.len() as f32 * size * 0.53).sum()
     }
 
-    fn chrome(buttons: &ButtonLayout, width: f32) -> Chrome<'_> {
-        Chrome { buttons, maximized: false, corner: gpui::px(0.0), width }
-    }
+    const TABS: [&str; 9] =
+        ["Overview", "Hardware", "Display", "Storage", "Network", "Sharing", "Osmose", "Plugins", "Advanced"];
 
-    #[test]
-    fn eight_tabs_never_clip_across_window_widths() {
-        let close = ButtonLayout { left: vec![], right: vec![WindowButton::Close] };
-        let all = ButtonLayout::default();
-        for buttons in [&close, &all] {
-            let model = linux_model();
-            for width in (900..=2000).step_by(20) {
-                let c = chrome(buttons, width as f32);
-                let f = fit(&model, &c, true);
-                let room = if f.tab_row {
-                    width as f32 - 28.0
-                } else {
-                    width as f32
-                        - left_w(&model, &c, true, f.tight)
-                        - caption_w(&c)
-                        - actions_w(&model, f.tight)
-                };
-                let tabs = tabs_w(&model, f.tight && !f.tab_row);
-                assert!(tabs <= room, "width {width}: {f:?} tabs={tabs} room={room}");
-            }
+    fn fit(width: f32, left: f32, right: f32, named: bool) -> Fit {
+        let tabs = |size: f32| words(size, &TABS);
+        Parts {
+            width,
+            left,
+            right,
+            icon: 32.0,
+            pill: if named { 160.0 } else { 80.0 },
+            named,
+            tabs: &tabs,
+            tab_count: TABS.len(),
         }
+        .fit()
     }
 
     #[test]
-    fn five_windows_tabs_stay_on_one_row_at_default_width() {
-        let mut model = linux_model();
-        model.tabs = None;
-        let all = ButtonLayout::default();
-        assert!(!fit(&model, &chrome(&all, 1160.0), false).tab_row);
-        assert_eq!(fit(&model, &chrome(&all, 1600.0), false), Fit::FULL);
+    fn a_mac_shows_every_tab_in_the_smallest_window() {
+        for named in [false, true] {
+            let small = fit(900.0, 92.0, 86.0, named);
+            assert!(!small.scrolls, "{small:?}");
+            let usual = fit(1160.0, 92.0, 86.0, named);
+            assert!(usual.words && !usual.scrolls, "{usual:?}");
+        }
+        assert_eq!(fit(1300.0, 92.0, 86.0, false).tab_pad, 13.0);
+    }
+
+    #[test]
+    fn window_buttons_take_the_words_first() {
+        let linux = fit(900.0, 14.0, 194.0, false);
+        assert!(!linux.words, "{linux:?}");
+        assert!(fit(700.0, 14.0, 194.0, false).scrolls);
+    }
+
+    #[test]
+    fn a_long_name_is_cut_before_the_tabs_close_up() {
+        let cut = fit(1040.0, 92.0, 86.0, true);
+        assert_eq!(cut.tab_pad, 13.0);
+        assert!(cut.name < 160.0 && cut.name >= NAME_LEAST, "{cut:?}");
     }
 }

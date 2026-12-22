@@ -1,54 +1,76 @@
-//! The New Machine and first run area, drawn: its modal. One shows at a time: a recipe's text, then
+//! The New Machine and first run area, drawn: its sheet. One shows at a time: a recipe's text, then
 //! first-run setup (`new_machine_view/setup.rs`), then New Machine, whose first step is the kinds and
-//! whose second the details (`new_machine_view/details.rs`).
+//! whose second the details (`new_machine_view/details.rs`). `new_machine_view/parts.rs` has the pieces
+//! they share with the Windows app's New Machine.
 
 mod details;
+pub(crate) mod parts;
 mod setup;
 
 use super::PageCx;
 use super::new_machine::{KindVm, NewMachineAction, NewMachineArea, NewMachineDialogVm, RecipeViewerVm};
-use crate::components::{BtnKind, card_header, clickable_btn};
-use crate::model::UiAction;
+use crate::components::{BtnKind, DivWhenExt, chip, clickable_btn, large_btn, surface};
+use crate::icon_tiles;
+use crate::model::{GuestKind, MachineGlyph, MachineIcon, MachineTint, UiAction};
+use crate::sheet::{scroll, sheet};
 use gpui::{
-    AnyElement, CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, px,
+    AnyElement, App, ClickEvent, CursorStyle, Div, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Role, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, img, px,
 };
+use parts::{SHEET, foot_with, lead};
 
-const SHEET_WIDTH: f32 = 600.0;
-const SHEET_HEIGHT: f32 = 680.0;
-/// GTK's recipe dialog is narrower than New Machine, and sits inside it.
-const VIEWER_SIZE: (f32, f32) = (540.0, 560.0);
-const KIND_WIDTH: f32 = 266.0;
+/// A recipe's text is narrower than New Machine, which it lies over.
+const VIEWER: f32 = 540.0;
+/// Two kinds stand side by side; one left over takes the whole line.
+const KIND_LEAST: f32 = 240.0;
+const KIND_TILE: f32 = 32.0;
+/// The corners of a sheet, for what dims one.
+const SHEET_CORNER: f32 = 24.0;
 
-/// The area's modal, when one of its sections is open.
+/// The area's sheet, when one of its sections is open.
 pub(crate) fn modal(area: &NewMachineArea, cx: &PageCx) -> Option<Div> {
     if let Some(step) = &area.setup {
-        return Some(setup::page(step, cx));
+        return Some(div().child(setup::page(step, cx)));
     }
     let viewer = area.viewer.as_ref().map(|viewer| recipe_viewer(viewer, cx));
-    let Some(dialog) = &area.dialog else { return viewer };
+    let Some(dialog) = &area.dialog else { return viewer.map(|viewer| div().child(viewer)) };
     let under = new_machine(dialog, cx);
-    let Some(viewer) = viewer else { return Some(under) };
-    // Over New Machine, as GTK's dialog is presented over it: the sheet dimmed under it.
-    let over = div()
+    let Some(viewer) = viewer else { return Some(div().child(under)) };
+    // Over New Machine, dimmed under it, and in the window's middle however low New Machine is.
+    let dimmed = div()
         .id("nm-viewer-over")
         .absolute()
         .inset_0()
-        .rounded(px(14.0))
+        .occlude()
+        .rounded(px(SHEET_CORNER))
         .bg(cx.p.modal_scrim)
-        .flex()
-        .items_center()
-        .justify_center()
-        .on_click(|_, _, cx| cx.stop_propagation())
-        .child(viewer);
-    Some(div().relative().child(under).child(over))
+        .on_click(|_, _, cx| cx.stop_propagation());
+    let middle = || div().size_full().flex().items_center().justify_center();
+    Some(
+        middle()
+            .relative()
+            .child(div().relative().child(under).child(dimmed))
+            .child(middle().absolute().inset_0().child(viewer)),
+    )
 }
 
 fn act(action: NewMachineAction) -> UiAction {
     UiAction::NewMachine(action)
 }
 
-/// A button that sends `action`, greyed unless `enabled`.
+/// A button of a sheet's foot, greyed unless `enabled`.
+fn answer(
+    cx: &PageCx,
+    id: &'static str,
+    label: &str,
+    kind: BtnKind,
+    enabled: bool,
+    action: NewMachineAction,
+) -> AnyElement {
+    large_btn(id, label, kind, enabled, cx.p, cx.on(act(action))).into_any_element()
+}
+
+/// A button of a row, greyed unless `enabled`.
 fn button(
     cx: &PageCx,
     id: impl Into<SharedString>,
@@ -56,21 +78,18 @@ fn button(
     kind: BtnKind,
     enabled: bool,
     action: NewMachineAction,
-) -> Div {
-    div().child(clickable_btn(id, label, kind, enabled, cx.p, cx.on(act(action))))
+) -> AnyElement {
+    clickable_btn(id, label, kind, enabled, cx.p, cx.on(act(action))).into_any_element()
 }
 
-/// `button`, sending first the monitor the window is on: the new machine takes its refresh rate.
-fn on_monitor_button(
+/// A click that sends first the monitor the window is on, whose refresh rate the new machine takes,
+/// and then `action`.
+fn with_monitor(
     cx: &PageCx,
-    id: &'static str,
-    label: &str,
-    kind: BtnKind,
-    enabled: bool,
     action: NewMachineAction,
-) -> Div {
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
     let emit = (cx.emit)();
-    div().child(clickable_btn(id, label, kind, enabled, cx.p, move |_, window, app| {
+    move |_, window, app| {
         if let Some(display) = window.display(app) {
             let place = display.bounds();
             let at = |pixels: gpui::Pixels| f32::from(pixels).round() as i32;
@@ -80,217 +99,112 @@ fn on_monitor_button(
             emit(act(NewMachineAction::OnMonitor { uuid, bounds }), window, app);
         }
         emit(act(action.clone()), window, app);
-    }))
-}
-
-/// Buttons side by side, for a row's end.
-fn buttons(items: impl IntoIterator<Item = Div>) -> AnyElement {
-    div().flex().items_center().gap(px(6.0)).children(items).into_any_element()
-}
-
-fn dim(text: &str, cx: &PageCx) -> Div {
-    div().text_size(px(12.0)).text_color(cx.p.subtext).child(text.to_owned())
-}
-
-/// The sheet every page of the area is drawn on: a heading, what scrolls, and the buttons under it.
-fn sheet(id: &'static str, heading: Div, body: Div, bar: Div, cx: &PageCx) -> Div {
-    sized_sheet(id, (SHEET_WIDTH, SHEET_HEIGHT), heading, body, bar, cx)
-}
-
-fn sized_sheet(
-    id: &'static str,
-    (width, height): (f32, f32),
-    heading: Div,
-    body: Div,
-    bar: Div,
-    cx: &PageCx,
-) -> Div {
-    let p = cx.p;
-    let scroll = div()
-        .id(SharedString::from(format!("{id}-scroll")))
-        .w_full()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .overflow_x_hidden()
-        .pr(px(4.0))
-        .child(body);
-    let sheet = div()
-        .id(id)
-        .w(px(width))
-        .h(px(height))
-        .max_h_full()
-        .rounded(px(14.0))
-        .bg(p.modal_bg)
-        .shadow_xl()
-        .border_1()
-        .border_color(p.border_strong)
-        .p(px(20.0))
-        .flex()
-        .flex_col()
-        .gap(px(12.0))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(|_, _, cx| cx.stop_propagation())
-        .child(heading)
-        .child(scroll)
-        .child(
-            div()
-                .w_full()
-                .flex_shrink_0()
-                .pt(px(10.0))
-                .border_t_1()
-                .border_color(p.border)
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(bar),
-        );
-    div().child(sheet)
-}
-
-/// A page's heading: a small line over a large title, and what it means under it.
-fn heading(over: Option<&str>, title: &str, under: &str, cx: &PageCx) -> Div {
-    let mut column = div().flex_shrink_0().flex().flex_col().gap(px(4.0));
-    if let Some(over) = over {
-        column = column.child(div().text_size(px(12.0)).text_color(cx.p.muted).child(over.to_owned()));
     }
-    column = column.child(
-        div().text_size(px(20.0)).font_weight(FontWeight::BOLD).text_color(cx.p.text).child(title.to_owned()),
-    );
-    if !under.is_empty() {
-        column = column.child(dim(under, cx));
-    }
-    column
 }
 
-/// The buttons under a page, at its right.
-fn bar(items: impl IntoIterator<Item = Div>) -> Div {
-    div().w_full().flex().justify_end().gap(px(8.0)).children(items)
-}
-
-/// A group of rows, as the GTK app's preference groups: a title and a line over a card.
-fn group(title: Option<&str>, line: &str, rows: Vec<Div>, cx: &PageCx) -> Div {
-    let mut column = div().w_full().flex().flex_col().gap(px(6.0));
-    if let Some(title) = title {
-        column = column.child(card_header(title, None, cx.p));
-    }
-    if !line.is_empty() {
-        column = column.child(dim(line, cx));
-    }
-    let mut inner = div()
-        .w_full()
-        .rounded(px(12.0))
-        .bg(cx.p.card_bg)
-        .border_1()
-        .border_color(cx.p.border)
-        .px(px(16.0))
-        .py(px(4.0))
-        .flex()
-        .flex_col();
-    for (n, row) in rows.into_iter().enumerate() {
-        // The first row has no line over it.
-        inner = inner.child(if n == 0 { row.border_t_0() } else { row });
-    }
-    column.child(inner)
-}
-
-fn new_machine(dialog: &NewMachineDialogVm, cx: &PageCx) -> Div {
+fn new_machine(dialog: &NewMachineDialogVm, cx: &PageCx) -> Stateful<Div> {
     if let Some(details) = &dialog.details {
         return details::page(dialog, details, cx);
     }
     let kinds = dialog.kinds.as_deref().unwrap_or_default();
-    let mut grid = div().w_full().flex().flex_wrap().gap(px(10.0));
-    for (n, kind) in kinds.iter().enumerate() {
-        grid = grid.child(kind_card(n, kind, cx));
-    }
-    let cancel = button(cx, "nm-cancel", "Cancel", BtnKind::Secondary, true, NewMachineAction::Cancel);
-    sheet(
-        "nm-kinds",
-        heading(None, "New Machine", "Choose what it will run.", cx),
-        div().pt(px(6.0)).child(grid),
-        bar([cancel]),
-        cx,
-    )
+    let grid = div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_wrap()
+        .gap(px(10.0))
+        .children(kinds.iter().enumerate().map(|(n, kind)| kind_tile(n, kind, cx)));
+    let cancel = answer(cx, "nm-cancel", "Cancel", BtnKind::Secondary, true, NewMachineAction::Cancel);
+    sheet("nm-kinds", "New Machine", SHEET, cx)
+        .child(lead("Choose what it will run.", cx).mt(px(-8.0)))
+        .child(scroll("nm-kinds-scroll").child(grid))
+        .child(foot_with(None, None, [cancel]))
 }
 
-/// One choice of the first step: its name and one line, with a mark for a preview.
-fn kind_card(n: usize, kind: &KindVm, cx: &PageCx) -> impl IntoElement {
-    let p = cx.p;
-    let mut top = div().flex().items_center().gap(px(6.0)).child(
-        div()
-            .text_size(px(14.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(p.text)
-            .child(kind.title.clone()),
-    );
-    if kind.preview {
-        top = top.child(
-            div()
-                .px(px(6.0))
-                .py(px(1.0))
-                .rounded(px(5.0))
-                .bg(p.accent_bg)
-                .text_size(px(10.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.accent)
-                .child("Preview"),
-        );
+/// The picture of a kind. The host gives a kind only words, so its title picks one.
+fn picture(title: &str) -> MachineIcon {
+    let with = |glyph, tint| MachineIcon { glyph, tint };
+    let has = |word: &str| title.contains(word);
+    if has("Windows") {
+        MachineIcon::default_for(GuestKind::Windows)
+    } else if has("ISO") || has("Another") {
+        MachineIcon::default_for(GuestKind::Plain)
+    } else if has("Linux") || has("Ubuntu") {
+        MachineIcon::default_for(GuestKind::Linux)
+    } else if has("Android") {
+        MachineIcon::default_for(GuestKind::Android)
+    } else if has("macOS") {
+        MachineIcon::default_for(GuestKind::MacOs)
+    } else if has("Import") {
+        with(MachineGlyph::Briefcase, MachineTint::Teal)
+    } else {
+        with(MachineGlyph::Server, MachineTint::Lavender)
     }
-    div()
-        .id(SharedString::from(format!("nm-kind-{n}")))
-        .w(px(KIND_WIDTH))
-        .p(px(14.0))
-        .rounded(px(12.0))
-        .bg(p.card_bg)
-        .border_1()
-        .border_color(p.border)
+}
+
+/// One choice of the first step: its picture, its name and what it is, with a mark for a preview.
+fn kind_tile(n: usize, kind: &KindVm, cx: &PageCx) -> Stateful<Div> {
+    let p = cx.p;
+    let accent = p.accent;
+    let title = div()
         .flex()
-        .flex_col()
-        .gap(px(4.0))
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            div().min_w_0().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child(kind.title.clone()),
+        )
+        .when(kind.preview, |d| {
+            d.child(
+                chip(p).h(px(20.0)).px(px(8.0)).text_size(px(11.0)).text_color(p.subtext).child("Preview"),
+            )
+        });
+    surface(p)
+        .id(SharedString::from(format!("nm-kind-{n}")))
+        .role(Role::Button)
+        .aria_label(format!("{}. {}", kind.title, kind.note))
+        .flex_1()
+        .min_w(px(KIND_LEAST))
+        .p(px(14.0))
+        .flex()
+        .items_start()
+        .gap(px(12.0))
         .cursor(CursorStyle::PointingHand)
-        .hover(|style| style.border_color(p.accent))
+        .hover(move |s| s.border_color(accent))
         .on_click(cx.on(act(NewMachineAction::Pick(n))))
-        .child(top)
-        .child(dim(&kind.note, cx))
+        .child(img(icon_tiles::tile(picture(&kind.title), KIND_TILE)).size(px(KIND_TILE)).flex_shrink_0())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(title)
+                .child(div().mt(px(2.0)).text_size(px(12.5)).text_color(p.muted).child(kind.note.clone())),
+        )
 }
 
 /// What a recipe will run, in full, with the script as it is; for one of the user's own, the question.
-fn recipe_viewer(viewer: &RecipeViewerVm, cx: &PageCx) -> Div {
+fn recipe_viewer(viewer: &RecipeViewerVm, cx: &PageCx) -> Stateful<Div> {
     let p = cx.p;
     let text = div()
         .w_full()
-        .rounded(px(9.0))
+        .flex_shrink_0()
+        .rounded(px(14.0))
         .bg(p.surface0)
-        .border_1()
-        .border_color(p.border)
-        .p(px(12.0))
+        .px(px(15.0))
+        .py(px(12.0))
         .text_size(px(12.0))
+        .line_height(px(19.0))
         .font_family(crate::theme::monospace_family())
-        .text_color(p.text)
+        .text_color(p.subtext)
         .child(viewer.text.clone());
-    let mut items = Vec::new();
-    match &viewer.yes {
-        Some(yes) => {
-            items.push(button(
-                cx,
-                "nm-view-no",
-                "Cancel",
-                BtnKind::Secondary,
-                true,
-                NewMachineAction::ViewerClose,
-            ));
-            items.push(button(cx, "nm-view-yes", yes, BtnKind::Primary, true, NewMachineAction::ViewerYes));
-        }
-        None => items.push(button(
-            cx,
-            "nm-view-close",
-            "Close",
-            BtnKind::Secondary,
-            true,
-            NewMachineAction::ViewerClose,
-        )),
-    }
-    sized_sheet("nm-viewer", VIEWER_SIZE, heading(None, &viewer.title, "", cx), text, bar(items), cx)
+    let close = NewMachineAction::ViewerClose;
+    let buttons = match &viewer.yes {
+        Some(yes) => vec![
+            answer(cx, "nm-view-no", "Cancel", BtnKind::Secondary, true, close),
+            answer(cx, "nm-view-yes", yes, BtnKind::Primary, true, NewMachineAction::ViewerYes),
+        ],
+        None => vec![answer(cx, "nm-view-close", "Close", BtnKind::Secondary, true, close)],
+    };
+    sheet("nm-viewer", &viewer.title, VIEWER, cx)
+        .child(scroll("nm-viewer-scroll").child(text))
+        .child(foot_with(None, None, buttons))
 }

@@ -790,9 +790,13 @@ fn virtiofs_project_files_and_writes_toggle_independently_while_stopped_and_rese
 }
 
 mod blocking;
+mod dialogs;
 mod install;
+mod overview;
+mod pages;
 mod rename;
 mod startchecks;
+mod window;
 mod windows;
 
 #[test]

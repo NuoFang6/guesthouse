@@ -8,7 +8,7 @@
 //! keeps the names this app has used for them.
 //!
 //! On this host one device shows the machine at a time, Guesthouse's own window included: a device
-//! that connects takes the screen from this PC, and Open screen takes it back. There's no
+//! that connects takes the screen from this PC, and Open Screen takes it back. There's no
 //! Disconnect, as the host can't drop a device without risking its own window.
 
 #![allow(dead_code)]

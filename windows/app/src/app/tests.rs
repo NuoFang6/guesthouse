@@ -1,5 +1,9 @@
 use super::*;
-use guesthouse_control::{Forward, Share};
+use guesthouse_control::{Forward, Share, SnapshotInfo};
+
+mod news;
+mod pages;
+mod window;
 
 fn machine() -> Machine {
     Machine {
@@ -402,12 +406,12 @@ fn test_main(machines: Vec<Machine>) -> Main {
     let (job_tx, _job_rx) = mpsc::channel();
     let mut main = Main {
         seen: Err(String::new()),
-        page: Page::Home,
-        back_to: Page::Home,
-        settings_back: Page::Home,
+        page: Page::Welcome,
+        back_to: Page::Welcome,
+        settings_back: Page::Welcome,
+        all_machines: false,
         section: Section::Overview,
         layout: Layout::of(DEFAULT_WIDTH),
-        sidebar_open: true,
         more_menu_open: false,
         selected: None,
         log: new_log(),
@@ -416,6 +420,7 @@ fn test_main(machines: Vec<Machine>) -> Main {
         rewatch: false,
         account: None,
         news: None,
+        news_id: 0,
         deleting: None,
         drive_ask: None,
         updates: Updates::new(false, guesthouse_control::WINDOWS_VERSION),
@@ -441,7 +446,6 @@ fn test_main(machines: Vec<Machine>) -> Main {
         assigning: None,
         watch_waits_for_owner: false,
         restart_ask: false,
-        restart_line_closed: false,
         palette: None,
         making: None,
         pending_open: None,

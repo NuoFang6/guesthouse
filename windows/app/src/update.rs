@@ -1,10 +1,9 @@
 //! Whether a newer Windows host is out, and updating to it from inside the app, as the app's
-//! Settings page shows it, with the yellow dot on its Settings button. This is the plain logic: what
-//! each thing that happens changes, and what's to be done next, with nothing of Windows or the
-//! network in it, so its tests run on any system. The app does what it's told to through an
-//! [`Updater`]; the real one is in system.rs, and [`Fake`] stands in for it in the tests and the
-//! preview. `files.rs` holds the rest of the plain logic: the files' names, the hash, and curl's
-//! words and answers.
+//! Settings page shows it. This is the plain logic: what each thing that happens changes, and what's
+//! to be done next, with nothing of Windows or the network in it, so its tests run on any system.
+//! The app does what it's told to through an [`Updater`]; the real one is in system.rs, and [`Fake`]
+//! stands in for it in the tests and the preview. `files.rs` holds the rest of the plain logic: the
+//! files' names, the hash, and curl's words and answers.
 //!
 //! What the file drop's file says to this version is decided in `guesthouse_control::updates`, on
 //! the check every host shares (`guesthouse-update-check`): newer, the newest, or can't tell. Only
@@ -178,7 +177,7 @@ pub enum Input {
     Look,
     /// The fetch started as `attempt` came back.
     Looked { attempt: u64, fetched: Fetched },
-    /// Put the newer one aside until the app next starts: the dot goes, the page still says.
+    /// Put the newer one aside until the app next starts: only Settings still says it's out.
     PutAside,
     /// Download the newer one, as the person asked, or again after a failure.
     Download,
@@ -229,7 +228,7 @@ pub struct Updates {
     /// Counts each fetch, download, check and install, so an answer to one that's been overtaken
     /// changes nothing.
     attempt: u64,
-    /// The newer one was put aside, so the dot doesn't show.
+    /// The newer one was put aside, so nothing outside Settings says it's out.
     pub put_aside: bool,
     /// Download a newer one as soon as a look finds it, as the settings say.
     pub download_by_itself: bool,
@@ -434,9 +433,10 @@ impl Updates {
         }
     }
 
-    /// Whether the Settings button has its dot: a newer one is out, and wasn't put aside.
-    pub fn dot(&self) -> bool {
-        self.newer().is_some() && !self.put_aside
+    /// The newer one, while the window says over every page that it's out: until it's put aside, when
+    /// only Settings does.
+    pub fn news(&self) -> Option<&Latest> {
+        self.newer().filter(|_| !self.put_aside)
     }
 
     /// Whether the newer one is downloaded and checked, ready to install.

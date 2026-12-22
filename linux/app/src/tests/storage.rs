@@ -64,6 +64,21 @@ fn the_disk_is_read_on_its_tab_and_its_size_shown() {
 }
 
 #[test]
+fn overview_has_the_disk_read_for_its_card() {
+    let scratch = Scratch::new();
+    let mut app = with_disk(&scratch);
+    app.tab = TabId::Overview;
+    keep_up(&mut app);
+    assert_eq!(app.jobs.whats(), ["read storage w11"]);
+    run_jobs(&mut app);
+    let model = crate::view_model::build(&app);
+    assert_eq!(model.machines[0].specs.disk, "1 GB");
+    // Once, until something it depends on changes.
+    keep_up(&mut app);
+    assert!(app.jobs.whats().is_empty());
+}
+
+#[test]
 fn growing_the_disk_asks_its_size_then_launches_the_task() {
     let scratch = Scratch::new();
     let mut app = with_disk(&scratch);
@@ -154,6 +169,37 @@ fn a_snapshot_is_named_then_taken_and_deleting_one_asks_first() {
     assert!(body.contains("since 2025-12-06 06:46 is lost"));
     act(&mut app, storage(StorageAction::Confirm));
     assert_eq!(app.jobs.whats(), ["go_back w11"]);
+}
+
+/// Overview names the first one as the latest. Each row's buttons go by its tag, whatever its place.
+#[test]
+fn the_newest_snapshot_is_first_and_each_is_acted_on_by_its_tag() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let took = |tag: &str, name: &str, taken: i64| {
+        let snapshot = Snapshot { tag: tag.into(), name: name.into(), taken, automatic: false };
+        (snapshot, format!("day {taken}"))
+    };
+    // As a read has them, the last two in the same second.
+    let snapshots = vec![took("gh-1", "Clean", 1), took("gh-2", "Drivers", 2), took("gh-3", "Games", 2)];
+    app.areas.storage.reads.insert("w11".into(), Read { snapshots, ..Read::default() });
+    let model = crate::view_model::build(&app);
+    let rows = area(&model, 0).snapshots.as_ref().unwrap().snapshots.clone().unwrap();
+    let listed: Vec<(&str, &str)> =
+        rows.iter().map(|row| (row.name.as_str(), row.subtitle.as_str())).collect();
+    assert_eq!(listed, [("Games", "day 2"), ("Drivers", "day 2"), ("Clean", "day 1")]);
+
+    let model = act(&mut app, storage(StorageAction::AskGoBack(rows[2].tag.clone())));
+    let Some(StorageAsk::GoBack { tag, title, body }) = area(&model, 0).asking.clone() else {
+        panic!("the question")
+    };
+    assert_eq!((tag.as_str(), title.as_str()), ("gh-1", "Go Back to Clean?"));
+    assert!(body.contains("since day 1 is lost"), "{body}");
+    let model = act(&mut app, storage(StorageAction::AskDeleteSnapshot(rows[0].tag.clone())));
+    let Some(StorageAsk::DeleteSnapshot { tag, title, .. }) = area(&model, 0).asking.clone() else {
+        panic!("the question")
+    };
+    assert_eq!((tag.as_str(), title.as_str()), ("gh-3", "Delete Games?"));
 }
 
 #[test]

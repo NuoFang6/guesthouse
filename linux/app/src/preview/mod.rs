@@ -59,7 +59,17 @@ fn stages() -> Vec<Stage> {
             status.error = "The VM stopped before Windows started: QEMU said the card is in use.".into();
         }),
         ("empty", |app| app.machines.clear()),
+        ("no-bar", |app| app.machine_bar = false),
+        ("all-machines", |app| app.all_machines = true),
         ("settings", |app| app.settings_open = true),
+        ("settings-custom", |app| {
+            app.settings_open = true;
+            app.look.theme = ThemeFlavor::Custom;
+        }),
+        ("settings-palette", |app| {
+            app.settings_open = true;
+            app.palette = Some(Default::default());
+        }),
         ("palette", |app| app.palette = Some(Default::default())),
         ("newer", |app| {
             app.updates.newer = Some("9.9".into());
@@ -169,6 +179,8 @@ pub fn run_if_asked() -> Option<ExitCode> {
         shown: Arc::default(),
     });
     app.update(Message::Loaded(machines(), Vec::new()));
+    // Made up as the machines' own figures are, so Overview's memory card shows.
+    app.ram = Some((64 << 30, 41 << 30));
     app.update(Message::WindowOpened);
     if let Some(theme) = std::env::var(THEME).ok().and_then(|theme| ThemeFlavor::from_id(&theme)) {
         app.look.theme = theme;

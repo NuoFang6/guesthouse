@@ -125,13 +125,18 @@ fn a_disc_is_checked_read_and_made_into_a_machine_whose_start_is_asked_for() {
     assert!(dialog(&model).note.as_ref().unwrap().ends_with("Shut one down first."));
     app.vm_running = false;
 
+    // Asked for over Settings, which waits under the sheet.
+    act(&mut app, UiAction::OpenSettings);
     act(&mut app, nm(NewMachineAction::Create));
     assert_eq!(app.jobs.whats(), ["create Lab"]);
+    // It can't be closed while it makes the machine, and closing what is under it isn't meant.
+    assert!(act(&mut app, UiAction::CloseModal).settings.open);
     assert!(dialog(&crate::view_model::build(&app)).creating);
     run(&mut app, "create Lab");
     assert_eq!(app.toast, None);
     let model = crate::view_model::build(&app);
     assert!(model.areas.new_machine.dialog.is_none());
+    assert!(!model.settings.open, "the new machine's page shows");
     let made = app.machines.last().unwrap().machine.clone();
     assert_eq!(made.name, "Lab");
     assert_eq!(model.selected_machine.as_deref(), Some(made.id.as_str()));

@@ -3,7 +3,7 @@
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use gpui::{Rgba, WindowAppearance, WindowBackgroundAppearance, rgba};
 pub use guesthouse_basics::theme::{
-    AccentColor, BackdropMode, CustomThemeColors, ThemeFlavor, ThemePalette, parse_hex_rgb,
+    AccentColor, BackdropMode, CustomThemeColors, ThemeFlavor, ThemePalette, contrast, parse_hex_rgb,
 };
 
 /// Maps the backdrop choice to GPUI's native window background mode.
@@ -44,23 +44,22 @@ pub fn resolve_flavor(flavor: ThemeFlavor, os: WindowAppearance) -> ThemeFlavor 
     }
 }
 
-/// Concrete RGBA colors computed from the active flavor, accent, backdrop, and optional custom colors.
+/// [`ThemePalette`] in GPUI's colors; what each is for is said there.
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
     pub is_dark: bool,
-    pub sidebar_bg: Rgba,
+    pub bar_bg: Rgba,
     pub main_bg: Rgba,
     pub card_bg: Rgba,
     pub modal_bg: Rgba,
+    pub float: Rgba,
     pub surface0: Rgba,
     pub surface1: Rgba,
+    pub selected: Rgba,
     pub border: Rgba,
     pub border_strong: Rgba,
-    /// Crisp 1px hairline rule for monolith grids and stage dividers (`ruxn.com` `--rule`).
     pub rule: Rgba,
-    /// Focused accent border for the active monitor bezel and selected blade (`ruxn.com` `--hot`).
-    pub hot: Rgba,
     pub text: Rgba,
     pub subtext: Rgba,
     pub muted: Rgba,
@@ -69,14 +68,15 @@ pub struct Palette {
     pub on_accent: Rgba,
     pub green: Rgba,
     pub green_bg: Rgba,
+    pub live: Rgba,
     pub amber: Rgba,
     pub amber_bg: Rgba,
     pub red: Rgba,
     pub red_bg: Rgba,
+    pub share_host: Rgba,
+    pub share_other: Rgba,
     pub modal_scrim: Rgba,
     pub hover_bg: Rgba,
-    /// An inset box under a card, as the Activity Log's: darker than the card in Dark, lighter grey
-    /// in Light, so its text reads in both.
     pub well_bg: Rgba,
 }
 
@@ -94,6 +94,17 @@ fn to_gpui(color: guesthouse_basics::theme::Color) -> Rgba {
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 impl Palette {
+    /// `over`, which may be see-through, as it looks on the machine bar.
+    pub(crate) fn on_float(&self, over: Rgba) -> Rgba {
+        let mix = |top: f32, under: f32| top * over.a + under * (1.0 - over.a);
+        Rgba {
+            r: mix(over.r, self.float.r),
+            g: mix(over.g, self.float.g),
+            b: mix(over.b, self.float.b),
+            a: 1.0,
+        }
+    }
+
     /// Builds a resolved palette for the selected flavor, accent, backdrop, custom colors, and OS appearance.
     pub fn build(
         flavor: ThemeFlavor,
@@ -108,17 +119,17 @@ impl Palette {
         let p = ThemePalette::build(flavor, accent, backdrop, custom, os_is_dark, true);
         Self {
             is_dark: p.is_dark,
-            sidebar_bg: to_gpui(p.sidebar_bg),
+            bar_bg: to_gpui(p.bar_bg),
             main_bg: to_gpui(p.main_bg),
             card_bg: to_gpui(p.card_bg),
             modal_bg: to_gpui(p.modal_bg),
+            float: to_gpui(p.float),
             surface0: to_gpui(p.surface0),
             surface1: to_gpui(p.surface1),
+            selected: to_gpui(p.selected),
             border: to_gpui(p.border),
             border_strong: to_gpui(p.border_strong),
             rule: to_gpui(p.rule),
-            hot: to_gpui(p.hot),
-            well_bg: to_gpui(p.well_bg),
             text: to_gpui(p.text),
             subtext: to_gpui(p.subtext),
             muted: to_gpui(p.muted),
@@ -127,23 +138,26 @@ impl Palette {
             on_accent: to_gpui(p.on_accent),
             green: to_gpui(p.green),
             green_bg: to_gpui(p.green_bg),
+            live: to_gpui(p.live),
             amber: to_gpui(p.amber),
             amber_bg: to_gpui(p.amber_bg),
             red: to_gpui(p.red),
             red_bg: to_gpui(p.red_bg),
+            share_host: to_gpui(p.share_host),
+            share_other: to_gpui(p.share_other),
             modal_scrim: to_gpui(p.modal_scrim),
             hover_bg: to_gpui(p.hover_bg),
+            well_bg: to_gpui(p.well_bg),
         }
     }
 }
 
-/// The geometric UI font family bundled with the app (`Space Grotesk`).
+/// The window's font: the system's own.
 pub fn ui_font_family() -> &'static str {
-    "Space Grotesk"
+    crate::fonts::ui_family()
 }
 
-/// The fixed-width font family bundled with the app (`JetBrains Mono`), for telemetry, eyebrows,
-/// commands, and runtime logs.
+/// The fixed-width font family bundled with the app (`JetBrains Mono`), for commands and logs.
 pub fn monospace_family() -> &'static str {
     "JetBrains Mono"
 }
@@ -205,7 +219,7 @@ mod tests {
             WindowAppearance::Dark,
         );
         assert!(p.is_dark);
-        assert!(p.sidebar_bg.a >= 0.75);
+        assert!(p.bar_bg.a >= 0.75);
         assert!(p.main_bg.a >= 0.80);
 
         let solid = Palette::build(

@@ -93,7 +93,7 @@ More architecture notes in [ARCHITECTURE.md](ARCHITECTURE.md) and contributor wo
 
 ## Support &amp; bug reports
 
-Open **Show Log → Send Report** inside the app (or run `guesthouse-report` from a terminal; [what a report includes](docs/reporting.md)), file bugs in [GitHub Issues](https://github.com/ruxnlabs/guesthouse/issues), or drop into [Discord](https://discord.gg/rN3VARayZV).
+Choose **Send Report** in the app's **•••** menu (or run `guesthouse-report` from a terminal; [what a report includes](docs/reporting.md)), file bugs in [GitHub Issues](https://github.com/ruxnlabs/guesthouse/issues), or drop into [Discord](https://discord.gg/rN3VARayZV).
 
 ## Bring your own
 

@@ -14,17 +14,17 @@ pub mod network_view;
 pub mod new_machine;
 pub mod new_machine_view;
 pub mod placement;
+pub(crate) mod rows;
 pub mod storage;
 pub mod storage_view;
 
-use crate::components::masked_field_box;
+use crate::color_picker::Picker;
+use crate::components::{masked_field_box, segmented};
+use crate::local::{Act, Local, MenuKind, Room};
 use crate::model::{AppModel, MachineVm, TabId, UiAction};
 use crate::text_input::{FieldFocus, TextFieldId};
 use crate::theme::Palette;
-use gpui::{
-    AnyElement, App, ClickEvent, CursorStyle, Div, InteractiveElement, ParentElement, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use gpui::{AnyElement, App, ClickEvent, Div, ScrollHandle, SharedString, Stateful, Window};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -50,6 +50,8 @@ pub(crate) type Emit = Box<dyn Fn(UiAction, &mut Window, &mut App)>;
 pub(crate) type SharedEmit = Rc<dyn Fn(UiAction, &mut Window, &mut App)>;
 /// What focusing a text field does.
 pub(crate) type OnFocus = Arc<dyn Fn(TextFieldId, &mut Window, &mut App)>;
+/// How a click reaches the window with what it does, some of it the window's own.
+pub(crate) type Perform = Rc<dyn Fn(&[Act], &mut Window, &mut App)>;
 
 /// What an area's view draws with: the whole model, the colours, and the window's handlers.
 pub struct PageCx<'a> {
@@ -58,6 +60,15 @@ pub struct PageCx<'a> {
     pub(crate) focus: &'a FieldFocus,
     pub(crate) on_focus: OnFocus,
     pub(crate) emit: &'a dyn Fn() -> Emit,
+    pub(crate) perform: Perform,
+    pub(crate) room: Room,
+    /// The menu that is open, and the entry the arrow keys are on.
+    pub(crate) menu: Option<MenuKind>,
+    pub(crate) menu_at: Option<usize>,
+    /// The custom colour being picked, while its menu is open.
+    pub(crate) picker: Option<Picker>,
+    /// Where the palette's list is scrolled to.
+    pub(crate) palette_scroll: &'a ScrollHandle,
 }
 
 impl PageCx<'_> {
@@ -67,14 +78,25 @@ impl PageCx<'_> {
         move |_, window, cx| emit(action.clone(), window, cx)
     }
 
+    /// A click handler that does `acts`, in their order.
+    pub(crate) fn act(&self, acts: Vec<Act>) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        let perform = Rc::clone(&self.perform);
+        move |_, window, cx| perform(&acts, window, cx)
+    }
+
+    /// A click handler that changes the window's own state.
+    pub(crate) fn go(&self, change: Local) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        self.act(vec![Act::Window(change)])
+    }
+
     /// A shared action emitter for virtualized list item closures, which outlive `PageCx`.
     pub(crate) fn emitter(&self) -> SharedEmit {
         let emit = (self.emit)();
         Rc::new(move |action, window, cx| emit(action, window, cx))
     }
 
-    /// A row of chips, one per label, the `chosen` one marked; a click on another sends
-    /// `action(its index)` when `can_edit`. The Network tab's mode chips, as a helper.
+    /// One choice of `labels`, the `chosen` one marked; a click on another sends `action(its index)`
+    /// when `can_edit`.
     pub fn choices(
         &self,
         id: &str,
@@ -83,29 +105,7 @@ impl PageCx<'_> {
         can_edit: bool,
         action: impl Fn(usize) -> UiAction,
     ) -> Div {
-        let p = self.p;
-        let mut row = div().flex().flex_wrap().items_center().gap(px(6.0));
-        for (n, label) in labels.iter().enumerate() {
-            let active = n == chosen;
-            let mut chip = div()
-                .id(SharedString::from(format!("{id}-{n}")))
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(7.0))
-                .border_1()
-                .text_size(px(12.0))
-                .child(label.clone());
-            chip = if active {
-                chip.bg(p.accent_bg).border_color(p.accent).text_color(p.text)
-            } else {
-                chip.bg(p.surface0).border_color(p.border).text_color(p.subtext)
-            };
-            if can_edit && !active {
-                chip = chip.cursor(CursorStyle::PointingHand).on_click(self.on(action(n)));
-            }
-            row = row.child(chip);
-        }
-        row
+        segmented(id, labels, Some(chosen), can_edit, self.p, |n| self.on(action(n)))
     }
 
     /// A one-line text field showing `value`, typed into through the window's input handler.

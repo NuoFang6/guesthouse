@@ -2,7 +2,7 @@
 //! files chosen for it, and its jobs' answers. Its view-model is `view_model/dialogs.rs`; the window's
 //! side is `shared/ui/src/areas/dialogs.rs`. `linux/app/README.md` says how to add to it.
 //!
-//! Preferences are the shared Settings sheet; this area answers the rows of the GTK app's it adds
+//! Preferences are the shared Settings page; this area answers the rows of the GTK app's it adds
 //! (the tray, notifications, the desktop's shortcuts in a screen). The report is `dialogs_report.rs`.
 
 #[path = "dialogs_report.rs"]
@@ -24,7 +24,7 @@ use std::path::PathBuf;
 /// What the area keeps between messages, in `App::areas.dialogs`.
 #[derive(Debug)]
 pub struct DialogsState {
-    /// The two preferences the Settings sheet shows switches for, read as the app starts (`started`)
+    /// The two preferences the Settings page shows switches for, read as the app starts (`started`)
     /// and saved as they change.
     pub notifications: bool,
     pub shortcuts_to_guest: bool,
@@ -70,7 +70,7 @@ pub enum PathFor {
     SaveReport,
 }
 
-/// Reads the preferences the Settings sheet shows, as `App::new` reads the look: once, as the app
+/// Reads the preferences the Settings page shows, as `App::new` reads the look: once, as the app
 /// starts (`App::start`), from the small preferences file.
 pub fn started(app: &mut App) {
     let prefs = app.prefs();
@@ -83,13 +83,12 @@ pub fn close(app: &mut App) {
     app.areas.dialogs.open = None;
 }
 
-/// A sheet or question is open, so a key that opens one does nothing (the GTK app's `has_dialog`).
-/// Whether a sheet is open over the page: the window's own, or an area's (New Machine's, setup's,
-/// the recipe viewer, the Dialogs area's).
-fn has_dialog(app: &App) -> bool {
+/// Whether a sheet or a question is open over the page: the window's own, or an area's (New Machine's,
+/// setup's, the recipe viewer, the Dialogs area's). A key that opens one then does nothing, as in the
+/// GTK app, and Escape closes it. Settings is a page, not one of them.
+pub(super) fn sheet_open(app: &App) -> bool {
     let new_machine = &app.areas.new_machine;
-    app.settings_open
-        || app.palette.is_some()
+    app.palette.is_some()
         || app.question.is_some()
         || app.areas.dialogs.open.is_some()
         || new_machine.dialog.is_some()
@@ -99,7 +98,6 @@ fn has_dialog(app: &App) -> bool {
 
 pub(super) fn show(app: &mut App, open: Open) {
     app.more_menu_open = false;
-    app.settings_open = false;
     app.areas.dialogs.open = Some(open);
 }
 
@@ -146,11 +144,12 @@ pub fn act(app: &mut App, action: DialogsAction) {
 fn pressed(app: &mut App, key: Key) {
     match key {
         Key::Quit => app.quit(),
-        _ if has_dialog(app) => {}
+        _ if sheet_open(app) => {}
         Key::NewMachine => crate::actions::act(app, UiAction::OpenNewMachine),
         // A machine's settings are its pages here: the first after Overview, as a screen's ask opens.
         Key::MachineSettings if !app.machines.is_empty() => {
             app.more_menu_open = false;
+            app.show_machine();
             app.tab = TabId::Display;
         }
         Key::MachineSettings => {}

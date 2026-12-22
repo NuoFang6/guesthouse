@@ -230,9 +230,11 @@ fn snapshots(machine: &Machine, read: Option<&Read>, off: bool) -> SnapshotsVm {
         };
         EachStartVm { kept, can_change: why.is_none(), subtitle: why.unwrap_or(says) }
     };
+    // The newest first, as Overview names the first one; the read has the oldest first.
     let snapshots = read.map(|read| {
         read.snapshots
             .iter()
+            .rev()
             .map(|(snapshot, when)| SnapshotRowVm {
                 tag: snapshot.tag.clone(),
                 name: snapshot.name.clone(),

@@ -10,7 +10,7 @@ impl App {
             && let Some(m) = self.entry(&target)
         {
             let id = m.machine.id.clone();
-            self.selected = Some(id.clone());
+            self.show_machine(&id);
             self.start_machine(&id);
         }
         if let Some(target) = self.pending_shut_down.take()
@@ -32,7 +32,7 @@ impl App {
             && let Some(m) = self.entry(&target)
         {
             let id = m.machine.id.clone();
-            self.selected = Some(id.clone());
+            self.show_machine(&id);
             self.open_screen(&id);
         }
         if let Some(target) = self.pending_share.take()
@@ -83,7 +83,7 @@ impl App {
             SecondLaunchAsk::Start(name) => {
                 if let Some(m) = self.entry(&name) {
                     let id = m.machine.id.clone();
-                    self.selected = Some(id.clone());
+                    self.show_machine(&id);
                     self.start_machine(&id);
                 }
             }
@@ -105,7 +105,7 @@ impl App {
             SecondLaunchAsk::Screen(name) => {
                 if let Some(m) = self.entry(&name) {
                     let id = m.machine.id.clone();
-                    self.selected = Some(id.clone());
+                    self.show_machine(&id);
                     self.open_screen(&id);
                 }
             }

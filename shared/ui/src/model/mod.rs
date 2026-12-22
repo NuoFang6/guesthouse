@@ -21,7 +21,8 @@ pub use host::HostText;
 pub use icon::{GuestKind, MachineGlyph, MachineIcon, MachineTint, glyph_svg};
 pub use library::{
     ConsoleVm, CredentialsVm, InstallProgressPhase, InstallProgressVm, InstallStepVm, MachineStatus,
-    MachineVm, OverviewBannerVm, PowerEntryVm, ResourceMonitorVm, ServiceView, UseRowVm,
+    MachineVm, MemoryShareVm, OverviewBannerVm, PowerEntryVm, ResourceMonitorVm, ServiceView, SpecsVm,
+    UseRowVm,
 };
 pub use modals::{DialogKind, DialogVm, PaletteEntryVm, PaletteVm, ReportVm, SettingsVm, ToastVm};
 pub use network::{NetworkDraftVm, PortForwardVm};
@@ -38,15 +39,16 @@ use crate::theme::{AccentColor, BackdropMode, CustomThemeColors, ThemeFlavor};
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AppModel {
     pub title_version: String,
-    pub sidebar_open: bool,
+    /// The machine bar shows on a machine's pages. Off, the title bar switches machines instead.
+    pub machine_bar: bool,
     pub active_tab: TabId,
     /// The chosen machine's `MachineVm::key()`.
     pub selected_machine: Option<String>,
     pub service: ServiceView,
     pub machines: Vec<MachineVm>,
     pub news: Option<String>,
-    /// The news is a newer release, and its button, such as "Update", installs it (`ApplyUpdate`).
-    /// The Windows app leaves it `None`: its Settings sheet does that.
+    /// The news is a newer release, and its button, such as "Update", does the next step to it
+    /// (`ApplyUpdate`).
     pub news_button: Option<String>,
     /// The news says something is under way, such as an update, and can't be dismissed yet.
     pub news_busy: bool,
@@ -84,9 +86,29 @@ pub struct AppModel {
     /// Every tab but Overview shows only what the areas put on it, as the Linux app's do; `false`
     /// draws the Windows app's own Sharing, Hardware, Network and Storage cards first.
     pub areas_only: bool,
+    /// All Machines shows in place of the selected machine's page. Settings is over both, and leaves
+    /// this as it is.
+    pub all_machines: bool,
+}
+
+/// What a host says once the machine bar is turned `on` or off. `seen` says that a machine's page or
+/// Settings shows, where the bar can be seen to come: then only its going needs words, as they say
+/// what does its work.
+pub fn machine_bar_words(on: bool, seen: bool) -> Option<&'static str> {
+    match (on, seen) {
+        (true, true) => None,
+        (false, true) => Some("Bar hidden. Switch machines from the title bar."),
+        (true, false) => Some("The bar is on. It shows on each machine's page."),
+        (false, false) => Some("The bar is off on each machine's page."),
+    }
 }
 
 impl AppModel {
+    /// Whether the window shows All Machines: with none there is nothing to list.
+    pub fn shows_all_machines(&self) -> bool {
+        self.all_machines && !self.machines.is_empty()
+    }
+
     /// Returns the currently selected machine, falling back to the first item if any.
     pub fn current_machine(&self) -> Option<&MachineVm> {
         self.selected_machine
@@ -118,12 +140,6 @@ impl AppModel {
         } else {
             tabs.first().copied().unwrap_or_default()
         }
-    }
-
-    /// Machine actions (`Open Screen`, `Start`, `Shut Down`) live once in the page masthead
-    /// (Overview and sub-tab header), never duplicated in the titlebar (#1049).
-    pub fn titlebar_has_machine_buttons(&self) -> bool {
-        false
     }
 
     /// Count of actively running or starting machines.

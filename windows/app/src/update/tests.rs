@@ -66,7 +66,7 @@ fn a_build_of_the_repo_never_looks_downloads_or_installs() {
         assert!(updates.step(input, NOW).is_empty());
     }
     assert_eq!(updates.phase, Phase::NotInstalled);
-    assert!(!updates.can_look() && !updates.dot());
+    assert!(!updates.can_look() && updates.news().is_none());
 }
 
 #[test]
@@ -74,11 +74,11 @@ fn a_look_says_newer_newest_or_cant_tell() {
     let (updates, effects) = found("0.14.0", false);
     assert!(effects.is_empty(), "told, and nothing downloaded: the settings say tell me");
     assert!(matches!(&updates.phase, Phase::Newer { latest, looked: NOW } if latest.version == "0.14.0"));
-    assert!(updates.dot());
+    assert!(updates.news().is_some());
 
     let (updates, _) = found("0.13.0", true);
     assert_eq!(updates.phase, Phase::Newest { looked: NOW });
-    assert!(!updates.dot());
+    assert!(updates.news().is_none());
     let (updates, _) = found("0.9.0", true);
     assert_eq!(updates.phase, Phase::Newest { looked: NOW }, "an older file isn't newer");
 
@@ -134,14 +134,14 @@ fn a_second_look_while_one_goes_on_starts_nothing_and_an_old_answer_changes_noth
 }
 
 #[test]
-fn put_aside_hides_the_dot_until_the_app_next_starts() {
+fn put_aside_is_said_in_settings_only_until_the_app_next_starts() {
     let (mut updates, _) = found("0.14.0", false);
     updates.step(Input::PutAside, NOW);
-    assert!(!updates.dot());
+    assert!(updates.news().is_none());
     assert_eq!(version_of(&updates), Some("0.14.0"), "the page still says it's out");
     let [Effect::Fetch { attempt }] = updates.step(Input::Look, NOW)[..] else { panic!() };
     updates.step(Input::Looked { attempt, fetched: text("0.14.0") }, NOW);
-    assert!(!updates.dot());
+    assert!(updates.news().is_none());
 }
 
 // ---- Downloading ----
@@ -186,7 +186,7 @@ fn a_download_that_stops_fails_with_why_and_its_file_goes() {
         assert_eq!(failure, &Failure::Download(failed));
         assert_eq!(failure.heading("0.14.0"), "The update wasn't downloaded");
         assert!(failure.words().ends_with("Nothing was installed."));
-        assert!(updates.dot(), "the update is still out");
+        assert!(updates.news().is_some(), "the update is still out");
     }
 }
 
@@ -336,7 +336,7 @@ fn a_ready_one_isnt_looked_over_and_later_keeps_it_ready() {
     assert!(!updates.can_look());
     assert!(updates.step(Input::Look, NOW).is_empty());
     updates.step(Input::PutAside, NOW);
-    assert!(updates.ready() && !updates.dot());
+    assert!(updates.ready() && updates.news().is_none());
 }
 
 #[test]
@@ -384,7 +384,7 @@ fn an_installer_that_installed_while_the_app_was_open_says_so() {
     assert!(matches!(updates.phase, Phase::Installing { .. }), "another install's end");
     updates.step(Input::InstallerEnded { attempt, code: INSTALLER_DONE }, NOW);
     assert!(matches!(&updates.phase, Phase::Installed { latest } if latest.version == "0.14.0"));
-    assert!(!updates.dot() && !updates.can_look());
+    assert!(updates.news().is_none() && !updates.can_look());
 }
 
 #[test]

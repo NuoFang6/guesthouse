@@ -1,4 +1,4 @@
-//! The app-level sheets: the command palette, Settings, and the question asked.
+//! The app's own: the command palette and the question asked, which are sheets, and the Settings page.
 
 use crate::app::{App, Question};
 use guesthouse_app_core::updates::VERSION;

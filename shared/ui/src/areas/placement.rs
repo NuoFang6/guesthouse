@@ -10,7 +10,7 @@ use gpui::{AnyElement, IntoElement};
 /// Every card the areas draw on a machine's tabs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CardId {
-    /// Devices area: the machine's icon in the sidebar.
+    /// Devices area: the machine's icon in the machine bar.
     Icon,
     /// Network area: the guest token, while a Windows machine has none.
     Token,

@@ -343,7 +343,7 @@ fn windows_express_progress_distinguishes_interactive_setup_failure_and_skipped_
     info.finish_step(Step::MakeDisk);
     info.start_step(Step::InstallSystem, 10);
     assert!(!view(&info).can_cancel);
-    assert!(view(&info).subtitle.contains("licence") && view(&info).can_watch_screen);
+    assert!(view(&info).subtitle.contains("license") && view(&info).can_watch_screen);
     assert!(view(&info).subtitle.contains("local account"));
     assert!(view(&info).steps.iter().all(|s| !s.label.contains("Pro")));
     info.quiet_minutes = Some(6);
@@ -367,16 +367,16 @@ fn windows_express_progress_distinguishes_interactive_setup_failure_and_skipped_
         lean: State::Ready,
     });
     let summary = view(&verified).subtitle;
-    assert!(summary.contains("running 0.3.242.0") && summary.contains("Clipboard helper — running"));
-    assert!(summary.contains("Osmose — not active. Update Tools"));
-    assert!(summary.contains("Video decoder — registered") && summary.contains("Shared drive"));
+    assert!(summary.contains("running 0.3.242.0") && summary.contains("Clipboard helper: running"));
+    assert!(summary.contains("Osmose: not active. Update Tools"));
+    assert!(summary.contains("Video decoder: registered") && summary.contains("Shared drive"));
     assert!(!summary.contains("SSH"));
     assert!(!summary.contains("requested"));
     verified.ssh = true;
     verified.lean = true;
     let summary = view(&verified).subtitle;
-    assert!(summary.contains("Lean Windows — completed") && !summary.contains("Remote Desktop"));
-    assert!(summary.contains("SSH — missing. Check OpenSSH Server"));
+    assert!(summary.contains("Lean Windows: completed") && !summary.contains("Remote Desktop"));
+    assert!(summary.contains("SSH: missing. Check OpenSSH Server"));
     verified.remote_desktop = true;
     assert!(view(&verified).subtitle.contains("Remote Desktop"));
     info.fail(Step::InstallDriver, Some("driver".into()), "driver failed");

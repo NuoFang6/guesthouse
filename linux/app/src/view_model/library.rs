@@ -1,4 +1,4 @@
-//! One machine as the sidebar and its Overview show it: its state, the words the GTK app's card says
+//! One machine as the machine bar, All Machines and its Overview show it: its state, the words the GTK app's card says
 //! (`window/machine_card.rs`, `lines`), what can be done to it now, and the picture its screen left.
 
 use crate::app::{App, Entry};
@@ -62,7 +62,7 @@ pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
     MachineVm {
         id: machine.id.clone(),
         name: machine.name.clone(),
-        // The hero puts the graphics beside it, so Windows' own name doesn't say GPU-PV again.
+        // The page's head puts the graphics beside it, so Windows' own name doesn't say GPU-PV again.
         system_label: if windows { "Windows" } else { machine.kind_name() }.to_owned(),
         short_tag: short_tag(machine),
         icon: icon(machine),
@@ -86,16 +86,9 @@ pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
             .map(|(user, password)| CredentialsVm { user, password }),
         graphics_summary: graphics(machine),
         graphics_detail,
-        compute_summary: format!("{} cores, {}", machine.cores, machine.ram_label()),
-        compute_detail: machine.kind_name().to_owned(),
-        network_summary: network(machine).to_owned(),
         network_detail: network_detail(machine),
-        access_summary: if entry.open.is_empty() {
-            "Screen".to_owned()
-        } else {
-            format!("{} app windows open", entry.open.iter().map(|program| program.windows).sum::<u32>())
-        },
-        access_detail: shared(machine),
+        specs: super::specs::specs(app, entry),
+        memory: super::memory::share(app, entry),
         install_step: (status.state == State::Installing && !status.step.is_empty())
             .then(|| status.step.clone()),
         preview_image: entry.picture.as_ref().map(|(_, image)| image.clone()),
@@ -110,7 +103,7 @@ pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
 }
 
 /// Status notices for a machine: error/card notes always stay visible above real QEMU/daemon logs,
-/// while GPU identity now lives in the Graphics box (#997). When no runtime logs exist yet, the
+/// while GPU identity now lives in the page's head, under the name (#997). When no runtime logs exist yet, the
 /// summary line stands in.
 pub fn lines(machine: &Machine, status: &Status, has_runtime_logs: bool) -> Vec<String> {
     let mut lines = Vec::new();
@@ -141,7 +134,7 @@ pub fn lines(machine: &Machine, status: &Status, has_runtime_logs: bool) -> Vec<
         } else {
             "The last start began from the snapshot it had gone back to"
         };
-        lines.push(format!("{before}: {}. Settings, Storage, Snapshots goes back to it.", point.name));
+        lines.push(format!("{before}: {}. Snapshots, on the Storage page, goes back to it.", point.name));
     }
     lines
 }
@@ -188,7 +181,7 @@ fn short_tag(machine: &Machine) -> String {
     .to_owned()
 }
 
-fn graphics(machine: &Machine) -> String {
+pub(super) fn graphics(machine: &Machine) -> String {
     match machine.kind {
         Kind::Windows => "GPU-PV",
         Kind::Linux if machine.gpu_preview => "GPU preview",
@@ -202,7 +195,7 @@ fn machine_screen(machine: &Machine) -> String {
     format!("{}, {} Hz", machine.screen, machine.screen_refresh_hz())
 }
 
-fn network(machine: &Machine) -> &'static str {
+pub(super) fn network(machine: &Machine) -> &'static str {
     use guesthouse_app_core::network::Mode;
     match machine.network_mode {
         Mode::None => "Off",
@@ -240,31 +233,7 @@ fn network_detail(machine: &Machine) -> String {
     parts.join(", ")
 }
 
-/// Under Access: what this PC shares with the guest, as the Sharing and Storage pages have it set.
-fn shared(machine: &Machine) -> String {
-    let mut things = Vec::new();
-    if !machine.android() && !machine.macos() && machine.clipboard {
-        things.push("the clipboard".to_owned());
-    }
-    if machine.kind != Kind::Linux {
-        if !machine.share.is_empty() {
-            things.push("a folder".to_owned());
-        }
-        match machine.drives.len() {
-            _ if machine.android() => {}
-            0 => {}
-            1 => things.push("1 drive".to_owned()),
-            many => things.push(format!("{many} drives")),
-        }
-    }
-    match things.as_slice() {
-        [] => "Nothing shared".to_owned(),
-        [one] => format!("Shares {one}"),
-        [first @ .., last] => format!("Shares {} and {last}", first.join(", ")),
-    }
-}
-
-/// "Updated 12 s ago", for the picture over the hero.
+/// "Updated 12 s ago", for the picture of its screen.
 fn age(written: SystemTime) -> Option<String> {
     let seconds = SystemTime::now().duration_since(written).ok()?.as_secs();
     Some(match seconds {

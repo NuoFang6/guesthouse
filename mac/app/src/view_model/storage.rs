@@ -5,6 +5,7 @@ use std::path::Path;
 
 use guesthouse_core::extra_disks::DiskController;
 use guesthouse_core::snapshots::Shown as SnapshotShown;
+use guesthouse_core::store::Machine;
 use guesthouse_ui::areas::storage::{
     AutoSnapshotVm, CopiesVm, DiscVm, DiskControllerVm, DiskVm, ExtraDiskVm, ExtraDisksVm, SnapshotRowVm,
     SnapshotsVm, StorageArea,
@@ -13,7 +14,14 @@ use guesthouse_ui::areas::storage::{
 use crate::actions::{storage, work};
 use crate::app::{App, MachineEntry};
 
-pub fn fill(app: &App, entry: &MachineEntry, area: &mut StorageArea) {
+/// The main disk's size, which is its file's: the images here are raw. `None` if the file can't be
+/// reached, as on a volume that isn't there.
+pub fn main_disk_bytes(m: &Machine) -> Option<u64> {
+    std::fs::metadata(Path::new(&m.folder).join(&m.disk)).ok().map(|file| file.len())
+}
+
+/// `disk_bytes` is `main_disk_bytes`, which the Overview card shows too.
+pub fn fill(app: &App, entry: &MachineEntry, disk_bytes: Option<u64>, area: &mut StorageArea) {
     let m = &entry.machine;
     let stopped = !entry.is_busy();
     // While a copy, a snapshot or a disk change runs, the card says so and its buttons wait.
@@ -26,8 +34,7 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut StorageArea) {
     area.explained = st.explained.clone();
 
     let disk_path = Path::new(&m.folder).join(&m.disk);
-    let file_gb =
-        std::fs::metadata(&disk_path).map(|meta| (meta.len() / (1024 * 1024 * 1024)).max(1)).unwrap_or(1);
+    let file_gb = disk_bytes.map_or(1, |bytes| (bytes / (1024 * 1024 * 1024)).max(1));
     let place = m.disk_folder.as_deref().unwrap_or("");
     let subtitle = if place.is_empty() {
         format!("{file_gb} GiB ({})", disk_path.display())
@@ -148,8 +155,10 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut StorageArea) {
     area.asking = st.asking.as_ref().filter(|(owner, _)| owner == &m.id).map(|(_, ask)| ask.clone());
 }
 
+/// The newest first, as Overview names the first row as the latest. The core lists the oldest first.
 fn map_snapshots(list: &[SnapshotShown]) -> Vec<SnapshotRowVm> {
     list.iter()
+        .rev()
         .map(|s| {
             let size = s
                 .own_bytes

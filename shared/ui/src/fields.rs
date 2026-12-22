@@ -125,7 +125,7 @@ mod tests {
         let button = UiAction::Devices(DevicesAction::Rename);
         assert!(submitted_name(Some(name), &submit(name).unwrap()));
         assert!(submitted_name(Some(name), &button));
-        assert!(!submitted_name(Some(name), &UiAction::ToggleSidebar));
+        assert!(!submitted_name(Some(name), &UiAction::ToggleMachineBar));
         assert!(!submitted_name(Some(TextFieldId::SnapshotName), &button));
     }
 

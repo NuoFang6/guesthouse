@@ -361,9 +361,9 @@ pub struct Machine {
     /// of the file when off, so an older build can still read it.
     #[serde(default, skip_serializing_if = "is_off")]
     pub allow_mcp: bool,
-    /// The glyph and the colour of the machine's icon in the sidebar, by the words the app's
-    /// `MachineGlyph` and `MachineTint` keep them by. None is the kind's own. Left out of the file
-    /// when none, so an older build can still read it.
+    /// The glyph and the colour of the machine's icon, by the words the app's `MachineGlyph` and
+    /// `MachineTint` keep them by. None is the kind's own. Left out of the file when none, so an older
+    /// build can still read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -3,25 +3,27 @@
 #[cfg(target_os = "linux")]
 mod activation;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod all_machines;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod areas;
 #[cfg(target_os = "linux")]
 mod client_frame;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod color_picker;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod components;
 #[cfg(target_os = "linux")]
 mod desktop;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-mod dock;
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod fields;
 #[cfg(target_os = "linux")]
 mod file_chooser;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-mod fleet;
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod fonts;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod icon_tiles;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod icons;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod install_view;
 /// One line of text being edited, for a window of its own that draws its fields itself, as the Linux
@@ -29,7 +31,13 @@ pub mod install_view;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod line_edit;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-pub mod modals;
+mod local;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod machine_bar;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod measure;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod menu;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod model;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -39,18 +47,17 @@ pub mod new_machine_sections;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod overview;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-mod overview_stage;
-mod overview_use;
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-mod power_menu;
+mod palette_sheet;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod preview_release;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod report_modal;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod settings_page;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod setup;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-pub mod sidebar;
+mod sheet;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod tab_hardware;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -71,6 +78,8 @@ pub mod titlebar;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod view;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod welcome;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod window_buttons;
 #[cfg(target_os = "linux")]
 mod window_check;
@@ -83,10 +92,11 @@ pub use gpui::Image as UiImage;
 pub use model::{
     AppModel, ConsoleVm, CredentialsVm, DialogKind, DialogVm, DriveOptionVm, DrivePartitionVm, FileFilter,
     GuestKind, HardwareDraftVm, HostText, InstallProgressPhase, InstallProgressVm, InstallStepVm,
-    MachineGlyph, MachineIcon, MachineStatus, MachineTint, MachineVm, NetworkDraftVm, NewMachineVm,
-    NewSystemOption, OverviewBannerVm, PaletteEntryVm, PaletteVm, PathKind, PathRequest, PortForwardVm,
-    PowerEntryVm, RemoteDeviceVm, ReportVm, ResourceMonitorVm, ServiceView, SettingsVm, SharedFolderVm,
-    SharingVm, SnapshotVm, StorageVm, TabId, ToastVm, UiAction, UseRowVm,
+    MachineGlyph, MachineIcon, MachineStatus, MachineTint, MachineVm, MemoryShareVm, NetworkDraftVm,
+    NewMachineVm, NewSystemOption, OverviewBannerVm, PaletteEntryVm, PaletteVm, PathKind, PathRequest,
+    PortForwardVm, PowerEntryVm, RemoteDeviceVm, ReportVm, ResourceMonitorVm, ServiceView, SettingsVm,
+    SharedFolderVm, SharingVm, SnapshotVm, SpecsVm, StorageVm, TabId, ToastVm, UiAction, UseRowVm,
+    machine_bar_words,
 };
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub use std::sync::Arc;
@@ -241,7 +251,7 @@ pub fn run_window(launch: WindowLaunch) {
                     title: Some("Guesthouse".into()),
                     appears_transparent: true,
                     #[cfg(target_os = "macos")]
-                    traffic_light_position: Some(gpui::point(px(12.0), px(15.0))),
+                    traffic_light_position: Some(gpui::point(px(19.0), px(19.0))),
                     #[cfg(not(target_os = "macos"))]
                     traffic_light_position: None,
                 }),

@@ -5,18 +5,18 @@ use guesthouse_ui::{DialogKind, DialogVm, PaletteEntryVm, PaletteVm, ReportVm, S
 
 use super::{Main, Page, ReportStage};
 use crate::preferences::WhenOut;
-use crate::update::Phase;
+use crate::update::{Failure, Phase};
 
 pub(super) fn palette_vm(main: &Main) -> PaletteVm {
     let Some(pal) = &main.palette else {
         return PaletteVm::default();
     };
-    let (found, _) = main.palette_found();
-    let entries = found
+    let entries = main
+        .palette_found()
         .into_iter()
         .map(|e| PaletteEntryVm {
-            key: e.key.clone(),
             group: e.group.heading(),
+            key: e.key,
             title: e.name,
             subtitle: e.hint,
             shortcut: String::new(),
@@ -24,6 +24,44 @@ pub(super) fn palette_vm(main: &Main) -> PaletteVm {
         })
         .collect();
     PaletteVm { open: true, query: pal.query.clone(), selected: pal.at, entries }
+}
+
+/// What the window says over every page of a newer Guesthouse that's out.
+pub(super) struct UpdateNews {
+    pub words: String,
+    /// What its button is called, which does the next step (`UiAction::ApplyUpdate`).
+    pub button: Option<&'static str>,
+    /// It can't be put aside while the installer runs.
+    pub busy: bool,
+}
+
+/// `None` when no newer one is out, and once it's put aside: Settings alone says it then.
+pub(super) fn update_news(main: &Main) -> Option<UpdateNews> {
+    let version = &main.updates.news()?.version;
+    let failed = |failure: &Failure| format!("{}. {}", failure.heading(version), failure.words());
+    let (words, button) = match &main.updates.phase {
+        Phase::Newer { .. } => {
+            let current = guesthouse_control::WINDOWS_VERSION;
+            (format!("Guesthouse {version} is out. You have {current}."), Some("Download Update"))
+        }
+        Phase::Downloading { got, total, .. } => {
+            (format!("Downloading Guesthouse {version}{}.", percent(*got, *total)), None)
+        }
+        Phase::Verifying { .. } => (format!("Checking the download of Guesthouse {version}."), None),
+        Phase::Ready { note: None, .. } => {
+            (format!("Guesthouse {version} is ready to install."), Some("Install and Restart"))
+        }
+        Phase::Ready { note: Some(failure), .. } => (failed(failure), Some("Install and Restart")),
+        Phase::Installing { .. } => (format!("Installing Guesthouse {version}."), None),
+        Phase::Failed { failure, .. } => (failed(failure), Some("Download Update")),
+        _ => return None,
+    };
+    Some(UpdateNews { words, button, busy: matches!(main.updates.phase, Phase::Installing { .. }) })
+}
+
+/// How far a download has got, as ` (37%)`; nothing while its size isn't known.
+fn percent(got: u64, total: Option<u64>) -> String {
+    total.filter(|t| *t > 0).map(|t| format!(" ({}%)", (got * 100 / t).min(100))).unwrap_or_default()
 }
 
 pub(super) fn settings_vm(main: &Main) -> SettingsVm {
@@ -36,14 +74,12 @@ pub(super) fn settings_vm(main: &Main) -> SettingsVm {
             (format!("{} available", latest.version), Some("download".into()), false)
         }
         Phase::Downloading { latest, got, total } => {
-            let pct = total
-                .filter(|t| *t > 0)
-                .map(|t| format!(" ({}%)", (*got * 100 / t).min(100)))
-                .unwrap_or_default();
-            (format!("Downloading {}{}...", latest.version, pct), None, true)
+            (format!("Downloading {}{}...", latest.version, percent(*got, *total)), None, true)
         }
         Phase::Verifying { .. } => ("Verifying download...".into(), None, true),
-        Phase::Ready { latest, .. } => {
+        // An installer that ended with nothing done leaves it ready, with why.
+        Phase::Ready { note: Some(failure), .. } => (failure.words(), Some("apply".into()), false),
+        Phase::Ready { latest, note: None, .. } => {
             (format!("{} ready to install", latest.version), Some("apply".into()), false)
         }
         Phase::Installing { latest } => (format!("Installing {}...", latest.version), None, true),
@@ -58,7 +94,7 @@ pub(super) fn settings_vm(main: &Main) -> SettingsVm {
 
     let look_env_disabled = super::looking_turned_off();
     SettingsVm {
-        open: main.page == Page::AppSettings,
+        open: main.settings_open(),
         installed: main.installed,
         autostart: main.opens_at_sign_in,
         look_by_itself: main.preferences.look_by_itself && !look_env_disabled,

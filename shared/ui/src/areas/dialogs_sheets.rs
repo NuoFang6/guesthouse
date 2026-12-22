@@ -1,28 +1,37 @@
-//! About Guesthouse, the log and the keyboard shortcuts, in the GTK app's words (`about.rs`,
-//! `log_dialog.rs`, `window/actions.rs`).
+//! About Guesthouse, the log, a plugin's details and the keyboard shortcuts.
 
 use super::super::PageCx;
 use super::super::dialogs::{AboutVm, DialogsAction, Link, LogVm, PluginDetailsVm, ShortcutsVm};
-use super::{group_title, sheet};
-use crate::components::{BtnKind, DivWhenExt, clickable_btn, copy_line};
+use super::{on_mac, under_title, well};
+use crate::components::{
+    BtnKind, chip, clickable_btn, copy_line, large_btn, row_words, section, section_block,
+};
 use crate::model::UiAction;
+use crate::sheet::{foot, scroll, sheet};
 use gpui::{
-    AnyElement, Div, FontWeight, InteractiveElement, IntoElement, ListAlignment, ListState, ParentElement,
-    Stateful, StatefulInteractiveElement, Styled, div, list, px,
+    AnyElement, App, ClickEvent, Div, FontWeight, IntoElement, ListAlignment, ListState, ParentElement,
+    Stateful, StatefulInteractiveElement, Styled, Window, div, list, px,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-const WHAT_IT_IS: &str = "Runs VMs that use this PC's GPU while the PC keeps using it too: Windows, Linux, Android \
-                          and macOS, on NVIDIA, AMD and Intel cards. Some of these are still previews.";
-const LICENCE: &str = "Personal use only, under the RUXN Personal Use License 1.1.";
+const ON_A_PC: &str = "Runs VMs that use this PC's GPU while the PC keeps using it too: Windows, Linux, Android \
+                       and macOS, on NVIDIA, AMD and Intel cards. Some of these are still previews.";
+const ON_A_MAC: &str = "Runs virtual machines with real graphics on this Mac, while the Mac keeps using its GPU \
+                        too.";
+const LICENSE: &str = "Personal use only, under the RUXN Personal Use License 1.1.";
 const MARKS: &str = "Windows, macOS, Android and the cards' names are trademarks of their owners. Guesthouse isn't \
                      made or endorsed by Microsoft, Apple, Google, NVIDIA, AMD or Intel.";
+const ABOUT_ICON_SIZE: f32 = 84.0;
+/// About has no title beside its close button, so its column starts right under that, without the gap.
+const NO_GAP: f32 = -12.0;
 /// The most of the log's end that is drawn, as one line each.
 const LOG_LINES: usize = 1000;
 /// Extra vertical pixels rendered above and below the visible log viewport while scrolling.
 const LOG_OVERDRAW: f32 = 120.0;
+/// The log's box, where the window has room for it.
+const LOG_HEIGHT: f32 = 440.0;
 
 /// Cached split of the last `LOG_LINES` lines so scrolling never re-splits or re-joins the log.
 struct LogLineCache {
@@ -92,112 +101,112 @@ fn cached_svg_icon(svg: &'static [u8]) -> Arc<gpui::Image> {
     })
 }
 
-fn centred(text: &str) -> Div {
-    div().w_full().text_center().child(text.to_owned())
+/// Words in the middle of About.
+fn centered(words: &str) -> Div {
+    div().w_full().text_center().child(words.to_owned())
+}
+
+/// The Mac app says "Version" itself; the Linux app gives the bare number.
+fn version_words(version: &str) -> String {
+    let bare = version.starts_with(|c: char| c.is_ascii_digit());
+    if bare { format!("Version {version}") } else { version.to_owned() }
 }
 
 pub(super) fn about(about: &AboutVm, cx: &PageCx) -> Stateful<Div> {
     let p = cx.p;
     let link = |id: &'static str, label: &str, link: Link| {
-        clickable_btn(
-            id,
-            label,
-            BtnKind::Secondary,
-            true,
-            p,
-            cx.on(UiAction::Dialogs(DialogsAction::OpenLink(link))),
-        )
+        let open = cx.on(UiAction::Dialogs(DialogsAction::OpenLink(link)));
+        clickable_btn(id, label, BtnKind::Secondary, true, p, open)
     };
-    let column = div()
-        .w_full()
-        .px(px(12.0))
-        .pb(px(8.0))
-        .flex()
-        .flex_col()
+    let what = if on_mac(cx) { ON_A_MAC } else { ON_A_PC };
+    let column = scroll("about-body")
         .items_center()
-        .gap(px(12.0))
-        .children(about.icon_svg.map(|svg| gpui::img(cached_svg_icon(svg)).size(px(96.0))))
-        .child(centred("Guesthouse").text_size(px(26.0)).font_weight(FontWeight::BOLD).text_color(p.text))
-        .child(centred(&about.version).text_size(px(13.0)).text_color(p.muted))
-        .child(centred(WHAT_IT_IS).text_size(px(13.5)).text_color(p.text))
+        .children(about.icon_svg.map(|svg| gpui::img(cached_svg_icon(svg)).size(px(ABOUT_ICON_SIZE))))
+        .child(
+            div()
+                .w_full()
+                .child(centered("Guesthouse").text_size(px(24.0)).font_weight(FontWeight::SEMIBOLD))
+                .child(centered(&version_words(&about.version)).text_color(p.muted)),
+        )
+        .child(centered(what).line_height(px(20.0)).text_color(p.subtext))
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .justify_center()
-                .gap(px(8.0))
+                .gap(px(6.0))
                 .child(link("about-web", "Website", Link::Website))
                 .child(link("about-issues", "Report a Problem", Link::Issues))
                 .child(link("about-discord", "Discord", Link::Discord)),
         )
-        .child(centred(LICENCE).text_size(px(11.5)).text_color(p.muted))
-        .child(centred(MARKS).text_size(px(11.5)).text_color(p.muted));
-    sheet("dlg-about", "", 500.0, cx).child(column)
+        .child(
+            div()
+                .w_full()
+                .pt(px(14.0))
+                .border_t_1()
+                .border_color(p.rule)
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .text_size(px(12.5))
+                .text_color(p.muted)
+                .child(centered(LICENSE))
+                .child(centered(MARKS)),
+        );
+    sheet("dlg-about", "", 460.0, cx).child(column.mt(px(NO_GAP)))
 }
 
-/// Only the text scrolls. The plugin name, copy action and close button stay in view.
+/// Only the text scrolls. The plugin's name and the buttons stay in view.
 pub(super) fn plugin_details(details: &PluginDetailsVm, cx: &PageCx) -> Stateful<Div> {
     let p = cx.p;
     let text = Arc::clone(&details.text);
     let emit = cx.emitter();
-    let header = div()
-        .w_full()
-        .flex()
-        .items_center()
-        .gap(px(12.0))
-        .child(div().flex_1().min_w_0().text_size(px(13.0)).text_color(p.subtext).child(details.name.clone()))
-        .child(clickable_btn("plugin-details-copy", "Copy", BtnKind::Secondary, true, p, move |_, w, cx| {
-            emit(UiAction::CopyText(text.to_string()), w, cx);
-        }));
-    let body = div()
-        .id("plugin-details-text")
-        .w_full()
-        .max_h(px(316.0))
-        .overflow_y_scroll()
-        .rounded(px(8.0))
-        .bg(p.surface0)
-        .p(px(14.0))
-        .font_family(crate::theme::monospace_family())
-        .text_size(px(12.0))
-        .line_height(px(18.0))
-        .text_color(p.text)
-        .child(gpui::SharedString::from(&details.text));
-    sheet("plugin-details", details.title, 660.0, cx).child(header).child(body)
+    let copy = move |_: &ClickEvent, w: &mut Window, cx: &mut App| {
+        emit(UiAction::CopyText(text.to_string()), w, cx);
+    };
+    let body =
+        well("plugin-details-text", p).overflow_y_scroll().child(gpui::SharedString::from(&details.text));
+    let buttons = foot()
+        .child(large_btn("plugin-details-copy", "Copy", BtnKind::Secondary, true, p, copy))
+        .child(done("plugin-details-done", cx));
+    // Wide enough for the 80 columns a license is written in.
+    sheet("plugin-details", details.title, 660.0, cx)
+        .child(under_title(&details.name, p))
+        .child(body)
+        .child(buttons)
+}
+
+/// The button that closes a sheet with nothing to answer.
+fn done(id: &'static str, cx: &PageCx) -> Stateful<Div> {
+    large_btn(id, "Done", BtnKind::Primary, true, cx.p, cx.on(UiAction::CloseModal))
+}
+
+/// The lines of the log to draw, and the list that keeps where they are scrolled to; `None` while
+/// there are none.
+fn log_lines(log: &LogVm) -> Option<(Arc<Vec<String>>, ListState)> {
+    let text = log.text.as_deref().filter(|text| !text.is_empty())?;
+    let (lines, changed) = LOG_CACHE.with_borrow_mut(|cache| cache.lines(log.read, text));
+    let list = LOG_LIST.with_borrow(ListState::clone);
+    if changed || list.item_count() != lines.len() {
+        list.reset(lines.len());
+    }
+    Some((lines, list))
 }
 
 pub(super) fn log(log: &LogVm, cx: &PageCx) -> Stateful<Div> {
     let p = cx.p;
-    let shown: Option<Arc<Vec<String>>> = match log.text.as_deref() {
-        Some(text) if !text.is_empty() => {
-            let (lines, changed) = LOG_CACHE.with(|cache| cache.borrow_mut().lines(log.read, text));
-            if changed {
-                LOG_LIST.with(|state| state.borrow().reset(lines.len()));
-            } else {
-                LOG_LIST.with(|state| {
-                    let state = state.borrow();
-                    if state.item_count() != lines.len() {
-                        state.reset(lines.len());
-                    }
-                });
-            }
-            Some(lines)
-        }
-        _ => None,
-    };
-    // A click on a line copies it; Copy joins what is shown lazily on click.
-    let body: AnyElement = match (&log.text, &shown) {
-        (None, _) => div().child("Reading the log…").into_any_element(),
-        (Some(_), None) => div().child("The log is empty.").into_any_element(),
-        (Some(_), Some(lines)) => {
-            let list_state = LOG_LIST.with(|state| state.borrow().clone());
-            let list_lines = Arc::clone(lines);
-            let emit = cx.emitter();
-            let palette = *p;
-            list(list_state, move |ix, _, _| {
-                let line = &list_lines[ix];
-                let copied = line.clone();
-                let emit_line = Rc::clone(&emit);
+    let shown = log_lines(log);
+    // A click on a line copies it; Copy joins what is shown, on its click.
+    let body: AnyElement = match &shown {
+        None if log.text.is_none() => "Reading the log…".into_any_element(),
+        None => "The log is empty.".into_any_element(),
+        Some((lines, state)) => {
+            let (lines, emit, palette) = (Arc::clone(lines), cx.emitter(), *p);
+            list(state.clone(), move |ix, _, _| {
+                let line = &lines[ix];
+                let (copied, emit) = (line.clone(), Rc::clone(&emit));
                 copy_line(("log-line", ix), line, &palette, move |_, w, cx| {
-                    emit_line(UiAction::CopyText(copied.clone()), w, cx)
+                    emit(UiAction::CopyText(copied.clone()), w, cx)
                 })
                 .into_any_element()
             })
@@ -205,89 +214,40 @@ pub(super) fn log(log: &LogVm, cx: &PageCx) -> Stateful<Div> {
             .into_any_element()
         }
     };
-    let text = div()
-        .id("log-text")
-        .h(px(440.0))
-        .w_full()
-        .overflow_hidden()
-        .rounded(px(8.0))
-        .bg(p.surface0)
-        .p(px(12.0))
-        .font_family(crate::theme::monospace_family())
-        .text_size(px(11.5))
-        .text_color(p.text)
-        .child(body);
-    let has_lines = shown.as_ref().is_some_and(|lines| !lines.is_empty());
-    let copy_lines = shown;
-    let emit_copy = cx.emitter();
-    let under_title = div()
-        .w_full()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .child(div().min_w_0().text_size(px(11.5)).text_color(p.muted).child(log.path.clone()))
-        .child(
-            div()
-                .flex()
-                .gap(px(8.0))
-                .when(has_lines, |row| {
-                    let lines = copy_lines.expect("checked non-empty");
-                    row.child(clickable_btn(
-                        "log-copy",
-                        "Copy",
-                        BtnKind::Secondary,
-                        true,
-                        p,
-                        move |_, w, cx| emit_copy(UiAction::CopyText(lines.join("\n")), w, cx),
-                    ))
-                })
-                .child(clickable_btn(
-                    "log-report",
-                    "Send Report…",
-                    BtnKind::Secondary,
-                    true,
-                    p,
-                    cx.on(UiAction::OpenReport),
-                )),
-        );
-    sheet("dlg-log", "Log", 760.0, cx).child(under_title).child(text)
+    let report = cx.on(UiAction::OpenReport);
+    let copy = shown.map(|(lines, _)| {
+        let emit = cx.emitter();
+        large_btn("log-copy", "Copy", BtnKind::Secondary, true, p, move |_, w, cx| {
+            emit(UiAction::CopyText(lines.join("\n")), w, cx)
+        })
+    });
+    let buttons = foot()
+        .child(large_btn("log-report", "Send Report…", BtnKind::Secondary, true, p, report).mr_auto())
+        .children(copy)
+        .child(done("log-done", cx));
+    sheet("dlg-log", "Log", 760.0, cx)
+        .child(under_title(&log.path, p))
+        // One height, whatever is in it, so that the sheet doesn't jump once the log is read.
+        .child(well("log-text", p).h(px(LOG_HEIGHT)).child(body))
+        .child(buttons)
 }
 
 pub(super) fn shortcuts(keys: &ShortcutsVm, cx: &PageCx) -> Stateful<Div> {
     let p = cx.p;
-    let mut body = div().id("keys-scroll").min_h_0().overflow_y_scroll().flex().flex_col().gap(px(2.0));
-    for (group, rows) in &keys.groups {
-        body = body.child(group_title(group, p));
-        for (title, label) in rows {
-            body = body.child(
-                div()
-                    .w_full()
-                    .py(px(8.0))
-                    .border_t_1()
-                    .border_color(p.border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(16.0))
-                    .child(div().text_size(px(13.0)).text_color(p.text).child(title.clone()))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded(px(5.0))
-                            .bg(p.surface0)
-                            .border_1()
-                            .border_color(p.border)
-                            .text_size(px(11.5))
-                            .text_color(p.subtext)
-                            .child(label.clone()),
-                    ),
-            );
-        }
-    }
-    sheet("dlg-keys", "Keyboard Shortcuts", 480.0, cx).child(body)
+    let row = |(title, keys): &(String, String)| {
+        section_block(p).py(px(6.0)).child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(16.0))
+                .child(row_words(title, "", p).min_w_0())
+                .child(chip(p).px(px(11.0)).text_color(p.subtext).child(keys.clone())),
+        )
+    };
+    let groups = keys.groups.iter().map(|(title, rows)| section(title, p).children(rows.iter().map(row)));
+    sheet("dlg-keys", "Keyboard Shortcuts", 500.0, cx).child(scroll("keys-scroll").children(groups))
 }
 
 #[cfg(test)]
@@ -314,6 +274,12 @@ mod tests {
         assert!(changed);
         assert!(!Arc::ptr_eq(&first, &third));
         assert_eq!(third.len(), LOG_LINES);
+    }
+
+    #[test]
+    fn about_says_version_once() {
+        assert_eq!(version_words("0.22.0"), "Version 0.22.0");
+        assert_eq!(version_words("Version 0.22.0 (12)"), "Version 0.22.0 (12)");
     }
 
     #[test]

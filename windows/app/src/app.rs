@@ -35,6 +35,7 @@ mod forms;
 mod lines;
 mod message;
 mod new_machine_vm;
+mod pages;
 mod plan;
 #[cfg(feature = "preview")]
 mod preview;
@@ -58,6 +59,8 @@ pub use plan::{desktop_name, downloading, plan};
 
 /// How often an app left open looks for a newer Guesthouse by itself.
 const LOOK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long a message that something went well stays: long enough to read the longest of them.
+const NEWS_LASTS: Duration = Duration::from_secs(6);
 /// The most lines a log keeps. The oldest go first.
 const LOG_LIMIT: usize = 500;
 /// Default logical window width used for legacy layout tests.
@@ -95,13 +98,19 @@ fn live() -> bool {
     true
 }
 
-/// Active screen or modal route.
+/// The page that shows, or the sheet over it. All Machines isn't one of these: it takes the place of
+/// a machine's page (`Main::all_machines`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
-    Home,
+    /// No machine's page: there is no machine yet, or the service hasn't said.
+    Welcome,
+    /// The selected machine's, or All Machines in its place.
     Machine,
+    /// The New Machine sheet, over `back_to`.
     New,
+    /// The report's sheet, over `back_to`.
     Report,
+    /// The app's Settings, a page of its own.
     AppSettings,
 }
 
@@ -152,6 +161,8 @@ pub struct Account {
     pub password: String,
 }
 
+/// What the app last said, in a message over the page. One that says something went well goes by
+/// itself (`NEWS_LASTS`), and one that says something went wrong stays until it's clicked.
 #[derive(Clone, PartialEq, Eq)]
 pub struct News {
     pub text: String,
@@ -198,11 +209,15 @@ pub struct Making {
 pub struct Main {
     pub seen: Seen,
     pub page: Page,
+    /// The page under the open sheet, which can be Settings.
     pub back_to: Page,
+    /// The page Settings was opened from.
     pub settings_back: Page,
+    /// All Machines shows in place of the selected machine's page. Settings and the sheets open over
+    /// it and leave this as it is, and it's `false` again whenever the app goes to a machine.
+    pub all_machines: bool,
     pub section: Section,
     pub layout: Layout,
-    pub sidebar_open: bool,
     pub more_menu_open: bool,
     pub selected: Option<String>,
     pub log: Log<Line>,
@@ -211,6 +226,8 @@ pub struct Main {
     pub(super) rewatch: bool,
     pub account: Option<Account>,
     pub news: Option<News>,
+    /// Which news is the last, so that the end of an earlier one doesn't take it away.
+    news_id: u64,
     pub deleting: Option<String>,
     pub drive_ask: Option<drive_setup::SetupAsk>,
     pub updates: Updates,
@@ -237,7 +254,6 @@ pub struct Main {
     pub assigning: Option<String>,
     watch_waits_for_owner: bool,
     pub restart_ask: bool,
-    pub restart_line_closed: bool,
     pub palette: Option<Palette>,
     pub making: Option<Making>,
     pending_open: Option<String>,
@@ -283,12 +299,12 @@ impl Main {
         let installed = crate::system::installed();
         let mut main = Main {
             seen: Err(Unreached::NoService.words().to_owned()),
-            page: Page::Home,
-            back_to: Page::Home,
-            settings_back: Page::Home,
+            page: Page::Welcome,
+            back_to: Page::Welcome,
+            settings_back: Page::Welcome,
+            all_machines: false,
             section: Section::Overview,
             layout: Layout::of(DEFAULT_WIDTH),
-            sidebar_open: true,
             more_menu_open: false,
             selected: None,
             log: new_log(),
@@ -297,6 +313,7 @@ impl Main {
             rewatch: false,
             account: None,
             news: None,
+            news_id: 0,
             deleting: None,
             drive_ask: None,
             bridge_ask: false,
@@ -305,7 +322,6 @@ impl Main {
             assigning: None,
             watch_waits_for_owner: false,
             restart_ask: false,
-            restart_line_closed: false,
             palette: None,
             updates: Updates::new(installed, guesthouse_control::WINDOWS_VERSION),
             updater: Arc::new(crate::system::Network::new(

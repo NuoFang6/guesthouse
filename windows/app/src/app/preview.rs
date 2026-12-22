@@ -8,34 +8,35 @@
 //! $env:GUESTHOUSE_APP_PREVIEW = "running"; .\target\debug\guesthouse-app.exe
 //! ```
 //!
-//! The states are `home` (the machines' cards, some running), `running`, `linux`, `starting`,
-//! `empty` (no machines yet), `away`, `refused`, `new`, `making`,
-//! `failed`, `delete`, `settings` (a stopped machine's settings being changed) and `settings-refused`
-//! (the service said no to them), `report-new` (the report page, being written), `new-pick`,
-//! `new-debian`, `new-iso`, `new-drive` and `new-download` (New machine's other states, which
+//! The states are `home` (a machine's page, with others running, for a look at the machine bar),
+//! `all` (the same machines in All Machines), `running`, `linux`, `starting`, `empty` (no machines
+//! yet, the first run's page), `away`, `refused`, `new`, `making`, `failed`, `delete`, `settings`
+//! (a stopped machine's settings being changed) and `settings-refused` (the service said no to
+//! them), `report-new` (the report page, being written), `new-pick`,
+//! `new-debian`, `new-iso`, `new-drive` and `new-download` (New Machine's other states, which
 //! `new_machine` says), `report` (a prepared report, and `report-sent` once it has an ID) and
-//! `report-away` (the report page when the
-//! service can't be reached). `update` is Home with a newer Guesthouse out, the dot on the gear, and
-//! the app's Settings page is `app-settings`, with how the updates stand as `updates-newest` (the
-//! same), `updates-looking`, `updates-out`, `updates-unreached` and `updates-repo` (a build of the
-//! repo), and an update's own: `updates-downloading`, `updates-download-failed`,
-//! `updates-verifying`, `updates-mismatch`, `updates-ready`, `updates-ready-running` (machines that
-//! an install would stop), `updates-ask` (the question about them), `updates-ready-away` and
-//! `updates-ask-away` (the same while the service isn't answering), `updates-blocked` (a machine
-//! being made), `updates-installing`, `updates-declined`, `updates-launch-failed` and
-//! `updates-installed`. Windows' Hyper-V feature, which bridging needs, has a stopped machine's
-//! Network section in each case the service says: `net-off`, `net-held` (machines running hold
-//! turning it on up), `net-ask` (the question before it's turned on), `net-turning`, `net-failed`,
-//! `net-restart`, `net-restart-ask` (the question before Windows restarts), `net-home` (Windows
-//! Home), `net-firmware`, `net-unknown` and `net-older` (a service from before it said), and
-//! `home-restart` is Home waiting for the restart. The command palette is open in `palette` (on a
-//! running machine's page), `palette-query` (with `st` typed), `palette-home` and `palette-away`
-//! (the service not answering). `owner` is the page of a machine that needs an owner, and
-//! `owner-home` Home with its card. A preview counts as installed, reads and writes none of the
-//! person's settings, and never reaches the file drop, downloads or runs anything: its updater is
-//! `update::Fake`, whose look finds what its state did, whose download and check go well at once,
-//! and whose installer ends having done nothing. Nothing is sent to the service, whatever is
-//! pressed.
+//! `report-away` (the report's sheet when the service can't be reached). `update` is a machine's
+//! page with a newer Guesthouse out, as the news over it says, and the app's Settings page is
+//! `app-settings`, with how the updates stand as `updates-newest` (the same), `updates-looking`,
+//! `updates-out`, `updates-unreached` and `updates-repo` (a build of the repo), and an update's
+//! own: `updates-downloading`, `updates-download-failed`, `updates-verifying`, `updates-mismatch`,
+//! `updates-ready`, `updates-ready-running` (machines that an install would stop), `updates-ask`
+//! (the question about them), `updates-ready-away` and `updates-ask-away` (the same while the
+//! service isn't answering), `updates-blocked` (a machine being made), `updates-installing`,
+//! `updates-declined`, `updates-launch-failed` and `updates-installed`. Windows' Hyper-V feature,
+//! which bridging needs, has a stopped machine's Network section in each case the service says:
+//! `net-off`, `net-held` (machines running hold turning it on up), `net-ask` (the question before
+//! it's turned on), `net-turning`, `net-failed`, `net-restart`, `net-restart-ask` (the question
+//! before Windows restarts), `net-home` (Windows Home), `net-firmware`, `net-unknown` and
+//! `net-older` (a service from before it said), and `home-restart` is a machine's Overview with the
+//! line about the restart. The command palette is open in `palette` (on a running machine's page),
+//! `palette-query` (with `st` typed), `palette-home` (with what it offers on All Machines) and
+//! `palette-away` (the service not answering). `owner` is the page of a machine that needs an
+//! owner, and `owner-home` is All Machines with it selected. A preview counts as
+//! installed, reads and writes none of the person's settings, and never reaches the file drop,
+//! downloads or runs anything: its updater is `update::Fake`, whose look finds what its state did,
+//! whose download and check go well at once, and whose installer ends having done nothing. Nothing
+//! is sent to the service, whatever is pressed.
 
 use guesthouse_control::client::Unreached;
 use guesthouse_control::{
@@ -78,13 +79,15 @@ pub fn stage(main: &mut Main) {
         Ok("custom") => ThemeFlavor::Custom,
         _ => ThemeFlavor::System,
     };
-    main.seen = Ok(status());
+    // A machine is selected, as when the app starts, so Settings and the sheets have its page under
+    // them.
+    main.take_status(Ok(status()));
     match state.as_str() {
-        "home" => {
+        "home" | "all" => {
             for (name, state) in [("win11", State::Running), ("build-box", State::Starting)] {
                 show(main, name, state);
             }
-            main.page = Page::Home;
+            main.all_machines = state == "all";
         }
         "linux" => {
             show(main, "ubuntu", State::Running);
@@ -99,11 +102,11 @@ pub fn stage(main: &mut Main) {
                 line(Kind::Guest, "Ubuntu 26.04 installing: copying files (41%)"),
             ]);
         }
-        "empty" => main.seen = Ok(Status { machines: Vec::new(), ..status() }),
+        "empty" => main.take_status(Ok(Status { machines: Vec::new(), ..status() })),
         "away" => main.seen = Err(Unreached::NoService.words().to_owned()),
         "refused" => main.seen = Err(Unreached::Refused.words().to_owned()),
         "new" | "making" | "failed" => {
-            main.page = Page::New;
+            main.go(Page::New);
             main.form = Form {
                 choice: Some(super::Choice::Windows),
                 name: "studio".to_owned(),
@@ -149,43 +152,42 @@ pub fn stage(main: &mut Main) {
             for (name, state) in [("win11", State::Running), ("build-box", State::Off)] {
                 show(main, name, state);
             }
-            main.page = Page::Home;
             updates(main, Some(Fetched::Text(release_file(&next_version()))));
         }
         "app-settings" | "updates-newest" => {
-            main.page = Page::AppSettings;
+            main.go(Page::AppSettings);
             updates(main, Some(Fetched::Text(release_file(guesthouse_control::WINDOWS_VERSION))));
         }
         "updates-looking" => {
-            main.page = Page::AppSettings;
+            main.go(Page::AppSettings);
             updates(main, None);
         }
         "updates-out" => {
-            main.page = Page::AppSettings;
+            main.go(Page::AppSettings);
             updates(main, Some(Fetched::Text(release_file(&next_version()))));
         }
         "updates-unreached" => {
-            main.page = Page::AppSettings;
+            main.go(Page::AppSettings);
             updates(main, Some(Fetched::Unreached));
         }
         staged if staged.starts_with("updates-") && STAGED.contains(&staged) => {
-            main.page = Page::AppSettings;
+            main.go(Page::AppSettings);
             stage_update(main, staged);
         }
         "updates-repo" => {
-            main.page = Page::AppSettings;
+            main.go(Page::AppSettings);
             main.installed = false;
             main.updates = Updates::new(false, guesthouse_control::WINDOWS_VERSION).with_stand_in_key();
         }
         "report-new" => {
             show(main, "win11", State::Off);
-            main.page = Page::Report;
+            main.go(Page::Report);
             main.report.machine = Some("win11".to_owned());
             main.report.what = "It stays black after the logo, and the log says nothing.".to_owned();
         }
         "report" | "report-sent" => {
             show(main, "win11", State::Off);
-            main.page = Page::Report;
+            main.go(Page::Report);
             main.report.machine = Some("win11".to_owned());
             main.report.stage = ReportStage::Ready(Ready {
                 prepared: report(),
@@ -197,7 +199,7 @@ pub fn stage(main: &mut Main) {
         }
         "report-away" => {
             main.seen = Err(Unreached::NoService.words().to_owned());
-            main.page = Page::Report;
+            main.go(Page::Report);
         }
         "owner" | "owner-home" => {
             if let Ok(status) = &mut main.seen
@@ -206,9 +208,7 @@ pub fn stage(main: &mut Main) {
                 machine.needs_owner = true;
             }
             show(main, "ubuntu", State::Off);
-            if state == "owner-home" {
-                main.page = Page::Home;
-            }
+            main.all_machines = state == "owner-home";
         }
         "delete" => {
             show(main, "ubuntu", State::Off);
@@ -221,7 +221,7 @@ pub fn stage(main: &mut Main) {
                     for (name, state) in [("win11", State::Running), ("build-box", State::Starting)] {
                         show(main, name, state);
                     }
-                    main.page = Page::Home;
+                    main.all_machines = true;
                 }
                 "palette-away" => main.seen = Err(Unreached::NoService.words().to_owned()),
                 _ => show(main, "win11", State::Running),
@@ -257,8 +257,9 @@ pub fn stage(main: &mut Main) {
 }
 
 /// A stopped Windows machine's Network section while Hyper-V stands as `state` says, named
-/// `net-...`, or Home waiting for the restart, `home-restart`. Turn on answers as if it worked, at
-/// once, and Restart now asks and then does nothing: a preview never asks the service or Windows.
+/// `net-...`, or its Overview waiting for the restart, `home-restart`. Turn on answers as if it
+/// worked, at once, and Restart now asks and then does nothing: a preview never asks the service or
+/// Windows.
 fn hyper_v(main: &mut Main, state: &str) {
     let hyper_v = match state {
         "net-off" | "net-held" | "net-ask" => HyperV::Off,
@@ -300,18 +301,17 @@ fn hyper_v(main: &mut Main, state: &str) {
             };
         }
     }
+    show(main, "win11", State::Off);
     if state == "home-restart" {
-        main.page = Page::Home;
         return;
     }
-    show(main, "win11", State::Off);
     main.section = Section::Network;
     main.hyper_v_ask = state == "net-ask";
     main.restart_ask = state == "net-restart-ask";
 }
 
 /// Pretends the app is installed and has looked for a newer Guesthouse: the look is still going
-/// with `None`, and found what `fetched` says otherwise. Look now finds the same again.
+/// with `None`, and found what `fetched` says otherwise. Check Now finds the same again.
 fn updates(main: &mut Main, fetched: Option<Fetched>) {
     main.installed = true;
     main.updates = Updates::new(true, guesthouse_control::WINDOWS_VERSION).with_stand_in_key();
@@ -546,7 +546,6 @@ fn show(main: &mut Main, name: &str, state: State) {
         machine.state = state;
     }
     main.page = Page::Machine;
-    main.back_to = Page::Machine;
     main.selected = Some(name.to_owned());
     main.follow_draft();
 }
@@ -710,14 +709,14 @@ fn guest_log() -> Vec<Line> {
     ]
 }
 
-/// New machine in each of its other states: `new-pick` (nothing chosen yet), `new-debian` (Debian
+/// New Machine in each of its other states: `new-pick` (nothing chosen yet), `new-debian` (Debian
 /// with Sway, its name taken once), `new-iso` (another Linux ISO, no image yet), `new-drive` (a
 /// machine from a drive, this PC's drives listed), and `new-download` (Debian being made, its
 /// download halfway).
 fn new_machine(main: &mut Main, state: &str) {
     use super::Choice;
     use guesthouse_control::{Distro, HostDrive, HostPartition};
-    main.page = Page::New;
+    main.go(Page::New);
     let taken: Vec<String> = vec!["debian".to_owned()];
     match state {
         "new-debian" | "new-download" => {

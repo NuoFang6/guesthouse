@@ -1,10 +1,9 @@
-//! The Dialogs area: the problem report, the log, About, Preferences, keyboard shortcuts, and the main menu's entries.
+//! The Dialogs area: the problem report, the log, a plugin's details, About and the keyboard shortcuts, each a
+//! sheet, and the app-wide words, switches and menu entries that only some hosts have. The sheets are drawn by
+//! `dialogs_view.rs`; `shared/ui/README.md` says how to add to both.
 //!
-//! GTK source to match: `linux/app-gtk/src/` report_dialog/, log_dialog.rs, about.rs, preferences.rs; `window/actions.rs`, `window/library_page.rs`'s menu. The view is `dialogs_view.rs`; `shared/ui/README.md` says how to add to
-//! both.
-//!
-//! Preferences are the shared Settings sheet's (`modals.rs`), with the GTK app's rows it lacks drawn
-//! from `DialogsArea::preferences`; the main menu is the titlebar's more menu, from `DialogsArea::menu`.
+//! The Settings page (`settings_page.rs`) draws the rows of `DialogsArea::preferences` and
+//! `DialogsArea::mac_settings`, and the title bar's menu (`menu.rs`) the entries `DialogsArea::menu` turns on.
 
 use crate::model::{AppModel, UiAction};
 
@@ -12,11 +11,12 @@ use crate::model::{AppModel, UiAction};
 /// leaves it `None` (the Windows app leaves all of them) shows nothing of it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DialogsArea {
-    /// The Settings sheet's rows the GTK app's Preferences have and the sheet doesn't.
+    /// The Linux app's own rows on the Settings page.
     pub preferences: Option<PreferencesVm>,
-    /// Mac-specific Settings rows (menu bar, quit behavior, notifications, QEMU and CLI paths).
+    /// The Mac app's own rows on the Settings page: the menu bar, quitting, notifications, its folder and paths.
+    /// The sheets say "this Mac" where they are filled in.
     pub mac_settings: Option<MacSettingsVm>,
-    /// The more menu holds the host's main menu in place of its own Settings and Send Report.
+    /// The title bar's menu holds the host's main menu, and not Settings and Send Report alone.
     pub menu: bool,
     /// Omit Linux's "Run Setup Again" entry from `menu`.
     pub hide_run_setup: bool,
@@ -26,7 +26,7 @@ pub struct DialogsArea {
     pub open: Option<DialogsSheet>,
 }
 
-/// Mac-specific Settings rows inside the shared Settings sheet.
+/// The Mac app's own rows on the Settings page.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MacSettingsVm {
     pub menu_bar_item: bool,
@@ -41,7 +41,7 @@ pub struct MacSettingsVm {
     pub guesthouse_vm_path: Option<String>,
 }
 
-/// The GTK app's Preferences rows, as switches: its Running and Machine Screens groups.
+/// The Linux app's own switches on the Settings page.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PreferencesVm {
     /// Keep Running in the Tray.
@@ -61,7 +61,7 @@ pub enum DialogsSheet {
     Report(ReportSheetVm),
 }
 
-/// About Guesthouse. Its words are the GTK app's, in the view.
+/// About Guesthouse. Its words are in the view.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AboutVm {
     pub version: String,
@@ -88,7 +88,7 @@ pub struct LogVm {
     pub read: u64,
 }
 
-/// The keys, by group: each a title and its keys as a label ("Ctrl+N").
+/// The keys, by group: each what it does, then its keys as a label ("Ctrl+N").
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ShortcutsVm {
     pub groups: Vec<(String, Vec<(String, String)>)>,
@@ -104,7 +104,7 @@ pub struct ReportSheetVm {
     pub kind: usize,
     pub guest_serial: bool,
     pub guest_logs: bool,
-    /// Said above the rows when the report would be thin, and how to make it fuller.
+    /// Said over the form when the report would be thin, and how to make it fuller.
     pub thin: Option<String>,
     pub description: String,
     pub contact: String,
@@ -146,7 +146,7 @@ impl Link {
     }
 }
 
-/// The library's keys, as the GTK app's window has them (`window/actions.rs`).
+/// The library's keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
     /// Ctrl+N.
@@ -170,7 +170,7 @@ pub enum DialogsAction {
     OpenShortcuts,
     OpenAbout,
     OpenLink(Link),
-    /// The Settings sheet's switches.
+    /// The Linux app's switches on the Settings page.
     ToggleTray,
     ToggleNotifications,
     ToggleShortcutsToGuest,
@@ -182,7 +182,7 @@ pub enum DialogsAction {
     SaveReport,
     SendReport,
     OpenReportIssue,
-    /// Mac-only actions (`dialogs_mac.rs`, `install_view.rs`, `overview.rs`).
+    /// The Mac app's (`settings_page.rs`, `install_view.rs`, `overview/`), and every host's power menu.
     Mac(MacUiAction),
 }
 

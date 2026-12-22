@@ -1,3 +1,9 @@
+# OUT OF DATE. This walks the app's window as it was before it was built on shared/ui: a Home page with
+# a gear, Back, and names such as "Switch machine, win11" and "Search or run a command", none of which
+# the window has now. It has a machine bar at the foot of a machine's page, All Machines, Settings as a
+# page, and a More menu (docs/windows-host.md). Nothing here can pass on it. What it checks is worth
+# checking again, by a walk written against the new window's names and tried on Windows.
+#
 # Walks the app's pages in a preview build through UI Automation, as a screen reader would, and says
 # ok or FAIL for each thing it checks. It never reaches the service: a preview has made-up machines.
 # It drives only the window it starts, through UI Automation's patterns, and closes it at the end.

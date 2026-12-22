@@ -36,7 +36,7 @@ const PROFILE_NOTE: &str = "Sets the cores, the RAM and Core Pinning below in on
      Light is for a VM that runs beside your work, Gaming gives it the CPU's best cores and half the memory. \
      Change any of the three by hand and the VM has a profile of its own.";
 const START_NOTE: &str =
-    "Starts this machine when Guesthouse starts at login. That is turned on in Preferences.";
+    "Starts this machine when Guesthouse starts at login. That is turned on in Settings.";
 const WINDOWS_ACCOUNT: &str =
     "Windows signs in by itself. The password is for permission prompts, Remote Desktop and SSH.";
 const LINUX_ACCOUNT: &str =
@@ -674,7 +674,7 @@ fn usb(
             notes.push(format!("{} · Attach to use a Windows driver", hint.model));
             if let Some(text) = &hint.setup_instructions {
                 notes.push("Setup instructions".into());
-                help.push(format!("Setup instructions from {} — {text}", hint.provider));
+                help.push(format!("Setup instructions from {}: {text}", hint.provider));
             }
             if let Some(program) = &hint.driver_installer {
                 notes.push("Driver installer included".into());

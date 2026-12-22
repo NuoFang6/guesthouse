@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! The window as upstream issues asked it: one place for a machine's Start and Show Screen (#1049).
+//! The window as upstream issues asked it: the ways to stop a machine, in the agent's words.
 
 use std::sync::Arc;
 
@@ -8,22 +8,6 @@ use guesthouse_ui::{TabId, UiAction};
 use super::{make_test_app, write_test_machine};
 use crate::app::message::AppMsg;
 use crate::shell::native::MockShell;
-
-#[test]
-fn the_titlebar_never_duplicates_start_or_show_screen() {
-    let tmp = tempfile::tempdir().unwrap();
-    write_test_machine(tmp.path(), "win11", "Windows 11", "windows");
-    let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
-    app.agent_connected = true;
-
-    for state in ["off", "running"] {
-        app.machines[0].state = state.into();
-        app.handle_message(AppMsg::Ui(UiAction::SelectTab(TabId::Overview)));
-        assert!(!app.build_model().titlebar_has_machine_buttons(), "{state} on Overview");
-        app.handle_message(AppMsg::Ui(UiAction::SelectTab(TabId::Storage)));
-        assert!(!app.build_model().titlebar_has_machine_buttons(), "{state} on Storage");
-    }
-}
 
 #[test]
 fn the_more_menu_shuts_down_restarts_force_restarts_and_forces_off_with_the_agents_words() {

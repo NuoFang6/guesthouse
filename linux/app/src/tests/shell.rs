@@ -85,14 +85,16 @@ fn a_report_asked_while_open_keeps_the_app() {
 fn settings_for_a_machine_opens_its_display_tab() {
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));
+    act(&mut app, UiAction::OpenSettings);
     app.update(Message::Asked(Asked { request: AppRequest::Settings("ubuntu".into()), token: None }));
     let model = crate::view_model::build(&app);
+    assert!(!model.settings.open, "the machine's page, not the app's Settings");
     assert_eq!(model.selected_machine.as_deref(), Some("ubuntu"));
     assert_eq!(model.shown_tab(), TabId::Display);
 }
 
 #[test]
-fn settings_opens_the_shared_sheet_with_linux_s_rows() {
+fn settings_opens_the_shared_page_with_linux_s_rows() {
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));
     let model = act(&mut app, UiAction::OpenSettings);
@@ -132,8 +134,8 @@ fn look_only_starts_nothing_by_itself_but_a_click_still_acts() {
         saved: Vec::new(),
         vm_running: false,
         deleted: Vec::new(),
-        open_windows: Default::default(),
         pictures: Default::default(),
+        ram: None,
         counters: Default::default(),
         waiting: Default::default(),
         tools_owed: Default::default(),

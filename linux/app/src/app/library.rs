@@ -45,6 +45,7 @@ impl App {
     pub(super) fn took_look(&mut self, report: Report) {
         self.watch.reading = false;
         self.vm_running = report.vm_running;
+        self.ram = report.ram;
         for id in &report.deleted {
             self.removed(id);
         }
@@ -56,12 +57,10 @@ impl App {
         self.keep_running_tools(&report);
         for (id, status) in &report.statuses {
             self.take_status(id, status);
-            let open = report.open_windows.get(id).cloned().unwrap_or_default();
             let counted = report.counters.get(id).copied();
             let waiting = report.waiting.get(id).cloned();
             let logs = report.logs.get(id).cloned().unwrap_or_default();
             if let Some(entry) = self.entry_mut(id) {
-                entry.open = open;
                 entry.waiting = waiting;
                 entry.logs = logs;
                 entry.taking = counted.map(|(at, now)| {
@@ -86,7 +85,18 @@ impl App {
         self.tell_the_tray();
     }
 
-    /// A machine gone from the store, as a throwaway copy deletes itself.
+    /// Turns to the pages of the machine that is chosen, from All Machines or Settings.
+    pub fn show_machine(&mut self) {
+        self.show_all_machines(false);
+    }
+
+    /// Turns to All Machines, or with `on` false to the chosen machine's pages. Settings is left either way.
+    pub fn show_all_machines(&mut self, on: bool) {
+        self.all_machines = on;
+        self.leave_settings();
+    }
+
+    /// A machine gone from the store, as a throwaway copy deletes itself. All Machines stays if it shows.
     pub fn removed(&mut self, id: &str) {
         self.machines.retain(|entry| entry.machine.id != id);
         if self.selected.as_deref() == Some(id) {

@@ -11,7 +11,7 @@ pub mod new_machine;
 pub mod storage;
 
 use crate::app::{App, Message};
-use crate::shell::{self, prefs};
+use crate::shell;
 use guesthouse_ui::{CustomThemeColors, FileFilter, PathKind, PathRequest, TextFieldId, UiAction};
 use std::path::PathBuf;
 
@@ -76,9 +76,13 @@ pub fn act(app: &mut App, action: UiAction) {
         UiAction::MinimizeWindow | UiAction::MaximizeOrRestoreWindow => {}
         // The window closes itself; what that means is `WindowClosed`'s.
         UiAction::CloseWindow => {}
-        UiAction::ToggleSidebar => app.sidebar_open = !app.sidebar_open,
+        UiAction::ToggleMachineBar => {
+            app.more_menu_open = false;
+            app.toggle_machine_bar();
+        }
         UiAction::SelectMachine(id) => {
             app.more_menu_open = false;
+            app.show_machine();
             if app.entry(&id).is_some() {
                 app.selected = Some(id);
                 crate::view_model::keep_to_offered_tabs(app);
@@ -86,11 +90,17 @@ pub fn act(app: &mut App, action: UiAction) {
         }
         UiAction::SelectTab(tab) => {
             app.more_menu_open = false;
+            app.show_machine();
             app.tab = tab;
         }
-        UiAction::StartMachine(_) => with_current(app, App::start_machine),
-        UiAction::StopMachine(_) => with_current(app, App::stop_machine),
-        UiAction::OpenScreen(_) => with_current(app, App::open_screen),
+        UiAction::ShowAllMachines(on) => {
+            app.more_menu_open = false;
+            app.show_all_machines(on);
+        }
+        // All Machines has these for every machine, not only the one chosen.
+        UiAction::StartMachine(id) => app.start_machine(&id),
+        UiAction::StopMachine(id) => app.stop_machine(&id),
+        UiAction::OpenScreen(id) => app.open_screen(&id),
         UiAction::ActivationToken(token) => app.activation_token = Some(token),
         UiAction::ToggleMoreMenu => app.more_menu_open = !app.more_menu_open,
         UiAction::CloseMoreMenu => app.more_menu_open = false,
@@ -108,14 +118,7 @@ pub fn act(app: &mut App, action: UiAction) {
         UiAction::PaletteMove(by) => app.palette_move(by),
         UiAction::PaletteRunSelected => app.palette_run_selected(),
         UiAction::PaletteRunKey(key) => app.palette_run(&key),
-        UiAction::CloseModal => {
-            new_machine::close(app);
-            app.palette = None;
-            app.settings_open = false;
-            app.question = None;
-            app.more_menu_open = false;
-            dialogs::close(app);
-        }
+        UiAction::CloseModal => close_modal(app),
         UiAction::ConfirmDialog => app.answered(true),
         UiAction::CancelDialog => app.answered(false),
         UiAction::DismissToast => app.toast = None,
@@ -127,12 +130,12 @@ pub fn act(app: &mut App, action: UiAction) {
         UiAction::SetAccent(accent) => app.prefer(|look| look.accent = accent),
         UiAction::SetBackdrop(backdrop) => app.prefer(|look| look.backdrop = backdrop),
         UiAction::ApplyCustomThemePreset(id) => {
-            let colours = if id == "light" {
+            let colors = if id == "light" {
                 CustomThemeColors::light_preset()
             } else {
                 CustomThemeColors::dark_preset()
             };
-            app.prefer(|look| look.custom = colours);
+            app.recolor(|custom| *custom = colors);
         }
         UiAction::ToggleAppAutostart => {
             let wanted = !app.starts_at_login;
@@ -172,10 +175,18 @@ pub fn act(app: &mut App, action: UiAction) {
     }
 }
 
-fn with_current(app: &mut App, then: fn(&mut App, &str)) {
-    if let Some(id) = app.current().map(|entry| entry.machine.id.clone()) {
-        then(app, &id);
+/// Closes the sheet over the page, or Settings when there is none. New Machine closes its topmost part
+/// by itself, and stays while it makes a machine.
+fn close_modal(app: &mut App) {
+    app.more_menu_open = false;
+    if !dialogs::sheet_open(app) {
+        app.leave_settings();
+        return;
     }
+    new_machine::close(app);
+    app.palette = None;
+    app.question = None;
+    dialogs::close(app);
 }
 
 fn open(app: &mut App, what: &str) {
@@ -192,10 +203,10 @@ fn typed(app: &mut App, field: TextFieldId, value: String) {
                 palette.at = 0;
             }
         }
-        TextFieldId::CustomBgColor => app.prefer(|look| look.custom.bg = value),
-        TextFieldId::CustomSurfaceColor => app.prefer(|look| look.custom.surface = value),
-        TextFieldId::CustomTextColor => app.prefer(|look| look.custom.text = value),
-        TextFieldId::CustomAccentColor => app.prefer(|look| look.custom.accent = value),
+        TextFieldId::CustomBgColor => app.recolor(|custom| custom.bg = value),
+        TextFieldId::CustomSurfaceColor => app.recolor(|custom| custom.surface = value),
+        TextFieldId::CustomTextColor => app.recolor(|custom| custom.text = value),
+        TextFieldId::CustomAccentColor => app.recolor(|custom| custom.accent = value),
         TextFieldId::Display(field) => display::typed(app, field, value),
         TextFieldId::Storage(field) => storage::typed(app, field, value),
         TextFieldId::Network(field) => network::typed(app, field, value),
@@ -237,12 +248,6 @@ pub fn took(app: &mut App, message: Message) {
 }
 
 impl App {
-    /// Changes the look, and remembers it.
-    fn prefer(&mut self, change: impl FnOnce(&mut prefs::Look)) {
-        change(&mut self.look);
-        self.remember(prefs::fields(&self.look));
-    }
-
     /// Overview's Show: the account's name and password, read from its file now.
     fn show_sign_in(&mut self) {
         let shown = self.current().map(|entry| entry.machine.id.clone());

@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Command Palette items (`Cmd+K`) mirroring `shared/ui` `PaletteVm` entries.
 
-use guesthouse_ui::{MachineStatus, MachineVm, PaletteEntryVm, PaletteVm};
+use guesthouse_ui::{MachineStatus, MachineVm, PaletteEntryVm, PaletteVm, TabId};
+
+/// The commands that are about the window itself, by the keys `actions::run_palette_command` takes.
+pub const ALL_MACHINES: &str = "cmd:all-machines";
+pub const MACHINE_BAR: &str = "cmd:machine-bar";
 
 /// Context passed into `build_palette` so each item reflects current app/machine state.
 pub struct PaletteInput<'a> {
@@ -10,6 +14,10 @@ pub struct PaletteInput<'a> {
     pub selected: usize,
     pub machines: &'a [MachineVm],
     pub active_machine: Option<&'a MachineVm>,
+    /// The active machine's pages, in the title bar's order.
+    pub tabs: &'a [TabId],
+    /// Whether the machine bar is on: its entry offers the other.
+    pub machine_bar: bool,
 }
 
 /// Builds filtered command palette entries for `AppModel::palette`.
@@ -23,7 +31,7 @@ pub fn build_palette(input: PaletteInput<'_>) -> PaletteVm {
         let name = &m.name;
         let power = match m.status {
             MachineStatus::Paused => Some(("continue", "Continue", "")),
-            MachineStatus::Running => Some(("toggle", "Shut Down", "Cmd+Shift+Q")),
+            MachineStatus::Running => Some(("toggle", "Shut Down", "")),
             _ if m.can_start => Some(("toggle", "Start", "Cmd+Return")),
             _ => None,
         };
@@ -40,35 +48,47 @@ pub fn build_palette(input: PaletteInput<'_>) -> PaletteVm {
             entries.push(entry(
                 &format!("screen:{id}"),
                 "Active Machine",
-                &format!("Open Screen — {name}"),
+                &format!("Open Screen: {name}"),
                 "Standalone Metal viewer",
                 "Cmd+Shift+O",
             ));
         }
     }
-    for (tab_id, label) in [
-        ("Overview", "Overview"),
-        ("Hardware", "Hardware"),
-        ("Display", "Display"),
-        ("Storage", "Storage"),
-        ("Network", "Network"),
-        ("Sharing", "Sharing"),
-        ("Advanced", "Advanced"),
-    ] {
-        entries.push(entry(&format!("tab:{tab_id}"), "Tabs", label, "Switch tab", ""));
-    }
     for m in input.machines {
-        entries.push(entry(&format!("machine:{}", m.key()), "Machines", &m.name, &m.status.label(), ""));
+        let key = format!("machine:{}", m.key());
+        entries.push(entry(&key, "Machines", &m.name, &m.status.label(), ""));
+    }
+    if !input.machines.is_empty() {
+        let about = "Every machine with its picture and state";
+        entries.push(entry(ALL_MACHINES, "Machines", "All Machines", about, ""));
+    }
+    if let Some(m) = input.active_machine {
+        for (nth, tab) in input.tabs.iter().enumerate() {
+            let key = format!("tab:{}", tab.label());
+            // An installation's page stands in place of the tabs, and their keys rest until it is left.
+            let keys = if m.install_view.is_none() { tab_keys(nth) } else { String::new() };
+            entries.push(entry(&key, "Tabs", tab.label(), "Switch tab", &keys));
+        }
     }
     for (id, title, sub, sc) in [
         ("cmd:new", "New Machine…", "Install Windows, Linux, or open disk", "Cmd+N"),
-        ("cmd:settings", "Settings…", "Appearance, QEMU path, Updates", "Cmd+,"),
+        ("cmd:settings", "Settings…", "Appearance, updates, files and tools", "Cmd+,"),
+        (
+            MACHINE_BAR,
+            if input.machine_bar { "Hide Machine Bar" } else { "Show Machine Bar" },
+            "The bar at the bottom of a machine's page",
+            "",
+        ),
         ("cmd:report", "Send Bug Report…", "Create diagnostic report bundle", ""),
         ("cmd:shortcuts", "Keyboard Shortcuts", "View all shortcuts", "Cmd+?"),
         ("cmd:kosm-monitor", "Kosmodrom Monitor", "Show profiling tools in Finder", ""),
         ("cmd:log", "App Log", "Show agent & app events", ""),
         ("cmd:about", "About Guesthouse", "Build and version info", ""),
     ] {
+        // The app's menu leaves the bar's entry out too while there is no machine to have one.
+        if id == MACHINE_BAR && input.machines.is_empty() {
+            continue;
+        }
         entries.push(entry(id, "Commands", title, sub, sc));
     }
 
@@ -83,6 +103,11 @@ pub fn build_palette(input: PaletteInput<'_>) -> PaletteVm {
     let selected = if entries.is_empty() { 0 } else { input.selected.min(entries.len() - 1) };
 
     PaletteVm { open: true, query: input.query.to_string(), selected, entries }
+}
+
+/// The keys that show the machine's page at `nth` in the title bar's order, counted from 0.
+pub fn tab_keys(nth: usize) -> String {
+    format!("Cmd+{}", nth + 1)
 }
 
 fn entry(key: &str, group: &str, title: &str, subtitle: &str, shortcut: &str) -> PaletteEntryVm {

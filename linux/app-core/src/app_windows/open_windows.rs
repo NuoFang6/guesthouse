@@ -1,7 +1,7 @@
-//! What the viewer of a machine has open, for the app's Library to read. The viewer writes a small file
-//! in the machine's run folder whenever the set of programs with windows changes, and removes it when
-//! it ends. The file counts only while a viewer holds the machine's viewer lock, so one that a crashed
-//! viewer left behind says nothing.
+//! What the viewer of a machine has open, by which the start of a program there sees that its window
+//! has come (`headless/open.rs`). The viewer writes a small file in the machine's run folder whenever
+//! the set of programs with windows changes, and removes it when it ends. The file counts only while a
+//! viewer holds the machine's viewer lock, so one that a crashed viewer left behind says nothing.
 
 use super::viewer_lock;
 use crate::context::Context;

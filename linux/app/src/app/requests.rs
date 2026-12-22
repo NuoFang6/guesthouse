@@ -153,6 +153,7 @@ impl App {
         let attention = self.window.attention;
         self.window = super::WindowState { attention, ..Default::default() };
         self.more_menu_open = false;
+        self.drop_unfinished_colors();
         if self.quitting || self.tray.is_none() {
             self.done = true;
             self.tell_main(MainAsk::Quit);
@@ -165,7 +166,7 @@ impl App {
             AppRequest::Window => {}
             AppRequest::Settings(id) => {
                 if self.entry(&id).is_some() {
-                    self.settings_open = false;
+                    self.show_machine();
                     self.palette = None;
                     self.selected = Some(id);
                     self.tab = TabId::Display;

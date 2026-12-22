@@ -1,4 +1,4 @@
-//! The Dialogs area: the GTK app's Preferences rows on the Settings sheet, the main menu, About, the
+//! The Dialogs area: the GTK app's Preferences rows on the Settings page, the main menu, About, the
 //! log, the keyboard shortcuts and their keys, and Send Report from its choices to a saved or sent file.
 
 use super::{act, app_with, machines, run_jobs};
@@ -22,14 +22,15 @@ fn report_of(model: &guesthouse_ui::AppModel) -> ReportSheetVm {
 }
 
 #[test]
-fn the_settings_sheet_has_the_gtk_preferences_rows_and_they_are_remembered() {
+fn the_settings_page_has_the_gtk_preferences_rows_and_they_are_remembered() {
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));
     let model = act(&mut app, UiAction::OpenSettings);
     let prefs = model.areas.dialogs.preferences.clone().expect("the rows");
     assert!(!prefs.tray && prefs.notifications && prefs.shortcuts_to_guest, "the GTK app's defaults");
-    assert!(model.host.mcp_settings_note.contains("Devices page"), "Linux has no Sharing tab");
-    assert!(!model.host.mcp_settings_note.contains("Sharing"));
+    // The note names the page that says which machines the tools may use.
+    assert!(model.host.mcp_settings_note.contains("Sharing"));
+    assert!(model.tabs().contains(&TabId::Sharing));
     act(&mut app, dialogs(DialogsAction::ToggleNotifications));
     let model = act(&mut app, dialogs(DialogsAction::ToggleShortcutsToGuest));
     let prefs = model.areas.dialogs.preferences.unwrap();
@@ -86,13 +87,20 @@ fn the_keys_do_what_the_gtk_window_s_do_and_nothing_over_a_sheet() {
     let model = act(&mut app, dialogs(DialogsAction::Key(Key::MachineSettings)));
     assert_eq!(model.shown_tab(), TabId::Display);
     app.tab = TabId::Overview;
-    act(&mut app, UiAction::OpenSettings);
+    act(&mut app, dialogs(DialogsAction::OpenAbout));
     act(&mut app, dialogs(DialogsAction::Key(Key::MachineSettings)));
     act(&mut app, dialogs(DialogsAction::Key(Key::NewMachine)));
     act(&mut app, dialogs(DialogsAction::Key(Key::Shortcuts)));
     assert_eq!(app.tab, TabId::Overview);
-    assert!(app.question.is_none() && app.areas.dialogs.open.is_none());
+    assert!(app.areas.new_machine.dialog.is_none());
+    assert!(matches!(app.areas.dialogs.open, Some(Open::About)));
     act(&mut app, UiAction::CloseModal);
+    // Settings is a page: the keys work there, and Ctrl+comma leaves it for the machine's.
+    act(&mut app, UiAction::OpenSettings);
+    let model = act(&mut app, dialogs(DialogsAction::Key(Key::MachineSettings)));
+    assert!(!model.settings.open);
+    assert_eq!(model.shown_tab(), TabId::Display);
+    app.tab = TabId::Overview;
     let by_key = act(&mut app, dialogs(DialogsAction::Key(Key::NewMachine)));
     let mut clicked = app_with(&scratch, machines(&scratch));
     let by_click = act(&mut clicked, UiAction::OpenNewMachine);

@@ -2,357 +2,102 @@
 //! disc or image, the machine's sizes and where its disk goes, its card, the account, remote access,
 //! lean Windows and the recipe.
 
-use super::{bar, button, buttons, dim, group, heading, on_monitor_button, sheet};
-use crate::areas::PageCx;
-use crate::areas::display_view::rows::{Explain, RowText, row};
-use crate::areas::new_machine::{
-    AccountVm, ChoiceVm, DetailsVm, NewMachineAction, NewMachineDialogVm, NewMachineField, NumberVm,
+use super::parts::{
+    BAR, FIELD, Number, SHEET, field_row, foot_with, lead, number_row, progress, side_by_side, small,
+    switch_row, waiting,
 };
-use crate::components::{BtnKind, setting_row, stepper, toggle_switch};
+use super::{act, answer, button, with_monitor};
+use crate::areas::PageCx;
+use crate::areas::new_machine::{
+    AccessVm, AccountVm, ChoiceVm, DetailsVm, NewMachineAction, NewMachineDialogVm, NewMachineField,
+    NumberVm, RecipesVm, Secret, SourceRowVm, WindowsIsoVm,
+};
+use crate::areas::rows::{Explain, RowText, row};
+use crate::components::{
+    BtnKind, Section, clickable_btn, large_btn, section, setting_block, setting_row, toggle_switch,
+};
+use crate::sheet::{scroll, sheet};
 use crate::text_input::TextFieldId;
-use gpui::{Div, IntoElement, ParentElement, Styled, div, px};
+use gpui::{AnyElement, App, ClickEvent, Div, IntoElement, ParentElement, Stateful, Styled, Window, div, px};
 
 const DISK_STEP: i32 = 16;
-const FIELD_WIDTH: f32 = 260.0;
-
-pub(super) fn page(dialog: &NewMachineDialogVm, details: &DetailsVm, cx: &PageCx) -> Div {
-    let mut body = div().w_full().flex().flex_col().gap(px(18.0));
-    let choices: Vec<Div> = [
-        ("System", "nm-system", &details.system, NewMachineAction::ChooseSystem as fn(usize) -> _),
-        ("Desktop", "nm-desktop", &details.desktop, NewMachineAction::ChooseDesktop),
-    ]
-    .into_iter()
-    .filter_map(|(title, id, choice, action)| {
-        choice.as_ref().map(|choice| choice_row(title, id, choice, !dialog.creating, action, cx))
-    })
-    .collect();
-    if !choices.is_empty() {
-        body = body.child(group(None, "", choices, cx));
-    }
-    if let Some(rows) = source_rows(details, cx) {
-        body = body.child(group(None, "", rows, cx));
-    }
-    body =
-        body.child(hardware(details, dialog.can_create, cx).opacity(if details.ready { 1.0 } else { 0.5 }));
-    if let Some(account) = &details.account {
-        let rows = vec![
-            field_row("User name", NewMachineField::User, &account.user, &account.user_problem, cx),
-            password_row(account, cx),
-        ];
-        body = body.child(group(Some("Account"), &account.note, rows, cx));
-    }
-    if let Some(access) = &details.access {
-        let rows = vec![
-            switch_row(
-                "Remote Desktop",
-                &access.remote_desktop_note,
-                access.remote_desktop,
-                true,
-                NewMachineAction::ToggleRemoteDesktop,
-                cx,
-            ),
-            switch_row("SSH", &access.ssh_note, access.ssh, access.can_ssh, NewMachineAction::ToggleSsh, cx),
-        ];
-        body = body.child(group(Some("Remote Access"), &access.note, rows, cx));
-    }
-    if let Some((on, line)) = &details.lean {
-        let row = switch_with_show(
-            "Lean Windows",
-            line,
-            *on,
-            NewMachineAction::ToggleLean,
-            NewMachineAction::ShowLean,
-            cx,
-        );
-        body = body.child(group(None, "", vec![row], cx));
-    }
-    if let Some((on, line)) = &details.skip_scanning {
-        let row = switch_with_show(
-            "Leave Folders Out of Virus Scanning",
-            line,
-            *on,
-            NewMachineAction::ToggleSkipScanning,
-            NewMachineAction::ShowSkipScanning,
-            cx,
-        );
-        body = body.child(group(None, "", vec![row], cx));
-    }
-    if let Some(recipes) = &details.recipes {
-        let chips = cx.choices("nm-recipe", &recipes.labels, recipes.chosen, true, |n| {
-            super::act(NewMachineAction::ChooseRecipe(n))
-        });
-        let show = button(
-            cx,
-            "nm-recipe-show",
-            "Show",
-            BtnKind::Secondary,
-            recipes.can_show,
-            NewMachineAction::ShowRecipe,
-        );
-        let row = div()
-            .w_full()
-            .py(px(8.0))
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_size(px(13.0)).text_color(cx.p.text).child("Set up for"))
-                    .child(show),
-            )
-            .child(chips)
-            .children((!recipes.subtitle.is_empty()).then(|| dim(&recipes.subtitle, cx)));
-        body = body.child(group(None, &recipes.note, vec![row], cx));
-    }
-    let cancel =
-        button(cx, "nm-cancel", "Cancel", BtnKind::Secondary, !dialog.creating, NewMachineAction::Cancel);
-    let back = button(cx, "nm-back", "‹ Back", BtnKind::Ghost, !dialog.creating, NewMachineAction::Back);
-    let label = if dialog.creating { "Creating…" } else { "Create" };
-    let create = on_monitor_button(
-        cx,
-        "nm-create",
-        label,
-        BtnKind::Primary,
-        dialog.can_create,
-        NewMachineAction::Create,
-    );
-    let mut under = div().w_full().flex().flex_col().gap(px(8.0));
-    if let Some(note) = &dialog.note {
-        under = under.child(dim(note, cx));
-    }
-    under = under.child(bar([cancel, create]));
-    // Back at the top left, where GTK's header bar has its arrow.
-    let top = div()
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .gap(px(4.0))
-        .child(div().flex().ml(px(-8.0)).child(back))
-        .child(heading(None, &details.verdict_title, &details.verdict_text, cx));
-    sheet("nm-details", top, body, under, cx)
-}
-
-/// The disc's row, or Android's image and Play services.
-fn source_rows(details: &DetailsVm, cx: &PageCx) -> Option<Vec<Div>> {
-    let mut rows = Vec::new();
-    if let (Some(disc), Some(windows)) = (&details.disc, &details.windows_iso) {
-        rows.push(windows_iso(disc, windows, cx));
-    } else if let Some(disc) = &details.disc {
-        let mut items = Vec::new();
-        if disc.can_download {
-            items.push(button(
-                cx,
-                "nm-disc-download",
-                "Download",
-                BtnKind::Secondary,
-                disc.can_choose,
-                NewMachineAction::DownloadDisc,
-            ));
-        }
-        items.push(button(
-            cx,
-            "nm-disc-choose",
-            "Choose",
-            BtnKind::Secondary,
-            disc.can_choose,
-            NewMachineAction::ChooseDisc,
-        ));
-        rows.push(setting_row("Disc", &disc.subtitle, buttons(items), cx.p));
-    }
-    if let Some(image) = &details.image {
-        let items = [
-            button(
-                cx,
-                "nm-image-download",
-                "Download",
-                BtnKind::Secondary,
-                image.can_choose,
-                NewMachineAction::DownloadImage,
-            ),
-            button(
-                cx,
-                "nm-image-choose",
-                "Choose",
-                BtnKind::Secondary,
-                image.can_choose,
-                NewMachineAction::ChooseImage,
-            ),
-        ];
-        rows.push(setting_row("Image", &image.subtitle, buttons(items), cx.p));
-    }
-    if let Some(play) = details.play {
-        // With GTK's info button, which says what microG does and doesn't.
-        let switch = toggle_switch(
-            "nm-switch-play",
-            play,
-            true,
-            cx.p,
-            cx.on(super::act(NewMachineAction::TogglePlay)),
-        );
-        let open = details.play_open.then_some("nm-play");
-        let explain = Explain { open, action: &|_| super::act(NewMachineAction::ExplainPlay) };
-        let text = RowText {
-            id: "nm-play",
-            title: "Play Services",
-            subtitle: "Through microG, open source",
-            info: &details.play_note,
-        };
-        rows.push(row(cx, text, &explain, Some(switch.into_any_element()), None));
-    }
-    (!rows.is_empty()).then_some(rows)
-}
-
-fn windows_iso(
-    disc: &super::super::new_machine::SourceRowVm,
-    windows: &super::super::new_machine::WindowsIsoVm,
-    cx: &PageCx,
-) -> Div {
-    use crate::areas::new_machine::Secret;
-    use crate::components::clickable_btn;
-    let get = button(
-        cx,
-        "nm-disc-download",
-        "Get Windows 11 from Microsoft",
-        BtnKind::Secondary,
-        disc.can_choose,
-        NewMachineAction::DownloadDisc,
-    );
-    let choose = button(
-        cx,
-        "nm-disc-choose",
-        "Choose an ISO",
-        BtnKind::Secondary,
-        disc.can_choose,
-        NewMachineAction::ChooseDisc,
-    );
-    let mut row = div()
-        .w_full()
-        .py(px(8.0))
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .child(buttons([get, choose]))
-        .child(dim(&disc.subtitle, cx));
-    if let Some(fraction) = windows.progress {
-        row =
-            row.child(div().w_full().h(px(6.0)).rounded_full().bg(cx.p.surface1).child(
-                div().h_full().rounded_full().bg(cx.p.accent).w(gpui::relative(fraction.clamp(0., 1.))),
-            ));
-    }
-    if windows.paste {
-        let emit = (cx.emit)();
-        let paste = clickable_btn(
-            "nm-windows-paste",
-            "Paste Link and Download",
-            BtnKind::Primary,
-            disc.can_choose,
-            cx.p,
-            move |_, window, app| {
-                let text = app.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
-                emit(super::act(NewMachineAction::PasteWindowsLink(Secret(text))), window, app);
-            },
-        );
-        row = row.child(div().flex().child(paste));
-    }
-    if windows.confirm {
-        row = row.child(div().flex().child(button(
-            cx,
-            "nm-windows-own",
-            "Use My Own ISO",
-            BtnKind::Secondary,
-            disc.can_choose,
-            NewMachineAction::TrustWindowsIso,
-        )));
-    }
-    row
-}
-
-/// The name, the sizes, where the disk goes, the card and its driver.
+/// A password's Show and Hide have one width, so that the field stays put as one turns to the other.
+const SHOW: f32 = 58.0;
 /// GTK's draft settings were applied once the machine was made, before its first start; here the
 /// machine is made, not started, and its own settings are what the row opens.
 const ALL_SETTINGS: &str = "Display, network, sharing and more. Open makes the machine without starting it.";
 
-fn hardware(details: &DetailsVm, can_create: bool, cx: &PageCx) -> Div {
-    let ready = details.ready;
-    let mut rows = vec![
-        field_row("Name", NewMachineField::Name, &details.name, &None, cx),
-        number_row("Cores", "nm-cores", &details.cores, ready, 1, NewMachineAction::Cores, cx),
-        number_row("RAM in GiB", "nm-ram", &details.ram, ready, 1, NewMachineAction::Ram, cx),
-        number_row("Disk in GiB", "nm-disk", &details.disk, ready, DISK_STEP, NewMachineAction::Disk, cx),
-    ];
-    let mut place = Vec::new();
-    if details.can_keep_place {
-        place.push(button(
-            cx,
-            "nm-place-keep",
-            "With the Machine",
-            BtnKind::Ghost,
-            ready,
-            NewMachineAction::KeepPlace,
-        ));
-    }
-    place.push(button(
-        cx,
-        "nm-place-choose",
-        "Choose",
-        BtnKind::Secondary,
-        ready,
-        NewMachineAction::ChoosePlace,
-    ));
-    rows.push(setting_row("Disk Location", &details.place, buttons(place), cx.p));
-    if details.show_all_settings {
-        let open = on_monitor_button(
-            cx,
-            "nm-all-settings",
-            "Open",
-            BtnKind::Secondary,
-            can_create,
-            NewMachineAction::AllSettings,
-        );
-        rows.push(setting_row("All Settings", ALL_SETTINGS, buttons(vec![open]), cx.p));
-    }
-    if let Some((labels, chosen, note)) = &details.cards {
-        let chips =
-            cx.choices("nm-card", labels, *chosen, ready, |n| super::act(NewMachineAction::ChooseCard(n)));
-        rows.push(
-            div()
-                .w_full()
-                .py(px(8.0))
-                .border_t_1()
-                .border_color(cx.p.border)
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(div().text_size(px(13.0)).text_color(cx.p.text).child("Card"))
-                .child(dim(note, cx))
-                .child(chips),
-        );
-    }
-    if let Some(driver) = &details.driver {
-        let right =
-            match driver.progress {
-                Some(share) => div().w(px(140.0)).h(px(6.0)).rounded_full().bg(cx.p.surface1).child(
-                    div().h_full().rounded_full().bg(cx.p.accent).w(px(140.0 * share.clamp(0.0, 1.0))),
-                ),
-                None => button(
-                    cx,
-                    "nm-driver-choose",
-                    "Choose",
-                    BtnKind::Secondary,
-                    driver.can_choose,
-                    NewMachineAction::ChooseDriver,
-                ),
-            };
-        let subtitle = format!("{} {}", driver.subtitle, driver.more);
-        rows.push(setting_row(&driver.title, subtitle.trim(), right.into_any_element(), cx.p));
-    }
-    group(None, "", rows, cx)
+pub(super) fn page(dialog: &NewMachineDialogVm, details: &DetailsVm, cx: &PageCx) -> Stateful<Div> {
+    let about = &details.verdict_text;
+    let body = scroll("nm-details-scroll")
+        .children((!about.is_empty()).then(|| lead(about, cx)))
+        .child(made_from(details, !dialog.creating, cx))
+        .child(waiting(details.ready, hardware(details, cx)))
+        .children(details.account.as_ref().map(|account| account_section(account, cx)))
+        .children(details.access.as_ref().map(|access| access_section(access, cx)))
+        .children(windows_section(details, cx))
+        .children(details.recipes.as_ref().map(|recipes| recipe_section(recipes, cx)))
+        .children(details.show_all_settings.then(|| {
+            let click = with_monitor(cx, NewMachineAction::AllSettings);
+            let open =
+                clickable_btn("nm-all-settings", "Open", BtnKind::Secondary, dialog.can_create, cx.p, click);
+            section("", cx.p).child(setting_row("All Settings", ALL_SETTINGS, open.into_any_element(), cx.p))
+        }));
+    sheet("nm-details", &details.verdict_title, SHEET, cx).child(body).child(buttons(dialog, cx))
 }
 
-/// A titled row of chips with a line about the chosen one under them.
+/// Back at the left, Cancel and Create at the right, and why Create waits.
+fn buttons(dialog: &NewMachineDialogVm, cx: &PageCx) -> Div {
+    let idle = !dialog.creating;
+    let back = answer(cx, "nm-back", "Back", BtnKind::Secondary, idle, NewMachineAction::Back);
+    let cancel = answer(cx, "nm-cancel", "Cancel", BtnKind::Secondary, idle, NewMachineAction::Cancel);
+    let create = large_btn(
+        "nm-create",
+        if idle { "Create" } else { "Creating…" },
+        BtnKind::Primary,
+        dialog.can_create,
+        cx.p,
+        with_monitor(cx, NewMachineAction::Create),
+    );
+    let note = dialog.note.as_deref().map(|note| (note, cx.p.muted));
+    foot_with(note, Some(back), [cancel, create.into_any_element()])
+}
+
+/// What it is installed from, and its name.
+fn made_from(details: &DetailsVm, can_choose: bool, cx: &PageCx) -> Section {
+    let system = details.system.as_ref().map(|choice| {
+        choice_row("System", "nm-system", choice, can_choose, NewMachineAction::ChooseSystem, cx)
+    });
+    let desktop = details.desktop.as_ref().map(|choice| {
+        choice_row("Desktop", "nm-desktop", choice, can_choose, NewMachineAction::ChooseDesktop, cx)
+    });
+    let disc = match (&details.disc, &details.windows_iso) {
+        (Some(disc), Some(windows)) => Some(windows_iso(disc, windows, cx)),
+        (Some(disc), None) => Some(source_row(
+            "Disc",
+            "nm-disc",
+            disc,
+            disc.can_download.then_some(NewMachineAction::DownloadDisc),
+            NewMachineAction::ChooseDisc,
+            cx,
+        )),
+        (None, _) => None,
+    };
+    let image = details.image.as_ref().map(|image| {
+        let download = Some(NewMachineAction::DownloadImage);
+        source_row("Image", "nm-image", image, download, NewMachineAction::ChooseImage, cx)
+    });
+    let name = field_row("Name", "", None, field(NewMachineField::Name, &details.name, cx), cx);
+    section("", cx.p)
+        .children(system)
+        .children(desktop)
+        .children(disc)
+        .children(image)
+        .children(details.play.map(|on| play_row(on, details, cx)))
+        .child(name)
+}
+
+/// A few choices, and a line about the chosen one.
 fn choice_row(
     title: &str,
     id: &str,
@@ -361,90 +106,221 @@ fn choice_row(
     action: fn(usize) -> NewMachineAction,
     cx: &PageCx,
 ) -> Div {
-    let chips = cx.choices(id, &choice.labels, choice.chosen, enabled, move |n| super::act(action(n)));
-    div()
-        .w_full()
-        .py(px(8.0))
-        .border_t_1()
-        .border_color(cx.p.border)
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .child(div().text_size(px(13.0)).text_color(cx.p.text).child(title.to_string()))
-        .child(chips)
-        .children((!choice.subtitle.is_empty()).then(|| dim(&choice.subtitle, cx)))
+    let choices = cx.choices(id, &choice.labels, choice.chosen, enabled, move |n| act(action(n)));
+    setting_block(title, &choice.subtitle, div().flex().child(choices).into_any_element(), cx.p)
 }
 
-fn number_row(
+/// The disc or the image: what is chosen, and the ways to get one.
+fn source_row(
     title: &str,
     id: &str,
-    number: &NumberVm,
-    ready: bool,
-    step: i32,
-    action: fn(i32) -> NewMachineAction,
+    source: &SourceRowVm,
+    download: Option<NewMachineAction>,
+    choose: NewMachineAction,
     cx: &PageCx,
 ) -> Div {
-    let control = stepper(
-        id,
-        &number.value.to_string(),
-        ready && number.can_less,
-        ready && number.can_more,
-        cx.p,
-        cx.on(super::act(action(-step))),
-        cx.on(super::act(action(step))),
-    );
-    setting_row(title, &number.subtitle, control.into_any_element(), cx.p)
+    let get = download
+        .map(|action| small(format!("{id}-download"), "Download", source.can_choose, act(action), cx));
+    let choose = small(format!("{id}-choose"), "Choose", source.can_choose, act(choose), cx);
+    let end = side_by_side(get.into_iter().chain([choose]).map(IntoElement::into_any_element));
+    setting_row(title, &source.subtitle, end, cx.p)
 }
 
-/// A labelled field in a row; a problem with what is in it shows under it, in red.
-fn field_row(title: &str, field: NewMachineField, value: &str, problem: &Option<String>, cx: &PageCx) -> Div {
-    let id = match field {
+/// Windows on a Mac: the ways to its installer, and how far it is checked.
+fn windows_iso(disc: &SourceRowVm, windows: &WindowsIsoVm, cx: &PageCx) -> Div {
+    let can = disc.can_choose;
+    let ask = |id, label, action| button(cx, id, label, BtnKind::Secondary, can, action);
+    let mut ways = Vec::new();
+    // Once Microsoft's page is open, its link is what is waited for, so pasting it comes first.
+    if windows.paste {
+        let emit = (cx.emit)();
+        let paste = move |_: &ClickEvent, window: &mut Window, app: &mut App| {
+            let text = app.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
+            emit(act(NewMachineAction::PasteWindowsLink(Secret(text))), window, app);
+        };
+        let label = "Paste Link and Download";
+        ways.push(
+            clickable_btn("nm-windows-paste", label, BtnKind::Primary, can, cx.p, paste).into_any_element(),
+        );
+    }
+    ways.push(ask("nm-disc-download", "Get Windows 11 from Microsoft", NewMachineAction::DownloadDisc));
+    ways.push(ask("nm-disc-choose", "Choose an ISO", NewMachineAction::ChooseDisc));
+    if windows.confirm {
+        ways.push(ask("nm-windows-own", "Use My Own ISO", NewMachineAction::TrustWindowsIso));
+    }
+    let below = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .children(windows.progress.map(|share| progress(share, cx.p)))
+        .child(side_by_side(ways));
+    setting_block("Windows Installer", &disc.subtitle, below.into_any_element(), cx.p)
+}
+
+/// Play services, with what microG does and doesn't behind the row's info button.
+fn play_row(on: bool, details: &DetailsVm, cx: &PageCx) -> Div {
+    let switch = toggle_switch("nm-switch-play", on, true, cx.p, cx.on(act(NewMachineAction::TogglePlay)));
+    let open = details.play_open.then_some("nm-play");
+    let explain = Explain { open, action: &|_| act(NewMachineAction::ExplainPlay) };
+    let text = RowText {
+        id: "nm-play",
+        title: "Play Services",
+        subtitle: "Through microG, open source",
+        info: &details.play_note,
+    };
+    row(cx, text, &explain, Some(switch.into_any_element()), None)
+}
+
+/// The sizes, where the disk goes, the card and its driver.
+fn hardware(details: &DetailsVm, cx: &PageCx) -> Section {
+    let ready = details.ready;
+    let number =
+        |title, id, number: &NumberVm, unit: &str, step: i32, action: fn(i32) -> NewMachineAction| {
+            let value = Number {
+                id,
+                title,
+                about: &number.subtitle,
+                value: format!("{}{unit}", number.value),
+                can_less: ready && number.can_less,
+                can_more: ready && number.can_more,
+                less: act(action(-step)),
+                more: act(action(step)),
+            };
+            number_row(value, cx)
+        };
+    let keep = details.can_keep_place.then(|| {
+        let action = NewMachineAction::KeepPlace;
+        button(cx, "nm-place-keep", "With the Machine", BtnKind::Secondary, ready, action)
+    });
+    let choose = act(NewMachineAction::ChoosePlace);
+    let choose = small("nm-place-choose", "Choose", ready, choose, cx).into_any_element();
+    let place = side_by_side(keep.into_iter().chain([choose]));
+    let card = details.cards.as_ref().map(|(labels, chosen, note)| {
+        let cards = cx.choices("nm-card", labels, *chosen, ready, |n| act(NewMachineAction::ChooseCard(n)));
+        setting_block("Graphics Card", note, div().flex().child(cards).into_any_element(), cx.p)
+    });
+    section("Hardware", cx.p)
+        .child(number("Cores", "nm-cores", &details.cores, "", 1, NewMachineAction::Cores))
+        .child(number("Memory", "nm-ram", &details.ram, " GiB", 1, NewMachineAction::Ram))
+        .child(number("Disk", "nm-disk", &details.disk, " GiB", DISK_STEP, NewMachineAction::Disk))
+        .child(setting_row("Disk Location", &details.place, place, cx.p))
+        .children(card)
+        .children(driver_row(details, cx))
+}
+
+/// AMD's or Intel's driver, taken out of the maker's installer.
+fn driver_row(details: &DetailsVm, cx: &PageCx) -> Option<Div> {
+    let driver = details.driver.as_ref()?;
+    let end = match driver.progress {
+        Some(share) => div().w(px(BAR)).child(progress(share, cx.p)).into_any_element(),
+        None => {
+            let choose = act(NewMachineAction::ChooseDriver);
+            small("nm-driver-choose", "Choose", driver.can_choose, choose, cx).into_any_element()
+        }
+    };
+    // Two texts, neither of which knows how the other ends, so each has a line of its own.
+    let about = format!("{}\n{}", driver.subtitle, driver.more);
+    Some(setting_row(&driver.title, about.trim(), end, cx.p))
+}
+
+fn field(which: NewMachineField, value: &str, cx: &PageCx) -> AnyElement {
+    let id = match which {
         NewMachineField::Name => "nm-name",
         NewMachineField::User => "nm-user",
         NewMachineField::Password => "nm-password",
     };
-    let input = div().w(px(FIELD_WIDTH)).child(cx.text_field(id, TextFieldId::NewMachine(field), value, ""));
-    let subtitle = problem.clone().unwrap_or_default();
-    let row = setting_row(title, &subtitle, input.into_any_element(), cx.p);
-    if problem.is_some() { row.text_color(cx.p.red) } else { row }
+    cx.text_field(id, TextFieldId::NewMachine(which), value, "").into_any_element()
 }
 
-fn switch_row(
-    title: &str,
-    line: &str,
-    on: bool,
-    enabled: bool,
-    action: NewMachineAction,
-    cx: &PageCx,
-) -> Div {
-    let id = format!("nm-switch-{title}");
-    let switch = toggle_switch(id, on, enabled, cx.p, cx.on(super::act(action)));
-    setting_row(title, line, switch.into_any_element(), cx.p)
-}
-
-fn switch_with_show(
-    title: &str,
-    line: &str,
-    on: bool,
-    toggle: NewMachineAction,
-    show: NewMachineAction,
-    cx: &PageCx,
-) -> Div {
-    let switch = toggle_switch(format!("nm-switch-{title}"), on, true, cx.p, cx.on(super::act(toggle)));
-    let show = button(cx, format!("nm-show-{title}"), "Show", BtnKind::Secondary, true, show);
-    setting_row(title, line, buttons([show, div().child(switch)]), cx.p)
-}
-
-/// The password as GTK's password row has it: dots, and Show or Hide beside them.
-fn password_row(account: &AccountVm, cx: &PageCx) -> Div {
-    let field = TextFieldId::NewMachine(NewMachineField::Password);
-    let input =
-        div().w(px(FIELD_WIDTH - 70.0)).child(cx.text_field("nm-password", field, &account.password.0, ""));
+fn account_section(account: &AccountVm, cx: &PageCx) -> Section {
+    // The password shows dots, and Show or Hide beside them.
     let label = if account.revealed { "Hide" } else { "Show" };
-    let show = button(cx, "nm-password-show", label, BtnKind::Ghost, true, NewMachineAction::TogglePassword);
-    // A fixed width, so the field stays put as Show turns to Hide.
-    let right = div().flex().items_center().gap(px(6.0)).child(input).child(div().w(px(56.0)).child(show));
-    let subtitle = account.password_problem.clone().unwrap_or_default();
-    let row = setting_row("Password", &subtitle, right.into_any_element(), cx.p);
-    if account.password_problem.is_some() { row.text_color(cx.p.red) } else { row }
+    let show = small("nm-password-show", label, true, act(NewMachineAction::TogglePassword), cx);
+    let password = div()
+        .w(px(FIELD))
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .child(div().flex_1().min_w_0().child(field(NewMachineField::Password, &account.password.0, cx)))
+        .child(show.w(px(SHOW)));
+    let user = field(NewMachineField::User, &account.user, cx);
+    section("Account", cx.p)
+        .note(&account.note)
+        .child(field_row("User Name", "", account.user_problem.as_deref(), user, cx))
+        .child(field_row(
+            "Password",
+            "",
+            account.password_problem.as_deref(),
+            password.into_any_element(),
+            cx,
+        ))
+}
+
+fn access_section(access: &AccessVm, cx: &PageCx) -> Section {
+    section("Remote Access", cx.p)
+        .note(&access.note)
+        .child(switch_row(
+            "nm-switch-Remote Desktop",
+            ("Remote Desktop", &access.remote_desktop_note),
+            (access.remote_desktop, true),
+            act(NewMachineAction::ToggleRemoteDesktop),
+            None,
+            cx,
+        ))
+        .child(switch_row(
+            "nm-switch-SSH",
+            ("SSH", &access.ssh_note),
+            (access.ssh, access.can_ssh),
+            act(NewMachineAction::ToggleSsh),
+            None,
+            cx,
+        ))
+}
+
+/// What only Windows has: lean, and folders its virus scanning leaves out. Show says all of each.
+fn windows_section(details: &DetailsVm, cx: &PageCx) -> Option<Section> {
+    let show = |id, action| Some(small(id, "Show", true, act(action), cx).into_any_element());
+    let lean = details.lean.as_ref().map(|(on, about)| {
+        let title = "Lean Windows";
+        let show = show("nm-show-Lean Windows", NewMachineAction::ShowLean);
+        let toggle = act(NewMachineAction::ToggleLean);
+        switch_row("nm-switch-Lean Windows", (title, about), (*on, true), toggle, show, cx)
+    });
+    let scanning = details.skip_scanning.as_ref().map(|(on, about)| {
+        let title = "Leave Folders Out of Virus Scanning";
+        let show = show("nm-show-Leave Folders Out of Virus Scanning", NewMachineAction::ShowSkipScanning);
+        let toggle = act(NewMachineAction::ToggleSkipScanning);
+        switch_row(
+            "nm-switch-Leave Folders Out of Virus Scanning",
+            (title, about),
+            (*on, true),
+            toggle,
+            show,
+            cx,
+        )
+    });
+    (lean.is_some() || scanning.is_some()).then(|| section("Windows", cx.p).children(lean).children(scanning))
+}
+
+fn recipe_section(recipes: &RecipesVm, cx: &PageCx) -> Section {
+    let choices = cx.choices("nm-recipe", &recipes.labels, recipes.chosen, true, |n| {
+        act(NewMachineAction::ChooseRecipe(n))
+    });
+    let show = act(NewMachineAction::ShowRecipe);
+    let show = small("nm-recipe-show", "Show", recipes.can_show, show, cx);
+    let line = div()
+        .w_full()
+        .flex()
+        .items_start()
+        .justify_between()
+        .gap(px(12.0))
+        .child(div().flex_1().min_w_0().flex().child(choices))
+        .child(show);
+    section("Recipe", cx.p).note(&recipes.note).child(setting_block(
+        "Set Up For",
+        &recipes.subtitle,
+        line.into_any_element(),
+        cx.p,
+    ))
 }

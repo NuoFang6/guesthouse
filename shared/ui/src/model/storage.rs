@@ -25,6 +25,7 @@ pub struct StorageVm {
     pub saving: bool,
     pub shares: Vec<SharedFolderVm>,
     pub shares_problem: Option<String>,
+    /// The newest first, as Overview names the first.
     pub snapshots: Vec<SnapshotVm>,
     pub snapshot_name_input: String,
     pub snapshot_busy: bool,

@@ -21,6 +21,8 @@ const WINDOW_MAXIMIZED: &str = "maximized";
 /// The GTK app's switches, which mean the same here.
 pub const TRAY: &str = "tray";
 pub const NOTIFICATIONS: &str = "notifications";
+/// Whether the machine bar is on each machine's page.
+const MACHINE_BAR: &str = "machine_bar";
 
 /// How the window looks.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -37,8 +39,10 @@ fn parsed<T: serde::de::DeserializeOwned>(prefs: &Fields, key: &str) -> Option<T
 
 /// The look the preferences ask for. Before the shared window had saved one, the GTK app's scheme
 /// says light or dark; its accent ("desktop") and its looks (KDE, Tide, glass) have no match and are
-/// left at the shared window's own.
+/// left at the shared window's own. So is a custom color that is none: an earlier app saved each one
+/// as it was typed.
 pub fn look(prefs: &Fields) -> Look {
+    let custom: CustomThemeColors = parsed(prefs, CUSTOM_THEME).unwrap_or_default();
     let theme = parsed(prefs, THEME).unwrap_or(match prefs.get(SCHEME).and_then(Value::as_str) {
         Some("light") => ThemeFlavor::Light,
         Some("dark") => ThemeFlavor::Dark,
@@ -48,7 +52,7 @@ pub fn look(prefs: &Fields) -> Look {
         theme,
         accent: parsed(prefs, THEME_ACCENT).unwrap_or_default(),
         backdrop: parsed(prefs, BACKDROP).unwrap_or_default(),
-        custom: parsed(prefs, CUSTOM_THEME).unwrap_or_default(),
+        custom: custom.or_last(&CustomThemeColors::default()),
     }
 }
 
@@ -92,6 +96,16 @@ pub fn wants_tray(prefs: &Fields) -> bool {
 /// Whether notifications are sent. On unless turned off, as in the GTK app.
 pub fn wants_notifications(prefs: &Fields) -> bool {
     prefs.get(NOTIFICATIONS) != Some(&Value::Bool(false))
+}
+
+/// Whether the machine bar shows. On unless turned off, so also in a file from before there was one.
+pub fn wants_machine_bar(prefs: &Fields) -> bool {
+    prefs.get(MACHINE_BAR) != Some(&Value::Bool(false))
+}
+
+/// The field that saves whether the machine bar shows.
+pub fn machine_bar_fields(on: bool) -> Fields {
+    Fields::from_iter([(MACHINE_BAR.to_owned(), Value::Bool(on))])
 }
 
 /// The main window's remembered size and maximized state, if valid numbers were saved.
@@ -157,11 +171,29 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_color_that_is_none_is_the_themes_own() {
+        let halfway = json!({ "custom_theme": { "bg": "#12", "text": "#ffffff", "accent": "" } });
+        let own = CustomThemeColors::default();
+        assert_eq!(look(&prefs(halfway)).custom, CustomThemeColors { text: "#ffffff".into(), ..own });
+    }
+
+    #[test]
     fn the_tray_is_off_and_notifications_on_unless_said() {
         assert!(!wants_tray(&Fields::new()));
         assert!(wants_tray(&prefs(json!({ "tray": true }))));
         assert!(wants_notifications(&Fields::new()));
         assert!(!wants_notifications(&prefs(json!({ "notifications": false }))));
+    }
+
+    #[test]
+    fn the_machine_bar_is_on_unless_turned_off() {
+        assert!(wants_machine_bar(&Fields::new()), "a file from before there was a bar");
+        assert!(!wants_machine_bar(&machine_bar_fields(false)));
+        assert!(wants_machine_bar(&machine_bar_fields(true)));
+        // What isn't a yes or a no says nothing.
+        assert!(wants_machine_bar(&prefs(json!({ "machine_bar": "no" }))));
+        // A sidebar that was hidden is no answer about the bar.
+        assert!(wants_machine_bar(&prefs(json!({ "sidebar": false, "sidebar_collapsed": true }))));
     }
 
     #[test]

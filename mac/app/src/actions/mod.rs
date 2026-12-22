@@ -6,6 +6,7 @@ pub mod devices;
 pub mod dialogs;
 pub mod display;
 pub mod library;
+pub mod look;
 pub mod network;
 pub mod new_machine;
 pub mod start;
@@ -18,7 +19,10 @@ use guesthouse_ui::areas::devices::DevicesAction;
 use guesthouse_ui::{TabId, TextFieldId, UiAction};
 
 use crate::app::App;
-use crate::shell::prefs::{AppSurface, AppThemeMode};
+use crate::app::palette::{ALL_MACHINES, MACHINE_BAR};
+
+/// The licenses of what comes with Guesthouse.
+const LICENSES: &str = "https://github.com/ruxnlabs/guesthouse/blob/main/THIRD-PARTY.md";
 
 #[derive(Default)]
 pub struct AreaState {
@@ -50,9 +54,10 @@ pub fn act(app: &mut App, action: UiAction) {
                 app.closing.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        UiAction::ToggleSidebar => app.sidebar_open = !app.sidebar_open,
+        UiAction::ToggleMachineBar => look::toggle_machine_bar(app),
         UiAction::SelectMachine(id) => {
             app.more_menu_open = false;
+            app.show_page(false);
             if app.entry(&id).is_some() {
                 app.selected = Some(id.clone());
                 crate::view_model::keep_to_offered_tabs(app);
@@ -68,6 +73,7 @@ pub fn act(app: &mut App, action: UiAction) {
         UiAction::SelectTab(TabId::Plugins) => {}
         UiAction::SelectTab(tab) => {
             app.more_menu_open = false;
+            app.show_page(false);
             app.tab = tab;
             // The ready page of a finished install stands in place of every tab until it is left.
             // Choosing a tab leaves it, as "Show the Machine" does; otherwise the tabs do nothing.
@@ -87,6 +93,10 @@ pub fn act(app: &mut App, action: UiAction) {
                     _ => {}
                 }
             }
+        }
+        UiAction::ShowAllMachines(all) => {
+            app.more_menu_open = false;
+            app.show_page(all);
         }
         UiAction::StartMachine(id) => {
             let target = (!id.is_empty()).then_some(id).or_else(|| app.current_id());
@@ -144,6 +154,8 @@ pub fn act(app: &mut App, action: UiAction) {
             }
         }
         UiAction::AskDeleteMachine(_) => {
+            // The question is on that page.
+            app.show_page(false);
             app.tab = TabId::Advanced;
             devices::act(app, DevicesAction::Remove);
         }
@@ -156,13 +168,17 @@ pub fn act(app: &mut App, action: UiAction) {
             app.palette_selected = 0;
         }
         UiAction::PaletteMove(delta) => {
-            let cur = app.palette_selected as i32;
-            app.palette_selected = (cur + delta).max(0) as usize;
+            // From the entry the list marks, which stops at its last one.
+            let palette = app.build_model().palette;
+            let last = palette.entries.len().saturating_sub(1);
+            app.palette_selected = palette.selected.saturating_add_signed(delta as isize).min(last);
         }
         UiAction::PaletteRunSelected => {
-            if let Some(id) = current_palette_key(app) {
+            // With the palette closed there is no entry, so Enter pressed twice runs one once.
+            let palette = app.build_model().palette;
+            if let Some(marked) = palette.entries.into_iter().nth(palette.selected) {
                 app.palette_open = false;
-                run_palette_command(app, &id);
+                run_palette_command(app, &marked.key);
             }
         }
         UiAction::PaletteRunKey(key) => {
@@ -170,41 +186,16 @@ pub fn act(app: &mut App, action: UiAction) {
             run_palette_command(app, &key);
         }
         UiAction::CloseModal => {
-            app.palette_open = false;
-            app.settings_open = false;
-            app.dialog = None;
-            if app.areas.start.asked.is_some() {
-                start::answered(app, false);
+            // Settings is a page: it stays under the sheet that closes.
+            if !sheet_open(app) {
+                app.settings_open = false;
             }
-            app.more_menu_open = false;
-            app.areas.dialogs.open = None;
-            if !app.areas.new_machine.creating {
-                app.areas.new_machine.close();
-            }
+            close_sheets(app);
         }
-        UiAction::SetTheme(flavor) => {
-            use guesthouse_ui::ThemeFlavor;
-            app.prefs.theme = match flavor {
-                ThemeFlavor::System => AppThemeMode::System,
-                ThemeFlavor::Light => AppThemeMode::Light,
-                ThemeFlavor::Dark => AppThemeMode::Dark,
-                ThemeFlavor::Custom => AppThemeMode::Custom,
-            };
-            app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
-        }
-        UiAction::SetAccent(accent) => {
-            app.prefs.accent = accent;
-            app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
-        }
-        UiAction::SetBackdrop(mode) => {
-            use guesthouse_ui::BackdropMode;
-            app.prefs.surface = match mode {
-                BackdropMode::FrostedGlass => AppSurface::Frosted,
-                BackdropMode::Subtle => AppSurface::Subtle,
-                BackdropMode::Solid => AppSurface::Solid,
-            };
-            app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
-        }
+        UiAction::SetTheme(flavor) => look::set_theme(app, flavor),
+        UiAction::SetAccent(accent) => look::set_accent(app, accent),
+        UiAction::SetBackdrop(mode) => look::set_backdrop(app, mode),
+        UiAction::ApplyCustomThemePreset(preset) => look::start_from(app, &preset),
         UiAction::ToggleAutoUpdate => {
             app.prefs.auto_check_updates = !app.prefs.auto_check_updates;
             app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
@@ -229,6 +220,14 @@ pub fn act(app: &mut App, action: UiAction) {
                 app.tx.clone(),
             );
         }
+        UiAction::OpenReleaseNotes => {
+            // The address comes with the update's own file: nothing but a web page is opened.
+            let page = app.updates.available.as_ref().and_then(|offer| offer.notes.clone());
+            if let Some(page) = page.filter(|page| page.starts_with("https://")) {
+                app.shell.open_url(&page);
+            }
+        }
+        UiAction::OpenLicences => app.shell.open_url(LICENSES),
         UiAction::RetryService => app.agent.reconnect(),
         UiAction::RunAssignOwner => {
             app.shell.open_url("x-apple.systempreferences:com.apple.LoginItems-Settings.extension");
@@ -245,22 +244,10 @@ pub fn act(app: &mut App, action: UiAction) {
             TextFieldId::Network(nf) => network::set_field(app, nf, value),
             TextFieldId::Devices(df) => devices::set_field(app, df, value),
             TextFieldId::NewMachine(nf) => new_machine::set_field(app, nf, value),
-            TextFieldId::CustomBgColor => {
-                app.prefs.custom_colors.bg = value;
-                app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
-            }
-            TextFieldId::CustomSurfaceColor => {
-                app.prefs.custom_colors.surface = value;
-                app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
-            }
-            TextFieldId::CustomTextColor => {
-                app.prefs.custom_colors.text = value;
-                app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
-            }
-            TextFieldId::CustomAccentColor => {
-                app.prefs.custom_colors.accent = value;
-                app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
-            }
+            TextFieldId::CustomBgColor
+            | TextFieldId::CustomSurfaceColor
+            | TextFieldId::CustomTextColor
+            | TextFieldId::CustomAccentColor => look::set_color(app, field, value),
             _ => {}
         },
         UiAction::Display(da) => display::act(app, da),
@@ -289,9 +276,39 @@ pub fn act(app: &mut App, action: UiAction) {
     }
 }
 
-fn current_palette_key(app: &App) -> Option<String> {
-    let model = app.build_model();
-    model.palette.entries.get(model.palette.selected).map(|e| e.key.clone())
+/// Whether a sheet or a question is over the page.
+fn sheet_open(app: &App) -> bool {
+    app.palette_open || app.dialog.is_some() || app.areas.dialogs.open.is_some() || app.areas.new_machine.open
+}
+
+/// Closes what is over the page. New Machine stays while it makes one, to say how that went.
+fn close_sheets(app: &mut App) {
+    app.palette_open = false;
+    app.dialog = None;
+    if app.areas.start.asked.is_some() {
+        start::answered(app, false);
+    }
+    app.more_menu_open = false;
+    app.areas.dialogs.open = None;
+    if !app.areas.new_machine.creating {
+        app.areas.new_machine.close();
+    }
+}
+
+impl App {
+    /// Shows a machine's page because of something other than a click on it: a machine just made, a
+    /// second launch, a shortcut. All Machines and Settings, pages too, make way, also when the
+    /// machine was the selected one already.
+    pub(crate) fn show_machine(&mut self, id: &str) {
+        self.selected = Some(id.to_owned());
+        self.show_page(false);
+    }
+
+    /// Shows `all` the machines, or the selected machine's page. Settings is over both, and closes.
+    fn show_page(&mut self, all: bool) {
+        self.settings_open = false;
+        self.all_machines = all;
+    }
 }
 
 pub fn tab_from_name(name: &str) -> Option<TabId> {
@@ -303,15 +320,14 @@ pub fn tab_from_name(name: &str) -> Option<TabId> {
         "network" => Some(TabId::Network),
         "sharing" => Some(TabId::Sharing),
         "advanced" => Some(TabId::Advanced),
+        "osmose" | "apps" => Some(TabId::Apps),
         _ => None,
     }
 }
 
 fn run_palette_command(app: &mut App, id: &str) {
     if let Some(m_id) = id.strip_prefix("machine:") {
-        if app.entry(m_id).is_some() {
-            app.selected = Some(m_id.to_string());
-        }
+        act(app, UiAction::SelectMachine(m_id.to_owned()));
     } else if let Some(m_id) = id.strip_prefix("continue:") {
         app.continue_machine(m_id.into());
     } else if let Some(m_id) = id.strip_prefix("screen:") {
@@ -325,8 +341,12 @@ fn run_palette_command(app: &mut App, id: &str) {
         }
     } else if let Some(tab_name) = id.strip_prefix("tab:") {
         if let Some(tab) = tab_from_name(tab_name) {
-            app.tab = tab;
+            act(app, UiAction::SelectTab(tab));
         }
+    } else if id == ALL_MACHINES {
+        act(app, UiAction::ShowAllMachines(true));
+    } else if id == MACHINE_BAR {
+        look::toggle_machine_bar(app);
     } else if id == "cmd:new" {
         new_machine::open(app);
     } else if id == "cmd:settings" {

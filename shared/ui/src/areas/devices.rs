@@ -18,7 +18,7 @@ use std::sync::Arc;
 /// leaves it `None` (the Windows app leaves all of them) shows nothing of it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DevicesArea {
-    /// The machine's icon in the sidebar, and the picker for another.
+    /// The machine's icon in the machine bar, and the picker for another.
     pub icon: Option<IconPickerVm>,
     /// Processor and Memory: cores, RAM, V-Cache pinning.
     pub processor: Option<CardVm<DevicesRow>>,
@@ -46,7 +46,7 @@ pub struct DevicesArea {
     pub explained: Option<String>,
 }
 
-/// The Icon card: the machine's tile as the sidebar shows it, the glyphs and colours to pick from,
+/// The Icon card: the machine's tile as All Machines shows it, the glyphs and colours to pick from,
 /// and a way back to its kind's own.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IconPickerVm {

@@ -12,7 +12,7 @@ pub enum ThemeFlavor {
     /// Follow the operating system's light or dark appearance.
     #[default]
     System,
-    /// Deep OLED dark palette.
+    /// Near-black, neutral grey palette.
     Dark,
     /// Clean light palette.
     Light,
@@ -54,23 +54,47 @@ pub struct CustomThemeColors {
 }
 
 impl CustomThemeColors {
-    /// Default obsidian dark starter hex palette.
+    /// The Dark theme's own colors, to start from.
     pub fn dark_preset() -> Self {
         Self {
-            bg: "#06060b".into(),
-            surface: "#0a0b12".into(),
-            text: "#f3f5fc".into(),
+            bg: "#0c0c0e".into(),
+            surface: "#1c1c1f".into(),
+            text: "#f4f4f6".into(),
             accent: "#89b4fa".into(),
         }
     }
 
-    /// Light starter hex palette.
+    /// The Light theme's own colors, to start from.
     pub fn light_preset() -> Self {
         Self {
             bg: "#eff1f5".into(),
             surface: "#ffffff".into(),
             text: "#181a28".into(),
             accent: "#1e66f5".into(),
+        }
+    }
+}
+
+impl CustomThemeColors {
+    /// These colors with each one that is no color yet, as while it is being typed, taken from
+    /// `last`: the window keeps the last good color instead of jumping to a stand-in.
+    pub fn or_last(&self, last: &Self) -> Self {
+        let pick = |now: &String, last: &String| {
+            if parse_hex_rgb(now).is_some() { now.clone() } else { last.clone() }
+        };
+        Self {
+            bg: pick(&self.bg, &last.bg),
+            surface: pick(&self.surface, &last.surface),
+            text: pick(&self.text, &last.text),
+            accent: pick(&self.accent, &last.accent),
+        }
+    }
+
+    /// Whether the text is hard to read on the background, for the two colors as they stand.
+    pub fn hard_to_read(&self) -> bool {
+        match (parse_hex_rgb(&self.text), parse_hex_rgb(&self.bg)) {
+            (Some(text), Some(bg)) => contrast(text, bg) < READABLE,
+            _ => false,
         }
     }
 }
@@ -120,7 +144,7 @@ pub enum BackdropMode {
     FrostedGlass,
     /// Blurred backdrop with higher surface opacity.
     Subtle,
-    /// Opaque obsidian or light surface without blur.
+    /// Opaque surfaces without blur.
     Solid,
 }
 
@@ -201,79 +225,146 @@ fn luma(rgb: u32) -> f32 {
     0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
+/// The least contrast text is comfortable to read at (WCAG AA).
+const READABLE: f32 = 4.5;
+
+/// The contrast between two colors as WCAG counts it: 1 is none, 21 is black on white.
+pub fn contrast(a: u32, b: u32) -> f32 {
+    let linear = |rgb: u32, shift: u32| {
+        let c = ((rgb >> shift) & 0xff) as f32 / 255.0;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    };
+    let light =
+        |rgb: u32| 0.2126 * linear(rgb, 16) + 0.7152 * linear(rgb, 8) + 0.0722 * linear(rgb, 0) + 0.05;
+    let (a, b) = (light(a), light(b));
+    if a > b { a / b } else { b / a }
+}
+
+/// A theme's own colors, before the backdrop's see-through is applied.
 struct FlavorTokens {
     is_dark: bool,
-    mantle: u32,
-    base: u32,
+    page: u32,
+    bar: u32,
     card: u32,
-    surface0: u32,
-    surface1: u32,
+    sheet: u32,
+    float: u32,
     text: u32,
-    subtext: u32,
+    body: u32,
     muted: u32,
     blue: u32,
     mauve: u32,
     lavender: u32,
+    on_accent: u32,
     green: u32,
+    live: u32,
     amber: u32,
     red: u32,
-    on_accent: u32,
+    share_host: u32,
+    share_other: u32,
 }
 
 const DARK: FlavorTokens = FlavorTokens {
     is_dark: true,
-    mantle: 0x040407,
-    base: 0x06060b,
-    card: 0x0a0b12,
-    surface0: 0x11131f,
-    surface1: 0x1a1d2d,
-    text: 0xf3f5fc,
-    subtext: 0xc4c9d8,
-    muted: 0x888ea3,
+    page: 0x0c0c0e,
+    bar: 0x070709,
+    card: 0x1d1d20,
+    sheet: 0x1c1c1f,
+    float: 0x29292d,
+    text: 0xf4f4f6,
+    body: 0xd2d2d7,
+    muted: 0xa3a3ab,
     blue: 0x89b4fa,
     mauve: 0xcba6f7,
     lavender: 0xb4befe,
+    on_accent: 0x08090d,
     green: 0xa6e3a1,
+    live: 0x7fd08a,
     amber: 0xf9e2af,
-    red: 0xf38ba8,
-    on_accent: 0x040508,
+    red: 0xf58fab,
+    share_host: 0x4a4a51,
+    share_other: 0x74747d,
 };
 
 const LIGHT: FlavorTokens = FlavorTokens {
     is_dark: false,
-    mantle: 0xe6e9ef,
-    base: 0xeff1f5,
+    page: 0xf3f4f8,
+    bar: 0xeaecf2,
     card: 0xffffff,
-    surface0: 0xe4e7ef,
-    surface1: 0xd4d9e4,
+    sheet: 0xfbfbfd,
+    float: 0xe2e4eb,
     text: 0x181a28,
-    subtext: 0x464962,
-    muted: 0x676b82,
+    body: 0x40435a,
+    muted: 0x53576e,
     blue: 0x1e66f5,
-    mauve: 0x8839ef,
-    lavender: 0x7287fd,
-    green: 0x268018,
-    amber: 0xb36b00,
-    red: 0xd20f39,
+    mauve: 0x7d33e0,
+    lavender: 0x5566dd,
     on_accent: 0xffffff,
+    green: 0x17652a,
+    live: 0x2fa84f,
+    amber: 0x8a5200,
+    red: 0xb30b2f,
+    share_host: 0xc9cedb,
+    share_other: 0x9aa6c4,
 };
+
+impl FlavorTokens {
+    /// The palette the four custom colors make; a color that can't be read is the Dark or Light one.
+    fn custom(colors: &CustomThemeColors) -> Self {
+        let page = parse_hex_rgb(&colors.bg).unwrap_or(DARK.page);
+        let is_dark = luma(page) < 0.5;
+        let base = if is_dark { &DARK } else { &LIGHT };
+        let card = parse_hex_rgb(&colors.surface).unwrap_or(base.card);
+        let text = parse_hex_rgb(&colors.text).unwrap_or(base.text);
+        let accent = parse_hex_rgb(&colors.accent).unwrap_or(base.blue);
+        Self {
+            is_dark,
+            page,
+            bar: blend_rgb(page, if is_dark { 0x000000 } else { 0xd0d4de }, 0.25),
+            card,
+            sheet: card,
+            float: blend_rgb(card, text, if is_dark { 0.07 } else { 0.11 }),
+            text,
+            body: blend_rgb(text, page, 0.16),
+            muted: blend_rgb(text, page, 0.32),
+            blue: accent,
+            mauve: accent,
+            lavender: accent,
+            on_accent: if luma(accent) < 0.55 { 0xffffff } else { 0x08090d },
+            green: base.green,
+            live: base.live,
+            amber: base.amber,
+            red: base.red,
+            share_host: blend_rgb(card, text, 0.22),
+            share_other: blend_rgb(card, text, 0.42),
+        }
+    }
+}
 
 /// Toolkit-free concrete RGBA palette shared by GPUI and raw viewers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThemePalette {
     pub is_dark: bool,
-    pub sidebar_bg: Color,
+    /// The title bar.
+    pub bar_bg: Color,
+    /// The page under the cards.
     pub main_bg: Color,
     pub card_bg: Color,
+    /// Sheets, menus and toasts.
     pub modal_bg: Color,
+    /// What floats over a page, as the machine bar. Opaque: nothing blurs inside the window.
+    pub float: Color,
+    /// The fill of a control at rest, see-through, for any surface.
     pub surface0: Color,
+    /// The fill of a control under the pointer, and of a track.
     pub surface1: Color,
+    /// The chosen one of several, on a control's fill.
+    pub selected: Color,
+    /// A surface's 1px edge.
     pub border: Color,
+    /// The edge of a control that needs one, as a text field.
     pub border_strong: Color,
-    /// Crisp 1px hairline divider used in monolith grids and stage seams (`ruxn.com` `--rule`).
+    /// The 1px line between the rows of a card.
     pub rule: Color,
-    /// Focused accent rim for the live monitor bezel and active blade (`ruxn.com` `--hot`).
-    pub hot: Color,
     pub text: Color,
     pub subtext: Color,
     pub muted: Color,
@@ -282,12 +373,18 @@ pub struct ThemePalette {
     pub on_accent: Color,
     pub green: Color,
     pub green_bg: Color,
+    /// The dot of what is running.
+    pub live: Color,
     pub amber: Color,
     pub amber_bg: Color,
     pub red: Color,
     pub red_bg: Color,
+    /// In a bar that shows shares: the host's own, and the other machines'.
+    pub share_host: Color,
+    pub share_other: Color,
     pub modal_scrim: Color,
     pub hover_bg: Color,
+    /// An inset box in a card, as one of commands or a log.
     pub well_bg: Color,
 }
 
@@ -301,113 +398,75 @@ impl ThemePalette {
         os_is_dark: bool,
         opaque_modals: bool,
     ) -> Self {
-        let resolved = match flavor {
-            ThemeFlavor::System => {
-                if os_is_dark {
-                    ThemeFlavor::Dark
-                } else {
-                    ThemeFlavor::Light
-                }
-            }
-            explicit => explicit,
-        };
-        let custom_tokens;
-        let (t, accent_rgb): (&FlavorTokens, u32) = match resolved {
-            ThemeFlavor::Light => (
-                &LIGHT,
-                match accent {
-                    AccentColor::Blue => LIGHT.blue,
-                    AccentColor::Mauve => LIGHT.mauve,
-                    AccentColor::Lavender => LIGHT.lavender,
-                },
-            ),
-            ThemeFlavor::Dark | ThemeFlavor::System => (
-                &DARK,
-                match accent {
-                    AccentColor::Blue => DARK.blue,
-                    AccentColor::Mauve => DARK.mauve,
-                    AccentColor::Lavender => DARK.lavender,
-                },
-            ),
+        let made;
+        let t = match flavor {
+            ThemeFlavor::Light => &LIGHT,
+            ThemeFlavor::Dark => &DARK,
+            ThemeFlavor::System if os_is_dark => &DARK,
+            ThemeFlavor::System => &LIGHT,
             ThemeFlavor::Custom => {
-                let base = parse_hex_rgb(&custom.bg).unwrap_or(DARK.mantle);
-                let is_dark = luma(base) < 0.5;
-                let ref_tok = if is_dark { &DARK } else { &LIGHT };
-                let card = parse_hex_rgb(&custom.surface).unwrap_or(ref_tok.card);
-                let text = parse_hex_rgb(&custom.text).unwrap_or(ref_tok.text);
-                let custom_accent = parse_hex_rgb(&custom.accent).unwrap_or(ref_tok.blue);
-                let mantle = blend_rgb(base, if is_dark { 0x000000 } else { 0xd0d4de }, 0.25);
-                custom_tokens = FlavorTokens {
-                    is_dark,
-                    mantle,
-                    base,
-                    card,
-                    surface0: blend_rgb(card, text, 0.08),
-                    surface1: blend_rgb(card, text, 0.16),
-                    text,
-                    subtext: blend_rgb(text, base, 0.28),
-                    muted: blend_rgb(text, base, 0.50),
-                    blue: custom_accent,
-                    mauve: custom_accent,
-                    lavender: custom_accent,
-                    green: ref_tok.green,
-                    amber: ref_tok.amber,
-                    red: ref_tok.red,
-                    on_accent: if luma(custom_accent) < 0.55 { 0xffffff } else { 0x050507 },
-                };
-                (&custom_tokens, custom_accent)
+                made = FlavorTokens::custom(custom);
+                &made
             }
         };
-
-        let (sidebar_a, main_a, card_a, surf0_a, modal_a) = match (backdrop, t.is_dark) {
-            (BackdropMode::FrostedGlass, true) => (0.78, 0.82, 0.76, 0.80, 0.90),
-            (BackdropMode::FrostedGlass, false) => (0.74, 0.80, 0.76, 0.78, 0.90),
-            (BackdropMode::Subtle, true) => (0.86, 0.89, 0.86, 0.87, 0.96),
-            (BackdropMode::Subtle, false) => (0.86, 0.90, 0.88, 0.88, 0.96),
-            (BackdropMode::Solid, _) => (1.0, 1.0, 1.0, 1.0, 1.0),
+        let accent = match accent {
+            AccentColor::Blue => t.blue,
+            AccentColor::Mauve => t.mauve,
+            AccentColor::Lavender => t.lavender,
         };
-        let modal_a = if opaque_modals { 1.0 } else { modal_a };
-        let (border_rgb, border_a, border_strong_a, hover_rgb, hover_a, rule_rgb) = if t.is_dark {
-            (0xffffff, 0.09, 0.17, 0xffffff, 0.06, 0x181a26)
-        } else {
-            (0x141724, 0.10, 0.18, 0x141724, 0.055, 0xd5d9e3)
+        // How opaque the title bar, the page, a card and a sheet are.
+        let (bar_a, page_a, card_a, sheet_a) = match (backdrop, t.is_dark) {
+            (BackdropMode::FrostedGlass, true) => (0.86, 0.92, 0.84, 0.90),
+            (BackdropMode::FrostedGlass, false) => (0.82, 0.88, 0.90, 0.90),
+            (BackdropMode::Subtle, true) => (0.93, 0.965, 0.90, 0.96),
+            (BackdropMode::Subtle, false) => (0.92, 0.95, 0.94, 0.96),
+            (BackdropMode::Solid, _) => (1.0, 1.0, 1.0, 1.0),
         };
-        let hot_rgb = if t.is_dark {
-            blend_rgb(accent_rgb, 0x06060b, 0.45)
-        } else {
-            blend_rgb(accent_rgb, 0xffffff, 0.30)
+        let ink = |dark: f32, light: f32| {
+            // The text's own color, thinned: it sits right on every surface, custom ones too.
+            Color::from_rgb_alpha(
+                if t.is_dark { 0xffffff } else { t.text },
+                if t.is_dark { dark } else { light },
+            )
         };
+        let tint = |rgb: u32| Color::from_rgb_alpha(rgb, if t.is_dark { 0.16 } else { 0.11 });
+        let full = |rgb: u32| Color::from_rgb_alpha(rgb, 1.0);
 
         Self {
             is_dark: t.is_dark,
-            sidebar_bg: Color::from_rgb_alpha(t.mantle, sidebar_a),
-            main_bg: Color::from_rgb_alpha(t.base, main_a),
+            bar_bg: Color::from_rgb_alpha(t.bar, bar_a),
+            main_bg: Color::from_rgb_alpha(t.page, page_a),
             card_bg: Color::from_rgb_alpha(t.card, card_a),
-            modal_bg: Color::from_rgb_alpha(t.card, modal_a),
-            surface0: Color::from_rgb_alpha(t.surface0, surf0_a),
-            surface1: Color::from_rgb_alpha(t.surface1, surf0_a),
-            border: Color::from_rgb_alpha(border_rgb, border_a),
-            border_strong: Color::from_rgb_alpha(border_rgb, border_strong_a),
-            rule: Color::from_rgb_alpha(rule_rgb, 1.0),
-            hot: Color::from_rgb_alpha(hot_rgb, 1.0),
-            well_bg: Color::from_rgb_alpha(t.mantle, if t.is_dark { 0.96 } else { 0.85 }),
-            text: Color::from_rgb_alpha(t.text, 1.0),
-            subtext: Color::from_rgb_alpha(t.subtext, 1.0),
-            muted: Color::from_rgb_alpha(t.muted, 1.0),
-            accent: Color::from_rgb_alpha(accent_rgb, 1.0),
-            accent_bg: Color::from_rgb_alpha(accent_rgb, if t.is_dark { 0.14 } else { 0.12 }),
-            on_accent: Color::from_rgb_alpha(t.on_accent, 1.0),
-            green: Color::from_rgb_alpha(t.green, 1.0),
-            green_bg: Color::from_rgb_alpha(t.green, if t.is_dark { 0.14 } else { 0.12 }),
-            amber: Color::from_rgb_alpha(t.amber, 1.0),
-            amber_bg: Color::from_rgb_alpha(t.amber, if t.is_dark { 0.15 } else { 0.13 }),
-            red: Color::from_rgb_alpha(t.red, 1.0),
-            red_bg: Color::from_rgb_alpha(t.red, if t.is_dark { 0.16 } else { 0.13 }),
-            modal_scrim: Color::from_rgb_alpha(
-                if t.is_dark { 0x030306 } else { 0x181a28 },
-                if t.is_dark { 0.70 } else { 0.36 },
-            ),
-            hover_bg: Color::from_rgb_alpha(hover_rgb, hover_a),
+            modal_bg: Color::from_rgb_alpha(t.sheet, if opaque_modals { 1.0 } else { sheet_a }),
+            float: full(t.float),
+            surface0: ink(0.08, 0.065),
+            surface1: ink(0.15, 0.12),
+            selected: if t.is_dark { ink(0.17, 0.0) } else { full(t.card) },
+            border: ink(0.10, 0.09),
+            border_strong: ink(0.18, 0.17),
+            rule: ink(0.08, 0.08),
+            text: full(t.text),
+            subtext: full(t.body),
+            muted: full(t.muted),
+            accent: full(accent),
+            accent_bg: tint(accent),
+            on_accent: full(t.on_accent),
+            green: full(t.green),
+            green_bg: tint(t.green),
+            live: full(t.live),
+            amber: full(t.amber),
+            amber_bg: tint(t.amber),
+            red: full(t.red),
+            red_bg: tint(t.red),
+            share_host: full(t.share_host),
+            share_other: full(t.share_other),
+            modal_scrim: if t.is_dark {
+                Color::from_rgb_alpha(0x000000, 0.55)
+            } else {
+                Color::from_rgb_alpha(0x1e2130, 0.30)
+            },
+            hover_bg: ink(0.08, 0.065),
+            well_bg: ink(0.06, 0.05),
         }
     }
 }
@@ -440,6 +499,48 @@ mod tests {
         );
         assert!(!light.is_dark);
         assert_eq!(light.main_bg.a, 255);
-        assert_eq!(light.accent, Color::from_rgb_alpha(0x8839ef, 1.0));
+        assert_eq!(light.accent, Color::from_rgb_alpha(0x7d33e0, 1.0));
+    }
+
+    /// The dark theme is grey: no surface leans to blue.
+    #[test]
+    fn dark_surfaces_are_neutral() {
+        for rgb in [DARK.page, DARK.bar, DARK.card, DARK.sheet, DARK.float] {
+            let [r, g, b] = [16, 8, 0].map(|shift| ((rgb >> shift) & 0xff) as i32);
+            assert!(r == g && b - r <= 4, "{rgb:06x} is tinted");
+        }
+    }
+
+    #[test]
+    fn words_can_be_read_on_every_surface() {
+        for t in [&DARK, &LIGHT] {
+            for surface in [t.page, t.bar, t.card, t.sheet, t.float] {
+                for (name, words) in [
+                    ("text", t.text),
+                    ("body", t.body),
+                    ("muted", t.muted),
+                    ("green", t.green),
+                    ("amber", t.amber),
+                    ("red", t.red),
+                ] {
+                    let seen = contrast(words, surface);
+                    assert!(seen >= READABLE, "{name} on {surface:06x}: {seen:.2}");
+                }
+            }
+            for accent in [t.blue, t.mauve, t.lavender] {
+                assert!(contrast(t.on_accent, accent) >= READABLE, "a button's words on {accent:06x}");
+            }
+        }
+        assert_eq!(contrast(0x000000, 0xffffff).round(), 21.0);
+    }
+
+    #[test]
+    fn a_half_typed_color_keeps_the_last_good_one() {
+        let last = CustomThemeColors::dark_preset();
+        let typing = CustomThemeColors { bg: "#12".into(), accent: "#ff5500".into(), ..last.clone() };
+        let shown = typing.or_last(&last);
+        assert_eq!((shown.bg.as_str(), shown.accent.as_str()), (last.bg.as_str(), "#ff5500"));
+        assert!(!last.hard_to_read());
+        assert!(CustomThemeColors { text: "#333333".into(), ..last }.hard_to_read());
     }
 }

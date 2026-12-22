@@ -1,341 +1,121 @@
-//! Full-featured New Machine creation modal (Windows, Linux distros, ISOs, and physical drives).
+//! New Machine as the Windows app asks it, all on one sheet: the system to make, what it is installed
+//! from, its hardware, its network and what happens then. The Mac and Linux apps ask it in two steps
+//! (`areas/new_machine_view.rs`), made of the same pieces.
 
-use crate::components::{BtnKind, DivWhenExt, clickable_btn, setting_row, stepper, text_field_box};
-use crate::model::{HostText, NewMachineVm, UiAction};
-use crate::new_machine_sections::{
-    render_drive_section, render_graphics_and_devices, render_plan_and_progress,
-};
-use crate::text_input::{FieldFocus, TextFieldId};
-use crate::theme::Palette;
-use gpui::{
-    CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
-};
+use crate::areas::PageCx;
+use crate::areas::new_machine_view::parts::{SHEET, field_row, foot_with, lead, path_row, small};
+use crate::components::{BtnKind, Section, large_btn, section, segmented, setting_block};
+use crate::model::{NewMachineVm, UiAction};
+use crate::new_machine_sections::{drive_sections, hardware, making, network, what_happens};
+use crate::sheet::{scroll, sheet};
+use crate::text_input::TextFieldId;
+use gpui::{AnyElement, Div, IntoElement, ParentElement, Stateful, Styled, div, px};
 
-/// Renders the centered, scrollable New Machine creation modal.
-pub fn render_new_machine_modal(
-    host: &HostText,
-    nm: &NewMachineVm,
-    focus: &FieldFocus,
-    p: &Palette,
-    on_focus_field: impl Fn(TextFieldId, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
-    emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
-) -> Div {
-    let e_close = emit_clone();
-    let e_browse_iso = emit_clone();
-    let e_browse_loc = emit_clone();
-    let e_mem_dec = emit_clone();
-    let e_mem_inc = emit_clone();
-    let e_cpu_dec = emit_clone();
-    let e_cpu_inc = emit_clone();
-    let e_disk_dec = emit_clone();
-    let e_disk_inc = emit_clone();
-    let e_create = emit_clone();
+/// The sheet of `cx.model.new_machine`.
+pub(crate) fn render_new_machine(cx: &PageCx) -> Stateful<Div> {
+    let nm = &cx.model.new_machine;
+    let form = scroll("nm-scroll").child(systems(nm, cx)).child(made_from(nm, cx));
+    let form = if nm.drive_mode { form.children(drive_sections(nm, cx)) } else { form };
+    let form = form.child(hardware(nm, cx)).child(network(nm, cx)).children(what_happens(nm, cx));
+    sheet("modal-new-machine", "New Machine", SHEET, cx)
+        .child(form)
+        .children(making(nm, cx))
+        .child(buttons(nm, cx))
+}
 
-    let mut sys_row = div().w_full().flex().flex_wrap().gap(px(6.0));
-    for (idx, opt) in nm.systems.iter().enumerate() {
-        let active = nm.system_index == idx;
-        let e_sys = emit_clone();
-        let mut chip = div()
-            .id(SharedString::from(format!("nm-sys-{idx}")))
-            .px(px(10.0))
-            .py(px(6.0))
-            .rounded(px(7.0))
-            .border_1()
-            .text_size(px(12.0))
-            .when(active, |d| d.bg(p.accent_bg).border_color(p.accent).text_color(p.text))
-            .when(!active, |d| d.bg(p.surface0).border_color(p.border).text_color(p.subtext))
-            .child(opt.label.clone());
-        if !nm.creating {
-            chip = chip
-                .cursor(CursorStyle::PointingHand)
-                .on_click(move |_, w, cx| e_sys(UiAction::SelectNewSystem(idx), w, cx));
-        }
-        sys_row = sys_row.child(chip);
-    }
-
-    let selected_sys = nm.systems.get(nm.system_index);
-    let mut body = div()
-        .id("nm-scroll")
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .overflow_x_hidden()
-        .pr(px(4.0))
-        .flex()
-        .flex_col()
-        .gap(px(10.0))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(div().text_size(px(12.0)).text_color(p.subtext).child("What to make"))
-                .child(sys_row),
-        );
-
-    if nm.is_linux && !nm.desktops.is_empty() {
-        let mut d_row = div().w_full().flex().flex_wrap().gap(px(6.0));
-        for (idx, label) in nm.desktops.iter().enumerate() {
-            let active = nm.desktop_index == idx;
-            let e_d = emit_clone();
-            d_row = d_row.child(clickable_btn(
-                SharedString::from(format!("nm-desk-{idx}")),
-                label,
-                if active { BtnKind::Primary } else { BtnKind::Secondary },
-                !nm.creating,
-                p,
-                move |_, w, cx| e_d(UiAction::SelectNewDesktop(idx), w, cx),
-            ));
-        }
-        body = body.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(div().text_size(px(12.0)).text_color(p.subtext).child("Desktop"))
-                .child(d_row),
-        );
-    }
-
-    if nm.is_windows && !nm.editions.is_empty() {
-        let mut ed_row = div().w_full().flex().flex_wrap().gap(px(6.0));
-        for (idx, label) in nm.editions.iter().enumerate() {
-            let active = nm.edition_index == idx;
-            let e_ed = emit_clone();
-            ed_row = ed_row.child(clickable_btn(
-                SharedString::from(format!("nm-ed-{idx}")),
-                label,
-                if active { BtnKind::Primary } else { BtnKind::Secondary },
-                !nm.creating,
-                p,
-                move |_, w, cx| e_ed(UiAction::SelectNewEdition(idx), w, cx),
-            ));
-        }
-        body = body.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(div().text_size(px(12.0)).text_color(p.subtext).child("Windows edition"))
-                .child(ed_row),
-        );
-    }
-
-    body = body.child(
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(div().text_size(px(12.0)).text_color(p.subtext).child("Machine name"))
-            .child(text_field_box(
-                "nm-name-input",
-                TextFieldId::NewMachineName,
-                &nm.name,
-                "e.g. win-dev or ubuntu-lab",
-                focus,
-                p,
-                on_focus_field.clone(),
-            )),
+/// Cancel and Create Machine, and what the form still needs.
+fn buttons(nm: &NewMachineVm, cx: &PageCx) -> Div {
+    let needed = (!nm.missing_lines.is_empty() && nm.making_lines.is_empty())
+        .then(|| format!("Needed: {}", nm.missing_lines.join(" ")));
+    // Closing the sheet doesn't stop a machine that is being made.
+    let close = if nm.creating { "Close" } else { "Cancel" };
+    let close = large_btn("nm-cancel", close, BtnKind::Secondary, true, cx.p, cx.on(UiAction::CloseModal));
+    let create = large_btn(
+        "nm-create",
+        if nm.creating { "Creating…" } else { "Create Machine" },
+        BtnKind::Primary,
+        !nm.creating && nm.missing_lines.is_empty(),
+        cx.p,
+        cx.on(UiAction::SubmitNewMachine),
     );
+    let needed = needed.as_deref().map(|needed| (needed, cx.p.amber));
+    foot_with(needed, None, [close.into_any_element(), create.into_any_element()])
+}
 
-    if nm.drive_mode {
-        body = body.child(render_drive_section(host, nm, p, emit_clone));
-    } else {
-        if selected_sys.is_some_and(|s| s.needs_installer) {
-            body = body.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(div().text_size(px(12.0)).text_color(p.subtext).child("Installer ISO / image"))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(div().flex_1().child(text_field_box(
-                                "nm-iso-input",
-                                TextFieldId::NewMachineInstaller,
-                                &nm.installer_path,
-                                "Select an .iso, .wim, or .esd file...",
-                                focus,
-                                p,
-                                on_focus_field.clone(),
-                            )))
-                            .child(clickable_btn(
-                                "nm-browse-iso",
-                                "Browse...",
-                                BtnKind::Secondary,
-                                !nm.creating,
-                                p,
-                                move |_, w, cx| e_browse_iso(UiAction::BrowseInstallerIso, w, cx),
-                            )),
-                    ),
-            );
-        }
+/// One choice of `labels` that waits while a machine is being made.
+pub(crate) fn choice(
+    id: &str,
+    labels: &[String],
+    chosen: usize,
+    action: fn(usize) -> UiAction,
+    cx: &PageCx,
+) -> AnyElement {
+    let can = !cx.model.new_machine.creating;
+    let choices = segmented(id, labels, Some(chosen), can, cx.p, |n| cx.on(action(n)));
+    div().w_full().flex().child(choices).into_any_element()
+}
 
-        body = body
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(p.subtext)
-                            .child("Guest administrator (leave empty for default)"),
-                    )
-                    .child(text_field_box(
-                        "nm-user-input",
-                        TextFieldId::NewMachineUser,
-                        &nm.user,
-                        "Default user account",
-                        focus,
-                        p,
-                        on_focus_field.clone(),
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(div().text_size(px(12.0)).text_color(p.subtext).child(host.location_label.clone()))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(div().flex_1().child(text_field_box(
-                                "nm-loc-input",
-                                TextFieldId::NewMachineLocation,
-                                &nm.location,
-                                &host.location_placeholder,
-                                focus,
-                                p,
-                                on_focus_field.clone(),
-                            )))
-                            .child(clickable_btn(
-                                "nm-browse-loc",
-                                "Browse...",
-                                BtnKind::Secondary,
-                                !nm.creating,
-                                p,
-                                move |_, w, cx| e_browse_loc(UiAction::BrowseNewLocation, w, cx),
-                            )),
-                    ),
-            );
-    }
+/// A field, or with `browse` a field for a path and the button that looks for one.
+pub(crate) fn field(
+    id: &'static str,
+    which: TextFieldId,
+    value: &str,
+    hint: &str,
+    cx: &PageCx,
+) -> AnyElement {
+    cx.text_field(id, which, value, hint).into_any_element()
+}
 
-    body = body
-        .child(setting_row(
-            "Memory",
-            "RAM allocated to this machine",
-            stepper(
-                "nm-mem",
-                &format!("{} GB", nm.memory_gb),
-                !nm.creating && nm.memory_gb > 2,
-                !nm.creating && nm.memory_gb < 128,
-                p,
-                move |_, w, cx| e_mem_dec(UiAction::DeltaNewMemory(-2), w, cx),
-                move |_, w, cx| e_mem_inc(UiAction::DeltaNewMemory(2), w, cx),
-            )
-            .into_any_element(),
-            p,
-        ))
-        .child(setting_row(
-            "Processors",
-            "Virtual CPU cores",
-            stepper(
-                "nm-cpu",
-                &format!("{} vCPU", nm.cpus),
-                !nm.creating && nm.cpus > 1,
-                !nm.creating && nm.cpus < 32,
-                p,
-                move |_, w, cx| e_cpu_dec(UiAction::DeltaNewCpu(-1), w, cx),
-                move |_, w, cx| e_cpu_inc(UiAction::DeltaNewCpu(1), w, cx),
-            )
-            .into_any_element(),
-            p,
-        ));
+pub(crate) fn browse(id: &'static str, action: UiAction, cx: &PageCx) -> AnyElement {
+    small(id, "Browse…", !cx.model.new_machine.creating, action, cx).into_any_element()
+}
 
-    if !nm.drive_mode {
-        body = body.child(setting_row(
-            "Disk capacity",
-            "Sparse virtual disk upper limit",
-            stepper(
-                "nm-disk",
-                &format!("{} GB", nm.disk_gb),
-                !nm.creating && nm.disk_gb > 24,
-                !nm.creating && nm.disk_gb < 1024,
-                p,
-                move |_, w, cx| e_disk_dec(UiAction::DeltaNewDisk(-16), w, cx),
-                move |_, w, cx| e_disk_inc(UiAction::DeltaNewDisk(16), w, cx),
-            )
-            .into_any_element(),
-            p,
-        ));
-    }
-
-    body = body
-        .child(render_graphics_and_devices(nm, focus, p, on_focus_field, emit_clone))
-        .child(render_plan_and_progress(nm, p));
-
-    let sheet = div()
-        .id("modal-new-machine")
-        .w(px(720.0))
-        .max_h(px(640.0))
-        .rounded(px(14.0))
-        .bg(p.modal_bg)
-        .shadow_xl()
-        .border_1()
-        .border_color(p.border_strong)
-        .p(px(20.0))
+/// The systems to choose from, and a line about the chosen one.
+fn systems(nm: &NewMachineVm, cx: &PageCx) -> Div {
+    let labels: Vec<String> = nm.systems.iter().map(|system| system.label.clone()).collect();
+    let hint = nm.systems.get(nm.system_index).map(|system| system.hint.as_str());
+    div()
+        .w_full()
+        .flex_shrink_0()
         .flex()
         .flex_col()
-        .gap(px(12.0))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(|_, _, cx| cx.stop_propagation())
-        .child(
-            div()
-                .w_full()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(16.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(p.text)
-                        .child("New Machine"),
-                )
-                .child(clickable_btn("nm-close", "×", BtnKind::Ghost, true, p, move |_, w, cx| {
-                    e_close(UiAction::CloseModal, w, cx)
-                })),
-        )
-        .child(body)
-        .child(
-            div()
-                .w_full()
-                .flex_shrink_0()
-                .pt(px(6.0))
-                .border_t_1()
-                .border_color(p.border)
-                .flex()
-                .justify_end()
-                .gap(px(8.0))
-                .child(clickable_btn(
-                    "nm-create",
-                    if nm.creating { "Creating..." } else { "Create Machine" },
-                    BtnKind::Primary,
-                    !nm.creating && nm.missing_lines.is_empty(),
-                    p,
-                    move |_, w, cx| e_create(UiAction::SubmitNewMachine, w, cx),
-                )),
-        );
+        .gap(px(8.0))
+        .child(choice("nm-sys", &labels, nm.system_index, UiAction::SelectNewSystem, cx))
+        .children(hint.filter(|hint| !hint.is_empty()).map(|hint| lead(hint, cx)))
+}
 
-    div().child(sheet)
+/// The name, the edition or desktop, the installer, the account and the disk's folder.
+fn made_from(nm: &NewMachineVm, cx: &PageCx) -> Section {
+    let p = cx.p;
+    let name =
+        field("nm-name-input", TextFieldId::NewMachineName, &nm.name, "e.g. win-dev or ubuntu-lab", cx);
+    let mut rows = section("", p).child(field_row("Name", "", None, name, cx));
+    if nm.is_linux && !nm.desktops.is_empty() {
+        let desktops = choice("nm-desk", &nm.desktops, nm.desktop_index, UiAction::SelectNewDesktop, cx);
+        rows = rows.child(setting_block("Desktop", "", desktops, p));
+    }
+    if nm.is_windows && !nm.editions.is_empty() {
+        let editions = choice("nm-ed", &nm.editions, nm.edition_index, UiAction::SelectNewEdition, cx);
+        rows = rows.child(setting_block("Windows Edition", "", editions, p));
+    }
+    if nm.drive_mode {
+        return rows;
+    }
+    if nm.systems.get(nm.system_index).is_some_and(|system| system.needs_installer) {
+        let hint = "Select an .iso, .wim or .esd file…";
+        let path = field("nm-iso-input", TextFieldId::NewMachineInstaller, &nm.installer_path, hint, cx);
+        let look = browse("nm-browse-iso", UiAction::BrowseInstallerIso, cx);
+        rows = rows.child(path_row("Installer", "An ISO or an install image.", path, look, cx));
+    }
+    let user = field("nm-user-input", TextFieldId::NewMachineUser, &nm.user, "Default user account", cx);
+    let hint = &cx.model.host.location_placeholder;
+    let place = field("nm-loc-input", TextFieldId::NewMachineLocation, &nm.location, hint, cx);
+    let look = browse("nm-browse-loc", UiAction::BrowseNewLocation, cx);
+    rows.child(field_row("Administrator", "Leave empty for the default.", None, user, cx)).child(path_row(
+        "Disk Location",
+        "Leave empty for the default folder.",
+        place,
+        look,
+        cx,
+    ))
 }

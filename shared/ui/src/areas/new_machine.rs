@@ -15,6 +15,13 @@ pub struct NewMachineArea {
     pub viewer: Option<RecipeViewerVm>,
 }
 
+impl NewMachineArea {
+    /// Whether any of its sheets is over the page.
+    pub fn is_open(&self) -> bool {
+        self.dialog.is_some() || self.setup.is_some() || self.viewer.is_some()
+    }
+}
+
 /// New Machine: its first step, the kinds, or its second, the details of one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NewMachineDialogVm {

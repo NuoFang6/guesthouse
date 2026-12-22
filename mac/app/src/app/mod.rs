@@ -104,7 +104,6 @@ pub struct App {
     pub install_states: HashMap<String, InstallInfo>,
     pub selected: Option<String>,
     pub tab: TabId,
-    pub sidebar_open: bool,
     pub more_menu_open: bool,
     pub page_to_end: u64,
     pub loaded: bool,
@@ -124,6 +123,8 @@ pub struct App {
     pub palette_query: String,
     pub palette_selected: usize,
     pub settings_open: bool,
+    /// All Machines shows in place of the selected machine's page. Settings is over both.
+    pub all_machines: bool,
     pub dialog: Option<DialogVm>,
     pub logs: Vec<String>,
     pub updates: UpdateState,
@@ -205,7 +206,6 @@ impl App {
             install_states: HashMap::new(),
             selected: None,
             tab: initial_tab,
-            sidebar_open: true,
             more_menu_open: false,
             page_to_end: 0,
             loaded: false,
@@ -225,6 +225,7 @@ impl App {
             palette_query: String::new(),
             palette_selected: 0,
             settings_open: false,
+            all_machines: false,
             dialog: None,
             logs: Vec::new(),
             updates: UpdateState::default(),
@@ -641,7 +642,7 @@ impl App {
             AppMsg::UpdateInstalled(res) => match res {
                 Ok(outcome) => {
                     self.updates.installed(&outcome.version);
-                    self.set_toast(format!("Installing Guesthouse {} — restarting…", outcome.version), false);
+                    self.set_toast(format!("Installing Guesthouse {}. Restarting…", outcome.version), false);
                     if outcome.relaunching {
                         self.closing.store(true, Ordering::Relaxed);
                         return (false, true);
@@ -654,6 +655,7 @@ impl App {
             },
             AppMsg::WindowsProgress(value) => self.areas.new_machine.windows_disc.update(value),
             AppMsg::Work(msg) => actions::work::handle(self, msg),
+            AppMsg::ReportMade(made) => actions::dialogs::report_made(self, made),
             AppMsg::ScreenClosed(closed) => self.tell_screen_closed(closed),
             AppMsg::QuitAfterFired => {
                 self.closing.store(true, Ordering::Relaxed);
@@ -663,17 +665,11 @@ impl App {
                 if label == "Driver Update" {
                     self.driver_checks.preparing = None;
                 }
-                if label == "Bug Report" {
-                    self.areas.dialogs.report_busy = false;
-                }
                 if let Some(info) = install_info {
                     self.install_states.insert(info.machine.clone(), *info);
                 }
                 match result {
                     Ok(Some(msg)) => {
-                        if label == "Bug Report" {
-                            self.areas.dialogs.report_saved = Some(msg.clone());
-                        }
                         self.push_log(format!("{label}: {msg}"));
                         self.set_toast(msg, false);
                     }
@@ -686,7 +682,7 @@ impl App {
                 if let Some(id) = machine
                     && (self.selected.is_none() || self.entry(&id).is_none())
                 {
-                    self.selected = Some(id);
+                    self.show_machine(&id);
                 }
                 self.reload_machines();
             }
@@ -746,7 +742,7 @@ impl App {
                         self.tell_what_died(before.as_ref(), &st);
                     }
                     let id = st.machine.clone();
-                    // Windows needs the person to review the licence and complete OOBE.
+                    // Windows needs the person to review the license and complete OOBE.
                     // Open once as Setup starts, never on a background machine or a progress tick.
                     let show_setup = st.state == "running"
                         && prev.as_deref() != Some("running")
@@ -807,7 +803,7 @@ impl App {
                             installs.iter().cloned().map(|i| (i.machine.clone(), i)).collect();
                     }
                     if let Some(new_id) = &resp.machine {
-                        self.selected = Some(new_id.clone());
+                        self.show_machine(new_id);
                     }
                     self.reload_machines();
                     self.run_pending_launch_actions();

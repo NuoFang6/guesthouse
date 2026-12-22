@@ -158,8 +158,10 @@ fn too_little_headroom_with_another_machine_live_is_explained_and_nothing_starts
     rig.act(UiAction::StartMachine("work".into()));
     rig.checked();
     rig.app.tab = TabId::Storage;
+    rig.act(UiAction::ShowAllMachines(true));
     rig.act(UiAction::ConfirmDialog);
     assert_eq!((rig.app.selected.as_deref(), rig.app.tab), (Some("work"), TabId::Hardware));
+    assert!(!rig.app.all_machines, "on that machine's page");
     assert!(rig.starts().is_empty() && rig.dialog().is_none());
     // The other one off: room enough, and the start goes at once.
     rig.agent_says("other", "off");
@@ -315,17 +317,22 @@ fn start_from_the_command_line_and_from_a_second_launch_is_checked_the_same() {
     machine(tmp.path(), "other", "Other", "linux", 8192, false);
     let opts = LaunchOptions { start_machine: Some("Work".into()), ..Default::default() };
     let mut rig = Rig::with(tmp.path(), roomy(), opts);
+    rig.act(UiAction::ShowAllMachines(true));
     // `--start Work` runs once the agent has answered its list, which says Other runs.
     let mut list = Response::ok(1);
     list.machines =
         Some(vec![MachineState { machine: "other".into(), state: "running".into(), ..Default::default() }]);
     rig.app.handle_message(AppMsg::Agent(AgentEvent::Packet(Box::new(AgentPacket::Reply(Arc::new(list))))));
+    assert!(!rig.app.all_machines, "the machine asked for is shown");
     rig.checked();
     assert_eq!(rig.dialog().unwrap().0, "Not enough memory to start Work");
     assert!(rig.starts().is_empty());
     rig.act(UiAction::CancelDialog);
 
+    // Also when it is the selected one already.
+    rig.act(UiAction::ShowAllMachines(true));
     rig.app.handle_message(AppMsg::SecondLaunch(SecondLaunchAsk::Start("Work".into())));
+    assert!(!rig.app.all_machines, "the machine asked for is shown");
     rig.checked();
     assert_eq!(rig.dialog().unwrap().0, "Not enough memory to start Work");
     assert!(rig.starts().is_empty());
@@ -699,7 +706,9 @@ fn app_windows_only_the_selected_machine_can_export_a_catalog_entry() {
     let socket = UnixDatagram::bind(run.join(CONTROL)).unwrap();
     socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     rig.agent_says("a", "running");
+    rig.act(UiAction::ShowAllMachines(true));
     rig.app.handle_message(ask("a"));
+    assert!(!rig.app.all_machines && rig.app.tab == TabId::Apps);
     let mut buf = [0; 128];
     let n = socket.recv(&mut buf).unwrap();
     assert_eq!(&buf[..n], key.as_bytes());

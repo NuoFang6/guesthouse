@@ -4,8 +4,8 @@
 //! It offers only what the page's own buttons would do now, and each entry is the very messages
 //! those buttons send, in order: an action on a machine whose page isn't the one shown goes to its
 //! page first, as the buttons are there. So nothing can be done from the palette that the buttons
-//! would refuse. What can't be undone isn't offered: Delete, and Stop now, which turns a machine off
-//! as pulling its plug would, are left to their buttons, which ask first.
+//! would refuse. What can't be undone isn't offered: Delete, and Force Stop, which turns a machine
+//! off as pulling its plug would, are left to their own buttons.
 //!
 //! A query matches an entry when each of its words, in any order and any case, begins a word of the
 //! entry's name or of its machine's name: `win st` finds Start win11. The entries are then in three
@@ -18,16 +18,13 @@ use guesthouse_control::{Machine, State, System};
 
 use crate::shell::Section;
 
-/// The most entries the palette lists at once. A query narrows the rest down.
-pub const MOST_SHOWN: usize = 8;
-
-/// Whether a machine's Start can be pressed now, in its title bar and the palette.
+/// Whether a machine's Start can be pressed now, on its page, in All Machines and in the palette.
 pub fn can_start(machine: &Machine) -> bool {
     matches!(machine.state, State::Off | State::Failed) && machine.working.is_none() && !machine.needs_owner
 }
 
-/// Whether a machine can be asked to shut down now: Stop, and not Stop now, which its button turns
-/// into once it's stopping, and which the palette doesn't offer.
+/// Whether a machine can be asked to shut down now: Stop, and not Force Stop, which its button
+/// turns into once it's stopping, and which the palette doesn't offer.
 pub fn can_ask_to_stop(machine: &Machine) -> bool {
     matches!(machine.state, State::Starting | State::Running) && !machine.needs_owner
 }
@@ -52,20 +49,22 @@ pub fn can_open_screen(machine: &Machine, has_address: bool) -> bool {
 /// messages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
-    /// Go into a machine's page, on its Overview, as its card on Home does.
+    /// Go into a machine's page, on its Overview, as its card in All Machines does.
     Open(String),
     /// Show a section of the machine's page that's shown.
     Section(Section),
-    /// The shown machine's Start, Stop and Open screen.
+    /// The shown machine's Start, Stop and Open Screen.
     Start,
     Stop,
     Screen,
-    /// Back to Home, as Back does from a machine's page.
-    Home,
+    /// The page with every machine on it, as the title bar's All Machines does.
+    AllMachines,
     NewMachine,
     Settings,
+    /// Hide the machine bar, or show it, as the app's menu does.
+    MachineBar,
     Report,
-    /// Look for a newer Guesthouse now, as Settings' Look now does.
+    /// Look for a newer Guesthouse now, as Settings' Check Now does.
     Look,
 }
 
@@ -74,7 +73,7 @@ pub enum Step {
 pub enum Group {
     /// The machine whose page is shown, or another one, by name, with its state.
     Machine { name: String, state: State },
-    /// The app's own: New machine, Settings, Report a problem.
+    /// The app's own: All Machines, New Machine, Settings, Send Report.
     App,
 }
 
@@ -130,23 +129,23 @@ impl Entry {
 /// Where the window is, as far as the palette goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Here {
-    Home,
     /// A machine's page, by name, on a section.
     Machine(String, Section),
-    /// New machine, Report a problem or the app's settings.
+    /// Settings, All Machines, or a sheet over any page.
     Elsewhere,
 }
 
 /// What the palette is offered from: where the window is, the machines as the service last said
-/// (none while it can't be asked), which of them have an address, and whether a look for a newer
-/// Guesthouse can be asked for now.
+/// (none while it can't be asked), which of them have an address, whether a look for a newer
+/// Guesthouse can be asked for now, and whether the machine bar shows.
 pub struct Now<'a> {
     pub here: Here,
     /// `None` while the service can't be asked: then only the app's own are offered.
     pub machines: Option<&'a [Machine]>,
-    /// Whether each machine, by name, has an address, for Open screen.
+    /// Whether each machine, by name, has an address, for Open Screen.
     pub addressed: &'a dyn Fn(&Machine) -> bool,
     pub can_look: bool,
+    pub machine_bar: bool,
 }
 
 /// What the palette offers now, in its own order: the shown machine's actions and its other
@@ -171,7 +170,7 @@ pub fn entries(now: &Now) -> Vec<Entry> {
             });
         };
         if can_open_screen(machine, (now.addressed)(machine)) {
-            add("screen", "Open screen", "", vec![Step::Screen]);
+            add("screen", "Open Screen", "", vec![Step::Screen]);
         }
         if can_start(machine) {
             add("start", "Start", "boots it", vec![Step::Start]);
@@ -204,7 +203,7 @@ pub fn entries(now: &Now) -> Vec<Entry> {
         };
         add("go", format!("Go to {name}"), "", vec![open.clone()]);
         if can_open_screen(machine, (now.addressed)(machine)) {
-            add("screen", format!("Open {name}'s screen"), "", vec![open.clone(), Step::Screen]);
+            add("screen", format!("Open {name}'s Screen"), "", vec![open.clone(), Step::Screen]);
         }
         if can_start(machine) {
             add("start", format!("Start {name}"), "boots it", vec![open.clone(), Step::Start]);
@@ -222,16 +221,21 @@ pub fn entries(now: &Now) -> Vec<Entry> {
             steps,
         });
     };
-    if now.machines.is_some() && now.here != Here::Home {
-        app("home", "Home", "every machine", vec![Step::Home]);
+    // With no machine there is no All Machines, and no bar.
+    if !machines.is_empty() {
+        app("all", "All Machines", "", vec![Step::AllMachines]);
     }
     if now.machines.is_some() {
-        app("new", "New machine", "", vec![Step::NewMachine]);
+        app("new", "New Machine", "", vec![Step::NewMachine]);
     }
-    app("settings", "Settings", "the app's own", vec![Step::Settings]);
-    app("report", "Report a problem", "", vec![Step::Report]);
+    app("settings", "Settings", "", vec![Step::Settings]);
+    if !machines.is_empty() {
+        let words = if now.machine_bar { "Hide Machine Bar" } else { "Show Machine Bar" };
+        app("bar", words, "", vec![Step::MachineBar]);
+    }
+    app("report", "Send Report", "", vec![Step::Report]);
     if now.can_look {
-        app("look", "Look for updates", "in Settings", vec![Step::Settings, Step::Look]);
+        app("look", "Look for Updates", "in Settings", vec![Step::Settings, Step::Look]);
     }
     list
 }

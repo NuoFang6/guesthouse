@@ -279,7 +279,7 @@ pub fn answered(app: &mut App, yes: bool) {
         Answer::StartAnyway => app.start_machine_past(&asked.machine, asked.passed),
         Answer::ChangeMemory => {
             if app.entry(&asked.machine).is_some() {
-                app.selected = Some(asked.machine);
+                app.show_machine(&asked.machine);
                 app.tab = TabId::Hardware;
             }
         }
