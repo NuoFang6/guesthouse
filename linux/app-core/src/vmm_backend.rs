@@ -1,8 +1,7 @@
 //! Selection and binary discovery for the VM hypervisor backend (`qemu` vs native `guesthouse-vmm`).
 //!
 //! Existing `machine.json` files omit `vmm_backend` and default to [`VmmBackend::Qemu`].
-//! In Wave 3 (M4), [`VmmBackend::Auto`] remains conservatively routed to QEMU until Wave 6 (M10)
-//! promotes the native backend to the default; users and tests opt into `guesthouse-vmm` explicitly
+//! [`VmmBackend::Auto`] means QEMU. Users and tests opt into `guesthouse-vmm` explicitly
 //! via `machine.vmm_backend = VmmBackend::Native` or `GUESTHOUSE_VMM_BACKEND=native`.
 
 use crate::failure::{Failure, Result};
@@ -87,7 +86,7 @@ impl VmmBackend {
     /// - `Qemu` always selects QEMU.
     /// - `Native` always selects `guesthouse-vmm`, returning a clear [`Failure`] if the binary is
     ///   not available (`!native_available`).
-    /// - `Auto` conservatively selects QEMU in Wave 3 (M4) until Wave 6 (M10) flips the default.
+    /// - `Auto` selects QEMU, also where the native backend is there.
     pub fn resolve(
         machine_setting: Self,
         env_override: Option<Self>,
@@ -104,7 +103,6 @@ impl VmmBackend {
                     ))
                 }
             }
-            // Wave 3 (M4): keep `Auto` conservative on QEMU until Wave 6 (M10) promotes native.
             Self::Auto => Ok(Self::Qemu),
         }
     }
@@ -320,7 +318,7 @@ mod tests {
         let err = VmmBackend::resolve(VmmBackend::Native, None, false).unwrap_err();
         assert!(err.0.contains("guesthouse-vmm"), "{err}");
 
-        // `Auto` conservatively selects QEMU in Wave 3 even when native is available.
+        // `Auto` selects QEMU even when native is available.
         assert_eq!(VmmBackend::resolve(VmmBackend::Auto, None, false), Ok(VmmBackend::Qemu));
         assert_eq!(VmmBackend::resolve(VmmBackend::Auto, None, true), Ok(VmmBackend::Qemu));
 

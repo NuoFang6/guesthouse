@@ -3,7 +3,7 @@
 //! `guesthouse-virgl-worker`).
 //!
 //! Every CLI flag emitted here is verified against `shared/vmm/src/machine/cli.rs` (including
-//! Wave 3 Hyper-V / VMBus / GPU-PV flags and Wave 4 Linux GPU worker flags),
+//! the Hyper-V / VMBus / GPU-PV flags and those of the graphics workers),
 //! `mac/kosm-bus-host/src/bin/kosm_helper/linux.rs`, `linux/nvfwd-worker`, and
 //! `linux/virgl-worker`. Nothing in this module spawns processes, so launch plans can be
 //! thoroughly unit-tested as data.
@@ -729,7 +729,7 @@ impl NativeVmmLaunchPlan {
             "Not jailed: Start without a jail is enabled for native guesthouse-vmm.".to_owned()
         };
 
-        // Windows GPU-PV Hyper-V / VMBus / sealed memfd handover flags (Wave 3 contract).
+        // Windows GPU-PV Hyper-V / VMBus / sealed memfd handover flags.
         let mut inherited_fds = Vec::new();
         let gpupv = if is_gpu {
             let iomem_fd = Part::Window.descriptor();
