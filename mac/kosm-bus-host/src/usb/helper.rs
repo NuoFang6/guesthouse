@@ -97,7 +97,18 @@ impl BoundUsbHelper {
         self.stop.clone()
     }
 
+    /// Serves one VMM after another until it is stopped.
     pub fn run(self) -> io::Result<()> {
+        self.serve(false)
+    }
+
+    /// Ends with the first VMM's session, for a helper of one machine that no parent ends. A VMM connects
+    /// once and keeps that connection when its guest restarts.
+    pub fn run_one_session(self) -> io::Result<()> {
+        self.serve(true)
+    }
+
+    fn serve(self, one_session: bool) -> io::Result<()> {
         while wait_for_socket(&self.poller)? {
             let Some(peer) = self.listener.accept_nonblocking()? else { continue };
             set_sock_nosigpipe(peer.as_raw_fd())?;
@@ -106,6 +117,9 @@ impl BoundUsbHelper {
             self.poller.add_read(peer.as_raw_fd(), TAG_SOCKET)?;
             let mut client = ClientStream { stream: UnixStream::from(peer), poller: &self.poller };
             serve_client(&mut client, self.backend.as_ref());
+            if one_session {
+                break;
+            }
             self.poller.delete_read(client.stream.as_raw_fd());
             self.poller.add_read(self.listener.as_raw_fd(), TAG_SOCKET)?;
         }
