@@ -86,6 +86,7 @@ struct wm_kosm_obj {
 	bool placeholder;
 	bool blending;
 	bool persistent_compute;
+	bool multi_draw;	// a render pipeline S_MULTI_DRAW may use
 	bool pixel_order;	// a fragment function whose ordered views run once a pixel
 	uint64_t lib_hash;
 	char placeholder_name[48];
@@ -120,6 +121,7 @@ const struct kosm_device_page *wm_kosm_device_page(void);
 uint32_t wm_kosm_version(void);
 bool wm_kosm_has_logic_op(void);
 bool wm_kosm_has_mesh(void);
+uint32_t wm_kosm_multi_draw(void);
 bool wm_kosm_has_timestamps(void);
 uint64_t wm_kosm_timestamp_frequency(void);
 bool wm_kosm_clock_calibration(uint64_t *gpu_ts, uint64_t *cpu_qpc);

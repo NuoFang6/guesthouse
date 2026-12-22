@@ -201,3 +201,20 @@ ordinary writes, a second XOR and an untouched control against CPU
 results. It also checks RGBA8_UNORM and BGRA8_UNORM. For each of those
 formats the test expects either correct pixels when advertised or
 E_INVALIDARG on the first logic pipeline when unsupported.
+
+## Checking ExecuteIndirect of many draws
+
+`d3d12multi.exe` (`d3d12multi-x64.exe` under Prism) draws 17 lists of
+commands through ExecuteIndirect and again one by one, and compares the
+images. Each line should end with `ok` and the last with `PASS`. Add
+`warp` for Microsoft's software adapter.
+
+    d3d12multi.exe
+    d3d12multi.exe time 240000 100000 7
+    set RUXN_MULTI_DRAW=0
+    d3d12multi.exe time 240000 100000 7
+
+`time` prints how long seven passes with MaxCommandCount 240,000 take when
+the count buffer says 100,000. `RUXN_MULTI_DRAW=0` goes back to one
+indirect draw a command, as on a Mac without the feature. Another number is
+the least MaxCommandCount handed over in one record (32 without it).

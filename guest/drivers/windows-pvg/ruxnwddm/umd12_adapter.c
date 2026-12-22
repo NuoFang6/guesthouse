@@ -16,8 +16,7 @@
 // Microsoft's table of feature levels says. Metal does not have the first;
 // DXMT draws it on the Mac's mesh stages (d3d12_pipeline_conservative.inc),
 // tier 1, and it is reported together with 12_1. Ordered views are reported at
-// either level, but Direct3D 12's shaders reach theirs through descriptor
-// heaps, where airconv does not order the accesses yet.
+// either level.
 //
 // DEFAULT_LEVEL is the one place that decides what a program sees without a
 // switch: 12_1 and conservative rasterization wherever the Mac has mesh

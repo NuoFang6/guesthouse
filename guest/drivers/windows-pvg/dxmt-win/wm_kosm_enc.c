@@ -292,6 +292,7 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 		wm_kosm_stream_emit_obj(cb, KOSM_OP_S_RENDER_PIPELINE, p->u.kosm.id);
 		e->has_pipeline = true;
 		e->blending = p->u.kosm.blending;
+		e->multi_draw = p->u.kosm.multi_draw;
 		break;
 	}
 	case WMTRenderCommandSetDSSO:
@@ -433,6 +434,22 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 		d->index_address = kosm_u64_make(idx_gpu);
 		d->index_length = kosm_u64_make(idx_avail);
 		d->indirect = kosm_u64_make(ind_gpu);
+		e->sub_ops++;
+		break;
+	}
+	case WMTRenderCommandMultiDraw: {
+		const struct wmtcmd_render_multi_draw *c = (const void *)cmd;
+		// One that was not prepared, or another pipeline, ends the context.
+		if (c->slot >= KOSM_MULTI_SLOTS || !cb->multi_waiting || !cb->multi_waiting[c->slot])
+			break;
+		if (no_pipeline(e) || !e->multi_draw) {
+			note_enc_drop("dropped indirect draws: the pipeline was not made for them");
+			break;
+		}
+		flush_render_tables(e);
+		wm_kosm_stream_emit_hdr(cb, KOSM_OP_S_MULTI_DRAW, c->slot);
+		cb->multi_total -= cb->multi_waiting[c->slot];
+		cb->multi_waiting[c->slot] = 0;
 		e->sub_ops++;
 		break;
 	}
