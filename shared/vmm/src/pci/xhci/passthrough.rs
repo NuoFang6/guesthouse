@@ -63,7 +63,10 @@ impl UsbDevice for UsbPassthroughDevice {
         match self.client.control(self.handle, raw_setup, data_out) {
             Ok(UsbControlReply::DataIn(bytes)) => ControlResult::DataIn(bytes),
             Ok(UsbControlReply::Ack) => ControlResult::Ack,
-            Ok(UsbControlReply::Stall) | Err(_) => ControlResult::Stall,
+            // Only the Linux helper says that a request is pending or its device gone.
+            Ok(UsbControlReply::Stall | UsbControlReply::Pending | UsbControlReply::Gone) | Err(_) => {
+                ControlResult::Stall
+            }
         }
     }
 
@@ -71,7 +74,9 @@ impl UsbDevice for UsbPassthroughDevice {
         match self.client.transfer(self.handle, ep_addr, data_out, max_in_len) {
             Ok(UsbTransferReply::Data(bytes)) => TransferResult::Complete(bytes),
             Ok(UsbTransferReply::Nak) => TransferResult::Nak,
-            Ok(UsbTransferReply::Stall) | Err(_) => TransferResult::Stall,
+            Ok(UsbTransferReply::Stall | UsbTransferReply::Pending | UsbTransferReply::Gone) | Err(_) => {
+                TransferResult::Stall
+            }
         }
     }
 }
