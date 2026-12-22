@@ -174,6 +174,12 @@ mod tests {
         claim_within(image, read_only, Duration::ZERO)
     }
 
+    /// For a claim that nothing is in the way of. A process that another test starts has a copy of every
+    /// open image until its program runs, and a copy keeps the lock.
+    fn soon(image: &File, read_only: bool) -> io::Result<()> {
+        claim_within(image, read_only, Duration::from_secs(5))
+    }
+
     #[test]
     fn readers_share_an_image_and_a_writer_has_it_alone() {
         let (_dir, path) = image();
@@ -181,15 +187,15 @@ mod tests {
             [(true, true, true), (true, false, false), (false, true, false), (false, false, false)]
         {
             let (one, other) = (opened(&path, first), opened(&path, second));
-            at_once(&one, first).unwrap();
-            let claimed = at_once(&other, second);
+            soon(&one, first).unwrap();
+            let claimed = if together { soon(&other, second) } else { at_once(&other, second) };
             assert_eq!(claimed.is_ok(), together, "read-only: {first} then {second}");
             if let Err(err) = claimed {
                 assert_eq!(err.kind(), io::ErrorKind::ResourceBusy);
                 assert!(err.to_string().contains("in use"), "{err}");
             }
             drop(one);
-            at_once(&other, second).unwrap();
+            soon(&other, second).unwrap();
         }
     }
 
@@ -198,9 +204,9 @@ mod tests {
         let (_dir, path) = image();
         let (reader, refused, other_reader) =
             (opened(&path, true), opened(&path, false), opened(&path, true));
-        at_once(&reader, true).unwrap();
+        soon(&reader, true).unwrap();
         at_once(&refused, false).unwrap_err();
-        at_once(&other_reader, true).unwrap();
+        soon(&other_reader, true).unwrap();
     }
 
     #[test]
