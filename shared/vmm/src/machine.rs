@@ -38,12 +38,30 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "linux")]
+pub const DEFAULT_VMBUS_MMIO_BASE: u64 = crate::devices::gpupv::GPUPV_VMBUS_WINDOW_BASE;
+
+#[cfg(not(target_os = "linux"))]
 pub const DEFAULT_VMBUS_MMIO_BASE: u64 = 0x100_0000_0000;
 
+#[cfg(target_os = "linux")]
+pub const DEFAULT_VMBUS_MMIO_SIZE: u64 = crate::devices::gpupv::GPUPV_VMBUS_WINDOW_SIZE;
+
+#[cfg(not(target_os = "linux"))]
 pub const DEFAULT_VMBUS_MMIO_SIZE: u64 = 0x10_0000_0000;
 
+#[cfg(target_os = "linux")]
+pub const DEFAULT_NVFWD_WIN_GB: u32 =
+    (guesthouse_gpu_worker_proto::nvfwd::NVFWD_DEFAULT_WIN_SIZE >> 30) as u32;
+
+#[cfg(not(target_os = "linux"))]
 pub const DEFAULT_NVFWD_WIN_GB: u32 = 64;
 
+#[cfg(target_os = "linux")]
+pub const DEFAULT_VIRGL_HOSTMEM_MB: u64 =
+    guesthouse_gpu_worker_proto::virgl::VIRTIO_GPU_DEFAULT_HOSTMEM_SIZE >> 20;
+
+#[cfg(not(target_os = "linux"))]
 pub const DEFAULT_VIRGL_HOSTMEM_MB: u64 = 8192;
 
 pub const DEFAULT_VIRGL_WIDTH: u32 = 1920;
@@ -53,8 +71,16 @@ const MAX_NVFWD_WIN_GB: u32 = 256;
 const MIN_VIRGL_HOSTMEM_MB: u64 = 64;
 const MAX_VIRGL_HOSTMEM_MB: u64 = 65_536;
 
+#[cfg(target_os = "linux")]
+const MIN_VIRGL_DIM: u32 = guesthouse_gpu_worker_proto::virgl::VIRGL_MIN_DIM;
+
+#[cfg(not(target_os = "linux"))]
 const MIN_VIRGL_DIM: u32 = 64;
 
+#[cfg(target_os = "linux")]
+const MAX_VIRGL_DIM: u32 = guesthouse_gpu_worker_proto::virgl::VIRGL_MAX_DIM;
+
+#[cfg(not(target_os = "linux"))]
 const MAX_VIRGL_DIM: u32 = 4095;
 
 const MAX_FW_CFG_OPT_NAME_LEN: usize = 55;

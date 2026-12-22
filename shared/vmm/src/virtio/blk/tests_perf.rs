@@ -441,6 +441,25 @@ fn perf_01_05_virtio_blk_flush_linearizability_and_concurrent_reads_with_immedia
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn the_end_of_the_machine_waits_for_a_slow_disk_and_not_for_a_dead_one() {
+    let backend = Arc::new(BlkFlushLinBackend::new());
+    let mut h = BlkTestHarness::new(Arc::clone(&backend) as Arc<dyn BlockBackend>);
+    h.queue_req(VIRTIO_BLK_T_FLUSH, 0, None);
+    h.kick();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !backend.flush_entered.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline, "the disk was not asked");
+        thread::sleep(Duration::from_millis(1));
+    }
+    let blk = Arc::clone(&h.blk);
+    crate::storage::last_saves::tests::a_dead_disk_is_given_up_and_a_slow_one_is_saved(
+        move || blk.shutdown(),
+        || backend.unblock_flush(),
+    );
+}
+
+#[test]
 fn the_last_flush_comes_after_a_write_that_a_reset_of_the_guest_still_waits_for() {
     /// Also with a check that fails, or the device would wait for the write for good.
     struct Release(Arc<BlkFlushLinBackend>);

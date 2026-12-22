@@ -53,6 +53,7 @@ default-members = [
     "shared/drive-layout",
     "linux/frame-socket",
     "shared/frames",
+    "shared/gpu-worker-proto",
     "shared/guest-names",
     "guest/scripts",
     "windows/hcs",

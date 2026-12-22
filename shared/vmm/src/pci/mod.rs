@@ -6,9 +6,12 @@
 pub mod ahci;
 pub mod bus;
 pub mod ecam;
+pub mod gpupv;
 pub mod kosm_bus;
 pub mod msi;
 pub mod msix;
+#[cfg(target_os = "linux")]
+pub mod nvfwd;
 pub mod nvme;
 pub mod pvg_fwd;
 pub mod xhci;
@@ -19,8 +22,14 @@ pub use bus::{
     PciDevice, PciDummyFunc0, PciHostBridge,
 };
 pub use ecam::{PciEcamDevice, PciMmioWindow};
+pub use gpupv::{
+    GPUPV_RENDER_DEFAULT_DEVICE_ID, GPUPV_RENDER_DEFAULT_HOSTCAPS, GPUPV_RENDER_DEFAULT_LUID,
+    GPUPV_RENDER_DEFAULT_VENDOR_ID, GPUPV_RENDER_DEFAULT_VERSION, GpupvRenderConfig, GpupvRenderPci,
+};
 pub use kosm_bus::{KosmBusPci, KosmBusPciConfig, parse_kosm_bus_services, parse_service_mask};
 pub use msix::MsixState;
+#[cfg(target_os = "linux")]
+pub use nvfwd::{NvfwdProxyConfig, NvfwdProxyPci};
 pub use nvme::{NvmePci, NvmePciConfig};
 pub use pvg_fwd::{PvgFwdConfig, PvgFwdPci};
 pub use xhci::{CameraSocketServer, XhciConfig, XhciPci};

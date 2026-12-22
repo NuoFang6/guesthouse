@@ -77,6 +77,16 @@ impl MachineConfig {
         {
             return Err("--cpu-pin specification must not be empty".to_string());
         }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(ref spec) = self.cpu_pin {
+            crate::hypervisor::kvm::CpuAffinity::parse(spec)
+                .map_err(|e| format!("invalid --cpu-pin '{spec}': {e}"))?;
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(ref spec) = self.cpu_pin {
+            crate::hypervisor::kvm::aarch64::arm64_cpu_affinity(spec)
+                .map_err(|e| format!("invalid --cpu-pin '{spec}': {e}"))?;
+        }
         let mut inherited_fds = vec![
             ("--kvm-fd", self.kvm_fd),
             ("--ram-fd", self.ram_fd),

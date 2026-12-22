@@ -511,6 +511,23 @@ fn the_end_of_the_machine_flushes_a_disk_however_long_it_takes() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn the_end_of_the_machine_waits_for_a_slow_disk_and_not_for_a_dead_one() {
+    let disk = Disk::new();
+    let harness = started(&disk);
+    let (reached, go_on) = disk.hold_next();
+    let sector = [(DATA_BASE_P0, 512, false)];
+    harness.submit_cmd_nowait(0, 0, &command(READ_DMA_EXT, 1, 1), None, &sector);
+    reached.recv_timeout(Duration::from_secs(5)).unwrap();
+    let ahci = Arc::clone(&harness.ahci);
+    crate::storage::last_saves::tests::a_dead_disk_is_given_up_and_a_slow_one_is_saved(
+        move || ahci.shutdown_disk(),
+        || go_on.send(()).unwrap(),
+    );
+    assert_eq!(disk.asked(), ["read 512", "flush"]);
+}
+
+#[test]
 fn the_last_flush_waits_for_a_command_that_runs_on_a_vcpu() {
     let disk = Disk::new();
     let harness = started(&disk);

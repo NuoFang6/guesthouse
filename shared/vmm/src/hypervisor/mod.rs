@@ -8,6 +8,8 @@
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod hvf;
+#[cfg(target_os = "linux")]
+pub mod kvm;
 
 use std::os::fd::RawFd;
 use std::sync::Mutex;

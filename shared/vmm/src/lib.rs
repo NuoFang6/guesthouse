@@ -21,6 +21,7 @@ pub mod mmio;
 pub mod os;
 pub mod pci;
 pub mod pio;
+pub mod probe;
 pub mod psci;
 pub mod sandbox;
 pub mod smbios;

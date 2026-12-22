@@ -792,6 +792,14 @@ fn cli_parser_handles_linux_kvm_flags_and_validation() {
 
         // Missing BOTH `--kernel` and `--code` fails validation.
         assert!(MachineConfig::parse_args(["--no-net", "1"]).is_err());
+
+        // Invalid `--cpu-pin` syntax rejected via `CpuAffinity::parse`.
+        for bad_pin in ["5-2", "abc", "0,,2", "999999"] {
+            assert!(
+                MachineConfig::parse_args(["--kernel", "/boot/vmlinuz", "--cpu-pin", bad_pin]).is_err(),
+                "--cpu-pin {bad_pin} must fail validation"
+            );
+        }
     }
 }
 
