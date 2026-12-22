@@ -243,8 +243,26 @@ impl<R: Rm> Device<R> {
 
     /// Runs a control, and treats any status but success as failure.
     pub fn control(&mut self, object: Handle, command: u32, params: &mut [u8]) -> Result<(), RmError> {
-        let status = self.rm.control(object, command, params)?;
+        let status = self.control_status(object, command, params)?;
         RmError::check(|| format!("control {command:#x}"), status)
+    }
+
+    /// Runs a control and gives its status. Parameters of the size the guest's driver sends go to the
+    /// RM in this branch's own layout where that grew, as the RM refuses any other size.
+    pub fn control_status(
+        &mut self,
+        object: Handle,
+        command: u32,
+        params: &mut [u8],
+    ) -> Result<u32, RmError> {
+        let listed = self.guest_control(command).filter(|control| control.params_size == params.len());
+        let Some(layout) = listed.and_then(|control| control.host) else {
+            return self.rm.control(object, command, params);
+        };
+        let mut host = layout.to_host(params);
+        let status = self.rm.control(object, command, &mut host)?;
+        layout.to_guest(&host, params);
+        Ok(status)
     }
 
     /// A control a guest may run, if it's on this branch's list.
@@ -255,11 +273,6 @@ impl<R: Rm> Device<R> {
     /// The size of a control's parameters, if a guest may run it.
     pub fn guest_control_size(&self, command: u32) -> Option<usize> {
         self.guest_control(command).map(|control| control.params_size)
-    }
-
-    /// The size this branch's driver takes for a listed control.
-    pub fn host_control_size(&self, command: u32) -> Option<usize> {
-        self.guest_control(command).map(|control| control.host_size())
     }
 
     /// The object a control belongs on, from the class in the top half of its number.

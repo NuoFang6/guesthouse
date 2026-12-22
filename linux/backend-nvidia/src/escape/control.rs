@@ -185,15 +185,7 @@ pub(super) fn run<R: Rm>(
         return Ok(());
     }
     let target = device.control_target(command);
-    let status = match device.guest_control(command).and_then(|control| control.host) {
-        Some(layout) => {
-            let mut host = layout.to_host(params);
-            let status = device.rm.control(target, command, &mut host)?;
-            layout.to_guest(&host, params);
-            status
-        }
-        None => device.rm.control(target, command, params)?,
-    };
+    let status = device.control_status(target, command, params)?;
     put(data, CONTROL_STATUS, status);
     Ok(())
 }

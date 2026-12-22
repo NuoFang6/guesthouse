@@ -135,3 +135,51 @@ impl<'a, R: Rm> CardReader<'a, R> {
         Ok(word(&self.read(COPY_ENGINE_MASK, &engine.to_le_bytes())?, 4))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::{BRANCHES, HOST_615, HOST_620};
+    use crate::rm::STATUS_INVALID_ARGUMENT;
+    use crate::rm::fake::FakeRm;
+
+    const ENTRY: u32 = 0x25;
+    const VALUE: u32 = 0x5EED;
+
+    /// Answers a table control as the driver does: only at the size it has on its own branch.
+    fn strict_table(command: u32, size: usize) -> FakeRm {
+        let mut rm = FakeRm::new();
+        rm.answer(command, move |params| {
+            if params.len() != size {
+                return STATUS_INVALID_ARGUMENT;
+            }
+            assert_eq!(word(params, 4), ENTRY);
+            params[ENTRY_VALUE_FIELD..ENTRY_VALUE_FIELD + 4].copy_from_slice(&VALUE.to_le_bytes());
+            0
+        });
+        rm
+    }
+
+    #[test]
+    fn a_table_is_read_at_the_size_each_branch_has_for_it() {
+        for (branch, size) in [(&HOST_615, 580), (&HOST_620, 588)] {
+            let mut device = Device::open(strict_table(GPU_INFO.0, size), branch).unwrap();
+            let read = CardReader::new(&mut device).entry(GPU_INFO, ENTRY);
+            assert_eq!(read.unwrap(), VALUE, "branch {}", branch.name);
+        }
+    }
+
+    #[test]
+    fn a_control_that_grew_answers_at_the_size_it_was_asked_in() {
+        for branch in BRANCHES {
+            for control in branch.guest_controls.iter().filter(|control| control.host.is_some()) {
+                let mut rm = FakeRm::new();
+                let size = control.host_size();
+                rm.answer(control.command, move |params| u32::from(params.len() != size));
+                let mut device = Device::open(rm, branch).unwrap();
+                let read = CardReader::new(&mut device).read((control.command, control.params_size), &[]);
+                assert_eq!(read.unwrap().len(), control.params_size, "{:#x}", control.command);
+            }
+        }
+    }
+}
