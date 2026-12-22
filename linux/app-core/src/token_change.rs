@@ -144,7 +144,8 @@ pub fn plan_token_change_at(token_file: &Path) -> Result<()> {
 
 /// The file first, read back, and only then the running agent's own copy, so a guest that
 /// restarts mid-update still holds a known token. Both current and legacy token files are updated
-/// when present, and `$script:token` updates the running agent's script-scoped variable.
+/// when present. The guest's program reads the file at each request; `$script:token` is for an agent
+/// from before it, a script that keeps the token in that variable.
 fn change_script(token: &str) -> String {
     format!(
         "$files = @('{TOKEN_IN_GUEST}', '{OLD_TOKEN_IN_GUEST}' | Where-Object {{ Test-Path -LiteralPath $_ }}); \

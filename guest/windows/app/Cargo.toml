@@ -1,6 +1,6 @@
 [package]
 name = "guesthouse-guest"
-description = "Guesthouse's own program in a Windows guest: the agent that runs what the host sends, in place of agent.ps1, and in time the rest of the guest's scripts."
+description = "Guesthouse's own program in a Windows guest: the agent that runs what the host sends, its service, the helper in each session and what that runs."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -27,6 +27,8 @@ features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_GdiPlus",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",

@@ -3,8 +3,8 @@
 # in Program Files, where only SYSTEM and administrators can change them, with an entry in Apps &
 # features. Setup runs it from the disc where the disc has no Guesthouse Tools setup to run, that
 # setup runs it from its install folder, and the host sends it at every start, through the agent.
-# The agent is Guesthouse's own program, guesthouse-guest.exe, where the host has it to send, and
-# agent.ps1 where it hasn't: the service, a copy of the same program, runs it when it is there.
+# The agent is Guesthouse's own program, guesthouse-guest.exe, which the service, a copy of the same
+# program, runs.
 # What comes first: $files, each file's name and its bytes, and $version, the app's, which setup
 # doesn't have; from a start also $refresh, scripts that the console's work runs (console.ps1), which
 # are written only where the guest has a copy. Setup starts the service it makes at its own end. What Guesthouse keeps, the token, logs and results, is in
@@ -17,9 +17,11 @@
 # A guest made before this runs the agent from the gpupv-agent task. The agent can't hand itself
 # over while it runs, so the service is set up here and left stopped, and a task of its own runs
 # handover.ps1 once this request has its answer. Until that has the service's agent up, the task's
-# agent serves, and it keeps getting the new agent too. The same hand-over has the service run a
-# program made from new source once that has worked under a service of its own. A new agent alone
-# needs neither: the service's agent ends itself to take it. Says what is to come and the agent's process, or why not.
+# agent serves, as it was. The same hand-over has the service run a program made from new source once
+# that has worked under a service of its own. A program put back beside the copy the service runs
+# needs neither: the service's agent ends itself to take it. The script that was the agent before the
+# program, agent.ps1, stays until the service runs a program that has no use for it, so whatever a
+# hand-over that fails goes back to still has it. Says what is to come and the agent's process, or why not.
 #
 # Such a guest also has everything in C:\gpupv, which goes to the new folders first: the token, for
 # SYSTEM and administrators alone before anything is in it, and in its place only once it is all
@@ -241,18 +243,6 @@ function Move-OldFolder {
     }
 }
 
-# The agent a task's action runs: with -File as setup made it, by the hand-over's guard, or nothing.
-function Get-TaskScript($Task) {
-    foreach ($action in @($Task.Actions)) {
-        $arguments = "$($action.Arguments)"
-        if ($arguments -match "& '([^']+)'") { return $Matches[1] }
-        if ($arguments -match '-File\s+(?:"([^"]+)"|(\S+))') {
-            if ($Matches[1]) { return $Matches[1] }
-            return $Matches[2]
-        }
-    }
-}
-
 # Has Windows start the helper in each session at sign-in. A new program has the helpers that run
 # the one before end, and that one goes once nothing runs it; the agent starts the new one where it
 # needs one. Says so when the program is new.
@@ -335,14 +325,8 @@ try {
             if ((Test-Path -LiteralPath $copy) -and (Set-FileBytes $copy $refresh[$name])) { $notes += "refreshed $name" }
         }
     }
+    # Its agent is the one that serves until the hand-over, and again if that fails.
     $task = Get-ScheduledTask -TaskName $oldTask -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($task) {
-        # The task's agent is the one that serves until the hand-over, and again if it fails.
-        $taskAgent = Get-TaskScript $task
-        if ($taskAgent -and $taskAgent -ne (Join-Path $program 'agent.ps1') -and (Test-Path -LiteralPath $taskAgent)) {
-            [void](Set-FileBytes $taskAgent $files['agent.ps1'])
-        }
-    }
     $previous = Get-ScheduledTask -TaskName $handoverTask -ErrorAction SilentlyContinue
     if ($previous -and $previous.State -eq 'Running') { "handover running$(Get-Notes) (agent $PID)"; return }
     if ($previous) { Unregister-ScheduledTask -TaskName $handoverTask -Confirm:$false }
@@ -372,6 +356,11 @@ try {
 
     # The service runs the program made from these sources, or will from its first start.
     if (-not $task -and -not $newProgram) {
+        $oldAgent = Join-Path $program 'agent.ps1'
+        if (Test-Path -LiteralPath $oldAgent) {
+            Remove-Item -LiteralPath $oldAgent -Force -ErrorAction SilentlyContinue
+            $notes += $(if (Test-Path -LiteralPath $oldAgent) { 'agent.ps1 is still there' } else { 'took away agent.ps1' })
+        }
         $notes += @(Set-SessionHelper $helperProgram)
         foreach ($name in $replacedTasks) {
             $replaced = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -439,7 +428,7 @@ try {
         Register-ScheduledTask -TaskName $handoverTask -Action $action -User 'SYSTEM' -RunLevel Highest -Settings $settings -Force | Out-Null
         Start-ScheduledTask -TaskName $handoverTask
         "handing over$(Get-Notes) (agent $PID)"
-    } elseif ($changed['agent.ps1'] -or $changed['guesthouse-guest.exe']) {
+    } elseif ($changed[$guestProgram]) {
         "agent updated$(Get-Notes) (agent $PID)"
     } else {
         "tools current$(Get-Notes) (agent $PID)"

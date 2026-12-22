@@ -22,7 +22,7 @@ Everything of mine is in `GuesthouseDisplay/Guesthouse/`, plus a few lines in th
 | `CursorLink`, `CursorImage` | The hardware cursor, for a viewer to draw |
 | `HostExporter` | The steps of each frame, in order |
 
-The driver makes its monitor when it starts. It keeps it until the guest stops, and ignores `DESTROYMONITOR`, as Sunshine sends that whenever it exits. `setup/take-over-display.ps1` makes that the only display at logon, as only a user's session can do that. Windows then remembers it. It takes over only from the VM's own screen: when a display on a real GPU is on, as when the guest's Windows is started on the PC itself, it leaves the arrangement as it is.
+The driver makes its monitor when it starts. It keeps it until the guest stops, and ignores `DESTROYMONITOR`, as Sunshine sends that whenever it exits. At logon `setup/take-over-display.ps1` has Guesthouse's program in the guest make that the only display, as only a user's session can do that. Windows then remembers it. It takes over only from the VM's own screen: when a display on a real GPU is on, as when the guest's Windows is started on the PC itself, it leaves the arrangement as it is.
 
 The device is named "RDPUDD Chained DD" in the INF, the name Windows gives a remote desktop's display, because the guest's OpenGL and Vulkan need it with an indirect display as the only display. Software that goes by that name takes the guest for a remote session.
 

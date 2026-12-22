@@ -7,7 +7,7 @@
 //! scripts it runs each get a console of their own with no window, as they did.
 
 mod children;
-mod pipe;
+pub(crate) mod pipe;
 
 use super::{
     Command, LineCutter, MOST_COMMAND_LINE, MOST_OUTPUT, NOT_UNDERSTOOD, PIPE_VALUE, QUITTING,

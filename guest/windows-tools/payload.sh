@@ -62,7 +62,7 @@ die() {
 
 # What a start sends guest-tools.ps1 with (linux/app-core/src/actions/guest_tools.rs, FILES), but the
 # program, which is built, and setmode.ps1, which the console's work runs.
-scripts='agent.ps1 session.ps1 helper-link.ps1 console.ps1 handover.ps1 uninstall.ps1 guest-tools.ps1 setmode.ps1'
+scripts='session.ps1 helper-link.ps1 console.ps1 handover.ps1 uninstall.ps1 guest-tools.ps1 setmode.ps1'
 
 # A package never carries a private key, whoever made it.
 for file in "$build"/*; do

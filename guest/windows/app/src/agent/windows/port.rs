@@ -1,7 +1,7 @@
 //! The agent's serial port, a device of virtio-win's serial driver (vioser). A thread of its own does
 //! all the port's reads and writes, as calling off a read calls off every other on the device too.
 //! The driver's ways are those of its source (vioserial/sys/Port.c) and of the Mac host's clipboard
-//! helper (guest/drivers/windows-pvg/clipboard), as `agent.ps1`'s C# had them: a read while nobody
+//! helper (guest/drivers/windows-pvg/clipboard), as the C# this was before had them: a read while nobody
 //! is at the host's end and nothing waits is refused with ERROR_NO_SYSTEM_RESOURCES, or ends at once
 //! with nothing; a pending read isn't ended when the host's end goes, so it is called off now and
 //! then and made again; and a write while nobody is there, or while its queue to the host is full,

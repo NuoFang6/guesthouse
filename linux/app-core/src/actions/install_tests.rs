@@ -166,6 +166,7 @@ fn with_install_files(scratch: &Scratch, context: &Context) {
         scratch.write(&format!("program/guest/{name}"), "<TimeZone>UTC</TimeZone>");
     }
     scratch.write(&format!("program/guest/{}", super::guest_tools::TOOLS_SETUP), "MZ setup");
+    scratch.write(&format!("program/guest/{}", super::guest_tools::PROGRAM), "MZ program");
     scratch.write("program/guest/setmode.ps1", "mode");
     scratch.write("program/guest/guest-rights.ps1", "keep the folder"); // fixture
     scratch.write("program/guest/logon-secret.ps1", "move it");
@@ -240,7 +241,7 @@ fn the_answer_disc_holds_this_machines_token_and_is_private() {
         "/SetupComplete.cmd",
         "/setup.ps1",
         "/guesthouse-tools-setup.exe",
-        "/agent.ps1",
+        "/guesthouse-guest.exe",
         "/setmode.ps1",
         "/guest-rights.ps1",
         "/logon-secret.ps1",
@@ -250,7 +251,7 @@ fn the_answer_disc_holds_this_machines_token_and_is_private() {
     ] {
         assert!(listing.lines().any(|line| line == name), "{name} is not on the disc");
     }
-    for name in ["/guest-tools.ps1", "/guesthouse-guest.exe", "/handover.ps1"] {
+    for name in ["/guest-tools.ps1", "/session.ps1", "/handover.ps1"] {
         assert!(!listing.lines().any(|line| line == name), "{name} is the setup's to carry");
     }
     let token = fs::read_to_string(vm.token_file(&context)).unwrap();
@@ -291,16 +292,18 @@ fn the_answer_disc_always_has_the_tools_setup_and_setup_runs_it_signed_or_not() 
 
 #[test]
 fn without_the_tools_setup_there_is_no_disc_and_the_reason_says_how_to_get_one() {
-    let scratch = Scratch::new();
-    let context = scratch_context(&scratch);
-    with_install_files(&scratch, &context);
-    fs::remove_file(scratch.path(&format!("program/guest/{}", super::guest_tools::TOOLS_SETUP))).unwrap();
-    let vm = machine(&context);
-    let error = make_answer_disc(&context, &vm).unwrap_err();
-    assert!(error.0.contains(super::guest_tools::TOOLS_SETUP), "{error}");
-    let in_repo = !context.paths.guest_files_in_program();
-    assert_eq!(error.0.contains("guest/windows-tools/unsigned.sh"), in_repo, "{error}");
-    assert!(!answer_disc_path(&context, &vm).exists());
+    for missing in [super::guest_tools::TOOLS_SETUP, super::guest_tools::PROGRAM] {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        with_install_files(&scratch, &context);
+        fs::remove_file(scratch.path(&format!("program/guest/{missing}"))).unwrap();
+        let vm = machine(&context);
+        let error = make_answer_disc(&context, &vm).unwrap_err();
+        assert!(error.0.contains(missing), "{error}");
+        let in_repo = !context.paths.guest_files_in_program();
+        assert_eq!(error.0.contains("guest/windows-tools/unsigned.sh"), in_repo, "{error}");
+        assert!(!answer_disc_path(&context, &vm).exists());
+    }
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../guest/windows-tools/unsigned.sh");
     assert!(script.is_file(), "the script it names is there");
 }

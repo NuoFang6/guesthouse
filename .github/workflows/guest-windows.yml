@@ -1,5 +1,5 @@
-# The guest's code on Windows, where it runs: the scripts' tests under Windows PowerShell 5.1, as in a
-# guest, and under pwsh, and the guest's C# compiled with the .NET Framework's own compiler, as Add-Type
+# The guest's code on Windows, where it runs: the tests of Guesthouse's program there, the scripts'
+# tests under Windows PowerShell 5.1, as in a guest, and under pwsh, and the guest's C# compiled with the .NET Framework's own compiler, as Add-Type
 # compiles it in a guest. PSScriptAnalyzer runs in scripts.yml.
 name: Guest on Windows
 
@@ -8,6 +8,7 @@ on:
     paths:
       - "guest/windows/**"
       - "guest/scripts/**"
+      - "guest/drivers/windows-display/setup/**"
       - "tests/windows/**"
       - ".github/workflows/guest-windows.yml"
       # The crates that send the scripts to a guest or build them in.
@@ -44,9 +45,14 @@ jobs:
           cargo --version
           pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
           powershell.exe -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
+      # The agent's tests run the program itself, with Windows PowerShell for what it is asked.
+      - name: The guest program's tests
+        shell: pwsh
+        run: cargo test --locked -p guesthouse-guest
       # The tests run the scripts in folders under the runner's own temp folder, which has a long name:
       # the user's TEMP is a short 8.3 name, which the scripts never see in a guest.
       - name: Build the script tests
+        if: ${{ !cancelled() }}
         id: build
         shell: pwsh
         env:

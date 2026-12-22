@@ -53,8 +53,8 @@ $helperTask = 'Guesthouse screen helper'
 $entryKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\GuesthouseGuestTools'
 $macsKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\GuesthouseGraphics'
 # What a start sends guest-tools.ps1 with (linux/app-core/src/actions/guest_tools.rs, FILES).
-$toolsFiles = 'guesthouse-guest.exe', 'agent.ps1', 'session.ps1', 'helper-link.ps1', 'console.ps1',
-    'handover.ps1', 'uninstall.ps1'
+$toolsFiles = 'guesthouse-guest.exe', 'session.ps1', 'helper-link.ps1', 'console.ps1', 'handover.ps1',
+    'uninstall.ps1'
 # The size the take-over runs at until the host says the machine's own.
 $takeOverSize = 1920, 1080, 60
 $restartNeeded = 3010

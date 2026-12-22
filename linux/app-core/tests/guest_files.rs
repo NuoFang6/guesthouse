@@ -5,9 +5,8 @@
 use std::fs;
 use std::path::PathBuf;
 
-const SENT_TO_THE_GUEST: [&str; 36] = [
+const SENT_TO_THE_GUEST: [&str; 35] = [
     "SetupComplete.cmd",
-    "agent.ps1",
     "amd-media-foundation.ps1",
     "api-check.ps1",
     "autounattend.xml",
@@ -68,11 +67,9 @@ fn no_helper_in_the_users_session_is_given_the_token() {
         assert!(text.contains("$helper = Connect-ViewerHelper 87"), "{ask}");
         assert!(!text.contains("token.txt") && !text.contains("WriteLine($key"), "{ask}");
     }
+    // The program makes the key and gives it to the helper on its input: no script has it.
     let session = fs::read_to_string(guest_file("session.ps1")).unwrap();
-    assert!(session.contains("[Security.Cryptography.RandomNumberGenerator]::Create()"));
-    assert!(session.contains(
-        "$run = ConvertFrom-SessionAnswer (Start-SessionScript -Name $Name -File $file -Text $key -Sta:$Sta -Within $within)"
-    ));
+    assert!(session.contains("Invoke-InSession (\"start $Name $Port $(Get-HelperLeft $Deadline)\""));
     for name in SENT_TO_THE_GUEST {
         let text = fs::read(guest_file(name)).unwrap();
         assert!(
@@ -253,6 +250,8 @@ fn the_consoles_work_is_the_session_helpers() {
     let shown =
         fs::read_to_string(guest_file("../drivers/windows-display/setup/take-over-display.ps1")).unwrap();
     assert!(!shown.contains("$Log") && !shown.contains("Out-File"), "the take-over writes no file");
+    // Hosts don't put remoteman in a guest whose take-over they can't see tells the displays apart.
+    assert!(shown.contains(guesthouse_remote_view_core::install::TAKE_OVER_MARK), "{shown}");
     let report = fs::read_to_string(guest_file("report.ps1")).unwrap();
     assert!(report.contains("'console.log'") && report.contains(r"$dataDir\cap\console.log"));
 }
@@ -293,10 +292,9 @@ fn the_only_keys_are_the_published_ones_that_activate_nothing() {
 fn only_the_host_reaches_the_agent() {
     let setup = fs::read_to_string(guest_file("setup.ps1")).unwrap();
     assert!(setup.contains("-RemoteAddress 10.0.2.2"));
-    let agent = fs::read_to_string(guest_file("agent.ps1")).unwrap();
-    assert!(agent.contains("[string]$HostAddress = '10.0.2.2'"));
-    assert!(agent.contains("RemoteEndPoint"));
-    assert!(agent.contains("$lineMilliseconds = 10000"));
+    // The agent's own tests (app/tests/agent.rs) hold it to answering that address alone.
+    let options = fs::read_to_string(guest_file("app/src/agent.rs")).unwrap();
+    assert!(options.contains(r#"host_address: "10.0.2.2".into()"#));
 }
 
 #[test]

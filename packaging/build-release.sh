@@ -622,8 +622,8 @@ stage_nvapi_shim() {
     "$REPO/guest/nvapi-shim/nvapi-shim.sh" "$OUT/stage/guest/nvapi64.dll" || die "The NVAPI wrapper didn't build."
 }
 
-# Guesthouse's own program in a Windows guest, the agent the guest's service runs in place of
-# agent.ps1. It goes beside the guest's scripts, which the app sends from there.
+# Guesthouse's own program in a Windows guest: the agent, the service that runs it and the helper in
+# each session. It goes beside the guest's scripts, which the app sends from there.
 stage_guest_app() {
     target=x86_64-pc-windows-gnu
     (cd "$REPO" && cargo build --release --locked --target "$target" -p guesthouse-guest) ||

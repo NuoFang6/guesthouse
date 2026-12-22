@@ -1,20 +1,19 @@
 //! The agent: runs PowerShell the host sends, on the agent's own serial port and through QEMU's user
 //! network, where the gateway of that network is the only address it talks to. Each request has to
-//! carry this machine's token. It does what `agent.ps1` did, which stays the guest's agent until this
-//! program is installed beside it, and the host's side doesn't change: `linux/app-core/src/agent.rs`
-//! for the network, `agent_port.rs` for the port.
+//! carry this machine's token. The host's side is `linux/app-core/src/agent.rs`. A guest from before
+//! this program has a script for its agent, which serves until a start hands it over (handover.ps1).
 //!
-//! Scripts run in one PowerShell that lives as long as the agent ([`WORKER`]), one at a time, as they
-//! did in `agent.ps1`'s own: what a script compiles or loads is there for the next, and `$PID` names
-//! that PowerShell, which a start reads to see that a new agent answers. This file holds what has no
-//! Windows in it; [`windows`] the rest.
+//! Scripts run in one PowerShell that lives as long as the agent ([`WORKER`]), one at a time: what a
+//! script compiles or loads is there for the next, and `$PID` names that PowerShell, which a start
+//! reads to see that a new agent answers. This file holds what has no Windows in it; [`windows`] the
+//! rest.
 
 use guesthouse_basics::text::{base64_decode, base64_encode};
 
 #[cfg(windows)]
 pub mod windows;
 
-/// Where the agent finds what it needs, as `agent.ps1`'s parameters had it.
+/// Where the agent finds what it needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     pub token_file: String,
@@ -22,8 +21,7 @@ pub struct Options {
     pub listen_address: String,
     pub port: u16,
     pub port_path: String,
-    /// Ends between requests once its program or `agent.ps1` has changed, for the service to start
-    /// the new one.
+    /// Ends between requests once its program has changed, for the service to start the new one.
     pub restart_on_change: bool,
     /// Serves on a PC too, for a test: it doesn't wait for the VM's serial controller.
     pub any_machine: bool,
@@ -72,6 +70,12 @@ impl Options {
 pub fn token_of(bytes: &[u8]) -> String {
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     String::from_utf8_lossy(bytes).trim().to_owned()
+}
+
+/// The token a request is held to: what the token's file holds now, as a start may have a script put a
+/// new one in it while the agent runs, or the one before when the file says nothing.
+pub fn token_now(file: Option<&[u8]>, before: &str) -> String {
+    file.map(token_of).filter(|token| !token.is_empty()).unwrap_or_else(|| before.to_owned())
 }
 
 /// The script a line on the network carries: `TOKEN BASE64`. Nothing for a line without this
@@ -197,7 +201,7 @@ impl LineSplitter {
 /// Base64. It answers each with a line of its own that starts with `MARK`, which the agent picks at
 /// random, then what the script said in Base64: whatever else a script has the console say goes to
 /// the same output, and the mark keeps it from being taken for an answer. The script runs in a scope
-/// of its own, as it did in `agent.ps1`, and the basic display's name is set before each, as there.
+/// of its own, and the basic display's name is set before each.
 pub const WORKER: &str = r#"
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'

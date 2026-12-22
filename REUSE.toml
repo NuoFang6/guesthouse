@@ -142,7 +142,6 @@ SPDX-License-Identifier = "GPL-2.0-or-later"
 
 [[annotations]]
 path = [
-  "guest/windows/agent.ps1",
   "guest/windows/guest-tools.ps1",
   "guest/windows/session.ps1",
   "guest/windows/handover.ps1",

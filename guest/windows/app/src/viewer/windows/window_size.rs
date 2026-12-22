@@ -14,7 +14,7 @@ use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
-mod screen;
+pub(crate) mod screen;
 #[cfg(test)]
 mod tests;
 

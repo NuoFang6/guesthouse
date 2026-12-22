@@ -122,11 +122,11 @@ impl Screen for Windows {
     }
 }
 
-fn empty_mode() -> DEVMODEW {
+pub fn empty_mode() -> DEVMODEW {
     DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() }
 }
 
-fn display_device() -> DISPLAY_DEVICEW {
+pub fn display_device() -> DISPLAY_DEVICEW {
     DISPLAY_DEVICEW { cb: size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() }
 }
 
@@ -136,7 +136,8 @@ fn is_mode(listed: &DEVMODEW, mode: Mode) -> bool {
         && listed.dmDisplayFrequency as i32 == mode.rate
 }
 
-fn has_our_monitor(adapter: &[u16]) -> bool {
+/// Whether the display with that name, which ends in a NUL, has the driver's monitor.
+pub fn has_our_monitor(adapter: &[u16]) -> bool {
     for number in 0.. {
         let mut monitor = display_device();
         // SAFETY: the name ends in a NUL and the structure is the size it says.

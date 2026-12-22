@@ -1,8 +1,8 @@
 //! The Windows service that runs the agent as SYSTEM: agent-service.cs in Rust. It runs Guesthouse's
-//! own program beside it, `guesthouse-guest.exe agent`, and `agent.ps1` where that isn't there or
-//! keeps failing. guest-tools.ps1 installs it as a copy of this program named for its bytes,
-//! `guesthouse-agent-<hash>.exe "DATA"`, so a new program goes through the same hand-over a new C#
-//! service did (handover.ps1).
+//! own program beside it, `guesthouse-guest.exe agent`, and its own copy of the program as the agent
+//! where that isn't there or keeps failing. guest-tools.ps1 installs it as a copy of this program
+//! named for its bytes, `guesthouse-agent-<hash>.exe "DATA"`, so a new program goes through the same
+//! hand-over a new C# service did (handover.ps1).
 //!
 //! The agent runs only while the VM's virtio-serial controller is there ([`crate::controller`]). On a
 //! PC, as when the same Windows starts from its drive without the VM, there's no such device: the
@@ -53,8 +53,9 @@ const LOOK: Duration = Duration::from_secs(3);
 const STEADY: Duration = Duration::from_secs(60);
 const MOST_WAIT: Duration = Duration::from_secs(60);
 const STOP_WAIT: Duration = Duration::from_secs(5);
-/// A program that ends this many times running, without a steady run between, gives way to
-/// agent.ps1, so a guest whose program doesn't run keeps an agent the host can mend it with.
+/// A program that ends this many times running, without a steady run between, gives way to the
+/// service's own copy, which runs already as the service: a guest whose program file is damaged, or
+/// taken away by a virus scanner, keeps an agent the host can mend it with.
 const PROGRAM_TRIES: u32 = 3;
 
 /// What wakes the service's loop before its next look.
@@ -181,7 +182,8 @@ fn report(state: SERVICE_STATUS_CURRENT_STATE, accepts: u32) {
 
 /// The agent the service runs, and what it knows of the ones before.
 struct Service<'a> {
-    agent: PathBuf,
+    /// This program, which is the service, as the agent when the other one doesn't run.
+    own_program: Option<PathBuf>,
     agent_program: PathBuf,
     folder: PathBuf,
     log: Arc<dyn Fn(&str) + Send + Sync>,
@@ -197,8 +199,8 @@ struct Service<'a> {
 impl<'a> Service<'a> {
     fn new(program: &Path, log: Arc<dyn Fn(&str) + Send + Sync>, shared: &'a Shared) -> Self {
         Service {
-            agent: program.join("agent.ps1"),
-            agent_program: program.join("guesthouse-guest.exe"),
+            own_program: std::env::current_exe().ok(),
+            agent_program: program.join(crate::PROGRAM),
             folder: program.to_path_buf(),
             log,
             shared,
@@ -258,7 +260,7 @@ impl<'a> Service<'a> {
                 started = Instant::now();
                 self.start_agent();
                 // A program that can't start at all is tried again at once, until it gives way to
-                // agent.ps1.
+                // the service's own.
                 if self.child.is_none() && self.child_is_program {
                     self.program_failures += 1;
                 } else if self.child.is_none() {
@@ -276,7 +278,7 @@ impl<'a> Service<'a> {
     }
 
     fn start_agent(&mut self) {
-        // The program ends itself when it or agent.ps1 changes, as agent.ps1 does for its own file.
+        // Either ends itself when the program's file changes, or comes back, so a new one is tried.
         let written = std::fs::metadata(&self.agent_program).ok().map(|file| file.modified().ok());
         if self.program_failures >= PROGRAM_TRIES && self.failed_program.is_none() {
             self.failed_program = Some(written.flatten());
@@ -286,18 +288,12 @@ impl<'a> Service<'a> {
             self.failed_program = None;
         }
         self.child_is_program = written.is_some() && self.program_failures < PROGRAM_TRIES;
-        let mut command = if self.child_is_program {
-            let mut command = Command::new(&self.agent_program);
-            command.args(["agent", "--restart-on-change"]);
-            command
-        } else {
-            let system =
-                std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
-            let mut command = Command::new(system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
-            command.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]);
-            command.arg(&self.agent).arg("-RestartOnChange");
-            command
+        let program = match &self.own_program {
+            Some(own) if !self.child_is_program => own,
+            _ => &self.agent_program,
         };
+        let mut command = Command::new(program);
+        command.args(["agent", "--restart-on-change"]);
         command.current_dir(&self.folder).creation_flags(CREATE_NO_WINDOW);
         match command.spawn() {
             Ok(child) => {
@@ -305,7 +301,7 @@ impl<'a> Service<'a> {
                 watch(&child, &self.shared.wake);
                 (self.log)(&format!(
                     "{} started, process {}",
-                    if self.child_is_program { "agent program" } else { "agent" },
+                    if self.child_is_program { "agent program" } else { "agent, the service's own copy," },
                     child.id()
                 ));
                 self.child = Some(child);

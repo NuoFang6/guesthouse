@@ -9,7 +9,7 @@ mod app_windows;
 mod clipboard;
 mod files;
 mod idle_input;
-mod window_size;
+pub(crate) mod window_size;
 
 #[link(name = "advapi32")]
 unsafe extern "system" {

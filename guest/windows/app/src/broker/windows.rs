@@ -3,7 +3,7 @@
 
 mod link;
 mod pipe;
-mod rendezvous;
+pub(crate) mod rendezvous;
 mod session;
 
 use super::{

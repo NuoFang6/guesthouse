@@ -11,7 +11,7 @@ fn ask(id: &str, token: &str, script: &str) -> String {
 }
 
 #[test]
-fn options_are_agent_ps1s_unless_given() {
+fn options_are_the_guests_own_unless_given() {
     let options = Options::parse(&[]).unwrap();
     assert_eq!(options.port, 8765);
     assert_eq!(options.host_address, "10.0.2.2");
@@ -31,6 +31,20 @@ fn options_are_agent_ps1s_unless_given() {
 fn a_token_file_is_read_as_powershell_read_it() {
     assert_eq!(token_of(b"\xEF\xBB\xBF abc \r\n"), "abc");
     assert_eq!(token_of(b""), "");
+}
+
+/// A change of token is a script the running agent runs, which writes the file: the next request has to
+/// carry the new one, and a file that can't be read or is empty takes nothing away.
+#[test]
+fn a_new_token_in_the_file_is_the_running_agents() {
+    let next = "fedcba9876543210fedcba9876543210";
+    let line = |token: &str| format!("{token} {}", base64_encode("'up'".as_bytes()));
+    let now = token_now(Some(format!("{next}\r\n").as_bytes()), TOKEN);
+    assert_eq!(network_script(&line(next), &now).as_deref(), Some("'up'"));
+    assert_eq!(network_script(&line(TOKEN), &now), None, "the old one is refused");
+    for nothing in [None, Some(&b""[..]), Some(b"\r\n"), Some(b"\xEF\xBB\xBF")] {
+        assert_eq!(token_now(nothing, TOKEN), TOKEN);
+    }
 }
 
 #[test]
@@ -135,8 +149,8 @@ fn a_worker_answer_needs_its_mark() {
 }
 
 /// The worker, in PowerShell 7 where this machine has it: each line runs in the same process, a
-/// function one script makes is gone for the next, as it was in `agent.ps1`, what a script has the
-/// console say isn't taken for its answer, and a failure is said.
+/// function one script makes is gone for the next, what a script has the console say isn't taken for
+/// its answer, and a failure is said.
 #[test]
 fn the_worker_runs_scripts_one_after_another() {
     let Ok(mut worker) = Command::new("pwsh")

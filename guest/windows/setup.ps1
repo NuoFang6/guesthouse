@@ -17,9 +17,9 @@ New-NetFirewallRule -DisplayName 'gpupv-agent' -Direction Inbound -Protocol TCP 
 # Tools' setup installs them all, signed or not, and its signature is only logged. A machine on an
 # Intel card is set up without the driver, which its host keeps out. A setup that is missing or fails
 # is said in setup.log and in tools-setup.txt, which the host's check after the install reads, and
-# nothing installs the tools in its place. A guest whose service could not be made runs the agent from
-# a task at each boot, so its host can still reach it and say why, and a start hands it over to the
-# service once it can.
+# nothing installs the tools in its place. A guest whose service could not be made runs the program as
+# the agent from a task at each boot, from the setup's copy or else the disc's own, so its host can
+# still reach it and say why, and a start hands it over to the service once it can.
 $setupLog = Join-Path $data 'setup.log'
 $toolsSetup = Join-Path $PSScriptRoot 'guesthouse-tools-setup.exe'
 $toolsFailure = $null
@@ -44,9 +44,9 @@ $toolsResult = if ($toolsFailure) { "FAILED: Guesthouse Tools' setup: $toolsFail
 $toolsResult | Out-File (Join-Path $data 'tools-setup.txt')
 $toolsResult | Out-File -Append $setupLog
 if (-not (Get-Service -Name 'GuesthouseAgent' -ErrorAction SilentlyContinue)) {
-    $agent = Join-Path $program 'agent.ps1'
-    if (-not (Test-Path -LiteralPath $agent)) { Copy-Item (Join-Path $PSScriptRoot 'agent.ps1') $agent -Force }
-    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $agent)
+    $agent = Join-Path $program 'guesthouse-guest.exe'
+    if (-not (Test-Path -LiteralPath $agent)) { Copy-Item (Join-Path $PSScriptRoot 'guesthouse-guest.exe') $agent -Force }
+    $action = New-ScheduledTaskAction -Execute $agent -Argument 'agent'
     $trigger = New-ScheduledTaskTrigger -AtStartup
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0
     Register-ScheduledTask -TaskName 'gpupv-agent' -Action $action -Trigger $trigger -User 'SYSTEM' -RunLevel Highest -Settings $settings -Force | Out-Null

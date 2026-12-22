@@ -41,16 +41,12 @@ const LOG_BEGUN_SUFFIX: &str = " handing over";
 const LOG_DONE_SUFFIX: &str = " handed over";
 const PID_MARKER: &str = "(agent ";
 
+/// Guesthouse's own program in the guest: the agent, its service and the helper in each session.
+pub(super) const PROGRAM: &str = "guesthouse-guest.exe";
+
 /// Files uploaded into `C:\Program Files\Guesthouse` on every sync.
-pub(super) const FILES: [&str; 7] = [
-    "guesthouse-guest.exe",
-    "agent.ps1",
-    "session.ps1",
-    "helper-link.ps1",
-    "console.ps1",
-    "handover.ps1",
-    "uninstall.ps1",
-];
+pub(super) const FILES: [&str; 6] =
+    [PROGRAM, "session.ps1", "helper-link.ps1", "console.ps1", "handover.ps1", "uninstall.ps1"];
 
 /// Bundled Guesthouse Tools installer copied to the Windows install disc.
 pub(super) const TOOLS_SETUP: &str = "guesthouse-tools-setup.exe";

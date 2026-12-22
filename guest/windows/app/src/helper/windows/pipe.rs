@@ -7,6 +7,7 @@ use super::sid_text;
 use std::io;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED,
     ERROR_SUCCESS, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
@@ -23,7 +24,7 @@ const ACCESS: u32 = 0x0012_0083;
 /// FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION
 const FLAGS: u32 = 0x4000_0000 | 0x0010_0000 | 0x0001_0000;
 /// How long it waits for an instance of a busy pipe.
-const BUSY_WAIT_MS: u32 = 2000;
+const BUSY_WAIT: Duration = Duration::from_secs(2);
 
 /// The handle, which the commands' threads write on while the serving thread reads.
 #[derive(Clone, Copy)]
@@ -45,6 +46,11 @@ pub struct SessionPipe {
 impl SessionPipe {
     /// The pipe at `path`, once its owner is shown to be `owner`; nothing otherwise.
     pub fn open(path: &str, owner: &str) -> Option<Self> {
+        Self::open_within(path, owner, BUSY_WAIT)
+    }
+
+    /// As [`open`](Self::open), waiting up to `wait` for an instance while others have them all.
+    pub fn open_within(path: &str, owner: &str, wait: Duration) -> Option<Self> {
         let name: Vec<u16> = path.encode_utf16().chain([0]).collect();
         let create = || {
             // SAFETY: the name ends with a nul; the rest are plain values.
@@ -60,12 +66,17 @@ impl SessionPipe {
                 )
             }
         };
+        let until = Instant::now() + wait;
         let mut handle = create();
-        // SAFETY: reads the calling thread's last error, and the name ends with a nul.
-        if handle == INVALID_HANDLE_VALUE
-            && unsafe { GetLastError() } == ERROR_PIPE_BUSY
-            && unsafe { WaitNamedPipeW(name.as_ptr(), BUSY_WAIT_MS) } != 0
-        {
+        // SAFETY: reads the calling thread's last error.
+        while handle == INVALID_HANDLE_VALUE && unsafe { GetLastError() } == ERROR_PIPE_BUSY {
+            let left = until.saturating_duration_since(Instant::now()).as_millis();
+            // 0 would be for the pipe's own default. Another client can take the instance this saw.
+            let left = u32::try_from(left).unwrap_or(u32::MAX - 1);
+            // SAFETY: the name ends with a nul.
+            if left == 0 || unsafe { WaitNamedPipeW(name.as_ptr(), left) } == 0 {
+                return None;
+            }
             handle = create();
         }
         if handle == INVALID_HANDLE_VALUE {
