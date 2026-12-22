@@ -15,10 +15,10 @@ use super::{UsbControlReply, UsbDeviceSpeed, UsbEvent, UsbTransferReply};
 use crate::os_fd::set_sock_nosigpipe;
 use crate::shm::{set_cloexec, verify_peer_uid};
 
-/// The Linux helper only takes this long over what the kernel does in one go, such as a device's reset or the
-/// end of a driver that had it. Losing the helper over a slow device would lose the others with it.
-const RPC_TIMEOUT: Duration =
-    if cfg!(target_os = "linux") { Duration::from_secs(20) } else { Duration::from_millis(1500) };
+/// The helper only takes this long over what the kernel does in one go, such as a device's reset, the end of
+/// a driver that had it, or on a Mac a transfer, which IOKit gives up after five seconds. Losing the helper over
+/// a slow device would lose the others with it.
+const RPC_TIMEOUT: Duration = Duration::from_secs(20);
 
 // SO_RCVTIMEO and SO_SNDTIMEO apply to a single syscall. Share one deadline across
 // the request and response, including partial reads/writes and interrupted syscalls.
