@@ -49,8 +49,9 @@ own_libraries() {
 
 # pvg-dkms: the sources in /usr/src/pvg-VERSION, as DKMS wants them.
 d=$work/dkms
-mkdir -p "$d/usr/src/pvg-$version" "$d/usr/lib/modules-load.d" "$d/etc/modprobe.d"
-cp -R "$in/driver" "$in/uapi" "$d/usr/src/pvg-$version/"
+mkdir -p "$d/usr/src/pvg-$version" "$d/usr/lib/modules-load.d" "$d/usr/lib/udev/rules.d" "$d/etc/modprobe.d"
+cp -R "$in/driver" "$in/uapi" "$in/bus" "$t/dkms/Kbuild" "$d/usr/src/pvg-$version/"
+mv "$d/usr/src/pvg-$version/bus/72-guesthouse-bus.rules" "$d/usr/lib/udev/rules.d/"
 fill "$t/dkms/dkms.conf" "" > "$d/usr/src/pvg-$version/dkms.conf"
 cp "$t/dkms/modules-load.conf" "$d/usr/lib/modules-load.d/pvg.conf"
 cp "$t/dkms/modprobe.conf" "$d/etc/modprobe.d/pvg.conf"

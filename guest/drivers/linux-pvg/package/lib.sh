@@ -121,7 +121,7 @@ pvg_fetch_protocols() (
 
 # Usage: pvg_stage_inputs IN HERE DRIVER_DIR MESA_STAGE MESA_TREE MESA_COMMIT VERSION DRIVER_SOURCE MESA_SOURCE
 # Lays out in IN what vm-debs.sh makes the .deb files from (vm-rpms.sh the .rpm files): the driver's
-# sources (driver/, uapi/), the video driver's (vdec/), the Mesa install (stage/opt/pvg-mesa), this
+# sources (driver/, uapi/), the bus's (bus/), the video driver's (vdec/), the Mesa install (stage/opt/pvg-mesa), this
 # folder's package files (tools/), Zink's options (drirc/), Mesa's licences
 # (mesa-licences/), and the version and the sources in version, sources-*.
 pvg_stage_inputs() {
@@ -130,6 +130,7 @@ pvg_stage_inputs() {
 	mkdir -p "$s_in/stage" "$s_in/tools" "$s_in/drirc" "$s_in/mesa-licences"
 	# DKMS builds this copy after the checkout is gone. Follow the shared cursor header.
 	cp -RL "$s_driver/driver" "$s_driver/uapi" "$s_driver/vdec" "$s_in/"
+	cp -RL "$s_driver/../linux-kosm-bus" "$s_in/bus"
 	cp -R "$s_stage/opt" "$s_in/stage/"
 	cp -R "$s_here/dkms" "$s_here/mesa-pkg" "$s_here/desktop" "$s_here/gnome" "$s_here/plasma" "$s_here/copyright" "$s_in/tools/"
 	cp "$s_here/drirc/"*.conf "$s_in/drirc/"
