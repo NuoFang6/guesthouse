@@ -15,16 +15,20 @@ use std::time::{Duration, Instant};
 const PLAY: u8 = 1;
 const RECORD: u8 = 2;
 const HEADER: usize = 4;
-const LONGEST_PACKET: usize = 8192;
+/// A chunk of a stream in one channel becomes twice as long in two.
+const LONGEST_PACKET: usize = HEADER + 2 * super::stream::CHUNK;
 /// The helper lets go of the microphone when it isn't asked for half a second.
 const ASK_EVERY: Duration = Duration::from_millis(100);
 /// A tenth of a second of the microphone, stereo. What is older than that is left out.
 const MOST_HEARD: usize = 19_200;
+/// And 10 ms, which are waited for before the guest hears it, as it comes in parts of that length.
+const SPARE_HEARD: usize = 1920;
 
 #[derive(Default)]
 struct Microphone {
     asked: Option<Instant>,
     heard: VecDeque<u8>,
+    is_flowing: bool,
 }
 
 pub struct SoundLink {
@@ -56,8 +60,12 @@ impl SoundLink {
             if libc::connect(fd, (&raw const address).cast(), size) < 0 {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Self { socket, microphone: Mutex::default() })
+            Ok(Self::over(socket))
         }
+    }
+
+    fn over(socket: OwnedFd) -> Self {
+        Self { socket, microphone: Mutex::default() }
     }
 
     /// What the helper has no room for is lost, as the guest's clock goes on.
@@ -86,17 +94,18 @@ impl SoundEnd for SoundLink {
     fn play(&self, format: Format, samples: &[u8]) {
         let mut packet = [0; LONGEST_PACKET];
         packet[0] = PLAY;
-        // The other end has two channels, and a chunk is at most half a packet.
-        let mut size = HEADER;
-        for sample in samples.chunks_exact(2) {
-            for _ in 0..if format.channels == 1 { 2 } else { 1 } {
-                if let Some(to) = packet.get_mut(size..size + 2) {
-                    to.copy_from_slice(sample);
-                    size += 2;
-                }
+        let to = &mut packet[HEADER..];
+        let size = if format.channels == 1 {
+            // The other end has two channels.
+            for (sample, both) in samples.as_chunks::<2>().0.iter().zip(to.as_chunks_mut::<4>().0) {
+                *both = [sample[0], sample[1], sample[0], sample[1]];
             }
-        }
-        self.send(&packet[..size]);
+            samples.len() * 2
+        } else {
+            to[..samples.len()].copy_from_slice(samples);
+            samples.len()
+        };
+        self.send(&packet[..HEADER + size]);
     }
 
     fn record(&self, format: Format, samples: &mut [u8]) {
@@ -124,14 +133,112 @@ impl SoundEnd for SoundLink {
         microphone.heard.drain(..late);
         let is_mono = format.channels == 1;
         let wanted = if is_mono { samples.len() * 2 } else { samples.len() };
-        if microphone.heard.len() < wanted {
+        let least = if microphone.is_flowing { wanted } else { wanted + SPARE_HEARD };
+        microphone.is_flowing = microphone.heard.len() >= least;
+        if !microphone.is_flowing {
             return;
         }
-        for sample in samples.chunks_exact_mut(2) {
+        for sample in samples.as_chunks_mut::<2>().0 {
             sample.fill_with(|| microphone.heard.pop_front().unwrap_or(0));
             if is_mono {
                 microphone.heard.drain(..2);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MONO: Format = Format { channels: 1 };
+    const STEREO: Format = Format { channels: 2 };
+
+    /// A link, and the helper's end of it.
+    fn pair() -> (SoundLink, SoundLink) {
+        let mut ends = [0; 2];
+        // SAFETY: the call writes two descriptors into `ends`, and each is owned from here on.
+        let [link, helper] = unsafe {
+            assert_eq!(libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, ends.as_mut_ptr()), 0);
+            ends.map(|end| OwnedFd::from_raw_fd(end))
+        };
+        (SoundLink::over(link), SoundLink::over(helper))
+    }
+
+    fn next(end: &SoundLink) -> Vec<u8> {
+        let mut packet = [0; LONGEST_PACKET];
+        let size = end.receive(&mut packet);
+        packet[..size].to_vec()
+    }
+
+    #[test]
+    fn a_whole_chunk_arrives_and_one_channel_is_heard_on_both() {
+        let (link, helper) = pair();
+        let chunk: Vec<u8> = (0..super::super::stream::CHUNK).map(|at| (at % 251) as u8).collect();
+        link.play(STEREO, &chunk);
+        let packet = next(&helper);
+        assert_eq!((packet[0], &packet[HEADER..]), (PLAY, &chunk[..]));
+        link.play(MONO, &chunk);
+        let packet = next(&helper);
+        assert_eq!(packet.len(), LONGEST_PACKET);
+        for (sample, both) in chunk.as_chunks::<2>().0.iter().zip(packet[HEADER..].as_chunks::<4>().0) {
+            assert_eq!((both[..2].as_array(), both[2..].as_array()), (Some(sample), Some(sample)));
+        }
+    }
+
+    #[test]
+    fn a_helper_that_takes_nothing_or_has_gone_holds_nobody_up() {
+        let (link, helper) = pair();
+        for _ in 0..1000 {
+            link.play(STEREO, &[1; 4096]);
+        }
+        drop(helper);
+        link.play(STEREO, &[1; 4096]);
+        let mut samples = [0; 960];
+        link.record(STEREO, &mut samples);
+        assert_eq!(samples, [0; 960]);
+    }
+
+    #[test]
+    fn the_microphone_is_asked_for_now_and_then_and_only_while_the_guest_records() {
+        let (link, helper) = pair();
+        assert!(next(&helper).is_empty());
+        let mut samples = [0; 960];
+        let started = Instant::now();
+        while started.elapsed() < ASK_EVERY * 5 / 2 {
+            link.record(STEREO, &mut samples);
+        }
+        let asked: Vec<_> =
+            std::iter::repeat_with(|| next(&helper)).take_while(|got| !got.is_empty()).collect();
+        assert_eq!(asked, vec![vec![RECORD, 0, 0, 0]; 3]);
+    }
+
+    #[test]
+    fn the_guest_gets_whole_parts_of_the_newest_that_was_heard() {
+        let (link, helper) = pair();
+        let mut samples = [0; 960];
+        link.record(STEREO, &mut samples);
+        // Not enough for the whole part and a little more: all of it stays silent, and what there is waits.
+        helper.send(&[7; 960]);
+        link.record(STEREO, &mut samples);
+        assert_eq!(samples, [0; 960]);
+        helper.send(&[1, 2, 3, 4].repeat(480));
+        link.record(STEREO, &mut samples);
+        assert_eq!(samples, [7; 960]);
+        // One channel is the first of the two.
+        let mut mono = [0; 960];
+        link.record(MONO, &mut mono);
+        assert_eq!(mono[..], [1, 2].repeat(480));
+        mono.fill(0);
+        link.record(MONO, &mut mono);
+        assert_eq!(mono, [0; 960], "nothing is left");
+        // Three tenths of a second at once: the last tenth is kept.
+        for tenth in 1..=3 {
+            for _ in 0..10 {
+                helper.send(&[tenth; 1920]);
+            }
+        }
+        link.record(STEREO, &mut samples);
+        assert_eq!(samples, [3; 960]);
     }
 }

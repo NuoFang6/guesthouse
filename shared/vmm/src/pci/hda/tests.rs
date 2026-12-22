@@ -172,7 +172,7 @@ fn a_stream_is_played_in_order_and_at_its_pace_with_an_interrupt_for_each_part()
     assert!(played.len() >= 10 * PART as usize, "{}", played.len());
     assert!(played.iter().eq(pattern().iter().cycle().take(played.len())), "not the ring's samples");
     let formats = guest.sound.formats.lock().unwrap();
-    assert!(formats.iter().all(|format| *format == Format { rate: 48_000, channels: 2 }));
+    assert!(formats.iter().all(|format| *format == Format { channels: 2 }));
     let position = guest.read(FIRST_OUTPUT + 4, 4);
     assert_eq!(position as usize, played.len() % (4 * PART as usize));
     assert_eq!(guest.read(FIRST_OUTPUT + 0x2004, 4), position, "the second place it is read at");

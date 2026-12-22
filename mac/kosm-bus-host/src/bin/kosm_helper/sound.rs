@@ -17,7 +17,7 @@ const PLAY: u8 = 1;
 /// Said again and again while the guest records. The microphone is let go once it isn't.
 const RECORD: u8 = 2;
 const HEADER: usize = 4;
-const LONGEST_PACKET: usize = 8192;
+const LONGEST_PACKET: usize = HEADER + 8192;
 /// How long a silent stream stays open, so that a pause between two sounds doesn't close it.
 const PLAYBACK_LINGERS: Duration = Duration::from_secs(3);
 const MICROPHONE_LINGERS: Duration = Duration::from_millis(500);
@@ -170,4 +170,41 @@ pub(super) fn run(listener: &OwnedFd, mut lines: Option<Lines>) -> io::Result<()
     }
 }
 
-const _: () = assert!(HEADER == 4 && LONGEST_PACKET.is_multiple_of(4));
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixDatagram;
+
+    #[test]
+    fn a_pc_without_sound_takes_everything_and_ends_with_the_vmm() {
+        let mut ends = [0; 2];
+        // SAFETY: the call writes two descriptors into `ends`, and each is owned from here on.
+        let [vmm, helper] = unsafe {
+            assert_eq!(libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, ends.as_mut_ptr()), 0);
+            ends.map(|end| OwnedFd::from_raw_fd(end))
+        };
+        assert!(is_own(helper.as_raw_fd()));
+        let serving = std::thread::spawn(move || serve(helper.as_raw_fd(), &mut None));
+        // It only sends and receives whole packets, whatever kind of socket it is for.
+        let vmm = UnixDatagram::from(vmm);
+        for _ in 0..1000 {
+            vmm.send(&[PLAY, 0, 0, 0, 1, 2, 3, 4]).unwrap();
+            vmm.send(&[RECORD, 0, 0, 0]).unwrap();
+            vmm.send(&[9]).unwrap();
+        }
+        vmm.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        assert!(vmm.recv(&mut [0; 16]).is_err(), "there is no microphone to hear");
+        drop(vmm);
+        serving.join().unwrap();
+    }
+
+    #[test]
+    fn a_line_is_wanted_for_a_while_after_it_was_used() {
+        let now = Instant::now();
+        let mut played = Use { last: None, lingers: PLAYBACK_LINGERS };
+        assert!(!played.is_wanted(now));
+        played.last = Some(now);
+        assert!(played.is_wanted(now + PLAYBACK_LINGERS / 2));
+        assert!(!played.is_wanted(now + PLAYBACK_LINGERS));
+    }
+}

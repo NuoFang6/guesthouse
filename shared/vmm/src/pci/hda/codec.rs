@@ -33,23 +33,20 @@ const MICROPHONE_CONFIG: u32 = 0x90a7_0120;
 /// 48 kHz, 16 bits, stereo, which is what a converter has after a reset.
 const FIRST_FORMAT: u16 = 0x0011;
 
+/// Every stream's, in frames a second.
+const RATE: u32 = 48_000;
+
 /// How the samples of a stream lie in memory, from the word that a converter and a stream both take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Format {
-    pub rate: u32,
     pub channels: u16,
 }
 
 impl Format {
     /// `None` for what this codec never offered, which a guest may write all the same.
     pub(super) fn of(word: u16) -> Option<Self> {
-        let rate = match word & 0xff00 {
-            0x0000 => 48_000,
-            0x4000 => 44_100,
-            _ => return None,
-        };
         let channels = (word & 0xf) + 1;
-        ((word >> 4) & 7 == 1 && channels <= 2).then_some(Self { rate, channels })
+        (word >> 4 == 1 && channels <= 2).then_some(Self { channels })
     }
 
     pub(super) fn frame_bytes(self) -> u32 {
@@ -57,7 +54,7 @@ impl Format {
     }
 
     pub(super) fn bytes_per_second(self) -> u64 {
-        u64::from(self.rate) * u64::from(self.frame_bytes())
+        u64::from(RATE) * u64::from(self.frame_bytes())
     }
 }
 
@@ -261,11 +258,10 @@ mod tests {
 
     #[test]
     fn a_format_that_was_never_offered_is_none() {
-        let stereo = |rate| Some(Format { rate, channels: 2 });
-        assert_eq!((Format::of(0x0011), Format::of(0x4011)), (stereo(48_000), stereo(44_100)));
-        assert_eq!(Format::of(0x0010), Some(Format { rate: 48_000, channels: 1 }));
-        // 96 kHz, 24 bits, eight channels, and something that isn't samples.
-        for word in [0x0811, 0x0031, 0x0017, 0x8011] {
+        assert_eq!(Format::of(0x0011), Some(Format { channels: 2 }));
+        assert_eq!(Format::of(0x0010), Some(Format { channels: 1 }));
+        // 44.1 kHz, 96 kHz, 24 bits, eight channels, and something that isn't samples.
+        for word in [0x4011, 0x0811, 0x0031, 0x0017, 0x8011] {
             assert_eq!(Format::of(word), None, "{word:#x}");
         }
         assert_eq!(Format::of(0x0011).unwrap().bytes_per_second(), 192_000);

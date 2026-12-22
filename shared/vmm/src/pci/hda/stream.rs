@@ -18,7 +18,8 @@ const STATUS_BITS: u8 = 0x1c;
 const FIFO_READY: u8 = 1 << 5;
 
 const ENTRY_BYTES: u64 = 16;
-const CHUNK: usize = 4096;
+/// As much as goes to the [`SoundEnd`] or comes from it at once.
+pub(super) const CHUNK: usize = 4096;
 /// The guest sees its place in the ring move at least this often.
 const LONGEST_STEP: Duration = Duration::from_millis(5);
 const SHORTEST_STEP: Duration = Duration::from_millis(1);
@@ -141,7 +142,7 @@ impl Stream {
         // A format the codec never offered still moves, and nothing of it is heard.
         let known = Format::of(self.format);
         let sound = sound.filter(|_| known.is_some());
-        let format = known.unwrap_or(Format { rate: 48_000, channels: 2 });
+        let format = known.unwrap_or(Format { channels: 2 });
         let pace = format.bytes_per_second();
         let bytes_in = |time: Duration| {
             let bytes = (time.as_nanos() * u128::from(pace) / 1_000_000_000) as u64;
