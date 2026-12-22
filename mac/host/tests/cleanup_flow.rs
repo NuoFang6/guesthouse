@@ -344,6 +344,77 @@ fn an_agent_leaves_a_machine_that_is_being_started_alone() {
     }
 }
 
+impl Support {
+    fn write(&self, throwaway: bool) {
+        let file = self.machine().join("machine.json");
+        let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        json["throwaway"] = throwaway.into();
+        fs::write(file, json.to_string()).unwrap();
+    }
+
+    /// A copy that deletes itself once stopped, as Duplicate makes it.
+    fn mark(&self) {
+        fs::write(self.machine().join("delete-when-stopped"), b"").unwrap();
+        self.write(true);
+    }
+}
+
+/// A graphics process that takes a second, so that there is a time between the two runs.
+fn slow_graphics(support: &Support) {
+    let real = support.0.join("graphics/real");
+    fs::rename(support::graphics_process(&support.0), &real).unwrap();
+    let body = format!("#!/bin/sh\nsleep 1\nexec '{}' \"$@\"\n", real.display());
+    support.script("graphics/guesthouse-pvg-host", &body);
+}
+
+fn guest_restarts(support: &Support) {
+    let control = guesthouse_core::vmm::NativeControl::new(support.run().join("vmm.sock"));
+    guesthouse_core::vmm::VmmControl::reset(&control).unwrap();
+}
+
+#[test]
+fn a_copy_that_is_forced_off_while_its_guest_restarts_goes() {
+    let support = Support::new();
+    support.mark();
+    let agent = support.agent();
+    start(&agent);
+    slow_graphics(&support);
+    let first = support.named("host.pid");
+    guest_restarts(&support);
+    let next = || process::read_file(&support.run().join("host.pid")).is_some_and(|pid| pid != first);
+    wait_for("the next graphics process", next);
+    assert!(op(&agent, "force_off").ok);
+    wait_for("the machine to be off", || state_of_all(&agent).is_none_or(|state| state == "off"));
+    wait_for("the copy to go", || !support.machine().exists());
+}
+
+/// As `state_of`, of a machine that may be gone.
+fn state_of_all(agent: &Agent) -> Option<String> {
+    let list: Response = serde_json::from_str(&agent.handle(r#"{"v":1,"id":1,"op":"list"}"#)).unwrap();
+    list.machines.unwrap().into_iter().find(|state| state.machine == VM).map(|state| state.state)
+}
+
+/// The graphics process takes a moment, and then there is one or there is none.
+#[test]
+fn a_force_off_calls_a_start_off() {
+    for fails in [false, true] {
+        let support = Support::new();
+        let agent = support.agent();
+        let graphics = support::graphics_process(&support.0);
+        // The link's target is the stand-in itself: it gets another name, and is not written over.
+        let real = support.0.join("graphics/real");
+        fs::rename(&graphics, &real).unwrap();
+        let then = if fails { "exit 1".into() } else { format!("exec '{}' \"$@\"", real.display()) };
+        support.script("graphics/guesthouse-pvg-host", &format!("#!/bin/sh\nsleep 1\n{then}\n"));
+        assert!(op(&agent, "start").ok);
+        wait_for("the graphics process to start", || support.run().join("host.pid").exists());
+        assert!(op(&agent, "force_off").ok);
+        wait_for("the start to be off", || state_of(&agent) == "off");
+        assert!(!support.run().join("fake-vmm.args").exists(), "it was started after all");
+        assert!(!support.run().join("host.pid").exists());
+    }
+}
+
 #[test]
 fn a_start_in_the_background_lasts_until_the_vmm_has_its_helpers() {
     let support = Support::new();

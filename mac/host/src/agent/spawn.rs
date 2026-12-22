@@ -205,16 +205,22 @@ impl Agent {
         }
         crate::throwaway::prepare_run(machine, &mut launch, ask.again)?;
         let agent = self.clone();
-        let id = id.to_string();
+        let (id, again) = (id.to_string(), ask.again);
         let machine_folder = PathBuf::from(&machine.folder);
         thread::spawn(move || {
             // The PID is published by spawn_vmm. Do not lose the lock when
             // the request returns to the client before this worker starts.
             let starting = starting;
-            let started = agent.start_host(&id, run, &launch, &host).and_then(|()| {
+            // A force off finds nothing to end before there is a VMM.
+            let wanted = || match agent.is_starting(&id, run) {
+                true => Ok(()),
+                false => Err("The start was called off.".to_owned()),
+            };
+            let started = wanted().and_then(|()| agent.start_host(&id, run, &launch, &host)).and_then(|()| {
                 agent
                     .start_tpm(&launch, Some(&vmm_bin))
                     .and_then(|()| {
+                        wanted().inspect_err(|_| agent.stop_tpm(&launch.run_dir))?;
                         agent
                             .spawn_vmm(&id, run, &machine_folder, &mut launch, vmm_kind, &vmm_bin)
                             .inspect(|_| agent.start_vdec(&id, &launch))
@@ -231,11 +237,12 @@ impl Agent {
                     watch();
                 }
                 Err(reason) => {
+                    // A copy that deletes itself has run if this was to go on with that run.
                     crate::throwaway::cleanup_after_stop(
                         &agent.shared.config.machines,
                         &id,
                         &launch.run_dir,
-                        false,
+                        again,
                     );
                     agent.apply(&id, Some(run), Event::StartRefused { reason });
                 }
