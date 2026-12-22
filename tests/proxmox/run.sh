@@ -839,6 +839,9 @@ test_check_validates_memory_mode_and_memfd_helper() {
 # update's tests use the same made-up hosts.
 # shellcheck source=tests/proxmox/update-tests.sh
 . "$HERE/update-tests.sh"
+# update's tests that apply, on the same made-up hosts.
+# shellcheck source=tests/proxmox/update-apply-tests.sh
+. "$HERE/update-apply-tests.sh"
 # host's tests, on the same made-up hosts.
 # shellcheck source=tests/proxmox/host-tests.sh
 . "$HERE/host-tests.sh"

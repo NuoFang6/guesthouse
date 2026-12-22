@@ -375,3 +375,236 @@ test_setup_says_when_the_enterprise_repository_alone_brings_proxmox() {
     exit_was 0
     not_said "no other source brings Proxmox VE's updates"
 }
+
+run_setup_tty() {
+    local answer=$1
+    shift
+    status=0
+    PATH="$T/bin:$PATH" GUESTHOUSE_PVE_ROOT="$T/root" SETUP_SCRIPT="$SETUP" SHELL_UNDER_TEST="$SHELL_UNDER_TEST" \
+        python3 -c '
+import fcntl, os, pty, select, subprocess, sys, termios
+ans = sys.argv[1].encode()
+setup_path = os.environ["SETUP_SCRIPT"]
+shell = os.environ["SHELL_UNDER_TEST"]
+args = sys.argv[2:]
+master, slave = pty.openpty()
+r_fd, w_fd = os.pipe()
+script_bytes = open(setup_path, "rb").read()
+def setup():
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+proc = subprocess.Popen([shell, "-s", "--", *args], stdin=r_fd, stdout=slave, stderr=slave,
+                        preexec_fn=setup, close_fds=True)
+os.close(slave)
+os.close(r_fd)
+os.write(w_fd, script_bytes)
+os.close(w_fd)
+if ans:
+    os.write(master, ans + b"\n")
+out = bytearray()
+while True:
+    r, _, _ = select.select([master], [], [], 0.2)
+    if r:
+        try:
+            chunk = os.read(master, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        out.extend(chunk)
+    elif proc.poll() is not None:
+        break
+os.close(master)
+sys.stdout.buffer.write(out)
+sys.exit(proc.wait())
+' "$answer" "$@" >"$T/said" 2>&1 || status=$?
+}
+
+test_setup_update_rejects_invalid_option_combinations() {
+    make_fresh_host
+    make_setup_stand_ins
+    before=$(apt_files)
+    run_setup --update --check-only
+    stopped_and_changed_nothing "--update and --check-only cannot be used together."
+    run_setup --dry-run
+    stopped_and_changed_nothing "--dry-run is used with --update."
+}
+
+test_setup_update_noninteractive_and_dry_run_preview() {
+    make_fresh_host
+    local SCRIPT="$T/installed-update"
+    make_setup_stand_ins
+    cat >"$SCRIPT" <<EOF
+#!/bin/sh
+echo "\$*" >>"$T/actions"
+case \$1 in
+    help) echo "       guesthouse-pve update [--suite stable|testing] [--refresh] [--migrate-sources] [--unhold-qemu] [--yes] [--dry-run]" ;;
+    update) echo "ran update: \$*"; exit 0 ;;
+    *) exit 99 ;;
+esac
+EOF
+    chmod +x "$SCRIPT"
+
+    # Fresh host --update --dry-run must change ZERO host files and never run apt-get or curl.
+    before=$(apt_files)
+    : >"$T/calls"
+    : >"$T/actions"
+    run_setup --update --dry-run
+    exit_was 2
+    [ "$(apt_files)" = "$before" ] || fail "fresh --update --dry-run changed host files: $(apt_files)"
+    [ ! -s "$T/calls" ] || fail "fresh --update --dry-run ran mutating commands: $(cat "$T/calls")"
+    said "$KEYRING_FILE"
+    said "$PIN_FILE"
+    said "$SOURCES_FILE"
+    said "guesthouse-pve"
+
+    # Without a terminal, --update is the same preview: no file changes and no apt-get, on a fresh host too.
+    before=$(apt_files)
+    : >"$T/calls"
+    : >"$T/actions"
+    run_setup --update --suite testing
+    exit_was 2
+    [ "$(apt_files)" = "$before" ] || fail "--update without a terminal changed host files: $(apt_files)"
+    ! grep -q '^apt-get' "$T/calls" || fail "--update without a terminal ran apt-get: $(grep '^apt-get' "$T/calls")"
+    [ ! -s "$T/actions" ] || fail "--update without a terminal ran guesthouse-pve: $(cat "$T/actions")"
+    [ ! -e "$R$SOURCES_FILE" ] || fail "--update without a terminal wrote $SOURCES_FILE"
+    said "There is no terminal to ask at, and guesthouse-pve isn't installed yet. At a terminal, setup.sh --update would:"
+    said "Nothing was changed."
+
+    # The one line without --update installs it, on testing.
+    run_setup --suite testing
+    exit_was 0
+    grep -qx 'Suites: testing' "$R$SOURCES_FILE" || fail "didn't write testing suite"
+
+    # Installed, without a terminal: the installed package's own preview, and still no change.
+    before=$(apt_files)
+    : >"$T/calls"
+    : >"$T/actions"
+    run_setup --update
+    exit_was 0
+    [ "$(apt_files)" = "$before" ] || fail "installed --update without a terminal changed host files: $(apt_files)"
+    [ ! -s "$T/calls" ] || fail "installed --update without a terminal ran mutating commands: $(cat "$T/calls")"
+    [ "$(cat "$T/actions")" = $'help\nupdate --dry-run' ] || fail "noninteractive --update got: $(cat "$T/actions")"
+    said "There is no terminal to ask at, so nothing was changed: no file, and no apt-get."
+    said "run apt-get update for $SOURCES_FILE alone and upgrade guesthouse-pve 0.20.0-1 from it"
+    said "ran update: update --dry-run"
+
+    # Installed host --update --dry-run at a terminal must also change ZERO files.
+    before=$(apt_files)
+    : >"$T/calls"
+    : >"$T/actions"
+    run_setup_tty "" --update --dry-run
+    exit_was 0
+    [ "$(apt_files)" = "$before" ] || fail "installed --update --dry-run changed host files: $(apt_files)"
+    [ ! -s "$T/calls" ] || fail "installed --update --dry-run ran mutating commands: $(cat "$T/calls")"
+    [ "$(cat "$T/actions")" = $'help\nupdate --dry-run' ] || fail "tty --update --dry-run got: $(cat "$T/actions")"
+    said "This is a dry run, so nothing was changed"
+}
+
+test_setup_update_forwards_requested_suite_when_sources_has_stable() {
+    make_fresh_host
+    local SCRIPT="$T/installed-update"
+    make_setup_stand_ins
+    cat >"$SCRIPT" <<EOF
+#!/bin/sh
+echo "\$*" >>"$T/actions"
+case \$1 in
+    help) echo "       guesthouse-pve update [--suite stable|testing] [--refresh] [--migrate-sources] [--unhold-qemu] [--yes] [--dry-run]" ;;
+    update) echo "ran update: \$*"; exit 0 ;;
+    *) exit 99 ;;
+esac
+EOF
+    chmod +x "$SCRIPT"
+    # Existing host configured on stable with guesthouse-pve already installed; stable now 404s.
+    run_setup --suite stable
+    exit_was 0
+    rm -f "$S/repo-stable"
+
+    : >"$T/calls"
+    : >"$T/actions"
+    run_setup_tty "" --update --suite testing
+    exit_was 0
+    [ "$(cat "$T/actions")" = $'help\nupdate --suite testing' ] || fail "tty --update --suite testing got: $(cat "$T/actions")"
+    said "ran update: update --suite testing"
+    grep -qx 'Suites: stable' "$R$SOURCES_FILE" || fail "setup.sh overwrote stable before guesthouse-pve update"
+    ! grep -q '^apt-get' "$T/calls" || fail "setup.sh ran apt-get against 404 stable: $(cat "$T/calls")"
+
+    before=$(apt_files)
+    : >"$T/calls"
+    : >"$T/actions"
+    run_setup --update --suite testing
+    exit_was 0
+    [ "$(cat "$T/actions")" = $'help\nupdate --suite testing --dry-run' ] || fail "noninteractive --update --suite testing got: $(cat "$T/actions")"
+    [ "$(apt_files)" = "$before" ] || fail "--update --suite testing without a terminal changed host files: $(apt_files)"
+    [ ! -s "$T/calls" ] || fail "--update --suite testing without a terminal ran mutating commands: $(cat "$T/calls")"
+    grep -qx 'Suites: stable' "$R$SOURCES_FILE" || fail "--update --suite testing without a terminal changed the suite"
+    said "leave guesthouse-pve 0.20.0-1 as it is, as $SOURCES_FILE has stable"
+    said "run guesthouse-pve update --suite testing, which shows its plan and asks"
+
+    before=$(apt_files)
+    : >"$T/calls"
+    : >"$T/actions"
+    run_setup --update --dry-run --suite testing
+    exit_was 0
+    [ "$(apt_files)" = "$before" ] || fail "--update --dry-run --suite testing changed files"
+    [ ! -s "$T/calls" ] || fail "--update --dry-run --suite testing ran mutating commands: $(cat "$T/calls")"
+    [ "$(cat "$T/actions")" = $'help\nupdate --suite testing --dry-run' ] || fail "dry-run --suite testing got: $(cat "$T/actions")"
+}
+
+test_setup_update_at_terminal_detects_apply_vs_legacy_packages() {
+    make_fresh_host
+    local SCRIPT="$T/installed-update"
+    make_setup_stand_ins
+
+    # Wave 3 package supporting apply mode.
+    cat >"$SCRIPT" <<EOF
+#!/bin/sh
+echo "\$*" >>"$T/actions"
+case \$1 in
+    help) echo "       guesthouse-pve update [--suite stable|testing] [--refresh] [--migrate-sources] [--unhold-qemu] [--yes] [--dry-run]" ;;
+    update) IFS= read -r reply; echo "apply got: \$reply"; exit 0 ;;
+    *) exit 99 ;;
+esac
+EOF
+    chmod +x "$SCRIPT"
+    : >"$T/actions"
+    run_setup_tty yes --update --suite testing
+    exit_was 0
+    [ "$(cat "$T/actions")" = $'help\nupdate' ] || fail "apply package got: $(cat "$T/actions")"
+    said "apply got: yes"
+
+    # Older package supporting only update --dry-run.
+    cat >"$SCRIPT" <<EOF
+#!/bin/sh
+echo "\$*" >>"$T/actions"
+case \$1 in
+    help) echo "       guesthouse-pve update --dry-run" ;;
+    update) echo "preview only: \$*"; exit 0 ;;
+    *) exit 99 ;;
+esac
+EOF
+    : >"$T/actions"
+    run_setup_tty "" --update --suite testing
+    exit_was 0
+    [ "$(cat "$T/actions")" = $'help\nupdate --dry-run' ] || fail "preview-only package got: $(cat "$T/actions")"
+    said "only supports update preview"
+    said "preview only: update --dry-run"
+    said "apt-get upgrade manually"
+
+    # Very old package with no update command in help.
+    cat >"$SCRIPT" <<EOF
+#!/bin/sh
+echo "\$*" >>"$T/actions"
+case \$1 in
+    help) echo "       guesthouse-pve check [--report]" ;;
+    check) echo "fallback check"; exit 1 ;;
+    *) exit 99 ;;
+esac
+EOF
+    : >"$T/actions"
+    run_setup_tty "" --update --suite testing
+    exit_was 0
+    [ "$(cat "$T/actions")" = $'help\ncheck' ] || fail "legacy package got: $(cat "$T/actions")"
+    said "has no update command"
+    said "fallback check"
+}

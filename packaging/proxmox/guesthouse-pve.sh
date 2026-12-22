@@ -4,7 +4,7 @@
 # Usage: packaging/proxmox/guesthouse-pve.sh check [--report]
 #        packaging/proxmox/guesthouse-pve.sh status [--urgent-only | --json]
 #        packaging/proxmox/guesthouse-pve.sh host [--user NAME] [--suite stable|testing] [--no-subscription] [--dry-run] [--yes]
-#        packaging/proxmox/guesthouse-pve.sh update --dry-run
+#        packaging/proxmox/guesthouse-pve.sh update [--suite stable|testing] [--refresh] [--migrate-sources] [--unhold-qemu] [--yes] [--dry-run]
 #        packaging/proxmox/guesthouse-pve.sh qemu [--suite stable|testing] [--no-apt-hook] [--dry-run] [--yes]
 #        packaging/proxmox/guesthouse-pve.sh guard enable|disable [--dry-run] [--yes] | status
 #        packaging/proxmox/guesthouse-pve.sh vm new NAME --vmid ID [--user NAME] [--iso PATH] [--driver PATH]
@@ -28,7 +28,7 @@
 # Windows Server 2025 GPU-PV is experimental and needs a matching Guesthouse runtime.
 # They run as root on the host, as /etc/pve and the users' homes are root's to read.
 # lxc previews sharing a render node with a stopped, unprivileged CT. Use its render group ID.
-# update --dry-run shows APT's local plan and the next start of each GPU VM.
+# update previews (--dry-run) or applies checked GPU-VM package updates without stopping VMs.
 # status prints a read-only summary of packages, protection, kernel, repo signatures and GPU VMs.
 # guard enables, disables or checks the APT pre-install QEMU hook in /etc/apt/apt.conf.d/90guesthouse-pve.
 # check only reads: it changes nothing and opens no device, and of other programs it runs only

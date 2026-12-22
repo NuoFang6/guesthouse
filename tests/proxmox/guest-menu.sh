@@ -80,4 +80,12 @@ lxc_available=yes
 run_menu lxc 405 /dev/dri/renderD129 104
 expect_args lxc --ctid 405 --device /dev/dri/renderD129 --gid 104 --confirm
 
+run_menu update
+expect_args update
+grep -q -xF 'update Update Guesthouse packages' "$HERE/menu"
+grep -q -xF 'update-preview Preview package updates' "$HERE/menu"
+
+run_menu update-preview
+expect_args update --dry-run
+
 printf 'Guest menu selection passed.\n'

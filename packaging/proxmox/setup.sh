@@ -15,6 +15,8 @@
 # anew. Another file that names the repository stops it before anything changes.
 #
 # The suite is stable, or testing with --suite: curl -fsSL https://pkg.ruxn.com/proxmox-setup.sh | sh -s -- --suite testing
+# With --update at a terminal it refreshes pkg.ruxn.com/proxmox, upgrades guesthouse-pve and runs guesthouse-pve
+# update, which asks first. Without a terminal, or with --dry-run, it changes nothing and shows the preview.
 # It reads the suite's index first, and changes nothing when the suite has no guesthouse-pve. apt-get update
 # reads only the repository's file, so another source that fails, as Proxmox's enterprise repository does
 # without a subscription, doesn't stop it.
@@ -163,7 +165,11 @@ setup_suite() {
         say "- $GPUPV_SOURCES is there, with words of its own. It stays, and apt takes guesthouse-pve from what it names."
         suite=''
     elif [ "$found" != "$suite" ] && [ -n "$suite_given" ]; then
-        say "- $GPUPV_SOURCES has $found, which stays. guesthouse-pve host --suite $suite changes it."
+        if [ -n "$update_mode" ]; then
+            say "- $GPUPV_SOURCES has $found; passing --suite $suite to guesthouse-pve update."
+        else
+            say "- $GPUPV_SOURCES has $found, which stays. guesthouse-pve host --suite $suite changes it."
+        fi
         suite=$found suite_file=1
     else
         suite=$found suite_file=1
@@ -270,9 +276,117 @@ setup_package() {
     log "package: guesthouse-pve $version"
 }
 
+# Whether there's a terminal to ask at. The script itself is on the input, as curl | sh runs it, so a
+# question is read from /dev/tty.
+at_terminal() {
+    [ -t 1 ] && ( : </dev/tty ) 2>/dev/null
+}
+
+# The version of guesthouse-pve that dpkg has installed, or nothing.
+installed_version() {
+    dpkg-query -W -f='${db:Status-Abbrev}${Version}\n' guesthouse-pve 2>/dev/null | sed -n 's/^[a-z]i *//p' | head -n 1
+}
+
+# What the installed guesthouse-pve's update does, from its help's synopsis: apply, preview (update --dry-run
+# alone, as releases before apply have it) or none.
+update_kind() {
+    usage=$("$command" help </dev/null) || usage=''
+    if printf '%s\n' "$usage" | grep -Eq '^[[:space:]]*(packaging/proxmox/guesthouse-pve[.]sh|guesthouse-pve) update($|[[:space:]]+\[)'; then
+        echo apply
+    elif printf '%s\n' "$usage" | grep -Eq '^[[:space:]]*(packaging/proxmox/guesthouse-pve[.]sh|guesthouse-pve) update[[:space:]]'; then
+        echo preview
+    else
+        echo none
+    fi
+}
+
+# Whether --suite asks for another suite than the file has, with guesthouse-pve installed. Then setup.sh
+# leaves the package as it is, and guesthouse-pve update --suite switches the file after it asks.
+suite_switch_asked() {
+    [ -n "$suite_given" ] && [ "$requested_suite" != "$suite" ] && [ -x "$command" ]
+}
+
+# --update without a terminal, or with --dry-run, changes nothing: no file is written and apt-get doesn't
+# run. It says what a run at a terminal would do, then shows the installed guesthouse-pve's own preview,
+# which only reads, or its check when it has no update.
+setup_update_preview() {
+    why='There is no terminal to ask at'
+    [ -z "$dry_run" ] || why='This is a dry run'
+    say ""
+    if [ ! -x "$command" ]; then
+        say "$why, and guesthouse-pve isn't installed yet. At a terminal, setup.sh --update would:"
+        say "  - ensure the signing key in $PKG_KEYRING"
+        say "  - ensure the QEMU pin in $PIN"
+        say "  - ensure the repository source in $GPUPV_SOURCES (${suite:-custom})"
+        say "  - run apt-get update for $GPUPV_SOURCES and install guesthouse-pve"
+        say "  - run guesthouse-pve update, which shows its plan and asks before it changes anything"
+        say "Nothing was changed."
+        return 2
+    fi
+    version=$(installed_version)
+    kind=$(update_kind)
+    say "$why, so nothing was changed: no file, and no apt-get. At a terminal, setup.sh --update would:"
+    say "  - ensure the signing key in $PKG_KEYRING and the QEMU pin in $PIN"
+    if suite_switch_asked; then
+        say "  - leave guesthouse-pve ${version:-} as it is, as $GPUPV_SOURCES has ${suite:-words of its own}"
+        if [ "$kind" = apply ]; then
+            say "  - run guesthouse-pve update --suite $requested_suite, which shows its plan and asks before it switches the file or installs anything"
+        else
+            say "  - show this guesthouse-pve's update preview or check, as it can't switch the suite"
+        fi
+    else
+        say "  - run apt-get update for $GPUPV_SOURCES alone and upgrade guesthouse-pve ${version:-} from it"
+        say "  - run guesthouse-pve update, which shows its plan and asks before it changes anything"
+    fi
+    say ""
+    case $kind in
+        apply)
+            say "guesthouse-pve ${version:-}'s update preview, which changes nothing:"
+            if suite_switch_asked; then
+                "$command" update --suite "$requested_suite" --dry-run </dev/null
+            else
+                "$command" update --dry-run </dev/null
+            fi
+            return $? ;;
+        preview)
+            say "guesthouse-pve ${version:-}'s update preview, which changes nothing:"
+            "$command" update --dry-run </dev/null
+            return $? ;;
+    esac
+    say "guesthouse-pve ${version:-} has no update command. Its check, which changes nothing:"
+    "$command" check </dev/null
+    return 0
+}
+
+# --update at a terminal: guesthouse-pve update, which shows its plan and asks, when the installed release
+# has it, or else its preview or check.
+setup_run_update() {
+    case $(update_kind) in
+        apply)
+            if [ -n "$suite_given" ] && [ "$requested_suite" != "$suite" ]; then
+                "$command" update --suite "$requested_suite" </dev/tty
+            else
+                "$command" update </dev/tty
+            fi
+            return $? ;;
+        preview)
+            say "guesthouse-pve ${version:-installed} only supports update preview. Showing the update plan:"
+            say ""
+            "$command" update --dry-run </dev/null
+            rc=$?
+            say ""
+            say "This release of guesthouse-pve does not apply updates automatically. Review the plan above and run apt-get upgrade manually if safe."
+            return "$rc" ;;
+    esac
+    say "guesthouse-pve ${version:-installed} has no update command. Running check instead:"
+    say ""
+    "$command" check </dev/null
+    return 0
+}
+
 setup_main() {
     ROOT=${GUESTHOUSE_PVE_ROOT:-}
-    suite=stable suite_given='' check_only=''
+    suite=stable suite_given='' check_only='' update_mode='' dry_run=''
     while [ $# -gt 0 ]; do
         case $1 in
             --suite)
@@ -282,26 +396,52 @@ setup_main() {
                 esac
                 shift 2 ;;
             --check-only) check_only=1 && shift ;;
+            --update) update_mode=1 && shift ;;
+            --dry-run) dry_run=1 && shift ;;
             -h | --help)
                 say "Usage, as root on a Proxmox VE 9 host: $ONE_LINE"
-                say "Options after sh -s --: --suite stable|testing, --check-only."
-                say "It adds pkg.ruxn.com/proxmox, installs guesthouse-pve from there and opens its setup at the terminal if available. --check-only stops after check. $DOCS"
+                say "Options after sh -s --: --suite stable|testing, --check-only, --update, --dry-run."
+                say "It adds pkg.ruxn.com/proxmox, installs guesthouse-pve from there and opens its setup at the terminal if available. --update, at a terminal, upgrades guesthouse-pve and runs guesthouse-pve update, which asks first. Without a terminal, or with --dry-run, it changes nothing and shows the preview. --check-only stops after check. $DOCS"
                 return 0 ;;
-            *) die "there's no option $1. There's --suite stable|testing and --check-only." ;;
+            *) die "there's no option $1. There's --suite stable|testing, --check-only, --update and --dry-run." ;;
         esac
     done
+    [ -z "$update_mode" ] || [ -z "$check_only" ] || die "--update and --check-only cannot be used together."
+    [ -z "$dry_run" ] || [ -n "$update_mode" ] || die "--dry-run is used with --update."
+    requested_suite=$suite
     setup_guards
     say "Guesthouse for Proxmox VE $pve, from ${PROXMOX_REPO#https://}."
     setup_others
     setup_suite
-    setup_index
+    command=$(file /usr/sbin/guesthouse-pve)
+    if [ -n "$update_mode" ] && { [ -n "$dry_run" ] || ! at_terminal; }; then
+        setup_update_preview
+        return $?
+    fi
+    skip_package=''
+    if [ -n "$update_mode" ] && suite_switch_asked; then
+        saved_suite=$suite saved_suite_file=$suite_file
+        suite=$requested_suite suite_file=''
+        setup_index
+        suite=$saved_suite suite_file=$saved_suite_file
+        skip_package=1
+    else
+        setup_index
+    fi
     setup_enterprise
     setup_key
     setup_sources
-    setup_package
-    command=$(file /usr/sbin/guesthouse-pve)
-    [ -x "$command" ] || die "guesthouse-pve $version is installed, but /usr/sbin/guesthouse-pve isn't there."
+    if [ -z "$skip_package" ]; then
+        setup_package
+    else
+        version=$(installed_version)
+    fi
+    [ -x "$command" ] || die "guesthouse-pve ${version:-} is installed, but /usr/sbin/guesthouse-pve isn't there."
     say ""
+    if [ -n "$update_mode" ]; then
+        setup_run_update
+        return $?
+    fi
     # help exists in the first package too. Match a whole command synopsis, never prose
     # mentioning setup-vm.sh, or a release number inferred from the repository.
     if [ -z "$check_only" ] && [ -t 1 ] && ( : </dev/tty ) 2>/dev/null; then

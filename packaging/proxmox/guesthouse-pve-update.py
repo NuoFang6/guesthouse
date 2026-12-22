@@ -1,7 +1,8 @@
-"""Read the local APT index and the VM settings that affect the next Proxmox start."""
+"""Read the local APT index, preview updates, or apply guarded Proxmox updates."""
 
 from dataclasses import dataclass
 import hashlib
+import importlib.util
 import os
 from pathlib import Path
 import re
@@ -28,8 +29,20 @@ APT = ("-o", "Dir::Cache::pkgcache=", "-o", "Dir::Cache::srcpkgcache=",
        "-o", "Debug::NoLocking=true")
 VERSION = r"[0-9][A-Za-z0-9.+:~\-]*"
 PKG = r"[a-z0-9][a-z0-9.+\-]*(?::[a-z0-9-]+)?"
-# The full hook before the package wrapper (#954); only its header changed in #954.
+# Prior official hook files (pre-#954 and #954..0.22.0) kept recognized across guesthouse-pve updates.
 PRE_WRAPPER = "f5fcc632e968e2b07e2ac3342f3ece315257bb39567fa3b3e80a48667c07038f"
+KNOWN_WRAPPERS = frozenset((
+    "44efc499988482699257790eb8f7251176c326a723b2941bc9814f84f4748070",
+))
+KNOWN_COPIES = frozenset((
+    PRE_WRAPPER,
+    "363a674672d7d3fb813965f598a4bb5793b48934f50636e80be0a4fbb713f961",
+))
+KNOWN_HOME_ONLY_COPIES = frozenset((
+    "3ff42d3d2ab6a1e676e1cba526535c334fe264bc0cfbf55a3c3623435c15391c",  # v0.13.0-v0.16.2
+    "1873b50ed05df4125565636a3372b24be570e2fb52c7cd913fbfac228a32c218",  # v0.7.6-v0.12.0
+    "392be7f01654568eb1cf086240ff0e9c21f0f56da5839d11932434c660338926",  # #823
+))
 
 
 def host(path):
@@ -60,8 +73,9 @@ def read(path):
 
 def run(*words):
     # Programs may include credentials, QEMU arguments or private paths in diagnostics.
+    env = dict(os.environ, LC_ALL="C")
     return subprocess.run(words, stdin=subprocess.DEVNULL, capture_output=True,
-                          text=True, errors="replace", check=False)
+                          text=True, errors="replace", env=env, check=False)
 
 
 def source_label(uri):
@@ -76,20 +90,58 @@ def source_label(uri):
     return "other repository"
 
 
+USAGE = (
+    "Usage: guesthouse-pve update [--suite stable|testing] [--refresh] "
+    "[--migrate-sources] [--unhold-qemu] [--yes] [--dry-run]"
+)
+
+
+@dataclass
+class Options:
+    dry_run: bool
+    refresh: bool
+    migrate_sources: bool
+    unhold_qemu: bool
+    yes: bool
+    suite: str | None
+
+
 @dataclass
 class Package:
     version: str | None
     held: bool
     candidate: str | None
     complete: bool
+    abbrev: str = ""
+    in_repo: bool = False
+    candidate_in_repo: bool = False
 
 
-def package(name):
+@dataclass
+class VmInfo:
+    vmid: str
+    state: str
+    current_gpupv: bool
+    current_native: bool
+    next_gpupv: bool
+    next_native: bool
+    hook: str
+    hook_volume: str
+    daemon: str
+    daemon_user: str
+
+
+def package(name, quiet=False):
+    def out(text):
+        if not quiet:
+            print(text)
+
     state = run("dpkg-query", "-W", "-f=${db:Status-Abbrev}${Version}\\n", name)
     status = state.stdout.rstrip("\n")
     version = None
     held = False
     complete = True
+    abbrev = ""
     if state.returncode == 1 and not status:
         installed = "not installed"
     elif state.returncode or not re.fullmatch(r"[a-zA-Z?]{2}[ A-Z]?\s*(?:" + VERSION + r")?", status):
@@ -97,17 +149,19 @@ def package(name):
         complete = False
     elif status[1] in "nc":
         installed = "not installed"
+        abbrev = status[:3].strip()
     else:
+        abbrev = status[:3].strip()
         version = status[3:].strip()
         held = status[0] == "h"
         complete = status[1] == "i" and status[2:3] == " " and bool(version)
-        installed = version if complete else f"incomplete dpkg state {status[:3].strip()} ({version or 'unknown version'})"
+        installed = version if complete else f"incomplete dpkg state {abbrev} ({version or 'unknown version'})"
 
     policy = run("apt-cache", *APT, "policy", name)
-    print(f"{name}: {installed}" + (" (held; excluded from update requests)" if held else ""))
+    out(f"{name}: {installed}" + (" (held; excluded from update requests)" if held else ""))
     if policy.returncode:
-        print("  APT could not read the local policy.")
-        return Package(version, held, None, False)
+        out("  APT could not read the local policy.")
+        return Package(version, held, None, False, abbrev, False, False)
     candidate = None
     selected = None
     offered = set()
@@ -129,28 +183,36 @@ def package(name):
             # Versions are in descending order. Also show the installed and candidate entries
             # if a newer version is available at the same source and priority.
             if source not in seen_sources or selected in (version, candidate):
-                print(f"  {selected} from {source[0]} {source[1]} (APT pin priority {priority})")
+                out(f"  {selected} from {source[0]} {source[1]} (APT pin priority {priority})")
             seen_sources.add(source)
         elif selected == version and line.strip().endswith(" /var/lib/dpkg/status"):
-            print(f"  installed version priority {priority}")
+            out(f"  installed version priority {priority}")
     if candidate:
         where = "" if candidate in offered else " (no repository entry in the local index)"
-        print(f"  APT candidate {candidate}{where}")
+        out(f"  APT candidate {candidate}{where}")
     else:
-        print("  No APT candidate in the local index.")
+        out("  No APT candidate in the local index.")
     if name == "pve-qemu-kvm" and version and ("+virgl" in version or version not in offered):
-        print("  Possible local/custom QEMU build. Check its GPU devices and virglrenderer support before replacing it.")
-    return Package(version, held, candidate, complete and (not version or bool(candidate)))
+        out("  Possible local/custom QEMU build. Check its GPU devices and virglrenderer support before replacing it.")
+    return Package(version, held, candidate, complete and (not version or bool(candidate)),
+                   abbrev, bool(version and version in offered), bool(candidate and candidate in offered))
 
 
-def simulate(packages):
-    targets = [name for name in SET if packages[name].version and not packages[name].held]
+def simulate_detailed(packages, targets=None, extra_args=(), allow_held=frozenset(), quiet=False):
+    def out(text):
+        if not quiet:
+            print(text)
+
+    if targets is None:
+        targets = [name for name in SET if packages[name].version and not packages[name].held]
     if not targets:
-        print("APT simulation: no installed, unheld packages to request.")
-        return {}
-    print("APT simulation (--no-remove), requested: " + ", ".join(targets))
-    result = run("apt-get", "-s", *APT, "--no-remove", "--only-upgrade", "install", *targets)
+        out("APT simulation: no installed, unheld packages to request.")
+        return {}, [], False
+    out("APT simulation (--no-remove --no-install-recommends), requested: " + ", ".join(targets))
+    result = run("apt-get", "-s", *APT, "--no-remove", "--only-upgrade", "--no-install-recommends",
+                 *extra_args, "install", *targets)
     changes = {}
+    removed = []
     summary = None
     refused = False
     for line in result.stdout.splitlines():
@@ -159,10 +221,13 @@ def simulate(packages):
             verb, pkg = action.groups()
             base = pkg.split(":")[0]
             target = re.search(r" \((" + VERSION + r")(?= |\))", line)
-            print(f"  {verb} {pkg}" + (f" {target[1]}" if target else ""))
+            out(f"  {verb} {pkg}" + (f" {target[1]}" if target else ""))
             if verb == "Inst":
                 changes[pkg] = target[1] if target else None
-            if verb in ("Remv", "Purg") or (verb == "Inst" and base in packages and packages[base].held):
+            if verb in ("Remv", "Purg"):
+                removed.append(base)
+                refused = True
+            if verb == "Inst" and base in packages and packages[base].held and base not in allow_held:
                 refused = True
             if verb == "Inst" and not target:
                 refused = True
@@ -170,15 +235,21 @@ def simulate(packages):
                              r"(?:(\d+) downgraded, )?(\d+) to remove and (\d+) not upgraded\.", line)
         if match:
             summary = [int(n or 0) for n in match.groups()]
-            print("  " + line)
+            out("  " + line)
     if result.returncode or refused or summary is None or summary[4] or sum(summary[:4]) != len(changes):
-        print(f"APT simulation failed or incomplete (exit {result.returncode}); no safe transaction confirmed.")
-        return None
-    for name in targets:
-        p = packages[name]
-        if p.candidate != p.version and name not in {pkg.split(":")[0] for pkg in changes}:
-            print(f"  APT kept {name} at {p.version}; the simulation did not select candidate {p.candidate}.")
-    return {pkg.split(":")[0]: version for pkg, version in changes.items()}
+        out(f"APT simulation failed or incomplete (exit {result.returncode}); no safe transaction confirmed.")
+        return None, removed, False
+    # A target may name its version, as name=version.
+    for name in (target.split("=", 1)[0] for target in targets):
+        p = packages.get(name)
+        if p and p.candidate != p.version and name not in {pkg.split(":")[0] for pkg in changes}:
+            out(f"  APT kept {name} at {p.version}; the simulation did not select candidate {p.candidate}.")
+    return {pkg.split(":")[0]: version for pkg, version in changes.items()}, removed, bool(summary[3] > 0)
+
+
+def simulate(packages):
+    changes, _, _ = simulate_detailed(packages)
+    return changes
 
 
 def vm_settings(text):
@@ -207,7 +278,7 @@ def daemon_kind(path):
     return "custom path (package ownership unknown)"
 
 
-def project_daemon(vmid):
+def project_daemon(vmid, allow_package_fallback=True):
     conf = read(host(f"/etc/guesthouse/proxmox/{vmid}.conf"))
     fields = dict(line.split("=", 1) for line in conf.splitlines() if "=" in line)
     user = fields.get("user", "")
@@ -221,7 +292,7 @@ def project_daemon(vmid):
         if not home.startswith("/"):
             return "unknown", "unknown (hook user's home unavailable)"
         path = f"{home}/{HOME_DAEMON}"
-        if not os.access(host(path), os.X_OK) and os.access(host(PACKAGE_DAEMON), os.X_OK):
+        if allow_package_fallback and not os.access(host(path), os.X_OK) and os.access(host(PACKAGE_DAEMON), os.X_OK):
             path = PACKAGE_DAEMON
     if not re.fullmatch(r"/[A-Za-z0-9_./:-]+", path):
         return "unknown", "unknown (unsupported daemon path)"
@@ -262,11 +333,22 @@ def custom_hint(vmid, hook):
         return
 
 
-def snippet(vmid, volume, gpupv):
+def project_daemon_user(vmid):
+    conf = read(host(f"/etc/guesthouse/proxmox/{vmid}.conf"))
+    fields = dict(line.split("=", 1) for line in conf.splitlines() if "=" in line)
+    user = fields.get("user", "")
+    return user if re.fullmatch(r"[A-Za-z0-9_.][A-Za-z0-9_.-]*", user) else ""
+
+
+def snippet(vmid, volume, gpupv, quiet=False):
+    def out(text):
+        if not quiet:
+            print(text)
+
     if not volume:
-        print("  Hook: none configured.")
+        out("  Hook: none configured.")
         if gpupv:
-            print("  Next daemon: unknown; no hook is configured to start it.")
+            out("  Next daemon: unknown; no hook is configured to start it.")
         return "none", "unknown"
     path = None
     if re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]*:snippets/[A-Za-z0-9_.-]+", volume):
@@ -277,32 +359,39 @@ def snippet(vmid, volume, gpupv):
             if not path.is_relative_to(ROOT):
                 path = host(absolute)
     hook = hook_bytes(path)
+    hook_sha = hashlib.sha256(hook).hexdigest() if hook else ""
     wrapper = (HERE / "hookscript-snippet.sh").read_bytes()
     full = (HERE / "hookscript.sh").read_bytes()
-    if hook and hook == wrapper:
+    allow_package_fallback = True
+    if hook and (hook == wrapper or hook_sha in KNOWN_WRAPPERS):
         kind = "package"
-        print("  Hook: package wrapper. guesthouse-pve supplies the hook it runs on the next Proxmox start.")
+        out("  Hook: package wrapper. guesthouse-pve supplies the hook it runs on the next Proxmox start.")
         installed_hook = host(SHARE + "/hookscript.sh")
-        if not os.access(installed_hook, os.X_OK) or hook_bytes(installed_hook) != full:
-            print("  Next daemon: unknown; package hook missing, not executable or different from this release.")
+        installed_bytes = hook_bytes(installed_hook)
+        installed_sha = hashlib.sha256(installed_bytes).hexdigest() if installed_bytes else ""
+        if not os.access(installed_hook, os.X_OK) or (installed_bytes != full and installed_sha not in KNOWN_COPIES):
+            out("  Next daemon: unknown; package hook missing, not executable or different from this release.")
             return kind, "unknown"
-    elif hook and (hook == full or hashlib.sha256(hook).hexdigest() == PRE_WRAPPER):
+    elif hook and (hook == full or hook_sha in KNOWN_COPIES or hook_sha in KNOWN_HOME_ONLY_COPIES):
+        if hook_sha in KNOWN_HOME_ONLY_COPIES:
+            allow_package_fallback = False
         if path.resolve() == host(SHARE + "/hookscript.sh").resolve():
             kind = "package"
-            print("  Hook: link to the package hook; guesthouse-pve updates its target.")
+            out("  Hook: link to the package hook; guesthouse-pve updates its target.")
         else:
             kind = "copy"
-            print("  Hook: copied project snippet. guesthouse-pve updates leave the copy in place.")
+            out("  Hook: copied project snippet. guesthouse-pve updates leave the copy in place.")
     else:
-        print("  Hook: custom or unverified snippet. Review its pre-start before the next start.")
-        print("  Next daemon: unknown; package effects depend on the hook.")
-        custom_hint(vmid, hook.decode(errors="replace"))
+        out("  Hook: custom or unverified snippet. Review its pre-start before the next start.")
+        out("  Next daemon: unknown; package effects depend on the hook.")
+        if not quiet:
+            custom_hint(vmid, hook.decode(errors="replace"))
         return "unknown", "unknown"
     if not os.access(path, os.X_OK):
-        print("  Next daemon: unknown; snippet is not executable.")
+        out("  Next daemon: unknown; snippet is not executable.")
         return kind, "unknown"
-    source, detail = project_daemon(vmid)
-    print("  Next daemon: " + detail + ".")
+    source, detail = project_daemon(vmid, allow_package_fallback=allow_package_fallback)
+    out("  Next daemon: " + detail + ".")
     return kind, source
 
 
@@ -386,6 +475,12 @@ def effects(changes, packages, gpupv, native, hook, daemon, state):
         print("  No restart required by this package plan for the identified GPU components.")
 
 
+def vm_state(vmid):
+    status = run("qm", "status", vmid)
+    state = status.stdout.strip().removeprefix("status: ")
+    return state if not status.returncode and state in ("running", "stopped", "paused") else "unknown"
+
+
 def report_vms(changes, packages):
     directory = host("/etc/pve/qemu-server")
     if not directory.is_dir():
@@ -401,9 +496,7 @@ def report_vms(changes, packages):
         if not (gpupv or native or any(gpu_devices(current))):
             continue
         found = True
-        status = run("qm", "status", vmid)
-        state = status.stdout.strip().removeprefix("status: ")
-        state = state if not status.returncode and state in ("running", "stopped", "paused") else "unknown"
+        state = vm_state(vmid)
         print(f"VM {vmid}: {state}")
         if state != "stopped":
             print("  Active QEMU version unknown. A running VM keeps its loaded QEMU.")
@@ -423,12 +516,85 @@ def report_vms(changes, packages):
     return True
 
 
-def main():
-    if sys.argv[2:] != ["--dry-run"]:
-        print("Usage: guesthouse-pve update --dry-run (only this option is supported).", file=sys.stderr)
-        return 2
+def classify_vm_effect(changes, packages, gpupv, native, hook, daemon):
+    if changes is None:
+        return False, True
+    affected = "pve-qemu-kvm" in changes
+    uncertain = False
+    if native and not PRIVATE_VIRGL.search(changes.get("pve-qemu-kvm", packages["pve-qemu-kvm"].version) or ""):
+        affected = affected or (VIRGL in changes)
+    if "guesthouse" in changes and (gpupv or hook != "none"):
+        affected = affected or (daemon == "package")
+        uncertain = uncertain or (daemon not in ("package", "home"))
+    if "guesthouse-pve" in changes:
+        affected = affected or (hook == "package")
+        uncertain = uncertain or (hook == "unknown")
+    return affected, uncertain
+
+
+def collect_vms():
+    directory = host("/etc/pve/qemu-server")
+    if not directory.is_dir():
+        return None
+    vms = []
+    for conf in sorted(directory.iterdir()):
+        if not re.fullmatch(r"[0-9]+\.conf", conf.name):
+            continue
+        vmid = conf.stem
+        current, config = vm_settings(conf.read_text(errors="replace"))
+        cur_gpupv, cur_native = gpu_devices(current)
+        nxt_gpupv, nxt_native = gpu_devices(config)
+        if not (cur_gpupv or cur_native or nxt_gpupv or nxt_native):
+            continue
+        volume = config.get("hookscript", "")
+        hook, daemon = snippet(vmid, volume, bool(nxt_gpupv), quiet=True)
+        vms.append(VmInfo(
+            vmid, vm_state(vmid), bool(cur_gpupv), bool(cur_native),
+            bool(nxt_gpupv), bool(nxt_native), hook, volume, daemon, project_daemon_user(vmid),
+        ))
+    return vms
+
+
+def parse_args(argv):
+    flags = {"--dry-run": False, "--refresh": False, "--migrate-sources": False,
+             "--unhold-qemu": False, "--yes": False}
+    suite, i = None, 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in flags:
+            flags[arg] = True
+        elif arg == "--suite":
+            if i + 1 >= len(argv) or argv[i + 1] not in ("stable", "testing"):
+                print("--suite takes stable or testing.", file=sys.stderr)
+                return None, 2
+            suite, i = argv[i + 1], i + 1
+        elif arg in ("-h", "--help"):
+            print(USAGE)
+            return None, 0
+        else:
+            print(f"Unsupported option: {arg}. {USAGE}", file=sys.stderr)
+            return None, 2
+        i += 1
+    if flags["--dry-run"] and flags["--yes"]:
+        print("Unsupported option combination: --yes cannot be used with --dry-run.", file=sys.stderr)
+        return None, 2
+    return Options(flags["--dry-run"], flags["--refresh"], flags["--migrate-sources"],
+                   flags["--unhold-qemu"], flags["--yes"], suite), None
+
+
+def load_apply():
+    spec = importlib.util.spec_from_file_location("guesthouse_pve_update_apply",
+                                                  HERE / "guesthouse-pve-update-apply.py")
+    if spec is None or spec.loader is None:
+        raise OSError("apply module unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def run_preview(proxmox_sources):
     print("Read-only update plan from the local APT index.")
-    suites = {suite for line in sys.argv[1].splitlines() for suite in line.split()[1:] if suite in ("stable", "testing")}
+    suites = {suite for line in proxmox_sources.splitlines() for suite in line.split()[1:] if suite in ("stable", "testing")}
     print("Configured pkg.ruxn.com/proxmox suite: " + (", ".join(sorted(suites)) or "none identified"))
     packages = {name: package(name) for name in (*SET, VIRGL)}
     missing = [name for name in SET if not packages[name].version]
@@ -440,6 +606,20 @@ def main():
         print("APT simulation incomplete: resolve the package state or missing candidate above first.")
         changes = None
     return 0 if report_vms(changes, packages) and changes is not None else 1
+
+
+def main():
+    opts, early_exit = parse_args(sys.argv[2:])
+    if early_exit is not None:
+        return early_exit
+    if opts.dry_run and not (opts.migrate_sources or opts.unhold_qemu or opts.suite):
+        if opts.refresh:
+            apply_mod = load_apply()
+            if not apply_mod.refresh_for_dry_run(sys.modules[__name__]):
+                return 1
+        return run_preview(sys.argv[1])
+    apply_mod = load_apply()
+    return apply_mod.run_apply(sys.modules[__name__], sys.argv[1], opts)
 
 
 if __name__ == "__main__":

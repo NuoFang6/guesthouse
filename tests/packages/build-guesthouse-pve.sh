@@ -54,6 +54,7 @@ printf '%s\n' "$listing" | awk -v when="$when" '$2 != "root/root" || $4 " " $5 !
 names=$(printf '%s\n' "$listing" | awk '{ print substr($1, 1, 10), $6, $7, $8 }' | sed 's/ *$//' | sort)
 wanted=$(cat <<'EOF'
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-lxc.py
+-rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-update-apply.py
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-status.py
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-update.py
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-linux.py
@@ -105,10 +106,12 @@ done
 cmp -s "$SRC/LICENSE" "$WORK/x/usr/share/doc/guesthouse-pve/copyright" || fail "the copyright isn't the licence."
 [ "$(readlink -f "$WORK/x/usr/sbin/guesthouse-pve")" = "$WORK/x/usr/share/guesthouse-pve/guesthouse-pve.sh" ] ||
     fail "/usr/sbin/guesthouse-pve leads to $(readlink -f "$WORK/x/usr/sbin/guesthouse-pve")"
-# The public bootstrap detects setup by this exact line, even with an older setup.sh.
+# The public bootstrap detects setup and apply-capable update by these exact lines.
 "$WORK/x/usr/sbin/guesthouse-pve" help >"$WORK/help"
 grep -Eq '^[[:space:]]*(packaging/proxmox/guesthouse-pve[.]sh|guesthouse-pve) setup$' "$WORK/help" ||
     fail "the bootstrap cannot detect the packaged assistant."
+grep -Eq '^[[:space:]]*(packaging/proxmox/guesthouse-pve[.]sh|guesthouse-pve) update($|[[:space:]]+\[)' "$WORK/help" ||
+    fail "the bootstrap cannot detect the packaged update command."
 "$WORK/x/usr/sbin/guesthouse-pve" status --help >"$WORK/help" && grep -q 'guesthouse-pve status' "$WORK/help" ||
     fail "the packaged status command does not show its help."
 "$WORK/x/usr/sbin/guesthouse-pve" guard --help >"$WORK/help" && grep -q 'guesthouse-pve-apt-hook.sh' "$WORK/help" ||

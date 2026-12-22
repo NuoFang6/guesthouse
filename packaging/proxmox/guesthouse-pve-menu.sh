@@ -69,7 +69,8 @@ lxc Share a render device with an existing LXC container"
     choose_row "$guests
 host Prepare the host for Guesthouse
 check Check host and Windows GPU-PV prerequisites
-update Preview package updates" "Guesthouse on Proxmox"
+update Update Guesthouse packages
+update-preview Preview package updates" "Guesthouse on Proxmox"
     case $choice in
         windows)
             choose_row '11 Windows 11 (GPU-PV)
@@ -98,6 +99,7 @@ gpu Experimental GPU-PV for Server 2025 Desktop Experience' "Windows Server"
             fi
             menu_command "$@" ;;
         check) menu_command check ;;
-        update) menu_command update --dry-run ;;
+        update) menu_command update ;;
+        update-preview) menu_command update --dry-run ;;
     esac
 }
