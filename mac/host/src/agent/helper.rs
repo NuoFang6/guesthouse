@@ -410,7 +410,7 @@ fn last_words(path: &Path) -> Option<String> {
 
 /// Whether another may take the place of one that ended `now`, at most `most` in `window`; if
 /// so it is counted.
-fn may_replace(restarts: &mut Vec<Instant>, now: Instant, most: usize, window: Duration) -> bool {
+pub(super) fn may_replace(restarts: &mut Vec<Instant>, now: Instant, most: usize, window: Duration) -> bool {
     restarts.retain(|at| now.duration_since(*at) < window);
     if restarts.len() >= most {
         return false;

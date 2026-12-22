@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! VMM process spawning, startup readiness polling, and child exit watching.
 
-use super::{Agent, PID_FILE, POLL, alpine, ending, kali, kosm_helpers, lock, vdec, webdav};
+use super::{Agent, PID_FILE, POLL, StartAsk, alpine, ending, kali, kosm_helpers, lock, vdec, webdav};
 use crate::launch::{self, Launch};
 use crate::process::{self, Pid};
-use crate::state::{Event, Status};
+use crate::state::{Ending, Event, Status};
 use crate::store;
 use std::fs;
 use std::os::unix::process::CommandExt;
@@ -24,7 +24,7 @@ impl Agent {
         launch: &mut Launch,
         qemu: Option<&str>,
         pvg_host: Option<&str>,
-        share_program: Option<&str>,
+        ask: StartAsk,
     ) -> Result<(), String> {
         let id = machine.id.as_str();
         if let Some(problem) = launch.problem() {
@@ -52,8 +52,13 @@ impl Agent {
         if launch.tpm_socket.is_some() && !tpm_builtin {
             super::tpm::preflight(Some(&vmm_bin), self.shared.config.signed)?;
         }
-        let resolved_fsd =
-            self.resolve_shared_folder_native(machine, &vmm_bin, qemu_opt.as_deref(), share_program, launch)?;
+        let resolved_fsd = self.resolve_shared_folder_native(
+            machine,
+            &vmm_bin,
+            qemu_opt.as_deref(),
+            ask.share_program,
+            launch,
+        )?;
         if let Some(problem) = launch.problem() {
             return Err(problem);
         }
@@ -191,7 +196,12 @@ impl Agent {
         ] {
             let _ = fs::remove_file(stale);
         }
-        crate::throwaway::prepare_run(machine, &mut launch)?;
+        if !ask.again {
+            // A guest that restarts adds to what it said: an install and a driver update read there
+            // what it said just before.
+            let _ = fs::remove_file(run_dir.join("serial.log"));
+        }
+        crate::throwaway::prepare_run(machine, &mut launch, ask.again)?;
         let agent = self.clone();
         let id = id.to_string();
         let machine_folder = PathBuf::from(&machine.folder);
@@ -316,13 +326,30 @@ impl Agent {
         let _ = fs::remove_file(run_dir.join(crate::guest_files::KOSM_STREAM_SHM_FILE));
         let _ = fs::remove_file(run_dir.join(crate::guest_files::KOSM_STREAM_WAKE_FILE));
         let _ = fs::remove_file(run_dir.join(crate::guest_files::KOSM_DROP_SPACE_WAKE_FILE));
-        let event = Event::Exited(ending::of_child(run_dir, status));
+        let ending = ending::of_child(run_dir, status);
         self.share_stop(id);
         self.stop_vdec(id, run_dir);
         self.stop_host(id);
         self.stop_tpm(run_dir);
-        crate::throwaway::cleanup_after_stop(&self.shared.config.machines, id, run_dir, true);
-        self.apply(id, Some(run), event);
+        self.run_ended(id, run, run_dir, ending);
+    }
+
+    /// Says how a run ended once its processes are gone. What a throwaway machine wrote goes with
+    /// the run, but a guest that restarts still needs it.
+    pub(super) fn run_ended(&self, id: &str, run: u64, run_dir: &Path, ending: Ending) {
+        let clean_up =
+            || crate::throwaway::cleanup_after_stop(&self.shared.config.machines, id, run_dir, true);
+        let going = lock(&self.shared.slots)
+            .get(id)
+            .is_some_and(|slot| matches!(slot.status(), Status::ShuttingDown { .. }));
+        let goes_on = ending.restarts && !going;
+        if !goes_on {
+            clean_up();
+        }
+        let status = self.apply(id, Some(run), Event::Exited(ending));
+        if goes_on && matches!(status, Status::Stopped | Status::Failed { .. }) {
+            clean_up();
+        }
     }
 
     /// Calls the machine running once QEMU answers on its control socket.

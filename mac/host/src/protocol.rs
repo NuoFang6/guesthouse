@@ -111,8 +111,8 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         share_program: Option<String>,
     },
-    /// Resets a running machine at once, as a reset button does (QMP `system_reset`): the guest
-    /// is not asked and the machine stays running. As new as `Restart`.
+    /// Resets a running machine at once, as a reset button does: the guest is not asked. The
+    /// machine is starting, then running again, never off. As new as `Restart`.
     Reset { machine: String },
     /// Takes a snapshot called `name` of a machine in any state but starting, shutting down or
     /// being installed (`agent::snapshot`): a running one is held for a moment while its disks are

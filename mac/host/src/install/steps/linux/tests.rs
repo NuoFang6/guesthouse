@@ -8,6 +8,27 @@ use crate::install::state::{InstallInfo, Source};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+/// The setup of Ubuntu machine `m` under `root`, with the firmware in `firmware`.
+fn setup(root: &Path, firmware: PathBuf) -> Setup {
+    Setup {
+        machines: root.join("Machines"),
+        id: "m".into(),
+        guest: Guest::Ubuntu,
+        disk_gb: 1,
+        mac_user: "nick".into(),
+        account: None,
+        downloads: root.join("Downloads"),
+        driver_dir: None,
+        password: Some("k7mn-p3xq-ab9d-w4ht".into()),
+        check_space: false,
+        firmware_dirs: vec![firmware],
+        desktop: Default::default(),
+        remote_access: Default::default(),
+        keep_windows_auto_logon: false,
+        lean: false,
+    }
+}
+
 /// Ubuntu installed by the stand-ins as far as the guest's own installer, from a machine folder
 /// and QEMU's folder with the firmware in it.
 fn install_system(name: &str) -> (PathBuf, FakeGuest, serde_json::Value) {
@@ -28,27 +49,7 @@ fn install_system(name: &str) -> (PathBuf, FakeGuest, serde_json::Value) {
     let mut control = FakeGuest::quick(Guest::Ubuntu);
     control.real_pause_ms = 0;
     let mut network = FakeNetwork;
-    let mut steps = RealSteps {
-        setup: Setup {
-            machines: machines.clone(),
-            id: "m".into(),
-            guest: Guest::Ubuntu,
-            disk_gb: 1,
-            mac_user: "nick".into(),
-            account: None,
-            downloads: root.join("Downloads"),
-            driver_dir: None,
-            password: Some("k7mn-p3xq-ab9d-w4ht".into()),
-            check_space: false,
-            firmware_dirs: vec![qemu],
-            desktop: Default::default(),
-            remote_access: Default::default(),
-            keep_windows_auto_logon: false,
-            lean: false,
-        },
-        transport: &mut network,
-        control: &mut control,
-    };
+    let mut steps = RealSteps { setup: setup(&root, qemu), transport: &mut network, control: &mut control };
     let mut info = InstallInfo::new("m", &Plan::for_guest(Guest::Ubuntu), Source::Download);
     let mut changed = |_: &InstallInfo| {};
     let clock = || 0;
@@ -88,5 +89,24 @@ fn the_answer_disc_carries_the_drivers_service_and_the_answers_put_it_in() {
     assert_eq!(label, "CIDATA");
     assert!(text.contains(ubuntu::DRIVER_SERVICE) && text.contains(ubuntu::DRIVER_RUNNER));
     assert!(text.contains(&format!("systemctl enable {}", ubuntu::DRIVER_SERVICE_FILE)));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn the_first_start_waits_for_a_guest_that_is_restarting_after_its_driver() {
+    let root = std::env::temp_dir().join(format!("gh-linux-restarting-{}", std::process::id()));
+    fs::create_dir_all(root.join("Machines/m")).unwrap();
+    let mut control = FakeGuest {
+        starting_until: Some(8_000),
+        says: vec![(12_000, marker::FIRST_START.to_string())],
+        ..FakeGuest::default()
+    };
+    let mut network = FakeNetwork;
+    let mut steps =
+        RealSteps { setup: setup(&root, root.clone()), transport: &mut network, control: &mut control };
+    let ended = steps.linux_first_start(true, &mut |_| true);
+    assert!(matches!(ended, Ok(Ended::Done)), "{:?}", ended.err());
+    // It was not started a second time.
+    assert!(control.started.is_empty());
     let _ = fs::remove_dir_all(root);
 }

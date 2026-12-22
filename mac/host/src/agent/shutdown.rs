@@ -2,10 +2,16 @@
 //! Shutdown, restart and reset, including a machine held at pause.
 
 use super::{
-    Agent, Duration, Event, Instant, POLL, QUIT_WAIT, Slot, StartAgain, StartAsk, Status, TERM_WAIT, lock,
-    process, state, thread,
+    Agent, Duration, Event, Instant, POLL, QUIT_WAIT, Slot, StartAgain, StartAsk, Status, TERM_WAIT, helper,
+    lock, process, state, thread,
 };
+use crate::state::Ending;
 use crate::vmm;
+
+/// A guest that only restarts is not started for ever. Windows Update restarts a few times too, but
+/// boots in between, which takes far longer than this allows for.
+const GUEST_RESTARTS_MOST: usize = 5;
+const GUEST_RESTARTS_WINDOW: Duration = Duration::from_secs(60);
 
 impl Agent {
     pub(super) fn shut_down(&self, id: &str, again: Option<StartAgain>) -> Result<(), String> {
@@ -24,8 +30,9 @@ impl Agent {
         });
     }
 
-    /// Starts a machine whose restart was asked for, now that it has stopped.
-    pub(super) fn start_again(&self, id: &str, again: StartAgain) {
+    /// Starts a machine that is to restart, now that its VMM of `run` has gone. `guest` when the
+    /// guest restarts by itself, not when the user asked the agent for it.
+    pub(super) fn start_again(&self, id: &str, run: u64, again: StartAgain, guest: bool) {
         let agent = self.clone();
         let id = id.to_string();
         thread::spawn(move || {
@@ -33,18 +40,20 @@ impl Agent {
                 scale: again.scale,
                 refresh_hz: again.refresh_hz,
                 share_program: again.share_program.as_deref(),
+                again: guest,
             };
             let (qemu, rmhost, pvg_host) =
                 (again.qemu.as_deref(), again.rmhost.as_deref(), again.pvg_host.as_deref());
             if let Err(why) = agent.start(&id, qemu, rmhost, pvg_host, ask) {
-                eprintln!("guesthouse-agent: {id}: starting again after the restart's shutdown: {why}");
+                eprintln!("guesthouse-agent: {id}: starting again after the restart: {why}");
+                // Still said to be starting if it did not get as far as a new run: there is none.
+                agent.apply(&id, Some(run), Event::Exited(Ending::new(false, why)));
             }
         });
     }
 
-    /// Resets a running machine at once over QMP (`system_reset`), as a reset button: nothing in
-    /// the guest is asked. QEMU resets its devices, our graphics device too, which tells the
-    /// graphics process as it does at a guest's own reboot; the machine stays running.
+    /// Resets a running machine at once, as a reset button: nothing in the guest is asked. The VMM
+    /// leaves as it does at a guest's own restart, and the machine is started again.
     pub(super) fn reset(&self, id: &str) -> Result<(), String> {
         let status = lock(&self.shared.slots).get(id).map(Slot::status).unwrap_or(Status::Stopped);
         state::can_reset(&status).map_err(|refused| refused.0)?;
@@ -133,5 +142,17 @@ impl Agent {
             }
             thread::sleep(POLL);
         }
+    }
+}
+
+/// Makes the end of a guest that restarts too often one that is not started again.
+pub(super) fn limit_restarts(ending: &mut Ending, restarts: &mut Vec<Instant>, now: Instant) {
+    if ending.restarts && !helper::may_replace(restarts, now, GUEST_RESTARTS_MOST, GUEST_RESTARTS_WINDOW) {
+        let how = format!(
+            "The guest restarted {} times within {} seconds",
+            GUEST_RESTARTS_MOST + 1,
+            GUEST_RESTARTS_WINDOW.as_secs()
+        );
+        *ending = Ending { log: ending.log.take(), ..Ending::new(false, how) };
     }
 }

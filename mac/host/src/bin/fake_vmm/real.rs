@@ -197,9 +197,13 @@ fn answer(mut stream: UnixStream, quirks: Quirks) {
                 RUNNING.store(true, Ordering::SeqCst);
                 json!({"ok": true})
             }
+            // As the guest's own restart does: it leaves, and says so by its status and last line.
             "reset" => {
                 append_line("fake-vmm.resets", "reset");
-                json!({"ok": true})
+                let _ = writeln!(stream, r#"{{"ok":true}}"#);
+                let _ = stream.flush();
+                println!("guesthouse-vmm: the guest restarts");
+                leave(75);
             }
             "send_key" => {
                 append_line("fake-vmm.keys", "send_key");

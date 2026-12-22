@@ -239,6 +239,8 @@ pub struct FakeGuest {
     pub discs: Vec<(String, String)>,
     pub stick_files: Vec<String>,
     pub start_error: Option<String>,
+    /// Until when the machine is on its way back up from a restart of the guest's own.
+    pub starting_until: Option<u64>,
     /// Real milliseconds to sleep for each wait, so a person watching can see it move.
     pub real_pause_ms: u64,
     /// What each disc image holds, by path, for `extract`; a path not named is a stand-in's.
@@ -393,6 +395,9 @@ impl MachineControl for FakeGuest {
         if let Some(error) = &self.start_error {
             return Err(error.clone());
         }
+        if self.starting_until.is_some_and(|at| self.now < at) {
+            return Err("the machine is already starting".into());
+        }
         self.started.push(id.to_string());
         self.off_at = None;
         // A start with a Linux driver's disk: the service runs its install.sh.
@@ -411,6 +416,9 @@ impl MachineControl for FakeGuest {
     fn machine_state(&mut self, _: &str) -> (String, Option<String>) {
         if let Some(why) = &self.fails {
             return ("failed".into(), Some(why.clone()));
+        }
+        if self.starting_until.is_some_and(|at| self.now < at) {
+            return ("starting".into(), None);
         }
         if self.off_at.is_some_and(|at| self.now >= at) {
             return ("off".into(), None);

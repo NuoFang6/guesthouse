@@ -17,13 +17,13 @@ pub fn firmware_dir(root: &Path) -> PathBuf {
     firmware
 }
 
+/// A copy, not a hard link: macOS now and then kills a program as it starts (SIGKILL) while other
+/// links to the same file come and go, as they do with tests side by side.
 fn place_regular_exec(src: &Path, dst: &Path) {
     if dst.exists() {
         let _ = fs::remove_file(dst);
     }
-    if fs::hard_link(src, dst).is_err() {
-        fs::copy(src, dst).unwrap();
-    }
+    fs::copy(src, dst).unwrap();
 }
 
 /// Installs the stand-in native VMM (`fake_vmm`) as regular executable files inside `root/vmm/`

@@ -30,33 +30,38 @@ pub fn set_enabled(machines: &Path, id: &str, on: bool) -> Result<(), String> {
 }
 
 /// If `machine.throwaway` is enabled, clones disk and NVRAM vars into `launch.run_dir/throwaway`
-/// and redirects `launch` to those ephemeral copies so the originals are never modified.
-pub fn prepare_run(machine: &store::Machine, launch: &mut Launch) -> Result<(), String> {
+/// and redirects `launch` to those ephemeral copies so the originals are never modified. With `again`
+/// (the guest restarts) the run goes on with the copies it has.
+pub fn prepare_run(machine: &store::Machine, launch: &mut Launch, again: bool) -> Result<(), String> {
     if !machine.throwaway {
         return Ok(());
     }
     let scratch = launch.run_dir.join(RUN_COPY_DIR);
-    let _ = fs::remove_dir_all(&scratch);
+    if !again {
+        let _ = fs::remove_dir_all(&scratch);
+    }
     fs::create_dir_all(&scratch).map_err(|e| format!("Cannot make {}: {e}", scratch.display()))?;
+    let copy = |from: &Path, to: &Path| if to.exists() { Ok(()) } else { create::clone_or_copy(from, to) };
 
     let result = (|| -> Result<(), String> {
         let scratch_disk = scratch.join(DISK_FILE);
-        create::clone_or_copy(&launch.disk, &scratch_disk)
-            .map_err(|e| format!("Cannot prepare throwaway disk: {e}"))?;
+        copy(&launch.disk, &scratch_disk).map_err(|e| format!("Cannot prepare throwaway disk: {e}"))?;
         let scratch_vars = scratch.join(VARS_FILE);
-        create::clone_or_copy(&launch.firmware_vars, &scratch_vars)
+        copy(&launch.firmware_vars, &scratch_vars)
             .map_err(|e| format!("Cannot prepare throwaway firmware settings: {e}"))?;
         launch.disk = scratch_disk;
         launch.firmware_vars = scratch_vars;
         for (idx, disk) in launch.extra_disks.iter_mut().enumerate() {
             let scratch_extra = scratch.join(format!("extra-{}.img", idx + 1));
-            create::clone_or_copy(&disk.path, &scratch_extra)
+            copy(&disk.path, &scratch_extra)
                 .map_err(|e| format!("Cannot prepare throwaway extra disk {}: {e}", idx + 1))?;
             disk.path = scratch_extra;
         }
         if let Some(tpm_src) = &launch.tpm_state {
             let scratch_tpm = scratch.join(crate::security::TPM_DIR);
-            crate::security::copy_tpm_state(tpm_src, &scratch_tpm)?;
+            if !scratch_tpm.exists() {
+                crate::security::copy_tpm_state(tpm_src, &scratch_tpm)?;
+            }
             fs::create_dir_all(&scratch_tpm).map_err(|e| format!("Cannot make throwaway TPM folder: {e}"))?;
             launch.tpm_state = Some(scratch_tpm);
         }
@@ -186,7 +191,7 @@ mod tests {
             vmm: Default::default(),
         };
 
-        prepare_run(&machine, &mut launch).unwrap();
+        prepare_run(&machine, &mut launch, false).unwrap();
         assert_ne!(launch.disk, machines.join("demo").join(DISK_FILE));
         assert_ne!(launch.firmware_vars, machines.join("demo").join(VARS_FILE));
 
@@ -194,6 +199,20 @@ mod tests {
         fs::write(&launch.firmware_vars, b"mutated vars").unwrap();
         assert_eq!(fs::read(machines.join("demo").join(DISK_FILE)).unwrap(), b"original disk bytes");
         assert_eq!(fs::read(machines.join("demo").join(VARS_FILE)).unwrap(), b"original vars");
+
+        // The guest restarts: its machine file names the originals again, and the run goes on.
+        let mut next = launch.clone();
+        next.disk = machines.join("demo").join(DISK_FILE);
+        next.firmware_vars = machines.join("demo").join(VARS_FILE);
+        prepare_run(&machine, &mut next, true).unwrap();
+        assert_eq!(next.disk, launch.disk);
+        assert_eq!(fs::read(&next.disk).unwrap(), b"mutated in run");
+        assert_eq!(fs::read(&next.firmware_vars).unwrap(), b"mutated vars");
+        // A new run starts from the originals.
+        next.disk = machines.join("demo").join(DISK_FILE);
+        next.firmware_vars = machines.join("demo").join(VARS_FILE);
+        prepare_run(&machine, &mut next, false).unwrap();
+        assert_eq!(fs::read(&next.disk).unwrap(), b"original disk bytes");
 
         cleanup_after_stop(&machines, "demo", &launch.run_dir, true);
         assert!(!launch.run_dir.join(RUN_COPY_DIR).exists());

@@ -37,6 +37,10 @@ pub const NATIVE_CONTROL_SOCKET: &str = "vmm.sock";
 pub const NATIVE_PID_FILE: &str = "vmm.pid";
 /// Native `guesthouse-vmm` output log inside a machine's run folder.
 pub const NATIVE_LOG_FILE: &str = "vmm.log";
+/// How `guesthouse-vmm` exits when its guest restarts (`EXIT_RESTART` in its `main.rs`).
+pub const NATIVE_RESTART_STATUS: i32 = 75;
+/// What it says last then, for an agent that is not its parent and gets no exit status.
+pub const NATIVE_RESTART_LINE: &str = "guesthouse-vmm: the guest restarts";
 /// Optional run-folder marker recording which backend owns the current run (`"guesthouse-vmm"`).
 pub const BACKEND_MARKER_FILE: &str = "vmm.backend";
 

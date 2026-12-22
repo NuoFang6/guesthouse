@@ -132,6 +132,8 @@ pub enum Event {
     Pause,
     /// Let a paused machine go on (QMP `cont`). A running one stays running.
     Continue,
+    /// The start that follows a guest's own restart (`Ending::restarts`).
+    StartAgain,
     /// QEMU could not be started at all.
     StartRefused {
         reason: String,
@@ -153,6 +155,9 @@ pub struct Ending {
     /// signal, or, for a QEMU the agent found running, removal of its pid file without a
     /// signal or fatal error. A running machine that ends clean is stopped, not failed.
     pub clean: bool,
+    /// The guest restarts (Restart in the guest, or Force Restart): the VMM left so that another
+    /// can take its place.
+    pub restarts: bool,
     /// How it ended, in words ("QEMU crashed (signal 11, SIGSEGV)"); empty when nothing is known.
     pub how: String,
     /// The first line it printed, which says why a start failed.
@@ -246,6 +251,10 @@ pub fn next(status: &Status, event: &Event) -> Result<Status, Refused> {
             ShuttingDown { .. } => Err(refuse("the machine is shutting down".into())),
             Stopped | Failed { .. } => Err(refuse("the machine is not running".into())),
         },
+        Event::StartAgain => match status {
+            Starting => Ok(Starting),
+            _ => Err(refuse(format!("the machine is {}", words(status)))),
+        },
         Event::StartRefused { reason } => match status {
             Starting => Ok(Failed { reason: reason.clone(), stage: Stage::Start, log: None }),
             _ => unchanged(),
@@ -267,6 +276,8 @@ pub fn next(status: &Status, event: &Event) -> Result<Status, Refused> {
             _ => unchanged(),
         },
         Event::Exited(ending) => match status {
+            // Never off in between: the window stays open, and an install goes on.
+            Starting | Running | Paused | Unresponsive if ending.restarts => Ok(Starting),
             Starting => {
                 Ok(Failed { reason: ending.start_reason(), stage: Stage::Start, log: ending.log.clone() })
             }
@@ -281,8 +292,7 @@ pub fn next(status: &Status, event: &Event) -> Result<Status, Refused> {
     }
 }
 
-/// Whether a reset (QMP `system_reset`) fits where the machine stands: only a running machine is
-/// reset, and its status does not change by it.
+/// Whether a reset fits where the machine stands: only a running machine is reset.
 pub fn can_reset(status: &Status) -> Result<(), Refused> {
     match status {
         Status::Running => Ok(()),
@@ -376,6 +386,20 @@ mod tests {
     }
 
     #[test]
+    fn a_guest_that_restarts_is_starting_again_and_never_off() {
+        let restarts = Event::Exited(Ending { restarts: true, ..Ending::new(true, "") });
+        for status in [Starting, Running, Paused, Unresponsive] {
+            assert_eq!(next(&status, &restarts), Ok(Starting), "{status:?}");
+        }
+        assert_eq!(next(&Starting, &Event::StartAgain), Ok(Starting));
+        // One the user asked to go is off, and nothing starts it again behind their back.
+        assert_eq!(next(&ShuttingDown { stalled: false }, &restarts), Ok(Stopped));
+        for status in [Stopped, Running, ShuttingDown { stalled: false }, failed("x")] {
+            assert!(next(&status, &Event::StartAgain).is_err(), "{status:?}");
+        }
+    }
+
+    #[test]
     fn a_stall_is_only_marked_while_shutting_down() {
         assert_eq!(
             next(&ShuttingDown { stalled: false }, &Event::ShutdownStalled),
@@ -412,6 +436,7 @@ mod tests {
         let log = PathBuf::from("/run/win/qemu.log");
         let ending = Ending {
             clean: false,
+            restarts: false,
             how: "QEMU was ended by signal 9 (SIGKILL)".into(),
             first_line: Some("qemu: warning: an early word".into()),
             last_line: Some("qemu: hvf: something late".into()),

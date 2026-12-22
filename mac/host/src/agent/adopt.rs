@@ -3,7 +3,7 @@
 
 use super::{Agent, PID_FILE, ending, id_of, kosm_helpers, lock, pause, webdav};
 use crate::process::{self, Pid};
-use crate::state::{Event, Status};
+use crate::state::Status;
 use std::fs;
 use std::path::Path;
 use std::thread;
@@ -94,8 +94,7 @@ impl Agent {
         self.stop_host(id);
         if let Some(run_dir) = pid_file.parent() {
             self.stop_tpm(run_dir);
-            crate::throwaway::cleanup_after_stop(&self.shared.config.machines, id, run_dir, true);
+            self.run_ended(id, run, run_dir, ending);
         }
-        self.apply(id, Some(run), Event::Exited(ending));
     }
 }

@@ -649,7 +649,7 @@ fn a_force_off_lets_go_of_a_restart_whose_guest_did_not_go() {
 }
 
 #[test]
-fn a_force_restart_resets_a_running_machine_over_qmp_and_it_stays_running() {
+fn a_force_restart_resets_a_running_machine_and_it_comes_back_without_being_off() {
     let support = Support::new();
     support.machine("win", "plain");
     let agent = support.agent();
@@ -663,10 +663,135 @@ fn a_force_restart_resets_a_running_machine_over_qmp_and_it_stays_running() {
     expect(&events, "win", "running");
     let pid = fs::read_to_string(support.run_folder("win").join("machine.pid")).unwrap();
     assert!(op(&agent, "reset", "win").ok);
+    assert_eq!(expect(&events, "win", "running"), ["starting", "running"]);
     assert_eq!(resets(&support, "win"), 1);
     assert_eq!(presses(&support, "win"), 0);
+    assert_ne!(fs::read_to_string(support.run_folder("win").join("machine.pid")).unwrap(), pid);
+}
+
+/// The guest of machine `id` restarts by itself: no one asks the agent.
+fn guest_restarts(support: &Support, id: &str) {
+    let socket = support.run_folder(id).join("vmm.sock");
+    guesthouse_core::vmm::VmmControl::reset(&guesthouse_core::vmm::NativeControl::new(socket)).unwrap();
+}
+
+#[test]
+fn a_guest_that_restarts_comes_back_as_it_was_started_and_is_never_off() {
+    let support = Support::new();
+    support.machine("win", "plain");
+    let agent = support.agent();
+    let (events, _keep) = listen(&agent);
+    let run = support.run_folder("win");
+    fs::create_dir_all(&run).unwrap();
+    fs::write(run.join("serial.log"), "the run before\n").unwrap();
+    assert!(request(&agent, r#"{"v":1,"id":1,"op":"start","machine":"win","refresh_hz":75}"#).ok);
+    expect(&events, "win", "running");
+    // A start begins the guest's log afresh; its own restart goes on with it.
+    assert!(!run.join("serial.log").exists());
+    fs::write(run.join("serial.log"), "guesthouse: graphics-driver ok\n").unwrap();
+    let started = || (args_of(&support, "win"), fs::read_to_string(run.join("fake-pvg-host.args")).unwrap());
+    let (first, pid) = (started(), fs::read_to_string(run.join("machine.pid")).unwrap());
+    assert!(first.1.contains("@75"), "{}", first.1);
+
+    // Windows Update restarts more than once.
+    for _ in 0..2 {
+        guest_restarts(&support, "win");
+        assert_eq!(expect(&events, "win", "running"), ["starting", "running"]);
+        assert_eq!(started(), first);
+    }
+    assert_ne!(fs::read_to_string(run.join("machine.pid")).unwrap(), pid);
+    assert_eq!(fs::read_to_string(run.join("serial.log")).unwrap(), "guesthouse: graphics-driver ok\n");
+    assert_eq!(presses(&support, "win"), 0);
+
+    assert!(op(&agent, "shutdown", "win").ok);
+    assert_eq!(expect(&events, "win", "off"), ["stopping", "off"]);
+}
+
+#[test]
+fn a_guest_that_only_restarts_is_given_up_with_the_reason() {
+    let support = Support::new();
+    support.machine("loop", "plain");
+    let agent = support.agent();
+    let (events, _keep) = listen(&agent);
+    assert!(op(&agent, "start", "loop").ok);
+    expect(&events, "loop", "running");
+    for _ in 0..5 {
+        guest_restarts(&support, "loop");
+        expect(&events, "loop", "running");
+    }
+    guest_restarts(&support, "loop");
+    assert_eq!(expect(&events, "loop", "failed"), ["failed"]);
+    let state = state_of(&agent, "loop");
+    assert!(
+        state.reason.as_deref().unwrap().starts_with("The guest restarted 6 times within 60 seconds"),
+        "{state:?}"
+    );
+    // The next start by hand has its restarts before it again.
+    assert!(op(&agent, "start", "loop").ok);
+    expect(&events, "loop", "running");
+    guest_restarts(&support, "loop");
+    assert_eq!(expect(&events, "loop", "running"), ["starting", "running"]);
+}
+
+#[test]
+fn a_throwaway_copy_lives_through_its_guests_restart_and_goes_when_it_stops() {
+    use guesthouse_core::throwaway;
+    let support = Support::new();
+    support.machine("copy", "plain");
+    let machines = support.0.join("Machines");
+    throwaway::set_enabled(&machines, "copy", true).unwrap();
+    fs::write(machines.join("copy").join(throwaway::DELETE_WHEN_STOPPED), b"waiting\n").unwrap();
+    let agent = support.agent();
+    let (events, _keep) = listen(&agent);
+    assert!(op(&agent, "start", "copy").ok);
+    expect(&events, "copy", "running");
+    let args = args_of(&support, "copy");
+    let disk = args.windows(2).find(|pair| pair[0] == "--disk").unwrap()[1].clone();
+    let disk = PathBuf::from(disk.split(',').next().unwrap());
+    assert!(disk.starts_with(support.run_folder("copy")), "{}", disk.display());
+    fs::write(&disk, b"written in this run").unwrap();
+
+    guest_restarts(&support, "copy");
+    assert_eq!(expect(&events, "copy", "running"), ["starting", "running"]);
+    assert_eq!(fs::read(&disk).unwrap(), b"written in this run");
+
+    assert!(op(&agent, "force_off", "copy").ok);
+    expect(&events, "copy", "off");
+    assert!(!disk.exists() && !machines.join("copy").exists());
+}
+
+#[test]
+fn a_found_machine_whose_guest_restarts_is_started_again() {
+    let support = Support::new();
+    support.machine("win", "plain");
+    let run = support.run_folder("win");
+    fs::create_dir_all(&run).unwrap();
+    // As one whose agent is gone. This test is its parent, so it has to be waited for here.
+    let log = fs::File::create(run.join("vmm.log")).unwrap();
+    let mut child = std::process::Command::new(support::vmm_binary(&support.0))
+        .args(["--disk", "win-plain.img", "--pid-file"])
+        .arg(run.join("vmm.pid"))
+        .arg("--vmm-sock")
+        .arg(run.join("vmm.sock"))
+        .current_dir(&run)
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + WAIT;
+    while !run.join("vmm.sock").exists() {
+        assert!(Instant::now() < deadline, "the stand-in did not start");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let agent = support.agent();
+    let (events, _keep) = listen(&agent);
     assert_eq!(state_of(&agent, "win").state, "running");
-    assert_eq!(fs::read_to_string(support.run_folder("win").join("machine.pid")).unwrap(), pid);
+
+    guest_restarts(&support, "win");
+    assert_eq!(child.wait().unwrap().code(), Some(75));
+    assert_eq!(expect(&events, "win", "running"), ["starting", "running"]);
+    assert!(op(&agent, "force_off", "win").ok);
+    expect(&events, "win", "off");
 }
 
 #[test]

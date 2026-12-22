@@ -31,7 +31,12 @@ impl Agent {
                 requested(signed, qemu.as_deref()),
                 requested(signed, rmhost.as_deref()),
                 requested(signed, pvg_host.as_deref()),
-                StartAsk { scale, refresh_hz, share_program: requested(signed, share_program.as_deref()) },
+                StartAsk {
+                    scale,
+                    refresh_hz,
+                    share_program: requested(signed, share_program.as_deref()),
+                    again: false,
+                },
             ),
             Op::Share { machine, on, pairing, pairing_seconds, rmhost } => self.share(
                 &machine,

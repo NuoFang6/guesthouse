@@ -103,6 +103,19 @@ fn pl011_writes_to_console_log_file() {
 }
 
 #[test]
+fn a_console_log_keeps_what_the_guest_said_before_it_restarted_within_the_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("console.log");
+    for line in ["before\n", "after\n", "too much\n"] {
+        let uart = Pl011::new_with_cap(Arc::new(FakeIrqSink::new()), Some(&log_path), 16).unwrap();
+        for b in line.bytes() {
+            uart.write(UARTDR, 1, u64::from(b));
+        }
+    }
+    assert_eq!(fs::read_to_string(&log_path).unwrap(), "before\nafter\ntoo");
+}
+
+#[test]
 fn t_console_1_pl011_caps_console_log_size_enforces_0600_and_rejects_symlink() {
     let dir = tempfile::tempdir().unwrap();
     let log_path = dir.path().join("console.log");

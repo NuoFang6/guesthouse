@@ -164,21 +164,23 @@ impl Pl011 {
 
     /// Create a PL011 UART writing guest TX output to an optional log file path capped at
     /// `max_log_bytes` bytes, opened with `0600` permissions and `O_NOFOLLOW | O_CLOEXEC`.
+    /// Output is added to what the file holds: a guest that restarts gets a new process, and what
+    /// it said before is still wanted. Whoever starts the machine removes the last run's file.
     pub fn new_with_cap(
         irq_sink: Arc<dyn IrqSink>,
         console_log: Option<&Path>,
-        max_log_bytes: u64,
+        mut max_log_bytes: u64,
     ) -> io::Result<Self> {
         let sink: Option<Box<dyn Write + Send>> = match console_log {
             Some(path) => {
                 let file: File = OpenOptions::new()
                     .create(true)
-                    .write(true)
-                    .truncate(true)
+                    .append(true)
                     .mode(0o600)
                     .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
                     .open(path)?;
                 file.set_permissions(Permissions::from_mode(0o600))?;
+                max_log_bytes = max_log_bytes.saturating_sub(file.metadata()?.len());
                 Some(Box::new(file))
             }
             None => None,

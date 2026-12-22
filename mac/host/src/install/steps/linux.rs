@@ -258,7 +258,8 @@ impl RealSteps<'_> {
         progress: Progress,
     ) -> Result<Ended, StepError> {
         if with_driver {
-            if self.control.machine_state(&self.setup.id).0 != "running" {
+            // On its way back up from that restart it is starting already.
+            if matches!(self.control.machine_state(&self.setup.id).0.as_str(), "off" | "failed") {
                 self.control.start(&self.setup.id).map_err(StepError::new)?;
             }
             let heard = self.wait_for(FIRST_START_MAX_MS, FIRST_START_MAX_MS, 0, progress, |text| {

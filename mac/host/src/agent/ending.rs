@@ -4,6 +4,7 @@
 //! - Its own child: the wait status. Exit status 0 is a guest that powered off (or QEMU told to
 //!   quit), unless QEMU's last words are that it was ended by a signal: QEMU leaves with 0 after a
 //!   SIGTERM from outside too, and says so first ("terminating on signal 15 from pid …").
+//!   `NATIVE_RESTART_STATUS` is a guest that restarts.
 //! - A QEMU found running after the agent restarted is not its child, so there is no status. What
 //!   it left tells: QEMU removes its own pid file (`launch::QEMU_PID_FILE`) on its way out, so a
 //!   file left behind means it crashed or was killed; and what it printed after it was found.
@@ -12,7 +13,7 @@
 use super::diagnostics;
 use crate::process;
 use crate::state::Ending;
-use crate::vmm::{FoundProcess, VmmKind};
+use crate::vmm::{FoundProcess, NATIVE_RESTART_LINE, NATIVE_RESTART_STATUS, VmmKind};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -32,6 +33,7 @@ pub(crate) fn diagnose_child_exit(kind: VmmKind, run_dir: &Path, status: io::Res
     let log = run_dir.join(kind.log_file_name());
     let mut ending = match status {
         Ok(status) if status.success() => Ending::new(true, ""),
+        Ok(status) if status.code() == Some(NATIVE_RESTART_STATUS) => restarts(),
         Ok(status) => Ending::new(false, process::how_ended(name, &status)),
         Err(error) => Ending::new(false, format!("cannot wait for {name}: {error}")),
     };
@@ -43,6 +45,11 @@ pub(crate) fn diagnose_child_exit(kind: VmmKind, run_dir: &Path, status: io::Res
     }
     ending.log = log.is_file().then_some(log);
     ending
+}
+
+/// The end of a VMM whose guest restarts.
+fn restarts() -> Ending {
+    Ending { restarts: true, ..Ending::new(true, "") }
 }
 
 /// Captures run-folder state for an adopted VMM process of `kind`.
@@ -69,6 +76,7 @@ pub(crate) fn diagnose_found_exit(found: &FoundProcess, run_dir: &Path) -> Endin
                 "{name} ended without being asked and without its own way out, as when it crashes or is killed"
             ),
         ),
+        (Some(line), true, false) if line == NATIVE_RESTART_LINE => restarts(),
         // Removing its pid file is evidence of a normal exit. Only an explicit fatal
         // diagnostic overrides it, since harmless warnings may be hours old.
         (Some(line), true, false) if fatal_error(line) => {
@@ -187,6 +195,25 @@ mod tests {
                 "guesthouse-vmm was ended from outside. Its log ends: guesthouse-vmm: terminating on signal 15 from pid 77 (kill)"
             )
         );
+    }
+
+    #[test]
+    fn a_vmm_whose_guest_restarts_is_told_from_one_that_powered_off() {
+        let dir = scratch();
+        assert!(of_child(&dir.0, exit(NATIVE_RESTART_STATUS)).restarts);
+        assert!(!of_child(&dir.0, exit(0)).restarts);
+        assert!(!of_child(&dir.0, exit(1)).restarts);
+
+        // One found running gives no status, so its last words tell.
+        let (log, own_pid) = (dir.0.join(LOG_FILE), dir.0.join(NATIVE_PID_FILE));
+        fs::write(&log, "guesthouse-vmm: sandbox=applied\n").unwrap();
+        fs::write(&own_pid, "123\n").unwrap();
+        let found = Found::now(&dir.0);
+        fs::write(&log, format!("guesthouse-vmm: sandbox=applied\n{NATIVE_RESTART_LINE}\n")).unwrap();
+        // With its pid file still there it did not get to leave its own way.
+        assert!(!found.ending(&dir.0).restarts);
+        fs::remove_file(&own_pid).unwrap();
+        assert_eq!(after_running(found.ending(&dir.0)), Status::Starting);
     }
 
     #[test]

@@ -106,12 +106,16 @@ struct ManagedHelper {
 /// Terminates any surviving `guesthouse-kosm-helper` processes recorded in `run_dir`
 /// and removes their PID and socket files. Safe to call when no helpers are left.
 pub(super) fn stop_leftovers(run_dir: &Path) {
+    let mut left = Vec::new();
     for name in ALL_PID_FILES {
         let pid_path = run_dir.join(name);
-        if let Some(pid) = crate::process::read_file(&pid_path) {
-            crate::process::terminate(&pid);
-        }
+        left.extend(crate::process::read_file(&pid_path).filter(crate::process::terminate));
         let _ = fs::remove_file(&pid_path);
+    }
+    // Each removes its socket as it goes: not the one of a start that follows at once.
+    let deadline = Instant::now() + HELPER_STOP_TIMEOUT;
+    while left.iter().any(crate::process::is_running) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(15));
     }
     for name in ALL_SOCK_FILES {
         let _ = fs::remove_file(run_dir.join(name));

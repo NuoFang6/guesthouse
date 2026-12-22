@@ -73,10 +73,12 @@ pub(crate) struct StartAsk<'a> {
     pub refresh_hz: Option<u16>,
     /// The `guesthouse-share` binary for Windows shared folders.
     pub share_program: Option<&'a str>,
+    /// The guest restarted by itself: the start goes on with the run that was.
+    pub again: bool,
 }
 
-/// What a restart starts the machine with once the guest has powered off: a `Start`'s inputs,
-/// kept for that start.
+/// What a restart starts the machine with once its VMM has gone: a `Start`'s inputs, kept for
+/// that start.
 #[derive(Debug, Default, Clone)]
 struct StartAgain {
     qemu: Option<String>,
@@ -198,6 +200,10 @@ struct Slot {
     install: install::InstallSlot,
     /// A restart the user asked for: the machine is started again with this once it stopped.
     again: Option<StartAgain>,
+    /// What this run was started with, for the start after a restart of the guest's own.
+    started: StartAgain,
+    /// When the guest restarted, for the limit.
+    guest_restarts: Vec<Instant>,
 }
 
 impl Slot {
@@ -347,14 +353,17 @@ impl Agent {
         pvg_host: Option<&str>,
         ask: StartAsk,
     ) -> Result<(), String> {
-        let StartAsk { scale, refresh_hz, share_program } = ask;
+        let StartAsk { scale, refresh_hz, share_program, again } = ask;
         let machine = store::find(&self.shared.config.machines, id)?;
         crate::snapshots::finish_going_back(&machine)?;
-        crate::auto_snapshot::before_start(
-            &self.shared.config.machines,
-            &machine,
-            crate::auto_snapshot::unix_now(),
-        );
+        // A driver update restarts its guest halfway: the snapshot from before it stays.
+        if !(again && machine.launch.as_ref().is_some_and(|launch| launch.stick.is_some())) {
+            crate::auto_snapshot::before_start(
+                &self.shared.config.machines,
+                &machine,
+                crate::auto_snapshot::unix_now(),
+            );
+        }
         let mut launch = machine
             .launch
             .clone()
@@ -377,9 +386,23 @@ impl Agent {
         if launch.kind == launch::LINUX {
             launch.keyboard = crate::keyboard_layout::mac_layout().map(|xkb| xkb.text());
         }
-        let run = self.begin(id, Event::Start).map_err(|refused| refused.0)?;
+        let event = if again { Event::StartAgain } else { Event::Start };
+        let run = self.begin(id, event).map_err(|refused| refused.0)?;
         self.remember_rmhost(id, rmhost);
-        if let Err(reason) = self.spawn(run, &machine, &mut launch, qemu, pvg_host, share_program) {
+        if let Some(slot) = lock(&self.shared.slots).get_mut(id).filter(|slot| slot.run == run) {
+            slot.started = StartAgain {
+                qemu: qemu.map(String::from),
+                rmhost: rmhost.map(String::from),
+                pvg_host: pvg_host.map(String::from),
+                scale,
+                refresh_hz,
+                share_program: share_program.map(String::from),
+            };
+            if !again {
+                slot.guest_restarts.clear();
+            }
+        }
+        if let Err(reason) = self.spawn(run, &machine, &mut launch, qemu, pvg_host, ask) {
             let event = Event::StartRefused { reason: reason.clone() };
             self.apply(id, Some(run), event);
             return Err(reason);
@@ -439,23 +462,32 @@ impl Agent {
     }
 
     /// Applies something that happened, for the run it belongs to (or any run with `None`). A
-    /// machine that stopped with a restart asked for is started again.
-    fn apply(&self, id: &str, run: Option<u64>, event: Event) -> Status {
-        let (new, again) = {
+    /// machine that stopped with a restart asked for is started again, and so is one whose guest
+    /// restarts.
+    fn apply(&self, id: &str, run: Option<u64>, mut event: Event) -> Status {
+        let (new, run, again) = {
             let mut slots = lock(&self.shared.slots);
             let slot = slots.entry(id.to_string()).or_default();
             if run.is_some_and(|run| run != slot.run) {
                 return slot.status();
             }
+            if let Event::Exited(ending) = &mut event {
+                shutdown::limit_restarts(ending, &mut slot.guest_restarts, Instant::now());
+            }
             // Only what the user asks can be refused; the rest changes nothing when it does not fit.
             let new = state::next(&slot.status(), &event).unwrap_or_else(|_| slot.status());
             self.set(id, slot, new.clone());
             let ended = matches!(event, Event::Exited(_));
-            let again = if ended { slot.again.take() } else { None };
-            (new.clone(), again.filter(|_| new == Status::Stopped))
+            let asked = if ended { slot.again.take() } else { None };
+            let again = match new {
+                Status::Stopped => asked.map(|again| (again, false)),
+                Status::Starting if ended => Some((slot.started.clone(), true)),
+                _ => None,
+            };
+            (new, slot.run, again)
         };
-        if let Some(again) = again {
-            self.start_again(id, again);
+        if let Some((again, guest)) = again {
+            self.start_again(id, run, again, guest);
         }
         new
     }
