@@ -1,6 +1,7 @@
 //! QEMU's monitor, as a question and an answer.
 
 use crate::context::Context;
+use crate::own_socket::{self, Full};
 use guesthouse_basics::capped_line::read_capped_line;
 use guesthouse_daemon::slot::Slot;
 use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
@@ -50,19 +51,14 @@ pub struct QmpMonitor;
 
 /// A connection that has said hello, ready for commands.
 fn connect(socket: &Path) -> Option<(BufReader<UnixStream>, UnixStream)> {
-    handshake(UnixStream::connect(socket).ok()?)
+    handshake(own_socket::connect(socket, Full::Wait).ok()?.0)
 }
 
 /// The same, but a monitor whose queue of connections is full refuses at once instead of being
 /// waited for, so a QEMU that has stopped taking them can't hold up whoever asks.
-fn connect_without_waiting(socket: &Path) -> Option<(BufReader<UnixStream>, UnixStream)> {
-    use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, socket_with};
-    let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
-    let fd = socket_with(AddressFamily::UNIX, SocketType::STREAM, flags, None).ok()?;
-    rustix::net::connect(&fd, &SocketAddrUnix::new(socket).ok()?).ok()?;
-    let stream = UnixStream::from(fd);
-    stream.set_nonblocking(false).ok()?;
-    handshake(stream)
+fn connect_without_waiting(socket: &Path) -> Option<((BufReader<UnixStream>, UnixStream), u32)> {
+    let (stream, pid) = own_socket::connect(socket, Full::Refuse).ok()?;
+    Some((handshake(stream)?, pid))
 }
 
 fn handshake(stream: UnixStream) -> Option<(BufReader<UnixStream>, UnixStream)> {
@@ -80,10 +76,8 @@ fn handshake(stream: UnixStream) -> Option<(BufReader<UnixStream>, UnixStream)> 
 /// listening, which keeps its pid if it then runs another program, as the jail's launcher does to
 /// become QEMU. A socket nobody listens on any more refuses.
 pub(crate) fn ask_with_listener(socket: &Path, command: &Command) -> Option<(u32, Value)> {
-    let (mut reader, mut writer) = connect_without_waiting(socket)?;
-    let pid = rustix::net::sockopt::socket_peercred(&writer).ok()?.pid;
-    let answer = converse(&mut reader, &mut writer, command)?;
-    Some((pid.as_raw_nonzero().get().unsigned_abs(), answer))
+    let ((mut reader, mut writer), pid) = connect_without_waiting(socket)?;
+    Some((pid, converse(&mut reader, &mut writer, command)?))
 }
 
 /// Verify this connection before issuing a memory command. The slot may have been reused
@@ -94,9 +88,9 @@ pub(crate) fn ask_same_vm(
     seen: crate::process_stat::Seen,
     command: &Command,
 ) -> Option<Value> {
-    let (mut reader, mut writer) = connect_without_waiting(&context.run_folder(None).join(MAIN_SOCKET))?;
-    let peer = rustix::net::sockopt::socket_peercred(&writer).ok()?.pid;
-    if peer.as_raw_nonzero().get().unsigned_abs() != seen.pid || !seen.is_alive(context) {
+    let socket = context.run_folder(None).join(MAIN_SOCKET);
+    let ((mut reader, mut writer), pid) = connect_without_waiting(&socket)?;
+    if pid != seen.pid || !seen.is_alive(context) {
         return None;
     }
     converse(&mut reader, &mut writer, command)?.get("return").cloned()
@@ -251,6 +245,7 @@ pub mod stand_in {
 mod tests {
     use super::*;
     use crate::testing::Scratch;
+    use std::os::fd::AsFd;
     use std::os::unix::net::UnixListener;
 
     /// GPUI turns on serde_json's `preserve_order` for every crate built with it, and then a `json!`
@@ -374,9 +369,35 @@ mod tests {
         assert!(failed(&Some(json!({"error": {"desc": "locked"}}))));
         assert!(!failed(&Some(json!({"return": {}}))));
     }
-}
 
-/// Connects to a local Unix domain socket without blocking retry loops.
-pub(crate) fn connect_at_once(path: &std::path::Path) -> std::io::Result<std::os::unix::net::UnixStream> {
-    std::os::unix::net::UnixStream::connect(path)
+    /// The folder is QEMU's to write in, and what the app says there is for that VM alone.
+    #[test]
+    fn a_link_in_a_monitor_s_place_leads_no_command_and_no_file_to_another_vm() {
+        let scratch = Scratch::new();
+        let (theirs, socket) = (scratch.path("theirs.sock"), scratch.path(MAIN_SOCKET));
+        let listener = UnixListener::bind(&theirs).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        std::os::unix::fs::symlink(&theirs, &socket).unwrap();
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let command = Command::bare("query-status");
+        assert_eq!(QmpMonitor.ask(&socket, &command), None);
+        assert_eq!(ask_with_listener(&socket, &command), None);
+        assert!(QmpMonitor.ask_handing(&socket, file.as_fd(), &[Command::bare("add-fd")]).is_empty());
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock, "nobody called");
+    }
+
+    #[test]
+    fn a_monitor_too_busy_to_take_a_caller_refuses_at_once() {
+        use rustix::net::{
+            AddressFamily, SocketAddrUnix, SocketFlags, SocketType, bind, listen, socket_with,
+        };
+        let scratch = Scratch::new();
+        let path = scratch.path("busy.sock");
+        let busy = socket_with(AddressFamily::UNIX, SocketType::STREAM, SocketFlags::CLOEXEC, None).unwrap();
+        bind(&busy, &SocketAddrUnix::new(&path).unwrap()).unwrap();
+        listen(&busy, 0).unwrap();
+        let _waiting = UnixStream::connect(&path).unwrap();
+        let refused = own_socket::connect(&path, Full::Refuse).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::WouldBlock);
+    }
 }

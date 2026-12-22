@@ -46,8 +46,10 @@ fn agent_socket(machines: &Path) -> Option<PathBuf> {
     })
 }
 
+/// The program `name` beside this one. This one may be started through a link to it: what lies beside
+/// the link is not meant.
 fn sibling_tool(name: &str) -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
+    let exe = std::env::current_exe().and_then(fs::canonicalize).ok()?;
     let sibling = exe.parent()?.join(name);
     sibling.is_file().then_some(sibling)
 }

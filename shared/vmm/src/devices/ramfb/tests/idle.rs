@@ -31,17 +31,21 @@ fn read_publisher_ctxt() -> Option<(u64, u64)> {
 }
 
 /// Waits until the publisher has done what it was woken for and sleeps. A busy or an emulated CPU
-/// can take long over that. One that never sleeps for so long fails here.
+/// can take long over that, and a new thread has its name only once it runs. One that never sleeps for
+/// so long fails here.
 fn settled_ctxt(sink: &FrameSocketRamFbSink) -> (u64, u64) {
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut before = None;
     loop {
-        let now = read_publisher_ctxt().expect("ramfb-publisher thread must be alive");
-        if !sink.has_viewers() && before == Some(now) {
+        let now = read_publisher_ctxt();
+        if let Some(now) = now
+            && !sink.has_viewers()
+            && before == Some(now)
+        {
             return now;
         }
-        assert!(Instant::now() < deadline, "the publisher has a viewer still, or never sleeps");
-        before = Some(now);
+        assert!(Instant::now() < deadline, "the publisher isn't there, has a viewer still, or never sleeps");
+        before = now;
         thread::sleep(Duration::from_millis(100));
     }
 }

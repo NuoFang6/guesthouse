@@ -92,6 +92,12 @@ fn a_serial_port_is_a_connection_to_qemus_own_socket() {
     let qemu = act_as_qemu(&context, &vm, None, &[]);
     assert_eq!(open_serial(&context, &vm, &planned).unwrap_err(), NEXT_START);
     qemu.add_chardev(&planned.chardev());
+    let (elsewhere, place) =
+        (scratch.path("elsewhere.sock"), context.run_folder(None).join(planned.socket_file()));
+    let _theirs = UnixListener::bind(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &place).unwrap();
+    assert!(open_serial(&context, &vm, &planned).unwrap_err().contains("refused"), "a link is not the port");
+    std::fs::remove_file(&place).unwrap();
     // This test process is the machine's QEMU, so the socket it listens on is QEMU's.
     let listener = UnixListener::bind(context.run_folder(None).join(planned.socket_file())).unwrap();
     let fd = open_serial(&context, &vm, &planned).unwrap();

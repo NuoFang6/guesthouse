@@ -7,7 +7,7 @@ use crate::context::{Context, make_private_folder};
 use crate::failure::{Failure, Result};
 use crate::guest_driver_store::offered_version_in;
 use crate::host_drives::{look_at_system_drive, system_drive::choose};
-use crate::machine::{Machine, SystemDrive};
+use crate::machine::{DRIVES_FOLDER, Machine, SystemDrive, sorted_names};
 use crate::settings::driver_folder;
 use crate::setup::inf::retail_version;
 use crate::tasks::{State, status};
@@ -113,6 +113,36 @@ pub fn make_firmware(context: &Context, machine: &Machine) -> Result<()> {
     Ok(())
 }
 
+/// What a drive's Windows can have in its folder.
+const ITS_FILES: [&str; 10] = [
+    "vars.fd",
+    "guest.token",
+    "guest.token.next",
+    "guest.token.next.again",
+    "guest.token.lock",
+    "guest.token.refused",
+    "remote-access.json",
+    "gpu-identity.json",
+    "display.json",
+    "guest-driver-version",
+];
+
+/// Takes away what every drive's Windows has in the machine's folder. Anything else in there stays.
+pub(crate) fn forget_drives(context: &Context, machine: &Machine) {
+    let drives = machine.folder(context).join(DRIVES_FOLDER);
+    // Nothing is taken out through a link.
+    let is_folder = |path: &Path| fs::symlink_metadata(path).is_ok_and(|found| found.is_dir());
+    for table in sorted_names(&drives).iter().map(|name| drives.join(name)) {
+        if is_folder(&drives) && is_folder(&table) {
+            for name in ITS_FILES {
+                let _ = fs::remove_file(table.join(name));
+            }
+            let _ = fs::remove_dir(table);
+        }
+    }
+    let _ = fs::remove_dir(drives);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,6 +178,24 @@ mod tests {
         use_drive(&context, &mut machine, DRIVE).unwrap();
         assert_eq!(fs::read_to_string(machine.token_file(&context)).unwrap(), token);
         assert_eq!(fs::read_to_string(own.join("vars.fd")).unwrap(), "what Windows wrote");
+    }
+
+    #[test]
+    fn an_entry_that_goes_takes_only_what_the_drives_windows_had() {
+        let scratch = Scratch::new();
+        let context = pc_with_windows(&scratch);
+        let mut machine = saved(&context);
+        use_drive(&context, &mut machine, DRIVE).unwrap();
+        let folder = machine.folder(&context);
+        crate::library::remove_entry(&context, &machine).unwrap();
+        assert!(!folder.exists());
+        machine = saved(&context);
+        use_drive(&context, &mut machine, DRIVE).unwrap();
+        let theirs = machine.windows_folder(&context).join("notes.txt");
+        fs::write(&theirs, "the user's").unwrap();
+        crate::library::remove_entry(&context, &machine).unwrap();
+        assert_eq!(fs::read_to_string(&theirs).unwrap(), "the user's");
+        assert!(!machine.token_file(&context).exists() && !folder.join("machine.json").exists());
     }
 
     #[test]

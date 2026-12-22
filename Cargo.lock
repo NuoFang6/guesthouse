@@ -3083,6 +3083,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "guesthouse-virgl-worker"
+version = "0.23.0"
+dependencies = [
+ "guesthouse-frame-socket",
+ "guesthouse-gpu-worker-proto",
+ "guesthouse-jail",
+ "libc",
+ "tempfile",
+]
+
+[[package]]
 name = "guesthouse-vm-control-core"
 version = "0.23.0"
 
