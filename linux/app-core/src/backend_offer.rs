@@ -132,6 +132,9 @@ pub fn plan(context: &Context, machine: &Machine) -> Result<String> {
     if let Some(without) = without {
         words = format!("{words} {without}");
     }
+    if to == VmmBackend::Native {
+        words.push_str(" While it is on the native backend, an older Guesthouse can't open this machine.");
+    }
     Ok(words)
 }
 
