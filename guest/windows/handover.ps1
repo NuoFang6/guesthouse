@@ -85,6 +85,19 @@ function Remove-Trial {
     & sc.exe delete $trialName | Out-Null
 }
 
+# Has Windows write what the service runs to the disk now. Left to itself it writes the registry some
+# time later than a file's removal, and a power cut in between left the service with a program that was
+# gone, and the host with no agent to mend the guest through.
+function Save-ServiceProgram {
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Services\$serviceName", $true)
+    if (-not $key) { throw "the service $serviceName is not in the registry" }
+    try {
+        # Flush only writes out a key that this object has set something in.
+        $key.SetValue('ImagePath', $key.GetValue('ImagePath', $null, 'DoNotExpandEnvironmentNames'), $key.GetValueKind('ImagePath'))
+        $key.Flush()
+    } finally { $key.Dispose() }
+}
+
 # The service's programs from before, and the old folder. A file still in use keeps it, and a later
 # start takes it away.
 function Remove-Before([string]$OldFolder) {
@@ -126,6 +139,7 @@ if ($task) {
     }
     # From here the service has the agent, and the task's guard keeps it from starting another.
     if ($handed) {
+        Save-ServiceProgram
         Unregister-ScheduledTask -TaskName $oldTask -Confirm:$false -ErrorAction SilentlyContinue
         Remove-Before $Old
         Write-Line 'handed over'
@@ -159,6 +173,7 @@ if ($task) {
         } catch { $why += "; the service did not start: $($_.Exception.Message)" }
     }
     if ($proven) {
+        Save-ServiceProgram
         Remove-Before $Old
         Write-Line 'handed over'
     } else {

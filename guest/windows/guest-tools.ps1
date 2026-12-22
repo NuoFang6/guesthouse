@@ -58,11 +58,18 @@ $replacedTasks = 'gpupv-setmode', 'guesthouse-display', 'gpupv-clipboard', 'gpup
 # The viewer's helpers, which those tasks ran and which go on listening once their task has gone.
 $viewerHelpers = 'clipboard', 'files', 'window-size', 'app-windows'
 
+# Writes a new file and has Windows put it on the disk now. Its name reaches the disk sooner than what
+# is in it, so a power cut could leave a program with nothing in it in the place of one that worked.
+function Write-NewFile([string]$Path, [byte[]]$Bytes) {
+    $file = [IO.File]::Create($Path)
+    try { $file.Write($Bytes, 0, $Bytes.Length); $file.Flush($true) } finally { $file.Dispose() }
+}
+
 # Writes the file when its bytes differ, by way of a new file, as one the disc left is read-only.
 function Set-FileBytes([string]$Path, [byte[]]$Bytes) {
     if ((Test-Path -LiteralPath $Path) -and
         [Convert]::ToBase64String([IO.File]::ReadAllBytes($Path)) -eq [Convert]::ToBase64String($Bytes)) { return $false }
-    [IO.File]::WriteAllBytes("$Path.new", $Bytes)
+    Write-NewFile "$Path.new" $Bytes
     # A copy from the install disc keeps the disc's read-only mark.
     if (Test-Path -LiteralPath $Path) { (Get-Item -LiteralPath $Path).IsReadOnly = $false }
     # A program that runs, as the agent's does, can't be written over but can be renamed: it goes
@@ -140,7 +147,7 @@ function Get-Program([string]$Name) {
     if (-not (Test-Path -LiteralPath $made)) {
         $making = Join-Path $program "$Name-new.exe"
         Remove-Item -LiteralPath $making -Force -ErrorAction SilentlyContinue
-        [IO.File]::WriteAllBytes($making, $bytes)
+        Write-NewFile $making $bytes
         Move-Item -LiteralPath $making -Destination $made -Force
     }
     $made
