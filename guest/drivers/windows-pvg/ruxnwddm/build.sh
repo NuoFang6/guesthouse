@@ -275,6 +275,15 @@ clang $user -c "$src/umdtest.c" -o "$out/umdtest.o"
 	"$sdk_lib/kernel32.Lib" "$sdk_lib/Shell32.Lib" "$sdk_lib/dxgi.lib" "$sdk_lib/d3d11.lib"
 sign "$out/umdtest-unsigned.exe" "$out/umdtest.exe"
 
+# What a create that fails leaves behind, in the driver's own code over
+# stand-in devices: each test ends with 0 when all is let go.
+for test in create_failure_test create_failure12_test; do
+	# shellcheck disable=SC2086
+	"$umd_cc" $umd_arm64 -c "$src/tests/$test.c" -o "$out/$test.o"
+	"$umd_link" /nologo /machine:arm64 /subsystem:console /nodefaultlib /release \
+		/entry:test_entry /out:"$out/$test.exe" "$out/$test.o" "$mingw_lib/libkernel32.a"
+done
+
 # dispcfg: the display topology (display settings only), with llvm-mingw's
 # C runtime, as the dxmt-win programs are built.
 "$root/.tools/llvm-mingw/bin/aarch64-w64-mingw32-clang" -O2 -Wall -Wextra -Werror -mconsole \

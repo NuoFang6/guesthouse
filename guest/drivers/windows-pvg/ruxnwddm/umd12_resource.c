@@ -515,6 +515,40 @@ static UMD12_HEAP *find_placement_heap(void *p)
 	return NULL;
 }
 
+// Lets go of all a resource holds, when it is destroyed and when its making
+// fails.
+static void release_res12(UMD12_DEVICE *dev, UMD12_RESOURCE *r)
+{
+	umd12_tr_resource_gone(r);
+	if (r->tiles)
+		umd12_tiles_free(r);
+	if (r->allocation && dev && dev->core && dev->core->pfnDeallocateCb) {
+		D3D12DDICB_DEALLOCATE_0022 de;
+		D3D12DDI_HRTDEVICE hrt = { dev->runtime.handle };
+
+		umd_zero(&de, sizeof(de));
+		if (r->runtime.handle) {
+			de.hResource = r->runtime.handle;
+		} else {
+			de.NumAllocations = 1;
+			de.HandleList = &r->allocation;
+		}
+		dev->core->pfnDeallocateCb(hrt, &de);
+		r->allocation = 0;
+	}
+	if (r->inner && r->owns_inner) {
+		ID3D12Resource_Release(r->inner);
+		r->inner = NULL;
+	}
+	if (r->display) {
+		umd12_present_forget(r->display);
+		ID3D12Resource_Release(r->display);
+		r->display = NULL;
+	}
+	if (r->surface_token)
+		umd12_blt_forget(r->surface_token);
+}
+
 HRESULT APIENTRY umd12_create_heap_res(D3D12DDI_HDEVICE h,
 					  const D3D12DDIARG_CREATEHEAP_0001 *heap_args,
 					  D3D12DDI_HHEAP hheap, D3D12DDI_HRTRESOURCE hrt,
@@ -603,6 +637,8 @@ HRESULT APIENTRY umd12_create_heap_res(D3D12DDI_HDEVICE h,
 				(ULONG)(res_args->InitialResourceState & 0xffffffu));
 	}
 	umd12_log_heap_res_result(heap, r, placement, hr);
+	if (FAILED(hr) && r && res_args)
+		release_res12(dev, r);
 	return umd12_ret("CreateHeapAndResource", hr);
 }
 
@@ -613,36 +649,8 @@ static void APIENTRY destroy_heap_res12(D3D12DDI_HDEVICE h, D3D12DDI_HHEAP hheap
 	UMD12_HEAP *heap = hheap.pDrvPrivate;
 	UMD12_RESOURCE *r = hres.pDrvPrivate;
 
-	if (r) {
-		umd12_tr_resource_gone(r);
-		if (r->tiles)
-			umd12_tiles_free(r);
-		if (r->allocation && dev && dev->core && dev->core->pfnDeallocateCb) {
-			D3D12DDICB_DEALLOCATE_0022 de;
-			D3D12DDI_HRTDEVICE hrt = { dev->runtime.handle };
-
-			umd_zero(&de, sizeof(de));
-			if (r->runtime.handle) {
-				de.hResource = r->runtime.handle;
-			} else {
-				de.NumAllocations = 1;
-				de.HandleList = &r->allocation;
-			}
-			dev->core->pfnDeallocateCb(hrt, &de);
-			r->allocation = 0;
-		}
-		if (r->inner && r->owns_inner) {
-			ID3D12Resource_Release(r->inner);
-			r->inner = NULL;
-		}
-		if (r->display) {
-			umd12_present_forget(r->display);
-			ID3D12Resource_Release(r->display);
-			r->display = NULL;
-		}
-		if (r->surface_token)
-			umd12_blt_forget(r->surface_token);
-	}
+	if (r)
+		release_res12(dev, r);
 	if (heap) {
 		if (heap->mapped_buf) {
 			ID3D12Resource_Release(heap->mapped_buf);

@@ -111,6 +111,7 @@ void APIENTRY umd_create_resource(D3D10DDI_HDEVICE h, const D3D11DDIARG_CREATERE
 	umd_log("CreateResource bind", r->bind);
 	umd_log("CreateResource result", (ULONG)hr);
 	if (FAILED(hr)) {
+		umd_destroy_resource(h, hr_res);
 		umd_note(dev, UMD_NOTE_FAILED, (unsigned int)hr);
 		dev->core->pfnSetErrorCb(dev->core_layer, hr);
 		return;
