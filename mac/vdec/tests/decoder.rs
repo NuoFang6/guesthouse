@@ -10,6 +10,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 #[test]
 fn usage_is_the_original_line_and_exit_status_even_with_the_sandbox_off() {
@@ -25,6 +27,45 @@ fn usage_is_the_original_line_and_exit_status_even_with_the_sandbox_off() {
         assert!(output.stdout.is_empty());
         assert_eq!(output.stderr, b"usage: a decoder --socket /path/to/vdec.sock\n");
     }
+}
+
+/// In its sandbox, and with nobody to stop it: it waits for a socket that never comes.
+#[test]
+fn the_decoder_ends_with_the_vmm_it_is_given() {
+    let start = |vmm: u32| {
+        let socket = env::temp_dir().join(format!("vdec-none-{}.sock", std::process::id()));
+        Command::new(env!("CARGO_BIN_EXE_guesthouse-vdec"))
+            .arg("--socket")
+            .arg(socket)
+            .arg(format!("--vmm-pid={vmm}"))
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let ends = |decoder: &mut std::process::Child| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(status) = decoder.try_wait().unwrap() {
+                return Some(status);
+            }
+            sleep(Duration::from_millis(20));
+        }
+        let _ = decoder.kill();
+        let _ = decoder.wait();
+        None
+    };
+    let mut vmm = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+    let mut decoder = start(vmm.id());
+    sleep(Duration::from_millis(500));
+    let stayed = decoder.try_wait().unwrap().is_none();
+    vmm.kill().unwrap();
+    // Before the VMM is collected: its end counts, not its parent's care.
+    let ended = ends(&mut decoder);
+    vmm.wait().unwrap();
+    assert!(stayed, "it ended while the VMM ran");
+    assert!(ended.expect("it stayed after the VMM").success());
+
+    assert!(ends(&mut start(vmm.id())).expect("it waits for a VMM that has gone").success());
 }
 
 #[test]

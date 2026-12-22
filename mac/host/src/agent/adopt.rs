@@ -32,6 +32,7 @@ impl Agent {
                     // A graphics process left without its VMM is of no use to anyone.
                     self.end_leftover_host(&id, &run_dir);
                     self.end_leftover_vdec(&id, &run_dir);
+                    self.stop_tpm(&run_dir);
                     kosm_helpers::stop_leftovers(&run_dir);
                     webdav::stop_leftover(&run_dir);
                 }

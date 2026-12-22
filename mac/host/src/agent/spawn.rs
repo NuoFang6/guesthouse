@@ -167,6 +167,9 @@ impl Agent {
         webdav::stop_leftover(&run_dir);
         // The last run's agent may not have come to it yet.
         kosm_helpers::stop_leftovers(&run_dir);
+        // By their pid files, which go next.
+        self.stop_vdec(&machine.id, &run_dir);
+        self.stop_tpm(&run_dir);
         for stale in [
             &launch.control_socket,
             &run_dir.join(crate::vmm::NATIVE_CONTROL_SOCKET),
