@@ -556,6 +556,8 @@ if [ "$wow64" = 1 ]; then
 		-ld3d9 -lgdi32 -luser32
 fi
 "$cc" -O2 -Wall -Wextra -Werror -mconsole "$src/spin.c" -o "$out/obj/spin.exe" -ldxgi -ld3d11 -ldxguid -luser32
+"$cc" -O2 -Wall -Wextra -Werror -mconsole "$src/bltwin.c" -o "$out/obj/bltwin.exe" \
+	-ld3d11 -ldxguid -luser32 -lgdi32
 "$cc" -O2 -Wall -Wextra -Werror -I"$src/../ruxnwddm" -c "$src/pvg_kmt.c" -o "$out/obj/memgrow_kmt.o"
 # shellcheck disable=SC2086
 "${cc}++" -O2 -Wall -Wextra -Werror $lab_log_flag -mconsole -I"$src/../ruxnwddm" "$src/memgrow.cpp" "$out/obj/memgrow_kmt.o" \
@@ -572,7 +574,7 @@ cp "$d3d11_dll" "$d3d12_dll" "$dxgi_dll" "$out/obj/winemetal.dll" \
 	"$out/obj/d3d12logic.exe" "$out/obj/d3d12logic-x64.exe" \
 	"$out/obj/d3d12more.exe" "$out/obj/d3d12more-x64.exe" \
 	"$out/obj/d3d9tri.exe" "$out/obj/d3d9tri-x64.exe" \
-	"$out/obj/spin.exe" "$out/obj/memgrow.exe" "$out/obj/videoprobe.exe" "$out/obj/outprobe.exe" "$out/obj/kmtprobe.exe" \
+	"$out/obj/spin.exe" "$out/obj/bltwin.exe" "$out/obj/memgrow.exe" "$out/obj/videoprobe.exe" "$out/obj/outprobe.exe" "$out/obj/kmtprobe.exe" \
 	"$out/stick/"
 if [ "$wow64" = 1 ]; then
 	cp "$winemetal32_dll" "$dxgi32_dll" "$d3d11_32_dll" "$d3d12_32_dll" \
