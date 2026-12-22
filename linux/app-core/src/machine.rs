@@ -140,6 +140,8 @@ pub struct Machine {
     pub ram_gib: u32,
     #[serde(default, skip_serializing_if = "is_off")]
     pub automatic_ram: bool,
+    #[serde(default, skip_serializing_if = "crate::cpu_scheduling::Scheduling::is_default")]
+    pub cpu_scheduling: crate::cpu_scheduling::Scheduling,
     #[serde(default = "default_screen")]
     pub screen: String,
     #[serde(default = "default_refresh")]
@@ -379,6 +381,7 @@ impl Machine {
             cores: default_cores(),
             ram_gib: default_ram(),
             automatic_ram: false,
+            cpu_scheduling: Default::default(),
             screen: default_screen(),
             refresh_hz: default_refresh(),
             macos_refresh_hz: None,

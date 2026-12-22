@@ -43,6 +43,15 @@ pub fn main() -> ExitCode {
             }
         };
     }
+    if action == guesthouse_app_core::cpu_scheduling::WATCH {
+        return match guesthouse_app_core::cpu_scheduling::run(&context, machine, rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                let _ = guesthouse_app_core::log::write_log(&context, &format!("{action}: {error}"));
+                ExitCode::FAILURE
+            }
+        };
+    }
     match run_task(&context, &LocalHost::new(&context), action, machine, rest) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

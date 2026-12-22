@@ -25,6 +25,7 @@ pub struct DevicesFacts {
     pub most_cores: u32,
     pub least_ram: u32,
     pub most_ram: u32,
+    pub cpu_scheduling: guesthouse_app_core::cpu_scheduling::Facts,
     /// What the performance profiles are worked out from.
     pub pc: profile::Pc,
     /// What the RAM row says: the figure, then the reasons behind it.
@@ -67,6 +68,7 @@ impl DevicesFacts {
     pub fn unknown(machine: &str) -> Self {
         Self {
             machine: machine.to_owned(),
+            cpu_scheduling: Default::default(),
             host_cores: 16,
             cpu_placement: Default::default(),
             least_cores: 2,
@@ -109,6 +111,7 @@ pub fn read(context: &Context, machine: &Machine) -> DevicesFacts {
         least_cores,
         most_cores,
         least_ram: u32::try_from(ram.lower).unwrap_or(u32::MAX),
+        cpu_scheduling: guesthouse_app_core::cpu_scheduling::facts(context, machine),
         // What it has stays, so a setting that no longer fits isn't changed behind the user's back.
         most_ram: u32::try_from(ram.upper.max(wanted)).unwrap_or(u32::MAX),
         ram_said: ram.subtitle,

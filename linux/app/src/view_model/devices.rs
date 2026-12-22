@@ -276,6 +276,36 @@ fn processor(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -
     if let Some(facts) = facts {
         rows.insert(0, DevicesRow::Choice(profiles(machine, &facts.pc, manual)));
     }
+    if let Some(facts) = facts {
+        use guesthouse_app_core::cpu_scheduling::Scheduling;
+        let read = &facts.cpu_scheduling;
+        let mode = machine.cpu_scheduling;
+        let subtitle = if mode.is_default() {
+            "Keep the current Linux scheduling policy"
+        } else if off {
+            "Applies to virtual CPU threads at the next start"
+        } else {
+            read.effective.as_deref().unwrap_or("Policy unverified · Check the machine log")
+        };
+        let mut labels = vec!["Default".to_owned(), "Background".to_owned()];
+        if mode == Scheduling::Automatic || read.pressure {
+            labels.push("Automatic".to_owned())
+        }
+        rows.push(DevicesRow::Choice(ChoiceVm {
+            key: DevicesChoice::HostScheduling,
+            title: "Host Scheduling".to_owned(),
+            subtitle: subtitle.to_owned(),
+            info: concat!(
+                "Background requests SCHED_BATCH for this VM's standard vCPU threads. ",
+                "Automatic uses Linux CPU pressure. Default releases the request. ",
+                "CPU placement stays the same."
+            )
+            .to_owned(),
+            labels,
+            chosen: Scheduling::ALL.iter().position(|m| *m == mode).unwrap_or_default(),
+            can_edit: off || (status.state == State::Running && !status.busy),
+        }));
+    }
     CardVm {
         title: "Processor and Memory".to_owned(),
         note: if off {

@@ -46,6 +46,36 @@ fn note(card: &CardVm<DevicesRow>, id: &str) -> Option<NoteVm<DevicesAction>> {
 }
 
 #[test]
+fn scheduling_is_per_machine_and_can_be_released_while_running() {
+    use guesthouse_app_core::cpu_scheduling::Scheduling;
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let mut facts = DevicesFacts::unknown("w11");
+    facts.cpu_scheduling.pressure = true;
+    app.areas.devices.facts = Some(facts);
+    app.entry_mut("w11").unwrap().status.state = State::Running;
+    let card = area(&app, 0).processor.unwrap();
+    let row = card
+        .rows
+        .iter()
+        .find_map(|r| match r {
+            DevicesRow::Choice(c) if c.key == DevicesChoice::HostScheduling => Some(c),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(row.labels, ["Default", "Background", "Automatic"]);
+    assert!(row.can_edit);
+    let before = load(&app.context, "w11").unwrap();
+    for (index, mode) in [(1, Scheduling::Background), (2, Scheduling::Automatic), (0, Scheduling::Default)] {
+        act(&mut app, devices(DevicesAction::Choose(DevicesChoice::HostScheduling, index)));
+        run_jobs(&mut app);
+        let mut expected = before.clone();
+        expected.cpu_scheduling = mode;
+        assert_eq!(load(&app.context, "w11").unwrap(), expected);
+    }
+}
+
+#[test]
 fn cores_and_ram_wait_for_what_this_pc_allows_then_step_within_it() {
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));

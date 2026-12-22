@@ -213,6 +213,8 @@ pub enum DevicesChoice {
     CpuPlacement,
     /// Mac viewer close and app quit.
     OnClose,
+    /// Scheduling policy for the vCPUs on a Linux host.
+    HostScheduling,
     /// The plugin setting row of the Plugins card with this index, a choice.
     PluginSetting(u16),
 }

@@ -10,6 +10,9 @@
 // Tests read their own sockets with plain `read_line`.
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
+/// Optional Linux scheduling for the selected VM's vCPU threads.
+pub mod cpu_scheduling;
+
 pub mod account;
 pub mod actions;
 pub mod agent;

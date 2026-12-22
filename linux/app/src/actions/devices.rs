@@ -224,6 +224,14 @@ pub fn act(app: &mut App, action: DevicesAction) {
             machine.icon_color = None;
         }),
         DevicesAction::Step(stepper, by) => step(app, &machine, stepper, by),
+        DevicesAction::Choose(DevicesChoice::HostScheduling, n) if off || running => {
+            use guesthouse_app_core::cpu_scheduling::Scheduling;
+            if let Some(&mode) = Scheduling::ALL.get(n)
+                && mode != machine.cpu_scheduling
+            {
+                save(app, &id, "host scheduling", move |machine| machine.cpu_scheduling = mode);
+            }
+        }
         DevicesAction::Choose(DevicesChoice::OnClose, n) => choose_on_close(app, &machine, n),
         DevicesAction::Choose(DevicesChoice::Profile, n) => choose_profile(app, &machine, n),
         DevicesAction::Explain(row) => {

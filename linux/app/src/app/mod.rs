@@ -293,7 +293,11 @@ impl App {
             let saved = load(context, &id).and_then(|known| {
                 let mut changed = known.clone();
                 change(&mut changed);
-                changed.save_changes(context, &known)
+                let current = changed.save_changes(context, &known)?;
+                if current.cpu_scheduling != known.cpu_scheduling {
+                    guesthouse_app_core::cpu_scheduling::start(context, &current);
+                }
+                Ok(current)
             });
             Message::Saved(id, saved.map(Box::new).map_err(|failure| failure.0))
         });
