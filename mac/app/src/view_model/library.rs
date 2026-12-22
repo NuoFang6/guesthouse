@@ -6,6 +6,7 @@ use std::time::Duration;
 use guesthouse_core::install::plan::{Guest, Step};
 use guesthouse_core::install::state::{Choice, InstallInfo, Phase as InstallPhase, StepStatus};
 use guesthouse_core::{auto_snapshot, rules};
+use guesthouse_state_core::common::State;
 use guesthouse_ui::areas::dialogs::PowerAsk;
 use guesthouse_ui::model::{
     InstallProgressPhase, InstallProgressVm, InstallStepVm, OverviewBannerVm, PowerEntryVm, ResourceMonitorVm,
@@ -83,6 +84,16 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
             id: "stopping_stalled".into(),
             title: "Shutdown is taking longer than expected".into(),
             detail: "Use Force Off if needed.".into(),
+            ..OverviewBannerVm::default()
+        });
+    } else if matches!(entry.state.as_str(), "running" | "stopping")
+        && let Some(why) = &entry.reason
+    {
+        banners.push(OverviewBannerVm {
+            id: "runs_on".into(),
+            title: if entry.state == "running" { "Still running" } else { "May not shut down" }.into(),
+            detail: why.clone(),
+            is_error: true,
             ..OverviewBannerVm::default()
         });
     } else if entry.state == "starting" && entry.starting_since.is_some_and(|t| t.elapsed() >= SLOW_BOOT) {
@@ -257,8 +268,10 @@ fn power_menu(state: rules::PageState, installing: bool) -> Vec<PowerEntryVm> {
     } else if state.can_pause(installing) {
         add("Pause", PowerAsk::Pause, true);
     }
-    add("Shut Down", PowerAsk::ShutDown, running || paused);
-    add("Restart", PowerAsk::Restart, running || paused);
+    // A guest that has not gone can be asked again, not only cut off.
+    let stalled = state == rules::PageState::Shared(State::StoppingStalled);
+    add("Shut Down", PowerAsk::ShutDown, running || paused || stalled);
+    add("Restart", PowerAsk::Restart, running || paused || stalled);
     add("Force Restart", PowerAsk::ForceRestart, running);
     add("Force Off", PowerAsk::ForceOff, true);
     entries

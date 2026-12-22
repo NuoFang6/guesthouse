@@ -739,7 +739,16 @@ impl App {
                     } else {
                         st.state != "starting" && self.restarting.remove(&st.machine)
                     };
-                    if !was_on && !restarted && st.state == "running" && self.at_login {
+                    // One that runs on after all has not started, and its guest is not set up anew. Why
+                    // is told once, which may be while it is still asked to shut down.
+                    let runs_on = st.state == "running" && st.reason.is_some();
+                    if (runs_on || st.state == "stopping")
+                        && let Some(why) = &st.reason
+                        && before.as_ref().is_none_or(|before| before.reason.is_none())
+                    {
+                        self.set_toast(why.clone(), true);
+                    }
+                    if !was_on && !restarted && !runs_on && st.state == "running" && self.at_login {
                         self.shell.notify(
                             &format!("started.{}", st.machine),
                             "Machine Started",
@@ -754,6 +763,7 @@ impl App {
                     let show_setup = st.state == "running"
                         && prev.as_deref() != Some("running")
                         && !restarted
+                        && !runs_on
                         && !self.at_login
                         && self.selected.as_deref() == Some(id.as_str())
                         && self.install_states.get(&id).is_some_and(|info| {

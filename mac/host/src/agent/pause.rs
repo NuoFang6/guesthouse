@@ -20,6 +20,7 @@
 //! ask, so `stop` and `cont` reach QEMU in the order they were asked. QMP takes one client per
 //! socket, so each is one short conversation (`control`), as every other use of it.
 
+use super::shutdown::By;
 use super::{Agent, Status, lock};
 use crate::control;
 use crate::state::{self, Event};
@@ -81,7 +82,7 @@ impl Agent {
         let shutdown = event == Event::ShutDown;
         if let Some(ticket) = self.change(id, event, Some(expected))? {
             if shutdown {
-                self.begin_power_off(id, ticket, false);
+                self.begin_power_off(id, ticket, false, By::Button);
             } else {
                 let (agent, id) = (self.clone(), id.to_owned());
                 thread::spawn(move || agent.tell(&id, ticket, "stop"));
@@ -171,10 +172,15 @@ impl Agent {
         if !self.is_latest(id, ticket) {
             return false;
         }
-        if needs_cont && let Err(error) = self.continue_guest(id) {
-            eprintln!("guesthouse-agent: {id}: cont before shutting down: {error}");
-            self.stall(id, ticket);
-            return false;
+        if needs_cont {
+            if let Err(error) = self.continue_guest(id) {
+                eprintln!("guesthouse-agent: {id}: cont before shutting down: {error}");
+                self.stall(id, ticket);
+                return false;
+            }
+            if let Some(slot) = lock(&self.shared.slots).get_mut(id).filter(|slot| slot.ticket == ticket) {
+                slot.resume_pending = false;
+            }
         }
         self.is_latest(id, ticket)
     }
@@ -441,6 +447,16 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_shutdown_is_not_tried_again_on_the_next_run() {
+        let (_dir, agent, heard) = agent_with(Status::Running, "powerdown");
+        assert_eq!(ask(&agent, "shutdown")["ok"], true);
+        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "powerdown");
+        // It went after all, and the user's restart has started it again meanwhile.
+        lock(&agent.shared.slots).get_mut("m").unwrap().ticket += 1;
+        assert!(heard.recv_timeout(AGAIN_AFTER * 3).is_err());
+    }
+
+    #[test]
     fn when_qemu_will_not_go_on_the_machine_stays_paused() {
         let (_dir, agent, heard) = agent_with(Status::Paused, "cont");
         assert_eq!(ask(&agent, "continue")["ok"], true);
@@ -457,6 +473,18 @@ pub(super) mod tests {
         assert_eq!(state(&agent), "stopping");
         assert_eq!(heard.recv_timeout(WAIT).unwrap(), "cont");
         assert_eq!(heard.recv_timeout(WAIT).unwrap(), "powerdown");
+    }
+
+    #[test]
+    fn a_held_guest_that_would_not_go_on_is_continued_by_the_next_shutdown() {
+        let (_dir, agent, heard) = agent_with(Status::Paused, "cont");
+        for _ in 0..2 {
+            assert_eq!(ask(&agent, "shutdown")["ok"], true);
+            for _ in 0..TRIES {
+                assert_eq!(heard.recv_timeout(WAIT).unwrap(), "cont");
+            }
+            wait_for_state(&agent, "stopping_stalled");
+        }
     }
 
     #[test]

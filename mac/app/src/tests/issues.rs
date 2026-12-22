@@ -27,12 +27,15 @@ fn the_more_menu_shuts_down_restarts_force_restarts_and_forces_off_with_the_agen
     assert_eq!(
         entries(&app),
         [
-            ("Shut Down".into(), false),
-            ("Restart".into(), false),
+            ("Shut Down".into(), true),
+            ("Restart".into(), true),
             ("Force Restart".into(), false),
             ("Force Off".into(), true)
         ]
     );
+    app.palette_open = true;
+    assert!(!app.build_model().palette.entries.iter().any(|e| e.title.starts_with("Shut Down")));
+    app.palette_open = false;
     app.machines[0].state = "running".into();
     assert!(entries(&app).iter().all(|(_, enabled)| *enabled));
 
@@ -231,6 +234,41 @@ fn an_unresponsive_monitor_keeps_only_force_off_and_the_log() {
     assert!(app.agent.sent.lock().unwrap()[0].contains("force_off"));
     let old: MachineState = serde_json::from_str(r#"{"machine":"m","state":"stopping_stalled"}"#).unwrap();
     assert_eq!(old.display_state(), "stopping_stalled");
+}
+
+#[test]
+fn a_shutdown_windows_passes_over_is_told_and_the_machine_stays_usable() {
+    use crate::agent::{AgentEvent, AgentPacket};
+    use guesthouse_core::protocol::MachineState;
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "win11", "Windows 11", "windows");
+    let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
+    app.agent_connected = true;
+    let mut tell = |state: &str, reason: Option<&str>| {
+        let line = MachineState {
+            machine: "win11".into(),
+            state: state.into(),
+            reason: reason.map(str::to_owned),
+            ..Default::default()
+        };
+        app.handle_message(AppMsg::Agent(AgentEvent::Packet(Box::new(AgentPacket::State(line)))));
+        let told = app.toast.take().map(|toast| toast.0);
+        (app.build_model().machines.remove(0), told)
+    };
+    let why = guesthouse_core::guest_channel::BEHIND_LOCK_SCREEN;
+    assert_eq!(tell("running", None).1, None);
+    assert_eq!(tell("stopping", None).1, None);
+    // Said while it is still being asked, and not again when it runs on.
+    let (m, told) = tell("stopping", Some(why));
+    assert_eq!(told.as_deref(), Some(why));
+    assert!(m.overview_banners.iter().any(|b| b.title == "May not shut down" && b.detail == why));
+    let (m, told) = tell("running", Some(why));
+    assert_eq!(told, None);
+    assert_eq!((m.status.label().as_str(), m.stop_label.as_str()), ("Running", "Shut Down"));
+    assert!(m.power_menu.iter().all(|e| e.enabled));
+    assert!(m.overview_banners.iter().any(|b| b.id == "runs_on" && b.detail == why));
+    // Gone with the next request.
+    assert!(!tell("stopping", None).0.overview_banners.iter().any(|b| b.id == "runs_on"));
 }
 
 #[test]

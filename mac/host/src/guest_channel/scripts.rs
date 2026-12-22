@@ -113,6 +113,9 @@ do {
 "#
 );
 
+/// Sent through `report`, which every Windows helper has, so an installed one needs no update.
+pub const WIN_LOCK_SCRIPT: &str = include_str!("Get-GuesthouseLock.ps1");
+
 /// Sent to helper 1 through apply_lean. A separate SYSTEM task owns both swap and rollback.
 pub const WIN_HELPER_UPDATE_SCRIPT: &str = include_str!("Update-GuesthouseHelper.ps1");
 
@@ -763,5 +766,18 @@ mod tests {
         assert!(read_line.contains("pending.Clear();"));
         assert!(read_line.contains("Thread.Sleep(100);"));
         assert!(!read_line.contains("virtio-serial port closed"));
+    }
+
+    #[test]
+    fn the_lock_script_asks_windows_for_the_sessions_and_changes_nothing() {
+        // Its answers are the ones `power` reads, and a session with nobody in it is not locked.
+        assert!(WIN_LOCK_SCRIPT.contains("{ 'guesthouse: locked' } else { 'guesthouse: not locked' }"));
+        assert!(WIN_LOCK_SCRIPT.contains("Marshal.ReadInt16(data, 86) != 0"));
+        assert!(WIN_LOCK_SCRIPT.contains("$flags -contains 0 -and $flags -notcontains 1"));
+        // LogonUI is there as well while Windows shows which program holds a shutdown up.
+        assert!(!WIN_LOCK_SCRIPT.contains("LogonUI"));
+        for word in ["shutdown", "Stop-", "Set-", "Remove-", "logoff"] {
+            assert!(!WIN_LOCK_SCRIPT.contains(word), "{word}");
+        }
     }
 }

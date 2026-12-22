@@ -144,6 +144,8 @@ pub enum Event {
     StartTimedOut,
     /// The guest has not gone in time after being asked, or after a force off.
     ShutdownStalled,
+    /// The guest was asked to power off and is known to pass over it, so it runs on.
+    ShutdownPassedOver,
     /// The QEMU process is gone (or the graphics process, which takes the machine with it).
     Exited(Ending),
 }
@@ -224,7 +226,8 @@ pub fn next(status: &Status, event: &Event) -> Result<Status, Refused> {
         },
         Event::ShutDown => match status {
             // Continued first, so the guest can hear the power button (`agent::pause`).
-            Running | Paused => Ok(ShuttingDown { stalled: false }),
+            // A shutdown that stalled may be asked for again: what kept the guest may be gone.
+            Running | Paused | ShuttingDown { stalled: true } => Ok(ShuttingDown { stalled: false }),
             Unresponsive => Err(refuse("the machine is not responding".into())),
             Starting => Err(refuse("the machine is still starting; use Force Off".into())),
             ShuttingDown { .. } => Err(refuse("the machine is already shutting down".into())),
@@ -273,6 +276,10 @@ pub fn next(status: &Status, event: &Event) -> Result<Status, Refused> {
         },
         Event::ShutdownStalled => match status {
             ShuttingDown { .. } => Ok(ShuttingDown { stalled: true }),
+            _ => unchanged(),
+        },
+        Event::ShutdownPassedOver => match status {
+            ShuttingDown { .. } => Ok(Running),
             _ => unchanged(),
         },
         Event::Exited(ending) => match status {
@@ -363,9 +370,15 @@ mod tests {
     #[test]
     fn shut_down_needs_a_running_machine() {
         assert_eq!(next(&Running, &Event::ShutDown), Ok(ShuttingDown { stalled: false }));
-        for status in [Stopped, Starting, failed("x"), ShuttingDown { stalled: true }] {
+        for status in [Stopped, Starting, failed("x"), ShuttingDown { stalled: false }] {
             assert!(next(&status, &Event::ShutDown).is_err(), "{status:?}");
         }
+    }
+
+    #[test]
+    fn a_stalled_shutdown_is_asked_for_again() {
+        let stalled = ShuttingDown { stalled: true };
+        assert_eq!(next(&stalled, &Event::ShutDown), Ok(ShuttingDown { stalled: false }));
     }
 
     #[test]
@@ -407,6 +420,16 @@ mod tests {
         );
         assert_eq!(next(&Running, &Event::ShutdownStalled), Ok(Running));
         assert_eq!(next(&Stopped, &Event::ShutdownStalled), Ok(Stopped));
+    }
+
+    #[test]
+    fn a_shutdown_the_guest_passes_over_leaves_it_running() {
+        let passed_over = Event::ShutdownPassedOver;
+        assert_eq!(next(&ShuttingDown { stalled: false }, &passed_over), Ok(Running));
+        assert_eq!(next(&Stopped, &passed_over), Ok(Stopped));
+        // So its own restart later is a restart, not the end of that shutdown.
+        let restarts = Event::Exited(Ending { restarts: true, ..Ending::new(true, "") });
+        assert_eq!(next(&Running, &restarts), Ok(Starting));
     }
 
     #[test]
