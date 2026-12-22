@@ -530,6 +530,8 @@ build_d3d12more() {
 for arch in arm64 x64; do
 	if [ "$arch" = arm64 ]; then arch_cc=$cc; suffix=; else arch_cc=$x64_cc; suffix=-x64; fi
 	"${arch_cc}++" -std=c++17 -O2 -static -municode "$src/d3d11share.cpp" -o "$out/obj/d3d11share$suffix.exe" -ld3d11 -ldxgi -ldxguid
+	"$arch_cc" -std=c11 -O2 -Wall -Wextra -Werror -mconsole "$src/d3d12multi.c" \
+		-o "$out/obj/d3d12multi$suffix.exe" -ld3d12 -ldxgi -ldxguid -ld3dcompiler_47
 	"$arch_cc" -O2 -Wall -Wextra -Werror -mconsole "$src/d3d12caps.c" -o "$out/obj/d3d12caps$suffix.exe" \
 		-ldxgi -ld3d12 -ldxguid
 	"$arch_cc" -O2 -Wall -Wextra -Werror -mconsole -I"$src" "$src/d3d12sm6.c" "$src/d3d12sm6_66.c" -o "$out/obj/d3d12sm6$suffix.exe" \
@@ -580,6 +582,7 @@ cp "$d3d11_dll" "$d3d12_dll" "$dxgi_dll" "$out/obj/winemetal.dll" \
 	"$out/obj/d3d12conservative.exe" "$out/obj/d3d12conservative-x64.exe" \
 	"$out/obj/d3d12more.exe" "$out/obj/d3d12more-x64.exe" \
 	"$out/obj/d3d9tri.exe" "$out/obj/d3d9tri-x64.exe" \
+	"$out/obj/d3d12multi.exe" "$out/obj/d3d12multi-x64.exe" \
 	"$out/obj/spin.exe" "$out/obj/bltwin.exe" "$out/obj/memgrow.exe" "$out/obj/videoprobe.exe" "$out/obj/outprobe.exe" "$out/obj/kmtprobe.exe" \
 	"$out/stick/"
 if [ "$wow64" = 1 ]; then
