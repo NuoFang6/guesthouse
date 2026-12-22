@@ -81,6 +81,7 @@ pub mod network;
 pub mod network_settings;
 pub mod only_through;
 pub mod overlay;
+pub mod own_socket;
 pub mod parking;
 pub mod paths;
 pub mod pause;

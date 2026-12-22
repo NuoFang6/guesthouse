@@ -15,6 +15,7 @@ pub mod stall;
 pub mod surface_formats;
 pub mod unlisted;
 pub mod views_fallback;
+pub mod vmm_frames;
 
 use guest_cursor::CursorPicture;
 use guesthouse_app_core::machine::Machine;
