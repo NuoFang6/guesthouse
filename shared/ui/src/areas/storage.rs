@@ -28,6 +28,8 @@ pub struct StorageArea {
     pub extra_disks: Option<ExtraDisksVm>,
     /// Storage: Snapshots (GTK: `settings/snapshots.rs`).
     pub snapshots: Option<SnapshotsVm>,
+    /// Advanced: what runs the machine, where a host has more than one that can.
+    pub backend: Option<BackendVm>,
     /// The question open about this machine's storage, drawn in the card it is about.
     pub asking: Option<StorageAsk>,
     /// Which card's or row's longer explanation is open, as GTK's info buttons have them.
@@ -59,6 +61,29 @@ pub struct StartsFromVm {
     pub why_not: Option<String>,
     /// The drive this user can't open, by its id.
     pub needs_access: Option<String>,
+}
+
+/// What runs the machine: QEMU, or the native backend, which is an experiment. It is with the storage as
+/// each has disks of its own, so a switch writes them again and keeps the ones from before.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BackendVm {
+    pub native: bool,
+    /// What runs it now.
+    pub subtitle: String,
+    pub can_change: bool,
+    /// Why it can't change now, when it can't.
+    pub why_not: Option<String>,
+    /// Its disk is on a controller the other backend hasn't got, and can be moved off it.
+    pub can_leave_virtio: bool,
+    pub kept: Option<KeptDisksVm>,
+}
+
+/// The disks a machine keeps from before the last switch of its backend.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeptDisksVm {
+    /// What it ran on with them, and each file with what it takes.
+    pub subtitle: String,
+    pub can_change: bool,
 }
 
 /// A drive of this PC, as Choose Drive offers it.
@@ -269,6 +294,21 @@ pub enum StorageAsk {
         body: String,
         copy: String,
     },
+    /// Switch the machine to the native backend, or to QEMU: `cost` is `None` while it is worked out.
+    SwitchBackend {
+        native: bool,
+        cost: Option<String>,
+    },
+    /// Go back to the disk from before the last switch, or have the machine forget it. What is asked for is
+    /// what was shown here, as it can be another by the time of the answer.
+    PutOldDiskBack {
+        disk: String,
+        body: String,
+    },
+    ForgetOldDisk {
+        asked: [String; 2],
+        body: String,
+    },
     /// A snapshot named `name` (typed).
     TakeSnapshot {
         name: String,
@@ -342,6 +382,12 @@ pub enum StorageAction {
     GiveStartDriveAccess(String),
     /// Back from a drive to the machine's disk image.
     UseDiskImage,
+    /// Works out what a switch to the other backend takes, then asks.
+    AskSwitchBackend,
+    /// Has the next start move the disk off virtio, which a switch needs.
+    LeaveVirtio,
+    AskPutOldDiskBack,
+    AskForgetOldDisk,
     /// Opens the question for a snapshot's name.
     TakeSnapshot,
     AskGoBack(String),
@@ -359,7 +405,7 @@ pub enum StorageAction {
     Export,
     /// The main menu's Import Machine: the chooser for an exported machine.
     Import,
-    /// The open question's yes: Grow, Create Disk, Take Snapshot, Go Back, Delete, Duplicate.
+    /// The open question's yes: Grow, Create Disk, Take Snapshot, Go Back, Delete, Duplicate, Switch, Forget.
     Confirm,
     /// Closes the open question.
     Cancel,

@@ -6,10 +6,12 @@
 //! what it does in process (an ISO, extra disks, drives, throwaway, import) runs on a job's thread, and
 //! a change to the machine comes back as `Message::Saved`, as `App::change_machine`'s does.
 
+mod backend;
 mod copies;
 mod read;
 mod start_drive;
 
+pub use backend::{files_text, name_of};
 #[cfg(feature = "preview")]
 pub use read::taken_text;
 pub use read::{Read, is_off, keep_up};
@@ -17,6 +19,7 @@ pub use start_drive::NO_ACCESS;
 
 use crate::app::{App, Message};
 use guesthouse_app_core::context::Context;
+use guesthouse_app_core::disk_image::format::DiskFormat;
 use guesthouse_app_core::extra_disks::{
     add_virtual_disk, attach_virtual_disk, grow_virtual_disk, mount_iso, remove_virtual_disk,
 };
@@ -63,6 +66,8 @@ pub enum StorageMsg {
     StartsFromDrive(String, Result<(Box<Machine>, StorageAsk), String>),
     /// The step that needs root for a drive to start from, or why there is none.
     StartAccess(String, Result<StorageAsk, String>),
+    /// What a switch of the machine's backend takes, or why there can't be one.
+    SwitchPlanned(String, Result<String, String>),
     /// What a copy costs, or why there can't be one.
     Planned(String, Result<String, String>),
     /// The export fits where it was asked to go, or why not.
@@ -137,7 +142,8 @@ pub fn act(app: &mut App, action: StorageAction) {
         StorageAction::CreateDisk => create_disk(app, &id),
         StorageAction::AttachDisk => {
             app.areas.storage.asking = None;
-            let filter = Some(FileFilter::new("qcow2 disks", "qcow2"));
+            // A raw disk can end in anything.
+            let filter = (!takes_raw(app, &id)).then(|| FileFilter::new("qcow2 disks", "qcow2"));
             let asker = crate::actions::PathFor::Storage(PathFor::AttachDisk(id));
             app.choose_paths_as(open_file("Attach"), "Attach Virtual Disk", filter, asker);
         }
@@ -183,6 +189,10 @@ pub fn act(app: &mut App, action: StorageAction) {
             app.areas.storage.asking = None;
             change(app, &id, "use disk image", use_image);
         }
+        StorageAction::AskSwitchBackend => backend::plan_switch(app, &machine),
+        StorageAction::LeaveVirtio => backend::leave_virtio(app, &machine),
+        StorageAction::AskPutOldDiskBack => backend::ask_put_back(app, &machine),
+        StorageAction::AskForgetOldDisk => backend::ask_forget(app, &machine),
         StorageAction::TakeSnapshot => ask(app, &id, StorageAsk::TakeSnapshot { name: String::new() }),
         StorageAction::AskGoBack(tag) => {
             let Some((snapshot, when)) = find_snapshot(read, &tag) else { return };
@@ -290,6 +300,7 @@ fn confirm(app: &mut App, machine: &Machine) {
             launch_with(app, machine, "delete_snapshot", vec![tag]);
         }
         Some((about, StorageAsk::Duplicate { .. })) if about == id => copies::duplicate(app, machine),
+        Some((about, question)) if about == id => backend::confirm(app, machine, question),
         _ => {}
     }
 }
@@ -438,7 +449,7 @@ pub fn chosen(app: &mut App, what: PathFor, paths: Vec<PathBuf>) {
             }
         }
         PathFor::AttachDisk(id) => {
-            if !has_extension(&path, "qcow2") {
+            if !takes_raw(app, &id) && !has_extension(&path, "qcow2") {
                 app.problem(format!("{text} is not a qcow2 disk. Choose a file that ends in .qcow2."));
                 return;
             }
@@ -449,6 +460,11 @@ pub fn chosen(app: &mut App, what: PathFor, paths: Vec<PathBuf>) {
         PathFor::Export(id) => copies::export_to(app, &id, path),
         PathFor::Import => copies::import(app, path),
     }
+}
+
+/// Whether the machine's extra disks are raw ones, as on the native backend.
+fn takes_raw(app: &App, id: &str) -> bool {
+    app.entry(id).is_some_and(|entry| DiskFormat::on(entry.machine.vmm_backend) == DiskFormat::Raw)
 }
 
 /// Whether the file's name ends in `.extension`, in any case.
@@ -487,6 +503,7 @@ pub fn took(app: &mut App, msg: StorageMsg) {
         StorageMsg::StartOffered(id, list) => start_drive::offered(app, &id, list),
         StorageMsg::StartsFromDrive(id, set) => start_drive::set(app, &id, set),
         StorageMsg::StartAccess(id, step) => start_drive::step(app, &id, step),
+        StorageMsg::SwitchPlanned(id, planned) => backend::planned(app, &id, planned),
         StorageMsg::Planned(id, planned) => copies::planned(app, &id, planned),
         StorageMsg::ExportPlanned(id, path, planned) => copies::export_planned(app, &id, path, planned),
         StorageMsg::Imported(made) => copies::imported(app, made),

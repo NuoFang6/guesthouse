@@ -2,16 +2,19 @@
 //! the app with the made-up machines (`preview/mod.rs`). The preview runs no job, so what the area
 //! would read off the disk is made up here too.
 
-use super::Stage;
+use super::{Stage, on};
 use crate::actions::storage::{Read, taken_text};
 
 use crate::app::App;
+use guesthouse_app_core::backend_offer::{Kept, Offer, Standing as SwitchStanding};
 use guesthouse_app_core::host_drives::system_drive::Standing;
 use guesthouse_app_core::host_drives::{HostDrive, HostPartition};
 use guesthouse_app_core::machine::{Drive, ExtraDisk, SystemDrive};
 use guesthouse_app_core::snapshots::Snapshot;
 use guesthouse_app_core::tasks::{State, Status};
+use guesthouse_app_core::vmm_backend::VmmBackend;
 use guesthouse_ui::TabId;
+use guesthouse_ui::areas::placement::CardId;
 use guesthouse_ui::areas::storage::{OfferedDriveVm, OfferedPartitionVm, StartDriveVm, StorageAsk};
 
 const EXTRA: &str = "/var/lib/guesthouse-vms/w11/disk-2.qcow2";
@@ -136,6 +139,17 @@ pub const STAGES: &[Stage] = &[
         };
         app.areas.storage.asking = Some(("w11".into(), question));
     }),
+    ("backend", |app| backend(app, SwitchStanding::Ready, false)),
+    ("backend-virtio", |app| backend(app, SwitchStanding::OnVirtio, false)),
+    ("backend-ask", |app| {
+        backend(app, SwitchStanding::Ready, false);
+        let cost = "Its disk is written again for the other backend, which takes up to 41.3 GiB and can take \
+                    some minutes. The one it has now stays, and the machine can go back to it. Windows sees a \
+                    new network card there, so an address set by hand has to be set again.";
+        let question = StorageAsk::SwitchBackend { native: true, cost: Some(cost.into()) };
+        app.areas.storage.asking = Some(("w11".into(), question));
+    }),
+    ("backend-kept", |app| backend(app, SwitchStanding::Ready, true)),
     ("storage-plain", |app| {
         app.tab = TabId::Storage;
         app.selected = Some("plain".into());
@@ -148,6 +162,27 @@ pub const STAGES: &[Stage] = &[
             .insert("plain".into(), Read { disk: Some(Ok(32.0)), can_hold: true, ..Read::default() });
     }),
 ];
+
+/// The Backend card, of a machine on QEMU, or of one on the native backend that keeps its disk from before.
+fn backend(app: &mut App, standing: SwitchStanding, switched: bool) {
+    app.tab = on(CardId::Backend);
+    // The card is one of the page's last.
+    app.page_to_end += 1;
+    made_up(app);
+    let kept = switched.then(|| Kept {
+        backend: VmmBackend::Qemu,
+        disk: "/mnt/fast/vms/disk.qcow2".into(),
+        files: vec![("/mnt/fast/vms/disk.qcow2".into(), 41.3)],
+        left: Vec::new(),
+        asked: ["/mnt/fast/vms/disk.raw".into(), "/mnt/fast/vms/disk.qcow2".into()],
+    });
+    if let (true, Some(entry)) = (switched, app.entry_mut("w11")) {
+        entry.machine.vmm_backend = VmmBackend::Native;
+    }
+    if let Some(read) = app.areas.storage.reads.get_mut("w11") {
+        read.backend = Some(Offer { standing, kept });
+    }
+}
 
 /// What a read of the Windows machine would find: a disk, an extra disk, a drive this user can't open,
 /// and two snapshots, one of them Guesthouse's own.

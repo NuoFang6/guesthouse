@@ -4,7 +4,7 @@
 //! `GUESTHOUSE_APP_PREVIEW` also takes the names of the questions this page asks, each about the
 //! first machine, off: `grow`, `add-disk`, `remove-disk`, `take-snapshot`, `go-back`,
 //! `delete-snapshot`, `duplicate`, and on Linux `grow-extra`, `add-drive`, `drive-access`,
-//! `start-drive` and `start-steps`.
+//! `start-drive`, `start-steps` and `switch-backend`.
 //! `storage-help` opens an explanation, `throwaway` has a machine that starts clean every time,
 //! `storage-empty` one with no snapshots, disks or drives, and on the Mac `disk-controller` gives the
 //! first machine's extra disk the choice a Linux guest's has.
@@ -12,8 +12,8 @@
 use guesthouse_ui::{
     MachineStatus, MachineVm,
     areas::storage::{
-        AutoSnapshotVm, CopiesVm, DiscVm, DiskControllerVm, DiskVm, DrivePartitionVm, DriveRowVm, DrivesVm,
-        EachStartVm, ExtraDiskVm, ExtraDisksVm, OfferedDriveVm, OfferedPartitionVm, SnapshotRowVm,
+        AutoSnapshotVm, BackendVm, CopiesVm, DiscVm, DiskControllerVm, DiskVm, DrivePartitionVm, DriveRowVm,
+        DrivesVm, EachStartVm, ExtraDiskVm, ExtraDisksVm, OfferedDriveVm, OfferedPartitionVm, SnapshotRowVm,
         SnapshotsVm, StartDriveVm, StartsFromVm, StorageAsk,
     },
 };
@@ -49,6 +49,14 @@ fn asked(state: &str, mac: bool, folder: &str, extra: &str) -> Option<StorageAsk
                    powercfg /hibernate off as administrator, which turns Fast Startup off too."
                 .to_owned(),
             copy: "made-up-token".to_owned(),
+        },
+        "switch-backend" if !mac => StorageAsk::SwitchBackend {
+            native: true,
+            cost: Some(
+                "Its disk is written again for the other backend, which takes up to 41.3 GiB and can take some \
+                 minutes. The one it has now stays, and the machine can go back to it."
+                    .to_owned(),
+            ),
         },
         "take-snapshot" => StorageAsk::TakeSnapshot { name: "Before the driver update".to_owned() },
         "go-back" => StorageAsk::GoBack {
@@ -215,6 +223,12 @@ pub fn dress(m: &mut MachineVm, mac: bool) {
              and restarts Windows."
                 .to_owned()
         }),
+    });
+    area.backend = (!mac).then(|| BackendVm {
+        subtitle: "Runs on QEMU".to_owned(),
+        can_change: off,
+        why_not: first("Shut the VM down first."),
+        ..BackendVm::default()
     });
     area.asking = asking;
 }
