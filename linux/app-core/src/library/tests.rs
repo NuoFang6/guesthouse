@@ -483,7 +483,7 @@ fn a_machine_whose_other_drive_is_gone_keeps_its_folder_while_a_vm_has_a_raw_dis
     assert!(will_stay_text(&context, &made, false).contains("data.raw"));
     remove_entry(&context, &made).unwrap();
     assert!(fs::read(&extra).unwrap() == [0x33; 1 << 16], "it stays, as was said");
-    assert!(left_behind(&context, &made).unwrap().contains("data.raw"));
+    assert!(left_behind(&context, &made, &[]).unwrap().contains("data.raw"));
     assert!(!folder.join("machine.json").exists());
 }
 

@@ -117,7 +117,10 @@ fn a_deleted_machine_leaves_what_it_kept_elsewhere_and_says_so_before() {
     let machine = with_theirs_kept(&context, &scratch.path("big drive/raw"), &theirs);
     let kept = old_disk(&context, &machine).unwrap().kept.disk;
     let asked = library::will_stay_text(&context, &machine, true);
+    let before = library::kept_elsewhere(&context, &machine);
     library::delete(&context, &machine).unwrap();
+    let told = library::left_behind(&context, &machine, &before).unwrap();
+    assert!([&kept, "photos.raw", "films.raw"].iter().all(|name| told.contains(name)), "{told}");
     assert!(!machine.folder(&context).exists() && !Path::new(&machine.disk).exists());
     assert!(Path::new(&kept).exists() && is_whole(&theirs[0]));
     assert!(is_whole(&context.paths.machines.join("../films.raw")));

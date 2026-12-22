@@ -104,10 +104,10 @@ fn whoever_deletes_a_machine_is_told_which_of_its_disks_are_still_there_and_wher
     let entry_only = will_stay_text(&context, &machine, false);
     assert!(entry_only.contains(&inside("data.qcow2")) && entry_only.contains(&far), "{entry_only}");
     delete(&context, &machine).unwrap();
-    let told = left_behind(&context, &machine).unwrap();
+    let told = left_behind(&context, &machine, &[]).unwrap();
     assert!(told.contains("Many is gone") && told.contains(&far) && !told.contains("data.qcow2"), "{told}");
     assert!(!told.contains(&gone), "nobody can say that it is still there");
     assert!(fs::exists(&far).unwrap(), "it is for the user to delete");
     fs::remove_file(&far).unwrap();
-    assert_eq!(left_behind(&context, &machine), None);
+    assert_eq!(left_behind(&context, &machine, &[]), None);
 }

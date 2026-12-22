@@ -209,13 +209,14 @@ pub fn delete_finished(context: &Context) -> Vec<Finished> {
         if found.state != State::Off || found.busy {
             continue;
         }
+        let kept = crate::library::kept_elsewhere(context, &machine);
         match crate::library::delete(context, &machine) {
             Ok(()) => {
                 let _ = crate::log::write_log(
                     context,
                     &format!("{} had run and was deleted, as asked", machine.id),
                 );
-                let left = crate::library::left_behind(context, &machine);
+                let left = crate::library::left_behind(context, &machine, &kept);
                 deleted.push(Finished { id: machine.id, left });
             }
             Err(failure) => {
