@@ -255,19 +255,23 @@ fn a_shutdown_of_a_running_machine_sends_qemu_nothing_more() {
 
 #[test]
 fn a_gpu_machine_on_a_card_pause_was_not_tried_on_is_refused_in_a_sentence() {
-    for maker in [GpuMaker::Nvidia, GpuMaker::Intel] {
+    let scratch = Scratch::new();
+    let (context, vm, qemu) = running(&scratch, windows_on(GpuMaker::Intel), "running", "");
+    let host = RecordingHost::default();
+    let refused = pause(&mut Task::new(&context, &host, PAUSE_TASK, vm)).unwrap_err();
+    assert_eq!(refused.0, "Pause has not been tested on Intel cards yet.");
+    assert!(qemu.heard().is_empty());
+}
+
+#[test]
+fn a_gpu_machine_on_a_card_pause_was_tried_on_is_held_and_its_daemon_parked() {
+    for maker in [GpuMaker::Amd, GpuMaker::Nvidia] {
         let scratch = Scratch::new();
         let (context, vm, qemu) = running(&scratch, windows_on(maker), "running", "");
         let host = RecordingHost::default();
-        let refused = pause(&mut Task::new(&context, &host, PAUSE_TASK, vm)).unwrap_err();
-        assert_eq!(refused.0, format!("Pause has not been tested on {} cards yet.", maker.name()));
-        assert!(qemu.heard().is_empty());
+        pause(&mut Task::new(&context, &host, PAUSE_TASK, vm)).unwrap();
+        assert_eq!(qemu.names(), ["stop", "query-status", "park"], "{}", maker.name());
     }
-    let scratch = Scratch::new();
-    let (context, vm, qemu) = running(&scratch, windows_on(GpuMaker::Amd), "running", "");
-    let host = RecordingHost::default();
-    pause(&mut Task::new(&context, &host, PAUSE_TASK, vm)).unwrap();
-    assert_eq!(qemu.names(), ["stop", "query-status", "park"]);
 }
 
 #[test]
@@ -309,6 +313,19 @@ fn what_needs_the_guest_is_refused_while_it_is_paused_and_shutdown_is_not() {
     let mut task = Task::new(&context, &host, "stop", vm);
     super::super::run_action(&mut task, &[]).unwrap();
     assert_eq!(qemu.names(), ["cont", "query-status"]);
+}
+
+#[test]
+fn a_machine_whose_power_was_cut_while_paused_starts_again() {
+    let scratch = Scratch::new();
+    let (context, vm) = super::super::tests::start_ready_machine(&scratch);
+    crate::pause::write_note(&context, &vm).unwrap();
+    let host = RecordingHost::default();
+    let mut task = Task::new(&context, &host, "start", vm.clone());
+    // No guest answers here, so the start ends later on. It has to get as far as the VM.
+    let _ = super::super::run_action(&mut task, &[]);
+    assert_eq!(host.said().first().map(String::as_str), Some("start gpu"));
+    assert!(!paused_on_purpose(&context, &vm));
 }
 
 /// A Windows guest on an AMD card, which the daemon serves, held with its note and its daemon parked,

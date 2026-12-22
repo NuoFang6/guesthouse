@@ -51,15 +51,15 @@ fn which_machines_can_be_paused() {
     assert_eq!(refusal(&context, &plain()), None, "no GPU");
     assert_eq!(refusal(&context, &Machine { opencore: "/oc.img".into(), ..plain() }), None, "macOS");
     assert_eq!(refusal(&context, &windows(GpuMaker::Amd)), None);
-    assert_eq!(refusal(&context, &windows(GpuMaker::Nvidia)), refused(GpuMaker::Nvidia));
+    assert_eq!(refusal(&context, &windows(GpuMaker::Nvidia)), None);
     assert_eq!(refusal(&context, &windows(GpuMaker::Intel)), refused(GpuMaker::Intel));
     // A Windows machine from before makers were saved is on NVIDIA's card.
     let before = Machine { kind: Kind::Windows, ..plain() };
-    assert_eq!(refusal(&context, &before), refused(GpuMaker::Nvidia));
+    assert_eq!(refusal(&context, &before), None);
     // Linux guests: the forwarded GPU is NVIDIA's; one on a card of its own is that card's maker's.
     let linux = Machine { kind: Kind::Linux, gpu_preview: true, ..plain() };
-    assert_eq!(refusal(&context, &linux), refused(GpuMaker::Nvidia));
-    assert_eq!(refusal(&context, &Machine { linux_gpu: true, ..plain() }), refused(GpuMaker::Nvidia));
+    assert_eq!(refusal(&context, &linux), None);
+    assert_eq!(refusal(&context, &Machine { linux_gpu: true, ..plain() }), None);
     let on_card = Machine { amd_gpu: "0000:03:00.0".into(), ..linux.clone() };
     assert_eq!(refusal(&context, &on_card), None);
     crate::setup::cards::stand_in::fake_pci(&scratch, "0000:03:00.0", 0xe20b, "0x8086", "0x030000");

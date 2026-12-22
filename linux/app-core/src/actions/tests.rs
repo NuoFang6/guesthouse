@@ -1029,7 +1029,7 @@ fn a_vm_still_running_at_the_end_of_its_start_is_given_its_device_key() {
 }
 
 /// A start of a machine with a real disk, in a PC that offers the card, as far as the guest.
-fn start_ready_machine(scratch: &Scratch) -> (Context, Machine) {
+pub(super) fn start_ready_machine(scratch: &Scratch) -> (Context, Machine) {
     let mut context = plain_task_context(scratch);
     context.pci_names = scratch.write("pci.ids", crate::setup::cards::stand_in::NAMES);
     crate::setup::cards::stand_in::fake_pci(scratch, "0000:01:00.0", 0x2704, "0x10de", "0x030000");

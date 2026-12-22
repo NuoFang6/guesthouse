@@ -786,11 +786,16 @@ pub fn grow(task: &mut Task, gib: u32) -> Result<()> {
 fn run_action(task: &mut Task, arguments: &[String]) -> Result<()> {
     let first = arguments.first().map(String::as_str);
     let text = first.unwrap_or_default();
-    // A paused guest answers nothing and draws nothing, so what needs it says so rather than wait.
     if !WHILE_PAUSED.contains(&task.action.as_str())
         && crate::pause::on_purpose(task.context, &task.machine, None)
     {
-        return Err(Failure::new(crate::pause::PAUSED));
+        // A paused guest answers nothing and draws nothing, so what needs it says so rather than wait.
+        if task.pid().is_some() {
+            return Err(Failure::new(crate::pause::PAUSED));
+        }
+        // Its QEMU has gone since, by a power cut or by itself, and the pause with it. Left there, the
+        // note would refuse every start.
+        crate::pause::remove_note(task.context)?;
     }
     match task.action.as_str() {
         PAUSE_TASK => pause::pause(task),

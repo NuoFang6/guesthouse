@@ -13,8 +13,8 @@
 //!   paused by something else, and the app resumes it as it always has ([`left_paused`]).
 //! - The note is the app's own, in the notes folder beside the run folder, as the run folder is the
 //!   jailed programs' to write in. A start takes it away.
-//! - Pause has been tried on a machine with no GPU, a macOS guest, and a GPU machine on an AMD
-//!   card only. A machine on any other maker's card is refused ([`refusal`]); [`TESTED_ON`] is the
+//! - Pause has been tried on a machine with no GPU, a macOS guest, and a GPU machine on an AMD or
+//!   NVIDIA card. A machine on any other maker's card is refused ([`refusal`]); [`TESTED_ON`] is the
 //!   one place a maker is added.
 use crate::context::Context;
 use crate::gpu_maker::GpuMaker;
@@ -31,7 +31,7 @@ pub const NOTE_FILE: &str = "guesthouse-paused";
 pub const PAUSED: &str = "The machine is paused. Continue it first.";
 /// The makers whose cards a GPU machine has been paused and continued on. One is added here once
 /// that has been seen working on a real PC.
-pub const TESTED_ON: [GpuMaker; 1] = [GpuMaker::Amd];
+pub const TESTED_ON: [GpuMaker; 2] = [GpuMaker::Amd, GpuMaker::Nvidia];
 
 /// Refuses what needs the guest of a machine in this state, if it is paused, rather than wait on it.
 pub fn refuse(state: State) -> crate::Result<()> {
