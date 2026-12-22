@@ -730,9 +730,10 @@ impl Machine {
         }
         for (at, drive) in self.drives.iter().enumerate() {
             found.extend(drive.partition_problems());
+            let named_before = self.drives[..at].iter().any(|before| before.id == drive.id);
             if let Some(problem) = drive_name_problem(&drive.id) {
                 found.push(problem);
-            } else if self.drives[..at].iter().any(|before| before.id == drive.id) {
+            } else if named_before {
                 // Some of a drive and some more of it would be two disks with one GUID.
                 found.push(format!("{} is given twice.", drive.id));
             }

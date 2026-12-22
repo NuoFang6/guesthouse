@@ -38,9 +38,7 @@ pub(super) const XHCI: &str = "qemu-xhci,id=xhci,p2=7,p3=7";
 /// The `p2` and `p3` in `XHCI` and in macos.rs, which a test holds equal. The USB stream relay is told it.
 pub const XHCI_PORTS: u8 = 7;
 pub(super) const MONITOR_SOCKETS: [&str; 4] = ["qmp.sock", "watch.sock", "input.sock", DISPLAY_SOCKET];
-/// Blockdev node name attached to the primary guest disk device.
-pub(super) const SYSTEM_NODE: &str = "hd0";
-/// The disk where it was before NVMe, the first port of the SATA controller, which still has the CDs.
+/// The machine's disk where it was before NVMe, the first port of the SATA controller, which still has the CDs.
 const SATA_DISK: &str = "ide-hd,bus=ahci.0,drive=hd0,bootindex=1";
 /// QEMU's NVMe controller needs a serial number. Each machine has its own controller, so one for all
 /// is enough, and it never changes under a guest.
@@ -157,15 +155,16 @@ impl VmPlan {
         }
         arguments.extend(self.serial_arguments("serial.log"));
         arguments.extend(words(&["-D", &self.in_run_folder("qemu.log")]));
-        arguments.extend(self.system_node());
-        let device = if self.virtio_disk {
+        // Each of the devices below names its drive hd0.
+        arguments.extend(self.system_node("hd0"));
+        let controller = if self.virtio_disk {
             VIRTIO_DISK
         } else if self.nvme {
             NVME_DISK
         } else {
             SATA_DISK
         };
-        arguments.extend(words(&["-device", &format!("{device}{}", self.disk_sectors)]));
+        arguments.extend(words(&["-device", &(controller.to_owned() + &self.disk_sectors)]));
         if let Some(scratch) = &self.scratch_disk {
             let node = format!(
                 "driver=raw,node-name={SCRATCH_NODE},read-only=on,file.driver=file,file.filename={}",

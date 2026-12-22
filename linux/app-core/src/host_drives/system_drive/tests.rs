@@ -197,7 +197,7 @@ fn a_drive_a_machine_starts_from_cannot_be_given_beside_a_disk() {
     let said = add_drive(&context, &mut win.clone(), Drive::new("nvme-eui.0025385b21404f1a")).unwrap_err().0;
     assert!(said.starts_with("This machine starts from the drive"), "{said}");
     let host = host_drives(&context).remove(0);
-    let others = OtherMachines { all: vec![win.clone()], running: Vec::new() };
+    let others = OtherMachines::with_starters(std::slice::from_ref(&win));
     assert_eq!(why_not_offered(&host, &other, &others).as_deref(), Some("Win starts from it."));
     assert_eq!(
         why_not_offered(&host, &win, &OtherMachines::default()).as_deref(),

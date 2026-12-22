@@ -460,5 +460,4 @@ mod extra_disk_tests;
 #[cfg(test)]
 mod passt_run_tests;
 #[cfg(test)]
-#[cfg(test)]
 mod tests;

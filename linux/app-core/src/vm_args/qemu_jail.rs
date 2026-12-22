@@ -299,8 +299,8 @@ impl VmPlan {
             backing_files.push(PathBuf::from(disk));
         }
         if let Some(image) = self.image_in_line() {
-            let top = self.throwaway.as_deref().unwrap_or(image);
-            backing_files.extend(checked_chain(Path::new(top), &self.backing_files)?);
+            let first = self.throwaway.as_deref().unwrap_or(image);
+            backing_files.extend(checked_chain(Path::new(first), &self.backing_files)?);
         }
         for extra in &self.extra_disks {
             checked_chain(Path::new(&extra.path), &[])?;
@@ -473,10 +473,10 @@ impl VmPlan {
         self.sound.is_none()
     }
 
-    /// The unix sockets the launcher opens for QEMU, if it opens them, each at its descriptor. All are
-    /// in the run folder: the monitors, the daemon's for a Windows guest, the virtual TPM's, for
-    /// the forwarded GPU the guest's input and the socket its frames are offered on, the Windows
-    /// agent's port, and the plugins' serial ports.
+    /// The unix sockets the launcher opens for QEMU, if it opens them, each at its descriptor and all in
+    /// the run folder. Every guest has the monitors' and the plugins' serial ports'. A Windows guest has
+    /// the daemon's and its agent's port as well, one with a virtual TPM that one's, and one with the
+    /// forwarded GPU two more, for its input and for the offer of its frames.
     fn unix_sockets(&self) -> Vec<UnixSocket> {
         if !self.passes_unix_sockets() {
             return Vec::new();
