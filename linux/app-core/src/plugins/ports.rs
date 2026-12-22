@@ -11,6 +11,8 @@
 //!   the machine's own QEMU listens on it, and hands the plugin the connection. QEMU takes one
 //!   connection to a port at a time: one handed out while another is open is taken once that closes.
 //!
+//! `guesthouse-vmm` does the same for both, with its net helper's forwards and its own virtio-serial.
+//!
 //! A start keeps the ports it gave QEMU in the slot's notes, and only those are handed out while the
 //! machine runs: a TCP forward is known by its guest port alone, so a plugin turned on while the
 //! machine runs that declares another's guest port would otherwise be handed the other's.

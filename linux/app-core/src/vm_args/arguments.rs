@@ -3,12 +3,12 @@
 use super::disk_node::Cache;
 use super::qemu_jail::{GLOBAL_SOCKET, PID_FILE, TPM_SOCKET, VGPU_SOCKET};
 use super::{Boot, DISPLAY_SOCKET, Sound, VmPlan};
-use crate::firmware::format_of;
+use crate::firmware::{format_of, settings_format};
 use crate::guest_memory::WINDOW_GIB;
 use crate::share::Access;
 use crate::text::qemu_value;
 use guesthouse_daemon::handover::Part;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const HYPERV_FEATURES: &str = "hv-relaxed,hv-vapic,hv-spinlocks=0x1fff,hv-vpindex,hv-runtime,hv-time,hv-synic,\
                                hv-stimer,hv-stimer-direct,hv-frequencies,hv-reset,hv-ipi,hv-tlbflush";
@@ -76,13 +76,14 @@ impl VmPlan {
     fn firmware_drives(&self) -> Vec<String> {
         let code = if self.tpm.is_some() { &self.firmware.code_secure } else { &self.firmware.code };
         let format = format_of(code);
+        let vars_format = settings_format(code, Path::new(&self.vars));
         words(&[
             "-global",
             "driver=cfi.pflash01,property=secure,value=on",
             "-drive",
             &format!("if=pflash,format={format},unit=0,readonly=on,file={}", code.display()),
             "-drive",
-            &format!("if=pflash,format={format},unit=1,file={}", qemu_value(&self.vars)),
+            &format!("if=pflash,format={vars_format},unit=1,file={}", qemu_value(&self.vars)),
         ])
     }
 

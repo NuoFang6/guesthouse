@@ -482,6 +482,31 @@ fn install_setup(scratch: &Scratch) -> (Context, Machine) {
     (context, vm)
 }
 
+/// There is no guesthouse-vmm to start what the install would write over the disk.
+#[test]
+fn a_machine_whose_backend_could_not_start_after_an_install_keeps_its_disk() {
+    let scratch = Scratch::new();
+    let (context, vm) = install_setup(&scratch);
+    let raw = vm.folder(&context).join("disk.raw");
+    fs::write(&raw, "all the user has").unwrap();
+    let native = Machine {
+        disk: raw.display().to_string(),
+        tpm: false,
+        vmm_backend: crate::vmm_backend::VmmBackend::Native,
+        ..vm
+    };
+    native.save(&context).unwrap();
+    let vars = fs::read(&native.vars).unwrap();
+    let host = RecordingHost::default();
+    let mut task = Task::new(&context, &host, "install", native.clone());
+    let refused = install(&mut task).unwrap_err().0;
+    assert!(refused.contains("guesthouse-vmm was not found"), "{refused}");
+    assert_eq!(fs::read(&raw).unwrap(), b"all the user has");
+    assert_eq!(fs::read(&native.vars).unwrap(), vars);
+    assert_eq!(crate::machine::load(&context, &native.id).unwrap(), native, "nor are its settings changed");
+    assert!(host.said().is_empty() && task.said.lock().unwrap().is_empty());
+}
+
 /// A host whose VM shows up when started, and goes when the guest would shut it down.
 struct InstallHost<'a> {
     inner: RecordingHost,

@@ -26,8 +26,9 @@ mod system_open;
 pub use claims::{OtherMachines, drive_note, drive_problems, why_not_offered, why_partition_not_offered};
 pub use system_open::look as look_at_system_drive;
 
-/// Where QEMU finds the first drive open. The memory is at 12 and 13, the network at 10 and 11 and the
-/// unix sockets a jail's launcher opens from 20, so a drive's numbers are clear of all three.
+/// Where QEMU, or `guesthouse-vmm` in its place, finds the first drive open. The memory is at 12 and 13,
+/// the network at 10 and 11 and the unix sockets a jail's launcher opens from 20, so a drive's numbers are
+/// clear of all three.
 pub const FIRST_DRIVE_FD: RawFd = 40;
 /// A sysfs size is always in these, whatever the drive's own sectors are.
 const SECTOR_BYTES: u64 = 512;
@@ -450,8 +451,8 @@ pub fn remove_partition(context: &Context, machine: &mut Machine, id: &str, part
     machine.save(context)
 }
 
-/// The machine's drives, opened by the app for QEMU. A jailed QEMU can't open one itself, and with the
-/// drive open and exclusive the host can't mount it while the machine runs.
+/// The machine's drives, opened by the app for QEMU or `guesthouse-vmm`. A jailed one can't open them
+/// itself, and with the drive open and exclusive the host can't mount it while the machine runs.
 #[derive(Debug, Default)]
 pub struct OpenDrives(Vec<OwnedFd>);
 

@@ -11,7 +11,10 @@
 
 use crate::actions::Task;
 use crate::context::Context;
-use crate::disk_image::backing::checked_chain;
+use crate::disk_image::backing::check_before_use;
+use crate::disk_image::format::{DiskFormat, RAW_DISK_FILE};
+use crate::disk_image::hold::{HeldDisk, hold};
+use crate::disk_image::names_data_file;
 use crate::disk_users::others_in_folder;
 use crate::failure::{Failure, Result};
 use crate::host::{GIB, free_gib};
@@ -20,6 +23,7 @@ use crate::log::write_log;
 use crate::machine::{MACHINE_FILE, Machine, sorted_names};
 use crate::random::random_hex;
 use crate::settings::{max_vram_gib_for, write_json};
+use crate::snapshots::{files_of_others, list_snapshots, raw::DISK_SUFFIX, snapshot_file};
 use crate::tasks::{State, status};
 use crate::token_change::{next_token_file_at, plan_token_change_at};
 use rustix::fs::{FlockOperation, flock};
@@ -44,9 +48,9 @@ const OTHER_DRIVE_NOTE: &str = "other-drive";
 const OTHER_DRIVE_PREFIX: &str = ".duplicate-";
 /// What stays with the original: what an install or a report left, caches the guest makes again, a
 /// token change that's the original's own, the remote view's switch, whose port two machines
-/// can't both listen on, the plugins the original agreed to, which a copy asks for itself, and what
-/// belongs to a drive of this PC it was set to start from.
-pub(crate) const NOT_COPIED: [&str; 15] = [
+/// can't both listen on, the plugins the original agreed to, which a copy asks for itself, what it keeps
+/// from before its last change of backend, and what belongs to a drive of this PC it was set to start from.
+pub(crate) const NOT_COPIED: [&str; 17] = [
     crate::token_change::LOCK_FILE,
     crate::token_change::REFUSED_FILE,
     crate::throwaway::DELETE_MARK,
@@ -61,6 +65,8 @@ pub(crate) const NOT_COPIED: [&str; 15] = [
     "thumbnail.png.new",
     guesthouse_remote_view_core::switch::SWITCH_FILE,
     guesthouse_plugins_core::MACHINE_FILE,
+    crate::old_disk::FOLDERS[0],
+    crate::old_disk::FOLDERS[1],
     crate::machine::DRIVES_FOLDER,
 ];
 /// Larger files go through `cp`, which can share their blocks with the original's.
@@ -139,30 +145,44 @@ fn refusal(context: &Context, source: &Machine) -> Option<Failure> {
     if !Path::new(&source.disk).is_file() {
         return Some(Failure(format!("Its disk, {}, is missing.", source.disk)));
     }
-    if !disk_is_free(&source.disk) {
+    if !disk_is_free(&source.disk, DiskFormat::of_main(source)) {
         return Some(Failure::new(DISK_IN_USE));
     }
     let extra = source.extra_disks.iter().map(|disk| disk.path.as_str());
-    let mut own = extra.filter(|disk| is_in_own_folders(context, source, disk));
-    own.any(disk_in_use).then(|| Failure::new(DISK_IN_USE))
+    extra
+        .filter(|disk| is_in_own_folders(context, source, disk))
+        .find_map(|disk| disk_in_use(disk, DiskFormat::of(source, disk), DISK_IN_USE))
 }
 
-/// Whether no QEMU has the disk open to write. qemu-img won't open a disk that one has, unless
+/// Whether the machine's disk is a raw one: all of it is the guest's, so it has no header that names
+/// other files, and none that anything here may go by.
+fn is_raw(machine: &Machine) -> bool {
+    DiskFormat::of_main(machine) == DiskFormat::Raw
+}
+
+/// Whether no QEMU has the disk open to write. qemu-img won't open a qcow2 that one has, unless
 /// told to look anyway, which only the app's own reads of a running disk are.
-pub(crate) fn disk_is_free(disk: &str) -> bool {
-    let looked = Command::new("qemu-img").args(["info", "-f", "qcow2", "--output=json", disk]).output();
+pub(crate) fn disk_is_free(disk: &str, format: DiskFormat) -> bool {
+    if format == DiskFormat::Raw || names_data_file(disk, format) {
+        return hold(Path::new(disk)).is_ok();
+    }
+    let looked = Command::new("qemu-img").args(["info", "-f", format.word(), "--output=json", disk]).output();
     looked.is_ok_and(|done| done.status.success())
 }
 
-/// Whether a QEMU or another program has the disk open to write, which qemu-img says by refusing it.
-/// A disk that isn't there, or that qemu-img can't read for another reason, is not in use.
-pub(crate) fn disk_in_use(disk: &str) -> bool {
-    let Ok(looked) = Command::new("qemu-img").args(["info", "-f", "qcow2", "--output=json", disk]).output()
-    else {
-        return false;
-    };
+/// `in_use` if a QEMU or another program has the disk open to write, which qemu-img says by refusing it.
+/// A disk that isn't there, or that qemu-img can't read for another reason, is not in use. A raw one that
+/// can't be looked at may be.
+pub(crate) fn disk_in_use(disk: &str, format: DiskFormat, in_use: &str) -> Option<Failure> {
+    if format == DiskFormat::Raw || names_data_file(disk, format) {
+        let disk = Path::new(disk);
+        return hold(disk).err().map(|why| why.failure(disk, in_use));
+    }
+    let looked =
+        Command::new("qemu-img").args(["info", "-f", format.word(), "--output=json", disk]).output().ok()?;
     // The disk's own path is in there too, and can have any word in it.
-    !looked.status.success() && String::from_utf8_lossy(&looked.stderr).contains(HELD_BY_QEMU)
+    let locked = !looked.status.success() && String::from_utf8_lossy(&looked.stderr).contains(HELD_BY_QEMU);
+    locked.then(|| Failure::new(in_use))
 }
 
 /// Says why this machine's files can't go now. A running VM or task still needs them, and so does
@@ -171,7 +191,7 @@ pub(crate) fn removal_problem(context: &Context, machine: &Machine) -> Option<Fa
     let current = status(context, machine);
     let busy = current.state != State::Off || current.busy;
     busy.then(|| Failure::new(SHUT_DOWN_FIRST))
-        .or_else(|| disk_in_use(&machine.disk).then(|| Failure::new(DISK_IN_USE)))
+        .or_else(|| disk_in_use(&machine.disk, DiskFormat::of_main(machine), DISK_IN_USE))
 }
 
 /// Whether an extra disk is in one of the machine's own folders, the one its disk has on another drive
@@ -183,6 +203,41 @@ fn is_in_own_folders(context: &Context, machine: &Machine, disk: &str) -> bool {
 /// Whether it is in the folder the machine's disk has on another drive.
 fn is_beside_far_disk(machine: &Machine, disk: &str) -> bool {
     !machine.disk_folder.is_empty() && Path::new(disk).starts_with(&machine.disk_folder)
+}
+
+/// Holds the machine's raw disks that go with it when it is deleted: its own, those in its folder and
+/// those of its snapshots.
+pub(crate) fn hold_disks_to_delete(context: &Context, machine: &Machine) -> Result<Vec<HeldDisk>> {
+    let folder = machine.folder(context);
+    let mut held = hold_raw_disks(machine, |disk| Path::new(disk).starts_with(&folder))?;
+    held.extend(hold_snapshot_disks(context, machine)?);
+    Ok(held)
+}
+
+pub(crate) fn hold_snapshot_disks(context: &Context, machine: &Machine) -> Result<Vec<HeldDisk>> {
+    let held =
+        |disk: String| hold(Path::new(&disk)).map_err(|why| why.failure(Path::new(&disk), DISK_IN_USE));
+    snapshot_disks(context, machine).into_iter().map(held).collect()
+}
+
+/// Holds the machine's own disk and the extra ones that are `wanted`, as far as they are raw, so that no VM
+/// starts with one until this is dropped. Refuses if one is in use. qcow2 disks are left out: qemu-img,
+/// which works on those, has locks of its own.
+fn hold_raw_disks(machine: &Machine, wanted: impl Fn(&str) -> bool) -> Result<Vec<HeldDisk>> {
+    let extra = machine.extra_disks.iter().map(|disk| disk.path.as_str());
+    let mut seen = Vec::new();
+    std::iter::once(machine.disk.as_str())
+        .chain(extra.filter(|disk| wanted(disk)))
+        .filter(|disk| DiskFormat::of(machine, disk) == DiskFormat::Raw)
+        // A file two of the machine's disks lead to can't be held twice.
+        .filter(|disk| {
+            let file = fs::metadata(disk).ok().map(|found| (found.dev(), found.ino()));
+            let again = file.is_some() && seen.contains(&file);
+            seen.push(file);
+            !again
+        })
+        .map(|disk| hold(Path::new(disk)).map_err(|why| why.failure(Path::new(disk), DISK_IN_USE)))
+        .collect()
 }
 
 /// `path` in the copy's folder, if it was in the original's.
@@ -201,10 +256,12 @@ fn is_extra_disk(machine: &Machine, folder: &Path, name: &str) -> bool {
 /// What the copy's disk is called in its folder where it can't keep its name: the usual, unless an extra
 /// disk that is copied along has it.
 fn own_disk_name(source: &Machine, from: &Path) -> String {
-    if !is_extra_disk(source, from, DISK_FILE) {
-        return DISK_FILE.to_owned();
+    let usual = if is_raw(source) { RAW_DISK_FILE } else { DISK_FILE };
+    if !is_extra_disk(source, from, usual) {
+        return usual.to_owned();
     }
-    let mut names = (2u32..).map(|number| format!("disk-{number}.qcow2"));
+    let ending = usual.trim_start_matches("disk");
+    let mut names = (2u32..).map(|number| format!("disk-{number}{ending}"));
     names.find(|name| !from.join(name).exists()).unwrap_or_default()
 }
 
@@ -284,6 +341,16 @@ fn disk_place(copy: &Machine) -> PathBuf {
     Path::new(&copy.disk).parent().map(Path::to_owned).unwrap_or_default()
 }
 
+/// The disks of a raw machine's snapshots. A qcow2 holds its own.
+pub(crate) fn snapshot_disks(context: &Context, machine: &Machine) -> Vec<String> {
+    if !is_raw(machine) {
+        return Vec::new();
+    }
+    let snapshots = list_snapshots(context, machine);
+    let disk = |tag: &str| snapshot_file(context, machine, tag, DISK_SUFFIX).to_string_lossy().into_owned();
+    snapshots.iter().map(|snapshot| disk(&snapshot.tag)).collect()
+}
+
 /// What a copy's disks take, all of them, and where that has to be free: in each folder, what the ones
 /// that go there take on its drive, but for those whose blocks can be shared.
 fn disk_costs(context: &Context, source: &Machine, place: &Path) -> (f64, Vec<(PathBuf, f64)>) {
@@ -293,9 +360,12 @@ fn disk_costs(context: &Context, source: &Machine, place: &Path) -> (f64, Vec<(P
         let near = Path::new(disk).starts_with(source.folder(context));
         (disk, if near { machines.as_path() } else { place })
     });
+    // A raw disk's snapshots are files beside it, each as large as what was on the disk then.
+    let kept = snapshot_disks(context, source);
+    let kept = kept.iter().map(|disk| (disk.as_str(), machines.as_path()));
     let mut whole = 0.0;
     let mut needed: Vec<(PathBuf, f64)> = Vec::new();
-    for (disk, folder) in std::iter::once((source.disk.as_str(), place)).chain(extra) {
+    for (disk, folder) in std::iter::once((source.disk.as_str(), place)).chain(extra).chain(kept) {
         let gib = taken_gib(disk);
         whole += gib;
         if shares_blocks(Path::new(disk), folder) {
@@ -512,15 +582,16 @@ fn copy_folder(
 /// Refuses to copy a disk whose header names other files than the original's settings do, as the
 /// copy's settings name the same ones.
 fn check_backing_files(source: &Machine) -> Result<()> {
-    checked_chain(Path::new(&source.disk), &source.backing_files)
-        .map(|_| ())
-        .map_err(|refused| Failure(refused.0.replacen("The VM did not start", "The copy was not made", 1)))
+    if is_raw(source) {
+        return Ok(());
+    }
+    check_before_use(&source.disk, &source.backing_files, "The copy was not made")
 }
 
 /// The copy names the backing file the original's settings name, if there is one, by its full path,
 /// so it reads the same file the original does from its own folder.
 fn keep_backing_file(source: &Machine, copy: &Path) -> Result<()> {
-    let Some(backing) = source.backing_files.first() else { return Ok(()) };
+    let Some(backing) = source.backing_files.first().filter(|_| !is_raw(source)) else { return Ok(()) };
     let done = Command::new("qemu-img")
         .args(["rebase", "-u", "-f", "qcow2", "-F", &backing.format, "-b", &backing.path])
         .arg(copy)
@@ -579,11 +650,13 @@ fn copy_far_disks(context: &Context, source: &Machine, copy: &Machine, staging: 
 }
 
 /// What of the machine's folder is no part of the machine as it is, and goes in no copy and no export: any disk
-/// that isn't one of its own.
+/// that isn't one of its own, snapshots of such a disk, and what only its own next task needs.
 pub(crate) fn no_part_of_it(context: &Context, machine: &Machine) -> Vec<PathBuf> {
     let is_attached = |file: &PathBuf| machine.extra_disks.iter().any(|disk| Path::new(&disk.path) == file);
     let mut found = others_in_folder(context, machine);
     found.retain(|file| !is_attached(file));
+    found.extend(files_of_others(context, machine));
+    found.extend(crate::own_files::notes(context, machine));
     found
 }
 
@@ -615,9 +688,9 @@ fn build(
         let mut files = no_part_of_it(context, source);
         files.push(PathBuf::from(&source.disk));
         // Nor an earlier one of any size, whose name the copy's disk can have, unless it is an extra one.
-        if !is_extra_disk(source, &from, DISK_FILE) {
-            files.push(from.join(DISK_FILE));
-        }
+        let earlier =
+            [DISK_FILE, RAW_DISK_FILE].into_iter().filter(|name| !is_extra_disk(source, &from, name));
+        files.extend(earlier.map(|name| from.join(name)));
         copy_folder(context, &from, &staging.folder(), &NOT_COPIED, &files)?;
     }
     check_disks(context, copy, staging)?;
@@ -663,6 +736,8 @@ pub fn duplicate(task: &mut Task, name: &str, throwaway: bool, delete_when_stopp
         return Err(Failure::new("Only a throwaway copy can be deleted once it has stopped."));
     }
     let plan = DuplicatePlan { delete_when_stopped, ..plan_duplicate(context, &source, name, throwaway)? };
+    let _held = hold_raw_disks(&source, |disk| is_in_own_folders(context, &source, disk))?;
+    let _snapshots = hold_snapshot_disks(context, &source)?;
     // A waiting token from before may be the original guest's already, after a change cut short, so
     // the copy keeps it to reach its guest, and both move on from it once more.
     let waiting_before = crate::token_change::next_token_file(context, &source).exists();

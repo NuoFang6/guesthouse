@@ -180,6 +180,7 @@ fn what_such_a_machine_does_not_have_is_refused_in_words_and_changes_nothing() {
         ("set win app-windows on", "app-windows can't be changed"),
         ("set win auto-snapshot on", "auto-snapshot can't be changed"),
         ("set win start-snapshots 2", "start-snapshots can't be changed"),
+        ("set win virtio-disk off", "virtio-disk can't be changed"),
         ("set win throwaway on", "throwaway can't be changed"),
         ("set win backing-files none", "backing-files can't be changed"),
     ] {

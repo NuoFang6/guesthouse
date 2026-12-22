@@ -1,6 +1,7 @@
 use super::*;
 use crate::disk_image::backing::{BackingFile, found_chain};
 use crate::disk_image::disk_info;
+use crate::disk_image::hold::tests::RawDiskUser;
 use crate::library::{NewMachine, create};
 use crate::machine::{Drive, ExtraDisk, Kind, load, load_all};
 use crate::processes::stand_in::fake_process;
@@ -25,36 +26,6 @@ fn fill(disk: &str, byte: u8) {
 
 fn holds(disk: &str, byte: u8) -> bool {
     qemu_io(disk, &format!("read -P {byte} 0 64k"))
-}
-
-/// Another program that has a disk open to write.
-struct Holder(Child);
-
-impl Holder {
-    fn of(disk: &str) -> Self {
-        let mut held = Command::new("qemu-io");
-        held.args(["-f", "qcow2", disk]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut holder = Self(held.spawn().unwrap());
-        let child = &mut holder.0;
-        let stdin = child.stdin.as_mut().unwrap();
-        stdin.write_all(b"length\n").unwrap();
-        stdin.flush().unwrap();
-        let mut line = String::new();
-        if BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap() == 0 {
-            let status = child.wait().unwrap();
-            let mut said = String::new();
-            let _ = child.stderr.take().unwrap().read_to_string(&mut said);
-            panic!("qemu-io exited before holding the disk ({status}): {said}");
-        }
-        holder
-    }
-}
-
-impl Drop for Holder {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 fn new_plain(scratch: &Scratch, name: &str, disk_place: &str) -> NewMachine {
@@ -100,6 +71,7 @@ fn a_copy_keeps_what_the_guest_relies_on_and_gets_its_own_identity() {
     let folder = source.folder(&context);
     scratch.write(&format!("{}/tpm/tpm2-00.permall", folder.display()), "sealed");
     scratch.write(&format!("{}/snapshots/guesthouse-1.fd", folder.display()), "firmware then");
+    scratch.write(&format!("{}/snapshots/guesthouse-1.json", folder.display()), r#"{"name": "Then"}"#);
     scratch.write(&format!("{}/answer.iso", folder.display()), "the install's");
     for secret in ["guest.token", "windows-password"] {
         let path = scratch.write(&format!("{}/{secret}", folder.display()), "secret\n");
@@ -124,7 +96,7 @@ fn a_copy_keeps_what_the_guest_relies_on_and_gets_its_own_identity() {
     for next in [&copy_next, &source_next] {
         assert!(!crate::settings::with_suffix(next, ".again").exists(), "one change each is enough");
     }
-    assert!(disk_info(&copy.disk).unwrap()["snapshots"][0]["name"] == "guesthouse-1");
+    assert!(disk_info(&copy.disk, DiskFormat::Qcow2).unwrap()["snapshots"][0]["name"] == "guesthouse-1");
     assert!(holds(&copy.disk, 0x11));
     fill(&copy.disk, 0x22);
     assert!(holds(&source.disk, 0x11), "the copy's disk is its own");
@@ -179,7 +151,7 @@ fn every_disk_in_the_machines_own_folders_is_copied_and_any_other_is_named() {
             .contains(&format!("Not copied, as they are outside the machine's folders: {}.", paths[2]))
     );
 
-    let vm = Holder::of(paths[0]);
+    let vm = RawDiskUser::of(Path::new(paths[0]));
     assert_eq!(copy_called(&context, &source, "Far Copy").unwrap_err().0, DISK_IN_USE);
     drop(vm);
     let copy = copy_called(&context, &source, "Far Copy").unwrap();
@@ -244,31 +216,126 @@ fn a_machine_that_does_not_own_its_disk_makes_one_that_does() {
     assert_eq!(fs::read_to_string(&copy.vars).unwrap(), "settings");
 }
 
-/// Files with the name the app gives a machine's own disk: an extra disk here, or left from before.
+/// A raw disk of 1 GiB, nearly all of it holes, that its guest made begin as a qcow2 built on a file of
+/// the user's.
+fn raw_disk(disk: &Path) {
+    use std::os::unix::fs::FileExt;
+    fs::create_dir_all(disk.parent().unwrap()).unwrap();
+    let file = File::create(disk).unwrap();
+    file.set_len(GIB).unwrap();
+    let mut header = vec![0; 1 << 20];
+    header[..4].copy_from_slice(b"QFI\xfb");
+    header[7] = 3;
+    // Where the backing file's name is, how long it is, and the name.
+    header[14] = 2;
+    header[19] = 11;
+    header[512..523].copy_from_slice(b"/etc/passwd");
+    file.write_all_at(&header, 0).unwrap();
+    file.write_all_at(&[0x33; 4096], GIB / 2).unwrap();
+}
+
+#[test]
+fn a_raw_disk_is_copied_as_it_is_with_its_holes() {
+    use std::os::unix::fs::FileExt;
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let made = create(&context, &new_plain(&scratch, "Native", "")).unwrap();
+    // The disk it had on QEMU stays in its folder, which a copy has no use for.
+    let old = PathBuf::from(&made.disk);
+    let source = Machine {
+        disk: made.folder(&context).join("disk.raw").display().to_string(),
+        vmm_backend: crate::vmm_backend::VmmBackend::Native,
+        ..made
+    };
+    raw_disk(Path::new(&source.disk));
+    source.save(&context).unwrap();
+    let copy = copy_called(&context, &source, "Native Copy").unwrap();
+    assert_eq!(Path::new(&copy.disk), copy.folder(&context).join("disk.raw"));
+    assert_eq!(copy.vmm_backend, source.vmm_backend);
+    assert!(old.exists() && !copy.folder(&context).join(DISK_FILE).exists());
+    let (from, to) = (File::open(&source.disk).unwrap(), File::open(&copy.disk).unwrap());
+    assert_eq!(to.metadata().unwrap().len(), GIB);
+    assert!(taken_gib(&copy.disk) < 0.1, "{} GiB", taken_gib(&copy.disk));
+    for (at, size) in [(0, 1 << 20), (GIB / 2, 4096)] {
+        let (mut one, mut other) = (vec![0; size], vec![0; size]);
+        from.read_exact_at(&mut one, at).unwrap();
+        to.read_exact_at(&mut other, at).unwrap();
+        assert!(one == other, "the bytes at {at}");
+    }
+}
+
+#[test]
+fn a_raw_disk_from_outside_its_machines_folder_becomes_the_copys_own() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let outside = scratch.path("elsewhere/win.img");
+    raw_disk(&outside);
+    let source = Machine {
+        disk: outside.display().to_string(),
+        vmm_backend: crate::vmm_backend::VmmBackend::Native,
+        ..create(&context, &new_plain(&scratch, "Outside", "")).unwrap()
+    };
+    // An earlier raw disk in its folder isn't the one it starts from.
+    fs::write(source.folder(&context).join("disk.raw"), "an old one").unwrap();
+    source.save(&context).unwrap();
+    let copy = copy_called(&context, &source, "Outside Copy").unwrap();
+    assert_eq!(Path::new(&copy.disk), copy.folder(&context).join("disk.raw"));
+    assert_eq!(fs::metadata(&copy.disk).unwrap().len(), GIB);
+    let plan = plan_duplicate(&context, &source, "Another", false).unwrap();
+    assert!(plan.disk_gib < 0.1, "it costs what it takes, not what it can hold: {}", plan.disk_gib);
+}
+
+/// Files with the names the app gives a machine's own disk: one is an extra disk here, and the other is
+/// left from before.
 #[test]
 fn a_copy_has_every_extra_disk_whatever_its_name_and_nothing_unused() {
-    for (extra, left) in [("disk.qcow2", None), ("data.qcow2", Some("disk.qcow2"))] {
+    use crate::vmm_backend::VmmBackend::{Native, Qemu};
+    for (backend, own, extra, left) in [
+        (Native, "main.raw", "disk.raw", Some("disk.qcow2")),
+        // The machine made below has its own disk.qcow2 already.
+        (Native, "disk.raw", "disk.qcow2", None),
+        (Native, "outside.raw", "disk.raw", Some("disk.qcow2")),
+        (Qemu, "outside.qcow2", "disk.qcow2", None),
+        (Qemu, "outside.qcow2", "data.qcow2", Some("disk.qcow2")),
+    ] {
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
         let made = create(&context, &new_plain(&scratch, "Disks", "")).unwrap();
         let folder = made.folder(&context);
-        let make = |path: PathBuf, byte: u8| {
+        let make = |name: &str, byte: u8| {
+            let path = if name.starts_with("outside") { scratch.path(name) } else { folder.join(name) };
             let disk = path.display().to_string();
-            crate::library::make_disk(&context, &Machine { disk: disk.clone(), ..made.clone() }, 1).unwrap();
-            fill(&disk, byte);
+            if name.ends_with(".qcow2") {
+                crate::library::make_disk(&context, &Machine { disk: disk.clone(), ..made.clone() }, 1)
+                    .unwrap();
+                fill(&disk, byte);
+            } else {
+                fs::write(&path, vec![byte; 1 << 16]).unwrap();
+            }
             disk
         };
-        left.map(|name| make(folder.join(name), 0x33));
+        left.map(|name| make(name, 0x33));
         let source = Machine {
-            disk: make(scratch.path("outside.qcow2"), 0x11),
-            extra_disks: vec![ExtraDisk::attached(make(folder.join(extra), 0x22))],
+            disk: make(own, 0x11),
+            extra_disks: vec![ExtraDisk::attached(make(extra, 0x22))],
+            vmm_backend: backend,
             ..made.clone()
         };
         source.save(&context).unwrap();
         let copy = copy_called(&context, &source, "Two").unwrap();
-        assert_eq!(Path::new(&copy.extra_disks[0].path), copy.folder(&context).join(extra));
-        assert_ne!(copy.disk, copy.extra_disks[0].path);
-        assert!(holds(&copy.disk, 0x11) && holds(&copy.extra_disks[0].path, 0x22), "{extra}");
+        let new = copy.folder(&context);
+        assert_eq!(Path::new(&copy.extra_disks[0].path), new.join(extra));
+        assert_ne!(copy.disk, copy.extra_disks[0].path, "{own} and {extra}");
+        for (disk, byte) in [(&copy.disk, 0x11), (&copy.extra_disks[0].path, 0x22)] {
+            let same = if disk.ends_with(".qcow2") {
+                holds(disk, byte)
+            } else {
+                fs::read(disk).unwrap() == vec![byte; 1 << 16]
+            };
+            assert!(same, "{own} and {extra}: {disk}");
+        }
+        let unused = |name: &str| new.join(name).exists() && new.join(name) != Path::new(&copy.disk);
+        assert!(!left.is_some_and(unused), "{own}: {left:?} came along");
     }
 }
 
@@ -297,6 +364,38 @@ fn a_copy_whose_disk_would_be_missing_or_shared_is_not_made() {
         assert!(refused.contains(why), "{paths:?}: {refused}");
         assert_eq!(sorted_names(&context.paths.machines), ["odd"]);
     }
+}
+
+#[test]
+fn a_raw_disk_a_vm_has_is_neither_copied_nor_deleted() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let made = create(&context, &new_plain(&scratch, "Native", "")).unwrap();
+    let folder = made.folder(&context);
+    let path = |name: &str| folder.join(name).display().to_string();
+    let source = Machine {
+        disk: path("disk.raw"),
+        extra_disks: vec![ExtraDisk { path: path("data.raw"), made: true }],
+        vmm_backend: crate::vmm_backend::VmmBackend::Native,
+        ..made
+    };
+    fs::remove_file(folder.join("disk.qcow2")).unwrap();
+    for disk in ["disk.raw", "data.raw"] {
+        fs::write(folder.join(disk), vec![0x33; 1 << 16]).unwrap();
+    }
+    source.save(&context).unwrap();
+    // Another program has the disk, which no process of this PC's that the app knows says.
+    for disk in ["disk.raw", "data.raw"] {
+        let vm = RawDiskUser::of(&folder.join(disk));
+        assert_eq!(copy_called(&context, &source, "Two").unwrap_err().0, DISK_IN_USE, "{disk}");
+        assert_eq!(crate::library::delete(&context, &source).unwrap_err().0, DISK_IN_USE, "{disk}");
+        assert!(folder.join("disk.raw").exists() && folder.join("data.raw").exists());
+        assert_eq!(sorted_names(&context.paths.machines), ["native"]);
+        drop(vm);
+    }
+    copy_called(&context, &source, "Two").unwrap();
+    crate::library::delete(&context, &source).unwrap();
+    assert!(!folder.exists());
 }
 
 #[test]
@@ -342,10 +441,47 @@ fn a_machine_that_is_running_installing_or_held_by_another_qemu_is_not_copied() 
     fs::remove_dir_all(context.processes.join("60")).unwrap();
     let installing = Machine { installing: true, ..source.clone() };
     assert!(plan_duplicate(&context, &installing, "Two", false).unwrap_err().0.contains("installing"));
-    let holder = Holder::of(&source.disk);
-    assert!(!disk_is_free(&source.disk));
+    struct HolderGuard(Option<Child>);
+    impl Drop for HolderGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    let mut holder = HolderGuard(Some(
+        Command::new("qemu-io")
+            .args(["-f", "qcow2", &source.disk])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+    {
+        let child = holder.0.as_mut().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"length\n").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        let read = BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        if read == 0 {
+            let status = child.wait().unwrap();
+            let mut err = String::new();
+            if let Some(mut stderr) = child.stderr.take() {
+                let _ = stderr.read_to_string(&mut err);
+            }
+            panic!("qemu-io exited before holding the disk ({status}): {err}");
+        }
+        child.stdin = Some(stdin);
+    }
+    assert!(!disk_is_free(&source.disk, DiskFormat::Qcow2));
     assert_eq!(plan_duplicate(&context, &source, "Two", false).unwrap_err().0, DISK_IN_USE);
-    drop(holder);
+    let mut child = holder.0.take().unwrap();
+    child.stdin.take().unwrap().write_all(b"quit\n").unwrap();
+    child.wait().unwrap();
     assert!(plan_duplicate(&context, &source, " ", false).unwrap_err().0.contains("needs a name"));
     plan_duplicate(&context, &source, "Two", false).unwrap();
     assert!(sorted_names(&context.paths.machines) == ["busy"], "a plan makes nothing");
@@ -597,4 +733,33 @@ fn a_copy_starts_with_remote_view_off_and_gets_a_port_of_its_own() {
 
     let own = remote_view::set_allowed(&context, &copy, true).unwrap().remote_port.unwrap();
     assert_ne!(own, port);
+}
+
+#[test]
+fn a_raw_machines_copy_has_its_snapshots_and_says_what_they_take() {
+    use crate::snapshots::raw::tests::{live_on, native, time_of};
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let source = native(&context);
+    let host = RecordingHost::default();
+    let mut task = Task::new(&context, &host, "take_snapshot", source.clone());
+    for (name, byte) in [("One", 2), ("Two", 3), ("Three", 4)] {
+        crate::snapshots::take_snapshot(&mut task, name).unwrap();
+        live_on(&context, &source, byte);
+    }
+    let one = taken_gib(&source.disk);
+    let plan = plan_duplicate(&context, &source, "Copy", false).unwrap();
+    let kept: f64 = snapshot_disks(&context, &source).iter().map(|disk| taken_gib(disk)).sum();
+    assert!(kept > 0.0 && (plan.disk_gib - one - kept).abs() < f64::EPSILON, "{}", plan.disk_gib);
+    let copy = copy_called(&context, &source, "Copy").unwrap();
+    let names = |machine: &Machine| -> Vec<String> {
+        crate::snapshots::list_snapshots(&context, machine).into_iter().map(|kept| kept.name).collect()
+    };
+    assert_eq!(names(&copy), ["One", "Two", "Three"], "in the order they were taken");
+    assert!(taken_gib(&copy.disk) < 2.0 * one, "holes stay holes");
+    let first = crate::snapshots::list_snapshots(&context, &copy)[0].tag.clone();
+    let mut task = Task::new(&context, &host, "go_back", copy.clone());
+    crate::snapshots::go_back(&mut task, &first).unwrap();
+    assert_eq!(time_of(&context, &copy).0, 1);
+    assert_eq!(time_of(&context, &source), (4, true), "the original goes nowhere");
 }

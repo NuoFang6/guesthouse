@@ -448,7 +448,7 @@ fn a_disk_grows_and_only_grows() {
     let host = RecordingHost::default();
     let mut task = Task::new(&context, &host, "grow", vm.clone());
     grow(&mut task, 3).unwrap();
-    assert_eq!(disk_size_gib(&vm.disk).unwrap(), 3.0);
+    assert_eq!(disk_size_gib(&vm.disk, DiskFormat::Qcow2).unwrap(), 3.0);
     assert!(grow(&mut task, 3).unwrap_err().0.contains("only grow"));
     assert!(grow(&mut task, 1).unwrap_err().0.contains("only grow"));
     with_vm_running(&context);

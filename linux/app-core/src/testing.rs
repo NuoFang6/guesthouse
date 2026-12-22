@@ -30,8 +30,13 @@ pub struct Scratch(PathBuf);
 
 impl Scratch {
     pub fn new() -> Self {
+        Self::in_folder(&std::env::temp_dir())
+    }
+
+    /// One on the drive this folder is on.
+    pub fn in_folder(place: &Path) -> Self {
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
-        let folder = std::env::temp_dir().join(format!("guesthouse-test-{}-{number}", std::process::id()));
+        let folder = place.join(format!("guesthouse-test-{}-{number}", std::process::id()));
         fs::create_dir_all(&folder).unwrap();
         Self(folder)
     }
@@ -107,6 +112,17 @@ pub fn scratch_paths(scratch: &Scratch) -> Paths {
     };
     fs::create_dir_all(&paths.shared_memory).unwrap();
     paths
+}
+
+/// A `guesthouse-vmm` in the context's program folder, which only has to be there, and the raw firmware its
+/// backend takes beside the qcow2 one.
+pub fn with_native_backend(scratch: &Scratch, context: &Context) -> PathBuf {
+    scratch.write("firmware/code-secure.fd", "firmware");
+    let name = context.paths.binaries.join(crate::vmm_backend::NATIVE_VMM_BINARY);
+    let program = scratch.program("native/guesthouse-vmm", "#!/bin/sh\nexit 1\n");
+    fs::create_dir_all(&context.paths.binaries).unwrap();
+    fs::rename(program, &name).unwrap();
+    name
 }
 
 /// A task program that does only `keep-log`, as a file without its size limit.

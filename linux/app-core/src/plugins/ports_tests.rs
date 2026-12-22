@@ -92,12 +92,6 @@ fn a_serial_port_is_a_connection_to_qemus_own_socket() {
     let qemu = act_as_qemu(&context, &vm, None, &[]);
     assert_eq!(open_serial(&context, &vm, &planned).unwrap_err(), NEXT_START);
     qemu.add_chardev(&planned.chardev());
-    let (elsewhere, place) =
-        (scratch.path("elsewhere.sock"), context.run_folder(None).join(planned.socket_file()));
-    let _theirs = UnixListener::bind(&elsewhere).unwrap();
-    std::os::unix::fs::symlink(&elsewhere, &place).unwrap();
-    assert!(open_serial(&context, &vm, &planned).unwrap_err().contains("refused"), "a link is not the port");
-    std::fs::remove_file(&place).unwrap();
     // This test process is the machine's QEMU, so the socket it listens on is QEMU's.
     let listener = UnixListener::bind(context.run_folder(None).join(planned.socket_file())).unwrap();
     let fd = open_serial(&context, &vm, &planned).unwrap();
@@ -110,4 +104,35 @@ fn a_serial_port_is_a_connection_to_qemus_own_socket() {
 
     let mac = Machine { kind: crate::machine::Kind::Plain, opencore: "/m/opencore.qcow2".into(), ..vm };
     assert!(open_serial(&context, &mac, &planned).unwrap_err().contains("no serial ports"));
+}
+
+/// `guesthouse-vmm` listens on the port's socket itself, and has no monitor that would know of it.
+#[test]
+fn a_serial_port_of_a_native_machine_is_a_connection_to_its_vmms_socket() {
+    use crate::vmm_control::{VMM_CONTROL_SOCKET, stand_in::MockVmmServer};
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    context.make_run_folder(None).unwrap();
+    let (vm, folder) = (machine(&context), context.run_folder(None));
+    let planned = plan(&[run("echo", &serial("control"), true)]).remove(0);
+    assert_eq!(open_serial(&context, &vm, &planned).unwrap_err(), NO_ANSWER, "no VMM");
+    let _vmm = MockVmmServer::start(folder.join(VMM_CONTROL_SOCKET));
+    let process = context.processes.join(std::process::id().to_string());
+    std::fs::create_dir_all(&process).unwrap();
+    std::fs::write(process.join("cmdline"), format!("guesthouse-vmm\0--disk\0{}\0", vm.disk)).unwrap();
+    assert_eq!(open_serial(&context, &vm, &planned).unwrap_err(), NEXT_START);
+
+    let elsewhere = scratch.path("elsewhere.sock");
+    let _theirs = UnixListener::bind(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, folder.join(planned.socket_file())).unwrap();
+    assert_eq!(open_serial(&context, &vm, &planned).unwrap_err(), NEXT_START, "a link is not the port");
+    std::fs::remove_file(folder.join(planned.socket_file())).unwrap();
+
+    let listener = UnixListener::bind(folder.join(planned.socket_file())).unwrap();
+    let mut plugin = UnixStream::from(open_serial(&context, &vm, &planned).unwrap());
+    plugin.write_all(b"ping").unwrap();
+    drop(plugin);
+    let mut heard = String::new();
+    listener.accept().unwrap().0.read_to_string(&mut heard).unwrap();
+    assert_eq!(heard, "ping");
 }

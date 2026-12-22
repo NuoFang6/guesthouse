@@ -13,6 +13,7 @@ mod desktop;
 mod diagnose;
 mod display;
 mod driver_store;
+mod force;
 mod gpu_check;
 mod guest_files;
 mod guest_tools;
@@ -46,6 +47,33 @@ mod virtio_disk;
 mod virtio_net;
 mod window_speed;
 
+use crate::auto_snapshot::{self, AutoStart};
+use crate::backend_switch;
+use crate::context::Context;
+use crate::disk_image::format::DiskFormat;
+use crate::disk_image::{NOT_LARGER, backing::check_before_use, disk_size_gib, lengthen};
+use crate::failure::{Failure, Result};
+use crate::gpu_identity::{PciIdentity, read_state};
+use crate::gpu_maker::GpuMaker;
+use crate::guest_memory::is_no_room;
+use crate::host::{GIB, cpu_list, fits_now, ram_limit_for, smaller_start};
+use crate::kept_logs;
+use crate::library::MAX_DISK_GIB;
+use crate::log::{clock_text, write_log};
+use crate::machine::{Kind, Machine, load};
+use crate::network_settings::other_machines;
+use crate::pin_cores::preferred_cpus;
+use crate::processes::qemu_pid;
+use crate::screen_gpu::setup_card;
+use crate::settings::max_vram_gib_for;
+use crate::snapshots::{delete_snapshot, finish_cut_short, go_back, take_snapshot};
+use crate::start_checks::{card_mates, start_problems, video_cap};
+use crate::tasks::{TaskRecord, wait_for_launch, write_task};
+use crate::text::shell_quote;
+use crate::vm_args::{Boot, VmPlan};
+use crate::vm_control::vm_in_slot;
+use crate::vm_host::{Stopped, VmHost};
+use crate::vmm_backend::VmmBackend;
 use amd_files::{bring_amd_driver_up_to_date, complete_host_driver};
 use amd_media_foundation::register_amd_media_transforms;
 use amd_package::register_amd_package;
@@ -71,67 +99,51 @@ use intel_files::complete_intel_driver;
 pub(crate) use nvme_move::{pending as nvme_pending, state_files as nvme_state_files};
 use plugin_firewall::apply_plugin_firewall;
 use remote_access::apply_remote_access;
+use rustix::fs::{FlockOperation, flock};
+use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+use std::fs::File;
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::Duration;
 pub(crate) use virtio_disk::{
+    allow_virtio, backend_changes, is_leaving as virtio_disk_is_leaving, leave_virtio,
     pending as virtio_disk_pending, scratch_disk as virtio_scratch_disk,
     state_files as virtio_disk_state_files, try_after_going_back as try_virtio_disk_after_going_back,
 };
 pub(crate) use virtio_net::state_files as virtio_net_state_files;
 use window_speed::apply_window_speed;
 
-use crate::auto_snapshot::{self, AutoStart};
-use crate::context::Context;
-use crate::disk_image::disk_size_gib;
-use crate::failure::{Failure, Result};
-use crate::gpu_identity::{PciIdentity, read_state};
-use crate::gpu_maker::GpuMaker;
-use crate::guest_memory::is_no_room;
-use crate::host::{GIB, cpu_list, fits_now, ram_limit_for, smaller_start};
-use crate::kept_logs;
-use crate::library::MAX_DISK_GIB;
-use crate::log::{clock_text, write_log};
-use crate::machine::{Kind, Machine, load};
-use crate::network_settings::other_machines;
-use crate::pin_cores::preferred_cpus;
-use crate::processes::qemu_pid;
-use crate::screen_gpu::setup_card;
-use crate::settings::max_vram_gib_for;
-use crate::snapshots::{delete_snapshot, go_back, take_snapshot};
-use crate::start_checks::{card_mates, start_problems, video_cap};
-use crate::tasks::{TaskRecord, wait_for_launch, write_task};
-use crate::text::shell_quote;
-use crate::vm_args::{Boot, VmPlan};
-use crate::vm_control::{QmpControl, VmmControl};
-use crate::vm_host::{Stopped, VmHost};
-use rustix::fs::{FlockOperation, flock};
-use rustix::process::{Pid, Signal, kill_process, kill_process_group};
-use std::fs::File;
-use std::io::Write;
-use std::path::PathBuf;
-use std::process::Command;
-use std::time::Duration;
-
 const MEMORY_WAIT: Duration = Duration::from_secs(20);
 const LOCK_FILE: &str = "guesthouse.lock";
 const STOP_WAIT_SECONDS: u64 = 100;
+
 /// A guest that failed to start gets less time than one being shut down by choice.
 const FAILED_START_STOP_SECONDS: u64 = 30;
+
 const SIGTERM_WAIT_SECONDS: u64 = 20;
 const SIGKILL_WAIT_SECONDS: u64 = 10;
 const FORCE_POLL: Duration = Duration::from_millis(200);
 pub(crate) const KEY_POLL: Duration = Duration::from_millis(500);
+
 /// Runs a machine's recipe again, as its settings ask.
 pub const RECIPE_TASK: &str = "recipe";
+
 /// Makes a lean machine lean again, as its settings ask.
 pub const LEAN_TASK: &str = "lean";
+
 /// Has Defender scan the folders a machine left out, as its settings ask.
 pub const SCAN_ALL_TASK: &str = "scan_all";
+
 /// Holds a running machine: see [`crate::pause`].
 pub const PAUSE_TASK: &str = "pause";
+
 /// Lets a paused machine go on.
 pub const CONTINUE_TASK: &str = "continue";
+
 /// Said with [`CONTINUE_TASK`] when it is not the user who continues the machine, or not to use it as a
 /// whole: what the machine was started for stays noted (`app_windows::rest`).
 pub const KEEP_WORD: &str = "keep";
+
 /// What a task can still do to a machine paused on purpose: pause and continue it, and shut it down,
 /// which continues it first, restart it the same way, or cut its power.
 const WHILE_PAUSED: [&str; 6] = [PAUSE_TASK, CONTINUE_TASK, "stop", "restart", "force", "clean_up"];
@@ -230,6 +242,7 @@ impl<'a> Task<'a> {
 }
 
 pub use android::card_of as android_card_of;
+use force::{clean_up, force, force_restart};
 pub use macos::start_refusal as macos_start_refusal;
 
 /// The plan for this machine, in this task's slot, as things stand on the PC now.
@@ -307,7 +320,7 @@ pub fn start(task: &mut Task) -> Result<()> {
         return task.host.start(&plan, &machine);
     }
     auto_snapshot::before_start(task);
-    boot(task)?;
+    boot(task).map_err(|failure| auto_snapshot::failed_with_no_way_back(task, failure))?;
     auto_snapshot::start_succeeded(task);
     crate::started_on::note(task);
     if !task.auto.note.is_empty() {
@@ -385,12 +398,14 @@ fn start_gpu_vm(task: &mut Task) -> Result<PciIdentity> {
         virtio_disk::passed(task);
         return started;
     };
+    if crate::stopped::was_not_saved(task.context) {
+        return started;
+    }
     let back = if virtio_disk::on_trial(task.context, &task.machine) {
         virtio_disk::give_up(task, &failure.0)?;
         virtio_disk::BACK_ON_NVME
     } else if nvme_move::on_trial(task.context, &task.machine) {
-        nvme_move::give_up(task, &failure.0)?;
-        nvme_move::BACK_ON_SATA
+        nvme_move::give_up(task, &failure.0)?
     } else {
         return started;
     };
@@ -701,68 +716,15 @@ fn stop(task: &mut Task) -> Result<()> {
 /// Graceful restart: shuts the guest down via ACPI/guest agent, then starts it again (#1003).
 fn restart(task: &mut Task) -> Result<()> {
     stop(task)?;
+    // The VM can have been off before.
+    finish_all_cut_short(task)?;
     start(task).map(|()| recipe::after_start(task))
-}
-
-/// Immediate hard reset via QMP `system_reset`, without waiting on guest ACPI (#1003).
-fn force_restart(task: &mut Task) -> Result<()> {
-    #[cfg(feature = "live-ram-preview")]
-    if live_ram::started(task).is_some() {
-        return Err(Failure::new("Shut this VM down and start it again so its memory can be checked."));
-    }
-    task.step("Force restarting the VM");
-    let _ = write_log(task.context, "force_restart: sending QMP system_reset");
-    let reset = QmpControl::new(task.context, None).reset();
-    if reset.is_err_and(|error| error.kind() == std::io::ErrorKind::NotConnected) {
-        return Err(Failure::new("Could not reach QEMU to force restart the machine."));
-    }
-    Ok(())
-}
-
-fn signal(pid: u32, sent: Signal) {
-    if let Some(pid) = Pid::from_raw(pid as i32) {
-        let _ = kill_process(pid, sent);
-    }
-}
-
-/// Takes over from another task, if given one. For the guest this is a power cut.
-fn force(task: &mut Task, other: Option<&str>) -> Result<()> {
-    if let Some(pid) = other.and_then(|text| text.parse().ok()).and_then(Pid::from_raw) {
-        let _ = kill_process_group(pid, Signal::TERM);
-    }
-    task.step("Turning off the VM");
-    // SIGTERM lets QEMU write out its disk cache, and then nothing is left to stop.
-    for (sent, seconds) in [(Signal::TERM, SIGTERM_WAIT_SECONDS), (Signal::KILL, SIGKILL_WAIT_SECONDS)] {
-        let Some(pid) = task.pid() else { break };
-        signal(pid, sent);
-        let end = task.now() + Duration::from_secs(seconds);
-        while task.pid().is_some() && task.now() < end {
-            task.sleep(FORCE_POLL);
-        }
-    }
-    if task.pid().is_some() {
-        return Err(Failure::new("QEMU will not stop, even when killed."));
-    }
-    crate::remote_view::end(task.context, None);
-    crate::remote_view::sweep_clocks(task.context, &task.machine);
-    crate::plugins::end(task.context, None);
-    if task.machine.has_gpu() { task.host.release() } else { Ok(()) }
-}
-
-fn clean_up(task: &mut Task) -> Result<()> {
-    task.step("Cleaning up after the VM");
-    if task.pid().is_none() {
-        crate::remote_view::end(task.context, None);
-        crate::remote_view::sweep_clocks(task.context, &task.machine);
-        crate::plugins::end(task.context, None);
-    }
-    task.host.release()
 }
 
 /// For a guest left paused.
 fn resume(task: &mut Task) -> Result<()> {
     task.step("Resuming the VM");
-    let vm = QmpControl::new(task.context, None);
+    let vm = vm_in_slot(task.context, None);
     let _ = vm.cont();
     task.error = if matches!(vm.is_running(), Ok(Some(true))) {
         "The VM had been left paused. It is running again."
@@ -779,10 +741,14 @@ pub fn grow(task: &mut Task, gib: u32) -> Result<()> {
             "Android sizes its data when it formats it, so an Android machine's disk can't grow.",
         ));
     }
+    crate::native_limits::check_growing(&task.machine, &task.machine.disk)?;
     if task.pid().is_some() {
         return Err(Failure::new("The disk can only grow while the VM is off."));
     }
-    let size = disk_size_gib(&task.machine.disk)?;
+    if DiskFormat::of_main(&task.machine) == DiskFormat::Qcow2 {
+        check_before_use(&task.machine.disk, &task.machine.backing_files, NOT_LARGER)?;
+    }
+    let size = disk_size_gib(&task.machine.disk, DiskFormat::of_main(&task.machine))?;
     if f64::from(gib) <= size {
         return Err(Failure(format!("The disk is already {size} GiB, and it can only grow.")));
     }
@@ -790,14 +756,17 @@ pub fn grow(task: &mut Task, gib: u32) -> Result<()> {
         return Err(Failure(format!("The largest disk here is {MAX_DISK_GIB} GiB.")));
     }
     task.step(&format!("Growing the disk to {gib} GiB"));
-    let result = Command::new("qemu-img")
-        .args(["resize", "-f", "qcow2", &task.machine.disk, &format!("{gib}G")])
-        .output()?;
-    if !result.status.success() {
-        let said = String::from_utf8_lossy(&result.stderr);
-        return Err(Failure(format!("The disk did not grow: {}", said.trim())));
+    lengthen(&task.machine, &task.machine.disk, gib)
+        .map_err(|failure| Failure(format!("The disk did not grow: {}", failure.0)))
+}
+
+/// What earlier tasks were cut short at, before this one does anything to the machine.
+fn finish_all_cut_short(task: &mut Task) -> Result<()> {
+    finish_cut_short(task)?;
+    if let Some(note) = crate::old_disk::finish_cut_short(task.context, &mut task.machine)? {
+        task.error = note;
     }
-    Ok(())
+    crate::own_files::remove_unfinished(task.context, &task.machine)
 }
 
 fn run_action(task: &mut Task, arguments: &[String]) -> Result<()> {
@@ -816,6 +785,9 @@ fn run_action(task: &mut Task, arguments: &[String]) -> Result<()> {
         // Its QEMU has gone since, by a power cut or by itself, and the pause with it. Left there, the
         // note would refuse every start.
         crate::pause::remove_note(task.context)?;
+    }
+    if !WHILE_PAUSED.contains(&task.action.as_str()) {
+        finish_all_cut_short(task)?;
     }
     match task.action.as_str() {
         PAUSE_TASK => pause::pause(task),
@@ -865,6 +837,12 @@ fn run_action(task: &mut Task, arguments: &[String]) -> Result<()> {
         "go_back" => go_back(task, text),
         "delete_snapshot" => delete_snapshot(task, text),
         crate::export::EXPORT_TASK => crate::export::export(task, text),
+        backend_switch::SWITCH_TASK => {
+            let to = VmmBackend::parse(text).ok_or_else(|| Failure::new("That is no backend."))?;
+            backend_switch::switch(task, to)
+        }
+        backend_switch::PUT_BACK_TASK => backend_switch::put_back(task, text),
+        backend_switch::FORGET_TASK => backend_switch::forget_old(task, arguments),
         crate::duplicate::DUPLICATE_TASK => {
             let said = |word: &str| arguments.iter().skip(1).any(|given| given == word);
             let throwaway = said(crate::duplicate::THROWAWAY_WORD);
@@ -974,6 +952,8 @@ fn keep_ended_run(context: &Context, action: &str) {
 mod automatic_ram_tests;
 #[cfg(test)]
 mod control_pins;
+#[cfg(test)]
+mod not_saved_tests;
 #[cfg(test)]
 mod nvapi_wrapper_tests;
 #[cfg(test)]

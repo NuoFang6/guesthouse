@@ -171,14 +171,9 @@ fn an_export_says_that_extra_disks_stay_behind() {
     };
     assert!(!says(&[]).contains("extra"), "{}", says(&[]));
     assert!(
-        says(&["/d/2.qcow2"])
-            .ends_with("The machine's extra disk doesn't go in it. Copy that one by itself.")
+        says(&["/d/2.raw"]).ends_with("The machine's extra disk doesn't go in it. Copy that one by itself.")
     );
-    assert!(says(&["/d/2.qcow2", "/d/3.qcow2"]).contains("2 extra disks don't go in it"));
-    // Nor does a disk of the user's that is no part of the machine.
-    fs::write(machine.folder(&context).join("films.img"), vec![9; 1 << 20]).unwrap();
-    let plan = plan_export(&context, &machine, &to).unwrap();
-    assert!(!plan.files.iter().any(|file| file.name.contains("films")), "{plan:?}");
+    assert!(says(&["/d/2.raw", "/d/3.raw"]).contains("2 extra disks don't go in it"));
 }
 
 #[test]

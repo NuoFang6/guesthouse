@@ -1,10 +1,10 @@
 //! A connection to a socket in a slot's run folder, whose listener is told what to do with a VM, is handed
 //! open devices, and hears what the user types and copies.
 //!
-//! The run folder is QEMU's to write in, so a name there could come to lead to another slot's socket. The
-//! socket itself is opened first, following no link in its place, and then connected to. Its listener has to
-//! run as this user, as whom the app starts all of them. A file in there that the app reads or writes is
-//! opened with the same care.
+//! The run folder is QEMU's, or `guesthouse-vmm`'s, to write in, so a guest that has taken it over could
+//! make a name there a link to another slot's socket. The socket itself is opened first, following no
+//! link in its place, and then connected to. Its listener has to run as this user, whom the app starts
+//! both of them as. A file in there that the app reads or writes is opened with the same care.
 
 use rustix::fs::{FileType, Mode, OFlags, fstat, open};
 use rustix::net::{
@@ -14,6 +14,7 @@ use rustix::process::{Uid, geteuid};
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
@@ -67,6 +68,20 @@ pub fn open_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// Whether some process of this user's listens on this socket, however busy it is. A file left by one
+/// that has gone has nobody.
+pub(crate) fn listens(socket: &Path) -> bool {
+    match connect(socket, Full::Refuse) {
+        Ok(_) => true,
+        Err(error) => error.kind() == ErrorKind::WouldBlock,
+    }
+}
+
+/// Whether there is a socket at this name, with a listener or not. A link to one is none.
+pub(crate) fn is_there(socket: &Path) -> bool {
+    socket.symlink_metadata().is_ok_and(|found| found.file_type().is_socket())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,8 +99,10 @@ mod tests {
         for full in [Full::Wait, Full::Refuse] {
             assert_eq!(connect(&link, full).unwrap_err().kind(), ErrorKind::ConnectionRefused);
         }
+        assert!(!listens(&link) && !is_there(&link));
         assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock, "it heard nothing");
 
+        assert!(listens(&theirs) && is_there(&theirs));
         assert_eq!(connect(&theirs, Full::Wait).unwrap().1, std::process::id());
     }
 
@@ -127,9 +144,7 @@ mod tests {
         let near = scratch.path("near");
         symlink(&far, &near).unwrap();
         let _listener = UnixListener::bind(near.join("qmp.sock")).unwrap();
-        for folder in [&near, &far] {
-            assert!(connect(&folder.join("qmp.sock"), Full::Refuse).is_ok());
-        }
+        assert!(listens(&near.join("qmp.sock")) && listens(&far.join("qmp.sock")));
     }
 
     #[test]
