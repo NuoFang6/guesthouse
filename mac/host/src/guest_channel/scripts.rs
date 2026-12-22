@@ -474,10 +474,16 @@ function Active-DesktopDir {
             $out = @()
             foreach ($p in @('C:\Windows\Temp\guesthouse-driver.log', 'C:\ProgramData\Guesthouse\agent.log')) {
                 if (Test-Path $p) {
-                    $txt = (Get-Content -Raw -ErrorAction SilentlyContinue $p)
+                    # Get-Content's strings carry properties, which ConvertTo-Json writes out as an object.
+                    # A log that is still being written to is read all the same.
+                    $reader = $null
+                    $txt = try {
+                        $reader = New-Object IO.StreamReader ([IO.File]::Open($p, 'Open', 'Read', 'ReadWrite'))
+                        $reader.ReadToEnd()
+                    } catch { '' } finally { if ($reader) { $reader.Dispose() } }
                     if ($txt) {
                         if ($txt.Length -gt 65536) { $txt = $txt.Substring($txt.Length - 65536) }
-                        $out += @{ name = (Split-Path $p -Leaf); text = $txt }
+                        $out += @{ name = [string](Split-Path $p -Leaf); text = [string]$txt }
                     }
                 }
             }
@@ -724,6 +730,14 @@ mod tests {
         assert!(check < lean.find("Set-Content -Path $dataFile").unwrap());
         assert!(check < lean.find("Set-Content -Path $ps").unwrap());
         assert!(check < lean.find("& powershell").unwrap());
+    }
+
+    #[test]
+    fn windows_logs_are_plain_strings_and_read_while_they_are_written() {
+        let logs = WIN_AGENT_SCRIPT.split("'logs' {").nth(1).unwrap().split("'report' {").next().unwrap();
+        assert!(logs.contains("[IO.File]::Open($p, 'Open', 'Read', 'ReadWrite')"));
+        assert!(logs.contains("text = [string]$txt"));
+        assert!(!logs.contains("Get-Content -Raw"));
     }
 
     #[test]
