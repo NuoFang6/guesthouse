@@ -31,7 +31,7 @@ gpui_platform = { version = "0.3.0", default-features = false, features = ["font
 guesthouse-ui.workspace = true
 # What the installer asks of Windows: elevation, processes, the service manager, the registry, the shell
 # (shortcuts, the UAC prompt) and Temp.
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",

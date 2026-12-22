@@ -40,7 +40,7 @@ guesthouse-hcs.workspace = true
 guesthouse-frames-core.workspace = true
 # Starting a machine's viewer in the user's session: an S4U logon with the VM group, cut down, and
 # the process started with its sockets on its input (src/windows/session.rs).
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authentication_Identity",
