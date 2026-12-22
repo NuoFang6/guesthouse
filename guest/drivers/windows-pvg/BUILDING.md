@@ -167,7 +167,6 @@ Mac apps from before the setup program fetch the driver as loose files. With the
 On a Windows guest with the driver installed, run in a command prompt
 
 ```bat
-set RUXNUMD_PIPELINE12=121
 d3d12conservative.exe
 d3d12conservative-x64.exe
 d3d12conservative.exe warp

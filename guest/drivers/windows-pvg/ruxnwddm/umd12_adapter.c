@@ -20,10 +20,10 @@
 // heaps, where airconv does not order the accesses yet.
 //
 // DEFAULT_LEVEL is the one place that decides what a program sees without a
-// switch: with D3D12DDI_3DPIPELINELEVEL_12_1 here, 12_1 and conservative
-// rasterization are offered wherever the Mac has mesh stages. A program's
-// environment overrides it: RUXNUMD_PIPELINE12=120 or 121.
-#define DEFAULT_LEVEL		D3D12DDI_3DPIPELINELEVEL_12_0
+// switch: 12_1 and conservative rasterization wherever the Mac has mesh
+// stages, else 12_0. A program's environment overrides it:
+// RUXNUMD_PIPELINE12=120 or 121.
+#define DEFAULT_LEVEL		D3D12DDI_3DPIPELINELEVEL_12_1
 #define SIMD_WIDTH		32	// Host GPU SIMD group
 
 // Shader models, lowest first: DXBC up to 5.1, DXIL through airconv's DXIL

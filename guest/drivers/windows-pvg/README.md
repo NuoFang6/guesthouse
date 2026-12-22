@@ -23,7 +23,7 @@ It's early. It's test signed, so the guest runs with test signing on, and it has
 - Unordered access views other than a raw buffer, typed and structured buffers, and indirect dispatch are offered but thin. Pixel shaders can use them too, also rasterizer-ordered ones.
 - Target-independent rasterization, which feature level 11.1 asks for, is drawn at the colour target's own sample count. The driver says that the GPU is tile-based, as Apple's are, and what Direct2D draws has the same edges as at 11.0.
 - B4G4R4A4 textures, which 11.1 also asks for, aren't offered. `CheckFormatSupport` says so.
-- Direct3D 12 stops at feature level 12_0. See [Feature levels](#feature-levels).
+- Direct3D 12 stops at feature level 12_1. See [Feature levels](#feature-levels).
 - Multisampling is 4x only. 2x, 8x and 16x aren't offered.
 - The driver offers no video decoder, so video is decoded on the CPU.
 - A process can hold about 1 GiB of GPU memory and 16,384 objects. A program that wants more gets out-of-memory.
@@ -102,11 +102,11 @@ Direct3D 11 programs get 11.1. The desktop compositor stays at 11.0.
 `RUXNUMD_PIPELINE=110` in a program's environment takes it back to 11.0, and
 `101` to 10.1.
 
-Direct3D 12 programs get 12_0. Some programs, GravityMark among them, ask
-for 12_1 alone. `RUXNUMD_PIPELINE12=121` in a program's environment offers
-12_1 and conservative rasterization tier 1, `120` neither. `DEFAULT_LEVEL`
-in `ruxnwddm/umd12_adapter.c` is what a program gets without the switch.
-Direct3D 12's rasterizer-ordered views aren't ordered yet, at either level.
+Direct3D 12 programs get 12_1 with conservative rasterization tier 1 when the
+Mac app has mesh stages (Kosmodrom 1.10), and 12_0 on an older one.
+`RUXNUMD_PIPELINE12=120` in a program's environment takes it back to 12_0
+without conservative rasterization. `DEFAULT_LEVEL` in
+`ruxnwddm/umd12_adapter.c` is what a program gets without the switch.
 
 ## Conservative rasterization
 
