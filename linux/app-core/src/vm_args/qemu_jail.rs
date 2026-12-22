@@ -277,7 +277,9 @@ impl VmPlan {
         self.grant_macos(&mut plan);
         self.grant_android(&mut plan);
         if let Some(folder) = self.shared_folder() {
-            plan.grant(Grant::Run, &self.share_program).grant(Grant::Own, folder);
+            // QEMU itself opens nothing in there, only the server it starts, which is in this jail too.
+            let access = if self.share_read_only { Grant::Read } else { Grant::Own };
+            plan.grant(Grant::Run, &self.share_program).grant(access, folder);
         }
         if let Some(socket) = &jail.sound_socket {
             plan.grant(Grant::Socket, socket);
