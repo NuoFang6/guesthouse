@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Wave 1 (M2) host-independent smoke tests and micro-benchmarks for `guesthouse-vmm`.
+//! Host-independent smoke tests and micro-benchmarks for `guesthouse-vmm`.
 //!
 //! All tests run deterministically without `/dev/kvm`, guest firmware, or kernel images.
 
