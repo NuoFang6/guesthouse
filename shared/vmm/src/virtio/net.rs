@@ -13,29 +13,53 @@
 //! - Shared `kosm_bus_host::net::egress::EgressPolicy` blocks loopback, unspecified,
 //!   link-local, multicast/broadcast, IPv6 transition prefixes, and host interface IPs
 //!   when `host_loopback = false`.
+//!
+//! A Linux host has none of this in its VMM: its card is [`HelperNetCard`], whose network is the net
+//! helper's.
 
+#[cfg(target_os = "linux")]
+mod helper_card;
+#[cfg(target_os = "macos")]
 mod ipv6;
+#[cfg(target_os = "macos")]
 mod proxy;
+#[cfg(target_os = "macos")]
 mod stack;
+#[cfg(target_os = "macos")]
 mod sys;
 
-use std::io;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
+#[cfg(target_os = "linux")]
+pub use helper_card::HelperNetCard;
+#[cfg(target_os = "macos")]
+use std::{
+    io,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
+};
 
+#[cfg(target_os = "macos")]
 use kosm_bus_host::net::{NetHelperFrameBridge, egress};
+#[cfg(target_os = "macos")]
 pub use kosm_bus_host::{NetGuestFwd, NetHostFwd};
+#[cfg(target_os = "macos")]
 use smoltcp::wire::{EthernetAddress, Ipv4Address, Ipv6Address};
+#[cfg(target_os = "macos")]
 pub use stack::NetStack;
+#[cfg(target_os = "macos")]
 use sys::{KqueueFd, TAG_WAKE, WakePipe, make_tag};
 
-use crate::mem::GuestMemory;
-use crate::virtio::VIRTIO_COMMON_FEATURES;
-use crate::virtio::pci::{VirtioActivateContext, VirtioDevice, VirtioInterrupt};
-use crate::virtio::queue::{Descriptor, Virtqueue};
+#[cfg(target_os = "macos")]
+use crate::virtio::{
+    VIRTIO_COMMON_FEATURES,
+    pci::{VirtioActivateContext, VirtioDevice, VirtioInterrupt},
+    queue::Virtqueue,
+};
+use crate::{mem::GuestMemory, virtio::queue::Descriptor};
 
 const VIRTIO_ID_NET: u16 = 1;
 const PCI_CLASS_NET_ETHERNET: u32 = 0x02_00_00;
@@ -50,22 +74,34 @@ const VIRTIO_NET_S_LINK_UP: u16 = 1;
 pub const VIRTIO_NET_HDR_LEN: usize = 12;
 /// Hard upper bound on a single guest TX descriptor chain (64 KiB + virtio-net header).
 pub const MAX_FRAME_LEN: usize = 65_536 + VIRTIO_NET_HDR_LEN;
+#[cfg(target_os = "macos")]
 const NET_QUEUE_SIZE: u16 = 256;
+#[cfg(target_os = "macos")]
 const TX_BATCH_LIMIT: usize = 64;
+#[cfg(target_os = "macos")]
 const RX_BATCH_LIMIT: usize = 64;
 
 /// Default virtual IPv4 LAN addresses matching QEMU user-mode networking.
+#[cfg(target_os = "macos")]
 pub const GUEST_IP: Ipv4Address = Ipv4Address::new(10, 0, 2, 15);
+#[cfg(target_os = "macos")]
 pub const GATEWAY_IP: Ipv4Address = Ipv4Address::new(10, 0, 2, 2);
+#[cfg(target_os = "macos")]
 pub const DNS_IP: Ipv4Address = Ipv4Address::new(10, 0, 2, 3);
+#[cfg(target_os = "macos")]
 pub const SUBNET_MASK: Ipv4Address = Ipv4Address::new(255, 255, 255, 0);
+#[cfg(target_os = "macos")]
 pub const GATEWAY_MAC: EthernetAddress = EthernetAddress([0x52, 0x55, 0x0a, 0x00, 0x02, 0x02]);
 pub const DEFAULT_GUEST_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 
 /// Virtual IPv6 link-local & SLAAC ULA subnet (`fd00:10:0:2::/64`), unified with Kosm-Net.
+#[cfg(target_os = "macos")]
 pub const GATEWAY_IPV6_LL: Ipv6Address = Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
+#[cfg(target_os = "macos")]
 pub const GUEST_IPV6_PREFIX: Ipv6Address = egress::GUEST_IPV6_ULA_PREFIX;
+#[cfg(target_os = "macos")]
 pub const GATEWAY_IPV6: Ipv6Address = egress::GUEST_GW_IPV6_ULA;
+#[cfg(target_os = "macos")]
 pub const DNS_IPV6: Ipv6Address = egress::GUEST_DNS_IPV6_ULA;
 
 /// Inbound port forward rule (`127.0.0.1:<host_port> -> 10.0.2.15:<guest_port>`).
@@ -98,6 +134,7 @@ impl HostFwd {
 /// to attach Unix `guestfwd` rules and UDP `hostfwd` rules while preserving struct-literal
 /// compatibility for existing callers.
 #[derive(Clone, Debug)]
+#[cfg(target_os = "macos")]
 pub struct VirtioNetConfig {
     pub mac: [u8; 6],
     pub mtu: u16,
@@ -105,12 +142,14 @@ pub struct VirtioNetConfig {
     pub hostfwds: Vec<HostFwd>,
 }
 
+#[cfg(target_os = "macos")]
 impl Default for VirtioNetConfig {
     fn default() -> Self {
         Self { mac: DEFAULT_GUEST_MAC, mtu: 1500, host_loopback: false, hostfwds: Vec::new() }
     }
 }
 
+#[cfg(target_os = "macos")]
 impl VirtioNetConfig {
     /// Attach TCP -> host Unix domain socket `guestfwd` rules (e.g. `10.0.2.4:80 -> share.sock`).
     pub fn with_guest_fwds(self, guest_fwds: Vec<NetGuestFwd>) -> VirtioNetSpec {
@@ -142,6 +181,7 @@ impl VirtioNetConfig {
 /// Full configuration for [`VirtioNetDevice`] and [`NetStack`], including UDP `hostfwd`,
 /// TCP -> Unix `guestfwd` rules, and optional out-of-process `net-helper` remote bridge mode.
 #[derive(Clone, Debug)]
+#[cfg(target_os = "macos")]
 pub struct VirtioNetSpec {
     pub mac: [u8; 6],
     pub mtu: u16,
@@ -153,12 +193,14 @@ pub struct VirtioNetSpec {
     pub run_dir: PathBuf,
 }
 
+#[cfg(target_os = "macos")]
 impl Default for VirtioNetSpec {
     fn default() -> Self {
         Self::from(VirtioNetConfig::default())
     }
 }
 
+#[cfg(target_os = "macos")]
 impl From<VirtioNetConfig> for VirtioNetSpec {
     fn from(cfg: VirtioNetConfig) -> Self {
         Self {
@@ -174,6 +216,7 @@ impl From<VirtioNetConfig> for VirtioNetSpec {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl VirtioNetSpec {
     /// Replace TCP -> Unix domain socket `guestfwd` rules.
     pub fn with_guest_fwds(mut self, guest_fwds: Vec<NetGuestFwd>) -> Self {
@@ -234,6 +277,7 @@ pub fn parse_mac(s: &str) -> Result<[u8; 6], String> {
 /// Returns `true` if `frame` targets a host loopback or unspecified address
 /// (`127.0.0.0/8`, `0.0.0.0/8`, `::`, `::1`, IPv4-mapped loopback, or IPv4-compatible
 /// loopback), delegating to the shared `egress` policy module.
+#[cfg(target_os = "macos")]
 pub fn frame_targets_host_loopback(frame: &[u8]) -> bool {
     egress::is_frame_to_host_loopback(frame)
 }
@@ -277,6 +321,7 @@ pub(crate) fn read_tx_chain(mem: &GuestMemory, descs: &[Descriptor], buf: &mut V
 // Modern VirtIO 1.0 Network Device
 // ---------------------------------------------------------------------------
 
+#[cfg(target_os = "macos")]
 struct NetWorker {
     wake: Arc<WakePipe>,
     stop: Arc<AtomicBool>,
@@ -285,6 +330,7 @@ struct NetWorker {
 
 /// Modern VirtIO 1.0 Network device (`1af4:1041`) supporting either an in-process
 /// `kqueue` + `smoltcp` NAT thread or zero-socket out-of-process `NetHelperFrameBridge` mode.
+#[cfg(target_os = "macos")]
 pub struct VirtioNetDevice {
     cfg: VirtioNetSpec,
     wake: Arc<Mutex<Option<Arc<WakePipe>>>>,
@@ -293,6 +339,7 @@ pub struct VirtioNetDevice {
     needs_reset: AtomicBool,
 }
 
+#[cfg(target_os = "macos")]
 impl VirtioNetDevice {
     pub fn new(cfg: impl Into<VirtioNetSpec>) -> Self {
         let dev = Self {
@@ -383,12 +430,14 @@ impl VirtioNetDevice {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for VirtioNetDevice {
     fn drop(&mut self) {
         self.stop_worker();
     }
 }
 
+#[cfg(target_os = "macos")]
 impl VirtioDevice for VirtioNetDevice {
     fn device_id(&self) -> u16 {
         VIRTIO_ID_NET
@@ -496,6 +545,7 @@ impl VirtioDevice for VirtioNetDevice {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(target_os = "macos")]
 fn net_bridge_worker_main(
     bridge: Arc<NetHelperFrameBridge>,
     mtu: u16,
@@ -592,6 +642,7 @@ fn net_bridge_worker_main(
     }
 }
 
+#[cfg(target_os = "macos")]
 fn net_worker_main(
     cfg: VirtioNetSpec,
     mut rx_q: Virtqueue,
@@ -696,6 +747,7 @@ fn net_worker_main(
     }
 }
 
+#[cfg(target_os = "macos")]
 fn write_rx_chain(mem: &GuestMemory, descs: &[Descriptor], frame: &[u8]) -> u32 {
     let hdr = [0u8; VIRTIO_NET_HDR_LEN];
     let mut hdr_off = 0usize;
@@ -738,9 +790,29 @@ fn write_rx_chain(mem: &GuestMemory, descs: &[Descriptor], frame: &[u8]) -> u32 
     total_written as u32
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests;
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests_helper;
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests_v6;
+
+#[cfg(test)]
+mod parse_tests {
+    use super::*;
+
+    #[test]
+    fn hostfwd_parses_tcp_ports() {
+        assert_eq!(HostFwd::parse("tcp:2222:22").unwrap(), HostFwd { host_port: 2222, guest_port: 22 });
+        assert!(HostFwd::parse("udp:2222:22").is_err());
+        assert!(HostFwd::parse("tcp:65536:22").is_err());
+    }
+
+    #[test]
+    fn mac_must_be_nonzero_unicast() {
+        assert_eq!(parse_mac("52:54:00:12:34:56").unwrap(), DEFAULT_GUEST_MAC);
+        assert!(parse_mac("00:00:00:00:00:00").is_err());
+        assert!(parse_mac("01:00:00:00:00:01").is_err());
+        assert!(parse_mac("52:54:00:12:34").is_err());
+    }
+}

@@ -134,6 +134,10 @@ impl WriteBarrier {
         WriteTicket { seq, barrier: Arc::clone(self) }
     }
 
+    fn is_drained(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).active_seqs.is_empty()
+    }
+
     /// Capture the highest write sequence submitted strictly prior to a FLUSH barrier.
     pub(crate) fn snapshot_seq(&self) -> u64 {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -398,6 +402,11 @@ impl<J: Send + 'static, S: 'static> BoundedIoPool<J, S> {
     pub(crate) fn wake_submitters(&self) {
         let _st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         self.shared.cv_space.notify_all();
+    }
+
+    /// Whether no modifying I/O is on its way to the disk.
+    pub(crate) fn has_written(&self) -> bool {
+        self.shared.barrier.is_drained()
     }
 
     /// Wait for all currently submitted modifying I/Os to finish their host writes (used before

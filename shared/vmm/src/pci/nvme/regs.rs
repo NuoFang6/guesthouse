@@ -4,6 +4,7 @@
 use std::sync::atomic::{Ordering, fence};
 
 use crate::mem::GuestMemory;
+use crate::virtio::blk::BlockBackend;
 
 // ---------------------------------------------------------------------------
 // PCI Identity, BAR Layout, and Capability Offsets
@@ -66,6 +67,13 @@ pub(super) const NVME_MPSMIN: u32 = 0; // 4 KiB
 pub(super) const NVME_MPSMAX: u32 = 4; // 64 KiB
 pub(super) const NVME_MDTS: u8 = 7; // 2^7 * 4 KiB = 512 KiB max recommended transfer
 pub(super) const NVME_SECTOR_SIZE: u64 = 512;
+
+/// Bytes in one LBA of the namespace. Images and whole host drives have 512; a disk made around some of a
+/// drive's partitions has the drive's, as its table was made for that size.
+pub(super) fn lba_bytes(backend: &dyn BlockBackend) -> u64 {
+    let size = u64::from(backend.logical_block_size());
+    if size.is_power_of_two() { size.max(NVME_SECTOR_SIZE) } else { NVME_SECTOR_SIZE }
+}
 pub(super) const NVME_MAX_IO_QUEUES_HARD: u16 = 8;
 pub(super) const NVME_MAX_QUEUES_SLOTS: usize = (NVME_MAX_IO_QUEUES_HARD as usize) + 1;
 pub(super) const NVME_MAX_AERS: usize = 4; // AERL = 3 (0-based)

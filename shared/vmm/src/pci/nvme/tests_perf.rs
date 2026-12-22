@@ -18,7 +18,7 @@ use crate::layout::MSI_INTID_BASE;
 use crate::virtio::blk::BlockBackend;
 use crate::virtio::blk::pool::IO_POOL_THREADS;
 
-fn create_io_q1(h: &mut NvmeTestHarness, entries: u16) {
+pub(super) fn create_io_q1(h: &mut NvmeTestHarness, entries: u16) {
     let qsize = entries - 1;
     let (_, st) = h.submit_admin(
         ADM_CREATE_IO_CQ,
@@ -414,6 +414,17 @@ fn perf_05_nvme_int_coalescing_thr_and_cd_control_msix_while_qd1_is_immediate() 
             .count()
     };
 
+    // The device posts a CQE before it raises its MSI-X, so the last interrupt can trail the reap.
+    let wait_vec1_msis = |irq: &crate::gic::FakeIrqSink, expected: usize| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut seen = count_vec1_msis(irq.take_events());
+        while seen < expected && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            seen += count_vec1_msis(irq.take_events());
+        }
+        seen
+    };
+
     // 1. Configure FID 0x08 with THR=7 (8 CQEs per MSI-X), TIME=0, vector 1 CD=0.
     let (_, st) = h.submit_admin(ADM_SET_FEATURES, 0, 0, 0, u32::from(FID_INTERRUPT_COALESCING), 7, 0, 0);
     assert_eq!(st, NVME_SUCCESS);
@@ -446,7 +457,7 @@ fn perf_05_nvme_int_coalescing_thr_and_cd_control_msix_while_qd1_is_immediate() 
     sq_tail = (sq_tail + 1) % 64;
     h.reg_write(REG_DOORBELL_BASE + 8, 4, u64::from(sq_tail));
     assert_eq!(h.reap_cqe(IO_CQ1_GPA, 1, &mut cq_head, &mut cq_phase, 64), (100, 0, NVME_SUCCESS));
-    assert_eq!(count_vec1_msis(h.irq.take_events()), 1, "QD=1 read must fire MSI-X immediately");
+    assert_eq!(wait_vec1_msis(&h.irq, 1), 1, "QD=1 read must fire MSI-X immediately");
 
     // 3. Set CD=1 on vector 1 -> disables coalescing -> 16 reads produce all 16 MSI-X interrupts!
     let (_, st) =
@@ -463,7 +474,7 @@ fn perf_05_nvme_int_coalescing_thr_and_cd_control_msix_while_qd1_is_immediate() 
         let (_, _, status) = h.reap_cqe(IO_CQ1_GPA, 1, &mut cq_head, &mut cq_phase, 64);
         assert_eq!(status, NVME_SUCCESS);
     }
-    let uncoalesced_irqs = count_vec1_msis(h.irq.take_events());
+    let uncoalesced_irqs = wait_vec1_msis(&h.irq, 16);
     assert_eq!(uncoalesced_irqs, 16, "CD=1 must disable coalescing and deliver one MSI-X per completion");
 
     h.nvme.shutdown();
@@ -539,13 +550,16 @@ fn perf_15_nvme_dsm_coalescing_4k_geometry_and_vwc_feature() {
     h.enable_controller(0);
     h.enable_msix(&[(0, MSI_INTID_BASE), (1, MSI_INTID_BASE + 1)]);
 
-    // 1. Verify Identify Namespace 4 KiB geometry (NSFEAT OPTPERF, DLFEAT=0x09, NPWG/NPWA/NPDG/NPDA/NOWS=7).
+    // 1. Verify Identify Namespace 4 KiB geometry (NSFEAT OPTPERF, DLFEAT=0x08, NPWG/NPWA/NPDG/NPDA/NOWS=7).
     let (_, st) = h.submit_admin(ADM_IDENTIFY, 1, IDENT_BUF_GPA, 0, u32::from(CNS_IDENTIFY_NS), 0, 0, 0);
     assert_eq!(st, NVME_SUCCESS);
     let mut id_ns = [0u8; 4096];
     h.mem.read_bytes(IDENT_BUF_GPA, &mut id_ns).unwrap();
     assert_eq!(id_ns[24] & (1 << 4), 1 << 4, "NSFEAT OPTPERF bit must be set");
-    assert_eq!(id_ns[33], 0x09, "DLFEAT must advertise deallocated-read-zeros (bit 0) + DEAC (bit 3)");
+    assert_eq!(
+        id_ns[33], 0x08,
+        "DLFEAT must advertise Write Zeroes DEAC (bit 3) without deterministic-zero DSM"
+    );
     for off in [64usize, 66, 68, 70, 72] {
         assert_eq!(
             u16::from_le_bytes(id_ns[off..off + 2].try_into().unwrap()),

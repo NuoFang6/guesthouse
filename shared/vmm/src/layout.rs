@@ -69,8 +69,8 @@ impl IpaLayout {
     }
 }
 
-/// Apple Silicon host and default Stage-2 granule size (16 KiB).
-pub const HOST_PAGE_SIZE: usize = 16 * 1024;
+/// Runtime host virtual memory page size (`sysconf(_SC_PAGESIZE)`: 4 KiB, 16 KiB, or 64 KiB).
+pub use crate::os::host_page_size;
 /// Minimum ARM64 architectural Stage-1 page size (4 KiB).
 pub const ARCH_MIN_PAGE_SIZE: usize = 4 * 1024;
 
@@ -110,6 +110,12 @@ pub const GICM_SIZE: u64 = 0x0001_0000;
 pub const GICM_SET_SPI_NSR_OFFSET: u64 = 0x0040;
 /// Guest physical address of the MSI doorbell register (`GICM_BASE + 0x40`).
 pub const GICM_DOORBELL_IPA: u64 = GICM_BASE + GICM_SET_SPI_NSR_OFFSET;
+
+/// GICv3 Interrupt Translation Service (`GIC_ITS`) base IPA (128 KiB: control + translater frames,
+/// matching QEMU `virt` `VIRT_GIC_ITS` for Linux KVM ARM64 MSI/MSI-X via `irqfd`).
+pub const GIC_ITS_BASE: u64 = 0x0808_0000;
+/// GICv3 ITS region size (128 KiB, 64 KiB aligned).
+pub const GIC_ITS_SIZE: u64 = 0x0002_0000;
 
 /// GICv3 Redistributors (`GICR`) base IPA (32 MiB, matching `hv_gic_get_redistributor_region_size()`).
 pub const GICR_BASE: u64 = 0x0A00_0000;
@@ -244,11 +250,12 @@ mod tests {
     #[test]
     fn ipa_map_is_strictly_ordered_non_overlapping_and_within_40bit_limit() {
         let sample_ram_size: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
-        let regions: [(&str, u64, u64); 15] = [
+        let regions: [(&str, u64, u64); 16] = [
             ("pflash0", PFLASH0_BASE, PFLASH0_SIZE),
             ("pflash1", PFLASH1_BASE, PFLASH1_SIZE),
             ("gicd", GICD_BASE, GICD_SIZE),
             ("gicm", GICM_BASE, GICM_SIZE),
+            ("gic_its", GIC_ITS_BASE, GIC_ITS_SIZE),
             ("pl011", PL011_BASE, PL011_SIZE),
             ("pl031", PL031_BASE, PL031_SIZE),
             ("fw_cfg", FW_CFG_BASE, FW_CFG_SIZE),
@@ -274,6 +281,8 @@ mod tests {
         // GIC alignment invariants (64 KiB minimum).
         assert_eq!(GICD_BASE % 0x10000, 0);
         assert_eq!(GICM_BASE % 0x10000, 0);
+        assert_eq!(GIC_ITS_BASE % 0x10000, 0);
+        assert_eq!(GIC_ITS_SIZE, 0x0002_0000);
         assert_eq!(GICR_BASE % 0x10000, 0);
         assert_eq!(GICR_SIZE, 0x0200_0000);
         assert_eq!(GICM_DOORBELL_IPA, 0x0802_0040);

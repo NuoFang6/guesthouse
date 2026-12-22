@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use super::proto::{TPM_RC_COMMAND_SIZE, TPM_RC_FAILURE, TPM2_HEADER_SIZE, tpm2_simple_response};
 use super::{TPM_CRB_DATA_BUFFER_SIZE, TpmBackend};
+use crate::os::{disable_sigpipe, verify_peer_euid};
 
 /// Default read/write timeout on `swtpm` control and data Unix sockets.
 pub const SWTPM_IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -54,24 +55,6 @@ impl SwtpmConn {
     }
 }
 
-fn verify_peer_euid(fd: RawFd) -> io::Result<()> {
-    let mut euid: libc::uid_t = 0;
-    let mut egid: libc::gid_t = 0;
-    // SAFETY: `fd` is a connected AF_UNIX stream socket; `euid`/`egid` are writable locals.
-    if unsafe { libc::getpeereid(fd, &mut euid, &mut egid) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `geteuid` has no preconditions and never fails.
-    let my_uid = unsafe { libc::geteuid() };
-    if euid != my_uid {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("swtpm peer uid {euid} does not match expected uid {my_uid}"),
-        ));
-    }
-    Ok(())
-}
-
 /// Real `swtpm` external emulator client communicating over the Unix control socket
 /// (`swtpm socket --tpm2 --ctrl type=unixio,path=...`) and an `SCM_RIGHTS` data socketpair.
 pub struct SwtpmBackend {
@@ -82,23 +65,6 @@ pub struct SwtpmBackend {
 pub(super) struct AlignedCmsgBuf {
     pub(super) _align: [libc::cmsghdr; 0],
     pub(super) bytes: [u8; 64],
-}
-
-fn disable_sigpipe(fd: RawFd) {
-    #[cfg(target_os = "macos")]
-    // SAFETY: `fd` is an open socket file descriptor and `on` is a valid stack `c_int`.
-    unsafe {
-        let on: libc::c_int = 1;
-        let _ = libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_NOSIGPIPE,
-            (&raw const on).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = fd;
 }
 
 fn send_ctrl_cmd_with_fd(ctrl: &mut UnixStream, cmd: u32, fd_to_send: RawFd) -> io::Result<()> {
@@ -119,7 +85,7 @@ fn send_ctrl_cmd_with_fd(ctrl: &mut UnixStream, cmd: u32, fd_to_send: RawFd) -> 
         msg.msg_iov = &raw mut iov;
         msg.msg_iovlen = 1;
         msg.msg_control = cmsg_buf.bytes.as_mut_ptr().cast();
-        msg.msg_controllen = cmsg_space as libc::socklen_t;
+        msg.msg_controllen = cmsg_space as _;
 
         let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
         if cmsg.is_null() {
@@ -127,7 +93,7 @@ fn send_ctrl_cmd_with_fd(ctrl: &mut UnixStream, cmd: u32, fd_to_send: RawFd) -> 
         }
         (*cmsg).cmsg_level = libc::SOL_SOCKET;
         (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-        (*cmsg).cmsg_len = libc::CMSG_LEN(fd_len) as libc::socklen_t;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(fd_len) as _;
         std::ptr::copy_nonoverlapping(
             (&raw const fd_to_send).cast::<u8>(),
             libc::CMSG_DATA(cmsg),
@@ -170,6 +136,17 @@ pub(super) fn swtpm_read_u32_be(stream: &mut UnixStream) -> io::Result<u32> {
     let mut b = [0u8; 4];
     stream.read_exact(&mut b)?;
     Ok(u32::from_be_bytes(b))
+}
+
+/// `CMD_INIT` powers the emulator on. On a running one it is a `_TPM_Init` pulse: swtpm
+/// terminates libtpms and starts it again from the permanent state.
+fn swtpm_init(ctrl: &mut UnixStream) -> io::Result<()> {
+    swtpm_ctrl_write(ctrl, CMD_INIT, &0u32.to_be_bytes())?;
+    let init_res = swtpm_read_u32_be(ctrl)?;
+    if init_res != 0 {
+        return Err(io::Error::other(format!("swtpm CMD_INIT failed with ptm_res=0x{init_res:08x}")));
+    }
+    Ok(())
 }
 
 fn swtpm_send_set_locality(conn: &mut SwtpmConn, locality: u8) -> io::Result<()> {
@@ -252,11 +229,7 @@ impl SwtpmBackend {
         let max_buffer_size = (negotiated as usize).clamp(TPM2_HEADER_SIZE, TPM_CRB_DATA_BUFFER_SIZE);
 
         // 4. CMD_INIT -> initialize emulator with `init_flags = 0`.
-        swtpm_ctrl_write(&mut ctrl, CMD_INIT, &0u32.to_be_bytes())?;
-        let init_res = swtpm_read_u32_be(&mut ctrl)?;
-        if init_res != 0 {
-            return Err(io::Error::other(format!("swtpm CMD_INIT failed with ptm_res=0x{init_res:08x}")));
-        }
+        swtpm_init(&mut ctrl)?;
 
         Ok(Self {
             conn: Mutex::new(SwtpmConn {
@@ -286,6 +259,9 @@ impl TpmBackend for SwtpmBackend {
         };
         if conn.shut_down {
             return tpm2_simple_response(TPM_RC_FAILURE);
+        }
+        if declared_len > conn.max_buffer_size {
+            return tpm2_simple_response(TPM_RC_COMMAND_SIZE);
         }
 
         // Ensure locality 0 is established before the first data command if not already set.
@@ -335,6 +311,20 @@ impl TpmBackend for SwtpmBackend {
         }
     }
 
+    fn reset(&self) -> io::Result<()> {
+        let mut conn = self.conn.lock().map_err(|_| io::Error::other("swtpm client poisoned"))?;
+        if conn.shut_down {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        let result = swtpm_init(&mut conn.ctrl);
+        // A new instance starts without a locality. Never talk to one in an unknown state.
+        conn.current_locality = None;
+        if result.is_err() {
+            conn.disconnect();
+        }
+        result
+    }
+
     fn shutdown(&self) {
         if let Ok(mut conn) = self.conn.lock() {
             if conn.shut_down {
@@ -360,5 +350,72 @@ impl TpmBackend for SwtpmBackend {
 impl Drop for SwtpmBackend {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::proto::{TPM_RC_SUCCESS, TPM_ST_NO_SESSIONS, TPM2_CC_STARTUP};
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn execute_rejects_command_exceeding_max_buffer_size_without_desync() {
+        let (ctrl_client, ctrl_server) = UnixStream::pair().unwrap();
+        let (data_client, mut data_server) = UnixStream::pair().unwrap();
+        // Drop the peer ctrl end so `SwtpmBackend::drop` shutdown fails cleanly without waiting.
+        drop(ctrl_server);
+        data_client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        data_client.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+        data_server.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        data_server.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+
+        let backend = SwtpmBackend {
+            conn: Mutex::new(SwtpmConn {
+                ctrl: ctrl_client,
+                data: data_client,
+                max_buffer_size: 64,
+                io_timeout: Duration::from_secs(1),
+                current_locality: Some(0),
+                shut_down: false,
+            }),
+        };
+
+        // 1. Outbound command larger than negotiated `max_buffer_size` (64) must return
+        //    TPM_RC_COMMAND_SIZE before writing anything to the data socket.
+        let mut oversized = vec![0u8; 128];
+        let oversized_len = oversized.len() as u32;
+        oversized[0..2].copy_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
+        oversized[2..6].copy_from_slice(&oversized_len.to_be_bytes());
+        oversized[6..10].copy_from_slice(&TPM2_CC_STARTUP.to_be_bytes());
+        let rsp = backend.execute(&oversized);
+        assert_eq!(rsp, tpm2_simple_response(TPM_RC_COMMAND_SIZE));
+
+        // Verify zero bytes were written to `data_server` and the connection stayed open.
+        data_server.set_nonblocking(true).unwrap();
+        let mut probe = [0u8; 1];
+        let err = data_server.read(&mut probe).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "oversized cmd must not write to data socket");
+        data_server.set_nonblocking(false).unwrap();
+        assert!(!backend.conn.lock().unwrap().shut_down);
+
+        // 2. Subsequent valid command (<= 64 bytes) still frames cleanly with zero desync.
+        let mut valid_cmd = vec![0u8; 12];
+        let valid_len = valid_cmd.len() as u32;
+        valid_cmd[0..2].copy_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
+        valid_cmd[2..6].copy_from_slice(&valid_len.to_be_bytes());
+        valid_cmd[6..10].copy_from_slice(&TPM2_CC_STARTUP.to_be_bytes());
+        let expected_cmd = valid_cmd.clone();
+
+        let responder = thread::spawn(move || {
+            let mut got = vec![0u8; 12];
+            data_server.read_exact(&mut got).unwrap();
+            assert_eq!(got, expected_cmd);
+            data_server.write_all(&tpm2_simple_response(TPM_RC_SUCCESS)).unwrap();
+        });
+
+        let ok_rsp = backend.execute(&valid_cmd);
+        responder.join().unwrap();
+        assert_eq!(ok_rsp, tpm2_simple_response(TPM_RC_SUCCESS));
     }
 }

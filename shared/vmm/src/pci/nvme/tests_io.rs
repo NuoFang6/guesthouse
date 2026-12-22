@@ -9,9 +9,9 @@ use super::regs::*;
 use super::tests::*;
 use super::{NvmePci, NvmePciConfig};
 use crate::gic::FakeIrqSink;
-use crate::layout::{HOST_PAGE_SIZE, MSI_INTID_BASE, RAM_BASE};
+use crate::layout::{MSI_INTID_BASE, RAM_BASE};
 use crate::mem::GuestMemory;
-use crate::virtio::blk::{BlockFlushMode, FileBlockBackend};
+use crate::virtio::blk::{BlockBackend, BlockFlushMode, FileBlockBackend};
 
 #[test]
 fn chained_prp_list_64k_and_256k_write_read_roundtrip_and_counters() {
@@ -184,7 +184,7 @@ fn flush_write_zeroes_dsm_trim_multiqueue_phase_wrap_and_clean_reset() {
     let mut cq2_phase = 1u16;
 
     // Fill 16 KiB (32 sectors) on disk at LBA 0 with 0xAB.
-    let filled = vec![0xabu8; HOST_PAGE_SIZE];
+    let filled = vec![0xabu8; 16 * 1024];
     h.mem.write_bytes(WR_DATA_BASE, &filled).unwrap();
     let prp2 = PRP_LIST1_GPA;
     for p in 1..4u64 {
@@ -239,12 +239,12 @@ fn flush_write_zeroes_dsm_trim_multiqueue_phase_wrap_and_clean_reset() {
     assert_eq!(cid, 6);
     assert_eq!(st, NVME_SUCCESS);
 
-    let mut got = vec![0u8; HOST_PAGE_SIZE];
+    let mut got = vec![0u8; 16 * 1024];
     h.mem.read_bytes(RD_DATA_BASE, &mut got).unwrap();
     // Sectors 0..8 (0..4096) zeroed by WRITE_ZEROES.
     assert!(got[0..4096].iter().all(|&b| b == 0));
-    // Sectors 8..16 (4096..8192) punched by DSM Deallocate on APFS (zeros on APFS).
-    #[cfg(target_os = "macos")]
+    // Sectors 8..16 (4096..8192) punched by DSM Deallocate (APFS F_PUNCHHOLE / Linux fallocate).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     assert!(got[4096..8192].iter().all(|&b| b == 0));
     // Sectors 16..32 (8192..16384) remain untouched 0xAB.
     assert!(got[8192..16384].iter().all(|&b| b == 0xab));
@@ -420,4 +420,92 @@ fn lock_free_io_cq_head_update_wakes_blocked_worker_without_lost_wakeups() {
     }
 
     h.nvme.shutdown();
+}
+
+/// An image that says it has 4096-byte sectors, as a host drive may.
+struct LargeSectors(FileBlockBackend);
+
+impl BlockBackend for LargeSectors {
+    fn capacity_bytes(&self) -> u64 {
+        self.0.capacity_bytes()
+    }
+    fn logical_block_size(&self) -> u32 {
+        4096
+    }
+    fn physical_block_size(&self) -> u32 {
+        4096
+    }
+    fn discard_granularity(&self) -> u32 {
+        4096
+    }
+    fn writeback(&self) -> bool {
+        self.0.writeback()
+    }
+    fn read_only(&self) -> bool {
+        self.0.read_only()
+    }
+    fn serial(&self) -> &str {
+        self.0.serial()
+    }
+    unsafe fn readv(&self, offset: u64, slices: &mut [(*mut u8, usize)]) -> std::io::Result<()> {
+        // SAFETY: the caller's promise is passed on.
+        unsafe { self.0.readv(offset, slices) }
+    }
+    unsafe fn writev(&self, offset: u64, slices: &[(*const u8, usize)]) -> std::io::Result<()> {
+        // SAFETY: the caller's promise is passed on.
+        unsafe { self.0.writev(offset, slices) }
+    }
+    fn flush(&self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+    fn discard(&self, offset: u64, len: u64) -> std::io::Result<()> {
+        self.0.discard(offset, len)
+    }
+    fn write_zeroes(&self, offset: u64, len: u64, unmap: bool) -> std::io::Result<()> {
+        self.0.write_zeroes(offset, len, unmap)
+    }
+}
+
+#[test]
+fn a_drive_with_4096_byte_sectors_is_addressed_in_them() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let path = dir.path().join("4k.raw");
+    std::fs::File::create(&path).unwrap().set_len(DISK_SIZE).unwrap();
+    let file = FileBlockBackend::open(&path, "4K-1".to_string(), BlockFlushMode::None, false, false).unwrap();
+    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, MEM_SIZE).unwrap());
+    let irq = Arc::new(FakeIrqSink::new());
+    let nvme = NvmePci::new(NvmePciConfig::default(), Arc::new(LargeSectors(file)), Arc::clone(&mem), irq);
+
+    let ns = nvme.build_identify_namespace();
+    let blocks = DISK_SIZE / 4096;
+    assert_eq!(u64::from_le_bytes(ns[0..8].try_into().unwrap()), blocks);
+    assert_eq!(u128::from_le_bytes(ns[48..64].try_into().unwrap()), u128::from(DISK_SIZE));
+    assert_eq!(u16::from_le_bytes(ns[64..66].try_into().unwrap()), 0, "a page is one block");
+    assert_eq!(u32::from_le_bytes(ns[128..132].try_into().unwrap()), 12 << 16);
+
+    let (reads, writes) = (AtomicU64::new(0), AtomicU64::new(0));
+    let mut scratch = IoScratch::new();
+    let mut run = |opcode, prp1, prp2, block: u64, count: u32| {
+        let cmd = NvmeCmd {
+            opcode,
+            cid: 1,
+            nsid: 1,
+            prp1,
+            prp2,
+            dw10: block as u32,
+            dw11: 0,
+            dw12: count - 1,
+            dw13: 0,
+        };
+        execute_io_cmd(&cmd, 4096, nvme.core.backend.as_ref(), &mem, &reads, &writes, &mut scratch).1
+    };
+    mem.write_bytes(WR_DATA_BASE, &[0xa5; 8192]).unwrap();
+    assert_eq!(run(IO_WRITE, WR_DATA_BASE, WR_DATA_BASE + 4096, 3, 2), NVME_SUCCESS);
+    assert_eq!(run(IO_READ, RD_DATA_BASE, 0, blocks - 1, 1), NVME_SUCCESS);
+    assert_eq!(run(IO_READ, RD_DATA_BASE, 0, blocks, 1), NVME_LBA_RANGE | NVME_DNR);
+    assert_eq!(run(IO_WRITE_ZEROES, 0, 0, 4, 1), NVME_SUCCESS);
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(bytes[..3 * 4096].iter().all(|byte| *byte == 0));
+    assert!(bytes[3 * 4096..4 * 4096].iter().all(|byte| *byte == 0xa5));
+    assert!(bytes[4 * 4096..].iter().all(|byte| *byte == 0));
 }

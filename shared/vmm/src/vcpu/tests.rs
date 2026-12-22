@@ -5,9 +5,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-use super::exit::apply_isv1_extend;
 use super::*;
+use crate::hypervisor::VmClock;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use crate::hypervisor::hvf::exit::apply_isv1_extend;
 use crate::psci::{PSCI_0_2_FN64_CPU_SUSPEND, PsciCoordinator, VcpuPowerState};
 use crate::traits::VcpuExitCounts;
 
@@ -53,7 +54,6 @@ fn pause_resume_barrier_advances_vtimer_offset_and_handles_off_vcpus() {
     t0.join().unwrap();
 
     assert!(entered_pause.load(Ordering::Acquire));
-    #[cfg(target_os = "macos")]
     assert!(sync.vtimer_offset() > initial_offset);
     assert_eq!(psci.state(0), VcpuPowerState::Running);
     assert_eq!(psci.state(1), VcpuPowerState::Off);
@@ -99,7 +99,8 @@ fn default_run_config_enables_tso_and_boots_pflash0_with_dtb() {
     assert_eq!(cfg.entry_pc, PFLASH0_BASE);
     assert_eq!(cfg.boot_x0, DTB_GPA);
 
-    let ram = Arc::new(GuestMemory::new_shm(crate::layout::RAM_BASE, crate::layout::HOST_PAGE_SIZE).unwrap());
+    let ram =
+        Arc::new(GuestMemory::new_shm(crate::layout::RAM_BASE, crate::layout::host_page_size()).unwrap());
     ram.write_u32_le(crate::layout::RAM_BASE + 0x10, 0xd503_201f).unwrap();
     let rom = Arc::new(PFlashRom::from_bytes(&0x1400_0001u32.to_le_bytes()).unwrap());
     let phys = GuestPhysMap::new(ram, Some(rom));
@@ -298,6 +299,55 @@ fn t_stop_1_stop_returns_err_within_deadline_when_vcpu_is_unresponsive() {
     assert!(v0_resumed.load(Ordering::Acquire), "parked vCPU 0 must resume after stop() timeout rollback");
 }
 
+#[test]
+fn start_gate_abort_unblocks_parked_threads() {
+    let gate = Arc::new(StartGate::new());
+    let g = Arc::clone(&gate);
+    let h = thread::spawn(move || {
+        assert!(g.wait_turn(0));
+        assert!(!g.finish_ok_and_wait_go());
+    });
+    assert_eq!(gate.wait_all_ready(1), None);
+    gate.abort("startup aborted".to_string());
+    h.join().unwrap();
+}
+
+#[test]
+fn should_wait_and_reset_handles_off_and_starting_states() {
+    use crate::psci::{PSCI_0_2_FN_CPU_OFF, PSCI_0_2_FN64_CPU_ON, PsciAction};
+
+    let psci = PsciCoordinator::new(2, Arc::new(|| {}));
+    // Secondary vCPU starts Off -> must wait and reset.
+    assert!(should_wait_and_reset_for_cpu_on(&psci, 1, false));
+    // Bring vCPU 1 into Starting via CPU_ON -> must still wait and reset.
+    assert_eq!(
+        psci.handle_call(0, u64::from(PSCI_0_2_FN64_CPU_ON), 1, 0x4000_1000, 0x55),
+        PsciAction::Return(0)
+    );
+    assert!(should_wait_and_reset_for_cpu_on(&psci, 1, false));
+    assert_eq!(psci.wait_for_cpu_on(1), Some((0x4000_1000, 0x55)));
+    // Once Running, only `after_cpu_off = true` triggers reset.
+    assert!(!should_wait_and_reset_for_cpu_on(&psci, 1, false));
+    assert!(should_wait_and_reset_for_cpu_on(&psci, 1, true));
+    assert_eq!(psci.handle_call(1, u64::from(PSCI_0_2_FN_CPU_OFF), 0, 0, 0), PsciAction::CpuOff);
+    assert!(should_wait_and_reset_for_cpu_on(&psci, 1, false));
+}
+
+#[test]
+fn vm_sync_state_implements_vm_clock() {
+    let initial = 42_000u64;
+    let sync = VmSyncState::new(1, initial);
+    let clock: &dyn VmClock = &sync;
+
+    assert_eq!(clock.clock_offset(), initial);
+    let paused_at = clock.pause_clock().unwrap();
+    thread::sleep(Duration::from_millis(2));
+    clock.resume_clock(paused_at).unwrap();
+    assert!(clock.clock_offset() >= initial);
+    assert_eq!(clock.clock_offset(), sync.vtimer_offset());
+}
+
+#[cfg(target_os = "macos")]
 #[test]
 fn t_psci_1_cpu_off_followed_immediately_by_cpu_on_resets_entry_and_registers() {
     use guesthouse_hvf_sys::fake::FakeHypervisor;

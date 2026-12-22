@@ -14,10 +14,10 @@ use crate::acpi::loader::{
 use crate::devices::FwCfg;
 use crate::devices::fw_cfg::FW_CFG_FILE_DIR;
 use crate::layout::{
-    ACPI_GED_BASE, GICD_BASE, GICM_BASE, GICR_BASE, GICR_SIZE, HOST_PAGE_SIZE, INTID_ACPI_GED,
-    INTID_PCIE_INTA, INTID_PL011, INTID_PMU, INTID_TIMER_NS_EL1, INTID_TIMER_NS_EL2, INTID_TIMER_S_EL1,
-    INTID_TIMER_VIRT, MSI_INTID_BASE, MSI_INTID_COUNT, PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, PL011_BASE,
-    PL011_SIZE, RAM_BASE, TPM_CRB_BASE, TPM_CRB_CTRL_AREA_IPA, TPM_CRB_SIZE,
+    ACPI_GED_BASE, GICD_BASE, GICM_BASE, GICR_BASE, GICR_SIZE, INTID_ACPI_GED, INTID_PCIE_INTA, INTID_PL011,
+    INTID_PMU, INTID_TIMER_NS_EL1, INTID_TIMER_NS_EL2, INTID_TIMER_S_EL1, INTID_TIMER_VIRT, IpaLayout,
+    MSI_INTID_BASE, MSI_INTID_COUNT, PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, PCIE_MMIO64_BASE, PCIE_MMIO64_SIZE,
+    PL011_BASE, PL011_SIZE, RAM_BASE, TPM_CRB_BASE, TPM_CRB_CTRL_AREA_IPA, TPM_CRB_SIZE, host_page_size,
 };
 use crate::mem::GuestMemory;
 use crate::traits::MmioDevice;
@@ -507,7 +507,8 @@ fn full_linker_loader_and_aml_verification_without_tpm() {
             num_cpus,
             ram_size: 4 * 1024 * 1024 * 1024,
             tpm_enabled: false,
-            ipa_layout: crate::layout::IpaLayout::IPA40,
+            ipa_layout: IpaLayout::IPA40,
+            ..AcpiConfig::default()
         });
     }
 }
@@ -519,20 +520,22 @@ fn full_linker_loader_and_aml_verification_with_tpm() {
             num_cpus,
             ram_size: 8 * 1024 * 1024 * 1024,
             tpm_enabled: true,
-            ipa_layout: crate::layout::IpaLayout::IPA40,
+            ipa_layout: IpaLayout::IPA40,
+            ..AcpiConfig::default()
         });
     }
 }
 
 #[test]
 fn install_fw_cfg_registers_all_three_acpi_files_and_dma_reads_back_identically() {
-    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 8 * HOST_PAGE_SIZE).unwrap());
+    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 8 * host_page_size()).unwrap());
     let fw = FwCfg::new(4, mem.clone());
     let cfg = AcpiConfig {
         num_cpus: 4,
         ram_size: 4 * 1024 * 1024 * 1024,
         tpm_enabled: true,
-        ipa_layout: crate::layout::IpaLayout::IPA40,
+        ipa_layout: IpaLayout::IPA40,
+        ..AcpiConfig::default()
     };
     let blobs = build_acpi_tables(&cfg);
     install_fw_cfg(&fw, &blobs);
@@ -597,6 +600,221 @@ fn full_linker_loader_and_aml_verification_for_36bit_ipa() {
         num_cpus: 4,
         ram_size: 4 * 1024 * 1024 * 1024,
         tpm_enabled: true,
-        ipa_layout: crate::layout::IpaLayout::IPA36,
+        ipa_layout: IpaLayout::IPA36,
+        ..AcpiConfig::default()
     });
+}
+
+fn linked_tables(image: &BTreeMap<String, AllocatedBlob>) -> BTreeMap<[u8; 4], &[u8]> {
+    let blob = &image[ACPI_TABLES_FILE];
+    let table = |pointer: &[u8]| {
+        let offset = (u64::from_le_bytes(pointer.try_into().unwrap()) - blob.gpa) as usize;
+        assert_eq!(offset % 8, 0);
+        let data = &blob.data[offset..];
+        let len = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+        assert_eq!(acpi_sum(&data[..len]), 0);
+        &data[..len]
+    };
+    let xsdt = table(&image[ACPI_RSDP_FILE].data[24..32]);
+    assert_eq!(&xsdt[..4], b"XSDT");
+    let mut tables = BTreeMap::new();
+    for ptr in xsdt[36..].chunks(8) {
+        let data = table(ptr);
+        let sig: [u8; 4] = data[..4].try_into().unwrap();
+        assert!(tables.insert(sig, data).is_none());
+    }
+    let dsdt = table(&tables[b"FACP"][140..148]);
+    assert_eq!(&dsdt[..4], b"DSDT");
+    assert!(tables.insert(*b"DSDT", dsdt).is_none());
+    tables
+}
+
+#[test]
+fn madt_gicc_affinities_follow_kvm_clusters_only_for_its() {
+    let its = AcpiGicMsiMode::Its { its_id: 0, base_addr: crate::layout::GIC_ITS_BASE };
+    for gic_msi in [its, AcpiGicMsiMode::MsiFrame] {
+        let cfg = AcpiConfig { num_cpus: 32, gic_msi, ..AcpiConfig::default() };
+        let image = execute_linker_loader(&build_acpi_tables(&cfg));
+        let tables = linked_tables(&image);
+        let mut entries = &tables[b"APIC"][44..];
+        let mut mpidrs = Vec::new();
+        while !entries.is_empty() {
+            let len = usize::from(entries[1]);
+            assert!(len >= 2);
+            let (entry, rest) = entries.split_at(len);
+            if entry[0] == 0x0b {
+                let uid = u32::from_le_bytes(entry[8..12].try_into().unwrap());
+                assert_eq!(uid as usize, mpidrs.len());
+                mpidrs.push(u64::from_le_bytes(entry[68..76].try_into().unwrap()));
+            }
+            entries = rest;
+        }
+        if gic_msi == its {
+            assert!(mpidrs.into_iter().eq((0u64..16).chain(0x100..0x110)));
+        } else {
+            assert!(mpidrs.into_iter().eq(0u64..32));
+        }
+    }
+}
+
+pub(crate) fn assert_its_pci_window(cfg: &AcpiConfig, base: u64, size: u64, bits: u8) {
+    let image = execute_linker_loader(&build_acpi_tables(cfg));
+    let tables = linked_tables(&image);
+    assert_eq!(tables[b"IORT"][104], bits);
+    let body = &tables[b"DSDT"][36..];
+    let mut cursor = AmlCursor::new(body);
+    let mut aml = ParsedAmlSummary::default();
+    cursor.parse_block(body.len(), "", &mut aml);
+    assert_eq!(cursor.remaining(), 0);
+    let crs = &aml.resource_templates["\\_SB_.PCI0._CRS"];
+    assert_eq!(crs[42], 0x8a);
+    assert_eq!(&crs[56..64], &base.to_le_bytes());
+    assert_eq!(&crs[64..72], &(base + size - 1).to_le_bytes());
+    assert_eq!(&crs[80..88], &size.to_le_bytes());
+}
+
+#[test]
+fn pci_window_and_iort_follow_the_selected_ipa_width() {
+    let gic_msi = AcpiGicMsiMode::Its { its_id: 0, base_addr: crate::layout::GIC_ITS_BASE };
+    let cfg = AcpiConfig { gic_msi, ..AcpiConfig::default() };
+    assert_its_pci_window(&cfg, PCIE_MMIO64_BASE, PCIE_MMIO64_SIZE, 40);
+    for bits in [44, 48] {
+        let base = 1u64 << 40;
+        let size = (1u64 << bits) - base;
+        let ipa_layout =
+            IpaLayout { ipa_bits: bits, pcie_mmio64_base: base, pcie_mmio64_size: size, ..IpaLayout::IPA40 };
+        let wide = AcpiConfig { ipa_layout, ..cfg.clone() };
+        assert_its_pci_window(&wide, base, size, bits as u8);
+    }
+}
+
+#[test]
+fn pci_rejects_empty_or_wrapping_mmio64_windows() {
+    for window in [(PCIE_MMIO64_BASE, 0), (u64::MAX, 2)] {
+        let (pcie_mmio64_base, pcie_mmio64_size) = window;
+        let ipa_layout = IpaLayout { pcie_mmio64_base, pcie_mmio64_size, ..IpaLayout::IPA40 };
+        let cfg = AcpiConfig { ipa_layout, ..AcpiConfig::default() };
+        assert!(std::panic::catch_unwind(|| build_acpi_tables(&cfg)).is_err());
+    }
+}
+
+#[test]
+fn its_replaces_msi_frame_and_maps_all_pci_requesters_to_the_madt_its() {
+    let its_id = 0x1234_5678;
+    for (base_addr, ipa_bits) in [(crate::layout::GIC_ITS_BASE, 40), (1 << 42, 48)] {
+        let cfg = AcpiConfig {
+            num_cpus: 4,
+            tpm_enabled: true,
+            gic_msi: AcpiGicMsiMode::Its { its_id, base_addr },
+            ipa_layout: IpaLayout { ipa_bits, ..IpaLayout::IPA40 },
+            ..AcpiConfig::default()
+        };
+        let image = execute_linker_loader(&build_acpi_tables(&cfg));
+        let tables = linked_tables(&image);
+        assert!(tables.contains_key(b"TPM2"));
+        assert_eq!(&tables[b"FACP"][268..276], b"GTHOUSE\0");
+        let mut entries = &tables[b"APIC"][44..];
+        let mut count = 0;
+        while !entries.is_empty() {
+            let len = usize::from(entries[1]);
+            assert!(len >= 2);
+            let (entry, rest) = entries.split_at(len);
+            assert_ne!(entry[0], 0x0d);
+            if entry[0] == 0x0f {
+                count += 1;
+                assert_eq!(&entry[..4], &[0x0f, 20, 0, 0]);
+                assert_eq!(&entry[4..8], &its_id.to_le_bytes());
+                assert_eq!(&entry[8..16], &base_addr.to_le_bytes());
+                assert_eq!(&entry[16..], &[0; 4]);
+            }
+            entries = rest;
+        }
+        assert_eq!(count, 1);
+
+        let iort = tables[b"IORT"];
+        let word = |i: usize| u32::from_le_bytes(iort[i..i + 4].try_into().unwrap());
+        assert_eq!((iort.len(), iort[8]), (128, 5));
+        assert_eq!([word(36), word(40), word(44)], [2, 48, 0]);
+        assert_eq!(&iort[48..52], &[0, 24, 0, 1]);
+        assert_eq!([word(52), word(56), word(60), word(64), word(68)], [0, 0, 0, 1, its_id]);
+        assert_eq!(&iort[72..76], &[2, 56, 0, 3]);
+        assert_eq!([word(76), word(80), word(84)], [1, 1, 36]);
+        assert_eq!(&iort[88..96], &[1, 0, 0, 0, 0, 0, 0, 3]);
+        assert_eq!([word(96), word(100)], [0, 0]); // ATS, segment
+        assert_eq!(&iort[104..108], &[ipa_bits as u8, 0, 0, 0]);
+        let mapping = 72 + word(84) as usize;
+        assert_eq!(word(mapping), 0);
+        assert_eq!(word(mapping + 4) + 1, 0x1_0000); // Inclusive ID count
+        assert_eq!(word(mapping + 8), 0);
+        assert_eq!(word(mapping + 12), 48); // Offset in IORT, independent of relocation
+        assert_eq!(word(mapping + 16), 0);
+    }
+}
+
+#[test]
+#[should_panic(expected = "GIC ITS base must be 64 KiB aligned")]
+fn its_rejects_misaligned_base() {
+    build_acpi_tables(&AcpiConfig {
+        gic_msi: AcpiGicMsiMode::Its { its_id: 0, base_addr: crate::layout::GIC_ITS_BASE + 4096 },
+        ..AcpiConfig::default()
+    });
+}
+
+#[test]
+fn hyperv_fadt_and_nested_vmbus_resources_are_opt_in_and_independent_of_msi_mode() {
+    let its = AcpiGicMsiMode::Its { its_id: 0, base_addr: crate::layout::GIC_ITS_BASE };
+    for gic_msi in [AcpiGicMsiMode::MsiFrame, its] {
+        for irq in [None, Some(21), Some(300)] {
+            let hyperv = irq.map(|vmbus_gsi| Arm64HypervAcpiConfig {
+                vmbus_gsi,
+                mmio_base: 384 << 30,
+                mmio_size: 16 << 30,
+            });
+            let cfg = AcpiConfig { gic_msi, hyperv, ..AcpiConfig::default() };
+            let image = execute_linker_loader(&build_acpi_tables(&cfg));
+            let tables = linked_tables(&image);
+            assert_eq!(tables.contains_key(b"IORT"), gic_msi == its);
+            let vendor = &tables[b"FACP"][268..276];
+            let body = &tables[b"DSDT"][36..];
+            let mut cursor = AmlCursor::new(body);
+            let mut aml = ParsedAmlSummary::default();
+            cursor.parse_block(body.len(), "", &mut aml);
+            assert_eq!(cursor.remaining(), 0);
+            let Some(hv) = hyperv else {
+                assert_eq!(vendor, b"GTHOUSE\0");
+                assert!(!aml.devices.iter().any(|d| d.ends_with("VMOD") || d.ends_with("VMBS")));
+                continue;
+            };
+            assert_eq!(vendor, b"MsHyperV");
+            assert_eq!(aml.string_names["\\_SB_.VMOD._HID"], "ACPI0004");
+            assert_eq!(aml.int_names["\\_SB_.VMOD._UID"], 0);
+            assert_eq!(aml.int_names["\\_SB_.VMOD._CCA"], 1);
+            let mmio = &aml.resource_templates["\\_SB_.VMOD._CRS"];
+            assert_eq!(mmio.len(), 48);
+            assert_eq!(&mmio[..6], &[0x8a, 43, 0, 0, 0x0c, 1]);
+            assert_eq!(&mmio[14..22], &hv.mmio_base.to_le_bytes());
+            assert_eq!(&mmio[22..30], &(hv.mmio_base + hv.mmio_size - 1).to_le_bytes());
+            assert_eq!(&mmio[38..46], &hv.mmio_size.to_le_bytes());
+            assert_eq!(aml.string_names["\\_SB_.VMOD.VMBS._HID"], "VMBus");
+            assert_eq!(aml.string_names["\\_SB_.VMOD.VMBS._CID"], "VMBUS");
+            assert_eq!(aml.int_names["\\_SB_.VMOD.VMBS._UID"], 0);
+            assert_eq!(aml.int_names["\\_SB_.VMOD.VMBS._STA"], 15);
+            assert_eq!(aml.int_names["\\_SB_.VMOD.VMBS._CCA"], 1);
+            let irq = &aml.resource_templates["\\_SB_.VMOD.VMBS._CRS"];
+            assert_eq!(irq.len(), 11);
+            assert_eq!(&irq[..5], &[0x89, 6, 0, 3, 1]);
+            assert_eq!(&irq[5..9], &hv.vmbus_gsi.to_le_bytes());
+        }
+    }
+}
+
+#[test]
+fn vmbus_rejects_invalid_gic_interrupts_and_empty_or_wrapping_windows() {
+    for (vmbus_gsi, mmio_base, mmio_size) in [(15, 0, 1), (1020, 0, 1), (21, 0, 0), (42, u64::MAX, 2)] {
+        let cfg = AcpiConfig {
+            hyperv: Some(Arm64HypervAcpiConfig { vmbus_gsi, mmio_base, mmio_size }),
+            ..AcpiConfig::default()
+        };
+        assert!(std::panic::catch_unwind(|| build_acpi_tables(&cfg)).is_err());
+    }
 }

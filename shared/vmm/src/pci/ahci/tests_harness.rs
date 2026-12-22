@@ -16,6 +16,7 @@ use crate::gic::FakeIrqSink;
 use crate::layout::{INTID_PCIE_INTA, RAM_BASE};
 use crate::mem::GuestMemory;
 use crate::pci::bus::{PciBdf, PciDevice};
+use crate::storage::BlockBackend;
 use crate::traits::IrqSink;
 
 pub(super) const TEST_RAM_SIZE: usize = 8 * 1024 * 1024;
@@ -65,6 +66,14 @@ impl AhciHarness {
             AhciPci::new(cfg, Arc::clone(&mem), Arc::clone(&irq) as Arc<dyn IrqSink>).expect("ahci new"),
         );
         Self { ahci, mem, irq, _dir: dir }
+    }
+
+    pub(super) fn with_disk(backend: Arc<dyn BlockBackend>) -> Self {
+        let mem = Arc::new(GuestMemory::new(TEST_RAM_SIZE).expect("guest ram"));
+        let irq = Arc::new(FakeIrqSink::new());
+        let bdf = PciBdf::new(0, 2, 0);
+        let ahci = AhciPci::with_disk(bdf, INTID_PCIE_INTA + 2, backend, Arc::clone(&mem), irq.clone());
+        Self { ahci: Arc::new(ahci.expect("disk")), mem, irq, _dir: TempDir::new().expect("tempdir") }
     }
 
     pub(super) fn read32(&self, off: u64) -> u32 {
@@ -172,16 +181,31 @@ impl AhciHarness {
         hdr_gpa
     }
 
+    /// Takes `ST` back, as a driver does to stop the port or to go on after an error.
+    pub(super) fn stop_port(&self, port: usize) {
+        let cmd = self.read32(Self::port_off(port, PORT_CMD));
+        self.write32(Self::port_off(port, PORT_CMD), cmd & !PXCMD_ST);
+    }
+
+    /// Waits for the command to succeed, or a drive for discs to fail it.
     pub(super) fn wait_slot_done(&self, port: usize, slot: u32) {
+        self.wait_slot_ended(port, slot);
+        assert_eq!(self.read32(Self::port_off(port, PORT_CI)) & (1u32 << slot), 0, "the command failed");
+    }
+
+    pub(super) fn wait_slot_ended(&self, port: usize, slot: u32) {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while (self.read32(Self::port_off(port, PORT_CI)) & (1u32 << slot)) != 0 {
+        while (self.read32(Self::port_off(port, PORT_CI)) & (1u32 << slot)) != 0
+            && (self.read32(Self::port_off(port, PORT_IS)) & PXIS_TFES) == 0
+        {
             assert!(Instant::now() < deadline, "timed out waiting for AHCI port {port} slot {slot}");
             thread::sleep(Duration::from_millis(1));
         }
     }
 
     /// Program slot `slot` on `port` with an H2D FIS, optional ATAPI CDB, and PRDT descriptors,
-    /// issue `PxCI`, wait for completion, and return `(px_is, px_tfd, prdbc)`.
+    /// issue `PxCI`, wait for completion, and return `(px_is, px_tfd, prdbc)`. A disk's port that an error
+    /// halted is started again.
     pub(super) fn submit_cmd(
         &self,
         port: usize,
@@ -191,10 +215,15 @@ impl AhciHarness {
         prds: &[(u64, usize, bool)],
     ) -> (u32, u32, u32) {
         let hdr_gpa = self.submit_cmd_nowait(port, slot, cfis, cdb, prds);
-        self.wait_slot_done(port, slot);
+        self.wait_slot_ended(port, slot);
         let px_is = self.read32(Self::port_off(port, PORT_IS));
         let px_tfd = self.read32(Self::port_off(port, PORT_TFD));
         let prdbc = self.mem.read_u32_le(hdr_gpa + 4).expect("read prdbc");
+        if self.read32(Self::port_off(port, PORT_CI)) != 0 {
+            self.stop_port(port);
+            let cmd = self.read32(Self::port_off(port, PORT_CMD));
+            self.write32(Self::port_off(port, PORT_CMD), cmd | PXCMD_ST);
+        }
         (px_is, px_tfd, prdbc)
     }
 

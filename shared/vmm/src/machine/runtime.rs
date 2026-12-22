@@ -30,7 +30,7 @@ use crate::devices::{
 };
 use crate::dtb::{DtbConfig, build_guest_dtb};
 use crate::firmware::{PFlashNvram, PFlashRom};
-use crate::gic::GicController;
+use crate::hypervisor::hvf::{GicController, HvfStage2Mapper, VcpuManager};
 use crate::layout::{
     ACPI_GED_BASE, ACPI_GED_SIZE, DTB_GPA, FW_CFG_BASE, FW_CFG_SIZE, GED_BASE, GED_SIZE, INTID_PCIE_INTA,
     IPA_BITS, IpaLayout, PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, PFLASH0_BASE, PFLASH0_SIZE, PFLASH1_BASE,
@@ -41,7 +41,7 @@ use crate::machine::input::MachineInputRouter;
 use crate::machine::{
     BootOrder, DiskController, GuestOs, MachineConfig, PciSlotPlan, validate_or_create_run_dir,
 };
-use crate::mem::{GuestMemory, HvfStage2Mapper};
+use crate::mem::GuestMemory;
 use crate::mmio::MmioRouter;
 use crate::pci::{
     AhciConfig, AhciPci, CameraSocketServer, KosmBusPci, KosmBusPciConfig, NvmePci, NvmePciConfig, PciBdf,
@@ -52,7 +52,7 @@ use crate::psci::ExitReason;
 use crate::sandbox::{HelperIsolation, SandboxReport, SandboxStatus};
 use crate::smbios::{self, SmbiosConfig};
 use crate::traits::{IrqSink, Stage2Mapper, VmControlTarget};
-use crate::vcpu::{GuestPhysMap, VcpuManager, VcpuRunConfig, VmSyncState, host_counter_ticks};
+use crate::vcpu::{GuestPhysMap, VcpuRunConfig, VmSyncState, host_counter_ticks};
 use crate::virtio::{
     FileBlockBackend, RamSwapBackend, VirtioBalloonDevice, VirtioBlkDevice, VirtioNetConfig, VirtioNetDevice,
     VirtioPciDevice, VirtioRngDevice,
@@ -65,6 +65,7 @@ impl Machine {
     /// Create, boot, and run the VM until shutdown (`PowerOff`, `Reset`, `Quit`, or signal).
     pub fn run(mut cfg: MachineConfig) -> Result<ExitReason, String> {
         cfg.validate()?;
+        super::disks::refuse_what_only_linux_does(&cfg.disks, cfg.disk_cow)?;
         let helpers = HelperIsolation {
             has_fs_supervisor: cfg.fs_supervisor_sock.is_some(),
             has_audio_helper: cfg.audio_helper_sock.is_some(),
@@ -158,10 +159,8 @@ impl Machine {
 
         // 5. Build Flattened Device Tree (FDT v17) and place at RAM_BASE (0x4000_0000).
         let mut kaslr_bytes = [0u8; 8];
-        // SAFETY: 8-byte stack buffer <= 256 bytes for `getentropy`.
-        if unsafe { libc::getentropy(kaslr_bytes.as_mut_ptr().cast(), kaslr_bytes.len()) } != 0 {
-            return Err(format!("getentropy failed for KASLR seed: {}", std::io::Error::last_os_error()));
-        }
+        crate::os::get_random_bytes(&mut kaslr_bytes)
+            .map_err(|e| format!("get_random_bytes failed for KASLR seed: {e}"))?;
         let dtb = build_guest_dtb(&DtbConfig {
             num_vcpus: cfg.cpus,
             ram_size: ram_size as u64,
@@ -204,6 +203,7 @@ impl Machine {
                 ram_size: ram_size as u64,
                 tpm_enabled,
                 ipa_layout,
+                ..AcpiConfig::default()
             });
             acpi::install_fw_cfg(&fw_cfg, &acpi_blobs);
         }
@@ -333,6 +333,7 @@ impl Machine {
                     )))?;
                     blk_devices.push(blk);
                 }
+                DiskController::Sata => return Err("a SATA disk is only there on Linux".to_string()),
             }
         }
 
@@ -388,6 +389,7 @@ impl Machine {
                         cdrom: cfg.cdrom.clone(),
                         answer_disc: cfg.answer_disc.clone(),
                         usb_stick: cfg.usb_stick.clone(),
+                        relative_mouse: false,
                     },
                     Arc::clone(&mem),
                     Arc::clone(&gic),
@@ -451,6 +453,7 @@ impl Machine {
                 match ctrl {
                     DiskController::Nvme => ofw_pci_nvme_path(bdf, 1),
                     DiskController::Virtio => ofw_pci_virtio_blk_path(bdf),
+                    DiskController::Sata => ofw_pci_sata_path(bdf, 0),
                 }
             });
             let mut entries = Vec::with_capacity(2);
@@ -738,12 +741,14 @@ impl Machine {
             nvme.shutdown();
         }
         for blk in &blk_devices {
-            let _ = blk.flush_sync();
+            blk.shutdown();
         }
         if let Some(ref tpm) = tpm_crb {
             tpm.shutdown();
         }
-        let _ = pflash1.sync();
+        if let Err(e) = pflash1.sync() {
+            eprintln!("guesthouse-vmm: the last flush of the NVRAM failed: {e}");
+        }
         pl011.flush();
 
         // Keep `host.sock` open across slow Stage-2 unmap / `hv_vm_destroy()` so

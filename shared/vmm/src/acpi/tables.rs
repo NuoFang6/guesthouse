@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! ARM64 ACPI 6.4+ system description table builders (`DSDT`, `FADT`, `MADT`,
-//! `PPTT`, `GTDT`, `MCFG`, `SPCR`, `DBG2`, optional `TPM2`, `XSDT`, and `RSDP`).
+//! `PPTT`, `GTDT`, `MCFG`, `SPCR`, `DBG2`, optional `IORT` and `TPM2`, `XSDT`, and `RSDP`).
 //!
 //! All tables inside `etc/acpi/tables` start at 8-byte aligned offsets and emit
 //! `bios-linker-loader` pointer relocations before their `ADD_CHECKSUM` command.
 
 use crate::acpi::aml::build_dsdt_aml;
 use crate::acpi::loader::{ACPI_RSDP_FILE, ACPI_TABLES_FILE, BiosLinker, ZONE_FSEG, ZONE_HIGH};
-use crate::acpi::{AcpiBlobs, AcpiConfig};
+use crate::acpi::{AcpiBlobs, AcpiConfig, AcpiGicMsiMode};
+pub use crate::arch::aarch64::hyperv::HYPERV_ARM64_VENDOR_ID as HYPERVISOR_VENDOR_ID_MSHV;
+use crate::arch::aarch64::kvm_layout::arm64_kvm_mpidr;
 use crate::layout::{
     GICD_BASE, GICM_BASE, GICR_BASE, GICR_SIZE, GICR_STRIDE, INTID_PL011, INTID_PMU, INTID_TIMER_NS_EL1,
     INTID_TIMER_NS_EL2, INTID_TIMER_S_EL1, INTID_TIMER_VIRT, MSI_INTID_BASE, MSI_INTID_COUNT, PL011_BASE,
@@ -40,10 +42,12 @@ const MADT_TYPE_GICC: u8 = 0x0B;
 const MADT_TYPE_GICD: u8 = 0x0C;
 const MADT_TYPE_GIC_MSI_FRAME: u8 = 0x0D;
 const MADT_TYPE_GICR: u8 = 0x0E;
+const MADT_TYPE_GIC_ITS: u8 = 0x0F;
 const MADT_GICC_LEN: u8 = 80;
 const MADT_GICD_LEN: u8 = 24;
 const MADT_GIC_MSI_FRAME_LEN: u8 = 24;
 const MADT_GICR_LEN: u8 = 16;
+const MADT_GIC_ITS_LEN: u8 = 20;
 
 // GTDT timer flags (ACPI 6.4 Table 5.119):
 // bit 0 = 0 (Level-triggered), bit 1 = 0 (Active-High), bit 2 = Always-on.
@@ -136,7 +140,7 @@ fn append_dsdt(blob: &mut Vec<u8>, linker: &mut BiosLinker, cfg: &AcpiConfig) ->
     start
 }
 
-fn append_fadt(blob: &mut Vec<u8>, linker: &mut BiosLinker, dsdt_offset: u32) -> u32 {
+fn append_fadt(blob: &mut Vec<u8>, linker: &mut BiosLinker, dsdt_offset: u32, cfg: &AcpiConfig) -> u32 {
     let start = begin_table(blob, b"FACP", 6);
 
     // Bytes 36..112: legacy x86 PM/FACS/DSDT32 fields are zero in HW-reduced ARM64 ACPI.
@@ -165,7 +169,11 @@ fn append_fadt(blob: &mut Vec<u8>, linker: &mut BiosLinker, dsdt_offset: u32) ->
         push_gas(blob, GAS_SYSTEM_MEMORY, 0, 0, 0, 0);
     }
     // Offset 268 (8B): Hypervisor Vendor Identity.
-    blob.extend_from_slice(&HYPERVISOR_VENDOR_ID);
+    blob.extend_from_slice(if cfg.hyperv.is_some() {
+        &HYPERVISOR_VENDOR_ID_MSHV
+    } else {
+        &HYPERVISOR_VENDOR_ID
+    });
 
     debug_assert_eq!(blob.len() - start as usize, FADT_REV6_LEN);
     end_table(blob, linker, start);
@@ -220,7 +228,11 @@ fn append_madt(blob: &mut Vec<u8>, linker: &mut BiosLinker, cfg: &AcpiConfig) ->
         blob.extend_from_slice(&0u64.to_le_bytes()); // GICH
         blob.extend_from_slice(&0u32.to_le_bytes()); // VGIC Maintenance IRQ (0: EL2 disabled)
         blob.extend_from_slice(&0u64.to_le_bytes()); // GICR Base Address (0: Type 0x0E discovery)
-        blob.extend_from_slice(&u64::from(cpu).to_le_bytes()); // MPIDR (Aff0 = cpu)
+        let mpidr = match cfg.gic_msi {
+            AcpiGicMsiMode::MsiFrame => u64::from(cpu),
+            AcpiGicMsiMode::Its { .. } => arm64_kvm_mpidr(cpu),
+        };
+        blob.extend_from_slice(&mpidr.to_le_bytes());
         blob.push(0); // Processor Power Efficiency Class
         blob.push(0); // Reserved
         blob.extend_from_slice(&0u16.to_le_bytes()); // SPE Overflow Interrupt
@@ -236,17 +248,68 @@ fn append_madt(blob: &mut Vec<u8>, linker: &mut BiosLinker, cfg: &AcpiConfig) ->
     blob.extend_from_slice(&(GICR_SIZE as u32).to_le_bytes());
     debug_assert_eq!(blob.len() - gicr_start, usize::from(MADT_GICR_LEN));
 
-    // GICv2m MSI Frame Structure (Type 0x0D, 24 bytes, SPIs 256..=511).
-    let gicm_start = blob.len();
-    blob.push(MADT_TYPE_GIC_MSI_FRAME);
-    blob.push(MADT_GIC_MSI_FRAME_LEN);
-    blob.extend_from_slice(&0u16.to_le_bytes()); // Reserved
-    blob.extend_from_slice(&0u32.to_le_bytes()); // GIC MSI Frame ID
-    blob.extend_from_slice(&GICM_BASE.to_le_bytes());
-    blob.extend_from_slice(&1u32.to_le_bytes()); // Flags: bit 0 = SPI Count/Base Select
-    blob.extend_from_slice(&(MSI_INTID_COUNT as u16).to_le_bytes()); // SPI Count = 256
-    blob.extend_from_slice(&(MSI_INTID_BASE as u16).to_le_bytes()); // SPI Base = 256
-    debug_assert_eq!(blob.len() - gicm_start, usize::from(MADT_GIC_MSI_FRAME_LEN));
+    let msi_start = blob.len();
+    match cfg.gic_msi {
+        AcpiGicMsiMode::MsiFrame => {
+            blob.extend_from_slice(&[MADT_TYPE_GIC_MSI_FRAME, MADT_GIC_MSI_FRAME_LEN, 0, 0]);
+            blob.extend_from_slice(&0u32.to_le_bytes()); // GIC MSI Frame ID
+            blob.extend_from_slice(&GICM_BASE.to_le_bytes());
+            blob.extend_from_slice(&1u32.to_le_bytes()); // SPI Count/Base Select
+            blob.extend_from_slice(&(MSI_INTID_COUNT as u16).to_le_bytes());
+            blob.extend_from_slice(&(MSI_INTID_BASE as u16).to_le_bytes());
+            debug_assert_eq!(blob.len() - msi_start, usize::from(MADT_GIC_MSI_FRAME_LEN));
+        }
+        AcpiGicMsiMode::Its { its_id, base_addr } => {
+            assert!(base_addr.is_multiple_of(0x1_0000), "GIC ITS base must be 64 KiB aligned");
+            blob.extend_from_slice(&[MADT_TYPE_GIC_ITS, MADT_GIC_ITS_LEN, 0, 0]);
+            blob.extend_from_slice(&its_id.to_le_bytes());
+            blob.extend_from_slice(&base_addr.to_le_bytes());
+            blob.extend_from_slice(&0u32.to_le_bytes()); // Reserved
+            debug_assert_eq!(blob.len() - msi_start, usize::from(MADT_GIC_ITS_LEN));
+        }
+    }
+
+    end_table(blob, linker, start);
+    start
+}
+
+// Arm DEN 0049E.d, matching QEMU virt's direct PCI RC -> ITS topology.
+// The table is revision 5. The ITS group and root complex have their own revisions.
+fn append_iort(blob: &mut Vec<u8>, linker: &mut BiosLinker, its_id: u32, address_bits: u8) -> u32 {
+    const ITS_OFFSET: u32 = SDT_HEADER_LEN as u32 + 12;
+    const RC_MAPPING_OFFSET: u32 = 36;
+    const PCI_RID_COUNT: u32 = 0x1_0000;
+
+    let start = begin_table(blob, b"IORT", 5);
+    blob.extend_from_slice(&2u32.to_le_bytes());
+    blob.extend_from_slice(&ITS_OFFSET.to_le_bytes());
+    blob.extend_from_slice(&0u32.to_le_bytes());
+
+    debug_assert_eq!(blob.len() - start as usize, ITS_OFFSET as usize);
+    blob.extend_from_slice(&[0, 24, 0, 1]); // ITS group, length (u16), revision
+    blob.extend_from_slice(&[0; 12]); // Identifier 0, no outgoing mappings
+    blob.extend_from_slice(&1u32.to_le_bytes()); // One ITS
+    blob.extend_from_slice(&its_id.to_le_bytes()); // MADT translation ID
+
+    let rc = blob.len();
+    blob.extend_from_slice(&[2, 56, 0, 3]); // PCI root complex, length (u16), revision
+    blob.extend_from_slice(&1u32.to_le_bytes()); // Identifier
+    blob.extend_from_slice(&1u32.to_le_bytes()); // One mapping
+    blob.extend_from_slice(&RC_MAPPING_OFFSET.to_le_bytes()); // Node-relative
+    blob.extend_from_slice(&1u32.to_le_bytes()); // Cache coherent
+    blob.extend_from_slice(&[0, 0, 0, 3]); // No hints, reserved, CPM | DACS
+    blob.extend_from_slice(&0u32.to_le_bytes()); // ATS unsupported
+    blob.extend_from_slice(&0u32.to_le_bytes()); // MCFG segment 0
+    blob.extend_from_slice(&[address_bits, 0, 0, 0]); // No PASID
+
+    debug_assert_eq!(blob.len() - rc, RC_MAPPING_OFFSET as usize);
+    blob.extend_from_slice(&0u32.to_le_bytes()); // Input base
+    // Number of IDs is zero-based. The inclusive last RID is ff:1f.7.
+    blob.extend_from_slice(&(PCI_RID_COUNT - 1).to_le_bytes());
+    blob.extend_from_slice(&0u32.to_le_bytes()); // Output base (DeviceID = RID)
+    blob.extend_from_slice(&ITS_OFFSET.to_le_bytes()); // Table-relative
+    blob.extend_from_slice(&0u32.to_le_bytes()); // Flags
+    debug_assert_eq!(blob.len() - rc, 56);
 
     end_table(blob, linker, start);
     start
@@ -537,12 +600,15 @@ pub(crate) fn build_all(cfg: &AcpiConfig) -> AcpiBlobs {
     // DSDT is referenced via FADT.X_DSDT rather than XSDT.
     let dsdt_off = append_dsdt(&mut tables, &mut linker, cfg);
 
-    let mut xsdt_entries = Vec::with_capacity(8);
-    xsdt_entries.push(append_fadt(&mut tables, &mut linker, dsdt_off));
+    let mut xsdt_entries = Vec::with_capacity(9);
+    xsdt_entries.push(append_fadt(&mut tables, &mut linker, dsdt_off, cfg));
     xsdt_entries.push(append_madt(&mut tables, &mut linker, cfg));
     xsdt_entries.push(append_pptt(&mut tables, &mut linker, cfg));
     xsdt_entries.push(append_gtdt(&mut tables, &mut linker));
     xsdt_entries.push(append_mcfg(&mut tables, &mut linker, cfg));
+    if let AcpiGicMsiMode::Its { its_id, .. } = cfg.gic_msi {
+        xsdt_entries.push(append_iort(&mut tables, &mut linker, its_id, cfg.ipa_layout.ipa_bits as u8));
+    }
     xsdt_entries.push(append_spcr(&mut tables, &mut linker));
     xsdt_entries.push(append_dbg2(&mut tables, &mut linker));
     if cfg.tpm_enabled {

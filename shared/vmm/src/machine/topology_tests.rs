@@ -15,7 +15,7 @@ fn profil_b_multifunc_topology_and_pause_resume_clock_resync() {
     use kosm_bus_host::{AudioConfig, NetConfig};
 
     use crate::gic::{FakeIrqSink, IrqEvent};
-    use crate::layout::{GICM_DOORBELL_IPA, HOST_PAGE_SIZE, MSI_INTID_BASE, PCIE_MMIO32_BASE, RAM_BASE};
+    use crate::layout::{GICM_DOORBELL_IPA, MSI_INTID_BASE, PCIE_MMIO32_BASE, RAM_BASE, host_page_size};
     use crate::mem::{FakeStage2Mapper, GuestMemory};
     use crate::pci::bus::{PCI_COMMAND_MEMORY, PciBus, PciHostBridge};
     use crate::pci::ecam::PciEcamDevice;
@@ -30,7 +30,7 @@ fn profil_b_multifunc_topology_and_pause_resume_clock_resync() {
     use crate::virtio::{VirtioBalloonDevice, VirtioPciDevice};
 
     let dir = tempfile::tempdir_in("/tmp").unwrap();
-    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 16 * HOST_PAGE_SIZE).unwrap());
+    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 16 * host_page_size()).unwrap());
     let irq = Arc::new(FakeIrqSink::new());
     let stage2 = Arc::new(FakeStage2Mapper::new());
 
@@ -194,9 +194,9 @@ fn wave5_windows11_mmio_and_pci_topology_wires_acpi_smbios_tpm_nvme_and_slot06()
     use crate::devices::{ACPI_GED_EVT_PWRBTN, AcpiGed, BuiltinTpm2Backend, FwCfg, TpmCrb};
     use crate::gic::{FakeIrqSink, IrqEvent};
     use crate::layout::{
-        ACPI_GED_BASE, ACPI_GED_SIZE, FW_CFG_BASE, FW_CFG_SIZE, HOST_PAGE_SIZE, INTID_ACPI_GED,
-        INTID_PCIE_INTA, PCIE_ECAM_BASE, PCIE_ECAM_SIZE, PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE,
-        PCIE_MMIO64_BASE, PCIE_MMIO64_SIZE, RAM_BASE, TPM_CRB_BASE, TPM_CRB_SIZE,
+        ACPI_GED_BASE, ACPI_GED_SIZE, FW_CFG_BASE, FW_CFG_SIZE, INTID_ACPI_GED, INTID_PCIE_INTA,
+        PCIE_ECAM_BASE, PCIE_ECAM_SIZE, PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, PCIE_MMIO64_BASE,
+        PCIE_MMIO64_SIZE, RAM_BASE, TPM_CRB_BASE, TPM_CRB_SIZE, host_page_size,
     };
     use crate::mem::GuestMemory;
     use crate::mmio::MmioRouter;
@@ -205,7 +205,7 @@ fn wave5_windows11_mmio_and_pci_topology_wires_acpi_smbios_tpm_nvme_and_slot06()
     use crate::smbios::{self, SmbiosConfig};
     use crate::virtio::RamSwapBackend;
 
-    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 16 * HOST_PAGE_SIZE).unwrap());
+    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 16 * host_page_size()).unwrap());
     let irq = Arc::new(FakeIrqSink::new());
 
     // 1. Install ACPI + SMBIOS into fw_cfg.
@@ -215,6 +215,7 @@ fn wave5_windows11_mmio_and_pci_topology_wires_acpi_smbios_tpm_nvme_and_slot06()
         ram_size: 8 * 1024 * 1024 * 1024,
         tpm_enabled: true,
         ipa_layout: crate::layout::IpaLayout::IPA40,
+        ..AcpiConfig::default()
     });
     acpi::install_fw_cfg(&fw_cfg, &acpi_blobs);
     let smbios_blobs =
@@ -270,7 +271,7 @@ fn wave5_windows11_mmio_and_pci_topology_wires_acpi_smbios_tpm_nvme_and_slot06()
     // Verify NVMe sync/stats/shutdown and TPM shutdown cleanly succeed.
     assert_eq!(nvme.rd_bytes(), 0);
     assert_eq!(nvme.wr_bytes(), 0);
-    nvme.sync().unwrap();
+    nvme.sync(crate::storage::held_disk::SOON).unwrap();
     nvme.shutdown();
     tpm_crb.shutdown();
 }
@@ -281,7 +282,7 @@ fn disk_spec_cli_parsing_and_mixed_ro_nvme_virtio_pci_topology() {
     use std::sync::Arc;
 
     use crate::gic::FakeIrqSink;
-    use crate::layout::{HOST_PAGE_SIZE, INTID_PCIE_INTA, RAM_BASE};
+    use crate::layout::{INTID_PCIE_INTA, RAM_BASE, host_page_size};
     use crate::mem::GuestMemory;
     use crate::pci::ecam::PciEcamDevice;
     use crate::pci::{NvmePci, NvmePciConfig, PciBus, PciDummyFunc0, PciHostBridge};
@@ -361,7 +362,7 @@ fn disk_spec_cli_parsing_and_mixed_ro_nvme_virtio_pci_topology() {
     assert_eq!(plan.extra_disk_bdfs, vec![PciBdf::new(0, 7, 0), PciBdf::new(0, 8, 0), PciBdf::new(0, 9, 0)]);
 
     // Wire all 4 disks onto a real PciBus alongside slot 0x06 Profil B stub and verify PCI IDs + RO bits.
-    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 16 * HOST_PAGE_SIZE).unwrap());
+    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 16 * host_page_size()).unwrap());
     let irq = Arc::new(FakeIrqSink::new());
     let bus = Arc::new(PciBus::new());
     bus.add_device(Arc::new(PciHostBridge::new())).unwrap();
@@ -404,6 +405,7 @@ fn disk_spec_cli_parsing_and_mixed_ro_nvme_virtio_pci_topology() {
                 .unwrap();
                 blks.push((bdf, blk));
             }
+            DiskController::Sata => unreachable!("none of these machines has one"),
         }
     }
 
@@ -444,7 +446,7 @@ fn wave3b_cli_flags_ahci_slot_plan_bootorder_and_supervisor_validation() {
     use std::sync::Arc;
 
     use crate::gic::FakeIrqSink;
-    use crate::layout::{HOST_PAGE_SIZE, INTID_PCIE_INTA, RAM_BASE};
+    use crate::layout::{INTID_PCIE_INTA, RAM_BASE, host_page_size};
     use crate::mem::GuestMemory;
     use crate::pci::ecam::PciEcamDevice;
     use crate::pci::{PciBus, PciHostBridge};
@@ -498,7 +500,7 @@ fn wave3b_cli_flags_ahci_slot_plan_bootorder_and_supervisor_validation() {
     assert_eq!(plan.ahci_bdf, Some(PciBdf::new(0, 8, 0)));
 
     // Attach AhciPci on the planned slot and verify PCI ECAM vendor/device ID (8086:2922) + OFW paths.
-    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 4 * HOST_PAGE_SIZE).unwrap());
+    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 4 * host_page_size()).unwrap());
     let irq = Arc::new(FakeIrqSink::new());
     let ahci_bdf = plan.ahci_bdf.unwrap();
     let ahci = Arc::new(
@@ -659,6 +661,19 @@ fn require_sandbox_cli_flag_virtio_net_helper_eligibility_and_deferred_refusal()
     // Without `--net-helper-sock`, `--require-sandbox 1` MUST refuse startup with explicit reasons.
     let mut deferred_cfg = (*win_virtio_net).clone();
     deferred_cfg.net_helper_sock = None;
+    #[cfg(target_os = "linux")]
+    {
+        // Linux `guesthouse-vmm` has no in-process `virtio-net` NAT, so `win_virtio_net` without
+        // `kosm-bus net` is eligible; enable `net` in `kosm_bus` to exercise deferred refusal.
+        assert_eq!(
+            crate::sandbox::check_strict_eligibility_with_helpers(
+                &deferred_cfg,
+                crate::sandbox::HelperIsolation::default(),
+            ),
+            Ok(())
+        );
+        deferred_cfg.kosm_bus = Some("input+stream+net".to_string());
+    }
     let err = crate::sandbox::enter_strict_if_eligible_with_helpers(
         &deferred_cfg,
         crate::sandbox::HelperIsolation::default(),
@@ -672,4 +687,67 @@ fn require_sandbox_cli_flag_virtio_net_helper_eligibility_and_deferred_refusal()
         let run_err = Machine::run(deferred_cfg).expect_err("Machine::run must fail closed");
         assert!(run_err.contains("in-process network NAT"), "unexpected Machine::run error: {run_err}");
     }
+}
+
+#[test]
+fn usb_helper_sock_requires_active_xhci() {
+    // `--usb-helper-sock` activates xHCI by default and passes validation.
+    let CliParseOutcome::Run(default_cfg) = MachineConfig::parse_args([
+        "--code",
+        "/fw/code.fd",
+        "--vars",
+        "/vm/vars.fd",
+        "--usb-helper-sock",
+        "/tmp/run/usb-sup.sock",
+    ])
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert!(default_cfg.xhci_active());
+    assert!(PciSlotPlan::from_config(&default_cfg).unwrap().xhci_bdf.is_some());
+
+    // Explicit `--xhci 1` + `--usb-helper-sock` also passes validation.
+    let CliParseOutcome::Run(explicit_on) = MachineConfig::parse_args([
+        "--code",
+        "/fw/code.fd",
+        "--vars",
+        "/vm/vars.fd",
+        "--xhci",
+        "1",
+        "--usb-helper-sock",
+        "/tmp/run/usb-sup.sock",
+    ])
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert!(explicit_on.xhci_active());
+
+    // `--xhci 0` + `--usb-helper-sock` MUST be rejected with a clear error message.
+    let cli_err = MachineConfig::parse_args([
+        "--code",
+        "/fw/code.fd",
+        "--vars",
+        "/vm/vars.fd",
+        "--xhci",
+        "0",
+        "--usb-helper-sock",
+        "/tmp/run/usb-sup.sock",
+    ])
+    .expect_err("--xhci 0 + --usb-helper-sock must fail validation");
+    assert!(
+        cli_err.contains("--usb-helper-sock") && cli_err.contains("--xhci 0"),
+        "unexpected error for --xhci 0 + --usb-helper-sock: {cli_err}"
+    );
+
+    let mut cfg = MachineConfig {
+        code_path: PathBuf::from("/fw/code.fd"),
+        vars_path: PathBuf::from("/vm/vars.fd"),
+        xhci: Some(false),
+        usb_helper_sock: Some(PathBuf::from("/tmp/run/usb-sup.sock")),
+        ..MachineConfig::default()
+    };
+    let val_err = cfg.validate().expect_err("validate() must reject --xhci 0 with usb_helper_sock");
+    assert!(val_err.contains("--usb-helper-sock") && val_err.contains("--xhci 0"), "{val_err}");
+    cfg.xhci = None;
+    assert!(cfg.validate().is_ok());
 }

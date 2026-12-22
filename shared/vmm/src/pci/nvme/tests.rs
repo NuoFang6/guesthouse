@@ -320,7 +320,7 @@ fn pci_config_caps_register_access_reset_and_shutdown() {
     // Re-enable works cleanly after controller reset.
     h.enable_controller(0);
     assert_eq!(h.reg_read(REG_CSTS, 4), u64::from(CSTS_RDY));
-    h.nvme.sync().unwrap();
+    h.nvme.sync(crate::storage::held_disk::SOON).unwrap();
     h.nvme.shutdown();
 }
 
@@ -357,7 +357,7 @@ fn admin_identify_features_log_aer_and_intx_vs_msix_delivery() {
     assert_eq!(u32::from_le_bytes(id_ctrl[516..520].try_into().unwrap()), 1);
     assert_eq!(u16::from_le_bytes(id_ctrl[520..522].try_into().unwrap()), (1 << 2) | (1 << 3));
     assert_eq!(id_ctrl[525], 1);
-    assert!(id_ctrl[768..].starts_with(b"nqn.2026-12.com.guesthouse:nvme-0\0"));
+    assert!(id_ctrl[768..].starts_with(b"nqn.2026-12.com.guesthouse:GH-TEST-001\0"));
 
     // 2. Verify INTMS masking suppresses legacy INTx until INTMC clears it.
     h.reg_write(REG_INTMS, 4, 1);
@@ -455,10 +455,14 @@ fn admin_identify_features_log_aer_and_intx_vs_msix_delivery() {
     let (cid, _, st) = h.reap_cqe(IO_CQ1_GPA, 1, &mut cq1_head, &mut cq1_phase, 64);
     assert_eq!(cid, 0x42);
     assert_eq!(st, NVME_SUCCESS);
-    assert_eq!(
-        h.irq.take_events(),
-        vec![IrqEvent::Msi { address: GICM_DOORBELL_IPA, intid: MSI_INTID_BASE + 1 }]
-    );
+    // The worker posts the entry first and interrupts after it.
+    let posted = Instant::now();
+    let mut events = h.irq.take_events();
+    while events.is_empty() && posted.elapsed() < Duration::from_secs(5) {
+        std::thread::yield_now();
+        events = h.irq.take_events();
+    }
+    assert_eq!(events, vec![IrqEvent::Msi { address: GICM_DOORBELL_IPA, intid: MSI_INTID_BASE + 1 }]);
 
     // Cleanly delete SQ 1 then CQ 1 (deleting CQ 1 while SQ 1 exists must fail).
     let (_, st) = h.submit_admin(ADM_DELETE_IO_CQ, 0, 0, 0, 1, 0, 0, 0);
@@ -786,4 +790,60 @@ fn sec_vmm_22_get_log_page_sparse_streaming_and_admin_burst_over_sync_budget() {
     assert_eq!((dw0, st), (1, NVME_SUCCESS));
 
     h.nvme.shutdown();
+}
+
+#[test]
+fn nvme_msix_carries_pci_requester_devid() {
+    use crate::error::VmmError;
+    use crate::traits::{IrqChip, MsiMessage};
+    use std::sync::Mutex;
+
+    struct MsiRecorder(Mutex<Vec<MsiMessage>>);
+    impl IrqChip for MsiRecorder {
+        fn set_irq_line(&self, _irq: u32, _level: bool) -> Result<(), VmmError> {
+            Ok(())
+        }
+        fn send_msi_message(&self, msg: MsiMessage) -> Result<(), VmmError> {
+            self.0.lock().unwrap().push(msg);
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("nvme-devid.raw");
+    std::fs::write(&img, vec![0u8; 64 * 1024]).unwrap();
+    let backend = Arc::new(
+        FileBlockBackend::open(&img, "devid-test".into(), BlockFlushMode::None, false, false).unwrap(),
+    );
+    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 64 * 1024).unwrap());
+    let rec = Arc::new(MsiRecorder(Mutex::new(Vec::new())));
+    let bdf = PciBdf::new(0, 7, 2);
+    let nvme = NvmePci::new(
+        NvmePciConfig {
+            bdf,
+            intx_intid: INTID_PCIE_INTA,
+            max_io_queues: 1,
+            serial: "devid-test".to_string(),
+        },
+        backend,
+        mem,
+        rec.clone(),
+    );
+    nvme.core.msix.table_write(0, 8, GICM_DOORBELL_IPA, rec.as_ref());
+    nvme.core.msix.table_write(8, 4, u64::from(MSI_INTID_BASE), rec.as_ref());
+    nvme.core.msix.table_write(12, 4, 0, rec.as_ref());
+    nvme.core.msix.cap_write(2, 2, 1 << 15, rec.as_ref());
+    assert!(nvme.core.msix.raise(0, rec.as_ref()));
+
+    let msgs = rec.0.lock().unwrap().clone();
+    assert_eq!(msgs, vec![MsiMessage::new(bdf.requester_id(), GICM_DOORBELL_IPA, MSI_INTID_BASE)]);
+    assert_ne!(msgs[0].devid, 0);
+    nvme.shutdown();
+}
+
+#[test]
+fn no_two_disks_have_the_same_subsystem_and_the_first_keeps_its_name() {
+    let names = ["win0", "extra1", "extra2", "gh-a", "gh-b"].map(super::admin::subsystem_nqn);
+    let expected = ["nvme-0", "extra1", "extra2", "gh-a", "gh-b"];
+    assert_eq!(names, expected.map(|name| format!("nqn.2026-12.com.guesthouse:{name}")));
 }

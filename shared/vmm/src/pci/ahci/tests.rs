@@ -19,7 +19,7 @@ use super::regs::*;
 pub(super) use super::tests_harness::*;
 use super::{AhciConfig, AhciPci, CdromMedia, DiscError, SWAP_MEDIA_TIMEOUT};
 use crate::gic::IrqEvent;
-use crate::layout::{GICM_DOORBELL_IPA, INTID_PCIE_INTA, MSI_INTID_BASE};
+use crate::layout::{GICM_DOORBELL_IPA, INTID_PCIE_INTA, MSI_INTID_BASE, RAM_BASE};
 use crate::pci::bus::{
     BarKind, PCI_COMMAND_INTX_DISABLE, PCI_COMMAND_MASTER, PCI_COMMAND_MEMORY, PciBdf, PciBus, PciDevice,
 };
@@ -418,11 +418,11 @@ fn security_caps_reject_excessive_prdt_oversized_read_and_bad_gpas() {
     let h = AhciHarness::new(&[Some(("big.iso", 64 * 2048, 0x77))]);
     h.start_port(0, false);
 
-    // 1. PRDTL > MAX_PRDT_ENTRIES (257) rejected cleanly with HBFS | TFES, no panic.
+    // 1. A PRDT that runs out of guest RAM is rejected cleanly with HBFS | TFES, no panic.
     let hdr_gpa = CLB_BASE_P0;
-    let ct_gpa = CT_BASE_P0;
+    let ct_gpa = RAM_BASE + TEST_RAM_SIZE as u64 - 0x100;
     let mut hdr = [0u8; 32];
-    let dw0 = 5u32 | ((MAX_PRDT_ENTRIES as u32 + 1) << 16);
+    let dw0 = 5u32 | (u32::from(u16::MAX) << 16);
     hdr[0..4].copy_from_slice(&dw0.to_le_bytes());
     hdr[8..12].copy_from_slice(&(ct_gpa as u32).to_le_bytes());
     hdr[12..16].copy_from_slice(&((ct_gpa >> 32) as u32).to_le_bytes());
@@ -494,14 +494,13 @@ fn wide_mmio_subdword_rw1c_max_prdt_and_pci_device_reset() {
 
     h.start_port(0, true);
 
-    // 256 PRDT entries (exact MAX_PRDT_ENTRIES cap) succeeds cleanly for a 512-byte IDENTIFY.
+    // One PRDT entry to each word of a 512-byte IDENTIFY.
     let mut cfis = [0u8; 20];
     cfis[0] = FIS_TYPE_REG_H2D;
     cfis[1] = H2D_FLAG_CMD;
     cfis[2] = ATA_CMD_IDENTIFY_PACKET;
-    let prds: Vec<(u64, usize, bool)> = (0..MAX_PRDT_ENTRIES)
-        .map(|i| (DATA_BASE_P0 + (i as u64) * 2, 2, i + 1 == MAX_PRDT_ENTRIES))
-        .collect();
+    let prds: Vec<(u64, usize, bool)> =
+        (0..256).map(|i| (DATA_BASE_P0 + (i as u64) * 2, 2, i + 1 == 256)).collect();
     let (px_is, px_tfd, prdbc) = h.submit_cmd(0, 0, &cfis, None, &prds);
     assert_eq!(px_tfd, PXTFD_READY);
     assert_eq!(prdbc, 512);
@@ -846,4 +845,137 @@ fn swap_port_media_respects_bounded_timeout_when_read_stalls() {
     let _ = h.request_sense(0);
     let (is_new, _, n_new, buf_new) = h.issue_atapi(0, r10, 2048, true);
     assert_eq!((is_new & PXIS_TFES, n_new, buf_new[0]), (0, 2048, 0x7b));
+}
+
+#[test]
+fn ahci_msi_carries_pci_requester_devid() {
+    use crate::error::VmmError;
+    use crate::layout::{GICM_DOORBELL_IPA, INTID_PCIE_INTA, MSI_INTID_BASE, RAM_BASE};
+    use crate::mem::GuestMemory;
+    use crate::pci::bus::PciBdf;
+    use crate::traits::{IrqChip, MsiMessage};
+    use std::sync::{Arc, Mutex};
+
+    struct MsiRecorder(Mutex<Vec<MsiMessage>>);
+    impl IrqChip for MsiRecorder {
+        fn set_irq_line(&self, _irq: u32, _level: bool) -> Result<(), VmmError> {
+            Ok(())
+        }
+        fn send_msi_message(&self, msg: MsiMessage) -> Result<(), VmmError> {
+            self.0.lock().unwrap().push(msg);
+            Ok(())
+        }
+    }
+
+    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 64 * 1024).unwrap());
+    let rec = Arc::new(MsiRecorder(Mutex::new(Vec::new())));
+    let bdf = PciBdf::new(0, 9, 1);
+    let ahci =
+        AhciPci::new(AhciConfig { bdf, intx_intid: INTID_PCIE_INTA, ports: vec![None] }, mem, rec.clone())
+            .unwrap();
+    ahci.shared.msi.cap_write(0x04, 4, GICM_DOORBELL_IPA, rec.as_ref());
+    ahci.shared.msi.cap_write(0x08, 4, 0, rec.as_ref());
+    ahci.shared.msi.cap_write(0x0c, 2, u64::from(MSI_INTID_BASE), rec.as_ref());
+    ahci.shared.msi.cap_write(0x02, 2, 1, rec.as_ref());
+    assert!(ahci.shared.msi.raise(0, rec.as_ref()));
+
+    let msgs = rec.0.lock().unwrap().clone();
+    assert_eq!(msgs, vec![MsiMessage::new(bdf.requester_id(), GICM_DOORBELL_IPA, MSI_INTID_BASE)]);
+    assert_ne!(msgs[0].devid, 0);
+}
+
+fn packet_cfis() -> [u8; 20] {
+    let mut cfis = [0u8; 20];
+    cfis[0] = FIS_TYPE_REG_H2D;
+    cfis[1] = H2D_FLAG_CMD;
+    cfis[2] = ATA_CMD_PACKET;
+    cfis[3] = 0x01; // DMA
+    cfis
+}
+
+fn read10(sectors: u8) -> [u8; 12] {
+    let mut cdb = [0u8; 12];
+    cdb[0] = 0x28;
+    cdb[8] = sectors;
+    cdb
+}
+
+#[test]
+fn a_reset_drive_is_quiet_only_after_the_read_it_left_running() {
+    let h = AhciHarness::new(&[Some(("disc.iso", 4096, 0x33))]);
+    h.ahci.wait_quiet(Duration::ZERO).unwrap();
+    h.start_port(0, false);
+    let _ = h.issue_atapi(0, [0u8; 12], 0, false); // Clears the unit attention.
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let (entered_worker, release_worker) = (Arc::clone(&entered), Arc::clone(&release));
+    h.ahci.set_read_hook(Some(Arc::new(move || {
+        entered_worker.wait();
+        release_worker.wait();
+    })));
+    let _ = h.submit_cmd_nowait(0, 0, &packet_cfis(), Some(&read10(1)), &[(DATA_BASE_P0, 2048, false)]);
+    entered.wait();
+    h.ahci.set_read_hook(None);
+    h.ahci.reset();
+    let early = h.ahci.wait_quiet(Duration::from_millis(20));
+    release.wait();
+    assert!(early.is_err());
+    h.ahci.wait_quiet(Duration::from_secs(5)).unwrap();
+}
+
+/// The same for memory the guest has used again since, which it may as soon as the port says it stopped.
+#[test]
+fn a_read_under_way_never_lands_in_memory_after_the_port_was_stopped() {
+    let h = AhciHarness::new(&[Some(("disc.iso", 64 * 2048, 0x33))]);
+    let page = crate::layout::host_page_size() as u64;
+    let prds: Vec<(u64, usize, bool)> = (0..256).map(|i| (DATA_BASE_P0 + i * page, 256, false)).collect();
+    let span = 256 * page as usize;
+    let used_again = vec![0x5a; span];
+    for round in 0..50 {
+        h.start_port(0, false);
+        let _ = h.issue_atapi(0, [0u8; 12], 0, false);
+        h.mem.write_bytes(DATA_BASE_P0, &[0; 256]).unwrap();
+        h.mem.discard_range(DATA_BASE_P0 + page, span - page as usize).unwrap();
+        let _ = h.submit_cmd_nowait(0, 0, &packet_cfis(), Some(&read10(32)), &prds);
+        let started = Instant::now();
+        while h.mem.read_u32_le(DATA_BASE_P0) == Some(0) {
+            assert!(started.elapsed() < Duration::from_secs(5), "the read never started");
+        }
+        h.stop_port(0);
+        h.mem.write_bytes(DATA_BASE_P0, &used_again).unwrap();
+        h.ahci.wait_quiet(Duration::from_secs(5)).unwrap();
+        let mut now = vec![0u8; span];
+        h.mem.read_bytes(DATA_BASE_P0, &mut now).unwrap();
+        assert!(now == used_again, "the read wrote into memory it had given back, round {round}");
+    }
+}
+
+/// A chunk goes to up to 256 buffers of the guest's. On pages given back to the host each one
+/// faults, so a reset nearly always finds the worker in the middle of them.
+#[cfg(target_os = "linux")] // Only a restart in place clears memory.
+#[test]
+fn a_read_under_way_at_a_reset_never_lands_in_memory_cleared_after_it() {
+    let h = AhciHarness::new(&[Some(("disc.iso", 64 * 2048, 0x33))]);
+    let page = crate::layout::host_page_size() as u64;
+    let prds: Vec<(u64, usize, bool)> = (0..256).map(|i| (DATA_BASE_P0 + i * page, 256, false)).collect();
+    let span = 256 * page as usize;
+    for round in 0..50 {
+        h.start_port(0, false);
+        let _ = h.issue_atapi(0, [0u8; 12], 0, false);
+        h.mem.write_bytes(DATA_BASE_P0, &[0; 256]).unwrap();
+        h.mem.discard_range(DATA_BASE_P0 + page, span - page as usize).unwrap();
+        let _ = h.submit_cmd_nowait(0, 0, &packet_cfis(), Some(&read10(32)), &prds);
+        let started = Instant::now();
+        while h.mem.read_u32_le(DATA_BASE_P0) == Some(0) {
+            assert!(started.elapsed() < Duration::from_secs(5), "the read never started");
+        }
+        h.ahci.reset();
+        h.ahci.wait_quiet(Duration::from_secs(5)).unwrap();
+        h.mem.zero_all();
+        thread::sleep(Duration::from_millis(1));
+        let mut now = vec![0u8; span];
+        h.mem.read_bytes(DATA_BASE_P0, &mut now).unwrap();
+        let late = now.iter().filter(|byte| **byte != 0).count();
+        assert_eq!(late, 0, "bytes of the read in cleared memory, round {round}");
+    }
 }

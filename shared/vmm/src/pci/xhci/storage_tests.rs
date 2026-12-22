@@ -68,6 +68,7 @@ fn cdrom_and_answer_disc_report_distinct_usb_serials_and_check_bot_requests() {
         cdrom: Some(cd.path().to_path_buf()),
         answer_disc: Some(ad.path().to_path_buf()),
         usb_stick: None,
+        relative_mouse: false,
     };
     let xhci = XhciPci::new(cfg, Arc::clone(&mem), irq).unwrap();
 
@@ -376,12 +377,13 @@ fn usb_stick_enumerates_on_port_9_and_persists_multipacket_write_and_sense() {
             cdrom: Some(cd.path().to_path_buf()),
             answer_disc: Some(ad.path().to_path_buf()),
             usb_stick: Some(stick_path),
+            relative_mouse: false,
         },
         Arc::clone(&mem),
         irq,
     )
     .unwrap();
-    assert_eq!((xhci.bar_read(0, CAP_HCSPARAMS1, 4) >> 24) & 0xff, MAX_PORTS as u64);
+    assert_eq!((xhci.bar_read(0, CAP_HCSPARAMS1, 4) >> 24) & 0xff, port_count(false, MORE_USB2_PORTS) as u64);
     assert_eq!(xhci.bar_read(0, XECP_OFFSET + 0x18, 4) as u32, 5 | (5 << 8));
     let mut erst_ent = [0u8; 16];
     erst_ent[0..8].copy_from_slice(&EVT_RING.to_le_bytes());

@@ -11,13 +11,14 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::atomic::{Ordering, fence};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::ThreadId;
 
 use crate::mem::GuestMemory;
 use crate::pci::PciBdf;
@@ -71,16 +72,52 @@ const FW_CFG_MAX_FILE_PATH: usize = 56;
 const FW_CFG_DMA_CHUNK_SIZE: usize = 64 * 1024;
 static FW_CFG_ZERO_CHUNK: [u8; FW_CFG_DMA_CHUNK_SIZE] = [0u8; FW_CFG_DMA_CHUNK_SIZE];
 
+/// Callback invoked after a guest completes a DMA write to a writable `fw_cfg` file.
+///
+/// The slice contains the full file buffer after the write has been applied. The callback is
+/// invoked in commit order without the `FwCfg` state mutex, so it may read `FwCfg` again.
+pub type FwCfgWriteCallback = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
+type SelectHandler = Box<dyn Fn(&mut [u8]) + Send + Sync>;
+type BufferWrite = Box<dyn Fn(usize, &[u8]) + Send + Sync>;
+
+enum WriteHandler {
+    Deferred(FwCfgWriteCallback),
+    Buffer(BufferWrite),
+}
+
+struct FwCfgFileEntry {
+    data: Vec<u8>,
+    on_select: Option<SelectHandler>,
+    on_write: Option<WriteHandler>,
+}
+
 enum FwCfgEntry {
     Bytes(Vec<u8>),
+    Named(String),
     File { file: File, len: usize },
 }
 
-impl FwCfgEntry {
+enum ReadSource<'a> {
+    Bytes(&'a [u8]),
+    File { file: &'a File, len: usize },
+}
+
+impl ReadSource<'_> {
     fn len(&self) -> usize {
         match self {
             Self::Bytes(bytes) => bytes.len(),
             Self::File { len, .. } => *len,
+        }
+    }
+}
+
+impl FwCfgEntry {
+    fn source<'a>(&'a self, files: &'a BTreeMap<String, FwCfgFileEntry>) -> ReadSource<'a> {
+        match self {
+            Self::Bytes(bytes) => ReadSource::Bytes(bytes),
+            Self::Named(name) => ReadSource::Bytes(&files[name].data),
+            Self::File { file, len } => ReadSource::File { file, len: *len },
         }
     }
 }
@@ -154,7 +191,8 @@ fn is_direct_boot_selector(selector: u16) -> bool {
 
 struct FwCfgInner {
     entries: BTreeMap<u16, FwCfgEntry>,
-    files: BTreeMap<String, Vec<u8>>,
+    files: BTreeMap<String, FwCfgFileEntry>,
+    pending_writes: VecDeque<(FwCfgWriteCallback, Vec<u8>)>,
     cur_selector: u16,
     cur_offset: usize,
     dma_addr_hi: u64,
@@ -167,6 +205,7 @@ impl FwCfgInner {
         let mut inner = Self {
             entries: BTreeMap::new(),
             files: BTreeMap::new(),
+            pending_writes: VecDeque::new(),
             cur_selector: 0,
             cur_offset: 0,
             dma_addr_hi: 0,
@@ -189,7 +228,11 @@ impl FwCfgInner {
     }
 
     fn add_file(&mut self, name: &str, data: Vec<u8>) {
-        self.files.insert(name.to_owned(), data);
+        self.add_file_entry(name, FwCfgFileEntry { data, on_select: None, on_write: None });
+    }
+
+    fn add_file_entry(&mut self, name: &str, entry: FwCfgFileEntry) {
+        self.files.insert(name.to_owned(), entry);
         self.rebuild_file_dir();
     }
 
@@ -209,12 +252,10 @@ impl FwCfgInner {
 
         // BTreeMap iterates in sorted lexicographic order, matching QEMU.
         let mut next_sel = FW_CFG_FILE_FIRST;
-        let files_snapshot: Vec<(String, Vec<u8>)> =
-            self.files.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        for (name, data) in files_snapshot {
+        for (name, file_entry) in &self.files {
             let sel = next_sel;
             next_sel = next_sel.wrapping_add(1);
-            let size_be = (data.len() as u32).to_be_bytes();
+            let size_be = (file_entry.data.len() as u32).to_be_bytes();
             let sel_be = sel.to_be_bytes();
             let mut name_buf = [0u8; FW_CFG_MAX_FILE_PATH];
             let copy_len = name.len().min(FW_CFG_MAX_FILE_PATH - 1);
@@ -225,7 +266,7 @@ impl FwCfgInner {
             dir.extend_from_slice(&0u16.to_be_bytes());
             dir.extend_from_slice(&name_buf);
 
-            self.entries.insert(sel, FwCfgEntry::Bytes(data));
+            self.entries.insert(sel, FwCfgEntry::Named(name.clone()));
         }
 
         self.entries.insert(FW_CFG_FILE_DIR, FwCfgEntry::Bytes(dir));
@@ -234,21 +275,27 @@ impl FwCfgInner {
     fn select(&mut self, key: u16) {
         self.cur_selector = key;
         self.cur_offset = 0;
+        if let Some(FwCfgEntry::Named(name)) = self.entries.get(&key)
+            && let Some(FwCfgFileEntry { data, on_select: Some(select), .. }) = self.files.get_mut(name)
+        {
+            select(data);
+        }
     }
 
     fn read_bytes(&mut self, dst: &mut [u8]) {
         let Some(entry) = self.entries.get(&self.cur_selector) else {
             return;
         };
-        let avail = entry.len().saturating_sub(self.cur_offset).min(dst.len());
+        let source = entry.source(&self.files);
+        let avail = source.len().saturating_sub(self.cur_offset).min(dst.len());
         if avail == 0 {
             return;
         }
-        match entry {
-            FwCfgEntry::Bytes(bytes) => {
+        match source {
+            ReadSource::Bytes(bytes) => {
                 dst[..avail].copy_from_slice(&bytes[self.cur_offset..self.cur_offset + avail]);
             }
-            FwCfgEntry::File { file, .. } => {
+            ReadSource::File { file, .. } => {
                 if read_file_exact_at(file, self.cur_offset as u64, &mut dst[..avail]).is_err() {
                     dst[..avail].fill(0);
                 }
@@ -257,11 +304,12 @@ impl FwCfgInner {
         self.cur_offset += avail;
     }
 
-    fn execute_dma(&mut self, mem: &GuestMemory, dma_gpa: u64) {
+    /// Return whether this descriptor queued a callback. Reads never enter the dispatcher.
+    fn execute_dma(&mut self, mem: &GuestMemory, dma_gpa: u64) -> bool {
         fence(Ordering::Acquire);
         let mut req = [0u8; 16];
         if mem.read_bytes(dma_gpa, &mut req).is_none() {
-            return;
+            return false;
         }
         let control = u32::from_be_bytes([req[0], req[1], req[2], req[3]]);
         let length = u32::from_be_bytes([req[4], req[5], req[6], req[7]]) as usize;
@@ -277,9 +325,40 @@ impl FwCfgInner {
         let is_write = (control & FW_CFG_DMA_CTL_WRITE) != 0;
 
         let mut error = false;
+        let mut queued = false;
         if is_write {
-            // Guest DMA writes are not supported for read-only firmware config items.
-            error = true;
+            if is_read || is_skip {
+                error = true;
+            } else if let Some(FwCfgEntry::Named(name)) = self.entries.get(&self.cur_selector)
+                && let Some(FwCfgFileEntry { data, on_write: Some(on_write), .. }) = self.files.get_mut(name)
+            {
+                match self.cur_offset.checked_add(length) {
+                    Some(end) if end <= data.len() => {
+                        if length > 0 {
+                            if mem.checked_offset(address, length).is_none()
+                                || mem.read_bytes(address, &mut data[self.cur_offset..end]).is_none()
+                            {
+                                error = true;
+                            } else {
+                                match on_write {
+                                    WriteHandler::Deferred(callback) => {
+                                        self.pending_writes.push_back((Arc::clone(callback), data.clone()));
+                                        queued = true;
+                                    }
+                                    WriteHandler::Buffer(write) => {
+                                        write(self.cur_offset, &data[self.cur_offset..end]);
+                                    }
+                                }
+                                self.cur_offset = end;
+                            }
+                        }
+                    }
+                    _ => error = true,
+                }
+            } else {
+                // Guest DMA writes are not supported for read-only or missing firmware config items.
+                error = true;
+            }
         } else if is_read {
             if length > 0 {
                 // Validate full `[address, address + length)` bounds before writing any bytes,
@@ -290,9 +369,10 @@ impl FwCfgInner {
                 } else {
                     let mut written = 0usize;
                     if let Some(entry) = self.entries.get(&self.cur_selector) {
-                        let avail = entry.len().saturating_sub(self.cur_offset).min(length);
-                        match entry {
-                            FwCfgEntry::Bytes(bytes) => {
+                        let source = entry.source(&self.files);
+                        let avail = source.len().saturating_sub(self.cur_offset).min(length);
+                        match source {
+                            ReadSource::Bytes(bytes) => {
                                 while written < avail {
                                     let n = (avail - written).min(FW_CFG_DMA_CHUNK_SIZE);
                                     let Some(dst_gpa) = address.checked_add(written as u64) else {
@@ -308,7 +388,7 @@ impl FwCfgInner {
                                     written += n;
                                 }
                             }
-                            FwCfgEntry::File { file, .. } => {
+                            ReadSource::File { file, .. } => {
                                 if avail > 0 {
                                     if self.dma_buf.len() < FW_CFG_DMA_CHUNK_SIZE {
                                         self.dma_buf.resize(FW_CFG_DMA_CHUNK_SIZE, 0);
@@ -356,6 +436,7 @@ impl FwCfgInner {
         let status = if error { FW_CFG_DMA_CTL_ERROR } else { 0 };
         fence(Ordering::Release);
         let _ = mem.write_bytes(dma_gpa, &status.to_be_bytes());
+        queued
     }
 }
 
@@ -363,17 +444,133 @@ impl FwCfgInner {
 pub struct FwCfg {
     mem: Arc<GuestMemory>,
     inner: Mutex<FwCfgInner>,
+    callback_dispatcher: (Mutex<Option<ThreadId>>, Condvar),
 }
 
 impl FwCfg {
     /// Create a new `fw_cfg` instance configured for `num_cpus` and backed by `mem` for DMA.
     pub fn new(num_cpus: u32, mem: Arc<GuestMemory>) -> Self {
-        Self { mem, inner: Mutex::new(FwCfgInner::new(num_cpus)) }
+        Self {
+            mem,
+            inner: Mutex::new(FwCfgInner::new(num_cpus)),
+            callback_dispatcher: (Mutex::new(None), Condvar::new()),
+        }
     }
 
     /// Register or replace a named firmware configuration file (e.g. `"opt/com.ruxn.guesthouse/tso"`).
     pub fn add_file(&self, name: &str, data: Vec<u8>) {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).add_file(name, data);
+    }
+
+    /// Register or replace a writable named firmware configuration file (e.g. `"etc/ramfb"`).
+    ///
+    /// Guest DMA writes (`FW_CFG_DMA_CTL_WRITE`) within `initial.len()` update the backing buffer
+    /// and invoke `on_write` with the full updated buffer after releasing the `FwCfg` mutex.
+    pub fn add_writable_file(&self, name: &str, initial: Vec<u8>, on_write: FwCfgWriteCallback) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).add_file_entry(
+            name,
+            FwCfgFileEntry {
+                data: initial,
+                on_select: None,
+                on_write: Some(WriteHandler::Deferred(on_write)),
+            },
+        );
+    }
+
+    /// Snapshot a device-owned buffer when selected via PIO, MMIO or DMA. Optional
+    /// writes update that buffer synchronously so a later select sees all committed
+    /// bytes, even while unrelated deferred callbacks are pending. Both hooks run
+    /// under the fw_cfg mutex and must only access local state, never re-enter fw_cfg.
+    pub(crate) fn add_dynamic_file(
+        &self,
+        name: &str,
+        len: usize,
+        on_select: impl Fn(&mut [u8]) + Send + Sync + 'static,
+        on_write: Option<BufferWrite>,
+    ) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).add_file_entry(
+            name,
+            FwCfgFileEntry {
+                data: vec![0; len],
+                on_select: Some(Box::new(on_select)),
+                on_write: on_write.map(WriteHandler::Buffer),
+            },
+        );
+    }
+
+    /// Drop the selected entry, a half-written DMA address and everything the guest wrote to
+    /// device-owned files. Call with all vCPUs parked, so no DMA or callback is in flight.
+    pub fn reset(&self) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.cur_selector = 0;
+        st.cur_offset = 0;
+        st.dma_addr_hi = 0;
+        st.pending_writes.clear();
+        for file in st.files.values_mut() {
+            if matches!(file.on_write, Some(WriteHandler::Deferred(_))) {
+                file.data.fill(0);
+            }
+        }
+    }
+
+    /// Select a `fw_cfg` entry and reset its stream cursor to offset 0 (used by x86_64 PIO).
+    pub fn select_selector(&self, selector: u16) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).select(selector);
+    }
+
+    /// Read up to 8 stream bytes from the currently selected `fw_cfg` entry in little-endian
+    /// register order (used by x86_64 PIO and ARM64 MMIO data reads).
+    pub fn read_data_bytes(&self, size: usize) -> u64 {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let n = size.min(8);
+        let mut bytes = [0u8; 8];
+        st.read_bytes(&mut bytes[..n]);
+        u64::from_le_bytes(bytes)
+    }
+
+    /// Execute a `fw_cfg` DMA descriptor at guest physical address `addr` immediately
+    /// (used by x86_64 PIO DMA port writes).
+    pub fn write_dma_addr(&self, addr: u64) {
+        let queued = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.dma_addr_hi = 0;
+            st.execute_dma(&self.mem, addr)
+        };
+        if queued {
+            self.dispatch_callbacks();
+        }
+    }
+
+    // Writers enqueue under `inner`, release it, then serialize callback dispatch in
+    // FIFO commit order without holding `inner`. Same-thread re-entrant writable DMA
+    // returns immediately because its queued callback is drained by the outer frame.
+    fn dispatch_callbacks(&self) {
+        struct DispatchGuard<'a>(&'a (Mutex<Option<ThreadId>>, Condvar));
+        impl Drop for DispatchGuard<'_> {
+            fn drop(&mut self) {
+                let mut owner = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+                *owner = None;
+                self.0.1.notify_all();
+            }
+        }
+
+        let me = std::thread::current().id();
+        {
+            let mut owner = self.callback_dispatcher.0.lock().unwrap_or_else(|e| e.into_inner());
+            if *owner == Some(me) {
+                return;
+            }
+            while owner.is_some() {
+                owner = self.callback_dispatcher.1.wait(owner).unwrap_or_else(|e| e.into_inner());
+            }
+            *owner = Some(me);
+        }
+        let _guard = DispatchGuard(&self.callback_dispatcher);
+        loop {
+            let next = self.inner.lock().unwrap_or_else(|e| e.into_inner()).pending_writes.pop_front();
+            let Some((on_write, snapshot)) = next else { break };
+            on_write(&snapshot);
+        }
     }
 
     /// Convenience helper registering a UTF-8 string file (without trailing NUL, matching QEMU `-fw_cfg string=`).
@@ -459,14 +656,14 @@ impl FwCfg {
     /// Set or clear the EDK2 `"bootorder"` `fw_cfg` file.
     ///
     /// When `entries` is empty, `"bootorder"` is removed if previously registered; otherwise
-    /// entries are encoded as UTF-8 newline-terminated OpenFirmware device paths.
+    /// EDK2 expects newline-terminated OpenFirmware paths followed by one NUL.
     pub fn set_bootorder(&self, entries: &[String]) {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if entries.is_empty() {
             st.remove_file("bootorder");
         } else {
             let mut body = entries.join("\n");
-            body.push('\n');
+            body.push_str("\n\0");
             st.add_file("bootorder", body.into_bytes());
         }
     }
@@ -500,16 +697,12 @@ pub fn ofw_pci_usb_storage_path(bdf: PciBdf, port: u8) -> String {
 
 impl MmioDevice for FwCfg {
     fn read(&self, offset: u64, size: usize) -> u64 {
-        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match offset {
             REG_DATA => {
                 // On ARM64 little-endian guests, QEMU's DEVICE_BIG_ENDIAN swaps the big-endian
                 // shift-register output so the guest register holds stream bytes in little-endian
                 // order (storing the register writes stream bytes [b0, b1, ...] in memory order).
-                let n = size.min(8);
-                let mut bytes = [0u8; 8];
-                st.read_bytes(&mut bytes[..n]);
-                u64::from_le_bytes(bytes)
+                self.read_data_bytes(size)
             }
             REG_DMA_HI => {
                 // DMA signature "QEMU CFG" in big-endian register order (swapped for LE guest).
@@ -528,35 +721,44 @@ impl MmioDevice for FwCfg {
     }
 
     fn write(&self, offset: u64, size: usize, value: u64) {
-        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        match offset {
-            REG_SELECTOR => {
-                // Guest writes big-endian 16-bit selector via SwapBytes16/cpu_to_be16.
-                let key = match size {
-                    2 => (value as u16).swap_bytes(),
-                    4 => ((value & 0xffff) as u16).swap_bytes(),
-                    1 => value as u16,
-                    _ => (value as u16).swap_bytes(),
-                };
-                st.select(key);
-            }
-            REG_DMA_HI => {
-                if size == 8 {
-                    let dma_gpa = value.swap_bytes();
-                    st.dma_addr_hi = 0;
-                    st.execute_dma(&self.mem, dma_gpa);
-                } else if size == 4 {
-                    let hi = (value as u32).swap_bytes();
-                    st.dma_addr_hi = u64::from(hi) << 32;
+        let queued = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            match offset {
+                REG_SELECTOR => {
+                    // Guest writes big-endian 16-bit selector via SwapBytes16/cpu_to_be16.
+                    let key = match size {
+                        2 => (value as u16).swap_bytes(),
+                        4 => ((value & 0xffff) as u16).swap_bytes(),
+                        1 => value as u16,
+                        _ => (value as u16).swap_bytes(),
+                    };
+                    st.select(key);
+                    false
                 }
+                REG_DMA_HI => {
+                    if size == 8 {
+                        let dma_gpa = value.swap_bytes();
+                        st.dma_addr_hi = 0;
+                        st.execute_dma(&self.mem, dma_gpa)
+                    } else if size == 4 {
+                        let hi = (value as u32).swap_bytes();
+                        st.dma_addr_hi = u64::from(hi) << 32;
+                        false
+                    } else {
+                        false
+                    }
+                }
+                REG_DMA_LO if size == 4 => {
+                    let lo = (value as u32).swap_bytes();
+                    let dma_gpa = st.dma_addr_hi | u64::from(lo);
+                    st.dma_addr_hi = 0;
+                    st.execute_dma(&self.mem, dma_gpa)
+                }
+                _ => false,
             }
-            REG_DMA_LO if size == 4 => {
-                let lo = (value as u32).swap_bytes();
-                let dma_gpa = st.dma_addr_hi | u64::from(lo);
-                st.dma_addr_hi = 0;
-                st.execute_dma(&self.mem, dma_gpa);
-            }
-            _ => {}
+        };
+        if queued {
+            self.dispatch_callbacks();
         }
     }
 

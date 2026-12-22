@@ -16,8 +16,8 @@ use super::transport::send_msg_raw;
 use super::*;
 use crate::gic::{FakeIrqSink, IrqEvent};
 use crate::layout::{
-    GICM_DOORBELL_IPA, HOST_PAGE_SIZE, INTID_PCIE_INTA, MSI_INTID_BASE, PCIE_MMIO32_BASE, PCIE_MMIO64_BASE,
-    RAM_BASE,
+    GICM_DOORBELL_IPA, INTID_PCIE_INTA, MSI_INTID_BASE, PCIE_MMIO32_BASE, PCIE_MMIO64_BASE, RAM_BASE,
+    host_page_size,
 };
 use crate::mem::{FakeStage2Mapper, GuestMemory};
 use crate::pci::bus::{PCI_COMMAND_MEMORY, PciBdf, PciBus, PciDevice};
@@ -74,7 +74,7 @@ fn recv_msg_with_fd(stream: &mut UnixStream) -> io::Result<(PvgFwdMessage, Optio
 
 #[test]
 fn pvg_fwd_kosm_only_full_wire_protocol_hostmem_clock_early_fb_msi_and_rom() {
-    let ram_size = 8 * HOST_PAGE_SIZE; // 128 KiB
+    let ram_size = (128 * 1024).max(8 * host_page_size());
     let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, ram_size).unwrap());
     // Write a canary pattern in Guest RAM to verify SCM_RIGHTS shared FD parity!
     mem.write_u64_le(RAM_BASE + 0x100, 0x1122_3344_5566_7788).unwrap();
@@ -93,7 +93,7 @@ fn pvg_fwd_kosm_only_full_wire_protocol_hostmem_clock_early_fb_msi_and_rom() {
     rom_bytes[0x20..0x26].copy_from_slice(b"KOSMFB");
 
     let mut cfg = PvgFwdConfig::kosm_only(PathBuf::from("/unused"));
-    cfg.hostmem_size = PVG_FWD_HOSTMEM_MIN; // 256 MiB lazy anonymous POSIX SHM
+    cfg.hostmem_size = PVG_FWD_HOSTMEM_MIN; // 256 MiB lazy anonymous shared memory
     cfg.rom_bytes = Some(rom_bytes);
 
     // Spawn mock `guesthouse-pvg-host` handshake & message recorder.
@@ -243,9 +243,9 @@ fn pvg_fwd_kosm_only_full_wire_protocol_hostmem_clock_early_fb_msi_and_rom() {
     assert_eq!(fb_msg.c, 1280 * 800 * 4);
 
     // Exercise BAR 2 Hostmem discard via DISCARD_OFF / DISCARD_LEN (32-bit split & 64-bit).
-    bar4_write(PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_DISCARD_OFF, 8, HOST_PAGE_SIZE as u64);
-    assert_eq!(bar4_read(PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_DISCARD_OFF, 8), HOST_PAGE_SIZE as u64);
-    bar4_write(PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_DISCARD_LEN, 8, (2 * HOST_PAGE_SIZE) as u64);
+    bar4_write(PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_DISCARD_OFF, 8, host_page_size() as u64);
+    assert_eq!(bar4_read(PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_DISCARD_OFF, 8), host_page_size() as u64);
+    bar4_write(PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_DISCARD_LEN, 8, (2 * host_page_size()) as u64);
 
     // Write KBLOCK / KBLOCK_SIZE / DEVPAGE / SETUP -> sends CLOCK, HOSTMEM_GPA, SETUP_KOSM!
     let kblock_gpa = RAM_BASE + 0x4000;
@@ -331,7 +331,7 @@ fn pvg_fwd_kosm_only_full_wire_protocol_hostmem_clock_early_fb_msi_and_rom() {
 
 #[test]
 fn pvg_fwd_full_mode_synchronous_bar0_mmio_and_reset_roundtrip() {
-    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 4 * HOST_PAGE_SIZE).unwrap());
+    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, (64 * 1024).max(4 * host_page_size())).unwrap());
     let irq = Arc::new(FakeIrqSink::new());
     let stage2 = Arc::new(FakeStage2Mapper::new());
     let (vmm_sock, mut host_sock) = UnixStream::pair().unwrap();
@@ -418,7 +418,7 @@ fn pvg_fwd_connect_retries_until_socket_appears_loads_rom_file_and_falls_back_to
     rom_data[0x10..0x18].copy_from_slice(&0x0123_4567_89ab_cdefu64.to_le_bytes());
     std::fs::write(&rom_path, &rom_data).unwrap();
 
-    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 4 * HOST_PAGE_SIZE).unwrap());
+    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, (64 * 1024).max(4 * host_page_size())).unwrap());
     let irq = Arc::new(FakeIrqSink::new());
     let stage2 = Arc::new(FakeStage2Mapper::new());
 
@@ -501,7 +501,7 @@ fn pvg_fwd_connect_retries_until_socket_appears_loads_rom_file_and_falls_back_to
 fn t_teardown_1_unresponsive_pvg_fwd_peer_times_out_and_tears_down_cleanly() {
     // Part A: unresponsive peer during synchronous BAR0 RPC returns within bounded timeout
     // and marks helper gone instead of hanging the vCPU indefinitely.
-    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 4 * HOST_PAGE_SIZE).unwrap());
+    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, (64 * 1024).max(4 * host_page_size())).unwrap());
     let irq = Arc::new(FakeIrqSink::new());
     let stage2 = Arc::new(FakeStage2Mapper::new());
     let (vmm_sock, mut host_sock) = UnixStream::pair().unwrap();
@@ -605,7 +605,7 @@ fn t_teardown_1_unresponsive_pvg_fwd_peer_times_out_and_tears_down_cleanly() {
 
 #[test]
 fn pvg_fwd_doorbell_coalesces_when_helper_awake_and_wakes_when_sleeping() {
-    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 4 * HOST_PAGE_SIZE).unwrap());
+    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, (64 * 1024).max(4 * host_page_size())).unwrap());
     let irq = Arc::new(FakeIrqSink::new());
     let stage2 = Arc::new(FakeStage2Mapper::new());
     let (vmm_sock, mut host_sock) = UnixStream::pair().unwrap();
@@ -640,12 +640,12 @@ fn pvg_fwd_doorbell_coalesces_when_helper_awake_and_wakes_when_sleeping() {
     .unwrap();
     let (mut host_sock, db_fd) = host.join().unwrap();
 
-    let devpage_gpa = RAM_BASE + 2 * HOST_PAGE_SIZE as u64;
+    let devpage_gpa = RAM_BASE + 2 * host_page_size() as u64;
     dev.bar_write(
         PVG_FWD_BAR_KOSM,
         PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_KBLOCK,
         8,
-        RAM_BASE + HOST_PAGE_SIZE as u64,
+        RAM_BASE + host_page_size() as u64,
     );
     dev.bar_write(PVG_FWD_BAR_KOSM, PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_KBLOCK_SIZE, 8, 0x4000);
     dev.bar_write(PVG_FWD_BAR_KOSM, PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_DEVPAGE, 8, devpage_gpa);

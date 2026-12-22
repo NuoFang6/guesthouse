@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::backend::BlockBackend;
 use super::{
-    MAX_DISCARD_PAYLOAD_BYTES, MAX_DISCARD_SECTORS, MAX_DISCARD_SEG, MAX_DISCARD_TOTAL_SECTORS, MAX_SEGMENTS,
-    MAX_SIZE_PER_SEG, MAX_TRANSFER_BYTES, SECTOR_SIZE, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK,
-    VIRTIO_BLK_S_UNSUPP, VIRTIO_BLK_T_GET_ID, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
+    DataLimits, MAX_DISCARD_PAYLOAD_BYTES, MAX_DISCARD_SECTORS, MAX_DISCARD_SEG, MAX_DISCARD_TOTAL_SECTORS,
+    MAX_SEGMENTS, SECTOR_SIZE, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK, VIRTIO_BLK_S_UNSUPP, VIRTIO_BLK_T_GET_ID,
+    VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
 };
 #[cfg(test)]
 use super::{VIRTIO_BLK_T_DISCARD, VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_WRITE_ZEROES};
@@ -101,6 +101,7 @@ pub(super) fn classify_chain(descs: &[Descriptor], mem: &GuestMemory) -> ParsedH
 pub(super) fn execute_sync_req(
     req: &ValidReqHeader,
     descs: &[Descriptor],
+    limits: DataLimits,
     backend: &dyn BlockBackend,
     mem: &GuestMemory,
     rd_slices: &mut Vec<(*mut u8, usize)>,
@@ -113,6 +114,7 @@ pub(super) fn execute_sync_req(
                 req.sector,
                 data_descs,
                 req.first_data_skip,
+                limits,
                 backend,
                 mem,
                 rd_slices,
@@ -130,6 +132,7 @@ pub(super) fn execute_sync_req(
                 req.sector,
                 data_descs,
                 req.first_data_skip,
+                limits,
                 backend,
                 mem,
                 wr_slices,
@@ -156,6 +159,7 @@ pub(super) fn resolve_coalesced_in_slices(
     sector: u64,
     data_descs: &[Descriptor],
     first_data_skip: usize,
+    limits: DataLimits,
     backend: &dyn BlockBackend,
     mem: &GuestMemory,
     slices: &mut Vec<(*mut u8, usize)>,
@@ -172,11 +176,11 @@ pub(super) fn resolve_coalesced_in_slices(
         }
         let skip = if idx == 0 { first_data_skip } else { 0 };
         let len = (d.len as usize).checked_sub(skip)?;
-        if len > MAX_SIZE_PER_SEG as usize {
+        if len > limits.segment {
             return None;
         }
         let next_total = total.checked_add(len)?;
-        if next_total > MAX_TRANSFER_BYTES {
+        if next_total > limits.total {
             return None;
         }
         let gpa = d.addr.checked_add(skip as u64)?;
@@ -207,6 +211,7 @@ pub(super) fn resolve_coalesced_out_slices(
     sector: u64,
     data_descs: &[Descriptor],
     first_data_skip: usize,
+    limits: DataLimits,
     backend: &dyn BlockBackend,
     mem: &GuestMemory,
     slices: &mut Vec<(*const u8, usize)>,
@@ -226,11 +231,11 @@ pub(super) fn resolve_coalesced_out_slices(
         }
         let skip = if idx == 0 { first_data_skip } else { 0 };
         let len = (d.len as usize).checked_sub(skip)?;
-        if len > MAX_SIZE_PER_SEG as usize {
+        if len > limits.segment {
             return None;
         }
         let next_total = total.checked_add(len)?;
-        if next_total > MAX_TRANSFER_BYTES {
+        if next_total > limits.total {
             return None;
         }
         let gpa = d.addr.checked_add(skip as u64)?;
@@ -379,6 +384,7 @@ pub(super) fn coalesce_discard_segments(raw: &[u8]) -> ([(u64, u64); MAX_DISCARD
 #[cfg(test)]
 pub(super) fn process_blk_request(
     chain: &DescriptorChain,
+    limits: DataLimits,
     backend: &dyn BlockBackend,
     mem: &GuestMemory,
     rd_bytes: &AtomicU64,
@@ -396,6 +402,7 @@ pub(super) fn process_blk_request(
                 VIRTIO_BLK_T_IN | VIRTIO_BLK_T_OUT | VIRTIO_BLK_T_GET_ID => execute_sync_req(
                     &req,
                     &chain.descs,
+                    limits,
                     backend,
                     mem,
                     &mut scratch.rd_slices,

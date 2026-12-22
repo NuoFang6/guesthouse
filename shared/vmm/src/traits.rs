@@ -6,9 +6,15 @@
 
 use std::fmt;
 use std::os::fd::OwnedFd;
+use std::sync::Arc;
 
-use guesthouse_hvf_sys::HvError;
 use serde::{Deserialize, Serialize};
+
+use crate::control::held::InputOrder;
+pub use crate::hypervisor::{
+    FakeIoeventEntry, FakeIoeventRegistry, IoeventAddr, IoeventDataMatch, IoeventRegistry, IrqChip,
+    IrqChip as IrqSink, MsiMessage, NoopIoeventRegistry, Stage2Mapper, VmClock,
+};
 
 /// Thread-safe memory-mapped I/O device registered with [`crate::mmio::MmioRouter`].
 pub trait MmioDevice: Send + Sync {
@@ -20,39 +26,12 @@ pub trait MmioDevice: Send + Sync {
     /// at `offset` bytes relative to this device's base IPA.
     fn write(&self, offset: u64, size: usize, value: u64);
 
+    /// Return guest-visible registers to power-on values and drop any interrupt line this
+    /// device drives. Called with every vCPU parked. Stateless regions need nothing.
+    fn reset(&self) {}
+
     /// Short static name used in diagnostics and error reporting.
     fn name(&self) -> &'static str;
-}
-
-/// Thread-safe interrupt delivery sink targeting the VM's GICv3 controller.
-pub trait IrqSink: Send + Sync {
-    /// Assert (`level = true`) or deassert (`level = false`) a Shared Peripheral Interrupt
-    /// (`intid >= 32`, outside the MSI range).
-    fn set_spi(&self, intid: u32, level: bool) -> Result<(), HvError>;
-
-    /// Deliver an edge-triggered Message-Signaled Interrupt to the configured GICv2m doorbell
-    /// (`intid` within `[MSI_INTID_BASE, MSI_INTID_BASE + MSI_INTID_COUNT)`).
-    fn send_msi(&self, intid: u32) -> Result<(), HvError>;
-
-    /// Pulse a Shared Peripheral Interrupt line high then low.
-    fn pulse_spi(&self, intid: u32) -> Result<(), HvError> {
-        self.set_spi(intid, true)?;
-        self.set_spi(intid, false)
-    }
-}
-
-/// Thread-safe Stage-2 guest physical memory mapper used for dynamic PCIe BARs
-/// (such as Kosm-Bus BAR 4 shared memory and BAR 2 hostmem apertures).
-pub trait Stage2Mapper: Send + Sync {
-    /// Map page-aligned host virtual memory `[host_ptr, host_ptr + size)` at guest `ipa`.
-    ///
-    /// Callers must ensure `host_ptr` is aligned to `HOST_PAGE_SIZE` (16 KiB), `size` is a
-    /// non-zero multiple of `HOST_PAGE_SIZE`, and the backing allocation stays alive until
-    /// [`Stage2Mapper::unmap`] is called or the VM exits.
-    fn map(&self, host_ptr: *mut u8, ipa: u64, size: usize, writable: bool) -> Result<(), HvError>;
-
-    /// Unmap `[ipa, ipa + size)` from Stage-2 guest physical address space.
-    fn unmap(&self, ipa: u64, size: usize) -> Result<(), HvError>;
 }
 
 /// Snapshot of overall VM execution state reported by `{"op": "status"}`.
@@ -195,6 +174,21 @@ pub trait VmControlTarget: Send + Sync {
         Err("input device is not attached".to_string())
     }
 
+    /// What the VM's sockets send its input through, one after the other. A VM with one socket needs none.
+    fn input_order(&self) -> Option<Arc<InputOrder>> {
+        None
+    }
+
+    /// Whether the VM has a mouse that moves by steps beside its tablet, which a captured pointer needs.
+    fn has_relative_mouse(&self) -> bool {
+        false
+    }
+
+    /// Which of the two gets the buttons and the wheel from now on. Motion goes by its kind.
+    fn select_pointer(&self, _relative: bool) -> Result<(), String> {
+        Err("this VM has one pointer".to_string())
+    }
+
     /// Read cumulative block device statistics.
     fn block_stats(&self) -> BlockStats;
 
@@ -203,6 +197,13 @@ pub trait VmControlTarget: Send + Sync {
 
     /// Read HVF acceleration statistics (WFI time, PSCI suspend count, TSO, online vCPUs).
     fn accel_stats(&self) -> AccelStats;
+
+    /// The thread of each vCPU, in the guest's order, by the number it has in this process's PID
+    /// namespace (`vcpus` RPC). The host finds its own number for each in `/proc/<pid>/task/*/status`,
+    /// as it does for QEMU's. An error while any vCPU has none.
+    fn vcpu_threads(&self) -> Result<Vec<u32>, String> {
+        Err("vCPU threads are not known on this host".to_string())
+    }
 
     /// Lock-free query of whether TSO is active on online vCPUs (avoids waking vCPUs for `"status"`).
     fn tso_enabled(&self) -> bool {

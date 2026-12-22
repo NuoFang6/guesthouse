@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use crate::gic::FakeIrqSink;
-use crate::layout::{HOST_PAGE_SIZE, RAM_BASE};
+use crate::layout::{RAM_BASE, host_page_size};
 use crate::mem::GuestMemory;
 use crate::pci::bus::{PCI_COMMAND_MEMORY, PciBdf, PciBus};
 use crate::pci::ecam::PciEcamDevice;
@@ -52,7 +52,7 @@ fn virtio_blk_multi_queue_rw_flush_discard_get_id_and_indirect() {
         FileBlockBackend::open(&img_path, "win0".into(), BlockFlushMode::Barrier, false, false).unwrap(),
     );
     let blk = Arc::new(VirtioBlkDevice::new(backend, 2));
-    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 16 * HOST_PAGE_SIZE).unwrap());
+    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, (256 * 1024).max(16 * host_page_size())).unwrap());
     let irq = Arc::new(FakeIrqSink::new());
     let bdf = PciBdf::new(0, 2, 0);
     let pci_dev = Arc::new(VirtioPciDevice::new(bdf, blk.clone(), mem.clone(), irq.clone()));
@@ -287,6 +287,12 @@ fn file_block_backend_coalesces_clean_and_concurrent_flushes_linearizably() {
     backend.write_zeroes(16384, 4096, false).unwrap();
     backend.flush().unwrap();
     assert_eq!(backend.sync_calls.load(Ordering::Relaxed), after_second + 1);
+
+    // 5. On Linux a sync after one that failed succeeds, whatever the kernel has dropped.
+    backend.write_zeroes(16384, 4096, false).unwrap();
+    assert!(backend.flush_with_sync(|| Err(std::io::Error::other("sync failed"))).is_err());
+    assert_eq!(backend.flush().is_err(), cfg!(target_os = "linux"));
+    assert_eq!(backend.sync_calls.load(Ordering::Relaxed), after_second + 2, "and is still made");
 }
 
 #[test]
@@ -403,6 +409,18 @@ fn run_req(
     sector: u64,
     data_descs: Vec<crate::virtio::queue::Descriptor>,
 ) -> u8 {
+    let limits = DataLimits::negotiated(VIRTIO_BLK_F_SIZE_MAX);
+    run_req_with(limits, mem, backend, req_type, sector, data_descs)
+}
+
+fn run_req_with(
+    limits: DataLimits,
+    mem: &GuestMemory,
+    backend: &dyn BlockBackend,
+    req_type: u32,
+    sector: u64,
+    data_descs: Vec<crate::virtio::queue::Descriptor>,
+) -> u8 {
     let hdr_gpa = RAM_BASE;
     let status_gpa = RAM_BASE + 0x100;
     let mut hdr = [0u8; 16];
@@ -418,7 +436,7 @@ fn run_req(
     let chain = DescriptorChain { head: 0, descs };
     let rd = AtomicU64::new(0);
     let wr = AtomicU64::new(0);
-    let _ = process_blk_request(&chain, backend, mem, &rd, &wr);
+    let _ = process_blk_request(&chain, limits, backend, mem, &rd, &wr);
 
     let mut st = [0xffu8; 1];
     mem.read_bytes(status_gpa, &mut st).unwrap();
@@ -427,7 +445,7 @@ fn run_req(
 
 #[test]
 fn t_blk_1_rejects_oversized_discard_and_write_zeroes_without_alloc_or_backend_call() {
-    let mem = GuestMemory::new_shm(RAM_BASE, 16 * HOST_PAGE_SIZE).unwrap();
+    let mem = GuestMemory::new_shm(RAM_BASE, 16 * host_page_size()).unwrap();
     let backend = CountingBlockBackend::new(1024 * 1024 * 1024); // 1 GiB
     let payload_gpa = RAM_BASE + 0x1000;
 
@@ -545,11 +563,33 @@ fn t_blk_2_enforces_seg_max_size_max_and_total_transfer_cap_before_backend() {
     assert_eq!(backend.write_calls.load(Ordering::Relaxed), 1);
 }
 
+/// UEFI's virtio-blk driver takes no `SIZE_MAX` and reads GRUB, over 2 MiB, into one descriptor.
+#[test]
+fn a_driver_that_took_no_size_max_may_use_one_large_descriptor() {
+    let mem = GuestMemory::new_shm(RAM_BASE, 64 * 1024 * 1024).unwrap();
+    let backend = CountingBlockBackend::new(2 << 30);
+    let limits = DataLimits::negotiated(VIRTIO_COMMON_FEATURES);
+    let data = |len: usize, count: usize, write: bool| {
+        vec![crate::virtio::queue::Descriptor { addr: RAM_BASE + 0x1_0000, len: len as u32, write }; count]
+    };
+
+    for (req_type, write) in [(VIRTIO_BLK_T_IN, true), (VIRTIO_BLK_T_OUT, false)] {
+        let large = data(MAX_TRANSFER_BYTES + SECTOR_SIZE as usize, 1, write);
+        assert_eq!(run_req_with(limits, &mem, &backend, req_type, 0, large), VIRTIO_BLK_S_OK);
+    }
+    assert_eq!(backend.total_calls(), 2);
+
+    // The same guest memory named over and over still ends at the total.
+    let repeated = data(MAX_TRANSFER_BYTES, MAX_UNSPLIT_TRANSFER_BYTES / MAX_TRANSFER_BYTES + 1, true);
+    assert_eq!(run_req_with(limits, &mem, &backend, VIRTIO_BLK_T_IN, 0, repeated), VIRTIO_BLK_S_IOERR);
+    assert_eq!(backend.total_calls(), 2);
+}
+
 #[test]
 fn virtio_blk_reset_completes_under_continuous_avail_ring_flood() {
     let backend = Arc::new(CountingBlockBackend::new(64 * 1024 * 1024));
     let blk = Arc::new(VirtioBlkDevice::new(backend, 1));
-    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 16 * HOST_PAGE_SIZE).unwrap());
+    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 16 * host_page_size()).unwrap());
     let irq = Arc::new(FakeIrqSink::new());
     let bdf = PciBdf::new(0, 3, 0);
     let pci_dev = Arc::new(VirtioPciDevice::new(bdf, blk.clone(), mem.clone(), irq));

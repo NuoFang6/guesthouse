@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Lock-free PCI Message Signaled Interrupts (MSI) capability (`0x05`, 64-bit address +
-//! Per-Vector Masking, 24 bytes) supporting `1..=32` vectors via [`IrqSink::send_msi`].
+//! Per-Vector Masking, 24 bytes) supporting `1..=32` vectors via [`IrqSink::send_msi_message`].
 
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering, fence};
 
-use crate::traits::IrqSink;
+use crate::traits::{IrqSink, MsiMessage};
 
 /// PCI Capability ID for MSI.
 pub const PCI_CAP_ID_MSI: u8 = 0x05;
@@ -22,6 +22,7 @@ const MSI_CTRL_PVM: u16 = 1 << 8;
 
 /// Lock-free PCI MSI capability state shared between PCIe ECAM handlers and device threads.
 pub struct MsiState {
+    devid: u32,
     max_vectors: u32,
     /// `log2(max_vectors)` in `0..=5` (MMC field).
     mmc: u16,
@@ -59,6 +60,7 @@ impl MsiState {
         let mmc = max_vectors.trailing_zeros() as u16;
         let ctrl_ro_bits = (mmc << MSI_CTRL_MMC_SHIFT) | MSI_CTRL_64BIT | MSI_CTRL_PVM;
         Self {
+            devid: 0,
             max_vectors,
             mmc,
             ctrl_ro_bits,
@@ -70,6 +72,19 @@ impl MsiState {
             mask_bits: AtomicU32::new(0),
             pending_bits: AtomicU32::new(0),
         }
+    }
+
+    /// Set the PCI requester ID before sharing this capability with device workers.
+    #[must_use]
+    pub fn with_devid(mut self, devid: u32) -> Self {
+        self.devid = devid;
+        self
+    }
+
+    #[inline]
+    fn deliver(&self, vector: u32, irq_sink: &dyn IrqSink) {
+        let data = u32::from(self.msg_data()).wrapping_add(vector);
+        let _ = irq_sink.send_msi_message(MsiMessage::new(self.devid, self.msg_addr(), data));
     }
 
     /// Maximum number of vectors advertised in Message Control `MMC`.
@@ -128,7 +143,7 @@ impl MsiState {
     /// Returns `true` when MSI is enabled:
     /// - vectors `>= 2^MME` are suppressed per PCI MSI semantics;
     /// - masked vectors latch their bit in `pending_bits` and fire upon unmask;
-    /// - unmasked vectors deliver `msg_data + vector` via [`IrqSink::send_msi`], matching
+    /// - unmasked vectors deliver `msg_data + vector` via [`IrqSink::send_msi_message`], matching
     ///   Linux `irq-gic-v2m` multi-vector SPI allocation.
     #[inline]
     pub fn raise(&self, vector: u32, irq_sink: &dyn IrqSink) -> bool {
@@ -149,13 +164,11 @@ impl MsiState {
             if (self.mask_bits.load(Ordering::Acquire) & bit) == 0
                 && (self.pending_bits.fetch_and(!bit, Ordering::AcqRel) & bit) != 0
             {
-                let data = self.msg_data.load(Ordering::Acquire);
-                let _ = irq_sink.send_msi(u32::from(data).wrapping_add(vector));
+                self.deliver(vector, irq_sink);
             }
             return true;
         }
-        let data = self.msg_data.load(Ordering::Acquire);
-        let _ = irq_sink.send_msi(u32::from(data).wrapping_add(vector));
+        self.deliver(vector, irq_sink);
         true
     }
 
@@ -175,8 +188,7 @@ impl MsiState {
             let bit = 1u32 << vector;
             ready &= !bit;
             if (self.pending_bits.fetch_and(!bit, Ordering::AcqRel) & bit) != 0 {
-                let data = self.msg_data.load(Ordering::Acquire);
-                let _ = irq_sink.send_msi(u32::from(data).wrapping_add(vector));
+                self.deliver(vector, irq_sink);
             }
         }
     }
@@ -265,6 +277,51 @@ mod tests {
     use crate::layout::{GICM_DOORBELL_IPA, MSI_INTID_BASE};
 
     #[test]
+    fn msi_and_msix_preserve_requester_and_address_on_direct_and_pending_delivery() {
+        use crate::error::VmmError;
+        use crate::pci::{MsixState, PciBdf};
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct Recorder(Mutex<Vec<MsiMessage>>);
+        impl IrqSink for Recorder {
+            fn set_irq_line(&self, _: u32, _: bool) -> Result<(), VmmError> {
+                panic!("unexpected legacy IRQ")
+            }
+
+            fn send_msi_message(&self, msg: MsiMessage) -> Result<(), VmmError> {
+                self.0.lock().unwrap().push(msg);
+                Ok(())
+            }
+        }
+
+        let irq = Recorder::default();
+        let devid = PciBdf::new(1, 2, 3).requester_id();
+        let address = 0x1234_5678_fee0_0000u64;
+        let msi = MsiState::new(1).with_devid(devid);
+        msi.cap_write(4, 4, address, &irq);
+        msi.cap_write(8, 4, address >> 32, &irq);
+        msi.cap_write(12, 2, 0x42, &irq);
+        msi.cap_write(2, 2, 1, &irq);
+        assert!(msi.raise(0, &irq));
+        msi.cap_write(16, 4, 1, &irq);
+        assert!(msi.raise(0, &irq));
+        msi.cap_write(16, 4, 0, &irq);
+
+        let msix = MsixState::new(1, 0, 0, 0, 0x2000).with_devid(devid);
+        msix.table_write(0, 8, address, &irq);
+        msix.table_write(8, 4, 0x1234_5678, &irq);
+        msix.cap_write(2, 2, 1 << 15, &irq);
+        assert!(msix.raise(0, &irq)); // Initially masked.
+        msix.table_write(12, 4, 0, &irq);
+        assert!(msix.raise(0, &irq));
+
+        let a = MsiMessage::new(0x113, address, 0x42);
+        let b = MsiMessage::new(0x113, address, 0x1234_5678);
+        assert_eq!(*irq.0.lock().unwrap(), [a, a, b, b]);
+    }
+
+    #[test]
     fn msi_64bit_multi_vector_delivery_and_address_masking() {
         let irq = FakeIrqSink::new();
         let msi = MsiState::new(4); // MMC = 2 (4 vectors)
@@ -301,9 +358,9 @@ mod tests {
         assert_eq!(
             irq.take_events(),
             vec![
-                IrqEvent::Msi { address: GICM_DOORBELL_IPA, intid: MSI_INTID_BASE },
-                IrqEvent::Msi { address: GICM_DOORBELL_IPA, intid: MSI_INTID_BASE + 2 },
-                IrqEvent::Msi { address: GICM_DOORBELL_IPA, intid: MSI_INTID_BASE + 3 },
+                IrqEvent::Msi { address: (1u64 << 32) | GICM_DOORBELL_IPA, intid: MSI_INTID_BASE },
+                IrqEvent::Msi { address: (1u64 << 32) | GICM_DOORBELL_IPA, intid: MSI_INTID_BASE + 2 },
+                IrqEvent::Msi { address: (1u64 << 32) | GICM_DOORBELL_IPA, intid: MSI_INTID_BASE + 3 },
             ]
         );
     }

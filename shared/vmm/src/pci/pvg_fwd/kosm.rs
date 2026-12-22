@@ -4,14 +4,14 @@
 use std::sync::atomic::Ordering;
 
 use super::*;
-use crate::layout::HOST_PAGE_SIZE;
+use crate::layout::host_page_size;
 
 impl PvgFwdPci {
     fn hostmem_discard(&self, off: u64, len: u64) {
         let Some(ref hm) = self.hostmem else {
             return;
         };
-        let align = HOST_PAGE_SIZE as u64;
+        let align = host_page_size() as u64;
         if len == 0 || len > PVG_FWD_HOSTMEM_DISCARD_MAX {
             return;
         }

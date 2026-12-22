@@ -11,6 +11,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::MAX_SEGMENTS;
+use crate::storage::Flushed;
 
 const APFS_BLOCK_SIZE: u64 = 4096;
 const STACK_IOV_CAP: usize = 64;
@@ -82,13 +83,13 @@ impl IoCounters {
     }
 }
 
-/// Darwin host disk flush mode for `VIRTIO_BLK_T_FLUSH`.
+/// Host disk flush mode for `VIRTIO_BLK_T_FLUSH`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum BlockFlushMode {
-    /// Fast APFS barrier (`fcntl(fd, F_BARRIERFSYNC)`).
+    /// Data barrier (`F_BARRIERFSYNC` on macOS, `fdatasync` on Linux).
     #[default]
     Barrier,
-    /// Full drive cache flush (`fcntl(fd, F_FULLFSYNC)`, QEMU patch 0022).
+    /// Full flush (`F_FULLFSYNC` on macOS, `fsync` on Linux).
     Full,
     /// No-op flush (benchmark/ephemeral mode).
     None,
@@ -133,11 +134,11 @@ pub trait BlockBackend: Send + Sync {
     fn write_zeroes(&self, offset: u64, len: u64, unmap: bool) -> io::Result<()>;
 }
 
-/// Raw disk image backend using zero-copy `preadv`/`pwritev`, optional `F_NOCACHE`,
-/// linearizable dirty-generation coalescing for `F_BARRIERFSYNC`/`F_FULLFSYNC`, and
-/// `F_PUNCHHOLE`.
+/// Raw disk image backend using zero-copy `preadv`/`pwritev`, optional cache bypass,
+/// coalesced flushes and sparse-file hole punching.
 pub struct FileBlockBackend {
     file: File,
+    _beside: Option<File>,
     capacity: u64,
     serial: String,
     flush_mode: BlockFlushMode,
@@ -146,8 +147,8 @@ pub struct FileBlockBackend {
     dirty_gen: CacheLinePadded<AtomicU64>,
     /// Lock-free mirror of the highest generation durably flushed to host storage.
     flushed_gen_fast: CacheLinePadded<AtomicU64>,
-    /// Serializes host `fcntl` flush barriers and protects the authoritative flushed generation.
-    flush_lock: CacheLinePadded<Mutex<u64>>,
+    /// Serializes host flush barriers and protects the authoritative flushed generation.
+    flush_lock: CacheLinePadded<Mutex<Flushed>>,
     #[cfg(test)]
     pub(super) sync_calls: CacheLinePadded<AtomicU64>,
 }
@@ -174,35 +175,42 @@ impl FileBlockBackend {
                 format!("disk image {} must be a regular file", path.display()),
             ));
         }
-        let capacity = meta.len();
+        Self::from_file(file, serial, flush_mode, nocache, read_only)
+    }
+
+    /// The backend on a regular file that is open already, to read, and to write unless `read_only`.
+    pub(crate) fn from_file(
+        file: File,
+        serial: String,
+        flush_mode: BlockFlushMode,
+        nocache: bool,
+        read_only: bool,
+    ) -> io::Result<Self> {
+        let capacity = file.metadata()?.len();
         if capacity == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("disk image {} is empty", path.display()),
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "the disk image is empty"));
         }
 
-        #[cfg(target_os = "macos")]
-        if nocache {
-            // SAFETY: valid file descriptor; F_NOCACHE takes an integer flag (1 = enabled).
-            // Best-effort: some virtual filesystems reject F_NOCACHE, so ignore non-fatal errors.
-            let _ = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1 as libc::c_int) };
-        }
-        #[cfg(not(target_os = "macos"))]
-        let _ = nocache;
+        crate::os::configure_disk_nocache(file.as_raw_fd(), nocache);
 
         Ok(Self {
             file,
+            _beside: None,
             capacity,
             serial,
             flush_mode,
             read_only,
             dirty_gen: CacheLinePadded::new(AtomicU64::new(0)),
             flushed_gen_fast: CacheLinePadded::new(AtomicU64::new(0)),
-            flush_lock: CacheLinePadded::new(Mutex::new(0)),
+            flush_lock: CacheLinePadded::new(Mutex::new(Flushed::default())),
             #[cfg(test)]
             sync_calls: CacheLinePadded::new(AtomicU64::new(0)),
         })
+    }
+
+    /// Keeps `file` open for as long as this disk is.
+    pub(crate) fn beside(self, file: Option<File>) -> Self {
+        Self { _beside: file, ..self }
     }
 
     #[inline]
@@ -218,52 +226,8 @@ impl FileBlockBackend {
 
         match self.flush_mode {
             BlockFlushMode::None => Ok(()),
-            BlockFlushMode::Barrier => {
-                #[cfg(target_os = "macos")]
-                {
-                    loop {
-                        // SAFETY: valid open file descriptor.
-                        let r = unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_BARRIERFSYNC) };
-                        if r == 0 {
-                            return Ok(());
-                        }
-                        let err = io::Error::last_os_error();
-                        if err.kind() == io::ErrorKind::Interrupted {
-                            continue;
-                        }
-                        // Fallback to sync_data if a non-APFS volume rejects F_BARRIERFSYNC.
-                        if matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) {
-                            return self.file.sync_data();
-                        }
-                        return Err(err);
-                    }
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    self.file.sync_data()
-                }
-            }
-            BlockFlushMode::Full => {
-                #[cfg(target_os = "macos")]
-                {
-                    loop {
-                        // SAFETY: valid open file descriptor.
-                        let r = unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_FULLFSYNC) };
-                        if r == 0 {
-                            return Ok(());
-                        }
-                        let err = io::Error::last_os_error();
-                        if err.kind() == io::ErrorKind::Interrupted {
-                            continue;
-                        }
-                        return Err(err);
-                    }
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    self.file.sync_all()
-                }
-            }
+            BlockFlushMode::Barrier => crate::os::sync_file_barrier(&self.file),
+            BlockFlushMode::Full => crate::os::sync_file_full(&self.file),
         }
     }
 
@@ -279,15 +243,19 @@ impl FileBlockBackend {
             return Ok(());
         }
         let mut flushed = self.flush_lock.lock().unwrap();
-        if *flushed >= target {
-            return Ok(());
+        if flushed.until < target {
+            // Snapshot `dirty_gen` BEFORE invoking the OS barrier/sync so any write finishing after
+            // this snapshot advances `dirty_gen` past `snap` and triggers a subsequent flush.
+            let snap = self.dirty_gen.load(Ordering::Acquire);
+            if let Err(e) = do_sync() {
+                // Whether that holds for macOS nobody has seen.
+                flushed.lost = cfg!(target_os = "linux");
+                return Err(e);
+            }
+            flushed.until = snap;
         }
-        // Snapshot `dirty_gen` BEFORE invoking the OS barrier/sync so any write finishing after
-        // this snapshot advances `dirty_gen` past `snap` and triggers a subsequent flush.
-        let snap = self.dirty_gen.load(Ordering::Acquire);
-        do_sync()?;
-        *flushed = snap;
-        self.flushed_gen_fast.store(snap, Ordering::Release);
+        flushed.said()?;
+        self.flushed_gen_fast.store(flushed.until, Ordering::Release);
         Ok(())
     }
 
@@ -297,38 +265,7 @@ impl FileBlockBackend {
         if end <= start {
             return Ok(false);
         }
-        #[cfg(target_os = "macos")]
-        {
-            let mut arg = libc::fpunchhole_t {
-                fp_flags: 0,
-                reserved: 0,
-                fp_offset: start as libc::off_t,
-                fp_length: (end - start) as libc::off_t,
-            };
-            let ret = loop {
-                // SAFETY: `arg` is a valid initialized `fpunchhole_t` matching Darwin `F_PUNCHHOLE`.
-                let r = unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_PUNCHHOLE, &mut arg) };
-                if r == -1 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                break r;
-            };
-            if ret == 0 {
-                Ok(true)
-            } else {
-                let err = io::Error::last_os_error();
-                if matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL | libc::EOPNOTSUPP)) {
-                    Ok(false)
-                } else {
-                    Err(err)
-                }
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = (start, end);
-            Ok(false)
-        }
+        crate::os::punch_hole_file(self.file.as_raw_fd(), start, end - start)
     }
 
     fn pwrite_zeroes(&self, mut offset: u64, mut len: u64) -> io::Result<()> {

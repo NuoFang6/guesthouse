@@ -7,11 +7,12 @@ use std::thread;
 use guesthouse_hvf_sys::{ACTLR_EL1_ENTSO, HvError, Vcpu, VcpuExitException, sys};
 
 use super::run::VcpuLocalShadow;
-use super::{GuestPhysMap, RESET_CPSR_EL1H};
+use crate::error::VmmError;
 use crate::isv0::{FaultContext, Stage1MmuState, VcpuRegAccess, emulate_isv0, translate_va_to_ipa};
 use crate::mem::GuestPhysReader;
 use crate::mmio::MmioRouter;
 use crate::psci::{ExitReason, PsciAction, PsciCoordinator};
+use crate::vcpu::{GuestPhysMap, RESET_CPSR_EL1H};
 
 // ARM64 Exception Classes (`ESR_EL2.EC`, bits [31:26]).
 const EC_WFX_TRAP: u8 = 0x01;
@@ -44,40 +45,44 @@ struct HvfRegAdapter<'a> {
 }
 
 impl VcpuRegAccess for HvfRegAdapter<'_> {
-    fn read_gpr(&self, reg: u8) -> Result<u64, HvError> {
-        if reg >= 31 { Ok(0) } else { self.vcpu.reg(sys::HV_REG_X0 + u32::from(reg)) }
+    fn read_gpr(&self, reg: u8) -> Result<u64, VmmError> {
+        if reg >= 31 { Ok(0) } else { self.vcpu.reg(sys::HV_REG_X0 + u32::from(reg)).map_err(VmmError::from) }
     }
 
-    fn write_gpr(&mut self, reg: u8, val: u64) -> Result<(), HvError> {
-        if reg >= 31 { Ok(()) } else { self.vcpu.set_reg(sys::HV_REG_X0 + u32::from(reg), val) }
-    }
-
-    fn read_base(&self, rn: u8) -> Result<u64, HvError> {
-        if rn < 31 {
-            self.vcpu.reg(sys::HV_REG_X0 + u32::from(rn))
+    fn write_gpr(&mut self, reg: u8, val: u64) -> Result<(), VmmError> {
+        if reg >= 31 {
+            Ok(())
         } else {
-            let cpsr = self.vcpu.reg(sys::HV_REG_CPSR)?;
-            let sp_reg = if (cpsr & 1) != 0 { sys::HV_SYS_REG_SP_EL1 } else { sys::HV_SYS_REG_SP_EL0 };
-            self.vcpu.sys_reg(sp_reg)
+            self.vcpu.set_reg(sys::HV_REG_X0 + u32::from(reg), val).map_err(VmmError::from)
         }
     }
 
-    fn write_base(&mut self, rn: u8, val: u64) -> Result<(), HvError> {
+    fn read_base(&self, rn: u8) -> Result<u64, VmmError> {
         if rn < 31 {
-            self.vcpu.set_reg(sys::HV_REG_X0 + u32::from(rn), val)
+            self.vcpu.reg(sys::HV_REG_X0 + u32::from(rn)).map_err(VmmError::from)
         } else {
             let cpsr = self.vcpu.reg(sys::HV_REG_CPSR)?;
             let sp_reg = if (cpsr & 1) != 0 { sys::HV_SYS_REG_SP_EL1 } else { sys::HV_SYS_REG_SP_EL0 };
-            self.vcpu.set_sys_reg(sp_reg, val)
+            self.vcpu.sys_reg(sp_reg).map_err(VmmError::from)
         }
     }
 
-    fn read_simd(&self, reg: u8) -> Result<[u8; 16], HvError> {
-        self.vcpu.simd_fp_reg(sys::HV_SIMD_FP_REG_Q0 + u32::from(reg))
+    fn write_base(&mut self, rn: u8, val: u64) -> Result<(), VmmError> {
+        if rn < 31 {
+            self.vcpu.set_reg(sys::HV_REG_X0 + u32::from(rn), val).map_err(VmmError::from)
+        } else {
+            let cpsr = self.vcpu.reg(sys::HV_REG_CPSR)?;
+            let sp_reg = if (cpsr & 1) != 0 { sys::HV_SYS_REG_SP_EL1 } else { sys::HV_SYS_REG_SP_EL0 };
+            self.vcpu.set_sys_reg(sp_reg, val).map_err(VmmError::from)
+        }
     }
 
-    fn write_simd(&mut self, reg: u8, val: [u8; 16]) -> Result<(), HvError> {
-        self.vcpu.set_simd_fp_reg(sys::HV_SIMD_FP_REG_Q0 + u32::from(reg), val)
+    fn read_simd(&self, reg: u8) -> Result<[u8; 16], VmmError> {
+        self.vcpu.simd_fp_reg(sys::HV_SIMD_FP_REG_Q0 + u32::from(reg)).map_err(VmmError::from)
+    }
+
+    fn write_simd(&mut self, reg: u8, val: [u8; 16]) -> Result<(), VmmError> {
+        self.vcpu.set_simd_fp_reg(sys::HV_SIMD_FP_REG_Q0 + u32::from(reg), val).map_err(VmmError::from)
     }
 }
 
@@ -95,7 +100,7 @@ pub(super) fn handle_vcpu_exception(
     phys: &GuestPhysMap,
     mmio: &MmioRouter,
     psci: &PsciCoordinator,
-) -> Result<StepOutcome, HvError> {
+) -> Result<StepOutcome, VmmError> {
     let ec = exc.exception_class();
     let iss = exc.iss();
     let mut advance_pc = false;
@@ -212,7 +217,7 @@ pub(super) fn handle_vcpu_exception(
 }
 
 #[inline]
-pub(super) fn apply_isv1_extend(raw: u64, size: usize, sse: bool, sf: bool) -> u64 {
+pub(crate) fn apply_isv1_extend(raw: u64, size: usize, sse: bool, sf: bool) -> u64 {
     let bits = (size * 8) as u32;
     let masked = if bits == 64 { raw } else { raw & ((1u64 << bits) - 1) };
     if !sse {
@@ -229,7 +234,7 @@ fn handle_isv0_data_abort(
     is_write: bool,
     phys: &GuestPhysMap,
     mmio: &MmioRouter,
-) -> Result<bool, HvError> {
+) -> Result<bool, VmmError> {
     let pc_va = vcpu.reg(sys::HV_REG_PC)?;
     let mmu = Stage1MmuState {
         sctlr_el1: vcpu.sys_reg(sys::HV_SYS_REG_SCTLR_EL1)?,

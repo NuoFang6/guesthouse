@@ -1,6 +1,6 @@
 [package]
 name = "guesthouse-vmm"
-description = "Native macOS Apple Silicon Hypervisor.framework virtual machine monitor."
+description = "Native Rust virtual machine monitor (Apple Hypervisor.framework on macOS, KVM on Linux)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,14 +14,23 @@ name = "guesthouse_vmm"
 name = "guesthouse-vmm"
 path = "src/main.rs"
 
-[target.'cfg(target_os = "macos")'.dependencies]
-guesthouse-hvf-sys = { path = "../../mac/hvf-sys" }
+[target.'cfg(unix)'.dependencies]
 guesthouse-jail = { path = "../jail" }
 guesthouse-kosm-bus-host = { path = "../../mac/kosm-bus-host" }
 guesthouse-kosm-bus-proto = { path = "../kosm-bus-proto" }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+guesthouse-frame-socket = { path = "../../linux/frame-socket" }
+# The protocol's numbers, and in the tests the server itself: `guesthouse-partitions` is built on it.
+guesthouse-nbd-server = { path = "../nbd-server" }
+io-uring = "0.7"
+kvm-bindings = { version = "0.14", features = ["fam-wrappers"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+guesthouse-hvf-sys = { path = "../../mac/hvf-sys" }
 smoltcp = { version = "0.14", default-features = false, features = [
     "std",
     "medium-ethernet",
@@ -38,7 +47,7 @@ smoltcp = { version = "0.14", default-features = false, features = [
     "socket-raw",
 ] }
 
-[target.'cfg(target_os = "macos")'.dev-dependencies]
+[target.'cfg(unix)'.dev-dependencies]
 tempfile = "3"
 
 [lints]

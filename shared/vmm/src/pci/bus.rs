@@ -2,19 +2,18 @@
 //! PCIe bus, device trait, BAR sizing/relocation engine, multi-function header bit
 //! management, and active MMIO BAR routing table.
 
+use crate::layout::{IpaLayout, PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, host_page_size};
+use crate::pci::ecam::{PciEcamDevice, PciMmioWindow};
+use crate::traits::MmioDevice;
 use std::collections::BTreeMap;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-
-use crate::layout::{HOST_PAGE_SIZE, IpaLayout, PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE};
-use crate::pci::ecam::{PciEcamDevice, PciMmioWindow};
-use crate::traits::MmioDevice;
+use std::time::{Duration, Instant};
 
 pub const PCI_COMMAND_MEMORY: u16 = 1 << 1;
 pub const PCI_COMMAND_MASTER: u16 = 1 << 2;
 pub const PCI_COMMAND_INTX_DISABLE: u16 = 1 << 10;
-
 const PCI_COMMAND_WRITABLE_MASK: u16 = PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER | PCI_COMMAND_INTX_DISABLE;
 
 /// PCI Bus / Device / Function address (`bus:dev.func`).
@@ -28,6 +27,11 @@ pub struct PciBdf {
 impl PciBdf {
     pub const fn new(bus: u8, dev: u8, func: u8) -> Self {
         Self { bus, dev, func }
+    }
+
+    /// PCI requester ID carried by MSI and MSI-X messages.
+    pub const fn requester_id(self) -> u32 {
+        ((self.bus as u32) << 8) | ((self.dev as u32) << 3) | self.func as u32
     }
 }
 
@@ -70,7 +74,8 @@ pub struct BarDef {
 pub trait PciDevice: Send + Sync {
     fn bdf(&self) -> PciBdf;
 
-    /// Read `size` (`1`, `2`, or `4`) bytes from PCI configuration space at `offset` (`0..4096`).
+    /// Read `size` (`1`, `2`, or `4`) bytes from PCI configuration space at `offset` (`0..4096`). The bus
+    /// has the Command register, and what a device answers there are bits it doesn't let go of.
     fn config_read(&self, offset: u16, size: usize) -> u64;
 
     /// Write `size` (`1`, `2`, or `4`) bytes to PCI configuration space at `offset` (`0..4096`).
@@ -107,6 +112,13 @@ pub trait PciDevice: Send + Sync {
 
     /// Reset internal device state to power-on defaults.
     fn reset(&self);
+
+    /// After [`Self::reset`], wait until nothing the device had under way can still reach guest
+    /// memory. An error says that this is not certain. Only for devices whose `reset` returns
+    /// before that.
+    fn wait_quiet(&self, _timeout: Duration) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -135,19 +147,51 @@ struct DeviceSlot {
     command: u16,
     /// Raw PCI BAR registers `0x10..0x28` (6 dwords).
     bar_regs: [u32; 6],
+    initial_bar_regs: [u32; 6],
     /// Indexed BAR definitions & current live mapping state.
     bars: Vec<BarSlotState>,
     /// Expansion ROM BAR (`0x30..0x34`) state (size `0` when absent).
     rom_size: u32,
     rom_mask: u32,
     rom_bar_reg: u32,
+    initial_rom_bar_reg: u32,
     rom_mapped_ipa: Option<u64>,
     /// True when `bdf.func == 0` and at least one sibling function `1..7` exists in the same slot.
     is_multifunc_fn0: bool,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct PciBarWindows {
+    mmio32_base: u64,
+    mmio32_size: u64,
+    mmio64_base: u64,
+    mmio64_size: u64,
+}
+
+impl PciBarWindows {
+    #[inline]
+    const fn mmio32_end(self) -> u64 {
+        self.mmio32_base + self.mmio32_size
+    }
+
+    #[inline]
+    const fn mmio64_end(self) -> u64 {
+        self.mmio64_base + self.mmio64_size
+    }
+
+    #[inline]
+    const fn contains_mmio32(self, start: u64, end: u64) -> bool {
+        self.mmio32_size > 0 && start >= self.mmio32_base && end <= self.mmio32_end()
+    }
+
+    #[inline]
+    const fn contains_mmio64(self, start: u64, end: u64) -> bool {
+        self.mmio64_size > 0 && start >= self.mmio64_base && end <= self.mmio64_end()
+    }
+}
+
 impl DeviceSlot {
-    fn compute_desired_ipa(&self, bar: &BarSlotState, mmio64_base: u64, mmio64_size: u64) -> Option<u64> {
+    fn compute_desired_ipa(&self, bar: &BarSlotState, windows: PciBarWindows) -> Option<u64> {
         if (self.command & PCI_COMMAND_MEMORY) == 0 {
             return None;
         }
@@ -166,12 +210,12 @@ impl DeviceSlot {
             return None;
         }
         let end = addr.checked_add(bar.def.size)?;
-        let in_mmio32 = addr >= PCIE_MMIO32_BASE && end <= PCIE_MMIO32_BASE + PCIE_MMIO32_SIZE;
-        let in_mmio64 = addr >= mmio64_base && end <= mmio64_base + mmio64_size;
+        let in_mmio32 = windows.contains_mmio32(addr, end);
+        let in_mmio64 = windows.contains_mmio64(addr, end);
         if in_mmio32 || in_mmio64 { Some(addr) } else { None }
     }
 
-    fn compute_desired_rom_ipa(&self) -> Option<u64> {
+    fn compute_desired_rom_ipa(&self, windows: PciBarWindows) -> Option<u64> {
         if self.rom_size == 0 || (self.command & PCI_COMMAND_MEMORY) == 0 || (self.rom_bar_reg & 1) == 0 {
             return None;
         }
@@ -181,7 +225,7 @@ impl DeviceSlot {
         }
         let addr = u64::from(base);
         let end = addr.checked_add(u64::from(self.rom_size))?;
-        if addr >= PCIE_MMIO32_BASE && end <= PCIE_MMIO32_BASE + PCIE_MMIO32_SIZE { Some(addr) } else { None }
+        if windows.contains_mmio32(addr, end) { Some(addr) } else { None }
     }
 }
 
@@ -216,8 +260,6 @@ struct PciBusInner {
     live_snapshots: Arc<AtomicUsize>,
     next_mmio32: u64,
     next_mmio64: u64,
-    mmio64_base: u64,
-    mmio64_size: u64,
 }
 
 impl PciBusInner {
@@ -292,10 +334,10 @@ impl PciBusInner {
 
 /// Root PCIe bus owning devices, ECAM dispatch, dynamic BAR assignment, and Stage-2 BAR callbacks.
 pub struct PciBus {
+    windows: PciBarWindows,
     /// Serializes PCI command/BAR/ROM Stage-2 transitions and snapshot publications so concurrent
     /// vCPUs cannot reorder `on_bar_unmapped`/`on_bar_mapped` callbacks. Never taken on MMIO.
     bar_transition_lock: Mutex<()>,
-    mmio64_base: u64,
     inner: RwLock<PciBusInner>,
     /// Immutable sorted BAR snapshot published on ECAM BAR mutations and read lock-free on MMIO.
     bar_snap: SnapshotCell<BarSnapshot>,
@@ -312,7 +354,21 @@ impl PciBus {
         Self::with_layout(IpaLayout::IPA40)
     }
 
+    /// Create a [`PciBus`] whose 64-bit BAR window is the one of `layout`.
     pub fn with_layout(layout: IpaLayout) -> Self {
+        Self::new_with_windows(
+            PCIE_MMIO32_BASE,
+            PCIE_MMIO32_SIZE,
+            layout.pcie_mmio64_base,
+            layout.pcie_mmio64_size,
+        )
+    }
+
+    /// Create a [`PciBus`] configured with explicit 32-bit and 64-bit PCIe BAR MMIO windows
+    /// (used on x86_64 Q35 where BAR apertures differ from ARM64 `virt`).
+    pub fn new_with_windows(mmio32_base: u64, mmio32_size: u64, mmio64_base: u64, mmio64_size: u64) -> Self {
+        assert!(mmio32_base.checked_add(mmio32_size).is_some(), "PCIe MMIO32 window overflows u64");
+        assert!(mmio64_base.checked_add(mmio64_size).is_some(), "PCIe MMIO64 window overflows u64");
         #[cfg(test)]
         let live_snapshots = Arc::new(AtomicUsize::new(0));
         let initial = BarSnapshot {
@@ -321,20 +377,30 @@ impl PciBus {
             _live: LiveSnapshotToken::new(&live_snapshots),
         };
         Self {
+            windows: PciBarWindows { mmio32_base, mmio32_size, mmio64_base, mmio64_size },
             bar_transition_lock: Mutex::new(()),
-            mmio64_base: layout.pcie_mmio64_base,
             inner: RwLock::new(PciBusInner {
                 devices: BTreeMap::new(),
                 active_bars: Vec::new(),
                 #[cfg(test)]
                 live_snapshots,
-                next_mmio32: PCIE_MMIO32_BASE,
-                next_mmio64: layout.pcie_mmio64_base,
-                mmio64_base: layout.pcie_mmio64_base,
-                mmio64_size: layout.pcie_mmio64_size,
+                next_mmio32: mmio32_base,
+                next_mmio64: mmio64_base,
             }),
             bar_snap: SnapshotCell::new(initial),
         }
+    }
+
+    /// Configured 32-bit PCIe MMIO window `(base, size)`.
+    #[inline]
+    pub const fn mmio32_window(&self) -> (u64, u64) {
+        (self.windows.mmio32_base, self.windows.mmio32_size)
+    }
+
+    /// Configured 64-bit PCIe MMIO window `(base, size)`.
+    #[inline]
+    pub const fn mmio64_window(&self) -> (u64, u64) {
+        (self.windows.mmio64_base, self.windows.mmio64_size)
     }
 
     /// Attach a [`PciDevice`] at its declared BDF, pre-assigning non-overlapping initial BARs
@@ -371,11 +437,11 @@ impl PciBus {
                 used_bar_slots[idx + 1] = true;
             }
 
-            let align = def.size.max(HOST_PAGE_SIZE as u64);
+            let align = def.size.max(host_page_size() as u64);
             let initial_ipa = if def.kind.is_prefetchable() {
                 let addr = align_up(guard.next_mmio64, align);
                 let end = addr.checked_add(def.size).ok_or_else(|| "PCIE_MMIO64 overflow".to_string())?;
-                if end > guard.mmio64_base + guard.mmio64_size {
+                if !self.windows.contains_mmio64(addr, end) {
                     return Err("PCIE_MMIO64 window exhausted".to_string());
                 }
                 guard.next_mmio64 = end;
@@ -383,7 +449,7 @@ impl PciBus {
             } else {
                 let addr = align_up(guard.next_mmio32, align);
                 let end = addr.checked_add(def.size).ok_or_else(|| "PCIE_MMIO32 overflow".to_string())?;
-                if end > PCIE_MMIO32_BASE + PCIE_MMIO32_SIZE {
+                if !self.windows.contains_mmio32(addr, end) {
                     return Err("PCIE_MMIO32 window exhausted".to_string());
                 }
                 guard.next_mmio32 = end;
@@ -407,12 +473,12 @@ impl PciBus {
                 return Err(format!("PCI Expansion ROM size 0x{rom_size:x} must be a power of 2 >= 4096"));
             }
             let size_u64 = u64::from(rom_size);
-            let align = size_u64.max(HOST_PAGE_SIZE as u64);
+            let align = size_u64.max(host_page_size() as u64);
             let addr = align_up(guard.next_mmio32, align);
             let end = addr
                 .checked_add(size_u64)
                 .ok_or_else(|| "PCIE_MMIO32 overflow for Expansion ROM".to_string())?;
-            if end > PCIE_MMIO32_BASE + PCIE_MMIO32_SIZE {
+            if !self.windows.contains_mmio32(addr, end) {
                 return Err("PCIE_MMIO32 window exhausted for Expansion ROM".to_string());
             }
             guard.next_mmio32 = end;
@@ -429,10 +495,12 @@ impl PciBus {
                 dev,
                 command: 0,
                 bar_regs,
+                initial_bar_regs: bar_regs,
                 bars,
                 rom_size,
                 rom_mask,
                 rom_bar_reg,
+                initial_rom_bar_reg: rom_bar_reg,
                 rom_mapped_ipa: None,
                 is_multifunc_fn0: false,
             },
@@ -448,12 +516,12 @@ impl PciBus {
 
     /// Return the 32-bit PCIe MMIO window [`MmioDevice`] adapter.
     pub fn mmio32_device(self: &Arc<Self>) -> Arc<dyn MmioDevice> {
-        Arc::new(PciMmioWindow::new(Arc::clone(self), PCIE_MMIO32_BASE, "pcie-mmio32"))
+        Arc::new(PciMmioWindow::new(Arc::clone(self), self.windows.mmio32_base, "pcie-mmio32"))
     }
 
     /// Return the 64-bit PCIe MMIO window [`MmioDevice`] adapter.
     pub fn mmio64_device(self: &Arc<Self>) -> Arc<dyn MmioDevice> {
-        Arc::new(PciMmioWindow::new(Arc::clone(self), self.mmio64_base, "pcie-mmio64"))
+        Arc::new(PciMmioWindow::new(Arc::clone(self), self.windows.mmio64_base, "pcie-mmio64"))
     }
 
     /// Read from PCI configuration space for `bdf` at register `reg` (`0..4096`).
@@ -471,12 +539,11 @@ impl PciBus {
 
         let mut bytes = slot.dev.config_read(reg, size).to_le_bytes();
         let cmd_bytes = slot.command.to_le_bytes();
-
         for (i, byte_slot) in bytes.iter_mut().take(size).enumerate() {
             let pos = reg.saturating_add(i as u16);
             match pos {
-                0x04 => *byte_slot = cmd_bytes[0],
-                0x05 => *byte_slot = cmd_bytes[1],
+                0x04 => *byte_slot |= cmd_bytes[0],
+                0x05 => *byte_slot |= cmd_bytes[1],
                 0x0e if slot.is_multifunc_fn0 => *byte_slot |= 0x80,
                 0x10..=0x27 => {
                     let bar_idx = usize::from((pos - 0x10) / 4);
@@ -527,7 +594,6 @@ impl PciBus {
                     return;
                 }
 
-                let (mmio64_base, mmio64_size) = (guard.mmio64_base, guard.mmio64_size);
                 let mut occupied = guard.collect_other_occupied_ranges(bdf);
                 let mut mapping_changed = false;
 
@@ -606,16 +672,14 @@ impl PciBus {
                         }
 
                         // Compute desired targets and seed `occupied` with unchanged active regions on `bdf`.
+                        let windows = self.windows;
                         let desired_bars: Vec<Option<u64>> = if bars_touched {
-                            slot.bars
-                                .iter()
-                                .map(|b| slot.compute_desired_ipa(b, mmio64_base, mmio64_size))
-                                .collect()
+                            slot.bars.iter().map(|b| slot.compute_desired_ipa(b, windows)).collect()
                         } else {
                             slot.bars.iter().map(|b| b.mapped_ipa).collect()
                         };
                         let desired_rom = if rom_touched && slot.rom_size > 0 {
-                            slot.compute_desired_rom_ipa()
+                            slot.compute_desired_rom_ipa(windows)
                         } else {
                             slot.rom_mapped_ipa
                         };
@@ -727,13 +791,10 @@ impl PciBus {
                             live_occupied.push((ipa, end));
                         }
                     }
-                    let (mmio64_base, mmio64_size) = (guard.mmio64_base, guard.mmio64_size);
+                    let windows = self.windows;
                     for s in guard.devices.values_mut() {
-                        let desired_bars: Vec<Option<u64>> = s
-                            .bars
-                            .iter()
-                            .map(|b| s.compute_desired_ipa(b, mmio64_base, mmio64_size))
-                            .collect();
+                        let desired_bars: Vec<Option<u64>> =
+                            s.bars.iter().map(|b| s.compute_desired_ipa(b, windows)).collect();
                         let dev_arc = Arc::clone(&s.dev);
                         for (b, want) in s.bars.iter_mut().zip(desired_bars) {
                             if b.mapped_ipa.is_none()
@@ -748,7 +809,7 @@ impl PciBus {
                         }
                         if s.rom_size > 0
                             && s.rom_mapped_ipa.is_none()
-                            && let Some(ipa) = s.compute_desired_rom_ipa()
+                            && let Some(ipa) = s.compute_desired_rom_ipa(windows)
                             && let Some(end) = ipa.checked_add(u64::from(s.rom_size))
                             && !overlaps_any(ipa, end, &live_occupied)
                         {
@@ -821,7 +882,8 @@ impl PciBus {
         }
     }
 
-    /// Unmap all active BARs and reset every registered PCI device (called on VM shutdown/reset).
+    /// Unmap all active BARs, restore their initial addresses, and reset every registered PCI
+    /// device (called on VM shutdown/reset).
     pub fn reset_all(&self) {
         let mut devs: Vec<Arc<dyn PciDevice>> = Vec::new();
         {
@@ -831,7 +893,8 @@ impl PciBus {
                 let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
                 for slot in guard.devices.values_mut() {
                     slot.command = 0;
-                    slot.rom_bar_reg &= !1;
+                    slot.bar_regs = slot.initial_bar_regs;
+                    slot.rom_bar_reg = slot.initial_rom_bar_reg;
                     slot.rom_mapped_ipa = None;
                     for bar in &mut slot.bars {
                         if let Some(old) = bar.mapped_ipa.take() {
@@ -850,7 +913,24 @@ impl PciBus {
         }
         for dev in devs {
             dev.reset();
+            // Devices cache INTx Disable. Tell them after reset, when no interrupt is pending
+            // that clearing the bit could deliver.
+            dev.on_command_changed(0);
         }
+    }
+
+    /// After [`Self::reset_all`], wait until no device can still reach guest memory with what it
+    /// had under way. All of them share `timeout`.
+    pub fn wait_quiet(&self, timeout: Duration) -> Result<(), String> {
+        let devs: Vec<Arc<dyn PciDevice>> = {
+            let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            guard.devices.values().map(|slot| Arc::clone(&slot.dev)).collect()
+        };
+        let deadline = Instant::now() + timeout;
+        devs.iter().try_for_each(|dev| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            dev.wait_quiet(left).map_err(|err| format!("PCI device {:?}: {err}", dev.bdf()))
+        })
     }
 
     /// Query the currently mapped IPA of `(bdf, bar)` (primarily for diagnostics and tests).
@@ -885,8 +965,11 @@ const fn align_up(val: u64, align: u64) -> u64 {
 
 mod bridges;
 mod snapshot;
+
 pub use bridges::{PciDummyFunc0, PciHostBridge};
 pub(crate) use snapshot::SnapshotCell;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod window_tests;

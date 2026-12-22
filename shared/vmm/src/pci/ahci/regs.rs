@@ -40,8 +40,12 @@ pub(super) const MAX_AHCI_PORTS: usize = 6;
 // Security Caps & Transfer Geometry
 // ---------------------------------------------------------------------------
 
-/// Maximum PRDT entries accepted per command header.
-pub(super) const MAX_PRDT_ENTRIES: usize = 256;
+/// Bytes of one entry of a PRDT.
+pub(super) const PRDT_ENTRY_BYTES: usize = 16;
+/// Entries of a PRDT read from the guest at once.
+pub(super) const PRDT_ENTRIES_AT_ONCE: usize = 64;
+/// The most a disk's command moves: 65536 sectors of 512 bytes.
+pub(super) const MAX_DISK_TRANSFER_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum ATAPI data transfer size accepted per command (4 MiB).
 pub(crate) const MAX_ATAPI_TRANSFER_BYTES: usize = 4 * 1024 * 1024;
 /// Bounded streaming chunk size for ISO reads into guest PRDT memory (64 KiB).
@@ -125,6 +129,7 @@ pub(super) const PXCMD_WRITABLE_MASK: u32 =
 
 // Port signature, Task File Data, and SATA SCR values.
 pub(super) const PXSIG_ATAPI: u32 = 0xeb14_0101;
+pub(super) const PXSIG_ATA: u32 = 0x0000_0101;
 pub(super) const PXTFD_READY: u32 = 0x0050;
 pub(super) const PXSSTS_PRESENT_GEN3_ACTIVE: u32 = 0x0000_0133;
 pub(super) const PXSSTS_OFFLINE: u32 = 0x0000_0004;
@@ -196,7 +201,7 @@ pub(super) fn port_serial_bytes(port_idx: usize) -> [u8; 20] {
 }
 
 /// Write an ATA-swapped ASCII string padded with spaces into `words[start..start + word_count]`.
-fn put_ata_string(words: &mut [u16; 256], start: usize, word_count: usize, text: &[u8]) {
+pub(super) fn put_ata_string(words: &mut [u16; 256], start: usize, word_count: usize, text: &[u8]) {
     for i in 0..word_count {
         let c0 = text.get(i * 2).copied().unwrap_or(b' ');
         let c1 = text.get(i * 2 + 1).copied().unwrap_or(b' ');
@@ -260,6 +265,11 @@ pub(super) fn build_identify_packet_data(port_idx: usize) -> [u8; 512] {
     // Word 222: Transport major version (Serial = 0x1000, SATA 1.0a..=3.0).
     w[222] = 0x101f;
 
+    identify_page(&w)
+}
+
+/// The words of an IDENTIFY answer as the guest reads them, with their checksum in place of the last.
+pub(super) fn identify_page(w: &[u16; 256]) -> [u8; 512] {
     let mut out = [0u8; 512];
     for (idx, word) in w.iter().enumerate() {
         out[idx * 2..idx * 2 + 2].copy_from_slice(&word.to_le_bytes());

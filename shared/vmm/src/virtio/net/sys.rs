@@ -556,15 +556,7 @@ pub(super) fn connect_nonblocking_ipv6(ip: Ipv6Addr, port: u16) -> io::Result<(H
 /// Verifies that the peer of a connected Unix domain socket belongs to the same effective UID
 /// as the current VMM process (`getpeereid() == geteuid()`).
 pub(super) fn verify_unix_peer_uid(fd: RawFd) -> bool {
-    let mut euid: libc::uid_t = 0;
-    let mut egid: libc::gid_t = 0;
-    // SAFETY: `euid` and `egid` are valid mutable out-pointers for `getpeereid`.
-    let rc = unsafe { libc::getpeereid(fd, &raw mut euid, &raw mut egid) };
-    if rc != 0 {
-        return false;
-    }
-    // SAFETY: `geteuid()` has no preconditions.
-    euid == unsafe { libc::geteuid() }
+    crate::os::verify_peer_euid(fd).is_ok()
 }
 
 pub(super) fn connect_nonblocking_unix(path: &Path) -> io::Result<(HostStream, bool)> {

@@ -10,13 +10,15 @@ use std::thread;
 
 use crate::devices::{AcpiGed, Ged};
 use crate::firmware::PFlashNvram;
+use crate::hypervisor::hvf::VcpuManager;
+use crate::machine::disks::pause::flush_disks;
 use crate::machine::input::MachineInputRouter;
 use crate::mem::GuestMemory;
 use crate::pci::{AhciPci, KosmBusPci, NvmePci, PvgFwdPci, XhciPci};
 use crate::psci::ExitReason;
 use crate::sandbox::SandboxReport;
+use crate::storage::patience::PAUSE_PATIENCE;
 use crate::traits::{AccelStats, BlockStats, DiscError, VmControlTarget, VmStatus, VmmInputEvent};
-use crate::vcpu::VcpuManager;
 use crate::virtio::VirtioBlkDevice;
 
 static SIGNAL_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
@@ -63,17 +65,15 @@ impl VmControlTarget for MachineControlTarget {
     fn stop(&self) -> Result<(), String> {
         // 1. Synchronously pause all vCPUs.
         self.vcpus.stop()?;
-        // 2. Flush all block devices (NVMe + virtio-blk) and persistent UEFI NVRAM.
-        if let Some(ref nvme) = self.nvme_primary {
-            let _ = nvme.sync();
+        // 2. Flush all block devices (NVMe + virtio-blk) and persistent UEFI NVRAM. The machine stands still
+        //    whatever comes of it, and the host takes an error for a machine that runs on.
+        let nvme = self.nvme_primary.iter().chain(&self.nvme_extras);
+        for error in flush_disks(PAUSE_PATIENCE, nvme, &self.blk_devices, &[]) {
+            eprintln!("guesthouse-vmm: a pause did not save everything: {error}");
         }
-        for nvme in &self.nvme_extras {
-            let _ = nvme.sync();
+        if let Err(e) = self.pflash1.sync() {
+            eprintln!("guesthouse-vmm: a pause did not save everything: flush NVRAM: {e}");
         }
-        for blk in &self.blk_devices {
-            let _ = blk.flush_sync();
-        }
-        let _ = self.pflash1.sync();
         // 3. Notify Kosm-Bus and pvg-fwd that the VM is paused.
         if let Some(ref kb) = self.kosm_bus {
             kb.vm_state_change(false);

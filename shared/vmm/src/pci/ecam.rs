@@ -81,7 +81,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::layout::{HOST_PAGE_SIZE, PCIE_MMIO64_BASE, RAM_BASE};
+    use crate::layout::{PCIE_MMIO64_BASE, RAM_BASE, host_page_size};
     use crate::mem::{FakeStage2Mapper, GuestMemory};
     use crate::pci::bus::{BarDef, BarKind, PCI_COMMAND_MEMORY, PciDevice, PciDummyFunc0, PciHostBridge};
     use crate::traits::Stage2Mapper;
@@ -193,7 +193,7 @@ mod tests {
 
         // Assign BAR 4 to PCIE_MMIO64_BASE + 0x10_0000 and enable PCI_COMMAND_MEMORY.
         let target_bar4 = PCIE_MMIO64_BASE + 0x10_0000;
-        assert_eq!(target_bar4 % HOST_PAGE_SIZE as u64, 0);
+        assert_eq!(target_bar4 % host_page_size() as u64, 0);
         ecam.write(bar4_off, 4, target_bar4 & 0xffff_ffff);
         ecam.write(bar5_off, 4, target_bar4 >> 32);
         let cmd_off = PciEcamDevice::encode_offset(dev_bdf, 0x04);

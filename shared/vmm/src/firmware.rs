@@ -20,13 +20,15 @@ use std::ptr::NonNull;
 use std::sync::Mutex;
 
 use crate::layout::{
-    HOST_PAGE_SIZE, PFLASH_SECTOR_COUNT, PFLASH_SECTOR_SIZE, PFLASH0_BASE, PFLASH0_SIZE, PFLASH1_SIZE,
+    PFLASH_SECTOR_COUNT, PFLASH_SECTOR_SIZE, PFLASH0_BASE, PFLASH0_SIZE, PFLASH1_SIZE, host_page_size,
 };
 use crate::mem::GuestPhysReader;
 use crate::traits::MmioDevice;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-use guesthouse_hvf_sys::{HvError, MemoryFlags, Vm};
+use crate::error::VmmError;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use guesthouse_hvf_sys::{MemoryFlags, Vm};
 
 const BANK_WIDTH: usize = 4;
 const DEVICE_WIDTH: usize = 2;
@@ -289,10 +291,10 @@ unsafe impl Sync for AlignedFlashBuf {}
 
 impl AlignedFlashBuf {
     fn new(len: usize) -> io::Result<Self> {
-        if len == 0 || !len.is_multiple_of(HOST_PAGE_SIZE) {
+        if len == 0 || !len.is_multiple_of(host_page_size()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "pflash0 size must be a non-zero multiple of 16 KiB",
+                "pflash0 size must be a non-zero multiple of the host page size",
             ));
         }
         // SAFETY: anonymous private mmap for read-only firmware image.
@@ -420,15 +422,16 @@ impl PFlashRom {
 
     /// Map `pflash0` read-only + executable into Stage-2 at [`PFLASH0_BASE`] (`0x0000_0000`).
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    pub fn map_into_vm(&self, vm: &Vm) -> Result<(), HvError> {
+    pub fn map_into_vm(&self, vm: &Vm) -> Result<(), VmmError> {
         // SAFETY: `self.buf` is 16 KiB aligned and stays alive until `unmap_from_vm` / VM exit.
         unsafe { vm.map(self.buf.host_ptr().cast(), PFLASH0_BASE, self.buf.len, MemoryFlags::READ_EXEC) }
+            .map_err(VmmError::from)
     }
 
     /// Unmap `pflash0` from Stage-2.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    pub fn unmap_from_vm(&self, vm: &Vm) -> Result<(), HvError> {
-        vm.unmap(PFLASH0_BASE, self.buf.len)
+    pub fn unmap_from_vm(&self, vm: &Vm) -> Result<(), VmmError> {
+        vm.unmap(PFLASH0_BASE, self.buf.len).map_err(VmmError::from)
     }
 
     fn data_read(&self, offset: u64, size: usize) -> u64 {

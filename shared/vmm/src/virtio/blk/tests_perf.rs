@@ -16,7 +16,7 @@ use super::backend::{CacheLinePadded, coalesce_to_stack_iovs};
 use super::pool::IO_POOL_THREADS;
 use super::*;
 use crate::gic::FakeIrqSink;
-use crate::layout::{HOST_PAGE_SIZE, RAM_BASE};
+use crate::layout::{RAM_BASE, host_page_size};
 use crate::mem::GuestMemory;
 use crate::pci::bus::{PCI_COMMAND_MEMORY, PciBdf, PciBus};
 use crate::pci::ecam::PciEcamDevice;
@@ -25,25 +25,25 @@ use crate::virtio::queue::{Descriptor, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
 
 const TEST_DISK_SIZE: u64 = 4 * 1024 * 1024;
 const Q0_DESC: u64 = RAM_BASE;
-const Q0_AVAIL: u64 = RAM_BASE + 0x0_1000;
+pub(super) const Q0_AVAIL: u64 = RAM_BASE + 0x0_1000;
 const Q0_USED: u64 = RAM_BASE + 0x0_2000;
 const HDR_BASE: u64 = RAM_BASE + 0x1_0000;
-const DATA_BASE: u64 = RAM_BASE + 0x2_0000;
+pub(super) const DATA_BASE: u64 = RAM_BASE + 0x2_0000;
 const STATUS_BASE: u64 = RAM_BASE + 0x6_0000;
 
-struct BlkTestHarness {
-    blk: Arc<VirtioBlkDevice>,
-    bus: Arc<PciBus>,
-    mem: Arc<GuestMemory>,
+pub(super) struct BlkTestHarness {
+    pub(super) blk: Arc<VirtioBlkDevice>,
+    pub(super) bus: Arc<PciBus>,
+    pub(super) mem: Arc<GuestMemory>,
     irq: Arc<FakeIrqSink>,
-    bar4_rel: u64,
+    pub(super) bar4_rel: u64,
     next_desc: u16,
     avail_idx: u16,
     used_seen: u16,
 }
 
 impl BlkTestHarness {
-    fn new(backend: Arc<dyn BlockBackend>) -> Self {
+    pub(super) fn new(backend: Arc<dyn BlockBackend>) -> Self {
         let blk = Arc::new(VirtioBlkDevice::new(backend, 1));
         let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 512 * 1024).unwrap());
         let irq = Arc::new(FakeIrqSink::new());
@@ -57,13 +57,15 @@ impl BlkTestHarness {
         let bar4_rel = bus.mapped_bar_ipa(bdf, 4).unwrap() - crate::layout::PCIE_MMIO64_BASE;
 
         let mut h = Self { blk, bus, mem, irq, bar4_rel, next_desc: 0, avail_idx: 0, used_seen: 0 };
-        h.activate();
+        h.activate(Q0_AVAIL);
         h
     }
 
-    fn activate(&mut self) {
+    /// Resets the device first, as a driver does. `avail` is where the ring of what is offered lies.
+    pub(super) fn activate(&mut self, avail: u64) {
         let mmio64 = self.bus.mmio64_device();
         let rel = self.bar4_rel;
+        mmio64.write(rel + 0x14, 1, 0);
         mmio64.write(rel + 0x14, 1, 0x03);
         mmio64.write(rel + 0x08, 4, 1);
         mmio64.write(rel + 0x0c, 4, 1); // VIRTIO_F_VERSION_1
@@ -72,7 +74,7 @@ impl BlkTestHarness {
         mmio64.write(rel + 0x16, 2, 0);
         mmio64.write(rel + 0x18, 2, 64);
         mmio64.write(rel + 0x20, 8, Q0_DESC);
-        mmio64.write(rel + 0x28, 8, Q0_AVAIL);
+        mmio64.write(rel + 0x28, 8, avail);
         mmio64.write(rel + 0x30, 8, Q0_USED);
         mmio64.write(rel + 0x1c, 2, 1);
         mmio64.write(rel + 0x14, 1, 0x0f); // DRIVER_OK
@@ -89,7 +91,12 @@ impl BlkTestHarness {
 
     /// Queue a single VirtIO-Blk request into `avail` without ringing the doorbell yet.
     /// Returns `(head_desc_idx, status_gpa)`.
-    fn queue_req(&mut self, req_type: u32, sector: u64, data: Option<(u64, u32, bool)>) -> (u16, u64) {
+    pub(super) fn queue_req(
+        &mut self,
+        req_type: u32,
+        sector: u64,
+        data: Option<(u64, u32, bool)>,
+    ) -> (u16, u64) {
         let slot_id = u64::from(self.avail_idx % 64);
         let hdr_gpa = HDR_BASE + slot_id * 32;
         let status_gpa = STATUS_BASE + slot_id * 16;
@@ -124,12 +131,12 @@ impl BlkTestHarness {
         (head, status_gpa)
     }
 
-    fn kick(&self) {
+    pub(super) fn kick(&self) {
         self.mem.write_bytes(Q0_AVAIL + 2, &self.avail_idx.to_le_bytes()).unwrap();
         self.bus.mmio64_device().write(self.bar4_rel + 0x1000, 2, 0);
     }
 
-    fn wait_used_delta(&mut self, count: u16) -> Vec<u16> {
+    pub(super) fn wait_used_delta(&mut self, count: u16) -> Vec<u16> {
         let target = self.used_seen.wrapping_add(count);
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
@@ -151,7 +158,7 @@ impl BlkTestHarness {
         }
     }
 
-    fn reset(&self) {
+    pub(super) fn reset(&self) {
         self.bus.mmio64_device().write(self.bar4_rel + 0x14, 1, 0);
     }
 }
@@ -275,6 +282,8 @@ struct BlkFlushLinBackend {
     release: Mutex<bool>,
     cv: Condvar,
     reads_during_flush: AtomicU32,
+    hold_writes: AtomicBool,
+    write_entered: AtomicBool,
 }
 
 impl BlkFlushLinBackend {
@@ -286,6 +295,8 @@ impl BlkFlushLinBackend {
             release: Mutex::new(false),
             cv: Condvar::new(),
             reads_during_flush: AtomicU32::new(0),
+            hold_writes: AtomicBool::new(false),
+            write_entered: AtomicBool::new(false),
         }
     }
 
@@ -326,6 +337,10 @@ impl BlockBackend for BlkFlushLinBackend {
     }
     unsafe fn writev(&self, _offset: u64, _slices: &[(*const u8, usize)]) -> io::Result<()> {
         thread::sleep(Duration::from_millis(15));
+        self.write_entered.store(true, Ordering::Release);
+        while self.hold_writes.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(1));
+        }
         self.writes_done.fetch_add(1, Ordering::Release);
         Ok(())
     }
@@ -423,6 +438,42 @@ fn perf_01_05_virtio_blk_flush_linearizability_and_concurrent_reads_with_immedia
     h.mem.read_bytes(fl_st, &mut st).unwrap();
     assert_eq!(st[0], VIRTIO_BLK_S_OK);
     h.reset();
+}
+
+#[test]
+fn the_last_flush_comes_after_a_write_that_a_reset_of_the_guest_still_waits_for() {
+    /// Also with a check that fails, or the device would wait for the write for good.
+    struct Release(Arc<BlkFlushLinBackend>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.hold_writes.store(false, Ordering::Release);
+        }
+    }
+
+    let backend = Arc::new(BlkFlushLinBackend::new());
+    backend.unblock_flush();
+    backend.hold_writes.store(true, Ordering::Release);
+    let mut h = BlkTestHarness::new(Arc::clone(&backend) as Arc<dyn BlockBackend>);
+    h.queue_req(VIRTIO_BLK_T_OUT, 0, Some((DATA_BASE, 4096, false)));
+    h.kick();
+    let wait = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    thread::scope(|scope| {
+        let release = Release(Arc::clone(&backend));
+        wait("the disk was not asked", &|| backend.write_entered.load(Ordering::Acquire));
+        scope.spawn(|| h.blk.reset());
+        wait("the reset has not begun", &|| h.blk.workers.lock().unwrap().is_none());
+        scope.spawn(|| h.blk.shutdown());
+        thread::sleep(Duration::from_millis(50));
+        assert!(!backend.flush_entered.load(Ordering::Acquire), "flushed with a write under way");
+        drop(release);
+    });
+    assert_eq!(backend.writes_at_flush.load(Ordering::Acquire), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -539,7 +590,7 @@ fn perf_10_12_contiguous_slice_coalescing_and_cache_line_padding() {
 
     // 4. Verify `virtio-blk` coalesces 8 contiguous 4 KiB descriptors into a SINGLE 32 KiB slice
     //    before calling `BlockBackend::readv`/`writev`!
-    let mem = GuestMemory::new_shm(RAM_BASE, 16 * HOST_PAGE_SIZE).unwrap();
+    let mem = GuestMemory::new_shm(RAM_BASE, 16 * host_page_size()).unwrap();
     let shape = SliceShapeBackend::new();
     let hdr_gpa = RAM_BASE;
     let status_gpa = RAM_BASE + 0x100;
@@ -560,7 +611,7 @@ fn perf_10_12_contiguous_slice_coalescing_and_cache_line_padding() {
         }
         descs.push(Descriptor { addr: status_gpa, len: 1, write: true });
         let chain = DescriptorChain { head: 0, descs };
-        let _ = process_blk_request(&chain, &shape, &mem, &rd, &wr);
+        let _ = process_blk_request(&chain, DataLimits::negotiated(0), &shape, &mem, &rd, &wr);
         let mut st = [0xffu8; 1];
         mem.read_bytes(status_gpa, &mut st).unwrap();
         assert_eq!(st[0], VIRTIO_BLK_S_OK);

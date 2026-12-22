@@ -293,6 +293,7 @@ pub(super) fn prp_copy_to_guest(
     prp2: u64,
     src: &[u8],
 ) -> Result<(), u16> {
+    let _dma_guard = mem.begin_dma();
     let slices = walk_prp(mem, page_size, prp1, prp2, src.len())?;
     let mut off = 0usize;
     for (dst, len) in slices {
@@ -317,6 +318,7 @@ pub(super) fn prp_copy_sparse_to_guest(
     src: &[u8],
     lpo: u64,
 ) -> Result<(), u16> {
+    let _dma_guard = mem.begin_dma();
     let slices = walk_prp(mem, page_size, prp1, prp2, total_len)?;
     let mut pos = 0usize;
     for (dst, len) in slices {
@@ -352,6 +354,7 @@ fn prp_copy_from_guest_with_scratch(
     slices: &mut Vec<(*mut u8, usize)>,
     raw_list: &mut Vec<u8>,
 ) -> Result<(), u16> {
+    let _dma_guard = mem.begin_dma();
     walk_prp_into(mem, page_size, prp1, prp2, dst.len(), slices, raw_list)?;
     let mut off = 0usize;
     for &(src, len) in slices.iter() {
@@ -483,11 +486,13 @@ pub(super) fn io_sq_worker(
     let sq_inflight = Arc::new(QueueInflight::new());
     let mut scratch = IoScratch::new();
 
-    while let Some(mut tail) = wake.wait_for_work(head) {
+    'queue: while let Some(mut tail) = wake.wait_for_work(head) {
         while head != tail && !wake.is_stopped() {
             let avail = if tail >= head { tail - head } else { size - head + tail };
             let Some(first_cmd) = read_nvme_cmd_no_fence(&mem, base_gpa, head) else {
-                break;
+                // It stays the next one, and this would look at it again and again. So the queue rests until
+                // the driver deletes it or resets the controller.
+                break 'queue;
             };
             let next_head = (head + 1) % size;
 
@@ -515,7 +520,7 @@ pub(super) fn io_sq_worker(
                         &mem,
                         CqePayload { sq_head: head, sq_id: sqid, cid: first_cmd.cid, dw0, status },
                         &irq,
-                        &wake.stop,
+                        &wake,
                     ),
                     PostCqeOutcome::Closed
                 ) {
@@ -550,7 +555,7 @@ pub(super) fn io_sq_worker(
 
                 // Reserve a CQ slot before consuming the SQE so pool workers never block on CQ
                 // backpressure or starve sibling SQs.
-                let Some(slot) = cq.reserve_slot(&irq, &wake.stop) else {
+                let Some(slot) = cq.reserve_slot(&irq, &wake) else {
                     break;
                 };
 
@@ -632,10 +637,11 @@ fn execute_io_cmd_inner(
             if cmd.nsid != NVME_NSID_PRIMARY {
                 return (0, NVME_INVALID_NSID | NVME_DNR, 0, 0);
             }
-            let (offset, byte_len) = match decode_lba_range(cmd, backend.capacity_bytes()) {
+            let (offset, byte_len) = match decode_lba_range(cmd, backend) {
                 Ok(v) => v,
                 Err(st) => return (0, st, 0, 0),
             };
+            let _dma_guard = mem.begin_dma();
             if let Err(st) = walk_prp_into(
                 mem,
                 page_size,
@@ -660,10 +666,11 @@ fn execute_io_cmd_inner(
             if backend.read_only() {
                 return (0, NVME_WRITE_TO_RO | NVME_DNR, 0, 0);
             }
-            let (offset, byte_len) = match decode_lba_range(cmd, backend.capacity_bytes()) {
+            let (offset, byte_len) = match decode_lba_range(cmd, backend) {
                 Ok(v) => v,
                 Err(st) => return (0, st, 0, 0),
             };
+            let dma = mem.begin_dma();
             if let Err(st) = walk_prp_into(
                 mem,
                 page_size,
@@ -677,6 +684,7 @@ fn execute_io_cmd_inner(
             }
             // SAFETY: every `(ptr, len)` slice was bounds-checked against `GuestMemory`.
             let write_res = unsafe { backend.writev(offset, &scratch.wr_slices) };
+            drop(dma);
             // Release write-barrier ticket immediately after host `pwritev` completes and before
             // any FUA/write-through flush so pending barriers can coalesce with this sync.
             if let Some(ctx) = pool_ctx {
@@ -701,7 +709,7 @@ fn execute_io_cmd_inner(
             if backend.read_only() {
                 return (0, NVME_WRITE_TO_RO | NVME_DNR, 0, 0);
             }
-            let (offset, byte_len) = match decode_lba_range(cmd, backend.capacity_bytes()) {
+            let (offset, byte_len) = match decode_lba_range(cmd, backend) {
                 Ok(v) => v,
                 Err(st) => return (0, st, 0, 0),
             };
@@ -747,7 +755,8 @@ fn execute_io_cmd_inner(
             ) {
                 return (0, st, 0, 0);
             }
-            let total_sectors = backend.capacity_bytes() / NVME_SECTOR_SIZE;
+            let lba = lba_bytes(backend);
+            let total_sectors = backend.capacity_bytes() / lba;
             let mut ranges = [(0u64, 0u64); 256];
             let mut n_ranges = 0usize;
             for chunk in slice.as_chunks::<16>().0 {
@@ -763,8 +772,7 @@ fn execute_io_cmd_inner(
                 if end_lba > total_sectors {
                     continue;
                 }
-                if slba.checked_mul(NVME_SECTOR_SIZE).is_none() || nlb.checked_mul(NVME_SECTOR_SIZE).is_none()
-                {
+                if slba.checked_mul(lba).is_none() || nlb.checked_mul(lba).is_none() {
                     continue;
                 }
                 ranges[n_ranges] = (slba, end_lba);
@@ -773,8 +781,8 @@ fn execute_io_cmd_inner(
             let merged = coalesce_lba_ranges(&mut ranges[..n_ranges]);
             let mut status = NVME_SUCCESS;
             for &(start_lba, end_lba) in &ranges[..merged] {
-                let offset = start_lba * NVME_SECTOR_SIZE;
-                let len = (end_lba - start_lba) * NVME_SECTOR_SIZE;
+                let offset = start_lba * lba;
+                let len = (end_lba - start_lba) * lba;
                 if backend.discard(offset, len).is_err() {
                     status = NVME_WRITE_FAULT | NVME_DNR;
                     break;
@@ -810,15 +818,16 @@ pub(super) fn execute_io_cmd(
     (dw0, status)
 }
 
-fn decode_lba_range(cmd: &NvmeCmd, capacity_bytes: u64) -> Result<(u64, usize), u16> {
-    let total_sectors = capacity_bytes / NVME_SECTOR_SIZE;
+fn decode_lba_range(cmd: &NvmeCmd, backend: &dyn BlockBackend) -> Result<(u64, usize), u16> {
+    let lba = lba_bytes(backend);
+    let total_sectors = backend.capacity_bytes() / lba;
     let slba = (u64::from(cmd.dw11) << 32) | u64::from(cmd.dw10);
     let nlb = u64::from(cmd.dw12 & 0xffff) + 1;
     if slba.checked_add(nlb).is_none_or(|end| end > total_sectors) {
         return Err(NVME_LBA_RANGE | NVME_DNR);
     }
-    let offset = slba.checked_mul(NVME_SECTOR_SIZE).ok_or(NVME_LBA_RANGE | NVME_DNR)?;
-    let byte_len_u64 = nlb.checked_mul(NVME_SECTOR_SIZE).ok_or(NVME_LBA_RANGE | NVME_DNR)?;
+    let offset = slba.checked_mul(lba).ok_or(NVME_LBA_RANGE | NVME_DNR)?;
+    let byte_len_u64 = nlb.checked_mul(lba).ok_or(NVME_LBA_RANGE | NVME_DNR)?;
     let byte_len = usize::try_from(byte_len_u64).map_err(|_| NVME_INVALID_FIELD | NVME_DNR)?;
     Ok((offset, byte_len))
 }

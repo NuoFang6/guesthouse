@@ -88,6 +88,11 @@ impl MmioDevice for AcpiGed {
         // GED event status register is read-to-clear only; guest writes are ignored.
     }
 
+    fn reset(&self) {
+        // Reading the selector drains it and lowers the line.
+        let _ = self.read(REG_EVT_SEL, 4);
+    }
+
     fn name(&self) -> &'static str {
         "acpi-ged"
     }

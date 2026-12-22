@@ -80,6 +80,19 @@ impl ExitReason {
             Self::Fatal(msg) => format!("fatal: {msg}"),
         }
     }
+
+    /// The line a VM on Linux ends with, in the words of `log_exit` in `machine/linux_x86_64/reset.rs`.
+    /// `linux/app-core/src/stopped.rs` reads it: without the one for a power off the app takes a guest
+    /// that shut itself down for a VM that failed.
+    pub fn last_line(&self) -> String {
+        let why = match self {
+            Self::PowerOff => "guest power off",
+            Self::Reset => "guest reset, to be started again",
+            Self::Quit => "quit requested",
+            Self::Fatal(msg) => msg,
+        };
+        format!("guesthouse-vmm: VM stopped ({why})")
+    }
 }
 
 /// Lifecycle state of an individual vCPU tracked by [`PsciCoordinator`].
@@ -559,6 +572,13 @@ mod tests {
         );
         assert_eq!(psci2.exit_reason(), Some(ExitReason::Reset));
         assert_eq!(kicks2.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn the_last_line_is_the_one_the_app_looks_for() {
+        assert_eq!(ExitReason::PowerOff.last_line(), "guesthouse-vmm: VM stopped (guest power off)");
+        assert_eq!(ExitReason::Quit.last_line(), "guesthouse-vmm: VM stopped (quit requested)");
+        assert_eq!(ExitReason::Fatal("x".into()).last_line(), "guesthouse-vmm: VM stopped (x)");
     }
 
     #[test]

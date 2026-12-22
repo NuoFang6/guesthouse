@@ -13,11 +13,11 @@ use super::request::{
     resolve_coalesced_out_slices,
 };
 use super::{
-    MAX_DISCARD_PAYLOAD_BYTES, MAX_DISCARD_SEG, QueueWake, SECTOR_SIZE, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK,
-    VIRTIO_BLK_S_UNSUPP, VIRTIO_BLK_T_DISCARD, VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_GET_ID, VIRTIO_BLK_T_IN,
-    VIRTIO_BLK_T_OUT, VIRTIO_BLK_T_WRITE_ZEROES,
+    DataLimits, MAX_DISCARD_PAYLOAD_BYTES, MAX_DISCARD_SEG, QueueWake, SECTOR_SIZE, VIRTIO_BLK_S_IOERR,
+    VIRTIO_BLK_S_OK, VIRTIO_BLK_S_UNSUPP, VIRTIO_BLK_T_DISCARD, VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_GET_ID,
+    VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT, VIRTIO_BLK_T_WRITE_ZEROES,
 };
-use crate::mem::GuestMemory;
+use crate::mem::{DmaGuard, GuestMemory};
 use crate::virtio::pci::VirtioInterrupt;
 use crate::virtio::queue::{Descriptor, UsedRing, Virtqueue};
 
@@ -190,8 +190,10 @@ impl BlkUsedSink {
 // ---------------------------------------------------------------------------
 
 enum BlkJobOp {
-    Read { offset: u64, total: u32, slices: InlineSlices<SendMutPtr> },
-    Write { offset: u64, total: u32, slices: InlineSlices<SendConstPtr> },
+    // The dispatcher resolves these pointers. Carry the guard with them until
+    // the pool finishes the I/O or drops an unsubmitted job.
+    Read { offset: u64, total: u32, slices: InlineSlices<SendMutPtr>, dma: DmaGuard<'static> },
+    Write { offset: u64, total: u32, slices: InlineSlices<SendConstPtr>, dma: DmaGuard<'static> },
     Flush,
     Discard { ranges: [(u64, u64); MAX_DISCARD_SEG as usize], count: usize },
     WriteZeroes { raw: [u8; MAX_DISCARD_PAYLOAD_BYTES], total_bytes: usize },
@@ -216,7 +218,7 @@ pub(super) fn create_blk_pool(serial: &str) -> Arc<BoundedIoPool<BlkIoJob, ()>> 
 fn execute_blk_job(job: BlkIoJob, mut ctx: PoolJobContext, _scratch: &mut ()) {
     let BlkIoJob { head, status_gpa, is_fast, op, used_sink, backend, mem, counters } = job;
     let (status, bytes_written) = match op {
-        BlkJobOp::Read { offset, total, mut slices } => {
+        BlkJobOp::Read { offset, total, mut slices, dma: _dma_guard } => {
             let raw = slices.as_mut_slice();
             let mut stack_ptrs = [(core::ptr::null_mut::<u8>(), 0usize); INLINE_SLICE_CAP];
             let res = if raw.len() <= INLINE_SLICE_CAP {
@@ -239,7 +241,7 @@ fn execute_blk_job(job: BlkIoJob, mut ctx: PoolJobContext, _scratch: &mut ()) {
                 Err(_) => (VIRTIO_BLK_S_IOERR, 0),
             }
         }
-        BlkJobOp::Write { offset, total, slices } => {
+        BlkJobOp::Write { offset, total, slices, dma: _dma_guard } => {
             let raw = slices.as_slice();
             let mut stack_ptrs = [(core::ptr::null::<u8>(), 0usize); INLINE_SLICE_CAP];
             let res = if raw.len() <= INLINE_SLICE_CAP {
@@ -315,6 +317,7 @@ fn execute_blk_job(job: BlkIoJob, mut ctx: PoolJobContext, _scratch: &mut ()) {
 pub(super) fn blk_queue_worker(
     queue_idx: u16,
     mut queue: Virtqueue,
+    limits: DataLimits,
     wake: Arc<QueueWake>,
     backend: Arc<dyn BlockBackend>,
     mem: Arc<GuestMemory>,
@@ -347,14 +350,17 @@ pub(super) fn blk_queue_worker(
                 }
                 ParsedHeader::Valid(req) => match req.req_type {
                     VIRTIO_BLK_T_IN | VIRTIO_BLK_T_OUT | VIRTIO_BLK_T_GET_ID => {
+                        let dma = mem.begin_dma();
                         let (status, written, rd_add, wr_add) = execute_sync_req(
                             &req,
                             &scratch.descs,
+                            limits,
                             backend.as_ref(),
                             &mem,
                             &mut scratch.rd_slices,
                             &mut scratch.wr_slices,
                         );
+                        drop(dma);
                         counters.add_rd(rd_add);
                         counters.add_wr(wr_add);
                         let _ = mem.write_bytes(req.status_gpa, &[status]);
@@ -368,6 +374,7 @@ pub(super) fn blk_queue_worker(
                             head,
                             &req,
                             &scratch.descs,
+                            limits,
                             &mut scratch.rd_slices,
                             &mut scratch.wr_slices,
                             &used_sink,
@@ -428,6 +435,7 @@ pub(super) fn blk_queue_worker(
                             head,
                             &req,
                             &scratch.descs,
+                            limits,
                             &mut scratch.rd_slices,
                             &mut scratch.wr_slices,
                             &used_sink,
@@ -473,6 +481,7 @@ fn dispatch_parsed_to_pool(
     head: u16,
     req: &ValidReqHeader,
     descs: &[Descriptor],
+    limits: DataLimits,
     rd_slices: &mut Vec<(*mut u8, usize)>,
     wr_slices: &mut Vec<(*const u8, usize)>,
     used_sink: &Arc<BlkUsedSink>,
@@ -486,10 +495,12 @@ fn dispatch_parsed_to_pool(
     let data_descs = &descs[req.data_start_idx..descs.len() - 1];
     let (op, kind, is_fast) = match req.req_type {
         VIRTIO_BLK_T_IN => {
+            let dma = mem.begin_owned_dma();
             let Some((offset, total)) = resolve_coalesced_in_slices(
                 req.sector,
                 data_descs,
                 req.first_data_skip,
+                limits,
                 backend.as_ref(),
                 mem,
                 rd_slices,
@@ -507,13 +518,15 @@ fn dispatch_parsed_to_pool(
             } else {
                 InlineSlices::Overflow(rd_slices.iter().map(|&(p, l)| (SendMutPtr(p), l)).collect())
             };
-            (BlkJobOp::Read { offset, total: total as u32, slices }, JobKind::Read, true)
+            (BlkJobOp::Read { offset, total: total as u32, slices, dma }, JobKind::Read, true)
         }
         VIRTIO_BLK_T_OUT => {
+            let dma = mem.begin_owned_dma();
             let Some((offset, total)) = resolve_coalesced_out_slices(
                 req.sector,
                 data_descs,
                 req.first_data_skip,
+                limits,
                 backend.as_ref(),
                 mem,
                 wr_slices,
@@ -531,7 +544,7 @@ fn dispatch_parsed_to_pool(
             } else {
                 InlineSlices::Overflow(wr_slices.iter().map(|&(p, l)| (SendConstPtr(p), l)).collect())
             };
-            (BlkJobOp::Write { offset, total: total as u32, slices }, JobKind::Write, true)
+            (BlkJobOp::Write { offset, total: total as u32, slices, dma }, JobKind::Write, true)
         }
         VIRTIO_BLK_T_FLUSH => (BlkJobOp::Flush, JobKind::Flush, false),
         VIRTIO_BLK_T_DISCARD => {

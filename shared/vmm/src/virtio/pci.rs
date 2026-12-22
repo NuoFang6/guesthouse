@@ -5,12 +5,14 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::layout::INTID_PCIE_INTA;
 use crate::mem::GuestMemory;
 use crate::pci::bus::{BarDef, BarKind, PCI_COMMAND_INTX_DISABLE, PciBdf, PciDevice};
 use crate::pci::msix::{MSIX_CAP_SIZE, MsixState};
-use crate::traits::IrqSink;
+use crate::storage::patience::{Aside, RESET_PATIENCE};
+use crate::traits::{IrqSink, Stage2Mapper};
 use crate::virtio::VIRTIO_F_VERSION_1;
 use crate::virtio::queue::Virtqueue;
 
@@ -23,6 +25,7 @@ const VIRTIO_PCI_CAP_COMMON_CFG: u8 = 1;
 const VIRTIO_PCI_CAP_NOTIFY_CFG: u8 = 2;
 const VIRTIO_PCI_CAP_ISR_CFG: u8 = 3;
 const VIRTIO_PCI_CAP_DEVICE_CFG: u8 = 4;
+const VIRTIO_PCI_CAP_SHARED_MEMORY_CFG: u8 = 8;
 
 // BAR 0 layout (16 KiB non-prefetchable): MSI-X Table + PBA.
 const BAR0_SIZE: u64 = 0x4000;
@@ -44,11 +47,118 @@ const CAP_COMMON_OFF: u16 = 0x50;
 const CAP_NOTIFY_OFF: u16 = 0x60;
 const CAP_ISR_OFF: u16 = 0x74;
 const CAP_DEVICE_OFF: u16 = 0x84;
+const CAP_SHM_OFF: u16 = 0x94;
 
 const VIRTIO_STATUS_DRIVER_OK: u8 = 0x04;
 const VIRTIO_STATUS_FEATURES_OK: u8 = 0x08;
 const VIRTIO_STATUS_DEVICE_NEEDS_RESET: u8 = 0x40;
 const VIRTIO_MSI_NO_VECTOR: u16 = 0xffff;
+
+/// Retains the mapping independently of the transport and its Stage-2 mapper.
+pub type SlotOwner = Arc<dyn std::any::Any + Send + Sync>;
+
+/// Optional host-visible VirtIO 1.2 Shared Memory region (`VIRTIO_PCI_CAP_SHARED_MEMORY_CFG`)
+/// exposed on BAR 2 (e.g. `virtio-gpu` 8 GiB blob hostmem aperture).
+#[derive(Clone)]
+pub struct VirtioShmRegion {
+    id: u8,
+    ptr: *mut u8,
+    len: usize,
+    owner: SlotOwner,
+    slot: Option<Arc<VirtioShmSlot>>,
+}
+
+impl VirtioShmRegion {
+    /// Describe a shared BAR. Attach its Stage-2 mapping with [`Self::with_slot`].
+    ///
+    /// # Safety
+    /// `ptr` must be non-null and host-page-aligned. `len` must be a nonzero,
+    /// page-aligned power of two no larger than `isize::MAX`, with no address
+    /// wraparound. For its entire lifetime, including all clones and references
+    /// retained by Stage-2, `owner` must keep `[ptr, ptr + len)` reserved and
+    /// valid for guest/Stage-2 access. Exposed pages must permit guest reads
+    /// and writes. Unpopulated aperture pages must remain mapped as guards.
+    ///
+    /// The mapping may be shared across threads. All host accesses and changes
+    /// to the backing must tolerate concurrent, arbitrary guest reads and writes
+    /// and worker access. Never create Rust references that conflict with these
+    /// accesses or release the range while Stage-2 can still reach it.
+    pub unsafe fn new(id: u8, ptr: *mut u8, len: usize, owner: SlotOwner) -> Self {
+        let page = crate::os::host_page_size();
+        assert!(!ptr.is_null() && (ptr as usize).is_multiple_of(page));
+        assert!(len >= page && len.is_power_of_two() && len <= isize::MAX as usize);
+        assert!((ptr as usize).checked_add(len).is_some());
+        Self { id, ptr, len, owner, slot: None }
+    }
+
+    pub fn id(&self) -> u8 {
+        self.id
+    }
+
+    pub fn ptr(&self) -> *mut u8 {
+        self.ptr
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn owner(&self) -> &SlotOwner {
+        &self.owner
+    }
+
+    /// Bind this region to its one revocable Stage-2 registration.
+    pub fn with_slot(mut self, slot: Arc<VirtioShmSlot>) -> Self {
+        assert!(self.slot.is_none(), "shared BAR already has a Stage-2 slot");
+        self.slot = Some(slot);
+        self
+    }
+}
+
+// SAFETY: the constructor guarantees lifetime and concurrent access for every clone.
+unsafe impl Send for VirtioShmRegion {}
+unsafe impl Sync for VirtioShmRegion {}
+
+#[derive(Default)]
+struct ShmSlotState {
+    mapped: Option<(u64, usize)>,
+    revoked: bool,
+}
+
+/// A single BAR 2 registration shared by the PCI transport and its backend.
+/// Backend revocation and PCI relocation must serialize on the same lock.
+pub struct VirtioShmSlot {
+    stage2: Arc<dyn Stage2Mapper>,
+    state: Mutex<ShmSlotState>,
+}
+
+impl VirtioShmSlot {
+    pub fn new(stage2: Arc<dyn Stage2Mapper>) -> Self {
+        Self { stage2, state: Mutex::default() }
+    }
+
+    fn unmap(&self, state: &mut ShmSlotState) -> Result<(), crate::VmmError> {
+        if let Some((ipa, len)) = state.mapped {
+            self.stage2.unmap(ipa, len)?;
+            state.mapped = None;
+        }
+        Ok(())
+    }
+
+    /// Permanently detach an aperture whose address space can no longer be trusted.
+    pub fn revoke(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.revoked = true;
+        if self.unmap(&mut state).is_err() && self.unmap(&mut state).is_err() {
+            // There is no safe way to keep vCPUs running over a hole in the VMM.
+            std::process::abort();
+        }
+    }
+}
 
 /// Context passed to [`VirtioDevice::activate`] when the guest sets `DRIVER_OK`.
 pub struct VirtioActivateContext {
@@ -94,6 +204,19 @@ pub trait VirtioDevice: Send + Sync {
     /// `VIRTIO_STATUS_DEVICE_NEEDS_RESET`.
     fn needs_reset(&self) -> bool {
         false
+    }
+
+    /// What [`Self::reset`] waits for, for the log.
+    fn waits_for(&self) -> String {
+        "its worker".into()
+    }
+
+    /// Optional VirtIO 1.2 Shared Memory region exposed as BAR 2 (64-bit prefetchable) with a
+    /// `VIRTIO_PCI_CAP_SHARED_MEMORY_CFG` capability (used by `virtio-gpu` `blob=on`).
+    /// The returned owner must keep the entire page-aligned mapping alive and
+    /// accessible to the guest for the lifetime of every clone.
+    fn shm_region(&self) -> Option<VirtioShmRegion> {
+        None
     }
 }
 
@@ -210,7 +333,8 @@ struct CommonCfgState {
 pub struct VirtioPciDevice {
     bdf: PciBdf,
     config_space: [u8; 256],
-    bars: [BarDef; 2],
+    bars: Vec<BarDef>,
+    shm: Option<VirtioShmRegion>,
     msix: Arc<MsixState>,
     irq_sink: Arc<dyn IrqSink>,
     interrupt: Arc<VirtioInterrupt>,
@@ -218,8 +342,9 @@ pub struct VirtioPciDevice {
     backend: Arc<dyn VirtioDevice>,
     /// Serializes `activate` / `reset` / common-config write transitions; always acquired
     /// strictly outside `common` and never held across data-plane doorbell kicks.
-    lifecycle: Mutex<()>,
-    common: Mutex<CommonCfgState>,
+    lifecycle: Arc<Mutex<()>>,
+    common: Arc<Mutex<CommonCfgState>>,
+    resetting: Aside,
 }
 
 impl VirtioPciDevice {
@@ -232,7 +357,10 @@ impl VirtioPciDevice {
     ) -> Self {
         let num_queues = backend.num_queues().max(1);
         let num_vectors = num_queues.saturating_add(1).min(64);
-        let msix = Arc::new(MsixState::new(num_vectors, 0, BAR0_MSIX_TABLE_OFF, 0, BAR0_MSIX_PBA_OFF));
+        let msix = Arc::new(
+            MsixState::new(num_vectors, 0, BAR0_MSIX_TABLE_OFF, 0, BAR0_MSIX_PBA_OFF)
+                .with_devid(bdf.requester_id()),
+        );
         // Swizzled INTA# mapping matching `dtb.rs` (`INTID_PCIE_INTA + (dev % 4)`).
         let intx_intid = INTID_PCIE_INTA + (u32::from(bdf.dev) % 4);
         let interrupt =
@@ -306,22 +434,34 @@ impl VirtioPciDevice {
             queues.push(Virtqueue::new(backend.queue_max_size(q)));
         }
 
-        let bars = [
-            BarDef { index: 0, size: BAR0_SIZE, kind: BarKind::Mem32 },
-            BarDef { index: 4, size: BAR4_SIZE, kind: BarKind::Mem64 { prefetchable: true } },
-        ];
+        let shm = backend.shm_region();
+        let mut bars = Vec::with_capacity(2 + usize::from(shm.is_some()));
+        bars.push(BarDef { index: 0, size: BAR0_SIZE, kind: BarKind::Mem32 });
+        if let Some(region) = &shm {
+            assert!(region.slot.is_some(), "VirtIO shared memory requires a Stage-2 slot");
+            let size = region.len() as u64;
+            bars.push(BarDef { index: 2, size, kind: BarKind::Mem64 { prefetchable: true } });
+            cfg[CAP_DEVICE_OFF as usize + 1] = CAP_SHM_OFF as u8;
+            let pos = CAP_SHM_OFF as usize;
+            write_virtio_cap(&mut cfg, pos, 0, 24, VIRTIO_PCI_CAP_SHARED_MEMORY_CFG, 2, 0, size as u32);
+            cfg[pos + 5] = region.id();
+            // virtio_pci_cap64 appends offset_hi (zero) and length_hi.
+            cfg[pos + 20..pos + 24].copy_from_slice(&((size >> 32) as u32).to_le_bytes());
+        }
+        bars.push(BarDef { index: 4, size: BAR4_SIZE, kind: BarKind::Mem64 { prefetchable: true } });
 
         Self {
             bdf,
             config_space: cfg,
             bars,
+            shm,
             msix,
             irq_sink,
             interrupt,
             mem,
             backend,
-            lifecycle: Mutex::new(()),
-            common: Mutex::new(CommonCfgState {
+            lifecycle: Arc::default(),
+            common: Arc::new(Mutex::new(CommonCfgState {
                 device_feature_select: 0,
                 driver_feature_select: 0,
                 driver_features: 0,
@@ -330,13 +470,23 @@ impl VirtioPciDevice {
                 queue_select: 0,
                 queues,
                 activated: false,
-            }),
+            })),
+            resetting: Aside::default(),
         }
     }
 
     fn common_read(&self, offset: u64, size: usize) -> u64 {
         let st = self.common.lock().unwrap();
         let q_idx = usize::from(st.queue_select);
+        // A GPU worker may disconnect after activation. Expose that failure
+        // when the guest reads status in response to its config interrupt.
+        let status = || {
+            if self.shm.is_some() && st.activated && self.backend.needs_reset() {
+                st.device_status | VIRTIO_STATUS_DEVICE_NEEDS_RESET
+            } else {
+                st.device_status
+            }
+        };
         match (offset, size) {
             (0x00, 4) => u64::from(st.device_feature_select),
             (0x04, 4) => {
@@ -355,7 +505,7 @@ impl VirtioPciDevice {
             },
             (0x10, 2) => u64::from(self.interrupt.config_msix_vector.load(Ordering::Acquire)),
             (0x12, 2) => u64::from(st.queues.len() as u16),
-            (0x14, 1) => u64::from(st.device_status),
+            (0x14, 1) => u64::from(status()),
             (0x15, 1) => u64::from(st.config_generation),
             (0x16, 2) => u64::from(st.queue_select),
             (0x18, 2) => st.queues.get(q_idx).map_or(0, |q| u64::from(q.size)),
@@ -402,7 +552,7 @@ impl VirtioPciDevice {
                     &self.interrupt.config_msix_vector.load(Ordering::Acquire).to_le_bytes(),
                 );
                 bytes[0x12..0x14].copy_from_slice(&(st.queues.len() as u16).to_le_bytes());
-                bytes[0x14] = st.device_status;
+                bytes[0x14] = status();
                 bytes[0x15] = st.config_generation;
                 bytes[0x16..0x18].copy_from_slice(&st.queue_select.to_le_bytes());
                 if let Some(q) = st.queues.get(q_idx) {
@@ -418,6 +568,24 @@ impl VirtioPciDevice {
                 crate::pci::read_le_bytes(&bytes, offset as usize, size)
             }
         }
+    }
+
+    // Called with lifecycle held. Status zero acknowledges completion of
+    // reset (VirtIO 1.2 §2.4.1). Keep the old status and queue configuration
+    // visible to concurrent readers until workers and interrupts are quiet.
+    fn reset_device(backend: &dyn VirtioDevice, interrupt: &VirtioInterrupt, common: &Mutex<CommonCfgState>) {
+        backend.reset();
+        interrupt.reset();
+        let mut st = common.lock().unwrap();
+        st.device_feature_select = 0;
+        st.driver_feature_select = 0;
+        st.driver_features = 0;
+        st.queue_select = 0;
+        st.activated = false;
+        for q in &mut st.queues {
+            q.reset();
+        }
+        st.device_status = 0;
     }
 
     fn common_write(&self, offset: u64, size: usize, value: u64) {
@@ -453,15 +621,6 @@ impl VirtioPciDevice {
                 (0x14, 1) => {
                     let new_status = value as u8;
                     if new_status == 0 {
-                        st.device_feature_select = 0;
-                        st.driver_feature_select = 0;
-                        st.driver_features = 0;
-                        st.device_status = 0;
-                        st.queue_select = 0;
-                        st.activated = false;
-                        for q in &mut st.queues {
-                            q.reset();
-                        }
                         do_reset = true;
                     } else {
                         let mut latched = new_status;
@@ -568,8 +727,7 @@ impl VirtioPciDevice {
         // Perform reset/activate outside `common` (but serialized by `lifecycle`) so
         // concurrent config reads cannot block and concurrent activate/reset cannot race.
         if do_reset {
-            self.backend.reset();
-            self.interrupt.reset();
+            Self::reset_device(self.backend.as_ref(), &self.interrupt, &self.common);
         }
         if let Some(ctx) = activate_ctx {
             self.backend.activate(ctx);
@@ -607,6 +765,38 @@ impl PciDevice for VirtioPciDevice {
 
     fn bar_defs(&self) -> &[BarDef] {
         &self.bars
+    }
+
+    fn on_bar_mapped(&self, bar: u8, ipa: u64) {
+        let Some(shm) = self.shm.as_ref().filter(|_| bar == 2) else { return };
+        let slot = shm.slot.as_ref().unwrap();
+        let mut state = slot.state.lock().unwrap();
+        if state.revoked || state.mapped == Some((ipa, shm.len())) {
+            return;
+        }
+        if let Err(err) = slot.unmap(&mut state) {
+            eprintln!("guesthouse-vmm: VirtIO BAR 2 relocation failed: {err}");
+            return;
+        }
+        // SAFETY: VirtioShmRegion::new guarantees the mapping and concurrent
+        // access contract. The transport and each KVM slot retain an owner.
+        let result =
+            unsafe { slot.stage2.map_shared_slice(shm.ptr(), ipa, shm.len(), true, Arc::clone(shm.owner())) };
+        match result {
+            Ok(()) => state.mapped = Some((ipa, shm.len())),
+            Err(err) => eprintln!("guesthouse-vmm: VirtIO BAR 2 map at {ipa:#x} failed: {err}"),
+        }
+    }
+
+    fn on_bar_unmapped(&self, bar: u8, old_ipa: u64) {
+        let Some(shm) = self.shm.as_ref().filter(|_| bar == 2) else { return };
+        let slot = shm.slot.as_ref().unwrap();
+        let mut state = slot.state.lock().unwrap();
+        if state.mapped == Some((old_ipa, shm.len()))
+            && let Err(err) = slot.unmap(&mut state)
+        {
+            eprintln!("guesthouse-vmm: VirtIO BAR 2 unmap at {old_ipa:#x} failed: {err}");
+        }
     }
 
     fn bar_read(&self, bar: u8, offset: u64, size: usize) -> u64 {
@@ -674,22 +864,35 @@ impl PciDevice for VirtioPciDevice {
     }
 
     fn reset(&self) {
-        let _lifecycle = self.lifecycle.lock().unwrap();
-        {
-            let mut st = self.common.lock().unwrap();
-            st.device_feature_select = 0;
-            st.driver_feature_select = 0;
-            st.driver_features = 0;
-            st.device_status = 0;
-            st.queue_select = 0;
-            st.activated = false;
-            for q in &mut st.queues {
-                q.reset();
-            }
+        let (backend, interrupt) = (Arc::clone(&self.backend), Arc::clone(&self.interrupt));
+        let (lifecycle, common) = (Arc::clone(&self.lifecycle), Arc::clone(&self.common));
+        self.resetting.run("virtio-reset", RESET_PATIENCE, move || {
+            let _lifecycle = lifecycle.lock().unwrap();
+            Self::reset_device(backend.as_ref(), &interrupt, &common);
+            interrupt.msix.reset();
+        });
+    }
+
+    /// Backends join their threads in `reset`, and one of them may wait for a disk of the host's that doesn't
+    /// answer. One whose worker process didn't confirm it asks for another reset, and that process may still
+    /// have guest memory in use.
+    fn wait_quiet(&self, timeout: Duration) -> Result<(), String> {
+        if !self.resetting.wait(timeout) {
+            return Err(format!("{} has not ended", self.backend.waits_for()));
         }
-        self.backend.reset();
-        self.interrupt.reset();
-        self.msix.reset();
+        if self.backend.needs_reset() { Err("its worker did not confirm the reset".into()) } else { Ok(()) }
+    }
+}
+
+impl Drop for VirtioPciDevice {
+    fn drop(&mut self) {
+        if let Some(shm) = self.shm.take()
+            && let Some(slot) = &shm.slot
+            && slot.unmap(&mut slot.state.lock().unwrap_or_else(|e| e.into_inner())).is_err()
+        {
+            // A borrowing mapper can outlive the device even after a failed final unmap.
+            std::mem::forget(shm.owner);
+        }
     }
 }
 
@@ -717,247 +920,4 @@ fn write_virtio_cap(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::gic::{FakeIrqSink, IrqEvent};
-    use crate::layout::{GICM_DOORBELL_IPA, HOST_PAGE_SIZE, MSI_INTID_BASE, RAM_BASE};
-    use crate::pci::bus::{PCI_COMMAND_MEMORY, PciBus};
-    use crate::pci::ecam::PciEcamDevice;
-    use crate::virtio::VIRTIO_COMMON_FEATURES;
-
-    struct EchoVirtioBackend {
-        interrupt: Mutex<Option<Arc<VirtioInterrupt>>>,
-        resets: AtomicU16,
-        in_transition: std::sync::atomic::AtomicUsize,
-        max_concurrent: std::sync::atomic::AtomicUsize,
-        active: AtomicBool,
-        double_activates: std::sync::atomic::AtomicUsize,
-        fail_next: AtomicBool,
-        failed: AtomicBool,
-    }
-
-    impl EchoVirtioBackend {
-        fn new() -> Self {
-            Self {
-                interrupt: Mutex::new(None),
-                resets: AtomicU16::new(0),
-                in_transition: std::sync::atomic::AtomicUsize::new(0),
-                max_concurrent: std::sync::atomic::AtomicUsize::new(0),
-                active: AtomicBool::new(false),
-                double_activates: std::sync::atomic::AtomicUsize::new(0),
-                fail_next: AtomicBool::new(false),
-                failed: AtomicBool::new(false),
-            }
-        }
-    }
-
-    impl VirtioDevice for EchoVirtioBackend {
-        fn device_id(&self) -> u16 {
-            4
-        }
-        fn pci_class(&self) -> u32 {
-            0x00_ff_00
-        }
-        fn device_features(&self) -> u64 {
-            VIRTIO_COMMON_FEATURES
-        }
-        fn num_queues(&self) -> u16 {
-            1
-        }
-        fn queue_max_size(&self, _q: u16) -> u16 {
-            16
-        }
-        fn read_config(&self, _offset: u64, data: &mut [u8]) {
-            data.fill(0);
-        }
-        fn activate(&self, ctx: VirtioActivateContext) {
-            let cur = self.in_transition.fetch_add(1, Ordering::AcqRel) + 1;
-            self.max_concurrent.fetch_max(cur, Ordering::AcqRel);
-            std::thread::yield_now();
-            if self.fail_next.swap(false, Ordering::AcqRel) {
-                self.failed.store(true, Ordering::Release);
-            } else {
-                if self.active.swap(true, Ordering::AcqRel) {
-                    self.double_activates.fetch_add(1, Ordering::Relaxed);
-                }
-                *self.interrupt.lock().unwrap() = Some(ctx.interrupt);
-            }
-            self.in_transition.fetch_sub(1, Ordering::AcqRel);
-        }
-        fn notify_queue(&self, q: u16) {
-            if let Some(ref irq) = *self.interrupt.lock().unwrap() {
-                irq.notify_queue(q);
-            }
-        }
-        fn reset(&self) {
-            let cur = self.in_transition.fetch_add(1, Ordering::AcqRel) + 1;
-            self.max_concurrent.fetch_max(cur, Ordering::AcqRel);
-            std::thread::yield_now();
-            *self.interrupt.lock().unwrap() = None;
-            self.active.store(false, Ordering::Release);
-            self.failed.store(false, Ordering::Release);
-            self.resets.fetch_add(1, Ordering::Relaxed);
-            self.in_transition.fetch_sub(1, Ordering::AcqRel);
-        }
-        fn needs_reset(&self) -> bool {
-            self.failed.load(Ordering::Acquire)
-        }
-    }
-
-    #[test]
-    fn virtio_pci_switches_between_legacy_intx_and_msix_and_resets_on_status_zero() {
-        let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 2 * HOST_PAGE_SIZE).unwrap());
-        let irq = Arc::new(FakeIrqSink::new());
-        let backend = Arc::new(EchoVirtioBackend::new());
-        let bdf = PciBdf::new(0, 2, 0); // swizzled INTA# -> INTID_PCIE_INTA + 2 = 38
-        let dev = Arc::new(VirtioPciDevice::new(bdf, backend.clone(), mem, irq.clone()));
-
-        let bus = Arc::new(PciBus::new());
-        bus.add_device(dev).unwrap();
-        let ecam = bus.ecam_device();
-        let mmio32 = bus.mmio32_device();
-        let mmio64 = bus.mmio64_device();
-
-        ecam.write(PciEcamDevice::encode_offset(bdf, 0x04), 2, u64::from(PCI_COMMAND_MEMORY));
-        let bar0_rel = bus.mapped_bar_ipa(bdf, 0).unwrap() - crate::layout::PCIE_MMIO32_BASE;
-        let bar4_rel = bus.mapped_bar_ipa(bdf, 4).unwrap() - crate::layout::PCIE_MMIO64_BASE;
-
-        // Walk PCI capability chain starting at 0x34: 0x40(MSIX) -> 0x50 -> 0x60 -> 0x74 -> 0x84 -> 0.
-        let cap0 = ecam.read(PciEcamDevice::encode_offset(bdf, 0x34), 1) as u16;
-        assert_eq!(cap0, CAP_MSIX_OFF);
-        let cap1 = ecam.read(PciEcamDevice::encode_offset(bdf, cap0 + 1), 1) as u16;
-        assert_eq!(cap1, CAP_COMMON_OFF);
-        let cap2 = ecam.read(PciEcamDevice::encode_offset(bdf, cap1 + 1), 1) as u16;
-        assert_eq!(cap2, CAP_NOTIFY_OFF);
-        let cap3 = ecam.read(PciEcamDevice::encode_offset(bdf, cap2 + 1), 1) as u16;
-        assert_eq!(cap3, CAP_ISR_OFF);
-        let cap4 = ecam.read(PciEcamDevice::encode_offset(bdf, cap3 + 1), 1) as u16;
-        assert_eq!(cap4, CAP_DEVICE_OFF);
-        assert_eq!(ecam.read(PciEcamDevice::encode_offset(bdf, cap4 + 1), 1), 0);
-
-        // Activate device in EDK2 legacy INTx mode (MSI-X disabled).
-        mmio64.write(bar4_rel + 0x08, 4, 1);
-        mmio64.write(bar4_rel + 0x0c, 4, 1); // VIRTIO_F_VERSION_1
-        mmio64.write(bar4_rel + 0x14, 1, 0x0f);
-
-        mmio64.write(bar4_rel + BAR4_NOTIFY_OFF, 2, 0);
-        assert_eq!(irq.take_events(), vec![IrqEvent::Spi { intid: 38, level: true }]);
-        // Reading ISR_CFG returns 1 and deasserts INTx SPI 38.
-        assert_eq!(mmio64.read(bar4_rel + BAR4_ISR_OFF, 1), 1);
-        assert_eq!(irq.take_events(), vec![IrqEvent::Spi { intid: 38, level: false }]);
-
-        // Now program MSI-X vector 1 and enable MSI-X (Linux path).
-        mmio32.write(bar0_rel + 16, 8, GICM_DOORBELL_IPA);
-        mmio32.write(bar0_rel + 24, 4, u64::from(MSI_INTID_BASE + 5));
-        mmio32.write(bar0_rel + 28, 4, 0); // unmask vector 1
-        ecam.write(PciEcamDevice::encode_offset(bdf, CAP_MSIX_OFF + 2), 2, 1 << 15);
-        mmio64.write(bar4_rel + 0x16, 2, 0); // queue_select = 0
-        mmio64.write(bar4_rel + 0x1a, 2, 1); // queue_msix_vector = 1
-        assert_eq!(mmio64.read(bar4_rel + 0x1a, 2), 1);
-
-        mmio64.write(bar4_rel + BAR4_NOTIFY_OFF, 2, 0);
-        assert_eq!(
-            irq.take_events(),
-            vec![IrqEvent::Msi { address: GICM_DOORBELL_IPA, intid: MSI_INTID_BASE + 5 }]
-        );
-
-        // STATUS = 0 resets backend and queue vector assignments cleanly.
-        mmio64.write(bar4_rel + 0x14, 1, 0);
-        assert_eq!(backend.resets.load(Ordering::Relaxed), 1);
-        assert_eq!(mmio64.read(bar4_rel + 0x1a, 2), u64::from(VIRTIO_MSI_NO_VECTOR));
-    }
-
-    #[test]
-    fn enabling_msix_deasserts_pending_legacy_intx_line() {
-        let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 2 * HOST_PAGE_SIZE).unwrap());
-        let irq = Arc::new(FakeIrqSink::new());
-        let backend = Arc::new(EchoVirtioBackend::new());
-        let bdf = PciBdf::new(0, 1, 0); // swizzled INTA# -> INTID_PCIE_INTA + 1 = 37
-        let dev = Arc::new(VirtioPciDevice::new(bdf, backend, mem, irq.clone()));
-
-        let bus = Arc::new(PciBus::new());
-        bus.add_device(dev).unwrap();
-        let ecam = bus.ecam_device();
-        let mmio64 = bus.mmio64_device();
-
-        ecam.write(PciEcamDevice::encode_offset(bdf, 0x04), 2, u64::from(PCI_COMMAND_MEMORY));
-        let bar4_rel = bus.mapped_bar_ipa(bdf, 4).unwrap() - crate::layout::PCIE_MMIO64_BASE;
-
-        mmio64.write(bar4_rel + 0x08, 4, 1);
-        mmio64.write(bar4_rel + 0x0c, 4, 1);
-        mmio64.write(bar4_rel + 0x14, 1, 0x0f);
-
-        // Raise a legacy INTx without clearing ISR_CFG.
-        mmio64.write(bar4_rel + BAR4_NOTIFY_OFF, 2, 0);
-        assert_eq!(irq.take_events(), vec![IrqEvent::Spi { intid: 37, level: true }]);
-
-        // Enabling MSI-X in PCI config space must lower the pending legacy SPI 37 line.
-        ecam.write(PciEcamDevice::encode_offset(bdf, CAP_MSIX_OFF + 2), 2, 1 << 15);
-        assert_eq!(irq.take_events(), vec![IrqEvent::Spi { intid: 37, level: false }]);
-    }
-
-    #[test]
-    fn virtio_pci_serializes_concurrent_activate_reset_and_sets_needs_reset_on_failure() {
-        let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 2 * HOST_PAGE_SIZE).unwrap());
-        let irq = Arc::new(FakeIrqSink::new());
-        let backend = Arc::new(EchoVirtioBackend::new());
-        backend.fail_next.store(true, Ordering::Release);
-        let bdf = PciBdf::new(0, 3, 0);
-        let dev = Arc::new(VirtioPciDevice::new(bdf, backend.clone(), mem, irq.clone()));
-
-        let bus = Arc::new(PciBus::new());
-        bus.add_device(dev).unwrap();
-        let ecam = bus.ecam_device();
-        let mmio64 = bus.mmio64_device();
-        ecam.write(PciEcamDevice::encode_offset(bdf, 0x04), 2, u64::from(PCI_COMMAND_MEMORY));
-        let rel = bus.mapped_bar_ipa(bdf, 4).unwrap() - crate::layout::PCIE_MMIO64_BASE;
-
-        // 1. Activation failure sets DEVICE_NEEDS_RESET, raises config IRQ, and blocks re-activate until reset.
-        mmio64.write(rel + 0x08, 4, 1);
-        mmio64.write(rel + 0x0c, 4, 1);
-        mmio64.write(rel + 0x14, 1, 0x0f);
-        assert_ne!(mmio64.read(rel + 0x14, 1) as u8 & VIRTIO_STATUS_DEVICE_NEEDS_RESET, 0);
-        assert!(!irq.take_events().is_empty());
-        assert!(!backend.active.load(Ordering::Acquire));
-        mmio64.write(rel + 0x14, 1, 0x0f);
-        assert!(!backend.active.load(Ordering::Acquire));
-
-        // Reset clears DEVICE_NEEDS_RESET.
-        mmio64.write(rel + 0x14, 1, 0);
-        assert_eq!(mmio64.read(rel + 0x14, 1), 0);
-
-        // 2. Hammer concurrent activate / guest reset / bus reset / queue config across 4 threads.
-        let threads: Vec<_> = (0..4)
-            .map(|tid| {
-                let mmio = Arc::clone(&mmio64);
-                let b = Arc::clone(&bus);
-                std::thread::spawn(move || {
-                    for i in 0..400u32 {
-                        match (tid + i as usize) % 4 {
-                            0 => {
-                                mmio.write(rel + 0x08, 4, 1);
-                                mmio.write(rel + 0x0c, 4, 1);
-                                mmio.write(rel + 0x14, 1, 0x0f);
-                            }
-                            1 => mmio.write(rel + 0x14, 1, 0),
-                            2 => {
-                                mmio.write(rel + 0x16, 2, 0);
-                                mmio.write(rel + 0x18, 2, 16);
-                                mmio.write(rel + 0x1c, 2, 1);
-                            }
-                            _ => b.reset_all(),
-                        }
-                    }
-                })
-            })
-            .collect();
-        for t in threads {
-            t.join().unwrap();
-        }
-        bus.reset_all();
-        assert_eq!(backend.max_concurrent.load(Ordering::Acquire), 1);
-        assert_eq!(backend.double_activates.load(Ordering::Acquire), 0);
-        assert!(!backend.active.load(Ordering::Acquire));
-        assert_eq!(mmio64.read(rel + 0x14, 1), 0);
-    }
-}
+mod tests;

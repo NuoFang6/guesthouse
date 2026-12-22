@@ -3,9 +3,6 @@
 //! (`INQUIRY`, `READ_CAPACITY(10)`, multi-TRB `READ(10)`, live eject/swap), and USB HID
 //! Keyboard + Tablet parked Interrupt IN completion.
 
-use std::io::Write;
-use std::sync::Arc;
-
 use super::regs::*;
 use super::trb::Trb;
 use super::{XhciConfig, XhciPci};
@@ -14,6 +11,11 @@ use crate::layout::RAM_BASE;
 use crate::mem::GuestMemory;
 use crate::pci::bus::{PciBdf, PciDevice};
 use crate::traits::VmmInputEvent;
+use std::io::Write;
+use std::sync::Arc;
+
+#[cfg(target_os = "linux")]
+mod usb_devices;
 
 pub(super) const CMD_RING: u64 = RAM_BASE + 0x10000;
 pub(super) const DCBAA: u64 = RAM_BASE + 0x11000;
@@ -37,6 +39,14 @@ pub(super) struct Harness {
 
 impl Harness {
     fn new(iso_bytes: Option<&[u8]>) -> (Self, Option<tempfile::NamedTempFile>) {
+        Self::made(iso_bytes, false)
+    }
+
+    fn with_mouse() -> Self {
+        Self::made(None, true).0
+    }
+
+    fn made(iso_bytes: Option<&[u8]>, relative_mouse: bool) -> (Self, Option<tempfile::NamedTempFile>) {
         let mem = Arc::new(GuestMemory::new(0x100000).unwrap());
         let irq = Arc::new(FakeIrqSink::new());
         let tmp = iso_bytes.map(|bytes| {
@@ -51,6 +61,7 @@ impl Harness {
             cdrom: tmp.as_ref().map(|f| f.path().to_path_buf()),
             answer_disc: None,
             usb_stick: None,
+            relative_mouse,
         };
         let xhci = XhciPci::new(cfg, Arc::clone(&mem), irq.clone()).unwrap();
 
@@ -79,12 +90,26 @@ impl Harness {
     }
 
     pub(super) fn next_evt(&mut self) -> Option<Trb> {
+        // Synchronize guest RAM reads with the asynchronous event producer.
+        let _st = self.xhci.core.state.lock().unwrap();
         let t = Trb::read(&self.mem, EVT_RING + self.evt_off)?;
         if !t.cycle() {
             return None;
         }
         self.evt_off += 16;
         Some(t)
+    }
+
+    fn wait_evt(&mut self) -> Trb {
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(evt) = self.next_evt() {
+                return evt;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for an xHCI completion");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     pub(super) fn drain_evts(&mut self) -> Vec<Trb> {
@@ -180,7 +205,7 @@ impl Harness {
         });
         self.drain_evts();
         self.xhci.bar_write(0, DBOFF + u64::from(slot_id) * 4, 4, 1);
-        let ev = self.next_evt().expect("ep0 status evt");
+        let ev = self.wait_evt();
         assert_eq!((ev.status >> 24) & 0xff, CC_SUCCESS);
         let mut out = vec![0u8; len as usize];
         self.mem.read_bytes(DATA_BUF, &mut out).unwrap();
@@ -298,6 +323,51 @@ fn hid_keyboard_and_tablet_park_and_complete_on_input() {
     assert_eq!(u16::from_le_bytes([rep[1], rep[2]]), 1234);
     assert_eq!(u16::from_le_bytes([rep[3], rep[4]]), 5678);
     assert_eq!(rep[5], 0);
+}
+
+#[test]
+fn a_relative_mouse_is_a_port_of_its_own_and_has_the_buttons_once_it_moves_or_is_chosen() {
+    use VmmInputEvent::{Abs, Button, Rel, Wheel};
+    let ports = |h: &Harness| (h.xhci.bar_read(0, CAP_HCSPARAMS1, 4) >> 24) as usize;
+    let plain = Harness::new(None).0;
+    assert_eq!(ports(&plain), port_count(false, MORE_USB2_PORTS));
+    assert!(!plain.xhci.has_relative_mouse());
+    let mut h = Harness::with_mouse();
+    assert_eq!(ports(&h), port_count(true, MORE_USB2_PORTS));
+    assert_eq!(h.xhci.bar_read(0, XECP_OFFSET + 0x20, 4), 0x0200_0002);
+    // Before the guest has set it up, what is meant for it goes to nobody.
+    assert!(!h.xhci.inject_input(&[Rel { axis: 0, value: 3 }]));
+
+    let slot_id = h.setup_slot(PORT_HID_MOUSE as u8);
+    h.configure_eps(slot_id, 1 << 3, true, false);
+    let _ = h.send_ep0_in(slot_id, [0x00, 0x09, 0x01, 0, 0, 0, 0, 0], 0);
+    let mut next = 0;
+    let mut report = |h: &mut Harness| {
+        let td = Trb { param: DATA_BUF, status: 4, control: (TRB_NORMAL << 10) | (1 << 5) | 1 };
+        td.write(&h.mem, EP1_IN_RING + next * 16);
+        next += 1;
+        h.xhci.bar_write(0, DBOFF + u64::from(slot_id) * 4, 4, 3);
+        let event = h.next_evt()?;
+        assert_eq!((event.status >> 24) & 0xff, CC_SUCCESS);
+        let mut bytes = [0u8; 4];
+        h.mem.read_bytes(DATA_BUF, &mut bytes).unwrap();
+        Some(bytes)
+    };
+    assert!(h.xhci.inject_input(&[Rel { axis: 0, value: 200 }, Rel { axis: 1, value: -2 }]));
+    assert_eq!(report(&mut h), Some([0, 127, 254, 0]));
+    assert_eq!(report(&mut h), Some([0, 73, 0, 0]));
+    assert!(h.xhci.inject_input(&[Button { code: 2, down: true }, Wheel { axis: 0, value: 1 }]));
+    assert_eq!(report(&mut h), Some([2, 0, 0, 1]));
+    // Back to the tablet with the button held: it is let go here, and the tablet has the next one.
+    h.xhci.select_pointer(false);
+    assert_eq!(report(&mut h), Some([0; 4]));
+    assert!(!h.xhci.inject_input(&[Button { code: 0, down: true }, Abs { axis: 0, value: 1 }]));
+    h.xhci.select_pointer(true);
+    assert!(h.xhci.inject_input(&[Button { code: 0, down: true }]));
+    assert_eq!(report(&mut h), Some([1, 0, 0, 0]));
+    h.xhci.release_all_input();
+    assert_eq!(report(&mut h), Some([0; 4]));
+    assert_eq!(report(&mut h), None);
 }
 
 #[test]
@@ -472,6 +542,7 @@ fn uvc_camera_hotplugs_negotiates_probe_and_streams_yuy2_bulk_frame() {
                 cdrom: None,
                 answer_disc: None,
                 usb_stick: None,
+                relative_mouse: false,
             },
             Arc::clone(&mem),
             irq.clone(),
@@ -568,87 +639,114 @@ fn uvc_camera_hotplugs_negotiates_probe_and_streams_yuy2_bulk_frame() {
     srv.shutdown();
 }
 
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 #[test]
-fn passthrough_usb_attaches_proxies_control_and_bulk_and_detaches() {
-    use kosm_bus_host::{
-        UsbControlReply, UsbDeviceSpeed, UsbHelperClient, UsbHelperConfig, UsbHelperServer, UsbHostBackend,
-        UsbTransferReply,
-    };
-    use std::sync::Mutex;
-
-    struct MockUsb(Mutex<Vec<u32>>);
-    impl UsbHostBackend for MockUsb {
-        fn open(&self, _id: &str, vid: u16, pid: u16) -> Result<(u32, UsbDeviceSpeed), String> {
-            assert_eq!((vid, pid), (0x0781, 0x5581));
-            Ok((42, UsbDeviceSpeed::Super))
-        }
-        fn close(&self, handle: u32) {
-            self.0.lock().unwrap().push(handle);
-        }
-        fn reset(&self, _handle: u32) -> Result<(), String> {
-            Ok(())
-        }
-        fn control(&self, handle: u32, setup: [u8; 8], _data_out: &[u8]) -> Result<UsbControlReply, String> {
-            assert_eq!(handle, 42);
-            if setup[1] == 0x06 {
-                Ok(UsbControlReply::DataIn(vec![
-                    18, 0x01, 0x00, 0x03, 0, 0, 0, 9, 0x81, 0x07, 0x81, 0x55, 0, 1, 0, 0, 0, 1,
-                ]))
-            } else {
-                Ok(UsbControlReply::Ack)
-            }
-        }
-        fn transfer(
-            &self,
-            handle: u32,
-            ep_addr: u8,
-            _data_out: &[u8],
-            _max_in_len: usize,
-        ) -> Result<UsbTransferReply, String> {
-            assert_eq!(handle, 42);
-            if ep_addr == 0x81 {
-                Ok(UsbTransferReply::Data(b"USB3".to_vec()))
-            } else {
-                Ok(UsbTransferReply::Stall)
-            }
-        }
-    }
-
-    let dir = tempfile::tempdir().unwrap();
-    let sock = dir.path().join("usb-sup.sock");
-    let backend = Arc::new(MockUsb(Mutex::new(Vec::new())));
-    let mut srv =
-        UsbHelperServer::start(UsbHelperConfig { socket_path: sock.clone(), backend: backend.clone() })
-            .unwrap();
-    let client = Arc::new(UsbHelperClient::connect(&sock).unwrap());
-
-    let (mut h, _tmp) = Harness::new(None);
-    h.drain_evts();
-    let port_id = h.xhci.attach_passthrough(&client, "usb-0781-5581-0x1", 0x0781, 0x5581).unwrap();
-    assert_eq!(port_id, PORT_PASSTHROUGH_USB3_A as u8);
-    assert_eq!(h.xhci.usb_list(), vec!["usb-0781-5581-0x1"]);
-    let psc = h.next_evt().expect("attach psc");
-    assert_eq!(((psc.param >> 24) & 0xff) as u8, port_id);
-
-    let slot_id = h.setup_slot(port_id);
-    let desc = h.send_ep0_in(slot_id, [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 18, 0x00], 18);
-    assert_eq!(&desc[8..12], &[0x81, 0x07, 0x81, 0x55]);
-
-    h.configure_eps(slot_id, 1 << 3, true, false);
-    h.mem.write_bytes(DATA_BUF, &[0u8; 4]).unwrap();
-    Trb { param: DATA_BUF, status: 4, control: (TRB_NORMAL << 10) | (1 << 5) | 1 }.write(&h.mem, EP1_IN_RING);
-    h.xhci.bar_write(0, DBOFF + u64::from(slot_id) * 4, 4, 3);
-    let ev = h.next_evt().expect("bulk in evt");
-    assert_eq!((ev.status >> 24) & 0xff, CC_SUCCESS);
-    let mut got = [0u8; 4];
-    h.mem.read_bytes(DATA_BUF, &mut got).unwrap();
-    assert_eq!(&got, b"USB3");
-
-    h.xhci.detach_passthrough("usb-0781-5581-0x1").unwrap();
+fn passthrough_is_unavailable_without_the_usb_helper() {
+    let (h, _) = Harness::new(None);
     assert!(h.xhci.usb_list().is_empty());
-    let detach_psc = h.next_evt().expect("detach psc");
-    assert_eq!(((detach_psc.param >> 24) & 0xff) as u8, port_id);
-    drop(client);
-    srv.shutdown();
-    assert_eq!(*backend.0.lock().unwrap(), vec![42]);
+    assert!(h.xhci.detach_passthrough("usb-test").is_err());
 }
+
+// Reuse a valid DMA buffer so that only the aggregate request length is tested.
+fn write_max_payload(h: &Harness, mut addr: u64, dci: usize, chain_last: bool) -> u64 {
+    let mut remaining = super::ring_exec::td_payload_limit(dci);
+    let mut kind = if dci == 1 { TRB_DATA_STAGE } else { TRB_NORMAL };
+    while remaining > 0 {
+        let len = remaining.min(65536);
+        remaining -= len;
+        let flags = if remaining > 0 || chain_last { 1 << 4 } else { 1 << 5 };
+        assert!(
+            Trb { param: DATA_BUF, status: len as u32, control: (kind << 10) | flags | 1 }
+                .write(&h.mem, addr)
+        );
+        addr += 16;
+        kind = TRB_NORMAL;
+    }
+    addr
+}
+
+#[test]
+fn chained_control_and_data_tds_reject_one_byte_over_the_wire_limit() {
+    for (dci, ring) in [(1, EP0_RING), (3, EP1_IN_RING), (4, EP2_OUT_RING)] {
+        let (mut h, _) = Harness::new(None);
+        let slot = h.setup_slot(1);
+        h.configure_eps(slot, (1 << 3) | (1 << 4), true, true);
+        let mut addr = ring;
+        if dci == 1 {
+            Trb {
+                param: u64::from_le_bytes([0, 9, 1, 0, 0, 0, 0, 0]),
+                status: 8,
+                control: (TRB_SETUP_STAGE << 10) | (1 << 6) | 1,
+            }
+            .write(&h.mem, addr);
+            addr += 16;
+        }
+        addr = write_max_payload(&h, addr, dci as usize, true);
+        Trb { param: DATA_BUF, status: 1, control: (TRB_NORMAL << 10) | (1 << 4) | 1 }.write(&h.mem, addr);
+        // This trailing TRB must never be treated as a fresh transfer.
+        Trb { param: DATA_BUF, status: 1, control: (TRB_NORMAL << 10) | (1 << 5) | 1 }
+            .write(&h.mem, addr + 16);
+        h.xhci.bar_write(0, DBOFF + 4, 4, dci);
+        let ev = h.next_evt().unwrap();
+        assert_eq!((ev.param, ev.status >> 24), (addr, CC_TRB_ERROR));
+        h.xhci.bar_write(0, DBOFF + 4, 4, dci);
+        assert!(h.next_evt().is_none());
+        assert!(!h.xhci.has_keyboard_ready());
+    }
+}
+
+#[test]
+fn unreadable_transfer_ring_reports_a_trb_error() {
+    let (mut h, _) = Harness::new(None);
+    let slot = h.setup_slot(1);
+    let invalid = !0xf_u64;
+    h.push_cmd(Trb {
+        param: invalid | 1,
+        control: (TRB_SET_TR_DEQUEUE << 10) | (1 << 16) | (u32::from(slot) << 24),
+        ..Default::default()
+    });
+    assert_eq!(h.next_evt().unwrap().status >> 24, CC_SUCCESS);
+    h.xhci.bar_write(0, DBOFF + 4, 4, 1);
+    let ev = h.next_evt().unwrap();
+    assert_eq!((ev.param, ev.status >> 24), (invalid, CC_TRB_ERROR));
+}
+
+#[test]
+fn invalid_guest_buffers_fail_in_and_out_without_partial_success() {
+    for (dci, ring, input) in
+        [(1, EP0_RING, false), (1, EP0_RING, true), (3, EP1_IN_RING, true), (4, EP2_OUT_RING, false)]
+    {
+        let (mut h, _) = Harness::new(None);
+        let slot = h.setup_slot(1);
+        h.configure_eps(slot, (1 << 3) | (1 << 4), true, true);
+        let mut addr = ring;
+        if dci == 1 {
+            let setup = if input { [0x80, 6, 0, 1, 0, 0, 8, 0] } else { [0, 9, 1, 0, 0, 0, 8, 0] };
+            Trb {
+                param: u64::from_le_bytes(setup),
+                status: 8,
+                control: (TRB_SETUP_STAGE << 10) | (1 << 6) | 1,
+            }
+            .write(&h.mem, addr);
+            addr += 16;
+        }
+        let kind = if dci == 1 { TRB_DATA_STAGE } else { TRB_NORMAL };
+        Trb { param: DATA_BUF, status: 4, control: (kind << 10) | (u32::from(input) << 16) | (1 << 4) | 1 }
+            .write(&h.mem, addr);
+        Trb { param: u64::MAX - 1, status: 4, control: (TRB_NORMAL << 10) | (1 << 5) | 1 }
+            .write(&h.mem, addr + 16);
+        if dci == 1 {
+            Trb { control: (TRB_STATUS_STAGE << 10) | (1 << 5) | 1, ..Default::default() }
+                .write(&h.mem, addr + 32);
+        }
+        h.xhci.bar_write(0, DBOFF + 4, 4, dci);
+        let ev = h.next_evt().unwrap();
+        assert_eq!((ev.param, ev.status >> 24), (addr + 16, CC_TRB_ERROR));
+        assert!(h.next_evt().is_none());
+        assert_eq!(h.mem.read_u32_le(DATA_BUF), Some(0));
+        assert!(!h.xhci.has_keyboard_ready());
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod passthrough;

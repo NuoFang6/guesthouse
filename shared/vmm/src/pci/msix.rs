@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Lock-free PCIe MSI-X capability, vector table, and Pending Bit Array (PBA)
-//! supporting up to 64 vectors delivered directly via [`IrqSink::send_msi`].
+//! supporting up to 64 vectors delivered directly via [`IrqSink::send_msi_message`].
 
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering, fence};
 
-use crate::traits::IrqSink;
+use crate::traits::{IrqSink, MsiMessage};
 
 /// PCI Capability ID for MSI-X.
 pub const PCI_CAP_ID_MSIX: u8 = 0x11;
@@ -46,6 +46,7 @@ impl MsixEntry {
 
 /// Lock-free MSI-X state shared between PCIe config/BAR handlers and device worker threads.
 pub struct MsixState {
+    devid: u32,
     num_vectors: u16,
     table_bar: u8,
     table_offset: u32,
@@ -68,6 +69,7 @@ impl MsixState {
             entries.push(MsixEntry::new());
         }
         Self {
+            devid: 0,
             num_vectors,
             table_bar: table_bar & 0x7,
             table_offset: table_offset & !0x7,
@@ -77,6 +79,21 @@ impl MsixState {
             entries: entries.into_boxed_slice(),
             pba: AtomicU64::new(0),
         }
+    }
+
+    /// Set the PCI requester ID before sharing this capability with device workers.
+    #[must_use]
+    pub fn with_devid(mut self, devid: u32) -> Self {
+        self.devid = devid;
+        self
+    }
+
+    #[inline]
+    fn deliver(&self, entry: &MsixEntry, irq_sink: &dyn IrqSink) {
+        let lo = u64::from(entry.msg_addr_lo.load(Ordering::Acquire));
+        let hi = u64::from(entry.msg_addr_hi.load(Ordering::Acquire));
+        let data = entry.msg_data.load(Ordering::Acquire);
+        let _ = irq_sink.send_msi_message(MsiMessage::new(self.devid, (hi << 32) | lo, data));
     }
 
     /// Number of configured MSI-X vectors.
@@ -118,10 +135,19 @@ impl MsixState {
         }
     }
 
+    /// Clear a latched PBA pending bit for `vector` when the underlying device
+    /// interrupt condition has been acknowledged or reset while masked.
+    #[inline]
+    pub fn clear_pending(&self, vector: u16) {
+        if usize::from(vector) < self.entries.len() {
+            self.pba.fetch_and(!(1u64 << vector), Ordering::AcqRel);
+        }
+    }
+
     /// Lock-free interrupt trigger for `vector`.
     ///
     /// Returns `false` if MSI-X is disabled (allowing VirtIO devices to fall back to INTx),
-    /// or `true` if MSI-X is enabled (either delivered immediately via [`IrqSink::send_msi`]
+    /// or `true` if MSI-X is enabled (either delivered immediately via [`IrqSink::send_msi_message`]
     /// or latched in the PBA because the function or vector is masked).
     #[inline]
     pub fn raise(&self, vector: u16, irq_sink: &dyn IrqSink) -> bool {
@@ -146,13 +172,11 @@ impl MsixState {
                 && (vctrl_after & MSIX_VEC_CTRL_MASKED) == 0
                 && (self.pba.fetch_and(!bit, Ordering::AcqRel) & bit) != 0
             {
-                let msg_data = entry.msg_data.load(Ordering::Acquire);
-                let _ = irq_sink.send_msi(msg_data);
+                self.deliver(entry, irq_sink);
             }
             return true;
         }
-        let msg_data = entry.msg_data.load(Ordering::Acquire);
-        let _ = irq_sink.send_msi(msg_data);
+        self.deliver(entry, irq_sink);
         true
     }
 
@@ -173,8 +197,7 @@ impl MsixState {
             if (entry.vector_ctrl.load(Ordering::Acquire) & MSIX_VEC_CTRL_MASKED) == 0 {
                 let bit = 1u64 << v;
                 if (self.pba.fetch_and(!bit, Ordering::AcqRel) & bit) != 0 {
-                    let msg_data = entry.msg_data.load(Ordering::Acquire);
-                    let _ = irq_sink.send_msi(msg_data);
+                    self.deliver(entry, irq_sink);
                 }
             }
         }
