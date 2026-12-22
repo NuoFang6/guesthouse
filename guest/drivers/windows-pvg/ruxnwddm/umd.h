@@ -95,6 +95,15 @@ typedef struct umd_device {
 	struct umd_frame_cap frame_cap;	// umd_framecap.c
 } UMD_DEVICE;
 
+// Where the kernel's blts of a presented surface go, as last seen
+// (umd_blt.c). NOWHERE: it presented, and the kernel driver saw no blt.
+enum umd_blt_goes {
+	UMD_BLT_UNSEEN,
+	UMD_BLT_NOWHERE,
+	UMD_BLT_CPU,
+	UMD_BLT_DEVICE,
+};
+
 // A resource: its description and, when Windows needs one, its kernel
 // allocation. CPU-visible bytes for Map live in memory of our own.
 typedef struct umd_resource {
@@ -116,6 +125,9 @@ typedef struct umd_resource {
 	UINT mip_levels, array_size, depth, samples;
 	ULONG64 surface_token;		// displayed surface (ruxnwddm_umd.h)
 	ULONG64 inner_token;		// inner surface token when display != NULL
+	enum umd_blt_goes blt_goes;	// of the surface, so it rotates with it
+	ULONG blt_count;		// blt presents of the surface
+	BOOL rotated;			// one of a chain whose identities DXGI rotates
 	BOOL opened;			// another process made it (OpenResource)
 	struct umd_view *views;
 } UMD_RESOURCE;

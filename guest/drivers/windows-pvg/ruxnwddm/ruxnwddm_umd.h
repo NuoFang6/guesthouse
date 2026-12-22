@@ -44,6 +44,17 @@ struct ruxnwddm_umd_adapter_info {
 #define RUXNWDDM_SURFACE_WIDTH(width)	(((width) + 3) & ~3u)
 #define RUXNWDDM_SURFACE_WIDTH_ONE_BYTE(width)	RUXNWDDM_SURFACE_WIDTH(((width) + 3) / 4)
 
+// The private data of a present (DXGIDDICB_PRESENT to DXGKARG_PRESENT).
+// FILL_CPU: the frame in the source's surface is finished, and if Windows
+// blts it into a surface of its own that only the CPU reads, the kernel
+// driver is to write it there (blt_present.c).
+#define RUXNWDDM_PRESENT_FILL_CPU	0x1
+
+struct ruxnwddm_present_info {
+	unsigned int magic;		// RUXNWDDM_UMD_MAGIC
+	unsigned int flags;		// RUXNWDDM_PRESENT_*
+};
+
 struct ruxnwddm_alloc_info {
 	unsigned int magic;
 	unsigned int kind;		// RUXNWDDM_ALLOC_*
@@ -52,7 +63,10 @@ struct ruxnwddm_alloc_info {
 	unsigned int width, height, pitch;
 	unsigned int api_format;	// original DXGI_FORMAT when converted to BGRA8 for display; 0 = same as format
 	unsigned long long size;	// bytes
-	unsigned long long surface_token;	// with RUXNWDDM_ALLOC_SURFACE
+	// With RUXNWDDM_ALLOC_SURFACE, the surface. In a standard allocation
+	// with RUXNWDDM_ALLOC_CPU_READ, a random number by which the kernel
+	// driver finds the allocation itself when it is handed an opening of it.
+	unsigned long long surface_token;
 };
 
 #endif

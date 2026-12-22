@@ -122,7 +122,8 @@ BOOL umd_async_order_present(UMD_DEVICE *dev);
 BOOL umd_async_blt(UMD_DEVICE *dev);
 BOOL umd_async_wait_idle(UMD_DEVICE *dev);
 // umd_blt.c
-void umd_blt_copy(UMD_DEVICE *dev, UMD_RESOURCE *src);
+BOOL umd_blt_prepare(UMD_DEVICE *dev, UMD_RESOURCE *src, BOOL *fill_cpu);
+void umd_blt_presented(UMD_DEVICE *dev, UMD_RESOURCE *src);
 void umd_blt_overlay(UMD_DEVICE *dev, UMD_RESOURCE *src, UINT sub);
 void umd_blt_window(UMD_DEVICE *dev, UMD_RESOURCE *src);
 void umd_blt_convert_primary(UMD_DEVICE *dev, UMD_RESOURCE *src);

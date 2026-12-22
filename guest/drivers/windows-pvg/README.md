@@ -57,8 +57,24 @@ run prints `d3d11tri: counter PASS` and exits with code 0.
 
 ## Legacy Direct3D 11 windows
 
-Some Blt swap chains draw a frame but present to a CPU-readable destination
-with no shareable surface. To try GPU presentation for one such game, set
+Some programs present by a blt whose destination is a surface Windows makes
+itself and reads with the CPU (Unigine Heaven 4.0 in a window). There is no
+shared surface to draw into, so the user-mode driver waits until the frame is
+finished and the kernel driver writes it into that surface during the
+present. Windows then draws it into the window, with or without the focus and
+clipped by the windows above it. A frame of another size than the window is
+stretched to the nearest pixel. Eight and ten bits a channel are supported on
+either side, FP16 is not. The kernel names the destination only during a
+present, so the first present of each buffer is made this way whatever its
+destination turns out to be, and a window that draws only once has its
+picture. `bltwin.exe` checks that for one or more windows. Set `RUXNUMD_BLT_CPU=0` in a program's environment to turn this
+off for it. The registry values `BltCpuFilled` (size of the first such
+surface) and `BltCpuUnfilled` (an error among the first ones) under the
+driver's `Parameters` key tell whether it was used. Flips, and blts into a
+surface on the device, do not take this path.
+
+Two older experiments go other ways to such a window and replace the default
+when set. To try GPU presentation for one such game, set
 `RUXNUMD_GPU_WINDOW=1` in the game's environment before launching it.
 The driver attaches a DirectComposition visual to the foreground window
 of that process. The game draws directly into two alternating BGRA buffers
