@@ -17,6 +17,7 @@ mod driver_certificate;
 mod host_rules;
 mod install_disc;
 mod nv_files;
+mod nv_profiles;
 mod nv_store;
 mod pair_answer;
 mod plugin_firewall;
