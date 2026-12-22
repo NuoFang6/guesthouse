@@ -67,6 +67,8 @@ jobs:
         run: sh tests/kosm/check-cursor.sh
       - name: The graphics drivers' copies of the Kosmodrom protocol
         run: sh tests/kosm/check-protocol.sh
+      - name: The Linux video driver's streams, with no VM and no decoder
+        run: make -C guest/drivers/linux-pvg/vdec check
       - name: The drive setup's manifest and its undo, on a made-up system
         run: sh tests/windows/drive-manifest.sh && bash tests/windows/drive-manifest.sh
       - name: Release notes, on a made-up repo

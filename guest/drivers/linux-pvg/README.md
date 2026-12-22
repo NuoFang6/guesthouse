@@ -14,6 +14,7 @@ This is the Linux guest's driver for the Mac host's graphics device, and the pac
 | `driver/` | The kernel module `pvg`: the PCI device, a display through KMS, its surfaces, and Kosmodrom's part in the kernel (`pvg_kosm*.c`, below) | GPL-2.0, as a Linux kernel module |
 | `uapi/pvg_drm.h` | What a program includes to reach the driver: a surface as a buffer object, and what the driver can do | MIT |
 | `driver/kosm_protocol.h`, `uapi/kosm_drm.h` | Kosmodrom's records and its calls for programs. Both are copies of Mesa's `src/kosmickrisp/bridge/remote/` files of the same names, byte for byte | MIT |
+| `vdec/` | The VA-API driver `kosm_drv_video.so`: hardware video for browsers and players, decoded by the Mac. `make check` tests its streams with no VM | MIT |
 | `package/` | The Ubuntu package: DKMS, our Mesa's place beside Ubuntu's, the desktops, `install.sh`, and the scripts that make it | GPL-2.0-or-later, apart from `build-mesa.sh`, `vm-mesa.sh` and `drirc/` (MIT) |
 
 Each file's SPDX line says its licence, and [LICENSE](LICENSE) says it per folder.
@@ -112,7 +113,7 @@ The app fetches the package by its manifest from `files.ruxn.com/p/guesthouse-li
 | `install.sh` | Installs the packages below with what they need from Ubuntu's archive, after checking each file against the manifest |
 | `pvg-dkms_V_all.deb` | The module's sources for DKMS, loaded at every start |
 | `pvg-mesa_V_arm64.deb` | Our Mesa in `/opt/pvg-mesa` (GL over Zink, EGL, GLX, GBM; no Vulkan driver of its own), used on the pvg device only. Ubuntu's Mesa stays and serves everything else. Also `/etc/guesthouse/graphics.conf` and the library that gives each program's Vulkan Kosmodrom's driver by it |
-| `kosm-mesa_V_arm64.deb` | Kosmodrom's Vulkan driver in `/opt/kosm-mesa`, every program's, with FEX's rule for the programs FEX runs (and Fedora's with the driver's x86-64 build for them), `cma=` on the kernel's command line (below), and the Kosmodrom window |
+| `kosm-mesa_V_arm64.deb` | Kosmodrom's Vulkan driver in `/opt/kosm-mesa`, every program's, with FEX's rule for the programs FEX runs (and Fedora's with the driver's x86-64 build for them), `cma=` on the kernel's command line (below), the Kosmodrom window, and the VA-API driver `kosm_drv_video.so` with the link `pvg_drv_video.so`, by which libva finds it for the card (in `/usr/lib/aarch64-linux-gnu/dri`, Fedora's in `/usr/lib64/dri`). It is in this package because its frames need the Vulkan driver of the same build |
 | `guesthouse-desktop_V_all.deb` | weston on the pvg device at boot, at the scale and with the keyboard layout the app gives |
 | `guesthouse-gnome_V_all.deb`, `guesthouse-plasma_V_all.deb` | Ubuntu's GNOME or KDE Plasma in weston's place, when the install asked for one |
 | `guesthouse-linux-driver-latest.json` | `{"version": V, "files": [{"name": "guesthouse-linux-driver-V-FILE", "as": FILE, "sha256": HEX}], "signature": HEX}` |
