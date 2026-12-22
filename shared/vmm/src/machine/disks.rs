@@ -2,8 +2,9 @@
 //! The machine's disks as its options name them: `--disk`, `--disk-spec`, `--disk-controller` and
 //! `--disk-cow`.
 
-#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 pub(super) mod pause;
+#[cfg(target_os = "linux")]
+pub(super) mod saves;
 
 use std::path::PathBuf;
 

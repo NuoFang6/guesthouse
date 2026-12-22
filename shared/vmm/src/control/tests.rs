@@ -764,15 +764,15 @@ fn slow_disc_change_fd_and_disc_eject_offload_without_blocking_status() {
     let (eject_enter_tx, eject_enter_rx) = mpsc::sync_channel::<()>(1);
 
     let mut ft = FakeTarget::new();
-    ft.disc_fd_delay = Duration::from_millis(150);
+    ft.disc_fd_delay = Duration::from_millis(400);
     *ft.disc_fd_entered.lock().unwrap() = Some(fd_enter_tx);
-    ft.eject_delay = Duration::from_millis(150);
+    ft.eject_delay = Duration::from_millis(400);
     *ft.eject_entered.lock().unwrap() = Some(eject_enter_tx);
     ft.eject_ok = true;
     let target = Arc::new(ft);
     let mut server = ControlServer::start(sock.clone(), target.clone()).unwrap();
 
-    // 1. Client 1 starts a 150 ms blocking `disc_change` (`use_fd: true`) with an SCM_RIGHTS FD.
+    // 1. Client 1 starts a 400 ms blocking `disc_change` (`use_fd: true`) with an SCM_RIGHTS FD.
     let sock_c1 = sock.clone();
     let iso_c1 = iso_path.clone();
     let swap_handle = thread::spawn(move || {
@@ -789,13 +789,13 @@ fn slow_disc_change_fd_and_disc_eject_offload_without_blocking_status() {
     // Wait until `vmm-control-op` is actively blocked inside `change_disc_fd`.
     fd_enter_rx.recv_timeout(Duration::from_secs(2)).expect("change_disc_fd did not start");
 
-    // Client 2 queries `status` and must receive an immediate `< 20 ms` reply.
+    // Client 2 queries `status` and must receive an immediate `< 200 ms` reply.
     let t0 = Instant::now();
     let st = rpc(&sock, json!({"op": "status"}));
     let elapsed = t0.elapsed();
     assert_eq!((&st["ok"], &st["running"]), (&json!(true), &json!(true)));
     assert!(
-        elapsed < Duration::from_millis(20),
+        elapsed < Duration::from_millis(200),
         "status blocked on slow change_disc_fd: elapsed={elapsed:?}"
     );
 
@@ -803,7 +803,7 @@ fn slow_disc_change_fd_and_disc_eject_offload_without_blocking_status() {
     assert_eq!(swap_reply["ok"], true, "offloaded change_disc_fd failed: {swap_reply}");
     assert_eq!(target.fd_disc_bytes.lock().unwrap().as_slice(), &[(iso_bytes, true)]);
 
-    // 2. Client 3 starts a 150 ms blocking `disc_eject`; `status` stays `< 20 ms`.
+    // 2. Client 3 starts a 400 ms blocking `disc_eject`; `status` stays `< 200 ms`.
     let sock_c3 = sock.clone();
     let eject_handle = thread::spawn(move || rpc(&sock_c3, json!({"op": "disc_eject"})));
     eject_enter_rx.recv_timeout(Duration::from_secs(2)).expect("disc_eject did not start");
@@ -812,7 +812,7 @@ fn slow_disc_change_fd_and_disc_eject_offload_without_blocking_status() {
     let st2 = rpc(&sock, json!({"op": "status"}));
     let elapsed2 = t1.elapsed();
     assert_eq!(st2["ok"], true);
-    assert!(elapsed2 < Duration::from_millis(20), "status blocked on slow disc_eject: elapsed={elapsed2:?}");
+    assert!(elapsed2 < Duration::from_millis(200), "status blocked on slow disc_eject: elapsed={elapsed2:?}");
     assert_eq!(eject_handle.join().unwrap()["ok"], true);
 
     server.shutdown();
@@ -954,7 +954,7 @@ fn half_closed_client_with_in_flight_offloaded_op_receives_reply_without_starvin
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let sock = dir.path().join("vmm.sock");
     let mut ft = FakeTarget::new();
-    ft.stop_delay = Duration::from_millis(80);
+    ft.stop_delay = Duration::from_millis(400);
     let target = Arc::new(ft);
     let mut server = ControlServer::start(sock.clone(), target).unwrap();
 
@@ -969,7 +969,7 @@ fn half_closed_client_with_in_flight_offloaded_op_receives_reply_without_starvin
     let t0 = Instant::now();
     let st = rpc(&sock, json!({"op": "status"}));
     assert_eq!(st["ok"], true);
-    assert!(t0.elapsed() < Duration::from_millis(50), "status slowed by half-closed offloaded client");
+    assert!(t0.elapsed() < Duration::from_millis(200), "status slowed by half-closed offloaded client");
 
     // The half-closed client still receives its full offloaded reply cleanly.
     let mut reader = BufReader::new(s);

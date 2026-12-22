@@ -34,7 +34,7 @@ With the person's whole account, as any program of theirs:
 
 In a sandbox each enters by itself, once it has opened what it needs:
 
-- `guesthouse-vmm`, the native Apple Silicon hypervisor VMM in `shared/vmm/`, with the `com.apple.security.hypervisor` entitlement. It provides the `pvg-fwd` device (`kosm-only=on`) over shared memory, hands the graphics process the guest's memory and Kosmodrom's doorbell over a socket, and enters a Seatbelt sandbox.
+- `guesthouse-vmm`, the native hypervisor VMM in `shared/vmm/`, with the `com.apple.security.hypervisor` entitlement on macOS. It provides the `pvg-fwd` device (`kosm-only=on`) over shared memory, hands the graphics process the guest's memory and Kosmodrom's doorbell over a socket, and enters a Seatbelt sandbox.
 - `guesthouse-kosm-helper`, the split helper process in `mac/kosm-bus-host/` that runs sandboxed networking, audio, and VirtIO-FS supervision outside `guesthouse-vmm` with zero entitlements.
 - `guesthouse-fsd`, the VirtIO-FS file service in `mac/fsd/` for Linux shared folders. It enters a Seatbelt sandbox restricted to the selected folder before handling guest requests.
 - The keeper, `guesthouse-pvg-host --keep` (`guesthouse-pvg-keep` in a list of processes), a child of the graphics process that holds `guesthouse-vmm`'s connection and the guest's memory, so that another graphics process can take over when one ends. It can open nothing, reach no network or service and start no program; it may only remove its own socket.

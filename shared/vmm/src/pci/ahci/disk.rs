@@ -161,6 +161,12 @@ impl AtaDisk {
         (self.counts.read.load(Ordering::Relaxed), self.counts.written.load(Ordering::Relaxed))
     }
 
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn count(&self, read: u64, written: u64) {
+        self.counts.read.fetch_add(read, Ordering::Relaxed);
+        self.counts.written.fetch_add(written, Ordering::Relaxed);
+    }
+
     fn job(&self, work: DiskWork, pio_in: bool) -> Started {
         let (backend, counts) = (Arc::clone(&self.backend), Arc::clone(&self.counts));
         Started::Later(DiskJob { backend, counts, work, pio_in })

@@ -7,7 +7,6 @@ pub(crate) mod held_disk;
 #[cfg(target_os = "linux")]
 mod host_drive;
 #[cfg(target_os = "linux")]
-#[expect(dead_code, reason = "the machine on Linux, which isn't here yet, uses it")]
 pub mod last_saves;
 #[cfg(target_os = "linux")]
 mod lock;

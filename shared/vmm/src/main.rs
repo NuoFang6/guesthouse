@@ -79,14 +79,20 @@ fn main() -> ExitCode {
             }
         },
         CliParseOutcome::Run(cfg) => {
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            #[cfg(any(
+                all(target_os = "macos", target_arch = "aarch64"),
+                all(target_os = "linux", target_arch = "x86_64"),
+                all(target_os = "linux", target_arch = "aarch64")
+            ))]
             {
                 exit_code_for_outcome(guesthouse_vmm::Machine::run(*cfg))
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
             {
                 let _ = cfg;
-                exit_code_for_outcome(Err("this build can't run a machine on Linux yet".into()))
+                exit_code_for_outcome(Err(
+                    "Linux KVM machine execution is only supported on x86_64 and aarch64".into(),
+                ))
             }
             #[cfg(not(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "linux")))]
             {

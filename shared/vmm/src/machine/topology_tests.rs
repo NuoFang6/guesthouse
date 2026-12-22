@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod gpu_workers;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod hyperv;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod q35;
+
 use super::*;
 
 #[cfg(target_os = "macos")]
@@ -682,7 +689,10 @@ fn require_sandbox_cli_flag_virtio_net_helper_eligibility_and_deferred_refusal()
     .expect_err("deferred config with --require-sandbox 1 must fail");
     assert!(err.contains("in-process network NAT"), "unexpected error: {err}");
 
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
     {
         let run_err = Machine::run(deferred_cfg).expect_err("Machine::run must fail closed");
         assert!(run_err.contains("in-process network NAT"), "unexpected Machine::run error: {run_err}");

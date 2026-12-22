@@ -156,6 +156,13 @@ impl AhciPci {
         *self.shared.read_hook.lock().unwrap_or_else(|e| e.into_inner()) = hook;
     }
 
+    /// Counts bytes of the disk as moved that no guest has.
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn count_disk_bytes(&self, read: u64, written: u64) {
+        let st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.ports[0].disk.as_ref().expect("a disk").count(read, written);
+    }
+
     #[cfg(test)]
     pub(super) fn port_in_flight_mask(&self, port: usize) -> u32 {
         let st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
