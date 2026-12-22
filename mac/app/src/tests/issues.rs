@@ -168,30 +168,42 @@ fn quitting_waits_for_each_close_reply_and_leaves_paused_and_kept_guests_alone()
     };
     use std::sync::atomic::Ordering;
     let tmp = tempfile::tempdir().unwrap();
-    for (id, action) in
-        [("a", OnClose::Pause), ("b", OnClose::Shutdown), ("c", OnClose::Keep), ("d", OnClose::Shutdown)]
-    {
+    for (id, action) in [
+        ("a", OnClose::Pause),
+        ("b", OnClose::Shutdown),
+        ("c", OnClose::Keep),
+        ("d", OnClose::Shutdown),
+        ("e", OnClose::Shutdown),
+        ("f", OnClose::Shutdown),
+    ] {
         write_test_machine(tmp.path(), id, id, "windows");
         store::set_on_close(&tmp.path().join("Machines"), id, action).unwrap();
     }
     let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
     app.agent_connected = true;
     for entry in &mut app.machines {
-        entry.state = if entry.machine.id == "d" { "paused" } else { "running" }.into();
+        // The guest of "e" restarts just now, and "f" may be restarting for the user.
+        entry.state = match entry.machine.id.as_str() {
+            "d" => "paused",
+            "e" => "starting",
+            "f" => "stopping",
+            _ => "running",
+        }
+        .into();
     }
     for _ in 0..2 {
         assert!(app.handle_message(AppMsg::Ui(UiAction::CloseWindow)).0);
     }
     let ops: Vec<serde_json::Value> =
         app.agent.sent.lock().unwrap().iter().map(|line| serde_json::from_str(line).unwrap()).collect();
-    assert_eq!(ops.len(), 2);
+    assert_eq!(ops.len(), 4);
     for (index, op) in ops.iter().enumerate() {
         assert_eq!(op["op"], "close");
-        assert!(matches!(op["machine"].as_str(), Some("a" | "b")));
+        assert!(matches!(op["machine"].as_str(), Some("a" | "b" | "e" | "f")));
         let reply = AgentPacket::Reply(Arc::new(Response::ok(op["id"].as_u64().unwrap())));
         let (keep, _) = app.handle_message(AppMsg::Agent(AgentEvent::Packet(Box::new(reply))));
-        assert_eq!(keep, index == 0);
-        assert_eq!(app.closing.load(Ordering::Relaxed), index == 1);
+        assert_eq!(keep, index < 3);
+        assert_eq!(app.closing.load(Ordering::Relaxed), index == 3);
     }
 }
 

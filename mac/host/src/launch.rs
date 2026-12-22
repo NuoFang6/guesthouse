@@ -242,6 +242,8 @@ pub struct Launch {
     pub manual_linux: bool,
     /// An installer disc to boot from, while a machine is being installed.
     pub installer: Option<PathBuf>,
+    /// Boot the disk before the installer's disc: a Linux restarts, which may have been installed.
+    pub disk_first: bool,
     /// The user's removable CD. Never a setup disc and never first in the boot order.
     pub disc: Option<PathBuf>,
     /// The answers the installer reads, on a disc of their own.

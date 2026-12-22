@@ -814,6 +814,7 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         disc: settings.disc.as_deref().map(|path| resolve(folder, path)),
         manual_linux: settings.kind == crate::launch::LINUX && settings.manual_linux,
         installer: settings.installer.as_deref().map(|path| resolve(folder, path)),
+        disk_first: false,
         answer_disc: settings.answer_disc.as_deref().map(|path| resolve(folder, path)),
         installer_boot: installer_boot(folder, settings),
         modes,

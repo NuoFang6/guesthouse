@@ -260,6 +260,8 @@ pub fn next(status: &Status, event: &Event) -> Result<Status, Refused> {
         },
         Event::StartRefused { reason } => match status {
             Starting => Ok(Failed { reason: reason.clone(), stage: Stage::Start, log: None }),
+            // Forced off before there was a QEMU, and now there will be none.
+            ShuttingDown { .. } => Ok(Stopped),
             _ => unchanged(),
         },
         Event::Ready => match status {
@@ -497,6 +499,8 @@ mod tests {
         assert_eq!(next(&failed("x"), &exited(true, "")), Ok(failed("x")));
         let late = Event::StartRefused { reason: "r".into() };
         assert_eq!(next(&Running, &late), Ok(Running));
+        // Forced off while it started: there is no QEMU whose end would be told.
+        assert_eq!(next(&ShuttingDown { stalled: true }, &late), Ok(Stopped));
     }
 
     #[test]
