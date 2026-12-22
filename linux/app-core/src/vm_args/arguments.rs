@@ -348,6 +348,7 @@ impl VmPlan {
                 "tpm-crb,tpmdev=tpm0",
             ]));
         }
+        arguments.extend(self.agent_controller_arguments());
         arguments.extend(self.clipboard_port_arguments());
         arguments.extend(self.second_nic());
         arguments.extend(self.qemu_sandbox_arguments());

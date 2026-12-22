@@ -90,3 +90,5 @@ memory-backend=ram0
 gpupv-render,channel=7a1e2f30-4c55-4d6e-9f10-0123456789ab,hostcaps=1,version=43
 -device
 usb-mouse,bus=xhci.0
+-device
+virtio-serial-pci,id=agent-serial,bus=pcie.0,addr=0x1d

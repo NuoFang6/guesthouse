@@ -3,6 +3,7 @@
 //! The machine's settings and the state of the PC go in, and [`VmPlan::qemu_command`] gives the words
 //! to run. The order of devices is what the guest has already seen, so it must not change.
 
+mod agent_controller;
 mod amd;
 mod android;
 mod arguments;
