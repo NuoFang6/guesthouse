@@ -30,6 +30,19 @@ const PUSH_SLOT_WORDS: usize = PUSH_SLOT_SIZE / 4;
 pub(crate) const COPY_TIMEOUT: Duration =
     if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(2) };
 
+/// How long a wait looks for a copy's end without a nap. A nap takes about 70 us however short it is
+/// asked to be, and the card copies 8 MiB in that time.
+const LOOK_WITHOUT_NAPS: Duration = Duration::from_micros(200);
+
+/// What a wait that began at `since` does between two looks.
+fn between_looks(since: Instant) {
+    if since.elapsed() < LOOK_WITHOUT_NAPS {
+        std::hint::spin_loop();
+    } else {
+        std::thread::sleep(Duration::from_micros(20));
+    }
+}
+
 /// A batch kept to run again, with the sequence its semaphore releases.
 #[derive(Debug)]
 struct Batch {
@@ -288,7 +301,7 @@ impl CopyChannel {
             if started.elapsed() > COPY_TIMEOUT {
                 return false;
             }
-            std::thread::sleep(Duration::from_micros(20));
+            between_looks(started);
         }
     }
 
@@ -363,11 +376,12 @@ impl CopyChannel {
 
     /// Polls until the copy completes or times out.
     pub fn wait(&self) -> bool {
+        let began = Instant::now();
         while !self.is_finished() {
             if self.has_timed_out(Instant::now()) {
                 return false;
             }
-            std::thread::sleep(Duration::from_micros(20));
+            between_looks(began);
         }
         true
     }
