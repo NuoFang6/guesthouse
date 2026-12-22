@@ -433,6 +433,49 @@ fn a_restart_during_a_long_snapshot_comes_back() {
     assert!(ended.iter().all(Result::is_ok));
 }
 
+/// An older version turned Throwaway off and left the mark. The guest restarts and does not come back.
+#[test]
+fn a_failed_restart_does_not_delete_a_machine_that_is_no_throwaway() {
+    let cases = ["no graphics", "graphics", "vmm", "again and again"].map(|broken| {
+        thread::spawn(move || {
+            let support = Support::new();
+            support.mark();
+            support.write(false);
+            let agent = support.agent();
+            start(&agent);
+            let fails = "#!/bin/sh\nexit 1\n";
+            let graphics = "graphics/guesthouse-pvg-host";
+            // A link to the stand-in, or a file that runs: not to be written over.
+            let replace = |name: &str| {
+                fs::remove_file(support.0.join(name)).unwrap();
+                support.script(name, fails);
+            };
+            match broken {
+                "no graphics" => fs::remove_file(support.0.join(graphics)).unwrap(),
+                "graphics" => replace(graphics),
+                "vmm" => replace("vmm/guesthouse-vmm"),
+                _ => {
+                    for _ in 0..5 {
+                        let before = support.named("machine.pid");
+                        guest_restarts(&support);
+                        wait_for("the machine to come back", || {
+                            let now = process::read_file(&support.run().join("machine.pid"));
+                            now.is_some_and(|now| now != before) && state_of(&agent) == "running"
+                        });
+                    }
+                }
+            }
+            guest_restarts(&support);
+            wait_for("the restart to fail", || state_of_all(&agent).as_deref() != Some("starting"));
+            wait_for("the restart to fail", || state_of_all(&agent).is_none_or(|state| state == "failed"));
+            thread::sleep(Duration::from_secs(1));
+            assert!(support.machine().join("disk.img").exists(), "{broken}");
+        })
+    });
+    let ended = cases.map(|case| case.join());
+    assert!(ended.iter().all(Result::is_ok));
+}
+
 /// The graphics process takes a moment, and then there is one or there is none.
 #[test]
 fn a_force_off_calls_a_start_off() {

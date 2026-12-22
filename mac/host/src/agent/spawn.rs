@@ -208,7 +208,10 @@ impl Agent {
         }
         crate::throwaway::prepare_run(machine, &mut launch, ask.again)?;
         let agent = self.clone();
-        let (id, again) = (id.to_string(), ask.again);
+        let id = id.to_string();
+        // A copy that deletes itself has run if this was to go on with that run. An older version may
+        // have left the mark in one that is no throwaway any more.
+        let may_go = ask.again && machine.throwaway;
         let machine_folder = PathBuf::from(&machine.folder);
         thread::spawn(move || {
             // The PID is published by spawn_vmm. Do not lose the lock when
@@ -240,12 +243,11 @@ impl Agent {
                     watch();
                 }
                 Err(reason) => {
-                    // A copy that deletes itself has run if this was to go on with that run.
                     crate::throwaway::cleanup_after_stop(
                         &agent.shared.config.machines,
                         &id,
                         &launch.run_dir,
-                        again,
+                        may_go,
                     );
                     agent.apply(&id, Some(run), Event::StartRefused { reason });
                 }
