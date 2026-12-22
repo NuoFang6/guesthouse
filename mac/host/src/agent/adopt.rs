@@ -50,6 +50,10 @@ impl Agent {
                 slot.run += 1;
                 slot.status = Some(status.clone().unwrap_or(Status::Unresponsive));
                 slot.pid = Some(pid.clone());
+                // An agent that is not signed may know a graphics process from requests only, and
+                // none names one when the guest restarts: it goes on with the one the machine has.
+                let host = super::guard::started_program(&run_dir);
+                slot.started.pvg_host = crate::tools::requested(self.shared.config.signed, host);
                 (slot.run, slot.ticket)
             };
             if status.is_none() {

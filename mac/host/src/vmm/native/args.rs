@@ -268,7 +268,7 @@ pub(crate) fn command_args_with_env(
         push("--answer-disc", answer_disc.display().to_string());
     }
     if launch.installer.is_some() && launch.installer_boot.is_none() {
-        push("--boot-order", "cd,hd".to_owned());
+        push("--boot-order", if launch.disk_first { "hd,cd" } else { "cd,hd" }.to_owned());
     }
     if windows
         || launch.installer.is_some()

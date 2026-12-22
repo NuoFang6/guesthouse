@@ -530,6 +530,9 @@ obj_handle_t wm_kosm_new_render_pipeline(const struct WMTRenderPipelineInfo *inf
 		arg |= KOSM_PL_ALPHA_TO_COVERAGE;
 	if (!pipeline_logic_arg(info->logic_operation_enabled, info->logic_operation, &arg, err_out))
 		return 0;
+	bool multi_draw = info->support_indirect_command_buffers && wm_kosm_multi_draw();
+	if (multi_draw)
+		arg |= KOSM_PL_MULTI_DRAW;
 	pid = wm_kosm_alloc_id(false);
 	if (!pid) {
 		set_error(err_out, "newRenderPipelineState: out of kosm ids");
@@ -562,6 +565,7 @@ obj_handle_t wm_kosm_new_render_pipeline(const struct WMTRenderPipelineInfo *inf
 	objects[h].u.kosm.id = pid;
 	objects[h].u.kosm.owns_id = true;
 	objects[h].u.kosm.blending = blending;
+	objects[h].u.kosm.multi_draw = multi_draw;
 	return h;
 }
 
@@ -665,6 +669,27 @@ bool wm_kosm_has_mesh(void)
 	return dp && wm_kosm_version() >= ((KOSM_VERSION_MAJOR << 16) | 10u) &&
 	       (dp->caps.features & KOSM_FEATURE_MESH) != 0 &&
 	       wm_kosm_os_table() && wm_kosm_ms_table();
+}
+
+// The fewest draws of an ExecuteIndirect to hand over in one record, 0 for
+// none: the Mac does not take it, or RUXN_MULTI_DRAW=0. RUXN_MULTI_DRAW=N
+// sets another least number. With few draws single records cost less.
+uint32_t wm_kosm_multi_draw(void)
+{
+	static LONG least = -1;
+	const struct kosm_device_page *dp = wm_kosm_device_page();
+
+	if (!dp || !(dp->caps.features & KOSM_FEATURE_MULTI_DRAW))
+		return 0;
+	if (least < 0) {
+		char value[16];
+		DWORD n = GetEnvironmentVariableA("RUXN_MULTI_DRAW", value, sizeof(value));
+		long v = n && n < sizeof(value) ? strtol(value, NULL, 10) : 32;
+
+		least = v < 0 || v > (long)KOSM_MULTI_COMMIT_MOST ? 32 : v;
+		pvg_log("kosm: indirect draws in one record from %ld on", (long)least);
+	}
+	return (uint32_t)least;
 }
 
 bool wm_kosm_has_timestamps(void)

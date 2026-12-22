@@ -17,8 +17,14 @@ struct ruxnwddm_umd_adapter_info {
 	unsigned int magic;
 	unsigned int version;		// the kernel driver's
 	unsigned int protocol;		// RUXNWDDM_UMD_PROTOCOL
-	unsigned int reserved[5];
+	unsigned int kosm_version;	// the Mac helper's protocol, 0 when it is not there
+	unsigned int kosm_features;	// its KOSM_FEATURE_ bits
+	unsigned int reserved[3];
 };
+
+// Mesh stages: KOSM_FEATURE_MESH, from protocol 1.10 on (caps.c checks both).
+#define RUXNWDDM_UMD_KOSM_MESH		(1u << 14)
+#define RUXNWDDM_UMD_KOSM_MESH_VERSION	((1u << 16) | 10u)
 
 // What an allocation holds.
 #define RUXNWDDM_ALLOC_TEXTURE		1	// a 2D picture, rows of pitch bytes

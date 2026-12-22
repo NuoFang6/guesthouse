@@ -246,15 +246,19 @@ step_llvm_win_x86() {
 step_helpers() {
   if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
     echo "WARNING: xcrun metal is not available (install Xcode, then: xcodebuild -downloadComponent MetalToolchain)." >&2
-    echo "WARNING: using the EMPTY STAND-IN helper shaders: tessellation (hull/domain), msad4 and GetSamplePosition WILL FAIL." >&2
+    echo "WARNING: using the EMPTY STAND-IN helper shaders: tessellation (hull/domain), conservative rasterization, msad4 and GetSamplePosition WILL FAIL." >&2
     step_standin
     return
   fi
   say "helper shaders (xcrun metal, Metal 3.1, macOS 14)"
   gen=$TOOLS/airconv-gen
   mkdir -p "$gen"
-  for n in air_msad air_samplepos air_tessellation; do
-    xcrun -sdk macosx metal -std=metal3.1 --target=air64-apple-macos14.0 \
+  for n in air_msad air_samplepos air_tessellation air_conservative; do
+    # the conservative rasterizer relies on the rounding of each operation
+    math=
+    [ $n != air_conservative ] || math=-fno-fast-math
+    # shellcheck disable=SC2086
+    xcrun -sdk macosx metal -std=metal3.1 --target=air64-apple-macos14.0 $math \
       -c "$AIRCONV_SRC/src/airconv/shaders/$n.metal" -o "$gen/$n.air"
     (cd "$gen" && cp "$n.air" "$n" && xxd -i "$n" > "$n.h" && rm "$n")
   done
@@ -263,13 +267,14 @@ step_helpers() {
 # ---------------------------------------------------------------- standin
 # STAND-IN for the helper shaders (see airconv-standin.ll): one empty AIR
 # module, assembled with our LLVM 15 and embedded as air_msad.h,
-# air_samplepos.h and air_tessellation.h, the names DXMT's xxd step makes.
+# air_samplepos.h, air_tessellation.h and air_conservative.h, the names
+# DXMT's xxd step makes.
 step_standin() {
   say "stand-in helper shader headers"
   gen=$TOOLS/airconv-gen
   mkdir -p "$gen"
   "$LLVM_MAC/bin/llvm-as" "$HERE/airconv-standin.ll" -o "$gen/standin.bc"
-  for n in air_msad air_samplepos air_tessellation; do
+  for n in air_msad air_samplepos air_tessellation air_conservative; do
     (cd "$gen" && cp standin.bc "$n" && xxd -i "$n" > "$n.h" && rm "$n")
   done
 }
