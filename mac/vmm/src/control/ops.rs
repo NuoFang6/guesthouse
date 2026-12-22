@@ -109,6 +109,11 @@ pub fn dispatch_rpc_with_fd(
             let mut reply = st.to_rpc_json();
             reply["cpus"] = json!(st.total_vcpus);
             reply["tso"] = json!(target.tso_enabled());
+            if req["memory"] == true
+                && let Some(bytes) = target.guest_ram_resident_bytes()
+            {
+                reply["guest_ram_resident_bytes"] = json!(bytes);
+            }
             let (sandbox_state, sandbox_reasons) = target.sandbox_status();
             reply["sandbox"] = json!(sandbox_state);
             if !sandbox_reasons.is_empty() {

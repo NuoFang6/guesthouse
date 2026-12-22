@@ -19,6 +19,9 @@ use std::sync::Arc;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use guesthouse_hvf_sys::{MemoryFlags, Vm};
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod resident;
+
 const SHM_CREATE_RETRIES: usize = 8;
 /// 2 MiB host virtual address alignment for guest RAM >= 2 MiB so HVF Stage-2 can form
 /// superpage mappings and reduce kernel page-table overhead (`PERF-08`).

@@ -58,6 +58,9 @@ impl FakeTarget {
 }
 
 impl VmControlTarget for FakeTarget {
+    fn guest_ram_resident_bytes(&self) -> Option<u64> {
+        Some(7 * 1024 * 1024 * 1024)
+    }
     fn status(&self) -> VmStatus {
         let running = *self.running.lock().unwrap();
         VmStatus { running, paused: !running, online_vcpus: 4, total_vcpus: 4, exit_reason: None }
@@ -216,6 +219,9 @@ fn control_server_handles_full_native_control_rpc_over_unix_socket() {
         (&st["ok"], &st["running"], &st["cpus"], &st["tso"]),
         (&json!(true), &json!(true), &json!(4), &json!(true))
     );
+    assert!(st.get("guest_ram_resident_bytes").is_none());
+    let memory = rpc(&sock, json!({"op": "status", "memory": true}));
+    assert_eq!(memory["guest_ram_resident_bytes"], 7_u64 << 30);
     assert_eq!(target.accel_stats_calls.load(Ordering::Relaxed), 0);
 
     assert_eq!(rpc(&sock, json!({"op": "stop"}))["ok"], true);

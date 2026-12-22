@@ -66,7 +66,7 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
   scan-all MACHINE           clear Defender folder exclusions
   usb list [MACHINE]         list host USB devices and attachment state
   usb attach|detach MACHINE ID
-  telemetry                  show host memory, GPU share, and per-VM metrics
+  telemetry                  show host memory and the guest RAM each running VM holds
   check-update [--nightly]   check for newer Guesthouse releases
 
 For Linux VirtIO-FS, shut down, choose a share, set share-read-only on, then
@@ -346,6 +346,11 @@ fn show_command(machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
 
 fn telemetry_cmd(machines: &Path, out: &mut dyn Write) -> Result<(), Problem> {
     let snap = telemetry::collect(machines).map_err(Problem::Failed)?;
+    write_telemetry(&snap, out)?;
+    Ok(())
+}
+
+fn write_telemetry(snap: &telemetry::TelemetrySnapshot, out: &mut dyn Write) -> io::Result<()> {
     let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
     writeln!(
         out,
@@ -354,16 +359,41 @@ fn telemetry_cmd(machines: &Path, out: &mut dyn Write) -> Result<(), Problem> {
         gib(snap.host_available_memory_bytes),
         gib(snap.host_total_memory_bytes)
     )?;
-    writeln!(
-        out,
-        "VMs:  {} MiB allocated, {:.1} GiB resident",
-        snap.total_guest_allocated_mb,
-        gib(snap.total_guest_resident_bytes)
-    )?;
+    let running: Vec<_> = snap.machines.iter().filter(|m| m.running).collect();
+    let read: Vec<u64> = running.iter().filter_map(|m| m.guest_ram_resident_bytes).collect();
+    write!(out, "VMs:  {} MiB allocated", snap.total_guest_allocated_mb)?;
+    if !read.is_empty() || running.is_empty() {
+        write!(out, ", {:.2} GiB guest RAM resident", gib(read.iter().sum()))?;
+    }
+    match running.len() - read.len() {
+        0 => writeln!(out)?,
+        unread => writeln!(out, ", guest RAM of {unread} not read")?,
+    }
+    let mut has_process_line = false;
     for m in &snap.machines {
-        let rss = m.resident_memory_bytes.map(|b| format!("{:.2} GiB RSS", gib(b))).unwrap_or_default();
         let state = if m.running { "running" } else { "off" };
-        writeln!(out, "  {:<24} {:<8} {} MiB  {rss}", m.name, state, m.allocated_memory_mb)?;
+        write!(out, "  {:<24} {:<8} {} MiB", m.name, state, m.allocated_memory_mb)?;
+        match m.guest_ram_resident_bytes {
+            Some(bytes) => write!(out, "  {:.2} GiB guest RAM resident", gib(bytes))?,
+            None if m.running => write!(out, "  guest RAM not read")?,
+            None => {}
+        }
+        writeln!(out)?;
+        let process: Vec<String> =
+            [(m.resident_memory_bytes, "VMM RSS"), (m.phys_footprint_bytes, "VMM footprint")]
+                .into_iter()
+                .filter_map(|(bytes, label)| Some(format!("{:.2} GiB {label}*", gib(bytes?))))
+                .collect();
+        if !process.is_empty() {
+            writeln!(out, "  {:<24} process: {}", "", process.join(", "))?;
+            has_process_line = true;
+        }
+    }
+    if has_process_line {
+        writeln!(
+            out,
+            "* macOS can count guest RAM twice here, so more than a VM is set to have is not by itself a leak."
+        )?;
     }
     Ok(())
 }
@@ -750,6 +780,51 @@ mod tests {
         }
         set("fsync").unwrap();
         assert_eq!(command("linux"), original);
+    }
+
+    #[test]
+    fn telemetry_puts_guest_ram_first_and_marks_the_process_counters_that_count_it_twice() {
+        let mut snapshot = telemetry::TelemetrySnapshot {
+            host_total_memory_bytes: 32 << 30,
+            host_available_memory_bytes: 12 << 30,
+            host_cpu_count: 12,
+            total_guest_allocated_mb: 16384,
+            total_guest_resident_bytes: 14 << 30,
+            machines: vec![telemetry::MachineTelemetry {
+                id: "linux".into(),
+                name: "Fedora".into(),
+                kind: "linux".into(),
+                running: true,
+                allocated_memory_mb: 16384,
+                guest_ram_resident_bytes: Some(7 << 30),
+                resident_memory_bytes: Some(14 << 30),
+                phys_footprint_bytes: Some(26 << 30),
+                graphics_memory_bytes: Some(1 << 30),
+                frames_published: None,
+            }],
+        };
+        let render = |snap: &telemetry::TelemetrySnapshot| {
+            let mut out = Vec::new();
+            write_telemetry(snap, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let reading = render(&snapshot);
+        let lines: Vec<&str> = reading.lines().collect();
+        assert_eq!(lines[1], "VMs:  16384 MiB allocated, 7.00 GiB guest RAM resident");
+        assert!(lines[2].ends_with("running  16384 MiB  7.00 GiB guest RAM resident"), "{reading}");
+        assert_eq!(lines[3].trim(), "process: 14.00 GiB VMM RSS*, 26.00 GiB VMM footprint*");
+        assert!(lines[4].starts_with("* macOS can count guest RAM twice"));
+        assert_eq!(lines.len(), 5);
+        snapshot.machines[0].guest_ram_resident_bytes = None;
+        let legacy = render(&snapshot);
+        assert!(legacy.contains("VMs:  16384 MiB allocated, guest RAM of 1 not read\n"), "{legacy}");
+        assert!(!legacy.contains("guest RAM resident"));
+        assert!(legacy.contains("16384 MiB  guest RAM not read"));
+        assert!(legacy.contains("process: 14.00 GiB VMM RSS*, 26.00 GiB VMM footprint*"));
+        let off = &mut snapshot.machines[0];
+        (off.running, off.resident_memory_bytes, off.phys_footprint_bytes) = (false, None, None);
+        let off = render(&snapshot);
+        assert!(!off.contains("not read") && !off.contains("process:") && !off.contains('*'), "{off}");
     }
 
     #[test]

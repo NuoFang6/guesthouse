@@ -188,12 +188,6 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
         .get(&m.id)
         .map(|password| CredentialsVm { user: account.to_string(), password: password.clone() });
 
-    let telem_rss = app
-        .telemetry
-        .as_ref()
-        .and_then(|snap| snap.machines.iter().find(|t| t.id == m.id))
-        .and_then(|t| t.resident_memory_bytes);
-
     let mut ssh_lines = Vec::new();
     let user = if !account.is_empty() { account } else { "user" };
     for fw in &m.network.forwards {
@@ -242,7 +236,7 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
         activity_lines: activity,
         activity_buttons,
         overview_banners: banners,
-        resource_monitor: build_resource_monitor(app, telem_rss),
+        resource_monitor: build_resource_monitor(app, &m.id),
         install_view,
         power_menu,
         ..MachineVm::default()
@@ -270,7 +264,7 @@ fn power_menu(state: rules::PageState, installing: bool) -> Vec<PowerEntryVm> {
     entries
 }
 
-fn build_resource_monitor(app: &App, vm_rss_bytes: Option<u64>) -> Option<ResourceMonitorVm> {
+fn build_resource_monitor(app: &App, id: &str) -> Option<ResourceMonitorVm> {
     let gpu = app.gpu_info.as_ref()?;
     let gpu_mem = if gpu.recommended_working_set_bytes > 0 {
         format!(
@@ -288,7 +282,11 @@ fn build_resource_monitor(app: &App, vm_rss_bytes: Option<u64>) -> Option<Resour
         }
         _ => "Not read yet".into(),
     };
-    let pvg_memory = vm_rss_bytes.map(|b| format!("{:.0} MB VM RSS", b as f64 / (1024.0 * 1024.0)));
+    let pvg_memory = app.telemetry.as_ref().and_then(|snap| {
+        let vm = snap.machines.iter().find(|t| t.id == id)?;
+        let what = if vm.guest_ram_resident_bytes.is_some() { "guest RAM" } else { "VM RSS" };
+        Some(format!("{:.0} MB {what}", vm.held_bytes()? as f64 / (1024.0 * 1024.0)))
+    });
     Some(ResourceMonitorVm {
         gpu_name: gpu.name.clone(),
         gpu_memory: gpu_mem,

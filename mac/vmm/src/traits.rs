@@ -209,6 +209,11 @@ pub trait VmControlTarget: Send + Sync {
         self.accel_stats().tso_enabled
     }
 
+    /// The bytes of guest RAM that are in the Mac's memory, if they can be told.
+    fn guest_ram_resident_bytes(&self) -> Option<u64> {
+        None
+    }
+
     /// Query strict Seatbelt sandbox confinement state `(state, reasons)` for `"status"` RPC.
     fn sandbox_status(&self) -> (&'static str, Vec<String>) {
         ("unknown", Vec::new())

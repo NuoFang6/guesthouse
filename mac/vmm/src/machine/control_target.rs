@@ -11,6 +11,7 @@ use std::thread;
 use crate::devices::{AcpiGed, Ged};
 use crate::firmware::PFlashNvram;
 use crate::machine::input::MachineInputRouter;
+use crate::mem::GuestMemory;
 use crate::pci::{AhciPci, KosmBusPci, NvmePci, PvgFwdPci, XhciPci};
 use crate::psci::ExitReason;
 use crate::sandbox::SandboxReport;
@@ -33,6 +34,7 @@ extern "C" fn handle_termination_signal(_sig: libc::c_int) {
 
 pub(super) struct MachineControlTarget {
     pub(super) vcpus: Arc<VcpuManager>,
+    pub(super) ram: Arc<GuestMemory>,
     pub(super) ged: Arc<Ged>,
     pub(super) acpi_ged: Option<Arc<AcpiGed>>,
     pub(super) pflash1: Arc<PFlashNvram>,
@@ -52,6 +54,10 @@ pub(super) struct MachineControlTarget {
 impl VmControlTarget for MachineControlTarget {
     fn status(&self) -> VmStatus {
         self.vcpus.status()
+    }
+
+    fn guest_ram_resident_bytes(&self) -> Option<u64> {
+        self.ram.resident_bytes()
     }
 
     fn stop(&self) -> Result<(), String> {

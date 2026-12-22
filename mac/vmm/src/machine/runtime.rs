@@ -655,6 +655,7 @@ impl Machine {
         let sandbox_report = Arc::new(OnceLock::new());
         let control_target: Arc<dyn VmControlTarget> = Arc::new(MachineControlTarget {
             vcpus: Arc::clone(&vcpus),
+            ram: Arc::clone(&mem),
             ged: Arc::clone(&ged),
             acpi_ged: acpi_ged.clone(),
             pflash1: Arc::clone(&pflash1),

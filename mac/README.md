@@ -69,6 +69,14 @@ If the kernel does not match the bundled module, the guest can keep using `simpl
 - The screen window doesn't pass every key to the guest. Command-Tab, Mission Control, and the Globe key stay with the Mac.
 - It has been tried on one Mac and one kind of GPU. Expect rough edges.
 
+## How much memory a machine holds
+
+`guesthouse-vm telemetry` shows what each running machine is set to have and, as **guest RAM resident**, how much of that is in the Mac's memory now. That is the figure to read, and the total adds only that. The app's memory card uses it too, and so does the screen when the guest doesn't report its own use.
+
+It counts each page once, whoever touched it. It leaves out what macOS has compressed and what the guest has given back, and it isn't all a machine takes: the virtual machine's own memory and the graphics process come on top. A machine started by an older app shows `guest RAM not read` until its next start, and is left out of the total.
+
+The second line has two counters of the virtual machine's process, **VMM RSS** and **VMM footprint** (which has compressed memory too). macOS adds a page to them once for each mapping it was touched through, and the guest's RAM has two: the guest's own and the one the process reads and writes disks through. So they can come to more than the machine is set to have without anything leaking, and they are marked with `*`.
+
 ## Choosing an extra disk controller on Linux
 
 The boot disk and new data disks use NVMe. For a Linux guest with the
