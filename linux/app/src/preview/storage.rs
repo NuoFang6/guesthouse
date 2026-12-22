@@ -153,7 +153,7 @@ pub const STAGES: &[Stage] = &[
 /// and two snapshots, one of them Guesthouse's own.
 fn made_up(app: &mut App) {
     let Some(entry) = app.entry_mut("w11") else { return };
-    entry.machine.extra_disks = vec![ExtraDisk { path: EXTRA.into() }];
+    entry.machine.extra_disks = vec![ExtraDisk::attached(EXTRA.into())];
     entry.machine.drives = vec![Drive::new(DRIVE)];
     entry.machine.disk_folder = "/mnt/fast/vms".into();
     let snapshot = |tag: &str, name: &str, automatic| Snapshot {

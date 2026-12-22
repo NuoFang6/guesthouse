@@ -124,6 +124,16 @@ fn default_bridge() -> String {
 #[serde(deny_unknown_fields)]
 pub struct ExtraDisk {
     pub path: String,
+    /// Guesthouse made it for this machine, so it goes with the machine's folder. Any other is the user's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub made: bool,
+}
+
+impl ExtraDisk {
+    /// One the user has.
+    pub fn attached(path: String) -> Self {
+        Self { path, made: false }
+    }
 }
 
 /// Fields beyond the first three can be missing: older files don't have them, and each default keeps
@@ -839,7 +849,7 @@ pub fn read_refresh(text: &str) -> Result<u32> {
 }
 
 /// Whether this file is in this folder, going by where both really are.
-fn is_inside(file: &str, folder: &Path) -> bool {
+pub(crate) fn is_inside(file: &str, folder: &Path) -> bool {
     let Ok(folder) = fs::canonicalize(folder) else { return false };
     let inside = format!("{}{MAIN_SEPARATOR}", folder.display());
     fs::canonicalize(file).is_ok_and(|real| real.to_string_lossy().starts_with(&inside))

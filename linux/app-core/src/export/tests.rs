@@ -1,7 +1,7 @@
 use super::*;
 use crate::carry::Reader;
 use crate::library::{NewMachine, create};
-use crate::machine::{Drive, Kind};
+use crate::machine::{Drive, ExtraDisk, Kind};
 use crate::network::{Forward, Protocol};
 use crate::remote_access::Access;
 use crate::testing::{Scratch, scratch_context};
@@ -157,6 +157,28 @@ fn a_throwaway_goes_with_its_clean_notes_and_not_its_last_runs() {
         [("gpu-identity.json".to_owned(), "as installed".to_owned())],
         "which folders Defender leaves out is asked of the guest where it lands"
     );
+}
+
+#[test]
+fn an_export_says_that_extra_disks_stay_behind() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let machine = exportable(&scratch, &context);
+    let to = scratch.path("out.guesthouse");
+    let says = |disks: &[&str]| {
+        let extra_disks = disks.iter().map(|disk| ExtraDisk::attached((*disk).to_owned())).collect();
+        plan_export(&context, &Machine { extra_disks, ..machine.clone() }, &to).unwrap().cost_text()
+    };
+    assert!(!says(&[]).contains("extra"), "{}", says(&[]));
+    assert!(
+        says(&["/d/2.qcow2"])
+            .ends_with("The machine's extra disk doesn't go in it. Copy that one by itself.")
+    );
+    assert!(says(&["/d/2.qcow2", "/d/3.qcow2"]).contains("2 extra disks don't go in it"));
+    // Nor does a disk of the user's that is no part of the machine.
+    fs::write(machine.folder(&context).join("films.img"), vec![9; 1 << 20]).unwrap();
+    let plan = plan_export(&context, &machine, &to).unwrap();
+    assert!(!plan.files.iter().any(|file| file.name.contains("films")), "{plan:?}");
 }
 
 #[test]

@@ -15,7 +15,8 @@ use crate::gpu_support::{kind_offered, plain_reason, read_disc, ubuntu_note};
 use crate::host::{RamField, physical_cores};
 use crate::iso::{Iso, read_windows_server, server_index};
 use crate::library::{
-    Extras, NewMachine, create_with, delete, folders_text, refuse_before_its_driver, remove_entry,
+    Extras, NewMachine, create_with, delete, folders_text, left_behind, refuse_before_its_driver,
+    remove_entry, will_stay_text,
 };
 use crate::machine::{Kind, MIN_RAM_GIB, Machine, load};
 use crate::macos_setup::{MACOS_SIZES, MACOS_TITLE, NewMac, create_macos, how_it_installs};
@@ -470,8 +471,11 @@ pub(super) fn remove(context: &Context, machine: &Machine, yes: bool, out: &mut 
         )
     };
     if !yes {
-        return Err(Failure(format!("{what} Run it again with --yes to go on.")));
+        let stays = will_stay_text(context, machine, owned);
+        let stays = if stays.is_empty() { stays } else { format!(" {stays}.") };
+        return Err(Failure(format!("{what}{stays} Run it again with --yes to go on.")));
     }
     if owned { delete(context, machine) } else { remove_entry(context, machine) }?;
-    Ok(writeln!(out, "Removed {}.", machine.name)?)
+    writeln!(out, "Removed {}.", machine.name)?;
+    Ok(left_behind(context, machine).map_or(Ok(()), |left| writeln!(out, "{left}"))?)
 }

@@ -29,7 +29,10 @@ pub mod context;
 pub mod cpu_placement;
 pub mod daemon;
 pub mod defaults;
+#[cfg(test)]
+mod delete_rules_tests;
 pub mod disk_image;
+pub mod disk_users;
 pub mod display;
 pub mod downloads;
 pub mod driver_modes;
