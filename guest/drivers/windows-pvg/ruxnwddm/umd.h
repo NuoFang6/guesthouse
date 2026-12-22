@@ -212,6 +212,8 @@ UINT umd_sformat_args(char *out, UINT size, const char *format, const ULONG64 *a
 void umd_inner_error_take(char *to, UINT size);
 // The sample counts a format is drawn into (umd_format.c).
 BOOL umd_multisamples(DXGI_FORMAT format, UINT samples);
+// Whether this process is the desktop compositor (umd_framecap.c).
+BOOL umd_is_compositor(void);
 
 // umd_util.c
 void *umd_alloc(SIZE_T bytes);

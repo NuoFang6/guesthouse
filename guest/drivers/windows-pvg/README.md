@@ -14,13 +14,16 @@ It's early. It's test signed, so the guest runs with test signing on, and it has
 
 - The desktop. Windows composes it on this adapter, not in software, and flips each frame to the screen.
 - Edge on the GPU, with its sandbox on: canvas, compositing, WebGL and video say "Hardware accelerated" on `edge://gpu`. A WebGL scene runs at about 50 frames a second, and a video plays alongside it.
-- Direct3D 11 at feature level 11.0, and 10.0 and 10.1. Draws, render targets, clears, sampling, compute with raw buffers, block-compressed textures (BC1 to BC7), texture arrays, cubes and 3D textures, and multisampling at 4x.
+- Direct3D 11 at feature level 11.1, and 11.0, 10.1 and 10.0. Draws, render targets, clears, sampling, compute with raw buffers, block-compressed textures (BC1 to BC7), texture arrays, cubes and 3D textures, and multisampling at 4x.
 
 ## What doesn't work yet
 
 - No tessellation. Hull and domain shaders are refused when a program makes them.
 - Geometry shaders go through, but nothing has tested one yet.
 - Unordered access views other than a raw buffer, typed and structured buffers, and indirect dispatch are offered but thin. Unordered access views in a pixel shader are dropped.
+- Target-independent rasterization, which feature level 11.1 asks for, is drawn at the colour target's own sample count. The driver says that the GPU is tile-based, as Apple's are, and what Direct2D draws has the same edges as at 11.0.
+- B4G4R4A4 textures, which 11.1 also asks for, aren't offered. `CheckFormatSupport` says so.
+- Direct3D 12 stops at feature level 12_0. Metal has no conservative rasterization, which 12_1 needs.
 - Multisampling is 4x only. 2x, 8x and 16x aren't offered.
 - The driver offers no video decoder, so video is decoded on the CPU.
 - A process can hold about 1 GiB of GPU memory and 16,384 objects. A program that wants more gets out-of-memory.
@@ -92,6 +95,14 @@ Both switches default to off. The readback option takes precedence if
 both are set. An administrator can use `wddmtool.exe pvg` to correlate
 the recent imported surfaces of a game and the desktop compositor by
 process, context, mapping, dimensions and low token bits.
+
+## Feature levels
+
+Direct3D 11 programs get 11.1. The desktop compositor stays at 11.0.
+`RUXNUMD_PIPELINE=110` in a program's environment takes it back to 11.0, and
+`101` to 10.1.
+
+Direct3D 12 programs get 12_0.
 
 ## How it fits together
 
