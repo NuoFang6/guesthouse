@@ -34,7 +34,7 @@ pub mod usb;
 pub use capability::Capability;
 pub use consent::{and_list, permission_sentences, sentences};
 pub use failure::{Failure, Result};
-pub use folder::{FOLDER_BYTES_MOST, FOLDER_FILES_MOST, copy_folder, folder_sha256};
+pub use folder::{FOLDER_BYTES_MOST, FOLDER_FILES_MOST, copy_folder, folder_sha256, publisher_digest};
 pub use guest::{
     ARG_LONGEST, ARGS_MOST, Account, FILES_MOST, GUEST_FOLDER, GUEST_KEY_FILE, GUEST_STATE_FOLDER, Guest,
     PAYLOAD_FOLDER, RUN_ONCE_MOST, RunOnce, Windows, guest_name, payload_file,

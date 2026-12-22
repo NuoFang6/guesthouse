@@ -89,6 +89,14 @@ pub fn folder_sha256(folder: &Path) -> Result<String> {
     hash_files(files(folder)?)
 }
 
+/// The signature covers all package files except the detached signature envelope.
+/// The normal folder hash still includes every file, as before.
+pub fn publisher_digest(folder: &Path) -> Result<String> {
+    let mut found = files(folder)?;
+    found.retain(|f| f.inside != "publisher.ed25519");
+    hash_files(found)
+}
+
 fn hash_files(found: Vec<File>) -> Result<String> {
     let mut hash = Sha256::new();
     let mut buffer = vec![0; CHUNK];

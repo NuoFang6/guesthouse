@@ -4,11 +4,17 @@ Guesthouse runs plugins on a Linux host for machines it starts itself. Each prog
 
 ## Review and enable
 
-Put `plugin.toml` and any program it names at the root of a ZIP or together in one enclosing folder. Use Deflate or Store. The limit is 4096 files and 512 MiB of uncompressed content. In a machine’s **Plugins** tab, **Choose ZIP** opens a private snapshot and displays its identity and permissions. **Install and Turn On** installs the reviewed contents and grants consent on that machine. Cancelling discards the snapshot. A changed package requires fresh consent.
+Put `plugin.toml` and any program it names at the root of a ZIP or together in one enclosing folder. Use Deflate or Store. The limit is 4096 files and 512 MiB of uncompressed content. In a machine’s **Plugins** tab, **Choose ZIP** opens a private snapshot and displays its identity and permissions. **Install and Turn On** installs the reviewed contents and grants consent on that machine. Cancelling discards the snapshot. By default a changed package requires fresh consent.
 
 You can choose a symbolic link to a regular ZIP. Entries inside the ZIP and files in plugin folders must be ordinary files or directories. The reader rejects links inside packages.
 
 Select a permission to inspect its scope, including any declared guest ports or USB devices. This leaves the review open. One confirmation grants the listed permissions together for the selected machine.
+
+Turn on **Always trust this extension** before confirming to save the decision for this plugin ID on this machine. It takes effect when you choose a matching ZIP or turn the plugin back on. A change to the requested permissions, targets or program entry point requires another review. Turn the switch off under the plugin to clear the saved decision. Switching it on opens a review. Cancelling the review leaves trust unchanged. This leaves the current installation running. Use **Turn Off** to stop it.
+
+For an unsigned plugin, approval applies only to the exact folder contents, including executable bits. A publisher can optionally sign updates with the same Ed25519 key. Only enable **Always trust this extension** if you trust that key to supply future code that runs as your Linux user. The first review establishes trust in the included key. Guesthouse does not certify the publisher’s identity.
+
+To sign a package, compute the ordinary folder digest with only the root file `publisher.ed25519` excluded. Sign the UTF-8 bytes of `Guesthouse plugin v1\n<digest>\n` using lowercase hex for the digest and a single LF at each `\n`. Store the raw 32-byte public key followed by the 64-byte signature in `publisher.ed25519`. The full install digest still covers that file. A missing or invalid signature cannot match an approval for a signed publisher.
 
 Include a plain text `LICENSE`, `LICENSE.txt` or `COPYING` in the plugin folder. You can also include `NOTICE` or `NOTICE.txt`. **License** opens these files in a separate dialog during review and after installation. Files over 64 KiB each are identified by name for reading in the package. Closing the dialog leaves the decision to install pending.
 

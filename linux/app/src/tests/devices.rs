@@ -629,7 +629,7 @@ fn a_zip_for_another_guest_cannot_replace_the_installed_copy() {
     review_zip(&mut app, "ubuntu".into(), Ok(package));
     assert!(app.areas.devices.question.take().is_some());
     // Even an approval delivered against a different guest must leave the shelf alone.
-    install_zip(&mut app, &machine, &digest);
+    install_zip(&mut app, &machine, &digest, false);
     run_jobs(&mut app);
     assert_eq!(std::fs::read_to_string(old.folder.join("plugin.toml")).unwrap(), WATCHER);
     assert_eq!(app.toast.as_ref().unwrap().text, "Requires Ubuntu.");
@@ -961,6 +961,7 @@ fn usb_provider_requires_the_exact_group_and_keeps_stop_visible_after_clear() {
     assert!(!note(&card, "usb-usb-1-1").unwrap().buttons[1].enabled);
 }
 
+mod approval;
 mod automatic_ram;
 mod driver_setup;
 mod microphone;

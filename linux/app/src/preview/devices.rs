@@ -176,6 +176,7 @@ pub const STAGES: &[Stage] = &[
         made_up(app, "w11");
         made_up_plugins(app);
         let question = Asked::InstallZip {
+            trust: false,
             license: Some(include_str!("../../../../LICENSE").into()),
             name: "Pad bridge 1.2.0".into(),
             sentences: guesthouse_plugins_core::sentences(&pad_bridge()),
@@ -189,6 +190,7 @@ pub const STAGES: &[Stage] = &[
         made_up(app, "w11");
         made_up_plugins(app);
         let question = Asked::PluginConsent {
+            trust: false,
             id: "pad-bridge".into(),
             name: "Pad bridge".into(),
             sentences: guesthouse_plugins_core::sentences(&pad_bridge()),
@@ -233,6 +235,7 @@ fn made_up_plugins(app: &mut App) {
     running.said = Some(Said { level: Level::Ok, text: "Watching the screen".into() });
     let plugins = vec![
         PluginFact {
+            remembered: false,
             license: Some(include_str!("../../../../LICENSE").into()),
             on: OnMachine {
                 entry: entry(pad_bridge()),
@@ -245,6 +248,7 @@ fn made_up_plugins(app: &mut App) {
             run: None,
         },
         PluginFact {
+            remembered: false,
             license: None,
             on: OnMachine {
                 entry: entry(watcher.clone()),
@@ -258,6 +262,7 @@ fn made_up_plugins(app: &mut App) {
         },
         // On, and changed since the yes: Turn On asks again, and Turn Off stays.
         PluginFact {
+            remembered: false,
             license: None,
             on: OnMachine {
                 entry: entry(Manifest { id: "changed".into(), name: "Changed".into(), ..plain.clone() }),
@@ -271,6 +276,7 @@ fn made_up_plugins(app: &mut App) {
         },
         // On, and made for a newer Guesthouse: only Turn Off.
         PluginFact {
+            remembered: false,
             license: None,
             on: OnMachine {
                 entry: entry(Manifest { id: "newer".into(), name: "Newer".into(), ..plain }),

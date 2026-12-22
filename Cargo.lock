@@ -2300,6 +2300,7 @@ dependencies = [
  "jiff 1.1.1",
  "ksni",
  "log",
+ "ring",
  "rustix",
  "serde",
  "serde_json",

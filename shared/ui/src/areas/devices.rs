@@ -66,7 +66,13 @@ pub enum DevicesRow {
     /// A question asked in the card it is about, answered with `DevicesAction::Answer`.
     Question(QuestionVm),
     /// A single decision for the whole plugin. The permission buttons only show details.
+    PluginTrust {
+        id: String,
+        trusted: bool,
+        editable: bool,
+    },
     PluginReview {
+        trust: bool,
         question: QuestionVm,
         license: Option<DevicesAction>,
         permissions: Vec<&'static str>,
@@ -294,6 +300,11 @@ pub enum DevicesAction {
     PluginLicense(String),
     PluginZipLicense,
     PluginPermission(usize),
+    ToggleReviewTrust,
+    SetPluginTrust {
+        id: String,
+        trust: bool,
+    },
     /// Take one of the user's plugins off every machine and delete it; asks first.
     RemovePlugin(String),
     /// Take what is typed in this field, from its button or Enter.

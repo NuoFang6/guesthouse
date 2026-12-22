@@ -208,6 +208,15 @@ fn usb_card(vm: &CardVm<DevicesRow>, cx: &PageCx, explain: &Explain) -> Div {
     out
 }
 
+fn trust_switch(cx: &PageCx, key: String, on: bool, enabled: bool, action: DevicesAction) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .child(toggle_switch(key, on, enabled, cx.p, cx.on(act(action))))
+        .child(div().text_size(px(13.0)).text_color(cx.p.text).child("Always trust this extension"))
+}
+
 fn devices_row(each: &DevicesRow, cx: &PageCx, explain: &Explain) -> Div {
     match each {
         DevicesRow::Switch(vm) => switch_row(cx, vm, explain, |key| act(DevicesAction::Toggle(key))),
@@ -221,8 +230,15 @@ fn devices_row(each: &DevicesRow, cx: &PageCx, explain: &Explain) -> Div {
         }
         DevicesRow::Stepper(vm) => stepper_row(vm, cx, explain),
         DevicesRow::Choice(vm) => choice_row(cx, vm, explain, |key, n| act(DevicesAction::Choose(key, n))),
+        DevicesRow::PluginTrust { id, trusted, editable } => trust_switch(
+            cx,
+            format!("plugin-trust-{id}"),
+            *trusted,
+            *editable,
+            DevicesAction::SetPluginTrust { id: id.clone(), trust: !trusted },
+        ),
         DevicesRow::Question(vm) | DevicesRow::PluginReview { question: vm, .. } => {
-            let extra = if let DevicesRow::PluginReview { license, permissions, .. } = each {
+            let extra = if let DevicesRow::PluginReview { license, permissions, trust, .. } = each {
                 let license = match license {
                     Some(action) => clickable_btn(
                         "plugin-review-license",
@@ -251,7 +267,16 @@ fn devices_row(each: &DevicesRow, cx: &PageCx, explain: &Explain) -> Div {
                         cx.on(act(DevicesAction::PluginPermission(index))),
                     ));
                 }
-                Some((license, (!permissions.is_empty()).then_some(links)))
+                let trust = trust_switch(
+                    cx,
+                    "plugin-review-trust".to_owned(),
+                    *trust,
+                    true,
+                    DevicesAction::ToggleReviewTrust,
+                );
+                let controls = div().flex().flex_col().gap(px(8.0)).child(trust);
+                let controls = if permissions.is_empty() { controls } else { controls.child(links) };
+                Some((license, Some(controls)))
             } else {
                 None
             };
