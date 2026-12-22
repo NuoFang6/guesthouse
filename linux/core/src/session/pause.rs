@@ -62,10 +62,13 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     pub fn resume(&mut self, now: Instant) {
         let Some(from) = self.paused_at.take() else { return };
         let released = std::mem::replace(&mut self.vram_hold, VramHold::Kept);
+        let started = Instant::now();
         if released.away() > 0 {
             self.backend.restore_video_memory();
         }
-        let gap = now.saturating_duration_since(from);
+        self.move_back();
+        // The guest is held until all of it is back, so that time counts as paused too.
+        let gap = now.saturating_duration_since(from) + started.elapsed();
         self.pending.iter_mut().for_each(|item| item.shift(gap));
         self.gates.values_mut().flatten().for_each(|step| step.shift(gap));
         self.shift_copy_deadlines(gap);
@@ -127,7 +130,11 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             self.vram_hold = VramHold::Kept;
             return;
         }
-        let moved = self.backend.release_video_memory(budget);
+        let moved = if self.backend.pause_moves_by_copy() {
+            self.move_out_a_step(budget)
+        } else {
+            self.backend.release_video_memory(budget)
+        };
         self.vram_hold = match (moved, away) {
             (0, 0) => VramHold::Kept,
             (0, _) => {

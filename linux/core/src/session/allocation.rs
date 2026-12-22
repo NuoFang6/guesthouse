@@ -159,7 +159,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     /// reserve is set and the backend can say what is free. The card's page tables and the
     /// daemon's own channels need video memory as well: with none left a map fails, and the
     /// guest's driver answers that by failing its device.
-    fn eats_card_reserve(&self, size: u64) -> bool {
+    pub(super) fn eats_card_reserve(&self, size: u64) -> bool {
         let reserve = self.config.card_reserve;
         reserve != 0
             && self.backend.card_memory_free().is_some_and(|free| free < size.saturating_add(reserve))

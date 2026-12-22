@@ -1,6 +1,8 @@
 //! A pause of the whole VM, which may last hours: no deadline runs out while it lasts, and each has
 //! as long left afterwards as it had before.
 
+mod moved_out;
+
 use super::*;
 use crate::pending::{GATE_TIMEOUT, QUEUE_TIMEOUT};
 use crate::{FAULT_WINDOW, MOST_FAULTS};

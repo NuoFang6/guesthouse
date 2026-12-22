@@ -149,6 +149,13 @@ pub trait Backend: Sized {
         0
     }
 
+    /// Whether the core moves a paused guest's video memory off the card and back itself, by copying
+    /// each allocation to spill memory. For a driver that can't move memory which is in use, instead of
+    /// [`Self::release_video_memory`].
+    fn pause_moves_by_copy(&self) -> bool {
+        false
+    }
+
     /// Restores placement for video memory moved off the card by [`Self::release_video_memory`],
     /// before the paused VM continues.
     fn restore_video_memory(&mut self) {}

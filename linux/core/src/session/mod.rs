@@ -13,6 +13,7 @@ mod indirect;
 mod limits;
 mod mapping;
 mod mirror;
+mod moved_out;
 mod pause;
 mod recovery;
 mod reserving;
@@ -240,6 +241,8 @@ pub struct Session<B, M> {
     pub(crate) paused_at: Option<Instant>,
     /// Whether guest video memory is waiting to leave the card, or has left it, while paused.
     pub(crate) vram_hold: pause::VramHold,
+    /// The allocations a pause has moved to host RAM, where the core does that and not the backend.
+    pub(crate) moved_out: moved_out::MovedOut,
     /// A test's stand-in for `/proc/meminfo`'s available host RAM, in bytes.
     #[cfg(test)]
     pub(crate) host_ram_budget: Option<u64>,
@@ -350,6 +353,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             faults: FaultRate::new(),
             paused_at: None,
             vram_hold: pause::VramHold::Kept,
+            moved_out: moved_out::MovedOut::default(),
             #[cfg(test)]
             host_ram_budget: None,
             mapped_addresses: HashMap::new(),
@@ -425,7 +429,8 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     /// through every allocation, so it's for now and then, not for each message.
     pub fn video_use(&self) -> VideoUse {
         let on_card = self.video_in_use();
-        let released = self.released_video_memory().min(on_card);
+        // What the core moved counts as spilled already. What a backend moved, only it knows of.
+        let released = if self.moved_out.is_empty() { self.released_video_memory().min(on_card) } else { 0 };
         VideoUse {
             on_card: on_card - released,
             spilled: self.spilled_in_use().saturating_add(released),

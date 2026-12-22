@@ -452,6 +452,11 @@ impl<R: Rm + OpenRm> Backend for NvidiaBackend<R> {
         !self.ring_moves.pending(memory)
     }
 
+    /// The driver has no call that moves an allocation off the card under its handle.
+    fn pause_moves_by_copy(&self) -> bool {
+        true
+    }
+
     fn card_memory_free(&self) -> Option<u64> {
         let live = self.sensors.as_ref()?.latest()?;
         let free = live.memory_total_bytes?.saturating_sub(live.memory_used_bytes?);

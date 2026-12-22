@@ -57,10 +57,15 @@ pub struct StandIn {
     spaces: HashMap<SpaceId, Space>,
     /// Set to make the next video memory allocation fail.
     pub fail_next_allocation: bool,
+    /// The bytes the card has left, if it's to refuse what doesn't fit. Freed memory comes back to it.
+    pub video_room: Option<u64>,
+    video_sizes: HashMap<MemoryId, u64>,
     /// For each video memory allocation, in order, the space the core said would use it alone.
     pub allocated_for: Vec<Option<SpaceId>>,
     /// Memory made in system memory for allocations the card had no room for, when it may be.
     pub spill_allowed: bool,
+    /// Whether the core moves a paused guest's memory itself, as on NVIDIA.
+    pub moves_by_copy: bool,
     pub spilled: Vec<MemoryId>,
     /// What the card says it has free, if it says.
     pub card_free: Option<u64>,
@@ -77,6 +82,10 @@ pub struct StandIn {
     pub closed_queues: Vec<u32>,
     /// The driver protection of every mapping made, with its address, in order.
     pub mapped_protections: Vec<(u64, u64)>,
+    /// Each address mapped, in order, and whether the card may cache what it reads there.
+    pub mapped_cached: Vec<(u64, bool)>,
+    /// How many maps to come are refused.
+    pub refused_maps: u32,
     /// Set to say that any two different driver protection values need different mappings.
     pub protections_differ: bool,
     /// Whether ranges can be put in the zero state, as AMD's can. On by default.
@@ -224,8 +233,11 @@ impl StandIn {
             live_memory: HashSet::new(),
             spaces: HashMap::new(),
             fail_next_allocation: false,
+            video_room: None,
+            video_sizes: HashMap::new(),
             allocated_for: Vec::new(),
             spill_allowed: false,
+            moves_by_copy: false,
             spilled: Vec::new(),
             card_free: None,
             engine_times: None,
@@ -235,6 +247,8 @@ impl StandIn {
             doorbells: Vec::new(),
             closed_queues: Vec::new(),
             mapped_protections: Vec::new(),
+            mapped_cached: Vec::new(),
+            refused_maps: 0,
             protections_differ: false,
             zero_pages: true,
             preserved: Vec::new(),
@@ -318,7 +332,12 @@ impl StandIn {
         if std::mem::take(&mut self.fail_next_allocation) {
             return Err(BackendError::new("the stand-in was told to fail"));
         }
-        Ok((self.new_memory(), size))
+        if let Some(room) = &mut self.video_room {
+            *room = room.checked_sub(size).ok_or_else(|| BackendError::new("the card has no room"))?;
+        }
+        let memory = self.new_memory();
+        self.video_sizes.insert(memory, size);
+        Ok((memory, size))
     }
 
     /// What a space has in the zero state, as (start, end).
@@ -498,6 +517,9 @@ impl Backend for StandIn {
 
     fn release_memory(&mut self, memory: MemoryId) {
         assert!(self.live_memory.remove(&memory), "{memory:?} was freed twice or never made");
+        if let (Some(size), Some(room)) = (self.video_sizes.remove(&memory), &mut self.video_room) {
+            *room += size;
+        }
         self.freed_during_copy += usize::from(self.copy_done);
     }
 
@@ -507,6 +529,10 @@ impl Backend for StandIn {
         let moved = self.release_bytes.min(self.release_step).min(host_ram_budget);
         self.release_bytes -= moved;
         moved
+    }
+
+    fn pause_moves_by_copy(&self) -> bool {
+        self.moves_by_copy
     }
 
     fn restore_video_memory(&mut self) {
@@ -563,6 +589,10 @@ impl Backend for StandIn {
         if std::mem::take(&mut self.fail_next_map) {
             return Err(BackendError::new("told to fail"));
         }
+        if let Some(left) = self.refused_maps.checked_sub(1) {
+            self.refused_maps = left;
+            return Err(BackendError::new("told to refuse maps"));
+        }
         let Some(space) = self.spaces.get_mut(&request.space) else {
             return Err(BackendError::new("this address space is closed"));
         };
@@ -575,6 +605,7 @@ impl Backend for StandIn {
         space.mappings.insert(request.address, request.length);
         space.zero.remove(request.address, request.length);
         self.mapped_protections.push((request.address, request.driver_protection));
+        self.mapped_cached.push((request.address, request.gpu_cached));
         Ok(())
     }
 

@@ -13,6 +13,9 @@ use std::time::Duration;
 /// How long the app waits for the daemon's answer, in all. The daemon answers from its main loop,
 /// which a run on the card can hold for a moment.
 pub const PATIENCE: Duration = Duration::from_secs(5);
+/// The same as the guest goes on. The daemon brings its video memory back first on a card where it
+/// copies it, which takes about a second for each 9 GiB on a fast slot, and longer on a slow one.
+pub const UNPARK_PATIENCE: Duration = Duration::from_secs(15);
 
 /// Asks the daemon of a run folder to park, unpark or say how it stands.
 pub trait Parking: Send + Sync {
@@ -24,7 +27,7 @@ pub struct ControlSocket;
 
 impl Parking for ControlSocket {
     fn ask(&self, run_folder: &Path, op: Op) -> io::Result<State> {
-        park::ask(run_folder, op, PATIENCE)
+        park::ask(run_folder, op, if op == Op::Unpark { UNPARK_PATIENCE } else { PATIENCE })
     }
 }
 
