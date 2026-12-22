@@ -13,6 +13,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
 use windows_sys::Win32::UI::WindowsAndMessaging::{BringWindowToTop, SetForegroundWindow};
 
 // A window is told of once its size has stood for a moment and its cell holds all of it. The dialog that opens a file
@@ -337,7 +338,7 @@ impl Helper {
         let kind = text(r, "t");
         // A side connection looks and starts programs. What changes a window belongs to the driving connection.
         if link.side
-            && ["focus", "minimize", "restore", "resize", "close", "scale", "screen", "can"]
+            && ["focus", "blur", "minimize", "restore", "resize", "close", "scale", "screen", "can"]
                 .contains(&kind.as_str())
         {
             answer(link, n, false, &format!("a side connection cannot {kind} a window"));
@@ -354,6 +355,10 @@ impl Helper {
                 answer(link, n, true, "");
             }
             "focus" => self.wait(link, n, "focus", r),
+            "blur" => {
+                self.blur();
+                answer(link, n, true, "");
+            }
             "minimize" => self.wait(link, n, "minimize", r),
             "restore" => self.wait(link, n, "restore", r),
             "resize" => self.wait(link, n, "resize", r),
@@ -368,6 +373,16 @@ impl Helper {
                 answer(link, n, true, "");
             }
             _ => answer(link, n, false, &format!("this helper does not know the request {}", text(r, "t"))),
+        }
+    }
+
+    // The host's focus went to something that is not a window of this guest. Windows' own desktop takes it here, as after
+    // a click on it: an open menu closes, and the window that had the focus is drawn as one that has not.
+    fn blur(&mut self) {
+        self.pending.retain(|p| p.kind != "focus");
+        let desktop = shell_window();
+        if desktop != 0 && self.cells.contains(foreground_window()) {
+            give_focus(desktop);
         }
     }
 
@@ -542,7 +557,8 @@ impl Helper {
     fn launch(&mut self, link: &Arc<Link>, n: i64, r: &Value) {
         let (mut path, args, app) = (text(r, "path"), text(r, "args"), text(r, "app"));
         if path.is_empty() && !app.is_empty() {
-            match super::apps::shortcut_of(&app) {
+            let packaged = super::apps::packaged_path(&app);
+            match packaged.map_or_else(|| super::apps::shortcut_of(&app), |path| Ok(Some(path))) {
                 Ok(Some(found)) => path = found,
                 Ok(None) => {
                     answer(link, n, false, "no program in the Start menu has that id");
@@ -587,7 +603,8 @@ fn focus_target(h: Hwnd) -> Hwnd {
     if enabled != 0 && is_window_visible(enabled) { enabled } else { h }
 }
 
-// SetForegroundWindow is refused to a program that did not get the last input, so this thread joins the input of the one that did.
+// SetForegroundWindow is refused to a program that did not get the last input. So this one sends an input that does nothing, and joins
+// the input of the thread that has the focus: with a packaged program in front, joining alone was refused (seen with Calculator).
 fn give_focus(h: Hwnd) -> bool {
     // BringWindowToTop would wait for a stuck window, on the helper's only UI thread
     if is_hung(h) {
@@ -604,6 +621,9 @@ fn give_focus(h: Hwnd) -> bool {
         let joined = foreground_thread != 0
             && foreground_thread != mine
             && AttachThreadInput(mine, foreground_thread, 1) != 0;
+        // Neither a movement nor a button.
+        let nothing = INPUT { r#type: INPUT_MOUSE, ..Default::default() };
+        SendInput(1, &nothing, size_of::<INPUT>() as i32);
         BringWindowToTop(hwnd(h));
         SetForegroundWindow(hwnd(h));
         if joined {

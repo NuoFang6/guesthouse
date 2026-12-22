@@ -247,7 +247,7 @@ pub fn desktop_text(
     if let Some(icon) = icon {
         text.push_str(&format!("Icon={}\n", escape_value(&icon.display().to_string())));
     }
-    text.push_str("Terminal=false\nCategories=Utility;\nStartupNotify=false\n");
+    text.push_str("Terminal=false\nCategories=Utility;\nStartupNotify=true\n");
     text.push_str(&format!("StartupWMClass={id}\n"));
     if hidden {
         text.push_str("NoDisplay=true\n");
@@ -557,8 +557,8 @@ fn rewrite_exec_line(text: &str, target_bin: &str) -> Option<String> {
 
 /// Updates existing Guesthouse app-windows `.desktop` entries whose `Exec=` baked in a literal old
 /// versioned folder (e.g. `~/.local/lib/guesthouse/0.16.2/guesthouse`) to point at the current
-/// stable binary path (e.g. `~/.local/lib/guesthouse/current/guesthouse`). Returns how many entries
-/// were updated.
+/// stable binary path (e.g. `~/.local/lib/guesthouse/current/guesthouse`), and has the desktop pass
+/// on the focus of the click, which older entries told it not to. Returns how many entries were updated.
 pub fn refresh_exec_paths(context: &Context) -> usize {
     let target_bin = context.paths.binary(GUI_PROGRAM).display().to_string();
     let Ok(entries) = fs::read_dir(context.paths.applications()) else { return 0 };
@@ -571,7 +571,13 @@ pub fn refresh_exec_paths(context: &Context) -> usize {
             continue;
         }
         let Ok(text) = fs::read_to_string(&path) else { continue };
-        let Some(rewritten) = rewrite_exec_line(&text, &target_bin) else { continue };
+        let mut rewritten = rewrite_exec_line(&text, &target_bin).unwrap_or_else(|| text.clone());
+        if text.contains(&format!("\n{KEY_MACHINE}=")) {
+            rewritten = rewritten.replace("\nStartupNotify=false\n", "\nStartupNotify=true\n");
+        }
+        if rewritten == text {
+            continue;
+        }
         if write_whole(&path, rewritten.as_bytes()).is_ok() {
             updated += 1;
         }
@@ -579,7 +585,7 @@ pub fn refresh_exec_paths(context: &Context) -> usize {
     if updated > 0 {
         let _ = write_log(
             context,
-            &format!("app windows: updated {updated} launcher entry path(s) to {target_bin}"),
+            &format!("app windows: updated {updated} launcher entries, which start {target_bin}"),
         );
     }
     updated
@@ -604,7 +610,7 @@ mod refresh_tests {
         let context = Context::new(Paths::new(&vars, Some(&ver)), crate::slots::first());
 
         let old_desktop = format!(
-            "[Desktop Entry]\nType=Application\nName=Notepad (win11)\nExec={home}/.local/lib/guesthouse/0.16.2/guesthouse --app win11 \"C:\\\\Windows\\\\notepad.exe\"\nX-Guesthouse-Machine=win11\nX-Guesthouse-Program=C:\\\\Windows\\\\notepad.exe\n"
+            "[Desktop Entry]\nType=Application\nName=Notepad (win11)\nExec={home}/.local/lib/guesthouse/0.16.2/guesthouse --app win11 \"C:\\\\Windows\\\\notepad.exe\"\nStartupNotify=false\nX-Guesthouse-Machine=win11\nX-Guesthouse-Program=C:\\\\Windows\\\\notepad.exe\n"
         );
         let file = context.paths.applications().join("guesthouse-win11-notepad.desktop");
         fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -619,6 +625,7 @@ mod refresh_tests {
         let expected_exec =
             format!("Exec={}/guesthouse --app win11 \"C:\\\\Windows\\\\notepad.exe\"", current.display());
         assert!(updated.lines().any(|l| l == expected_exec), "got:\n{updated}");
+        assert!(updated.contains("\nStartupNotify=true\n"), "got:\n{updated}");
         assert_eq!(refresh_exec_paths(&context), 0, "second pass is a no-op");
         assert!(fs::read_to_string(&other).unwrap().contains("/old/guesthouse"));
     }

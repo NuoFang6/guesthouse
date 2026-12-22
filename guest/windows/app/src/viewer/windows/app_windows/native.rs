@@ -5,6 +5,7 @@
 use std::ffi::c_void;
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, RECT};
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DwmSetWindowAttribute};
+use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
 use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW};
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
@@ -82,8 +83,6 @@ pub const STATE_SYSTEM_INVISIBLE: u32 = 0x8000;
 pub const STATE_SYSTEM_OFFSCREEN: u32 = 0x10000;
 pub const WTS_SESSION_LOCK: usize = 7;
 pub const WTS_SESSION_UNLOCK: usize = 8;
-pub const DESKTOP_READOBJECTS: u32 = 1;
-pub const UOI_NAME: i32 = 2;
 pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 // what DWM has of the window, which a WinUI or Chromium window draws nowhere else
 pub const PW_RENDERFULLCONTENT: u32 = 2;
@@ -172,6 +171,12 @@ pub fn get_ancestor(h: Hwnd, flags: u32) -> Hwnd {
 pub fn desktop_window() -> Hwnd {
     // SAFETY: no arguments.
     unsafe { wm::GetDesktopWindow() as Hwnd }
+}
+
+/// The desktop with its icons, 0 while Explorer is not up.
+pub fn shell_window() -> Hwnd {
+    // SAFETY: no arguments.
+    unsafe { wm::GetShellWindow() as Hwnd }
 }
 
 pub fn foreground_window() -> Hwnd {
@@ -279,6 +284,44 @@ pub fn work_area() -> Option<Rect> {
     let mut rect = Rect::default();
     // SAFETY: the rectangle is a local, as the action writes.
     (unsafe { wm::SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut rect).cast(), 0) } != 0).then_some(rect)
+}
+
+/// Whether Windows shows a window opening, minimizing and maximizing as a movement, or None when it does not say.
+pub fn windows_move() -> Option<bool> {
+    let mut info = wm::ANIMATIONINFO { cbSize: size_of::<wm::ANIMATIONINFO>() as u32, iMinAnimate: 0 };
+    // SAFETY: the structure is a local of the size it says, as the action writes.
+    let read =
+        unsafe { wm::SystemParametersInfoW(wm::SPI_GETANIMATION, info.cbSize, (&raw mut info).cast(), 0) };
+    (read != 0).then_some(info.iMinAnimate != 0)
+}
+
+/// Whether the user's own settings have it so, as they are read at sign-in. Windows does unless it was turned off.
+pub fn user_wants_windows_to_move() -> bool {
+    let key: Vec<u16> = "Control Panel\\Desktop\\WindowMetrics\0".encode_utf16().collect();
+    let value: Vec<u16> = "MinAnimate\0".encode_utf16().collect();
+    let mut text = [0u16; 16];
+    let mut bytes = size_of_val(&text) as u32;
+    // SAFETY: the names end in a zero, and the buffer is a local of the size given.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            text.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    read != 0 || text[0] != u16::from(b'0')
+}
+
+/// Sets that until the user signs out. It is not written to the user's settings.
+pub fn set_windows_move(on: bool) {
+    let mut info =
+        wm::ANIMATIONINFO { cbSize: size_of::<wm::ANIMATIONINFO>() as u32, iMinAnimate: i32::from(on) };
+    // SAFETY: the structure is a local of the size it says, which the action only reads.
+    unsafe { wm::SystemParametersInfoW(wm::SPI_SETANIMATION, info.cbSize, (&raw mut info).cast(), 0) };
 }
 
 /// The full path of a process's program, "" when it cannot be read.

@@ -58,6 +58,7 @@ mod opening_tests;
 pub mod page;
 #[cfg(test)]
 mod page_tests;
+pub mod rest;
 pub mod stand_in;
 mod start;
 #[cfg(test)]

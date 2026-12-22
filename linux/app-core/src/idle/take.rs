@@ -26,17 +26,17 @@ pub fn take(context: &Context, machine: &Machine, slot: u8, qemu_pid: u32) -> Id
         Err(unread) => (Err(unread), 0.0),
     };
     let kind = if machine.kind == Kind::Windows { GuestKind::Windows } else { GuestKind::Other };
-    let (remote_sessions, power_requests, input) = match kind {
+    let (remote_sessions, power_requests, input, network) = match kind {
         GuestKind::Windows => {
             let report = parse_report(&ask(context, machine, slot).unwrap_or_default());
-            (report.remote_sessions, report.power_requests, report.input)
+            (report.remote_sessions, report.power_requests, report.input, Some(report.network))
         }
         GuestKind::Other => {
             let why = Unread::new("this kind of guest has nothing in it that answers");
-            (Err(why.clone()), Err(why.clone()), Err(why))
+            (Err(why.clone()), Err(why.clone()), Err(why), None)
         }
     };
-    IdleReading { kind, input, remote_sessions, power_requests, vcpu_cores, vcpu_window_seconds }
+    IdleReading { kind, input, remote_sessions, power_requests, network, vcpu_cores, vcpu_window_seconds }
 }
 
 /// What the idle script said. Nothing when the script can't be found here, or the agent didn't
@@ -63,7 +63,7 @@ mod tests {
     const POWER_ASKING: &str = "p|DISPLAY:\np|None.\np|\np|SYSTEM:\np|[PROCESS] vlc.exe\np|\np|AWAYMODE:\np|None.\np|\np|EXECUTION:\np|None.\n";
 
     fn answer(power: &str, input: &str) -> String {
-        format!("sessions ok\ns|0|4|Services\ns|1|1|Console\npower ok\n{power}input {input}\n")
+        format!("sessions ok\ns|0|4|Services\ns|1|1|Console\npower ok\n{power}input {input}\nnetwork 1500\n")
     }
 
     fn rig(scratch: &Scratch, agent: ScriptedAgent, kind: Kind) -> (Context, Machine, Arc<ScriptedAgent>) {
@@ -88,6 +88,7 @@ mod tests {
         assert_eq!(reading.kind, GuestKind::Windows);
         assert_eq!(reading.input, Ok(Input::Seconds(42)));
         assert_eq!(reading.remote_sessions, Ok(0));
+        assert_eq!(reading.network, Some(Ok(1500)));
         let requests = reading.power_requests.unwrap();
         assert_eq!((requests.len(), requests[0].kind), (1, PowerKind::System));
         // No guest time went by, and the window is at least the least there is.

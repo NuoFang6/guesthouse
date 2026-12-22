@@ -16,15 +16,28 @@ fn states(steps: &[Step]) -> Vec<(&str, StepState)> {
 fn a_machine_that_was_off_has_a_line_for_its_start() {
     use StepState::{Done, Later, Now};
     assert_eq!(
-        states(&steps("Office PC", "Paint", Stage::Starting, true)),
+        states(&steps("Office PC", "Paint", Stage::Starting, Stage::Starting)),
         [("Starting Office PC", Now), ("Waiting for Windows", Later), ("Opening Paint", Later)]
     );
     assert_eq!(
-        states(&steps("Office PC", "Paint", Stage::Reaching, true)),
+        states(&steps("Office PC", "Paint", Stage::Reaching, Stage::Starting)),
         [("Office PC is running", Done), ("Waiting for Windows", Now), ("Opening Paint", Later)]
     );
     assert_eq!(
-        states(&steps("Office PC", "Paint", Stage::Asking, true)),
+        states(&steps("Office PC", "Paint", Stage::Asking, Stage::Starting)),
+        [("Office PC is running", Done), ("Windows is ready", Done), ("Opening Paint", Now)]
+    );
+}
+
+#[test]
+fn a_paused_machine_has_a_line_for_going_on() {
+    use StepState::{Done, Later, Now};
+    assert_eq!(
+        states(&steps("Office PC", "Paint", Stage::Continuing, Stage::Continuing)),
+        [("Continuing Office PC", Now), ("Waiting for Windows", Later), ("Opening Paint", Later)]
+    );
+    assert_eq!(
+        states(&steps("Office PC", "Paint", Stage::Asking, Stage::Continuing)),
         [("Office PC is running", Done), ("Windows is ready", Done), ("Opening Paint", Now)]
     );
 }
@@ -33,11 +46,11 @@ fn a_machine_that_was_off_has_a_line_for_its_start() {
 fn a_machine_that_ran_already_has_no_line_about_starting() {
     use StepState::{Done, Later, Now};
     assert_eq!(
-        states(&steps("Office PC", "Paint", Stage::Reaching, false)),
+        states(&steps("Office PC", "Paint", Stage::Reaching, Stage::Reaching)),
         [("Waiting for Windows", Now), ("Opening Paint", Later)]
     );
     assert_eq!(
-        states(&steps("Office PC", "Paint", Stage::Asking, false)),
+        states(&steps("Office PC", "Paint", Stage::Asking, Stage::Reaching)),
         [("Windows is ready", Done), ("Opening Paint", Now)]
     );
 }

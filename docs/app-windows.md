@@ -61,9 +61,24 @@ Osmose uses SDR. The Windows title bar remains visible inside the Mac frame. Sec
 
 Open the machine's settings, go to the Apps page and turn on Show Apps as Their Own Windows. It counts from the machine's next start, so restart a running machine. The same switch from a terminal is `guesthouse-vm set NAME app-windows on`.
 
-The Apps page lists the programs Windows has in its Start menu. Open starts one, and starts the machine first if it is off. The In Launcher switch puts the program in your desktop's menu, as `Notepad (Office PC)` with the program's icon. Show All adds the uninstallers and help files that are left out at first. The machine's card also has Open Another App.
+The Apps page lists the programs Windows has in its Start menu, and the packaged ones such as Notepad, Calculator and what came from the Store. Open starts one. It starts the machine first if it is off, and continues it if it is paused. The In Launcher switch puts the program in your desktop's menu, as `Notepad (Office PC)` with the program's icon. Show All adds the uninstallers and help files that are left out at first. The machine's card also has Open Another App.
 
 From a terminal, `guesthouse --app NAME PROGRAM` does the same as Open for a program given by its path or name in Windows, such as `notepad.exe`, and `guesthouse --app NAME --start-menu ID` takes a Start menu id as `guesthouse-vm apps NAME` lists them. [The commands](headless.md#one-step-from-a-click-to-a-window) have the rest.
+
+## A machine that is there when you need it
+
+A machine that is only used for its programs need not run all day. Click a program while the machine is paused and it goes on, which takes about a second, and the program opens. If a program's windows were still open when the machine was paused, they stay on your desktop with (Paused) in their titles. Click in one or press a key in it and the machine goes on. That first click or key only wakes the machine.
+
+It also goes back to rest by itself. When the last app window has been closed for a minute and Windows is quiet, Guesthouse pauses the machine. It uses no processor time while it is paused, and keeps its memory. A download, a playing video, somebody connected to it by Remote Desktop or a program that is still working keeps it running, and Guesthouse looks again every minute.
+
+This happens to a machine that was started or continued by opening a program. One you started yourself, continued yourself or opened with Show Screen stays on. To choose for one machine, use `guesthouse-vm set NAME on-close`.
+
+- `default` is the above.
+- `keep` never pauses it. Use this for a machine with a program that works without a window, such as one that only has a tray icon.
+- `pause` pauses it after the last window whoever started it, and also when its screen is closed.
+- `shutdown` shuts it down instead.
+
+A machine that can't be paused, such as one on an Intel card, runs on.
 
 ## How it works under Linux
 
@@ -76,7 +91,6 @@ Opening a window starts one viewer for the machine. It stays while the machine r
 ## Linux limits
 
 - The secure desktop, which shows for the User Account Control prompt, and the lock screen, show as one window of the whole screen. The programs are left where they are meanwhile and take no input.
-- Rounded window corners show dark in the corners.
 - Resizing is new and has had little testing.
-- It was tried on KDE Plasma with an NVIDIA card and a Windows 11 guest. On GNOME, sway, Hyprland and niri the pictures show, but whether the mouse and keyboard work there has not been checked. COSMIC works in part. X11 is not supported.
-- A program that has no Start menu shortcut, such as the Store's Notepad and Calculator, is not listed on the Apps page. Open it by name from a terminal.
+- It was tried on KDE Plasma and on GNOME with an NVIDIA card and a Windows 11 guest. On sway, Hyprland and niri the pictures show, but whether the mouse and keyboard work there has not been checked. COSMIC works in part. X11 is not supported.
+- A program that is neither in the Start menu nor packaged is not listed on the Apps page. Open it by its path from a terminal.

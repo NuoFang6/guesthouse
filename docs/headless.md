@@ -93,16 +93,17 @@ guesthouse-vm continue NAME
 
 `idle` reads a running machine and says in plain words whether it would count as idle. It acts on nothing: no machine is paused or stopped, and no setting changes. `idle-action` uses the same reading to pause or shut down a machine nobody uses. A reading takes a few seconds.
 
-For a Windows machine it reads four things:
+For a Windows machine it reads five things:
 
 - the last keyboard or mouse input in the user's session, or that nobody is logged in
 - the Remote Desktop sessions that are connected (one that was left disconnected doesn't count)
 - what programs have asked Windows to stay awake, from `powercfg /requests`, for the display, the system, away mode and execution
+- how much its network cards carry a second, so that a download no program asks to stay awake for counts too
 - the guest's CPU time on this PC, as a share of one core over two seconds before the guest is asked anything, which the host reads from QEMU's own process and needs nothing from the guest
 
 Windows words its own output in the PC's language, so none of it is read by a word. The guest says its sessions by Windows' numbers and station names, and `powercfg`'s text is read by its layout. If that layout isn't what was expected, the reading says it could not be read.
 
-A machine counts as idle only when every one of those was read and every one was quiet. Any one that says busy makes it busy, whatever else could not be read. A reading that could not be taken, such as an agent that did not answer, is never idle: it says it cannot tell. `--minutes N` is how old the last input must be to count as quiet, and is 30 by default. The CPU limit is a few percent of one core. Both are first guesses that no idle Windows has been measured against.
+A machine counts as idle only when every one of those was read and every one was quiet. Any one that says busy makes it busy, whatever else could not be read. A reading that could not be taken, such as an agent that did not answer, is never idle: it says it cannot tell. `--minutes N` is how old the last input must be to count as quiet, and is 30 by default. The CPU limit is a few percent of one core. Both are first guesses that no idle Windows has been measured against. More than 100 KB a second on the network counts as busy.
 
 For an Ubuntu machine, a plain VM or a macOS machine, only the CPU time can be read, as nothing in them answers Guesthouse. That is not enough to call one idle, so it says it cannot tell, and says busy if the CPU time is.
 
@@ -120,15 +121,15 @@ The helper leaves out what no user would call an app window. Menus, tooltips and
 
 ### One step from a click to a window
 
-`guesthouse --app NAME PROGRAM [--start-menu]` is the app's own program, not `guesthouse-vm`, as it starts the window viewer. It does everything in one go. It starts the machine if it is off, the same way `start` does, and says each step. It waits for the helper in the guest to answer, which includes a guest that has only just come up and has no session yet. It starts the program, and then makes sure the machine has one viewer for its app windows: if none is running it starts `guesthouse --app-windows NAME` for it, and if one is, it only starts the program and ends. It needs no display itself, so a failure goes to the terminal and to the log, in words. It refuses at once, before it starts anything, for a machine that is not Windows or has app-windows off.
+`guesthouse --app NAME PROGRAM [--start-menu]` is the app's own program, not `guesthouse-vm`, as it starts the window viewer. It does everything in one go. It starts the machine if it is off, the same way `start` does, and continues it if it is paused, and says each step. It waits for the helper in the guest to answer, which includes a guest that has only just come up and has no session yet. It starts the program, and then makes sure the machine has one viewer for its app windows: if none is running it starts `guesthouse --app-windows NAME` for it, and if one is, it only starts the program and ends. It needs no display itself, so a failure goes to the terminal and to the log, in words. It refuses at once, before it starts anything, for a machine that is not Windows or has app-windows off.
 
-The viewer is one for each machine, whatever starts it. It holds a lock in the machine's run folder as long as it lives, and a viewer that finds it taken says so and ends, so two launches at the same moment leave one viewer. The viewer ends when the machine stops. When the last window of a program closes the viewer stays, with no windows, and the next `guesthouse --app` for the machine finds it and reuses it.
+The viewer is one for each machine, whatever starts it. It holds a lock in the machine's run folder as long as it lives, and a viewer that finds it taken says so and ends, so two launches at the same moment leave one viewer. The viewer ends when the machine stops. When the last window of a program closes the viewer stays, with no windows, and the next `guesthouse --app` for the machine finds it and reuses it. A machine that `guesthouse --app` started or continued is paused again once it has had no window for a minute and is quiet by the measure of `idle`. `on-close` changes that for a machine, and [App windows](app-windows.md#a-machine-that-is-there-when-you-need-it) says how.
 
-`apps NAME` lists the Start menu programs of a running Windows machine, one line each: the id, which is the shortcut's place in the menu, and the name. Uninstallers and help files are marked. Only programs with a Start menu shortcut are in it. The Store's Notepad and Calculator are not, and are started by name or path, such as `notepad.exe`.
+`apps NAME` lists the programs of a running Windows machine, one line each: the id and the name. The id is the shortcut's place in the Start menu, or `aumid:` and Windows' own ID for a packaged program, such as Notepad, Calculator or one from the Store. Uninstallers and help files are marked. A program that is neither is started by its path.
 
 ### Launcher entries
 
-`launcher NAME add PROGRAM` puts a program of the machine in this desktop's menu, as `Notepad (Office PC)`, with an entry that runs `guesthouse --app`. PROGRAM is the id or the name of a Start menu program, which also gives the entry the program's icon, or else a path or name in the guest, which has none. A machine that is off cannot be asked, so there PROGRAM is taken as a path or name, and the command says so; add it again with the machine running to get the Start menu's name and icon. `list` shows the entries and `remove PROGRAM` takes one away, by its name, its program or its id.
+`launcher NAME add PROGRAM` puts a program of the machine in this desktop's menu, as `Notepad (Office PC)`, with an entry that runs `guesthouse --app`. PROGRAM is the id or the name of a program as `apps` lists it, which also gives the entry the program's icon, or else a path or name in the guest, which has none. A machine that is off cannot be asked, so there PROGRAM is taken as a path or name, and the command says so; add it again with the machine running to get the Start menu's name and icon. `list` shows the entries and `remove PROGRAM` takes one away, by its name, its program or its id.
 
 The entries are `guesthouse-ID-PROGRAM.desktop` in `$XDG_DATA_HOME/applications` (`~/.local/share/applications`) and the icons are in `$XDG_DATA_HOME/icons/hicolor/48x48/apps`. Nothing is written anywhere else, and what the guest says of a program cannot make a file name or a second line in an entry. Removing a machine, in the app or with `remove`, removes its entries and their icons, and no other machine's.
 

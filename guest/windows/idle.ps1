@@ -8,6 +8,7 @@
 #   sessions ok|failed, then s|ID|STATE|STATION for each session, by Windows' numbers and station names
 #   power ok|failed, then p|LINE for each line of powercfg's text, each cut short
 #   input SECONDS|nobody|failed
+#   network BYTES|failed, the bytes a second that came and went on the network cards while the rest was read
 # The agent runs this in the scope of its own loop, so no name here may be one of the agent's.
 if (-not ('GpupvSessions' -as [type])) {
     Add-Type -TypeDefinition @'
@@ -39,6 +40,19 @@ public static class GpupvSessions {
 }
 
 $idleCharsKept = 150
+$idleNetMilliseconds = 1000
+# The cards' own counts. Loopback is Windows talking to itself, and is none of them.
+function Get-IdleTraffic {
+    $sum = [long]0
+    foreach ($card in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+        if ($card.NetworkInterfaceType -eq 'Loopback' -or $card.OperationalStatus -ne 'Up') { continue }
+        $counts = $card.GetIPv4Statistics()
+        $sum += $counts.BytesReceived + $counts.BytesSent
+    }
+    $sum
+}
+$idleNetWatch = [Diagnostics.Stopwatch]::StartNew()
+$idleNetBefore = try { Get-IdleTraffic } catch { $null }
 $toolsDir = Join-Path $env:ProgramFiles 'Guesthouse'
 $idleHelper = Join-Path $toolsDir 'idle-input.ps1'
 
@@ -70,3 +84,12 @@ try {
         'input failed'
     }
 } catch { 'input failed' }
+
+try {
+    if ($null -eq $idleNetBefore) { 'network failed' } else {
+        $idleNetLeft = $idleNetMilliseconds - $idleNetWatch.ElapsedMilliseconds
+        if ($idleNetLeft -gt 0) { Start-Sleep -Milliseconds $idleNetLeft }
+        $idleNetRate = ((Get-IdleTraffic) - $idleNetBefore) * 1000 / $idleNetWatch.ElapsedMilliseconds
+        'network ' + [long][Math]::Max(0, $idleNetRate)
+    }
+} catch { 'network failed' }

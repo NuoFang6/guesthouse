@@ -28,3 +28,4 @@ p|ACTIVELOCKSCREEN:
 p|None.
 p|
 input 12
+network 2500000

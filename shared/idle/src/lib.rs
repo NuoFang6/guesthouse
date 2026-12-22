@@ -94,6 +94,9 @@ pub struct IdleReading {
     /// Remote Desktop sessions that are connected, not those that were left disconnected.
     pub remote_sessions: Signal<u32>,
     pub power_requests: Signal<Vec<PowerRequest>>,
+    /// Bytes a second that came and went on the guest's network, while it was asked. None on a host that
+    /// does not ask for it, which then judges by the rest.
+    pub network: Option<Signal<u64>>,
     /// How much of one core the guest's vCPUs used over `vcpu_window_seconds`.
     pub vcpu_cores: Signal<f64>,
     pub vcpu_window_seconds: f64,

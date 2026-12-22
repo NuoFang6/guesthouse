@@ -4,6 +4,9 @@ use super::{Link, hex, key_from};
 use std::io::Read;
 use std::net::{SocketAddr, TcpListener};
 use std::time::Duration;
+use windows_sys::Win32::System::StationsAndDesktops::{
+    CloseDesktop, GetUserObjectInformationW, OpenInputDesktop,
+};
 
 mod app_windows;
 mod clipboard;
@@ -16,6 +19,9 @@ unsafe extern "system" {
     #[link_name = "SystemFunction036"]
     fn rtl_gen_random(buffer: *mut u8, length: u32) -> u8;
 }
+
+const DESKTOP_READOBJECTS: u32 = 1;
+const UOI_NAME: i32 = 2;
 
 /// Runs the helper by that name, as the session's helper started it; its exit code.
 pub fn run(name: &str) -> i32 {
@@ -35,6 +41,31 @@ pub fn nonce() -> Option<String> {
     let mut bytes = [0u8; 16];
     // SAFETY: the buffer holds as many bytes as asked for.
     (unsafe { rtl_gen_random(bytes.as_mut_ptr(), bytes.len() as u32) } != 0).then(|| hex(&bytes))
+}
+
+/// Whether the input is on the user's own desktop, and not on the secure one of a question by Windows
+/// or of the lock screen.
+fn has_users_desktop() -> bool {
+    let mut name = [0u16; 256];
+    let mut needed = 0u32;
+    // SAFETY: the desktop is closed here; the name is read into a buffer of the size given.
+    let is_read = unsafe {
+        let desktop = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+        if desktop.is_null() {
+            return false;
+        }
+        let read = GetUserObjectInformationW(
+            desktop,
+            UOI_NAME,
+            name.as_mut_ptr().cast(),
+            size_of_val(&name) as u32,
+            &mut needed,
+        );
+        CloseDesktop(desktop);
+        read != 0
+    };
+    let end = name.iter().position(|&unit| unit == 0).unwrap_or(name.len());
+    !is_read || String::from_utf16_lossy(&name[..end]).eq_ignore_ascii_case("Default")
 }
 
 /// The key the start wrote on the input, which a helper reads before anything else.

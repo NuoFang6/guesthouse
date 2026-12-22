@@ -87,7 +87,7 @@ fn a_start_menu_program_becomes_an_entry_with_its_icon_and_the_exact_text() {
             "[Desktop Entry]\nType=Application\nVersion=1.0\nName=Paint (Office PC)\n\
              Comment=A program of Office PC, in a window of its own on this desktop.\n\
              Exec={} --app work --start-menu Accessories/Paint\nIcon={}\nTerminal=false\n\
-             Categories=Utility;\nStartupNotify=false\nStartupWMClass=guesthouse-work-mspaint-130b95\n\
+             Categories=Utility;\nStartupNotify=true\nStartupWMClass=guesthouse-work-mspaint-130b95\n\
              X-Guesthouse-Machine=work\nX-Guesthouse-Program=Accessories/Paint\nX-Guesthouse-Target=C:\\\\Windows\\\\System32\\\\mspaint.exe\nX-Guesthouse-Start-Menu=true\n",
             binary(&rig),
             icon.display()

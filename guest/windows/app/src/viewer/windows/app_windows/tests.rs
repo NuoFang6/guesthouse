@@ -449,7 +449,7 @@ fn a_manifest_names_its_apps() {
     // an app with no name of its own has the package's
     assert_eq!(manifest_display_name(&document, "Third"), "ms-resource:PackageName");
     assert_eq!(manifest_display_name(&document, "Missing"), "ms-resource:PackageName");
-    assert_eq!(manifest_logos(&document), vec![r"Assets\Small.png", r"Assets\Big.png"]);
+    assert_eq!(manifest_logos(&document, ""), vec![r"Assets\Small.png", r"Assets\Big.png"]);
     assert!(super::xml::parse("<a><b></a>").is_none());
 }
 

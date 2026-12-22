@@ -21,3 +21,4 @@ p|ACTIVELOCKSCREEN:
 p|Keine.
 p|
 input nobody
+network 1500

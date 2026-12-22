@@ -4,6 +4,7 @@ use super::*;
 use crate::app_windows::modes::mark_screen;
 use crate::app_windows::open_windows::{self, OpenProgram};
 use crate::app_windows::opening::{Stage, Stopped, Why};
+use crate::app_windows::rest;
 use crate::app_windows::viewer_lock::{self, ViewerLock};
 use crate::testing::{ActingQemu, Scratch};
 use std::cell::RefCell;
@@ -165,6 +166,8 @@ fn the_stages_are_told_as_they_begin() {
     let (stages, result) = open_staged_in(&running, r"C:\Windows\notepad.exe");
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(stages, [Stage::Reaching, Stage::Asking], "nothing was started, so no stage says so");
+    let first = crate::slots::first();
+    assert!(!rest::noted(&running.context, &running.machine, first), "it ran before the program was opened");
 
     let other = Scratch::new();
     let off = rig_with(&other, Kind::Windows, true, &[], true, false);
@@ -173,6 +176,53 @@ fn the_stages_are_told_as_they_begin() {
     let _qemu = worker.join().unwrap();
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(stages, [Stage::Starting, Stage::Reaching, Stage::Asking]);
+    assert!(rest::noted(&off.context, &off.machine, first), "it runs for the program");
+}
+
+/// A machine that is paused, and a pretend `guesthouse-task` that writes what it was asked to the file
+/// `asked` and lets it go on, as far as anyone can see from outside.
+fn paused(scratch: &Scratch) -> Rig {
+    let rig = rig(scratch, Kind::Windows, true, &[]);
+    crate::pause::write_note(&rig.context, &rig.machine).unwrap();
+    let note = rig.context.notes_folder(None).join(crate::pause::NOTE_FILE);
+    scratch.program(
+        "program/guesthouse-task",
+        &format!("#!/bin/sh\necho \"$@\" > '{}'\nrm '{}'\n", scratch.path("asked").display(), note.display()),
+    );
+    rig
+}
+
+#[test]
+fn a_paused_machine_goes_on_for_the_program() {
+    let scratch = Scratch::new();
+    let rig = paused(&scratch);
+    let (stages, result) = open_staged_in(&rig, r"C:\Windows\notepad.exe");
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(stages, [Stage::Continuing, Stage::Reaching, Stage::Asking]);
+    assert_eq!(fs::read_to_string(scratch.path("asked")).unwrap().trim(), "continue work");
+    assert_eq!(rig.helper.requests().len(), 1, "then the program was started");
+    assert!(rest::noted(&rig.context, &rig.machine, crate::slots::first()), "it is paused again after");
+}
+
+#[test]
+fn a_pause_that_is_being_made_is_waited_for_and_then_undone() {
+    let scratch = Scratch::new();
+    let rig = paused(&scratch);
+    let slot = crate::slots::first();
+    crate::pause::remove_note(&rig.context).unwrap();
+    let resting = rest::hold_for_rest(&rig.context, slot).unwrap();
+    let pausing = {
+        let (context, machine) = (rig.context.clone(), rig.machine.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            crate::pause::write_note(&context, &machine).unwrap();
+            drop(resting);
+        })
+    };
+    let (stages, result) = open_staged_in(&rig, r"C:\Windows\notepad.exe");
+    pausing.join().unwrap();
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(stages[0], Stage::Continuing, "it was seen running and is paused by now");
 }
 
 #[test]

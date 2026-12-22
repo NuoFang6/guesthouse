@@ -1,6 +1,6 @@
 //! The Start menu's programs, which program a window is of, and a program's icon.
 
-use super::com::{in_apartment, target_of};
+use super::com::{all_programs, in_apartment, target_of};
 use super::json::{Value, num, text};
 use super::link::{answer, js};
 use super::native::*;
@@ -18,7 +18,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetFileVersionInfoW, VerQueryValueW, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::Storage::Packaging::Appx::{
-    GetApplicationUserModelId, GetPackageFullName, GetPackagePathByFullName,
+    GetApplicationUserModelId, GetPackageFullName, GetPackagePathByFullName, GetPackagesByPackageFamily,
 };
 use windows_sys::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -256,6 +256,71 @@ pub fn apps(link: Arc<Link>, n: i64, icons: bool) {
     });
 }
 
+/// How the id of a packaged program starts, here and in a window's `app`.
+const AUMID: &str = "aumid:";
+/// How many characters of a package's family name say who made it.
+const PUBLISHER: usize = 13;
+
+/// Whether this is a packaged program's Application User Model ID: Name_publisher!App. An ordinary
+/// program in the list of all programs has a path there, or a word of its own choice.
+pub fn is_packaged(aumid: &str) -> bool {
+    let Some((family, app)) = aumid.split_once('!') else { return false };
+    let Some((name, publisher)) = family.rsplit_once('_') else { return false };
+    let plain = |text: &str| {
+        !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    };
+    plain(name) && plain(app) && publisher.len() == PUBLISHER && plain(publisher)
+}
+
+/// What the shell starts a packaged program by, from the id `apps` gave it. None for another id.
+pub fn packaged_path(id: &str) -> Option<String> {
+    let aumid = id.strip_prefix(AUMID).filter(|aumid| is_packaged(aumid))?;
+    Some(format!("shell:AppsFolder\\{aumid}"))
+}
+
+/// The folder of the package a packaged program is of, "" when Windows does not say.
+fn folder_of_family(family: &str) -> String {
+    let family = wide(family);
+    let (mut count, mut length) = (0u32, 0u32);
+    // SAFETY: asked first for the sizes, and then with room for as much as it said.
+    unsafe {
+        GetPackagesByPackageFamily(
+            family.as_ptr(),
+            &mut count,
+            std::ptr::null_mut(),
+            &mut length,
+            std::ptr::null_mut(),
+        );
+        if count == 0 || length == 0 {
+            return String::new();
+        }
+        let mut names = vec![std::ptr::null_mut(); count as usize];
+        let mut text = vec![0u16; length as usize];
+        if GetPackagesByPackageFamily(
+            family.as_ptr(),
+            &mut count,
+            names.as_mut_ptr(),
+            &mut length,
+            text.as_mut_ptr(),
+        ) != 0
+        {
+            return String::new();
+        }
+        package_folder(&from_wide(&text))
+    }
+}
+
+/// The icon of a packaged program that need not be running, "" when it has none.
+fn packaged_icon(aumid: &str) -> String {
+    let (family, app) = aumid.split_once('!').unwrap_or((aumid, ""));
+    let folder = folder_of_family(family);
+    if folder.is_empty() {
+        return String::new();
+    }
+    let logo = package_logo(&folder, app, ICON_SIDE).ok().flatten();
+    logo.and_then(|logo| png_on_square(&logo, ICON_SIDE)).map(|png| base64_encode(&png)).unwrap_or_default()
+}
+
 pub(super) fn apps_line(n: i64, icons: bool) -> Result<String, String> {
     let mut found: BTreeMap<NoCase, String> = BTreeMap::new();
     for folder in start_menu_folders() {
@@ -284,6 +349,19 @@ pub(super) fn apps_line(n: i64, icons: bool) -> Result<String, String> {
             String::new()
         };
         app_json(&mut out, &id.0, name, &target, &icon, is_minor(name));
+    }
+    // A packaged program, such as Notepad, Calculator or one from the Store, has no shortcut.
+    for (name, aumid) in all_programs() {
+        if name.is_empty() || !is_packaged(&aumid) {
+            continue;
+        }
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        let id = format!("{AUMID}{aumid}");
+        let icon = if icons { packaged_icon(&aumid) } else { String::new() };
+        app_json(&mut out, &id, &name, &id, &icon, is_minor(&name));
     }
     out.push_str("]}");
     Ok(out)
@@ -600,11 +678,14 @@ pub fn manifest_display_name(document: &xml::Document, app_id: &str) -> String {
     display
 }
 
-/// The logo files a manifest names, as PackageLogo looks for them.
-pub fn manifest_logos(document: &xml::Document) -> Vec<String> {
+/// The logo files a manifest names for the app of that id ("" for the first app), as PackageLogo looks
+/// for them.
+pub fn manifest_logos(document: &xml::Document, app_id: &str) -> Vec<String> {
     let mut logos = Vec::new();
-    for (node, _) in document.by_tag("*") {
-        if node.local_name() != "VisualElements" {
+    for (node, parent) in document.by_tag("*") {
+        if node.local_name() != "VisualElements"
+            || !app_id.is_empty() && parent.attribute("Id") != Some(app_id)
+        {
             continue;
         }
         for key in ["Square44x44Logo", "Square150x150Logo", "Logo"] {
@@ -738,7 +819,8 @@ fn package_display_name(aumid: &str, pid: u32) -> String {
 fn program_icon(window: Hwnd, path: &str, pid: u32, side: i32) -> Result<Option<String>, String> {
     let folder = package_folder(&package_full_name_of(pid));
     if !folder.is_empty()
-        && let Some(logo) = package_logo(&folder, side)?
+        && let Some(logo) =
+            package_logo(&folder, aumid_of(pid).split_once('!').map_or("", |(_, app)| app), side)?
     {
         return png_on_square(&logo, side)
             .map(|png| Some(base64_encode(&png)))
@@ -753,9 +835,9 @@ fn program_icon(window: Hwnd, path: &str, pid: u32, side: i32) -> Result<Option<
 }
 
 // The logo files of the package's app in the manifest, the one nearest the size wanted at or above it.
-fn package_logo(folder: &str, side: i32) -> Result<Option<Image>, String> {
+fn package_logo(folder: &str, app_id: &str, side: i32) -> Result<Option<Image>, String> {
     let Some(document) = read_manifest(folder)? else { return Ok(None) };
-    for logo in manifest_logos(&document) {
+    for logo in manifest_logos(&document, app_id) {
         let relative = logo.replace('/', "\\");
         if has_invalid_path_chars(&relative) {
             return Err(ILLEGAL_PATH.to_owned());

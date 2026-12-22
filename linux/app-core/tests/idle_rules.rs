@@ -36,6 +36,7 @@ fn reading(answer: &str, vcpu_cores: Result<f64, Unread>) -> IdleReading {
         input: report.input,
         remote_sessions: report.remote_sessions,
         power_requests: report.power_requests,
+        network: Some(report.network),
         vcpu_cores,
         vcpu_window_seconds: 5.0,
     }
@@ -51,6 +52,8 @@ fn the_script_says_its_parts_in_the_words_read_here() {
         "'input nobody'",
         "\"input $secs\"",
         "'input failed'",
+        "'network ' + [long][Math]::Max(0, $idleNetRate)",
+        "'network failed'",
         "'p|' + $idleText.Substring(0, [Math]::Min($idleCharsKept, $idleText.Length))",
         "lines.AppendLine(\"s|\" + one.Id + \"|\" + one.State + \"|\" + Marshal.PtrToStringUni(one.Station));",
         "$idleCharsKept = 150",
@@ -133,8 +136,8 @@ fn what_is_missing_or_not_ours_is_unread_with_these_reasons() {
 #[test]
 fn each_reading_gets_the_verdict_it_gets_today() {
     let limits = Limits::default();
-    assert_eq!(limits, Limits { input_quiet_seconds: 1800, vcpu_cores: 0.05 });
-    assert_eq!(Limits::new(1), Limits { input_quiet_seconds: 60, vcpu_cores: 0.05 });
+    assert_eq!(limits, Limits { input_quiet_seconds: 1800, vcpu_cores: 0.05, network_bytes: 100_000 });
+    assert_eq!(Limits::new(1), Limits { input_quiet_seconds: 60, vcpu_cores: 0.05, network_bytes: 100_000 });
     assert_eq!(Limits::new(u64::MAX).input_quiet_seconds, u64::MAX);
     assert_eq!(judge(&reading(QUIET, Ok(0.05)), &limits), Verdict::Idle, "the limit itself is quiet");
     assert_eq!(
@@ -152,6 +155,7 @@ fn each_reading_gets_the_verdict_it_gets_today() {
             Busy::PowerRequest(request(PowerKind::System, AUDIO)),
             Busy::PowerRequest(request(PowerKind::System, GAME)),
             Busy::PowerRequest(request(PowerKind::Execution, "[SERVICE] BITS")),
+            Busy::Network { bytes: 2_500_000 },
         ])
     );
     assert_eq!(
@@ -161,6 +165,7 @@ fn each_reading_gets_the_verdict_it_gets_today() {
             "Last input: nothing in the user's session said when the last input was".to_owned(),
             "Remote sessions: the guest could not read its sessions".to_owned(),
             "Power requests: the guest could not read its power requests".to_owned(),
+            "Network: the guest could not read how busy its network is".to_owned(),
         ])
     );
 }
@@ -174,6 +179,7 @@ fn every_sentence_for_a_quiet_reading_is_as_today() {
             "Last input       2 hours ago",
             "Remote sessions  none connected",
             "Power requests   none",
+            "Network          2 KB a second",
             "CPU time         1% of one core, over 5 seconds",
             "",
             "Would count as idle.",
@@ -193,6 +199,7 @@ fn every_sentence_for_a_busy_reading_is_as_today() {
             "Last input       12 seconds ago".to_owned(),
             "Remote sessions  2 connected".to_owned(),
             format!("Power requests   {power}"),
+            "Network          2500 KB a second".to_owned(),
             "CPU time         50% of one core, over 5 seconds".to_owned(),
             String::new(),
             "Not idle.".to_owned(),
@@ -203,6 +210,7 @@ fn every_sentence_for_a_busy_reading_is_as_today() {
             format!("Busy: a program asks Windows to stay awake (system): {AUDIO}."),
             format!("Busy: a program asks Windows to stay awake (system): {GAME}."),
             "Busy: a program asks Windows to stay awake (execution): [SERVICE] BITS.".to_owned(),
+            "Busy: its network carries 2500 KB a second.".to_owned(),
         ]
     );
 }
@@ -220,6 +228,7 @@ fn every_sentence_for_a_reading_that_could_not_be_taken_is_as_today() {
             "Last input       not read (nothing in the user's session said when the last input was)",
             "Remote sessions  not read (the guest could not read its sessions)",
             "Power requests   not read (the guest could not read its power requests)",
+            "Network          not read (the guest could not read how busy its network is)",
             "CPU time         not read (the guest's process was gone)",
             "",
             "Cannot tell if it is idle.",
@@ -227,6 +236,7 @@ fn every_sentence_for_a_reading_that_could_not_be_taken_is_as_today() {
             "Last input: nothing in the user's session said when the last input was",
             "Remote sessions: the guest could not read its sessions",
             "Power requests: the guest could not read its power requests",
+            "Network: the guest could not read how busy its network is",
         ]
     );
 }
@@ -263,19 +273,19 @@ fn every_sentence_for_a_guest_only_the_host_can_read_is_as_today() {
 fn what_the_numbers_were_judged_by_is_said_as_today() {
     assert_eq!(
         limits_text(&Limits::default()),
-        "Input counts as quiet after 30 minutes. More than 5% of one core counts as busy. Nothing was changed."
+        "Input counts as quiet after 30 minutes. More than 5% of one core or 100 KB a second on the network counts as busy. Nothing was changed."
     );
     assert_eq!(
         limits_text(&Limits::new(1)),
-        "Input counts as quiet after 1 minute. More than 5% of one core counts as busy. Nothing was changed."
+        "Input counts as quiet after 1 minute. More than 5% of one core or 100 KB a second on the network counts as busy. Nothing was changed."
     );
     assert_eq!(
         limits_text(&Limits::new(185)),
-        "Input counts as quiet after 3 hours 5 minutes. More than 5% of one core counts as busy. Nothing was changed."
+        "Input counts as quiet after 3 hours 5 minutes. More than 5% of one core or 100 KB a second on the network counts as busy. Nothing was changed."
     );
     assert_eq!(
         limits_text(&Limits::new(0)),
-        "Input counts as quiet after 0 seconds. More than 5% of one core counts as busy. Nothing was changed."
+        "Input counts as quiet after 0 seconds. More than 5% of one core or 100 KB a second on the network counts as busy. Nothing was changed."
     );
 }
 

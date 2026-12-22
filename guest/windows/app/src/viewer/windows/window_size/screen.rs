@@ -4,7 +4,7 @@ use super::{Mode, Screen};
 use std::ptr::{null, null_mut};
 use std::thread::sleep;
 use std::time::Duration;
-use windows_sys::Win32::Foundation::RECT;
+use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP,
     DISPLAY_DEVICEW, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_CURRENT_SETTINGS,
@@ -20,6 +20,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 /// the same.
 const OUR_MONITOR: &str = r"MONITOR\GHS0001\";
 const PAUSE: Duration = Duration::from_millis(30);
+/// How often the window in front is looked for, a [`PAUSE`] apart.
+const LOOKS: u32 = 4;
 
 pub struct Windows;
 
@@ -69,7 +71,11 @@ impl Screen for Windows {
     /// a window like any other that happens to be as large as the monitor, and a new size under it
     /// does it no harm. App windows sizes a window so when its host window is maximized on a monitor
     /// with no panel: held back for it, the screen never grew for a program started beside it, which
-    /// then was never seen (measured).
+    /// then was never seen (measured). And with no window in front there is no such app: after a start
+    /// there is none until the first program, which then came up with the screen changing under it and
+    /// was black for a second (seen). There is also none while Windows asks something on its secure
+    /// desktop, and then a game may well be behind it. One can also be missing for a moment while another takes its
+    /// place, so it is looked for a few times.
     fn app_fullscreen(&mut self) -> bool {
         let mut state = 0;
         // SAFETY: the calls are given structures of the size they say, and a window that may be gone,
@@ -84,11 +90,10 @@ impl Screen for Windows {
             if state != QUNS_BUSY {
                 return false;
             }
-            let front = GetForegroundWindow();
+            let Some(front) = front_window() else { return !super::super::has_users_desktop() };
             let mut window = RECT::default();
             let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-            if front.is_null()
-                || GetWindowRect(front, &mut window) == 0
+            if GetWindowRect(front, &mut window) == 0
                 || GetMonitorInfoW(MonitorFromWindow(front, MONITOR_DEFAULTTONEAREST), &mut info) == 0
             {
                 return true;
@@ -165,6 +170,21 @@ pub fn starts_with_ignoring_case(field: &[u16], start: &str) -> bool {
             .iter()
             .zip(start.bytes())
             .all(|(&unit, byte)| u8::try_from(unit).is_ok_and(|unit| unit.eq_ignore_ascii_case(&byte)))
+}
+
+/// The window in front, if there is one within a few looks.
+fn front_window() -> Option<HWND> {
+    for look in 0..LOOKS {
+        if look > 0 {
+            sleep(PAUSE);
+        }
+        // SAFETY: no arguments, and the window is only passed on.
+        let front = unsafe { GetForegroundWindow() };
+        if !front.is_null() {
+            return Some(front);
+        }
+    }
+    None
 }
 
 /// Whether the window covers the monitor.

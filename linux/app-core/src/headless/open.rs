@@ -1,5 +1,5 @@
-//! `guesthouse --app`: one step from a click to a program's window. It starts the machine if it is off,
-//! waits for the helper in the guest to answer, makes sure the machine has one viewer to show its
+//! `guesthouse --app`: one step from a click to a program's window. It starts the machine if it is off
+//! and continues it if it is paused, waits for the helper in the guest to answer, makes sure the machine has one viewer to show its
 //! windows, and starts the program there. The viewer is another process, which the caller knows how to
 //! start and this does not, so it is given as a function.
 //!
@@ -21,11 +21,12 @@ use super::windows::running_slot;
 use crate::app_windows::modes::{screen_open, screen_open_text};
 use crate::app_windows::open_windows::{open_in, window_count};
 use crate::app_windows::opening::{Stage, Stopped, Why};
-use crate::app_windows::viewer_lock;
 use crate::app_windows::{MachineLink, connect_side, is_on, off_text, set_on};
+use crate::app_windows::{rest, viewer_lock};
 use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::machine::{Kind, Machine};
+use crate::slots;
 use crate::tasks::{State, status};
 use guesthouse_daemon::slot::Slot;
 use std::io::Write;
@@ -115,11 +116,22 @@ pub fn open_staged(
     if !is_on(context, &machine) {
         return Err(Stopped::new(Why::Off, off_text(&machine)));
     }
-    if status(context, &machine).state != State::Running {
-        stage(Stage::Starting);
+    // From here on the machine is not put to rest under this opening, and a pause that is being made
+    // now is waited for: the machine is then continued below.
+    let found = status(context, &machine);
+    let mut held = found.slot.map(slots::number).and_then(|slot| rest::hold_for_opening(context, slot));
+    match status(context, &machine).state {
+        State::Running => {}
+        State::Paused => stage(Stage::Continuing),
+        _ => stage(Stage::Starting),
     }
-    bring_up(context, &machine, out).map_err(|failure| Stopped::new(Why::NotStarted, failure.0))?;
+    let brought_up =
+        bring_up(context, &machine, out).map_err(|failure| Stopped::new(Why::NotStarted, failure.0))?;
     let slot = running_slot(context, &machine, "app windows").map_err(other)?;
+    held = held.or_else(|| rest::hold_for_opening(context, slot));
+    if brought_up {
+        let _ = rest::note(context, &machine, slot);
+    }
     // The screen and the app windows each take the machine's one connection from the other, so the
     // one that is open is not fought: the app's own Open closes the screen first, and a command says so.
     if screen_open(context, slot).map_err(|error| other(error.into()))? {
@@ -138,6 +150,7 @@ pub fn open_staged(
         viewer.end();
     }
     started.map_err(other)?;
+    drop(held);
     Ok(Opened { slot, windows_before })
 }
 
@@ -161,7 +174,7 @@ pub fn turn_on(context: &Context, machine: &str, out: &mut dyn Write) -> Result<
 /// close it. A machine that is not running has no screen open.
 pub fn wait_screen_closed(context: &Context, machine: &str, most: Duration) -> Result<()> {
     let machine = find(context, machine)?;
-    let Some(slot) = status(context, &machine).slot.map(crate::slots::number) else { return Ok(()) };
+    let Some(slot) = status(context, &machine).slot.map(slots::number) else { return Ok(()) };
     let until = Instant::now() + most;
     while screen_open(context, slot)? {
         if Instant::now() >= until {
@@ -175,15 +188,19 @@ pub fn wait_screen_closed(context: &Context, machine: &str, most: Duration) -> R
     Ok(())
 }
 
-/// Starts the machine if it is off, and waits until it is running. A machine another start is
-/// bringing up is waited for.
-fn bring_up(context: &Context, machine: &Machine, out: &mut dyn Write) -> Result<()> {
+/// Starts the machine if it is off, continues it if it is paused, and waits until it is running. A
+/// machine another start is bringing up is waited for. Says whether it runs because of this.
+fn bring_up(context: &Context, machine: &Machine, out: &mut dyn Write) -> Result<bool> {
     let name = &machine.name;
     let until = Instant::now() + START_WAIT;
+    let mut brought_up = false;
     loop {
         match status(context, machine).state {
-            State::Running => return Ok(()),
-            State::Paused => return Err(Failure::new(crate::pause::PAUSED)),
+            State::Running => return Ok(brought_up),
+            State::Paused => {
+                super::pause::go_on(context, machine, out)?;
+                brought_up = true;
+            }
             State::Off => {
                 // A start that fails because another one is under way is not a failure: that other
                 // one is waited for. Anything else is.
@@ -193,6 +210,8 @@ fn bring_up(context: &Context, machine: &Machine, out: &mut dyn Write) -> Result
                     }
                 } else if status(context, machine).state == State::Off {
                     return Err(Failure(format!("{name} did not start.")));
+                } else {
+                    brought_up = true;
                 }
             }
             State::Starting => {

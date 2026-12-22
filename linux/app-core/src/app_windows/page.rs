@@ -25,12 +25,13 @@ pub const OPEN: &str = "Open";
 pub const IN_LAUNCHER: &str = "In Launcher";
 pub const SHOW_ALL: &str = "Show All";
 pub const TRY_AGAIN: &str = "Try Again";
-pub const FOOTNOTE: &str = "Opening an app starts this machine if it is off. The whole desktop stays one click \
-                            away on the machine's card.";
+pub const FOOTNOTE: &str = "Opening an app starts this machine if it is off and continues it if it is paused. \
+                            The whole desktop stays one click away on the machine's card.";
 pub const LOOKING: &str = "Looking for programs in Windows.";
 pub const NOT_RUNNING: &str = "Not running";
 /// The second line of a program whose open windows are not known.
 pub const STARTS_MACHINE: &str = "Starts the machine to open";
+pub const CONTINUES_MACHINE: &str = "Continues the machine to open";
 pub const AFTER_RESTART: &str = "Opens after the machine's next start";
 /// Why Open waits, on a running machine that cannot be reached yet.
 pub const OPEN_WAITS: &str = "The machine has to start again before apps can open as windows.";
@@ -53,6 +54,9 @@ pub enum Body {
     SwitchedOff,
     /// The machine is off: the launcher's programs, and that the full list shows when it runs.
     MachineOff,
+    /// The machine is paused, and its guest answers nothing: the launcher's programs, each of which
+    /// lets the machine go on when opened.
+    Paused,
     /// The machine is coming up, being installed or going down: nothing can be asked yet.
     Waiting(State),
     /// The machine runs and has no way in to its helper until it starts again. The launcher's programs
@@ -69,8 +73,9 @@ pub fn body(situation: &Situation) -> Body {
     match situation.state {
         // This host never has a failed machine or a stalled shutdown, which the common states have.
         State::Off | State::Failed => Body::MachineOff,
-        // A paused guest answers nothing, so its helper isn't asked.
-        State::Starting | State::Installing | State::Stopping | State::StoppingStalled | State::Paused => {
+        State::Paused if situation.has_forward == Some(false) => Body::NeedsRestart,
+        State::Paused => Body::Paused,
+        State::Starting | State::Installing | State::Stopping | State::StoppingStalled => {
             Body::Waiting(situation.state)
         }
         State::Running if situation.has_forward == Some(false) => Body::NeedsRestart,
@@ -109,13 +114,10 @@ pub fn placeholder(body: Body, machine_name: &str) -> Option<String> {
                 "Windows is still being installed on {machine_name}. Its programs are listed here after that."
             )
         }
-        Body::Waiting(State::Paused) => {
-            format!("{machine_name} is paused. Continue it, and its programs are listed here.")
-        }
         Body::Waiting(_) => {
             format!("{machine_name} is shutting down. Its programs are listed here when it runs.")
         }
-        Body::MachineOff | Body::NeedsRestart | Body::Ask => return None,
+        Body::MachineOff | Body::Paused | Body::NeedsRestart | Body::Ask => return None,
     })
 }
 
@@ -124,6 +126,22 @@ pub fn off_note(machine_name: &str) -> String {
     format!(
         "{machine_name} is off, so Windows cannot list its programs. These are the ones already in the \
          launcher, and each starts the machine when opened. The full list shows when the machine runs."
+    )
+}
+
+/// The note over the launcher's programs when the machine is paused.
+pub fn paused_note(machine_name: &str) -> String {
+    format!(
+        "{machine_name} is paused, so Windows cannot list its programs. These are the ones already in the \
+         launcher, and each continues the machine when opened. The full list shows when the machine runs."
+    )
+}
+
+/// What the page says when the machine is paused and the launcher has none.
+pub fn paused_and_none(machine_name: &str) -> String {
+    format!(
+        "{machine_name} is paused, and no program of it is in the launcher yet. Continue it, and its programs \
+         are listed here."
     )
 }
 
@@ -251,10 +269,19 @@ fn entry_names(entry: &Listed, machine: &Machine) -> String {
     entry.name.strip_suffix(&suffix).unwrap_or(&entry.name).to_owned()
 }
 
-/// The program a Start menu listing stands for, as `launcher add` takes it.
+/// What opens a listed program. A packaged one, which has no shortcut in the Start menu, is opened by its
+/// ID through the shell, as it is from one of its open windows, so both make the same launcher entry.
+fn launch_of(app: &App) -> Launch {
+    if launcher::is_aumid(&app.id) {
+        return Launch::Path { path: launcher::launch_path(&app.id), args: String::new() };
+    }
+    Launch::App(app.id.clone())
+}
+
+/// The program a listing stands for, as `launcher add` takes it.
 pub fn program_of(app: &App, icon: Option<Vec<u8>>) -> Program {
     let target = if app.target.is_empty() { &app.id } else { &app.target };
-    Program { name: app.name.clone(), exe: target.clone(), launch: Launch::App(app.id.clone()), icon }
+    Program { name: app.name.clone(), exe: target.clone(), launch: launch_of(app), icon }
 }
 
 /// The rows of the list a running machine gave, sorted by name. A program that has a launcher entry is
@@ -272,14 +299,21 @@ pub fn rows_found(
         .map(|app| {
             let target = if app.target.is_empty() { &app.id } else { &app.target };
             let app_id = launcher::app_id(machine, target);
+            let (program, start_menu) = match launch_of(app) {
+                Launch::App(id) => (id, true),
+                Launch::Path { path, .. } => (path, false),
+            };
             // Two Start menu programs of one file share an entry, and the entry is one program's.
-            let in_launcher = entries
-                .iter()
-                .any(|entry| entry.app_id == app_id && entry.start_menu && entry.program == app.id);
+            let in_launcher = entries.iter().any(|entry| {
+                entry.app_id == app_id
+                    && entry.start_menu == start_menu
+                    && (entry.program == program
+                        || !start_menu && entry.program.eq_ignore_ascii_case(&program))
+            });
             Row {
                 name: app.name.clone(),
-                program: app.id.clone(),
-                start_menu: true,
+                program,
+                start_menu,
                 target: target.clone(),
                 icon: crate::text::base64_decode(&app.icon)
                     .filter(|png| !png.is_empty())

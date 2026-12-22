@@ -139,6 +139,7 @@ pub fn check_idle(machines: &Path, id: &str, sample_window: Duration) -> Result<
         input,
         remote_sessions,
         power_requests,
+        network: None,
         vcpu_cores,
         vcpu_window_seconds: sample_window.as_secs_f64().max(0.1),
     };

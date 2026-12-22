@@ -1,6 +1,7 @@
-//! A shortcut's target as the C# read it, through WScript.Shell's IDispatch: CreateShortcut, then
-//! TargetPath. Called on a thread of its own, which joins COM's multithreaded apartment as a .NET
-//! pool thread is in.
+//! What the shell says of programs, through IDispatch: a shortcut's target (WScript.Shell's
+//! CreateShortcut, then TargetPath, as the C# read it) and the packaged programs in the folder of all
+//! programs (Shell.Application). Called on a thread of its own, which joins COM's multithreaded
+//! apartment as a .NET pool thread is in.
 
 use super::native::wide;
 use std::ffi::c_void;
@@ -15,6 +16,7 @@ const IID_NULL: GUID = GUID::from_u128(0);
 const LOCALE_USER_DEFAULT: u32 = 0x0400;
 const DISPATCH_METHOD: u16 = 1;
 const DISPATCH_PROPERTYGET: u16 = 2;
+const VT_I4: u16 = 3;
 const VT_BSTR: u16 = 8;
 const VT_DISPATCH: u16 = 9;
 
@@ -62,6 +64,12 @@ unsafe extern "system" {
     fn VariantClear(variant: *mut Variant) -> i32;
 }
 
+/// What a member is called with.
+enum Arg<'a> {
+    Text(&'a str),
+    Number(i32),
+}
+
 /// An IDispatch, released when dropped.
 struct Dispatch(*mut c_void);
 
@@ -78,8 +86,65 @@ impl Dispatch {
         unsafe { &**(self.0 as *mut *const DispatchCalls) }
     }
 
-    /// Calls a member by name with string arguments; its result, to be cleared by the caller.
-    fn call(&self, name: &str, flags: u16, args: &[&str]) -> Option<Variant> {
+    /// A new object of the class that goes by this name.
+    fn create(class: &str) -> Option<Self> {
+        let mut clsid = GUID::from_u128(0);
+        let mut object = std::ptr::null_mut();
+        // SAFETY: the reference Windows gives is the Dispatch's.
+        unsafe {
+            (CLSIDFromProgID(wide(class).as_ptr(), &mut clsid) >= 0
+                && CoCreateInstance(&clsid, std::ptr::null_mut(), CLSCTX_SERVER, &IID_IDISPATCH, &mut object)
+                    >= 0
+                && !object.is_null())
+            .then_some(Self(object))
+        }
+    }
+
+    /// The object a member gives.
+    fn object(&self, name: &str, flags: u16, args: &[Arg]) -> Option<Self> {
+        let mut result = self.call(name, flags, args)?;
+        let object = result.value as *mut c_void;
+        let given = result.vt == VT_DISPATCH && !object.is_null();
+        // SAFETY: the object is the variant's, which is cleared here: it gets a reference of its own first.
+        unsafe {
+            if given {
+                ((**(object as *mut *const DispatchCalls)).add_ref)(object);
+            }
+            VariantClear(&mut result);
+        }
+        given.then_some(Self(object))
+    }
+
+    /// The text of a property, "" when it has none.
+    fn text(&self, name: &str) -> String {
+        let Some(mut result) = self.call(name, DISPATCH_PROPERTYGET, &[]) else { return String::new() };
+        let mut text = String::new();
+        if result.vt == VT_BSTR && result.value != 0 {
+            let start = result.value as *const u16;
+            // SAFETY: a BSTR ends in a zero, and lives until the variant is cleared.
+            unsafe {
+                let mut length = 0;
+                while *start.add(length) != 0 {
+                    length += 1;
+                }
+                text = String::from_utf16_lossy(std::slice::from_raw_parts(start, length));
+            }
+        }
+        // SAFETY: the variant is this function's.
+        unsafe { VariantClear(&mut result) };
+        text
+    }
+
+    fn number(&self, name: &str) -> i32 {
+        let Some(mut result) = self.call(name, DISPATCH_PROPERTYGET, &[]) else { return 0 };
+        let number = if result.vt == VT_I4 { result.value as u32 as i32 } else { 0 };
+        // SAFETY: the variant is this function's.
+        unsafe { VariantClear(&mut result) };
+        number
+    }
+
+    /// Calls a member by name; its result, to be cleared by the caller.
+    fn call(&self, name: &str, flags: u16, args: &[Arg]) -> Option<Variant> {
         let name = wide(name);
         let names = [name.as_ptr()];
         let mut id = 0i32;
@@ -100,11 +165,12 @@ impl Dispatch {
             let mut variants: Vec<Variant> = args
                 .iter()
                 .rev()
-                .map(|arg| Variant {
-                    vt: VT_BSTR,
-                    reserved: [0; 3],
-                    value: SysAllocString(wide(arg).as_ptr()) as usize,
-                    extra: 0,
+                .map(|arg| {
+                    let (vt, value) = match arg {
+                        Arg::Text(text) => (VT_BSTR, SysAllocString(wide(text).as_ptr()) as usize),
+                        Arg::Number(number) => (VT_I4, *number as u32 as usize),
+                    };
+                    Variant { vt, reserved: [0; 3], value, extra: 0 }
                 })
                 .collect();
             let mut params = DispParams {
@@ -125,7 +191,7 @@ impl Dispatch {
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
             );
-            for variant in &variants {
+            for variant in variants.iter().filter(|variant| variant.vt == VT_BSTR) {
                 SysFreeString(variant.value as *const u16);
             }
             if status < 0 {
@@ -150,45 +216,21 @@ pub fn in_apartment<T>(work: impl FnOnce() -> T) -> T {
 
 /// The shortcut's target path, "" when it cannot be read. Called in an apartment (in_apartment).
 pub fn target_of(shortcut: &str) -> String {
-    // SAFETY: COM objects are released by Dispatch, variants cleared.
-    unsafe {
-        let mut clsid = GUID::from_u128(0);
-        if CLSIDFromProgID(wide("WScript.Shell").as_ptr(), &mut clsid) < 0 {
-            return String::new();
-        }
-        let mut object = std::ptr::null_mut();
-        if CoCreateInstance(&clsid, std::ptr::null_mut(), CLSCTX_SERVER, &IID_IDISPATCH, &mut object) < 0
-            || object.is_null()
-        {
-            return String::new();
-        }
-        let shell = Dispatch(object);
-        let Some(mut link) = shell.call("CreateShortcut", DISPATCH_METHOD, &[shortcut]) else {
-            return String::new();
-        };
-        if link.vt != VT_DISPATCH || link.value == 0 {
-            VariantClear(&mut link);
-            return String::new();
-        }
-        // The shortcut object is the variant's: it gets a reference of its own here.
-        let shortcut_object = link.value as *mut c_void;
-        ((**(shortcut_object as *mut *const DispatchCalls)).add_ref)(shortcut_object);
-        VariantClear(&mut link);
-        let shortcut_object = Dispatch(shortcut_object);
-        let Some(mut target) = shortcut_object.call("TargetPath", DISPATCH_PROPERTYGET, &[]) else {
-            return String::new();
-        };
-        let text = if target.vt == VT_BSTR && target.value != 0 {
-            let start = target.value as *const u16;
-            let mut length = 0;
-            while *start.add(length) != 0 {
-                length += 1;
-            }
-            String::from_utf16_lossy(std::slice::from_raw_parts(start, length))
-        } else {
-            String::new()
-        };
-        VariantClear(&mut target);
-        text
-    }
+    Dispatch::create("WScript.Shell")
+        .and_then(|shell| shell.object("CreateShortcut", DISPATCH_METHOD, &[Arg::Text(shortcut)]))
+        .map(|shortcut| shortcut.text("TargetPath"))
+        .unwrap_or_default()
+}
+
+/// Every program Windows has in its list of all programs: its name, and its Application User Model ID
+/// or whatever else the shell starts it by. Called in an apartment (in_apartment).
+pub fn all_programs() -> Vec<(String, String)> {
+    let items = Dispatch::create("Shell.Application")
+        .and_then(|shell| shell.object("NameSpace", DISPATCH_METHOD, &[Arg::Text("shell:AppsFolder")]))
+        .and_then(|folder| folder.object("Items", DISPATCH_METHOD, &[]));
+    let Some(items) = items else { return Vec::new() };
+    (0..items.number("Count"))
+        .filter_map(|at| items.object("Item", DISPATCH_METHOD, &[Arg::Number(at)]))
+        .map(|item| (item.text("Name"), item.text("Path")))
+        .collect()
 }

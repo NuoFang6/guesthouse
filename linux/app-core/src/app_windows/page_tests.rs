@@ -68,6 +68,8 @@ fn each_state_of_the_machine_has_its_own_body() {
     for waiting in [State::Starting, State::Installing, State::Stopping] {
         assert_eq!(body(&situation(true, waiting, None)), Waiting(waiting));
     }
+    assert_eq!(body(&situation(true, State::Paused, None)), Paused);
+    assert_eq!(body(&situation(true, State::Paused, Some(false))), NeedsRestart);
     assert_eq!(body(&situation(true, State::Running, Some(true))), Ask);
     assert_eq!(
         body(&situation(true, State::Running, None)),
@@ -101,7 +103,7 @@ fn a_body_with_no_list_says_why_and_one_with_a_list_says_nothing() {
     assert!(placeholder(Body::Waiting(State::Starting), name).unwrap().contains("is starting"));
     assert!(placeholder(Body::Waiting(State::Installing), name).unwrap().contains("still being installed"));
     assert!(placeholder(Body::Waiting(State::Stopping), name).unwrap().contains("shutting down"));
-    for listed in [Body::MachineOff, Body::NeedsRestart, Body::Ask] {
+    for listed in [Body::MachineOff, Body::Paused, Body::NeedsRestart, Body::Ask] {
         assert_eq!(placeholder(listed, name), None);
     }
     assert!(off_note(name).contains("The full list shows when the machine runs."));
@@ -283,6 +285,34 @@ fn a_start_menu_entry_is_matched_to_its_windows_by_the_slug_of_its_file() {
         paint.app_id,
         "it makes the same entry again"
     );
+}
+
+#[test]
+fn a_packaged_program_is_one_row_however_it_came_into_the_launcher() {
+    let machine = Machine::new("work", "Office PC", "/d", "/v");
+    let id = "aumid:Microsoft.WindowsCalculator_8wekyb3d8bbwe!App";
+    let app = App {
+        id: id.into(),
+        name: "Calculator".into(),
+        target: id.into(),
+        icon: String::new(),
+        minor: false,
+    };
+    let path = r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App";
+    let program = program_of(&app, None);
+    assert_eq!(program.launch, super::message::Launch::Path { path: path.into(), args: String::new() });
+    // An entry its open window made, which is started by the same path.
+    let entry = Listed {
+        app_id: super::launcher::app_id(&machine, id),
+        target: id.into(),
+        ..entry(&machine, "Calculator", path, false)
+    };
+    let rows = rows_found(&machine, std::slice::from_ref(&app), None, &[entry], &no_icons);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].in_launcher && !rows[0].start_menu);
+    assert_eq!(rows[0].program, path);
+    let rows = rows_found(&machine, &[app], None, &[], &no_icons);
+    assert!(!rows[0].in_launcher);
 }
 
 #[test]

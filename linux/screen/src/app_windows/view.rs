@@ -54,6 +54,14 @@ const OWN_SIZE_ECHO: Duration = Duration::from_secs(2);
 const SIZE_STILL: Duration = Duration::from_millis(120);
 const HOST_SIZE_HOLD: Duration = Duration::from_millis(600);
 const GUEST_ANSWER: Duration = Duration::from_millis(1200);
+/// How old a window has to be before the guest's frame is taken for one that has it. The guest says
+/// that it is there and draws it at the same time, and the frame on its way then is of the moment
+/// before: another window, or the dark behind them all.
+const NEW_WINDOW_SETTLE: Duration = Duration::from_millis(40);
+/// How long a new window waits for a picture of its own before it is shown without one. Longer than
+/// Windows can take after a change of size: with 2 seconds a window came up black just before its
+/// picture (see `plan::FIRST_FRAMES`).
+const PICTURE_WAIT: Duration = Duration::from_secs(3);
 
 /// Whether a size the compositor gave is what the view asked for recently.
 pub fn asked_for(
@@ -146,7 +154,11 @@ pub struct AppView {
     pub height: i32,
     pub pending_size: Option<(i32, i32)>,
     pub configured: bool,
+    /// The window is on the screen: its surface has a buffer.
     pub committed: bool,
+    pub opened_at: Instant,
+    /// It came up while the viewer was looking, and is not one of those there from before.
+    pub is_new: bool,
     pub presence: super::plan::Presence,
     wanted_lately: Vec<((i32, i32), Instant)>,
     host_size: Option<((i32, i32), Instant)>,
@@ -270,6 +282,8 @@ impl AppView {
             pending_size: None,
             configured: false,
             committed: false,
+            opened_at: Instant::now(),
+            is_new: false,
             presence: super::plan::Presence::Up,
             wanted_lately: vec![((w, h), Instant::now())],
             host_size: None,
@@ -363,6 +377,8 @@ impl AppView {
             pending_size: None,
             configured: false,
             committed: false,
+            opened_at: Instant::now(),
+            is_new: false,
             presence: super::plan::Presence::Up,
             wanted_lately: Vec::new(),
             host_size: None,
@@ -377,6 +393,11 @@ impl AppView {
             (f64::from(self.cell.cell.w.max(1)) / self.scale).round().max(1.0) as i32,
             (f64::from(self.cell.cell.h.max(1)) / self.scale).round().max(1.0) as i32,
         )
+    }
+
+    /// Whether this is a program's window, and neither a popup nor the secure desktop's.
+    pub fn is_window(&self) -> bool {
+        matches!(self.role, ViewRole::Toplevel { .. })
     }
 
     pub fn is_free(&self) -> bool {
@@ -398,7 +419,8 @@ impl AppView {
     }
 
     /// Updates the parent surface's logical size, viewport destination, opaque region, and fixed
-    /// min/max bounds (for non-resizable/secure windows), then commits the parent surface.
+    /// min/max bounds (for non-resizable/secure windows), then commits the parent surface. A window that
+    /// isn't on the screen yet only notes the size: see [`Self::map`].
     pub fn resize_parent<D>(&mut self, w: i32, h: i32, compositor: &WlCompositor, qh: &QueueHandle<D>)
     where
         D: Dispatch<WlRegion, ()> + 'static,
@@ -416,6 +438,9 @@ impl AppView {
                 ViewRole::Popup { .. } => {}
             }
         }
+        if !self.committed {
+            return;
+        }
         if let Some(buf) = &self.parent_buf {
             if let Some(vp) = &self.parent_viewport {
                 vp.set_destination(w, h);
@@ -424,11 +449,29 @@ impl AppView {
             opaque.add(0, 0, w, h);
             self.surface.set_opaque_region(Some(&opaque));
             opaque.destroy();
+            // Without it the compositor takes what all its surfaces cover, and the picture's still has the
+            // size before: a window made smaller stayed as large as it was for the desktop, and jumped
+            // back to that when its corner was dragged next (GNOME, measured).
+            self.xdg_surface.set_window_geometry(0, 0, w, h);
             self.surface.attach(Some(buf), 0, 0);
             self.surface.damage_buffer(0, 0, 1, 1);
             self.surface.commit();
-            self.committed = true;
         }
+    }
+
+    /// Puts the window on the screen, at the size it has by now. Its picture is on its own surface
+    /// already, and comes up with it.
+    pub fn map<D>(&mut self, compositor: &WlCompositor, qh: &QueueHandle<D>)
+    where
+        D: Dispatch<WlRegion, ()> + 'static,
+    {
+        self.committed = true;
+        self.resize_parent(self.width, self.height, compositor, qh);
+    }
+
+    /// Whether the window has waited for a picture for as long as it is to.
+    pub fn waited_too_long(&self) -> bool {
+        self.opened_at.elapsed() >= PICTURE_WAIT
     }
 
     pub fn apply_configure<D>(&mut self, compositor: &WlCompositor, qh: &QueueHandle<D>)
@@ -452,7 +495,8 @@ impl AppView {
         self.configured = true;
     }
 
-    /// Shows the cropped cell region from `frame` on this window's `OwnSurface`.
+    /// Shows the cropped cell region from `frame` on this window's `OwnSurface`. Says whether a window
+    /// that isn't on the screen yet has its picture now, and can go there.
     #[allow(clippy::too_many_arguments)]
     pub fn show_frame<D>(
         &mut self,
@@ -465,7 +509,8 @@ impl AppView {
         colour: &ColourTracker,
         guest_sdr_nits: Option<u32>,
         qh: &QueueHandle<D>,
-    ) where
+    ) -> bool
+    where
         D: Dispatch<WlBuffer, PictureTag>
             + Dispatch<ZwpLinuxBufferParamsV1, BufferParamTag>
             + Dispatch<WlShmPool, ()>
@@ -477,10 +522,15 @@ impl AppView {
             + Dispatch<WlRegion, ()>
             + 'static,
     {
-        if !self.configured || self.is_suspended() {
-            return;
+        // A minimized window's cell says where the window was, and something else is there now.
+        if !self.configured || self.cell.state == State::Minimized || (self.committed && self.is_suspended())
+        {
+            return false;
         }
-        let Some(shown) = cell_crop(self.cell.cell, screen_size) else { return };
+        if !self.committed && !self.cell.popup && self.opened_at.elapsed() < NEW_WINDOW_SETTLE {
+            return false;
+        }
+        let Some(shown) = cell_crop(self.cell.cell, screen_size) else { return false };
         let crop =
             Crop { x: shown.source.x, y: shown.source.y, width: shown.source.w, height: shown.source.h };
         let cw = (f64::from(shown.source.w) / self.scale).round().max(1.0) as i32;
@@ -491,7 +541,7 @@ impl AppView {
             width: cw.min(self.width.max(1)),
             height: ch.min(self.height.max(1)),
         };
-        let _ = self.own.show_slot(
+        let shown = self.own.show_slot(
             frame.for_reader(),
             placement,
             Some(crop),
@@ -504,9 +554,13 @@ impl AppView {
             guest_sdr_nits,
             qh,
         );
+        if !self.committed {
+            return shown == Ok(true);
+        }
         if self.own.take_parent_commit() {
             self.surface.commit();
         }
+        false
     }
 
     /// Reconciles host window size vs guest cell size, returning `(guest_request, host_parent_resize)`.

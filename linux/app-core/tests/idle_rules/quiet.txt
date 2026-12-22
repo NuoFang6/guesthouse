@@ -22,3 +22,4 @@ p|ACTIVELOCKSCREEN:
 p|None.
 p|
 input 7200
+network 1500

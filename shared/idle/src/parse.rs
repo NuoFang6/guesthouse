@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 const SESSIONS_TAG: &str = "sessions";
 const POWER_TAG: &str = "power";
 const INPUT_TAG: &str = "input";
+const NETWORK_TAG: &str = "network";
 const OK: &str = "ok";
 const NOBODY: &str = "nobody";
 /// A session's line, and a line of `powercfg`'s text, as the script prefixes them.
@@ -33,6 +34,7 @@ pub struct GuestReport {
     pub remote_sessions: Signal<u32>,
     pub power_requests: Signal<Vec<PowerRequest>>,
     pub input: Signal<Input>,
+    pub network: Signal<u64>,
 }
 
 impl GuestReport {
@@ -41,6 +43,7 @@ impl GuestReport {
             remote_sessions: Err(Unread::new(why)),
             power_requests: Err(Unread::new(why)),
             input: Err(Unread::new(why)),
+            network: Err(Unread::new(why)),
         }
     }
 }
@@ -61,7 +64,7 @@ pub fn parse_report(text: &str) -> GuestReport {
             continue;
         }
         let mut words = line.split_whitespace();
-        if let (Some(tag @ (SESSIONS_TAG | POWER_TAG | INPUT_TAG)), Some(status)) =
+        if let (Some(tag @ (SESSIONS_TAG | POWER_TAG | INPUT_TAG | NETWORK_TAG)), Some(status)) =
             (words.next(), words.next())
         {
             parts.insert(tag, (status.to_owned(), Vec::new()));
@@ -82,6 +85,7 @@ pub fn parse_report(text: &str) -> GuestReport {
         remote_sessions: part(SESSIONS_TAG, "its sessions").and_then(|lines| parse_sessions(&lines)),
         power_requests: part(POWER_TAG, "its power requests").and_then(|lines| parse_power(&lines)),
         input: parse_input(parts.get(INPUT_TAG)),
+        network: parse_network(parts.get(NETWORK_TAG)),
     }
 }
 
@@ -96,6 +100,14 @@ fn parse_input(part: Option<&(String, Vec<&str>)>) -> Signal<Input> {
         .parse()
         .map(Input::Seconds)
         .map_err(|_| Unread::new("nothing in the user's session said when the last input was"))
+}
+
+/// `network BYTES` a second, or `network failed`.
+fn parse_network(part: Option<&(String, Vec<&str>)>) -> Signal<u64> {
+    let Some((status, _)) = part else {
+        return Err(Unread::new("the guest did not say how busy its network is"));
+    };
+    status.parse().map_err(|_| Unread::new("the guest could not read how busy its network is"))
 }
 
 /// How many Remote Desktop sessions are connected, from lines of `s|ID|STATE|STATION`. Session 0 is

@@ -11,7 +11,7 @@ const NOTHING: &str =
     "p|DISPLAY:\np|None.\np|\np|SYSTEM:\np|None.\np|\np|AWAYMODE:\np|None.\np|\np|EXECUTION:\np|None.\n";
 
 fn quiet_answer() -> String {
-    format!("sessions ok\ns|0|4|Services\ns|1|1|Console\npower ok\n{NOTHING}input 7200\n")
+    format!("sessions ok\ns|0|4|Services\ns|1|1|Console\npower ok\n{NOTHING}input 7200\nnetwork 1500\n")
 }
 
 fn refused(context: &Context, words: &str) -> String {

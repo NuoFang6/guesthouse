@@ -57,7 +57,7 @@ impl AppWindowsHub {
         let step =
             |width: i32| stepped_width(width.max(0) as u32, floor.w.max(0) as u32, ceiling.w.max(0) as u32);
         let stepped_need = need.map(|n| Size { w: step(n.w) as i32, ..n });
-        let Some(size) = self.size_follow.look(stepped_need, screen, Instant::now()) else {
+        let Some(size) = self.size_follow.look(stepped_need, screen, self.dragging, Instant::now()) else {
             return;
         };
         self.log(&format!("app windows: the guest's windows need a screen of {}x{}", size.w, size.h));
@@ -105,6 +105,10 @@ impl AppWindowsHub {
         if let Some(scale) = scale_to_follow(focused_scale, &all_scales, largest_mon)
             && let Some(pct) = self.scale_follow.look(Some(scale), guest_scale, &offered, now)
         {
+            // The windows that are open keep their pictures until the helper has laid them out anew.
+            if pct != guest_scale && self.views.values().any(|view| view.committed) {
+                self.between.scale_asked(self.link.client.model().seq(), now);
+            }
             self.send_request(Request::Scale { percent: pct });
         }
     }

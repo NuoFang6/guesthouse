@@ -15,6 +15,10 @@ fn percent(cores: f64) -> String {
     format!("{:.0}%", cores * PERCENT)
 }
 
+fn rate(bytes: u64) -> String {
+    format!("{} KB a second", bytes.div_ceil(1000))
+}
+
 fn busy_text(busy: &Busy) -> String {
     match busy {
         Busy::Input { seconds } => format!("someone used the keyboard or mouse {} ago", span(*seconds)),
@@ -22,6 +26,7 @@ fn busy_text(busy: &Busy) -> String {
         Busy::PowerRequest(request) => {
             format!("a program asks Windows to stay awake ({}): {}", request.kind.name(), request.who)
         }
+        Busy::Network { bytes } => format!("its network carries {}", rate(*bytes)),
         Busy::VcpuTime { cores } => format!("the guest is using {} of a core", percent(*cores)),
     }
 }
@@ -65,6 +70,11 @@ pub fn describe(reading: &IdleReading, limits: &Limits, guest: &str) -> Vec<Stri
                 Err(why) => not_read(why),
             },
         );
+        match &reading.network {
+            Some(Ok(bytes)) => line("Network", rate(*bytes)),
+            Some(Err(why)) => line("Network", not_read(why)),
+            None => {}
+        }
     }
     line(
         "CPU time",
@@ -93,9 +103,11 @@ pub fn describe(reading: &IdleReading, limits: &Limits, guest: &str) -> Vec<Stri
 /// What the numbers were judged by.
 pub fn limits_text(limits: &Limits) -> String {
     format!(
-        "Input counts as quiet after {}. More than {} of one core counts as busy. Nothing was changed.",
+        "Input counts as quiet after {}. More than {} of one core or {} on the network counts as busy. \
+         Nothing was changed.",
         span(limits.input_quiet_seconds),
-        percent(limits.vcpu_cores)
+        percent(limits.vcpu_cores),
+        rate(limits.network_bytes)
     )
 }
 
@@ -110,6 +122,7 @@ mod tests {
             input: Ok(Input::Seconds(2 * HOUR + 5 * MINUTE)),
             remote_sessions: Ok(0),
             power_requests: Ok(Vec::new()),
+            network: Some(Ok(2_000)),
             vcpu_cores: Ok(0.012),
             vcpu_window_seconds: 5.0,
         }
@@ -156,7 +169,7 @@ mod tests {
         assert_eq!(
             text,
             "Last input       2 hours 5 minutes ago\nRemote sessions  none connected\nPower requests   none\n\
-             CPU time         1% of one core, over 5 seconds\n\nWould count as idle."
+             Network          2 KB a second\nCPU time         1% of one core, over 5 seconds\n\nWould count as idle."
         );
     }
 

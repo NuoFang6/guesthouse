@@ -10,6 +10,7 @@ use crate::wayland::pacing::FrameDoneTag;
 use crate::wayland::shm_pool::ShmBufferTag;
 use guesthouse_app_core::app_windows::Request;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::{
     wl_buffer::{self, WlBuffer},
@@ -73,6 +74,7 @@ use wayland_protocols::wp::tearing_control::v1::client::{
     wp_tearing_control_manager_v1::WpTearingControlManagerV1, wp_tearing_control_v1::WpTearingControlV1,
 };
 use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
+use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
     zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
@@ -84,6 +86,10 @@ use wayland_protocols::xdg::shell::client::{
     xdg_toplevel::{self, State as TopState, WmCapabilities, XdgToplevel},
     xdg_wm_base::{self, XdgWmBase},
 };
+
+/// How long the keyboard has to have been away from all the app windows before the guest is told. From
+/// one of them to another it is away for a moment.
+pub(super) const BLUR_AFTER: Duration = Duration::from_millis(80);
 
 delegate_noop!(AppWindowsHub: ignore WlCompositor);
 delegate_noop!(AppWindowsHub: ignore WlSubcompositor);
@@ -110,6 +116,7 @@ delegate_noop!(AppWindowsHub: ignore ZwpRelativePointerManagerV1);
 delegate_noop!(AppWindowsHub: ignore ZwpRelativePointerV1);
 delegate_noop!(AppWindowsHub: ignore WpCursorShapeManagerV1);
 delegate_noop!(AppWindowsHub: ignore WpCursorShapeDeviceV1);
+delegate_noop!(AppWindowsHub: ignore XdgActivationV1);
 delegate_noop!(AppWindowsHub: ignore ZxdgDecorationManagerV1);
 delegate_noop!(AppWindowsHub: ignore ZxdgToplevelDecorationV1);
 delegate_noop!(AppWindowsHub: ignore XdgPositioner);
@@ -152,6 +159,7 @@ impl Dispatch<WlRegistry, ()> for AppWindowsHub {
                 "wp_cursor_shape_manager_v1" => {
                     s.cursor_shape_mgr = Some(reg.bind(name, version.min(1), qh, ()))
                 }
+                "xdg_activation_v1" => s.activation = Some(reg.bind(name, version.min(1), qh, ())),
                 "zxdg_decoration_manager_v1" => {
                     s.decoration_mgr = Some(reg.bind(name, version.min(1), qh, ()))
                 }
@@ -427,16 +435,22 @@ impl Dispatch<WlKeyboard, ()> for AppWindowsHub {
             wl_keyboard::Event::Enter { surface, .. } => {
                 let sid = surface.id().protocol_id();
                 s.focused_surface = Some(sid);
+                s.blur_at = None;
+                s.dragging = false;
                 s.on_surface_focused(sid);
             }
             wl_keyboard::Event::Leave { .. } => {
                 s.focused_surface = None;
+                s.blur_at = Some(Instant::now() + BLUR_AFTER);
                 s.seat.repeat.clear();
                 s.release_held_input();
             }
             wl_keyboard::Event::Key { serial, key, state: WEnum::Value(ks), .. } => {
                 s.seat.last_input_serial = serial;
                 let down = ks == KeyState::Pressed;
+                if down && s.wake_paused() {
+                    return;
+                }
                 s.handle_key(key, down);
                 s.seat.note_key(key, down);
             }
@@ -463,6 +477,7 @@ impl Dispatch<WlPointer, ()> for AppWindowsHub {
                 s.seat.pointer_surface_id = Some(sid);
                 s.seat.pointer_x = surface_x;
                 s.seat.pointer_y = surface_y;
+                s.drag_is_over();
                 s.on_pointer_move(sid, surface_x, surface_y, qh);
             }
             wl_pointer::Event::Leave { .. } => {
@@ -480,18 +495,23 @@ impl Dispatch<WlPointer, ()> for AppWindowsHub {
                 s.seat.last_input_serial = serial;
                 let down = bs == ButtonState::Pressed;
                 let Some(sid) = s.seat.pointer_surface_id else { return };
+                if down && s.wake_paused() {
+                    return;
+                }
                 if down && button == 0x110 {
                     let (x, y) = (s.seat.pointer_x, s.seat.pointer_y);
                     if let (Some(view), Some(seat)) = (s.views.get(&sid), &s.seat.seat) {
                         if let Some(edge) = view.resize_edge(x, y)
                             && let ViewRole::Toplevel { toplevel, .. } = &view.role
                         {
+                            s.dragging = true;
                             toplevel.resize(seat, serial, edge);
                             return;
                         }
                         if view.is_on_caption_drag(x, y)
                             && let ViewRole::Toplevel { toplevel, .. } = &view.role
                         {
+                            s.dragging = true;
                             toplevel._move(seat, serial);
                             return;
                         }
@@ -560,8 +580,9 @@ impl Dispatch<ZwpLinuxBufferParamsV1, BufferParamTag> for AppWindowsHub {
     ) {
         if let Some(view) = s.views.get_mut(&tag.owner)
             && view.own.on_dmabuf_params_event(params, *tag, ev)
+            && view.own.commit_pending(s.presentation.as_ref(), &s.colour, None, qh)
         {
-            view.own.commit_pending(s.presentation.as_ref(), &s.colour, None, qh);
+            s.map_view(tag.owner);
         }
     }
 

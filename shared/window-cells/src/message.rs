@@ -306,6 +306,10 @@ pub enum Request {
     Focus {
         id: String,
     },
+    /// None of the host's windows of the guest has the focus any more: make none the foreground one, as
+    /// a click on Windows' desktop does, so that an open menu closes. A helper that does not know the
+    /// request refuses it and goes on as before.
+    Blur,
     Minimize {
         id: String,
     },
@@ -361,6 +365,7 @@ impl Request {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Focus { .. } => "focus",
+            Self::Blur => "blur",
             Self::Minimize { .. } => "minimize",
             Self::Restore { .. } => "restore",
             Self::Close { .. } => "close",
@@ -392,7 +397,7 @@ impl Request {
             Self::Launch(Launch::Path { path, args }) => json!({"t": t, "n": n, "path": path, "args": args}),
             Self::Apps { icons } => json!({"t": t, "n": n, "icons": icons}),
             Self::Icon { id, size } => json!({"t": t, "n": n, "id": id, "size": size}),
-            Self::Layout => json!({"t": t, "n": n}),
+            Self::Layout | Self::Blur => json!({"t": t, "n": n}),
             Self::Scale { percent } => json!({"t": t, "n": n, "percent": percent}),
             Self::Screen { floor, ceiling } => json!({"t": t, "n": n, "floor": floor, "ceiling": ceiling}),
             Self::Can { maximize } => json!({"t": t, "n": n, "maximize": maximize}),

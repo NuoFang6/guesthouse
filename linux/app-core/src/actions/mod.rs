@@ -128,6 +128,9 @@ pub const SCAN_ALL_TASK: &str = "scan_all";
 pub const PAUSE_TASK: &str = "pause";
 /// Lets a paused machine go on.
 pub const CONTINUE_TASK: &str = "continue";
+/// Said with [`CONTINUE_TASK`] when it is not the user who continues the machine, or not to use it as a
+/// whole: what the machine was started for stays noted (`app_windows::rest`).
+pub const KEEP_WORD: &str = "keep";
 /// What a task can still do to a machine paused on purpose: pause and continue it, and shut it down,
 /// which continues it first, restart it the same way, or cut its power.
 const WHILE_PAUSED: [&str; 6] = [PAUSE_TASK, CONTINUE_TASK, "stop", "restart", "force", "clean_up"];
@@ -799,8 +802,15 @@ fn run_action(task: &mut Task, arguments: &[String]) -> Result<()> {
     }
     match task.action.as_str() {
         PAUSE_TASK => pause::pause(task),
-        CONTINUE_TASK => pause::go_on(task),
+        CONTINUE_TASK => {
+            // Continued by the user, it is theirs to pause again.
+            if first != Some(KEEP_WORD) {
+                crate::app_windows::rest::forget(task.context, None);
+            }
+            pause::go_on(task)
+        }
         "start" => {
+            crate::app_windows::rest::forget(task.context, None);
             // Each start is a look at the library, as the app's is.
             crate::throwaway::delete_finished(task.context);
             start(task).map(|()| {

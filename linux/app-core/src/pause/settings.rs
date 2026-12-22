@@ -1,7 +1,7 @@
 //! Per-machine pause automation settings, stored in `pause.json` beside `machine.json` so older
 //! builds can still read `machine.json` without failing on unknown fields.
 
-use crate::actions::{CONTINUE_TASK, PAUSE_TASK};
+use crate::actions::{CONTINUE_TASK, KEEP_WORD, PAUSE_TASK};
 use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::machine::{Machine, load_all};
@@ -242,7 +242,7 @@ pub fn continue_after_sleep(context: &Context, ids: &[String]) {
         if found.state != State::Paused || found.busy {
             continue;
         }
-        match launch(context, CONTINUE_TASK, machine, &[], None) {
+        match launch(context, CONTINUE_TASK, machine, &[KEEP_WORD.to_owned()], None) {
             Ok(_) => {
                 let _ = crate::log::write_log(
                     context,

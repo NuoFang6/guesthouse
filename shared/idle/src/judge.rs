@@ -12,6 +12,8 @@ pub struct Limits {
     pub input_quiet_seconds: u64,
     /// The vCPUs using more than this of one core is work. An idle Windows still has background noise.
     pub vcpu_cores: f64,
+    /// More bytes a second than this on the network is a download or somebody being served.
+    pub network_bytes: u64,
 }
 
 impl Limits {
@@ -19,9 +21,15 @@ impl Limits {
     pub const DEFAULT_QUIET_MINUTES: u64 = 30;
     /// A few percent of one core.
     pub const DEFAULT_VCPU_CORES: f64 = 0.05;
+    /// A slow download has more, and what Windows says to its servers by itself less.
+    pub const DEFAULT_NETWORK_BYTES: u64 = 100_000;
 
     pub fn new(quiet_minutes: u64) -> Self {
-        Self { input_quiet_seconds: quiet_minutes.saturating_mul(60), vcpu_cores: Self::DEFAULT_VCPU_CORES }
+        Self {
+            input_quiet_seconds: quiet_minutes.saturating_mul(60),
+            vcpu_cores: Self::DEFAULT_VCPU_CORES,
+            network_bytes: Self::DEFAULT_NETWORK_BYTES,
+        }
     }
 }
 
@@ -38,6 +46,7 @@ pub enum Busy {
     RemoteSessions(u32),
     PowerRequest(PowerRequest),
     VcpuTime { cores: f64 },
+    Network { bytes: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -84,6 +93,11 @@ pub fn judge(reading: &IdleReading, limits: &Limits) -> Verdict {
         Ok(requests) => busy.extend(requests.iter().cloned().map(Busy::PowerRequest)),
         Err(unread) => note("Power requests", unread),
     }
+    match &reading.network {
+        Some(Ok(bytes)) if *bytes > limits.network_bytes => busy.push(Busy::Network { bytes: *bytes }),
+        Some(Err(unread)) => note("Network", unread),
+        Some(Ok(_)) | None => {}
+    }
     if !busy.is_empty() {
         Verdict::Busy(busy)
     } else if open.is_empty() {
@@ -104,6 +118,7 @@ mod tests {
             input: Ok(Input::Seconds(3 * 3600)),
             remote_sessions: Ok(0),
             power_requests: Ok(Vec::new()),
+            network: Some(Ok(2_000)),
             vcpu_cores: Ok(0.01),
             vcpu_window_seconds: 5.0,
         }
@@ -116,6 +131,11 @@ mod tests {
     #[test]
     fn a_windows_guest_with_every_signal_read_and_quiet_is_idle() {
         assert_eq!(judge(&quiet(), &Limits::default()), Verdict::Idle);
+    }
+
+    #[test]
+    fn a_host_that_does_not_ask_for_the_network_judges_by_the_rest() {
+        assert_eq!(judge(&IdleReading { network: None, ..quiet() }, &Limits::default()), Verdict::Idle);
     }
 
     #[test]
@@ -140,6 +160,9 @@ mod tests {
         let request = PowerRequest { kind: PowerKind::Display, who: "[PROCESS] vlc.exe".into() };
         let power = IdleReading { power_requests: Ok(vec![request.clone()]), ..quiet() };
         assert_eq!(judge(&power, &Limits::default()), Verdict::Busy(vec![Busy::PowerRequest(request)]));
+        let download = IdleReading { network: Some(Ok(3_000_000)), ..quiet() };
+        let verdict = judge(&download, &Limits::default());
+        assert_eq!(verdict, Verdict::Busy(vec![Busy::Network { bytes: 3_000_000 }]));
         let cpu = IdleReading { vcpu_cores: Ok(0.9), ..quiet() };
         assert_eq!(judge(&cpu, &Limits::default()), Verdict::Busy(vec![Busy::VcpuTime { cores: 0.9 }]));
     }
@@ -151,6 +174,7 @@ mod tests {
             IdleReading { remote_sessions: Err(unread()), ..quiet() },
             IdleReading { power_requests: Err(unread()), ..quiet() },
             IdleReading { vcpu_cores: Err(unread()), ..quiet() },
+            IdleReading { network: Some(Err(unread())), ..quiet() },
         ] {
             assert!(matches!(judge(&reading, &Limits::default()), Verdict::CannotTell(_)), "{reading:?}");
         }

@@ -30,7 +30,7 @@ pub fn apps(machine: &Machine, state: &AppsState) -> AppsVm {
     let name = &machine.name;
     let body = shown.body();
     vm.note = page::start_note(&shown.situation()).map(str::to_owned);
-    if matches!(body, Body::MachineOff | Body::NeedsRestart) {
+    if matches!(body, Body::MachineOff | Body::Paused | Body::NeedsRestart) {
         vm.heading = page::HEADING_LAUNCHER.to_owned();
     }
     if !matches!(body, Body::SwitchedOff | Body::Waiting(_)) {
@@ -54,20 +54,28 @@ pub fn apps(machine: &Machine, state: &AppsState) -> AppsVm {
         }
         return vm;
     }
-    if body == Body::MachineOff {
-        vm.message = Some(page::off_note(name));
+    match body {
+        Body::MachineOff => vm.message = Some(page::off_note(name)),
+        Body::Paused => vm.message = Some(page::paused_note(name)),
+        _ => {}
     }
     // The GTK app said it in each Open's tooltip.
     if body == Body::NeedsRestart {
         vm.message = Some(page::OPEN_WAITS.to_owned());
     }
     if shown.rows.is_empty() {
-        let text =
-            if body == Body::MachineOff { page::off_and_none(name) } else { page::nothing_found(name) };
-        vm.message = Some(text);
+        vm.message = Some(match body {
+            Body::MachineOff => page::off_and_none(name),
+            Body::Paused => page::paused_and_none(name),
+            _ => page::nothing_found(name),
+        });
         return vm;
     }
-    let otherwise = if body == Body::NeedsRestart { page::AFTER_RESTART } else { page::STARTS_MACHINE };
+    let otherwise = match body {
+        Body::NeedsRestart => page::AFTER_RESTART,
+        Body::Paused => page::CONTINUES_MACHINE,
+        _ => page::STARTS_MACHINE,
+    };
     let (kept, left_out) = page::shown(&shown.rows, state.show_all);
     vm.programs = kept
         .into_iter()

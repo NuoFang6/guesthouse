@@ -23,9 +23,6 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::RemoteDesktop::{
     WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
-use windows_sys::Win32::System::StationsAndDesktops::{
-    CloseDesktop, GetUserObjectInformationW, OpenInputDesktop,
-};
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -367,6 +364,10 @@ impl Helper {
         // SAFETY: the overlay is this thread's own.
         unsafe { WTSRegisterSessionNotification(hwnd(self.hwnd), 0) };
         let _ = std::fs::remove_file(QUIT_FILE);
+        // The host shows a window as Windows draws it. One that grows out of the middle of its place would be seen in a black frame.
+        if windows_move() == Some(true) {
+            set_windows_move(false);
+        }
         self.install_hooks();
         // SAFETY: as above.
         unsafe { wm::SetTimer(hwnd(self.hwnd), HEARTBEAT_TIMER, HEARTBEAT_MS as u32, None) };
@@ -615,24 +616,7 @@ impl Helper {
     // ================================================================ The input desktop
     // While the secure desktop (UAC) or the lock screen has the input, no window of this session can be seen or moved.
     pub fn check_desktop(&mut self) {
-        let mut kind = "normal";
-        // SAFETY: the desktop is closed below; the name is read into a buffer of the size given.
-        unsafe {
-            let desktop = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
-            if desktop.is_null() {
-                kind = if self.session_locked { "locked" } else { "secure" };
-            } else {
-                let mut name = [0u16; 256];
-                let mut needed = 0u32;
-                if GetUserObjectInformationW(desktop, UOI_NAME, name.as_mut_ptr().cast(), 512, &mut needed)
-                    != 0
-                    && !from_wide(&name).eq_ignore_ascii_case("Default")
-                {
-                    kind = if self.session_locked { "locked" } else { "secure" };
-                }
-                CloseDesktop(desktop);
-            }
-        }
+        let mut kind = if super::super::has_users_desktop() { "normal" } else { "secure" };
         // The lock screen itself (LockApp) runs on the user's own desktop, which stays the input desktop until a key is
         // pressed: the session's lock is what says it, not the desktop's name.
         if self.session_locked {

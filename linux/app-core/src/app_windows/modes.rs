@@ -59,6 +59,8 @@ pub fn mark_screen(context: &Context, slot: Slot) -> io::Result<Option<ScreenMar
             std::thread::sleep(viewer_lock::TRY_AGAIN);
         }
         if let Some(mark) = take_screen_in(&context.run_folder(Some(slot)))? {
+            // Looked at as a whole, the machine is no longer one that only runs for a program.
+            super::rest::forget(context, Some(slot));
             return Ok(Some(mark));
         }
     }

@@ -149,7 +149,7 @@ impl Painter {
         let wf = win_w as f32 / scale;
         let hf = win_h as f32 / scale;
         if !state.has_picture && state.remote_notice.is_none() {
-            self.draw_spinner(&mut pm, wf * 0.5, hf * 0.5, scale, palette.accent, spinner_phase);
+            self.draw_spinner(&mut pm, (wf * 0.5, hf * 0.5), 18.0, 3.0, scale, palette.accent, spinner_phase);
         }
         if let Some(notice) = &state.remote_notice {
             self.draw_toast_pill(&mut pm, notice, wf * 0.5, hf * 0.5, scale, palette);
@@ -235,87 +235,7 @@ impl Painter {
     ) -> Option<Pixmap> {
         let side = (64.0 * scale).round().max(16.0) as u32;
         let mut pm = Pixmap::new(side, side)?;
-        self.draw_spinner(&mut pm, 32.0, 32.0, scale, palette.accent, phase);
-        Some(pm)
-    }
-
-    /// Paints a simple standalone dialog (used by `guesthouse --app` opening progress window).
-    #[allow(clippy::too_many_arguments)]
-    pub fn paint_opening_dialog(
-        &mut self,
-        title: &str,
-        body: &str,
-        button_label: Option<&str>,
-        palette: &ThemePalette,
-        w_log: f32,
-        h_log: f32,
-        scale: f32,
-        spinner_phase: Option<f32>,
-    ) -> Option<Pixmap> {
-        let pw = (w_log * scale).round().max(1.0) as u32;
-        let ph = (h_log * scale).round().max(1.0) as u32;
-        let mut pm = Pixmap::new(pw, ph)?;
-        fill_rounded_rect(&mut pm, 0.0, 0.0, w_log * scale, h_log * scale, 12.0 * scale, palette.modal_bg);
-        stroke_rounded_rect(
-            &mut pm,
-            0.5 * scale,
-            0.5 * scale,
-            (w_log - 1.0) * scale,
-            (h_log - 1.0) * scale,
-            12.0 * scale,
-            1.0 * scale,
-            palette.border_strong,
-        );
-        self.draw_text(
-            &mut pm,
-            title,
-            20.0 * scale,
-            32.0 * scale,
-            FONT_SIZE_TITLE * scale,
-            palette.text,
-            false,
-        );
-        let mut y = 62.0;
-        for line in body.lines().take(6) {
-            self.draw_text(
-                &mut pm,
-                line,
-                20.0 * scale,
-                y * scale,
-                FONT_SIZE_MENU * scale,
-                palette.subtext,
-                false,
-            );
-            y += 20.0;
-        }
-        if let Some(phase) = spinner_phase {
-            self.draw_spinner(&mut pm, w_log - 34.0, 28.0, scale, palette.accent, phase);
-        }
-        if let Some(label) = button_label {
-            let bw = 110.0;
-            let bh = 32.0;
-            let bx = w_log - 20.0 - bw;
-            let by = h_log - 18.0 - bh;
-            fill_rounded_rect(
-                &mut pm,
-                bx * scale,
-                by * scale,
-                bw * scale,
-                bh * scale,
-                8.0 * scale,
-                palette.surface1,
-            );
-            let tw = self.measure_text(label, FONT_SIZE_MENU, false);
-            self.draw_text(
-                &mut pm,
-                label,
-                (bx + (bw - tw) * 0.5) * scale,
-                (by + 21.0) * scale,
-                FONT_SIZE_MENU * scale,
-                palette.text,
-                false,
-            );
-        }
+        self.draw_spinner(&mut pm, (32.0, 32.0), 18.0, 3.0, scale, palette.accent, phase);
         Some(pm)
     }
 
@@ -662,8 +582,18 @@ impl Painter {
         );
     }
 
-    fn draw_spinner(&self, pm: &mut Pixmap, cx: f32, cy: f32, scale: f32, color: Color, phase: f32) {
-        let r = 18.0 * scale;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_spinner(
+        &self,
+        pm: &mut Pixmap,
+        (cx, cy): (f32, f32),
+        radius: f32,
+        width: f32,
+        scale: f32,
+        color: Color,
+        phase: f32,
+    ) {
+        let r = radius * scale;
         let mut pb = PathBuilder::new();
         let steps = 20;
         let start = phase;
@@ -679,12 +609,12 @@ impl Painter {
             }
         }
         if let Some(path) = pb.finish() {
-            stroke_path(pm, &path, 3.0 * scale, color);
+            stroke_path(pm, &path, width * scale, color);
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_text(
+    pub(crate) fn draw_text(
         &mut self,
         pm: &mut Pixmap,
         text: &str,
@@ -800,14 +730,23 @@ fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     pb.finish()
 }
 
-fn fill_rounded_rect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, color: Color) {
+pub(crate) fn fill_rounded_rect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, color: Color) {
     if let Some(path) = rounded_rect_path(x, y, w, h, r) {
         pm.fill_path(&path, &paint_of(color), FillRule::Winding, Transform::identity(), None);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stroke_rounded_rect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, width: f32, color: Color) {
+pub(crate) fn stroke_rounded_rect(
+    pm: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    width: f32,
+    color: Color,
+) {
     if let Some(path) = rounded_rect_path(x, y, w, h, r) {
         stroke_path(pm, &path, width, color);
     }
@@ -818,7 +757,7 @@ fn stroke_path(pm: &mut Pixmap, path: &Path, width: f32, color: Color) {
     pm.stroke_path(path, &paint_of(color), &stroke, Transform::identity(), None);
 }
 
-fn draw_checkmark(pm: &mut Pixmap, cx: f32, cy: f32, s: f32, color: Color) {
+pub(crate) fn draw_checkmark(pm: &mut Pixmap, cx: f32, cy: f32, s: f32, color: Color) {
     let mut pb = PathBuilder::new();
     pb.move_to(cx - 4.0 * s, cy);
     pb.line_to(cx - 1.0 * s, cy + 3.0 * s);

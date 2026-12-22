@@ -16,7 +16,7 @@ const START_MENU: &str = "--start-menu";
 const USAGE: &str = "Usage: guesthouse --app NAME PROGRAM [--start-menu]
 
 Opens PROGRAM of the Windows machine NAME as a window of its own on this desktop. The machine is
-started if it is off. PROGRAM is a path or name in the guest, such as C:\\Windows\\notepad.exe, or with
+started if it is off and continued if it is paused. PROGRAM is a path or name in the guest, such as C:\\Windows\\notepad.exe, or with
 --start-menu the id of a Start menu program (guesthouse-vm apps NAME lists them). App windows has to
 be on for the machine (guesthouse-vm set NAME app-windows on).";
 
@@ -73,6 +73,7 @@ pub fn start_viewer(machine: &Machine) -> Result<Box<dyn ViewerProcess>, Failure
 }
 
 pub fn run(request: Request) -> ExitCode {
+    let token = super::activation::own_token();
     let context = match Context::from_process() {
         Ok(context) => context,
         Err(error) => {
@@ -82,7 +83,7 @@ pub fn run(request: Request) -> ExitCode {
     };
     log_panics(&context);
     if std::env::var_os("WAYLAND_DISPLAY").is_some()
-        && let Some(code) = super::opening::run(Arc::new(context.clone()), request.clone())
+        && let Some(code) = super::opening::run(Arc::new(context.clone()), request.clone(), token)
     {
         return code;
     }

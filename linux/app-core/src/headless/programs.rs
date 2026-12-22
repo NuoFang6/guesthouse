@@ -1,7 +1,8 @@
 //! `apps` and `launcher`: the Windows programs of a machine, and the entries that put them in this
 //! desktop's menu. `apps` asks the helper in the guest, which lists the programs that have a shortcut
-//! in the Start menu. A program that has none, such as the Store's Notepad and Calculator, is not
-//! listed and is still started by its name or path, which is also what `launcher add` takes of it.
+//! in the Start menu and the packaged ones, such as Notepad, Calculator and what came from the Store.
+//! A program that is neither is still started by its name or path, which is also what `launcher add`
+//! takes of it.
 
 use super::windows::running_slot;
 use crate::app_windows::launcher::{self, Program};
@@ -152,7 +153,9 @@ pub(super) fn launcher(
             };
             let file = launcher::add(context, machine, &program)?;
             let note = match (&program.launch, program.icon.is_some()) {
-                (Launch::Path { .. }, _) if running => " It is not a Start menu program, so it has no icon.",
+                (Launch::Path { .. }, false) if running => {
+                    " It is not a Start menu program, so it has no icon."
+                }
                 _ => "",
             };
             writeln!(

@@ -1,13 +1,18 @@
 //! Wayland app windows viewer (`--app-windows NAME`) and launcher (`--app NAME PROGRAM`),
 //! built on pure `calloop` + `wayland-client` + `OwnSurface` with zero GTK.
 
+pub mod activation;
 mod dispatch;
+mod frames;
 pub mod hub;
 pub mod identity;
+mod input;
 pub mod launch;
 pub mod opening;
+pub mod opening_page;
 pub mod plan;
 pub mod published;
+pub mod resting;
 mod screen_sync;
 pub mod super_tap;
 pub mod view;
