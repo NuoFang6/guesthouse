@@ -55,3 +55,8 @@ tempfile = "3"
 
 [lints]
 workspace = true
+
+# Single-threaded Linux Landlock confinement integration tests (libtest spawns a worker thread).
+[[test]]
+name = "sandbox_linux"
+harness = false

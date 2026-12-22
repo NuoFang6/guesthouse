@@ -4,14 +4,11 @@ use super::*;
 use std::ffi::c_char;
 #[cfg(target_os = "macos")]
 use std::fs;
-#[cfg(target_os = "macos")]
 use std::fs::File;
 #[cfg(target_os = "macos")]
 use std::io::ErrorKind;
 #[cfg(target_os = "macos")]
 use std::net::{TcpListener, TcpStream};
-#[cfg(target_os = "linux")]
-use std::path::PathBuf;
 #[cfg(target_os = "macos")]
 use std::process::Command;
 
@@ -233,14 +230,16 @@ fn require_sandbox_refuses_deferred_and_release_disabled_and_formats_reports() {
     assert_eq!(optional_sandbox_skip(false, false, None), None);
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn enter_strict_fails_closed_on_missing_parent_without_entering_sandbox() {
     let missing = Path::new("/nonexistent-guesthouse-vmm-sandbox-dir/vmm.sock");
     // Clear env override check only if debug env wasn't explicitly set to off.
     if jail_wanted() {
         let err = enter_strict(&[missing]).expect_err("missing parent must fail closed");
+        #[cfg(target_os = "macos")]
         assert!(err.contains("Seatbelt"), "unexpected error: {err}");
+        #[cfg(target_os = "linux")]
+        assert!(err.contains("Landlock"), "unexpected error: {err}");
         // Process remains unconfined because plan construction failed before apply.
         assert!(File::open("/etc/passwd").is_ok());
     }
@@ -430,4 +429,33 @@ fn linux_nvfwd_and_virgl_gpu_worker_configs_are_strict_sandbox_eligible() {
         ..MachineConfig::default()
     };
     assert_eq!(check_strict_eligibility(&virgl_minimal, false), Ok(()));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn enter_strict_fails_closed_when_multi_threaded_on_linux() {
+    if !jail_wanted() {
+        return;
+    }
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let b2 = std::sync::Arc::clone(&barrier);
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done2 = std::sync::Arc::clone(&done);
+    let helper = std::thread::spawn(move || {
+        b2.wait();
+        while !done2.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    });
+    barrier.wait();
+    let err = enter_strict(&[]).expect_err("multi-threaded Linux enter_strict must fail closed");
+    let ns =
+        try_unshare_vmm_namespaces().expect("multi-threaded try_unshare_vmm_namespaces must degrade cleanly");
+    done.store(true, std::sync::atomic::Ordering::Release);
+    helper.join().unwrap();
+    assert!(err.contains("multi-threaded"), "unexpected error: {err}");
+    assert!(
+        matches!(ns, NamespaceIsolation::Unavailable { ref reason } if reason.contains("multi-threaded")),
+        "expected Unavailable(multi-threaded), got {ns:?}"
+    );
 }

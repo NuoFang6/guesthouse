@@ -11,7 +11,7 @@
 use crate::machine::MachineConfig;
 use kosm_bus_host::{KOSM_BUS_HOST_SVC_AUDIO, KOSM_BUS_HOST_SVC_FS};
 use std::path::Path;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::path::PathBuf;
 
 /// Outcome of attempting to enter strict OS confinement for `guesthouse-vmm`.
@@ -26,6 +26,19 @@ pub enum SandboxStatus {
     /// Strict confinement could not be entered yet because one or more in-process subsystems
     /// still require host privileges outside strict confinement.
     Deferred { reasons: Vec<&'static str> },
+}
+
+/// Outcome of best-effort unprivileged Linux namespace isolation (`CLONE_NEWUSER | CLONE_NEWNET |
+/// CLONE_NEWIPC | CLONE_NEWUTS`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NamespaceIsolation {
+    /// Unprivileged user, network, IPC, and UTS namespaces were entered and 1:1 `uid_map`/`gid_map`
+    /// mappings were written for the calling user.
+    Active { user: bool, net: bool, ipc: bool, uts: bool },
+    /// Unprivileged user namespaces are unavailable in this environment (e.g., restricted by an
+    /// outer container, AppArmor/sysctl policy, multi-threaded process, or non-Linux OS). Landlock
+    /// and strict seccomp confinement still enforce fail-closed.
+    Unavailable { reason: String },
 }
 
 /// Concise sandbox telemetry report derived from [`SandboxStatus`] for startup logging and
@@ -122,6 +135,12 @@ pub fn check_strict_eligibility(
     )
 }
 
+#[cfg(all(target_os = "linux", debug_assertions))]
+const JAIL_ENV_VAR: &str = "GUESTHOUSE_JAIL";
+
+#[cfg(all(target_os = "linux", debug_assertions))]
+const JAIL_ENV_OFF: &str = "off";
+
 /// Returns whether OS confinement should be applied for this build.
 ///
 /// Honors `GUESTHOUSE_JAIL=off` exclusively in debug (`#[cfg(debug_assertions)]`) builds,
@@ -137,6 +156,25 @@ pub(crate) fn jail_wanted() -> bool {
     {
         true
     }
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+pub(crate) fn jail_wanted() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        std::env::var(JAIL_ENV_VAR).as_deref() != Ok(JAIL_ENV_OFF)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        true
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[inline]
+pub(crate) fn jail_wanted() -> bool {
+    true
 }
 
 /// Eagerly resolves direct and weak-linked `Hypervisor.framework` symbols so no lazy `dlopen`
@@ -177,7 +215,211 @@ pub fn enter_strict(unlink_paths: &[&Path]) -> Result<SandboxStatus, String> {
     Ok(SandboxStatus::Applied { unlink_rules: applied.rules })
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn resolve_unlink_path(path: &Path) -> std::io::Result<PathBuf> {
+    let abs = std::path::absolute(path)?;
+    match std::fs::canonicalize(&abs) {
+        Ok(real) => Ok(real),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) else {
+                return Err(err);
+            };
+            Ok(std::fs::canonicalize(parent)?.join(name))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Attempts best-effort unprivileged Linux namespace isolation (`CLONE_NEWUSER | CLONE_NEWNET |
+/// CLONE_NEWIPC | CLONE_NEWUTS`) and configures 1:1 `uid_map`/`gid_map` (with `setgroups=deny`).
+///
+/// Must be called while single-threaded and **before** [`enter_strict`], because writing
+/// `/proc/self/{setgroups,uid_map,gid_map}` requires filesystem access that Landlock and
+/// `vmm_strict` seccomp subsequently revoke.
+///
+/// Never fails if the outer container or host kernel disallows unprivileged user namespaces:
+/// returns `Ok(NamespaceIsolation::Unavailable { .. })` so callers proceed to fail-closed
+/// Landlock + strict seccomp confinement. Returns `Err(...)` only if `unshare` succeeded and
+/// subsequent UID/GID map configuration failed.
+#[cfg(target_os = "linux")]
+pub fn try_unshare_vmm_namespaces() -> Result<NamespaceIsolation, String> {
+    match guesthouse_jail::only_thread() {
+        Ok(true) => {}
+        Ok(false) => {
+            return Ok(NamespaceIsolation::Unavailable {
+                reason: "process is multi-threaded; cannot unshare user namespace".to_string(),
+            });
+        }
+        Err(err) => {
+            return Ok(NamespaceIsolation::Unavailable {
+                reason: format!("cannot verify single-threaded state: {err}"),
+            });
+        }
+    }
+
+    // Ubuntu 24.04/26.04 sets `kernel.apparmor_restrict_unprivileged_userns = 1`, where
+    // `unshare(CLONE_NEWUSER)` succeeds and transitions an unconfined process into the
+    // `unprivileged_userns` profile that denies `/proc/self/setgroups` with `EACCES`.
+    // Detect that restriction BEFORE calling `unshare()` so the process is never stranded
+    // inside an unmapped user namespace.
+    if std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+        .is_ok_and(|s| s.trim() == "1")
+        && std::fs::read_to_string("/proc/self/attr/apparmor/current").is_ok_and(|s| s.trim() == "unconfined")
+    {
+        return Ok(NamespaceIsolation::Unavailable {
+            reason:
+                "AppArmor restricts unprivileged user namespaces (apparmor_restrict_unprivileged_userns=1)"
+                    .to_string(),
+        });
+    }
+
+    // Capture outer euid/egid before `unshare(CLONE_NEWUSER)` temporarily reports overflow IDs
+    // until `uid_map` and `gid_map` are written.
+    // SAFETY: `geteuid` and `getegid` take no arguments and never fail.
+    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+
+    let flags = libc::CLONE_NEWUSER | libc::CLONE_NEWNET | libc::CLONE_NEWIPC | libc::CLONE_NEWUTS;
+    // SAFETY: `unshare` takes only namespace bitflags and no pointers; process is verified
+    // single-threaded above.
+    let rc = unsafe { libc::unshare(flags) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Ok(NamespaceIsolation::Unavailable {
+            reason: format!(
+                "unshare(CLONE_NEWUSER|CLONE_NEWNET|CLONE_NEWIPC|CLONE_NEWUTS) unavailable: {err}"
+            ),
+        });
+    }
+
+    // Linux requires disabling `setgroups` before writing `gid_map` in an unprivileged user
+    // namespace (CVE-2014-8989).
+    std::fs::write("/proc/self/setgroups", b"deny\n")
+        .map_err(|err| format!("configure VMM user namespace: write /proc/self/setgroups: {err}"))?;
+    std::fs::write("/proc/self/uid_map", format!("{euid} {euid} 1\n"))
+        .map_err(|err| format!("configure VMM user namespace: write /proc/self/uid_map: {err}"))?;
+    std::fs::write("/proc/self/gid_map", format!("{egid} {egid} 1\n"))
+        .map_err(|err| format!("configure VMM user namespace: write /proc/self/gid_map: {err}"))?;
+
+    // Drop all capabilities granted inside the newly created user namespace (`CapEff`, `CapPrm`,
+    // `CapInh` -> 0) so the VMM holds zero privileges even within its own namespace.
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    #[repr(C)]
+    struct CapUserHeader {
+        version: u32,
+        pid: libc::c_int,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CapUserData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    let cap_hdr = CapUserHeader { version: LINUX_CAPABILITY_VERSION_3, pid: 0 };
+    let cap_data = [CapUserData { effective: 0, permitted: 0, inheritable: 0 }; 2];
+    // SAFETY: `cap_hdr` and the 2-element `cap_data` array match `_LINUX_CAPABILITY_VERSION_3`
+    // (`_LINUX_CAPABILITY_U32S_3 == 2`) for `capset(2)` on the current thread (`pid == 0`).
+    let cap_rc = unsafe { libc::syscall(libc::SYS_capset, &raw const cap_hdr, cap_data.as_ptr()) };
+    if cap_rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("configure VMM user namespace: capset(0): {err}"));
+    }
+
+    Ok(NamespaceIsolation::Active { user: true, net: true, ipc: true, uts: true })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn try_unshare_vmm_namespaces() -> Result<NamespaceIsolation, String> {
+    Ok(NamespaceIsolation::Unavailable {
+        reason: "Linux namespaces are not supported on this operating system".to_string(),
+    })
+}
+
+/// Enters strict Linux confinement (`PR_SET_NO_NEW_PRIVS` + zero-grant Landlock +
+/// `PR_SET_DUMPABLE = 0` + `guesthouse_jail::filters::vmm_strict` seccomp-BPF allow-list across
+/// all threads).
+///
+/// Validates all `unlink_paths` (including canonical parent directory existence), single-threaded
+/// execution, Landlock ABI `>= 4`, and kernel seccomp support before applying any restriction so
+/// misconfiguration fails closed without entering a partial sandbox.
+///
+/// Fails closed: any path resolution, multi-threaded state, missing Landlock/seccomp support,
+/// `PR_SET_NO_NEW_PRIVS`, Landlock ruleset, or seccomp installation error returns `Err(...)`.
+/// Only debug builds may opt out via `GUESTHOUSE_JAIL=off`.
+#[cfg(target_os = "linux")]
+pub fn enter_strict(unlink_paths: &[&Path]) -> Result<SandboxStatus, String> {
+    enter_strict_with_drives(unlink_paths, false)
+}
+
+/// As [`enter_strict`]. With `whole_drives` the VMM holds block devices of the host's, and the one ioctl
+/// that discards on them stays open.
+#[cfg(target_os = "linux")]
+pub fn enter_strict_with_drives(unlink_paths: &[&Path], whole_drives: bool) -> Result<SandboxStatus, String> {
+    if !jail_wanted() {
+        return Ok(SandboxStatus::DisabledByEnv);
+    }
+
+    for path in unlink_paths {
+        let _resolved = resolve_unlink_path(path).map_err(|err| {
+            format!("build strict VMM Landlock plan: resolve unlink path {}: {err}", path.display())
+        })?;
+    }
+
+    match guesthouse_jail::only_thread() {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(
+                "apply strict VMM Landlock plan: process is multi-threaded; Landlock must be entered while single-threaded"
+                    .to_string(),
+            );
+        }
+        Err(err) => {
+            return Err(format!("apply strict VMM Landlock plan: check single-threaded state: {err}"));
+        }
+    }
+
+    let support = guesthouse_jail::Support::probe();
+    let abi = support.landlock_abi;
+    if abi == 0 {
+        return Err("apply strict VMM Landlock plan: this kernel has no Landlock".to_string());
+    }
+    if abi < 4 {
+        return Err(format!(
+            "apply strict VMM Landlock plan: kernel Landlock ABI {abi} lacks TCP network confinement (need ABI >= 4)"
+        ));
+    }
+    if !support.seccomp {
+        return Err("apply strict VMM seccomp filter: this kernel has no seccomp filters".to_string());
+    }
+
+    // Strict zero-grant Landlock plan: no filesystem access, no TCP/UDP bind/connect/send, and
+    // all kernel-supported Landlock scopes enabled. Parent directories of `unlink_paths` are
+    // intentionally NOT granted `Grant::Own` because Landlock `REMOVE_FILE` is directory-scoped
+    // and would expose sibling files in the parent folder.
+    let plan = guesthouse_jail::Plan { paths: Vec::new(), network: guesthouse_jail::Network::none() };
+    let _applied = guesthouse_jail::landlock::apply(&plan)
+        .map_err(|err| format!("apply strict VMM Landlock plan: {err}"))?;
+
+    // Mark `guesthouse-vmm` non-dumpable (`PR_SET_DUMPABLE = 0`) before installing `vmm_strict`
+    // seccomp (which permanently refuses `PR_SET_DUMPABLE`), preventing core dumps and same-UID
+    // `ptrace` / `/proc/<pid>/mem` attachment from unjailed sibling processes.
+    guesthouse_jail::disable_dumpable().map_err(|err| format!("mark strict VMM non-dumpable: {err}"))?;
+
+    // Strict allow-list seccomp-BPF filter synced across all threads (`SECCOMP_FILTER_FLAG_TSYNC`).
+    // Denies filesystem path opens, socket creation/connect/bind, execve, ptrace, namespaces, and
+    // all non-KVM ioctls (including NVIDIA/DRM GPU ioctls) with `EPERM`.
+    let filter = if whole_drives {
+        guesthouse_jail::filters::vmm_strict_with_drives()
+    } else {
+        guesthouse_jail::filters::vmm_strict()
+    };
+    guesthouse_jail::seccomp::install(&filter, guesthouse_jail::seccomp::Threads::All)
+        .map_err(|err| format!("apply strict VMM seccomp filter: {err}"))?;
+
+    Ok(SandboxStatus::Applied { unlink_rules: 0 })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn enter_strict(_unlink_paths: &[&Path]) -> Result<SandboxStatus, String> {
     Err("strict VMM sandbox is not supported on this operating system".to_string())
 }
@@ -243,7 +485,7 @@ fn optional_sandbox_skip(
 ///
 /// When `cfg.require_sandbox` is `true`, refuses deferred confinement (and disabled confinement
 /// in release builds) by returning `Err(...)` listing the exact blocker reasons. When
-/// `cfg.require_sandbox` is `false` on Linux and either `GUESTHOUSE_JAIL=off` is set or the kernel
+/// `cfg.require_sandbox` is `false` and either `GUESTHOUSE_JAIL=off` is set or the Linux kernel
 /// lacks Landlock ABI `>= 4`, skips [`enter_strict`] cleanly with a warning instead of failing
 /// startup (while [`enter_strict`] itself continues to enforce strictly in release builds).
 pub fn enter_strict_if_eligible_with_helpers(
@@ -274,7 +516,11 @@ pub fn enter_strict_if_eligible_with_helpers(
                 }
                 skipped
             } else {
-                enter_strict(unlink_paths)?
+                #[cfg(target_os = "linux")]
+                let entered = enter_strict_with_drives(unlink_paths, cfg.has_whole_host_drive());
+                #[cfg(not(target_os = "linux"))]
+                let entered = enter_strict(unlink_paths);
+                entered?
             }
         }
         Err(reasons) => SandboxStatus::Deferred { reasons },
