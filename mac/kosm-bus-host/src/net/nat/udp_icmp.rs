@@ -67,6 +67,15 @@ pub(super) struct IcmpPingEntry {
     pub(super) last_used: Instant,
 }
 
+/// The servers in use change only when the file does. The system's own resolver may have named others at the
+/// start, and the sandbox was made for those.
+fn take_new_dns(used: &mut Vec<SocketAddr>, in_file: &mut Vec<SocketAddr>, now: Vec<SocketAddr>) {
+    if now != *in_file {
+        used.clone_from(&now);
+        *in_file = now;
+    }
+}
+
 impl NetEngine {
     // -----------------------------------------------------------------------
     // DNS Proxy (UDP & TCP Upstream Lookup)
@@ -75,7 +84,7 @@ impl NetEngine {
     fn refresh_upstream_dns(&mut self) {
         if self.last_dns_refresh.is_some_and(|last| last.elapsed() >= DNS_REFRESH_INTERVAL) {
             self.last_dns_refresh = Some(Instant::now());
-            self.upstream_dns = discover_upstream_dns();
+            take_new_dns(&mut self.upstream_dns, &mut self.dns_in_file, discover_upstream_dns());
         }
     }
 
@@ -564,5 +573,22 @@ impl NetEngine {
         for u in &mut self.hostfwd_udp {
             u.sessions.retain(|_, (_, last)| now.duration_since(*last) < UDP_IDLE_TIMEOUT);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_resolver_file_that_says_the_same_changes_no_server() {
+        let servers = |text: &str| vec![text.parse::<SocketAddr>().unwrap()];
+        let (system, stub) = (servers("192.0.2.53:53"), servers("127.0.0.1:53"));
+        let (mut used, mut in_file) = (system.clone(), stub.clone());
+        take_new_dns(&mut used, &mut in_file, stub);
+        assert_eq!(used, system, "the file has a stub the sandbox was not made for");
+        let new = servers("198.51.100.53:53");
+        take_new_dns(&mut used, &mut in_file, new.clone());
+        assert_eq!((used, in_file), (new.clone(), new));
     }
 }
