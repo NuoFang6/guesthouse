@@ -5,15 +5,15 @@ use super::super::sheets;
 use guesthouse_ui::{AppModel, DriveOptionVm, DrivePartitionVm, NewMachineVm, NewSystemOption};
 
 const CHECKED: &str = "Downloaded and checked by Guesthouse";
-/// Each system, whether it takes an installer, and its line.
-const SYSTEMS: [(&str, bool, &str); 7] = [
-    ("Ubuntu 26.04", false, CHECKED),
-    ("Fedora 45", false, CHECKED),
-    ("Debian 13", false, CHECKED),
-    ("Arch Linux", false, CHECKED),
-    ("Windows 11", true, "From your ISO, or its install.wim or install.esd"),
-    ("Another Linux ISO", true, "An Ubuntu or Fedora installer ISO you pick"),
-    ("Start from a drive (experimental)", false, "A system on this PC's own partitions"),
+/// Each system's id and name, whether it takes an installer, and its line.
+const SYSTEMS: [(&str, &str, bool, &str); 7] = [
+    ("ubuntu", "Ubuntu 26.04", false, CHECKED),
+    ("fedora", "Fedora 45", false, CHECKED),
+    ("debian", "Debian 13", false, CHECKED),
+    ("arch linux", "Arch Linux", false, CHECKED),
+    ("windows", "Windows 11", true, "From your ISO, or its install.wim or install.esd"),
+    ("linux-iso", "Another Linux ISO", true, "An Ubuntu or Fedora installer ISO you pick"),
+    ("drive", "Start from a drive (experimental)", false, "A system on this PC's own partitions"),
 ];
 const WINDOWS: usize = 4;
 const DRIVE: usize = 6;
@@ -59,16 +59,21 @@ fn lines(all: &[&str]) -> Vec<String> {
     all.iter().map(|line| (*line).to_owned()).collect()
 }
 
-fn form(system_index: usize) -> NewMachineVm {
-    let system = |&(label, needs_installer, hint): &(&str, bool, &str)| NewSystemOption {
-        id: label.to_lowercase(),
+/// The systems the form lists, which the app knows before the form opens too.
+pub fn systems() -> Vec<NewSystemOption> {
+    let system = |&(id, label, needs_installer, hint): &(&str, &str, bool, &str)| NewSystemOption {
+        id: id.to_owned(),
         label: label.to_owned(),
         needs_installer,
         hint: hint.to_owned(),
     };
+    SYSTEMS.iter().map(system).collect()
+}
+
+fn form(system_index: usize) -> NewMachineVm {
     let windows = system_index == WINDOWS;
     NewMachineVm {
-        systems: SYSTEMS.iter().map(system).collect(),
+        systems: systems(),
         system_index,
         editions: lines(&[
             "Auto (Pro or first)",

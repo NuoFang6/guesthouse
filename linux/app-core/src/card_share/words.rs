@@ -34,8 +34,9 @@ const ENGINES: [(&str, &str); 19] = [
     ("vpe", "video processing"),
 ];
 
+/// In GiB, by the name the app's Overview has for one.
 fn gib(bytes: u64) -> String {
-    format!("{:.1} GiB", bytes as f64 / BYTES_PER_GIB)
+    format!("{:.1} GB", bytes as f64 / BYTES_PER_GIB)
 }
 
 fn upper_first(text: &str) -> String {
@@ -168,11 +169,11 @@ mod tests {
             memory_used_bytes: Some(292_540_416),
             memory_total_bytes: Some(2 << 30),
         };
-        assert_eq!(whole_line(&amd), "Load 99%, video engine 0%, video memory 0.3 of 2.0 GiB");
+        assert_eq!(whole_line(&amd), "Load 99%, video engine 0%, video memory 0.3 of 2.0 GB");
         assert_eq!(whole_line(&WholeCard::default()), "Load not available, video memory not available");
         let nvidia =
             WholeCard { load_percent: Some(0), memory_used_bytes: Some(1 << 30), ..WholeCard::default() };
-        assert_eq!(whole_line(&nvidia), "Load 0%, video memory 1.0 GiB used");
+        assert_eq!(whole_line(&nvidia), "Load 0%, video memory 1.0 GB used");
     }
 
     #[test]
@@ -181,7 +182,7 @@ mod tests {
             machine_line(&share(Some(&[("dma", 1), ("gfx", 49), ("enc_1", 0), ("enc", 3)]), Some(capped(4))));
         assert_eq!(
             line,
-            "Graphics 49%, copy 1%, encode 3%, encode 2 0%. Video memory 3.0 GiB of its 4.0 GiB cap"
+            "Graphics 49%, copy 1%, encode 3%, encode 2 0%. Video memory 3.0 GB of its 4.0 GB cap"
         );
     }
 
@@ -196,7 +197,7 @@ mod tests {
         let uncapped = GuestUse { daemon: 1, video_bytes: 3 << 29, spilled_bytes: 1 << 29, cap_bytes: None };
         assert_eq!(
             machine_line(&share(None, Some(uncapped))),
-            "GPU time not available. Video memory 1.5 GiB, no cap, and 0.5 GiB in system memory"
+            "GPU time not available. Video memory 1.5 GB, no cap, and 0.5 GB in system memory"
         );
         assert_eq!(
             machine_line(&share(Some(&[]), None)),
@@ -216,7 +217,7 @@ mod tests {
         loaded.card_bytes = Some(1848 << 20);
         assert_eq!(
             machine_line(&loaded),
-            "Graphics and compute 12%, decode 0%, encode 0%. Video memory 0.7 GiB of its 4.0 GiB cap, 1.8 GiB \
+            "Graphics and compute 12%, decode 0%, encode 0%. Video memory 0.7 GB of its 4.0 GB cap, 1.8 GB \
              by the driver's count"
         );
         let idle = MachineShare {
@@ -227,7 +228,7 @@ mod tests {
         };
         assert_eq!(
             machine_line(&idle),
-            "No GPU time in the last second. Video memory 0.3 GiB of its 4.0 GiB cap, 0.9 GiB by the driver's \
+            "No GPU time in the last second. Video memory 0.3 GB of its 4.0 GB cap, 0.9 GB by the driver's \
              count"
         );
     }
@@ -237,7 +238,7 @@ mod tests {
         let linux = MachineShare { card_bytes: Some(1 << 30), ..share(Some(&[("sm", 30)]), None) };
         assert_eq!(
             machine_line(&linux),
-            "Graphics and compute 30%. Video memory 1.0 GiB by the driver's count"
+            "Graphics and compute 30%. Video memory 1.0 GB by the driver's count"
         );
     }
 

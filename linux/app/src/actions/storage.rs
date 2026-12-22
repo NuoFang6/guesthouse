@@ -54,8 +54,8 @@ pub enum StorageMsg {
     Changed(String, Result<(), String>),
     /// This PC's drives, as Add Drive offers them to this machine.
     Offered(String, Result<Vec<OfferedDriveVm>, String>),
-    /// What a copy is called and what it costs, or why there can't be one.
-    Planned(String, Result<(String, String), String>),
+    /// What a copy costs, or why there can't be one.
+    Planned(String, Result<String, String>),
     /// The export fits where it was asked to go, or why not.
     ExportPlanned(String, PathBuf, Result<(), String>),
     /// The imported machine, and what it says about what it couldn't bring.

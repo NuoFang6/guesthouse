@@ -9,7 +9,7 @@ use std::thread;
 
 use guesthouse_control::{Answer, DriveCheck, DriveSetupPlan, DriveSource, HostDrive, Request, client};
 
-use super::{Main, Message};
+use super::{About, Main, Message};
 use crate::bridge::Window;
 
 /// What the service said of a set of partitions: none while it's being asked.
@@ -170,9 +170,13 @@ impl Main {
                 } else {
                     "sets its system up for Guesthouse"
                 };
+                self.went_well(&About::Drive(name.clone()));
                 self.tell(format!("{name} is ready: its next start {what}, then it turns itself off. Start it from here."), false);
             }
-            DriveMessage::Readied(name, _, Err(reason)) => self.tell(format!("{name}: {reason}"), true),
+            DriveMessage::Readied(name, _, Err(reason)) => {
+                let words = format!("{name}: {reason}");
+                self.tell_failed(About::Drive(name), words)
+            }
         }
     }
 }

@@ -3,8 +3,8 @@
 //! scratch store; tasks (grow, snapshots, duplicate, export) are only seen asked for, never run.
 
 use super::{act, app_with, machines, run_jobs};
-use crate::actions::storage::{Read, keep_up};
-use crate::app::App;
+use crate::actions::storage::{Read, StorageMsg, keep_up};
+use crate::app::{App, Message};
 use guesthouse_app_core::machine::load;
 use guesthouse_app_core::snapshots::Snapshot;
 use guesthouse_app_core::tasks::{State, Status};
@@ -297,6 +297,36 @@ fn a_duplicate_says_its_cost_first_and_throwaway_comes_with_its_delete() {
         None => assert!(model.toast.as_ref().unwrap().is_error),
         other => panic!("{other:?}"),
     }
+}
+
+/// The question is in Copies, the page's last card, and Overview's menu asks it too. What is typed or
+/// chosen before the cost is known stays, and so does the page, which can be scrolled elsewhere by then.
+#[test]
+fn a_duplicate_s_cost_changes_nothing_else_of_its_question() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    act(&mut app, UiAction::SelectTab(TabId::Storage));
+    for (nth, name) in [(1, None), (2, Some("Spare"))] {
+        assert_eq!(act(&mut app, storage(StorageAction::Duplicate)).page_to_end, nth);
+        if let Some(name) = name {
+            typed(&mut app, StorageField::CopyName, name);
+            act(&mut app, storage(StorageAction::ToggleCopyThrowaway));
+        }
+        let planned = Ok("It takes no room.".to_owned());
+        app.update(Message::Storage(StorageMsg::Planned("w11".into(), planned)));
+        let model = crate::view_model::build(&app);
+        assert_eq!(model.page_to_end, nth);
+        let asked = StorageAsk::Duplicate {
+            name: name.unwrap_or("Windows 11 Copy").into(),
+            cost: Some("It takes no room.".into()),
+            throwaway: name.is_some(),
+            throwaway_locked: false,
+            delete: false,
+        };
+        assert_eq!(area(&model, 0).asking, Some(asked));
+    }
+    act(&mut app, storage(StorageAction::Confirm));
+    assert!(app.jobs.whats().contains(&"duplicate w11".to_owned()), "{:?}", app.jobs.whats());
 }
 
 #[test]

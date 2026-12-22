@@ -16,8 +16,7 @@ use std::path::PathBuf;
 use guesthouse_mcp_core::config::{bundled_mcp_binary_name, find_bundled_mcp, mcp_config_json};
 use guesthouse_ui::model::SettingsVm;
 use guesthouse_ui::{
-    AppModel, BackdropMode, HostText, MachineStatus, MachineVm, PaletteVm, ServiceView, TabId, ThemeFlavor,
-    ToastVm,
+    AppModel, BackdropMode, HostText, MachineVm, PaletteVm, ServiceView, TabId, ThemeFlavor, ToastVm,
 };
 
 use crate::app::App;
@@ -65,6 +64,7 @@ fn palette(app: &App, machines: &[MachineVm]) -> PaletteVm {
         active_machine: app.current().and_then(|now| machines.iter().find(|m| m.id == now.machine.id)),
         tabs: &tabs(app),
         machine_bar: app.prefs.machine_bar,
+        over_sheet: app.areas.dialogs.open.is_some() || app.areas.new_machine.open,
     })
 }
 
@@ -74,7 +74,7 @@ pub fn build(app: &App) -> AppModel {
     for (vm, entry) in machines.iter_mut().zip(&app.machines) {
         let disk = storage::main_disk_bytes(&entry.machine);
         vm.specs = specs::of(&entry.machine, disk);
-        let set_to = (vm.status == MachineStatus::Off).then_some(entry.machine.memory_mb);
+        let set_to = (!vm.is_up()).then_some(entry.machine.memory_mb);
         vm.memory = app.telemetry.as_ref().and_then(|now| memory::share(now, &vm.id, set_to));
         display::fill(app, entry, &mut vm.areas.display);
         storage::fill(app, entry, disk, &mut vm.areas.storage);

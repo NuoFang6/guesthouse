@@ -213,7 +213,7 @@ impl Form {
         })
     }
 
-    /// What's still needed before Make it, a line each, in the order the form asks for them.
+    /// What's still needed before Create Machine, a line each, in the order the form asks for them.
     /// `taken` are the names of the machines there are.
     pub fn missing<S: AsRef<str>>(&self, taken: &[S]) -> Vec<&'static str> {
         let Some(choice) = self.choice else { return vec!["Choose what to make."] };

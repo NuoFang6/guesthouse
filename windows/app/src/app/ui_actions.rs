@@ -39,14 +39,15 @@ impl Main {
                 }
                 self.leave_for(false);
             }
-            UiAction::StartMachine(name) => self.ask_of(name, Job::Start),
-            UiAction::StopMachine(name) => self.ask_of(name, Job::Stop),
+            UiAction::StartMachine(name) => self.start_machine(name),
+            UiAction::StopMachine(name) | UiAction::CancelInstall(name) => self.stop_machine(&name),
             UiAction::OpenScreen(name) => self.open_screen(name),
             UiAction::ToggleMoreMenu => self.more_menu_open = !self.more_menu_open,
             UiAction::CloseMoreMenu => self.more_menu_open = false,
             UiAction::OpenNewMachine => {
                 self.more_menu_open = false;
-                if !self.busy() {
+                // Why the last one failed goes, once it was said.
+                if self.making.as_ref().is_some_and(|making| making.told) {
                     self.making = None;
                 }
                 self.go(Page::New);
@@ -68,7 +69,7 @@ impl Main {
             }
             UiAction::CloseModal => self.close_the_open_one(),
             // The line that Windows has to restart isn't a message, and stays until it has.
-            UiAction::DismissToast => self.news = None,
+            UiAction::DismissToast => self.put_news_away(),
             // The page's news is a newer Guesthouse, which Settings goes on saying is out.
             UiAction::DismissNews => self.updates_step(update::Input::PutAside),
             UiAction::CopyText(text) => self.update(Message::Copy(text)),
@@ -122,7 +123,6 @@ impl Main {
                 self.more_menu_open = false;
                 self.deleting = Some(name);
             }
-            UiAction::CancelInstall(name) => self.ask_of(name, Job::Stop),
             UiAction::ToggleRemoteView(_) => self.toggle_remote_view(),
             UiAction::RequestRemotePin(_) => self.ask_remote_view(Ask::OpenPairing),
             UiAction::StopRemotePairing => self.ask_remote_view(Ask::StopPairing),
@@ -313,6 +313,8 @@ impl Main {
     fn answer_active_dialog(&mut self, confirmed: bool) {
         if self.deleting.is_some() {
             self.update(Message::DeleteAnswered(confirmed));
+        } else if self.force_ask.is_some() {
+            self.update(Message::ForceStopAnswered(confirmed));
         } else if self.drive_ask.is_some() {
             self.drive_message(drive_setup::DriveMessage::Answered(confirmed));
         } else if self.snapshot_ask.is_some() {

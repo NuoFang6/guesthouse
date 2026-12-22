@@ -150,9 +150,12 @@ pub fn choose_bundle(app: &mut App) {
     );
 }
 
+/// Opens New Machine, empty. One that is open already stays as it is, with what is filled in.
 pub fn open(app: &mut App) {
     if app.areas.new_machine.creating {
         app.areas.new_machine.open = true;
+    }
+    if app.areas.new_machine.open {
         return;
     }
     app.areas.new_machine = NewMachineState {

@@ -33,18 +33,29 @@ fn graphics(machine: &Machine) -> String {
     }
 }
 
-/// A card's name without its maker's and the marks of a trademark, so that what tells one card from
-/// another isn't what's cut off at the row's end: `GeForce RTX 5090`, `UHD Graphics 770`.
+/// A card's name without the words that don't tell it from another, so that what does isn't what's
+/// cut off at the row's end: `RTX 5090`, `RX 7900 XTX`, `UHD 770`. Hardware has the whole name.
 fn short_card(name: &str) -> String {
     let plain = name.replace("(R)", "").replace("(TM)", "").replace(['\u{ae}', '\u{2122}'], "");
-    let words: Vec<&str> = plain.split_whitespace().collect();
-    match words.as_slice() {
-        // A name that is its maker's alone stays.
-        [maker, rest @ ..] if !rest.is_empty() && ["NVIDIA", "AMD", "Intel"].contains(maker) => {
-            rest.join(" ")
-        }
-        all => all.join(" "),
+    let mut words: Vec<&str> = plain.split_whitespace().collect();
+    // A name that is its maker's alone stays.
+    if words.len() > 1 && ["NVIDIA", "AMD", "Intel"].contains(&words[0]) {
+        words.remove(0);
     }
+    // Its line says whose it is, where it has one: `GeForce 210` and `Radeon Pro` stay.
+    let lines: &[&str] = match words.first() {
+        Some(&"GeForce") => &["RTX", "GT", "MX"],
+        Some(&"Radeon") => &["RX"],
+        _ => &[],
+    };
+    if words.get(1).is_some_and(|word| lines.iter().any(|line| word.starts_with(line))) {
+        words.remove(0);
+    }
+    // With a model number, these words say nothing more. `Radeon Graphics` has none, and stays.
+    if words.iter().any(|word| word.contains(|c: char| c.is_ascii_digit())) {
+        words.retain(|word| !matches!(*word, "Graphics" | "GPU"));
+    }
+    words.join(" ")
 }
 
 /// The most its disk may grow to, as the service doesn't say how full it is.
@@ -109,7 +120,7 @@ mod tests {
     #[test]
     fn each_fact_is_a_word_or_two() {
         let specs = of(&machine());
-        assert_eq!(specs.graphics, "GeForce RTX 5090");
+        assert_eq!(specs.graphics, "RTX 5090");
         assert_eq!(specs.processor, "8 cores");
         assert_eq!(specs.memory, "16 GB");
         assert_eq!(specs.disk, "Up to 128 GB");
@@ -119,13 +130,21 @@ mod tests {
     }
 
     #[test]
-    fn a_card_is_named_without_its_maker() {
+    fn a_card_is_named_by_what_tells_it_from_another() {
         for (name, short) in [
-            ("NVIDIA GeForce RTX 5090", "GeForce RTX 5090"),
-            ("AMD Radeon RX 7900 XTX", "Radeon RX 7900 XTX"),
+            ("NVIDIA GeForce RTX 5090", "RTX 5090"),
+            ("NVIDIA GeForce RTX 4070 Ti SUPER", "RTX 4070 Ti SUPER"),
+            ("NVIDIA GeForce RTX 3060 Laptop GPU", "RTX 3060 Laptop"),
+            ("NVIDIA GeForce GTX 1080", "GTX 1080"),
+            ("NVIDIA GeForce MX450", "MX450"),
+            ("NVIDIA GeForce 210", "GeForce 210"),
+            ("AMD Radeon RX 7900 XTX", "RX 7900 XTX"),
+            ("AMD Radeon Pro W7900", "Radeon Pro W7900"),
+            ("AMD Radeon(TM) 780M", "Radeon 780M"),
             ("AMD Radeon(TM) Graphics", "Radeon Graphics"),
-            ("Intel(R) UHD Graphics 770", "UHD Graphics 770"),
-            ("Intel(R) Arc(TM) A770 Graphics", "Arc A770 Graphics"),
+            ("Intel(R) UHD Graphics 770", "UHD 770"),
+            ("Intel(R) Arc(TM) A770 Graphics", "Arc A770"),
+            ("Intel(R) Iris(R) Xe Graphics", "Iris Xe Graphics"),
             ("Radeon Graphics", "Radeon Graphics"),
             ("NVIDIA", "NVIDIA"),
         ] {

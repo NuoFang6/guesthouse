@@ -2,14 +2,14 @@
 //! and the ways into it.
 
 use crate::areas::PageCx;
-use crate::components::{BtnKind, DivWhenExt, clickable_btn, surface};
+use crate::components::{BtnKind, DivWhenExt, clickable_btn, surface, tip};
 use crate::icons::{self, Icon};
 use crate::local::{Act, Local};
 use crate::menu::take_snapshot;
 use crate::model::{MachineVm, MemoryShareVm, TabId, UiAction};
 use gpui::{
-    CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Role,
-    StatefulInteractiveElement, Styled, div, img, px, relative,
+    CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Rgba, Role, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, div, img, px, relative,
 };
 
 /// The card of facts: its rows neither crowd nor drift apart, whatever the window's height.
@@ -19,6 +19,8 @@ const SPECS_MOST: f32 = 268.0;
 const MEMORY: (f32, f32) = (112.0, 104.0);
 const WAY: (f32, f32) = (56.0, 39.0);
 const WAYS_PAD: f32 = 10.0;
+/// How strong the machine's part of the memory bar is while it is off, and holds none of it yet.
+const WOULD_TAKE: f32 = 0.45;
 /// The host needs this much for itself when a machine starts.
 const SPARE_LEAST: u64 = 2 * 1024;
 
@@ -207,9 +209,14 @@ fn memory_words(memory: MemoryShareVm, off: bool) -> (String, bool) {
 fn memory_card(m: &MachineVm, memory: MemoryShareVm, cx: &PageCx) -> Div {
     let p = cx.p;
     let title = if cfg!(target_os = "macos") { "This Mac's memory" } else { "This PC's memory" };
-    let (words, tight) = memory_words(memory, !m.is_up());
+    let off = !m.is_up();
+    let (words, tight) = memory_words(memory, off);
     let share = |mib: u64| relative((mib as f32 / memory.total.max(1) as f32).clamp(0.0, 1.0));
-    let own = if tight { p.amber } else { p.accent };
+    let own = match (tight, off) {
+        (true, _) => p.amber,
+        (false, true) => Rgba { a: WOULD_TAKE, ..p.accent },
+        (false, false) => p.accent,
+    };
     let shares = [(memory.host, p.share_host), (memory.others, p.share_other), (memory.machine, own)];
     let mut bar = div().h(px(8.0)).w_full().flex().gap(px(2.0)).rounded_full().bg(p.surface0);
     let held: Vec<_> = shares.into_iter().filter(|(mib, _)| *mib > 0).collect();
@@ -261,24 +268,28 @@ fn ways_card(ways: Vec<Way>, cx: &PageCx) -> Div {
     card
 }
 
-/// A way in: its name, what it is where there is `room` for it, and its button.
-pub(super) fn way_row(way: Way, room: bool, cx: &PageCx) -> Div {
+/// A way in: its name, what it is, and its button. What it is stands under the name where there is
+/// `room`, else after it, so that the row stays low. Cut short, it is whole under the pointer.
+pub(super) fn way_row(way: Way, room: bool, cx: &PageCx) -> Stateful<Div> {
     let p = cx.p;
+    let title = div().font_weight(FontWeight::MEDIUM).truncate().child(way.title);
+    let about = (!way.about.is_empty())
+        .then(|| div().text_size(px(12.5)).text_color(p.muted).truncate().child(way.about.clone()));
+    let words = if room {
+        div().child(title).children(about)
+    } else {
+        let title = title.flex_shrink_0().max_w_full();
+        div().flex().items_center().gap(px(8.0)).child(title).children(about.map(|about| about.min_w_0()))
+    };
     div()
+        .id(SharedString::from(format!("way-row-{}", way.id)))
+        .when(!way.about.is_empty(), |d| d.tooltip(tip(way.about, p)))
         .w_full()
         .py(px(if room { 9.0 } else { 5.0 }))
         .flex()
         .items_center()
         .gap(px(12.0))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(div().font_weight(FontWeight::MEDIUM).truncate().child(way.title))
-                .when(room && !way.about.is_empty(), |d| {
-                    d.child(div().text_size(px(12.5)).text_color(p.muted).truncate().child(way.about))
-                }),
-        )
+        .child(words.flex_1().min_w_0())
         .child(clickable_btn(
             format!("way-{}", way.id),
             way.button,

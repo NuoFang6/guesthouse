@@ -5,29 +5,26 @@
 mod log_sheet;
 mod masthead;
 mod more;
+mod notices;
 mod side;
 mod stage;
 
-pub(crate) use log_sheet::render_log;
+pub(crate) use log_sheet::{log_opened, render_log};
 pub(crate) use masthead::stop_button;
 pub(crate) use side::gigabytes;
 
 use crate::areas::PageCx;
-use crate::areas::dialogs::{DialogsAction, MacUiAction};
-use crate::components::{BtnKind, DivWhenExt, clickable_btn};
 use crate::local::NEWS;
-use crate::model::{MachineStatus, MachineVm, OverviewBannerVm, UiAction};
-use gpui::{AnyElement, Div, FontWeight, ParentElement, Styled, div, px};
+use crate::model::{MachineStatus, MachineVm, UiAction};
+use gpui::{AnyElement, Div, ParentElement, Styled, div, px};
+use notices::Notices;
 use std::sync::Arc;
-
-/// The height of a line over the page, with the space under it.
-const BANNER: f32 = 66.0;
 
 /// The page. `sections` are the areas' cards on it.
 pub(crate) fn render_overview(m: &MachineVm, sections: Vec<AnyElement>, cx: &PageCx) -> Div {
-    let banners = m.overview_banners.len() + usize::from(m.needs_restart_banner.is_some());
     let news = if cx.model.news.is_some() { NEWS } else { 0.0 };
-    let above = banners as f32 * BANNER + news;
+    let notices = Notices::of(m, news, cx.room);
+    let above = news + notices.height(cx.room);
     let height = cx.room.stage(above);
     let (side, left_over) = side::render_side(m, height, cx);
     let gap = cx.room.gap();
@@ -38,12 +35,7 @@ pub(crate) fn render_overview(m: &MachineVm, sections: Vec<AnyElement>, cx: &Pag
         .flex()
         .flex_col()
         .gap(px(gap))
-        .children(m.overview_banners.iter().enumerate().map(|(n, banner)| render_banner(n, banner, cx)))
-        .children(
-            m.needs_restart_banner
-                .as_ref()
-                .map(|words| render_banner(m.overview_banners.len(), &restart_banner(words), cx)),
-        )
+        .children(notices.render(cx))
         .child(masthead::render_masthead(m, cx))
         .child(
             div()
@@ -69,60 +61,37 @@ pub(crate) fn render_overview(m: &MachineVm, sections: Vec<AnyElement>, cx: &Pag
         )
 }
 
-fn restart_banner(words: &str) -> OverviewBannerVm {
-    OverviewBannerVm { title: words.to_owned(), ..OverviewBannerVm::default() }
-}
-
-/// A line over the page about this machine, with what settles it.
-fn render_banner(n: usize, banner: &OverviewBannerVm, cx: &PageCx) -> Div {
-    let p = cx.p;
-    let action = UiAction::Dialogs(DialogsAction::Mac(MacUiAction::OverviewBanner(banner.action_id.clone())));
-    div()
-        .w_full()
-        .flex_shrink_0()
-        .min_h(px(BANNER - cx.room.gap()))
-        .rounded(px(24.0))
-        .bg(if banner.is_error { p.red_bg } else { p.amber_bg })
-        .pl(px(20.0))
-        .pr(px(10.0))
-        .py(px(8.0))
-        .flex()
-        .items_center()
-        .gap(px(12.0))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(
-                    div()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if banner.is_error { p.red } else { p.amber })
-                        .child(banner.title.clone()),
-                )
-                .when(!banner.detail.is_empty(), |d| {
-                    d.child(div().text_size(px(12.5)).text_color(p.subtext).child(banner.detail.clone()))
-                }),
-        )
-        .when(!banner.action_label.is_empty(), |d| {
-            d.child(clickable_btn(
-                format!("ov-banner-btn-{n}"),
-                &banner.action_label,
-                BtnKind::Secondary,
-                true,
-                p,
-                cx.on(action),
-            ))
-        })
-}
-
-/// The screen preview the Overview draws for `m`: only an active or paused machine's shows.
+/// The picture of its screen that `m`'s card shows: only an active or paused machine's, and that of one
+/// whose installer runs inside it.
 pub(crate) fn drawn_preview(m: &MachineVm) -> Option<&Arc<gpui::Image>> {
-    m.preview_image.as_ref().filter(|_| m.status.is_active() || m.status == MachineStatus::Paused)
+    let installs = matches!(m.status, MachineStatus::Installing { .. });
+    let shows = m.status.is_active() || m.status == MachineStatus::Paused || installs;
+    m.preview_image.as_ref().filter(|_| shows)
+}
+
+/// The one its Overview shows. How far along an installation is stands there in its picture's place.
+pub(crate) fn stage_preview(m: &MachineVm) -> Option<&Arc<gpui::Image>> {
+    drawn_preview(m).filter(|_| !matches!(m.status, MachineStatus::Installing { .. }))
 }
 
 /// The guest may be waiting for confirmation of the power button press.
 pub(crate) fn stopping_screen(m: &MachineVm) -> Option<UiAction> {
     (m.status == MachineStatus::Stopping && m.can_screen).then(|| UiAction::OpenScreen(m.key().to_owned()))
+}
+
+#[test]
+fn a_machine_s_picture_is_only_drawn_while_it_can_be_true() {
+    let mut m = MachineVm::default();
+    let mut drawn = |status| {
+        m.status = status;
+        m.preview_image = Some(Arc::new(gpui::Image::empty()));
+        (drawn_preview(&m).is_some(), stage_preview(&m).is_some())
+    };
+    assert_eq!(drawn(MachineStatus::Running), (true, true));
+    assert_eq!(drawn(MachineStatus::Paused), (true, true));
+    assert_eq!(drawn(MachineStatus::Installing { percent: Some(25), label: String::new() }), (true, false));
+    assert_eq!(drawn(MachineStatus::Off), (false, false));
+    assert_eq!(drawn(MachineStatus::NeedsSetup { label: "Install failed".into() }), (false, false));
 }
 
 #[test]

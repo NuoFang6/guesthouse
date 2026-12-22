@@ -3,6 +3,7 @@
 
 use super::App;
 use guesthouse_app_core::tasks::State;
+use guesthouse_ui::UiAction;
 use guesthouse_ui::areas::dialogs::PowerAsk;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -77,7 +78,9 @@ impl App {
             all.push(app(MACHINE_BAR, turn));
         }
         all.push(app("new", "New Machine"));
-        all.push(app(SETTINGS, "Settings"));
+        // A page, which rests while a sheet that would hide it lies under the palette.
+        let over_sheet = self.areas.dialogs.open.is_some() || self.areas.new_machine.is_open();
+        all.push(Command { enabled: !over_sheet, ..app(SETTINGS, "Settings") });
         all.push(app("updates", "Check for Updates"));
         all.retain(|command| query.is_empty() || command.title.to_lowercase().contains(&query));
         all
@@ -121,7 +124,7 @@ impl App {
             (ALL_MACHINES, _) => self.show_all_machines(true),
             (MACHINE_BAR, _) => self.toggle_machine_bar(),
             ("new", _) => crate::actions::new_machine::open(self),
-            (SETTINGS, _) => self.settings_open = true,
+            (SETTINGS, _) => crate::actions::act(self, UiAction::OpenSettings),
             ("updates", _) => self.check_for_updates(true),
             _ => {}
         }

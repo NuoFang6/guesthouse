@@ -142,8 +142,9 @@ impl AppModel {
         }
     }
 
-    /// Count of actively running or starting machines.
+    /// How many machines are up, one that is being installed among them: those that All Machines lists
+    /// as running.
     pub fn running_count(&self) -> usize {
-        self.machines.iter().filter(|m| m.status.is_active()).count()
+        self.machines.iter().filter(|m| m.is_up()).count()
     }
 }

@@ -1,6 +1,6 @@
 //! Whose app the preview is: each host's words, its tabs, and what only it shows.
 
-use super::{devices, display, network, storage};
+use super::{devices, display, network, new_machine, storage};
 use guesthouse_ui::{
     AppModel, ConsoleVm, HostText, TabId, UseRowVm,
     areas::{
@@ -65,6 +65,13 @@ fn windows(model: &mut AppModel) {
         m.console = Some(ConsoleVm { can_open: m.status.is_active(), ..ConsoleVm::default() });
         m.power_menu.clear();
         m.specs.graphics = "RTX 5090, shared".to_owned();
+        m.rdp_note = match m.can_rdp {
+            true => "172.28.144.12, Pro editions only".to_owned(),
+            false => "Once it has an address".to_owned(),
+        };
+    }
+    if !model.new_machine.open {
+        model.new_machine.systems = new_machine::systems();
     }
 }
 

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Hardware (CPU/RAM/Sound/USB) & Advanced (Guest Tools/Security/Startup/Machine) view models.
 
+use guesthouse_core::store::Machine;
 use guesthouse_ui::areas::devices::{
     ButtonVm, CardVm, ChoiceVm, DevicesAction, DevicesArea, DevicesChoice, DevicesField, DevicesRow,
     DevicesStepper, DevicesSwitch, FieldVm, NoteVm, QuestionVm, StepperVm, SwitchVm,
 };
+use guesthouse_ui::{DialogKind, DialogVm};
 
 use crate::actions::work;
 use crate::app::{App, MachineEntry};
@@ -249,21 +251,35 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DevicesArea) {
             buttons: vec![ButtonVm {
                 label: "Delete to Trash…".into(),
                 action: DevicesAction::Remove,
-                enabled: off && working.is_none(),
+                enabled: entry.is_off() && working.is_none(),
                 destructive: true,
             }],
         }),
     ];
     if st.confirm_remove.as_deref() == Some(&m.id) {
+        let DialogVm { title, body, confirm_label, destructive, .. } = remove_dialog(m);
         machine_rows.push(DevicesRow::Question(QuestionVm {
             id: "confirm-trash".into(),
-            title: format!("Move \"{}\" to the Trash?", m.name),
-            body: "Its folder, virtual disk, and snapshots will be moved to Trash.".into(),
+            title,
+            body,
             block: None,
-            confirm: Some(("Move to Trash".into(), true)),
+            confirm: Some((confirm_label, destructive)),
         }));
     }
     area.machine = Some(CardVm { title: "Machine".into(), note: String::new(), rows: machine_rows });
+}
+
+/// What is asked before machine `m` goes to the Trash: on Advanced, or over an install's page.
+pub fn remove_dialog(m: &Machine) -> DialogVm {
+    DialogVm {
+        title: format!("Move \"{}\" to the Trash?", m.name),
+        body: "Its folder, virtual disk, and snapshots will be moved to Trash.".into(),
+        confirm_label: "Move to Trash".into(),
+        cancel_label: "Cancel".into(),
+        destructive: true,
+        confirm_enabled: true,
+        kind: DialogKind::DeleteMachine(m.id.clone()),
+    }
 }
 
 /// A Linux machine's two switches that QEMU is started with (`machine.json`'s `tso` and

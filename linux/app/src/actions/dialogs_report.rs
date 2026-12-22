@@ -86,8 +86,15 @@ fn report_mut(app: &mut App) -> Option<&mut Report> {
     }
 }
 
-/// Opens Send Report on the machine that ran last, the kind of problem left at "Something else".
+/// Opens Send Report on the machine that ran last, the kind of problem left at "Something else". It
+/// takes the place of the log, whose own button asks for it. While another sheet or a question is open
+/// it doesn't open, so a report half written stays.
 pub fn open_report(app: &mut App) {
+    app.more_menu_open = false;
+    let another = !matches!(app.areas.dialogs.open, None | Some(Open::Log(..)));
+    if another || app.palette.is_some() || app.question.is_some() || app.areas.new_machine.is_open() {
+        return;
+    }
     let report = Report {
         machines: app.machines.iter().map(|entry| entry.machine.clone()).collect(),
         machine: app.machines.len(),
@@ -100,6 +107,28 @@ pub fn open_report(app: &mut App) {
     app.jobs.spawn("latest machine", |context| {
         Message::Dialogs(DialogsMsg::Latest(latest_machine(context).map(|machine| machine.id)))
     });
+}
+
+/// Send Report from outside the window, a screen's menu for one: it can't see what is open here. What
+/// there is only to read makes way. Anything half done stays, and a message says why no report opens.
+pub fn report_asked(app: &mut App) {
+    let done = match &app.areas.dialogs.open {
+        Some(Open::Report(report)) => report.done(),
+        Some(Open::About | Open::Shortcuts | Open::PluginDetails(_)) => true,
+        Some(Open::Log(..)) | None => false,
+    };
+    if done {
+        app.areas.dialogs.open = None;
+    }
+    let writing = |app: &App| matches!(app.areas.dialogs.open, Some(Open::Report(_)));
+    if writing(app) {
+        // The one asked for is there already.
+        return;
+    }
+    open_report(app);
+    if !writing(app) {
+        app.toast("Finish or close what is open first, then send the report.");
+    }
 }
 
 /// Gathers again for what's chosen now. It's only reading, so it can run as often as a choice changes.

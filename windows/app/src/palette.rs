@@ -8,9 +8,10 @@
 //! off as pulling its plug would, are left to their own buttons.
 //!
 //! A query matches an entry when each of its words, in any order and any case, begins a word of the
-//! entry's name or of its machine's name: `win st` finds Start win11. The entries are then in three
-//! runs, each in the palette's own order: those whose name begins with the whole query, then those
-//! whose machine's name begins with its first word, then the rest.
+//! entry's name or of its machine's name, or another word people know it by: `win st` finds Start win11,
+//! and `stop` finds Shut Down. The entries are then in three runs, each in the palette's own order:
+//! those whose name begins with the whole query, then those whose machine's name begins with its first
+//! word, then the rest.
 
 #![allow(dead_code)]
 
@@ -23,10 +24,16 @@ pub fn can_start(machine: &Machine) -> bool {
     matches!(machine.state, State::Off | State::Failed) && machine.working.is_none() && !machine.needs_owner
 }
 
-/// Whether a machine can be asked to shut down now: Stop, and not Force Stop, which its button
+/// Whether a machine can be asked to shut down now: Shut Down, and not Force Stop, which its button
 /// turns into once it's stopping, and which the palette doesn't offer.
 pub fn can_ask_to_stop(machine: &Machine) -> bool {
     matches!(machine.state, State::Starting | State::Running) && !machine.needs_owner
+}
+
+/// Whether a machine that was asked to shut down can be turned off at once now, by Force Stop: its
+/// guest may hang and never shut down. To the service it's a second Stop.
+pub fn can_force_stop(machine: &Machine) -> bool {
+    matches!(machine.state, State::Stopping | State::StoppingStalled) && !machine.needs_owner
 }
 
 /// Whether a Linux guest has a screen to open: one made with a desktop, or one started from this PC's
@@ -35,12 +42,19 @@ pub fn linux_has_screen(machine: &Machine) -> bool {
     machine.desktop.is_some() || machine.drive.is_some()
 }
 
+/// Whether only the person can shut a machine's guest down, from inside it: one started from this PC's
+/// own partitions has nothing of Guesthouse's to ask. Its Shut Down stops nothing by itself.
+pub fn shuts_down_from_inside(machine: &Machine) -> bool {
+    machine.drive.is_some()
+}
+
 /// Whether a machine's screen can be opened now: running and set up, and a Linux guest with a screen
 /// (`linux_has_screen`). Guesthouse's viewer reaches the guest without the network; a Windows guest
-/// still waits for an address, the sign that it's up.
+/// still waits for an address, the sign that it's up. One that has to be shut down from inside keeps
+/// its screen while it is.
 pub fn can_open_screen(machine: &Machine, has_address: bool) -> bool {
     (if machine.system == System::Linux { linux_has_screen(machine) } else { has_address })
-        && machine.state == State::Running
+        && (machine.state == State::Running || (can_force_stop(machine) && shuts_down_from_inside(machine)))
         && machine.set_up
         && !machine.needs_owner
 }
@@ -53,7 +67,7 @@ pub enum Step {
     Open(String),
     /// Show a section of the machine's page that's shown.
     Section(Section),
-    /// The shown machine's Start, Stop and Open Screen.
+    /// The shown machine's Start, Shut Down and Open Screen.
     Start,
     Stop,
     Screen,
@@ -101,6 +115,16 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// Other words it's found by, which the window doesn't use for it: Shut Down was Stop, and is in
+    /// other programs, and Sharing has Remote View.
+    fn also(&self) -> &'static str {
+        match self.steps.last() {
+            Some(Step::Stop) => "stop",
+            Some(Step::Section(Section::RemoteView)) => "remote view",
+            _ => "",
+        }
+    }
+
     /// The machine it's about, if any.
     fn machine(&self) -> Option<&str> {
         match &self.group {
@@ -148,6 +172,11 @@ pub struct Now<'a> {
     pub machine_bar: bool,
 }
 
+/// What Shut Down does to a machine, beside it.
+fn stop_hint(machine: &Machine) -> &'static str {
+    if shuts_down_from_inside(machine) { "from inside it" } else { "asks its guest" }
+}
+
 /// What the palette offers now, in its own order: the shown machine's actions and its other
 /// sections, then each other machine's, then the app's own.
 pub fn entries(now: &Now) -> Vec<Entry> {
@@ -176,13 +205,10 @@ pub fn entries(now: &Now) -> Vec<Entry> {
             add("start", "Start", "boots it", vec![Step::Start]);
         }
         if can_ask_to_stop(machine) {
-            add("stop", "Stop", "asks its guest to shut down", vec![Step::Stop]);
+            add("stop", "Shut Down", stop_hint(machine), vec![Step::Stop]);
         }
         // One that needs an owner has no sections until it has one.
-        for other in Section::ALL
-            .into_iter()
-            .filter(|other| other.offered(machine.system) && *other != section && !machine.needs_owner)
-        {
+        for other in Section::ALL.into_iter().filter(|other| *other != section && !machine.needs_owner) {
             add(&format!("section {}", other.label()), other.label(), "section", vec![Step::Section(other)]);
         }
     }
@@ -209,7 +235,7 @@ pub fn entries(now: &Now) -> Vec<Entry> {
             add("start", format!("Start {name}"), "boots it", vec![open.clone(), Step::Start]);
         }
         if can_ask_to_stop(machine) {
-            add("stop", format!("Stop {name}"), "asks its guest to shut down", vec![open, Step::Stop]);
+            add("stop", format!("Shut Down {name}"), stop_hint(machine), vec![open, Step::Stop]);
         }
     }
     let mut app = |key: &str, name: &str, hint: &str, steps: Vec<Step>| {
@@ -253,7 +279,8 @@ fn words(text: &str) -> Vec<String> {
 }
 
 /// The entries `query` finds, in the order described at the top: each word of the query begins a
-/// word of the entry's name or its machine's, in any case. An empty query finds them all.
+/// word of the entry's name, its machine's or its other words, in any case. An empty query finds them
+/// all.
 pub fn matching(entries: &[Entry], query: &str) -> Vec<Entry> {
     let asked: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     if asked.is_empty() {
@@ -263,6 +290,7 @@ pub fn matching(entries: &[Entry], query: &str) -> Vec<Entry> {
     let mut runs: [Vec<Entry>; 3] = Default::default();
     for entry in entries {
         let mut known = words(&entry.name);
+        known.extend(words(entry.also()));
         if let Some(machine) = entry.machine() {
             known.extend(words(machine));
         }

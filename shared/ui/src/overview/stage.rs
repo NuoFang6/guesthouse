@@ -1,7 +1,7 @@
 //! The machine's screen on its Overview: its picture while it runs, a play button while it is off,
 //! and how far along it is while it is being installed. A click does the obvious thing.
 
-use super::{drawn_preview, stopping_screen};
+use super::{stage_preview, stopping_screen};
 use crate::areas::PageCx;
 use crate::areas::dialogs::{DialogsAction, MacUiAction, PowerAsk};
 use crate::components::DivWhenExt;
@@ -47,7 +47,7 @@ pub(super) fn render_stage(m: &MachineVm, cx: &PageCx) -> Stateful<Div> {
     let p = cx.p;
     let accent = p.accent;
     let action = click(m);
-    let picture = drawn_preview(m);
+    let picture = stage_preview(m);
     let paused = m.status == MachineStatus::Paused;
     let screen = div()
         .id("machine-screen")

@@ -429,18 +429,19 @@ fn apfs_snapshots_duplicate_carry_report_and_modals() {
     // Modals (About, Shortcuts, Log, Report, Palette)
     let shell = Arc::new(MockShell::new());
     let mut app = make_test_app(tmp.path(), shell);
-    app.handle_message(AppMsg::Ui(UiAction::Dialogs(DialogsAction::OpenAbout)));
-    assert!(app.build_model().areas.dialogs.open.is_some());
-    app.handle_message(AppMsg::Ui(UiAction::Dialogs(DialogsAction::OpenShortcuts)));
-    assert!(app.build_model().areas.dialogs.open.is_some());
-    app.handle_message(AppMsg::Ui(UiAction::Dialogs(DialogsAction::OpenLog)));
-    assert!(app.build_model().areas.dialogs.open.is_some());
+    for sheet in [DialogsAction::OpenAbout, DialogsAction::OpenShortcuts, DialogsAction::OpenLog] {
+        app.handle_message(AppMsg::Ui(UiAction::Dialogs(sheet)));
+        assert!(app.build_model().areas.dialogs.open.is_some());
+        app.handle_message(AppMsg::Ui(UiAction::CloseModal));
+    }
     app.handle_message(AppMsg::Ui(UiAction::OpenReport));
     assert!(app.build_model().areas.dialogs.open.is_some());
     app.handle_message(AppMsg::Ui(UiAction::OpenPalette));
     assert!(app.build_model().palette.open);
     app.handle_message(AppMsg::Ui(UiAction::CloseModal));
     assert!(!app.build_model().palette.open);
+    assert!(app.build_model().areas.dialogs.open.is_some());
+    app.handle_message(AppMsg::Ui(UiAction::CloseModal));
     assert!(app.build_model().areas.dialogs.open.is_none());
 }
 
@@ -794,6 +795,7 @@ mod dialogs;
 mod install;
 mod overview;
 mod pages;
+mod questions;
 mod rename;
 mod startchecks;
 mod window;

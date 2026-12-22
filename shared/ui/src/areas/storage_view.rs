@@ -6,6 +6,8 @@ mod ask;
 mod drives;
 mod snapshots;
 
+pub(crate) use ask::asked;
+
 use super::placement::CardId;
 use super::rows::{Explain, RowText, explanation, info_button, row, titled};
 use super::storage::{CopiesVm, DiscVm, DiskVm, StorageAction, StorageArea, StorageAsk};

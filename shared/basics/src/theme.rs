@@ -240,6 +240,15 @@ pub fn contrast(a: u32, b: u32) -> f32 {
     if a > b { a / b } else { b / a }
 }
 
+/// The words of a filled button in the light theme, and in the dark one.
+const WHITE: u32 = 0xffffff;
+const NEAR_BLACK: u32 = 0x08090d;
+
+/// White or near-black, whichever is easier to read on `fill`.
+fn words_on(fill: u32) -> u32 {
+    if contrast(WHITE, fill) >= contrast(NEAR_BLACK, fill) { WHITE } else { NEAR_BLACK }
+}
+
 /// A theme's own colors, before the backdrop's see-through is applied.
 struct FlavorTokens {
     is_dark: bool,
@@ -276,7 +285,7 @@ const DARK: FlavorTokens = FlavorTokens {
     blue: 0x89b4fa,
     mauve: 0xcba6f7,
     lavender: 0xb4befe,
-    on_accent: 0x08090d,
+    on_accent: NEAR_BLACK,
     green: 0xa6e3a1,
     live: 0x7fd08a,
     amber: 0xf9e2af,
@@ -298,7 +307,7 @@ const LIGHT: FlavorTokens = FlavorTokens {
     blue: 0x1e66f5,
     mauve: 0x7d33e0,
     lavender: 0x5566dd,
-    on_accent: 0xffffff,
+    on_accent: WHITE,
     green: 0x17652a,
     live: 0x2fa84f,
     amber: 0x8a5200,
@@ -329,7 +338,7 @@ impl FlavorTokens {
             blue: accent,
             mauve: accent,
             lavender: accent,
-            on_accent: if luma(accent) < 0.55 { 0xffffff } else { 0x08090d },
+            on_accent: words_on(accent),
             green: base.green,
             live: base.live,
             amber: base.amber,
@@ -532,6 +541,22 @@ mod tests {
             }
         }
         assert_eq!(contrast(0x000000, 0xffffff).round(), 21.0);
+    }
+
+    #[test]
+    fn words_on_a_custom_accent_are_the_easier_ones_to_read() {
+        for (accent, words) in [(0xff6a00, NEAR_BLACK), (0x20b050, NEAR_BLACK), (0x3a3a8c, WHITE)] {
+            let colors =
+                CustomThemeColors { accent: format!("#{accent:06x}"), ..CustomThemeColors::default() };
+            assert_eq!(FlavorTokens::custom(&colors).on_accent, words, "on {accent:06x}");
+            assert!(contrast(words, accent) >= READABLE, "on {accent:06x}");
+        }
+        // The rule gives the built-in themes the words they have.
+        for t in [&DARK, &LIGHT] {
+            for accent in [t.blue, t.mauve, t.lavender] {
+                assert_eq!(words_on(accent), t.on_accent, "on {accent:06x}");
+            }
+        }
     }
 
     #[test]

@@ -17,6 +17,8 @@ mod install;
 mod setup;
 mod windows_app;
 
+pub use windows_app::systems;
+
 use guesthouse_ui::AppModel;
 use guesthouse_ui::areas::new_machine::{DetailsVm, KindVm, NewMachineDialogVm, RecipeViewerVm};
 

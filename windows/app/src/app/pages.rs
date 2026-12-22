@@ -64,7 +64,7 @@ impl Main {
             && [true, false].iter().any(|seen| machine_bar_words(false, *seen) == Some(news.text.as_str()))
         {
             // The bar is there to be seen, and the message that it's off isn't true any more.
-            self.news = None;
+            self.put_news_away();
         }
         self.prefer(|preferences| preferences.machine_bar = on);
     }

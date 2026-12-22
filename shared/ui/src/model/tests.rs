@@ -23,7 +23,7 @@ fn the_chosen_machine_or_else_the_first() {
 }
 
 #[test]
-fn running_counts_starting_and_running_only() {
+fn the_running_count_is_of_every_machine_that_is_up() {
     let model = AppModel {
         machines: vec![
             machine("a", MachineStatus::Running),
@@ -34,7 +34,7 @@ fn running_counts_starting_and_running_only() {
         ],
         ..AppModel::default()
     };
-    assert_eq!(model.running_count(), 2);
+    assert_eq!(model.running_count(), 4);
 }
 
 #[test]

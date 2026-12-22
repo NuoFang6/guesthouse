@@ -6,6 +6,7 @@ use guesthouse_app_core::machine::{Kind, Machine};
 use guesthouse_app_core::start_checks::SECOND_INSTANCE_REFUSAL;
 use guesthouse_app_core::tasks::{State, Status, no_slot_text};
 use guesthouse_ui::areas::dialogs::PowerAsk;
+use guesthouse_ui::model::OverviewBannerVm;
 use guesthouse_ui::{CredentialsVm, GuestKind, MachineIcon, MachineStatus, MachineVm, PowerEntryVm};
 use std::time::SystemTime;
 
@@ -15,13 +16,14 @@ pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
     let blocked = off && app.vm_running;
     let second = off && app.context.second_instance() && machine.has_gpu();
     let mut lines = lines(machine, status, !entry.logs.is_empty());
-    if blocked {
-        lines.push(no_slot_text(&app.context));
-    }
-    if second {
-        lines.push(SECOND_INSTANCE_REFUSAL.to_owned());
-    }
     lines.extend(entry.logs.iter().cloned());
+    // Last, where the log opens and what Overview's row for it shows.
+    lines.extend(Some(status.error.clone()).filter(|error| !error.is_empty()));
+    let refusal = if second {
+        Some(("Can't start here", SECOND_INSTANCE_REFUSAL.to_owned()))
+    } else {
+        blocked.then(|| ("Can't start now", no_slot_text(&app.context)))
+    };
     // A paused machine keeps its screen, which shows the picture it stopped at.
     let has_screen =
         matches!(status.state, State::Starting | State::Installing | State::Running | State::Paused);
@@ -94,6 +96,7 @@ pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
         preview_image: entry.picture.as_ref().map(|(_, image)| image.clone()),
         preview_age: entry.picture.as_ref().and_then(|(written, _)| age(*written)),
         activity_lines: lines,
+        overview_banners: refusal.into_iter().chain(notices(machine, status)).map(banner).collect(),
         log_problem_count: usize::from(!status.error.is_empty()),
         use_rows: super::taking::rows(app, entry),
         needs_restart_banner: entry.waiting.clone().filter(|_| status.state == State::Running),
@@ -102,41 +105,68 @@ pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
     }
 }
 
-/// Status notices for a machine: error/card notes always stay visible above real QEMU/daemon logs,
-/// while GPU identity now lives in the page's head, under the name (#997). When no runtime logs exist yet, the
-/// summary line stands in.
+/// A line over Overview, with no button, as this app answers none.
+fn banner((title, detail): (&str, String)) -> OverviewBannerVm {
+    OverviewBannerVm { id: title.to_owned(), title: title.to_owned(), detail, ..OverviewBannerVm::default() }
+}
+
+/// What the person should know of the machine now, over its Overview: a title, and the words of the core.
+/// The log leaves these out, so that nothing is said twice.
+fn notices(machine: &Machine, status: &Status) -> Vec<(&'static str, String)> {
+    let mut notices = Vec::new();
+    if machine.installing && status.state == State::Off {
+        notices.push(("The install did not finish", "Start runs it again from the beginning.".to_owned()));
+    }
+    if let Some(why) = not_jailed(status) {
+        notices.push((NOT_JAILED, why.to_owned()));
+    }
+    let notes = [
+        ("Display", &status.display_problem),
+        ("Graphics card", &status.identity_note),
+        ("Guest agent", &status.token_note),
+    ];
+    notices
+        .extend(notes.into_iter().filter(|(_, note)| !note.is_empty()).map(|(on, note)| (on, note.clone())));
+    if let Some(point) = &status.restore_point {
+        let detail = format!("{}. Go back to it in Snapshots, on the Storage page.", point.name);
+        notices.push(("Snapshot from before the last start", detail));
+    }
+    notices
+}
+
+const NOT_JAILED: &str = "Not jailed";
+
+/// Why nothing holds the running machine in. One in a jail that lacks a part, as most kernels leave some
+/// out, only has a line about it in its log.
+fn not_jailed(status: &Status) -> Option<&str> {
+    status.jail_note.strip_prefix(NOT_JAILED)?.strip_prefix(": ")
+}
+
+/// What the Activity Log says over the lines of QEMU and the daemon: which card the machine runs on and
+/// what its jail lacks. When no runtime logs exist yet, the summary line stands in.
 pub fn lines(machine: &Machine, status: &Status, has_runtime_logs: bool) -> Vec<String> {
     let mut lines = Vec::new();
-    if machine.installing && status.state == State::Off {
-        lines.push("The install did not finish. Start runs it again from the beginning.".to_owned());
-    } else if !has_runtime_logs {
+    if !has_runtime_logs {
         let state = status.state.name();
         lines.push(if !status.step.is_empty() {
             format!("{state}: {}", status.step)
         } else if status.screen.is_empty() {
-            format!("{state}. {}", machine.summary())
+            format!("{state}. {}", in_gb(&machine.summary()))
         } else {
-            format!("{state}. {}", machine.summary_showing(&status.screen))
+            format!("{state}. {}", in_gb(&machine.summary_showing(&status.screen)))
         });
     }
-    let notes = [
-        &status.card_note,
-        &status.error,
-        &status.display_problem,
-        &status.identity_note,
-        &status.token_note,
-        &status.jail_note,
-    ];
-    lines.extend(notes.into_iter().filter(|note| !note.is_empty()).cloned());
-    if let Some(point) = &status.restore_point {
-        let before = if point.automatic {
-            "A snapshot was taken before the last start"
-        } else {
-            "The last start began from the snapshot it had gone back to"
-        };
-        lines.push(format!("{before}: {}. Snapshots, on the Storage page, goes back to it.", point.name));
+    let mut notes = vec![&status.card_note];
+    if not_jailed(status).is_none() {
+        notes.push(&status.jail_note);
     }
+    lines.extend(notes.into_iter().filter(|note| !note.is_empty()).cloned());
     lines
+}
+
+/// The core's summary with Overview's word for its unit, as the log's last line is on that page.
+fn in_gb(summary: &str) -> String {
+    summary.replace(" GiB", " GB")
 }
 
 fn machine_status(machine: &Machine, status: &Status) -> MachineStatus {

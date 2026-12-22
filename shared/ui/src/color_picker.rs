@@ -107,6 +107,7 @@ impl Picker {
 /// The open picker's sheet.
 pub(crate) fn render_picker(picker: Picker, cx: &PageCx) -> AnyElement {
     let p = cx.p;
+    cx.menu_drawn.set(true);
     let pure = with_alpha(Picker { saturation: WHOLE, value: WHOLE, ..picker }.rgb(), 1.0);
     let (white, black) = (0xffffffff, 0x000000ff);
     let clear = |color: u32| rgba(color & 0xffffff00);
@@ -212,18 +213,19 @@ fn follow(picker: Picker, part: Part, cx: &PageCx) -> impl IntoElement {
                 does(&at(event.position), window, cx);
             }
         });
+        let does = Rc::clone(&perform);
+        // Always heard: a quick press is let go of before a frame shows the part held.
+        window.on_mouse_event(move |_: &MouseUpEvent, phase, window, cx| {
+            if phase.bubble() {
+                does(&[crate::local::Act::Window(Local::Picked)], window, cx);
+            }
+        });
         if picker.held != Some(part) {
             return;
         }
-        let does = Rc::clone(&perform);
         window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
             if phase.bubble() && event.dragging() {
-                does(&at(event.position), window, cx);
-            }
-        });
-        window.on_mouse_event(move |_: &MouseUpEvent, phase, window, cx| {
-            if phase.bubble() {
-                perform(&[crate::local::Act::Window(Local::Picked)], window, cx);
+                perform(&at(event.position), window, cx);
             }
         });
     };

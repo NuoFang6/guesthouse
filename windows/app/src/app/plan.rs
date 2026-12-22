@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-//! What the New machine form says will happen, in plain words, before Make it; and how far a
+//! What the New machine form says will happen, in plain words, before Create Machine; and how far a
 //! download has got, read from the service's notes while it makes the machine.
 
 use guesthouse_control::{DEFAULT_USER, Desktop, Distro};
@@ -28,12 +28,12 @@ fn check(distro: Distro) -> String {
     format!("Checks it against {by}, and stops if it doesn't match.")
 }
 
-/// A desktop's name, as the form's tiles say it.
+/// A desktop's name, as the form's choices say it.
 pub fn desktop_name(desktop: Desktop) -> &'static str {
     DESKTOPS.iter().find(|(_, of)| *of == Some(desktop)).map_or("", |(name, _)| name)
 }
 
-/// What happens once Make it is pressed, a step a line, as the form is filled in now.
+/// What happens once Create Machine is pressed, a step a line, as the form is filled in now.
 pub fn plan(form: &Form) -> Vec<String> {
     let Some(choice) = form.choice else {
         return vec!["Choose what to make, and this says what happens.".to_owned()];

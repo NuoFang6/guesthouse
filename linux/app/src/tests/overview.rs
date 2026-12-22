@@ -4,9 +4,10 @@ use super::{app_with, machines};
 use crate::actions::storage::Read;
 use crate::app::refresh::{self, Asked};
 use crate::app::{App, Message};
+use guesthouse_app_core::auto_snapshot::RestorePoint;
 use guesthouse_app_core::machine_use::Use;
 use guesthouse_app_core::network::Mode;
-use guesthouse_app_core::tasks::State;
+use guesthouse_app_core::tasks::{State, no_slot_text};
 use guesthouse_app_core::testing::Scratch;
 use guesthouse_ui::MachineVm;
 use guesthouse_ui::model::SpecsVm;
@@ -172,4 +173,90 @@ fn a_look_brings_the_memory_card_its_figures() {
     std::fs::remove_file(&context.meminfo).unwrap();
     look(&mut app);
     assert_eq!(card(&app, "w11"), None, "and none once the kernel doesn't say");
+}
+
+/// The lines over Overview: a title, and what is said under it.
+fn notices(app: &App) -> Vec<(String, String)> {
+    windows(app).overview_banners.into_iter().map(|banner| (banner.title, banner.detail)).collect()
+}
+
+#[test]
+fn why_a_machine_cannot_start_is_over_its_overview_and_not_in_its_log_too() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    assert!(windows(&app).can_start && notices(&app).is_empty());
+    app.vm_running = true;
+    let refused = windows(&app);
+    let why = no_slot_text(&app.context);
+    assert!(!refused.can_start && !refused.activity_lines.contains(&why));
+    assert_eq!(notices(&app), [("Can't start now".to_owned(), why)]);
+    // This app answers no button there.
+    assert!(refused.overview_banners.iter().all(|banner| banner.action_label.is_empty()));
+
+    app.vm_running = false;
+    app.entry_mut("w11").unwrap().machine.installing = true;
+    let unfinished = "Start runs it again from the beginning.";
+    assert_eq!(notices(&app), [("The install did not finish".to_owned(), unfinished.to_owned())]);
+    assert!(!windows(&app).activity_lines.iter().any(|line| line.contains(unfinished)));
+}
+
+#[test]
+fn what_is_wrong_with_a_machine_is_over_its_overview_and_what_is_only_so_is_in_its_log() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let status = &mut app.entry_mut("w11").unwrap().status;
+    status.state = State::Running;
+    status.card_note = "Runs on the first card.".into();
+    status.jail_note = "Jailed. This kernel's Landlock can't hold back UDP ports.".into();
+    status.display_problem = "Windows is on its basic display.".into();
+    status.token_note = "Its guest refused a new agent token.".into();
+    let (card, jail) = (status.card_note.clone(), status.jail_note.clone());
+    let titles = |app: &App| notices(app).into_iter().map(|(title, _)| title).collect::<Vec<_>>();
+    assert_eq!(titles(&app), ["Display", "Guest agent"]);
+    assert_eq!(windows(&app).activity_lines[1..], [card.clone(), jail]);
+
+    // One that nothing holds in says so for as long as it runs.
+    app.entry_mut("w11").unwrap().status.jail_note = "Not jailed: this kernel has no Landlock.".into();
+    assert_eq!(notices(&app)[0], ("Not jailed".to_owned(), "this kernel has no Landlock.".to_owned()));
+    assert_eq!(windows(&app).activity_lines[1..], [card]);
+}
+
+/// Its log opens at the end, so what is over the first line there isn't read.
+#[test]
+fn the_snapshot_from_before_a_failed_start_is_over_overview_and_not_in_the_log() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let point = |name: &str, automatic| RestorePoint { tag: "3".into(), name: name.into(), automatic };
+    for point in [point("Automatic: before changes", true), point("Fresh install", false)] {
+        let status = &mut app.entry_mut("w11").unwrap().status;
+        status.error = "The VM stopped: the card is in use.".into();
+        status.restore_point = Some(point.clone());
+        let detail = format!("{}. Go back to it in Snapshots, on the Storage page.", point.name);
+        assert_eq!(notices(&app), [("Snapshot from before the last start".to_owned(), detail)]);
+        assert!(!windows(&app).activity_lines.iter().any(|line| line.contains(&point.name)));
+    }
+}
+
+#[test]
+fn what_went_wrong_last_is_the_log_s_last_line() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let entry = app.entry_mut("w11").unwrap();
+    entry.logs = vec!["[qemu] one".into(), "[qemu] two".into()];
+    entry.status.error = "The VM stopped: the card is in use.".into();
+    let m = windows(&app);
+    assert_eq!(m.activity_lines, ["[qemu] one", "[qemu] two", "The VM stopped: the card is in use."]);
+    assert_eq!(m.log_problem_count, 1);
+}
+
+#[test]
+fn overview_gives_memory_in_one_unit() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    runs(&mut app, "ubuntu", Some(3 * GIB));
+    let m = crate::view_model::build(&app).machines[1].clone();
+    let said = m.use_rows.iter().map(|row| &row.value).chain(&m.activity_lines).chain([&m.specs.memory]);
+    let in_gb: Vec<&String> = said.filter(|words| words.contains(" GB")).collect();
+    assert_eq!(in_gb.len(), 3, "{in_gb:?}");
+    assert!(!in_gb.iter().any(|words| words.contains("GiB")));
 }

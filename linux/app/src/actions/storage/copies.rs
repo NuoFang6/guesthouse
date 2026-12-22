@@ -29,22 +29,22 @@ pub(super) fn plan_duplicate(app: &mut App, machine: &Machine) {
             delete: false,
         },
     );
+    // The question is in Copies, the page's last card.
+    app.page_to_end += 1;
     let machine = machine.clone();
     app.jobs.spawn(format!("plan copy {id}"), move |context| {
-        let name = copy_name(&machine);
-        let planned =
-            plan(context, &machine, &name, false).map(|plan| (plan.copy.name.clone(), plan.cost_text()));
+        let planned = plan(context, &machine, &copy_name(&machine), false).map(|plan| plan.cost_text());
         Message::Storage(StorageMsg::Planned(machine.id.clone(), planned.map_err(|failure| failure.0)))
     });
 }
 
-pub(super) fn planned(app: &mut App, id: &str, planned: Result<(String, String), String>) {
+/// What the copy costs is known. The rest of the question stays: a name can be typed by now.
+pub(super) fn planned(app: &mut App, id: &str, planned: Result<String, String>) {
     match planned {
-        Ok((suggested, cost_text)) => {
-            if let Some((about, StorageAsk::Duplicate { name, cost, .. })) = app.areas.storage.asking.as_mut()
+        Ok(cost_text) => {
+            if let Some((about, StorageAsk::Duplicate { cost, .. })) = app.areas.storage.asking.as_mut()
                 && about == id
             {
-                *name = suggested;
                 *cost = Some(cost_text);
             }
         }

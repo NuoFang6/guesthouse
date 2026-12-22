@@ -253,8 +253,11 @@ impl Main {
         }
     }
 
+    /// Says something over whatever page shows: that it went well, for a moment, or that it went wrong,
+    /// until that's clicked away. A good one over a bad one gives its place back.
     pub(super) fn tell(&mut self, text: impl Into<String>, bad: bool) {
-        self.news = Some(News { text: text.into(), bad });
+        let before = self.news.replace(News { text: text.into(), bad, about: None });
+        self.held_news = before.filter(|before| before.bad).or(self.held_news.take()).filter(|_| !bad);
         self.news_id += 1;
         if bad || !self.live {
             return;
@@ -264,6 +267,44 @@ impl Main {
             std::thread::sleep(NEWS_LASTS);
             let _ = window.tell(Message::NewsDone(id));
         });
+    }
+
+    /// Says that `about` went wrong. The message goes when the same goes well (`went_well`), or is clicked.
+    pub(super) fn tell_failed(&mut self, about: About, text: impl Into<String>) {
+        self.tell(text, true);
+        if let Some(news) = &mut self.news {
+            news.about = Some(about);
+        }
+    }
+
+    /// Drops the message that `about` went wrong before, shown or waiting under a good one.
+    pub(super) fn went_well(&mut self, about: &About) {
+        for news in [&mut self.news, &mut self.held_news] {
+            news.take_if(|news| news.about.as_ref() == Some(about));
+        }
+    }
+
+    /// Takes the message away, and shows again the bad one a good one was shown in place of.
+    pub(super) fn put_news_away(&mut self) {
+        self.news = self.held_news.take();
+        // The good one's time, if it isn't up yet, isn't this one's.
+        self.news_id += 1;
+    }
+
+    /// Says why a making failed, once: its sheet does, when nothing lies over it, and a message does
+    /// anywhere else. The service has removed the machine by then.
+    pub(super) fn tell_failed_making(&mut self) {
+        let on_sheet = self.page == Page::New;
+        if on_sheet && (self.palette.is_some() || self.asking()) {
+            return;
+        }
+        let Some(making) = self.making.as_mut().filter(|making| !making.told) else { return };
+        let Some(Some(reason)) = &making.ended else { return };
+        let (words, name) = (format!("{} couldn't be made: {reason}", making.name), making.name.clone());
+        making.told = true;
+        if !on_sheet {
+            self.tell_failed(About::Making(name), words);
+        }
     }
 
     /// Asks the service for `job` on the selected machine.
@@ -336,6 +377,7 @@ impl Main {
         if !was_away && self.seen.is_err() {
             self.updates_step(update::Input::ServiceGone);
         }
+        self.follow_stops();
         let Ok(status) = &self.seen else { return };
         let names: Vec<String> = status.machines.iter().map(|machine| machine.name.clone()).collect();
         let preferred = view_model::preferred_machine_name(&status.machines);
@@ -385,9 +427,18 @@ impl Main {
                 return;
             }
         }
+        if let Job::Stop(name) = &job
+            && !matches!(answer, Ok(Answer::Ok))
+        {
+            self.forget_stop(name);
+        }
+        let about = About::Job(std::mem::discriminant(&job), job.machine().to_owned());
+        if matches!(answer, Ok(Answer::Ok | Answer::Account { .. })) {
+            self.went_well(&about);
+        }
         match (job, answer) {
             (Job::View(_), Ok(Answer::Ok)) => {}
-            (Job::View(_), Ok(Answer::Refused { reason })) => self.tell(reason, true),
+            (Job::View(_), Ok(Answer::Refused { reason })) => self.tell_failed(about, reason),
             (Job::Change(name, _), Ok(Answer::Ok)) => {
                 self.tell(format!("{name}'s settings are saved, for when it next starts."), false)
             }
@@ -447,9 +498,9 @@ impl Main {
                 self.tell(format!("MCP control for {name} is {word}."), false);
             }
             (_, Ok(Answer::Ok)) => {}
-            (_, Ok(Answer::Refused { reason })) => self.tell(reason, true),
-            (_, Ok(_)) => self.tell(Unreached::Garbled.words(), true),
-            (_, Err(unreached)) => self.tell(unreached.words(), true),
+            (_, Ok(Answer::Refused { reason })) => self.tell_failed(about, reason),
+            (_, Ok(_)) => self.tell_failed(about, Unreached::Garbled.words()),
+            (_, Err(unreached)) => self.tell_failed(about, unreached.words()),
         }
     }
 
@@ -458,6 +509,10 @@ impl Main {
             if let (Event::State(state), Some(name), Ok(status)) = (event, &self.selected, &mut self.seen)
                 && let Some(machine) = status.machines.iter_mut().find(|machine| &machine.name == name)
             {
+                if *state == State::Running && machine.state != State::Running {
+                    // The last boot's, until the next status says this one's (`stopping.rs`).
+                    machine.console_pipe = None;
+                }
                 machine.state = *state;
             }
         }
@@ -567,7 +622,7 @@ impl Main {
         if !self.form.missing(&self.machine_names()).is_empty() {
             return;
         }
-        self.making = Some(Making { name: machine.name.clone(), lines: new_log(), ended: None });
+        self.making = Some(Making { name: machine.name.clone(), lines: new_log(), ended: None, told: false });
         bridge::create(machine, self.window.clone());
     }
 

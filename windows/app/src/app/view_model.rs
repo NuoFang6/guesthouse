@@ -3,8 +3,8 @@
 use guesthouse_control::{Card, HyperV, Machine, NetworkMode, SnapshotInfo, State, Support, System};
 use guesthouse_ui::{
     AppModel, ConsoleVm, CredentialsVm, GuestKind, HardwareDraftVm, MachineIcon, MachineStatus, MachineVm,
-    NetworkDraftVm, PortForwardVm, RemoteDeviceVm, ServiceView, SharedFolderVm, SharingVm, SnapshotVm,
-    StorageVm, ToastVm,
+    NetworkDraftVm, OverviewBannerVm, PortForwardVm, RemoteDeviceVm, ServiceView, SharedFolderVm, SharingVm,
+    SnapshotVm, StorageVm, ToastVm,
 };
 
 use super::app_modals_vm::{dialog_vm, palette_vm, report_vm, settings_vm, update_news};
@@ -155,9 +155,11 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
 
     let addr = super::address(m);
     let can_rdp = m.system == System::Windows && addr.is_some() && m.state == State::Running;
-    let rdp_note = match addr {
-        Some(ip) => format!("Address {ip} (available on Pro editions)."),
-        None => "No IP address yet; appears once running on the network.".to_owned(),
+    // Short, to leave it room beside the button. The service keeps the last run's address, so
+    // one that's off can have an address too, and not be reached.
+    let rdp_note = match addr.filter(|_| can_rdp) {
+        Some(ip) => format!("{ip}, needs Pro"),
+        None => "Once it's on the network".to_owned(),
     };
     let account = main.account.as_ref().filter(|a| a.machine == m.name);
     let credentials = account.map(|a| CredentialsVm { user: a.user.clone(), password: a.password.clone() });
@@ -212,13 +214,10 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         status,
         is_drive: m.drive.is_some(),
         can_start: palette::can_start(m),
-        can_stop: palette::can_ask_to_stop(m),
-        stop_label: if matches!(m.state, State::Stopping | State::StoppingStalled) {
-            "Force Stop".into()
-        } else {
-            "Shut Down".into()
-        },
+        can_stop: palette::can_ask_to_stop(m) || palette::can_force_stop(m),
+        stop_label: if palette::can_force_stop(m) { "Force Stop" } else { "Shut Down" }.into(),
         can_screen: palette::can_open_screen(m, addr.is_some()),
+        no_screen: m.system == System::Linux && !palette::linux_has_screen(m),
         can_rdp,
         rdp_note,
         ssh_lines,
@@ -233,12 +232,15 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         preview_image,
         preview_age,
         network_detail: format!("{} · {forwards}", m.address.as_deref().unwrap_or("No IP yet")),
+        overview_banners: shut_down_note(m).into_iter().collect(),
         needs_restart_banner: m.problem.clone().or_else(|| {
             matches!(main.hyper_v(), HyperV::RestartPending).then(|| crate::hyper_v::RESTART_LINE.to_owned())
         }),
         install_step: if m.state == State::Installing { m.working.clone() } else { None },
         install_detail: None,
-        can_cancel_install: m.state == State::Installing,
+        // The service can't stop a making: it takes a Stop only once a machine boots, and until then
+        // says it isn't running.
+        can_cancel_install: false,
         can_delete: m.state == State::Off && !m.needs_owner,
         activity_lines,
         log_problem_count,
@@ -250,6 +252,16 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         // What other hosts add (the areas): this app shows none of it.
         ..MachineVm::default()
     }
+}
+
+/// What Shut Down left to the person, over the Overview of a machine the service can't ask.
+fn shut_down_note(m: &Machine) -> Option<OverviewBannerVm> {
+    (palette::can_force_stop(m) && palette::shuts_down_from_inside(m)).then(|| OverviewBannerVm {
+        id: "shut-down".into(),
+        title: "Shut this system down from inside it".into(),
+        detail: "Guesthouse can't ask it to. Use its own menu, or poweroff.".into(),
+        ..OverviewBannerVm::default()
+    })
 }
 
 fn sharing_vm(main: &Main, m: &Machine) -> SharingVm {

@@ -3,42 +3,39 @@
 //! are in `keys.rs`.
 
 mod keys;
+pub(crate) mod layers;
 mod overlays;
 mod page;
+mod paths;
 mod render;
+pub(crate) mod reveal;
 
+use crate::areas::storage::StorageAsk;
+use crate::areas::storage_view;
 use crate::color_picker::Picker;
 use crate::fields;
 use crate::line_edit::LineEdit;
 use crate::local::{Act, Filter, Local, MenuKind};
-use crate::model::{AppModel, PathRequest, UiAction};
+use crate::menu;
+use crate::model::{AppModel, UiAction};
+use crate::overview::log_opened;
 use crate::preview_release::{self, DrawnPreviews};
 use crate::text_field::FieldLayout;
 use crate::text_input::TextFieldId;
 use crate::theme::{BackdropMode, CustomThemeColors};
 use crate::window_buttons::ButtonLayout;
-use gpui::{ClipboardItem, Context, FocusHandle, Focusable, ScrollHandle, Window, point, px};
+use gpui::{ClipboardItem, Context, FocusHandle, Focusable, Point, ScrollHandle, Window};
+use layers::{Layer, can_type_in, has_sheet, layer_of, new_question, top};
+use paths::parent_of;
+use reveal::Question;
 use std::sync::Arc;
-
-/// The window a chooser opens over, where the platform's chooser can be told.
-#[cfg(target_os = "linux")]
-type Parent = crate::file_chooser::Parent;
-#[cfg(not(target_os = "linux"))]
-type Parent = ();
-
-#[cfg(target_os = "linux")]
-fn parent_of(window: &Window) -> Option<Parent> {
-    Parent::of(window)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn parent_of(_window: &Window) -> Option<Parent> {
-    None
-}
 
 /// The application id of the Linux screens' windows, which a token names.
 #[cfg(target_os = "linux")]
 const SCREEN_APP_ID: &str = "io.github.xnixy.Guesthouse.Screen";
+/// How long the window takes no clicks once a question went away by itself: about as long as a hand that
+/// was on its way to a button needs to stop.
+const SETTLES_IN: std::time::Duration = std::time::Duration::from_millis(700);
 
 /// The window's content, for as long as the window is open.
 pub struct GuesthouseView {
@@ -70,6 +67,12 @@ pub struct GuesthouseView {
     /// The page's scroll, moved to its end when the host changes `AppModel::page_to_end`.
     page_scroll: ScrollHandle,
     palette_scroll: ScrollHandle,
+    menu_scroll: ScrollHandle,
+    bar_scroll: ScrollHandle,
+    /// The machine the bar was last scrolled to, by its place there, and how wide the window was.
+    bar_at: Option<(usize, f32)>,
+    /// The question on the page, which is brought into sight when it opens.
+    question: Question,
     /// The screen previews drawn, let go of in GPUI when the host replaces them (`preview_release.rs`).
     previews: DrawnPreviews,
     /// Which machines All Machines shows.
@@ -84,6 +87,10 @@ pub struct GuesthouseView {
     log_open: bool,
     /// The custom theme's colours as each last was one, for while another is half typed.
     good_colors: CustomThemeColors,
+    /// The open question was answered here, so it is the user who ends it.
+    answered: bool,
+    /// Questions that went away by themselves a moment ago (`settle`).
+    settling: usize,
 }
 
 impl GuesthouseView {
@@ -121,6 +128,10 @@ impl GuesthouseView {
             path_asked: None,
             page_scroll: ScrollHandle::new(),
             palette_scroll: ScrollHandle::new(),
+            menu_scroll: ScrollHandle::new(),
+            bar_scroll: ScrollHandle::new(),
+            bar_at: None,
+            question: Question::default(),
             previews: DrawnPreviews::default(),
             filter: Filter::default(),
             menu: None,
@@ -128,6 +139,8 @@ impl GuesthouseView {
             picker: None,
             log_open: false,
             good_colors,
+            answered: false,
+            settling: 0,
         };
         if let Some(request) = asked {
             view.path_asked = Some(request.id);
@@ -159,9 +172,30 @@ impl GuesthouseView {
         {
             self.page_turned();
         }
+        if has_sheet(&next) && !has_sheet(&self.model) {
+            // A menu would lie over it, and take its keys.
+            self.drop_menu();
+        }
+        if next.more_menu_open && !self.model.more_menu_open {
+            self.menu_scroll.set_offset(Point::default());
+        }
+        if next.palette.open && !self.model.palette.open {
+            self.palette_scroll.set_offset(Point::default());
+        }
         // The arrow keys can choose an entry that is out of sight.
         if next.palette.open && next.palette.selected != self.model.palette.selected {
-            self.palette_scroll.scroll_to_item(next.palette.selected);
+            show_child(&self.palette_scroll, next.palette.selected, next.palette.entries.len());
+        }
+        if self.model.dialog.is_some() && new_question(&self.model, &next) && !self.answered {
+            self.settle(cx);
+        }
+        if next.dialog.is_none() || (self.model.dialog.is_some() && new_question(&self.model, &next)) {
+            self.answered = false;
+        }
+        let question = shown_question(&next);
+        self.question.hear(storage_view::asked(shown_question(&self.model), question));
+        if question.is_none() {
+            self.question.forget();
         }
         if next.page_to_end != self.model.page_to_end {
             self.page_scroll.scroll_to_bottom();
@@ -176,8 +210,11 @@ impl GuesthouseView {
             }
         }
 
-        // The host can also change the selection, for example when it removes a machine.
-        if self.active_field.is_some_and(|field| !fields::still_shown(&self.model, &next, field)) {
+        // The host can also change the selection, for example when it removes a machine. And what comes
+        // over a field covers it: it would be typed in unseen, and Enter would send it.
+        if self.active_field.is_some_and(|field| {
+            !can_type_in(&next, field) || !fields::still_shown(&self.model, &next, field)
+        }) {
             self.end_edit();
         }
         // Keep a draft until the field loses the caret or the host takes over after a rename.
@@ -194,31 +231,15 @@ impl GuesthouseView {
             fields::write(&mut next, picker.field, picker.hex());
         }
 
-        if next.palette.open && !self.model.palette.open {
-            self.start_edit(TextFieldId::PaletteSearch, next.palette.query.clone());
-        } else if next.new_machine.open && !self.model.new_machine.open {
-            self.start_edit(TextFieldId::NewMachineName, next.new_machine.name.clone());
-        } else if !next.palette.open
-            && !next.new_machine.open
-            && !next.report.open
-            && matches!(
-                self.active_field,
-                Some(
-                    TextFieldId::PaletteSearch
-                        | TextFieldId::NewMachineName
-                        | TextFieldId::NewMachineInstaller
-                        | TextFieldId::NewMachineUser
-                        | TextFieldId::NewMachineLocation
-                        | TextFieldId::NewMachineShareFolder
-                        | TextFieldId::ReportNote
-                        | TextFieldId::ReportContact
-                )
-            )
-        {
-            self.end_edit();
-        }
-        if !next.settings.open && self.active_field.is_some_and(is_custom_color) {
-            self.end_edit();
+        match top(&next) {
+            // Also when a question over it was answered. It has the caret for as long as it's on top.
+            Layer::Palette => {
+                self.start_edit(TextFieldId::PaletteSearch, next.palette.query.clone());
+            }
+            Layer::NewMachine if !self.model.new_machine.open => {
+                self.start_edit(TextFieldId::NewMachineName, next.new_machine.name.clone());
+            }
+            _ => {}
         }
 
         if let Some(request) = &next.path_request
@@ -239,66 +260,6 @@ impl GuesthouseView {
         }
         self.model = next;
         true
-    }
-
-    /// Opens the desktop's chooser for `request` over `parent`, and tells the host what was chosen. On
-    /// Linux that is the FileChooser portal asked with the request's title and filters, and GPUI's
-    /// prompt when no portal answers; elsewhere GPUI's prompt, which has neither.
-    fn choose_paths(&mut self, request: PathRequest, parent: Option<Parent>, cx: &mut Context<Self>) {
-        #[cfg(target_os = "linux")]
-        cx.spawn(async move |this, cx| {
-            let id = request.id;
-            match crate::file_chooser::ask(parent, request.clone()).await {
-                crate::file_chooser::Answer::Chosen(paths) => {
-                    let _ = this.update(cx, |view, _| (view.on_action)(UiAction::PathsChosen { id, paths }));
-                }
-                // GPUI's own prompt asks the same portal: the user is told what is missing instead.
-                crate::file_chooser::Answer::Failed(why) => {
-                    let _ = this.update(cx, |view, _| (view.on_action)(UiAction::PathsFailed { id, why }));
-                }
-            }
-        })
-        .detach();
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = parent;
-            self.prompt_for_paths(request, cx);
-        }
-    }
-
-    /// GPUI's own chooser for `request`, and the host told what was chosen: Windows' dialogs.
-    #[cfg(not(target_os = "linux"))]
-    fn prompt_for_paths(&mut self, request: PathRequest, cx: &mut Context<Self>) {
-        use crate::model::PathKind;
-        use gpui::{AsyncApp, PathPromptOptions, SharedString, WeakEntity};
-        use std::path::PathBuf;
-        let id = request.id;
-        let answer = move |this: WeakEntity<Self>, cx: &mut AsyncApp, paths: Vec<PathBuf>| {
-            let _ = this.update(cx, |view, _| (view.on_action)(UiAction::PathsChosen { id, paths }));
-        };
-        match request.kind {
-            PathKind::Open { folders, multiple, accept } => {
-                let chosen = cx.prompt_for_paths(PathPromptOptions {
-                    files: !folders,
-                    directories: folders,
-                    multiple,
-                    prompt: accept.map(SharedString::from),
-                });
-                cx.spawn(async move |this, cx| {
-                    let paths = chosen.await.ok().and_then(Result::ok).flatten().unwrap_or_default();
-                    answer(this, cx, paths);
-                })
-                .detach();
-            }
-            PathKind::Save { folder, name } => {
-                let chosen = cx.prompt_for_new_path(&folder, name.as_deref());
-                cx.spawn(async move |this, cx| {
-                    let path = chosen.await.ok().and_then(Result::ok).flatten();
-                    answer(this, cx, path.into_iter().collect());
-                })
-                .detach();
-            }
-        }
     }
 
     /// Puts `text` on the clipboard. GPUI sets it with the serial of the latest press, a click's too.
@@ -341,6 +302,10 @@ impl GuesthouseView {
     pub(crate) fn commit_edit(&mut self, cx: &mut Context<Self>) {
         if let Some(field) = self.active_field {
             self.dirty = true;
+            if field == TextFieldId::PaletteSearch {
+                // What matches is another list, whose first entry is chosen.
+                self.palette_scroll.set_offset(Point::default());
+            }
             let value = self.edit.text.clone();
             fields::write(&mut self.model, field, value.clone());
             (self.on_action)(UiAction::TextChanged { field, value });
@@ -367,15 +332,21 @@ impl GuesthouseView {
         if self.model.more_menu_open { Some(MenuKind::App) } else { self.menu }
     }
 
-    /// A different page shows: it starts at its top.
-    fn page_turned(&self) {
-        self.page_scroll.set_offset(point(px(0.0), px(0.0)));
+    /// A different page shows. It starts at its top, and what was open on the last one is not on it:
+    /// a menu, a machine's log, and the caret in one of its fields.
+    fn page_turned(&mut self) {
+        self.page_scroll.set_offset(Point::default());
+        self.question.forget();
+        self.drop_menu();
+        self.log_open = false;
+        if self.active_field.is_some_and(|field| layer_of(field) == Layer::Page) {
+            self.end_edit();
+        }
     }
 
     /// A machine's page was asked for, or `all` of them: Settings and an open menu make way for it.
     fn leave_for(&mut self, all: bool, cx: &mut Context<Self>) {
         self.model.all_machines = all;
-        self.menu = None;
         self.model.more_menu_open = false;
         // The host closes Settings with the choice itself.
         self.model.settings.open = false;
@@ -407,9 +378,15 @@ impl GuesthouseView {
                     kind if opens => self.menu = Some(kind),
                     _ => {}
                 }
+                if opens {
+                    self.menu_opened(kind);
+                }
             }
             Local::CloseMenu => self.close_menu(),
-            Local::Log(open) => self.log_open = open,
+            Local::Log(open) => {
+                self.log_open = open;
+                log_opened();
+            }
             Local::Filter(filter) => self.filter = filter,
             Local::Picker(picker) => {
                 self.close_menu();
@@ -434,51 +411,79 @@ impl GuesthouseView {
 
     /// Whether a sheet is over the page.
     fn sheet_open(&self) -> bool {
-        let model = &self.model;
-        model.dialog.is_some()
-            || model.palette.open
-            || model.new_machine.open
-            || model.report.open
-            || model.areas.new_machine.is_open()
-            || model.areas.dialogs.open.is_some()
-            || self.log_open
+        self.log_open || has_sheet(&self.model)
     }
 
     /// Closes the open sheet, or Settings when none is over the page, ahead of the host's own model.
     /// Only the one on top goes, as with the host.
     fn close_top(&mut self) {
         let model = &mut self.model;
-        if model.dialog.is_some() {
-            model.dialog = None;
-        } else if model.palette.open {
-            model.palette.open = false;
-        } else if model.new_machine.open {
-            model.new_machine.open = false;
-        } else if model.report.open {
-            model.report.open = false;
-        } else if model.areas.new_machine.is_open() || model.areas.dialogs.open.is_some() {
+        match top(model) {
+            Layer::Question => model.dialog = None,
+            Layer::Palette => model.palette.open = false,
+            Layer::NewMachine => model.new_machine.open = false,
+            Layer::Report => model.report.open = false,
             // The host's own to close.
-        } else if self.log_open {
-            self.log_open = false;
-        } else {
-            model.settings.open = false;
+            Layer::AreaNewMachine | Layer::AreaDialogs => {}
+            Layer::Page if self.log_open => self.log_open = false,
+            Layer::Page if model.settings.open => {
+                model.settings.open = false;
+                // The page under it, which scrolls in its place.
+                self.page_turned();
+            }
+            Layer::Page => {}
         }
-        model.more_menu_open = false;
-        self.menu = None;
+        self.model.more_menu_open = false;
+        self.drop_menu();
     }
 
-    fn close_menu(&mut self) {
+    /// A menu opened: its list starts at its top, or where the entry is that shows now.
+    fn menu_opened(&self, kind: MenuKind) {
+        self.menu_scroll.set_offset(Point::default());
+        let entries = menu::entries(kind, &self.model, false);
+        if let Some(at) = entries.iter().position(|entry| entry.current) {
+            self.show_entry(&entries, at);
+        }
+    }
+
+    /// Moves the open menu's list so that its entry `at` is in sight.
+    fn show_entry(&self, entries: &[menu::Entry], at: usize) {
+        let place = |at| menu::place(entries, at);
+        show_child(&self.menu_scroll, place(at), place(entries.len() - 1) + 1);
+    }
+
+    /// Lets go of the window's own menu, if one is open.
+    fn drop_menu(&mut self) {
         self.menu = None;
         self.menu_at = None;
         self.picker = None;
+    }
+
+    fn close_menu(&mut self) {
+        self.drop_menu();
         if self.model.more_menu_open {
             self.model.more_menu_open = false;
             (self.on_action)(UiAction::CloseMoreMenu);
         }
     }
 
+    /// Takes no clicks for a moment: the one meant for a question that just went away would land on what
+    /// was under it, which can be the opposite of the answer (Click to Start under Force Stop).
+    fn settle(&mut self, cx: &mut Context<Self>) {
+        self.settling += 1;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SETTLES_IN).await;
+            let _ = this.update(cx, |view, cx| {
+                view.settling -= 1;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn emit_action(&mut self, action: UiAction, window: &mut Window, cx: &mut Context<Self>) {
         match &action {
+            UiAction::ConfirmDialog | UiAction::CancelDialog => self.answered = true,
             #[cfg(not(target_os = "macos"))]
             UiAction::CloseWindow => window.remove_window(),
             // A token from this click, so that the screen comes forward as GTK's did.
@@ -498,7 +503,6 @@ impl GuesthouseView {
                 cx.notify();
             }
             UiAction::SelectMachine(key) => {
-                self.end_edit();
                 self.model.selected_machine = Some(key.clone());
                 self.leave_for(false, cx);
             }
@@ -526,7 +530,11 @@ impl GuesthouseView {
                 }
                 cx.notify();
             }
+            // It would open under the question unseen, and take the keys once that is answered.
+            UiAction::OpenPalette if self.model.dialog.is_some() => return,
             UiAction::OpenPalette => {
+                self.close_menu();
+                self.palette_scroll.set_offset(Point::default());
                 self.model.palette.open = true;
                 self.start_edit(TextFieldId::PaletteSearch, self.model.palette.query.clone());
                 window.focus(&self.focus_handle, cx);
@@ -534,12 +542,13 @@ impl GuesthouseView {
             }
             // The host closes the open sheet, and Settings only when there is none over it.
             UiAction::CloseModal => {
-                if self.log_open {
+                if self.log_open && !has_sheet(&self.model) {
                     // Only the window knows of it.
                     self.log_open = false;
                     cx.notify();
                     return;
                 }
+                self.answered |= self.model.dialog.is_some();
                 self.close_top();
                 self.end_edit();
                 cx.notify();
@@ -553,15 +562,19 @@ impl GuesthouseView {
     }
 }
 
-/// The fields of Settings, which is a page and not a sheet.
-fn is_custom_color(field: TextFieldId) -> bool {
-    matches!(
-        field,
-        TextFieldId::CustomBgColor
-            | TextFieldId::CustomSurfaceColor
-            | TextFieldId::CustomTextColor
-            | TextFieldId::CustomAccentColor
-    )
+/// The question open about the shown machine's storage.
+fn shown_question(model: &AppModel) -> Option<&StorageAsk> {
+    model.current_machine()?.areas.storage.asking.as_ref()
+}
+
+/// Moves a list so that its child `n` of `count` is in sight. At an end the list's own space shows too.
+fn show_child(list: &ScrollHandle, n: usize, count: usize) {
+    if n == 0 {
+        list.set_offset(Point::default());
+    } else if n + 1 == count {
+        list.scroll_to_bottom();
+    }
+    list.scroll_to_item(n);
 }
 
 impl Focusable for GuesthouseView {

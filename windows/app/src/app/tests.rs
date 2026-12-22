@@ -3,6 +3,7 @@ use guesthouse_control::{Forward, Share, SnapshotInfo};
 
 mod news;
 mod pages;
+mod stopping;
 mod window;
 
 fn machine() -> Machine {
@@ -131,10 +132,7 @@ fn an_ubuntu_guest_is_reached_by_its_port_and_by_its_address_when_it_has_one() {
     let mut machine = Machine { system: System::Linux, ..machine() };
     assert!(ssh_lines(&machine, "me").is_empty());
     machine.ssh_port = Some(2203);
-    assert_eq!(
-        ssh_lines(&machine, "me"),
-        [("SSH, no network needed", "ssh -p 2203 me@127.0.0.1".to_owned())]
-    );
+    assert_eq!(ssh_lines(&machine, "me"), [("SSH", "ssh -p 2203 me@127.0.0.1".to_owned())]);
     machine.address = Some("172.24.80.12".to_owned());
     let lines = ssh_lines(&machine, "me");
     assert_eq!(lines.len(), 2);
@@ -420,8 +418,11 @@ fn test_main(machines: Vec<Machine>) -> Main {
         rewatch: false,
         account: None,
         news: None,
+        held_news: None,
         news_id: 0,
         deleting: None,
+        force_ask: None,
+        stops_sent: Vec::new(),
         drive_ask: None,
         updates: Updates::new(false, guesthouse_control::WINDOWS_VERSION),
         updater: Arc::new(crate::system::Network::new(None)),
@@ -599,7 +600,7 @@ fn creation_success_closes_new_machine_modal_and_opens_machine() {
         vec![Machine { name: "win11".into(), system: System::Windows, state: State::Off, ..machine() }];
     let mut main = test_main(list);
     main.page = Page::New;
-    main.making = Some(Making { name: "win11".into(), lines: new_log(), ended: None });
+    main.making = Some(Making { name: "win11".into(), lines: new_log(), ended: None, told: false });
 
     main.update(Message::Created(None));
     assert_eq!(main.page, Page::Machine);
@@ -608,7 +609,7 @@ fn creation_success_closes_new_machine_modal_and_opens_machine() {
 
     // Failure keeps the modal open with the error shown.
     main.page = Page::New;
-    main.making = Some(Making { name: "bad".into(), lines: new_log(), ended: None });
+    main.making = Some(Making { name: "bad".into(), lines: new_log(), ended: None, told: false });
     main.update(Message::Created(Some("disk full".into())));
     assert_eq!(main.page, Page::New);
     assert_eq!(view_model::build(&main).new_machine.error.as_deref(), Some("disk full"));

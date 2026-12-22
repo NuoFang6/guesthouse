@@ -57,8 +57,13 @@ pub fn large_btn(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     // Where the answer itself destroys something the button is filled, as the main one is.
-    let danger = (p.red, p.on_accent);
-    pill(id.into(), label, LARGE, colors(kind, danger, p), enabled, p, on_click)
+    pill(id.into(), label, LARGE, colors(kind, (p.red, on_red(p)), p), enabled, p, on_click)
+}
+
+/// The words and signs on a red fill. The red is the dark or the light theme's own in a custom theme
+/// too, so they don't follow the accent, as `on_accent` does.
+pub(crate) fn on_red(p: &Palette) -> Rgba {
+    gpui::rgba(if p.is_dark { 0x08090dff } else { 0xffffffff })
 }
 
 /// [`large_btn`] with a chevron: it opens a menu.
@@ -212,4 +217,30 @@ pub(crate) fn segment(
         .text_color(if on { p.text } else { p.subtext })
         .when(on, |d| d.bg(p.selected).shadow(super::raised()))
         .child(label.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{AccentColor, BackdropMode, CustomThemeColors, ThemeFlavor, contrast};
+    use gpui::WindowAppearance;
+
+    #[test]
+    fn the_words_on_red_can_be_read_whatever_the_accent_is() {
+        let rgb = |color: Rgba| u32::from(color) >> 8;
+        for preset in [CustomThemeColors::dark_preset(), CustomThemeColors::light_preset()] {
+            for accent in ["#1e66f5", "#ffb000"] {
+                let colors = CustomThemeColors { accent: accent.to_owned(), ..preset.clone() };
+                let p = Palette::build(
+                    ThemeFlavor::Custom,
+                    AccentColor::Blue,
+                    BackdropMode::Solid,
+                    &colors,
+                    WindowAppearance::Light,
+                );
+                let seen = contrast(rgb(on_red(&p)), rgb(p.red));
+                assert!(seen >= 4.5, "{accent} on {}: {seen:.2}", preset.bg);
+            }
+        }
+    }
 }

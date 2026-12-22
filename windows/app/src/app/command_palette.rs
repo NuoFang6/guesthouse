@@ -7,6 +7,7 @@ impl Main {
     /// Whether a question is being asked in a dialog now, when nothing else may open.
     pub fn asking(&self) -> bool {
         self.deleting.is_some()
+            || self.force_ask.is_some()
             || self.drive_ask.is_some()
             || self.snapshot_ask.is_some()
             || self.bridge_ask
@@ -43,8 +44,8 @@ impl Main {
     /// have changed since it was listed: it closes, and each of the entry's steps is the message
     /// its button sends.
     ///
-    /// Nothing is run with the palette closed: the second press of a double click on Stop would turn
-    /// the machine off at once.
+    /// Nothing is run with the palette closed: the second press of a double click on Hide Machine Bar
+    /// would show it again.
     pub(super) fn run_palette(&mut self, key: &str) {
         let entry = self.palette_entries().into_iter().find(|entry| entry.key == key);
         if self.palette.take().is_none() {

@@ -57,6 +57,7 @@ pub enum Message {
     Stop,
     More(Option<String>),
     DeleteAnswered(bool),
+    ForceStopAnswered(bool),
     SignIn,
     RemoteDesktop,
     /// Open the guest's screen in Guesthouse's own viewer.

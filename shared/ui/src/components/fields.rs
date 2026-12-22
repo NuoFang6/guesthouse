@@ -20,7 +20,10 @@ pub fn toggle_switch(
     p: &Palette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    // A disabled switch keeps its on and off colours, dimmed, so on still reads as on.
+    // A disabled switch keeps its on and off colours, dimmed, so on still reads as on. A white knob
+    // on the light theme's pale track would not be seen dimmed, so that one is dark.
+    let unseen = !enabled && !checked && !p.is_dark;
+    let knob = if unseen { p.muted } else { rgba(0xffffffff) };
     let track = div()
         .id(id.into())
         .role(Role::Switch)
@@ -34,7 +37,7 @@ pub fn toggle_switch(
         .flex()
         .items_center()
         .when(checked, |d| d.justify_end())
-        .child(div().size(px(20.0)).rounded_full().bg(rgba(0xffffffff)).shadow(super::raised()))
+        .child(div().size(px(20.0)).rounded_full().bg(knob).shadow(super::raised()))
         .when(!enabled, |d| d.opacity(DISABLED));
     if enabled { track.cursor(CursorStyle::PointingHand).on_click(on_click) } else { track }
 }

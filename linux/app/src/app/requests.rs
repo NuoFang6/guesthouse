@@ -172,7 +172,10 @@ impl App {
                     self.tab = TabId::Display;
                 }
             }
-            AppRequest::Report => crate::actions::dialogs::open_report(self),
+            AppRequest::Report => {
+                self.palette = None;
+                crate::actions::dialogs::report_asked(self);
+            }
         }
     }
 

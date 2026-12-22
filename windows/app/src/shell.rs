@@ -4,14 +4,12 @@
 
 #![allow(dead_code)]
 
-use guesthouse_control::System;
-
 /// The part of a machine's page that shows, chosen in the title bar's tabs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Section {
     /// Where it stands, how to reach it, and its log.
     Overview,
-    /// Viewing a Windows machine from other devices. An Ubuntu machine has none.
+    /// What may view and control it: other devices, a Windows machine's only, and local AI tools.
     RemoteView,
     /// Memory, processors, card, TPM and nested virtualization.
     Hardware,
@@ -25,11 +23,11 @@ impl Section {
     pub const ALL: [Section; 5] =
         [Section::Overview, Section::RemoteView, Section::Hardware, Section::Network, Section::Storage];
 
-    /// The section's name, in the palette. The tabs have the window's own (`tab_for_section`).
+    /// The section's name in the palette, the same as its tab's.
     pub fn label(self) -> &'static str {
         match self {
             Section::Overview => "Overview",
-            Section::RemoteView => crate::remote_view::proposed::TITLE,
+            Section::RemoteView => "Sharing",
             Section::Hardware => "Hardware",
             Section::Network => "Network",
             Section::Storage => "Storage",
@@ -38,11 +36,6 @@ impl Section {
 
     pub fn of_label(label: &str) -> Option<Section> {
         Section::ALL.into_iter().find(|section| section.label() == label)
-    }
-
-    /// Whether a machine of `system` has this section: Remote View is a Windows guest's.
-    pub fn offered(self, system: System) -> bool {
-        self != Section::RemoteView || system == System::Windows
     }
 
     /// Whether the section holds settings, which are saved together whichever section shows.
@@ -117,14 +110,11 @@ mod tests {
     }
 
     #[test]
-    fn each_section_is_found_by_its_name_and_remote_view_is_a_windows_guests() {
+    fn each_section_is_found_by_its_name() {
         for section in Section::ALL {
             assert_eq!(Section::of_label(section.label()), Some(section));
         }
         assert_eq!(Section::of_label("Settings"), None);
-        assert!(Section::RemoteView.offered(System::Windows));
-        assert!(!Section::RemoteView.offered(System::Linux));
-        assert!(Section::Storage.offered(System::Linux));
         let settings: Vec<Section> = Section::ALL.into_iter().filter(|s| s.has_settings()).collect();
         assert_eq!(settings, [Section::Hardware, Section::Network, Section::Storage]);
     }

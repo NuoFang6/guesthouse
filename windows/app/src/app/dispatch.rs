@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use guesthouse_control::report::ProblemKind;
+use guesthouse_ui::UiAction;
 
 use super::*;
 use crate::bridge::Job;
@@ -39,13 +40,14 @@ impl Main {
                 }
             }
             Message::Created(ended) => {
-                if ended.is_some() {
+                if let Some(reason) = ended {
                     if let Some(making) = &mut self.making {
-                        making.ended = Some(ended);
+                        making.ended = Some(Some(reason));
                     }
                 } else if let Some(making) = self.making.take() {
                     self.form = Form::default();
                     let name = making.name;
+                    self.went_well(&About::Making(name.clone()));
                     let exists =
                         self.status().is_some_and(|status| status.machines.iter().any(|m| m.name == name));
                     if exists {
@@ -65,9 +67,8 @@ impl Main {
             Message::Open(name) => self.enter(name, Section::Overview),
             Message::Back => self.back(),
             Message::Section(label) => {
-                let system = self.machine().map(|machine| machine.system);
-                if let (Some(section), Some(system)) = (label.as_deref().and_then(Section::of_label), system)
-                    && section.offered(system)
+                if let Some(section) = label.as_deref().and_then(Section::of_label)
+                    && self.machine().is_some()
                 {
                     self.section = section;
                     self.leave_for(false);
@@ -78,7 +79,7 @@ impl Main {
             }
             Message::Layout(layout) => self.layout = layout,
             Message::Focus => {}
-            Message::NewMachine => self.go(Page::New),
+            Message::NewMachine => self.handle_ui_action(UiAction::OpenNewMachine),
             Message::NewMachineAs(choice) => {
                 self.go(Page::New);
                 if !self.busy() {
@@ -141,8 +142,17 @@ impl Main {
             }
             Message::ReportIssue => self.open_issue(),
             Message::ReportStartOver => self.start_over(),
-            Message::Start => self.ask(Job::Start),
-            Message::Stop => self.ask(Job::Stop),
+            Message::Start => {
+                if let Some(name) = self.selected.clone() {
+                    self.start_machine(name);
+                }
+            }
+            Message::Stop => {
+                if let Some(name) = self.selected.clone() {
+                    self.stop_machine(&name);
+                }
+            }
+            Message::ForceStopAnswered(confirmed) => self.force_stop_answered(confirmed),
             Message::More(key) => match key.as_deref() {
                 Some(DELETE_KEY) => self.deleting = self.selected.clone(),
                 Some(REPORT_TAG) => self.open_report(),
@@ -173,9 +183,10 @@ impl Main {
             Message::RemoteDesktop => self.remote_desktop(),
             Message::Copy(text) => {
                 if crate::system::copy(self.hwnd(), &text) {
+                    self.went_well(&About::Copy);
                     self.tell("Copied.", false);
                 } else {
-                    self.tell("The clipboard couldn't be reached. Try again.", true);
+                    self.tell_failed(About::Copy, "The clipboard couldn't be reached. Try again.");
                 }
             }
             Message::WatchAgain => self.select(self.selected.clone()),
@@ -335,7 +346,7 @@ impl Main {
                     let _ = self.jobs.send(job);
                 }
             }
-            Message::NewsDone(id) if id == self.news_id => self.news = None,
+            Message::NewsDone(id) if id == self.news_id => self.put_news_away(),
             Message::NewsDone(_) => {}
             Message::OpenSettings => {
                 if self.live {
@@ -411,7 +422,12 @@ impl Main {
             Message::HyperVDone(reason) => {
                 self.hyper_v_asking = false;
                 let (words, bad) = crate::hyper_v::ended_words(reason.as_deref());
-                self.tell(words, bad);
+                if bad {
+                    self.tell_failed(About::HyperV, words);
+                } else {
+                    self.went_well(&About::HyperV);
+                    self.tell(words, false);
+                }
             }
             Message::MakeMine => self.make_mine(),
             Message::MadeMine(name, ended) => {
@@ -423,9 +439,10 @@ impl Main {
                         {
                             machine.needs_owner = false;
                         }
+                        self.went_well(&About::Owner(name.clone()));
                         self.tell(format!("{name} is yours now."), false)
                     }
-                    Err(words) => self.tell(words, true),
+                    Err(words) => self.tell_failed(About::Owner(name), words),
                 }
             }
             Message::RestartWindows => self.restart_ask = true,
@@ -471,6 +488,8 @@ impl Main {
                 }
             }
         }
+        self.follow_force_ask();
+        self.tell_failed_making();
         self.follow_remote_view();
     }
 }

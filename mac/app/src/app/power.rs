@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Machine power actions share the same launch options for start and restart.
 
+use guesthouse_core::{store, vmm};
+
 use super::{App, Op, Prefs, Tool, actions};
 
 /// What a start carries beyond the machine (`App::start_inputs`).
@@ -46,8 +48,18 @@ impl App {
         !entry.is_busy()
     }
 
+    /// Whether machine `id` is off, by the agent's word and by its process: one that runs on while
+    /// the agent is away, or that has only just started, is not told of yet.
+    pub fn is_off(&self, id: &str) -> bool {
+        self.entry(id).is_some_and(|entry| {
+            let run = store::run_folder(&self.machines_dir(), &entry.machine.id);
+            entry.is_off() && vmm::live_pid(&run).is_none()
+        })
+    }
+
     /// Sends the start, the checks done.
     pub fn start_now(&mut self, machine_id: &str) {
+        actions::drop_questions(self, machine_id);
         let StartInputs { qemu, rmhost, pvg_host, scale, refresh_hz, share_program } =
             self.start_inputs(machine_id);
         self.push_log(format!("Starting machine '{machine_id}'"));

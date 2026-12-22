@@ -14,6 +14,19 @@ use guesthouse_ui::{CredentialsVm, GuestKind, MachineIcon, MachineStatus, Machin
 
 use crate::app::{App, MachineEntry};
 
+/// How long a start takes before Overview says that it is slow.
+pub const SLOW_BOOT: Duration = Duration::from_secs(12);
+
+/// Whether an installation's page stands in for the machine's tabs: until it was called off, or has
+/// finished and its page was left.
+pub fn shows_install_page(app: &App, entry: &MachineEntry) -> bool {
+    entry.install.as_ref().is_some_and(|info| match info.state {
+        InstallPhase::Cancelled => false,
+        InstallPhase::Done => !app.seen_installs.contains(&entry.machine.id),
+        _ => true,
+    })
+}
+
 /// Maps a single `MachineEntry` into `shared/ui`'s `MachineVm`.
 pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
     let m = &entry.machine;
@@ -21,13 +34,25 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
     let live = app.agent_states.get(&m.id);
     // How a failed machine ended, said on its status, card and Activity Log alike.
     let failed = live.filter(|_| entry.state == "failed").and_then(crate::app::crash::failure);
+    let install_view = entry
+        .install
+        .as_ref()
+        .filter(|_| shows_install_page(app, entry))
+        .map(|info| build_install_vm(app, m.name.as_str(), info));
+    // The agent's word for a machine that is being installed is off while files come down, and then
+    // running. What it says of a machine that is stopped or has stopped answering goes first.
+    let installing = entry.is_installing()
+        && matches!(entry.state.as_str(), "installing" | "off" | "stopped" | "starting" | "running");
     let status = match entry.state.as_str() {
+        _ if installing => MachineStatus::Installing {
+            percent: install_view.as_ref().and_then(|view| view.percent),
+            label: "Installing".into(),
+        },
         "starting" => MachineStatus::Starting,
         "running" => MachineStatus::Running,
         "paused" => MachineStatus::Paused,
         "unresponsive" => MachineStatus::NeedsSetup { label: "Not responding".into() },
         "stopping" | "stopping_stalled" => MachineStatus::Stopping,
-        "installing" => MachineStatus::Installing { percent: None, label: "Installing".into() },
         _ => match &failed {
             Some(note) => MachineStatus::NeedsSetup { label: note.status() },
             None => MachineStatus::Off,
@@ -41,14 +66,7 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
     let state = rules::PageState::from_agent(&entry.state);
     let can_start =
         rules::can_start(m.startable, false, app.agent_connected, state) && !entry.is_installing();
-    let can_stop = entry.state == "unresponsive"
-        || matches!(
-            status,
-            MachineStatus::Running
-                | MachineStatus::Paused
-                | MachineStatus::Starting
-                | MachineStatus::Stopping
-        );
+    let can_stop = rules::is_alive(state);
     let stop_label = if matches!(entry.state.as_str(), "unresponsive" | "stopping_stalled" | "stopping") {
         "Force Off".into()
     } else {
@@ -60,6 +78,23 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
     let thumb = app.thumbnails.get(&m.id).map(|(_, image)| image.clone());
 
     let mut banners = Vec::new();
+    if entry.state == "stopping_stalled" {
+        banners.push(OverviewBannerVm {
+            id: "stopping_stalled".into(),
+            title: "Shutdown is taking longer than expected".into(),
+            detail: "Use Force Off if needed.".into(),
+            ..OverviewBannerVm::default()
+        });
+    } else if entry.state == "starting" && entry.starting_since.is_some_and(|t| t.elapsed() >= SLOW_BOOT) {
+        banners.push(OverviewBannerVm {
+            id: "slow_boot".into(),
+            title: "Taking longer than usual to boot".into(),
+            detail: "Its log may say what it is waiting for.".into(),
+            action_label: "Show Log".into(),
+            action_id: "show_run_folder".into(),
+            is_error: false,
+        });
+    }
     if entry.state == "unresponsive" {
         banners.push(OverviewBannerVm {
             id: "monitor_unresponsive".into(),
@@ -146,13 +181,6 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
     if let Some(note) = &failed {
         activity.push(format!("{}: {}", note.heading(), note.detail));
     }
-    if entry.state == "stopping_stalled" {
-        activity.push("Shutdown is taking longer than expected. Use Force Off if needed.".into());
-    } else if entry.state == "starting"
-        && entry.starting_since.is_some_and(|t| t.elapsed() > Duration::from_secs(12))
-    {
-        activity.push("Taking longer than usual to boot…".into());
-    }
 
     let account = entry.install.as_ref().map(|i| i.account.as_str()).unwrap_or("");
     let credentials = app
@@ -175,15 +203,6 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
         }
     }
     let has_rdp = is_windows && m.remote_desktop == Some(true);
-
-    let install_view = entry
-        .install
-        .as_ref()
-        .filter(|i| {
-            i.state != InstallPhase::Cancelled
-                && (i.state != InstallPhase::Done || !app.seen_installs.contains(&m.id))
-        })
-        .map(|i| build_install_vm(app, m.name.as_str(), i));
 
     // What the machine wrote, read only for the machine whose Overview is shown (#997).
     let mut activity_buttons = Vec::new();
@@ -219,7 +238,7 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
         graphics_detail: app.gpu_info.as_ref().map(|gpu| gpu.name.clone()).unwrap_or_default(),
         network_detail: format!("{} port forward(s)", m.network.forwards.len()),
         preview_image: thumb,
-        can_delete: !busy,
+        can_delete: entry.is_off(),
         activity_lines: activity,
         activity_buttons,
         overview_banners: banners,

@@ -39,6 +39,13 @@ pub struct NewMachineState {
     pub unstarted: std::collections::HashSet<String>,
 }
 
+impl NewMachineState {
+    /// Whether any of its sheets is open: New Machine, first-run setup or the recipe viewer.
+    pub fn is_open(&self) -> bool {
+        self.dialog.is_some() || self.setup.is_some() || self.viewer.is_some()
+    }
+}
+
 impl std::fmt::Debug for NewMachineState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NewMachineState").finish_non_exhaustive()
@@ -96,10 +103,11 @@ fn driver_maker(app: &App) -> &'static str {
     maker.map_or("the Card", |maker| maker.name())
 }
 
-/// New Machine, from the window's button, the menu or the palette.
+/// New Machine, from the window's button, the menu or the palette. One that is open stays as it is, and
+/// under a question it would come unseen.
 pub fn open(app: &mut App) {
     app.more_menu_open = false;
-    if app.areas.new_machine.dialog.is_some() {
+    if app.areas.new_machine.dialog.is_some() || app.question.is_some() {
         return;
     }
     app.areas.new_machine.dialog = Some(Dialog::new());
@@ -407,6 +415,12 @@ pub fn took(app: &mut App, msg: NewMachineMsg) {
                 dialog.ssh = false;
             }
             dialog.facts = Some(*facts);
+            // A kind chosen before they came, as the first run's buttons do, takes the disc that is here.
+            let waits = dialog.source.is_none() && dialog.downloading.is_none();
+            let chosen = dialog.pick.filter(|_| waits);
+            if let Some(n) = Pick::ALL.iter().position(|kind| Some(*kind) == chosen) {
+                pick(app, n);
+            }
         }
         NewMachineMsg::Planned(asked, planned) if asked == dialog.asked => {
             dialog.reading = false;

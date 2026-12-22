@@ -77,10 +77,33 @@ fn new_machine_starts_with_the_kinds_and_reads_the_pc_on_a_job() {
     assert!(model.areas.new_machine.dialog.is_none());
 }
 
+/// The first run's buttons ask for New Machine and a kind in one go, before the PC has answered.
+#[test]
+fn a_kind_chosen_before_the_pc_answers_takes_the_disc_that_is_here() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let folder = app.context.paths.parts.join("ubuntu");
+    std::fs::create_dir_all(&folder).unwrap();
+    let iso = folder.join("ubuntu.iso");
+    std::fs::write(&iso, "disc").unwrap();
+    std::fs::write(iso.with_extension("sha256"), "checked").unwrap();
+
+    act(&mut app, UiAction::OpenNewMachine);
+    act(&mut app, nm(NewMachineAction::Pick(1)));
+    assert_eq!(app.jobs.whats(), ["new machine facts"]);
+    run(&mut app, "new machine facts");
+    assert_eq!(app.jobs.whats(), ["plan new machine"]);
+    let model = crate::view_model::build(&app);
+    let disc = dialog(&model).details.as_ref().unwrap().disc.as_ref().unwrap();
+    assert_eq!(disc.subtitle, iso.to_str().unwrap());
+}
+
 #[test]
 fn a_disc_is_checked_read_and_made_into_a_machine_whose_start_is_asked_for() {
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));
+    // Asked for over Settings, which waits under the sheet.
+    act(&mut app, UiAction::OpenSettings);
     act(&mut app, UiAction::OpenNewMachine);
     run(&mut app, "new machine facts");
     act(&mut app, nm(NewMachineAction::Pick(4)));
@@ -125,8 +148,6 @@ fn a_disc_is_checked_read_and_made_into_a_machine_whose_start_is_asked_for() {
     assert!(dialog(&model).note.as_ref().unwrap().ends_with("Shut one down first."));
     app.vm_running = false;
 
-    // Asked for over Settings, which waits under the sheet.
-    act(&mut app, UiAction::OpenSettings);
     act(&mut app, nm(NewMachineAction::Create));
     assert_eq!(app.jobs.whats(), ["create Lab"]);
     // It can't be closed while it makes the machine, and closing what is under it isn't meant.

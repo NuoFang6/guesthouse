@@ -3,7 +3,7 @@
 
 use super::{act, app_with, machines, run_jobs};
 use crate::actions::dialogs::{DialogsMsg, Open, started};
-use crate::app::Message;
+use crate::app::{App, Message, Question};
 use crate::view_model::dialogs::accel_label;
 use guesthouse_app_core::log::write_log;
 use guesthouse_app_core::testing::Scratch;
@@ -112,6 +112,53 @@ fn the_keys_do_what_the_gtk_window_s_do_and_nothing_over_a_sheet() {
     // Ctrl+Q quits over anything: the window closes, and then the app ends.
     let model = act(&mut app, dialogs(DialogsAction::Key(Key::Quit)));
     assert!(model.should_close);
+}
+
+/// The ··· menu can be opened over a sheet, as the title bar is above it.
+#[test]
+fn the_menu_opens_nothing_over_a_sheet_but_the_report_the_log_asks_for() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let menu = [
+        UiAction::OpenReport,
+        UiAction::OpenSettings,
+        dialogs(DialogsAction::OpenLog),
+        dialogs(DialogsAction::OpenShortcuts),
+        dialogs(DialogsAction::OpenAbout),
+    ];
+    let pressed = |app: &mut App, entry: &UiAction| {
+        act(app, UiAction::ToggleMoreMenu);
+        let jobs = app.jobs.whats();
+        let model = act(app, entry.clone());
+        assert!(!app.more_menu_open && !model.settings.open, "{entry:?}");
+        assert_eq!(app.jobs.whats(), jobs, "{entry:?}");
+        model.areas.dialogs.open
+    };
+    act(&mut app, UiAction::OpenNewMachine);
+    for entry in &menu {
+        assert_eq!(pressed(&mut app, entry), None, "{entry:?}");
+        assert!(app.areas.new_machine.is_open(), "{entry:?}");
+    }
+    act(&mut app, UiAction::CloseModal);
+    app.question = Some(Question::ForceOff("w11".into()));
+    for entry in menu.iter().chain([&UiAction::OpenNewMachine]) {
+        assert_eq!(pressed(&mut app, entry), None, "{entry:?}");
+        assert!(!app.areas.new_machine.is_open(), "{entry:?}");
+    }
+    act(&mut app, UiAction::CancelDialog);
+
+    // The log's own button asks for the report, which takes its place and keeps what is typed.
+    act(&mut app, dialogs(DialogsAction::OpenLog));
+    for entry in &menu[1..] {
+        assert!(matches!(pressed(&mut app, entry), Some(DialogsSheet::Log(_))), "{entry:?}");
+    }
+    act(&mut app, UiAction::OpenReport);
+    let field = TextFieldId::Dialogs(DialogsField::ReportDescription);
+    act(&mut app, UiAction::TextChanged { field, value: "It froze".into() });
+    for entry in &menu {
+        assert!(pressed(&mut app, entry).is_some(), "{entry:?}");
+        assert_eq!(report_of(&crate::view_model::build(&app)).description, "It froze", "{entry:?}");
+    }
 }
 
 #[test]

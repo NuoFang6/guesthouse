@@ -10,6 +10,10 @@ const SYSTEM: &str = ".SystemUIFont";
 
 const JETBRAINS_MONO: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono.ttf");
 
+/// Its family.
+#[cfg(any(target_os = "linux", test))]
+const BUNDLED: &str = "JetBrains Mono";
+
 /// The fonts Linux desktops come with, the ones made for a screen first. GPUI has no way to ask a
 /// Linux desktop for its font.
 #[cfg(any(target_os = "linux", test))]
@@ -49,12 +53,13 @@ pub fn ui_family() -> &'static str {
 
 /// The first of [`DESKTOPS`] that is installed with a face of its own for bold words, as GPUI draws
 /// a variable font at one weight only; else the first installed. `bold` is `None` for one that isn't
-/// installed.
+/// installed. With none of them it is the font that comes with the app: on Linux [`SYSTEM`] is one
+/// more name that may not be there, and GPUI panics at the first text when none it knows is.
 #[cfg(any(target_os = "linux", test))]
 fn choose(bold: impl Fn(&'static str) -> Option<bool>) -> &'static str {
     let installed: Vec<_> = DESKTOPS.into_iter().filter_map(|name| Some((name, bold(name)?))).collect();
     let best = installed.iter().find(|(_, bold)| *bold).or(installed.first());
-    best.map_or(SYSTEM, |(name, _)| name)
+    best.map_or(BUNDLED, |(name, _)| name)
 }
 
 #[cfg(test)]
@@ -70,6 +75,6 @@ mod tests {
         };
         assert_eq!(choose(one_weight), "Noto Sans");
         assert_eq!(choose(|name| (name == "Adwaita Sans").then_some(false)), "Adwaita Sans");
-        assert_eq!(choose(|_| None), SYSTEM);
+        assert_eq!(choose(|_| None), BUNDLED);
     }
 }

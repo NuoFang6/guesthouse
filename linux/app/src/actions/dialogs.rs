@@ -8,7 +8,7 @@
 #[path = "dialogs_report.rs"]
 mod report;
 
-pub use report::{Report, open_report};
+pub use report::{Report, open_report, report_asked};
 
 use crate::app::{App, Message};
 use crate::shell::{self, prefs};
@@ -84,16 +84,13 @@ pub fn close(app: &mut App) {
 }
 
 /// Whether a sheet or a question is open over the page: the window's own, or an area's (New Machine's,
-/// setup's, the recipe viewer, the Dialogs area's). A key that opens one then does nothing, as in the
-/// GTK app, and Escape closes it. Settings is a page, not one of them.
+/// setup's, the recipe viewer, the Dialogs area's). A key or a menu's entry that opens one then does
+/// nothing, and Escape closes it. Settings is a page, not one of them.
 pub(super) fn sheet_open(app: &App) -> bool {
-    let new_machine = &app.areas.new_machine;
     app.palette.is_some()
         || app.question.is_some()
         || app.areas.dialogs.open.is_some()
-        || new_machine.dialog.is_some()
-        || new_machine.setup.is_some()
-        || new_machine.viewer.is_some()
+        || app.areas.new_machine.is_open()
 }
 
 pub(super) fn show(app: &mut App, open: Open) {
@@ -110,6 +107,12 @@ pub fn act(app: &mut App, action: DialogsAction) {
             crate::actions::storage::act(app, guesthouse_ui::areas::storage::StorageAction::Import);
         }
         DialogsAction::RunSetup => crate::actions::new_machine::setup::run_again(app),
+        // As by a key: over another sheet one would come unseen, or take the place of one half done.
+        DialogsAction::OpenLog | DialogsAction::OpenShortcuts | DialogsAction::OpenAbout
+            if sheet_open(app) =>
+        {
+            app.more_menu_open = false;
+        }
         DialogsAction::OpenLog => open_log(app),
         DialogsAction::OpenShortcuts => show(app, Open::Shortcuts),
         DialogsAction::OpenAbout => show(app, Open::About),

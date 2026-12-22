@@ -1,6 +1,7 @@
 //! One frame of the window: the title bar, the page under it, and what lies over the page.
 
 use super::GuesthouseView;
+use super::reveal::Reveal;
 use crate::areas::PageCx;
 #[cfg(target_os = "linux")]
 use crate::client_frame::framed;
@@ -9,7 +10,7 @@ use crate::fields;
 use crate::local::{Act, Room, TITLE_BAR};
 use crate::machine_bar::render_machine_bar;
 use crate::menu;
-use crate::model::UiAction;
+use crate::model::{MachineVm, UiAction};
 use crate::text_input::{FieldFocus, TextFieldId};
 use crate::theme::Palette;
 use crate::titlebar::{Chrome, content_size, render_titlebar};
@@ -18,6 +19,7 @@ use gpui::{
     Context, InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled,
     Window, div, px,
 };
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -39,6 +41,19 @@ impl GuesthouseView {
 
     pub(super) fn is_dark(&mut self, window: &Window) -> bool {
         self.palette(window).is_dark
+    }
+
+    /// Brings the shown machine's item into the bar's sight when another shows, the bar comes, or the
+    /// window's width changes. Between those the bar stays where it was scrolled to.
+    fn scroll_bar(&mut self, room: Room) {
+        let model = &self.model;
+        let shown = model.current_machine().filter(|_| room.bar && !model.settings.open).map(MachineVm::key);
+        let at = shown.and_then(|key| model.machines.iter().position(|m| m.key() == key));
+        let at = at.map(|at| (at, room.width));
+        if let Some((at, _)) = at.filter(|_| at != self.bar_at) {
+            self.bar_scroll.scroll_to_item(at);
+        }
+        self.bar_at = at;
     }
 
     /// Whether the machine bar is over the page: on, with a machine to show, and not on All
@@ -85,6 +100,8 @@ impl Render for GuesthouseView {
 
         let (width, height) = content_size(window);
         let room = Room { width, height: height - TITLE_BAR, bar: self.bar_shows() };
+        self.scroll_bar(room);
+        let menu_drawn = Cell::new(false);
         let page_cx = PageCx {
             model: &self.model,
             p: &p,
@@ -96,7 +113,16 @@ impl Render for GuesthouseView {
             menu: self.open_menu(),
             menu_at: self.menu_at,
             picker: self.picker,
+            menu_drawn: &menu_drawn,
             palette_scroll: &self.palette_scroll,
+            menu_scroll: &self.menu_scroll,
+            bar_scroll: &self.bar_scroll,
+            reveal: Reveal {
+                page: self.page_scroll.clone(),
+                question: self.question.clone(),
+                top: room.top(),
+                foot: room.end() + self.under_note(),
+            },
         };
 
         let no_buttons = ButtonLayout { left: Vec::new(), right: Vec::new() };
@@ -159,7 +185,13 @@ impl Render for GuesthouseView {
             .text_color(p.text)
             .child(titlebar)
             .child(workspace)
-            .children(page_cx.menu.map(|_| menu::scrim(&page_cx)));
+            .children(menu_drawn.get().then(|| menu::scrim(&page_cx)))
+            .children((self.settling > 0).then(|| div().absolute().inset_0().top(px(TITLE_BAR)).occlude()));
+        if !menu_drawn.get() {
+            // Its button is not on the page any more: it would take keys and a click unseen, and open
+            // by itself when the button is back.
+            self.drop_menu();
+        }
         #[cfg(target_os = "linux")]
         self.activation.prepare(window);
         framed(root, &p, window)

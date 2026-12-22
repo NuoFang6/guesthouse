@@ -4,13 +4,15 @@
 mod buttons;
 mod fields;
 mod rows;
+mod tip;
 
 pub use buttons::{BtnKind, clickable_btn, large_btn, segmented};
-pub(crate) use buttons::{icon_btn, menu_btn, segment};
+pub(crate) use buttons::{DISABLED, icon_btn, menu_btn, on_red, segment};
 pub(crate) use fields::masked_field_box;
 pub use fields::{stepper, text_field_box, toggle_switch};
 pub use rows::{Section, card, row_note, section, section_block, setting_block, setting_row};
 pub(crate) use rows::{WORDS_LEAST, floating, lifted, raised, row_words, surface};
+pub(crate) use tip::tip;
 
 use crate::model::{MachineStatus, MachineVm};
 use crate::theme::Palette;

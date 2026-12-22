@@ -178,8 +178,67 @@ fn a_machines_facts_are_its_kept_settings() {
     let specs = &shown.specs;
     assert_eq!((specs.processor.as_str(), specs.memory.as_str()), ("4 cores", "8 GB"));
     assert_eq!((specs.disk.as_str(), specs.network.as_str()), ("Up to 128 GB", "Shared"));
-    assert_eq!(specs.graphics, "GeForce RTX 5090");
+    assert_eq!(specs.graphics, "RTX 5090");
     assert!(model.machines.iter().all(|machine| machine.memory.is_none()), "the app reads no figure of it");
+}
+
+#[test]
+fn the_stop_button_is_there_until_a_machine_is_off_and_then_forces_it() {
+    let shown = |state| {
+        let main = test_main(vec![Machine { state, ..machine() }]);
+        view_model::build(&main).machines.remove(0)
+    };
+    for state in [State::Starting, State::Running] {
+        let shown = shown(state);
+        assert_eq!((shown.can_stop, shown.stop_label.as_str()), (true, "Shut Down"), "{state:?}");
+    }
+    // One whose guest hangs has no other way to be turned off.
+    for state in [State::Stopping, State::StoppingStalled] {
+        let shown = shown(state);
+        assert_eq!((shown.can_stop, shown.stop_label.as_str()), (true, "Force Stop"), "{state:?}");
+    }
+    // The service refuses to stop a making, so nothing offers it.
+    for state in [State::Off, State::Failed, State::Installing] {
+        let shown = shown(state);
+        assert!(!shown.can_stop && !shown.can_cancel_install, "{state:?}");
+    }
+}
+
+#[test]
+fn only_a_linux_server_has_no_screen() {
+    let drive = guesthouse_control::DriveSource { drive: 1, partitions: vec![1, 2] };
+    let linux = Machine { system: System::Linux, state: State::Running, ..machine() };
+    for (made, none) in [
+        (Machine { system: System::Windows, ..linux.clone() }, false),
+        (Machine { desktop: Some(guesthouse_control::Desktop::Gnome), ..linux.clone() }, false),
+        // A system of the person's own, which may have a desktop the app knows nothing of.
+        (Machine { drive: Some(drive), ..linux.clone() }, false),
+        (linux, true),
+    ] {
+        assert_eq!(view_model::build(&test_main(vec![made])).machines[0].no_screen, none);
+    }
+}
+
+#[test]
+fn remote_desktop_says_what_it_waits_for() {
+    let shown = |state, address: Option<&str>| {
+        let main = test_main(vec![Machine { state, address: address.map(str::to_owned), ..machine() }]);
+        let shown = view_model::build(&main).machines.remove(0);
+        (shown.can_rdp, shown.rdp_note)
+    };
+    let waits = (false, "Once it's on the network".to_owned());
+    assert_eq!(shown(State::Running, None), waits);
+    // The last run's address, which the service keeps, isn't one to open now.
+    assert_eq!(shown(State::Off, Some("172.24.80.12")), waits);
+    let (can, note) = shown(State::Running, Some("172.24.80.12"));
+    assert!(can && note.starts_with("172.24.80.12"), "{note}");
+}
+
+#[test]
+fn the_palette_calls_a_section_what_its_tab_says() {
+    for section in Section::ALL {
+        assert_eq!(section.label(), ui_actions::tab_for_section(section).label());
+    }
 }
 
 #[test]
@@ -250,6 +309,71 @@ fn a_message_goes_by_itself_and_takes_no_later_one_with_it() {
 }
 
 #[test]
+fn a_bad_message_stays_until_it_is_clicked_whatever_good_one_comes() {
+    let bad = "new couldn't be made: disk full";
+    let now = |main: &Main| said(&view_model::build(main)).map(str::to_owned);
+    let mut main = test_main(two());
+    main.tell(bad, true);
+    main.tell("Copied.", false);
+    main.tell("Copied.", false);
+    assert_eq!(now(&main).as_deref(), Some("Copied."), "the last thing done is answered");
+    main.update(Message::NewsDone(main.news_id));
+    assert_eq!(now(&main).as_deref(), Some(bad));
+    // Clicked away before its time is up, the good one takes nothing with it when that comes.
+    main.tell("Copied.", false);
+    let copied = main.news_id;
+    after(&mut main, [UiAction::DismissToast]);
+    main.update(Message::NewsDone(copied));
+    assert_eq!(now(&main).as_deref(), Some(bad));
+    after(&mut main, [UiAction::DismissToast]);
+    assert_eq!(now(&main), None);
+    // A later bad one is what there is to read.
+    main.tell("first", true);
+    main.tell("Copied.", false);
+    main.tell("second", true);
+    let model = after(&mut main, [UiAction::DismissToast]);
+    assert_eq!(said(&model), None);
+}
+
+#[test]
+fn what_went_wrong_is_old_news_once_the_same_goes_well() {
+    let refused = || Ok(Answer::Refused { reason: "It can't grow. Delete the snapshots first.".into() });
+    let now = |main: &Main| said(&view_model::build(main)).map(str::to_owned);
+    let grow = |name: &str| Job::Grow(name.into(), 256);
+    let mut main = test_main(two());
+    main.update(Message::Answered(grow("win11"), refused()));
+    // Another machine's, or another job on this one, says nothing about it.
+    for other in [grow("ubuntu"), Job::Snapshot("win11".into(), "Before".into())] {
+        main.update(Message::Answered(other, Ok(Answer::Ok)));
+        main.update(Message::NewsDone(main.news_id));
+        assert!(now(&main).is_some_and(|words| words.starts_with("It can't grow")));
+    }
+    main.tell("Copied.", false);
+    main.update(Message::Answered(grow("win11"), Ok(Answer::Ok)));
+    main.update(Message::NewsDone(main.news_id));
+    assert_eq!(now(&main), None);
+}
+
+#[test]
+fn a_making_or_hyper_v_that_works_the_second_time_leaves_no_word_of_the_first() {
+    let now = |main: &Main| said(&view_model::build(main)).map(str::to_owned);
+    let mut main = test_main(two());
+    main.update(Message::HyperVDone(Some("DISM failed.".into())));
+    assert!(now(&main).is_some_and(|words| words.contains("DISM failed.")));
+    main.update(Message::HyperVDone(None));
+    main.update(Message::NewsDone(main.news_id));
+    assert_eq!(now(&main), None);
+
+    let making = || Some(Making { name: "ubuntu".into(), lines: new_log(), ended: None, told: false });
+    main.making = making();
+    main.update(Message::Created(Some("disk full".into())));
+    assert_eq!(now(&main).as_deref(), Some("ubuntu couldn't be made: disk full"));
+    main.making = making();
+    main.update(Message::Created(None));
+    assert_eq!(now(&main), None);
+}
+
+#[test]
 fn putting_a_message_away_leaves_the_restart_line() {
     let mut main = test_main(two());
     if let Ok(status) = &mut main.seen {
@@ -265,8 +389,8 @@ fn putting_a_message_away_leaves_the_restart_line() {
 fn a_machines_own_button_is_about_that_machine() {
     // All Machines has a button on each card, whichever machine is selected. Neither machine is a
     // Windows one, whose devices the app would start asking the service about.
-    let machines =
-        ["one", "two"].map(|name| Machine { name: name.into(), system: System::Linux, ..machine() });
+    let running = Machine { system: System::Linux, state: State::Running, ..machine() };
+    let machines = ["one", "two"].map(|name| Machine { name: name.into(), ..running.clone() });
     let mut main = test_main(machines.into());
     let (jobs, asked) = std::sync::mpsc::channel();
     main.jobs = jobs;
@@ -275,15 +399,10 @@ fn a_machines_own_button_is_about_that_machine() {
     let two = || "two".to_owned();
     after(
         &mut main,
-        [
-            UiAction::StartMachine(two()),
-            UiAction::OpenScreen(two()),
-            UiAction::StopMachine(two()),
-            UiAction::CancelInstall(two()),
-        ],
+        [UiAction::StartMachine(two()), UiAction::OpenScreen(two()), UiAction::StopMachine(two())],
     );
     let asked: Vec<Job> = asked.try_iter().collect();
-    assert_eq!(asked, [Job::Start(two()), Job::View(two()), Job::Stop(two()), Job::Stop(two())]);
+    assert_eq!(asked, [Job::Start(two()), Job::View(two()), Job::Stop(two())]);
     assert_eq!(main.selected.as_deref(), Some("one"), "it stays where it is");
 }
 

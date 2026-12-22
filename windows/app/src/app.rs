@@ -43,6 +43,7 @@ mod preview_cache;
 mod remote_view_asks;
 mod report_steps;
 mod service_ops;
+mod stopping;
 mod ui_actions;
 pub mod view_model;
 
@@ -167,6 +168,22 @@ pub struct Account {
 pub struct News {
     pub text: String,
     pub bad: bool,
+    /// What went wrong, if doing it again can put it right.
+    about: Option<About>,
+}
+
+/// What a message that something went wrong is about. It is old news once the same goes well.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum About {
+    Copy,
+    /// Making the machine the user's own.
+    Owner(String),
+    /// Setting up the system of a machine that starts from a drive.
+    Drive(String),
+    /// Making the machine.
+    Making(String),
+    HyperV,
+    Job(std::mem::Discriminant<Job>, String),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -203,6 +220,8 @@ pub struct Making {
     pub name: String,
     pub lines: Log<Line>,
     pub ended: Option<Option<String>>,
+    /// Why it failed was said, by its sheet or by a message.
+    pub told: bool,
 }
 
 /// Root state for the Windows app controller.
@@ -226,9 +245,15 @@ pub struct Main {
     pub(super) rewatch: bool,
     pub account: Option<Account>,
     pub news: Option<News>,
+    /// A message that something went wrong, which a good one shows in place of for its moment.
+    held_news: Option<News>,
     /// Which news is the last, so that the end of an earlier one doesn't take it away.
     news_id: u64,
     pub deleting: Option<String>,
+    /// The run of a machine that Force Stop would end, while that's asked about.
+    pub force_ask: Option<stopping::Run>,
+    /// The runs of machines that were sent a Stop, which would end at once by another.
+    stops_sent: Vec<stopping::Run>,
     pub drive_ask: Option<drive_setup::SetupAsk>,
     pub updates: Updates,
     updater: Arc<dyn Updater>,
@@ -313,8 +338,11 @@ impl Main {
             rewatch: false,
             account: None,
             news: None,
+            held_news: None,
             news_id: 0,
             deleting: None,
+            force_ask: None,
+            stops_sent: Vec::new(),
             drive_ask: None,
             bridge_ask: false,
             hyper_v_ask: false,
@@ -389,15 +417,17 @@ pub fn address(machine: &Machine) -> Option<IpAddr> {
     machine.address.as_deref().and_then(|text| text.parse().ok())
 }
 
-/// Lines describing how to reach a Linux machine by SSH.
+/// How to reach a Linux machine by SSH, each with a short title, to leave the command room: from this PC
+/// with no network needed, and at the machine's own address. The smallest window still cuts the command,
+/// and shows the whole of it under the pointer.
 #[allow(dead_code)]
 pub fn ssh_lines(machine: &Machine, user: &str) -> Vec<(&'static str, String)> {
     let mut lines = Vec::new();
     if let Some(port) = machine.ssh_port {
-        lines.push(("SSH, no network needed", guesthouse_control::ssh_line(port, user)));
+        lines.push(("SSH", guesthouse_control::ssh_line(port, user)));
     }
     if let Some(address) = address(machine) {
-        lines.push(("SSH on the network", format!("ssh {user}@{address}")));
+        lines.push(("SSH by IP", format!("ssh {user}@{address}")));
     }
     lines
 }

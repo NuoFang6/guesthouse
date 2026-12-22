@@ -24,7 +24,9 @@ use crate::local::{Act, Local, MenuKind, Room};
 use crate::model::{AppModel, MachineVm, TabId, UiAction};
 use crate::text_input::{FieldFocus, TextFieldId};
 use crate::theme::Palette;
+use crate::view::reveal::Reveal;
 use gpui::{AnyElement, App, ClickEvent, Div, ScrollHandle, SharedString, Stateful, Window};
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -67,8 +69,14 @@ pub struct PageCx<'a> {
     pub(crate) menu_at: Option<usize>,
     /// The custom colour being picked, while its menu is open.
     pub(crate) picker: Option<Picker>,
-    /// Where the palette's list is scrolled to.
+    /// Set as the open menu is drawn: its button may have gone from the page.
+    pub(crate) menu_drawn: &'a Cell<bool>,
+    /// Where the lists of the palette, the open menu and the machine bar are scrolled to.
     pub(crate) palette_scroll: &'a ScrollHandle,
+    pub(crate) menu_scroll: &'a ScrollHandle,
+    pub(crate) bar_scroll: &'a ScrollHandle,
+    /// Brings a question that has just opened into sight.
+    pub(crate) reveal: Reveal,
 }
 
 impl PageCx<'_> {

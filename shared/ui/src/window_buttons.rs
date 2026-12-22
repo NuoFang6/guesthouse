@@ -109,7 +109,8 @@ fn window_button(button: WindowButton, maximized: bool, p: &Palette) -> Stateful
     } else {
         (p.subtext, p.text, p.surface1)
     };
-    let button_box = div().id(id).w(px(SHAPE.width));
+    // The title bar under it moves the window, and must not hear its press.
+    let button_box = div().id(id).occlude().w(px(SHAPE.width));
     match SHAPE.height {
         Some(height) => button_box.h(px(height)),
         None => button_box.h_full(),

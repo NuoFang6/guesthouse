@@ -8,10 +8,12 @@ use super::{THROWAWAY_TEXT, act, button};
 use crate::areas::PageCx;
 use crate::areas::devices::QuestionVm;
 use crate::areas::rows::question;
-use crate::areas::storage::{OfferedDriveVm, SnapshotsVm, StorageAction, StorageField};
+use crate::areas::storage::{OfferedDriveVm, SnapshotsVm, StorageAction, StorageAsk, StorageField};
 use crate::components::{BtnKind, DivWhenExt, setting_row, toggle_switch};
 use crate::text_input::TextFieldId;
+use crate::view::reveal::Asked;
 use gpui::{AnyElement, Div, FontWeight, IntoElement, ParentElement, Styled, div, px};
+use std::mem::discriminant;
 
 /// A size's field, and a name's.
 const SIZE_FIELD: f32 = 110.0;
@@ -25,10 +27,29 @@ enum Tone {
     Lasting,
 }
 
+/// What has happened to the question `before`, now that it is `now`. One that is typed in is the same
+/// one, and one whose drives or cost have come is taller than it was.
+pub(crate) fn asked(before: Option<&StorageAsk>, now: Option<&StorageAsk>) -> Asked {
+    use StorageAsk::{AddDrive, DeleteSnapshot, Duplicate, GoBack, Grow, RemoveDisk};
+    let Some(now) = now else { return Asked::Nothing };
+    let Some(before) = before else { return Asked::Opened };
+    let another = match (before, now) {
+        (Grow { path: a, .. }, Grow { path: b, .. }) => a != b,
+        (RemoveDisk { path: a }, RemoveDisk { path: b }) => a != b,
+        (GoBack { tag: a, .. }, GoBack { tag: b, .. }) => a != b,
+        (DeleteSnapshot { tag: a, .. }, DeleteSnapshot { tag: b, .. }) => a != b,
+        (AddDrive { offered: None }, AddDrive { offered: Some(_) })
+        | (Duplicate { cost: None, .. }, Duplicate { cost: Some(_), .. }) => return Asked::Grown,
+        _ => discriminant(before) != discriminant(now),
+    };
+    if another { Asked::Opened } else { Asked::Nothing }
+}
+
 /// A question that holds more than its words: the title, what it means, `rows`, and its buttons.
 fn frame(title: &str, body: &str, tone: Tone, cx: &PageCx) -> Div {
     let p = cx.p;
-    div()
+    let surface = cx.reveal.watch(div());
+    surface
         .w_full()
         .my(px(8.0))
         .rounded(px(14.0))
@@ -164,7 +185,7 @@ pub(super) fn drive_access(body: &str, command: &str, cx: &PageCx) -> Div {
         block: Some(command.to_owned()),
         confirm: None,
     };
-    question(cx, &vm, act(StorageAction::Cancel), act(StorageAction::Cancel), None)
+    cx.reveal.watch(question(cx, &vm, act(StorageAction::Cancel), act(StorageAction::Cancel), None))
 }
 
 pub(super) fn take_snapshot(name: &str, snaps: &SnapshotsVm, cx: &PageCx) -> Div {
@@ -187,7 +208,7 @@ pub(super) fn yes_no(title: &str, body: &str, yes: &str, cx: &PageCx) -> Div {
         block: None,
         confirm: Some((yes.to_owned(), true)),
     };
-    question(cx, &vm, act(StorageAction::Confirm), act(StorageAction::Cancel), None)
+    cx.reveal.watch(question(cx, &vm, act(StorageAction::Confirm), act(StorageAction::Cancel), None))
 }
 
 pub(super) fn duplicate(
@@ -228,4 +249,28 @@ pub(super) fn duplicate(
             cx,
             [button(cx, "st-ask-duplicate", "Duplicate", BtnKind::Primary, ok, StorageAction::Confirm)],
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typing_in_a_question_does_not_open_it_again() {
+        let add = |size: &str| StorageAsk::AddDisk { size: size.into(), folder: "/m".into() };
+        assert_eq!(asked(None, Some(&add("40"))), Asked::Opened);
+        assert_eq!(asked(Some(&add("40")), Some(&add("50"))), Asked::Nothing);
+        assert_eq!(asked(Some(&add("40")), None), Asked::Nothing);
+        let delete = |tag: &str| StorageAsk::DeleteSnapshot {
+            tag: tag.into(),
+            title: "Delete?".into(),
+            body: String::new(),
+        };
+        assert_eq!(asked(Some(&add("40")), Some(&delete("a"))), Asked::Opened);
+        assert_eq!(asked(Some(&delete("a")), Some(&delete("a"))), Asked::Nothing);
+        assert_eq!(asked(Some(&delete("a")), Some(&delete("b"))), Asked::Opened);
+        let drives = |offered| StorageAsk::AddDrive { offered };
+        assert_eq!(asked(Some(&drives(None)), Some(&drives(Some(Vec::new())))), Asked::Grown);
+        assert_eq!(asked(Some(&drives(Some(Vec::new()))), Some(&drives(Some(Vec::new())))), Asked::Nothing);
+    }
 }

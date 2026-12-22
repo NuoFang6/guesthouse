@@ -4,11 +4,11 @@
 use super::GuesthouseView;
 use crate::all_machines::render_all_machines;
 use crate::areas::{self, PageCx};
-use crate::components::{BtnKind, DivWhenExt, chip, clickable_btn, large_btn, state_chip, surface};
+use crate::components::{BtnKind, DivWhenExt, clickable_btn, large_btn, state_chip, surface};
 use crate::install_view::render_install_view;
 use crate::local::{Filter, NEWS};
 use crate::model::{MachineVm, ServiceView, TabId, UiAction};
-use crate::overview::{drawn_preview, render_overview, stop_button};
+use crate::overview::{drawn_preview, render_overview, stage_preview, stop_button};
 use crate::settings_page::render_settings;
 use crate::tabs::{render_hardware, render_network, render_sharing, render_storage};
 use crate::welcome::render_welcome;
@@ -88,7 +88,7 @@ impl GuesthouseView {
         }
         let tab = model.shown_tab();
         if tab == TabId::Overview {
-            previews.extend(drawn_preview(m).cloned());
+            previews.extend(stage_preview(m).cloned());
             return render_overview(m, areas::machine_sections(tab, m, cx), cx);
         }
         self.tab_page(tab, m, cx)
@@ -179,7 +179,6 @@ fn news(cx: &PageCx) -> Option<Div> {
             .flex()
             .items_center()
             .gap(px(12.0))
-            .child(chip(p).text_color(p.accent).child("New"))
             // A long line, such as why an update failed, wraps beside the buttons.
             .child(div().flex_1().min_w_0().child(news.clone()))
             .child(div().flex_shrink_0().flex().gap(px(6.0)).children(update).children(dismiss)),

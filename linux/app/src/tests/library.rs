@@ -201,7 +201,7 @@ fn overview_says_what_a_running_machine_takes_and_nothing_of_one_that_is_off() {
     entry.taking = Some(Use { memory_bytes: Some(u64::from(ram) << 29), ..Use::default() });
     let rows = crate::view_model::build(&app).machines[0].use_rows.clone();
     let said: Vec<(&str, &str)> = rows.iter().map(|row| (row.label.as_str(), row.value.as_str())).collect();
-    let half = format!("{:.1} of {ram} GiB", f64::from(ram) / 2.0);
+    let half = format!("{:.1} of {ram} GB", f64::from(ram) / 2.0);
     assert_eq!(said, [("Processor", "Reading"), ("Memory", half.as_str())]);
     assert_eq!((rows[0].percent, rows[1].percent), (None, Some(50)));
 

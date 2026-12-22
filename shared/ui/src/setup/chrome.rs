@@ -1,5 +1,6 @@
 //! The installer window's own titlebar, and the page under it.
 
+use crate::components::on_red;
 use crate::theme::Palette;
 #[cfg(target_os = "linux")]
 use crate::window_buttons::{ButtonLayout, WindowButton, window_buttons};
@@ -64,7 +65,7 @@ pub fn page(
 pub fn titlebar(title: &str, p: &Palette) -> Div {
     let caption_btn = |id: &'static str, glyph: &'static str, area: WindowControlArea, close: bool| {
         let hover_bg = if close { p.red } else { p.hover_bg };
-        let hover_fg = if close { p.on_accent } else { p.text };
+        let hover_fg = if close { on_red(p) } else { p.text };
         div()
             .id(SharedString::from(id))
             .window_control_area(area)

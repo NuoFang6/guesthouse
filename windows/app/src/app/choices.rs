@@ -31,7 +31,7 @@ pub const CHOICES: [Choice; 7] = [
 ];
 
 impl Choice {
-    /// Its name on its tile.
+    /// Its name in the row of choices.
     pub fn title(self) -> &'static str {
         match self {
             Choice::Distro(distro) => release(distro),

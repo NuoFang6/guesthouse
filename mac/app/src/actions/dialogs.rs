@@ -52,19 +52,9 @@ pub fn act(app: &mut App, action: DialogsAction) {
             app.more_menu_open = false;
             super::new_machine::choose_bundle(app);
         }
-        DialogsAction::OpenAbout => {
-            app.more_menu_open = false;
-            app.areas.dialogs.open = Some(OpenSheet::About);
-        }
-        DialogsAction::OpenShortcuts => {
-            app.more_menu_open = false;
-            app.areas.dialogs.open = Some(OpenSheet::Shortcuts);
-        }
-        DialogsAction::OpenLog => {
-            app.more_menu_open = false;
-            app.areas.dialogs.log_read += 1;
-            app.areas.dialogs.open = Some(OpenSheet::Log);
-        }
+        DialogsAction::OpenAbout => open_sheet(app, OpenSheet::About),
+        DialogsAction::OpenShortcuts => open_sheet(app, OpenSheet::Shortcuts),
+        DialogsAction::OpenLog => open_sheet(app, OpenSheet::Log),
         DialogsAction::OpenLink(link) => {
             app.shell.open_url(link.address());
         }
@@ -97,17 +87,61 @@ fn pressed(app: &mut App, key: Key) {
         app.palette_open = false;
     }
     match key {
-        // Nothing filled in on a sheet is thrown away.
-        Key::NewMachine if super::sheet_open(app) => {}
-        Key::NewMachine => super::new_machine::open(app),
-        Key::MachineSettings => app.settings_open = true,
         Key::Quit => {
             if !super::work::hold_close(app) && app.should_allow_close() {
                 app.closing.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        Key::Shortcuts => app.areas.dialogs.open = Some(OpenSheet::Shortcuts),
+        // Nothing opens under a sheet unseen, and nothing filled in on one is thrown away.
+        _ if super::sheet_open(app) => {}
+        Key::NewMachine => super::new_machine::open(app),
+        Key::MachineSettings => app.settings_open = true,
+        Key::Shortcuts => open_sheet(app, OpenSheet::Shortcuts),
     }
+}
+
+/// Opens `sheet` from a menu, a key or the palette, which makes way for it. While another sheet or a
+/// question is open nothing opens: a new one would come unseen, or take the place of one half done.
+pub fn open_sheet(app: &mut App, sheet: OpenSheet) {
+    app.more_menu_open = false;
+    app.palette_open = false;
+    if super::sheet_open(app) {
+        return;
+    }
+    if sheet == OpenSheet::Log {
+        app.areas.dialogs.log_read += 1;
+    }
+    app.areas.dialogs.open = Some(sheet);
+}
+
+/// Settings from a menu or the palette: a page, which a sheet over it would hide.
+pub fn open_settings(app: &mut App) {
+    pressed(app, Key::MachineSettings);
+}
+
+/// Opens Send Report, as `open_sheet` does, and in the place of the log, whose own button asks for it.
+/// What was typed and not saved is still there; after a report that was saved it starts anew, about
+/// the machine that is shown.
+pub fn open_report(app: &mut App) {
+    app.more_menu_open = false;
+    app.palette_open = false;
+    let another = !matches!(app.areas.dialogs.open, None | Some(OpenSheet::Log));
+    if another || app.dialog.is_some() || app.areas.new_machine.open {
+        return;
+    }
+    let shown = app.current_id();
+    let shown = app.machines.iter().position(|entry| Some(&entry.machine.id) == shown.as_ref());
+    let st = &mut app.areas.dialogs;
+    if !st.report_busy {
+        if st.report_saved.take().is_some() {
+            st.report_issue = None;
+            st.report_description.clear();
+        }
+        if st.report_description.is_empty() {
+            st.report_machine = shown.unwrap_or(0);
+        }
+    }
+    st.open = Some(OpenSheet::Report);
 }
 
 fn start_report_bundle(app: &mut App) {

@@ -4,7 +4,7 @@
 use crate::areas::PageCx;
 use crate::areas::rows::section_line;
 use crate::components::{
-    BtnKind, DivWhenExt, clickable_btn, row_words, section_block, setting_row, stepper, toggle_switch,
+    BtnKind, DivWhenExt, clickable_btn, on_red, row_words, section_block, setting_row, stepper, toggle_switch,
 };
 use crate::icons::{self, Icon};
 use crate::model::UiAction;
@@ -171,7 +171,7 @@ pub(crate) fn mark(which: Mark, p: &Palette) -> Div {
         Mark::Good => filled(p.green_bg, Icon::Check, p.green),
         Mark::Bad => filled(p.red_bg, Icon::Close, p.red),
         Mark::Done => filled(p.accent, Icon::Check, p.on_accent),
-        Mark::Failed => filled(p.red, Icon::Close, p.on_accent),
+        Mark::Failed => filled(p.red, Icon::Close, on_red(p)),
         Mark::Active => return round.border(px(6.0)).border_color(p.accent),
         Mark::Waiting => return round.border(px(1.5)).border_color(p.share_other),
         Mark::Warning => {

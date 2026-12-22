@@ -212,6 +212,12 @@ fn print_serial(pipe: &str, account: String, sink: &dyn Sink, ended: &AtomicBool
     }
 }
 
+/// Whether a machine that has run for `ran` is to be stopped by its `limit`: warned as it's reached, or
+/// stopped a grace later if someone was `asked` already. Without one, only a person stops it.
+fn time_is_up(ran: Duration, limit: Option<Duration>, asked: bool) -> bool {
+    limit.is_some_and(|limit| ran >= if asked { limit + SHUTDOWN_GRACE } else { limit })
+}
+
 fn wait(
     running: &ComputeSystem,
     stop: &AtomicBool,
@@ -220,22 +226,22 @@ fn wait(
 ) -> Result<(), String> {
     let started = Instant::now();
     let limit = minutes.map(|minutes| Duration::from_secs(minutes * 60));
-    let mut asked: Option<Instant> = None;
+    let mut asked = false;
     loop {
         thread::sleep(POLL);
-        let time_up = limit.is_some_and(|limit| started.elapsed() >= limit);
-        let grace_over = asked.is_some_and(|asked| asked.elapsed() >= SHUTDOWN_GRACE);
-        if stop.swap(false, Ordering::SeqCst) || (time_up && asked.is_none()) || grace_over {
-            if asked.is_some() {
+        if stop.swap(false, Ordering::SeqCst) || time_is_up(started.elapsed(), limit, asked) {
+            if asked {
                 sink.note("Stopping it now.");
                 return running.terminate().map_err(|error| error.to_string());
             }
-            asked = Some(Instant::now());
+            asked = true;
+            sink.state(State::Stopping);
             // A system of the user's own has no agent of Guesthouse's to ask, and the machine offers
             // no shutdown integration service (HCS answers ERROR_NOT_FOUND), so only the guest can
             // shut itself down cleanly.
             sink.note(
-                "Shut the guest down from inside it (its menu, or poweroff): from here it can only be stopped                  at once, as pulling its plug would. Asking again does that.",
+                "Shut the guest down from inside it (its menu, or poweroff): from here it can only be stopped \
+                 at once, as pulling its plug would. Asking again does that.",
             );
         }
         match running.properties() {
@@ -246,5 +252,22 @@ fn wait(
             Ok(_) => {}
             Err(error) => sink.problem(format!("The machine's state can't be read: {error}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_machine_with_a_limit_is_stopped_by_the_clock() {
+        let minutes = |minutes: u64| Duration::from_secs(minutes * 60);
+        // Someone pressed Shut Down and the guest isn't shut down yet, however long that takes.
+        assert!(!time_is_up(minutes(600), None, true));
+        let limit = Some(minutes(10));
+        assert!(!time_is_up(minutes(9), limit, false));
+        assert!(time_is_up(minutes(10), limit, false));
+        assert!(!time_is_up(minutes(11), limit, true), "it has its grace");
+        assert!(time_is_up(minutes(12), limit, true));
     }
 }

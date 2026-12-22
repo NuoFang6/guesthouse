@@ -174,7 +174,7 @@ impl App {
         let looked = self.watch.looked;
         let Some(entry) = self.entry(id) else { return };
         let (name, before) = (entry.machine.name.clone(), entry.status.clone());
-        // The machine's lines say the rest, as going back to a snapshot taken before the start.
+        // Overview says the rest, as the snapshot from before the start.
         if looked && !status.error.is_empty() && status.error != before.error {
             self.problem(status.error.clone());
         }

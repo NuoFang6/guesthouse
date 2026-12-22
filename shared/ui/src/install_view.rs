@@ -109,7 +109,15 @@ fn head(page: &Page) -> Div {
             let under_way = MachineStatus::Installing { percent: None, label: String::new() };
             (say(words, p.amber, state_dot(&under_way, p)), buttons)
         }
-        InstallProgressPhase::Failed { .. } => (say("Install Failed".to_owned(), p.red, p.red), power()),
+        InstallProgressPhase::Failed { .. } => {
+            let mut buttons = power();
+            // The tabs and the machine's menu, which have it else, are not here.
+            if m.can_delete {
+                let ask = vec![UiAction::AskDeleteMachine(m.key().to_owned())];
+                buttons.push(page.button("inst-delete", "Delete Machine…", BtnKind::Secondary, ask));
+            }
+            (say("Install Failed".to_owned(), p.red, p.red), buttons)
+        }
         InstallProgressPhase::Done { .. } => {
             let seen = || mac_act(MacUiAction::MarkInstallSeen);
             let buttons = vec![

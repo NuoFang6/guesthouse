@@ -14,6 +14,9 @@ pub struct HostText {
     pub mcp_settings_note: String,
     /// The page shown before the host's machines are known.
     pub connecting: String,
+    /// The window with no machine yet: what its Linux card opens New Machine on. `None` where the form
+    /// lists its systems before it opens, as the window says those.
+    pub first_linux: Option<String>,
     pub location_placeholder: String,
     /// New Machine, from a physical drive: the note above the drives, and the line under the drive
     /// the host's own system runs from.
@@ -34,6 +37,7 @@ impl HostText {
             mcp_settings_title: "MCP Server".into(),
             mcp_settings_note: "Lets local AI tools use the machines you allow under Sharing.".into(),
             connecting: "Connecting to the Guesthouse background service...".into(),
+            first_linux: None,
             location_placeholder: "Service default folder".into(),
             drive_note: "Experimental: boots partitions on a physical drive in place (unmounted only). Run Guesthouse as administrator to start drive machines.".into(),
             system_drive_note: "Windows runs from this drive, so none of its partitions can be chosen.".into(),
@@ -50,6 +54,7 @@ impl HostText {
             mcp_settings_title: "ruxn-mcp Server".into(),
             mcp_settings_note: "Lets local AI tools use the machines you allow under Sharing.".into(),
             connecting: "Reading the machines...".into(),
+            first_linux: Some("Ubuntu, set up for you".into()),
             location_placeholder: "With the machine".into(),
             drive_note: "Experimental: boots partitions on a physical drive in place (unmounted only)."
                 .into(),
@@ -71,6 +76,7 @@ impl HostText {
             mcp_settings_title: "ruxn-mcp Server".into(),
             mcp_settings_note: "Lets local AI tools use the machines you allow under Sharing.".into(),
             connecting: "Connecting to the Guesthouse agent...".into(),
+            first_linux: Some("Ubuntu, Debian or Fedora".into()),
             location_placeholder: "With the machine".into(),
             drive_note: "Experimental: boots partitions on a physical drive in place (unmounted only)."
                 .into(),

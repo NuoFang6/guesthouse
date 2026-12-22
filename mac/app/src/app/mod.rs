@@ -39,6 +39,7 @@ use crate::agent::{AgentClient, AgentEvent, AgentPacket};
 use crate::args::LaunchOptions;
 use crate::shell::prefs::{Prefs, QuitBehavior};
 use crate::shell::{MenuBarItem, MetalGpuInfo, QuitChoice, Shell};
+use crate::view_model::library::SLOW_BOOT;
 
 #[derive(Debug, Clone)]
 pub struct MachineEntry {
@@ -70,6 +71,11 @@ impl MachineEntry {
 
     pub fn is_installing(&self) -> bool {
         self.state == "installing" || self.install.as_ref().is_some_and(|i| i.state == InstallPhase::Running)
+    }
+
+    /// Off, with no install writing to it either: the agent calls it off while files come down.
+    pub fn is_off(&self) -> bool {
+        !self.is_busy() && !self.is_installing()
     }
 
     pub fn linux_iso(&self) -> Option<&Path> {
@@ -344,6 +350,7 @@ impl App {
             next.push(MachineEntry { machine: Arc::new(m), state, reason, share, install, starting_since });
         }
         self.machines = next;
+        actions::drop_stale_questions(self);
         self.selected = prev_selected
             .filter(|id| self.machines.iter().any(|m| &m.machine.id == id))
             .or_else(|| self.machines.first().map(|m| m.machine.id.clone()));
@@ -860,9 +867,11 @@ impl App {
         if self.window_visible {
             self.refresh_visible(false);
         }
-        if self.machines.iter().any(|m| {
-            m.state == "starting" && m.starting_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(12))
-        }) {
+        if self
+            .machines
+            .iter()
+            .any(|m| m.state == "starting" && m.starting_since.is_some_and(|t| t.elapsed() >= SLOW_BOOT))
+        {
             changed = true;
         }
         changed

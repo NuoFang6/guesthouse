@@ -74,6 +74,25 @@ pub enum Job {
 }
 
 impl Job {
+    /// The machine it is about.
+    pub fn machine(&self) -> &str {
+        match self {
+            Job::Start(name)
+            | Job::Stop(name)
+            | Job::Delete(name)
+            | Job::Account(name)
+            | Job::View(name)
+            | Job::Change(name, _)
+            | Job::Grow(name, _)
+            | Job::Snapshot(name, _)
+            | Job::Revert(name, _)
+            | Job::DeleteSnapshot(name, _)
+            | Job::Move(name, _)
+            | Job::SetAllowMcp(name, _)
+            | Job::CapturePreview(name) => name,
+        }
+    }
+
     fn request(&self) -> Request {
         match self.clone() {
             Job::Change(name, settings) => Request::Change { name, settings },

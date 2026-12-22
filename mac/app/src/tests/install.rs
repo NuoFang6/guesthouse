@@ -413,6 +413,7 @@ fn each_linux_sheet_has_a_fresh_password_and_drops_it_when_closed() {
     let (mut app, mut agent) = new_app(tmp.path());
     open_kind(&mut app, MacNewKind::Linux);
     let first = app.areas.new_machine.password.clone();
+    ui(&mut app, NewMachineAction::Cancel);
     open_kind(&mut app, MacNewKind::Linux);
     let second = &app.areas.new_machine.password;
     assert!(&first != second);

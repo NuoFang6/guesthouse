@@ -31,7 +31,7 @@ fn memory(bytes: u64, ram_gib: Option<u32>) -> UseRowVm {
     let held = bytes as f64 / BYTES_PER_GIB;
     UseRowVm {
         label: "Memory".to_owned(),
-        value: ram_gib.map_or_else(|| format!("{held:.1} GiB"), |gib| format!("{held:.1} of {gib} GiB")),
+        value: ram_gib.map_or_else(|| format!("{held:.1} GB"), |gib| format!("{held:.1} of {gib} GB")),
         note: "What it holds of this PC's".to_owned(),
         percent: ram_gib.and_then(|gib| share(held, f64::from(gib))),
     }

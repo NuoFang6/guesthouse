@@ -105,12 +105,15 @@ pub fn act(app: &mut App, action: UiAction) {
         UiAction::ToggleMoreMenu => app.more_menu_open = !app.more_menu_open,
         UiAction::CloseMoreMenu => app.more_menu_open = false,
         UiAction::OpenNewMachine => new_machine::open(app),
+        // A page, which a sheet over it would hide.
         UiAction::OpenSettings => {
             app.more_menu_open = false;
-            app.settings_open = true;
+            app.settings_open |= !dialogs::sheet_open(app);
         }
         UiAction::OpenReport => dialogs::open_report(app),
         UiAction::AskDeleteMachine(_) => devices::ask_remove(app),
+        // A question lies over the palette too, so it is answered first.
+        UiAction::OpenPalette if app.question.is_some() => app.more_menu_open = false,
         UiAction::OpenPalette => {
             app.more_menu_open = false;
             app.palette = Some(Default::default());
@@ -175,18 +178,21 @@ pub fn act(app: &mut App, action: UiAction) {
     }
 }
 
-/// Closes the sheet over the page, or Settings when there is none. New Machine closes its topmost part
-/// by itself, and stays while it makes a machine.
+/// Closes the one thing on top, in the order the window draws them, and what is under it stays: a
+/// question, the palette, New Machine, the Dialogs area's sheet, and Settings, which is a page. New
+/// Machine closes its topmost part by itself, and stays while it makes a machine.
 fn close_modal(app: &mut App) {
     app.more_menu_open = false;
-    if !dialogs::sheet_open(app) {
-        app.leave_settings();
+    if app.question.take().is_some() || app.palette.take().is_some() {
         return;
     }
-    new_machine::close(app);
-    app.palette = None;
-    app.question = None;
-    dialogs::close(app);
+    if app.areas.new_machine.is_open() {
+        new_machine::close(app);
+    } else if app.areas.dialogs.open.is_some() {
+        dialogs::close(app);
+    } else {
+        app.leave_settings();
+    }
 }
 
 fn open(app: &mut App, what: &str) {

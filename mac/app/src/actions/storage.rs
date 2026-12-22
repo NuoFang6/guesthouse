@@ -247,6 +247,8 @@ pub fn act(app: &mut App, action: StorageAction) {
                     delete: false,
                 },
             ));
+            // The question is in Copies, the page's last card.
+            app.page_to_end += 1;
         }
         StorageAction::ToggleCopyThrowaway => {
             if let Some((_, StorageAsk::Duplicate { throwaway, .. })) = &mut app.areas.storage.asking {
@@ -299,6 +301,11 @@ fn confirm_ask(app: &mut App, id: &str) {
     let machines_dir = app.machines_dir();
     let machine_id = id.to_string();
     match ask {
+        // The core grows the disk of a machine that runs too, and drops its older automatic snapshot
+        // for one it can't take then.
+        StorageAsk::Grow { .. } if !app.is_off(id) => {
+            app.set_toast("Shut down the machine first to grow the disk.", true);
+        }
         StorageAsk::Grow { size, .. } => {
             if let Ok(gb) = size.trim().parse::<u64>() {
                 // With automatic snapshots on, the older one is deleted first: seconds on a used disk.

@@ -76,8 +76,14 @@ pub(crate) fn render_machine_bar(cx: &PageCx, window: &Window) -> Div {
     let room = cx.room.width - 2.0 * BESIDE;
     let names = names(&model.machines, room, |text| text_width(text, 13.0, FontWeight::SEMIBOLD, window));
 
-    let mut items =
-        div().id("machine-bar-items").min_w_0().overflow_x_scroll().flex().items_center().gap(px(NEXT));
+    let mut items = div()
+        .id("machine-bar-items")
+        .min_w_0()
+        .overflow_x_scroll()
+        .track_scroll(cx.bar_scroll)
+        .flex()
+        .items_center()
+        .gap(px(NEXT));
     for m in &model.machines {
         items = items.child(item(m, shown == Some(m.key()), names, cx));
     }

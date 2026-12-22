@@ -4,6 +4,7 @@ use guesthouse_control::report::ProblemKind;
 use guesthouse_ui::{DialogKind, DialogVm, PaletteEntryVm, PaletteVm, ReportVm, SettingsVm};
 
 use super::{Main, Page, ReportStage};
+use crate::palette::shuts_down_from_inside;
 use crate::preferences::WhenOut;
 use crate::update::{Failure, Phase};
 
@@ -193,6 +194,13 @@ pub(super) fn dialog_vm(main: &Main) -> Option<DialogVm> {
             kind: DialogKind::DeleteMachine(name.clone()),
         });
     }
+    if let Some(run) = &main.force_ask {
+        let from_inside = main
+            .machines()
+            .iter()
+            .any(|machine| machine.name == run.machine && shuts_down_from_inside(machine));
+        return Some(force_stop_dialog(&run.machine, from_inside));
+    }
     if let Some(ask) = &main.snapshot_ask {
         return Some(DialogVm {
             title: if ask.revert {
@@ -313,4 +321,20 @@ pub(super) fn dialog_vm(main: &Main) -> Option<DialogVm> {
         });
     }
     None
+}
+
+fn force_stop_dialog(name: &str, from_inside: bool) -> DialogVm {
+    let mut body = "This cuts the power. The guest gets no chance to save anything.".to_owned();
+    if from_inside {
+        body.push_str(" To shut it down safely, use its own menu or poweroff.");
+    }
+    DialogVm {
+        title: format!("Force Stop {name}?"),
+        body,
+        confirm_label: "Force Stop".into(),
+        cancel_label: "Cancel".into(),
+        destructive: true,
+        confirm_enabled: true,
+        kind: DialogKind::ForceStop(name.to_owned()),
+    }
 }

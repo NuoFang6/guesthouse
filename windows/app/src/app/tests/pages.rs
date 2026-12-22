@@ -75,7 +75,7 @@ fn a_machine_or_a_tab_leaves_all_machines_and_settings() {
 
 #[test]
 fn a_machine_just_made_is_shown_from_all_machines() {
-    let made = |name: &str| Making { name: name.into(), lines: new_log(), ended: None };
+    let made = |name: &str| Making { name: name.into(), lines: new_log(), ended: None, told: false };
     // One the list has already, and which is even the selected one.
     let mut main = in_all_machines(true);
     main.making = Some(made("win11"));
@@ -88,6 +88,73 @@ fn a_machine_just_made_is_shown_from_all_machines() {
     let mut machines = two();
     machines.push(Machine { name: "new".into(), ..machine() });
     assert_eq!(page(&now_has(&mut main, machines)), "new");
+}
+
+#[test]
+fn a_making_that_fails_is_told_wherever_the_window_is() {
+    let reason = || "There isn't room for it on D:.".to_owned();
+    let told = "new couldn't be made: There isn't room for it on D:.";
+    let fails = |main: &mut Main| {
+        main.making = Some(Making { name: "new".into(), lines: new_log(), ended: None, told: false });
+        main.update(Message::Created(Some(reason())));
+        view_model::build(main)
+    };
+    // The open sheet says it itself.
+    let mut main = test_main(two());
+    after(&mut main, [UiAction::OpenNewMachine]);
+    let model = fails(&mut main);
+    assert_eq!((said(&model), &model.new_machine.error), (None, &Some(reason())));
+    // Closed, or with another sheet or page open since, it's a message, which stays until it's clicked.
+    for since in [None, Some(UiAction::OpenReport), Some(UiAction::OpenSettings)] {
+        let mut main = test_main(two());
+        after(&mut main, [UiAction::OpenNewMachine, UiAction::CloseModal]);
+        after(&mut main, since);
+        let model = fails(&mut main);
+        assert_eq!(said(&model), Some(told));
+        assert!(model.toast.is_some_and(|toast| toast.is_error));
+    }
+}
+
+#[test]
+fn a_making_that_fails_under_the_palette_is_told_by_whatever_shows_next() {
+    let run = |key: &str| UiAction::PaletteRunKey(key.into());
+    // What's done with the palette, the message it leaves, and the reason on the sheet if that shows.
+    for (next, told, on_sheet) in [
+        (run("go:ubuntu"), Some("new couldn't be made: disk full"), None),
+        (run("settings"), Some("new couldn't be made: disk full"), None),
+        (run("new"), None, Some("disk full")),
+        (UiAction::CloseModal, None, Some("disk full")),
+    ] {
+        let mut main = test_main(two());
+        after(&mut main, [UiAction::OpenNewMachine]);
+        main.making = Some(Making { name: "new".into(), lines: new_log(), ended: None, told: false });
+        after(&mut main, [UiAction::OpenPalette]);
+        main.update(Message::Created(Some("disk full".into())));
+        assert_eq!(said(&view_model::build(&main)), None, "the palette is over it");
+        let model = after(&mut main, [next]);
+        let sheet = &model.new_machine;
+        assert_eq!((said(&model), sheet.error.as_deref().filter(|_| sheet.open)), (told, on_sheet));
+        // It's said once.
+        let model = after(&mut main, [UiAction::DismissToast, UiAction::OpenNewMachine]);
+        assert_eq!((said(&model), &model.new_machine.error), (None, &None));
+    }
+}
+
+#[test]
+fn new_machine_is_ready_to_fill_in_from_the_button_and_the_palette() {
+    let palette = [UiAction::OpenPalette, UiAction::PaletteRunKey("new".into())];
+    for ways in [vec![UiAction::OpenNewMachine], palette.to_vec()] {
+        let mut main = test_main(two());
+        // One that failed before, whose reason was read then.
+        let ended = Some(Some("disk full".into()));
+        main.making = Some(Making { name: "bad".into(), lines: new_log(), ended, told: true });
+        let model = after(&mut main, ways);
+        assert!(model.new_machine.open && !model.palette.open);
+        assert_eq!(main.form.choice, Some(CHOICES[0]), "the system that looks chosen is");
+        assert_eq!((model.new_machine.system_index, model.new_machine.is_linux), (0, true));
+        assert!(model.new_machine.missing_lines.is_empty(), "{:?}", model.new_machine.missing_lines);
+        assert_eq!(model.new_machine.error, None);
+    }
 }
 
 #[test]

@@ -68,7 +68,7 @@ fn on_a_running_machines_page_its_own_actions_come_first_then_the_others_then_th
         [
             "screen:gaming",
             "stop:gaming",
-            "section Remote View:gaming",
+            "section Sharing:gaming",
             "section Hardware:gaming",
             "section Network:gaming",
             "section Storage:gaming",
@@ -92,14 +92,15 @@ fn on_a_running_machines_page_its_own_actions_come_first_then_the_others_then_th
     assert_eq!(step("section Network:gaming"), [Step::Section(Section::Network)]);
     assert_eq!(step("look"), [Step::Settings, Step::Look]);
     assert_eq!(list[0].group.heading(), "gaming · Running");
-    assert_eq!(list[1].spoken(), "Stop, asks its guest to shut down, gaming");
+    assert_eq!(list[1].spoken(), "Shut Down, asks its guest, gaming");
     assert_eq!(list[7].spoken(), "Start media, boots it");
 }
 
 #[test]
 fn only_what_can_be_done_now_is_offered() {
     let mut machines = machines();
-    // Off: Start and no Stop; running: Stop and no Start; stopping: neither, as Stop now isn't offered.
+    // Off: Start and no Shut Down; running: Shut Down and no Start; stopping: neither, as Force Stop
+    // isn't offered.
     machines[0].state = State::Stopping;
     machines[1].working = Some("Taking a snapshot".into());
     let list = offered(Here::Elsewhere, Some(&machines), false);
@@ -119,7 +120,7 @@ fn only_what_can_be_done_now_is_offered() {
         ]
     );
     for entry in &list {
-        assert!(!entry.name.contains("Delete") && !entry.name.contains("Stop now"), "{}", entry.name);
+        assert!(!entry.name.contains("Delete") && !entry.name.contains("Stop"), "{}", entry.name);
     }
     // A Windows guest's screen needs it running, set up, and an address; an Ubuntu guest's, which only
     // Guesthouse's viewer shows, no address.
@@ -147,6 +148,7 @@ fn only_what_can_be_done_now_is_offered() {
             "screen:u",
             "stop:u",
             "section Overview:u",
+            "section Sharing:u",
             "section Network:u",
             "section Storage:u",
             "all",
@@ -155,7 +157,7 @@ fn only_what_can_be_done_now_is_offered() {
             "bar",
             "report"
         ],
-        "an Ubuntu guest has a screen and no Remote View"
+        "an Ubuntu guest has a screen, and every tab a Windows guest has"
     );
     // A failed machine starts again, as its button does.
     let failed = [machine("f", System::Windows, State::Failed)];
@@ -197,17 +199,24 @@ fn a_query_finds_entries_by_the_starts_of_their_words_in_three_runs() {
     assert_eq!(found(""), keys(&list), "an empty query finds every entry, in order");
     assert_eq!(found("   "), keys(&list));
     // Names that begin with it, in the palette's order.
-    assert_eq!(found("st"), ["stop:gaming", "section Storage:gaming", "start:media", "stop:build-box"]);
+    assert_eq!(found("st"), ["section Storage:gaming", "start:media", "stop:gaming", "stop:build-box"]);
+    // By the names the window has for them.
+    assert_eq!(found("shut"), ["stop:gaming", "stop:build-box"]);
+    assert_eq!(found("sharing"), ["section Sharing:gaming"]);
+    // And by the ones people know them by, after those.
+    assert_eq!(found("stop"), ["stop:gaming", "stop:build-box"]);
+    assert_eq!(found("stop box"), ["stop:build-box"]);
+    assert_eq!(found("remote view"), ["section Sharing:gaming"]);
     // Then those of a machine whose name begins with it, then the rest.
     assert_eq!(found("media"), ["go:media", "start:media"]);
-    assert_eq!(found("box st"), ["stop:build-box"]);
+    assert_eq!(found("box sh"), ["stop:build-box"]);
     assert_eq!(found("o"), ["screen:gaming", "go:office"]);
     assert_eq!(
         found("gam"),
         [
             "screen:gaming",
             "stop:gaming",
-            "section Remote View:gaming",
+            "section Sharing:gaming",
             "section Hardware:gaming",
             "section Network:gaming",
             "section Storage:gaming"
@@ -262,6 +271,8 @@ fn the_buttons_and_the_palette_agree_on_what_can_be_done() {
         let windows = machine("m", System::Windows, state);
         assert_eq!(can_start(&windows), matches!(state, State::Off | State::Failed), "{state:?}");
         assert_eq!(can_ask_to_stop(&windows), matches!(state, State::Starting | State::Running), "{state:?}");
+        let stopping = matches!(state, State::Stopping | State::StoppingStalled);
+        assert_eq!(can_force_stop(&windows), stopping, "{state:?}");
         assert_eq!(can_open_screen(&windows, true), state == State::Running, "{state:?}");
         assert!(!can_open_screen(&windows, false));
         // A Linux guest's screen is Guesthouse's viewer's alone, which needs no address.
@@ -273,7 +284,15 @@ fn the_buttons_and_the_palette_agree_on_what_can_be_done() {
         // desktop. It's the user's own system, so its screen is offered.
         let drive = guesthouse_control::DriveSource { drive: 1, partitions: vec![1, 2] };
         let own = Machine { desktop: None, drive: Some(drive), ..machine("a", System::Linux, state) };
-        assert_eq!(can_open_screen(&own, false), state == State::Running, "{state:?}");
+        // Nothing but the person can shut it down, so its screen is there while it stops too.
+        assert_eq!(can_open_screen(&own, false), state == State::Running || stopping, "{state:?}");
+        // The palette says how it's shut down, and leaves asking its guest to the ones that can be.
+        for (machine, how) in [(own, "from inside it"), (linux, "asks its guest")] {
+            let list = offered(Here::Elsewhere, Some(&[machine]), false);
+            let stop = list.iter().find(|entry| entry.key.starts_with("stop:"));
+            let said = matches!(state, State::Starting | State::Running).then_some(how);
+            assert_eq!(stop.map(|entry| entry.hint.as_str()), said, "{state:?}");
+        }
     }
 }
 

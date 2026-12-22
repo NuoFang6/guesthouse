@@ -59,7 +59,7 @@ fn an_nvidia_card_reads_as_the_panel_does() {
     assert_eq!(lines[2], "  Whole card: Load 14%, video memory not available");
     assert_eq!(
         lines[3],
-        "  Games: Graphics and compute 12%, decode 0%, encode 0%. Video memory 0.7 GiB of its 4.0 GiB cap, \
-         1.8 GiB by the driver's count"
+        "  Games: Graphics and compute 12%, decode 0%, encode 0%. Video memory 0.7 GB of its 4.0 GB cap, \
+         1.8 GB by the driver's count"
     );
 }

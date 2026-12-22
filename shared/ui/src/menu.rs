@@ -10,6 +10,7 @@ use crate::icon_tiles;
 use crate::local::{Act, Local, MenuKind};
 use crate::model::{AppModel, MachineIcon, MachineVm, TabId, UiAction};
 use crate::theme::{Palette, ThemeFlavor};
+use crate::view::layers::has_sheet;
 use gpui::{
     Anchor, AnyElement, CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Rgba, Role, SharedString, StatefulInteractiveElement, Styled, anchored, deferred, div,
@@ -94,23 +95,26 @@ fn app_entries(model: &AppModel, is_dark: bool) -> Vec<Entry> {
         if is_dark { ("Light Theme", ThemeFlavor::Light) } else { ("Dark Theme", ThemeFlavor::Dark) };
     out.push(Entry::send(label, UiAction::SetTheme(other)));
 
+    // What opens a sheet or a page would open it under the sheet that is there, unseen.
+    let covered = has_sheet(model);
     // The rest of the menu where the host has one (Mac and Linux), and its two entries where not.
-    let settings = Entry::send("Settings…", UiAction::OpenSettings);
-    let report = Entry::send("Send Report…", UiAction::OpenReport);
+    let settings = Entry::send("Settings…", UiAction::OpenSettings).unless(covered);
+    let report = Entry::send("Send Report…", UiAction::OpenReport).unless(covered);
     if !model.areas.dialogs.menu {
         out.extend([settings.after_line(), report]);
         return out;
     }
-    out.push(Entry::send("Import Machine…", dialogs(DialogsAction::Import)).after_line());
+    let opens = |label, action| Entry::send(label, dialogs(action)).unless(covered);
+    out.push(opens("Import Machine…", DialogsAction::Import).after_line());
     out.push(settings);
-    out.push(Entry::send("Show Log", dialogs(DialogsAction::OpenLog)).after_line());
+    out.push(opens("Show Log", DialogsAction::OpenLog).after_line());
     out.push(report);
     out.push(Entry::send("Check for Updates", UiAction::LookForUpdate));
     if !model.areas.dialogs.hide_run_setup {
-        out.push(Entry::send("Run Setup Again", dialogs(DialogsAction::RunSetup)));
+        out.push(opens("Run Setup Again", DialogsAction::RunSetup));
     }
-    out.push(Entry::send("Keyboard Shortcuts", dialogs(DialogsAction::OpenShortcuts)).after_line());
-    out.push(Entry::send("About Guesthouse", dialogs(DialogsAction::OpenAbout)));
+    out.push(opens("Keyboard Shortcuts", DialogsAction::OpenShortcuts).after_line());
+    out.push(opens("About Guesthouse", DialogsAction::OpenAbout));
     out
 }
 
@@ -122,9 +126,11 @@ pub(crate) fn take_snapshot(m: &MachineVm) -> Option<(Vec<Act>, bool)> {
         let ask = Act::Send(UiAction::Storage(StorageAction::TakeSnapshot));
         return Some((vec![tab, ask], snapshots.can_take));
     }
-    // A host without the Storage area has the name's field there, so only the tab opens.
-    let own = m.storage.can_snapshot || !m.storage.snapshots.is_empty();
-    own.then(|| (vec![tab], m.storage.can_snapshot))
+    // A host without the Storage area has the name's field there, so only the tab opens: whether a
+    // name is typed yet (`can_snapshot`) says nothing here. A machine on a drive has no snapshots.
+    let st = &m.storage;
+    let can = st.can_rollback && !st.snapshot_busy;
+    (!m.is_drive && (can || !st.snapshots.is_empty())).then(|| (vec![tab], can))
 }
 
 fn machine_entries(m: &MachineVm) -> Vec<Entry> {
@@ -203,7 +209,8 @@ fn switch_entries(model: &AppModel) -> Vec<Entry> {
     let mut all = Entry::send("All Machines", UiAction::ShowAllMachines(true)).after_line();
     all.end = format!("{} running", model.running_count());
     out.push(all);
-    out.push(Entry::send("New Machine…", UiAction::OpenNewMachine));
+    // New Machine open already would start anew, and what was filled in would be gone.
+    out.push(Entry::send("New Machine…", UiAction::OpenNewMachine).unless(has_sheet(model)));
     out
 }
 
@@ -218,6 +225,11 @@ pub(crate) fn step(entries: &[Entry], at: Option<usize>, by: isize) -> Option<us
         }
     }
     None
+}
+
+/// Where entry `at` stands among the list's children, which the lines between entries are too.
+pub(crate) fn place(entries: &[Entry], at: usize) -> usize {
+    at + entries.iter().take(at + 1).skip(1).filter(|entry| entry.line).count()
 }
 
 fn width(kind: MenuKind) -> f32 {
@@ -253,6 +265,7 @@ pub(crate) fn scrim(cx: &PageCx) -> AnyElement {
 
 fn menu(kind: MenuKind, cx: &PageCx) -> AnyElement {
     let p = cx.p;
+    cx.menu_drawn.set(true);
     let mut list = div()
         .id("menu")
         .role(Role::Menu)
@@ -260,6 +273,7 @@ fn menu(kind: MenuKind, cx: &PageCx) -> AnyElement {
         .w(px(width(kind)))
         .max_h(px(cx.room.height - EDGE))
         .overflow_y_scroll()
+        .track_scroll(cx.menu_scroll)
         .p(px(6.0))
         .rounded(px(18.0))
         .bg(p.modal_bg)
@@ -336,7 +350,7 @@ fn ink(entry: &Entry, p: &Palette) -> Rgba {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{MachineStatus, PowerEntryVm};
+    use crate::model::{MachineStatus, PowerEntryVm, SnapshotVm};
 
     fn model() -> AppModel {
         let machine = |name: &str| MachineVm { name: name.into(), ..MachineVm::default() };
@@ -370,6 +384,20 @@ mod tests {
     }
 
     #[test]
+    fn under_a_sheet_the_app_menu_only_offers_what_can_be_seen_to_happen() {
+        let mut model = model();
+        let usable = |kind, model: &AppModel| -> Vec<String> {
+            entries(kind, model, false).into_iter().filter(|e| e.enabled).map(|e| e.label).collect()
+        };
+        assert_eq!(usable(MenuKind::App, &model), labels(MenuKind::App, &model));
+        model.palette.open = true;
+        assert_eq!(usable(MenuKind::App, &model), ["Hide Machine Bar", "Dark Theme"]);
+        model.areas.dialogs.menu = true;
+        assert_eq!(usable(MenuKind::App, &model), ["Hide Machine Bar", "Dark Theme", "Check for Updates"]);
+        assert_eq!(usable(MenuKind::Switch, &model), ["a", "b", "All Machines"]);
+    }
+
+    #[test]
     fn the_switcher_marks_the_machine_that_shows() {
         let mut model = model();
         model.selected_machine = Some("b".into());
@@ -390,6 +418,27 @@ mod tests {
             ways.map(|ask| PowerEntryVm { label: format!("{ask:?}"), ask, enabled: true }).to_vec();
         let lines: Vec<bool> = entries(MenuKind::Power, &model, false).iter().map(|e| e.line).collect();
         assert_eq!(lines, [false, false, true, false]);
+    }
+
+    #[test]
+    fn the_lines_between_entries_count_where_one_stands() {
+        let list = entries(MenuKind::Switch, &model(), false);
+        let places: Vec<usize> = (0..list.len()).map(|at| place(&list, at)).collect();
+        assert_eq!(places, [0, 1, 3, 4], "a line is over All Machines");
+    }
+
+    #[test]
+    fn a_host_without_the_storage_area_can_go_to_take_a_snapshot_while_the_machine_is_off() {
+        let mut m = MachineVm::default();
+        m.storage.can_rollback = true;
+        let can = |m: &MachineVm| take_snapshot(m).map(|(_, can)| can);
+        assert_eq!(can(&m), Some(true), "no name is typed yet, and none is taken");
+        m.storage.snapshot_busy = true;
+        assert_eq!(can(&m), None);
+        m.storage.snapshots.push(SnapshotVm::default());
+        assert_eq!(can(&m), Some(false));
+        m.is_drive = true;
+        assert_eq!(can(&m), None);
     }
 
     #[test]

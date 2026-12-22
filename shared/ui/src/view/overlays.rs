@@ -1,6 +1,7 @@
 //! What lies over the page: the open sheet, unsaved changes, and messages.
 
 use super::GuesthouseView;
+use super::layers::{Layer, top};
 use crate::areas::{self, PageCx};
 use crate::components::{BtnKind, DivWhenExt, large_btn, lifted};
 use crate::model::{MachineVm, TabId, UiAction};
@@ -138,8 +139,7 @@ impl GuesthouseView {
 
     /// The open sheet over the dimmed page. A click beside it closes it.
     pub(super) fn sheet(&self, corner: Pixels, cx: &PageCx) -> Option<Stateful<Div>> {
-        let model = &self.model;
-        let palette = model.dialog.is_none() && model.palette.open;
+        let palette = top(&self.model) == Layer::Palette;
         let sheet = self.open_sheet(cx)?;
         let place = if palette { div().items_start().pt(px(PALETTE_TOP)) } else { div().items_center() };
         Some(
@@ -159,23 +159,17 @@ impl GuesthouseView {
 
     fn open_sheet(&self, cx: &PageCx) -> Option<AnyElement> {
         let model = &self.model;
-        if let Some(dialog) = &model.dialog {
-            return Some(render_confirm(dialog, cx).into_any_element());
-        }
-        if model.palette.open {
-            return Some(render_palette(cx).into_any_element());
-        }
-        if model.new_machine.open {
-            return Some(render_new_machine(cx).into_any_element());
-        }
-        if model.report.open {
-            return Some(render_report(&model.report, cx).into_any_element());
-        }
-        if let Some(sheet) = areas::modal(model, cx) {
-            return Some(sheet.into_any_element());
-        }
-        let m = model.current_machine().filter(|_| self.log_open)?;
-        Some(render_log(m, cx).into_any_element())
+        Some(match top(model) {
+            Layer::Question => render_confirm(model.dialog.as_ref()?, cx).into_any_element(),
+            Layer::Palette => render_palette(cx).into_any_element(),
+            Layer::NewMachine => render_new_machine(cx).into_any_element(),
+            Layer::Report => render_report(&model.report, cx).into_any_element(),
+            Layer::AreaNewMachine | Layer::AreaDialogs => areas::modal(model, cx)?.into_any_element(),
+            Layer::Page => {
+                let m = model.current_machine().filter(|_| self.log_open)?;
+                render_log(m, cx).into_any_element()
+            }
+        })
     }
 }
 

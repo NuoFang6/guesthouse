@@ -1,7 +1,7 @@
 //! The shell: the window closed with and without the tray, a second start, buttons not ported yet.
 
 use super::{act, app_with, machines};
-use crate::app::Message;
+use crate::app::{App, Message};
 use crate::instance::Asked;
 use guesthouse_app_core::screen::app_request::AppRequest;
 use guesthouse_app_core::testing::Scratch;
@@ -79,6 +79,30 @@ fn a_report_asked_while_open_keeps_the_app() {
     let mut app = app_with(&scratch, machines(&scratch));
     app.update(Message::Asked(Asked { request: AppRequest::Report, token: None }));
     assert!(!crate::view_model::build(&app).should_close && !app.done && app.window.open);
+}
+
+#[test]
+fn a_report_asked_from_a_screen_opens_over_what_is_only_read_and_says_when_it_can_t() {
+    use guesthouse_ui::areas::dialogs::{DialogsAction, DialogsSheet};
+    let report = || Message::Asked(Asked { request: AppRequest::Report, token: None });
+    let opened =
+        |app: &App| matches!(crate::view_model::build(app).areas.dialogs.open, Some(DialogsSheet::Report(_)));
+    for over in [DialogsAction::OpenAbout, DialogsAction::OpenShortcuts] {
+        let scratch = Scratch::new();
+        let mut app = app_with(&scratch, machines(&scratch));
+        act(&mut app, UiAction::Dialogs(over));
+        app.update(report());
+        assert!(opened(&app) && app.toast.is_none());
+        // Asked for again, the one being written stays.
+        app.update(report());
+        assert!(opened(&app) && app.toast.is_none());
+    }
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    act(&mut app, UiAction::OpenNewMachine);
+    app.update(report());
+    assert!(!opened(&app) && app.areas.new_machine.is_open());
+    assert!(app.toast.as_ref().is_some_and(|toast| toast.text.contains("send the report")));
 }
 
 #[test]
