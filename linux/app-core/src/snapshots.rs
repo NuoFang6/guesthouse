@@ -28,8 +28,11 @@ pub struct Snapshot {
     pub automatic: bool,
 }
 
+/// The folder in a machine's own that has what goes with its snapshots.
+pub(crate) const SNAPSHOTS: &str = "snapshots";
+
 pub fn snapshots_folder(context: &Context, machine: &Machine) -> PathBuf {
-    machine.folder(context).join("snapshots")
+    machine.folder(context).join(SNAPSHOTS)
 }
 
 pub fn snapshot_file(context: &Context, machine: &Machine, tag: &str, suffix: &str) -> PathBuf {

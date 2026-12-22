@@ -2,13 +2,15 @@
 
 use crate::account;
 use crate::context::Context;
+use crate::disk_users::{self, But};
 use crate::duplicate::removal_problem;
 use crate::failure::{Failure, Result};
 use crate::gpu_maker::GpuMaker;
 use crate::gpu_support::{NO_GPU_PART, gpu_ready};
 use crate::host::{free_gib, host_ram_limit, plain_ram_limit};
 use crate::kept_logs;
-use crate::machine::{Kind, MAX_REFRESH_HZ, MIN_REFRESH_HZ, Machine, load_all, sorted_names};
+use crate::log::write_log;
+use crate::machine::{Kind, MAX_REFRESH_HZ, MIN_REFRESH_HZ, Machine, is_inside, load_all, sorted_names};
 use crate::network;
 use crate::recipe::RecipeKind;
 use crate::remote_access::{Access, access_problem, write_access};
@@ -400,9 +402,40 @@ pub fn folders_text(context: &Context, machine: &Machine) -> String {
     if machine.disk_folder.is_empty() { folder } else { format!("{folder} and {}", machine.disk_folder) }
 }
 
+/// The machine's extra disks that stay when it is deleted (`owned`) or only its entry goes, as far as they are
+/// there: those outside its folder. The user may have put them there, or another machine may have them.
+fn extra_disks_that_stay(context: &Context, machine: &Machine, owned: bool) -> Vec<String> {
+    let folder = machine.folder(context);
+    let paths = machine.extra_disks.iter().map(|disk| &disk.path);
+    paths.filter(|path| !(owned && is_inside(path, &folder)) && Path::new(path).exists()).cloned().collect()
+}
+
+/// Which files stay, for the question before a machine goes. Empty if none do.
+pub fn will_stay_text(context: &Context, machine: &Machine, owned: bool) -> String {
+    match &extra_disks_that_stay(context, machine, owned)[..] {
+        [] => String::new(),
+        [only] => format!("Its extra disk stays: {only}"),
+        more => format!("Its extra disks stay: {}", more.join(", ")),
+    }
+}
+
+/// Which files of a machine that has gone are still there. Nobody else would ever say, as nothing in the app
+/// names them any more.
+pub fn left_behind(context: &Context, machine: &Machine) -> Option<String> {
+    let found = extra_disks_that_stay(context, machine, false);
+    let (disks, them) = if found.len() == 1 { ("an extra disk", "it") } else { ("extra disks", "them") };
+    let name = &machine.name;
+    (!found.is_empty()).then(|| {
+        format!(
+            "{name} is gone, and {disks} of it stayed: {}. Delete {them} yourself if you don't need {them}.",
+            found.join(", ")
+        )
+    })
+}
+
 /// Deletes the machine's folder, with its disk, and the disk's own folder if it was made one on
 /// another drive. Any other disk outside the folder is never touched, and such a machine can only
-/// lose its entry.
+/// lose its entry. With any other file in the folder that may be a disk, nothing is deleted.
 pub fn delete(context: &Context, machine: &Machine) -> Result<()> {
     if let Some(problem) = removal_problem(context, machine) {
         return Err(problem);
@@ -418,8 +451,23 @@ pub fn delete(context: &Context, machine: &Machine) -> Result<()> {
     if linked || real_parent != fs::canonicalize(&context.paths.machines).ok() {
         return Err(Failure::new("This machine's folder is not where it should be, so it was left alone."));
     }
+    let others = disk_users::others_in_folder(context, machine);
+    if !others.is_empty() {
+        return Err(Failure(format!(
+            "Nothing was deleted, as the machine's folder has other files in it: {}. Move away what you want to \
+             keep, and delete the rest.",
+            others.iter().map(|disk| disk.display().to_string()).collect::<Vec<_>>().join(", ")
+        )));
+    }
+    disk_users::check_folder(context, &folder, But::Machine(machine))?;
+    disk_users::check_file(context, Path::new(&machine.disk), But::Machine(machine))?;
     remove_disk_folder(machine)?;
+    // A disk beside its own may be one the user put there or another machine has, whoever made the folder.
+    let stay = extra_disks_that_stay(context, machine, true);
     fs::remove_dir_all(folder)?;
+    for disk in stay {
+        let _ = write_log(context, &format!("{} was deleted, and its disk {disk} was kept", machine.id));
+    }
     kept_logs::forget(context, &machine.id);
     crate::usb::alias::forget(context, &machine.id);
     crate::app_windows::launcher::remove_all(context, machine);
@@ -437,10 +485,20 @@ pub fn remove_entry(context: &Context, machine: &Machine) -> Result<()> {
     if list_snapshots(context, machine).iter().any(|snapshot| !snapshot.automatic) {
         return Err(Failure::new("Delete its snapshots first. They are inside the disk, which stays."));
     }
+    let folder = machine.folder(context);
+    let snapshots = snapshots_folder(context, machine);
+    // An extra disk in the folder is one of those that stay, as the question said, and so is any other.
+    let extra_inside = machine.extra_disks.iter().any(|disk| is_inside(&disk.path, &folder));
+    let others = extra_inside || !disk_users::others_in_folder(context, machine).is_empty();
+    let whole = !machine.disk_folder.is_empty() && !others;
+    let goes = if whole { &folder } else { &snapshots };
+    disk_users::check_folder(context, goes, But::Machine(machine))?;
     // The ones Guesthouse took by itself are not the user's to delete, so they go with the entry.
     crate::auto_snapshot::delete_all(context, machine)?;
-    let _ = fs::remove_dir_all(snapshots_folder(context, machine));
-    let _ = fs::remove_dir_all(machine.folder(context).join(crate::machine::DRIVES_FOLDER));
+    if !others {
+        let _ = fs::remove_dir_all(snapshots);
+    }
+    crate::system_drive::forget_drives(context, machine);
     kept_logs::forget(context, &machine.id);
     crate::usb::alias::forget(context, &machine.id);
     let thumbnail = machine.thumbnail(context);
@@ -449,8 +507,7 @@ pub fn remove_entry(context: &Context, machine: &Machine) -> Result<()> {
             fs::remove_file(path)?;
         }
     }
-    let folder = machine.folder(context);
-    if !machine.disk_folder.is_empty() {
+    if whole {
         // Its disk was on another drive that's gone or was emptied. What's left here is all the
         // app's own, and useless without the disk.
         fs::remove_dir_all(folder)?;

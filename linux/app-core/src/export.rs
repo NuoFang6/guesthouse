@@ -9,7 +9,7 @@ use crate::actions::Task;
 use crate::carry::{MAGIC, Writer, safe_path};
 use crate::context::Context;
 use crate::disk_image::disk_info;
-use crate::duplicate::{NOT_COPIED, disk_is_free};
+use crate::duplicate::{NOT_COPIED, disk_is_free, no_part_of_it};
 use crate::failure::{Failure, Result};
 use crate::host::{GIB, free_gib};
 use crate::library::{DISK_FILE, FIRMWARE_FILE};
@@ -63,11 +63,20 @@ struct Carried {
 pub struct ExportPlan {
     files: Vec<Carried>,
     pub gib: f64,
+    /// How many extra disks the machine has, which don't go.
+    extra_disks: usize,
 }
 
 impl ExportPlan {
     pub fn cost_text(&self) -> String {
-        format!("The file will be {:.1} GiB.", self.gib)
+        let size = format!("The file will be {:.1} GiB.", self.gib);
+        match self.extra_disks {
+            0 => size,
+            1 => format!("{size} The machine's extra disk doesn't go in it. Copy that one by itself."),
+            count => {
+                format!("{size} The machine's {count} extra disks don't go in it. Copy those by themselves.")
+            }
+        }
     }
 }
 
@@ -142,6 +151,8 @@ fn files_of(context: &Context, machine: &Machine) -> Result<Vec<Carried>> {
     let mut skipped: Vec<&Path> =
         vec![Path::new(&machine.disk), Path::new(&machine.vars), Path::new(&machine.iso)];
     skipped.extend(machine.extra_disks.iter().map(|disk| Path::new(&disk.path)));
+    let others = no_part_of_it(context, machine);
+    skipped.extend(others.iter().map(PathBuf::as_path));
     let mut found = Vec::new();
     if !machine.vars.is_empty() {
         found.push(carried(FIRMWARE_FILE, Path::new(&machine.vars))?);
@@ -225,7 +236,7 @@ pub fn plan_export(context: &Context, machine: &Machine, to: &Path) -> Result<Ex
             folder.display()
         )));
     }
-    Ok(ExportPlan { files, gib })
+    Ok(ExportPlan { files, gib, extra_disks: machine.extra_disks.len() })
 }
 
 fn write_export(context: &Context, machine: &Machine, plan: &ExportPlan, to: &Path) -> Result<()> {

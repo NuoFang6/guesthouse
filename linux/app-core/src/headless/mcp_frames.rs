@@ -38,6 +38,8 @@ const HDR10: Colour = Colour { primaries: 9, transfer: 16, matrix: 0, full_range
 /// How long the first frame of a ring gets to come. A still screen sends one as soon as the ring is
 /// made, so this is only waited out when there is no picture at all.
 const FIRST_FRAME_WAIT: Duration = Duration::from_millis(1500);
+/// How long a producer that has stopped taking viewers is waited for.
+const CONNECT_WAIT: Duration = Duration::from_secs(2);
 
 pub(super) struct RawFrame {
     pub pixels: Vec<u8>,
@@ -159,7 +161,7 @@ impl Drop for FrameClient {
 
 impl FrameClient {
     pub fn connect(run_folder: &Path) -> Option<Self> {
-        let socket = FrameSocket::connect(&run_folder.join(SOCKET_NAME)).ok()?;
+        let socket = FrameSocket::connect_within(&run_folder.join(SOCKET_NAME), CONNECT_WAIT).ok()?;
         let hello = Hello {
             formats: vec![
                 Format { fourcc: XR24, modifier: LINEAR },
@@ -244,6 +246,11 @@ fn read_slot(held: &Held, frame: Frame) -> Result<RawFrame, String> {
         .ok()
         .and_then(|stride| stride.checked_mul(desc.height as usize))
         .ok_or_else(|| "frame buffer overflow".to_owned())?;
+    // The ring's size is only what the other side says it is, and this much memory is about to be asked for.
+    let shared = file.metadata().map_err(|e| format!("size of memfd: {e}"))?.len();
+    if !desc.fits(shared) {
+        return Err("frame descriptor exceeds the slot's memory".into());
+    }
     let mut pixels = vec![0u8; total];
     file.read_exact_at(&mut pixels, desc.offset).map_err(|e| format!("read memfd: {e}"))?;
     Ok(RawFrame {

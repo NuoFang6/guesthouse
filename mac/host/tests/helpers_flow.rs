@@ -7,8 +7,9 @@ mod support;
 
 use guesthouse_core::agent::{Agent, Config};
 use guesthouse_core::process::{self, Pid};
-use guesthouse_core::store;
+use guesthouse_core::{security, store};
 use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -145,6 +146,56 @@ fn a_machine_started_without_an_agent_leaves_no_share_server_behind() {
     }
     let left = process::terminate(&server);
     assert!(!left, "the share server outlived its machine");
+}
+
+/// The command lies in `Contents/Helpers` itself, beside the programs it starts.
+#[test]
+fn a_start_from_the_bundle_or_a_link_to_it_runs_the_bundle_s_programs() {
+    for linked in [false, true] {
+        let dir = support();
+        security::set_security(&dir.path().join("Machines"), "vm", true, false).unwrap();
+        let helpers = dir.path().canonicalize().unwrap().join("Guesthouse.app/Contents/Helpers");
+        fs::create_dir_all(&helpers).unwrap();
+        for (program, name) in [
+            (env!("CARGO_BIN_EXE_guesthouse-vm"), "guesthouse-vm"),
+            (env!("CARGO_BIN_EXE_fake_vmm"), "guesthouse-vmm"),
+            (env!("CARGO_BIN_EXE_fake_vmm"), "guesthouse-kosm-helper"),
+            (env!("CARGO_BIN_EXE_fake_pvg_host"), "guesthouse-pvg-host"),
+        ] {
+            fs::copy(program, helpers.join(name)).unwrap();
+        }
+        // The stand-in for the jail only notes which swtpm it is to run.
+        for name in ["swtpm", "guesthouse-vdec", guesthouse_core::launch::KOSM_DYLIB] {
+            fs::write(helpers.join(name), "#!/bin/sh\n").unwrap();
+            fs::set_permissions(helpers.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut cli = helpers.join("guesthouse-vm");
+        if linked {
+            let link = dir.path().join("bin/guesthouse-vm");
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(&cli, &link).unwrap();
+            // What lies beside the link is not the bundle's.
+            fs::write(link.with_file_name("guesthouse-pvg-host"), "").unwrap();
+            cli = link;
+        }
+        let output = Command::new(cli)
+            .args(["start", "vm", "--no-wait"])
+            .env("HOME", dir.path())
+            .env("GUESTHOUSE_SUPPORT_DIR", dir.path())
+            .env("GUESTHOUSE_REQUIRE_SUPPORT_DIR", dir.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "linked {linked}: {}", String::from_utf8_lossy(&output.stderr));
+        let jail = fs::read_to_string(run(&dir).join("fake-swtpm-jail.args")).unwrap();
+        let jail: Vec<&str> = jail.lines().collect();
+        let swtpm = helpers.join("swtpm");
+        assert!(jail.windows(2).any(|pair| pair == ["--bin", swtpm.to_str().unwrap()]), "{jail:?}");
+        for file in ["machine.pid", "host.pid", "swtpm.pid"] {
+            if let Some(pid) = process::read_file(&run(&dir).join(file)) {
+                process::terminate(&pid);
+            }
+        }
+    }
 }
 
 #[test]
