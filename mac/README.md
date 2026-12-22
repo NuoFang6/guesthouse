@@ -119,7 +119,7 @@ install does not bring virtio-win's disk driver (viostor).
 
 ## Build
 
-You need Xcode 27, XcodeGen and Rust with the `aarch64-apple-darwin` target. The native VMM is in `mac/vmm`, the graphics process is in `mac/pvg-host`, and `docs/mac-host.md` says how to build the helpers. The nightly build carries them inside the app. An app you build yourself finds them through its Settings or an environment variable, or in `Contents/Helpers` if you put them there with `mac/nightly.sh --helpers`.
+You need Xcode 27, XcodeGen and Rust with the `aarch64-apple-darwin` target. The native VMM is in `shared/vmm`, the graphics process is in `mac/pvg-host`, and `docs/mac-host.md` says how to build the helpers. The nightly build carries them inside the app. An app you build yourself finds them through its Settings or an environment variable, or in `Contents/Helpers` if you put them there with `mac/nightly.sh --helpers`.
 
 ```sh
 ./build.sh
@@ -255,7 +255,7 @@ if desired.
 
 ## Where things are
 
-- `mac/vmm/` (`guesthouse-vmm`) is the native Apple Silicon Hypervisor.framework VMM.
+- `shared/vmm/` (`guesthouse-vmm`) is the native Apple Silicon Hypervisor.framework VMM.
 - `mac/kosm-bus-host/` (`guesthouse-kosm-helper`) runs the sandboxed networking, audio, and VirtIO-FS supervision helpers.
 - `mac/fsd/` (`guesthouse-fsd`) is the Seatbelt-sandboxed VirtIO-FS file service for Linux shared folders.
 - `mac/host/` is the Rust core: machines, the agent, installs, reports, the rules of the app's pages. The agent's Swift shell calls it through `mac/host/include/guesthouse_core.h`.
