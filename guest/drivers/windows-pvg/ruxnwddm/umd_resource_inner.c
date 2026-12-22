@@ -658,8 +658,9 @@ static void APIENTRY destroy_resource(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hre
 	// the compositor kept every window's shared allocations open after the
 	// window's program had ended, each holding its surface's memory, and
 	// after half an hour of use no new program could draw (runs rn63 to
-	// rn65).
-	if (r->kernel_resource && r->allocation && dev->kt->pfnDeallocateCb) {
+	// rn65). The kernel's own handle is no test for it: that stays 0 for a
+	// resource this process made, and a resized swap chain's buffers leaked.
+	if (r->allocation && dev->kt->pfnDeallocateCb) {
 		HRESULT hr;
 
 		umd_zero(&cb, sizeof(cb));
