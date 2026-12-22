@@ -219,3 +219,50 @@ fn a_signed_agent_puts_its_own_graphics_process_in_the_place_of_one_that_ended()
     ask(&agent, "force_off");
     wait_state(&agent, "off");
 }
+
+/// The app quits with Shut Down All while the guest restarts, or the machine for the user.
+#[test]
+fn a_machine_closed_during_a_restart_stays_off() {
+    for by_user in [false, true] {
+        let support = Support::new(serde_json::json!({}));
+        let agent = Agent::new(support.config());
+        ask(&agent, "start");
+        wait_state(&agent, "running");
+        // The next graphics process takes a moment, so there is a time between the two runs.
+        let graphics = support.0.path().join("graphics/guesthouse-pvg-host");
+        let real = support.0.path().join("graphics/real");
+        fs::rename(&graphics, &real).unwrap();
+        let slow = format!("sleep 1\nexec '{}' \"$@\"", real.display());
+        support.script("graphics/guesthouse-pvg-host", &slow);
+        if by_user {
+            ask(&agent, "restart");
+            assert_eq!(state_of(&agent).0, "stopping");
+        } else {
+            support.guest_restarts();
+            wait_state(&agent, "starting");
+        }
+        ask(&agent, "close");
+        wait_state(&agent, "off");
+        thread::sleep(Duration::from_millis(1500));
+        assert_eq!(state_of(&agent).0, "off", "by the user: {by_user}");
+        assert!(support.vmm().is_none());
+    }
+}
+
+/// Its VMM runs and does not answer yet, so nobody can say how far the guest is.
+#[test]
+fn a_machine_closed_before_its_vmm_answers_is_asked_and_not_cut_off() {
+    let support = Support::new(serde_json::json!({}));
+    let mut config = support.config();
+    let real = config.native_vmm.take().unwrap();
+    let slow = format!("sleep 2\nexec '{}' \"$@\"", real.display());
+    config.native_vmm = Some(support.script("vmm/slow-vmm", &slow));
+    let agent = Agent::new(config);
+    ask(&agent, "start");
+    wait_for("the VMM", || support.vmm().is_some());
+    assert_eq!(state_of(&agent).0, "starting");
+    ask(&agent, "close");
+    wait_state(&agent, "off");
+    let presses = fs::read_to_string(support.run().join("fake-vmm.presses")).unwrap_or_default();
+    assert_eq!(presses.lines().count(), 1, "it was not asked");
+}

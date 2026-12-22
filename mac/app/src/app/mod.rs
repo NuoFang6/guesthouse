@@ -543,10 +543,14 @@ impl App {
         let running: Vec<_> = self
             .machines
             .iter()
-            .filter(|m| m.is_running() && !m.is_installing())
-            .map(|m| (m.machine.id.clone(), m.machine.on_close))
+            // One that starts may be a guest that restarts, and one that stops may be restarting for
+            // the user. That one is going already, so it is no reason to ask.
+            .filter(|m| matches!(m.state.as_str(), "running" | "starting" | "stopping" | "stopping_stalled"))
+            .filter(|m| !m.is_installing())
+            .map(|m| (m.machine.id.clone(), m.machine.on_close, m.state.starts_with("stopping")))
             .collect();
-        let defaults = running.iter().filter(|(_, action)| *action == OnClose::Default).count();
+        let defaults =
+            running.iter().filter(|(_, action, stops)| *action == OnClose::Default && !stops).count();
         let mut shutdown = self.prefs.quit_behavior == QuitBehavior::ShutDownAll;
         if defaults > 0 && self.prefs.quit_behavior == QuitBehavior::Ask {
             let remember;
@@ -561,7 +565,7 @@ impl App {
                 self.prefs.save(&self.support_dir, self.shell.as_ref(), self.custom_support_dir);
             }
         }
-        for (machine, action) in running {
+        for (machine, action, _) in running {
             if action == OnClose::Keep || (action == OnClose::Default && !shutdown) {
                 continue;
             }
