@@ -40,7 +40,7 @@ fn switch(card: &CardVm<DevicesRow>, key: DevicesSwitch) -> Option<(bool, bool)>
 
 fn note(card: &CardVm<DevicesRow>, id: &str) -> Option<NoteVm<DevicesAction>> {
     card.rows.iter().find_map(|row| match row {
-        DevicesRow::Note(vm) if vm.id == id => Some(vm.clone()),
+        DevicesRow::Note(vm) | DevicesRow::PluginHeader { note: vm, .. } if vm.id == id => Some(vm.clone()),
         _ => None,
     })
 }
@@ -473,7 +473,15 @@ fn a_plugin_that_is_on_has_a_row_for_each_setting_which_sets_it() {
     act(&mut app, devices(DevicesAction::Answer(true)));
     run_jobs(&mut app);
     run_jobs(&mut app);
+    let collapsed = plugins_card(&app);
+    assert!(note(&collapsed, "plugin-watcher").is_some());
+    assert_eq!(switch(&collapsed, DevicesSwitch::PluginSetting(0)), None);
+    let toggle = || devices(DevicesAction::TogglePluginSettings("watcher".to_owned()));
+    act(&mut app, toggle());
     let card = plugins_card(&app);
+    act(&mut app, toggle());
+    assert_eq!(plugins_card(&app), collapsed);
+    act(&mut app, toggle());
     assert_eq!(switch(&card, DevicesSwitch::PluginSetting(0)), Some((true, true)));
     let chips = card.rows.iter().find_map(|row| match row {
         DevicesRow::Choice(vm) if vm.key == DevicesChoice::PluginSetting(1) => Some(vm.clone()),
@@ -965,6 +973,7 @@ mod approval;
 mod automatic_ram;
 mod driver_setup;
 mod microphone;
+mod plugin_disclosure;
 mod streams;
 mod usb_editor;
 mod usb_sharing;

@@ -52,6 +52,8 @@ pub struct PluginFacts {
 /// What the card keeps between messages.
 #[derive(Debug, Default)]
 pub struct PluginsState {
+    /// Disclosure is local UI state. The empty set starts every machine compact.
+    pub expanded: std::collections::BTreeSet<(String, String)>,
     pub facts: Option<PluginFacts>,
     reading: bool,
     asked_for: Option<String>,

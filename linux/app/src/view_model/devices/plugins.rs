@@ -200,7 +200,22 @@ pub fn card(machine: &Machine, state: &PluginsState, asked: Option<&Asked>) -> O
     let mut n: u16 = 0;
     // In the order of `setting_rows`, which finds a row again by its index.
     for fact in &facts.plugins {
-        rows.push(DevicesRow::Note(row(fact, free)));
+        let manifest = &fact.on.entry.manifest;
+        let id = manifest.id.clone();
+        let expandable = fact.on.enabled && fact.on.unfit.is_none() && !manifest.settings.is_empty();
+        let expanded = state.expanded.contains(&(machine.id.clone(), id.clone()));
+        let note = row(fact, free);
+        if expandable {
+            rows.push(DevicesRow::PluginHeader { note, id, expanded });
+            if !expanded {
+                // Row actions use indices into the full settings list, including
+                // collapsed groups. Keep subsequent plugins at their own indices.
+                n += manifest.settings.len() as u16;
+                continue;
+            }
+        } else {
+            rows.push(DevicesRow::Note(note));
+        }
         for setting in
             fact.on.entry.manifest.settings.iter().filter(|_| fact.on.enabled && fact.on.unfit.is_none())
         {

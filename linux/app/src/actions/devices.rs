@@ -285,6 +285,13 @@ pub fn act(app: &mut App, action: DevicesAction) {
             if app.areas.devices.plugins.changing => {}
         DevicesAction::AddPluginZip => plugins::choose_zip(app, &machine),
         DevicesAction::AddPlugin => plugins::choose_folder(app),
+        DevicesAction::TogglePluginSettings(plugin) => {
+            let expanded = &mut app.areas.devices.plugins.expanded;
+            let key = (machine.id.clone(), plugin);
+            if !expanded.remove(&key) {
+                expanded.insert(key);
+            }
+        }
         DevicesAction::PluginOn(plugin) => plugins::turn_on(app, &machine, &plugin),
         DevicesAction::PluginOff(plugin) => plugins::switch(app, &machine, &plugin, false, None),
         DevicesAction::PluginLicense(plugin) => plugins::show_license(app, &machine, Some(&plugin)),

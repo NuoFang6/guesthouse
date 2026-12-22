@@ -63,6 +63,12 @@ pub enum DevicesRow {
     /// A row of chips to choose one of, sent as `DevicesAction::Choose`.
     Choice(ChoiceVm<DevicesChoice>),
     Note(NoteVm<DevicesAction>),
+    /// Keeps status and actions visible when this plugin's settings are collapsed.
+    PluginHeader {
+        note: NoteVm<DevicesAction>,
+        id: String,
+        expanded: bool,
+    },
     /// A question asked in the card it is about, answered with `DevicesAction::Answer`.
     Question(QuestionVm),
     /// A single decision for the whole plugin. The permission buttons only show details.
@@ -294,6 +300,7 @@ pub enum DevicesAction {
     /// it is, or off.
     PluginOn(String),
     PluginOff(String),
+    TogglePluginSettings(String),
     /// Open the log of the plugin with this id's program on this machine.
     PluginLog(String),
     /// Review the terms without changing the pending installation or the plugin.

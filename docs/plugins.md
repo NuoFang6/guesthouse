@@ -20,6 +20,10 @@ Include a plain text `LICENSE`, `LICENSE.txt` or `COPYING` in the plugin folder.
 
 The [Linux CLI](headless.md#plugins) accepts a ZIP or a folder with `guesthouse-vm plugins install ZIP_OR_FOLDER`. Run `guesthouse-vm plugins enable MACHINE ID` to review its permissions. Repeat with `--yes --sha256 SHA256` using the digest it printed. Use `plugins list MACHINE`, `plugins disable MACHINE ID`, `plugins logs MACHINE ID` or `plugins remove ID` to inspect and manage it.
 
+### Showing settings
+
+Enabled plugins with settings start collapsed. Select the arrow to the left of a plugin to show or hide its options. Its name, status and main actions stay visible. Each machine keeps its own expanded rows while the app is open. Collapsing a row leaves the plugin running and preserves its settings.
+
 ## The manifest
 
 ```toml

@@ -220,6 +220,30 @@ fn trust_switch(cx: &PageCx, key: String, on: bool, enabled: bool, action: Devic
 fn devices_row(each: &DevicesRow, cx: &PageCx, explain: &Explain) -> Div {
     match each {
         DevicesRow::Switch(vm) => switch_row(cx, vm, explain, |key| act(DevicesAction::Toggle(key))),
+        DevicesRow::PluginHeader { note, id, expanded } => {
+            let toggle = div()
+                .id(SharedString::from(format!("plugin-settings-{id}")))
+                .w(px(28.0))
+                .h(px(28.0))
+                .flex_none()
+                .rounded(px(6.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(17.0))
+                .text_color(cx.p.subtext)
+                .cursor(gpui::CursorStyle::PointingHand)
+                .hover(|style| style.bg(cx.p.surface1).text_color(cx.p.text))
+                .on_click(cx.on(act(DevicesAction::TogglePluginSettings(id.clone()))))
+                .child(if *expanded { "▾" } else { "▸" });
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(toggle)
+                .child(div().flex_1().min_w(px(0.0)).child(note_row(cx, note, explain, act)))
+        }
         DevicesRow::Note(vm) => {
             let row = note_row(cx, vm, explain, act);
             if vm.buttons.iter().any(|b| matches!(b.action, DevicesAction::PluginOn(_)) && !b.enabled) {
