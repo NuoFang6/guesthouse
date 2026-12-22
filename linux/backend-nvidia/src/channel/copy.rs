@@ -503,6 +503,20 @@ mod tests {
     }
 
     #[test]
+    fn each_doorbell_sees_the_new_system_memory_put_and_batch() {
+        let (mut device, mut copier) = copier();
+        // The fake engine reads GP_PUT synchronously inside ring_doorbell.
+        device.rm.engine.running = true;
+        for width in [64, 128] {
+            let words = copier.bytes(AREA_ADDRESS + 0x3000, AREA_ADDRESS + 0x4000, width);
+            copier.start(&mut device, words);
+            assert!(copier.is_finished());
+            assert_eq!(device.rm.engine.copies.last().unwrap().width, width);
+        }
+        assert_eq!(device.rm.doorbells(), [copier.channel.token(); 2]);
+    }
+
+    #[test]
     fn a_stuck_copy_times_out() {
         let (mut device, mut copier) = copier();
         let words = copier.bytes(0x1000, 0x2000, 64);
