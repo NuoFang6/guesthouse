@@ -180,11 +180,13 @@ mod tests {
             .program(PROGRAM, &format!("#!/bin/sh\necho \"$@ ${SLOT_VARIABLE}\" > {}\n", marker.display()));
         context.paths.binaries = program.parent().unwrap().to_owned();
         start(&context, crate::slots::number(1), "win11").unwrap();
-        let end = std::time::Instant::now() + Duration::from_secs(5);
-        while !marker.exists() && std::time::Instant::now() < end {
+        // The shell makes the file before it writes to it.
+        let said = || fs::read_to_string(&marker).unwrap_or_default();
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        while !said().ends_with('\n') && std::time::Instant::now() < end {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(fs::read_to_string(marker).unwrap().trim(), "win11 1");
+        assert_eq!(said().trim(), "win11 1");
         reap();
     }
 }
