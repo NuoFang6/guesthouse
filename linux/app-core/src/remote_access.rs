@@ -116,7 +116,7 @@ impl Access {
 }
 
 fn access_file(context: &Context, machine: &Machine) -> PathBuf {
-    machine.folder(context).join(ACCESS_FILE)
+    machine.windows_folder(context).join(ACCESS_FILE)
 }
 
 /// What the machine's file says. A file that can't be read is taken as no choice at all, which leaves
@@ -146,6 +146,7 @@ pub fn choose(context: &Context, machine: &Machine, service: Service, on: bool) 
     if machine.kind != Kind::Windows {
         return Err(Failure(format!("{} {ONLY_WINDOWS}", service.key())));
     }
+    crate::system_drive::needs_image(machine, &format!("{} can't be changed", service.key()))?;
     if service == Service::Ssh
         && on
         && let Some(problem) = ssh_problem(context)

@@ -17,6 +17,7 @@ use crate::failure::{Failure, Result};
 use crate::machine::Machine;
 use crate::random::random_hex;
 use crate::snapshots::copy_tree;
+use crate::system_drive::needs_image;
 use crate::tasks::{State, status};
 use crate::vm_args::{AndroidBoot, Boot, MacosBoot, THROWAWAY_FDS, VmPlan, throwaway_disk};
 use crate::writable_copy::copy_writable;
@@ -129,6 +130,7 @@ pub fn set_throwaway(context: &Context, machine: &mut Machine, on: bool) -> Resu
     if machine.throwaway == on {
         return Ok(());
     }
+    needs_image(machine, "Throwaway can't be changed")?;
     let found = status(context, machine);
     if found.state != State::Off || found.busy {
         return Err(Failure::new(SHUT_DOWN_FIRST));

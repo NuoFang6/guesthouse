@@ -12,9 +12,11 @@ use std::fs;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
 mod drive;
+mod system_drive;
 
 pub use drive::Drive;
-use drive::NOT_A_DRIVE_NAME;
+use drive::drive_name_problem;
+pub use system_drive::{DRIVES_FOLDER, SystemDrive};
 
 /// The sizes offered, which the display driver has.
 pub const SCREENS: [&str; 3] = ["1920x1080", "2560x1440", "3840x2160"];
@@ -282,6 +284,10 @@ pub struct Machine {
     /// an older build can still read it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drives: Vec<Drive>,
+    /// The drive of this PC it starts from in place of `disk`. Left out of the file when none, and an
+    /// app from before this setting refuses a file with it, so it can't start the image by mistake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_drive: Option<SystemDrive>,
     /// Extra virtual disks (`qcow2`), sharing the controller's free ports with `drives`. Left out of
     /// the file when empty, so an older build can still read it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -421,6 +427,7 @@ impl Machine {
             gpu_maker: None,
             user: String::new(),
             drives: Vec::new(),
+            system_drive: None,
             extra_disks: Vec::new(),
             backing_files: Vec::new(),
             window_speed_off: false,
@@ -461,9 +468,9 @@ impl Machine {
         self.folder(context).join(THUMBNAIL_FILE)
     }
 
-    /// The token the guest's agent wants. Each machine has its own.
+    /// The token the guest's agent wants. Each machine has its own, and so has a drive's Windows.
     pub fn token_file(&self, context: &Context) -> PathBuf {
-        self.folder(context).join(TOKEN_FILE)
+        self.windows_folder(context).join(TOKEN_FILE)
     }
 
     /// The key the shared folder is served under, which is part of the address the guest is given.
@@ -701,6 +708,7 @@ impl Machine {
         }
         found.extend(self.network_problems());
         found.extend(self.drive_problems());
+        found.extend(self.system_drive_problems());
         if self.vram_gib > max_vram_gib {
             found.push(format!("The video memory cap must be a whole number up to {max_vram_gib} GiB."));
         }
@@ -722,8 +730,8 @@ impl Machine {
         }
         for (at, drive) in self.drives.iter().enumerate() {
             found.extend(drive.partition_problems());
-            if !drive.has_valid_id() {
-                found.push(String::from(NOT_A_DRIVE_NAME));
+            if let Some(problem) = drive_name_problem(&drive.id) {
+                found.push(problem);
             } else if self.drives[..at].iter().any(|before| before.id == drive.id) {
                 // Some of a drive and some more of it would be two disks with one GUID.
                 found.push(format!("{} is given twice.", drive.id));

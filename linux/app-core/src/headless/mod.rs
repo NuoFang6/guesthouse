@@ -7,6 +7,7 @@ mod args;
 mod change;
 mod copies;
 mod disks;
+mod drive;
 mod host_ram;
 mod idle;
 mod make;
@@ -160,7 +161,7 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
                              dns, sound, microphone, share, window-speed, dlss, start-unjailed, remote-desktop, ssh,
                              app-windows, remote-view, auto-snapshot, share-read-only, iso,
                              throwaway, vendor-id, allow-mcp, virtio-net, on-close, pause-on-sleep,
-                             idle-action, idle-minutes
+                             idle-action, idle-minutes, system-drive
                              ram takes a size in GiB or auto for installed Windows guests.
                              only-through is an interface's name, such as wg0, or off. dns is an
                              IPv4 address, or auto. iso is an ISO path, or none. vendor-id takes
@@ -169,7 +170,9 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
                              the machine when its window or the app closes: default, keep, pause or
                              shutdown. pause-on-sleep on pauses it while this PC sleeps, if the app
                              is open. idle-action is what happens to a Windows machine nobody has
-                             used for idle-minutes (5 to 1440): off, pause or shutdown
+                             used for idle-minutes (5 to 1440): off, pause or shutdown. system-drive
+                             has a Windows machine that is off start from a whole drive of this PC,
+                             by its name in /dev/disk/by-id or a path to it, or none for its image
   forward MACHINE add|remove tcp|udp HOST GUEST
                              a port on this PC that reaches a port in the guest
   disk MACHINE list|add GIB [--folder PATH]|attach PATH|grow PATH GIB|remove PATH [--delete]

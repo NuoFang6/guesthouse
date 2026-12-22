@@ -8,6 +8,10 @@
 //! The same script runs at each boot from a task the first such start leaves in the guest, so a
 //! boot that gets there before Windows loads the driver needs no restart.
 //!
+//! A Windows on a drive of this PC has this copy as well, from its first start here, and only a VM reads
+//! it. Its next boot may be the PC's own, though, so nothing is left for a boot: no task, and no change
+//! in Windows' queue.
+//!
 //! Nothing here stops the start: Windows keeps the driver it had, the start says why, and the next
 //! start tries again, as the note of the guest's version is only written once the guest has it.
 
@@ -18,6 +22,7 @@ use crate::agent::QUICK_SECONDS;
 use crate::failure::Result;
 use crate::guest_driver_store::{
     BEHIND, StoreAnswer, disc_path, due, make_disc, read_answer, record_clean_version, record_version,
+    recorded_version,
 };
 use crate::log::write_log;
 use crate::settings::driver_folder;
@@ -29,6 +34,7 @@ pub(super) const SCRIPT: &str = "nv-store.ps1";
 const STATUS: &str = "nv-store.status";
 const BOOT_STATUS: &str = "nv-store-boot.status";
 const BOOT_TASK: &str = "gpupv-nv-store";
+const NO_QUEUE: &str = " -NoQueue";
 const LAUNCHED: &str = "store launched";
 const LAUNCH_SECONDS: u64 = 30;
 /// The copy is about 1.5 GB from a virtual disc, so well under this.
@@ -40,6 +46,9 @@ const AGENT_WAIT: Duration = Duration::from_secs(10 * 60);
 const AGENT_POLL: Duration = Duration::from_secs(3);
 const AGENT_MARK: &str = "agent up";
 const KEPT_OLD: &str = "NVIDIA's driver in Windows stays at the version it had";
+/// The same for a Windows on a drive of this PC that never had the copy.
+pub(super) const NO_COPY_YET: &str =
+    "Programs in this Windows find no GPU, as NVIDIA's driver for the VM did not go in";
 
 /// The disc for this start, made the first time a version is due. `None` when nothing is due, or
 /// the disc could not be made, which is logged: the guest then keeps its copy, as before.
@@ -58,30 +67,42 @@ pub(super) fn driver_disc_for_start(task: &Task) -> Option<PathBuf> {
 }
 
 /// Starts the script in the guest on its own, so the agent answers while it copies, and the status
-/// file it writes has only this run's lines. The boot task goes in beside it, if it isn't there.
-fn launch_script(version: &str) -> String {
+/// file it writes has only this run's lines. The boot task goes in beside it, if it isn't there. A
+/// Windows on a drive of this PC is given none, and one an earlier version left there goes.
+fn launch_script(version: &str, on_drive: bool) -> String {
     let (script, status) = (in_program(SCRIPT), in_data(STATUS));
     let arguments = |status: &str, version: &str| {
         let version = if version.is_empty() { String::new() } else { format!(" -Version {version}") };
         format!("-NoProfile -ExecutionPolicy Bypass -File \"{script}\"{version} -Status {status}")
     };
-    let boot = arguments(&in_data(BOOT_STATUS), "");
+    let mut run = arguments(&status, version);
+    let boot_task = if on_drive {
+        run.push_str(NO_QUEUE);
+        format!("Unregister-ScheduledTask -TaskName '{BOOT_TASK}' -Confirm:$false -ea 0")
+    } else {
+        let boot = arguments(&in_data(BOOT_STATUS), "");
+        format!(
+            "if (-not (Get-ScheduledTask -TaskName '{BOOT_TASK}' -ea 0)) {{\n\
+             $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '{boot}'\n\
+             $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0\n\
+             Register-ScheduledTask -TaskName '{BOOT_TASK}' -Action $action -Trigger (New-ScheduledTaskTrigger -AtStartup) -User 'SYSTEM' -RunLevel Highest -Settings $settings -Force | Out-Null\n\
+             }}"
+        )
+    };
     format!(
         "Remove-Item -LiteralPath '{status}' -Force -ea 0\n\
-         if (-not (Get-ScheduledTask -TaskName '{BOOT_TASK}' -ea 0)) {{\n\
-         $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '{boot}'\n\
-         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0\n\
-         Register-ScheduledTask -TaskName '{BOOT_TASK}' -Action $action -Trigger (New-ScheduledTaskTrigger -AtStartup) -User 'SYSTEM' -RunLevel Highest -Settings $settings -Force | Out-Null\n\
-         }}\n\
-         Start-Process -FilePath 'powershell.exe' -ArgumentList '{}' -WindowStyle Hidden\n\
-         '{LAUNCHED}'",
-        arguments(&status, version)
+         {boot_task}\n\
+         Start-Process -FilePath 'powershell.exe' -ArgumentList '{run}' -WindowStyle Hidden\n\
+         '{LAUNCHED}'"
     )
 }
 
 /// One run of the script, to its answer. `None` if it never gave one in time.
 fn run_script(task: &Task, version: &str) -> Option<StoreAnswer> {
-    if !task.ask_guest(&launch_script(version), LAUNCH_SECONDS).contains(LAUNCHED) {
+    if !task
+        .ask_guest(&launch_script(version, task.machine.starts_from_drive()), LAUNCH_SECONDS)
+        .contains(LAUNCHED)
+    {
         return None;
     }
     let read = format!("Get-Content -LiteralPath '{}' -ea 0", in_data(STATUS));
@@ -103,6 +124,13 @@ fn run_script(task: &Task, version: &str) -> Option<StoreAnswer> {
     None
 }
 
+/// Whether Windows is to start again for what the guest said. The first copy in a Windows on a drive had
+/// nothing in its place that could be in use, but Windows started its screen without a driver to find.
+fn restart_owed(task: &Task, answer: &StoreAnswer) -> bool {
+    let first_copy = task.machine.starts_from_drive() && matches!(answer, StoreAnswer::Replaced { .. });
+    first_copy || answer.restart()
+}
+
 /// Whether the agent answered again, after a restart, in time.
 fn wait_for_agent(task: &Task) -> bool {
     let end = task.now() + AGENT_WAIT;
@@ -118,7 +146,10 @@ fn wait_for_agent(task: &Task) -> bool {
 /// What the start says when the guest kept its copy, which the log has more of.
 fn kept(task: &mut Task, why: &str) -> Result<()> {
     write_log(task.context, &format!("driver store: {why}"))?;
-    let note = format!("{KEPT_OLD}: {why}. The next start tries again.");
+    let never_had =
+        task.machine.starts_from_drive() && recorded_version(task.context, &task.machine).is_none();
+    let stays = if never_had { NO_COPY_YET } else { KEPT_OLD };
+    let note = format!("{stays}: {why}. The next start tries again.");
     task.error = if task.error.is_empty() { note } else { format!("{} {note}", task.error) };
     Ok(())
 }
@@ -157,7 +188,7 @@ pub(super) fn refresh_driver_store(task: &mut Task) -> Result<()> {
     // Nothing was copied: the disk the run started from has the version already.
     let had_it =
         matches!(&answer, Some(StoreAnswer::Current { version: had, restart: false }) if *had == version);
-    if answer.as_ref().is_some_and(StoreAnswer::restart) {
+    if answer.as_ref().is_some_and(|answer| restart_owed(task, answer)) {
         write_log(task.context, &format!("driver store: before the restart the guest said {answer:?}"))?;
         task.step(&format!("Restarting Windows once for NVIDIA's driver {}", retail_version(&version)));
         if !restart_windows(task) {

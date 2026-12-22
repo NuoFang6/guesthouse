@@ -3,9 +3,10 @@
 # by the helper in the user's session. It lasts until the guest shuts down.
 . 'C:\Program Files\Guesthouse\session.ps1'
 # Windows refuses files over 50 MB here, to stop a web server filling the disk. This is the largest
-# it allows, 4 GiB less a byte, and it needs a restart of the service.
+# it allows, 4 GiB less a byte, and it needs a restart of the service. A Windows that also starts the PC
+# itself, which the host says with $alsoStartsPc, keeps the limit it has.
 $parameters = 'HKLM:\SYSTEM\CurrentControlSet\Services\WebClient\Parameters'
-if ((Get-ItemProperty $parameters).FileSizeLimitInBytes -ne -1) {
+if (-not $alsoStartsPc -and (Get-ItemProperty $parameters).FileSizeLimitInBytes -ne -1) {
     Set-ItemProperty $parameters FileSizeLimitInBytes -1 -Type DWord
     Stop-Service WebClient -Force -ea 0
 }

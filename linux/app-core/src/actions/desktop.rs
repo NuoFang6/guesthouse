@@ -178,6 +178,7 @@ pub fn apply_share(task: &mut Task) -> Result<()> {
         let key = crate::agent::share_key(task.context, &task.machine)?;
         let address = crate::agent::share_address(&key);
         let script = guest_script(task.context, "share-start.ps1")?.replace(ADDRESS_MARK, &address);
+        let script = super::on_drive::told(&task.machine, script);
         if !task.ask_guest(&script, SHARE_SCRIPT_SECONDS).replace("not mapped", "").contains("mapped") {
             task.error = "The shared folder did not reach the guest.".to_owned();
         }

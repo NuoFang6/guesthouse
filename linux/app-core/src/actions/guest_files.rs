@@ -69,13 +69,15 @@ const SOFTWARE_32: (&str, &str) = (r"SOFTWARE\", r"SOFTWARE\WOW6432Node\");
 const NO_SCRIPT: &str = "Windows lacks some of the driver's files, so a program that looks for them may crash. \
                          This install has no script to place them.";
 
-fn send_list(task: &Task, list: &str) {
+/// Puts the list in Guesthouse's folder in the guest, and says where it is.
+pub(super) fn send_list(task: &Task, list: &str) -> String {
     let data = base64_encode(list.as_bytes());
     let path = in_data(LIST_NAME);
     task.ask_guest(
         &format!("[IO.File]::WriteAllBytes('{path}', [Convert]::FromBase64String('{data}'))"),
         CHECK_SECONDS,
     );
+    path
 }
 
 /// The guest counts for itself, as only it knows what is in its folders. The placing script says

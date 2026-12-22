@@ -17,6 +17,7 @@ mod printers;
 mod quiet;
 mod settings;
 mod shell;
+mod start_drive;
 mod storage;
 mod updates;
 

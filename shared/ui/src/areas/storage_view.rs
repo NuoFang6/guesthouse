@@ -1,10 +1,12 @@
 //! The Storage area, drawn: the sections it puts on a machine's page. The disk, the disc and the
 //! copies are here; the snapshots are `storage_view/snapshots.rs`, the extra disks and this PC's
-//! drives `storage_view/drives.rs`, and the questions all of them ask `storage_view/ask.rs`.
+//! drives `storage_view/drives.rs`, the drive a machine starts from `storage_view/start_drive.rs`, and the
+//! questions all of them ask `storage_view/ask.rs`.
 
 mod ask;
 mod drives;
 mod snapshots;
+mod start_drive;
 
 pub(crate) use ask::asked;
 
@@ -20,7 +22,15 @@ use gpui::{AnyElement, Div, IntoElement, ParentElement, SharedString, Styled, di
 pub(crate) fn sections(tab: TabId, area: &StorageArea, cx: &PageCx, out: &mut Cards) {
     let asking = area.asking.as_ref();
     let explain = Explain { open: area.explained.as_deref(), action: &explain_action };
-    out.put(tab, CardId::Disk, || area.disk.as_ref().map(|disk| disk_section(disk, asking, cx)));
+    out.put(tab, CardId::Disk, || {
+        area.disk.as_ref().map(|disk| {
+            let section = disk_section(disk, asking, cx);
+            match &area.starts_from {
+                Some(from) => start_drive::rows(section, from, asking, cx),
+                None => section,
+            }
+        })
+    });
     out.put(tab, CardId::Snapshots, || {
         area.snapshots.as_ref().map(|snaps| snapshots::section(snaps, asking, &explain, cx))
     });

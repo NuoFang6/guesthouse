@@ -142,6 +142,7 @@ fn settings_that_name_this_pc_are_never_taken_from_an_export() {
         vars: "/home/someone/vars.fd".into(),
         share: "/".into(),
         drives: vec![crate::machine::Drive::new("nvme-Your_System_Disk")],
+        system_drive: crate::host_drives::system_drive::tests::chosen(),
         forwards: vec![Forward::new(Protocol::Tcp, 22, 22)],
         network_mode: Mode::Bridged,
         mac: "52:54:00:00:00:01".into(),
@@ -164,6 +165,7 @@ fn settings_that_name_this_pc_are_never_taken_from_an_export() {
     assert!(
         made.share.is_empty()
             && made.drives.is_empty()
+            && !made.starts_from_drive()
             && made.forwards.is_empty()
             && made.disk_folder.is_empty()
     );
@@ -177,6 +179,30 @@ fn settings_that_name_this_pc_are_never_taken_from_an_export() {
     );
     assert_ne!(made.mac, "52:54:00:00:00:01");
     assert_eq!(imported_notes(&context, &file).len(), 3, "the bridge, the opt-ins and what names that PC");
+}
+
+/// A machine of another PC that starts from a drive there, whose name may be a drive's here too.
+#[test]
+fn an_import_never_takes_the_drive_another_pc_starts_from() {
+    let scratch = Scratch::new();
+    let context = crate::host_drives::system_drive::tests::pc_with_windows(&scratch);
+    let settings =
+        Machine { system_drive: crate::host_drives::system_drive::tests::chosen(), ..plain_settings() };
+    let file = crafted(
+        &scratch,
+        &settings,
+        &[
+            ("vars.fd", b"vars".to_vec()),
+            ("system-drive/11/guest.token", b"0123456789abcdef0123456789abcdef".to_vec()),
+            (DISK_FILE, qcow2(&scratch, "d", &[])),
+        ],
+    );
+    let made = imported(&context, &file, None).unwrap().machine;
+    assert_eq!(made.system_drive, None);
+    assert!(!made.folder(&context).join("system-drive").exists(), "nor what was kept for its Windows");
+    assert!(made.disk.starts_with(&context.paths.machines.display().to_string()), "its image is its own");
+    let notes = imported_notes(&context, &file);
+    assert!(notes.iter().any(|note| note.contains("host drives")), "{notes:?}");
 }
 
 #[test]

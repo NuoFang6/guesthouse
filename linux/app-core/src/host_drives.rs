@@ -19,8 +19,12 @@ use std::process::Command;
 mod busy;
 mod claims;
 pub mod partitions;
+mod saved_session;
+pub mod system_drive;
+mod system_open;
 
 pub use claims::{OtherMachines, drive_note, drive_problems, why_not_offered, why_partition_not_offered};
+pub use system_open::look as look_at_system_drive;
 
 /// Where QEMU finds the first drive open. The memory is at 12 and 13, the network at 10 and 11 and the
 /// unix sockets a jail's launcher opens from 20, so a drive's numbers are clear of all three.
@@ -400,6 +404,10 @@ pub fn add_drive(context: &Context, machine: &mut Machine, drive: Drive) -> Resu
     {
         return Err(Failure::new(format!("{} is already attached to {}.", drive.title(), other.name)));
     }
+    if let Some(other) = system_drive::started_by(context, &drive.id, &others) {
+        let who = if other.id == machine.id { "This machine" } else { &other.name };
+        return Err(Failure(format!("{who} starts from the drive {}, so it can't be given.", drive.id)));
+    }
     let before = machine.drives.clone();
     // A drive is one disk in the guest, whatever of it is given, as two disks made from it would have the
     // same GUID: more partitions of it join those it has.
@@ -457,6 +465,18 @@ impl OpenDrives {
         Ok(Self(opened))
     }
 
+    /// The drives of a machine that starts from `system`, which comes first, as its line has them.
+    pub fn with_system(
+        context: &Context,
+        machine: &Machine,
+        system: &system_drive::StartDrive,
+        beside: &[Drive],
+    ) -> Result<Self> {
+        let mut opened = vec![system_open::open(context, machine, system)?];
+        opened.extend(Self::open(context, beside)?.0);
+        Ok(Self(opened))
+    }
+
     /// Leaves each open in what this command starts, at the numbers [`FIRST_DRIVE_FD`] and on. The
     /// app's own copies close on exec as before.
     pub fn hand_to(&self, command: &mut Command) {
@@ -468,10 +488,14 @@ impl OpenDrives {
     }
 }
 
+fn open_drive(context: &Context, drive: &Drive) -> Result<OwnedFd> {
+    open_drive_to(context, drive, true)
+}
+
 /// Exclusive, so the kernel refuses it while the host has it mounted or another machine has it, and
 /// refuses a mount while this has it. Direct, as QEMU only finds the descriptor in its set for a
 /// block node that is direct too.
-fn open_drive(context: &Context, drive: &Drive) -> Result<OwnedFd> {
+fn open_drive_to(context: &Context, drive: &Drive, write: bool) -> Result<OwnedFd> {
     // A name is only a link, and a hand-edited machine file could point it at any file. This looks
     // first, as opening some files (a pipe) would wait, and again on what was opened.
     if !drive.partitions.is_empty() {
@@ -486,7 +510,7 @@ fn open_drive(context: &Context, drive: &Drive) -> Result<OwnedFd> {
     }
     let opened = OpenOptions::new()
         .read(true)
-        .write(true)
+        .write(write)
         .custom_flags((OFlags::EXCL | OFlags::DIRECT).bits() as i32)
         .open(node(context, drive));
     let file = opened.map_err(|error| match Errno::from_io_error(&error) {
@@ -503,7 +527,7 @@ fn open_drive(context: &Context, drive: &Drive) -> Result<OwnedFd> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::testing::{Scratch, scratch_context};
     use std::io::Read;
@@ -520,11 +544,23 @@ mod tests {
         scratch.write(&format!("block/{name}/device/model"), format!("{model}  \n"));
     }
 
-    fn fake_partition(scratch: &Scratch, disk: &str, name: &str, dev: &str, sectors: u64) {
-        scratch.write(&format!("block/{disk}/{name}/partition"), "1\n");
-        scratch.write(&format!("block/{name}/partition"), "1\n");
-        scratch.write(&format!("block/{disk}/{name}/dev"), format!("{dev}\n"));
-        scratch.write(&format!("block/{disk}/{name}/size"), format!("{sectors}\n"));
+    /// Partitions for a drive [`fake_disk`] made, each by its device number and its sectors. They are
+    /// numbered from 1 and named as the kernel names them, with a `p` after a drive that ends in a digit.
+    pub(crate) fn fake_partitions(scratch: &Scratch, disk: &str, partitions: &[(&str, u64)]) {
+        let between = if disk.ends_with(|last: char| last.is_ascii_digit()) { "p" } else { "" };
+        for (number, (device, sectors)) in (1..).zip(partitions) {
+            let name = format!("{disk}{between}{number}");
+            let facts = [
+                ("partition", number.to_string()),
+                ("dev", device.to_string()),
+                ("size", sectors.to_string()),
+            ];
+            for (fact, value) in facts {
+                scratch.write(&format!("block/{disk}/{name}/{fact}"), format!("{value}\n"));
+            }
+            // What says of a name alone that it's a partition, as its own folder does in /sys/class/block.
+            scratch.write(&format!("block/{name}/partition"), format!("{number}\n"));
+        }
     }
 
     /// A name for a drive, as a link to a file that stands in for its node in `/dev`.
@@ -540,8 +576,7 @@ mod tests {
     /// A PC with one disk and two partitions, each with a name under by-id.
     pub(crate) fn pc_with_a_disk(scratch: &Scratch) -> Context {
         fake_disk(scratch, "sda", "8:0", SDA_SECTORS, "Samsung SSD 860");
-        fake_partition(scratch, "sda", "sda1", "8:1", 1_000);
-        fake_partition(scratch, "sda", "sda2", "8:2", 1_999_000);
+        fake_partitions(scratch, "sda", &[("8:1", 1_000), ("8:2", 1_999_000)]);
         name_it(scratch, "ata-Samsung_SSD_860_S3Z", "sda");
         name_it(scratch, "ata-Samsung_SSD_860_S3Z-part1", "sda1");
         name_it(scratch, "ata-Samsung_SSD_860_S3Z-part2", "sda2");

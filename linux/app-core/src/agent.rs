@@ -9,6 +9,7 @@ use crate::helper_key::HelperKey;
 use crate::log::write_log;
 use crate::machine::Machine;
 use crate::random::random_hex;
+use crate::system_drive::needs_image;
 use crate::text::{base64_decode, base64_encode};
 use guesthouse_daemon::slot::Slot;
 use std::fs;
@@ -187,6 +188,16 @@ const STARTED: &str = "started";
 const NOBODY: &str = "nobody is logged in";
 const TOOLS_BEHIND: &str = "not available: update Guesthouse Tools";
 
+/// The files' and the app windows' helpers listen on a port of their own, which the start script opens in
+/// Windows' firewall. The firewall of a Windows on a drive of this PC is left alone, so it has neither.
+fn without_a_firewall_rule(machine: &Machine, name: &str) -> Result<()> {
+    match name {
+        FILES_HELPER => needs_image(machine, "Files can't be dropped on its screen"),
+        crate::app_windows::start::HELPER => needs_image(machine, "Its app windows can't be shown"),
+        _ => Ok(()),
+    }
+}
+
 /// Launches `name` inside the active guest user session, serializing on its key lock.
 pub(crate) fn start_helper(
     context: &Context,
@@ -195,6 +206,7 @@ pub(crate) fn start_helper(
     name: &str,
     seconds: u64,
 ) -> Result<HelperStart> {
+    without_a_firewall_rule(machine, name)?;
     let start = guest_script(context, HELPER_START_SCRIPT)?;
     let script = format!("{}\n{start}", helper_stop(context, name, seconds)?);
     let store = HelperKey::of(context, slot, name);

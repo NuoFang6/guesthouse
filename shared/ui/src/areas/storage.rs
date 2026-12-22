@@ -15,6 +15,9 @@ use crate::model::{AppModel, UiAction};
 pub struct StorageArea {
     /// Overview: the Disk row, its size and Grow (GTK: `settings/disk.rs`).
     pub disk: Option<DiskVm>,
+    /// Under the disk: whether the machine starts from its disk image or a drive of this PC, where a
+    /// host can start it from one.
+    pub starts_from: Option<StartsFromVm>,
     /// Overview: Duplicate, Throwaway, the clean state, Export (GTK: `settings/copies.rs`).
     pub copies: Option<CopiesVm>,
     /// Storage: the Disc group, the ISO or a Mac's installer (GTK: `settings/disk.rs`).
@@ -43,6 +46,31 @@ pub struct DiskVm {
     pub can_grow: bool,
     /// Why Grow is greyed, when it is.
     pub why_not: Option<String>,
+}
+
+/// What the machine starts from: its disk image, or a whole drive of this PC in its place.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StartsFromVm {
+    /// "Its disk image", or the drive, and why it can't be used now.
+    pub subtitle: String,
+    pub on_drive: bool,
+    pub can_change: bool,
+    /// Why it can't change now, when it can't.
+    pub why_not: Option<String>,
+    /// The drive this user can't open, by its id.
+    pub needs_access: Option<String>,
+}
+
+/// A drive of this PC, as Choose Drive offers it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StartDriveVm {
+    pub id: String,
+    pub title: String,
+    /// Its id, and why the machine can't start from it.
+    pub subtitle: String,
+    pub can_pick: bool,
+    /// Only this user's access to it is missing.
+    pub needs_access: bool,
 }
 
 /// The ISO in the machine's drive, or a Mac's installer.
@@ -231,6 +259,16 @@ pub enum StorageAsk {
         body: String,
         command: String,
     },
+    /// The drives of this PC to start the machine from; `None` while they are read.
+    StartDrive {
+        offered: Option<Vec<StartDriveVm>>,
+    },
+    /// What the user has to do before a start from the drive, with a command or a token to copy.
+    StartDriveStep {
+        title: String,
+        body: String,
+        copy: String,
+    },
     /// A snapshot named `name` (typed).
     TakeSnapshot {
         name: String,
@@ -297,6 +335,13 @@ pub enum StorageAction {
         partition: String,
     },
     GiveAccess(String),
+    /// Reads this PC's drives and offers them to start the machine from.
+    ChooseStartDrive,
+    PickStartDrive(String),
+    /// Shows the step that needs root for a drive to start from.
+    GiveStartDriveAccess(String),
+    /// Back from a drive to the machine's disk image.
+    UseDiskImage,
     /// Opens the question for a snapshot's name.
     TakeSnapshot,
     AskGoBack(String),

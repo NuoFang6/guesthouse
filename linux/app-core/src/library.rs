@@ -440,6 +440,7 @@ pub fn remove_entry(context: &Context, machine: &Machine) -> Result<()> {
     // The ones Guesthouse took by itself are not the user's to delete, so they go with the entry.
     crate::auto_snapshot::delete_all(context, machine)?;
     let _ = fs::remove_dir_all(snapshots_folder(context, machine));
+    let _ = fs::remove_dir_all(machine.folder(context).join(crate::machine::DRIVES_FOLDER));
     kept_logs::forget(context, &machine.id);
     crate::usb::alias::forget(context, &machine.id);
     let thumbnail = machine.thumbnail(context);

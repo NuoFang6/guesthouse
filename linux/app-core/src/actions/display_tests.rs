@@ -269,6 +269,37 @@ fn a_driver_that_sends_no_picture_is_taken_out_so_the_vm_stays_usable() {
     assert!(!state.running.unwrap().on_driver);
 }
 
+/// A Windows on a drive of this PC has the driver its own setup gave it, or none.
+#[test]
+fn a_drives_windows_is_shown_as_it_is_and_its_driver_never_put_in_changed_or_taken_out() {
+    for (device, frames, driver, says) in [
+        ("missing", true, Driver::Absent, "no Guesthouse display driver"),
+        ("broken", true, Driver::Absent, "does not work"),
+        ("working", true, Driver::Installed, ""),
+        ("working", false, Driver::Installed, "It is left there"),
+    ] {
+        let (mut rig, guest) = Rig::new().with(|context| Guest::new(context, device, INSTALLED, frames));
+        fake_package(&rig.scratch, "build 2");
+        rig.machine.system_drive = crate::host_drives::system_drive::tests::chosen();
+        fs::create_dir_all(rig.machine.windows_folder(&rig.context)).unwrap();
+        crate::agent::make_token(&rig.context, &rig.machine).unwrap();
+        let before = rig.machine.folder(&rig.context).join("display.json");
+        // 180 Hz, which the driver's own settings don't have.
+        rig.machine.refresh_hz = 180;
+        let state = rig.run(boot_display);
+        let said = format!("{} {}", state.reason, state.note);
+        assert_eq!(state.driver, driver, "{device}: {said}");
+        assert!(said.contains(says), "{device}: {said}");
+        for script in ["sign-and-install", "take it out", "DriverControl", "install-take-over"] {
+            assert_eq!(guest.asked_for(script), 0, "{device}: {script}");
+        }
+        assert!(!before.exists(), "what is known of the image's Windows is kept apart");
+        // Asked for from the app's page as well, which only looks again.
+        rig.run(apply_settings);
+        assert_eq!(guest.asked_for("DriverControl") + guest.asked_for("sign-and-install"), 0, "{device}");
+    }
+}
+
 #[test]
 fn a_driver_that_was_in_and_doesnt_come_up_is_said_too() {
     let (rig, guest) = Rig::new().with(|context| Guest::new(context, "working", INSTALLED, true));

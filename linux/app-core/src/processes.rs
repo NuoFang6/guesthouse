@@ -171,13 +171,15 @@ pub(crate) fn opens_disk(word: &[u8], machine: &Machine) -> bool {
     let found = word.windows(wanted.len()).position(|part| part == wanted);
     found.is_some_and(|at| word.get(at + wanted.len()) != Some(&b','))
         || crate::vm_args::names_disk_file(word, &machine.disk)
-        || runs_throwaway_of(word, machine)
+        || is_noted_for(word, machine)
 }
 
-/// Whether this word is the note on a throwaway run's overlay, which names the machine's disk last.
-fn runs_throwaway_of(word: &[u8], machine: &Machine) -> bool {
-    let wanted = format!(",opaque={}{}", crate::vm_args::THROWAWAY_MARK, qemu_value(&machine.disk));
-    word.ends_with(wanted.as_bytes())
+/// Whether this word is the note on a throwaway run's overlay, or on the drive of this PC the machine
+/// starts from, which names the machine's own disk last.
+fn is_noted_for(word: &[u8], machine: &Machine) -> bool {
+    [crate::vm_args::THROWAWAY_MARK, crate::vm_args::SYSTEM_DRIVE_MARK]
+        .iter()
+        .any(|mark| word.ends_with(format!(",opaque={mark}{}", qemu_value(&machine.disk)).as_bytes()))
 }
 
 /// Whether another VM on this PC has a slot's memory. See [`crate::held_memory`]. A daemon of ours

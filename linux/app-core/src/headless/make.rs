@@ -424,6 +424,7 @@ pub(super) fn new_machine(
 }
 
 pub(super) fn install(context: &Context, machine: &Machine, wait: bool, out: &mut dyn Write) -> Result<()> {
+    crate::system_drive::needs_image(machine, "Windows can't be installed again")?;
     let name = &machine.name;
     if !machine.installing {
         return Err(Failure(format!("{name} has no install to run.")));

@@ -73,6 +73,7 @@ impl ExportPlan {
 
 /// Says why this machine can't be exported now.
 fn refusal(context: &Context, machine: &Machine) -> Result<()> {
+    crate::system_drive::needs_image(machine, "It can't be exported")?;
     if status(context, machine).state != State::Off {
         return Err(Failure::new(SHUT_DOWN_FIRST));
     }
@@ -183,6 +184,7 @@ fn settings_to_carry(context: &Context, machine: &Machine) -> Machine {
         iso: String::new(),
         share: String::new(),
         drives: Vec::new(),
+        system_drive: None,
         extra_disks: Vec::new(),
         backing_files: Vec::new(),
         disk_folder: String::new(),

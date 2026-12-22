@@ -26,6 +26,13 @@ fn plan(context: &Context, machine: &Machine) -> Result<VmPlan> {
     if machine.uses_startup_ram() {
         return Err(Failure::new("Choose a fixed RAM size before exporting a standalone command."));
     }
+    if machine.starts_from_drive() {
+        return Err(Failure(format!(
+            "{name} starts from a drive of this PC, and only a QEMU Guesthouse starts is handed the drive with \
+             nothing else able to mount or write it. Start it with Guesthouse, or set it back to its image: \
+             set {name} system-drive none."
+        )));
+    }
     if machine.throwaway {
         return Err(Failure(format!(
             "{name} is a throwaway, and a QEMU the app doesn't start would keep what it writes to the disk. \

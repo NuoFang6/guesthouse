@@ -76,16 +76,16 @@ pub fn disk_can_hold(machine: &Machine) -> bool {
 pub const NOT_FOR_THROWAWAY: &str = "A throwaway starts clean each time, so it takes none.";
 
 /// Whether the machine takes automatic snapshots at all: the kinds with a start that changes Windows,
-/// and only where that change stays.
+/// and only where that change stays, in a disk image.
 pub fn applies_to(machine: &Machine) -> bool {
-    machine.kind == Kind::Windows && !machine.installing && !machine.throwaway
+    machine.kind == Kind::Windows && can_take(machine)
 }
 
 /// Whether the machine can have a snapshot taken before a start at all: a Windows or plain machine
 /// whose disk is an image and stays as a run leaves it. An Ubuntu machine has no firmware file for a
 /// snapshot to keep.
 pub fn can_take(machine: &Machine) -> bool {
-    machine.kind != Kind::Linux && !machine.installing && !machine.throwaway
+    machine.kind != Kind::Linux && !machine.installing && !machine.throwaway && !machine.starts_from_drive()
 }
 
 /// How many snapshots the machine keeps of those it takes before every start. 0 if it takes none.
@@ -195,6 +195,10 @@ pub fn delete_all(context: &Context, machine: &Machine) -> Result<()> {
 /// changes it met are met. That holds whatever the start had due, as the change that failed a start
 /// can be gone by the next one, and a user can have turned the switch off between.
 pub fn start_succeeded(task: &Task) {
+    // A start from a drive says nothing of the image's disk, whose record waits for its own start.
+    if task.machine.starts_from_drive() {
+        return;
+    }
     let mut record = record::read(task.context, &task.machine);
     if !record.pending && task.auto.covers.is_empty() && record.back_to.is_none() {
         return;

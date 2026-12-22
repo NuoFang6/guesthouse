@@ -79,6 +79,7 @@ fn machine_from(
         [&carried.share, &carried.disk_folder, &carried.only_through, &carried.dns, &carried.iso];
     if host_specific.iter().any(|value| names_its_pc(value))
         || !carried.drives.is_empty()
+        || carried.starts_from_drive()
         || !carried.forwards.is_empty()
     {
         notes.push(

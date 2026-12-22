@@ -8,6 +8,10 @@
 # it, and the agent's service keeps that. A guest from before this gave the account at the console
 # the token, and whoever signs in a file or two, and each repair here takes that away again.
 # The host puts logon-secret.ps1 before this, whose step takes the sign-in password out of the registry.
+#
+# For a Windows on a drive of the PC, which also starts the PC itself, the host puts $alsoStartsPc
+# before this in its place. Then only Guesthouse's two folders are looked after, and nothing else of
+# that Windows is read or changed: not its answer file, not its sign-in, and nothing at C:\gpupv.
 
 # SYSTEM is S-1-5-18, the administrators' group S-1-5-32-544 and the users' group S-1-5-32-545, the
 # same in every language.
@@ -164,9 +168,12 @@ $program = Join-Path $env:ProgramFiles 'Guesthouse'
 $data = Join-Path $env:ProgramData 'Guesthouse'
 # Until a start has moved what was in it. Not made again here once it's gone.
 $old = 'C:\gpupv'
-foreach ($folder in @($program, $data) + @($old | Where-Object { Test-Path -LiteralPath $_ })) {
+$before = @($old | Where-Object { -not $alsoStartsPc -and (Test-Path -LiteralPath $_) })
+foreach ($folder in @($program, $data) + $before) {
     try { Set-GuestFolder $folder; "${folder}: SYSTEM and administrators only" } catch { "${folder}: $($_.Exception.Message)" }
 }
 try { New-Item -ItemType Directory -Force -Path (Join-Path $data 'cap') | Out-Null } catch { "cap: $($_.Exception.Message)" }
-try { Remove-AnswerFile 'C:\Windows\Panther\unattend.xml' 'HKLM:\SYSTEM\Setup' } catch { "answer file: $($_.Exception.Message)" }
-try { "sign-in password: $(Move-LeftPassword 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon')" } catch { "sign-in password: $($_.Exception.Message)" }
+if (-not $alsoStartsPc) {
+    try { Remove-AnswerFile 'C:\Windows\Panther\unattend.xml' 'HKLM:\SYSTEM\Setup' } catch { "answer file: $($_.Exception.Message)" }
+    try { "sign-in password: $(Move-LeftPassword 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon')" } catch { "sign-in password: $($_.Exception.Message)" }
+}

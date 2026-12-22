@@ -32,6 +32,7 @@ mod macos;
 mod macos_install;
 mod nv_store;
 mod nvme_move;
+mod on_drive;
 mod own_linux;
 mod pause;
 mod plugin_firewall;
@@ -333,9 +334,12 @@ pub fn smaller_start_note(gib: u32, own: u32) -> String {
 fn boot(task: &mut Task) -> Result<()> {
     task.step("Starting the VM");
     let shown = start_gpu_vm(task)?;
-    let agent = crate::guest_end::GuestEnd::agent(task.context, &task.machine, None);
-    crate::token_change::finish_token_change(task.context, &task.machine, &agent);
-    let ready = keep_guest_current(task).and_then(|()| get_ready(task, shown));
+    // Nothing goes in Windows before this, not even a new token.
+    let ready = on_drive::may_go_on(task).and_then(|()| {
+        let agent = crate::guest_end::GuestEnd::agent(task.context, &task.machine, None);
+        crate::token_change::finish_token_change(task.context, &task.machine, &agent);
+        keep_guest_current(task).and_then(|()| get_ready(task, shown))
+    });
     if ready.is_err() {
         turn_off_after_failed_start(task);
     }
@@ -367,6 +371,10 @@ fn keep_guest_current(task: &mut Task) -> Result<()> {
 /// whose first start on NVMe fails goes back to SATA and starts again there: see [`nvme_move`]. One
 /// whose first start on a virtio disk fails goes back to NVMe the same way: see [`virtio_disk`].
 fn start_gpu_vm(task: &mut Task) -> Result<PciIdentity> {
+    // A trial is of the disk image, and waits for it.
+    if task.machine.starts_from_drive() {
+        return start_gpu_vm_once(task);
+    }
     let started = start_gpu_vm_once(task);
     let Err(failure) = &started else {
         // The agent answered, so Windows booted from the disk it was given.
@@ -414,6 +422,9 @@ fn start_gpu_vm_once(task: &mut Task) -> Result<PciIdentity> {
 
 /// The guest has answered, so this takes it from there to a desktop someone can use.
 fn get_ready(task: &mut Task, shown: PciIdentity) -> Result<()> {
+    if task.machine.starts_from_drive() {
+        return on_drive::get_ready(task);
+    }
     intel_device::switch_back_on(task, shown)?;
     let picture_first = hardware_desktop::picture_first(task);
     // A guest left running without its GPU stays as it came up, for the reports it's kept for.
@@ -789,6 +800,9 @@ pub fn grow(task: &mut Task, gib: u32) -> Result<()> {
 fn run_action(task: &mut Task, arguments: &[String]) -> Result<()> {
     let first = arguments.first().map(String::as_str);
     let text = first.unwrap_or_default();
+    if task.machine.starts_from_drive() {
+        on_drive::refuse_task(&task.machine, &task.action)?;
+    }
     if !WHILE_PAUSED.contains(&task.action.as_str())
         && crate::pause::on_purpose(task.context, &task.machine, None)
     {

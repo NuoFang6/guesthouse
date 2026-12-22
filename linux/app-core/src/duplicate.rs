@@ -42,8 +42,9 @@ const OTHER_DRIVE_NOTE: &str = "other-drive";
 const OTHER_DRIVE_PREFIX: &str = ".duplicate-";
 /// What stays with the original: what an install or a report left, caches the guest makes again, a
 /// token change that's the original's own, the remote view's switch, whose port two machines
-/// can't both listen on, and the plugins the original agreed to, which a copy asks for itself.
-pub(crate) const NOT_COPIED: [&str; 14] = [
+/// can't both listen on, the plugins the original agreed to, which a copy asks for itself, and what
+/// belongs to a drive of this PC it was set to start from.
+pub(crate) const NOT_COPIED: [&str; 15] = [
     crate::token_change::LOCK_FILE,
     crate::token_change::REFUSED_FILE,
     crate::throwaway::DELETE_MARK,
@@ -58,6 +59,7 @@ pub(crate) const NOT_COPIED: [&str; 14] = [
     "thumbnail.png.new",
     guesthouse_remote_view_core::switch::SWITCH_FILE,
     guesthouse_plugins_core::MACHINE_FILE,
+    crate::machine::DRIVES_FOLDER,
 ];
 /// Larger files go through `cp`, which can share their blocks with the original's.
 const BIG_FILE_BYTES: u64 = 1 << 20;
@@ -112,6 +114,10 @@ pub fn staging_root(context: &Context) -> PathBuf {
 
 /// Says why this machine can't be copied now.
 fn refusal(context: &Context, source: &Machine) -> Option<Failure> {
+    // Its settings name a drive that only one machine can have, and what it runs isn't in its image.
+    if let Err(why) = crate::system_drive::needs_image(source, "It can't be duplicated") {
+        return Some(why);
+    }
     if status(context, source).state != State::Off {
         return Some(Failure::new(SHUT_DOWN_FIRST));
     }
@@ -196,6 +202,7 @@ fn copy_of(context: &Context, source: &Machine, name: &str, throwaway: bool) -> 
         android_data: rerooted(&source.android_data, &from, &to),
         mac: unused_mac(context),
         drives: Vec::new(),
+        system_drive: None,
         extra_disks,
         start_with_pc: false,
         throwaway: source.throwaway || throwaway,

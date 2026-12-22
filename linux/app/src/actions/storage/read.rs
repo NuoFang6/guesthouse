@@ -10,8 +10,9 @@ use guesthouse_app_core::auto_snapshot::disk_can_hold;
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::disk_image::disk_size_gib;
 use guesthouse_app_core::guest_driver_store::clean_state_behind;
+use guesthouse_app_core::host_drives::system_drive::{Standing, standing};
 use guesthouse_app_core::host_drives::{HostDrive, OtherMachines, can_open, drive_note, host_drives};
-use guesthouse_app_core::machine::{Kind, Machine};
+use guesthouse_app_core::machine::{Kind, Machine, SystemDrive};
 use guesthouse_app_core::snapshots::{Snapshot, list_snapshots};
 use guesthouse_app_core::tasks::{State, Status};
 use guesthouse_ui::TabId;
@@ -27,6 +28,7 @@ pub struct Key {
     pub extra: Vec<String>,
     pub drives: Vec<String>,
     pub throwaway: bool,
+    pub system_drive: Option<SystemDrive>,
 }
 
 impl Key {
@@ -39,6 +41,7 @@ impl Key {
             extra: machine.extra_disks.iter().map(|disk| disk.path.clone()).collect(),
             drives: machine.drives.iter().map(|drive| drive.title()).collect(),
             throwaway: machine.throwaway,
+            system_drive: machine.system_drive.clone(),
         }
     }
 }
@@ -47,7 +50,7 @@ impl Key {
 #[derive(Debug, Clone, Default)]
 pub struct Read {
     pub key: Key,
-    /// The disk's size in GiB, or why it couldn't be read. None for a machine on a drive.
+    /// The disk's size in GiB, or why it couldn't be read.
     pub disk: Option<Result<f64, String>>,
     /// Each extra disk's size, by its path; none where it is missing.
     pub extra: BTreeMap<String, Option<f64>>,
@@ -60,6 +63,8 @@ pub struct Read {
     pub notes: BTreeMap<String, String>,
     /// The drives of this machine this user can't open.
     pub closed: BTreeSet<String>,
+    /// How the drive it starts from stands, for a machine that starts from one.
+    pub system_drive: Option<Standing>,
     pub clean_behind: bool,
 }
 
@@ -144,6 +149,7 @@ pub fn read(context: &Context, machine: &Machine, status: &Status, key: Key) -> 
         listed,
         notes,
         closed,
+        system_drive: standing(context, machine),
         // Only read while it is off, as a start or a refresh changes it.
         clean_behind: is_off(status) && clean_state_behind(context, machine),
     }

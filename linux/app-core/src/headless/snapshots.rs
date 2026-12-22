@@ -9,6 +9,7 @@ use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::machine::Machine;
 use crate::snapshots::{Snapshot, list_snapshots};
+use crate::system_drive::needs_image;
 use crate::tasks::{State, status};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -47,6 +48,7 @@ pub(super) fn list(context: &Context, machine: &Machine, out: &mut dyn Write) ->
 }
 
 pub(super) fn go_back(context: &Context, machine: &Machine, yes: bool, out: &mut dyn Write) -> Result<()> {
+    needs_image(machine, SNAPSHOTS)?;
     let found = status(context, machine);
     let Some(point) = found.restore_point else {
         return Err(Failure(format!(
@@ -74,11 +76,13 @@ pub(super) fn go_back(context: &Context, machine: &Machine, yes: bool, out: &mut
 
 const SHUT_DOWN_FIRST: &str = "Shut the VM down first.";
 const NOT_INSTALLED: &str = "Its install has not finished.";
+const SNAPSHOTS: &str = "Its snapshots can't be used or changed";
 const ASK_AGAIN: &str = "Run it again with --yes to go on.";
 
 /// Snapshots change only while the machine is off, with nothing at work on it, and installed, as on
 /// the app's page. A throwaway's run is the machine running.
 fn can_change(context: &Context, machine: &Machine) -> Result<()> {
+    needs_image(machine, SNAPSHOTS)?;
     if machine.installing {
         return Err(Failure::new(NOT_INSTALLED));
     }

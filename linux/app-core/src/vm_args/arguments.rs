@@ -1,6 +1,6 @@
 //! QEMU's arguments, in the order the guest has already seen.
 
-use super::disk_node::{Cache, DiskOptions, disk_node};
+use super::disk_node::Cache;
 use super::qemu_jail::{GLOBAL_SOCKET, PID_FILE, TPM_SOCKET, VGPU_SOCKET};
 use super::{Boot, DISPLAY_SOCKET, Sound, VmPlan};
 use crate::firmware::format_of;
@@ -13,7 +13,8 @@ use std::path::PathBuf;
 const HYPERV_FEATURES: &str = "hv-relaxed,hv-vapic,hv-spinlocks=0x1fff,hv-vpindex,hv-runtime,hv-time,hv-synic,\
                                hv-stimer,hv-stimer-direct,hv-frequencies,hv-reset,hv-ipi,hv-tlbflush";
 /// With Secure Boot and a TPM Windows would turn on memory integrity if it could, and that puts its
-/// own hypervisor under the guest, between GPU-PV and QEMU. It needs these CPU features.
+/// own hypervisor under the guest, between GPU-PV and QEMU. It needs these CPU features. A Windows that
+/// starts this PC too often has it on already.
 const NO_NESTED_VIRTUALIZATION: &str = ",-svm,-vmx";
 /// The instance our virtual GPU has on the bus.
 const VGPU_INSTANCE: &str = "7a1e2f30-4c55-4d6e-9f10-0123456789ab";
@@ -104,7 +105,7 @@ impl VmPlan {
 
     fn common_arguments(&self) -> Vec<String> {
         let mut hyperv = HYPERV_FEATURES.replace(' ', "");
-        if self.tpm.is_some() {
+        if self.tpm.is_some() || self.system_drive.is_some() {
             hyperv += NO_NESTED_VIRTUALIZATION;
         }
         let (width, height) = self.screen_size();
@@ -127,6 +128,7 @@ impl VmPlan {
             &self.ram,
         ]);
         arguments.extend(self.firmware_drives());
+        arguments.extend(self.no_sleep_arguments());
         arguments.extend(words(&[
             "-rtc",
             "base=utc,driftfix=slew",
@@ -155,9 +157,7 @@ impl VmPlan {
         }
         arguments.extend(self.serial_arguments("serial.log"));
         arguments.extend(words(&["-D", &self.in_run_folder("qemu.log")]));
-        let options = DiskOptions { cache: Some(self.disk_cache()), discard: true };
-        arguments
-            .extend(words(&["-blockdev", &disk_node(SYSTEM_NODE, &self.disk, &self.disk_chain(), options)]));
+        arguments.extend(self.system_node());
         let device = if self.virtio_disk {
             VIRTIO_DISK
         } else if self.nvme {

@@ -21,6 +21,7 @@ mod nv_files;
 mod nv_profiles;
 mod nv_store;
 mod pair_answer;
+mod pc_windows;
 mod plugin_firewall;
 mod plugin_payload;
 mod printers;

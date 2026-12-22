@@ -6,12 +6,13 @@ use super::Stage;
 use crate::actions::storage::{Read, taken_text};
 
 use crate::app::App;
+use guesthouse_app_core::host_drives::system_drive::Standing;
 use guesthouse_app_core::host_drives::{HostDrive, HostPartition};
-use guesthouse_app_core::machine::{Drive, ExtraDisk};
+use guesthouse_app_core::machine::{Drive, ExtraDisk, SystemDrive};
 use guesthouse_app_core::snapshots::Snapshot;
 use guesthouse_app_core::tasks::{State, Status};
 use guesthouse_ui::TabId;
-use guesthouse_ui::areas::storage::{OfferedDriveVm, OfferedPartitionVm, StorageAsk};
+use guesthouse_ui::areas::storage::{OfferedDriveVm, OfferedPartitionVm, StartDriveVm, StorageAsk};
 
 const EXTRA: &str = "/var/lib/guesthouse-vms/w11/disk-2.qcow2";
 const DRIVE: &str = "nvme-Samsung_SSD_990_PRO_2TB_S7KHNJ0X123456";
@@ -82,6 +83,38 @@ pub const STAGES: &[Stage] = &[
             },
         ];
         app.areas.storage.asking = Some(("w11".into(), StorageAsk::AddDrive { offered: Some(offered) }));
+    }),
+    ("storage-from-drive", |app| {
+        app.tab = TabId::Storage;
+        made_up(app);
+        if let Some(entry) = app.entry_mut("w11") {
+            entry.machine.drives = Vec::new();
+            entry.machine.system_drive = Some(SystemDrive::new(DRIVE, WINDOWS));
+        }
+        if let Some(read) = app.areas.storage.reads.get_mut("w11") {
+            read.system_drive = Some(Standing::NeedsAccess);
+        }
+    }),
+    ("storage-ask-start-drive", |app| {
+        app.tab = TabId::Storage;
+        made_up(app);
+        let drive = |id: &str, title: &str, why: &str, can_pick| StartDriveVm {
+            id: id.into(),
+            title: title.into(),
+            subtitle: if why.is_empty() { id.into() } else { format!("{id}\n{why}") },
+            can_pick,
+            needs_access: false,
+        };
+        let offered = vec![
+            drive(DRIVE, "Samsung SSD 990 PRO 2TB, 2.0 TB", "", true),
+            drive(
+                "nvme-WD_BLACK_SN850X_1TB",
+                "WD_BLACK SN850X, 1.0 TB",
+                "This PC itself runs from the drive nvme-WD_BLACK_SN850X_1TB, so no machine can start from it.",
+                false,
+            ),
+        ];
+        app.areas.storage.asking = Some(("w11".into(), StorageAsk::StartDrive { offered: Some(offered) }));
     }),
     ("storage-partitions", |app| {
         app.tab = TabId::Storage;

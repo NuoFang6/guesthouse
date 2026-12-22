@@ -64,6 +64,17 @@ const LOGS_TO_KEEP: [&str; 3] = [daemon::OUTPUT_FILE, "serial.log", "qemu.log"];
 const TPM_SOCKET: &str = "tpm.sock";
 /// A new VM hasn't booted yet, whatever an earlier one noted.
 const BOOTS_FILE: &str = "guesthouse-boots";
+/// How long a Windows on a drive of this PC has to shut down before its power is cut, whatever the caller
+/// would give it: it also starts the PC, and may be in the middle of an update.
+const DRIVE_STOP_SECONDS: u64 = 600;
+/// How much of that a shutdown the agent took has before the power button asks for it once more. A
+/// Windows that took it can still be held up, and the button is a second way in.
+const BUTTON_AFTER_SECONDS: u64 = 120;
+/// A whole shutdown, and not the hibernation of Fast Startup. It says so, so that silence means the agent
+/// didn't take it.
+const WHOLE_SHUTDOWN: &str = "shutdown.exe /s /f /t 0; if ($LASTEXITCODE -eq 0) { 'shutting down' }";
+const SHUTTING_DOWN: &str = "shutting down";
+const NOT_FROM_DRIVE: &str = "The VM did not start, as it is set to start from a drive of this PC and this start was not made for one.";
 const STOPPED_LATE: &str = "The VM would not stop. Try Force Off.";
 const AGENT_UP_SCRIPT: &str = "\"up\"";
 
@@ -125,6 +136,19 @@ impl LocalHost<'_> {
             clock.sleep(STOP_POLL);
         }
         qemu_pid(self.context, None).is_none()
+    }
+
+    /// Asks a Windows that runs from a drive of this PC to shut down whole, through its agent or else with
+    /// the power button, and gives it [`DRIVE_STOP_SECONDS`]. A Windows still there well after its agent
+    /// took it gets the power button too, and what is left of the same time.
+    fn shut_down_from_drive(&self, machine: &Machine) -> bool {
+        let said = self.context.ask_guest(machine, WHOLE_SHUTDOWN, crate::agent::QUICK_SECONDS, None);
+        let alone = if said.contains(SHUTTING_DOWN) { BUTTON_AFTER_SECONDS } else { 0 };
+        if self.wait_gone(alone) {
+            return true;
+        }
+        let _ = QmpControl::new(self.context, None).powerdown();
+        self.wait_gone(DRIVE_STOP_SECONDS - alone)
     }
 
     /// passt quits once QEMU has gone, as QEMU was its one client. This is for one that hasn't yet,
@@ -403,6 +427,9 @@ impl LocalHost<'_> {
         }
         let answered = self.wait_for_agent(machine, &mut qemu, &mut daemon);
         if answered.is_err() {
+            if machine.starts_from_drive() {
+                self.shut_down_from_drive(machine);
+            }
             self.end_qemu(&mut qemu);
         }
         answered
@@ -423,7 +450,12 @@ impl VmHost for LocalHost<'_> {
             &plan.plugin_ports,
         );
         // Before anything is started, so a drive that can't be had leaves nothing running.
-        let drives = OpenDrives::open(self.context, &plan.drives)?;
+        let drives = match &plan.system_drive {
+            Some(system) => OpenDrives::with_system(self.context, machine, &system.start, &plan.drives)?,
+            // The image must not start in place of the drive, whatever made the plan.
+            None if machine.starts_from_drive() => return Err(Failure::new(NOT_FROM_DRIVE)),
+            None => OpenDrives::open(self.context, &plan.drives)?,
+        };
         let mut kept = self.throwaway.lock().unwrap_or_else(PoisonError::into_inner);
         // An install writes to the disk itself, whatever the machine is.
         let throwaway = machine.throwaway && !machine.installing;
@@ -465,7 +497,10 @@ impl VmHost for LocalHost<'_> {
         let mut how = Stopped::Cleanly;
         if qemu_pid(self.context, None).is_some() {
             let mut left = seconds;
-            if machine.has_gpu() {
+            if machine.starts_from_drive() {
+                self.shut_down_from_drive(machine);
+                left = 0;
+            } else if machine.has_gpu() {
                 self.context.ask_guest(machine, "Stop-Computer -Force", crate::agent::QUICK_SECONDS, None);
             } else if machine.android() {
                 self.context.ask_monitor(None, &long_power_press());

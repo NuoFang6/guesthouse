@@ -8,10 +8,12 @@
 
 mod copies;
 mod read;
+mod start_drive;
 
 #[cfg(feature = "preview")]
 pub use read::taken_text;
 pub use read::{Read, is_off, keep_up};
+pub use start_drive::NO_ACCESS;
 
 use crate::app::{App, Message};
 use guesthouse_app_core::context::Context;
@@ -24,9 +26,10 @@ use guesthouse_app_core::host_drives::{
 };
 use guesthouse_app_core::library::eject;
 use guesthouse_app_core::machine::{Drive, Machine, load};
+use guesthouse_app_core::system_drive::use_image;
 use guesthouse_app_core::tasks::launch;
 use guesthouse_ui::areas::storage::{
-    OfferedDriveVm, OfferedPartitionVm, StorageAction, StorageAsk, StorageField,
+    OfferedDriveVm, OfferedPartitionVm, StartDriveVm, StorageAction, StorageAsk, StorageField,
 };
 use guesthouse_ui::{FileFilter, PathKind};
 use std::collections::{BTreeSet, HashMap};
@@ -54,6 +57,12 @@ pub enum StorageMsg {
     Changed(String, Result<(), String>),
     /// This PC's drives, as Add Drive offers them to this machine.
     Offered(String, Result<Vec<OfferedDriveVm>, String>),
+    /// This PC's drives, as Choose Drive offers them to this machine.
+    StartOffered(String, Vec<StartDriveVm>),
+    /// The machine starts from the drive it was given, and what to do before the first start; or why not.
+    StartsFromDrive(String, Result<(Box<Machine>, StorageAsk), String>),
+    /// The step that needs root for a drive to start from, or why there is none.
+    StartAccess(String, Result<StorageAsk, String>),
     /// What a copy costs, or why there can't be one.
     Planned(String, Result<String, String>),
     /// The export fits where it was asked to go, or why not.
@@ -167,6 +176,13 @@ pub fn act(app: &mut App, action: StorageAction) {
             });
         }
         StorageAction::GiveAccess(drive) => give_access(app, &machine, &drive),
+        StorageAction::ChooseStartDrive => start_drive::offer(app, &machine),
+        StorageAction::PickStartDrive(drive) => start_drive::pick(app, &id, drive),
+        StorageAction::GiveStartDriveAccess(drive) => start_drive::give_access(app, &id, drive),
+        StorageAction::UseDiskImage => {
+            app.areas.storage.asking = None;
+            change(app, &id, "use disk image", use_image);
+        }
         StorageAction::TakeSnapshot => ask(app, &id, StorageAsk::TakeSnapshot { name: String::new() }),
         StorageAction::AskGoBack(tag) => {
             let Some((snapshot, when)) = find_snapshot(read, &tag) else { return };
@@ -468,6 +484,9 @@ pub fn took(app: &mut App, msg: StorageMsg) {
             }
             Err(problem) => app.problem(problem),
         },
+        StorageMsg::StartOffered(id, list) => start_drive::offered(app, &id, list),
+        StorageMsg::StartsFromDrive(id, set) => start_drive::set(app, &id, set),
+        StorageMsg::StartAccess(id, step) => start_drive::step(app, &id, step),
         StorageMsg::Planned(id, planned) => copies::planned(app, &id, planned),
         StorageMsg::ExportPlanned(id, path, planned) => copies::export_planned(app, &id, path, planned),
         StorageMsg::Imported(made) => copies::imported(app, made),

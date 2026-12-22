@@ -73,10 +73,15 @@ const RIGHTS_SAID_MOST: usize = 400;
 /// Puts the guest's folder back to SYSTEM and administrators alone, at every start, before anything
 /// else is sent: setup does it in a guest made since, and this does it in one made before. A sign-in
 /// migrates any registry auto-logon password to an LSA secret and updates sign-in task ACLs.
-/// Output is logged without aborting startup on errors.
+/// Output is logged without aborting startup on errors. In a Windows on a drive of this PC only the
+/// folders are looked after, and its sign-in isn't Guesthouse's to touch.
 pub(super) fn keep_guest_folder(task: &Task) {
-    let script = guest_script(task.context, LOGON_SECRET_SCRIPT)
-        .and_then(|secret| Ok(format!("{secret}\n{}", guest_script(task.context, RIGHTS_SCRIPT)?)));
+    let script = if task.machine.starts_from_drive() {
+        guest_script(task.context, RIGHTS_SCRIPT).map(|rights| super::on_drive::told(&task.machine, rights))
+    } else {
+        guest_script(task.context, LOGON_SECRET_SCRIPT)
+            .and_then(|secret| Ok(format!("{secret}\n{}", guest_script(task.context, RIGHTS_SCRIPT)?)))
+    };
     let said = match script {
         Ok(script) => task.ask_guest(&script, RIGHTS_SECONDS),
         Err(failure) => failure.0,

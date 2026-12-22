@@ -46,6 +46,7 @@
 //!   guest, and its settings and `show` say what the guest answered.
 //! - `amd-fallback`, `intel-software-desktop`: what the other PC's card did, learnt again here.
 //! - `thumbnail.png`: a picture this PC's image loader would read. The next run makes one.
+//! - `system-drive/`: what belongs to the Windows on a drive of the other PC, its agent's token with it.
 //! - `gpu-cache/`: shaders compiled by the other PC's driver, which this PC's would load.
 //! - `throwaway/` and `delete-when-stopped`: a run's own, and a choice made here.
 //! - `guest.token.next.again`, `guest.token.lock` and `guest.token.refused`: the other PC's own
