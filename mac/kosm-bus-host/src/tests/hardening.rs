@@ -241,7 +241,16 @@ fn vdec_bridge_revokes_displaced_client_pipes_and_enforces_peer_uid() {
         msix.wait_at_least(u32::from(KOSM_BUS_MSIX_STREAM_VDEC), 3, Duration::from_secs(2));
     assert_eq!(irqs_after_connect, 3);
     let one = [1u8; 1];
-    let rc = unsafe { libc::write(irq_tx_1.as_raw_fd(), one.as_ptr().cast(), 1) };
+    // A program another test is starting has a copy of the pipe's other end until it runs. A byte written
+    // meanwhile reaches nobody.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let rc = loop {
+        let rc = unsafe { libc::write(irq_tx_1.as_raw_fd(), one.as_ptr().cast(), 1) };
+        if rc == -1 || Instant::now() >= deadline {
+            break rc;
+        }
+        thread::sleep(Duration::from_millis(1));
+    };
     assert_eq!(rc, -1, "displaced client's old irq_tx must not be writable");
     assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPIPE));
     thread::sleep(Duration::from_millis(30));
