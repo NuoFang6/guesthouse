@@ -169,6 +169,7 @@ BOOLEAN kosm_hdr10_scanout(const RUXNWDDM_ADAPTER *a);
 BOOLEAN kosm_fp16_scanout(const RUXNWDDM_ADAPTER *a);
 BOOLEAN kosm_fp16_mode(const RUXNWDDM_ADAPTER *a, ULONG width, ULONG height);
 ULONG64 kosm_recommended_vram_bytes(const RUXNWDDM_ADAPTER *a);
+void kosm_helper_caps(const RUXNWDDM_ADAPTER *a, unsigned int *version, unsigned int *features);
 
 // adapter.c: start, stop, power, adapter and child queries.
 BOOLEAN ruxnwddm_show_boot_frame(RUXNWDDM_ADAPTER *a);

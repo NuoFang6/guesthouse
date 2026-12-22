@@ -209,7 +209,8 @@ for name in Initialize InitializeFoldedVertex InitializeFoldedVertexEx Destroy C
 		CompileGeometryPipelineVertex CompileGeometryPipelineGeometry GetArgumentsInfo \
 		CompileGeometryPipelineComputeVertex CompileGeometryPipelineComputeGeometry CompileGeometryPipelineDrawVertex \
 		GetGeometryComputeLayout CompileTessellationPipelineHullKernel \
-		CompileTessellationPipelineDomainPostTessellation GetTessellationKernelLayout CompileFoldedVertexDXBC; do
+		CompileTessellationPipelineDomainPostTessellation GetTessellationKernelLayout CompileFoldedVertexDXBC \
+		CompileConservativeRasterObject CompileConservativeRasterMesh CompileConservativeRasterFragment; do
 	renames="$renames --redefine-sym SM50$name=airconv_SM50$name"
 done
 # shellcheck disable=SC2086
@@ -231,7 +232,8 @@ if [ "$arm64x" = 1 ]; then
 			CompileGeometryPipelineVertex CompileGeometryPipelineGeometry GetArgumentsInfo \
 		CompileGeometryPipelineComputeVertex CompileGeometryPipelineComputeGeometry CompileGeometryPipelineDrawVertex \
 		GetGeometryComputeLayout CompileTessellationPipelineHullKernel \
-		CompileTessellationPipelineDomainPostTessellation GetTessellationKernelLayout CompileFoldedVertexDXBC; do
+		CompileTessellationPipelineDomainPostTessellation GetTessellationKernelLayout CompileFoldedVertexDXBC \
+		CompileConservativeRasterObject CompileConservativeRasterMesh CompileConservativeRasterFragment; do
 		ec_renames="$ec_renames --redefine-sym #SM50$name=#airconv_SM50$name"
 	done
 	# shellcheck disable=SC2086
@@ -261,7 +263,8 @@ if [ "$wow64" = 1 ]; then
 			CompileGeometryPipelineVertex CompileGeometryPipelineGeometry GetArgumentsInfo \
 		CompileGeometryPipelineComputeVertex CompileGeometryPipelineComputeGeometry CompileGeometryPipelineDrawVertex \
 		GetGeometryComputeLayout CompileTessellationPipelineHullKernel \
-		CompileTessellationPipelineDomainPostTessellation GetTessellationKernelLayout CompileFoldedVertexDXBC; do
+		CompileTessellationPipelineDomainPostTessellation GetTessellationKernelLayout CompileFoldedVertexDXBC \
+		CompileConservativeRasterObject CompileConservativeRasterMesh CompileConservativeRasterFragment; do
 		x86_renames="$x86_renames --redefine-sym _SM50$name=_airconv_SM50$name"
 	done
 	# shellcheck disable=SC2086
@@ -535,6 +538,8 @@ for arch in arm64 x64; do
 		-ldxgi -ld3d12 -ldxguid
 	"$arch_cc" -std=c11 -O2 -Wall -Wextra -Werror -mconsole "$src/d3d12logic.c" \
 		-o "$out/obj/d3d12logic$suffix.exe" -ld3d12 -ldxgi -ldxguid -ld3dcompiler_47
+	"$arch_cc" -std=gnu11 -O2 -Wall -Wextra -Werror -mconsole "$src/d3d12conservative.c" \
+		-o "$out/obj/d3d12conservative$suffix.exe" -ld3d12 -ldxgi -ldxguid -ld3dcompiler_47
 	build_d3d12more "$arch_cc" "$suffix"
 done
 "$cc" -O2 -Wall -Wextra -Werror -mconsole "$src/d3d9tri.c" -o "$out/obj/d3d9tri.exe" \
@@ -572,6 +577,7 @@ cp "$d3d11_dll" "$d3d12_dll" "$dxgi_dll" "$out/obj/winemetal.dll" \
 	"$out/obj/d3d11share.exe" "$out/obj/d3d11share-x64.exe" "$out/obj/d3d11tri.exe" "$out/obj/d3d11tri-x64.exe" "$out/obj/d3d12tri.exe" "$out/obj/d3d12tri-x64.exe" \
 	"$out/obj/d3d12caps.exe" "$out/obj/d3d12caps-x64.exe" "$out/obj/d3d12cs.exe" "$out/obj/d3d12sm6.exe" "$out/obj/d3d12sm6-x64.exe" \
 	"$out/obj/d3d12logic.exe" "$out/obj/d3d12logic-x64.exe" \
+	"$out/obj/d3d12conservative.exe" "$out/obj/d3d12conservative-x64.exe" \
 	"$out/obj/d3d12more.exe" "$out/obj/d3d12more-x64.exe" \
 	"$out/obj/d3d9tri.exe" "$out/obj/d3d9tri-x64.exe" \
 	"$out/obj/spin.exe" "$out/obj/bltwin.exe" "$out/obj/memgrow.exe" "$out/obj/videoprobe.exe" "$out/obj/outprobe.exe" "$out/obj/kmtprobe.exe" \

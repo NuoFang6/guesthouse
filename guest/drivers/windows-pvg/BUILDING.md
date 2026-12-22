@@ -162,6 +162,25 @@ The peers negotiate display order and LZ4 independently. The Windows reader init
 
 Mac apps from before the setup program fetch the driver as loose files. With the files signed, `release/package.sh SIGNED_DIR OUT_DIR` lays that package out: each file under the name it's published by, a `.sha256` beside each, and `guesthouse-windows-driver-latest.json`. `SIGNED_DIR` holds `ruxnwddm.sys`, `ruxnwddm-full.inf`, `ruxnwddm-full.cat`, `ruxnumd.dll`, `winemetal.dll`, `ruxndxgi.dll`, `ruxnd3d11.dll`, `ruxnd3d12.dll`, `ruxnvk.dll`, `ruxnvk_icd.json`, `ruxngl.dll`, the 32-bit x86 WoW64 files (`ruxnumd32.dll`, `winemetal32.dll`, `ruxndxgi32.dll`, `ruxnd3d11_32.dll`, `ruxnd3d12_32.dll`, `ruxnvk32.dll`, `ruxnvk32_icd.json`, `ruxngl32.dll`), `guesthouse-kosm-panel.exe`, and the public certificate as `ruxn-driver.cer`.
 
+## Checking conservative rasterization
+
+On a Windows guest with the driver installed, run in a command prompt
+
+```bat
+set RUXNUMD_PIPELINE12=121
+d3d12conservative.exe
+d3d12conservative-x64.exe
+d3d12conservative.exe warp
+```
+
+It draws 64 triangles in every way the driver supports and compares them,
+pixel by pixel, with what a calculation on the CPU says they touch. Then it
+draws indexed strips with cuts and compares them with the same triangles in a
+list. The last line should be `conservative rasterization PASS`. `warp` puts Microsoft's own
+rasterizer through the same check. On Windows 11 build 26100 that one doesn't
+pass: it leaves out triangles smaller than a pixel behind a geometry shader and
+doesn't keep the order of ordered views everywhere.
+
 ## Checking D3D12 logic operations
 
 Build DXMT and winemetal together when changing the pipeline interface.
