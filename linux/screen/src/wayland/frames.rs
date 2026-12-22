@@ -152,7 +152,7 @@ impl WaylandScreen {
                 self.session.frame_size = Some(fsize);
                 self.placement = fit_picture(self.width, self.height, self.scale, self.session.frame_size);
             }
-            self.session.maybe_save_thumbnail_from_slot(&slot);
+            let slot = self.session.preview_from_slot(slot);
 
             let mut committed = false;
             if self.use_vulkan {
@@ -214,7 +214,7 @@ impl WaylandScreen {
                 self.session.bar.has_picture = true;
                 self.overlay_dirty = true;
             }
-            self.session.maybe_save_thumbnail_from_cpu(&cpu);
+            self.session.preview.cpu_frame_came(&cpu);
             if self.use_vulkan {
                 self.present_vulkan(None, Some(&cpu));
             } else if let (Some(own), Some(comp), Some(shm)) =
