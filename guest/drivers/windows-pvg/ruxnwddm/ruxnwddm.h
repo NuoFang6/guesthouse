@@ -229,6 +229,8 @@ void ruxnwddm_record_free(void);
 void ruxnwddm_blt_init(RUXNWDDM_ADAPTER *a);
 void ruxnwddm_blt_note(RUXNWDDM_ADAPTER *a, const RUXNWDDM_ALLOCATION *src, const RUXNWDDM_ALLOCATION *dst,
 		       const RECT *src_rect, const RECT *dst_rect);
+void ruxnwddm_blt_fill(RUXNWDDM_ADAPTER *a, const RUXNWDDM_ALLOCATION *src, const RUXNWDDM_ALLOCATION *dst,
+		       const DXGKARG_PRESENT *args);
 NTSTATUS ruxnwddm_blt_dest(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_blt_dest *q);
 // klog.c: lines of processes that cannot write a log of their own.
 NTSTATUS ruxnwddm_klog_line(struct ruxnwddm_escape_log *line);

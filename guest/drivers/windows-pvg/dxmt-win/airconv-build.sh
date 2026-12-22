@@ -35,6 +35,7 @@
 #   airconv-sm66         patches/airconv-sm66/*.diff: shader model 6.6 handles,
 #                        heap indexing, mid-block discard (also in
 #                        patches/dxmt-faa73e4/*.diff, for DXMT's own)
+#                        12-rov.diff: rasterizer ordered views (rov/check.sh)
 #   airconv-standin.ll   empty AIR module standing in for the three helper
 #                        shaders DXMT compiles with Xcode's Metal compiler,
 #                        used only when that compiler is missing (helpers)

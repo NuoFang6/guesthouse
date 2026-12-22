@@ -59,6 +59,12 @@ On a Windows ARM64 test guest with Kosmodrom, put `d3d12more-x64.exe` from the D
 
 The two controls and three partial-mask cases should each report `wrong=0/256` for both colour patterns. The vertex and pixel shaders read all four components even when the input usage mask reports only X. This test runs only when named in direct DXMT mode because the modified shaders are unsigned.
 
+Rasterizer ordered views are tested on the Mac with DXC and vkd3d-compiler, against the airconv built in step 1:
+
+    DXC=/path/to/dxc VKD3D=/path/to/vkd3d-compiler sh dxmt-win/rov/check.sh ROOT OUT
+
+For the driver in Windows, build `dxmt-win/rov/rovwin.cpp` with llvm-mingw (`aarch64-w64-mingw32-clang++ -std=c++20 -O2 -static -s rovwin.cpp -o rovwin.exe -ld3d11 -ld3d12 -ld3dcompiler_47`) and put it beside `rov.hlsl` and the files of `OUT/shaders`. It has to end with `all ordered shaders are right`.
+
 ## Checking private placed buffers
 
 Winemetal can keep a Metal buffer view after the guest releases its

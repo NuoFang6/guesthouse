@@ -86,6 +86,7 @@ struct wm_kosm_obj {
 	bool placeholder;
 	bool blending;
 	bool persistent_compute;
+	bool pixel_order;	// a fragment function whose ordered views run once a pixel
 	uint64_t lib_hash;
 	char placeholder_name[48];
 	uint32_t helper_lib_id;		// cached library id for placeholder library? (unused here)
