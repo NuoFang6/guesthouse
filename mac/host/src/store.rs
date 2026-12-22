@@ -671,23 +671,41 @@ fn installer_boot(folder: &Path, settings: &Settings) -> Option<InstallerBoot> {
 pub const SCREEN_MODE_FILE: &str = "screen-mode";
 
 /// The modes of a machine whose file names none. Both Linux and Windows guests start at the
-/// size their screen window last had, with only the modes no larger behind it: a guest's driver
-/// or compositor may take the largest whatever the order, as pvg-host's own window knows. With
-/// no size kept, run.sh's largest comes first (`1920x1080@60`), so the guest starts at a size
-/// worth showing before the window, if any, gives its own.
+/// size their screen window last had (`standard_modes_at`). With no size kept, run.sh's largest
+/// comes first (`1920x1080@60`), so the guest starts at a size worth showing before the window,
+/// if any, gives its own.
 fn default_modes(folder: &Path) -> Vec<String> {
-    let mut modes: Vec<String> = DEFAULT_MODES.iter().map(|mode| mode.to_string()).collect();
-    modes.reverse();
     let last = fs::read_to_string(folder.join(SCREEN_MODE_FILE)).unwrap_or_default();
-    let last = last.trim();
-    if let Some((width, height)) = mode_size(last) {
-        modes.retain(|mode| {
-            mode_size(mode).is_some_and(|(w, h)| w <= width && h <= height)
-                && mode_size(mode) != Some((width, height))
-        });
-        modes.insert(0, last.to_string());
-    }
-    modes
+    standard_modes_at(last.trim())
+        .unwrap_or_else(|| DEFAULT_MODES.iter().rev().map(|mode| mode.to_string()).collect())
+}
+
+/// The mode `first` with the standard sizes no larger behind it: a guest's driver or compositor
+/// may take the largest whatever the order, as pvg-host's own window knows. They have `first`'s
+/// refresh rate, since the Windows driver holds a full-screen program to its mode's rate. `None`
+/// when `first` is no mode.
+fn standard_modes_at(first: &str) -> Option<Vec<String>> {
+    use guesthouse_helper_mac::modes::parse;
+    let (width, height, hz) = parse(first)?;
+    let behind = DEFAULT_MODES
+        .iter()
+        .rev()
+        .filter_map(|mode| parse(mode))
+        .filter(|&(w, h, _)| w <= width && h <= height && (w, h) != (width, height))
+        .map(|(w, h, _)| format!("{w}x{h}@{hz}"));
+    Some(std::iter::once(first.to_string()).chain(behind).collect())
+}
+
+/// What the graphics process of the machine in `folder` is asked to offer when its screen window
+/// wants `mode`: what a start at that size offers, whatever size the machine started at. For a
+/// machine whose file names its modes, `mode` alone, which the graphics process puts before the
+/// named ones no larger.
+pub(crate) fn modes_for_window(folder: &Path, mode: &str) -> Vec<String> {
+    let names_none = read_settings(&folder.join(MACHINE_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .is_some_and(|settings| settings["modes"].is_null());
+    names_none.then(|| standard_modes_at(mode)).flatten().unwrap_or_else(|| vec![mode.to_string()])
 }
 
 /// The width and height of `text` when it is a mode a guest can be given.

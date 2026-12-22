@@ -4,9 +4,9 @@
 //! This is the app's half of "the screen follows the window". When a resize of the window ends
 //! the app says how many points the window is, how many pixels the screen should have and the
 //! scaling to set (200 for Sharp, 100 for Standard). The last answer for each machine is
-//! recorded. For a running machine it is also sent to the graphics process
-//! as its one display mode (`modes WxH@R` on the control socket), which offers it to the guest;
-//! a guest whose driver follows the device's modes (our Linux driver does) takes it. At most one
+//! recorded. For a running machine it is also sent to the graphics process as the first of its
+//! display modes (`modes WxH@R,...` on the control socket, `store::modes_for_window`), which
+//! offers them to the guest; a guest whose driver follows the device's modes takes it. At most one
 //! a second for each machine, the last one winning. The scaling is not sent: a Linux guest is
 //! given its scale when it starts (`launch::SCALE_FILE`). A mode the graphics process took is
 //! kept in the machine's folder (`tell`), and the machine starts in it next time.
@@ -106,10 +106,11 @@ fn paces() -> &'static Mutex<HashMap<String, Pace>> {
     PACES.get_or_init(Default::default)
 }
 
-/// Sends `wanted` to machine `id`'s graphics process on its `control` socket, once its turn
-/// comes: a second after the last one sent, unless a newer size has come by then. Waits for
-/// that and for the answer, so the app calls it off its main thread.
-pub fn send(id: &str, control: &Path, wanted: Wanted) -> Result<Told, String> {
+/// Sends `modes`, the size wanted first, to machine `id`'s graphics process on its `control`
+/// socket, once their turn comes: a second after the last ones sent, unless a newer size has come
+/// by then. Waits for that and for the answer, so the app calls it off its main thread.
+pub fn send(id: &str, control: &Path, modes: &[String]) -> Result<Told, String> {
+    let mode = modes.first().ok_or("no display mode to send")?;
     let ticket = {
         let mut paces = paces().lock().unwrap_or_else(|e| e.into_inner());
         let pace = paces.entry(id.to_string()).or_default();
@@ -135,31 +136,33 @@ pub fn send(id: &str, control: &Path, wanted: Wanted) -> Result<Told, String> {
         }
         thread::sleep(wait);
     }
-    let mode = mode_for(wanted);
     let Ok(stream) = UnixStream::connect(control) else {
         return Ok(Told::NotSent("the machine's graphics process is not running".into()));
     };
-    let answer = ask(&stream, &format!("modes {mode}"))
+    let answer = ask(&stream, &format!("modes {}", modes.join(",")))
         .map_err(|error| format!("the graphics process did not answer: {error}"))?;
     if answer == "ok" || answer.starts_with("ok ") {
-        Ok(Told::Applied(mode))
+        Ok(Told::Applied(mode.clone()))
     } else {
         Err(format!("the graphics process said: {answer}"))
     }
 }
 
-/// Sends `wanted` to `machine`'s graphics process (`send`) and, once it took the mode, keeps it as
-/// the first mode of the machine's next start (`store::remember_screen_mode`). The screen's window
-/// calls this, in its own process; the file it writes is the machine's `screen-mode`, which the
-/// agent only reads when it starts the machine, never `machine.json`.
+/// Sends `wanted` to `machine`'s graphics process, before the smaller modes that go with it
+/// (`store::modes_for_window`), and, once it took them, keeps it as the first mode of the machine's
+/// next start (`store::remember_screen_mode`). The screen's window calls this, in its own process;
+/// the file it writes is the machine's `screen-mode`, which the agent only reads when it starts the
+/// machine, never `machine.json`.
 pub fn tell(machine: &crate::store::Machine, wanted: Wanted) -> Result<Told, String> {
     let Some(launch) = &machine.launch else {
         return Ok(Told::NotSent("the machine is not started by the app, so nothing is sent".into()));
     };
-    let told = send(&machine.id, &launch.host_control, wanted)?;
+    let folder = Path::new(&machine.folder);
+    let modes = crate::store::modes_for_window(folder, &mode_for(wanted));
+    let told = send(&machine.id, &launch.host_control, &modes)?;
     if let Told::Applied(mode) = &told {
         // A folder that cannot be written to only loses that: the size was applied all the same.
-        let _ = crate::store::remember_screen_mode(Path::new(&machine.folder), &machine.kind, mode);
+        let _ = crate::store::remember_screen_mode(folder, &machine.kind, mode);
     }
     Ok(told)
 }
@@ -234,15 +237,19 @@ mod tests {
         Wanted { width_px, height_px: 800, scaling_percent: 100, refresh_hz: 60 }
     }
 
+    fn alone(width_px: u32) -> [String; 1] {
+        [mode_for(sized(width_px))]
+    }
+
     #[test]
     fn a_size_is_applied_only_when_the_graphics_process_says_ok() {
         let (good, heard) = graphics("ok", "ok 1 modes");
-        assert_eq!(send("size-ok", &good, sized(1280)), Ok(Told::Applied("1280x800@60".into())));
+        assert_eq!(send("size-ok", &good, &alone(1280)), Ok(Told::Applied("1280x800@60".into())));
         assert_eq!(heard.recv().unwrap(), "modes 1280x800@60");
         let (bad, _) = graphics("bad", "error the device refused the modes");
-        assert!(send("size-bad", &bad, sized(1280)).unwrap_err().contains("refused"));
+        assert!(send("size-bad", &bad, &alone(1280)).unwrap_err().contains("refused"));
         let nobody = std::env::temp_dir().join("gh-size-nobody");
-        assert!(matches!(send("size-none", &nobody, sized(1280)), Ok(Told::NotSent(_))));
+        assert!(matches!(send("size-none", &nobody, &alone(1280)), Ok(Told::NotSent(_))));
         let _ = (std::fs::remove_file(good), std::fs::remove_file(bad));
     }
 
@@ -250,13 +257,13 @@ mod tests {
     fn at_most_one_size_a_second_goes_and_the_last_one_wins() {
         let (path, heard) = graphics("pace", "ok 1 modes");
         let started = Instant::now();
-        assert!(matches!(send("size-pace", &path, sized(1024)), Ok(Told::Applied(_))));
+        assert!(matches!(send("size-pace", &path, &alone(1024)), Ok(Told::Applied(_))));
         // Three more at once: only the last is sent, a second after the first.
         let later: Vec<_> = [1280u32, 1440, 1600]
             .into_iter()
             .map(|width| {
                 let path = path.clone();
-                let told = thread::spawn(move || send("size-pace", &path, sized(width)));
+                let told = thread::spawn(move || send("size-pace", &path, &alone(width)));
                 thread::sleep(Duration::from_millis(50));
                 told
             })
@@ -306,7 +313,7 @@ mod tests {
         std::fs::create_dir_all(control.parent().unwrap()).unwrap();
         let heard = graphics_at(&control, "ok 1 modes");
         assert_eq!(tell(&machine, sized(1440)), Ok(Told::Applied("1440x800@60".into())));
-        assert_eq!(heard.recv().unwrap(), "modes 1440x800@60");
+        assert_eq!(heard.recv().unwrap(), "modes 1440x800@60,1280x800@60,1024x768@60,640x480@60");
         let folder = Path::new(&machine.folder);
         assert_eq!(std::fs::read_to_string(folder.join(store::SCREEN_MODE_FILE)).unwrap(), "1440x800@60\n");
         let next = store::find(&machines, "took").unwrap();

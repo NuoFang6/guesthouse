@@ -467,12 +467,45 @@ fn a_windows_machine_starts_largest_first_and_remembers_screen_mode_without_dupl
     assert_eq!(default_modes(&folder), ["1920x1080@60", "1280x800@60", "1024x768@60", "640x480@60"]);
     remember_screen_mode(&folder, "windows", "1920x1080@240").unwrap();
     assert!(folder.join(SCREEN_MODE_FILE).exists());
-    assert_eq!(default_modes(&folder), ["1920x1080@240", "1280x800@60", "1024x768@60", "640x480@60"]);
+    // The smaller sizes have the window's rate: a game in one is held to it.
+    assert_eq!(default_modes(&folder), ["1920x1080@240", "1280x800@240", "1024x768@240", "640x480@240"]);
     remember_screen_mode(&folder, "windows", "2560x1416@240").unwrap();
     assert_eq!(
         default_modes(&folder),
-        ["2560x1416@240", "1920x1080@60", "1280x800@60", "1024x768@60", "640x480@60"]
+        ["2560x1416@240", "1920x1080@240", "1280x800@240", "1024x768@240", "640x480@240"]
     );
+}
+
+#[test]
+fn a_window_is_offered_what_a_start_at_its_size_is_unless_the_file_names_the_modes() {
+    let machines = scratch();
+    let folder = machines.join("win");
+    let write = |modes: serde_json::Value| {
+        let settings = serde_json::json!({"name": "W", "kind": "windows", "cores": 1, "memory_mb": 1,
+            "disk": "d", "firmware_code": "c", "firmware_vars": "v", "modes": modes});
+        add_machine(&machines, "win", &settings.to_string());
+    };
+    write(serde_json::Value::Null);
+    remember_screen_mode(&folder, "windows", "1280x760@240").unwrap();
+    assert_eq!(default_modes(&folder), ["1280x760@240", "640x480@240"]);
+    for mode in
+        ["2560x1520@120", "1920x1080@60", "1600x700@60", "1280x760@240", "640x400@60", "5120x2880@240"]
+    {
+        let offered = modes_for_window(&folder, mode);
+        remember_screen_mode(&folder, "windows", mode).unwrap();
+        assert_eq!(offered, default_modes(&folder));
+        assert_eq!(offered[0], mode);
+        let (width, height) = mode_size(mode).unwrap();
+        let mut sizes: Vec<_> = offered.iter().map(|mode| mode_size(mode).unwrap()).collect();
+        assert!(sizes.iter().all(|&(w, h)| w <= width && h <= height), "{offered:?}");
+        sizes.sort();
+        sizes.dedup();
+        assert_eq!(sizes.len(), offered.len(), "{offered:?}");
+    }
+    // The graphics process says what is wrong with a size that is no mode.
+    assert_eq!(modes_for_window(&folder, "96x80@60"), ["96x80@60"]);
+    write(serde_json::json!(["1920x1080@60", "1280x800@60"]));
+    assert_eq!(modes_for_window(&folder, "2560x1520@120"), ["2560x1520@120"]);
 }
 
 #[test]

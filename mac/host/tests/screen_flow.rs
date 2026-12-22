@@ -175,13 +175,21 @@ fn the_wanted_size_reaches_a_running_machine_and_nothing_else() {
     unsafe { std::env::set_var("GUESTHOUSE_SUPPORT_DIR", &support.0) };
     support.machine("deb", "linux");
     support.machine("hostnomodes", "linux");
+    // One whose file names no modes, and whose window was small when it was last open.
+    support.machine("grown", "windows");
+    let folder = support.0.join("Machines/grown");
+    let mut settings: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(folder.join("machine.json")).unwrap()).unwrap();
+    settings.as_object_mut().unwrap().remove("modes");
+    fs::write(folder.join("machine.json"), settings.to_string()).unwrap();
+    fs::write(folder.join("screen-mode"), "1280x760@240\n").unwrap();
     let agent = support.agent();
 
     let stopped = want("deb", 2560, 1440);
     assert_eq!(stopped["applied"], false, "{stopped}");
     assert!(stopped["why"].as_str().unwrap().contains("not running"));
 
-    for id in ["deb", "hostnomodes"] {
+    for id in ["deb", "hostnomodes", "grown"] {
         let start = if id == "deb" {
             format!(r#"{{"v":1,"id":1,"op":"start","machine":"{id}","refresh_hz":240}}"#)
         } else {
@@ -194,12 +202,22 @@ fn the_wanted_size_reaches_a_running_machine_and_nothing_else() {
     let applied = want_at("deb", 2560, 1440, 240);
     assert_eq!(applied["applied"], true, "{applied}");
     assert_eq!(applied["mode"], "2560x1440@240");
+    // Its file names its modes: the size alone goes, and the graphics process adds the named ones.
     assert_eq!(support.run_file("deb", "fake-pvg-host.modes"), "2560x1440@240\n");
+
+    // The size it started at has no say in what a larger window offers.
+    let started = support.run_file("grown", "fake-pvg-host.args");
+    assert!(has_pair(&started, "--modes", "1280x760@240,640x480@240"), "{started}");
+    assert_eq!(want_at("grown", 2560, 1520, 120)["mode"], "2560x1520@120");
+    assert_eq!(
+        support.run_file("grown", "fake-pvg-host.modes"),
+        "2560x1520@120,1920x1080@120,1280x800@120,1024x768@120,640x480@120\n"
+    );
 
     let refused = want("hostnomodes", 1280, 800);
     assert!(refused["error"].as_str().unwrap().contains("refused"), "{refused}");
 
-    for id in ["deb", "hostnomodes"] {
+    for id in ["deb", "hostnomodes", "grown"] {
         let off = format!(r#"{{"v":1,"id":2,"op":"force_off","machine":"{id}"}}"#);
         assert!(request(&agent, &off).ok);
         wait_state(&agent, id, "off");

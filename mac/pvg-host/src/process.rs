@@ -112,8 +112,9 @@ pub(crate) fn save_pixels(path: &Path, width: u32, height: u32, pixels: &[u8]) -
     written.map_err(|error| format!("{}: {error}", path.display()))
 }
 
-/// The mode list for a control socket's `modes`: one mode is a size, as the app's screen asks,
-/// offered first with the started list's smaller modes behind it; several are the list itself.
+/// The mode list for a control socket's `modes`: one mode is a size, as the app's screen asks for
+/// a machine whose file names its modes, offered first with the started list's smaller modes
+/// behind it; several are the list itself, as it asks for any other machine.
 pub(crate) fn modes_asked(rest: &str, started: &[ModeText]) -> Result<Vec<Mode>, String> {
     match picture::read_modes(rest)?.as_slice() {
         &[(width, height, hertz)] => {
