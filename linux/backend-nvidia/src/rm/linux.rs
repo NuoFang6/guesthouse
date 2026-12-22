@@ -260,28 +260,6 @@ impl LinuxRm {
         Ok(page.cast())
     }
 
-    fn alloc_host_pages_flags(
-        &mut self,
-        device: Handle,
-        handle: Handle,
-        address: u64,
-        size: u64,
-        flags: u32,
-    ) -> Result<(), RmError> {
-        let sizes = self.sizes;
-        let mut request = vec![0; sizes.alloc_memory_request];
-        put32(&mut request, 0, self.client);
-        put32(&mut request, 4, device);
-        put32(&mut request, 8, handle);
-        put32(&mut request, 12, MEMORY_OS_DESCRIPTOR);
-        put32(&mut request, 16, flags);
-        put64(&mut request, 24, address);
-        put64(&mut request, 32, size - 1);
-        put32(&mut request, sizes.alloc_memory_request_fd, u32::MAX);
-        ioctl(&self.gpu_file, ESCAPE_ALLOC_MEMORY, &mut request)?;
-        let status = get32(&request, sizes.alloc_memory_request_status);
-        RmError::check(|| format!("host pages at {address:#x}"), status)
-    }
     fn open_render_node(&mut self) -> Result<&File, RmError> {
         if self.render_node.is_none() {
             let no_node = || RmError::System("this card has no render node".to_owned());
@@ -368,7 +346,19 @@ impl Rm for LinuxRm {
         address: u64,
         size: u64,
     ) -> Result<(), RmError> {
-        self.alloc_host_pages_flags(device, handle, address, size, OS_DESCRIPTOR_FLAGS)
+        let sizes = self.sizes;
+        let mut request = vec![0; sizes.alloc_memory_request];
+        put32(&mut request, 0, self.client);
+        put32(&mut request, 4, device);
+        put32(&mut request, 8, handle);
+        put32(&mut request, 12, MEMORY_OS_DESCRIPTOR);
+        put32(&mut request, 16, OS_DESCRIPTOR_FLAGS);
+        put64(&mut request, 24, address);
+        put64(&mut request, 32, size - 1);
+        put32(&mut request, sizes.alloc_memory_request_fd, u32::MAX);
+        ioctl(&self.gpu_file, ESCAPE_ALLOC_MEMORY, &mut request)?;
+        let status = get32(&request, sizes.alloc_memory_request_status);
+        RmError::check(|| format!("host pages at {address:#x}"), status)
     }
 
     fn map_dma(&mut self, map: &DmaMap) -> Result<(), RmError> {

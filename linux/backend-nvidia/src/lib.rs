@@ -750,8 +750,8 @@ impl<R: Rm + OpenRm> Backend for NvidiaBackend<R> {
         self.start_copy(host, copy)
     }
 
-    fn poll_staging_copy(&mut self, host: &mut dyn HostServices, now: Instant) -> Option<Status> {
-        self.poll_copy(host, now)
+    fn poll_staging_copy(&mut self, _host: &mut dyn HostServices, now: Instant) -> Option<Status> {
+        self.poll_copy(now)
     }
 
     fn start_slot_copy(&mut self, host: &mut dyn HostServices, copy: &SlotCopy) -> StagingStart {

@@ -38,7 +38,7 @@ const MEMORY_PARAM_SIZE: usize = 0x40;
 const MEMORY_PARAM_OFFSET: usize = 0x50;
 const MEMORY_PARAM_ADDRESS_SPACE: usize = 0x6C;
 const MEMORY_FLAG_HANDLE_PROVIDED: u32 = 0x4000;
-/// `NVOS32_ATTR_LOCATION_PCI`, which system memory asks for by name.
+/// `NVOS32_ATTR_LOCATION_PCI`: the memory is the PC's own and not the card's.
 const MEMORY_ATTR_LOCATION_PCI: u32 = 1 << 25;
 /// `NVOS32_ATTR2_PROTECTION_USER_READ_ONLY`, in the second attribute word.
 const MEMORY_ATTR2_USER_READ_ONLY: u32 = 1 << 22;

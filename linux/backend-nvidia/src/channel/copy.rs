@@ -24,7 +24,7 @@ const SEMAPHORE: usize = 0x14000;
 /// with three batches waiting on one place.
 const PUSH_SLOTS: u32 = 8;
 const PUSH_SLOT_SIZE: usize = (SEMAPHORE - PUSH) / PUSH_SLOTS as usize;
-/// The longest batch a place holds, wake words included. The longest built here is about 40.
+/// The longest batch a place holds. The longest built here is about 40.
 const PUSH_SLOT_WORDS: usize = PUSH_SLOT_SIZE / 4;
 /// How long a copy gets before the channel counts as dead. Short in tests, which wait it out.
 pub(crate) const COPY_TIMEOUT: Duration =
@@ -271,8 +271,7 @@ impl CopyChannel {
 
     /// Sends a batch to the GPU, kept to run again on a new channel if this one dies before it ends.
     pub fn start<R: Rm>(&mut self, device: &mut Device<R>, words: Vec<u32>) {
-        // The batch is kept as it was built, without the wake words: a retry on a new channel
-        // replays what is kept, and the old surface's slot died with the channel it was bound to.
+        // Kept because a channel can die before the batch ends, and the next one then runs it again.
         self.unfinished.push_back(Batch { sequence: self.sequence, words: words.clone() });
         self.send(device, words);
     }
@@ -577,7 +576,6 @@ mod tests {
         let target = TiledSide { x: 8, y: 16, ..side() };
         let rows = Rows { turned: true, ..rows() };
         let words = copier.tiled(&Tiled { rows, source: Some(side()), target: Some(target) }).unwrap();
-        // Seven wake words follow a batch when a surface is bound.
-        assert!(words.len() + 7 <= PUSH_SLOT_WORDS, "{} words", words.len());
+        assert!(words.len() <= PUSH_SLOT_WORDS, "{} words", words.len());
     }
 }
