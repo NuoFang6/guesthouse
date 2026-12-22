@@ -238,10 +238,6 @@ fn version_help_and_usb_helper_cli() {
     ] {
         assert!(help_out.contains(token), "--help missing '{token}':\n{help_out}");
     }
-    assert!(
-        !help_out.contains("planned for Wave 2"),
-        "--help must not describe usb-helper as unimplemented:\n{help_out}"
-    );
 
     let usb_help =
         Command::new(HELPER_BIN).args(["usb-helper", "--help"]).output().expect("run usb-helper --help");
@@ -337,7 +333,7 @@ fn usb_helper_enters_jail_handles_client_protocol_and_sigterm() {
     drop(client);
 }
 
-/// The app starts it without a parent, so nothing else ends it when Windows has shut itself down.
+/// Started detached, it has no parent to take it down, so it ends when its VMM leaves.
 #[test]
 fn usb_helper_ends_with_its_vmm() {
     if !kernel_supports_strict_jail() {

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Zero-entitlement out-of-process helper binary (`guesthouse-kosm-helper`) isolating
-//! Kosm-FS supervision, audio, and Kosm-Net NAT/bridged networking outside `guesthouse-vmm`
-//! so the hypervisor itself can run under strict OS confinement (macOS `(deny default)`
-//! Seatbelt or Linux Landlock + `vmm_strict` seccomp-BPF).
+//! Kosm-FS supervision, audio, and Kosm-Net NAT/bridged networking outside the hypervisor,
+//! so that it can run under strict OS confinement.
 //!
 //! Modes:
 //! - `fs-supervisor`: supervisor spawning `guesthouse-fsd` + host file notifications (confined via

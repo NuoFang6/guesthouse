@@ -697,6 +697,21 @@ fn net_helper_guestfwd_requires_existing_socket_and_jails_cleanly_when_present()
     let target = dir.path().join("webdav.sock");
     let _target_listener = UnixListener::bind(&target).expect("bind guestfwd target");
 
+    // Landlock can grant one Unix socket only from ABI 9. An older kernel gets a refusal.
+    #[cfg(target_arch = "x86_64")]
+    if guesthouse_jail::Support::probe().landlock_abi < 9 {
+        let refused = Command::new(HELPER_BIN)
+            .args(["net-helper", "--socket", sock.to_str().unwrap(), "--guestfwd"])
+            .arg(format!("10.0.2.100:80:{}", target.display()))
+            .env_remove("GUESTHOUSE_JAIL")
+            .output()
+            .expect("run net-helper with --guestfwd");
+        assert!(!refused.status.success(), "--guestfwd must be refused below Landlock ABI 9");
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(stderr.contains("Landlock ABI >= 9"), "unexpected stderr:\n{stderr}");
+        return;
+    }
+
     let mut helper = ChildGuard::new(
         Command::new(HELPER_BIN)
             .args([
