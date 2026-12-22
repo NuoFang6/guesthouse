@@ -14,6 +14,25 @@ static void note_enc_drop(const char *msg)
 	}
 }
 
+// Draws left out because their pipeline could not be made. Direct3D 11 makes
+// it at the draw and has no error to return for it, so the count is in the
+// user-mode driver's frame statistics (RUXNUMD_FRAME_STATS).
+static volatile LONG draws_left_out;
+
+__declspec(dllexport) unsigned WINAPI RuxnDrawsLeftOut(void)
+{
+	return (unsigned)draws_left_out;
+}
+
+static bool no_pipeline(const struct wm_kosm_enc *e)
+{
+	if (e->has_pipeline)
+		return false;
+	if (InterlockedIncrement(&draws_left_out) == 1)
+		pvg_log("kosm: a draw is left out, its pipeline was not made");
+	return true;
+}
+
 static void flush_render_tables(struct wm_kosm_enc *e)
 {
 	if (e->vs_dirty) {
@@ -264,8 +283,12 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 	case WMTRenderCommandSetPSO: {
 		const struct wmtcmd_render_setpso *c = (const void *)cmd;
 		struct object *p = get(c->pso, K_RENDER_PIPELINE);
-		if (!p || p->u.kosm.subkind != WK_RENDER_PIPELINE)
+		// One that was not made: its draws are left out, not drawn with
+		// the pipeline before it.
+		if (!p || p->u.kosm.subkind != WK_RENDER_PIPELINE) {
+			e->has_pipeline = false;
 			break;
+		}
 		wm_kosm_stream_emit_obj(cb, KOSM_OP_S_RENDER_PIPELINE, p->u.kosm.id);
 		e->has_pipeline = true;
 		e->blending = p->u.kosm.blending;
@@ -344,7 +367,7 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 	}
 	case WMTRenderCommandDraw: {
 		const struct wmtcmd_render_draw *c = (const void *)cmd;
-		if (!e->has_pipeline)
+		if (no_pipeline(e))
 			break;
 		flush_render_tables(e);
 		struct kosm_s_draw *d = wm_kosm_stream_emit_fixed(cb, sizeof(*d));
@@ -361,7 +384,7 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 	case WMTRenderCommandDrawIndexed: {
 		const struct wmtcmd_render_draw_indexed *c = (const void *)cmd;
 		uint64_t idx_gpu = 0, idx_avail = 0;
-		if (!e->has_pipeline || !wm_kosm_buf_info(c->index_buffer, c->index_buffer_offset,
+		if (no_pipeline(e) || !wm_kosm_buf_info(c->index_buffer, c->index_buffer_offset,
 						 NULL, &idx_gpu, &idx_avail, NULL))
 			break;
 		flush_render_tables(e);
@@ -382,7 +405,7 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 	case WMTRenderCommandDrawIndirect: {
 		const struct wmtcmd_render_draw_indirect *c = (const void *)cmd;
 		uint64_t ind_gpu = 0;
-		if (!e->has_pipeline || !wm_kosm_buf_info(c->indirect_args_buffer, c->indirect_args_offset,
+		if (no_pipeline(e) || !wm_kosm_buf_info(c->indirect_args_buffer, c->indirect_args_offset,
 						 NULL, &ind_gpu, NULL, NULL))
 			break;
 		flush_render_tables(e);
@@ -397,7 +420,7 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 	case WMTRenderCommandDrawIndexedIndirect: {
 		const struct wmtcmd_render_draw_indexed_indirect *c = (const void *)cmd;
 		uint64_t idx_gpu = 0, idx_avail = 0, ind_gpu = 0;
-		if (!e->has_pipeline ||
+		if (no_pipeline(e) ||
 		    !wm_kosm_buf_info(c->index_buffer, c->index_buffer_offset, NULL, &idx_gpu, &idx_avail, NULL) ||
 		    !wm_kosm_buf_info(c->indirect_args_buffer, c->indirect_args_offset, NULL, &ind_gpu, NULL, NULL))
 			break;
@@ -438,7 +461,7 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 	}
 	case WMTRenderCommandDrawMeshThreadgroups: {
 		const struct wmtcmd_render_draw_meshthreadgroups *c = (const void *)cmd;
-		if (!e->has_pipeline)
+		if (no_pipeline(e))
 			break;
 		uint32_t grid[3] = { (uint32_t)c->threadgroup_per_grid.width,
 				     (uint32_t)c->threadgroup_per_grid.height,
@@ -455,7 +478,7 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 	case WMTRenderCommandDrawMeshThreadgroupsIndirect: {
 		const struct wmtcmd_render_draw_meshthreadgroups_indirect *c = (const void *)cmd;
 		uint64_t ind_gpu = 0;
-		if (!e->has_pipeline ||
+		if (no_pipeline(e) ||
 		    !wm_kosm_buf_info(c->indirect_args_buffer, c->indirect_args_offset, NULL, &ind_gpu, NULL, NULL))
 			break;
 		uint32_t otg[3] = { (uint32_t)c->object_threadgroup_size.width,
@@ -469,7 +492,7 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 	}
 	case WMTRenderCommandDXMTTessellationMeshDraw:
 	case WMTRenderCommandDXMTTessellationMeshDrawIndexed: {
-		if (!e->has_pipeline)
+		if (no_pipeline(e))
 			break;
 		uint32_t grid[3], otg[3], mtg[3] = { 32u, 1u, 1u };
 		if (cmd->type == WMTRenderCommandDXMTTessellationMeshDrawIndexed) {
@@ -495,7 +518,7 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 		uint64_t disp_gpu = 0;
 		obj_handle_t imm_buf = 0;
 		uint32_t otg[3], mtg[3] = { 32u, 1u, 1u };
-		if (!e->has_pipeline)
+		if (no_pipeline(e))
 			break;
 		if (cmd->type == WMTRenderCommandDXMTTessellationMeshDrawIndexedIndirect) {
 			const struct wmtcmd_render_dxmt_tessellation_mesh_draw_indexed_indirect *c = (const void *)cmd;

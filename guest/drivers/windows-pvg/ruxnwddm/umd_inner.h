@@ -171,5 +171,6 @@ void umd_fill_compute(D3DWDDM2_0DDI_DEVICEFUNCS *f);
 void umd_inner_clear_failures(void);
 HRESULT umd_inner_checked(HRESULT hr, void **made);
 BOOL umd_inner_work_lost(UMD_DEVICE *dev);
+UINT umd_inner_draws_left_out(void);
 
 #endif
