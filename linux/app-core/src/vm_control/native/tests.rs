@@ -3,6 +3,7 @@ use crate::monitor::tests::receive;
 use crate::testing::Scratch;
 use crate::vmm_control::VMM_CONTROL_SOCKET;
 use crate::vmm_control::stand_in::MockVmmServer;
+use rustix::event::{PollFd, PollFlags, poll};
 use rustix::process::{Uid, geteuid};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -106,6 +107,20 @@ fn a_stop_nobody_can_say_anything_about_is_unconfirmed() {
         Ok(Stop::Unconfirmed(why)) => assert_eq!(why.kind(), ErrorKind::NotConnected),
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn a_vm_that_ends_with_the_second_question_waiting_has_ended() {
+    let scratch = Scratch::new();
+    let listener = UnixListener::bind(scratch.path(VMM_CONTROL_SOCKET)).unwrap();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        BufReader::new(stream).read_line(&mut String::new()).unwrap();
+        // Where the guest stands is asked next, and nobody takes that one.
+        poll(&mut [PollFd::new(&listener, PollFlags::IN)], None).unwrap();
+    });
+    assert_eq!(vm(&scratch).stop().unwrap_err().kind(), ErrorKind::NotConnected);
+    server.join().unwrap();
 }
 
 /// A refusal, after which the VMM is too busy to say anything else.

@@ -44,6 +44,11 @@ impl NativeControl {
         Ok(session.exchange(request))
     }
 
+    /// Whether nobody takes questions there any more. One that hung up may still be there.
+    fn is_gone(&self) -> bool {
+        self.client.open_session().is_err_and(|error| has_ended(&error))
+    }
+
     /// The VMM may be kept from opening files itself, so it is handed the disc and not its name.
     fn insert(&self, disc: &File, force: bool) -> Result<Value, RpcError> {
         let request = json!({"op": "disc_change", "use_fd": true, "force": force});
@@ -99,7 +104,7 @@ impl VmmControl for NativeControl {
         match self.client.status() {
             Ok(status) if status.paused => Ok(Stop::Held),
             Ok(_) => Err(said(why)),
-            Err(silent) if held == Some(false) || has_ended(&silent) => Err(said(why)),
+            Err(silent) if held == Some(false) || has_ended(&silent) || self.is_gone() => Err(said(why)),
             Err(_) => Ok(Stop::Unconfirmed(said(why))),
         }
     }
@@ -121,8 +126,7 @@ impl VmmControl for NativeControl {
     fn quit(&self) -> io::Result<()> {
         let answer = self.put(&json!({"op": "quit"}), self.client.timeout())?;
         let Err(why) = answer.and_then(parse_ok) else { return Ok(()) };
-        let gone = || self.client.open_session().is_err_and(|error| has_ended(&error));
-        if why.hung_up() && gone() { Ok(()) } else { Err(said(why)) }
+        if why.hung_up() && self.is_gone() { Ok(()) } else { Err(said(why)) }
     }
 
     fn send_key(&self, qcode: &str) -> io::Result<()> {
