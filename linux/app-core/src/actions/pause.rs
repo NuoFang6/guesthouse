@@ -5,6 +5,7 @@
 
 use super::Task;
 use crate::failure::{Failure, Result};
+use crate::guest_shell::ShellAnswer;
 use crate::machine::Kind;
 use crate::pause;
 use crate::vm_control::{QmpControl, VmmControl};
@@ -206,14 +207,23 @@ fn release(task: &Task) -> Result<()> {
     }
 }
 
-/// A Windows guest's clock is set through its agent. Other guests are left to their own time service:
-/// Guesthouse has no way in to set theirs.
+/// A Windows guest's clock is set through its agent, and an Ubuntu guest's through the shell its install
+/// gave the host. Ubuntu's own time service steps a clock only as it starts and then moves it slowly, so
+/// a guest held for half an hour would be wrong for hours. Any other guest is left to its own time
+/// service: Guesthouse has no way in to set theirs.
 fn set_clock(task: &mut Task) {
-    if task.machine.kind != Kind::Windows {
-        return;
-    }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
-    if !task.ask_guest(&clock_script(now), CLOCK_SECONDS).contains(CLOCK_SET) {
+    let is_set = match task.machine.kind {
+        Kind::Windows => task.ask_guest(&clock_script(now), CLOCK_SECONDS).contains(CLOCK_SET),
+        Kind::Linux if task.machine.has_ssh_key(task.context) => {
+            let now = format!("{now}\n");
+            let answer =
+                task.context.ask_shell(&task.machine, &clock_command(), now.as_bytes(), CLOCK_SECONDS);
+            matches!(answer, ShellAnswer::Ran { status: 0, output } if output.contains(CLOCK_SET))
+        }
+        Kind::Linux | Kind::Plain => return,
+    };
+    if !is_set {
         say(task, CLOCK_NOT_SET);
     }
 }
@@ -225,6 +235,16 @@ fn clock_script(host_ms: u128) -> String {
          if ([Math]::Abs($behind) -gt {CLOCK_SLACK_MS}) {{ \
          Set-Date -Adjust ([TimeSpan]::FromMilliseconds($behind)) -ErrorAction Stop | Out-Null }}\n\
          '{CLOCK_SET}'"
+    )
+}
+
+/// The same for an Ubuntu guest, which reads the host's time on its standard input.
+fn clock_command() -> String {
+    format!(
+        "read -r host && [ -n \"$host\" ] && behind=$((host - $(date +%s%3N))) && \
+         if [ ${{behind#-}} -gt {CLOCK_SLACK_MS} ]; then \
+         date -u -s \"@$((host / 1000)).$(printf %03d $((host % 1000)))\" >/dev/null; fi && \
+         echo '{CLOCK_SET}'"
     )
 }
 

@@ -776,10 +776,15 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     }
 
     fn how_soon(&self, now: Instant) -> Waiting {
-        // While paused, only work still running on the card needs polling. Once settled, sleep with
-        // no timer so an hours-long pause costs no wakeups.
+        // While paused, only work still running on the card needs polling, and then video memory with
+        // a step left to move. Once that is done, sleep with no timer so an hours-long pause costs no
+        // wakeups.
         if self.is_paused() {
-            return if self.paused_work_in_flight() { Waiting::Background } else { Waiting::Nothing };
+            return match (self.paused_work_in_flight(), self.releasing_video_memory()) {
+                (true, _) => Waiting::Background,
+                (false, true) => Waiting::Urgent,
+                (false, false) => Waiting::Nothing,
+            };
         }
         let copies_or_frames = !self.copies.is_empty() || self.frames.is_urgent();
         // A gate held only until a doorbell's time comes needs no hurry.

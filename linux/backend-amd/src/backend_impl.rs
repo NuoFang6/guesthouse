@@ -85,7 +85,7 @@ impl Backend for AmdBackend {
         }
         let id = MemoryId(self.new_id());
         let vram_bytes = if buffer.domain & DOMAIN_VRAM != 0 { size } else { 0 };
-        self.memory.insert(id, Bo { handle, origin: Origin::Made, vram_bytes, exported: false });
+        self.memory.insert(id, Bo { handle, origin: Origin::Made, vram_bytes });
         Ok((id, size))
     }
 
@@ -111,7 +111,6 @@ impl Backend for AmdBackend {
                 handle,
                 origin: Origin::HostPages { address: host_address, size, as_dma_buf: false },
                 vram_bytes: 0,
-                exported: false,
             },
         );
         Ok(id)
@@ -128,7 +127,7 @@ impl Backend for AmdBackend {
         };
         let id = MemoryId(self.new_id());
         let origin = Origin::HostPages { address: host_address, size, as_dma_buf: true };
-        self.memory.insert(id, Bo { handle, origin, vram_bytes: 0, exported: false });
+        self.memory.insert(id, Bo { handle, origin, vram_bytes: 0 });
         Ok(id)
     }
 
@@ -445,12 +444,10 @@ impl Backend for AmdBackend {
         self.make_plain(memory, "exported").map_err(BackendError::new)?;
         let bo = self
             .memory
-            .get_mut(&memory)
+            .get(&memory)
             .ok_or_else(|| BackendError::new("exporting memory that does not exist"))?;
-        let fd = memory::export(&self.device, bo.handle)
-            .map_err(|error| BackendError::new(format!("PRIME export: {error}")))?;
-        bo.exported = true;
-        Ok(fd)
+        memory::export(&self.device, bo.handle)
+            .map_err(|error| BackendError::new(format!("PRIME export: {error}")))
     }
 
     fn context_allowed(&mut self, node: u32, _client_hint: u32) -> bool {

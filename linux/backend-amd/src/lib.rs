@@ -137,7 +137,6 @@ pub(crate) struct Bo {
     pub(crate) handle: GemHandle,
     pub(crate) origin: Origin,
     pub(crate) vram_bytes: u64,
-    pub(crate) exported: bool,
 }
 
 /// A GPU address space, with a VM of its own on amdgpu. The ranges and mappings are kept here too,

@@ -12,7 +12,7 @@ use crate::daemon::detached;
 use crate::failure::Result;
 use crate::log::{open_for_appending, write_log};
 use crate::machine::{Kind, Machine, load};
-use crate::pause::{IdleAction, read_settings, refusal};
+use crate::pause::{IdleAction, on_purpose, read_settings, refusal};
 use crate::processes::running_machine;
 use crate::tasks::{State, TASK_PROGRAM, launch, status};
 use crate::vm_control::{QmpControl, VmmControl};
@@ -71,11 +71,24 @@ pub fn ensure_watcher(context: &Context, machine: &Machine, slot: Slot) {
 #[derive(Debug, Default)]
 struct WatchTracker {
     quiet_ticks: u32,
+    /// When the machine was last seen held. Somebody who lets it go on wants it, and the guest still
+    /// counts its last input from before, as its own time stood still.
+    held_at: Option<Duration>,
 }
 
 impl WatchTracker {
     fn reset(&mut self) {
         self.quiet_ticks = 0;
+    }
+
+    fn held(&mut self, now: Duration) {
+        self.quiet_ticks = 0;
+        self.held_at = Some(now);
+    }
+
+    /// Whether the machine went on less than `limit` ago.
+    fn just_went_on(&self, now: Duration, limit: Duration) -> bool {
+        self.held_at.is_some_and(|held| now.saturating_sub(held) < limit)
     }
 
     fn step(&mut self, verdict: &Verdict, action: IdleAction) -> Option<IdleAction> {
@@ -129,6 +142,9 @@ pub fn run_watcher(context: &Context, machine_id: &str) -> Result<()> {
             if running_machine(context, &machine).is_none_or(|(s, _)| s != context.slot.number()) {
                 break 'watch;
             }
+            if on_purpose(context, &machine, None) {
+                tracker.held(context.clock.now());
+            }
         }
         let Ok(machine) = load(context, machine_id) else { break };
         let settings = read_settings(context, &machine);
@@ -142,7 +158,12 @@ pub fn run_watcher(context: &Context, machine_id: &str) -> Result<()> {
             break;
         }
         let found = status(context, &machine);
-        if found.state != State::Running || found.busy || machine.installing {
+        let limit = Duration::from_secs(60 * u64::from(settings.idle_minutes));
+        if found.state != State::Running
+            || found.busy
+            || machine.installing
+            || tracker.just_went_on(context.clock.now(), limit)
+        {
             tracker.reset();
             continue;
         }
@@ -220,6 +241,22 @@ mod tests {
         assert_eq!(tracker.step(&Verdict::Idle, IdleAction::Pause), Some(IdleAction::Pause));
         assert_eq!(tracker.step(&Verdict::Idle, IdleAction::Pause), None, "resets after firing");
         assert_eq!(tracker.step(&Verdict::Idle, IdleAction::Off), None);
+    }
+
+    #[test]
+    fn a_machine_that_went_on_has_its_whole_idle_time_before_it_is_held_again() {
+        let minutes = |count: u64| Duration::from_secs(60 * count);
+        let mut tracker = WatchTracker::default();
+        assert!(!tracker.just_went_on(minutes(90), minutes(30)), "it was never held");
+        assert_eq!(tracker.step(&Verdict::Idle, IdleAction::Pause), None);
+        tracker.held(minutes(100));
+        assert!(tracker.just_went_on(minutes(101), minutes(30)));
+        assert!(!tracker.just_went_on(minutes(130), minutes(30)));
+        assert_eq!(
+            tracker.step(&Verdict::Idle, IdleAction::Pause),
+            None,
+            "being held starts the count again"
+        );
     }
 
     #[test]

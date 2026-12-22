@@ -215,7 +215,9 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
     fn fence_timeout(&mut self, now: Instant) -> Option<Duration> {
         if self.router.session().is_paused() && self.waiting.any() {
             self.urgent_since = None;
-            return Some(PARKED_POLL);
+            // Video memory has a step left to move, and the sockets are looked at between two steps.
+            let moving = self.waiting == Waiting::Urgent;
+            return Some(if moving { Duration::ZERO } else { PARKED_POLL });
         }
         match self.waiting {
             Waiting::Nothing => {

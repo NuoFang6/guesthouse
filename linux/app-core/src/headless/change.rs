@@ -109,6 +109,15 @@ fn check_display(context: &Context, machine: &Machine, key: &str) -> Result<()> 
     Ok(())
 }
 
+/// Refuses a setting that would pause a machine that can't be paused, as it would do nothing when its
+/// time came. One being installed can be paused later, so its settings can be made now.
+fn must_be_pausable(context: &Context, machine: &Machine, pauses: bool) -> Result<()> {
+    if !pauses || machine.installing {
+        return Ok(());
+    }
+    crate::pause::refusal(context, machine).map_or(Ok(()), |why| Err(Failure(why)))
+}
+
 fn only_for_windows(machine: &Machine, key: &str) -> Result<()> {
     match machine.kind {
         Kind::Windows => Ok(()),
@@ -290,12 +299,14 @@ pub(super) fn set(
         "on-close" => {
             let mut settings = crate::pause::read_settings(context, &machine);
             settings.on_close = crate::pause::OnClose::parse(value)?;
+            must_be_pausable(context, &machine, settings.on_close == crate::pause::OnClose::Pause)?;
             crate::pause::write_settings(context, &machine, &settings)?;
             return Ok(writeln!(out, "{}: on-close set to {}.", machine.name, settings.on_close.name())?);
         }
         "pause-on-sleep" => {
             let mut settings = crate::pause::read_settings(context, &machine);
             settings.pause_on_sleep = on_or_off(key, value)?;
+            must_be_pausable(context, &machine, settings.pause_on_sleep)?;
             crate::pause::write_settings(context, &machine, &settings)?;
             return Ok(writeln!(
                 out,
@@ -307,6 +318,12 @@ pub(super) fn set(
         "idle-action" => {
             let mut settings = crate::pause::read_settings(context, &machine);
             settings.idle_action = crate::pause::IdleAction::parse(value)?;
+            if settings.idle_action != crate::pause::IdleAction::Off && machine.kind != Kind::Windows {
+                return Err(Failure(format!(
+                    "{key} is only for a Windows machine, as no other guest says when it was last used."
+                )));
+            }
+            must_be_pausable(context, &machine, settings.idle_action == crate::pause::IdleAction::Pause)?;
             crate::pause::write_settings(context, &machine, &settings)?;
             if let Some(slot) = status(context, &machine).slot {
                 crate::idle::ensure_watcher(context, &machine, crate::slots::number(slot));

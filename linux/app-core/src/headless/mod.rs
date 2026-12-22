@@ -82,6 +82,9 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
   start MACHINE [--no-wait]  start it, saying each step until it is ready
   stop MACHINE               ask the guest to shut down, and wait for it
   off MACHINE                cut the power, as Force Off does
+  pause MACHINE              hold a running machine where it is. The video memory of a Windows machine
+                             on an AMD card moves into this PC's RAM meanwhile, if there is room
+  continue MACHINE           let a paused machine go on
   log MACHINE                where the log is, and the end of it
   command MACHINE            what would start it beside your own QEMU or libvirt, printed
   snapshots MACHINE          its snapshots, and which ones Guesthouse took by itself
@@ -156,12 +159,17 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
   set MACHINE SETTING VALUE  cores, ram, vram, screen, refresh, network, passt, bridge, only-through,
                              dns, sound, microphone, share, window-speed, dlss, start-unjailed, remote-desktop, ssh,
                              app-windows, remote-view, auto-snapshot, share-read-only, iso,
-                             throwaway, vendor-id, allow-mcp, virtio-net
+                             throwaway, vendor-id, allow-mcp, virtio-net, on-close, pause-on-sleep,
+                             idle-action, idle-minutes
                              ram takes a size in GiB or auto for installed Windows guests.
                              only-through is an interface's name, such as wg0, or off. dns is an
                              IPv4 address, or auto. iso is an ISO path, or none. vendor-id takes
                              retry: a Windows machine kept on Microsoft's vendor ID has its card
-                             maker's tried again at the next start
+                             maker's tried again at the next start. on-close is what happens to
+                             the machine when its window or the app closes: default, keep, pause or
+                             shutdown. pause-on-sleep on pauses it while this PC sleeps, if the app
+                             is open. idle-action is what happens to a Windows machine nobody has
+                             used for idle-minutes (5 to 1440): off, pause or shutdown
   forward MACHINE add|remove tcp|udp HOST GUEST
                              a port on this PC that reaches a port in the guest
   disk MACHINE list|add GIB [--folder PATH]|attach PATH|grow PATH GIB|remove PATH [--delete]
@@ -316,6 +324,7 @@ fn list(context: &Context, json: bool, out: &mut dyn Write) -> Result<()> {
                     "name": machine.name,
                     "os": kind_word(machine.kind),
                     "running": st.state == State::Running,
+                    "paused": st.state == State::Paused,
                     "allow_mcp": machine.allow_mcp,
                     "remote_view": remote,
                 })

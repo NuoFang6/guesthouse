@@ -141,9 +141,10 @@ pub trait Backend: Sized {
 
     fn release_memory(&mut self, memory: MemoryId);
 
-    /// Moves guest video memory off the card while the VM is paused, within `host_ram_budget` bytes
-    /// of host RAM. Returns the bytes moved off the card, or `0` if left in place. Called only once
-    /// every queue with work on the card has settled.
+    /// Moves a step of the guest's video memory off the card while the VM is paused, within
+    /// `host_ram_budget` bytes of host RAM, and waits for it. Returns the bytes this step moved, or `0`
+    /// once nothing more is to move. A step is small enough that the daemon still answers its sockets
+    /// in good time between two. Called only once every queue with work on the card has settled.
     fn release_video_memory(&mut self, _host_ram_budget: u64) -> u64 {
         0
     }

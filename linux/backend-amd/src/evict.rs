@@ -1,10 +1,15 @@
 //! Moving guest video memory off an AMD card while the VM is paused, without root privileges.
 //!
-//! `AMDGPU_GEM_OP_SET_PLACEMENT` sets each unexported VRAM buffer's preferred and allowed domains
-//! to `DOMAIN_GTT` (host RAM), and an SDMA NOP submission on the owning render-node file makes
-//! `amdgpu` validate and migrate those buffers out of VRAM. On resume, placement is set back to
-//! `DOMAIN_VRAM` (for which `amdgpu` automatically keeps `DOMAIN_GTT` as a fallback when the card
-//! is full), so the guest's next submission brings its buffers back to VRAM seamlessly.
+//! `AMDGPU_GEM_OP_SET_PLACEMENT` sets each VRAM buffer's preferred and allowed domains to
+//! `DOMAIN_GTT` (host RAM), and an SDMA NOP submission on the owning render-node file makes
+//! `amdgpu` validate and migrate those buffers out of VRAM. They go [`STEP_BYTES`] at a time, and the
+//! daemon looks at its sockets between two steps. On resume, placement is set back to `DOMAIN_VRAM`
+//! (for which `amdgpu` automatically keeps `DOMAIN_GTT` as a fallback when the card is full), so the
+//! guest's next submission brings its buffers back to VRAM seamlessly.
+//!
+//! Buffers handed out as files go too: the window's slots, and what the guest's CPU has locked. The
+//! kernel moves them under whoever holds the file, as it does when the card runs full. A viewer on
+//! the same card and a CPU mapping follow the buffer. One the kernel has pinned stays where it is.
 
 use crate::copy_ib::{self, CopyIb};
 use crate::info::HW_IP_DMA;
@@ -13,13 +18,16 @@ use crate::space_vm::{Origin, always_valid_handle};
 use crate::submit::{self, Context, Ib, Syncobj, wait_eventfd};
 use crate::{AmdBackend, Bo};
 use guesthouse_backend::{MemoryId, SpaceId};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 
 /// Eight zero dwords: an SDMA NOP packet aligned to the engine's 8-dword fetch block.
 const SDMA_NOP_IB: [u32; 8] = [0; 8];
 /// Maximum plain handles listed per eviction submission (well under kernel's 131072 BO-list cap).
 const EVICT_BO_CHUNK: usize = 4096;
+/// About how much one step moves, or one buffer if that is bigger. A card on PCIe moves some GiB a
+/// second, so a step is a fraction of a second.
+const STEP_BYTES: u64 = 512 * 1024 * 1024;
 /// How long to wait for one eviction submission to finish migrating buffers to GTT.
 const EVICT_WAIT_MS: i32 = 30_000;
 
@@ -28,6 +36,8 @@ const EVICT_WAIT_MS: i32 = 30_000;
 #[derive(Debug, Default)]
 pub(crate) struct EvictedBuffers {
     items: Vec<(MemoryId, u64)>,
+    /// Every buffer a step has taken up in this pause, moved or not, so none is taken up twice.
+    seen: HashSet<MemoryId>,
     device_ctx: Option<Context>,
     device_ib_mapped: bool,
 }
@@ -40,7 +50,7 @@ impl EvictedBuffers {
     }
 }
 
-/// Partitioned eviction plan: plain buffers on the primary open, and always-valid buffers per space.
+/// What one step moves: plain buffers on the primary open, and always-valid buffers per space.
 struct Plan {
     plain: Vec<(MemoryId, GemHandle, u64)>,
     by_space: BTreeMap<SpaceId, Vec<(MemoryId, GemHandle, u64)>>,
@@ -48,18 +58,43 @@ struct Plan {
 }
 
 impl AmdBackend {
-    /// Moves eligible VRAM allocations to GTT within `host_ram_budget`, returning moved bytes.
+    /// Moves the next step of eligible VRAM allocations to GTT within `host_ram_budget`, returning the
+    /// bytes it moved. Zero when there are none left, or when this step failed and stays on the card.
     pub(crate) fn release_vram(&mut self, host_ram_budget: u64) -> u64 {
-        self.finish_copy_on_card();
-        let plan = self.build_evict_plan();
-        if plan.total_bytes == 0 || plan.total_bytes > host_ram_budget {
-            return 0;
+        let moved = self.release_next_step(host_ram_budget);
+        // A pause that moved nothing has nothing to restore, and the next one tries every buffer again.
+        if moved == 0 && self.evicted.items.is_empty() {
+            self.evicted.seen.clear();
         }
+        moved
+    }
+
+    fn release_next_step(&mut self, host_ram_budget: u64) -> u64 {
+        self.finish_copy_on_card();
         if let Err(error) = self.ensure_copy_ib() {
             log::warn!("skipping VRAM release while paused: {error}");
             return 0;
         }
+        loop {
+            let plan = self.build_evict_plan(host_ram_budget);
+            if plan.total_bytes == 0 {
+                return 0;
+            }
+            match self.release_step(plan) {
+                // The kernel refused every buffer of this step, and the next may still go.
+                Ok(0) => {}
+                Ok(moved) => return moved,
+                Err(why) => {
+                    log::warn!("VRAM release failed, so what is left stays on the card: {why}");
+                    return 0;
+                }
+            }
+        }
+    }
 
+    /// Moves what `plan` holds, and says how much of it went. If a submission fails, the whole step
+    /// gets its placement back.
+    fn release_step(&mut self, plan: Plan) -> Result<u64, String> {
         // Update placement on every candidate buffer first so no submission pulls an imported
         // buffer back into VRAM while another open is evicting.
         let mut moved_records: Vec<(MemoryId, u64)> = Vec::new();
@@ -105,35 +140,37 @@ impl AmdBackend {
         }
 
         if moved_records.is_empty() {
-            return 0;
+            return Ok(0);
         }
 
         // Trigger the actual TTM migrations via SDMA NOP submissions.
         if !plain_handles.is_empty()
             && let Err(error) = self.submit_device_evict(&plain_handles)
         {
-            log::warn!("VRAM release on primary open failed, restoring placement: {error}");
-            self.evicted.items = moved_records;
-            self.restore_vram();
-            return 0;
+            self.place(moved_records);
+            return Err(format!("on the primary open: {error}"));
         }
 
         for space_id in spaces_to_submit {
             if let Err(error) = self.run_dma(space_id, &[], &SDMA_NOP_IB) {
-                log::warn!("VRAM release in space {} failed, restoring placement: {error}", space_id.0);
-                self.evicted.items = moved_records;
-                self.restore_vram();
-                return 0;
+                self.place(moved_records);
+                return Err(format!("in space {}: {error}", space_id.0));
             }
         }
 
-        self.evicted.items = moved_records;
-        moved_bytes
+        self.evicted.items.append(&mut moved_records);
+        Ok(moved_bytes)
     }
 
     /// Restores `DOMAIN_VRAM` preference on every still-live buffer moved by [`Self::release_vram`].
     pub(crate) fn restore_vram(&mut self) {
+        self.evicted.seen.clear();
         let items = std::mem::take(&mut self.evicted.items);
+        self.place(items);
+    }
+
+    /// Sets each buffer that is still live to the domain beside it.
+    fn place(&self, items: Vec<(MemoryId, u64)>) {
         for (id, domain) in items {
             let Some(&bo) = self.memory.get(&id) else { continue };
             let result = match bo.origin {
@@ -151,13 +188,21 @@ impl AmdBackend {
         }
     }
 
-    fn build_evict_plan(&self) -> Plan {
+    /// The next step: buffers no step has taken up yet, until they come to [`STEP_BYTES`] or to all
+    /// `host_ram_budget` has room for.
+    fn build_evict_plan(&mut self, host_ram_budget: u64) -> Plan {
         let mut plain = Vec::new();
         let mut by_space: BTreeMap<SpaceId, Vec<(MemoryId, GemHandle, u64)>> = BTreeMap::new();
         let mut total_bytes: u64 = 0;
 
-        for (&id, &Bo { handle, origin, vram_bytes, exported }) in &self.memory {
-            if vram_bytes == 0 || exported {
+        for (&id, &Bo { handle, origin, vram_bytes }) in &self.memory {
+            if vram_bytes == 0 || self.evicted.seen.contains(&id) {
+                continue;
+            }
+            if total_bytes >= STEP_BYTES {
+                break;
+            }
+            if total_bytes.saturating_add(vram_bytes) > host_ram_budget {
                 continue;
             }
             match origin {
@@ -177,6 +222,8 @@ impl AmdBackend {
                 Origin::HostPages { .. } => {}
             }
         }
+        let taken = plain.iter().chain(by_space.values().flatten()).map(|&(id, ..)| id);
+        self.evicted.seen.extend(taken);
         Plan { plain, by_space, total_bytes }
     }
 
@@ -245,3 +292,6 @@ mod tests {
         assert!(EVICT_BO_CHUNK + 1 < 131_072);
     };
 }
+
+#[cfg(test)]
+mod card_tests;

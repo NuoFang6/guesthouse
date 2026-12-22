@@ -5,7 +5,9 @@
 //! sends nothing. So while the VM is paused no deadline runs out: no queue is failed, nothing counts
 //! toward the fault rate, and no gate opens before its fence. [`Session::poll`] still watches work
 //! already on the card so it finishes and, once settled, moves video memory off the card when host
-//! RAM has room. Once settled and done, polling stops so a pause over hours costs no wakeups.
+//! RAM has room. That goes a step at a time, one for each poll, so that the daemon still answers: the
+//! app waits a few seconds for its answer, and a big card's memory takes longer than that. Once
+//! settled and done, polling stops so a pause over hours costs no wakeups.
 //! When the VM goes on, video memory placement is restored and each deadline moves later by the
 //! time it was paused, so what had three seconds left still has three. What the host driver says
 //! faulted is still counted while paused: it did fault, and the fault rate is what keeps a guest
@@ -27,12 +29,25 @@ pub(crate) enum VramHold {
     Kept,
     /// Waiting for work already on the card to settle before moving video memory off it.
     Pending,
+    /// Moving off the card, a step for each poll, with this many bytes away so far.
+    Releasing(u64),
     /// Moved off the card while paused, by this many bytes, to restore on resume.
     Released(u64),
 }
 
+impl VramHold {
+    /// The bytes that are off the card for this pause.
+    fn away(self) -> u64 {
+        match self {
+            Self::Releasing(bytes) | Self::Released(bytes) => bytes,
+            Self::Kept | Self::Pending => 0,
+        }
+    }
+}
+
 impl<B: Backend, M: GuestMemory> Session<B, M> {
-    /// The VM has been paused at `now`. Pausing a paused VM changes nothing.
+    /// The VM has been paused at `now`. Pausing a paused VM changes nothing. Its video memory leaves
+    /// the card in the polls that follow.
     pub fn pause(&mut self, now: Instant) {
         if self.paused_at.is_some() {
             return;
@@ -40,7 +55,6 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         self.paused_at = Some(now);
         self.vram_hold = VramHold::Pending;
         log::info!("the VM is paused, so none of its deadlines run until it goes on");
-        self.try_release_video_memory();
     }
 
     /// The VM goes on at `now`. Video memory placement is restored, and every deadline moves later
@@ -48,7 +62,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     pub fn resume(&mut self, now: Instant) {
         let Some(from) = self.paused_at.take() else { return };
         let released = std::mem::replace(&mut self.vram_hold, VramHold::Kept);
-        if matches!(released, VramHold::Released(_)) {
+        if released.away() > 0 {
             self.backend.restore_video_memory();
         }
         let gap = now.saturating_duration_since(from);
@@ -66,10 +80,12 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
 
     /// Bytes of video memory currently moved off the card for this pause, if any.
     pub fn released_video_memory(&self) -> u64 {
-        match self.vram_hold {
-            VramHold::Released(bytes) => bytes,
-            VramHold::Kept | VramHold::Pending => 0,
-        }
+        self.vram_hold.away()
+    }
+
+    /// Whether the next poll has video memory to move off the card.
+    pub(crate) fn releasing_video_memory(&self) -> bool {
+        self.is_paused() && matches!(self.vram_hold, VramHold::Releasing(_))
     }
 
     /// The time a new deadline counts from: now, or while paused the moment the pause began, so that
@@ -95,36 +111,44 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         !self.queues_settled() || !self.copies.is_empty() || self.backend.needs_polling()
     }
 
-    /// Moves video memory off the card once work already on it has settled, if host RAM has room.
+    /// Moves a step of video memory off the card once work already on it has settled, if host RAM has
+    /// room for it all. The room is read again for each step, as others take memory meanwhile.
     pub(crate) fn try_release_video_memory(&mut self) {
-        if !self.is_paused() || !matches!(self.vram_hold, VramHold::Pending) {
+        if !self.is_paused() || self.paused_work_in_flight() {
             return;
         }
-        if self.paused_work_in_flight() {
-            return;
-        }
-        let on_card = self.video_in_use();
-        if on_card == 0 {
+        let away = match self.vram_hold {
+            VramHold::Pending => 0,
+            VramHold::Releasing(away) => away,
+            VramHold::Kept | VramHold::Released(_) => return,
+        };
+        let budget = self.ram_budget_for_release();
+        if away == 0 && !self.host_has_room(budget) {
             self.vram_hold = VramHold::Kept;
             return;
         }
-        let budget = self.ram_budget_for_release();
+        let moved = self.backend.release_video_memory(budget);
+        self.vram_hold = match (moved, away) {
+            (0, 0) => VramHold::Kept,
+            (0, _) => {
+                log::info!("moved {} MiB of video memory off the card while paused", away / BYTES_PER_MIB);
+                VramHold::Released(away)
+            }
+            _ => VramHold::Releasing(away.saturating_add(moved)),
+        };
+    }
+
+    /// Whether the guest has video memory on the card, and host RAM has room for all of it.
+    fn host_has_room(&self, budget: u64) -> bool {
+        let on_card = self.video_in_use();
         if on_card > budget {
             log::info!(
                 "leaving {} MiB of video memory on the card while paused: host RAM budget is {} MiB",
                 on_card / BYTES_PER_MIB,
                 budget / BYTES_PER_MIB
             );
-            self.vram_hold = VramHold::Kept;
-            return;
         }
-        let moved = self.backend.release_video_memory(budget);
-        if moved > 0 {
-            log::info!("moved {} MiB of video memory off the card while paused", moved / BYTES_PER_MIB);
-            self.vram_hold = VramHold::Released(moved);
-        } else {
-            self.vram_hold = VramHold::Kept;
-        }
+        (1..=budget).contains(&on_card)
     }
 
     fn ram_budget_for_release(&self) -> u64 {

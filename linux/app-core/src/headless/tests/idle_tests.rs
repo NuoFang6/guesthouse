@@ -1,10 +1,11 @@
 use super::*;
-use crate::agent::GuestAgent;
 use crate::agent::make_token;
 use crate::agent::stand_in::ScriptedAgent;
+use crate::clock::Clock;
 use crate::clock::stand_in::Ticking;
 use crate::idle::write_guest_stat;
 use std::sync::Arc;
+use std::time::Duration;
 
 const NOTHING: &str =
     "p|DISPLAY:\np|None.\np|\np|SYSTEM:\np|None.\np|\np|AWAYMODE:\np|None.\np|\np|EXECUTION:\np|None.\n";
@@ -70,13 +71,17 @@ fn a_silent_agent_is_cannot_tell_and_not_idle() {
     assert!(!out.contains("Would count as idle."), "{out}");
 }
 
-/// An agent whose guest runs while it is asked: the time the VM has had in the guest goes up.
-struct Working(Context);
+/// A clock whose guest runs while time goes by: the time the VM has had in the guest goes up.
+struct Working(Context, Ticking);
 
-impl GuestAgent for Working {
-    fn ask(&self, _: &crate::guest_end::GuestEnd, _: &str, _: &str, _: u64) -> String {
+impl Clock for Working {
+    fn now(&self) -> Duration {
+        self.1.now()
+    }
+
+    fn sleep(&self, time: Duration) {
+        self.1.sleep(time);
         write_guest_stat(&self.0, 40, 40, 1000 + 800);
-        String::new()
     }
 }
 
@@ -86,9 +91,9 @@ fn work_in_the_guest_is_busy_even_when_the_rest_could_not_be_read() {
     let (mut context, _) = rig(&scratch, Kind::Windows, &[]);
     let mut same = scratch_context(&scratch);
     same.processes = context.processes.clone();
-    context.agent = Arc::new(Working(same));
+    context.clock = Arc::new(Working(same, Ticking::default()));
     let out = said(&context, "idle work").0;
-    // 800 ticks are 8 seconds of guest time, in the 2 seconds the reading takes.
+    // 800 ticks are 8 seconds of guest time, in the 2 seconds between the two looks.
     assert!(out.contains("CPU time         400% of one core, over 2 seconds\n"), "{out}");
     assert!(out.contains("Not idle.\nBusy: the guest is using 400% of a core."), "{out}");
 }

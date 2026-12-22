@@ -37,11 +37,6 @@ pub fn first_look(context: &Context, pid: u32) -> Signal<First> {
 }
 
 impl First {
-    /// When the first look was, by the context's clock.
-    pub fn at(&self) -> Duration {
-        self.at
-    }
-
     /// How many cores the vCPUs ran, on average, since the first look, and for how many seconds.
     pub fn since(&self, context: &Context) -> Signal<(f64, f64)> {
         let (ticks, started) = look(context, self.pid)?;

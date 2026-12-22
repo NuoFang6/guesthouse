@@ -163,7 +163,9 @@ pub struct StandIn {
     pub release_calls: u32,
     pub restore_calls: u32,
     pub last_ram_budget: Option<u64>,
+    /// What is still on the card for a pause to move off it, and how much of it goes in one step.
     pub release_bytes: u64,
+    pub release_step: u64,
     /// A monitored fence's GPU address each submission asks the host about, and what the last
     /// answer was.
     pub ask_monitored: Option<u64>,
@@ -279,6 +281,7 @@ impl StandIn {
             restore_calls: 0,
             last_ram_budget: None,
             release_bytes: 0,
+            release_step: u64::MAX,
             ask_monitored: None,
             runs_sent: 0,
             runs_ended: None,
@@ -501,7 +504,9 @@ impl Backend for StandIn {
     fn release_video_memory(&mut self, host_ram_budget: u64) -> u64 {
         self.release_calls += 1;
         self.last_ram_budget = Some(host_ram_budget);
-        self.release_bytes.min(host_ram_budget)
+        let moved = self.release_bytes.min(self.release_step).min(host_ram_budget);
+        self.release_bytes -= moved;
+        moved
     }
 
     fn restore_video_memory(&mut self) {

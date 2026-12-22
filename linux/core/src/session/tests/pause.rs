@@ -188,8 +188,11 @@ fn video_memory_is_released_only_after_queues_settle_and_restored_on_resume() {
     assert_eq!(session.backend().release_calls, 0);
 
     session.memory_mut().write_u64(queue_fence, 1).unwrap();
-    assert_eq!(session.poll(start + 2 * A_SECOND), Waiting::Nothing, "stops polling once settled");
+    assert_eq!(session.poll(start + 2 * A_SECOND), Waiting::Urgent, "there may be more to move");
     assert_eq!(session.backend().release_calls, 1);
+    assert_eq!(session.poll(start + 2 * A_SECOND), Waiting::Nothing, "stops polling once all is away");
+    assert_eq!(session.poll(start + 3 * A_SECOND), Waiting::Nothing);
+    assert_eq!(session.backend().release_calls, 2, "asked until nothing moved, and not again");
     assert_eq!(session.backend().last_ram_budget, Some(1024 * 1024));
     assert_eq!(session.video_use().on_card, 0);
     assert_eq!(session.video_use().spilled, 64 * 1024);
@@ -199,6 +202,61 @@ fn video_memory_is_released_only_after_queues_settle_and_restored_on_resume() {
     assert_eq!(session.video_use().on_card, 64 * 1024);
     assert_eq!(session.video_use().spilled, 0);
     let _ = alloc;
+}
+
+/// A paused session whose guest has `STEPS` steps of video memory, none of it moved yet.
+fn paused_with_steps_to_move(start: Instant) -> TestSession {
+    let mut session = running_session();
+    let _ = allocate(&mut session, private(STEPS * STEP));
+    session.host_ram_budget = Some(1024 * 1024);
+    session.backend_mut().release_bytes = STEPS * STEP;
+    session.backend_mut().release_step = STEP;
+    session.pause(start);
+    session
+}
+
+const STEP: u64 = 64 * 1024;
+const STEPS: u64 = 4;
+
+#[test]
+fn a_pause_answers_before_any_video_memory_moves_and_moves_one_step_a_poll() {
+    let start = Instant::now();
+    let mut session = paused_with_steps_to_move(start);
+    assert_eq!(session.backend().release_calls, 0, "the app hears that the daemon is parked first");
+    assert!(session.is_paused() && session.queues_settled());
+    for step in 1..=STEPS {
+        assert_eq!(session.poll(start), Waiting::Urgent);
+        assert_eq!(session.released_video_memory(), step * STEP);
+    }
+    assert_eq!(session.poll(start), Waiting::Nothing);
+    assert_eq!(session.video_use().on_card, 0);
+    session.resume(start + AN_HOUR);
+    assert_eq!(session.backend().restore_calls, 1);
+}
+
+#[test]
+fn a_vm_that_goes_on_between_two_steps_gets_back_what_had_moved_and_no_more_leaves() {
+    let start = Instant::now();
+    let mut session = paused_with_steps_to_move(start);
+    let _ = session.poll(start);
+    assert_eq!(session.released_video_memory(), STEP);
+    session.resume(start + A_SECOND);
+    assert_eq!(session.backend().restore_calls, 1);
+    assert_eq!(session.released_video_memory(), 0);
+    let _ = session.poll(start + A_SECOND);
+    assert_eq!(session.backend().release_calls, 1, "nothing leaves the card while the VM runs");
+}
+
+#[test]
+fn a_step_host_ram_has_no_room_for_ends_the_release_and_keeps_what_moved() {
+    let start = Instant::now();
+    let mut session = paused_with_steps_to_move(start);
+    let _ = session.poll(start);
+    session.host_ram_budget = Some(0);
+    assert_eq!(session.poll(start), Waiting::Nothing);
+    assert_eq!(session.released_video_memory(), STEP);
+    session.resume(start + A_SECOND);
+    assert_eq!(session.backend().restore_calls, 1);
 }
 
 #[test]

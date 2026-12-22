@@ -13,10 +13,18 @@ const SCRIPT: &str = "idle.ps1";
 /// It runs Guesthouse's program in the user's session and waits up to ten seconds for it.
 const SCRIPT_SECONDS: u64 = 30;
 
-/// Reads the machine that runs in `slot` as the QEMU of `qemu_pid`. The CPU time is a rate over the
-/// time the guest takes to answer, and at least [`LEAST_WINDOW`].
+/// Reads the machine that runs in `slot` as the QEMU of `qemu_pid`. The CPU time is a rate over
+/// [`LEAST_WINDOW`], and is read before the guest is asked anything: its answer costs an idle guest
+/// more than it uses by itself, and would have it count as busy.
 pub fn take(context: &Context, machine: &Machine, slot: u8, qemu_pid: u32) -> IdleReading {
-    let first = first_look(context, qemu_pid);
+    let measured = first_look(context, qemu_pid).and_then(|first| {
+        context.clock.sleep(LEAST_WINDOW);
+        first.since(context)
+    });
+    let (vcpu_cores, vcpu_window_seconds) = match measured {
+        Ok((cores, seconds)) => (Ok(cores), seconds),
+        Err(unread) => (Err(unread), 0.0),
+    };
     let kind = if machine.kind == Kind::Windows { GuestKind::Windows } else { GuestKind::Other };
     let (remote_sessions, power_requests, input) = match kind {
         GuestKind::Windows => {
@@ -27,16 +35,6 @@ pub fn take(context: &Context, machine: &Machine, slot: u8, qemu_pid: u32) -> Id
             let why = Unread::new("this kind of guest has nothing in it that answers");
             (Err(why.clone()), Err(why.clone()), Err(why))
         }
-    };
-    let at = context.clock.now();
-    if let Ok(first) = &first {
-        let waited = at.saturating_sub(first.at());
-        context.clock.sleep(LEAST_WINDOW.saturating_sub(waited));
-    }
-    let measured = first.and_then(|first| first.since(context));
-    let (vcpu_cores, vcpu_window_seconds) = match measured {
-        Ok((cores, seconds)) => (Ok(cores), seconds),
-        Err(unread) => (Err(unread), 0.0),
     };
     IdleReading { kind, input, remote_sessions, power_requests, vcpu_cores, vcpu_window_seconds }
 }
@@ -51,9 +49,10 @@ fn ask(context: &Context, machine: &Machine, slot: u8) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::make_token;
     use crate::agent::stand_in::ScriptedAgent;
+    use crate::agent::{GuestAgent, make_token};
     use crate::clock::stand_in::Ticking;
+    use crate::guest_end::GuestEnd;
     use crate::idle::write_guest_stat;
     use crate::idle::{Input, PowerKind};
     use crate::testing::{Scratch, scratch_context};
@@ -99,6 +98,29 @@ mod tests {
         let monitor = context.run_folder(Some(slots::number(1))).join(crate::monitor::MAIN_SOCKET);
         assert_eq!(asked[0].0, monitor, "through the slot it runs in");
         assert_eq!(asked[0].2, "read it", "the guest has the helper itself");
+    }
+
+    /// A guest that is busy for as long as it takes to answer, and at no other time.
+    struct BusyAnswering(std::path::PathBuf);
+
+    impl GuestAgent for BusyAnswering {
+        fn ask(&self, _end: &GuestEnd, _token: &str, _script: &str, _seconds: u64) -> String {
+            let stat = std::fs::read_to_string(&self.0).unwrap();
+            std::fs::write(&self.0, stat.replace(" 100 ", " 900 ")).unwrap();
+            answer(POWER_NOTHING, "600")
+        }
+    }
+
+    #[test]
+    fn what_the_guests_answer_costs_does_not_count_as_its_use() {
+        let scratch = Scratch::new();
+        let (mut context, machine, _) = rig(&scratch, ScriptedAgent::default(), Kind::Windows);
+        let stat = context.processes.join("800/stat");
+        let before = std::fs::read_to_string(&stat).unwrap();
+        context.agent = Arc::new(BusyAnswering(stat.clone()));
+        let reading = take(&context, &machine, 0, 800);
+        assert_ne!(std::fs::read_to_string(&stat).unwrap(), before, "the answer cost guest time");
+        assert_eq!((reading.vcpu_cores, reading.input), (Ok(0.0), Ok(Input::Seconds(600))));
     }
 
     #[test]

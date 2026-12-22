@@ -70,10 +70,8 @@ impl AmdBackend {
         vm.adopt_own(handle);
         let id = MemoryId(self.new_id());
         let vram_bytes = if buffer.domain & memory::DOMAIN_VRAM != 0 { size } else { 0 };
-        self.memory.insert(
-            id,
-            Bo { handle: always_valid_key(handle), origin: Origin::AlwaysValid, vram_bytes, exported: false },
-        );
+        self.memory
+            .insert(id, Bo { handle: always_valid_key(handle), origin: Origin::AlwaysValid, vram_bytes });
         self.always_valid_buffers.insert(id, AlwaysValidBuffer { space, size, alignment, buffer });
         Ok((id, size))
     }
@@ -108,8 +106,8 @@ impl AmdBackend {
             return Err(format!("GEM_METADATA: {error}"));
         }
         let vram_bytes = if made.buffer.domain & memory::DOMAIN_VRAM != 0 { made.size } else { 0 };
-        let from = Bo { handle: key, origin: Origin::AlwaysValid, vram_bytes, exported: false };
-        let to = Bo { handle: plain, origin: Origin::Made, vram_bytes, exported: false };
+        let from = Bo { handle: key, origin: Origin::AlwaysValid, vram_bytes };
+        let to = Bo { handle: plain, origin: Origin::Made, vram_bytes };
         if self.dma_form().is_none() {
             memory::close(&self.device, plain);
             return Err("an always-valid buffer can't move without the DMA engine".into());
