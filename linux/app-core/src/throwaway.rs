@@ -175,11 +175,19 @@ pub fn note_started(context: &Context, machine: &Machine) {
     }
 }
 
+/// A copy that [`delete_finished`] deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finished {
+    pub id: String,
+    /// Which of its files are still there ([`crate::library::left_behind`]).
+    pub left: Option<String>,
+}
+
 /// Deletes each throwaway copy that was marked to go once it has run, has run, and is off with
 /// nothing at work on it, and takes away the folder an ended run left, with that run's token. Whichever
 /// of the app, `guesthouse-vm` or a start task looks next does this, so nothing has to stay running
 /// for it. Returns the ids deleted.
-pub fn delete_finished(context: &Context) -> Vec<String> {
+pub fn delete_finished(context: &Context) -> Vec<Finished> {
     let mut deleted = Vec::new();
     for machine in crate::machine::load_all(context).0 {
         let mark = machine.folder(context).join(DELETE_MARK);
@@ -200,7 +208,8 @@ pub fn delete_finished(context: &Context) -> Vec<String> {
                     context,
                     &format!("{} had run and was deleted, as asked", machine.id),
                 );
-                deleted.push(machine.id);
+                let left = crate::library::left_behind(context, &machine);
+                deleted.push(Finished { id: machine.id, left });
             }
             Err(failure) => {
                 let _ = crate::log::write_log(
