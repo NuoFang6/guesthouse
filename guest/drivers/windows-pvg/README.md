@@ -20,7 +20,7 @@ It's early. It's test signed, so the guest runs with test signing on, and it has
 
 - No tessellation. Hull and domain shaders are refused when a program makes them.
 - Geometry shaders go through, but nothing has tested one yet.
-- Unordered access views other than a raw buffer, typed and structured buffers, and indirect dispatch are offered but thin. Unordered access views in a pixel shader are dropped.
+- Unordered access views other than a raw buffer, typed and structured buffers, and indirect dispatch are offered but thin. Pixel shaders can use them too, also rasterizer-ordered ones.
 - Target-independent rasterization, which feature level 11.1 asks for, is drawn at the colour target's own sample count. The driver says that the GPU is tile-based, as Apple's are, and what Direct2D draws has the same edges as at 11.0.
 - B4G4R4A4 textures, which 11.1 also asks for, aren't offered. `CheckFormatSupport` says so.
 - Direct3D 12 stops at feature level 12_0. Metal has no conservative rasterization, which 12_1 needs.
@@ -103,6 +103,31 @@ Direct3D 11 programs get 11.1. The desktop compositor stays at 11.0.
 `101` to 10.1.
 
 Direct3D 12 programs get 12_0.
+
+## Rasterizer-ordered views
+
+Both Direct3D 11 and 12 report rasterizer-ordered views, Direct3D 11 only on a
+device at feature level 11.1, which is Windows' own rule. DXMT's shader
+compiler maps them to Metal's raster order groups. Direct3D 11 binds each view
+by itself, so the view has the group. Direct3D 12 reads views from descriptors,
+where Metal doesn't order buffers. There the shader reads a word that has the
+group before its first and after its last ordered access, with a fence inside
+each read (`transforms/order_rov.cpp`). Shaders without such views don't
+change.
+
+A shader that runs for each sample is ordered by sample, as in Direct3D. One
+that runs for each pixel can't be used on a multisampled target. The host GPU
+runs it for more than one of a pixel's samples, so the pipeline fails to be made
+and the log says `rasterizer ordered views at pixel frequency on a multisampled
+target`. Direct3D 12 programs get `E_OUTOFMEMORY` for it, as for every pipeline
+that can't be made, because Windows removes the device for any other error.
+Direct3D 11 has no pipelines, so ours is only made at the draw, where no error
+can be returned. The draw is left out and the program doesn't learn of it. The
+log has the line above, and `left_out` in the `umd11 stats` lines
+(`RUXNUMD_FRAME_STATS=1`) counts the process's draws without a pipeline.
+
+`dxmt-win/rov/check.sh` tests the shader compiler on the Mac, `rovwin.exe`
+the driver in Windows.
 
 ## How it fits together
 

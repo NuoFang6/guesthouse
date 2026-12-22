@@ -142,7 +142,8 @@ static HRESULT APIENTRY get_caps(D3D10DDI_HADAPTER adapter, const D3D10_2DDIARG_
 		// loads of the additional formats: what DXMT's own D3D11 device
 		// reports (d3d11_inspection.cpp). Without the last the runtime
 		// refuses any shader flagged as using it, before the driver sees
-		// it (Wukong's -dx11 CreateComputeShader, E_INVALIDARG).
+		// it (Wukong's -dx11 CreateComputeShader, E_INVALIDARG). A
+		// program sees ROVs only on a device at 11.1.
 		if (pipeline_level() >= PIPELINE_11_0)
 			caps->Caps = D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X |
 				     D3D11DDICAPS_SHADER_SPECIFIED_STENCIL_REF | D3D11DDICAPS_SHADER_ROVS |
