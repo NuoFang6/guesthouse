@@ -267,7 +267,12 @@ pub(super) fn jailed(task: &mut Task, plan: VmPlan) -> Result<VmPlan> {
         return Ok(plan);
     }
     let choice = choose(task.context, &task.machine, &plan, &(task.context.jail_offer)(&plan))?;
-    let jail = choice.qemu.map(|jail| plan.with_backing_files(jail)).transpose()?;
+    let jail = match choice.qemu {
+        // A raw disk is built on nothing, whatever its guest has it begin with.
+        Some(jail) if DiskFormat::of_main(&task.machine) == DiskFormat::Raw => Some(jail),
+        Some(jail) => Some(plan.with_backing_files(jail)?),
+        None => None,
+    };
     Ok(VmPlan { jail, jail_note: choice.note, ..plan })
 }
 
