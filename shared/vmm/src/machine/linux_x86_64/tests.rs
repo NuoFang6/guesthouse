@@ -867,23 +867,28 @@ fn high_mmio_layout_supports_48bit_and_39bit_hosts_with_zero_overlap() {
 
 #[test]
 fn close_adopted_raw_fds_closes_raw_source_while_preserving_cloexec_duplicates() {
+    use std::io::Read;
     use std::os::fd::IntoRawFd;
+    use std::os::unix::net::UnixStream;
 
-    let raw_a = fs::File::open("/dev/null").unwrap().into_raw_fd();
-    let raw_b = fs::File::open("/dev/null").unwrap().into_raw_fd();
+    // The other ends tell. The numbers themselves may belong to another test's files once they are closed.
+    let (mut peer_a, given_a) = UnixStream::pair().unwrap();
+    let (mut peer_b, given_b) = UnixStream::pair().unwrap();
+    let (raw_a, raw_b) = (given_a.into_raw_fd(), given_b.into_raw_fd());
     let adopted_a = adopt_inherited_fd("--ram-fd", raw_a).unwrap();
     let adopted_b = adopt_inherited_fd("--gpupv-iomem-fd", raw_b).unwrap();
 
     close_adopted_raw_fds([None, Some(raw_a), Some(raw_b)]);
 
-    for closed in [raw_a, raw_b] {
-        // SAFETY: probing F_GETFD on a closed fd cleanly returns -1 with EBADF.
-        assert_eq!(unsafe { libc::fcntl(closed, libc::F_GETFD) }, -1);
-        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EBADF));
-    }
-    for owned in [&adopted_a, &adopted_b] {
-        // SAFETY: probing F_GETFD on live owned duplicates.
+    for (peer, owned) in [(&mut peer_a, adopted_a), (&mut peer_b, adopted_b)] {
+        // SAFETY: probing F_GETFD on a live owned duplicate.
         let flags = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFD) };
         assert!(flags >= 0 && (flags & libc::FD_CLOEXEC) != 0);
+        fs::File::from(owned).write_all(b"x").unwrap();
+        // That closed the duplicate, so the end comes only if the raw one is closed too.
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut got = Vec::new();
+        peer.read_to_end(&mut got).expect("nothing else holds the descriptor open");
+        assert_eq!(got, b"x");
     }
 }
