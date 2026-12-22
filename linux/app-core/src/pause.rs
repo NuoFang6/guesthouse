@@ -14,7 +14,7 @@
 //! - The note is the app's own, in the notes folder beside the run folder, as the run folder is the
 //!   jailed programs' to write in. A start takes it away.
 //! - Pause has been tried on a machine with no GPU, a macOS guest, and a GPU machine on an AMD or
-//!   NVIDIA card. A machine on any other maker's card is refused ([`refusal`]); [`TESTED_ON`] is the
+//!   NVIDIA card, with QEMU and with the native backend. A machine on any other maker's card is refused ([`refusal`]); [`TESTED_ON`] is the
 //!   one place a maker is added.
 use crate::context::Context;
 use crate::gpu_maker::GpuMaker;
@@ -109,9 +109,6 @@ fn card_maker(context: &Context, machine: &Machine) -> Option<Result<GpuMaker, (
 pub fn refusal(context: &Context, machine: &Machine) -> Option<String> {
     if machine.installing {
         return Some("The machine is being installed, so it can't be paused.".to_owned());
-    }
-    if machine.has_gpu() && crate::vmm_backend::runs_native(machine) {
-        return Some("Pause has not been tested with a card on the native backend yet.".to_owned());
     }
     match card_maker(context, machine)? {
         Ok(maker) if TESTED_ON.contains(&maker) => None,
