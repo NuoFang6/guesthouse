@@ -24,6 +24,9 @@ use crate::arch::x86_64::{PitInterrupt, PitSpeakerPort};
 use crate::hypervisor::IrqChip;
 use crate::os::{WakePipe, apply_vcpu_thread_qos};
 
+#[cfg(test)]
+mod tests;
+
 /// The line of the timer on a PC.
 const TIMER_IRQ: u32 = 0;
 
