@@ -2,6 +2,8 @@
 //! What the host asks of a running VM, as JSON-RPC: the requests, the input they carry, and the server on
 //! `<run_dir>/vmm.sock`. Windows has no server yet.
 
+#[cfg(unix)]
+mod client;
 pub mod held;
 pub mod input;
 mod ops;

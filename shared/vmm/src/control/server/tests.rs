@@ -5,8 +5,10 @@ use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc;
 
+use serde_json::Value;
+
 use super::*;
-use crate::control::{MAX_INPUT_EVENTS_PER_RPC, dispatch_rpc, input};
+use crate::control::{MAX_INPUT_EVENTS_PER_RPC, MAX_REQUEST_BYTES, dispatch_rpc, input};
 use crate::traits::{
     AccelStats, BlockStats, DiscError, VcpuAccelStats, VcpuExitCounts, VmStatus, VmmInputEvent,
 };
