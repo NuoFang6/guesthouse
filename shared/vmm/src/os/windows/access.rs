@@ -1,49 +1,65 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Who may open a file with a secret in it.
 
-use std::fs::{File, OpenOptions};
+use std::ffi::c_void;
+use std::fs::File;
 use std::io;
-use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
-use std::path::Path;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Component, Path, Prefix};
 use std::ptr::null_mut;
 
-use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, LocalFree};
+use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-    SetKernelObjectSecurity,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce, GetKernelObjectSecurity,
+    GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation, INHERIT_ONLY_ACE,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    TOKEN_APPCONTAINER_INFORMATION, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER, TokenAppContainerSid,
+    TokenUser,
 };
-use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
-use windows_sys::core::w;
+use windows_sys::Win32::Storage::FileSystem::{
+    CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_READ_EA, READ_CONTROL, SYNCHRONIZE,
+};
+use windows_sys::Win32::System::SystemServices::{
+    ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE, ACCESS_DENIED_ACE_TYPE,
+    ACCESS_DENIED_CALLBACK_ACE_TYPE,
+};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-use crate::os::open_nofollow;
+use crate::os::file::on_a_disk;
+
+const SYSTEM: &str = "S-1-5-18";
+const ADMINISTRATORS: &str = "S-1-5-32-544";
+/// Whoever the owner is.
+const OWNER_RIGHTS: &str = "S-1-3-4";
+
+/// Something Windows allocated for its caller to free.
+struct Local(*mut c_void);
+
+impl Drop for Local {
+    fn drop(&mut self) {
+        // SAFETY: allocated by Windows with LocalAlloc for whoever made this, and not used after it.
+        unsafe { LocalFree(self.0) };
+    }
+}
 
 /// The system, the administrators and the file's owner may do anything with a new file at `path`, and nobody
 /// else may open it, whatever its folder would allow them.
 pub fn create_secret(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true).access_mode(GENERIC_READ | GENERIC_WRITE | WRITE_DAC);
-    // Nobody gets in before the access list is there. A handle from then would stay good.
-    options.share_mode(0);
-    let file = open_nofollow(&mut options, path)?;
-    if let Err(error) = keep_others_out(&file) {
-        drop(file);
-        // Made just now, by this call, and still empty.
-        let _ = std::fs::remove_file(path);
-        return Err(error);
-    }
-    Ok(file)
+    create_for(path, "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)")
 }
 
-fn keep_others_out(file: &File) -> io::Result<()> {
+fn create_for(path: &Path, list: &str) -> io::Result<File> {
+    let list: Vec<u16> = list.encode_utf16().chain([0]).collect();
     let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
     // SAFETY: the text ends in a zero. The descriptor is written to a place for it and is ours to free.
     let made = unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            w!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)"),
+            list.as_ptr(),
             SDDL_REVISION_1,
             &raw mut descriptor,
             null_mut(),
@@ -52,41 +68,203 @@ fn keep_others_out(file: &File) -> io::Result<()> {
     if made == 0 {
         return Err(io::Error::last_os_error());
     }
-    let what = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
-    // SAFETY: a live handle that may change the access list, and a descriptor Windows has just made.
-    let set = unsafe { SetKernelObjectSecurity(file.as_raw_handle().cast(), what, descriptor) };
-    let error = (set == 0).then(io::Error::last_os_error);
-    // SAFETY: allocated by the call above, and not used after this.
-    unsafe { LocalFree(descriptor) };
-    error.map_or(Ok(()), Err)
+    let descriptor = Local(descriptor);
+    let security = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0,
+        bInheritHandle: 0,
+    };
+    let path = full(path)?;
+    // The list comes with the file. Set afterwards, somebody could have opened the file before, and a handle
+    // from then stays good. Nor does another VM of this account get in while the file isn't finished.
+    // SAFETY: the path ends in a zero, and it and the descriptor outlive the call.
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            &raw const security,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: opened just now, and nobody else has it.
+    on_a_disk(unsafe { File::from_raw_handle(handle.cast()) })
+}
+
+/// `path` for Windows, which only takes a long one in this form.
+fn full(path: &Path) -> io::Result<Vec<u16>> {
+    let path = std::path::absolute(path)?;
+    let drive = matches!(path.components().next(), Some(Component::Prefix(first))
+        if matches!(first.kind(), Prefix::Disk(_)));
+    let start = if drive { r"\\?\" } else { "" };
+    let mut wide: Vec<u16> = start.encode_utf16().chain(path.as_os_str().encode_wide()).collect();
+    if wide.contains(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "a path can't have a zero in it"));
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
+/// Refuses a file that anybody else may read or change than the system, the administrators, the account this
+/// runs as and the container it runs in. One made by [`create_secret`] passes, and a copy of it has the list
+/// of the folder it was copied to, which on most drives lets every account read it.
+pub fn only_for_us(file: &File) -> io::Result<()> {
+    let mut room = security_of(file)?;
+    let descriptor: PSECURITY_DESCRIPTOR = room.as_mut_ptr().cast();
+    let (mut owner, mut list): (PSID, *mut ACL) = (null_mut(), null_mut());
+    let (mut there, mut by_default) = (0, 0);
+    // SAFETY: a descriptor from Windows, and places for what is asked for, which then points into it.
+    let got = unsafe {
+        GetSecurityDescriptorOwner(descriptor, &raw mut owner, &raw mut by_default) != 0
+            && GetSecurityDescriptorDacl(descriptor, &raw mut there, &raw mut list, &raw mut by_default) != 0
+    };
+    if !got {
+        return Err(io::Error::last_os_error());
+    }
+    let (account, container) = who_we_are()?;
+    let ours = [SYSTEM, ADMINISTRATORS, &account];
+    // SAFETY: Windows gave it, and the room it points into is still there. A null one is refused by Windows.
+    let owner = unsafe { text(owner) }?;
+    let refuse = |why: String| {
+        let why = format!(
+            "{why}, and with what is in it the guest's disk can be opened. To keep it to the system, the \
+             administrators and you, run: icacls FILE /inheritance:r /grant:r *{SYSTEM}:F *{ADMINISTRATORS}:F \
+             *{account}:F"
+        );
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, why))
+    };
+    if !ours.contains(&owner.as_str()) {
+        return refuse(format!("it belongs to another account ({owner})"));
+    }
+    if there == 0 || list.is_null() {
+        return refuse("everybody may open it".into());
+    }
+    let mut others = Vec::new();
+    // SAFETY: the list is in the descriptor.
+    for n in 0..u32::from(unsafe { (*list).AceCount }) {
+        let mut entry: *mut c_void = null_mut();
+        // SAFETY: a list from Windows, and a place for the entry's address.
+        if unsafe { GetAce(list, n, &raw mut entry) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: every entry begins with this.
+        let header = unsafe { entry.cast::<ACE_HEADER>().read() };
+        let kind = u32::from(header.AceType);
+        let takes = [ACCESS_DENIED_ACE_TYPE, ACCESS_DENIED_CALLBACK_ACE_TYPE].contains(&kind);
+        if takes || u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 {
+            continue;
+        }
+        if ![ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE].contains(&kind) {
+            others.push(format!("an entry of kind {kind}"));
+            continue;
+        }
+        let entry = entry.cast::<ACCESS_ALLOWED_ACE>();
+        // SAFETY: both of these kinds have the rights and then the SID at the same place.
+        let (rights, who) = unsafe { ((*entry).Mask, text((&raw mut (*entry).SidStart).cast())?) };
+        // To see that it is there and who may open it is no harm.
+        let harmless = SYNCHRONIZE | READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_READ_EA;
+        let known = ours.contains(&who.as_str()) || who == OWNER_RIGHTS || container.as_ref() == Some(&who);
+        if rights & !harmless != 0 && !known {
+            others.push(who);
+        }
+    }
+    if others.is_empty() { Ok(()) } else { refuse(format!("others may open it ({})", others.join(", "))) }
+}
+
+/// The owner and the access list of `file`, in room that is aligned for the structures in them. This asks the
+/// kernel and loads no library, which a VMM that has given up its rights couldn't.
+fn security_of(file: &File) -> io::Result<Vec<u64>> {
+    let what = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    let handle = file.as_raw_handle().cast();
+    let mut size = 0;
+    // SAFETY: a live handle. With no room given it only says how much it needs.
+    unsafe { GetKernelObjectSecurity(handle, what, null_mut(), 0, &raw mut size) };
+    let mut room = vec![0u64; (size as usize).div_ceil(8)];
+    // SAFETY: a live handle, and the room has the size asked for.
+    let got = unsafe { GetKernelObjectSecurity(handle, what, room.as_mut_ptr().cast(), size, &raw mut size) };
+    if got == 0 { Err(io::Error::last_os_error()) } else { Ok(room) }
+}
+
+/// The account of this process, and the container it is in.
+fn who_we_are() -> io::Result<(String, Option<String>)> {
+    let mut token: HANDLE = null_mut();
+    // SAFETY: the process's own handle needs no closing, and there is a place for the token's.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: opened just now, and nobody else has it.
+    let token = unsafe { OwnedHandle::from_raw_handle(token.cast()) };
+    let account = about(&token, TokenUser)?;
+    // SAFETY: this is what Windows answers to that, and the SID is in the same room.
+    let account = unsafe { text((*account.as_ptr().cast::<TOKEN_USER>()).User.Sid) }?;
+    let container = about(&token, TokenAppContainerSid)?;
+    // SAFETY: as above. It is null outside a container.
+    let container = unsafe {
+        let sid = (*container.as_ptr().cast::<TOKEN_APPCONTAINER_INFORMATION>()).TokenAppContainer;
+        if sid.is_null() { None } else { Some(text(sid)?) }
+    };
+    Ok((account, container))
+}
+
+fn about(token: &OwnedHandle, what: TOKEN_INFORMATION_CLASS) -> io::Result<[u64; 32]> {
+    // More than a structure with a pointer and the longest SID, and aligned for both.
+    let mut room = [0u64; 32];
+    let mut size = 0;
+    // SAFETY: a live token, and the room has the size given.
+    let got = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle().cast(),
+            what,
+            room.as_mut_ptr().cast(),
+            size_of_val(&room) as u32,
+            &raw mut size,
+        )
+    };
+    if got == 0 { Err(io::Error::last_os_error()) } else { Ok(room) }
+}
+
+/// # Safety
+///
+/// `sid` points to a whole SID.
+unsafe fn text(sid: PSID) -> io::Result<String> {
+    let mut text = null_mut();
+    // SAFETY: a whole SID by contract, and a place for the text's address.
+    if unsafe { ConvertSidToStringSidW(sid, &raw mut text) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _text = Local(text.cast());
+    // SAFETY: Windows ended the text in a zero.
+    Ok(unsafe { read(text) })
+}
+
+/// # Safety
+///
+/// `text` ends in a zero.
+unsafe fn read(text: *const u16) -> String {
+    // SAFETY: up to its zero, by contract.
+    let length = (0..).take_while(|&n| unsafe { *text.add(n) } != 0).count();
+    // SAFETY: as many as were just counted.
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, length) })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
     use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
-    use windows_sys::Win32::Security::GetKernelObjectSecurity;
 
     fn access_list(file: &File) -> String {
-        let handle = file.as_raw_handle().cast();
-        let mut size = 0;
-        // SAFETY: with no room given it only says how much it needs.
-        unsafe {
-            GetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION, null_mut(), 0, &raw mut size);
-        }
-        // Aligned for the structures in it.
-        let mut room = vec![0u64; (size as usize).div_ceil(8)];
-        let descriptor: PSECURITY_DESCRIPTOR = room.as_mut_ptr().cast();
-        // SAFETY: the room is of the size asked for.
-        let got = unsafe {
-            GetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION, descriptor, size, &raw mut size)
-        };
-        assert_ne!(got, 0, "{}", io::Error::last_os_error());
+        let mut room = security_of(file).unwrap();
         let (mut text, mut length) = (null_mut(), 0);
         // SAFETY: a descriptor from Windows. The text is allocated for us to free.
         let made = unsafe {
             ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                descriptor,
+                room.as_mut_ptr().cast(),
                 SDDL_REVISION_1,
                 DACL_SECURITY_INFORMATION,
                 &raw mut text,
@@ -94,11 +272,9 @@ mod tests {
             )
         };
         assert_ne!(made, 0, "{}", io::Error::last_os_error());
-        // SAFETY: `length` is how many characters Windows wrote there.
-        let list = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, length as usize) });
-        // SAFETY: allocated by the call above, and not used after this.
-        unsafe { LocalFree(text.cast()) };
-        list.trim_end_matches('\0').to_owned()
+        let _text = Local(text.cast());
+        // SAFETY: Windows ended the text in a zero.
+        unsafe { read(text) }
     }
 
     #[test]
@@ -110,8 +286,66 @@ mod tests {
         let path = folder.path().join("secret");
         let secret = create_secret(&path).unwrap();
         assert_eq!(access_list(&secret), "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)");
+        only_for_us(&secret).unwrap();
+        // Not even its owner, as long as it is being written.
+        let busy = File::open(&path).unwrap_err().raw_os_error();
+        assert_eq!(busy, Some(ERROR_SHARING_VIOLATION as i32));
         drop(secret);
         File::options().read(true).write(true).open(&path).expect("its owner still can");
         assert_eq!(create_secret(&path).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+    }
+
+    #[test]
+    fn a_secret_file_can_be_deep_in_folders_but_never_a_device() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut deep = folder.path().canonicalize().unwrap();
+        while deep.as_os_str().len() < 300 {
+            deep.push("a folder with a long name");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        // Without the prefix that `canonicalize` puts there.
+        let plain = deep.join("secret").to_str().unwrap().trim_start_matches(r"\\?\").to_owned();
+        create_secret(Path::new(&plain)).unwrap();
+        assert!(deep.join("secret").exists());
+        create_secret(Path::new("NUL")).unwrap_err();
+    }
+
+    #[test]
+    fn a_file_that_others_may_open_is_not_for_us_alone() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("file");
+        let checked = |list: &str| {
+            let checked = only_for_us(&create_for(&path, list).unwrap());
+            std::fs::remove_file(&path).unwrap();
+            checked.map_err(|error| {
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+                error.to_string()
+            })
+        };
+        let (account, container) = who_we_are().unwrap();
+        assert_eq!(container, None);
+        const OWN: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)";
+        checked(&format!("{OWN}(A;;FA;;;{account})")).unwrap();
+        // What takes rights away, or shows nothing of the data.
+        for fine in ["(D;;FA;;;BG)", "(A;;0x120088;;;WD)"] {
+            checked(&format!("{OWN}{fine}")).unwrap();
+        }
+        // Users, everybody, all containers, and a container that isn't this process's.
+        for (rights, who, sid) in [
+            ("FR", "BU", "S-1-5-32-545"),
+            ("FW", "BU", "S-1-5-32-545"),
+            ("0x1", "WD", "S-1-1-0"),
+            ("WD", "WD", "S-1-1-0"),
+            ("GR", "AU", "S-1-5-11"),
+            ("FR", "AC", "S-1-15-2-1"),
+            ("FA", "S-1-15-2-1-2-3-4-5-6-7", "S-1-15-2-1-2-3-4-5-6-7"),
+        ] {
+            let why = checked(&format!("{OWN}(A;;{rights};;;{who})")).unwrap_err();
+            assert!(why.contains(&format!("others may open it ({sid})")), "{rights} {who}: {why}");
+        }
+        assert!(checked("D:NO_ACCESS_CONTROL").unwrap_err().contains("everybody"));
+        let windows = std::env::var_os("SystemRoot").unwrap();
+        let kernel = File::open(Path::new(&windows).join(r"System32\kernel32.dll")).unwrap();
+        assert!(only_for_us(&kernel).unwrap_err().to_string().contains("belongs to another account"));
     }
 }

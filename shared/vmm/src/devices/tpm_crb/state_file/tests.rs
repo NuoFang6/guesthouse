@@ -322,3 +322,22 @@ fn two_machines_never_have_one_file() {
     drop(first);
     open().unwrap();
 }
+
+/// As one that was copied to a folder which everybody may read.
+#[cfg(windows)]
+#[test]
+fn a_file_that_others_may_read_is_refused() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = new_file(folder.path());
+    let icacls = |rights: &str| {
+        let list = std::process::Command::new("icacls").arg(&path).args(["/grant", rights]).output().unwrap();
+        assert!(list.status.success(), "{list:?}");
+    };
+    let open = || StateFile::open(&path, Kind::Builtin);
+    icacls("*S-1-5-18:(F)");
+    drop(open().unwrap());
+    icacls("*S-1-5-32-545:(R)");
+    let error = open().err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(error.to_string().contains("S-1-5-32-545"), "{error}");
+}

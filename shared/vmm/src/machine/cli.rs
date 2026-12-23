@@ -636,8 +636,11 @@ Options:
   --tpm-socket <path>             Attach TPM 2.0 CRB backed by external swtpm Unix control socket
   --tpm-builtin <0|1>             Attach TPM 2.0 CRB backed by built-in in-process emulator (default: 0)
   --tpm-state <path>              Keep the built-in TPM's state in this file from one start to the next
-                                  (Windows hosts only; the file has to be there, see --new-tpm-state)
-  --new-tpm-state <path>          Make that file for a new TPM and exit. One that is there is left alone
+                                  (Windows hosts only; the file has to be there, see --new-tpm-state). It is
+                                  refused if other accounts may open it. An old copy put back in its place
+                                  isn't noticed: the TPM is then again what it was
+  --new-tpm-state <path>          Make that file for a new TPM and exit. One that is there is left alone.
+                                  Only the system, administrators and its owner may open it
   --pvg-slot <slot>               Profil B PCI slot 1..=31 or hex (default: 0x10 Linux, 0x06 Windows)
   --pvg-socket <path>             Attach pvg-fwd at 00:<pvg-slot>.0 connected to host.sock
   --pvg-rom <path>                PCI Option ROM (kosmfb.rom) for pvg-fwd

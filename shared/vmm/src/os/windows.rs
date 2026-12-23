@@ -50,7 +50,7 @@ mod signature;
 #[cfg(test)]
 mod tests;
 
-pub use access::create_secret;
+pub use access::{create_secret, only_for_us};
 pub use client::ClientProcess;
 pub use console::on_console_end;
 pub use left_behind::{end_if_thread_was_left_behind, leave_thread_behind};

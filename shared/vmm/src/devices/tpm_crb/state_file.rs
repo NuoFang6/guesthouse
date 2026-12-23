@@ -195,6 +195,8 @@ impl StateFile {
     /// Opens the file and returns the last state in it. Nobody else can write to it until it is closed.
     pub(super) fn open(path: &Path, kind: Kind) -> io::Result<(Self, Found)> {
         let file = open_own(OpenOptions::new().read(true).write(true), path)?;
+        #[cfg(windows)]
+        crate::os::only_for_us(&file)?;
         let about = file.metadata()?;
         if !about.is_file() || about.len() != LENGTH {
             return Err(refuse(format!(
