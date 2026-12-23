@@ -95,6 +95,13 @@ impl IrqChip for WhpIrqChip {
         }
     }
 
+    /// The line is down afterwards, also when the guest has set its pin to something that can't be sent.
+    fn pulse_irq_line(&self, irq: u32) -> Result<(), VmmError> {
+        let sent = self.set_irq_line(irq, true);
+        self.set_irq_line(irq, false)?;
+        sent
+    }
+
     fn send_msi_message(&self, msg: MsiMessage) -> Result<(), VmmError> {
         request(&self.partition, &decode_msi(msg)?)
     }

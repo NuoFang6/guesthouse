@@ -6,8 +6,8 @@
 
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -36,6 +36,8 @@ struct Alarm {
     wake: WakePipe,
     timer: OwnedHandle,
     ended: AtomicBool,
+    /// Held from the moment a tick is found due until it is sent.
+    sending: Mutex<()>,
 }
 
 impl Alarm {
@@ -54,7 +56,11 @@ impl Alarm {
         }
         // SAFETY: a new handle that nothing else owns.
         let timer = unsafe { OwnedHandle::from_raw_handle(timer.cast()) };
-        Ok(Self { wake: WakePipe::new()?, timer, ended: AtomicBool::new(false) })
+        Ok(Self { wake: WakePipe::new()?, timer, ended: AtomicBool::new(false), sending: Mutex::new(()) })
+    }
+
+    fn sending(&self) -> MutexGuard<'_, ()> {
+        self.sending.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Sleep for that long, or until somebody calls [`WakePipe::wake`].
@@ -96,7 +102,13 @@ impl WhpPit {
         let ports = Arc::new(PitSpeakerPort::with_interrupt(clock, Box::new(move || changed.wake.wake())));
         let (masked, stopped) = (ports.interrupt(), ports.interrupt());
         irq.tell_timer(Box::new(move |on| masked.set_masked(on)));
-        let _ = partition.time_stopped.set(Box::new(move |on| stopped.set_stopped(on)));
+        let last = Arc::clone(&alarm);
+        let _ = partition.time_stopped.set(Box::new(move |on| {
+            stopped.set_stopped(on);
+            // One from before a pause is sent before it, and one from before a reset doesn't reach the next
+            // guest: the chip is reset by now, and no processor runs yet.
+            drop(last.sending());
+        }));
         let (sleeper, interrupt, irq) = (Arc::clone(&alarm), ports.interrupt(), Arc::clone(irq));
         let thread =
             thread::Builder::new().name("pit".into()).spawn(move || run(&sleeper, &interrupt, &irq))?;
@@ -126,6 +138,7 @@ fn run(alarm: &Alarm, interrupt: &PitInterrupt, irq: &WhpIrqChip) {
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
     let mut complained = false;
     while !alarm.ended.load(Ordering::Acquire) {
+        let sending = alarm.sending();
         let tick = interrupt.poll();
         if tick.interrupt
             && let Err(err) = irq.pulse_irq_line(TIMER_IRQ)
@@ -133,6 +146,7 @@ fn run(alarm: &Alarm, interrupt: &PitInterrupt, irq: &WhpIrqChip) {
         {
             eprintln!("guesthouse-vmm: the timer's interrupt could not be sent: {err}");
         }
+        drop(sending);
         if let Err(err) = alarm.wait(tick.wait) {
             eprintln!("guesthouse-vmm: the timer has stopped: {err}");
             return;

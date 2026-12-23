@@ -11,11 +11,15 @@ use std::time::Duration;
 use super::{Channel, Chip, PIT_HZ, Pit, PitSpeakerPort, ticks_at};
 use crate::hypervisor::VmClock;
 
-/// How many periodic interrupts that came too late are still brought, half a period apart.
+/// How many periodic interrupts are still brought when whoever asks [`PitInterrupt::poll`] is late, half a
+/// period apart.
 ///
 /// A processor remembers one of them, so a burst would be lost anyway. But a few have to follow: Linux
-/// wants to see five in the first ten periods and panics without them, and a host can be busy that long. What
-/// a guest missed beyond that it has to read from a clock, as after a pause of a real PC.
+/// wants to see five in its first ten periods. What a guest missed beyond that it has to read from a clock, as
+/// after a pause of a real PC.
+///
+/// This doesn't help a guest whose processor is late. One that comes while the last still waits there is lost,
+/// and nobody hears of it: Windows reports the end of an interrupt only for a level, and this is an edge.
 const CATCH_UP: u64 = 8;
 
 /// A guest can ask for an interrupt every microsecond, which must not keep a thread of ours busy.
@@ -32,8 +36,8 @@ pub(super) struct Line {
     masked: bool,
     /// The guest is paused.
     stopped: bool,
-    /// How often the output has gone up since the count was written, as far as the guest was told or it is
-    /// lost to it.
+    /// How often the output has gone up since the count was written, as far as an interrupt was asked for or
+    /// it was given up. Whether the guest took it is not known.
     done: u64,
 }
 
