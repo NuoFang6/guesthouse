@@ -9,6 +9,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use crate::acpi as acpi_fw;
+#[cfg(windows)]
+use crate::arch::x86_64::layout::X86_UEFI_VARS_BASE;
 use crate::arch::x86_64::layout::{
     GSI_PCIE_INTA, GSI_PCIE_INTD, PORT_CMOS_BASE, PORT_COM1_BASE, PORT_FW_CFG_BASE, PORT_I8042_COMMAND,
     PORT_PCI_CFG_BASE, PORT_PIT_BASE, PORT_PM_BASE, PORT_SPEAKER, X86_ACPI_GED_BASE, X86_ACPI_GED_SIZE,
@@ -28,6 +30,8 @@ use crate::devices::fw_cfg::{
     ofw_pci_nvme_path, ofw_pci_sata_path, ofw_pci_usb_storage_path, ofw_pci_virtio_blk_path,
 };
 use crate::devices::ramfb::{RamFb, RamFbFrameSink};
+#[cfg(windows)]
+use crate::devices::uefi_vars::{HARDWARE_INFO_FILE, UEFI_VARS_SIZE, UefiVars, hardware_info};
 use crate::devices::vmbus::VMBUS_DEFAULT_IRQ;
 use crate::devices::{AcpiGed, BuiltinTpm2Backend, FwCfg, TpmBackend, TpmCrb};
 use crate::error::VmmError;

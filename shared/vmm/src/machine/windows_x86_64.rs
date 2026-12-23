@@ -18,6 +18,7 @@ use super::q35::{
 use super::{MachineConfig, SmmMode, validate_or_create_run_dir};
 use crate::arch::x86_64::layout::{X86_HIGH_RAM_BASE, X86_LOW_RAM_BASE, X86_LOW_RAM_MAX};
 use crate::arch::x86_64::{CpuidEntry, X86PFlash, igvm_parameter_areas};
+use crate::devices::uefi_vars::UefiVars;
 use crate::error::VmmError;
 use crate::hypervisor::whp::{
     WhpClock, WhpIrqChip, WhpPartition, WhpPit, WhpResetCause, WhpStage2Mapper, WhpVcpuManager,
@@ -106,6 +107,10 @@ fn address_leaves() -> [CpuidEntry; 2] {
 
 type Flash = (u64, u64, Arc<X86PFlash>);
 
+/// OVMF has fixed places in RAM and believes what is in some of them: its own unpacked code after a sleep, and what
+/// other hypervisors leave there for it. All end below this, see `OvmfPkg/Include/Fdf/MemFd.fdf.inc` in EDK2.
+const FIRMWARE_RAM_MIB: u64 = 32;
+
 /// Load the kernel, or map the firmware. The second is the firmware's variables, if it has any.
 fn payload(
     cfg: &MachineConfig,
@@ -118,6 +123,7 @@ fn payload(
         let linux = DirectLinuxBoot::open(kernel, cfg.initrd.as_deref(), cmdline, acpi)?;
         return Ok((X86Boot::direct(linux, mem)?, None));
     }
+    // Empty with `uefi_vars`: then the guest has no flash it could write.
     let flash = load_ovmf_flash(&cfg.code_path, &cfg.vars_path, false)?;
     let code = flash.code_flash.backing_arc();
     let parameter_areas = igvm_parameter_areas((*code).as_ref());
@@ -171,8 +177,13 @@ impl WindowsMachine {
         let (off, again) = (Arc::clone(&remote), Arc::clone(&remote));
         let plan = Q35Plan::new(cfg, &mem, false, ovmf_gpa_limit(&address_leaves()))?;
         let vmbus = Vmbus::new(&plan.acpi, &partition, &mem, &remote)?;
-        let builder =
+        let mut builder =
             Q35Builder::new(cfg, Arc::clone(&mem), Arc::clone(&irq) as Arc<dyn IrqChip>, plan, None)?;
+        if let Some(path) = &cfg.uefi_vars {
+            let vars = UefiVars::open(path, Arc::clone(&mem), cfg.secure_boot)
+                .map_err(|e| format!("--uefi-vars {e}"))?;
+            builder.uefi_vars = Some(Arc::new(vars));
+        }
         let sound = sound::add_card(cfg, &mem, &builder)?;
         let net_card = net_card::add(cfg, &builder.plan.slots, &builder.pci_bus, &mem, |bdf| {
             builder.pci_irqs.for_device(bdf)
@@ -255,6 +266,14 @@ impl WindowsMachine {
         self.board.reset_devices()?;
         self.board.wait_devices_quiet()?;
         self.board.clear_memory_if_requested(&self.mem);
+        if matches!(*self.boot, X86Boot::Ovmf { .. }) {
+            // The last system could write there. The rest of the RAM keeps what is in it: the firmware finds
+            // nothing there without these places, and Windows would hold all of it for us from then on.
+            let zeros = vec![0; 1 << 20];
+            if !(0..FIRMWARE_RAM_MIB).all(|mib| self.mem.write_bytes(mib << 20, &zeros).is_some()) {
+                return Err(VmmError::hypervisor("the firmware's RAM can't be cleared"));
+            }
+        }
         self.boot.reload(&self.mem).map_err(|e| VmmError::hypervisor(format!("reload boot payload: {e}")))
     }
 

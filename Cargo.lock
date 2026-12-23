@@ -2568,6 +2568,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "guesthouse-firmware-store"
+version = "0.24.0"
+
+[[package]]
 name = "guesthouse-frame-socket"
 version = "0.24.0"
 dependencies = [
@@ -3104,6 +3108,7 @@ version = "0.24.0"
 name = "guesthouse-vmm"
 version = "0.24.0"
 dependencies = [
+ "guesthouse-firmware-store",
  "guesthouse-frame-socket",
  "guesthouse-frames-core",
  "guesthouse-gpu-worker-proto",

@@ -86,6 +86,9 @@ pub(crate) struct Q35Builder<'a> {
     sata_disks: Vec<Arc<AhciPci>>,
     xhci: Option<Arc<XhciPci>>,
     ahci: Option<Arc<AhciPci>>,
+    /// The firmware's variables, if this process keeps them.
+    #[cfg(windows)]
+    pub(crate) uefi_vars: Option<Arc<UefiVars>>,
 }
 
 /// What the last stage takes from the host.
@@ -338,6 +341,8 @@ impl<'a> Q35Builder<'a> {
             sata_disks,
             xhci,
             ahci,
+            #[cfg(windows)]
+            uefi_vars: None,
         })
     }
 
@@ -363,6 +368,11 @@ impl<'a> Q35Builder<'a> {
         fw_cfg.add_file("etc/e820", build_fw_cfg_e820(low_ram, high_ram));
         if cfg.tpm_enabled() {
             fw_cfg.add_file(TPM_PPI_CONFIG_FILE, tpm_ppi_config());
+        }
+
+        #[cfg(windows)]
+        if self.uefi_vars.is_some() {
+            fw_cfg.add_file(HARDWARE_INFO_FILE, hardware_info(X86_UEFI_VARS_BASE));
         }
 
         let acpi_blobs = build_x86_acpi_tables(&acpi_cfg);
@@ -470,6 +480,10 @@ impl<'a> Q35Builder<'a> {
         }
         if let Some((vars_base, vars_size, vars_dev)) = ovmf_vars {
             mmio_b.register(vars_base, vars_size, vars_dev);
+        }
+        #[cfg(windows)]
+        if let Some(vars) = &self.uefi_vars {
+            mmio_b.register(X86_UEFI_VARS_BASE, UEFI_VARS_SIZE, vars.clone());
         }
         let mmio = Arc::new(mmio_b.build().map_err(|e| format!("MmioRouter: {e}"))?);
 

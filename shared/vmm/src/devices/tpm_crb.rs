@@ -15,6 +15,8 @@ mod swtpm;
 use std::sync::{Arc, Mutex};
 
 pub use builtin::BuiltinTpm2Backend;
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+pub(crate) use crypto::sha256;
 #[cfg(unix)]
 pub use swtpm::SwtpmBackend;
 

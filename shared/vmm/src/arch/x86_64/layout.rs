@@ -17,6 +17,9 @@ pub const X86_TPM_CRB_SIZE: u64 = 0x5000;
 /// Page shared by OVMF and the OS for physical presence requests, at the address QEMU uses.
 pub const X86_TPM_PPI_BASE: u64 = 0xfed4_5000;
 pub const X86_TPM_PPI_SIZE: u64 = 0x400;
+/// The firmware's variables, where the guest has no flash with them.
+#[cfg(windows)]
+pub const X86_UEFI_VARS_BASE: u64 = 0xfed5_0000;
 pub const X86_LAPIC_BASE: u64 = 0xfee0_0000;
 pub const X86_HIGH_RAM_BASE: u64 = 0x1_0000_0000;
 

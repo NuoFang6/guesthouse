@@ -14,6 +14,7 @@ use crate::hypervisor::whp::tests::one_at_a_time;
 use crate::machine::{DiskController, DiskCowMode, DiskSpec, HypervMode, NetGuestFwd};
 
 mod control;
+mod firmware;
 mod screen;
 mod timer;
 mod vmbus;
@@ -164,6 +165,13 @@ fn initrd(program: Vec<u8>) -> Vec<u8> {
     archive
 }
 
+/// Say that this test doesn't run. The test runner keeps what a good test prints to itself, but not this.
+fn skipped(why: &str) {
+    use std::io::Write as _;
+    let thread = std::thread::current();
+    let _ = writeln!(std::io::stderr(), "skipped: {}: {why}", thread.name().unwrap_or_default());
+}
+
 /// A guest that hangs must fail its test, not hang it.
 fn end_after(machine: &WindowsMachine, limit: Duration) {
     let late = machine.vcpus.remote();
@@ -225,7 +233,7 @@ fn boot_changed(
     meanwhile: impl FnOnce(&WindowsMachine, &Path),
 ) -> Option<(String, Duration, Vec<u8>)> {
     let (Ok(()), Some(kernel)) = (WhpPartition::available(), kernel()) else {
-        eprintln!("skipped: no hypervisor, or no kernel to boot");
+        skipped("no hypervisor, or no kernel to boot");
         return None;
     };
     let _turn = one_at_a_time();
@@ -359,7 +367,7 @@ fn firmware() -> Vec<u8> {
 #[test]
 fn firmware_starts_from_its_flash_and_finds_its_variable_after_a_reset() {
     if WhpPartition::available().is_err() {
-        eprintln!("skipped: no hypervisor");
+        skipped("no hypervisor");
         return;
     }
     let _turn = one_at_a_time();
