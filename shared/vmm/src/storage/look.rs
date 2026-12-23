@@ -4,6 +4,11 @@
 //!
 //! What a guest tells a device leaves the guest for this process, which on Windows takes longer than a small read.
 //! A guest that reads one piece after the other has the next request there a few microseconds after the last answer.
+//!
+//! The hypervisor could wake the thread without an exit, by an event it signals itself, but a guest that signals fast
+//! can keep our process from ending that way. After 1,000 signals that nobody had taken,
+//! `WHvDeleteNotificationPort` did not return, and after 100,000 rings of a doorbell the process hung in the kernel at
+//! its end, and could not be killed. So nothing of a disk's is registered there.
 
 use std::hint::spin_loop;
 use std::time::{Duration, Instant};
@@ -12,7 +17,7 @@ use std::time::{Duration, Instant};
 /// new.
 pub(crate) const LOOKS: bool = cfg!(windows);
 
-/// About twice what Linux needs from an answer to its next request.
+/// Linux, reading 4 KiB after 4 KiB, took 22 µs for each at best, with everything that belongs to it.
 const TIME: Duration = Duration::from_micros(50);
 
 /// So many times it goes to sleep at once, at most, after it has looked for nothing again and again.
