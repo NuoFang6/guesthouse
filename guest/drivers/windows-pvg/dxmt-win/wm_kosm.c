@@ -135,6 +135,11 @@ uint64_t wm_kosm_destroy_commit_no(void)
 	return next_commit_no + (uncommitted_work_cbs ? 1u : 0u);
 }
 
+bool wm_kosm_has_uncommitted_work(void)
+{
+	return uncommitted_work_cbs != 0;
+}
+
 void wm_kosm_uncommitted_inc(void)
 {
 	uncommitted_work_cbs++;
@@ -495,6 +500,14 @@ bool wm_kosm_region_import_surface(ULONG64 token, uint32_t pixel_format,
 	*h_out = reg.height;
 	*pitch_out = reg.pitch;
 	return true;
+}
+
+void wm_kosm_destroy_id_now(uint32_t id)
+{
+	uint32_t rec[2] = { KOSM_HDR(KOSM_OP_DESTROY, 2, 1), id };
+
+	wm_kosm_ring_write(rec, sizeof(rec));
+	wm_kosm_free_id(id);
 }
 
 #include "wm_kosm_slabs.inc"

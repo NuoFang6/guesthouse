@@ -912,21 +912,27 @@ obj_handle_t wm_kosm_destroy_object(obj_handle_t h)
 		else if (k->own_region && k->region_id)
 			wm_kosm_region_free_deferred(k->region_id, k->region_serial, after);
 		break;
-	case WK_BUFFER:
-		if (k->owns_id && k->id && !(k->placed_views && wm_kosm_placed_return(k, after)))
-			wm_kosm_defer_id_destroy(k->id, after);
+	case WK_BUFFER: {
+		uint32_t buf_id = k->owns_id ? k->id : 0;
+		bool priv_slice = k->is_private && k->slab_alloc_size && k->region_id;
+
+		if (buf_id && k->placed_views && wm_kosm_placed_return(k, after))
+			buf_id = 0;
+		if (buf_id && !priv_slice)
+			wm_kosm_defer_id_destroy(buf_id, after);
 		if (k->helper_lib_id)
 			wm_kosm_defer_id_destroy(k->helper_lib_id, after);
 		if (k->slab)
 			wm_kosm_shared_free_deferred(k->slab, k->slab_offset,
 						     k->slab_alloc_size, after);
-		else if (k->is_private && k->slab_alloc_size && k->region_id)
+		else if (priv_slice)
 			wm_kosm_priv_free_deferred(k->region_id, k->slab_offset,
-						   k->slab_alloc_size, after);
+						   k->slab_alloc_size, buf_id, after);
 		else if (k->own_region && k->region_id)
 			wm_kosm_region_free_deferred(k->region_id, k->region_serial, after);
 		over = k->over;
 		break;
+	}
 	case WK_TEXTURE:
 		if (k->owns_id && k->id)
 			wm_kosm_defer_id_destroy(k->id, after);
