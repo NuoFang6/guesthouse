@@ -15,7 +15,7 @@ use super::queues::CompletionQueue;
 use super::regs::*;
 use super::wake::SqWake;
 use crate::mem::GuestMemory;
-use crate::storage::look::LOOKS;
+use crate::storage::look::{LOOKS, Look};
 
 /// The driver's two pages, laid out like the registers: a submission queue's doorbell and then its completion
 /// queue's, four bytes each.
@@ -51,6 +51,11 @@ impl Shadow {
         // What the driver wrote before this is there for whoever has seen it.
         fence(Ordering::Acquire);
         u16::try_from(value).ok().filter(|value| *value < self.size)
+    }
+
+    /// Whether `look` finds that the driver has gone on from `at`, as `there` has it.
+    pub(super) fn look(&self, look: &mut Look, at: u16, there: impl Fn(u16) -> bool) -> bool {
+        look.out(&self.mem, self.doorbell, at, there)
     }
 
     /// The driver is to write to the register when it goes on from `at`. It may have done so already, so the

@@ -154,7 +154,9 @@ impl QueueWake {
             return true;
         }
         // Until `arm_notification` the guest doesn't tell us of what it adds, if it has taken that feature.
-        if queue.event_idx && look.out(queue.next_avail, || self.is_stopped() || queue.has_avail(mem)) {
+        let index = queue.avail_ring.wrapping_add(2);
+        let there = |index| self.is_stopped() || index != queue.next_avail && queue.has_avail(mem);
+        if queue.event_idx && look.out(mem, index, queue.next_avail, there) {
             return !self.is_stopped();
         }
         let mut g = self.mu.lock().unwrap();

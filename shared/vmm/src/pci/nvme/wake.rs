@@ -148,7 +148,8 @@ impl SqWake {
             return Some(t);
         }
         // Until `wake_past` the guest doesn't tell us of what it adds.
-        if self.shadow.get().is_some() && look.out(head, || self.is_stopped() || self.tail() != head) {
+        let there = |tail| self.is_stopped() || tail != head && self.tail() != head;
+        if self.shadow.get().is_some_and(|shadow| shadow.look(look, head, there)) {
             return (!self.is_stopped()).then(|| self.tail());
         }
         // Poll before advertising sleep. On a miss the existing fenced recheck
