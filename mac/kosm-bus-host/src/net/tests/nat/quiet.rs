@@ -67,6 +67,13 @@ fn a_guest_that_stands_still_costs_nothing_and_loses_nothing() {
             thread::sleep(Duration::from_millis(300));
             let turns = svc.smol_poll_count() - before;
             assert!(turns < 20, "the NAT went round {turns} times for a guest that stands still");
+            // The guest takes what is there and sends nothing, so that the NAT only hears of the room if it
+            // asked to. There is more that it may send without an answer.
+            while let Some((_, frame, _)) = shm.try_recv_rx(&svc) {
+                dev.rx_queue.push_back(frame);
+            }
+            let more = shm.recv_rx_timeout(&svc, Duration::from_secs(5));
+            dev.rx_queue.push_back(more.expect("the NAT sleeps on, with room in the ring").1);
         }
         while let Some((_, frame, _)) = shm.try_recv_rx(&svc) {
             dev.rx_queue.push_back(frame);
