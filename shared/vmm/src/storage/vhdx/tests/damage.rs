@@ -201,7 +201,7 @@ fn with_a_log() -> (Vec<u8>, usize) {
         _ => None,
     };
     let last = run.events.iter().rposition(|event| entry(event).is_some()).unwrap();
-    let file = cut(&mut (0, run.start), &run.events, last + 2, || true).bytes();
+    let file = cut(&mut (0, run.start), &run.events, last + 2, |_| true).bytes();
     (file, entry(&run.events[last]).unwrap())
 }
 

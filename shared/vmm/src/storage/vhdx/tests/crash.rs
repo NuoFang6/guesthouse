@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! The power goes after each single write to the file. What was not yet on the disk is there in part, sector by
-//! sector and in no order, as a drive may do it.
+//! The power goes after each single write to the file. Of what was not yet on the disk some is there and some
+//! isn't, sector by sector or a whole write at a time, and in no order, as a drive may do it.
 
 use super::*;
 
@@ -66,34 +66,34 @@ pub(super) fn run(
 }
 
 /// What is on the disk if the power goes after `count` of `events`: all up to the last sync, and of what
-/// follows each sector if `keep` says so. `start` is taken along up to that sync, for the next cut.
+/// follows each sector if `keep` says so, which is told its number in its write. `start` is taken along up to that sync, for the next cut.
 pub(super) fn cut(
     start: &mut (usize, Image),
     events: &[Event],
     count: usize,
-    mut keep: impl FnMut() -> bool,
+    mut keep: impl FnMut(usize) -> bool,
 ) -> Image {
     let safe = events[..count].iter().rposition(|event| matches!(event, Event::Sync)).unwrap_or(0);
     if start.0 < safe {
-        start.1 = put(start.1.clone(), &events[start.0..safe], || true);
+        start.1 = put(start.1.clone(), &events[start.0..safe], |_| true);
         start.0 = safe;
     }
     put(start.1.clone(), &events[start.0..count], &mut keep)
 }
 
-fn put(mut image: Image, events: &[Event], mut keep: impl FnMut() -> bool) -> Image {
+fn put(mut image: Image, events: &[Event], mut keep: impl FnMut(usize) -> bool) -> Image {
     for event in events {
         match event {
             Event::Write(at, data) => {
                 for (part, sector) in data.chunks(SECTOR).enumerate() {
                     let at = at + (part * SECTOR) as u64;
                     // What is behind the end of the file is lost with its length.
-                    if keep() && at < image.len {
+                    if keep(part) && at < image.len {
                         image.write(at, sector);
                     }
                 }
             }
-            Event::Length(len) if keep() => image.len = *len,
+            Event::Length(len) if keep(0) => image.len = *len,
             _ => {}
         }
     }
@@ -134,12 +134,20 @@ impl Run {
         let mut random = Random(self.events.len() as u64);
         let mut start = (0, self.start.clone());
         for count in from..=self.events.len() {
-            for way in 0..3 {
+            for way in 0..4 {
+                let mut whole = false;
                 let what = format!("cut after {count} of {}, way {way}", self.events.len());
-                let image = cut(&mut start, &self.events, count, || match way {
+                let image = cut(&mut start, &self.events, count, |part| match way {
                     0 => true,
                     1 => false,
-                    _ => random.below(3) != 0,
+                    2 => random.below(3) != 0,
+                    // A log entry can be there without the data that was written before it.
+                    _ => {
+                        if part == 0 {
+                            whole = random.below(2) == 0;
+                        }
+                        whole
+                    }
                 });
                 let file = Arc::new(Fake::new(image.clone()));
                 let options = options(BlockFlushMode::None, true);
@@ -148,7 +156,7 @@ impl Run {
                 drop(disk);
                 assert_eq!(file.event_count(), 0, "only read");
                 self.check(&found, count, &what);
-                if way == 2 && random.below(2) == 0 {
+                if way >= 2 && random.below(2) == 0 {
                     continue;
                 }
 
@@ -159,7 +167,7 @@ impl Run {
                     continue;
                 }
                 let count = random.below(events.len() + 1);
-                let again = cut(&mut (0, image), &events, count, || random.below(2) == 0);
+                let again = cut(&mut (0, image), &events, count, |_| random.below(2) == 0);
                 let file = Arc::new(Fake::new(again));
                 let disk = open(&file, below).unwrap_or_else(|e| panic!("{what}, and again: {e}"));
                 assert_same(&read(&disk, 0, found.len()), &found, &what);
@@ -205,6 +213,11 @@ fn a_power_cut_does_no_harm_once_the_log_has_gone_round() {
     }
     drop(disk);
     let events = file.events();
+    // Nothing before an entry may be done after it, and nothing after it before.
+    let entry = |event: &Event| matches!(event, Event::Write(_, data) if data.starts_with(b"loge"));
+    for three in events.windows(3).filter(|three| entry(&three[1])) {
+        assert!(matches!(three, [Event::Sync, _, Event::Sync]));
+    }
     let places: Vec<u64> = events
         .iter()
         .filter_map(|event| match event {
