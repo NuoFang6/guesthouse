@@ -183,6 +183,29 @@ fn a_stream_is_played_in_order_and_at_its_pace_with_an_interrupt_for_each_part()
     assert_eq!((raised, events.len()), (10, 20), "up and down for each");
 }
 
+/// A card whose thread wakes late starts each part late, and so plays slower than the guest's clock goes.
+#[test]
+fn parts_follow_each_other_at_the_samples_rate() {
+    const PARTS: u32 = 30;
+    let took = || {
+        let guest = Guest::new(false);
+        guest.start();
+        guest.set_ring(FIRST_OUTPUT, 1);
+        guest.command(0x0027_0610);
+        let started = Instant::now();
+        guest.write(FIRST_OUTPUT, 1, 0x06);
+        for _ in 0..PARTS {
+            guest.wait_for("a part", || guest.read(0x24, 4) & 1 << INPUTS != 0);
+            guest.write(FIRST_OUTPUT + 3, 1, 0x04);
+        }
+        started.elapsed()
+    };
+    let due = Duration::from_millis(10) * PARTS;
+    // A busy PC may hold it up now and then, but not each time.
+    let times: Vec<_> = (0..5).map(|_| took()).take_while(|took| *took > due * 5 / 4).collect();
+    assert!(times.len() < 5, "{PARTS} parts of 10 ms took {times:?}");
+}
+
 #[test]
 fn nothing_is_heard_of_a_stream_the_codec_does_not_have_or_while_paused() {
     let guest = Guest::new(false);

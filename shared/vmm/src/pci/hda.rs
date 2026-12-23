@@ -388,6 +388,13 @@ impl Shared {
         while !st.is_ending {
             st = match self.step(&mut st, Instant::now()) {
                 None => self.changed.wait(st).unwrap_or_else(|e| e.into_inner()),
+                // Windows ends the wait below up to 16 ms late, and a sleep in time. So a change is seen
+                // after the sleep, which is a few milliseconds.
+                Some(wait) if cfg!(windows) => {
+                    drop(st);
+                    thread::sleep(wait);
+                    self.lock()
+                }
                 Some(wait) => self.changed.wait_timeout(st, wait).unwrap_or_else(|e| e.into_inner()).0,
             };
         }
