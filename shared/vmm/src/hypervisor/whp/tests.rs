@@ -17,9 +17,9 @@ use crate::mmio::{MmioRouter, MmioRouterBuilder};
 use crate::pio::{PioDevice, PioRouterBuilder};
 use crate::traits::MmioDevice;
 
-const RAM: usize = 64 * 1024;
+const RAM: usize = 256 * 1024;
 pub(super) const CODE: u64 = 0x1000;
-const DEVICE: u64 = 0x1_0000;
+pub(super) const DEVICE: u64 = 0x8_0000;
 
 /// Records what the guest writes, and reads as fixed values.
 #[derive(Default)]
@@ -76,6 +76,14 @@ pub(super) struct Vm {
     pub(super) partition: Arc<WhpPartition>,
     /// Last, so the VM is gone before the next test's turn.
     _turn: MutexGuard<'static, ()>,
+}
+
+impl Vm {
+    /// What another thread may drop, and the turn, which it may not. Keep that until the rest is gone.
+    pub(super) fn without_turn(self) -> (impl Send + 'static, MutexGuard<'static, ()>) {
+        let Self { mapper, irq, mem, ports, device, mmio, partition, _turn: turn } = self;
+        ((mapper, irq, mem, ports, device, mmio, partition), turn)
+    }
 }
 
 struct Guest {

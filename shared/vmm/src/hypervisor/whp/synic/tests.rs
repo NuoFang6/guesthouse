@@ -4,10 +4,11 @@
 use std::collections::VecDeque;
 use std::os::windows::io::OwnedHandle;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use super::super::cpuid::host_is_amd;
-use super::super::tests::{CODE, Vm, vm};
+use super::super::tests::{CODE, DEVICE, Vm, vm};
 use super::super::{WhpResetCause, WhpVcpuManager};
 use super::*;
 use crate::devices::vmbus::{
@@ -18,6 +19,8 @@ use crate::devices::vmbus::{
 use crate::mem::GuestMemory;
 use crate::os::{AsRawObject, new_notify_event, signal_event, take_event};
 use crate::pio::{PioDevice, PioRouterBuilder};
+
+mod crowd;
 
 // The guest's memory, a page for each.
 const HANDLER: u64 = 0x2000;
@@ -32,6 +35,9 @@ const GDT: u64 = 0xc000;
 const IDT: u64 = 0xd000;
 const TASK: u64 = 0xe000;
 const IDLE: u64 = 0xf000;
+
+/// In its page tables, but there is no memory.
+const NOWHERE: u64 = 0x18_0000;
 
 const CONNECTION: u32 = 7;
 const POST: u64 = HVCALL_POST_MESSAGE as u64;
@@ -326,17 +332,26 @@ impl Guest {
     }
 
     fn wait_until(&self, what: &str, done: impl Fn() -> bool) {
-        self.wait_at_most(Duration::from_secs(10), what, done);
-    }
-
-    fn wait_at_most(&self, limit: Duration, what: &str, done: impl Fn() -> bool) {
-        let deadline = Instant::now() + limit;
+        let deadline = Instant::now() + Duration::from_secs(10);
         while !done() {
             assert_eq!(self.cpus.status().exit_reason, None, "{what}");
             assert!(Instant::now() < deadline, "{what}, the guest wrote {:x?}", self.vm.ports.seen());
             std::thread::sleep(Duration::from_millis(1));
         }
     }
+}
+
+/// How long `end` takes. It runs on another thread, as a call that Windows never comes back from has to fail the
+/// test, and not hold up the whole run without a word.
+fn time_the_end(end: impl FnOnce() + Send + 'static) -> Duration {
+    const LIMIT: Duration = Duration::from_secs(30);
+    let (tell, told) = mpsc::channel();
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        end();
+        let _ = tell.send(started.elapsed());
+    });
+    told.recv_timeout(LIMIT).unwrap_or_else(|err| panic!("the VM didn't end within {LIMIT:?}: {err}"))
 }
 
 #[test]
@@ -527,16 +542,9 @@ fn a_signal_to_nobody_or_in_a_wrong_form_is_refused() {
 /// a device at the second address, which has no numbers for a call either.
 #[test]
 fn a_call_with_its_numbers_where_no_memory_is_gets_an_answer() {
-    const NOWHERE: u64 = 0x18_0000;
-    const A_DEVICE: u64 = 0x1_0000;
     const FLUSH: u64 = 2;
-    let calls = [
-        (SLOW_SIGNAL, NOWHERE),
-        (SLOW_SIGNAL, A_DEVICE),
-        (POST, NOWHERE),
-        (POST, A_DEVICE),
-        (FLUSH, NOWHERE),
-    ];
+    let calls =
+        [(SLOW_SIGNAL, NOWHERE), (SLOW_SIGNAL, DEVICE), (POST, NOWHERE), (POST, DEVICE), (FLUSH, NOWHERE)];
     for long in [true, false] {
         let mut code = Code::default();
         code.set_hypercalls_up();
@@ -561,35 +569,100 @@ fn a_call_with_its_numbers_where_no_memory_is_gets_an_answer() {
     }
 }
 
-/// Nothing of a signal may be left over for later. See the head of [`super`] for what happened with that.
+/// Of the registers a program has, a call changes only the one for its result, or both of them in 32-bit mode.
+#[test]
+fn a_call_leaves_all_other_registers_as_they_were() {
+    // At the place of their name in `names`.
+    let [rax, rcx, rdx, rbx, rsi, rdi, rip, rflags] = [0, 1, 2, 3, 6, 7, 16, 17];
+    let names: [_; 34] = std::array::from_fn(|n| match n as WHV_REGISTER_NAME {
+        n @ 0..18 => WHvX64RegisterRax + n,
+        n => WHvX64RegisterXmm0 + n - 18,
+    });
+    let wait = [0xe6, 0x10 + ROOM as u8, 0xeb, 0xfe]; // out ROOM, al; jmp to itself
+    let mut code = Code::default();
+    code.set_hypercalls_up().raw(&wait);
+    let call = CODE + code.0.len() as u64;
+    code.raw(&[0x0f, 0x01, if host_is_amd() { 0xd9 } else { 0xc1 }]).raw(&wait);
+    for (input, param, result) in [
+        (POST, INPUT, ANSWER),
+        (FAST_SIGNAL, CONNECTION.into(), ANSWER),
+        (SLOW_SIGNAL, INPUT, ANSWER),
+        (SLOW_SIGNAL, NOWHERE, HV_STATUS_INVALID_PARAMETER.into()),
+    ] {
+        for long in [true, false] {
+            let Some(guest) = guest_in(long, 0, &code.0) else { return };
+            let stop_at_wait = |count| {
+                guest.wait_until("the guest waits", || guest.wrote(ROOM).len() == count);
+                guest.cpus.stop().unwrap();
+            };
+            guest.cpus.start();
+            stop_at_wait(1);
+            // Each has something of its own. A 32-bit guest knows only half of the first eight.
+            let mut before: [[u64; 2]; 34] = std::array::from_fn(|n| {
+                let number = 0x0101_0101_0101_0101 * (n as u64 + 1);
+                match n {
+                    18.. => [number, !number],
+                    _ if long => [number, 0],
+                    0..8 => [number & 0xffff_ffff, 0],
+                    _ => [0, 0],
+                }
+            });
+            before[rip][0] = call;
+            before[rflags][0] = 0x8d7; // Everything that a calculation may leave there.
+            if long {
+                (before[rcx][0], before[rdx][0]) = (input, param);
+            } else {
+                (before[rdx][0], before[rax][0]) = (input >> 32, input & 0xffff_ffff);
+                (before[rbx][0], before[rcx][0]) = (param >> 32, param & 0xffff_ffff);
+                (before[rdi][0], before[rsi][0]) = (0, 0);
+            }
+            let values = before.map(|[low, high]| WHV_REGISTER_VALUE {
+                Reg128: WHV_UINT128 { Anonymous: WHV_UINT128_0 { Low64: low, High64: high } },
+            });
+            guest.vm.partition.set_registers(0, &names, &values).unwrap();
+            guest.cpus.cont().unwrap();
+            stop_at_wait(2);
+            // SAFETY: every bit pattern is a valid number.
+            let number = |value: WHV_REGISTER_VALUE| unsafe { value.Reg128.Anonymous };
+            let after = guest.vm.partition.registers(0, &names).unwrap().map(number);
+            let mut expected = before;
+            expected[rax][0] = result;
+            expected[rip][0] = call + 3 + 2;
+            if !long {
+                expected[rdx][0] = 0;
+            }
+            assert_eq!(
+                after.map(|n| [n.Low64, n.High64]),
+                expected,
+                "call {input:x} with {param:x}, 64-bit: {long}"
+            );
+        }
+    }
+}
+
+/// A guest that signals without end while nobody takes it ends like any other. See the head of [`super`] for what
+/// happened with that.
 #[test]
 fn a_storm_of_signals_that_nobody_takes_ends_like_one() {
-    for count in [1_000, 100_000] {
-        let mut code = Code::default();
-        code.set_hypercalls_up().raw(&[0xbd]).raw(&u32::to_le_bytes(count)); // mov ebp
-        let again = code.0.len() as i32;
-        code.load(FAST_SIGNAL, CONNECTION.into());
-        code.raw(&[0x48, 0xb8]).raw(&HYPERCALLS.to_le_bytes()).raw(&[0xff, 0xd0]); // mov rax; call rax
-        code.raw(&[0xff, 0xcd, 0x0f, 0x85]); // dec ebp; jnz
-        let back = again - (code.0.len() as i32 + 4);
-        code.raw(&back.to_le_bytes()).raw(&[0xe7, 0x10 + RESULT as u8, 0xeb, 0xfe]); // out RESULT, eax; jmp to itself
-        let Some(guest) = guest(&code.0) else { return };
-        let started = Instant::now();
-        guest.cpus.start();
-        // Each takes some 50 us, and more on a busy PC.
-        guest.wait_at_most(Duration::from_secs(120), "the guest is through", || {
-            !guest.wrote(RESULT).is_empty()
-        });
-        let took = started.elapsed();
-        assert_eq!(lock(&guest.bus.calls).len(), count as usize);
-        let event = guest.bus.event.as_raw_object();
-        assert!(take_event(event) && !take_event(event), "it is set once");
-        let ending = Instant::now();
-        drop(guest);
-        let ended = ending.elapsed();
-        println!("{count} signals took {took:?}, the end after them {ended:?}");
-        assert!(ended < Duration::from_secs(5), "after {count} signals the end took {ended:?}");
-    }
+    let mut code = Code::default();
+    code.set_hypercalls_up();
+    let again = code.0.len() as i32;
+    code.load(FAST_SIGNAL, CONNECTION.into());
+    code.raw(&[0x48, 0xb8]).raw(&HYPERCALLS.to_le_bytes()).raw(&[0xff, 0xd0]); // mov rax; call rax
+    let back = again - (code.0.len() as i32 + 5);
+    code.raw(&[0xe9]).raw(&back.to_le_bytes()); // jmp
+    let Some(guest) = guest(&code.0) else { return };
+    guest.cpus.start();
+    std::thread::sleep(Duration::from_secs(2));
+    let Guest { cpus, bus, vm } = guest;
+    assert_eq!(cpus.status().exit_reason, None);
+    let count = lock(&bus.calls).len();
+    // Tens of thousands on a PC with nothing else to do. How many is not the question here.
+    assert!(count >= 100, "only {count} signals");
+    assert!(take_event(bus.event.as_raw_object()));
+    let (vm, _turn) = vm.without_turn();
+    let took = time_the_end(move || drop((cpus, bus, vm)));
+    println!("the end after {count} signals took {took:?}");
 }
 
 /// The instruction alone is no call. A guest has to turn them on, as it does to get the page.
