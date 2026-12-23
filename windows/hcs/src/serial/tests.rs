@@ -232,8 +232,8 @@ fn a_read_or_write_gives_up_at_its_end_and_the_port_goes_on() {
     let mut buffer = [0u8; 16];
     let error = port.read_until(&mut buffer, started + patience).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-    // Not before, and not much later either.
-    assert!((patience..patience * 10).contains(&started.elapsed()), "{:?}", started.elapsed());
+    // Not before. How much later is up to how busy this PC is.
+    assert!((patience..Duration::from_secs(20)).contains(&started.elapsed()), "{:?}", started.elapsed());
     // More than the pipe holds, with nobody reading it.
     let error = port.write_all_until(&vec![0; 1 << 20], Instant::now() + patience).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);

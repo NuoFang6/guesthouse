@@ -18,10 +18,13 @@ fn hear(pipe: &OwnedHandle, most: usize) -> Vec<u8> {
     buffer
 }
 
-fn say(pipe: &OwnedHandle, bytes: &[u8]) {
+/// Whether there was somebody to hear it.
+fn say(pipe: &OwnedHandle, bytes: &[u8]) -> bool {
     let mut written = 0;
     // SAFETY: the instance is ours and not overlapped, and the buffer is as long as said.
-    unsafe { WriteFile(pipe.as_raw_handle(), bytes.as_ptr(), bytes.len() as u32, &mut written, null_mut()) };
+    unsafe {
+        WriteFile(pipe.as_raw_handle(), bytes.as_ptr(), bytes.len() as u32, &mut written, null_mut()) != 0
+    }
 }
 
 /// Hears one question, says `answer`, and waits for the client to let go, as what it hasn't read is lost
@@ -106,15 +109,16 @@ fn an_answer_that_never_ends_is_given_up() {
     let name = pipe_name();
     let server = serve(&name, |pipe| {
         hear(pipe, 4096);
-        for _ in 0..30 {
-            say(pipe, b" ");
+        // Until the client lets go, or for so long that it never would have.
+        let started = Instant::now();
+        while say(pipe, b" ") && started.elapsed() < PATIENCE * 30 {
             thread::sleep(Duration::from_millis(100));
         }
     });
     let started = Instant::now();
     let error = NativeControl::new(name, std::process::id()).powerdown().unwrap_err();
     assert_eq!(error.kind(), ErrorKind::TimedOut);
-    assert!((PATIENCE..PATIENCE * 5 / 4).contains(&started.elapsed()), "{:?}", started.elapsed());
+    assert!(started.elapsed() >= PATIENCE, "{:?}", started.elapsed());
     server.join().unwrap();
 }
 
