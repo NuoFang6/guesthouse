@@ -5,9 +5,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
-use super::queues::{CompletionQueue, CqSlotReservation, CqePayload, IrqCoordinator, PostCqeOutcome, SqWake};
+use super::queues::{CompletionQueue, CqSlotReservation, CqePayload, IrqCoordinator, PostCqeOutcome};
 use super::regs::*;
+use super::wake::SqWake;
 use crate::mem::GuestMemory;
+use crate::storage::look::Look;
 use crate::virtio::blk::BlockBackend;
 use crate::virtio::blk::backend::IoCounters;
 use crate::virtio::blk::pool::{BoundedIoPool, JobKind, PoolJobContext, QueueInflight, SubmitOutcome};
@@ -497,8 +499,9 @@ pub(super) fn io_sq_worker(
     let sq_head_atomic = Arc::new(AtomicU16::new(0));
     let sq_inflight = Arc::new(QueueInflight::new());
     let mut scratch = IoScratch::new();
+    let mut look = Look::default();
 
-    'queue: while let Some(mut tail) = wake.wait_for_work(head) {
+    'queue: while let Some(mut tail) = wake.wait_for_work(head, &mut look) {
         let mut force_pool_next_read = false;
         while head != tail && !wake.is_stopped() {
             let avail = if tail >= head { tail - head } else { size - head + tail };
@@ -517,7 +520,7 @@ pub(super) fn io_sq_worker(
             if avail == 1
                 && sq_inflight.is_empty()
                 && !(is_read && force_pool_next_read)
-                && wake.tail.load(Ordering::Acquire) == tail
+                && wake.tail() == tail
                 && is_fast_rw_cmd(&first_cmd, backend.as_ref(), &vwc_enabled)
             {
                 head = next_head;
@@ -549,7 +552,7 @@ pub(super) fn io_sq_worker(
                 ) {
                     break;
                 }
-                let new_tail = wake.tail.load(Ordering::Acquire);
+                let new_tail = wake.tail();
                 force_pool_next_read = is_read && new_tail != tail;
                 tail = new_tail;
                 continue;
@@ -567,7 +570,7 @@ pub(super) fn io_sq_worker(
                     Some(pair) => pair,
                     None => {
                         if head == tail {
-                            tail = wake.tail.load(Ordering::Acquire);
+                            tail = wake.tail();
                             if head == tail {
                                 break;
                             }
@@ -620,11 +623,11 @@ pub(super) fn io_sq_worker(
                         break;
                     }
                 }
-                tail = wake.tail.load(Ordering::Acquire);
+                tail = wake.tail();
             }
 
             cq.end_fast_batch(&irq);
-            tail = wake.tail.load(Ordering::Acquire);
+            tail = wake.tail();
         }
     }
 
