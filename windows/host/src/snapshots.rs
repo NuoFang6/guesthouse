@@ -17,6 +17,7 @@
 
 #![allow(clippy::disallowed_methods)] // the host's own files, not a guest's disk
 
+use crate::identity::same_path;
 use crate::record::Record;
 use guesthouse_snapshot_core::windows_host::{
     Entry, INDEX, Index, NEW_INDEX, chain_in, folder, index_text, links_in, read_index, shown, snapshot_disk,
@@ -94,6 +95,15 @@ pub fn chain(disk: &Path) -> Result<Vec<PathBuf>, String> {
     chain_in(&load(disk)?, disk)
 }
 
+/// The disks of the machine's snapshots that its own disk isn't made on, which it has no business with
+/// until it goes back to one of them.
+pub fn set_aside(disk: &Path) -> Result<Vec<PathBuf>, String> {
+    let index = load(disk)?;
+    let chain = chain_in(&index, disk)?;
+    let all = index.snapshots.iter().map(|entry| snapshot_disk(disk, entry.id));
+    Ok(all.filter(|file| !chain.contains(file)).collect())
+}
+
 /// Every disk of the machine that's made on another, each with the one it's made on: the machine's
 /// own disk, and each snapshot's that has a parent. Deleted snapshots count, as their disks are
 /// there while another is made on them, and those of another line of snapshots do too, which the
@@ -103,10 +113,10 @@ pub fn links(disk: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
 }
 
 /// Puts right what a machine's folder holds that says where the folder is, after the whole folder
-/// has been copied from `old` to `new`, which are the machine's disks. The installer a record names
-/// is the copy in the folder, and each differencing disk is told its parent's new place, then asked
-/// where it reads its parent from, as one still reading the old copy would read as the new until the
-/// old one is deleted. Nothing else may be using either.
+/// has been copied from `old` to `new`, which are the machine's disks. The machine's id is its id there
+/// too, the installer a record names is the copy in the folder, and each differencing disk is told its
+/// parent's new place, then asked where it reads its parent from, as one still reading the old copy would
+/// read as the new until the old one is deleted. Nothing else may be using either.
 pub fn relocate(old: &Path, new: &Path, disks: &dyn Disks) -> Result<(), String> {
     let old_folder = old.parent().unwrap_or(Path::new("."));
     let new_folder = new.parent().unwrap_or(Path::new("."));
@@ -115,10 +125,15 @@ pub fn relocate(old: &Path, new: &Path, disks: &dyn Disks) -> Result<(), String>
     disk_files.extend(index.snapshots.iter().map(|entry| snapshot_disk(new, entry.id)));
     for file in disk_files.iter().filter(|file| Record::path(file).exists()) {
         let mut record = Record::load(file)?;
+        // Those of its snapshots have the machine's id too.
+        let mut changed = record.has_moved(old, new);
         if let Some(installer) = &record.installer
             && let Ok(inside) = installer.strip_prefix(old_folder)
         {
             record.installer = Some(new_folder.join(inside));
+            changed = true;
+        }
+        if changed {
             record.save(file)?;
         }
     }
@@ -138,16 +153,6 @@ pub fn relocate(old: &Path, new: &Path, disks: &dyn Disks) -> Result<(), String>
         }
     }
     Ok(())
-}
-
-/// Whether two paths are the same file as Windows names them: the same whatever their case, and with
-/// or without the `\\?\` Windows puts before a path it has resolved.
-fn same_path(a: &Path, b: &Path) -> bool {
-    let plain = |path: &Path| {
-        let text = path.to_string_lossy().to_lowercase().replace('/', "\\");
-        text.strip_prefix(r"\\?\").map(str::to_owned).unwrap_or(text)
-    };
-    plain(a) == plain(b)
 }
 
 /// Whether the machine's disk is made on another, deleted snapshots' included. Such a disk can't grow.
@@ -229,7 +234,7 @@ pub fn take(disk: &Path, label: &str, now: u64, disks: &dyn Disks) -> Result<u64
 }
 
 /// Gives the stopped machine a new disk made on snapshot `id`, with that snapshot's firmware state
-/// and record. What the machine's disk held since is gone.
+/// and record, but the id it has now. What the machine's disk held since is gone.
 pub fn revert(disk: &Path, id: u64, disks: &dyn Disks) -> Result<(), String> {
     let mut index = load(disk)?;
     if !index.snapshots.iter().any(|entry| entry.id == id && !entry.hidden) {
@@ -244,6 +249,12 @@ pub fn revert(disk: &Path, id: u64, disks: &dyn Disks) -> Result<(), String> {
     let placed = (|| {
         copy_if_there(&state_file(&snapshot), &state_file(&new))?;
         copy_if_there(&Record::path(&snapshot), &Record::path(&new))?;
+        // The snapshot may be from before the machine had an id.
+        if let Some(identity) = Record::load(disk).ok().and_then(|now| now.identity)
+            && Record::path(&new).exists()
+        {
+            Record { identity: Some(identity), ..Record::load(&new)? }.save(&new)?;
+        }
         rename(&new, disk)?;
         if state_file(&new).exists() {
             rename(&state_file(&new), &state_file(disk))?;

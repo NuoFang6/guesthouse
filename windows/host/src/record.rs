@@ -3,6 +3,7 @@
 
 #![allow(clippy::disallowed_methods)] // the host's own files, not a guest's disk
 
+use crate::identity::Identity;
 use crate::machine::Guest;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -27,6 +28,10 @@ pub struct Record {
     /// The desktop a Linux guest was made with; none for a server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop: Option<crate::machine::Desktop>,
+    /// What tells the machine from every other. It gets that when Guesthouse's own VMM first runs it. An older
+    /// version reads the record without it, and loses it when it writes the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<Identity>,
 }
 
 impl Record {
@@ -100,6 +105,7 @@ mod tests {
             mac: Some("00-15-5D-00-00-01".into()),
             screen: Some("ab".repeat(32)),
             desktop: Some(crate::machine::Desktop::Plasma),
+            identity: None,
         };
         record.save(&disk).unwrap();
         assert_eq!(Record::load(&disk).unwrap(), record);

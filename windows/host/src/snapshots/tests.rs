@@ -1,4 +1,6 @@
 use super::*;
+use crate::identity::MachineId;
+use crate::identity::tests::identify;
 use serde_json::json;
 use std::cell::Cell;
 
@@ -127,6 +129,45 @@ fn going_back_gives_the_disk_its_tpm_and_its_record_as_they_were() {
     assert_eq!(fs::read_to_string(state_file(&m.disk)).unwrap(), "tpm 1");
     assert_eq!(Record::load(&m.disk).unwrap().screen, None);
     assert_eq!(list(&m.disk).unwrap(), [Snapshot { id, label: "before".into(), taken: 100, current: true }]);
+}
+
+#[test]
+fn going_back_leaves_the_machine_its_id() {
+    let m = machine("back-id");
+    let fake = Fake::default();
+    let (made, none) = (|| Ok(MachineId(7)), || panic!("it has an id"));
+    let before = take(&m.disk, "from before there were ids", 1, &fake).unwrap();
+    assert_eq!(identify(&m.disk, made), Ok(MachineId(7)));
+    let after = take(&m.disk, "after", 2, &fake).unwrap();
+    for snapshot in [before, after, before] {
+        revert(&m.disk, snapshot, &fake).unwrap();
+        assert_eq!(identify(&m.disk, none), Ok(MachineId(7)), "back at {snapshot}");
+        assert!(Record::load(&m.disk).unwrap().installed);
+    }
+    // An older version wrote the machine's record and lost the id. The snapshot still has it.
+    Record { identity: None, ..Record::load(&m.disk).unwrap() }.save(&m.disk).unwrap();
+    revert(&m.disk, after, &fake).unwrap();
+    assert_eq!(identify(&m.disk, none), Ok(MachineId(7)));
+}
+
+#[test]
+fn the_disks_of_snapshots_the_machine_isnt_made_on_are_set_aside() {
+    let m = machine("aside");
+    let fake = Fake::default();
+    let of = |id| snapshot_disk(&m.disk, id);
+    assert_eq!(set_aside(&m.disk).unwrap(), Vec::<PathBuf>::new());
+    let first = take(&m.disk, "one", 1, &fake).unwrap();
+    let second = take(&m.disk, "two", 2, &fake).unwrap();
+    assert_eq!(chain(&m.disk).unwrap(), [of(second), of(first)]);
+    assert_eq!(set_aside(&m.disk).unwrap(), Vec::<PathBuf>::new());
+    revert(&m.disk, first, &fake).unwrap();
+    assert_eq!((chain(&m.disk).unwrap(), set_aside(&m.disk).unwrap()), (vec![of(first)], vec![of(second)]));
+    let third = take(&m.disk, "three", 3, &fake).unwrap();
+    assert_eq!(set_aside(&m.disk).unwrap(), [of(second)]);
+    revert(&m.disk, second, &fake).unwrap();
+    assert_eq!(set_aside(&m.disk).unwrap(), [of(third)]);
+    delete(&m.disk, third, &fake).unwrap();
+    assert_eq!(set_aside(&m.disk).unwrap(), Vec::<PathBuf>::new(), "its disk is gone");
 }
 
 #[test]
@@ -293,6 +334,7 @@ fn a_copied_machines_disks_are_told_where_their_parents_are_and_read_without_the
     let installer = m.root.join("installer.iso");
     fs::write(&installer, "iso").unwrap();
     Record { installer: Some(installer), installed: true, ..Record::default() }.save(&m.disk).unwrap();
+    identify(&m.disk, || Ok(MachineId(7))).unwrap();
     assert_eq!(links(&m.disk).unwrap().len(), 2, "the second's on the first, and the machine's on the first");
     let before = read(&m.disk).unwrap();
     assert!(snapshot_disk(&m.disk, second).exists());
@@ -314,6 +356,7 @@ fn a_copied_machines_disks_are_told_where_their_parents_are_and_read_without_the
         Some("installed")
     );
     assert_eq!(Record::load(&new_disk).unwrap().installer, Some(new_root.join("installer.iso")));
+    assert_eq!(Record::load(&new_disk).unwrap().id(&new_disk), Some(MachineId(7)), "it's the same machine");
     let _ = fs::remove_dir_all(&new_root);
 }
 
