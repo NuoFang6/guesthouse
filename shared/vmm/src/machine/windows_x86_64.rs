@@ -50,6 +50,16 @@ pub struct Machine;
 impl Machine {
     /// Run until the guest's end. It restarts inside of this.
     pub fn run(cfg: MachineConfig) -> Result<ExitReason, String> {
+        let machine = Self::open(&cfg)?;
+        let reason = machine.run();
+        log_exit(&reason);
+        // Saves what is left to save.
+        drop(machine);
+        Ok(reason)
+    }
+
+    /// The whole machine, in a process that has confined itself. No processor has run yet.
+    fn open(cfg: &MachineConfig) -> Result<WindowsMachine, String> {
         if cfg.frame_sock.is_some() && cfg.frame_memory.is_none() && jail_wanted() {
             return Err(
                 "--frame-sock needs --frame-memory too: in its sandbox the VMM can't give a viewer a \
@@ -57,18 +67,14 @@ impl Machine {
                     .to_string(),
             );
         }
-        let machine = WindowsMachine::new(&cfg)?;
+        let machine = WindowsMachine::new(cfg)?;
         let vcpus = machine.vcpus.remote();
         on_console_end(move || vcpus.request_shutdown(ExitReason::Quit))
             .map_err(|e| format!("watch the console: {e}"))?;
-        // All it works with is open, and no processor has run yet.
+        // All it works with is open.
         let status = crate::sandbox::windows::enter(cfg.require_sandbox)?;
         let _ = machine.sandbox.set(SandboxReport::from_status(&status));
-        let reason = machine.run();
-        log_exit(&reason);
-        // Saves what is left to save.
-        drop(machine);
-        Ok(reason)
+        Ok(machine)
     }
 }
 

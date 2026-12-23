@@ -9,7 +9,7 @@ mod codec;
 mod link;
 mod stream;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use self::codec::Codec;
 pub use self::codec::Format;

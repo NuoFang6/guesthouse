@@ -11,6 +11,8 @@ use crate::hypervisor::whp::tests::load_the_window_system;
 use crate::storage::{BlockFlushMode, open_raw_backend};
 use guesthouse_jail::windows::{Handles, Jail};
 
+mod whole;
+
 const CHILD: &str = "machine::windows_x86_64::tests::confined::child";
 /// Before what the child is to do, in its arguments. The test runner takes them for the names of more tests,
 /// and has none by them.
@@ -18,8 +20,6 @@ const CASE: &str = "confined-case=";
 const FOLDER: &str = "confined-folder=";
 /// How long one may take, with a guest that hangs for as long as it is let.
 const LIMIT: Duration = Duration::from_secs(120);
-/// Whose container it is.
-const MACHINE: u128 = u128::from_be_bytes(*b"gh_vmm_confined_");
 /// For what the program has beside the guest's memory.
 const MEMORY: usize = 256 << 20;
 
@@ -31,17 +31,27 @@ enum Start {
     Contained,
 }
 
-/// Runs this program's own `child` test for one case, and returns what it said.
-fn passes_in_a_child(case: &str, folder: &Path, start: Start) -> String {
-    let program = std::env::current_exe().unwrap();
-    let arguments = [
+/// A machine of this run alone, whose container shares nothing with that of another run.
+fn machine() -> u128 {
+    u128::from_be_bytes(*b"gh_vmm_test\0\0\0\0\0") + u128::from(std::process::id())
+}
+
+/// The arguments with which this program does nothing but one case of its `child` test.
+fn for_child(case: &str, folder: &Path) -> [String; 6] {
+    [
         CHILD.to_owned(),
         "--exact".into(),
         "--nocapture".into(),
         "--test-threads=1".into(),
         format!("{CASE}{case}"),
         format!("{FOLDER}{}", folder.display()),
-    ];
+    ]
+}
+
+/// Runs this program's own `child` test for one case, and returns what it said.
+fn passes_in_a_child(case: &str, folder: &Path, start: Start) -> String {
+    let program = std::env::current_exe().unwrap();
+    let arguments = for_child(case, folder);
     let mut said = tempfile::tempfile().unwrap();
     let [out, err] = [said.try_clone().unwrap(), said.try_clone().unwrap()];
     let started = Instant::now();
@@ -61,7 +71,7 @@ fn passes_in_a_child(case: &str, folder: &Path, start: Start) -> String {
             }
         }
         Start::Contained => {
-            let mut jail = Jail::for_machine(MACHINE, MEMORY);
+            let mut jail = Jail::for_machine(machine(), MEMORY);
             for file in std::fs::read_dir(folder).unwrap() {
                 jail = jail.changes(&file.unwrap().path());
             }
@@ -119,6 +129,7 @@ fn child() {
             assert!(refused.contains("it can still read what the user can"), "{refused}");
             assert!(refused.ends_with("started in a container of its own"), "{refused}");
         }
+        "whole stack" => whole::child(&folder),
         "without a part" => {
             load_the_window_system();
             let refused = run_whole(&folder).unwrap_err();

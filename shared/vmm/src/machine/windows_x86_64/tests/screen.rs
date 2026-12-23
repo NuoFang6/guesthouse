@@ -158,7 +158,7 @@ fn picture_after(byte: u8) -> Seen {
     Seen { width: WIDTH, height: HEIGHT, pixels }
 }
 
-fn hear(client: &mut Client) -> Value {
+pub(super) fn hear(client: &mut Client) -> Value {
     serde_json::from_str(&client.line().expect("an answer")).unwrap()
 }
 
@@ -170,7 +170,7 @@ fn ask(control: &std::ffi::OsStr, op: &str) {
 }
 
 /// A window's keyboard, once it has said what a window says first.
-fn keyboard(name: &std::ffi::OsStr) -> Client {
+pub(super) fn keyboard(name: &std::ffi::OsStr) -> Client {
     let mut keyboard = Client::connect(name);
     assert!(hear(&mut keyboard)["QMP"].is_object());
     keyboard.say("{\"execute\": \"qmp_capabilities\"}\n");
@@ -189,7 +189,7 @@ fn key(name: &str, down: bool) -> Value {
 }
 
 /// Press a key, by QEMU's name for it, and let it go.
-fn press(keyboard: &mut Client, name: &str) {
+pub(super) fn press(keyboard: &mut Client, name: &str) {
     send(keyboard, &[key(name, true), key(name, false)]);
 }
 

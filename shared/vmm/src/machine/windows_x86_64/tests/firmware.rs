@@ -17,7 +17,7 @@ const KEPT: u32 = NON_VOLATILE | BOOT_SERVICE | RUNTIME;
 /// EDK2's `gEfiSecureBootEnableDisableGuid`.
 const ENABLE: Guid = guid(0xf0a3_0bc7, 0xaf08, 0x4556, [0x99, 0xc4, 0x00, 0x10, 0x09, 0xc9, 0x3a, 0x44]);
 
-fn built(name: &str) -> Option<PathBuf> {
+pub(super) fn built(name: &str) -> Option<PathBuf> {
     if WhpPartition::available().is_err() {
         skipped("no hypervisor");
         return None;
@@ -162,7 +162,7 @@ impl EfiProgram {
 
 /// What Secure Boot compares: the hash of a program without its checksum and the place of its signature. Only
 /// for programs of [`EfiProgram`] and others that have nothing behind their sections.
-fn hash(program: &[u8]) -> [u8; 32] {
+pub(super) fn hash(program: &[u8]) -> [u8; 32] {
     let header = u32::from_le_bytes(program[0x3c..0x40].try_into().unwrap()) as usize + 24;
     let (checksum, signature) = (header + 64, header + 144);
     let parts = [&program[..checksum], &program[checksum + 4..signature], &program[signature + 8..]];
@@ -171,7 +171,7 @@ fn hash(program: &[u8]) -> [u8; 32] {
 
 /// A FAT16 disk with these files. The folders in their names are made, and names are of eight and three
 /// letters.
-fn fat(files: &[(&str, &[u8])]) -> Vec<u8> {
+pub(super) fn fat(files: &[(&str, &[u8])]) -> Vec<u8> {
     const SECTOR: usize = 512;
     const PER_CLUSTER: usize = 8;
     const CLUSTER: usize = PER_CLUSTER * SECTOR;
@@ -257,7 +257,7 @@ fn fat(files: &[(&str, &[u8])]) -> Vec<u8> {
 }
 
 /// The variables of the store at `path`, with `change` made to them, in a new one.
-fn changed(path: &Path, change: impl FnOnce(&mut Vec<Variable>)) -> Vec<u8> {
+pub(super) fn changed(path: &Path, change: impl FnOnce(&mut Vec<Variable>)) -> Vec<u8> {
     let mut variables = Store::open(std::fs::read(path).unwrap()).unwrap().variables().unwrap();
     change(&mut variables);
     let mut store = Store::open(empty(0x8_4000, 0x4_0000)).unwrap();
@@ -266,7 +266,7 @@ fn changed(path: &Path, change: impl FnOnce(&mut Vec<Variable>)) -> Vec<u8> {
 }
 
 /// Let programs with these hashes start.
-fn allow(variables: &mut [Variable], hashes: &[[u8; 32]]) {
+pub(super) fn allow(variables: &mut [Variable], hashes: &[[u8; 32]]) {
     let db = variables.iter_mut().find(|variable| variable.name == "db").unwrap();
     for hash in hashes {
         let sizes = [28 + 48, 0, 48].map(u32::to_le_bytes).concat();
@@ -359,7 +359,7 @@ fn counter(off_at: u8) -> Vec<u8> {
     program.file()
 }
 
-const PROGRAM: &str = "EFI/BOOT/BOOTX64.EFI";
+pub(super) const PROGRAM: &str = "EFI/BOOT/BOOTX64.EFI";
 /// Long enough for a PC that is busy with other things.
 const LIMIT: Duration = Duration::from_secs(120);
 
@@ -444,7 +444,7 @@ fn the_host_turns_secure_boot_off() {
 }
 
 /// Adds the entry that starts `\EFI\BOOT\BOOTX64.EFI` with this command line.
-fn boot_entry(variables: &mut Vec<Variable>, command_line: &str) {
+pub(super) fn boot_entry(variables: &mut Vec<Variable>, command_line: &str) {
     let path = utf16(r"\EFI\BOOT\BOOTX64.EFI");
     let node = [&[4, 4], &(path.len() as u16 + 4).to_le_bytes()[..], &path, &[0x7f, 0xff, 4, 0]].concat();
     let entry = [

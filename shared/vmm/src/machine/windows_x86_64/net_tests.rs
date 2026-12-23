@@ -19,11 +19,11 @@ use crate::virtio::HelperNetCard;
 
 const PATIENCE: Duration = Duration::from_secs(80);
 /// Where the guest listens.
-const PORT: u16 = 5201;
-const LISTENS: &str = "guesthouse: the guest listens\n";
+pub(super) const PORT: u16 = 5201;
+pub(super) const LISTENS: &str = "guesthouse: the guest listens\n";
 const MIB: usize = 1 << 20;
 /// How much of the disk goes over IPv6, and over the connection that a restart cuts off.
-const PART: usize = MIB;
+pub(super) const PART: usize = MIB;
 
 const READ: u32 = 0;
 const WRITE: u32 = 1;
@@ -70,11 +70,11 @@ fn ipv4(port: u16, address: Ipv4Addr) -> [u8; 16] {
 
 /// The program of a guest, in steps.
 #[derive(Default)]
-struct Guest(Program);
+pub(super) struct Guest(Program);
 
 impl Guest {
     /// With both disks open and an address from the network.
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let mut guest = Self::default();
         let program = &mut guest.0;
         let (devices, folder) = (program.text("devtmpfs"), program.text("/dev"));
@@ -198,8 +198,14 @@ impl Guest {
         self.0.call(CLOSE, &[FIRST]);
     }
 
+    /// Copies the first disk to the second.
+    pub(super) fn copy_the_disk(&mut self) {
+        self.0.call(SENDFILE, &[TO, FROM, 0, DISK as u64]);
+        self.0.call(FSYNC, &[TO]);
+    }
+
     /// Listens on [`PORT`] with [`FIRST`].
-    fn listen(&mut self) {
+    pub(super) fn listen(&mut self) {
         let here = self.0.bytes(&ipv4(PORT, Ipv4Addr::UNSPECIFIED));
         self.0.call(SOCKET, &[INET, STREAM, 0]);
         self.0.call(BIND, &[FIRST, here, 16]);
@@ -208,19 +214,19 @@ impl Guest {
     }
 
     /// Takes a connection, all of `size` from it, and sends that back.
-    fn answer(&mut self, size: usize) {
+    pub(super) fn answer(&mut self, size: usize) {
         self.0.call(ACCEPT, &[FIRST, 0, 0]);
         self.0.call(RECVFROM, &[SECOND, Program::ROOM, size as u64, WAIT_FOR_ALL, 0]);
         self.0.call(WRITE, &[SECOND, Program::ROOM, size as u64]);
     }
 
     /// Lets the other side close the connection first.
-    fn hang_up(&mut self) {
+    pub(super) fn hang_up(&mut self) {
         self.0.call(READ, &[SECOND, Program::ROOM, 1]);
         self.0.call(CLOSE, &[SECOND]);
     }
 
-    fn end(mut self, how: u64) -> Vec<u8> {
+    pub(super) fn end(mut self, how: u64) -> Vec<u8> {
         self.say(GREETING);
         self.0.call(REBOOT, &[0xfee1_dead, 672_274_793, how]);
         self.0.elf()
@@ -267,7 +273,7 @@ fn accept(listener: &TcpListener) -> TcpStream {
     }
 }
 
-fn connect(port: u16) -> TcpStream {
+pub(super) fn connect(port: u16) -> TcpStream {
     let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
     stream.set_read_timeout(Some(PATIENCE)).unwrap();
     stream.set_write_timeout(Some(PATIENCE)).unwrap();
@@ -290,7 +296,7 @@ fn forwarded_port(machine: &WindowsMachine) -> u16 {
 }
 
 /// Sends `data` and reads as much again, on two threads. Says how long each way took.
-fn there_and_back(stream: &TcpStream, data: &[u8]) -> (Duration, Duration) {
+pub(super) fn there_and_back(stream: &TcpStream, data: &[u8]) -> (Duration, Duration) {
     let mut back = vec![0u8; data.len()];
     let started = Instant::now();
     let there = thread::scope(|scope| {
@@ -445,8 +451,7 @@ fn only_forwards_work_at(
     guest.0.call(CONNECT, &[FIRST, address, 16]);
     guest.sleep(Duration::from_millis(500));
     guest.0.call(CLOSE, &[FIRST]);
-    guest.0.call(SENDFILE, &[TO, FROM, 0, DISK as u64]);
-    guest.0.call(FSYNC, &[TO]);
+    guest.copy_the_disk();
     // The network itself works.
     guest.listen();
     guest.answer(PART);
