@@ -61,6 +61,12 @@ fn end(process: HANDLE) {
     }
 }
 
+/// Whether a process has ended, or does so within this time.
+pub(super) fn over_within(process: RawFd, patience_ms: u32) -> bool {
+    // SAFETY: no memory is passed, and Windows checks the handle.
+    unsafe { WaitForSingleObject(process.handle(), patience_ms) == WAIT_OBJECT_0 }
+}
+
 /// Finds the helper's answer in what it writes.
 fn wait_for_answer(output: &mut impl Read) -> io::Result<Vec<(u16, bool)>> {
     let mut text = Vec::new();
@@ -163,12 +169,6 @@ impl NetHelperClient {
         self.process.as_raw_fd()
     }
 
-    /// Whether the helper has ended, or does so within this time.
-    pub(super) fn ended(&self, patience_ms: u32) -> bool {
-        // SAFETY: no memory is passed, and the handle is our own.
-        unsafe { WaitForSingleObject(self.process.as_raw_fd().handle(), patience_ms) == WAIT_OBJECT_0 }
-    }
-
     /// Asks for a reset, which shows in the rings when it is done.
     pub(super) fn send_reset(&mut self) -> io::Result<()> {
         self.ping()?;
@@ -178,7 +178,7 @@ impl NetHelperClient {
 
     /// Whether the helper is still there.
     pub(super) fn ping(&mut self) -> io::Result<()> {
-        if self.ended(0) {
+        if over_within(self.process(), 0) {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "the net helper has gone"));
         }
         Ok(())

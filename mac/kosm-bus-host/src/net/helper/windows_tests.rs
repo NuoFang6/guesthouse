@@ -24,6 +24,13 @@ fn the_helper_itself() {
             std::process::exit(run_net_helper().is_err().into())
         }
         Some("silent") => std::process::exit(3),
+        // It says that it is ready, and then never does anything.
+        Some("idle") => {
+            print!("\n{}", answer_of(&Ok(Vec::new())));
+            io::stdout().flush().unwrap();
+            thread::sleep(Duration::from_secs(60));
+            std::process::exit(0)
+        }
         _ => {}
     }
 }
@@ -217,6 +224,28 @@ fn the_helper_gets_no_handle_but_its_own() {
     assert_eq!(told.recv_timeout(Duration::from_secs(5)), Ok(0), "the helper has the pipe too");
     drop(bridge);
     watch.join().unwrap().unwrap();
+}
+
+/// A helper that never does its part of a reset must not hold up a thread that wants something else.
+#[test]
+fn a_reset_holds_no_lock_while_it_waits() {
+    let bridge = NetHelperFrameBridge::spawn(&program("idle"), &setup()).unwrap();
+    let over = AtomicBool::new(false);
+    let locked = thread::scope(|scope| {
+        let reset = scope.spawn(|| bridge.reset(|| !over.load(Ordering::Acquire)));
+        // By then it sleeps for as long as it does at a time.
+        thread::sleep(Duration::from_millis(200));
+        let looks = (0..100).map(|_| {
+            thread::sleep(Duration::from_millis(1));
+            bridge.nothing_is_locked()
+        });
+        let locked = looks.filter(|nothing| !nothing).count();
+        assert!(!reset.is_finished(), "it still waits");
+        over.store(true, Ordering::Release);
+        assert!(!reset.join().unwrap());
+        locked
+    });
+    assert_eq!(locked, 0, "of 100 looks");
 }
 
 /// A driver that goes while its card still waits for the helper isn't waited for, and the one after it

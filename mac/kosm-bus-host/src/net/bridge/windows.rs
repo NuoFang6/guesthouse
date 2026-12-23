@@ -2,13 +2,14 @@
 //! [`NetHelperFrameBridge`] to a helper this process starts itself, see `helper/windows.rs`.
 
 use super::super::helper::{NetHelperProgram, NetHelperSetup};
-use super::super::helper_client::{NetHelperClient, Shared};
-use super::{NetHelperFrameBridge, init_net_shm};
+use super::super::helper_client::{NetHelperClient, Shared, over_within};
+use super::{NetHelperFrameBridge, TxProducerState, init_net_shm};
 use crate::NetConfig;
 use crate::fd::{AsRawFd, OwnedFd, RawFd};
 use crate::shm::{drain_doorbell_fd, new_event};
 use std::io;
 use std::path::Path;
+use std::sync::MutexGuard;
 use std::sync::atomic::Ordering;
 
 /// The longest sleep between two looks at the rings during a reset.
@@ -55,21 +56,22 @@ impl NetHelperFrameBridge {
 
     /// Has the helper forget everything of the guest's, and waits until it has. That is over early when the
     /// helper ends, or when nobody `wants` it any more: `false` then, and no frame may be sent before
-    /// another reset went to its end.
+    /// another reset went to its end. Other threads may send and take none meanwhile.
     pub fn reset(&self, wanted: impl Fn() -> bool) -> bool {
-        let mut tx = self.tx_state.lock().unwrap_or_else(|e| e.into_inner());
-        let _rx_guard = self.rx_state.lock().unwrap_or_else(|e| e.into_inner());
         let epoch = |ring| self.shm.ring_hdr_at(ring).epoch.load(Ordering::Acquire);
         let epochs = || (epoch(self.tx_ring_off), epoch(self.rx_ring_off));
 
         // One that was asked for and not waited for is as good as a new one, as nothing was sent since. A
         // second one could come when the next driver's frames are in the rings already.
-        let before = tx.asked_at.unwrap_or_else(|| {
+        let before = *self.lock_tx().asked_at.get_or_insert_with(|| {
             let now = epochs();
             self.with_client(|client| client.send_reset());
             now
         });
-        tx.asked_at = Some(before);
+        // This takes as long as the helper likes, so no lock is held in here, nor taken again and again,
+        // which leaves other threads as little of it.
+        // The handle is the client's, which goes with the bridge and not before.
+        let process = self.helper_process();
         let mut sleep_ms = 1;
         loop {
             let now = epochs();
@@ -79,14 +81,29 @@ impl NetHelperFrameBridge {
             if !wanted() {
                 return false;
             }
-            if self.with_client(|client| client.ended(sleep_ms)).unwrap_or(true) {
+            if process.is_none_or(|process| over_within(process, sleep_ms)) {
                 break;
             }
             sleep_ms = RESET_LOOK_MS.min(2 * sleep_ms);
         }
-        tx.asked_at = None;
-        self.start_over(&mut tx);
+        let mut tx = self.lock_tx();
+        let _rx_guard = self.rx_state.lock().unwrap_or_else(|e| e.into_inner());
+        // Another thread that waited for the same one may have been here, and have sent something since.
+        if tx.asked_at == Some(before) {
+            tx.asked_at = None;
+            self.start_over(&mut tx);
+        }
         true
+    }
+
+    fn lock_tx(&self) -> MutexGuard<'_, TxProducerState> {
+        self.tx_state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether no thread has any of the locks now.
+    #[cfg(test)]
+    pub(in crate::net) fn nothing_is_locked(&self) -> bool {
+        self.tx_state.try_lock().is_ok() && self.rx_state.try_lock().is_ok() && self.client.try_lock().is_ok()
     }
 
     fn with_client<T>(&self, ask: impl FnOnce(&mut NetHelperClient) -> T) -> Option<T> {
