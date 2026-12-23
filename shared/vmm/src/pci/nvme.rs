@@ -263,7 +263,7 @@ impl NvmePci {
         (cq, wake)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(crate) fn register_doorbells(&self) -> usize {
         self.core.register_doorbells.load(Ordering::Relaxed)
     }

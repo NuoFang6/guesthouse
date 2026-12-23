@@ -139,6 +139,7 @@ impl BlkTestHarness {
     }
 
     /// Begins with the first descriptor and the first place in the ring again, for a device that was reset.
+    #[cfg(windows)]
     pub(super) fn restart_rings(&mut self) {
         (self.next_desc, self.avail_idx, self.used_seen) = (0, 0, 0);
         self.offer();
