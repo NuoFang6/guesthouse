@@ -97,6 +97,33 @@ fn cmos_signed_offset_ticks_across_a_pre_epoch_leap_day_in_twelve_hour_mode() {
 }
 
 #[test]
+fn cmos_leaves_nothing_of_the_guest_over_a_reset_but_the_time() {
+    let rtc = CmosRtc::new(2 << 30, 3 << 30, 4);
+    let all = |now| {
+        std::array::from_fn::<u8, 128, _>(|index| {
+            rtc.pio_write(0, 1, index as u32);
+            rtc.read_data_at(now)
+        })
+    };
+    let now = 1_700_000_000;
+    let first = all(now);
+    for index in 0..128 {
+        rtc.pio_write(0, 1, index);
+        // 0xfe at 0x0f is what a system leaves there that wants to wake up again.
+        rtc.write_data_at(now, 0xfe);
+    }
+    assert_eq!(all(now)[0x0f], 0xfe);
+    PioDevice::reset(&rtc);
+    assert_eq!(rtc.pio_read(0, 1), 0);
+    assert!(all(now) == first);
+    // A time that was set stays.
+    rtc.pio_write(0, 1, 9);
+    rtc.write_data_at(now, 0x44);
+    PioDevice::reset(&rtc);
+    assert_eq!(all(now)[9], 0x44);
+}
+
+#[test]
 fn speaker_and_userspace_pit_share_gate_and_count_latch() {
     let speaker = Arc::new(PitSpeakerPort::new());
     let mut builder = PioRouter::builder();

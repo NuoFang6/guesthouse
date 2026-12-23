@@ -132,6 +132,8 @@ impl Cmos {
 
 pub struct CmosRtc {
     state: Mutex<Cmos>,
+    /// The bytes as the machine starts with them.
+    first: [u8; 128],
 }
 
 impl CmosRtc {
@@ -152,7 +154,7 @@ impl CmosRtc {
         bytes[0x5b..0x5e].copy_from_slice(&high.to_le_bytes()[..3]);
         bytes[0x5f] = num_cpus.saturating_sub(1).min(255) as u8;
         let state = Cmos { index: 0, bytes, last_update: None, rtc_offset_secs: 0, time_written: false };
-        Self { state: Mutex::new(state) }
+        Self { state: Mutex::new(state), first: bytes }
     }
 
     pub(super) fn read_data_at(&self, now: u64) -> u8 {
@@ -222,13 +224,13 @@ impl PioDevice for CmosRtc {
         }
     }
 
-    // Battery-backed: the clock and the RAM survive. An edit the guest left behind SET is
-    // dropped, or the frozen clock would follow it into the next boot.
+    // Only the clock goes on. A PC's battery keeps the other bytes too, but the firmware believes them: with
+    // 0xfe at 0x0f OVMF takes the reset for the end of a sleep and runs what the last system left for it
+    // in RAM, and others are the memory's size. An edit of the time the guest left behind SET is dropped.
     fn reset(&self) {
         let mut st = self.state.lock().unwrap();
         st.index = 0;
-        st.bytes[0x0a] = REG_A_DEFAULT;
-        st.bytes[REG_B] = HOUR_24;
+        st.bytes = self.first;
         st.last_update = None;
         st.time_written = false;
     }
