@@ -35,6 +35,8 @@ const INTERNET: Ipv4Addr = Ipv4Addr::new(9, 9, 9, 9);
 const INTERNET_6: Ipv6Addr = Ipv6Addr::new(0x2620, 0xfe, 0, 0, 0, 0, 0, 0xfe);
 const NAME_SERVER: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 3);
 const PATIENCE: Duration = Duration::from_secs(5);
+/// How long what a program said last may take to be read.
+const LAST_WORDS: Duration = Duration::from_secs(2);
 /// How long something that must not happen is waited for.
 const QUIET: Duration = Duration::from_millis(400);
 
@@ -90,19 +92,24 @@ impl Networks {
         in_parts(stderr, move |text, _| kept.lock().unwrap().push_str(text));
         let stdin = child.stdin.take();
         let mut networks = Self { child, stdin, said, log, folder };
-        let end = Instant::now() + PATIENCE;
+        let mut end = Instant::now() + PATIENCE;
+        let mut has_ended = false;
         loop {
             if networks.said("ready") && networks.socket().exists() {
                 return Some(networks);
             }
-            let ended = networks.child.try_wait().unwrap().is_some();
+            // What it said last can still be on its way through the threads that read it.
+            if !has_ended && networks.child.try_wait().unwrap().is_some() {
+                has_ended = true;
+                end = Instant::now() + LAST_WORDS;
+            }
             // Told apart from a mistake in the script, which must not pass for a skipped test.
             if networks.said("unavailable") || networks.log().contains("unshare: ") {
                 let (said, log) = (networks.said.lock().unwrap().clone(), networks.log());
                 eprintln!("SKIPPED: this PC can't make the networks: {said:?} {log}");
                 return None;
             }
-            assert!(!ended && Instant::now() < end, "the helper did not start: {}", networks.log());
+            assert!(Instant::now() < end, "the helper did not start: {}", networks.log());
             thread::sleep(Duration::from_millis(10));
         }
     }
@@ -368,16 +375,21 @@ fn a_guest_held_to_nothing_goes_out_by_the_normal_route() {
     let Some(networks) = Networks::start(&[]) else { return };
     let mut guest = Guest::connect(&networks);
     assert!(networks.log().is_empty(), "{}", networks.log());
+    // The peer reports frames on another thread. A late datagram must not count as a TCP packet.
+    let expect = |guest: &mut Guest, frame: &str| {
+        guest
+            .run(PATIENCE, |_| networks.said.lock().unwrap().iter().any(|line| line == frame).then_some(()))
+            .unwrap_or_else(|| panic!("missing {frame}: {:?}", networks.said.lock().unwrap()));
+    };
     guest.ask_udp(INTERNET, 7777, b"out", QUIET);
-    let wan = networks.seen("wan1");
-    assert!(wan > 0, "{:?}", networks.said.lock().unwrap());
+    expect(&mut guest, "seen wan1 udp");
     guest.open_tcp(INTERNET, QUIET);
-    assert!(networks.seen("wan1") > wan);
+    expect(&mut guest, "seen wan1 tcp");
     // The guest looks for its router first, and only asks again after a second.
     guest.ask_udp(INTERNET_6, 7777, b"out", Duration::from_secs(2));
-    assert!(networks.said("seen wan1 udp6"));
+    expect(&mut guest, "seen wan1 udp6");
     guest.open_tcp(INTERNET_6, QUIET);
-    assert!(networks.said("seen wan1 tcp6"));
+    expect(&mut guest, "seen wan1 tcp6");
     assert!(guest.has_ipv6_router());
     let options = guest.dhcp_options();
     assert!(has(&options, ROUTER) && has(&options, NAME_SERVERS));
