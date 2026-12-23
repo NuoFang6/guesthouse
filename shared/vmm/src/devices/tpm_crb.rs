@@ -112,6 +112,10 @@ pub trait TpmBackend: Send + Sync {
     fn set_locality(&self, _locality: u8) {}
     /// Gracefully shut down the backend (e.g. `CMD_SHUTDOWN` on `swtpm`).
     fn shutdown(&self) {}
+    /// Whether the last change the guest made is saved, for a backend that saves any.
+    fn saved(&self) -> bool {
+        true
+    }
     /// Pulse `_TPM_Init`, as a platform reset does: volatile state and PCRs are lost, and the
     /// next command must be `TPM2_Startup`.
     fn reset(&self) -> std::io::Result<()> {
@@ -230,9 +234,10 @@ impl TpmCrb {
         Self { backend, data_buffer_ipa, state: Mutex::new(CrbState::new()) }
     }
 
-    /// Gracefully shut down the attached TPM backend.
-    pub fn shutdown(&self) {
+    /// Gracefully shut down the attached TPM backend, and say whether everything the guest changed is saved.
+    pub fn shutdown(&self) -> bool {
         self.backend.shutdown();
+        self.backend.saved()
     }
 
     /// Short name of the active TPM backend (`"swtpm"` or `"builtin-tpm2"`).

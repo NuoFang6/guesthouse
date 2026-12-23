@@ -8,6 +8,13 @@
 //! to the one that doesn't have the last. If the power fails in the middle of that, the last one is still
 //! whole. The file is never replaced by another, so whoever has it open keeps other VMs away from it, and the
 //! VMM needs no right to make files.
+//!
+//! That only holds as long as the last one is on the disk, and not just in the host's cache. So a state counts
+//! once it was flushed: after a save that failed the next one goes to the same place again, whatever can be
+//! read there, and what an earlier VMM left in the cache is flushed when the file is opened.
+//!
+//! What the file can't show is that all of it is old. If somebody puts back a copy from last week, the TPM is
+//! again what it was last week, with the passwords and counters of then.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -39,18 +46,46 @@ pub(super) enum Kind {
     Builtin = 1,
 }
 
+/// What the state is written to: the file, or in a test a disk that fails when it is told to.
+pub(super) trait Storage: Send {
+    fn read(&self, bytes: &mut [u8], offset: u64) -> io::Result<()>;
+    fn write(&self, bytes: &[u8], offset: u64) -> io::Result<()>;
+    /// Once this returns, everything written before is on the disk and not only in a cache.
+    fn flush(&self) -> io::Result<()>;
+}
+
+impl Storage for File {
+    fn read(&self, bytes: &mut [u8], offset: u64) -> io::Result<()> {
+        self.read_exact_at(bytes, offset)
+    }
+
+    fn write(&self, bytes: &[u8], offset: u64) -> io::Result<()> {
+        self.write_all_at(bytes, offset)
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        sync_file_full(self)
+    }
+}
+
 pub(super) struct StateFile {
-    file: File,
+    storage: Box<dyn Storage>,
     head: [u8; HEAD],
-    /// The place that has the last state, and that state's number.
+    /// The place that has the last state that was flushed, and that state's number.
     last: usize,
     number: u64,
-    #[cfg(test)]
-    syncs: usize,
-    /// As a disk that is full or gone.
-    #[cfg(test)]
-    pub(super) fail: bool,
 }
+
+/// The state a file was opened with.
+#[derive(Debug, PartialEq)]
+pub(super) struct Found {
+    pub(super) state: Vec<u8>,
+    /// Whether it is the last one for certain. If the other place isn't whole, a newer one may have been there.
+    pub(super) is_last: bool,
+}
+
+/// No TPM saves this often, and the one after it can still be counted.
+const LAST_NUMBER: u64 = u64::MAX / 2;
 
 fn refuse(why: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, why.into())
@@ -117,6 +152,17 @@ fn fill(head: &[u8; HEAD], place: usize, number: u64, state: &[u8]) -> io::Resul
     Ok(bytes)
 }
 
+fn write_new(storage: &dyn Storage, kind: Kind, state: &[u8]) -> io::Result<()> {
+    let head = head(kind)?;
+    // Both places, so that one that isn't whole always means that something went wrong.
+    storage.write(&fill(&head, 0, 1, state)?, offset(0))?;
+    storage.write(&fill(&head, 1, 2, state)?, offset(1))?;
+    storage.flush()?;
+    // Last, so that a file that was never finished doesn't look like one that was.
+    storage.write(&head, 0)?;
+    storage.flush()
+}
+
 /// The state in a place and its number, if it is whole.
 fn read(head: &[u8; HEAD], place: usize, bytes: &[u8]) -> Option<(u64, Vec<u8>)> {
     let (numbers, rest) = bytes.split_at_checked(12)?;
@@ -130,19 +176,8 @@ fn read(head: &[u8; HEAD], place: usize, bytes: &[u8]) -> Option<(u64, Vec<u8>)>
 impl StateFile {
     /// Makes the file at `path` for a new TPM with `state`. One that is there already is left alone.
     pub(super) fn create(path: &Path, kind: Kind, state: &[u8]) -> io::Result<()> {
-        let head = head(kind)?;
-        // Both places, so that one that isn't whole always means a save that was cut short.
-        let places = [fill(&head, 0, 1, state)?, fill(&head, 1, 2, state)?];
         let file = crate::os::create_secret(path)?;
-        let write = || {
-            file.write_all_at(&places[0], offset(0))?;
-            file.write_all_at(&places[1], offset(1))?;
-            sync_file_full(&file)?;
-            // Last, so that a file that was never finished doesn't look like one that was.
-            file.write_all_at(&head, 0)?;
-            sync_file_full(&file)
-        };
-        let written = write();
+        let written = write_new(&file, kind, state);
         drop(file);
         if written.is_err() {
             // It was made just now, by this call, and nothing has used it.
@@ -152,7 +187,7 @@ impl StateFile {
     }
 
     /// Opens the file and returns the last state in it. Nobody else can write to it until it is closed.
-    pub(super) fn open(path: &Path, kind: Kind) -> io::Result<(Self, Vec<u8>)> {
+    pub(super) fn open(path: &Path, kind: Kind) -> io::Result<(Self, Found)> {
         let file = open_own(OpenOptions::new().read(true).write(true), path)?;
         let about = file.metadata()?;
         if !about.is_file() || about.len() != LENGTH {
@@ -161,61 +196,56 @@ impl StateFile {
                 about.len()
             )));
         }
-        let mut this = Self {
-            file,
-            head: [0; HEAD],
-            last: 0,
-            number: 0,
-            #[cfg(test)]
-            syncs: 0,
-            #[cfg(test)]
-            fail: false,
-        };
-        this.file.read_exact_at(&mut this.head, 0)?;
-        check_head(&this.head, kind)?;
-        let state = this.load()?;
-        Ok((this, state))
+        let (this, found) = Self::over(Box::new(file), kind)?;
+        if !found.is_last {
+            eprintln!(
+                "guesthouse-vmm: one of the two states in the TPM's file isn't whole. A save was cut short, or \
+                 the file was damaged after it. The TPM goes on from the other state. If that is the older \
+                 one, what the guest changed in the TPM after it is lost"
+            );
+        }
+        Ok((this, found))
     }
 
-    /// The last state in the file, read again.
-    pub(super) fn load(&mut self) -> io::Result<Vec<u8>> {
+    pub(super) fn over(storage: Box<dyn Storage>, kind: Kind) -> io::Result<(Self, Found)> {
+        let mut head = [0; HEAD];
+        storage.read(&mut head, 0)?;
+        check_head(&head, kind)?;
+        // A VMM that was killed may have written a state and not flushed it. It would be read from the cache,
+        // and the first save would then go over the only one on the disk.
+        storage.flush().map_err(|error| {
+            let why = format!("what was written to it before can't be brought to the disk: {error}");
+            io::Error::new(error.kind(), why)
+        })?;
         let mut found = [None, None];
         for (place, found) in found.iter_mut().enumerate() {
             let mut bytes = vec![0; PLACE];
-            self.file.read_exact_at(&mut bytes, offset(place))?;
-            *found = read(&self.head, place, &bytes);
+            storage.read(&mut bytes, offset(place))?;
+            *found = read(&head, place, &bytes);
         }
-        if found.iter().any(Option::is_none) && found.iter().any(Option::is_some) {
-            eprintln!(
-                "guesthouse-vmm: the last change to the TPM's state was cut short, so the TPM goes on from \
-                 the one before it"
-            );
-        }
-        let last = found.into_iter().enumerate().filter_map(|(place, found)| Some((place, found?)));
-        let Some((place, (number, state))) = last.max_by_key(|(_, (number, _))| *number) else {
+        let is_last = found.iter().all(Option::is_some);
+        let whole = found.into_iter().enumerate().filter_map(|(place, found)| Some((place, found?)));
+        let Some((last, (number, state))) = whole.max_by_key(|(_, (number, _))| *number) else {
             return Err(refuse("it is damaged: neither of the two states in it is whole"));
         };
-        (self.last, self.number) = (place, number);
-        Ok(state)
+        if number > LAST_NUMBER {
+            return Err(refuse("the number of its last state makes no sense"));
+        }
+        Ok((Self { storage, head, last, number }, Found { state, is_last }))
     }
 
-    /// Puts `state` on the disk. The one before it stays there until the next call.
+    /// Puts `state` on the disk. The one before it stays there until this has worked and is called again.
     pub(super) fn save(&mut self, state: &[u8]) -> io::Result<()> {
-        #[cfg(test)]
-        if self.fail {
-            return Err(io::ErrorKind::StorageFull.into());
-        }
         let (place, number) = (1 - self.last, self.number + 1);
-        self.file.write_all_at(&fill(&self.head, place, number, state)?, offset(place))?;
-        sync_file_full(&self.file)?;
-        #[cfg(test)]
-        {
-            self.syncs += 1;
-        }
+        let bytes = fill(&self.head, place, number, state)?;
+        self.storage.write(&bytes, offset(place))?;
+        self.storage.flush()?;
         (self.last, self.number) = (place, number);
         Ok(())
     }
 }
 
+#[cfg(test)]
+pub(super) mod disk;
 #[cfg(test)]
 mod tests;

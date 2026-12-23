@@ -551,9 +551,18 @@ impl BuiltinTpm2Backend {
         Ok(Self { state: Mutex::new(state) })
     }
 
+    /// The same on a disk of a test's own.
     #[cfg(test)]
-    pub(super) fn with_keeper(&self, change: impl FnOnce(&mut Keeper)) {
-        change(self.state.lock().unwrap().keeper.as_mut().unwrap());
+    pub(super) fn over(storage: Box<dyn super::state_file::Storage>) -> io::Result<Self> {
+        use super::state_file::{Kind, StateFile};
+        let mut state = BuiltinTpm2State::try_new()?;
+        state.keep_in(StateFile::over(storage, Kind::Builtin).and_then(Keeper::with)?);
+        Ok(Self { state: Mutex::new(state) })
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_keeper<T>(&self, look: impl FnOnce(&mut Keeper) -> T) -> T {
+        look(self.state.lock().unwrap().keeper.as_mut().unwrap())
     }
 
     /// Make the file at `path` for a new TPM. One that is there already is left alone.
@@ -611,8 +620,10 @@ impl TpmBackend for BuiltinTpm2Backend {
         }
     }
 
-    // Clear here rather than rely on TPM2_Startup(CLEAR). A guest choosing TPM_SU_STATE must
-    // not carry measurements of the previous boot over a platform reset.
+    // Clear here rather than rely on TPM2_Startup(CLEAR). Without a file, a guest choosing TPM_SU_STATE must
+    // not carry measurements of the previous boot over a platform reset. With one, they come back in
+    // `start_kept` if the guest saved them with TPM2_Shutdown(STATE) and changed nothing after that: a machine
+    // that wakes up starts like this too, and only its firmware knows whether it slept.
     fn reset(&self) -> io::Result<()> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.started = false;
@@ -621,7 +632,12 @@ impl TpmBackend for BuiltinTpm2Backend {
         st.pcr_update_counter = 0;
         st.loaded_objects.clear();
         st.sessions.clear();
-        st.reset_kept()
+        st.reset_kept();
+        Ok(())
+    }
+
+    fn saved(&self) -> bool {
+        self.state.lock().is_ok_and(|st| st.keeper.as_ref().is_none_or(|keeper| !keeper.failed))
     }
 
     fn backend_name(&self) -> &'static str {

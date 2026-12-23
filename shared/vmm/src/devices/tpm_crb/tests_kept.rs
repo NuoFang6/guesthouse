@@ -4,14 +4,17 @@
 
 use std::path::{Path, PathBuf};
 
+use std::sync::Arc;
+
 use super::crypto::{hmac_sha256_parts, sha256};
 use super::kept::{CLOCK_STEP, Keeper, Kept, Leave};
 use super::nv::{self, NvIndex};
 use super::proto::*;
-use super::state_file::MAX_STATE;
+use super::state_file::disk::{Disk, Fault};
+use super::state_file::{Kind, MAX_STATE, StateFile};
 use super::storage::push_tpm2b;
 use super::tests_builtin::build_linux_null_primary_public_template;
-use super::{BuiltinTpm2Backend, TpmBackend};
+use super::{BuiltinTpm2Backend, TpmBackend, TpmCrb};
 
 const INDEX: u32 = 0x0150_0001;
 const OWNER_RW: u32 = 0x0002_0002;
@@ -44,10 +47,21 @@ impl Folder {
 
     /// What is on the disk now, with the TPM still running.
     fn on_disk(&self) -> Kept {
-        let copy = self.0.path().join("copy");
-        std::fs::write(&copy, std::fs::read(self.path()).unwrap()).unwrap();
-        Keeper::open(&copy).unwrap().kept
+        kept_on(&Disk::of(std::fs::read(self.path()).unwrap()))
     }
+}
+
+fn kept_on(disk: &Disk) -> Kept {
+    StateFile::over(Box::new(disk.clone()), Kind::Builtin).and_then(Keeper::with).unwrap().kept
+}
+
+/// A TPM on a disk that a test can make fail.
+fn on(disk: &Disk) -> BuiltinTpm2Backend {
+    BuiltinTpm2Backend::over(Box::new(disk.clone())).unwrap()
+}
+
+fn new_disk() -> Disk {
+    Disk::of(std::fs::read(Folder::new().path()).unwrap())
 }
 
 /// The answer after its header, or the code it was refused with.
@@ -224,19 +238,49 @@ fn each_change_is_on_the_disk_before_its_answer() {
 
 #[test]
 fn a_change_that_cannot_be_saved_is_not_promised() {
-    let folder = Folder::new();
-    let tpm = folder.started();
-    define(&tpm, INDEX, OWNER_RW, &[], 8).unwrap();
-    tpm.with_keeper(|keeper| keeper.file.fail = true);
-    assert_eq!(write(&tpm, TPM_RH_OWNER, &[], b"remember", 0), Err(TPM_RC_FAILURE));
-    // Nothing more comes from it, or a guest might build on what isn't there after the next start.
-    assert_eq!(read(&tpm, TPM_RH_OWNER, &[], 8, 0), Err(TPM_RC_FAILURE));
-    assert_eq!(plain(&tpm, TPM2_CC_GET_RANDOM, &[0, 8]), Err(TPM_RC_FAILURE));
-    // The guest restarts, and the disk works again.
-    tpm.with_keeper(|keeper| keeper.file.fail = false);
-    tpm.reset().unwrap();
+    for fault in [Fault::Write(0), Fault::Write(1), Fault::Write(99), Fault::Flush] {
+        let disk = new_disk();
+        let tpm = on(&disk);
+        startup(&tpm, TPM_SU_CLEAR).unwrap();
+        define(&tpm, INDEX, OWNER_RW, &[], 1000).unwrap();
+        write(&tpm, TPM_RH_OWNER, &[], &[1; 1000], 0).unwrap();
+        disk.fail(fault);
+        assert_eq!(write(&tpm, TPM_RH_OWNER, &[], &[2; 1000], 0), Err(TPM_RC_FAILURE));
+        // Nothing more comes from it, or a guest might build on what isn't there after the next start.
+        assert_eq!(read(&tpm, TPM_RH_OWNER, &[], 8, 0), Err(TPM_RC_FAILURE));
+        assert_eq!(plain(&tpm, TPM2_CC_GET_RANDOM, &[0, 8]), Err(TPM_RC_FAILURE));
+        let shown = tpm.with_keeper(|keeper| keeper.clock());
+
+        // The guest restarts, and the disk works again. All of the new state may be in the host's cache, but
+        // the TPM goes on from what is on the disk, and at no moment is that lost.
+        disk.fail(None);
+        tpm.reset().unwrap();
+        disk.fail(Fault::Flush);
+        assert_eq!(startup(&tpm, TPM_SU_CLEAR), Err(TPM_RC_FAILURE));
+        for cut in disk.power_cuts() {
+            assert!(kept_on(&cut).nv[&INDEX].data == [1; 1000], "{fault:?}");
+        }
+        disk.fail(None);
+        tpm.reset().unwrap();
+        startup(&tpm, TPM_SU_CLEAR).unwrap();
+        assert_eq!(read(&tpm, TPM_RH_OWNER, &[], 1000, 0).unwrap(), [1; 1000], "{fault:?}");
+        assert!(clock(&tpm).clock >= shown, "the clock never goes back");
+        assert!(disk.power_cuts().all(|cut| kept_on(&cut).nv[&INDEX].data == [1; 1000]));
+    }
+}
+
+#[test]
+fn a_machine_that_ends_says_whether_its_tpm_is_saved() {
+    let disk = new_disk();
+    let tpm = Arc::new(on(&disk));
+    let crb = TpmCrb::new(tpm.clone());
     startup(&tpm, TPM_SU_CLEAR).unwrap();
-    assert_eq!(read(&tpm, TPM_RH_OWNER, &[], 8, 0), Err(TPM_RC_NV_UNINITIALIZED));
+    assert!(crb.shutdown());
+    tpm.reset().unwrap();
+    disk.fail(Fault::Flush);
+    startup(&tpm, TPM_SU_CLEAR).unwrap_err();
+    assert!(!crb.shutdown());
+    assert!(TpmCrb::new(Arc::new(BuiltinTpm2Backend::new())).shutdown(), "nothing to save");
 }
 
 #[test]
@@ -381,6 +425,63 @@ fn the_clock_goes_on_and_says_when_it_may_repeat_itself() {
     drop(tpm);
     let after = clock(&folder.started());
     assert!(after.safe && after.clock >= now.clock, "{after:?}");
+}
+
+/// After a shutdown the guest can still read the clock, and the next start says that it is safe.
+#[test]
+fn a_time_shown_after_the_shutdown_is_never_shown_again() {
+    for how in [TPM_SU_CLEAR, TPM_SU_STATE] {
+        let folder = Folder::new();
+        let tpm = folder.started();
+        shutdown(&tpm, how);
+        tpm.with_keeper(|keeper| keeper.turn_clock(CLOCK_STEP / 2));
+        let shown = clock(&tpm);
+        drop(tpm);
+        let tpm = folder.power_on();
+        // Reading it was no change either.
+        startup(&tpm, how).unwrap();
+        let now = clock(&tpm);
+        assert!(now.safe && now.clock >= shown.clock, "{now:?} after {shown:?}");
+    }
+}
+
+#[test]
+fn the_clock_loses_nothing_when_much_is_saved() {
+    let tpm = Folder::new().started();
+    let start = std::time::Instant::now();
+    let before = clock(&tpm).clock;
+    while start.elapsed().as_millis() < 100 {
+        tpm.with_keeper(Keeper::set_clock);
+    }
+    let passed = clock(&tpm).clock - before;
+    assert!(passed >= 99, "{passed} ms of 100");
+}
+
+/// The newest state goes bad after the guest was told of it. What the older one says of the guest's leave and of
+/// the clock was true then.
+#[test]
+fn after_a_loss_the_older_state_is_not_taken_for_an_orderly_end() {
+    let folder = Folder::new();
+    let tpm = folder.started();
+    shutdown(&tpm, TPM_SU_STATE);
+    // Measured after that, which a start from the saved state would hide. The last state says so.
+    extend(&tpm, 7);
+    drop(tpm);
+    let mut bytes = std::fs::read(folder.path()).unwrap();
+    let number = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+    let newest = if number(4096) > number(36864) { 4096 } else { 36864 };
+    bytes[newest + 100] ^= 1;
+    let tpm = on(&Disk::of(bytes));
+    assert_eq!(startup(&tpm, TPM_SU_STATE), Err(0x1c4));
+    startup(&tpm, TPM_SU_CLEAR).unwrap();
+    assert!(!clock(&tpm).safe);
+    // Nobody knows how far the clock had got, so waiting doesn't help.
+    tpm.with_keeper(|keeper| keeper.turn_clock(CLOCK_STEP * 3));
+    assert!(!clock(&tpm).safe);
+    shutdown(&tpm, TPM_SU_CLEAR);
+    tpm.reset().unwrap();
+    startup(&tpm, TPM_SU_CLEAR).unwrap();
+    assert!(!clock(&tpm).safe);
 }
 
 #[test]
@@ -563,7 +664,7 @@ fn a_file_that_is_no_state_never_becomes_a_new_tpm() {
     let folder = Folder::new();
     let open = |path: &Path| BuiltinTpm2Backend::open(path).err().expect("refused").to_string();
     let bad = folder.0.path().join("bad");
-    std::fs::write(&bad, b"").unwrap();
+    drop(crate::os::create_secret(&bad).unwrap());
     assert!(open(&bad).contains("not all of it"));
     assert_eq!(std::fs::read(&bad).unwrap(), b"");
     let missing = folder.0.path().join("missing");

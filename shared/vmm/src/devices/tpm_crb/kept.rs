@@ -9,12 +9,12 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::builtin::BuiltinTpm2State;
 use super::nv::NvIndex;
 use super::proto::*;
-use super::state_file::{Kind, StateFile};
+use super::state_file::{Found, Kind, StateFile};
 use super::storage::{TpmReader, push_tpm2b};
 
 /// How far the clock may be ahead of the one in the file, in milliseconds: a bit more than an hour, as in
@@ -60,11 +60,14 @@ pub(super) struct Kept {
 /// With the file they go to.
 pub(super) struct Keeper {
     pub(super) kept: Kept,
+    /// What is on the disk for certain. After a save that failed the TPM goes on from this. The file may show
+    /// something newer then, but only out of the host's cache.
+    saved: Kept,
     pub(super) file: StateFile,
     /// When the clock had the value in `kept`.
     clock_at: Instant,
     /// The last change isn't on the disk. A TPM that goes on would promise what it can't keep.
-    failed: bool,
+    pub(super) failed: bool,
     #[cfg(test)]
     turned: u64,
 }
@@ -194,9 +197,21 @@ pub(super) fn make(path: &Path) -> io::Result<()> {
 
 impl Keeper {
     pub(super) fn open(path: &Path) -> io::Result<Self> {
-        let (file, state) = StateFile::open(path, Kind::Builtin)?;
+        StateFile::open(path, Kind::Builtin).and_then(Self::with)
+    }
+
+    pub(super) fn with((file, Found { state, is_last }): (StateFile, Found)) -> io::Result<Self> {
+        let saved = Kept::decode(&state)?;
+        let mut kept = saved.clone();
+        if !is_last {
+            // A newer state may be lost. Then the guest didn't sleep where this one says so, and the clock has
+            // shown a time that nobody knows any more, so it never says again that it can't repeat itself.
+            kept.leave = Leave::None;
+            kept.safe_from = u64::MAX;
+        }
         Ok(Self {
-            kept: Kept::decode(&state)?,
+            kept,
+            saved,
             file,
             clock_at: Instant::now(),
             failed: false,
@@ -217,23 +232,38 @@ impl Keeper {
         self.turned += milliseconds;
     }
 
-    fn set_clock(&mut self) {
-        self.kept.clock = self.clock();
-        self.clock_at = Instant::now();
+    pub(super) fn set_clock(&mut self) {
+        let since = self.clock_at.elapsed().as_millis() as u64;
+        self.kept.clock = self.kept.clock.saturating_add(since);
+        // The part of a millisecond that is left counts the next time. A guest that has much to save would have
+        // a slow clock otherwise.
+        self.clock_at += Duration::from_millis(since);
         #[cfg(test)]
         {
-            self.turned = 0;
+            self.kept.clock += std::mem::take(&mut self.turned);
         }
     }
 
-    /// If the last save failed, what is in the file may be older than what is here, or not. It decides.
-    fn read_again(&mut self) -> io::Result<()> {
+    /// Has what changed on the disk when it returns.
+    fn save(&mut self) -> io::Result<()> {
+        if self.kept == self.saved {
+            return Ok(());
+        }
+        self.set_clock();
+        self.failed = true;
+        self.file.save(&self.kept.encode())?;
+        self.failed = false;
+        self.saved = self.kept.clone();
+        Ok(())
+    }
+
+    /// Forget a change that couldn't be saved, but not the time that has passed.
+    fn back_to_saved(&mut self) {
         if self.failed {
-            self.kept = Kept::decode(&self.file.load()?)?;
-            self.clock_at = Instant::now();
+            self.set_clock();
+            self.kept = Kept { clock: self.kept.clock, ..self.saved.clone() };
             self.failed = false;
         }
-        Ok(())
     }
 }
 
@@ -259,7 +289,6 @@ impl BuiltinTpm2State {
         if self.started == (cc == TPM2_CC_STARTUP) {
             return tpm2_simple_response(TPM_RC_INITIALIZE);
         }
-        let before = keeper.kept.clone();
         if !ONLY_LOOK.contains(&cc) && self.started {
             keeper.kept.leave = Leave::None;
         }
@@ -267,24 +296,26 @@ impl BuiltinTpm2State {
             keeper.set_clock();
         }
         let answer = self.execute_command(tag, cc, payload);
-        let Some(keeper) = self.keeper.as_mut().filter(|keeper| keeper.kept != before) else {
-            return answer;
-        };
-        keeper.set_clock();
-        if let Err(error) = keeper.file.save(&keeper.kept.encode()) {
+        let Some(keeper) = &mut self.keeper else { return answer };
+        // After a shutdown the next start takes the time in the file for the last one anybody has seen.
+        if cc == TPM2_CC_READ_CLOCK && keeper.kept.leave != Leave::None {
+            keeper.set_clock();
+        }
+        if let Err(error) = keeper.save() {
             eprintln!(
                 "guesthouse-vmm: the TPM's state can't be saved, so the TPM stops until the guest restarts: \
                  {error}"
             );
-            keeper.failed = true;
             return tpm2_simple_response(TPM_RC_FAILURE);
         }
         answer
     }
 
-    /// The machine was reset. What the guest kept is as it was, or as the file has it if that is in doubt.
-    pub(super) fn reset_kept(&mut self) -> io::Result<()> {
-        self.keeper.as_mut().map_or(Ok(()), Keeper::read_again)
+    /// The machine was reset. What the guest kept is as it was when it was last saved.
+    pub(super) fn reset_kept(&mut self) {
+        if let Some(keeper) = &mut self.keeper {
+            keeper.back_to_saved();
+        }
     }
 
     pub(super) fn start_kept(&mut self, startup_type: u16) -> Result<(), u32> {
@@ -300,7 +331,7 @@ impl BuiltinTpm2State {
         let kept = &mut keeper.kept;
         let leave = std::mem::replace(&mut kept.leave, Leave::None);
         if leave == Leave::None {
-            kept.safe_from = kept.clock.saturating_add(CLOCK_STEP);
+            kept.safe_from = kept.safe_from.max(kept.clock.saturating_add(CLOCK_STEP));
         }
         self.pcr_sha256 = [[0; TPM_SHA256_DIGEST_SIZE]; TPM_PCR_COUNT];
         // A guest that saved its state and starts from the beginning comes out of hibernation. Its saved
