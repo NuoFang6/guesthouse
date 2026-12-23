@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
+use super::crypto::{hmac_sha256_parts, sha256};
 use super::kept::{CLOCK_STEP, Keeper, Kept, Leave};
 use super::nv::{self, NvIndex};
 use super::proto::*;
@@ -143,6 +144,18 @@ fn extend(tpm: &BuiltinTpm2Backend, pcr: u32) {
 
 fn pcrs(tpm: &BuiltinTpm2Backend) -> Vec<u8> {
     plain(tpm, TPM2_CC_PCR_READ, &[0, 0, 0, 1, 0, 11, 3, 0xff, 0xff, 0xff]).unwrap()
+}
+
+/// A new session of this kind: its handle, and the TPM's nonce.
+fn session(tpm: &BuiltinTpm2Backend, kind: u8) -> (Vec<u8>, Vec<u8>) {
+    let mut start = [TPM_RH_NULL.to_be_bytes(), TPM_RH_NULL.to_be_bytes()].concat();
+    push_tpm2b(&mut start, &[1; 16]);
+    push_tpm2b(&mut start, &[]);
+    start.push(kind);
+    start.extend_from_slice(&TPM_ALG_NULL.to_be_bytes());
+    start.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
+    let answer = plain(tpm, TPM2_CC_START_AUTH_SESSION, &start).unwrap();
+    (answer[..4].to_vec(), answer[6..].to_vec())
 }
 
 #[derive(Debug, PartialEq)]
@@ -407,17 +420,41 @@ fn an_index_never_opens_without_proof_or_with_a_policy_session() {
     let remove = [&TPM_RH_OWNER.to_be_bytes()[..], &INDEX.to_be_bytes()].concat();
     assert_eq!(plain(&tpm, TPM2_CC_NV_UNDEFINE_SPACE, &remove), Err(TPM_RC_AUTH_MISSING));
     for kind in [TPM_SE_POLICY, TPM_SE_TRIAL] {
-        let mut start = [TPM_RH_NULL.to_be_bytes(), TPM_RH_NULL.to_be_bytes()].concat();
-        push_tpm2b(&mut start, &[1; 16]);
-        push_tpm2b(&mut start, &[]);
-        start.push(kind);
-        start.extend_from_slice(&TPM_ALG_NULL.to_be_bytes());
-        start.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
-        let session = plain(&tpm, TPM2_CC_START_AUTH_SESSION, &start).unwrap()[..4].to_vec();
+        let (session, _) = session(&tpm, kind);
         let proof = [&session[..], &[0, 0, 1, 0, 0]].concat();
         let body = [&handles[..], &9u32.to_be_bytes(), &proof, &[0, 8, 0, 0]].concat();
         assert_eq!(send(&tpm, TPM_ST_SESSIONS, TPM2_CC_NV_READ, &body), Err(TPM_RC_AUTH_UNAVAILABLE));
     }
+}
+
+#[test]
+fn a_session_opens_an_index_only_with_its_password_and_for_what_was_signed() {
+    let folder = Folder::new();
+    let tpm = folder.started();
+    define(&tpm, INDEX, AUTH_RW | NO_DA, b"secret", 8).unwrap();
+    write(&tpm, INDEX, b"secret", b"12345678", 0).unwrap();
+    let public = plain(&tpm, TPM2_CC_NV_READ_PUBLIC, &INDEX.to_be_bytes()).unwrap();
+    let name = &public[2 + 14 + 2..];
+    assert_eq!(name.len(), 34);
+    let signed = [0, 8, 0, 0];
+    let ask = |password: &[u8], params: &[u8]| {
+        let (session, nonce) = session(&tpm, TPM_SE_HMAC);
+        let command = [&TPM2_CC_NV_READ.to_be_bytes()[..], name, name, &signed].concat();
+        let hmac = hmac_sha256_parts(password, &[&sha256(&command), &[1; 16], &nonce, &[0]]);
+        let mut proof = session;
+        push_tpm2b(&mut proof, &[1; 16]);
+        proof.push(0);
+        push_tpm2b(&mut proof, &hmac);
+        let mut body = [INDEX.to_be_bytes(), INDEX.to_be_bytes()].concat();
+        body.extend_from_slice(&(proof.len() as u32).to_be_bytes());
+        body.extend_from_slice(&proof);
+        body.extend_from_slice(params);
+        send(&tpm, TPM_ST_SESSIONS, TPM2_CC_NV_READ, &body).map(|answer| answer[6..14].to_vec())
+    };
+    assert_eq!(ask(b"secret", &signed).unwrap(), b"12345678");
+    assert_eq!(ask(b"Secret", &signed), Err(0x9a2));
+    assert_eq!(ask(b"", &signed), Err(0x9a2));
+    assert_eq!(ask(b"secret", &[0, 7, 0, 1]), Err(0x9a2), "something else than what was signed");
 }
 
 #[test]

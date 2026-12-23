@@ -100,7 +100,7 @@ fn keeper(then_restart: bool) -> Vec<u8> {
     program.elf()
 }
 
-/// Runs the guest to its end, and returns that with what it wrote.
+/// Runs the guest to its end with many short pauses, and returns that end with what it wrote.
 fn run_in(folder: &Path, kernel: PathBuf, then_restart: bool) -> (ExitReason, String) {
     let console = folder.join("console.log");
     std::fs::write(folder.join("initrd"), initrd(keeper(then_restart))).unwrap();
@@ -117,7 +117,18 @@ fn run_in(folder: &Path, kernel: PathBuf, then_restart: bool) -> (ExitReason, St
     };
     let machine = WindowsMachine::new(&cfg).unwrap();
     end_after(&machine, Duration::from_secs(60));
-    let end = machine.run();
+    let end = std::thread::scope(|scope| {
+        let guest = scope.spawn(|| machine.run());
+        while !guest.is_finished() {
+            std::thread::sleep(Duration::from_millis(20));
+            // Not while it restarts or ends.
+            if machine.vcpus.stop().is_ok() {
+                std::thread::sleep(Duration::from_millis(5));
+                let _ = machine.vcpus.cont();
+            }
+        }
+        guest.join().unwrap()
+    });
     drop(machine);
     (end, String::from_utf8_lossy(&std::fs::read(&console).unwrap()).into_owned())
 }

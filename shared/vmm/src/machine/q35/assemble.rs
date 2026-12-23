@@ -151,11 +151,15 @@ fn tpm_backend(cfg: &MachineConfig) -> Result<Option<Arc<dyn TpmBackend>>, Strin
     }
     if let Some(path) = &cfg.tpm_state {
         let backend = BuiltinTpm2Backend::open(path).map_err(|e| {
-            format!(
-                "the TPM's state in {} can't be used: {e}. The machine doesn't start with a new TPM instead, \
-                 as that would lose the keys in the old one",
-                path.display()
-            )
+            let path = path.display();
+            let instead = match e.kind() {
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData => {
+                    ". No new TPM takes its place, as the keys in the old one would be lost. A new machine's \
+                     state is made with --new-tpm-state"
+                }
+                _ => "",
+            };
+            format!("the TPM's state in {path} can't be used: {e}{instead}")
         })?;
         return Ok(Some(Arc::new(backend)));
     }
