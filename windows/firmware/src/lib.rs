@@ -39,6 +39,10 @@ const STATE: usize = 2;
 /// Every step of writing and deleting a variable clears one more bit.
 const ADDED: u8 = 0x3f;
 const BEING_REPLACED: u8 = ADDED & 0xfe;
+/// Deleted, with or without the step above before it, and what OVMF began to write into a flash and didn't end.
+const GONE: [u8; 4] = [ADDED & 0xfd, ADDED & 0xfc, 0x7f, 0xff];
+/// Where nothing was written yet, or a change was cut off before it counted.
+const EMPTY: u8 = 0xff;
 /// The firmware takes no larger one: `PcdMaxAuthVariableSize` of the 4 MiB image, header and name included.
 const MOST_BYTES: usize = 0x8400;
 
@@ -127,14 +131,21 @@ impl Store {
         let store = &self.file[..self.to];
         let (mut at, mut all) = (self.from, Vec::<(usize, Variable)>::new());
         while take(store, at).map(u16::from_le_bytes) == Some(VARIABLE_MARK) {
-            let (state, variable, end) =
-                Self::variable(store, at).ok_or_else(|| format!("the variable at 0x{at:x} is damaged"))?;
+            let damaged = || format!("the variable at 0x{at:x} is damaged");
+            let (state, variable, end) = Self::variable(store, at).ok_or_else(damaged)?;
             if matches!(state, ADDED | BEING_REPLACED) {
                 // What replaced another counts, even if a power cut left both.
                 all.retain(|(_, old)| (old.vendor, &old.name) != (variable.vendor, &variable.name));
                 all.push((at, variable));
+            } else if !GONE.contains(&state) {
+                return Err(damaged());
             }
             at = end.next_multiple_of(4);
+        }
+        // A change that was cut off lacks these bytes and nothing else does, so what is behind anything else may
+        // be variables.
+        if store[at.min(store.len())..].iter().take(change::MARK).any(|&byte| byte != EMPTY) {
+            return Err(format!("the bytes at 0x{at:x} are neither a variable nor empty"));
         }
         Ok((all, at))
     }
@@ -144,11 +155,11 @@ impl Store {
         let name_at = at + VARIABLE_HEADER;
         let data_at = name_at.checked_add(number(&header, 36)?)?;
         let end = data_at.checked_add(number(&header, 40)?)?;
-        let units: Vec<u16> =
-            store.get(name_at..data_at)?.as_chunks().0.iter().map(|unit| u16::from_le_bytes(*unit)).collect();
+        let (units, []) = store.get(name_at..data_at)?.as_chunks() else { return None };
+        let units: Vec<u16> = units.iter().map(|unit| u16::from_le_bytes(*unit)).collect();
         let variable = Variable {
             vendor: take(&header, 44)?,
-            name: String::from_utf16_lossy(units.strip_suffix(&[0])?),
+            name: String::from_utf16_lossy(units.strip_suffix(&[0]).filter(|name| !name.contains(&0))?),
             attributes: number(&header, 4)? as u32,
             time: Time(take(&header, 16)?),
             data: store.get(data_at..end)?.to_vec(),

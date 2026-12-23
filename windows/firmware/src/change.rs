@@ -14,7 +14,7 @@ pub trait Medium {
 }
 
 /// The mark and the state, which make a record of the bytes behind them. Never on both sides of a sector's end.
-const MARK: usize = 4;
+pub(super) const MARK: usize = 4;
 /// What a deleted variable's state lacks.
 const NOT_DELETED: u8 = 1 << 1;
 /// What is written last of a copy, and taken away first. A disk writes this many bytes all or not at all.
@@ -56,13 +56,15 @@ impl Store {
         self.to - self.from
     }
 
-    /// Finish what a power cut interrupted. To be called once, before the first change.
+    /// Finish what a power cut interrupted. To be called once, before the first change. A store that is damaged stays
+    /// as it is.
     pub fn recover(&mut self, medium: &mut impl Medium) -> io::Result<()> {
         let half = self.file.len() / 2;
         let copy = self.file.get(half..half + self.to).filter(|_| self.to <= half);
         if let Some(copy) = copy.filter(|copy| copy[..self.from] == self.file[..self.from]) {
-            let copy = copy.to_vec();
-            self.write(0, &copy, medium)?;
+            let copy = Self { file: copy.to_vec(), from: self.from, to: self.to };
+            copy.places_of_all().map_err(io::Error::other)?;
+            self.write(0, &copy.file, medium)?;
             self.end_rewrite(half, medium)?;
         }
         // What was begun and has no mark yet. A guest chose these bytes, so none of them may ever pass for a

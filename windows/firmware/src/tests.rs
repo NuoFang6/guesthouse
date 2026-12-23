@@ -277,6 +277,50 @@ fn a_power_cut_leaves_the_old_value_or_the_new_one() {
 }
 
 #[test]
+fn a_damaged_store_is_refused_and_stays_as_it_is() {
+    let mut store = store();
+    keys().enroll(&mut store, Time::day(2026, 11, 17)).unwrap();
+    let good = store.into_file();
+    let ends: Vec<_> = {
+        let store = Store::open(good.clone()).unwrap();
+        let places = store.places_of_all().unwrap();
+        places.0.iter().map(|(at, _)| *at).chain([places.1]).collect()
+    };
+    let refused = |file: Vec<u8>, what: &str| {
+        let mut disk = Disk { file: file.clone(), waiting: Vec::new(), left: usize::MAX };
+        let mut store = Store::open(file.clone()).unwrap();
+        let why = store.recover(&mut disk).expect_err(what).to_string();
+        assert!(why.contains("0x"), "{why}");
+        assert_eq!(why, store.variables().unwrap_err());
+        assert!(store.put(&plain("a", &[1]), &mut disk).is_err());
+        assert!(disk.waiting.is_empty() && disk.after(|_| true) == file, "{what}");
+    };
+    // A whole new store that waits for its place counts, and is looked at as well.
+    let mut copied = good.clone();
+    copied.copy_within(..LIVE, SIZE / 2);
+    copied[SIZE / 2 + ends[1]] ^= 1;
+    let mut disk = Disk { file: copied.clone(), waiting: Vec::new(), left: usize::MAX };
+    assert!(Store::open(copied.clone()).unwrap().recover(&mut disk).is_err());
+    assert!(disk.after(|_| true) == copied);
+    for &at in &ends {
+        // Each bit of its mark, or of what is empty behind all.
+        for bit in 0..16 {
+            let mut bad = good.clone();
+            bad[at + bit / 8] ^= 1 << (bit % 8);
+            refused(bad, &format!("0x{at:x}, bit {bit}"));
+        }
+    }
+    for &at in &ends[..ends.len() - 1] {
+        // A state no step of a change leaves, a name without its end, and sizes that lead into another variable.
+        for (place, bit) in [(STATE, 2), (STATE, 5), (36, 0), (36, 1), (40, 2), (40, 5), (43, 7)] {
+            let mut bad = good.clone();
+            bad[at + place] ^= 1 << bit;
+            refused(bad, &format!("0x{at:x} + {place}, bit {bit}"));
+        }
+    }
+}
+
+#[test]
 fn a_full_store_is_written_anew_without_what_is_deleted() {
     let fill = |n: u8| plain(&char::from(n).to_string(), &vec![n; 30000]);
     let full: Vec<Variable> = (b'a'..=b'h').map(fill).collect();
