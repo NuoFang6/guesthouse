@@ -10,7 +10,7 @@
 //! `OvmfPkg/Include/IndustryStandard/QemuUefiVars.h` in EDK2.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -61,6 +61,13 @@ pub fn hardware_info(address: u64) -> Vec<u8> {
 pub struct VarsFile(File);
 
 impl Medium for VarsFile {
+    fn read(&mut self) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.0.seek(SeekFrom::Start(0))?;
+        self.0.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
     fn write(&mut self, at: usize, bytes: &[u8]) -> io::Result<()> {
         self.0.write_all_at(bytes, at as u64)
     }
@@ -87,16 +94,15 @@ impl UefiVars {
     pub fn open(path: &Path, mem: Arc<GuestMemory>) -> Result<Self, String> {
         let fail = |e: io::Error| format!("{}: {e}", path.display());
         // A second machine that writes it too would damage it.
-        let mut file = open_claimed(OpenOptions::new().read(true).write(true), path).map_err(fail)?;
+        let file = open_claimed(OpenOptions::new().read(true).write(true), path).map_err(fail)?;
         let meta = file.metadata().map_err(fail)?;
         if !meta.is_file() || meta.len() > MOST_FILE {
             return Err(format!("{} is not a file of up to {MOST_FILE} bytes", path.display()));
         }
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).map_err(fail)?;
+        let mut file = VarsFile(file);
         let named = |e| format!("{}: {e}", path.display());
-        let store = Store::open(bytes).map_err(named)?;
-        Self::new(store, VarsFile(file), mem, crate::os::is_signed_by).map_err(named)
+        let store = Store::open(file.read().map_err(fail)?).map_err(named)?;
+        Self::new(store, file, mem, crate::os::is_signed_by).map_err(named)
     }
 }
 

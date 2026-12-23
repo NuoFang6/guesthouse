@@ -182,81 +182,154 @@ fn what_is_no_key_is_refused() {
 }
 
 /// A disk with a cache: what was written since the last sync reaches it in any part, or not at all.
+#[derive(Clone)]
 struct Disk {
     file: Vec<u8>,
-    /// Whether each write is lost that came after the last sync.
     waiting: Vec<(usize, Vec<u8>)>,
+    /// What the system has and gives to whoever reads.
+    cache: Vec<u8>,
     /// The power goes after this many writes and syncs.
     left: usize,
+    /// After this many one fails, but the power stays. If it is a sync, what was waiting is lost as by a power cut,
+    /// though the cache still has it.
+    fails: usize,
+    /// Which sectors reach the disk of what was waiting then.
+    reached: fn(usize) -> bool,
 }
 
+const EACH_WAY: [fn(usize) -> bool; 5] =
+    [|_| true, |_| false, |n| n.is_multiple_of(2), |n| !n.is_multiple_of(2), |n| n % 5 < 2];
+
 impl Disk {
-    fn step(&mut self) -> std::io::Result<()> {
-        self.left = self.left.checked_sub(1).ok_or(std::io::ErrorKind::TimedOut)?;
-        Ok(())
+    fn new(file: &[u8], reached: fn(usize) -> bool) -> Self {
+        let (file, cache) = (file.to_vec(), file.to_vec());
+        Self { file, waiting: Vec::new(), cache, left: usize::MAX, fails: usize::MAX, reached }
     }
 
-    /// What is on it after the power cut, if of the last writes only the sectors `reached` says did.
-    fn after(mut self, reached: impl Fn(usize) -> bool) -> Vec<u8> {
-        for (at, bytes) in self.waiting {
-            for (place, byte) in (at..).zip(bytes).filter(|(place, _)| reached(place / 512)) {
+    fn step(&mut self) -> std::io::Result<()> {
+        self.left = self.left.checked_sub(1).ok_or(std::io::ErrorKind::TimedOut)?;
+        let fails = self.fails == 0;
+        self.fails = self.fails.wrapping_sub(1);
+        if fails { Err(std::io::ErrorKind::Other.into()) } else { Ok(()) }
+    }
+
+    fn lose(&mut self) {
+        for (at, bytes) in self.waiting.drain(..) {
+            for (place, byte) in (at..).zip(bytes).filter(|(place, _)| (self.reached)(place / 512)) {
                 self.file[place] = byte;
             }
         }
+    }
+
+    /// What is on it after the power cut.
+    fn after(mut self) -> Vec<u8> {
+        self.lose();
         self.file
     }
 }
 
 impl Medium for Disk {
+    fn read(&mut self) -> std::io::Result<Vec<u8>> {
+        Ok(self.cache.clone())
+    }
+
     fn write(&mut self, at: usize, bytes: &[u8]) -> std::io::Result<()> {
         self.waiting.push((at, bytes.into()));
+        self.cache[at..at + bytes.len()].copy_from_slice(bytes);
         self.step()
     }
 
     fn sync(&mut self) -> std::io::Result<()> {
-        self.step()?;
-        for (at, bytes) in self.waiting.drain(..) {
-            self.file[at..at + bytes.len()].copy_from_slice(&bytes);
+        let done = self.step();
+        match done {
+            Ok(()) => {
+                for (at, bytes) in self.waiting.drain(..) {
+                    self.file[at..at + bytes.len()].copy_from_slice(&bytes);
+                }
+            }
+            Err(_) if self.left > 0 => self.lose(),
+            Err(_) => {}
         }
-        Ok(())
+        done
     }
 }
 
-/// Cut the power at each moment of a change, with every other sector lost, or the other ones, or all or none.
-fn cut_everywhere(before: &[Variable], changed: &Variable, after: &[Variable]) {
-    let mut start = store();
-    for variable in before {
-        start.add(variable).unwrap();
+fn sorted(mut all: Vec<Variable>) -> Vec<Variable> {
+    all.sort_by(|a, b| a.name.cmp(&b.name));
+    all
+}
+
+fn file_with(variables: &[Variable]) -> Vec<u8> {
+    let mut store = store();
+    variables.iter().for_each(|variable| store.add(variable).unwrap());
+    store.into_file()
+}
+
+/// What the next process finds in the file.
+fn found(file: Vec<u8>) -> Vec<Variable> {
+    let mut disk = Disk::new(&file, |_| true);
+    let mut store = Store::open(file).unwrap();
+    store.recover(&mut disk).unwrap();
+    let there = sorted(store.variables().unwrap());
+    // And the one after that, which has nothing to do.
+    assert!(sorted(Store::open(disk.after()).unwrap().variables().unwrap()) == there);
+    there
+}
+
+/// Set the variable, or delete it if it has no value. Whether that ended.
+fn change(store: &mut Store, variable: &Variable, disk: &mut Disk) -> bool {
+    match variable.data.as_slice() {
+        [] => store.delete(variable.vendor, &variable.name, disk).is_ok(),
+        _ => store.put(variable, disk).is_ok_and(|fits| fits),
     }
-    let start = start.into_file();
-    let sorted = |mut all: Vec<Variable>| {
-        all.sort_by(|a, b| a.name.cmp(&b.name));
-        all
-    };
-    let (before, after) = (sorted(before.into()), sorted(after.into()));
+}
+
+fn with(variables: &[Variable], changed: &Variable) -> Vec<Variable> {
+    let mut all: Vec<_> = variables.iter().filter(|other| other.name != changed.name).cloned().collect();
+    all.extend((!changed.data.is_empty()).then(|| changed.clone()));
+    sorted(all)
+}
+
+/// Cut the power at each moment of a change, with every other sector lost, or the other ones, or all or none.
+/// Then once more at each moment of a second change.
+fn cut_everywhere(before: &[Variable], changed: &Variable) {
+    let start = file_with(before);
+    let (before, after) = (sorted(before.into()), with(before, changed));
     let mut seen = [false; 2];
     for left in 0.. {
         let mut ended = false;
-        for reached in [|_| true, |_| false, |n| n % 2 == 0, |n| n % 2 == 1, |n| n % 5 < 2] {
-            let mut disk = Disk { file: start.clone(), waiting: Vec::new(), left };
+        for reached in EACH_WAY {
+            let mut disk = Disk { left, ..Disk::new(&start, reached) };
             let mut store = Store::open(start.clone()).unwrap();
-            ended = match changed.data.as_slice() {
-                [] => store.delete(changed.vendor, &changed.name, &mut disk).is_ok(),
-                _ => store.put(changed, &mut disk).is_ok_and(|fits| fits),
-            };
-            let mut disk = Disk { file: disk.after(reached), waiting: Vec::new(), left: usize::MAX };
-            let mut store = Store::open(disk.file.clone()).unwrap();
-            store.recover(&mut disk).unwrap();
-            let there = sorted(store.variables().unwrap());
+            ended = change(&mut store, changed, &mut disk);
+            let same_process = ended.then(|| (store.file, disk.clone()));
+            let cut = disk.after();
+            let there = found(cut.clone());
             assert!(there == before || there == after, "after {left} steps");
             assert!(!ended || there == after, "a change that has ended is gone");
             seen[usize::from(there == after)] = true;
-            // The next change finds a good store too.
-            let next = plain("next", &[1; 3000]);
-            assert!(store.put(&next, &mut disk).unwrap());
-            let stored = Store::open(disk.after(|_| true)).unwrap().variables().unwrap();
-            assert_eq!(stored, store.variables().unwrap());
-            assert_eq!(stored.len(), there.len() + 1);
+
+            // Another one, a new value and none. Whatever the first cut has left, no older value may come back.
+            let name = changed.name.as_str();
+            for next in [plain("next", &[1; 3000]), plain(name, &[3; 90]), plain(name, &[])] {
+                let then = with(&there, &next);
+                let mut next_process = Disk::new(&cut, reached);
+                let mut store = Store::open(cut.clone()).unwrap();
+                store.recover(&mut next_process).unwrap();
+                for (file, disk) in same_process.iter().chain([&(store.file, next_process)]) {
+                    for left in 0.. {
+                        let mut disk = Disk { left, ..disk.clone() };
+                        let mut store = Store::open(file.clone()).unwrap();
+                        let ended = change(&mut store, &next, &mut disk);
+                        assert!(!ended || sorted(store.variables().unwrap()) == then);
+                        let there_now = found(disk.after());
+                        assert!(there_now == then || (!ended && there_now == there), "{left}, {}", next.name);
+                        if ended {
+                            break;
+                        }
+                    }
+                }
+            }
         }
         if ended {
             break;
@@ -271,9 +344,75 @@ fn a_power_cut_leaves_the_old_value_or_the_new_one() {
     // The new value could itself pass for variables.
     let fake = change::record(&plain("fake", &[9; 9])).repeat(90);
     let new = plain("a", &fake);
-    cut_everywhere(&[a.clone(), b.clone()], &new, &[new.clone(), b.clone()]);
-    cut_everywhere(std::slice::from_ref(&b), &new, &[new.clone(), b.clone()]);
-    cut_everywhere(&[a.clone(), b.clone()], &plain("a", &[]), &[b]);
+    cut_everywhere(&[a.clone(), b.clone()], &new);
+    cut_everywhere(std::slice::from_ref(&b), &new);
+    cut_everywhere(&[a, b], &plain("a", &[]));
+}
+
+#[test]
+fn an_older_value_is_marked_as_deleted_when_it_is_found() {
+    // As a power cut leaves it: the new value counts, and the old one was not marked yet.
+    let (old, new, other) = (plain("a", &[1; 40]), plain("a", &[2; 40]), plain("b", &[3]));
+    let mut file = file_with(&[old.clone(), other.clone()]);
+    let end = Store::open(file.clone()).unwrap().places_of_all().unwrap().end;
+    let record = change::record(&new);
+    file[end..end + record.len()].copy_from_slice(&record);
+    assert_eq!(Store::open(file.clone()).unwrap().variables().unwrap(), [other.clone(), new]);
+
+    let (mut store, mut disk) = (Store::open(file.clone()).unwrap(), Disk::new(&file, |_| true));
+    store.recover(&mut disk).unwrap();
+    assert_eq!(disk.after()[100 + STATE], ADDED & !2);
+    // A delete does it too, whoever opened the file.
+    let (mut store, mut disk) = (Store::open(file.clone()).unwrap(), Disk::new(&file, |_| true));
+    store.delete(GLOBAL, "a", &mut disk).unwrap();
+    assert_eq!(found(disk.after()), [other]);
+}
+
+/// Something fails, and later the disk is fine again. What was refused must not be there then, wherever the power
+/// goes on the way.
+#[test]
+fn after_a_failed_write_the_store_is_written_again() {
+    let few = vec![plain("a", &[1; 5000]), plain("b", &[2; 700])];
+    let full: Vec<Variable> = (b'a'..=b'h').map(|n| plain(&char::from(n).to_string(), &[n; 30000])).collect();
+    for (before, changed) in
+        [(&few, plain("a", &[3; 900])), (&few, plain("a", &[])), (&full, plain("c", &[7; 29000]))]
+    {
+        let (start, after) = (file_with(before), with(before, &changed));
+        for fails in 0.. {
+            let mut ended = false;
+            for reached in EACH_WAY {
+                let mut disk = Disk { fails, ..Disk::new(&start, reached) };
+                let mut store = Store::open(start.clone()).unwrap();
+                ended = change(&mut store, &changed, &mut disk);
+                // The next process instead of this one.
+                for left in 0..20 {
+                    let mut disk = Disk { left, ..disk.clone() };
+                    let mut store = Store::open(disk.read().unwrap()).unwrap();
+                    let shown = store.recover(&mut disk).map(|()| sorted(store.variables().unwrap()));
+                    let there = found(disk.after());
+                    assert!(there == *before || there == after, "{fails}, {left}");
+                    assert!(shown.is_err() || shown.is_ok_and(|shown| shown == there));
+                }
+                for left in 0.. {
+                    let mut disk = Disk { left, ..disk.clone() };
+                    if ended {
+                        break;
+                    }
+                    let mut store = Store::open(store.file.clone()).unwrap();
+                    let mended = store.write_again(before, &mut disk).is_ok();
+                    let there = found(disk.after());
+                    assert!(there == *before || (!mended && there == after), "{fails}, {left}");
+                    if mended {
+                        assert!(sorted(store.variables().unwrap()) == *before);
+                        break;
+                    }
+                }
+            }
+            if ended {
+                break;
+            }
+        }
+    }
 }
 
 #[test]
@@ -284,24 +423,24 @@ fn a_damaged_store_is_refused_and_stays_as_it_is() {
     let ends: Vec<_> = {
         let store = Store::open(good.clone()).unwrap();
         let places = store.places_of_all().unwrap();
-        places.0.iter().map(|(at, _)| *at).chain([places.1]).collect()
+        places.all.iter().map(|(at, _)| *at).chain([places.end]).collect()
     };
     let refused = |file: Vec<u8>, what: &str| {
-        let mut disk = Disk { file: file.clone(), waiting: Vec::new(), left: usize::MAX };
+        let mut disk = Disk::new(&file, |_| true);
         let mut store = Store::open(file.clone()).unwrap();
         let why = store.recover(&mut disk).expect_err(what).to_string();
         assert!(why.contains("0x"), "{why}");
         assert_eq!(why, store.variables().unwrap_err());
         assert!(store.put(&plain("a", &[1]), &mut disk).is_err());
-        assert!(disk.waiting.is_empty() && disk.after(|_| true) == file, "{what}");
+        assert!(disk.waiting.is_empty() && disk.after() == file, "{what}");
     };
     // A whole new store that waits for its place counts, and is looked at as well.
     let mut copied = good.clone();
     copied.copy_within(..LIVE, SIZE / 2);
     copied[SIZE / 2 + ends[1]] ^= 1;
-    let mut disk = Disk { file: copied.clone(), waiting: Vec::new(), left: usize::MAX };
+    let mut disk = Disk::new(&copied, |_| true);
     assert!(Store::open(copied.clone()).unwrap().recover(&mut disk).is_err());
-    assert!(disk.after(|_| true) == copied);
+    assert!(disk.after() == copied);
     for &at in &ends {
         // Each bit of its mark, or of what is empty behind all.
         for bit in 0..16 {
@@ -324,13 +463,10 @@ fn a_damaged_store_is_refused_and_stays_as_it_is() {
 fn a_full_store_is_written_anew_without_what_is_deleted() {
     let fill = |n: u8| plain(&char::from(n).to_string(), &vec![n; 30000]);
     let full: Vec<Variable> = (b'a'..=b'h').map(fill).collect();
-    let new = plain("c", &[7; 29000]);
-    let mut after = full.clone();
-    after[2] = new.clone();
-    cut_everywhere(&full, &new, &after);
+    cut_everywhere(&full, &plain("c", &[7; 29000]));
 
     let mut store = store();
-    let mut disk = Disk { file: empty(SIZE, LIVE), waiting: Vec::new(), left: usize::MAX };
+    let mut disk = Disk::new(&empty(SIZE, LIVE), |_| true);
     for variable in &full {
         assert!(store.put(variable, &mut disk).unwrap());
     }

@@ -89,6 +89,15 @@ pub struct Store {
     to: usize,
 }
 
+/// What is where in a store.
+struct Places {
+    all: Vec<(usize, Variable)>,
+    /// Older values of these, not marked as deleted. A power cut can leave them.
+    replaced: Vec<usize>,
+    /// The first byte after all that was ever written.
+    end: usize,
+}
+
 fn take<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
     bytes.get(at..at.checked_add(N)?)?.try_into().ok()
 }
@@ -126,28 +135,35 @@ impl Store {
         self.file
     }
 
-    /// The variables there are, each with its place, and the first byte after all that was ever written.
-    fn places_of_all(&self) -> Result<(Vec<(usize, Variable)>, usize), String> {
+    /// The variables there are, each with its place.
+    fn places_of_all(&self) -> Result<Places, String> {
         let store = &self.file[..self.to];
-        let (mut at, mut all) = (self.from, Vec::<(usize, Variable)>::new());
-        while take(store, at).map(u16::from_le_bytes) == Some(VARIABLE_MARK) {
+        let mut places = Places { all: Vec::new(), replaced: Vec::new(), end: self.from };
+        while take(store, places.end).map(u16::from_le_bytes) == Some(VARIABLE_MARK) {
+            let at = places.end;
             let damaged = || format!("the variable at 0x{at:x} is damaged");
             let (state, variable, end) = Self::variable(store, at).ok_or_else(damaged)?;
             if matches!(state, ADDED | BEING_REPLACED) {
+                let same = |(_, old): &(usize, Variable)| {
+                    (old.vendor, &old.name) == (variable.vendor, &variable.name)
+                };
                 // What replaced another counts, even if a power cut left both.
-                all.retain(|(_, old)| (old.vendor, &old.name) != (variable.vendor, &variable.name));
-                all.push((at, variable));
+                if let Some(old) = places.all.iter().position(same) {
+                    places.replaced.push(places.all.remove(old).0);
+                }
+                places.all.push((at, variable));
             } else if !GONE.contains(&state) {
                 return Err(damaged());
             }
-            at = end.next_multiple_of(4);
+            places.end = end.next_multiple_of(4);
         }
         // A change that was cut off lacks these bytes and nothing else does, so what is behind anything else may
         // be variables.
-        if store[at.min(store.len())..].iter().take(change::MARK).any(|&byte| byte != EMPTY) {
-            return Err(format!("the bytes at 0x{at:x} are neither a variable nor empty"));
+        let next = &store[places.end.min(store.len())..];
+        if next.iter().take(change::MARK).any(|&byte| byte != EMPTY) {
+            return Err(format!("the bytes at 0x{:x} are neither a variable nor empty", places.end));
         }
-        Ok((all, at))
+        Ok(places)
     }
 
     fn variable(store: &[u8], at: usize) -> Option<(u8, Variable, usize)> {
@@ -168,12 +184,12 @@ impl Store {
     }
 
     pub fn variables(&self) -> Result<Vec<Variable>, String> {
-        Ok(self.places_of_all()?.0.into_iter().map(|(_, variable)| variable).collect())
+        Ok(self.places_of_all()?.all.into_iter().map(|(_, variable)| variable).collect())
     }
 
     /// Add a variable that isn't there yet.
     pub fn add(&mut self, variable: &Variable) -> Result<(), String> {
-        let (all, at) = self.places_of_all()?;
+        let Places { all, end: at, .. } = self.places_of_all()?;
         let Variable { vendor, name, data, .. } = variable;
         if all.iter().any(|(_, other)| (&other.vendor, &other.name) == (vendor, name)) {
             return Err(format!("{name} is there already"));
@@ -184,7 +200,7 @@ impl Store {
         }
         let place = self.file[..self.to].get_mut(at..at + record.len()).ok_or("the store is full")?;
         // Flash that was never written, or the firmware can't write there either.
-        if place.iter().any(|&byte| byte != 0xff) {
+        if place.iter().any(|&byte| byte != EMPTY) {
             return Err(format!("0x{at:x} is not empty"));
         }
         place.copy_from_slice(&record);

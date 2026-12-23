@@ -97,7 +97,7 @@ pub(super) struct Service<M> {
     pub(super) policies: Policies,
     phase: Phase,
     check: Check,
-    /// The file couldn't be written, so what is in it may be older than what is here.
+    /// The file couldn't be written. Nobody knows what is in it then, but `kept` is what counts.
     broken: bool,
 }
 
@@ -241,6 +241,9 @@ impl<M: Medium> Service<M> {
 
     /// `SetVariable`.
     pub(super) fn set(&mut self, vendor: Guid, name: &str, asked: u32, data: &[u8]) -> Result<(), Refused> {
+        if self.broken {
+            self.save_again();
+        }
         if name.is_empty() {
             return Err(INVALID);
         }
@@ -420,5 +423,13 @@ impl<M: Medium> Service<M> {
             eprintln!("guesthouse-vmm: the firmware's variables can't be saved, and stay as they are: {e}");
             DEVICE_ERROR
         })
+    }
+
+    /// The disk may have room again, or be back. Until all is written anew, no change is taken.
+    fn save_again(&mut self) {
+        if self.store.write_again(&self.kept, &mut self.medium).is_ok() {
+            self.broken = false;
+            eprintln!("guesthouse-vmm: the firmware's variables can be saved again");
+        }
     }
 }

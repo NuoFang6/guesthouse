@@ -4,10 +4,12 @@
 
 use std::io;
 
-use super::{ADDED, Guid, STATE, Store, VARIABLE_HEADER, Variable};
+use super::{ADDED, EMPTY, Guid, Places, STATE, Store, VARIABLE_HEADER, Variable};
 
 /// The file the store is in.
 pub trait Medium {
+    /// All of it, as the system has it. After a write that failed, a disk may have less.
+    fn read(&mut self) -> io::Result<Vec<u8>>;
     fn write(&mut self, at: usize, bytes: &[u8]) -> io::Result<()>;
     /// Come back when all that was written is on the disk.
     fn sync(&mut self) -> io::Result<()>;
@@ -23,7 +25,7 @@ const FIRST_SECTOR: usize = 512;
 impl Store {
     /// Set a variable, whether it is there or not. `Ok(false)` says that there is no room for it.
     pub fn put(&mut self, variable: &Variable, medium: &mut impl Medium) -> io::Result<bool> {
-        let (all, end) = self.places_of_all().map_err(io::Error::other)?;
+        let Places { all, end, .. } = self.places_of_all().map_err(io::Error::other)?;
         let same = |other: &Variable| (other.vendor, &other.name) == (variable.vendor, &variable.name);
         let record = record(variable);
         if end + record.len() > self.to {
@@ -36,18 +38,20 @@ impl Store {
         medium.sync()?;
         self.write(end, &record[..MARK], medium)?;
         medium.sync()?;
-        for (at, _) in all.iter().filter(|(_, other)| same(other)) {
-            self.mark_deleted(*at, medium)?;
-        }
+        // The new one counts already. A mark that doesn't reach the disk is made again by the next `recover`.
+        let old: Vec<_> = all.iter().filter(|(_, other)| same(other)).map(|(at, _)| *at).collect();
+        self.mark_deleted(&old, medium)?;
         Ok(true)
     }
 
     /// Delete a variable, if it is there.
     pub fn delete(&mut self, vendor: Guid, name: &str, medium: &mut impl Medium) -> io::Result<()> {
-        let (all, _) = self.places_of_all().map_err(io::Error::other)?;
-        for (at, _) in all.iter().filter(|(_, other)| other.vendor == vendor && other.name == name) {
-            self.mark_deleted(*at, medium)?;
-        }
+        let Places { all, replaced, .. } = self.places_of_all().map_err(io::Error::other)?;
+        self.mark_deleted(&replaced, medium)?;
+        // Older values first, with those `put` has marked, or one of them could count again after a power cut.
+        medium.sync()?;
+        let these = all.iter().filter(|(_, other)| other.vendor == vendor && other.name == name);
+        self.mark_deleted(&these.map(|(at, _)| *at).collect::<Vec<_>>(), medium)?;
         medium.sync()
     }
 
@@ -59,22 +63,44 @@ impl Store {
     /// Finish what a power cut interrupted. To be called once, before the first change. A store that is damaged stays
     /// as it is.
     pub fn recover(&mut self, medium: &mut impl Medium) -> io::Result<()> {
+        // If the last process couldn't sync, the disk may lack what the system shows here. So nothing may rely on
+        // it before it was written and synced once more.
         let half = self.file.len() / 2;
         let copy = self.file.get(half..half + self.to).filter(|_| self.to <= half);
         if let Some(copy) = copy.filter(|copy| copy[..self.from] == self.file[..self.from]) {
             let copy = Self { file: copy.to_vec(), from: self.from, to: self.to };
             copy.places_of_all().map_err(io::Error::other)?;
+            self.write(half, &copy.file[..FIRST_SECTOR], medium)?;
+            medium.sync()?;
             self.write(0, &copy.file, medium)?;
             self.end_rewrite(half, medium)?;
         }
+        let Places { replaced, end, .. } = self.places_of_all().map_err(io::Error::other)?;
+        let mut live = self.file[..self.to].to_vec();
         // What was begun and has no mark yet. A guest chose these bytes, so none of them may ever pass for a
         // variable.
-        let (_, end) = self.places_of_all().map_err(io::Error::other)?;
-        let rest = end.min(self.to)..self.to;
-        if self.file[rest.clone()].iter().any(|&byte| byte != 0xff) {
-            self.write(rest.start, &vec![0xff; rest.len()], medium)?;
-            medium.sync()?;
+        live[end.min(self.to)..].fill(EMPTY);
+        self.write(0, &live, medium)?;
+        if self.to <= half {
+            self.write(half, &[EMPTY; FIRST_SECTOR], medium)?;
         }
+        medium.sync()?;
+        self.mark_deleted(&replaced, medium)?;
+        if replaced.is_empty() { Ok(()) } else { medium.sync() }
+    }
+
+    /// After a write that failed: put `variables` there, which are those that count, whatever the write has left. Until
+    /// this ends well, the store can't be changed.
+    pub fn write_again(&mut self, variables: &[Variable], medium: &mut impl Medium) -> io::Result<()> {
+        let mut fresh = Self::open(medium.read()?).map_err(io::Error::other)?;
+        if (fresh.from, fresh.to, fresh.file.len()) != (self.from, self.to, self.file.len()) {
+            return Err(io::Error::other("this is another store than before"));
+        }
+        fresh.recover(medium)?;
+        if !fresh.rewrite(variables, medium)? {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        *self = fresh;
         Ok(())
     }
 
@@ -84,9 +110,11 @@ impl Store {
         Ok(())
     }
 
-    fn mark_deleted(&mut self, at: usize, medium: &mut impl Medium) -> io::Result<()> {
-        let state = self.file[at + STATE] & !NOT_DELETED;
-        self.write(at + STATE, &[state], medium)
+    fn mark_deleted(&mut self, places: &[usize], medium: &mut impl Medium) -> io::Result<()> {
+        places.iter().try_for_each(|at| {
+            let state = self.file[at + STATE] & !NOT_DELETED;
+            self.write(at + STATE, &[state], medium)
+        })
     }
 
     /// Leave out what is deleted. The second half of the file, which is for the firmware's work, gets the whole
@@ -94,14 +122,14 @@ impl Store {
     fn rewrite(&mut self, kept: &[Variable], medium: &mut impl Medium) -> io::Result<bool> {
         let mut store = self.file[..self.from].to_vec();
         for variable in kept {
-            store.resize(store.len().next_multiple_of(4), 0xff);
+            store.resize(store.len().next_multiple_of(4), EMPTY);
             store.extend(record(variable));
         }
         let half = self.file.len() / 2;
         if store.len() > self.to || self.to > half {
             return Ok(false);
         }
-        store.resize(self.to, 0xff);
+        store.resize(self.to, EMPTY);
         self.write(half + FIRST_SECTOR, &store[FIRST_SECTOR..], medium)?;
         medium.sync()?;
         self.write(half, &store[..FIRST_SECTOR], medium)?;
@@ -113,7 +141,7 @@ impl Store {
 
     fn end_rewrite(&mut self, half: usize, medium: &mut impl Medium) -> io::Result<()> {
         medium.sync()?;
-        self.write(half, &[0xff; FIRST_SECTOR], medium)?;
+        self.write(half, &[EMPTY; FIRST_SECTOR], medium)?;
         medium.sync()
     }
 }

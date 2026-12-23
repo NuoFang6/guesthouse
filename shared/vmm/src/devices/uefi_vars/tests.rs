@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use guesthouse_firmware_store::keys::{CERTIFICATE, GUESTHOUSE, MICROSOFT, SHA256};
 use guesthouse_firmware_store::{
     BOOT_SERVICE, GLOBAL, Guid, NON_VOLATILE, RUNTIME, SECURITY_DATABASE, TIME_BASED_AUTHENTICATED, Time,
@@ -22,6 +24,10 @@ const CUSTOM: Guid = guid(0xc076_ec0c, 0x7028, 0x4399, [0xa0, 0x72, 0x71, 0xee, 
 struct Bytes(Arc<Mutex<Vec<u8>>>);
 
 impl Medium for Bytes {
+    fn read(&mut self) -> io::Result<Vec<u8>> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+
     fn write(&mut self, at: usize, bytes: &[u8]) -> io::Result<()> {
         self.0.lock().unwrap()[at..at + bytes.len()].copy_from_slice(bytes);
         Ok(())
@@ -107,11 +113,11 @@ fn with_keys() -> Bytes {
     ])
 }
 
-fn value(service: &Service<Bytes>, vendor: Guid, name: &str) -> Result<Vec<u8>, Refused> {
+fn value<M: Medium>(service: &Service<M>, vendor: Guid, name: &str) -> Result<Vec<u8>, Refused> {
     service.get(&vendor, name).map(|variable| variable.data.clone())
 }
 
-fn modes(service: &Service<Bytes>) -> [Vec<u8>; 2] {
+fn modes<M: Medium>(service: &Service<M>) -> [Vec<u8>; 2] {
     ["SecureBoot", "SetupMode"].map(|name| value(service, GLOBAL, name).unwrap())
 }
 
@@ -532,20 +538,49 @@ fn a_message_that_is_nonsense_changes_nothing() {
     assert!(*file.0.lock().unwrap() != before, "the message they are made of is a good one");
 }
 
-#[test]
-fn a_file_that_can_t_be_written_is_said_and_not_hidden() {
-    struct Broken;
-    impl Medium for Broken {
-        fn write(&mut self, _: usize, _: &[u8]) -> io::Result<()> {
-            Err(io::ErrorKind::StorageFull.into())
-        }
-        fn sync(&mut self) -> io::Result<()> {
-            Ok(())
-        }
+/// A disk that is full until the test makes room.
+struct Full(Bytes, Arc<AtomicBool>);
+
+impl Medium for Full {
+    fn read(&mut self) -> io::Result<Vec<u8>> {
+        self.0.read()
     }
-    let store = Store::open(with_keys().0.lock().unwrap().clone()).unwrap();
-    let mut vars = Service::new(store, Broken, check).unwrap();
-    assert_eq!(vars.set(OURS, "a", KEPT, b"1"), Err(service::DEVICE_ERROR));
-    assert_eq!(vars.get(&OURS, "a").err(), Some(NOT_FOUND));
-    vars.set(OURS, "b", BOOT_SERVICE, b"1").unwrap();
+
+    fn write(&mut self, at: usize, bytes: &[u8]) -> io::Result<()> {
+        if self.1.load(Ordering::Relaxed) {
+            // It takes a part, as a disk may do.
+            self.0.write(at, &bytes[..bytes.len() / 2])?;
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        self.0.write(at, bytes)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_file_that_can_t_be_written_is_said_and_written_once_it_can_be() {
+    let (file, full) = (with_keys(), Arc::new(AtomicBool::new(false)));
+    let store = Store::open(file.0.lock().unwrap().clone()).unwrap();
+    let mut vars = Service::new(store, Full(file.clone(), full.clone()), check).unwrap();
+    vars.set(OURS, "a", KEPT, b"before").unwrap();
+    full.store(true, Ordering::Relaxed);
+    assert_eq!(vars.set(OURS, "a", KEPT, b"refused"), Err(service::DEVICE_ERROR));
+    assert_eq!(vars.set(OURS, "b", KEPT, b"refused"), Err(service::DEVICE_ERROR));
+    assert_eq!(vars.set(OURS, "a", KEPT, b""), Err(service::DEVICE_ERROR));
+    vars.set(OURS, "passing", BOOT_SERVICE, b"1").unwrap();
+    // What the guest was told is what it sees, and what the next process finds.
+    fn holds<M: Medium>(vars: &Service<M>, b: Result<&[u8], Refused>) {
+        assert_eq!(value(vars, OURS, "a").unwrap(), b"before");
+        assert_eq!(value(vars, OURS, "b"), b.map(<[u8]>::to_vec));
+        assert_eq!(modes(vars), [[1], [0]]);
+    }
+    holds(&vars, Err(NOT_FOUND));
+    holds(&service(&file), Err(NOT_FOUND));
+    full.store(false, Ordering::Relaxed);
+    vars.set(OURS, "b", KEPT, b"after").unwrap();
+    holds(&vars, Ok(b"after"));
+    holds(&service(&file), Ok(b"after"));
 }
