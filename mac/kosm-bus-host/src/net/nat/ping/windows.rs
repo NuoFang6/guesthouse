@@ -2,6 +2,9 @@
 //! The guest's pings of other machines, on Windows, where only an administrator may open an ICMP socket.
 //! `iphlpapi` sends an echo request for anyone, and sets an event when the answer has come or the time is
 //! up. So each request is an entry of its own here, with the event as its descriptor.
+//!
+//! Windows can't be asked to give a request up, and writes to its buffers until it is over. One whose answer
+//! nobody wants any more, after a reset for example, is kept with the others in [`GivenUp`] until then.
 
 use super::NetEngine;
 use super::tags::{TAG_ICMP_PING, make_tag};
@@ -10,7 +13,9 @@ use crate::net::dhcp_dns::{GW_MAC, build_ipv4_icmp_frame};
 use crate::shm::new_event;
 use std::io;
 use std::net::Ipv4Addr;
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::ptr::null;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -23,10 +28,9 @@ const ECHO_REPLY: u8 = 0;
 const ICMP_HEADER: usize = 8;
 /// How long an answer is waited for.
 const PATIENCE: Duration = Duration::from_secs(5);
-/// Each has an event, and the poller has 63 for everything. More than these are not sent.
+/// How many requests of one guest Windows may work on, those given up included. More are not sent. Each has
+/// memory for two packets and an event, of which the poller takes 63 for everything.
 const MOST_IN_FLIGHT: usize = 16;
-/// How long Windows may take to give up a request whose answer nobody wants any more.
-const CANCEL_PATIENCE_MS: u32 = 1000;
 
 pub(super) struct IcmpPingEntry {
     pub(super) id: usize,
@@ -40,70 +44,113 @@ pub(super) struct IcmpPingEntry {
     pub(super) last_used: Instant,
 }
 
-/// A request Windows works on. It writes to `reply` until the event is set.
-struct Echo {
+/// A request Windows works on. It writes to `reply` until the event is set, so this may only be dropped
+/// after that.
+struct Request {
     icmp: isize,
-    event: isize,
-    request: Vec<u8>,
+    event: OwnedHandle,
+    data: Vec<u8>,
     /// In words of 8 bytes, as what is written there has pointers in it.
     reply: Vec<u64>,
 }
 
-impl Echo {
-    fn send(target: Ipv4Addr, data: &[u8], event: HANDLE) -> io::Result<Self> {
-        let request_len =
-            u16::try_from(data.len()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+impl Request {
+    /// One that isn't sent yet, with an event of its own.
+    fn new(data: &[u8]) -> io::Result<Self> {
         // What the documentation asks for: a reply with its data, an ICMP error, and the status block.
         let room = size_of::<ICMP_ECHO_REPLY>() + data.len() + ICMP_HEADER + size_of::<IO_STATUS_BLOCK>();
+        let event = new_event()?;
         // SAFETY: it takes nothing.
         let icmp = unsafe { IcmpCreateFile() };
         if icmp == INVALID_HANDLE_VALUE {
             return Err(io::Error::last_os_error());
         }
-        let mut echo = Self {
-            icmp: icmp as isize,
-            event: event as isize,
-            request: data.to_vec(),
-            reply: vec![0; room.div_ceil(size_of::<u64>())],
-        };
+        let (icmp, reply) = (icmp as isize, vec![0; room.div_ceil(size_of::<u64>())]);
+        Ok(Self { icmp, event, data: data.to_vec(), reply })
+    }
+
+    fn over(&self) -> bool {
+        // SAFETY: no memory is passed, and the event is open for as long as this is.
+        unsafe { WaitForSingleObject(self.event.as_raw_handle().cast(), 0) == WAIT_OBJECT_0 }
+    }
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        // SAFETY: our own handle, which nothing uses after this. It doesn't wait, as the request is over or
+        // was never sent.
+        unsafe { IcmpCloseHandle(self.icmp as HANDLE) };
+    }
+}
+
+/// The requests of a guest that are under way and that nobody waits for any more.
+#[derive(Default)]
+pub(super) struct GivenUp(Mutex<Vec<Request>>);
+
+impl GivenUp {
+    /// Those that are still not over. The others are freed.
+    fn left(&self) -> MutexGuard<'_, Vec<Request>> {
+        let mut requests = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        requests.retain(|request| !request.over());
+        requests
+    }
+}
+
+impl Drop for GivenUp {
+    fn drop(&mut self) {
+        // The NAT ends, and in a helper the process does. These few are left to Windows, so that nobody
+        // waits for them.
+        self.left().drain(..).for_each(std::mem::forget);
+    }
+}
+
+/// A request whose answer is wanted.
+struct Echo {
+    /// `None` only while this is dropped.
+    request: Option<Request>,
+    given_up: Arc<GivenUp>,
+}
+
+impl Drop for Echo {
+    fn drop(&mut self) {
+        self.given_up.left().extend(self.request.take().filter(|request| !request.over()));
+    }
+}
+
+impl Echo {
+    fn send(target: Ipv4Addr, data: &[u8], given_up: &Arc<GivenUp>) -> io::Result<Self> {
+        let len = u16::try_from(data.len()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let mut request = Request::new(data)?;
         // SAFETY: both buffers have the lengths given, and stay where they are until the event is set, see
-        // `drop`. There are no options.
+        // `Request`. There are no options.
         let answers = unsafe {
             IcmpSendEcho2(
-                icmp,
-                event,
+                request.icmp as HANDLE,
+                request.event.as_raw_handle().cast(),
                 None,
                 null(),
                 u32::from_ne_bytes(target.octets()),
-                echo.request.as_ptr().cast(),
-                request_len,
+                request.data.as_ptr().cast(),
+                len,
                 null(),
-                echo.reply.as_mut_ptr().cast(),
-                size_of_val(echo.reply.as_slice()) as u32,
+                request.reply.as_mut_ptr().cast(),
+                size_of_val(request.reply.as_slice()) as u32,
                 PATIENCE.as_millis() as u32,
             )
         };
         let err = io::Error::last_os_error();
-        if answers == 0 && err.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+        if answers != 0 || err.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
             // It isn't under way, so there is nothing to wait for.
-            echo.event = 0;
             return Err(err);
         }
-        Ok(echo)
-    }
-
-    fn over(&self, patience_ms: u32) -> bool {
-        // SAFETY: the entry's event, which is open for as long as this is.
-        self.event == 0 || unsafe { WaitForSingleObject(self.event as HANDLE, patience_ms) } == WAIT_OBJECT_0
+        Ok(Self { request: Some(request), given_up: Arc::clone(given_up) })
     }
 
     /// The data of the answer, if one has come from `target`.
     fn answer(&mut self, target: Ipv4Addr) -> Option<&[u8]> {
-        if !self.over(0) {
-            return None;
-        }
-        let bytes = size_of_val(self.reply.as_slice());
-        let start = self.reply.as_mut_ptr();
+        let request = self.request.as_mut().filter(|request| request.over())?;
+        let bytes = size_of_val(request.reply.as_slice());
+        let start = request.reply.as_mut_ptr();
         // SAFETY: the request is over, so the buffer is this thread's alone.
         if unsafe { IcmpParseReplies(start.cast(), bytes as u32) } == 0 {
             return None;
@@ -123,33 +170,22 @@ impl Echo {
     }
 }
 
-impl Drop for Echo {
-    fn drop(&mut self) {
-        // SAFETY: our own handle. Closing it makes Windows give up a request that is still under way.
-        unsafe { IcmpCloseHandle(self.icmp as HANDLE) };
-        if !self.over(CANCEL_PATIENCE_MS) {
-            // Better lost than written to when it is something else.
-            std::mem::forget(std::mem::take(&mut self.reply));
-            std::mem::forget(std::mem::take(&mut self.request));
-        }
-    }
-}
-
 impl NetEngine {
     pub(super) fn forward_guest_icmp_v4(&mut self, src_ip: Ipv4Addr, dst_ip: Ipv4Addr, icmp_pkt: &[u8]) {
         let Some((header, data)) = icmp_pkt.split_at_checked(ICMP_HEADER) else { return };
-        if self.icmp_by_id.len() >= MOST_IN_FLIGHT
+        if self.icmp_by_id.len() + self.pings_given_up.left().len() >= MOST_IN_FLIGHT
             || self.total_nat_sockets() >= self.budget.total_sockets
             || self.reach.interface().is_some()
         {
             return;
         }
-        let Ok(event) = new_event().map(OwnedFd::Handle) else { return };
         let id = self.alloc_id();
-        let Ok(echo) = Echo::send(dst_ip, data, event.as_raw_fd().handle()) else { return };
+        let Ok(echo) = Echo::send(dst_ip, data, &self.pings_given_up) else { return };
+        // A handle of the poller's own, as the request may keep its event for longer.
+        let Some(Ok(event)) = echo.request.as_ref().map(|request| request.event.try_clone()) else { return };
         let entry = IcmpPingEntry {
             id,
-            fd: event,
+            fd: OwnedFd::Handle(event),
             echo,
             guest_ip: src_ip,
             target_ip: dst_ip,
@@ -186,3 +222,7 @@ impl NetEngine {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "windows_tests.rs"]
+mod tests;

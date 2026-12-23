@@ -243,6 +243,8 @@ pub(crate) struct NetEngine {
     dns_pending: HashMap<usize, DnsUdpEntry>,
     icmp_by_id: HashMap<usize, IcmpPingEntry>,
     icmp_by_key: HashMap<(Ipv4Addr, Ipv4Addr, u16), usize>,
+    #[cfg(windows)]
+    pings_given_up: Arc<ping::GivenUp>,
 
     tx_scratch: Vec<u8>,
     seg_scratch: Vec<u8>,
@@ -395,6 +397,8 @@ impl NetEngine {
             dns_pending: HashMap::new(),
             icmp_by_id: HashMap::new(),
             icmp_by_key: HashMap::new(),
+            #[cfg(windows)]
+            pings_given_up: Arc::default(),
             tx_scratch: Vec::with_capacity(65_568),
             seg_scratch: Vec::with_capacity(65_568),
             dgram_scratch: vec![0u8; 65_536],
