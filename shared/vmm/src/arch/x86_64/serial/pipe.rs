@@ -132,12 +132,14 @@ fn pipe_loop(serial: &Com1Serial, hub: &SocketHub, mut clients: Vec<Client>, pol
     let mut tx = VecDeque::new();
     let mut came = 0;
     while let Ok(count) = poller.wait(&mut events, None) {
-        // Before the last look at what the guest said, so that its last words are sent.
-        let last = hub.stopped.load(Ordering::Acquire);
+        let mut last = false;
         let ready = |token: u64| events[..count].iter().any(|e| e.token == token);
         tx.clear();
         if ready(WAKE) {
             hub.wake.drain();
+            // After that, as it may have wiped out the signal for this too. Before what the guest said is
+            // taken, so that its last words are sent.
+            last = hub.stopped.load(Ordering::Acquire);
             std::mem::swap(&mut tx, &mut hub.pending.lock().unwrap());
         }
         for client in clients.iter_mut().filter(|client| client.here) {

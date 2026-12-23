@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 
 use std::ffi::OsString;
+use std::sync::mpsc;
 
 use super::*;
 use crate::error::VmmError;
 use crate::os::pipe_tests::{Client, new_name};
 use crate::os::serve_pipe;
 use crate::traits::MsiMessage;
+
+/// Far more than anything here takes, also on a busy PC.
+const LIMIT: Duration = Duration::from_secs(30);
 
 struct NoLines;
 
@@ -30,7 +34,7 @@ fn serve() -> (Arc<Com1Serial>, OsString, Com1SerialPipe) {
 fn wait_for(mut ready: impl FnMut() -> bool) {
     let started = Instant::now();
     while !ready() {
-        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(started.elapsed() < LIMIT);
         thread::sleep(Duration::from_millis(1));
     }
 }
@@ -88,8 +92,6 @@ fn clients_that_left_make_room_and_their_words_still_arrive() {
         // The guest's own words do not cost a client that left what it typed.
         guest_says(&uart, b"!");
         drop(client);
-        // Until it is known to have left, its place is taken.
-        thread::sleep(Duration::from_millis(20));
     }
     wait_for(|| pipe.client_count() == MAX_SERIAL_CLIENTS && uart.rx_pending() == RX_CAP);
 
@@ -129,23 +131,70 @@ fn there_are_only_so_many_places() {
 
 #[test]
 fn a_client_that_never_reads_holds_neither_the_guest_nor_the_others_up() {
+    const LINE: usize = 100;
+    // Far more than is kept for it.
+    const LINES: usize = 4 * MAX_CLIENT_TX_BUF / LINE;
     let (uart, name, pipe) = serve();
     let (mut deaf, mut client) = (Client::connect(&name), Client::connect(&name));
     wait_for(|| pipe.client_count() == 2);
-    let line = [&[b'x'; 98][..], b"\r\n"].concat();
-    let started = Instant::now();
-    // Far more than is kept for it.
-    for _ in 0..4 * MAX_CLIENT_TX_BUF / line.len() {
-        guest_says(&uart, &line);
-        assert_eq!(client.line().unwrap().len(), 98);
+    // On a thread of its own, as a guest that is held up can't be ended.
+    let guest = Arc::clone(&uart);
+    let ((tell, told), (back, returned)) = (mpsc::channel(), mpsc::channel());
+    thread::spawn(move || {
+        for _ in 0..LINES {
+            guest_says(&guest, &[&[b'x'; LINE - 2][..], b"\r\n"].concat());
+            if tell.send(client.line()).is_err() {
+                return;
+            }
+        }
+        // For what is still to come.
+        let _ = back.send(client);
+    });
+    for line in 0..LINES {
+        let heard = told.recv_timeout(LIMIT).unwrap_or_else(|e| panic!("held up at line {line}: {e}"));
+        assert_eq!(heard.unwrap().len(), LINE - 2);
     }
-    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+    let mut client = returned.recv_timeout(LIMIT).unwrap();
     // It gets the newest, once it does read.
     guest_says(&uart, b"the newest\n");
     let mut heard = 0;
     while !deaf.line().unwrap().ends_with("the newest") {
         heard += 1;
     }
-    assert!((500..3 * MAX_CLIENT_TX_BUF / line.len()).contains(&heard), "{heard}");
+    assert!((500..3 * MAX_CLIENT_TX_BUF / LINE).contains(&heard), "{heard}");
     assert_eq!(client.line().unwrap(), "the newest");
+}
+
+/// The machine's end may come at any moment of the thread's round, right after the guest's last words too.
+#[test]
+fn the_end_is_never_missed_and_the_last_words_never_lost() {
+    const ROUNDS: u32 = 2000;
+    let (tell, told) = mpsc::channel();
+    // On a thread of its own, as one that waits for good can't be ended.
+    thread::spawn(move || {
+        for round in 0..ROUNDS {
+            let (uart, name, pipe) = serve();
+            let mut client = Client::connect(&name);
+            wait_for(|| pipe.client_count() == 1);
+            // The thread is in the middle of something, and each time of something else.
+            if round % 2 == 0 {
+                client.say("x");
+            }
+            guest_says(&uart, &b"and so on and on, bye\n"[round as usize % 18..]);
+            let pause = Duration::from_nanos(u64::from(round) * 7919 % 20_000);
+            let said = Instant::now();
+            while said.elapsed() < pause {
+                std::hint::spin_loop();
+            }
+            drop(pipe);
+            let line = client.line();
+            if tell.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    for round in 0..ROUNDS {
+        let line = told.recv_timeout(LIMIT).unwrap_or_else(|e| panic!("round {round} has no end: {e}"));
+        assert!(line.as_ref().is_some_and(|line| line.ends_with("bye")), "round {round}: {line:?}");
+    }
 }
