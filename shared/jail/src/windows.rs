@@ -27,6 +27,8 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::slice;
+use std::thread;
+use std::time::Duration;
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
@@ -422,9 +424,23 @@ struct Container {
     sid: PSID,
 }
 
+/// Between tries to make a container's profile, in milliseconds.
+const PROFILE_PAUSES: [u64; 4] = [10, 40, 160, 640];
+
 impl Container {
-    /// The container `profile`, made for this user the first time it's asked for.
+    /// The container `profile`, made for this user the first time it's asked for. Of two programs that ask at
+    /// once Windows fails one, with one error or another, even when it's there already.
     fn open(profile: &str) -> io::Result<Self> {
+        for pause in PROFILE_PAUSES {
+            if let Ok(container) = Self::open_once(profile) {
+                return Ok(container);
+            }
+            thread::sleep(Duration::from_millis(pause));
+        }
+        Self::open_once(profile)
+    }
+
+    fn open_once(profile: &str) -> io::Result<Self> {
         let name = wide(OsStr::new(profile))?;
         let mut sid: PSID = null_mut();
         // SAFETY: the strings end in a zero and outlive the call, no capabilities are given, and
