@@ -48,16 +48,20 @@ pub struct Pipes {
 }
 
 impl Pipes {
-    /// Those of the machine called `name`, below `place`. With a new `tag` for each start, nobody can have
-    /// taken them. All their names are made here, as a VMM in a container makes them in a place that others
-    /// know by another name.
+    /// Those of the machine called `name`, below `place`. With a new `tag` each time the VMM starts, nobody
+    /// can have taken them, nor wait at one of an earlier start. All their names are made here, as a VMM in a
+    /// container makes them in a place that others know by another name.
     pub fn new(place: &str, name: &str, tag: &str) -> Self {
         let pipe = |what| format!("{place}{name}-{what}-{tag}");
         Self { control: pipe("vmm"), frames: pipe("frames"), input: pipe("input"), sound: pipe("sound") }
     }
 
-    /// What the VMM's command line has besides once the sound helper is there. A machine runs without
-    /// sound if it isn't.
+    /// What the VMM's command line has besides for those it serves.
+    pub fn words(&self) -> [&str; 6] {
+        ["--frame-sock", &self.frames, "--input-sock", &self.input, "--vmm-sock", &self.control]
+    }
+
+    /// What it has besides once the sound helper is there. A machine runs without sound if it isn't.
     pub fn sound_words(&self) -> [&str; 2] {
         ["--sound-sock", &self.sound]
     }
@@ -76,12 +80,10 @@ pub struct Launch {
     pub has_few_rights: bool,
     /// Where the VMM keeps what the guest writes on its serial port.
     pub console_log: PathBuf,
-    /// As the VMM knows them.
-    pub pipes: Pipes,
 }
 
-/// The VMM's command line for the machine `settings` and `record` describe, or everything that keeps the
-/// VMM from running it, in words for the person.
+/// The VMM's command line for the machine `settings` and `record` describe, all but its [`Pipes`], or
+/// everything that keeps the VMM from running it, in words for the person.
 pub fn command_line(
     settings: &BootSettings,
     record: &Record,
@@ -132,9 +134,6 @@ pub fn command_line(
     }
     // With a keyboard and a tablet on USB, which the viewer's go to.
     push("--xhci", "1".into());
-    push("--frame-sock", (&launch.pipes.frames).into());
-    push("--input-sock", (&launch.pipes.input).into());
-    push("--vmm-sock", (&launch.pipes.control).into());
     push("--console-log", (&launch.console_log).into());
     Ok(line)
 }

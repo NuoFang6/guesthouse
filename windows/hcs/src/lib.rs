@@ -22,6 +22,7 @@
 //! - `neighbours`: which network card answers at an address. How a card is written builds everywhere.
 //! - `host`: whether this process is elevated, which HCS needs, and Ctrl+C.
 //! - `job`: processes that end when this one does.
+//! - `process`: a program started in such a job, with no handle of this process that isn't meant for it.
 //! - `whp`: whether this PC can run Guesthouse's own VMM, which has no use for HCS.
 //! - `partitions`: a host drive's GPT, and its partitions opened and locked for a guest's disk.
 //! - `iscsi`: Windows' own iSCSI initiator, which makes Guesthouse's target's disk one Windows has.
@@ -68,6 +69,8 @@ pub mod native_control;
 pub mod network;
 #[cfg(windows)]
 pub mod partitions;
+#[cfg(windows)]
+pub mod process;
 #[cfg(windows)]
 pub mod serial;
 #[cfg(windows)]

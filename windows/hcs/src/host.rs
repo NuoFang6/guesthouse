@@ -13,13 +13,29 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 use windows_sys::core::{BOOL, GUID};
 
 /// Whether this process runs with an administrator's full token. HCS, HCN and attaching a disk all
-/// refuse a process without one.
+/// refuse a process without one. One whose token can't be read counts as without.
 pub fn is_elevated() -> bool {
+    // SAFETY: the pseudo-handle for this process needs no closing.
+    elevation(unsafe { GetCurrentProcess() }).unwrap_or(false)
+}
+
+/// Whether this process has no more rights than its user's own programs, for what must not run with more.
+/// One whose token can't be read counts as having them.
+pub fn has_few_rights() -> bool {
+    // SAFETY: as above.
+    are_few(elevation(unsafe { GetCurrentProcess() }))
+}
+
+fn are_few(elevation: Result<bool>) -> bool {
+    matches!(elevation, Ok(false))
+}
+
+/// Whether `process`, a handle that is open or this process's own, runs with an administrator's full token.
+fn elevation(process: HANDLE) -> Result<bool> {
     let mut token: HANDLE = std::ptr::null_mut();
-    // SAFETY: the pseudo-handle for this process needs no closing, and `token` is a place for the
-    // token's handle.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return false;
+    // SAFETY: Windows checks the process, and `token` is a place for its token's handle.
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+        return Err(Error::last("Opening a process's token"));
     }
     let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
     let mut written = 0;
@@ -33,9 +49,14 @@ pub fn is_elevated() -> bool {
             &mut written,
         )
     };
+    let answer = if asked == 0 {
+        Err(Error::last("Reading a process's token"))
+    } else {
+        Ok(elevation.TokenIsElevated != 0)
+    };
     // SAFETY: the token's handle is ours and isn't used after this.
     unsafe { CloseHandle(token) };
-    asked != 0 && elevation.TokenIsElevated != 0
+    answer
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -104,4 +125,20 @@ pub fn virtualization_in_firmware() -> bool {
     use windows_sys::Win32::System::Threading::{IsProcessorFeaturePresent, PF_VIRT_FIRMWARE_ENABLED};
     // SAFETY: a plain question with a constant.
     unsafe { IsProcessorFeaturePresent(PF_VIRT_FIRMWARE_ENABLED) != 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_token_that_cannot_be_read_is_not_taken_for_one_with_few_rights() {
+        // No process at all has none.
+        let unread = elevation(std::ptr::null_mut());
+        assert!(unread.is_err());
+        assert!(!are_few(unread));
+        assert!(are_few(Ok(false)) && !are_few(Ok(true)));
+        // This one's can be read, and the two answers agree.
+        assert_eq!(has_few_rights(), !is_elevated());
+    }
 }

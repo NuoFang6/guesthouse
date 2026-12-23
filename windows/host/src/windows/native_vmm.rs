@@ -18,14 +18,15 @@ use guesthouse_hcs::control::VmmControl;
 use guesthouse_hcs::job::Job;
 use guesthouse_hcs::native_control::NativeControl;
 use guesthouse_hcs::network::mac_from;
+use guesthouse_hcs::process::Process;
 use guesthouse_hcs::{host, named_pipe, serial, whp};
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::os::windows::process::CommandExt;
+use std::io::{BufRead, BufReader, PipeReader, Read, Seek, SeekFrom};
+use std::os::windows::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -40,11 +41,9 @@ const VMM: &str = "guesthouse-vmm.exe";
 /// What plays a guest's sound, beside it too.
 const SOUND_HELPER: &str = "guesthouse-kosm-helper.exe";
 /// How it ends when the guest restarts and has to be started again for that.
-const RESTARTS: i32 = 75;
+const RESTARTS: u32 = 75;
 /// What it puts before all it says.
 const PREFIX: &str = "guesthouse-vmm: ";
-/// `CREATE_NO_WINDOW`, as whoever starts it may have no console to share.
-const NO_WINDOW: u32 = 0x0800_0000;
 /// How often the VMM, and the file with the guest's console, are looked at.
 const POLL: Duration = Duration::from_millis(200);
 /// How long its control pipe may take to answer once it has started, for which it makes the whole machine.
@@ -200,10 +199,9 @@ struct Ready {
     name: String,
     program: PathBuf,
     sound_helper: Option<PathBuf>,
+    /// All of the VMM's command line but its pipes.
     line: Vec<OsString>,
-    launch: Launch,
-    /// Its pipes as others open them.
-    pipes: Pipes,
+    console_log: PathBuf,
     /// How long the VMM's control pipe may take to answer once it has started.
     patience: Duration,
     /// How its SSH is reached, in words.
@@ -221,15 +219,12 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
         record.mac = Some(mac_from(&host::new_guid().map_err(|error| error.to_string())?));
     }
     let parts = running.parts.clone().map_or_else(Parts::installed, Ok)?;
-    let tag = serial::pipe_tag().map_err(|error| error.to_string())?;
     let launch = Launch {
         start: parts.start.clone(),
         // The VMM has the rights this process has, as nothing takes any from it yet.
-        has_few_rights: !host::is_elevated(),
+        has_few_rights: host::has_few_rights(),
         console_log: settings.disk.with_extension("console.log"),
-        pipes: Pipes::new(PIPES, &settings.name, &tag),
     };
-    let pipes = launch.pipes.clone();
     let line = command_line(settings, &record, &launch)?;
     parts.has_vmm()?;
     if is_new_to_the_network {
@@ -248,8 +243,7 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
         program: parts.vmm,
         sound_helper: parts.sound_helper,
         line,
-        launch,
-        pipes,
+        console_log: launch.console_log,
         patience: PIPE_PATIENCE,
         ssh,
         jail: settings.jail,
@@ -278,24 +272,26 @@ fn once(
     stop: &AtomicBool,
     ctl: &GuestCtl,
 ) -> Result<bool, String> {
-    let console = &ready.launch.console_log;
+    let console = &ready.console_log;
     let console = empty(console).map_err(|error| format!("{}: {error}", console.display()))?;
+    let tag = serial::pipe_tag().map_err(|error| error.to_string())?;
+    let pipes = Pipes::new(PIPES, &ready.name, &tag);
     // Before the VMM, which finds its pipe or has no sound card. It goes when this one's VMM has.
     let sound = ready.sound_helper.as_ref().and_then(|program| {
-        let started = SoundHelper::start(program, ready, vmm, sink);
+        let started = SoundHelper::start(program, &ready.name, &pipes, vmm, sink);
         started.inspect_err(|error| sink.problem(format!("It has no sound this time: {error}."))).ok()
     });
-    let mut child = start(ready, vmm, sound.is_some())?;
-    let words = words(&mut child, sink);
-    *vmm.reach() = Some(Reach { pipes: ready.pipes.clone(), process: child.id() });
+    let (child, errors) = start(ready, &pipes, vmm, sound.is_some())?;
+    let words = words(errors, sink);
+    let control = NativeControl::new(&pipes.control, child.id());
+    *vmm.reach() = Some(Reach { pipes, process: child.id() });
     let over = Arc::new(AtomicBool::new(false));
     let guest = {
         let (sink, ctl, jail) = (Arc::clone(sink), ctl.clone(), ready.jail);
         let console = Following { file: console, over: Arc::clone(&over) };
         thread::spawn(move || read_guest(console, jail, sink.as_ref(), &ctl))
     };
-    let control = NativeControl::new(&ready.pipes.control, child.id());
-    let watched = watch(&mut child, vmm, &control, sink.as_ref(), stop, ready.patience);
+    let watched = watch(&child, vmm, &control, sink.as_ref(), stop, ready.patience);
     *vmm.reach() = None;
     if watched.is_err() {
         // Not left to run with nobody watching it.
@@ -308,48 +304,50 @@ fn once(
     if vmm.was_ended() {
         return Ok(false);
     }
-    match status.code() {
-        Some(0) => {
+    // In Windows' words.
+    let shown = ExitStatus::from_raw(status);
+    match status {
+        0 => {
             sink.note("The machine stopped.");
             Ok(false)
         }
         // One that was asked to stop isn't started again.
-        Some(RESTARTS) => Ok(!asked),
-        _ if said.is_empty() => Err(format!("Guesthouse's own VMM failed ({status}), and said nothing.")),
-        _ => Err(format!("Guesthouse's own VMM failed ({status}). The last it said: {said}")),
+        RESTARTS => Ok(!asked),
+        _ if said.is_empty() => Err(format!("Guesthouse's own VMM failed ({shown}), and said nothing.")),
+        _ => Err(format!("Guesthouse's own VMM failed ({shown}). The last it said: {said}")),
     }
 }
 
-/// Starts the VMM's process, in the job. All that keeps it from the rest of this PC belongs here.
-fn start(ready: &Ready, vmm: &Vmm, has_sound: bool) -> Result<Child, String> {
-    let mut command = Command::new(&ready.program);
-    command.args(&ready.line).creation_flags(NO_WINDOW);
-    if has_sound {
-        command.args(ready.launch.pipes.sound_words());
-    }
-    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
-    let mut child =
-        command.spawn().map_err(|error| format!("{} didn't start: {error}", ready.program.display()))?;
-    if let Err(error) = vmm.job.take(&child) {
-        let _ = child.kill();
-        return Err(error.to_string());
-    }
+/// Starts the VMM's process, with what comes of its errors. All that keeps it from the rest of this PC belongs
+/// here.
+fn start(ready: &Ready, pipes: &Pipes, vmm: &Vmm, has_sound: bool) -> Result<(Process, PipeReader), String> {
+    let sound = has_sound.then(|| pipes.sound_words());
+    let of_pipes = pipes.words().into_iter().chain(sound.into_iter().flatten()).map(OsStr::new);
+    let line: Vec<&OsStr> = ready.line.iter().map(OsString::as_os_str).chain(of_pipes).collect();
+    let started = start_in(vmm, &ready.program, &line)?;
     // Ended before it was in the job.
     if vmm.was_ended() {
         let _ = vmm.end();
     }
-    Ok(child)
+    Ok(started)
+}
+
+fn start_in(vmm: &Vmm, program: &Path, line: &[impl AsRef<OsStr>]) -> Result<(Process, PipeReader), String> {
+    let (errors, write) = std::io::pipe().map_err(|error| error.to_string())?;
+    let started = vmm.job.start(program, line, write.into());
+    let process = started.map_err(|error| format!("{} didn't start: {error}", program.display()))?;
+    Ok((process, errors))
 }
 
 /// Waits for the VMM's end, and stops it when that's asked for. How it ended, and whether it was asked.
 fn watch(
-    child: &mut Child,
+    child: &Process,
     vmm: &Vmm,
-    control: &NativeControl,
+    control: &dyn VmmControl,
     sink: &dyn Sink,
     stop: &AtomicBool,
     patience: Duration,
-) -> Result<(ExitStatus, bool), String> {
+) -> Result<(u32, bool), String> {
     let started = Instant::now();
     let (mut up, mut asked) = (false, false);
     loop {
@@ -386,7 +384,7 @@ fn watch(
 }
 
 /// Asks the VMM to end, which lets it finish what it's writing, and ends it if it doesn't.
-fn stop_at_once(child: &mut Child, vmm: &Vmm, control: &NativeControl) -> Result<(), String> {
+fn stop_at_once(child: &Process, vmm: &Vmm, control: &dyn VmmControl) -> Result<(), String> {
     if control.quit().is_ok() {
         let started = Instant::now();
         while started.elapsed() < QUIT_PATIENCE {
@@ -400,57 +398,60 @@ fn stop_at_once(child: &mut Child, vmm: &Vmm, control: &NativeControl) -> Result
 }
 
 /// What plays the sound of one VMM, and ends with it.
-struct SoundHelper(Child);
+struct SoundHelper(Process);
 
 impl SoundHelper {
-    fn start(program: &Path, ready: &Ready, vmm: &Vmm, sink: &Arc<dyn Sink>) -> Result<Self, String> {
-        let pipes = &ready.pipes;
-        let mut command = Command::new(program);
-        command.args(pipes.sound_helper_line(&ready.name)).creation_flags(NO_WINDOW);
-        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
-        let child =
-            command.spawn().map_err(|error| format!("{} didn't start: {error}", program.display()))?;
-        let mut helper = Self(child);
-        vmm.job.take(&helper.0).map_err(|error| error.to_string())?;
-        if let Some(errors) = helper.0.stderr.take() {
-            let sink = Arc::clone(sink);
-            thread::spawn(move || each_line(errors, |line| sink.note(line)));
-        }
+    fn start(
+        program: &Path,
+        name: &str,
+        pipes: &Pipes,
+        vmm: &Vmm,
+        sink: &Arc<dyn Sink>,
+    ) -> Result<Self, String> {
+        let (process, errors) = start_in(vmm, program, &pipes.sound_helper_line(name))?;
+        let helper = Self(process);
+        let sink = Arc::clone(sink);
+        thread::spawn(move || each_line(errors, |line| sink.note(line)));
+        helper.wait_for_place(&pipes.sound).map_err(|error| format!("{} {error}", program.display()))?;
+        Ok(helper)
+    }
+
+    /// Waits until it serves `pipe`.
+    fn wait_for_place(&self, pipe: &str) -> Result<(), String> {
         let started = Instant::now();
-        while !named_pipe::has_place(&pipes.sound) {
-            if let Some(status) = helper.0.try_wait().map_err(|error| error.to_string())? {
-                return Err(format!("{} ended ({status})", program.display()));
+        while !named_pipe::has_place(pipe) {
+            if let Some(code) = self.0.try_wait().map_err(|error| error.to_string())? {
+                return Err(format!("ended ({})", ExitStatus::from_raw(code)));
             }
             if started.elapsed() > SOUND_PATIENCE {
-                return Err(format!("{} wasn't ready in time", program.display()));
+                return Err("wasn't ready in time".into());
             }
             thread::sleep(SOUND_POLL);
         }
-        Ok(helper)
+        Ok(())
     }
 }
 
 impl Drop for SoundHelper {
     fn drop(&mut self) {
         let _ = self.0.kill();
-        let _ = self.0.wait();
+        // What is ended is gone soon, and its job ends it with the machine if not.
+        let _ = self.0.ended_within(SOUND_PATIENCE);
     }
 }
 
 /// Notes each line the VMM says. The last one comes back at its end, as why it failed if it did.
-fn words(child: &mut Child, sink: &Arc<dyn Sink>) -> Receiver<String> {
+fn words(errors: PipeReader, sink: &Arc<dyn Sink>) -> Receiver<String> {
     let (send, last) = channel();
-    let (errors, sink) = (child.stderr.take(), Arc::clone(sink));
+    let sink = Arc::clone(sink);
     thread::spawn(move || {
         let mut said = String::new();
-        if let Some(errors) = errors {
-            each_line(errors, |line| {
-                sink.note(line);
-                if let Some(line) = line.strip_prefix(PREFIX) {
-                    said = line.to_owned();
-                }
-            });
-        }
+        each_line(errors, |line| {
+            sink.note(line);
+            if let Some(line) = line.strip_prefix(PREFIX) {
+                said = line.to_owned();
+            }
+        });
         let _ = send.send(said);
     });
     last

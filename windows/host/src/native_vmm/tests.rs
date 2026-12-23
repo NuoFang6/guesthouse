@@ -55,8 +55,11 @@ fn launch(folder: &Folder) -> Launch {
         }),
         has_few_rights: true,
         console_log: folder.0.join("console.log"),
-        pipes: Pipes::new(PIPES, "guesthouse-test", "7"),
     }
+}
+
+fn pipes() -> Pipes {
+    Pipes::new(PIPES, "guesthouse-test", "7")
 }
 
 fn refusal(settings: &BootSettings, record: &Record, launch: &Launch) -> String {
@@ -76,12 +79,7 @@ fn a_machine_the_vmm_can_run_is_put_in_its_words() {
             "--kernel", &path("kernel"), "--initrd", &path("initrd"), "--append", "console=ttyS0 panic=-1",
             "--disk-spec", &spec,
         ];
-        #[rustfmt::skip]
-        let after = [
-            "--xhci", "1", "--frame-sock", r"\\.\pipe\guesthouse-test-frames-7",
-            "--input-sock", r"\\.\pipe\guesthouse-test-input-7", "--vmm-sock", r"\\.\pipe\guesthouse-test-vmm-7",
-            "--console-log", &path("console.log"),
-        ];
+        let after = ["--xhci", "1", "--console-log", &path("console.log")];
         [&before, network, &after].concat().into_iter().map(OsString::from).collect()
     };
     let without = plain(disk);
@@ -109,7 +107,9 @@ fn the_vmm_reads_from_the_words_what_was_meant() {
     let read = |settings: &BootSettings, record: &Record, launch: &Launch| {
         let line = command_line(settings, record, launch).unwrap();
         let words = line.into_iter().map(|word| word.into_string().unwrap());
-        match MachineConfig::parse_args(words.chain(launch.pipes.sound_words().map(str::to_owned))) {
+        let pipes = pipes();
+        let of_pipes = pipes.words().into_iter().chain(pipes.sound_words()).map(str::to_owned);
+        match MachineConfig::parse_args(words.chain(of_pipes)) {
             Ok(CliParseOutcome::Run(config)) => config,
             _ => panic!("the VMM doesn't take the words"),
         }
@@ -124,13 +124,13 @@ fn the_vmm_reads_from_the_words_what_was_meant() {
     assert_eq!(config.append.as_deref(), Some("console=ttyS0 panic=-1"));
     assert_eq!(config.console_log, Some(folder.0.join("console.log")));
     let pipe = |path: Option<PathBuf>| path.unwrap().into_os_string().into_string().unwrap();
-    let pipes = Pipes {
+    let read_pipes = Pipes {
         control: pipe(config.vmm_sock),
         frames: pipe(config.frame_sock),
         input: pipe(config.input_sock),
         sound: pipe(config.sound_sock),
     };
-    assert_eq!(pipes, launch.pipes);
+    assert_eq!(read_pipes, pipes());
     assert_eq!(config.xhci, Some(true));
     assert!(config.no_net && !config.sound_microphone);
 
@@ -207,7 +207,7 @@ fn a_machine_as_the_app_makes_it_is_told_everything_that_is_missing() {
 
 #[test]
 fn the_sound_helper_waits_where_the_vmm_looks_and_has_no_microphone() {
-    let pipes = Pipes::new(PIPES, "guesthouse-test", "7");
+    let pipes = pipes();
     let line = pipes.sound_helper_line("guesthouse-test");
     let pipe = r"\\.\pipe\guesthouse-test-sound-7";
     assert_eq!(line, ["sound-helper", "--sock", pipe, "--name", "guesthouse-test"]);

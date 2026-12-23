@@ -26,19 +26,14 @@ impl Folder {
 
     /// A stand-in for the VMM that does what `script` says.
     fn stand_in(&self, script: &str) -> Ready {
-        let pipes = Pipes::new(PIPES, "guesthouse-test", &serial::pipe_tag().unwrap());
+        let batch = self.path("vmm.cmd");
+        fs::write(&batch, format!("@echo off\r\n{script}\r\n")).unwrap();
         Ready {
             name: "guesthouse-test".into(),
             program: PathBuf::from(std::env::var_os("ComSpec").unwrap()),
             sound_helper: None,
-            line: vec!["/d".into(), "/c".into(), script.into()],
-            launch: Launch {
-                start: None,
-                has_few_rights: true,
-                console_log: self.path("console.log"),
-                pipes: pipes.clone(),
-            },
-            pipes,
+            line: vec!["/d".into(), "/c".into(), batch.into()],
+            console_log: self.path("console.log"),
             // It has no pipe to answer on.
             patience: Duration::ZERO,
             ssh: None,
@@ -68,6 +63,16 @@ impl Watched {
 
     fn said(&self, event: &Event) -> bool {
         self.kept.0.lock().unwrap().contains(event)
+    }
+
+    /// What each stand-in that `says_its_words` was started with.
+    fn starts(&self) -> Vec<String> {
+        let said = self.kept.0.lock().unwrap().clone();
+        let words = said.into_iter().filter_map(|event| match event {
+            Event::Guest(said) => said.strip_prefix("started with ").map(|said| said.trim().to_owned()),
+            _ => None,
+        });
+        words.collect()
     }
 
     fn wait_for(&self, event: &Event) {
@@ -110,6 +115,25 @@ fn a_guest_that_restarts_has_the_vmm_started_again() {
     assert!(watched.said(&Event::Note("The machine stopped.".into())));
 }
 
+/// A name used again could be one that somebody waits at by then.
+#[test]
+fn each_start_of_the_vmm_has_pipes_of_its_own() {
+    let folder = Folder::new("names");
+    let watched = Watched::default();
+    let mark = folder.path("mark").display().to_string();
+    let says = says_its_words(&folder);
+    let script = format!("{says}\r\nif exist {mark} (exit 0) else (echo x>{mark}& exit {RESTARTS})");
+    watched.run(&folder.stand_in(&script)).unwrap();
+    let starts = watched.starts();
+    assert_eq!(starts.len(), 2, "{starts:?}");
+    let pipes = |line: &str| -> Vec<String> {
+        line.split(' ').filter(|word| word.starts_with(PIPES)).map(str::to_owned).collect()
+    };
+    let (first, second) = (pipes(&starts[0]), pipes(&starts[1]));
+    assert_eq!((first.len(), second.len()), (3, 3), "{starts:?}");
+    assert!(first.iter().all(|pipe| !second.contains(pipe)), "{starts:?}");
+}
+
 #[test]
 fn what_the_guest_writes_is_followed_and_an_earlier_runs_is_not() {
     let folder = Folder::new("console");
@@ -124,7 +148,7 @@ fn what_the_guest_writes_is_followed_and_an_earlier_runs_is_not() {
 
 /// The script of a stand-in that writes what it was started with where the guest's words go.
 fn says_its_words(folder: &Folder) -> String {
-    format!("echo started>>{} with", folder.path("console.log").display())
+    format!("echo started with %*>>{}", folder.path("console.log").display())
 }
 
 #[test]
@@ -140,7 +164,7 @@ fn a_machine_whose_sound_helper_does_not_come_runs_without_sound_and_says_so() {
     let said = watched.kept.0.lock().unwrap();
     let count = |is_it: &dyn Fn(&Event) -> bool| said.iter().filter(|event| is_it(event)).count();
     let no_sound = |event: &Event| matches!(event, Event::Problem(said) if said.contains("no sound"));
-    let started = |event: &Event| matches!(event, Event::Guest(said) if said.trim() == "started with");
+    let started = |event: &Event| matches!(event, Event::Guest(said) if said.starts_with("started with") && !said.contains("--sound-sock"));
     assert_eq!((count(&no_sound), count(&started)), (2, 2), "{said:?}");
 }
 
@@ -154,8 +178,9 @@ fn the_vmm_is_led_to_the_real_sound_helper_which_goes_with_it() {
     let watched = Watched::default();
     let ready = Ready { sound_helper: Some(helper), ..folder.stand_in(&says_its_words(&folder)) };
     watched.run(&ready).unwrap();
-    let pipe = &ready.pipes.sound;
-    watched.wait_for(&Event::Guest(format!("started with --sound-sock {pipe}")));
+    let started = watched.starts();
+    let (_, pipe) = started[0].split_once("--sound-sock ").unwrap_or_else(|| panic!("{started:?}"));
+    assert!(pipe.starts_with(PIPES), "{pipe}");
     assert!(!named_pipe::has_place(pipe), "the helper is still there");
 }
 
@@ -165,11 +190,10 @@ fn a_running_machine_is_stopped_when_asked_twice_and_ended_at_once() {
     let watched = Watched::default();
     let started = Instant::now();
     thread::scope(|scope| {
-        let ready = folder.stand_in(WAITS);
-        let (pipes, watched) = (ready.pipes.clone(), &watched);
+        let (ready, watched) = (folder.stand_in(WAITS), &watched);
         let ran = scope.spawn(move || watched.run(&ready));
         watched.wait_for(&Event::State(State::Running));
-        assert_eq!(watched.running.reach("guesthouse-test").unwrap().pipes, pipes);
+        assert!(watched.running.reach("guesthouse-test").is_some());
         assert_eq!(watched.running.reach("guesthouse-other"), None);
         watched.stop.store(true, Ordering::SeqCst);
         watched.wait_for(&Event::State(State::Stopping));
