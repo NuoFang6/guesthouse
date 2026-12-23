@@ -25,6 +25,9 @@ const HASHES: [&[u8]; 3] = [b"2.16.840.1.101.3.4.2.1", b"2.16.840.1.101.3.4.2.2"
 const BASIC_CONSTRAINTS: &[u8] = b"2.5.29.19\0";
 /// The object identifier of PKCS #7 signed data, in DER.
 const SIGNED_DATA: [u8; 11] = [0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02];
+/// What names the signed content where it isn't part of the signature: a sequence with the identifier of PKCS #7 data
+/// and nothing after that.
+const DETACHED: [u8; 13] = [0x30, 0x0b, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01];
 /// More certificates between a signer and a key are not followed.
 const MOST_ISSUERS: usize = 8;
 
@@ -68,19 +71,41 @@ fn der(tag: u8, content: &[u8]) -> Vec<u8> {
     all
 }
 
+/// The tag and the content of the element of DER at the beginning, and what is behind it.
+fn element(bytes: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (length, rest) = match *bytes.get(1..)? {
+        [length @ ..=0x7f, ref rest @ ..] => (usize::from(length), rest),
+        [0x81, length, ref rest @ ..] => (usize::from(length), rest),
+        [0x82, high, low, ref rest @ ..] => (usize::from(u16::from_be_bytes([high, low])), rest),
+        _ => return None,
+    };
+    let (content, rest) = rest.split_at_checked(length)?;
+    Some((bytes[0], content, rest))
+}
+
+/// Whether the signed data in `sequence` has none of the content with it, as the specification wants it. Windows would
+/// take that first and what it is given behind it, so a signature could be moved to other content that ends the
+/// same.
+fn is_detached(sequence: &[u8]) -> Option<bool> {
+    let (0x02, _version, rest) = element(sequence)? else { return None };
+    let (0x31, _hashes, rest) = element(rest)? else { return None };
+    Some(rest.starts_with(&DETACHED))
+}
+
 impl Message {
     fn read(signature: &[u8], content: &[u8]) -> Option<Self> {
         // The specification has the signed data without the name of its kind around it. Windows wants that, and
         // some tools write it.
-        let inner = match signature {
-            [0x30, 0x82, _, _, rest @ ..] | [0x30, 0x81, _, rest @ ..] => rest,
-            _ => return None,
+        let (0x30, inner, _) = element(signature)? else { return None };
+        let (whole, sequence) = match inner.strip_prefix(&SIGNED_DATA) {
+            Some(rest) => {
+                let (0xa0, data, _) = element(rest)? else { return None };
+                let (0x30, sequence, _) = element(data)? else { return None };
+                (signature.to_vec(), sequence)
+            }
+            None => (der(0x30, &[&SIGNED_DATA[..], &der(0xa0, signature)].concat()), inner),
         };
-        let whole = if inner.starts_with(&SIGNED_DATA) {
-            signature.to_vec()
-        } else {
-            der(0x30, &[&SIGNED_DATA[..], &der(0xa0, signature)].concat())
-        };
+        is_detached(sequence)?.then_some(())?;
         // SAFETY: no provider, no recipient and no stream, all of which may be null.
         let raw = unsafe { CryptMsgOpenToDecode(ENCODING, CMSG_DETACHED_FLAG, 0, 0, null_mut(), null_mut()) };
         let message = (!raw.is_null()).then_some(Self(raw))?;

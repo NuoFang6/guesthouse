@@ -40,6 +40,33 @@ fn no_other_signature_counts() {
     }
 }
 
+/// Windows would hash that first, and then what the change really is.
+#[test]
+fn a_signature_with_content_of_its_own_does_not_count() {
+    let whole = vector("by_key");
+    let (_, inner, _) = element(&whole).unwrap();
+    let bare = match inner.strip_prefix(&SIGNED_DATA) {
+        Some(rest) => element(rest).unwrap().1.to_vec(),
+        None => whole,
+    };
+    let wrapped = |bare: &[u8]| der(0x30, &[&SIGNED_DATA[..], &der(0xa0, bare)].concat());
+    let key = vector("key");
+    for good in [bare.clone(), wrapped(&bare)] {
+        assert!(is_signed_by(&good, CONTENT, &key, false));
+    }
+    let (_, sequence, _) = element(&bare).unwrap();
+    let at = sequence.windows(DETACHED.len()).position(|part| part == DETACHED).unwrap();
+    for split in [0, 1, 8, CONTENT.len()] {
+        let (inside, given) = CONTENT.split_at(split);
+        let content = der(0x30, &[&DETACHED[2..], &der(0xa0, &der(0x04, inside))].concat());
+        let moved = der(0x30, &[&sequence[..at], &content, &sequence[at + DETACHED.len()..]].concat());
+        for signature in [wrapped(&moved), moved] {
+            assert!(!is_signed_by(&signature, given, &key, false), "{split}");
+            assert!(!is_signed_by(&signature, given, &key, true), "{split}");
+        }
+    }
+}
+
 #[test]
 fn a_changed_signature_or_content_does_not_count() {
     let (key, good) = (vector("key"), vector("by_last"));
