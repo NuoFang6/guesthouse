@@ -141,6 +141,12 @@ pub trait RamFbFrameSink: Send + Sync {
     /// Publish a tightly packed 32-bpp framebuffer snapshot (`pixels.len() >= stride * height`).
     fn publish_frame(&self, width: u32, height: u32, stride: u32, fourcc: u32, pixels: &[u8]);
 
+    /// Publish the picture from where the guest drew it, if it has changed. Says whether it did, or `None`
+    /// from a sink that wants a copy, through [`Self::publish_frame`].
+    fn publish_in_place(&self, _mem: &GuestMemory, _cfg: &RamFbConfig) -> Option<bool> {
+        None
+    }
+
     /// Unix descriptors, or events on Windows, of the listener and the viewers, monitored by the quiescent `ramfb`
     /// publisher thread so incoming viewer connections, `Hello`/`Release` packets, and disconnects
     /// wake the publisher immediately without periodic polling.
@@ -158,6 +164,11 @@ pub trait RamFbFrameSink: Send + Sync {
     /// indefinitely (`timeout = None`, 0 idle wakeups/s) even if `etc/ramfb` is configured.
     fn has_viewers(&self) -> bool {
         true
+    }
+
+    /// Whether a viewer has no picture at all yet. It gets one from a paused guest too.
+    fn lacks_a_picture(&self) -> bool {
+        false
     }
 
     /// Non-blocking socket/session maintenance invoked on wake or socket readiness (accept pending
@@ -320,6 +331,9 @@ impl RamFb {
         if self.mem.checked_offset(fb.addr, fb.byte_len).is_none() {
             return false;
         }
+        if let Some(published) = self.sink.publish_in_place(&self.mem, &fb.to_config()) {
+            return published;
+        }
         let Some(row_bytes) = (fb.width as usize).checked_mul(4) else {
             return false;
         };
@@ -413,7 +427,8 @@ impl RamFb {
                     };
                     let has_viewers = ramfb.sink.has_viewers();
 
-                    let timeout = if is_active && !is_paused && has_viewers {
+                    let goes_on = !is_paused || ramfb.sink.lacks_a_picture();
+                    let timeout = if is_active && goes_on && has_viewers {
                         let now = Instant::now();
                         let due = last_seen_gen != Some(cur_gen)
                             || next_capture_at.is_none_or(|deadline| now >= deadline);
@@ -527,6 +542,13 @@ mod linux_sink;
 
 #[cfg(target_os = "linux")]
 pub use linux_sink::FrameSocketRamFbSink;
+
+#[cfg(windows)]
+mod gpu;
+#[cfg(windows)]
+pub(crate) mod windows_sink;
+#[cfg(windows)]
+pub use windows_sink::FramePipeRamFbSink;
 
 #[cfg(test)]
 mod tests;
