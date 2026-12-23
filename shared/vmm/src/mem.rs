@@ -7,6 +7,7 @@ use crate::error::VmmError;
 pub use crate::hypervisor::hvf::HvfStage2Mapper;
 use crate::layout::{IPA_LIMIT, RAM_BASE, host_page_size};
 use crate::os::{AsRawObject, OwnedObject, RawObject};
+use crate::storage::look::Looks;
 use crate::traits::Stage2Mapper;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use guesthouse_hvf_sys::{MemoryFlags, Vm};
@@ -98,6 +99,8 @@ pub struct GuestMemory {
     dma_waiters: AtomicUsize,
     dma_drain_serialize: Mutex<()>,
     dma_drained: (Mutex<()>, Condvar),
+    /// Here, as every device of a machine has its memory, and no other machine's.
+    pub(crate) looks: Looks,
 }
 
 // SAFETY: `GuestMemory` owns a valid `mmap(MAP_SHARED)` host mapping. Concurrent guest/host
@@ -310,6 +313,7 @@ impl GuestMemory {
             dma_waiters: AtomicUsize::new(0),
             dma_drain_serialize: Mutex::new(()),
             dma_drained: (Mutex::new(()), Condvar::new()),
+            looks: Looks::default(),
         })
     }
 

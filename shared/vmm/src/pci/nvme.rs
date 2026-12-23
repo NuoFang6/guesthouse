@@ -16,6 +16,8 @@ mod admin;
 mod io;
 mod queues;
 mod regs;
+mod shadow;
+mod wake;
 
 use std::io as std_io;
 #[cfg(test)]
@@ -31,6 +33,7 @@ use queues::{
     DoorbellTable, IoSqEntry, IrqCoordinator,
 };
 use regs::*;
+use shadow::Pages;
 
 use crate::layout::INTID_PCIE_INTA;
 use crate::mem::GuestMemory;
@@ -107,6 +110,11 @@ struct NvmeCore {
     doorbells: RwLock<DoorbellTable>,
     /// Lock-free immutable snapshot of active I/O queues with deterministic reclamation.
     doorbell_snap: SnapshotCell<DoorbellSnapshot>,
+    /// Where the driver has its doorbells in memory, until the controller is reset.
+    shadow_pages: Mutex<Option<Pages>>,
+    /// How many doorbells of I/O queues came as writes to the registers.
+    #[cfg(test)]
+    register_doorbells: AtomicUsize,
 }
 
 /// Multi-Queue NVMe 1.4 PCIe Controller (`1b36:0010`, class `01:08:02`).
@@ -185,6 +193,9 @@ impl NvmePci {
             ctrl: Mutex::new(CtrlState::new(vwc_present, max_io_queues)),
             doorbells: RwLock::new(doorbells),
             doorbell_snap: SnapshotCell::new(initial_snap),
+            shadow_pages: Mutex::default(),
+            #[cfg(test)]
+            register_doorbells: AtomicUsize::new(0),
         });
 
         Self { core, bars, pci_cfg: Mutex::new(PciConfigRegs::default()), resetting: Aside::default() }
@@ -244,12 +255,17 @@ impl NvmePci {
     }
 
     #[cfg(test)]
-    fn test_queue_refs(&self, qid: u16) -> (Option<Arc<CompletionQueue>>, Option<Arc<queues::SqWake>>) {
+    fn test_queue_refs(&self, qid: u16) -> (Option<Arc<CompletionQueue>>, Option<Arc<wake::SqWake>>) {
         let idx = usize::from(qid);
         let db = self.core.doorbells.read().unwrap_or_else(|e| e.into_inner());
         let cq = db.cqs.get(idx).and_then(|s| s.as_ref().map(Arc::clone));
         let wake = db.io_sqs.get(idx).and_then(|s| s.as_ref().map(|sq| Arc::clone(&sq.wake)));
         (cq, wake)
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn register_doorbells(&self) -> usize {
+        self.core.register_doorbells.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -509,6 +525,8 @@ impl NvmePci {
             return;
         }
 
+        #[cfg(test)]
+        self.core.register_doorbells.fetch_add(1, Ordering::Relaxed);
         let snap = self.core.doorbell_snap.load();
         if is_cq {
             if let Some(ref cq) = snap.cqs[idx] {
@@ -527,7 +545,9 @@ impl NvmePci {
             let Some(ref admin_cq) = db.cqs[0] else {
                 return;
             };
-            admin_cq.update_head(new_head, &self.core.irq)
+            let advanced = admin_cq.update_head(new_head, &self.core.irq);
+            self.core.wake_past_admin_head(admin_cq);
+            advanced
         };
         if advanced && self.core.admin_sq_pending.load(Ordering::Acquire) {
             let _admin = self.core.admin_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -550,6 +570,7 @@ impl NvmePci {
             }
             sq.tail = new_tail;
         }
+        self.core.wake_past_admin_tail(new_tail);
         let _ = self.core.drain_admin_sq_locked(ADMIN_SYNC_BUDGET, true);
     }
 }
@@ -613,6 +634,7 @@ impl NvmeCore {
             db.cqs.fill(None);
             db.publish_snapshot(&self.doorbell_snap);
         }
+        self.end_shadow_doorbells();
         self.io_pool.wake_submitters();
         self.admin_sq_pending.store(false, Ordering::Release);
         let vwc_present = self.backend.writeback();
@@ -918,5 +940,7 @@ mod tests_io;
 mod tests_perf;
 #[cfg(test)]
 mod tests_poll;
+#[cfg(all(test, windows))]
+mod tests_shadow;
 #[cfg(test)]
 mod tests_waits;

@@ -11,6 +11,8 @@ mod request;
 mod worker;
 
 use std::io;
+#[cfg(test)]
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::thread::{self, JoinHandle};
@@ -25,6 +27,7 @@ use worker::{BlkIoJob, blk_queue_worker, create_blk_pool};
 
 use crate::mem::GuestMemory;
 use crate::pci::bus::SnapshotCell;
+use crate::storage::look::Look;
 use crate::storage::patience::{last_flush, settle};
 use crate::virtio::VIRTIO_COMMON_FEATURES;
 use crate::virtio::pci::{VirtioActivateContext, VirtioDevice};
@@ -143,12 +146,18 @@ impl QueueWake {
         self.sleeping.load(Ordering::Acquire) && !self.kicked.load(Ordering::Acquire)
     }
 
-    pub(super) fn wait_for_work(&self, queue: &Virtqueue, mem: &GuestMemory) -> bool {
+    pub(super) fn wait_for_work(&self, queue: &Virtqueue, mem: &GuestMemory, look: &mut Look) -> bool {
         if self.stop.load(Ordering::Acquire) {
             return false;
         }
         if self.kicked.swap(false, Ordering::AcqRel) || queue.has_avail(mem) {
             return true;
+        }
+        // Until `arm_notification` the guest doesn't tell us of what it adds, if it has taken that feature.
+        let index = queue.avail_ring.wrapping_add(2);
+        let there = |index| self.is_stopped() || index != queue.next_avail && queue.has_avail(mem);
+        if queue.event_idx && look.out(mem, index, queue.next_avail, there) {
+            return !self.is_stopped();
         }
         let mut g = self.mu.lock().unwrap();
         loop {
@@ -222,6 +231,9 @@ pub struct VirtioBlkDevice {
     /// Held for as long as a reset waits for the host's disk. Whoever flushes it meanwhile would find no workers
     /// and miss the write they are still at.
     lifecycle: Mutex<()>,
+    /// How often the guest notified a queue.
+    #[cfg(test)]
+    pub(crate) notified: AtomicU32,
 }
 
 impl VirtioBlkDevice {
@@ -235,6 +247,8 @@ impl VirtioBlkDevice {
             wake_snap: SnapshotCell::new(BlkWakeSnapshot::empty()),
             workers: Mutex::new(None),
             lifecycle: Mutex::new(()),
+            #[cfg(test)]
+            notified: AtomicU32::new(0),
         }
     }
 
@@ -427,6 +441,8 @@ impl VirtioDevice for VirtioBlkDevice {
         if idx >= MAX_BLK_QUEUES {
             return;
         }
+        #[cfg(test)]
+        self.notified.fetch_add(1, Ordering::Relaxed);
         let snap = self.wake_snap.load();
         if let Some(ref w) = snap.wakes[idx] {
             w.kick();
@@ -449,6 +465,8 @@ impl VirtioDevice for VirtioBlkDevice {
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, windows))]
+mod tests_look;
 #[cfg(test)]
 mod tests_perf;
 #[cfg(test)]

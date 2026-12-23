@@ -6,11 +6,12 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 
-use super::queues::{SqWake, parse_poll_us};
 use super::regs::*;
 use super::tests::*;
 use super::tests_perf::create_io_q1;
+use super::wake::{SqWake, parse_poll_us};
 use crate::layout::MSI_INTID_BASE;
+use crate::storage::look::Look;
 
 #[test]
 fn poll_us_is_off_by_default_and_capped() {
@@ -36,7 +37,7 @@ fn sq_wake_polls_tail_without_a_condvar_notification() {
     thread::scope(|scope| {
         scope.spawn(|| {
             ready.wait();
-            tx.send(wake.wait_for_work(0)).unwrap();
+            tx.send(wake.wait_for_work(0, &mut Look::default())).unwrap();
         });
         ready.wait();
         thread::sleep(Duration::from_millis(1));

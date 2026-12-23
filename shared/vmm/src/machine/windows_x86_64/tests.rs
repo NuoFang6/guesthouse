@@ -16,6 +16,7 @@ use crate::machine::{DiskController, DiskCowMode, DiskSpec, HypervMode, NetGuest
 mod control;
 mod firmware;
 mod screen;
+mod small_reads;
 mod timer;
 mod vmbus;
 

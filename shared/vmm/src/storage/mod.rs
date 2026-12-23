@@ -10,6 +10,7 @@ mod host_drive;
 pub mod last_saves;
 #[cfg(target_os = "linux")]
 mod lock;
+pub(crate) mod look;
 #[cfg(any(target_os = "linux", windows))]
 mod machine_disk;
 #[cfg(target_os = "linux")]

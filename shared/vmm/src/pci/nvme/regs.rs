@@ -138,6 +138,10 @@ pub(super) const ADM_ABORT: u8 = 0x08;
 pub(super) const ADM_SET_FEATURES: u8 = 0x09;
 pub(super) const ADM_GET_FEATURES: u8 = 0x0a;
 pub(super) const ADM_ASYNC_EVENT_REQ: u8 = 0x0c;
+pub(super) const ADM_DOORBELL_BUFFER_CONFIG: u8 = 0x7c;
+
+/// In the controller's Optional Admin Command Support.
+pub(super) const OACS_DOORBELL_BUFFER_CONFIG: u16 = 1 << 8;
 
 // NVM I/O Command Opcodes.
 pub(super) const IO_FLUSH: u8 = 0x00;

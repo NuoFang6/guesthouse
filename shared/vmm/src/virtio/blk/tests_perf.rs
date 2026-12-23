@@ -21,12 +21,12 @@ use crate::mem::GuestMemory;
 use crate::pci::bus::{PCI_COMMAND_MEMORY, PciBdf, PciBus};
 use crate::pci::ecam::PciEcamDevice;
 use crate::virtio::pci::VirtioPciDevice;
-use crate::virtio::queue::{Descriptor, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
+use crate::virtio::queue::{Descriptor, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, read_u16_le, write_u16_le};
 
 const TEST_DISK_SIZE: u64 = 4 * 1024 * 1024;
 const Q0_DESC: u64 = RAM_BASE;
 pub(super) const Q0_AVAIL: u64 = RAM_BASE + 0x0_1000;
-const Q0_USED: u64 = RAM_BASE + 0x0_2000;
+pub(super) const Q0_USED: u64 = RAM_BASE + 0x0_2000;
 const HDR_BASE: u64 = RAM_BASE + 0x1_0000;
 pub(super) const DATA_BASE: u64 = RAM_BASE + 0x2_0000;
 const STATUS_BASE: u64 = RAM_BASE + 0x6_0000;
@@ -63,10 +63,17 @@ impl BlkTestHarness {
 
     /// Resets the device first, as a driver does. `avail` is where the ring of what is offered lies.
     pub(super) fn activate(&mut self, avail: u64) {
+        self.activate_with(avail, 0);
+    }
+
+    /// As [`Self::activate`], with some of the first 32 features.
+    pub(super) fn activate_with(&mut self, avail: u64, features: u32) {
         let mmio64 = self.bus.mmio64_device();
         let rel = self.bar4_rel;
         mmio64.write(rel + 0x14, 1, 0);
         mmio64.write(rel + 0x14, 1, 0x03);
+        mmio64.write(rel + 0x08, 4, 0);
+        mmio64.write(rel + 0x0c, 4, features.into());
         mmio64.write(rel + 0x08, 4, 1);
         mmio64.write(rel + 0x0c, 4, 1); // VIRTIO_F_VERSION_1
         mmio64.write(rel + 0x14, 1, 0x0b);
@@ -126,13 +133,25 @@ impl BlkTestHarness {
         }
 
         let ring_slot = self.avail_idx % 64;
-        self.mem.write_bytes(Q0_AVAIL + 4 + 2 * u64::from(ring_slot), &head.to_le_bytes()).unwrap();
+        write_u16_le(&self.mem, Q0_AVAIL + 4 + 2 * u64::from(ring_slot), head).unwrap();
         self.avail_idx = self.avail_idx.wrapping_add(1);
         (head, status_gpa)
     }
 
+    /// Begins with the first descriptor and the first place in the ring again, for a device that was reset.
+    #[cfg(windows)]
+    pub(super) fn restart_rings(&mut self) {
+        (self.next_desc, self.avail_idx, self.used_seen) = (0, 0, 0);
+        self.offer();
+    }
+
+    /// Offers what is queued, and says nothing to the device.
+    pub(super) fn offer(&self) {
+        write_u16_le(&self.mem, Q0_AVAIL + 2, self.avail_idx).unwrap();
+    }
+
     pub(super) fn kick(&self) {
-        self.mem.write_bytes(Q0_AVAIL + 2, &self.avail_idx.to_le_bytes()).unwrap();
+        self.offer();
         self.bus.mmio64_device().write(self.bar4_rel + 0x1000, 2, 0);
     }
 
@@ -140,9 +159,7 @@ impl BlkTestHarness {
         let target = self.used_seen.wrapping_add(count);
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            let mut b = [0u8; 2];
-            self.mem.read_bytes(Q0_USED + 2, &mut b).unwrap();
-            let cur = u16::from_le_bytes(b);
+            let cur = read_u16_le(&self.mem, Q0_USED + 2).unwrap();
             if cur.wrapping_sub(self.used_seen) >= count {
                 let mut heads = Vec::with_capacity(usize::from(count));
                 for i in 0..count {

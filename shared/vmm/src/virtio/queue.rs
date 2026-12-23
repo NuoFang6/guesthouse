@@ -2,7 +2,7 @@
 //! VirtIO 1.0 split virtqueue with chained descriptors, `VRING_DESC_F_INDIRECT`,
 //! `VIRTIO_RING_F_EVENT_IDX`, and `VRING_AVAIL_F_NO_INTERRUPT` support.
 
-use std::sync::atomic::{AtomicU16, Ordering, fence};
+use std::sync::atomic::{Ordering, fence};
 
 use crate::mem::GuestMemory;
 
@@ -335,9 +335,10 @@ impl UsedRing {
     }
 }
 
+/// In one piece, as `write_u16_le` below and as a guest does it. For the tests' drivers as well.
 #[inline]
-fn read_u16_le(mem: &GuestMemory, gpa: u64) -> Option<u16> {
-    with_u16(mem, gpa, |word| word.load(Ordering::Relaxed)).map(u16::from_le).or_else(|| {
+pub(crate) fn read_u16_le(mem: &GuestMemory, gpa: u64) -> Option<u16> {
+    mem.u16_at(gpa).map(|word| u16::from_le(word.load(Ordering::Relaxed))).or_else(|| {
         let mut b = [0u8; 2];
         mem.read_bytes(gpa, &mut b)?;
         Some(u16::from_le_bytes(b))
@@ -345,24 +346,10 @@ fn read_u16_le(mem: &GuestMemory, gpa: u64) -> Option<u16> {
 }
 
 #[inline]
-fn write_u16_le(mem: &GuestMemory, gpa: u64, val: u16) -> Option<()> {
-    with_u16(mem, gpa, |word| word.store(val.to_le(), Ordering::Relaxed))
+pub(crate) fn write_u16_le(mem: &GuestMemory, gpa: u64, val: u16) -> Option<()> {
+    mem.u16_at(gpa)
+        .map(|word| word.store(val.to_le(), Ordering::Relaxed))
         .or_else(|| mem.write_bytes(gpa, &val.to_le_bytes()))
-}
-
-/// A ring's index is written while the other side reads it. Copied by bytes, the step from 255 to 256 can
-/// be read as 0 or 511. `None` for one that isn't aligned, which no ring's is, and one outside memory.
-#[inline]
-fn with_u16<T>(mem: &GuestMemory, gpa: u64, access: impl FnOnce(&AtomicU16) -> T) -> Option<T> {
-    let _dma = mem.begin_dma();
-    let (at, len) = mem.resolve_slices(gpa, size_of::<u16>())?;
-    let word = at.cast::<u16>();
-    if len != size_of::<u16>() || !word.is_aligned() {
-        return None;
-    }
-    // SAFETY: `word` is aligned and its two bytes are guest RAM, mapped for as long as `mem` is borrowed,
-    // which every side of the VMM accesses by atomics or through raw copies.
-    Some(access(unsafe { AtomicU16::from_ptr(word) }))
 }
 
 #[inline]

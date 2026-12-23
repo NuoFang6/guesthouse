@@ -8,6 +8,8 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use super::regs::{NVME_MAX_QUEUES_SLOTS, NvmeStats};
+use super::shadow::Shadow;
+use super::wake::SqWake;
 use crate::mem::GuestMemory;
 use crate::pci::bus::SnapshotCell;
 use crate::pci::msix::MsixState;
@@ -296,6 +298,8 @@ pub(super) struct CompletionQueue {
     closing: AtomicBool,
     /// Guest-updated CQ head pointer; stored with `SeqCst` for lock-free I/O head doorbells.
     head: AtomicU16,
+    /// Where the guest puts it instead, once the driver has its doorbells in memory.
+    shadow: OnceLock<Shadow>,
     /// Number of I/O SQ workers currently blocked on `cv_space` (Dekker pair with `head`).
     blocked_waiters: AtomicU32,
     /// Unnotified CQEs accumulated under interrupt coalescing (Dekker pair with `fast_in_flight`).
@@ -327,6 +331,7 @@ impl CompletionQueue {
             attached_sqs: AtomicUsize::new(0),
             closing: AtomicBool::new(false),
             head: AtomicU16::new(0),
+            shadow: OnceLock::new(),
             blocked_waiters: AtomicU32::new(0),
             pending_cqes: AtomicU32::new(0),
             first_pending_ns: AtomicU64::new(0),
@@ -343,7 +348,7 @@ impl CompletionQueue {
 
     pub(super) fn free_slots(&self) -> u16 {
         let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let head = self.head.load(Ordering::Acquire);
+        let head = self.head();
         let used = if st.tail >= head { st.tail - head } else { self.size - head + st.tail };
         self.size.saturating_sub(1).saturating_sub(used.saturating_add(st.reserved))
     }
@@ -351,9 +356,62 @@ impl CompletionQueue {
     /// Whether the worker of `wake` can't go on until the guest takes completions from this queue.
     fn holds_back(&self, wake: &SqWake) -> bool {
         let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let head = self.head.load(Ordering::Acquire);
+        let head = self.head();
         let used = if st.tail >= head { st.tail - head } else { self.size - head + st.tail };
-        wake.starved.load(Ordering::Relaxed) && used.saturating_add(st.reserved) >= self.max_capacity()
+        let full = used.saturating_add(st.reserved) >= self.max_capacity();
+        if !full && self.shadow.get().is_some() {
+            // The guest was stopped before it said that it has taken some.
+            self.cv_space.notify_all();
+        }
+        full && wake.starved.load(Ordering::Relaxed)
+    }
+
+    /// `shadow` gets the head the guest is at.
+    pub(super) fn use_shadow(&self, shadow: impl FnOnce(u16, u16) -> Shadow) {
+        self.shadow.get_or_init(|| shadow(self.size, self.head.load(Ordering::SeqCst)));
+    }
+
+    /// Up to where the guest has taken completions.
+    #[inline]
+    pub(super) fn head(&self) -> u16 {
+        if let Some(head) = self.shadow.get().and_then(|shadow| shadow.read()) {
+            self.head.store(head, Ordering::SeqCst);
+        }
+        self.head.load(Ordering::SeqCst)
+    }
+
+    /// The same, and the guest writes to the register when it takes more.
+    fn watch_head(&self) -> u16 {
+        let mut head = self.head();
+        let Some(shadow) = self.shadow.get() else { return head };
+        // It can go on only as often as there are completions to take. One that goes on for longer is not right, and
+        // we don't follow it for good.
+        for _ in 0..self.size {
+            shadow.wake_past(head);
+            let now = self.head();
+            if now == head {
+                break;
+            }
+            head = now;
+        }
+        head
+    }
+
+    /// Whether somebody has to hear at once when the guest takes completions: who waits for room, or the line of
+    /// an interrupt that isn't a message. With `inner` held.
+    fn needs_head(&self, irq: &IrqCoordinator) -> bool {
+        self.blocked_waiters.load(Ordering::SeqCst) != 0 || !irq.msix.is_enabled()
+    }
+
+    /// Before a completion that moves the tail to `tail` is there for the guest. With `inner` held.
+    fn prepare_head_event(&self, tail: u16, irq: &IrqCoordinator) {
+        let Some(shadow) = self.shadow.get() else { return };
+        if self.needs_head(irq) {
+            self.watch_head();
+        } else {
+            // It never goes past the tail, so it never writes to the register.
+            shadow.wake_past(tail);
+        }
     }
 
     pub(super) fn wake_waiters(&self) {
@@ -428,7 +486,7 @@ impl CompletionQueue {
         let mut raise_msix = false;
         {
             let mut st = self.inner.lock().unwrap();
-            let head = self.head.load(Ordering::Acquire);
+            let head = self.head();
             if (st.tail + 1) % self.size == head {
                 return false;
             }
@@ -445,7 +503,7 @@ impl CompletionQueue {
                 if irq.msix.is_enabled() {
                     raise_msix = true;
                 } else {
-                    irq.set_cq_intx_pending(self.cqid, st.tail != self.head.load(Ordering::Acquire));
+                    irq.set_cq_intx_pending(self.cqid, st.tail != self.head());
                 }
             }
         }
@@ -465,7 +523,7 @@ impl CompletionQueue {
         let max_cap = self.size.saturating_sub(1);
         let mut st = self.inner.lock().unwrap();
         loop {
-            let head = self.head.load(Ordering::Acquire);
+            let head = self.head();
             let used = if st.tail >= head { st.tail - head } else { self.size - head + st.tail };
             if used.saturating_add(st.reserved) < max_cap {
                 st.reserved += 1;
@@ -477,7 +535,7 @@ impl CompletionQueue {
             // Dekker step 1: publish blocked waiter BEFORE re-checking `head` so a concurrent
             // lock-free `update_head_io` cannot skip waking us.
             self.blocked_waiters.fetch_add(1, Ordering::SeqCst);
-            let head2 = self.head.load(Ordering::SeqCst);
+            let head2 = self.watch_head();
             let used2 = if st.tail >= head2 { st.tail - head2 } else { self.size - head2 + st.tail };
             if used2.saturating_add(st.reserved) < max_cap {
                 self.blocked_waiters.fetch_sub(1, Ordering::Release);
@@ -521,6 +579,7 @@ impl CompletionQueue {
             let mut st = self.inner.lock().unwrap();
             st.reserved = st.reserved.saturating_sub(1);
             let sq_head = sq_head_src.load(Ordering::Acquire);
+            self.prepare_head_event((st.tail + 1) % self.size, irq);
             if !self.write_cqe_to_mem(mem, st.tail, st.phase, CqePayload { sq_head, sq_id, cid, dw0, status })
             {
                 self.cv_space.notify_all();
@@ -534,7 +593,7 @@ impl CompletionQueue {
             if st.tail == 0 {
                 st.phase ^= 1;
             }
-            let head = self.head.load(Ordering::Acquire);
+            let head = self.head();
             let used = if st.tail >= head { st.tail - head } else { self.size - head + st.tail };
             usize::from(used) * 2 >= usize::from(self.size)
         };
@@ -554,7 +613,7 @@ impl CompletionQueue {
         let used = {
             let mut st = self.inner.lock().unwrap();
             loop {
-                let head = self.head.load(Ordering::Acquire);
+                let head = self.head();
                 let used = if st.tail >= head { st.tail - head } else { self.size - head + st.tail };
                 if used.saturating_add(st.reserved) < max_cap {
                     break;
@@ -563,7 +622,7 @@ impl CompletionQueue {
                     return PostCqeOutcome::Closed;
                 }
                 self.blocked_waiters.fetch_add(1, Ordering::SeqCst);
-                let head2 = self.head.load(Ordering::SeqCst);
+                let head2 = self.watch_head();
                 let used2 = if st.tail >= head2 { st.tail - head2 } else { self.size - head2 + st.tail };
                 if used2.saturating_add(st.reserved) < max_cap {
                     self.blocked_waiters.fetch_sub(1, Ordering::Release);
@@ -582,6 +641,7 @@ impl CompletionQueue {
                 wake.starved.store(false, Ordering::Relaxed);
                 self.blocked_waiters.fetch_sub(1, Ordering::Release);
             }
+            self.prepare_head_event((st.tail + 1) % self.size, irq);
             if !self.write_cqe_to_mem(mem, st.tail, st.phase, cqe) {
                 return PostCqeOutcome::Closed;
             }
@@ -589,7 +649,7 @@ impl CompletionQueue {
             if st.tail == 0 {
                 st.phase ^= 1;
             }
-            let head = self.head.load(Ordering::Acquire);
+            let head = self.head();
             if st.tail >= head { st.tail - head } else { self.size - head + st.tail }
         };
         irq.stats().record_unreaped(used);
@@ -655,13 +715,16 @@ impl CompletionQueue {
         // Synchronize INTx assertion with `update_head` under `cq.inner` so a fast polling
         // guest that already caught up cannot leave INTx stuck high.
         let st = self.inner.lock().unwrap();
-        irq.set_cq_intx_pending(self.cqid, st.tail != self.head.load(Ordering::Acquire));
+        irq.set_cq_intx_pending(self.cqid, st.tail != self.head());
     }
 
     /// Lock-free I/O CQ Head doorbell fast path (eliminates `cq.inner` mutex contention and
     /// priority inversion between high-priority vCPU threads and I/O SQ workers under MSI-X).
     #[inline]
     pub(super) fn update_head_io(&self, new_head: u16, irq: &IrqCoordinator) {
+        if self.shadow.get().is_some() {
+            return self.update_shadow_head(irq);
+        }
         if new_head >= self.size {
             return;
         }
@@ -677,7 +740,17 @@ impl CompletionQueue {
         if self.blocked_waiters.load(Ordering::Acquire) != 0 {
             self.cv_space.notify_all();
         }
-        if st.tail == self.head.load(Ordering::Acquire) && irq.has_pending_intx() {
+        if st.tail == self.head() && irq.has_pending_intx() {
+            irq.set_cq_intx_pending(self.cqid, false);
+        }
+    }
+
+    /// The register only says that there is news in memory.
+    fn update_shadow_head(&self, irq: &IrqCoordinator) {
+        let st = self.inner.lock().unwrap();
+        let head = if self.needs_head(irq) { self.watch_head() } else { self.head() };
+        self.cv_space.notify_all();
+        if st.tail == head && irq.has_pending_intx() {
             irq.set_cq_intx_pending(self.cqid, false);
         }
     }
@@ -762,139 +835,6 @@ impl AdminWake {
 pub(super) struct AdminWorkerSlot {
     pub(super) closing: bool,
     pub(super) handle: Option<JoinHandle<()>>,
-}
-
-/// `GUESTHOUSE_NVME_POLL_US` as nanoseconds: 0 (no polling) when unset or not a number, at most 200 µs.
-pub(super) fn parse_poll_us(val: Option<&str>) -> u64 {
-    val.and_then(|value| value.parse::<u64>().ok()).unwrap_or(0).min(200) * 1_000
-}
-
-/// Quiescent per-I/O-SQ wakeup controller (zero idle wakeups/s).
-pub(super) struct SqWake {
-    pub(super) tail: AtomicU16,
-    sleeping: AtomicBool,
-    poll_ns: u64,
-    /// Only the SQ worker updates this countdown, once per attempt to sleep.
-    pub(super) poll_skip: AtomicU32,
-    /// Up to where the worker had taken commands when it fell asleep.
-    slept_at: AtomicU16,
-    /// The worker waits for room in the completion queue. Changed with that queue's lock held.
-    starved: AtomicBool,
-    pub(super) stop: AtomicBool,
-    mu: Mutex<()>,
-    cv: Condvar,
-}
-
-impl SqWake {
-    pub(super) fn new() -> Self {
-        static POLL_NS: OnceLock<u64> = OnceLock::new();
-        Self::with_poll_ns(
-            *POLL_NS.get_or_init(|| parse_poll_us(std::env::var("GUESTHOUSE_NVME_POLL_US").ok().as_deref())),
-        )
-    }
-
-    pub(super) fn with_poll_ns(poll_ns: u64) -> Self {
-        Self {
-            tail: AtomicU16::new(0),
-            poll_ns,
-            poll_skip: AtomicU32::new(0),
-            sleeping: AtomicBool::new(false),
-            slept_at: AtomicU16::new(0),
-            starved: AtomicBool::new(false),
-            stop: AtomicBool::new(false),
-            mu: Mutex::new(()),
-            cv: Condvar::new(),
-        }
-    }
-
-    #[inline]
-    pub(super) fn kick(&self, new_tail: u16) {
-        self.tail.store(new_tail, Ordering::Release);
-        fence(Ordering::SeqCst);
-        if self.sleeping.load(Ordering::Acquire) {
-            let _g = self.mu.lock().unwrap();
-            self.cv.notify_one();
-        }
-    }
-
-    pub(super) fn request_stop(&self) {
-        self.stop.store(true, Ordering::Release);
-        let _g = self.mu.lock().unwrap();
-        self.cv.notify_all();
-    }
-
-    #[inline]
-    pub(super) fn is_stopped(&self) -> bool {
-        self.stop.load(Ordering::Acquire)
-    }
-
-    /// Whether the worker sleeps and has nothing to wake up for.
-    fn is_idle(&self) -> bool {
-        let _g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
-        self.sleeping.load(Ordering::Acquire)
-            && self.slept_at.load(Ordering::Relaxed) == self.tail.load(Ordering::Acquire)
-    }
-
-    #[inline]
-    pub(super) fn poll_tail(&self, head: u16) -> Option<u16> {
-        if self.poll_ns == 0 {
-            return None;
-        }
-        let skip = self.poll_skip.load(Ordering::Relaxed);
-        if skip != 0 {
-            self.poll_skip.store(skip - 1, Ordering::Relaxed);
-            return None;
-        }
-
-        let start = Instant::now();
-        loop {
-            for _ in 0..64 {
-                if self.is_stopped() {
-                    return None;
-                }
-                let tail = self.tail.load(Ordering::Acquire);
-                if tail != head {
-                    return Some(tail);
-                }
-                std::hint::spin_loop();
-            }
-            if start.elapsed().as_nanos() >= u128::from(self.poll_ns) {
-                self.poll_skip.store(16, Ordering::Relaxed);
-                return None;
-            }
-        }
-    }
-
-    pub(super) fn wait_for_work(&self, head: u16) -> Option<u16> {
-        if self.stop.load(Ordering::Acquire) {
-            return None;
-        }
-        let t = self.tail.load(Ordering::Acquire);
-        if t != head {
-            return Some(t);
-        }
-        // Poll before advertising sleep. On a miss the existing fenced recheck
-        // still catches any doorbell arriving between the poll and the wait.
-        if let Some(tail) = self.poll_tail(head) {
-            return Some(tail);
-        }
-        let mut g = self.mu.lock().unwrap();
-        loop {
-            if self.stop.load(Ordering::Acquire) {
-                return None;
-            }
-            self.slept_at.store(head, Ordering::Relaxed);
-            self.sleeping.store(true, Ordering::Release);
-            fence(Ordering::SeqCst);
-            let t = self.tail.load(Ordering::Acquire);
-            if t != head {
-                self.sleeping.store(false, Ordering::Relaxed);
-                return Some(t);
-            }
-            g = self.cv.wait(g).unwrap();
-            self.sleeping.store(false, Ordering::Relaxed);
-        }
-    }
 }
 
 pub(super) struct IoSqEntry {

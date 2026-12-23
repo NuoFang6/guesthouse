@@ -31,7 +31,7 @@ use crate::pci::bus::{PCI_COMMAND_MEMORY, PciBdf, PciBus};
 use crate::pci::ecam::PciEcamDevice;
 use crate::traits::{IrqSink, MmioDevice};
 use crate::virtio::pci::VirtioPciDevice;
-use crate::virtio::queue::VRING_DESC_F_WRITE;
+use crate::virtio::queue::{self, VRING_DESC_F_WRITE};
 
 const Q_SIZE: u16 = 32;
 const BUF_STRIDE: u64 = 2048;
@@ -74,13 +74,11 @@ impl IrqSink for CountingIrqSink {
 }
 
 fn write_u16_le(mem: &GuestMemory, gpa: u64, val: u16) {
-    mem.write_bytes(gpa, &val.to_le_bytes()).unwrap();
+    queue::write_u16_le(mem, gpa, val).unwrap();
 }
 
 fn read_u16_le(mem: &GuestMemory, gpa: u64) -> u16 {
-    let mut b = [0u8; 2];
-    mem.read_bytes(gpa, &mut b).unwrap();
-    u16::from_le_bytes(b)
+    queue::read_u16_le(mem, gpa).unwrap()
 }
 
 fn write_desc(mem: &GuestMemory, table: u64, idx: u16, addr: u64, len: u32, flags: u16) {

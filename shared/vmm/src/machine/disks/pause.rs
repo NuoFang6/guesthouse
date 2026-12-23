@@ -13,8 +13,9 @@ type Flush = Box<dyn FnOnce() -> io::Result<()> + Send>;
 
 /// Waits for the writes the guest has asked for and flushes the disks, with the vCPUs stopped. Returns what
 /// could not be flushed within `patience`, and why. Each disk has a thread of its own, so one that never
-/// answers costs the others nothing. That thread touches no guest memory, and a later pause and the end of the
-/// machine flush for themselves, so nobody has to wait for it.
+/// answers costs the others nothing. Nobody has to wait for that thread: all it does with guest memory is to read a
+/// driver's doorbells, in memory that its disk keeps, and a later pause and the end of the machine flush for
+/// themselves.
 pub(in crate::machine) fn flush_disks<'a>(
     patience: Duration,
     nvme: impl Iterator<Item = &'a Arc<NvmePci>>,

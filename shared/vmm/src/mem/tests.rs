@@ -393,3 +393,31 @@ fn guest_memory_from_sealed_memfd_split_validates_seals_and_size() {
     assert_eq!(unsafe { libc::ftruncate(raw, total_size as libc::off_t) }, 0);
     assert!(GuestMemory::from_sealed_memfd_split(0, low_limit, high_base, total_size, unsealed_fd).is_err());
 }
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn a_place_that_is_watched_shows_what_is_written_and_its_memory_is_not_closed_meanwhile() {
+    let page = host_page_size();
+    let mem = Arc::new(GuestMemory::new_shm(0, page).unwrap());
+    let watched = mem.u16_at(6).unwrap();
+    for written in [1u16, 0x00ff, 0x0100] {
+        mem.write_bytes(6, &written.to_le_bytes()).unwrap();
+        assert_eq!(u16::from_le(watched.load(Ordering::Relaxed)), written);
+    }
+    let closing = {
+        let mem = Arc::clone(&mem);
+        std::thread::spawn(move || {
+            mem.set_smm_dma_exclusions(false, Some((0, 4096)));
+            mem.drain_inflight_dma();
+        })
+    };
+    while !mem.dma_drain_pending() {
+        std::thread::yield_now();
+    }
+    assert!(mem.u16_at(6).is_none(), "it is closed for who comes now");
+    assert!(!closing.is_finished());
+    drop(watched);
+    closing.join().unwrap();
+    mem.set_smm_dma_exclusions(false, None);
+    assert!(mem.u16_at(7).is_none() && mem.u16_at(page as u64).is_none());
+}

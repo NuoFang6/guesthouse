@@ -8,8 +8,9 @@ use std::thread::{self, JoinHandle};
 
 use super::NvmeCore;
 use super::io::{io_sq_worker, prp_copy_sparse_to_guest, prp_copy_to_guest};
-use super::queues::{AbortOutcome, AdminExecOutcome, CompletionQueue, IoSqEntry, SqWake};
+use super::queues::{AbortOutcome, AdminExecOutcome, CompletionQueue, IoSqEntry};
 use super::regs::*;
+use super::wake::SqWake;
 
 impl NvmeCore {
     pub(super) fn execute_admin_cmd_locked(&self, cmd: &NvmeCmd, page_size: u64) -> AdminExecOutcome {
@@ -35,6 +36,9 @@ impl NvmeCore {
                     extra_cqe: abort.aborted_aer,
                     join_handle: None,
                 }
+            }
+            ADM_DOORBELL_BUFFER_CONFIG => {
+                simple(Some((0, self.admin_doorbell_buffer_config(cmd, page_size))))
             }
             _ => simple(Some((0, NVME_INVALID_OPCODE | NVME_DNR))),
         }
@@ -106,7 +110,8 @@ impl NvmeCore {
         id[78..80].copy_from_slice(&cntlid.to_le_bytes()); // CNTLID
         id[80..84].copy_from_slice(&NVME_SPEC_VER_1_4.to_le_bytes()); // VER = 1.4.0
         id[111] = 1; // CNTRLTYPE = I/O Controller
-        id[256..258].copy_from_slice(&0u16.to_le_bytes()); // OACS
+        let oacs = if Self::offers_shadow_doorbells() { OACS_DOORBELL_BUFFER_CONFIG } else { 0 };
+        id[256..258].copy_from_slice(&oacs.to_le_bytes());
         id[258] = 3; // ACL
         id[259] = 3; // AERL (4 concurrent AERs)
         id[260] = 0x02; // FRMW (1 firmware slot)
@@ -215,14 +220,9 @@ impl NvmeCore {
             if active_cqs >= usize::from(max_cqs) {
                 return NVME_INVALID_QID | NVME_DNR;
             }
-            db.cqs[idx] = Some(Arc::new(CompletionQueue::new(
-                cqid,
-                prp1,
-                entries,
-                iv,
-                ien,
-                Arc::clone(&self.coalescing),
-            )));
+            let cq = CompletionQueue::new(cqid, prp1, entries, iv, ien, Arc::clone(&self.coalescing));
+            self.shadow_cq(idx, &cq);
+            db.cqs[idx] = Some(Arc::new(cq));
             db.publish_snapshot(&self.doorbell_snap);
         }
         self.ctrl.lock().unwrap().qs_created = true;
@@ -302,6 +302,7 @@ impl NvmeCore {
         };
 
         let wake = Arc::new(SqWake::new());
+        self.shadow_sq(sq_idx, entries, &wake);
         let worker_wake = Arc::clone(&wake);
         let worker_cq = Arc::clone(&cq);
         let worker_backend = Arc::clone(&self.backend);
@@ -668,7 +669,10 @@ impl NvmeCore {
                     ADM_SET_FEATURES,
                     ADM_GET_FEATURES,
                     ADM_ASYNC_EVENT_REQ,
-                ] {
+                ]
+                .into_iter()
+                .chain(Self::offers_shadow_doorbells().then_some(ADM_DOORBELL_BUFFER_CONFIG))
+                {
                     let off = usize::from(opc) * 4;
                     eff[off..off + 4].copy_from_slice(&1u32.to_le_bytes());
                 }
