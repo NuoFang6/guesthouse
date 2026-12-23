@@ -1,6 +1,6 @@
 //! The jail on a Windows host, for a program of ours that reads what a guest sends. Windows has no
-//! Landlock or seccomp, and a process can't jail itself after it starts, so the parent starts it
-//! jailed, with the same three promises as on Linux:
+//! Landlock or seccomp, and a process that runs can take only part of this from itself, see
+//! [`from_inside`], so the parent starts it jailed, with the same three promises as on Linux:
 //!
 //! - Files and network, as Landlock holds them: the program runs in a less privileged AppContainer
 //!   with no capabilities. It may open only what's granted to that container by name, which is the
@@ -55,7 +55,9 @@ use windows_sys::Win32::System::Threading::{
     STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
+pub mod from_inside;
 mod unjailed;
+
 pub use unjailed::start_unjailed;
 
 /// Process mitigations, by the bits Windows' SDK gives them in the first word of

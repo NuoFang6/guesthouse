@@ -14,8 +14,9 @@
 //! [`file_lock`] is no part of the jail. It is here as another call into the kernel that the app needs,
 //! which has no `unsafe` of its own.
 //!
-//! On Windows a process can't jail itself, so [`windows`] starts it jailed, with the same three
-//! promises kept by an AppContainer, process mitigations and a job.
+//! On Windows a process can't jail itself whole, so [`windows`] starts it jailed, with the same three
+//! promises kept by an AppContainer, process mitigations and a job. One that has to open things first
+//! gives up what it can with [`windows::from_inside`], which leaves it the user's files to read.
 //!
 //! On macOS a process puts itself in a sandbox profile after its setup, made by [`macos`] from a
 //! plan with the paths as parameters.
