@@ -92,8 +92,8 @@ fn processor(hw: &HardwareDraftVm, locked: &str, cx: &PageCx) -> Section {
                 "hw-native",
                 (
                     "Native Backend (Experimental)",
-                    "Guesthouse's own VMM runs the machine in place of Hyper-V. It's new, and most machines need \
-                     something it hasn't got yet.",
+                    "Guesthouse's own VMM runs the machine in place of Hyper-V. It's new, and can't run \
+                     the machines made here yet. Starting one says what it lacks.",
                 ),
                 hw.native,
                 UiAction::HardwareToggleNative,

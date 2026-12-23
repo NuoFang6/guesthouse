@@ -403,7 +403,16 @@ What hasn't been tried:
 
 A machine runs on Hyper-V unless its Native Backend switch is on, which is experimental and off for every machine. On, the service starts `guesthouse-vmm.exe` (`shared/vmm`) for it instead, which runs the guest through the Windows Hypervisor Platform. The switch is only there when that program is beside the service's and the Windows feature Windows Hypervisor Platform is on. A machine that has it on already can always be taken off it.
 
-**No machine the app makes starts on it yet.** Each has a VHDX, most have a network, a card or a screen, and the VMM has none of these on Windows. A machine is refused with all that's missing named, rather than started without it, and nothing of it is changed: with the switch off again, Hyper-V runs it as before. What is refused is in one place, `windows/host/src/native_vmm.rs`, and so is the VMM's command line.
+**No machine the app makes starts on it yet**, as three things that every one of them needs aren't there: a program of fewer rights to run the VMM in, firmware with Secure Boot, and, for Windows, a TPM that keeps its state. A machine is refused with all that's missing named, rather than started without it, and nothing of it is changed: with the switch off again, Hyper-V runs it as before. What is refused is in one place, `windows/host/src/native_vmm.rs`, and so is the VMM's command line.
+
+What a machine has on it, as far as tests with a small Linux guest go:
+
+- Its disk, the same VHDX that Hyper-V uses, with the snapshots it's made on.
+- A network of its own behind this PC's, with the machine's own MAC address. Its port forwards, and a Linux guest's SSH port, are made by the VMM and reach the guest from this PC alone. Hyper-V's are reached from the network too, through Windows' own forwarding and its firewall. A port that another program has is left out and said in the log.
+- Its screen in Guesthouse's viewer, with the keyboard and the pointer. The viewer opens the VMM's pipes itself, and only the VMM's own process is taken for the one that serves them.
+- Sound, through `guesthouse-kosm-helper.exe` beside the service's program. A machine whose helper doesn't start runs without sound and says so. It never gets the microphone.
+
+What is refused by name: a graphics card, a bridged network, shared folders, nested virtualization, more than 64 processors, starting from this PC's own partitions, and a machine that isn't set up yet.
 
 The setting is `vmm_backend` in the machine's `machine.json`, and is only written there once it's on. A version from before it passes it over and runs the machine on Hyper-V, and drops it when it next saves the machine's settings.
 
@@ -411,7 +420,8 @@ The VMM is in a job that ends it when the service ends. What it says goes to the
 
 What isn't done:
 
-- The VMM has no sandbox on Windows, so it would run a guest as the system. It needs an account or a token of its own, as Hyper-V's worker process has, before it runs guests that aren't trusted.
+- The service runs as the system, and so would a VMM that it starts. It has to start the VMM in a container with a few rights first, so it refuses to start one at all while it has more rights than a user.
+- Every guest is told that there is no Hyper-V under it, a Windows guest too, which runs slower for it.
 - The installer doesn't bring `guesthouse-vmm.exe`, so an installed Guesthouse doesn't show the switch.
 
 ## Where a machine is kept
