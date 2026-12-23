@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Reflect the pixel shader (or zero ref_ps when there is none) before InitializePSO reads
+# ref_ps to fill color attachment formats and write masks.
+diff --git a/src/d3d12/d3d12_pipeline_conservative.inc b/src/d3d12/d3d12_pipeline_conservative.inc
+index e220a58..c0757bf 100644
+--- a/src/d3d12/d3d12_pipeline_conservative.inc
++++ b/src/d3d12/d3d12_pipeline_conservative.inc
+@@ -50,8 +50,12 @@ public:
+         conservative_adjacency = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ;
+     }
+     strip_cuts = pDesc->IBStripCutValue != D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+-    if (pDesc->PS.pShaderBytecode && FAILED(hr = InitializeShader(pDesc->PS, &shader_ps, &ref_ps)))
+-      return hr;
++    if (pDesc->PS.pShaderBytecode) {
++      if (FAILED(hr = InitializeShader(pDesc->PS, &shader_ps, &ref_ps)))
++        return hr;
++    } else {
++      ref_ps = {};
++    }
+ 
+     WMTMeshRenderPipelineInfo info;
+     WMT::InitializeMeshRenderPipelineInfo(info);
+diff --git a/src/d3d12/d3d12_pipeline_gs_compute.inc b/src/d3d12/d3d12_pipeline_gs_compute.inc
+index 2288a98..0b9bafb 100644
+--- a/src/d3d12/d3d12_pipeline_gs_compute.inc
++++ b/src/d3d12/d3d12_pipeline_gs_compute.inc
+@@ -122,6 +122,12 @@ public:
+     auto dv_lib = metal.newLibrary(WMT::MakeDispatchData(dv_compiled.Data, dv_compiled.Size), err);
+     WMT::Reference<WMT::Function> dv_func = dv_lib ? dv_lib.newFunction("gs_draw_vertex") : WMT::Reference<WMT::Function>{};
+ 
++    if (pDesc->PS.pShaderBytecode) {
++      if (FAILED(hr = InitializeShader(pDesc->PS, &shader_ps, &ref_ps)))
++        return hr;
++    } else {
++      ref_ps = {};
++    }
+     WMTRenderPipelineInfo info;
+     WMT::InitializeRenderPipelineInfo(info);
+     bool dual_source_blending = false;
+@@ -136,8 +142,6 @@ public:
+       std::string ps_name = "ps_main" + Sha1HashState::compute(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength)
+                                             .string()
+                                             .substr(0, 8);
+-      if (FAILED(hr = InitializeShader(pDesc->PS, &shader_ps, &ref_ps)))
+-        return hr;
+       SM50_SHADER_PSO_PIXEL_SHADER_DATA data_ps;
+       data_ps.dual_source_blending = dual_source_blending;
+       data_ps.disable_depth_output = false;
+diff --git a/src/d3d12/d3d12_pipeline_ts_native.inc b/src/d3d12/d3d12_pipeline_ts_native.inc
+index c350d73..c3ee6ad 100644
+--- a/src/d3d12/d3d12_pipeline_ts_native.inc
++++ b/src/d3d12/d3d12_pipeline_ts_native.inc
+@@ -108,6 +108,12 @@ public:
+       return E_FAIL;
+     }
+ 
++    if (pDesc->PS.pShaderBytecode) {
++      if (FAILED(hr = InitializeShader(pDesc->PS, &shader_ps, &ref_ps)))
++        return hr;
++    } else {
++      ref_ps = {};
++    }
+     WMTRenderPipelineInfo info;
+     WMT::InitializeRenderPipelineInfo(info);
+     bool dual_source_blending = false;
+@@ -133,8 +139,6 @@ public:
+       std::string ps_name = "ps_main" + Sha1HashState::compute(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength)
+                                             .string()
+                                             .substr(0, 8);
+-      if (FAILED(hr = InitializeShader(pDesc->PS, &shader_ps, &ref_ps)))
+-        return hr;
+       SM50_SHADER_PSO_PIXEL_SHADER_DATA data_ps;
+       data_ps.dual_source_blending = dual_source_blending;
+       data_ps.disable_depth_output = false;
