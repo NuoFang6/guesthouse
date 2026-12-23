@@ -107,6 +107,10 @@ fn address_leaves() -> [CpuidEntry; 2] {
 
 type Flash = (u64, u64, Arc<X86PFlash>);
 
+/// OVMF has fixed places in RAM and believes what is in some of them: its own unpacked code after a sleep, and what
+/// other hypervisors leave there for it. All end below this, see `OvmfPkg/Include/Fdf/MemFd.fdf.inc` in EDK2.
+const FIRMWARE_RAM_MIB: u64 = 32;
+
 /// Load the kernel, or map the firmware. The second is the firmware's variables, if it has any.
 fn payload(
     cfg: &MachineConfig,
@@ -261,6 +265,14 @@ impl WindowsMachine {
         self.board.reset_devices()?;
         self.board.wait_devices_quiet()?;
         self.board.clear_memory_if_requested(&self.mem);
+        if matches!(*self.boot, X86Boot::Ovmf { .. }) {
+            // The last system could write there. The rest of the RAM keeps what is in it: the firmware finds
+            // nothing there without these places, and Windows would hold all of it for us from then on.
+            let zeros = vec![0; 1 << 20];
+            if !(0..FIRMWARE_RAM_MIB).all(|mib| self.mem.write_bytes(mib << 20, &zeros).is_some()) {
+                return Err(VmmError::hypervisor("the firmware's RAM can't be cleared"));
+            }
+        }
         self.boot.reload(&self.mem).map_err(|e| VmmError::hypervisor(format!("reload boot payload: {e}")))
     }
 

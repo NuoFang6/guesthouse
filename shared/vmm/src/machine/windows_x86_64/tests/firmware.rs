@@ -10,6 +10,8 @@ use guesthouse_firmware_store::{
 use super::*;
 use crate::devices::tpm_crb::sha256;
 
+mod leftovers;
+
 const KEPT: u32 = NON_VOLATILE | BOOT_SERVICE | RUNTIME;
 /// EDK2's `gEfiSecureBootEnableDisableGuid`.
 const ENABLE: Guid = guid(0xf0a3_0bc7, 0xaf08, 0x4556, [0x99, 0xc4, 0x00, 0x10, 0x09, 0xc9, 0x3a, 0x44]);
