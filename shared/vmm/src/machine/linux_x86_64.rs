@@ -229,7 +229,7 @@ impl AssembledQ35Platform {
     }
 
     /// Start deferred Linux out-of-process GPU worker proxy threads (`nvfwd` / `virtio-gpu`) and the
-    /// serial ports' own post-jail.
+    /// serial ports' and the sound card's own post-jail.
     pub(crate) fn start_gpu_workers(&self) -> Result<(), String> {
         if let Some(ref nvfwd) = self.nvfwd {
             nvfwd.start_worker().map_err(|e| format!("start nvfwd worker: {e}"))?;
@@ -239,6 +239,9 @@ impl AssembledQ35Platform {
         }
         if let Some(ref serial) = self.virtio_serial {
             serial.start_worker().map_err(|e| format!("start virtio-serial: {e}"))?;
+        }
+        if let Some(ref sound) = self.sound {
+            sound.start_worker().map_err(|e| format!("start the sound card: {e}"))?;
         }
         Ok(())
     }

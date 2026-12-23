@@ -397,7 +397,7 @@ pub struct HdaPci {
     bars: [BarDef; 1],
     config: Mutex<ConfigBytes>,
     shared: Arc<Shared>,
-    thread: Option<JoinHandle<()>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl HdaPci {
@@ -406,7 +406,7 @@ impl HdaPci {
         mem: Arc<GuestMemory>,
         irq_sink: Arc<dyn IrqSink>,
         sound: Arc<dyn SoundEnd>,
-    ) -> io::Result<Self> {
+    ) -> Self {
         let shared = Arc::new(Shared {
             intx_intid: cfg.intx_intid,
             has_microphone: cfg.has_microphone,
@@ -418,15 +418,24 @@ impl HdaPci {
             state: Mutex::new(State::new(cfg.has_microphone)),
             changed: Condvar::new(),
         });
-        let of_thread = Arc::clone(&shared);
-        let thread = thread::Builder::new().name("hda".into()).spawn(move || of_thread.run())?;
-        Ok(Self {
+        Self {
             bdf: cfg.bdf,
             bars: [BarDef { index: 0, size: BAR_BYTES, kind: BarKind::Mem32 }],
             config: Mutex::default(),
             shared,
-            thread: Some(thread),
-        })
+            thread: Mutex::default(),
+        }
+    }
+
+    /// Starts the thread that the streams go by. Not in [`Self::new`], as the process enters its jail with
+    /// one thread only.
+    pub fn start_worker(&self) -> io::Result<()> {
+        let mut thread = self.thread.lock().unwrap_or_else(|e| e.into_inner());
+        if thread.is_none() {
+            let shared = Arc::clone(&self.shared);
+            *thread = Some(thread::Builder::new().name("hda".into()).spawn(move || shared.run())?);
+        }
+        Ok(())
     }
 
     /// While the machine is paused its rings stand still, or the last of its sound would go round and round.
@@ -481,7 +490,7 @@ impl Drop for HdaPci {
     fn drop(&mut self) {
         self.shared.lock().is_ending = true;
         self.shared.changed.notify_all();
-        if let Some(thread) = self.thread.take() {
+        if let Some(thread) = self.thread.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = thread.join();
         }
     }

@@ -25,6 +25,9 @@ const LONGEST_STEP: Duration = Duration::from_millis(5);
 const SHORTEST_STEP: Duration = Duration::from_millis(1);
 /// More than this behind, the host was busy or asleep. What was missed is left out, not hurried through.
 const MOST_BEHIND: Duration = Duration::from_millis(200);
+/// How late the guest may hear of an entry's end, as a part of the entry. It fills that entry again while
+/// the next one plays, so after a longer delay the next one starts only now.
+const MOST_LATE: u64 = 4;
 
 struct Entry {
     address: u64,
@@ -167,7 +170,7 @@ impl Stream {
             };
             let left = entry.length.saturating_sub(self.offset).min(self.ring_bytes - self.position);
             if due == 0 {
-                let until = Duration::from_nanos(u64::from(left) * 1_000_000_000 / pace);
+                let until = Duration::from_nanos((u64::from(left) * 1_000_000_000).div_ceil(pace));
                 return Some(until.clamp(SHORTEST_STEP, LONGEST_STEP));
             }
             let size = due.min(left.into()).min(CHUNK as u64) as usize;
@@ -187,23 +190,30 @@ impl Stream {
                 let _ = mem.write_bytes(address, part);
             }
             due -= size as u64;
-            self.go_on(size as u32, &entry);
+            let has_told = self.go_on(size as u32, &entry);
+            if has_told && due > u64::from(entry.length) / MOST_LATE {
+                due = 0;
+                self.clock = Some((now, 0));
+            }
         }
     }
 
-    fn go_on(&mut self, bytes: u32, entry: &Entry) {
+    /// Returns whether that brought it to the end of an entry which the guest wants to hear of.
+    fn go_on(&mut self, bytes: u32, entry: &Entry) -> bool {
         self.offset += bytes;
         self.position += bytes;
         let is_at_end = self.position >= self.ring_bytes;
         if is_at_end {
             self.position = 0;
         }
-        if self.offset >= entry.length || is_at_end {
-            self.offset = 0;
-            self.entry = if is_at_end || self.entry >= self.last_entry { 0 } else { self.entry + 1 };
-            if entry.interrupts {
-                self.status |= COMPLETED;
-            }
+        if self.offset < entry.length && !is_at_end {
+            return false;
         }
+        self.offset = 0;
+        self.entry = if is_at_end || self.entry >= self.last_entry { 0 } else { self.entry + 1 };
+        if entry.interrupts {
+            self.status |= COMPLETED;
+        }
+        entry.interrupts
     }
 }

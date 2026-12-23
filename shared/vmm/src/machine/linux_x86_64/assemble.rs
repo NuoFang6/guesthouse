@@ -261,7 +261,8 @@ pub(crate) fn assemble_q35_platform(
             let intx_intid = GSI_PCIE_INTA + (u32::from(bdf.dev) % 4);
             let card = HdaConfig { bdf, intx_intid, has_microphone: cfg.sound_microphone };
             let card = HdaPci::new(&card, Arc::clone(&mem), pci_irqs.for_device(bdf), Arc::new(link));
-            let card = Arc::new(card.map_err(|e| format!("create the sound card: {e}"))?);
+            // Its thread waits for the jail: see `start_gpu_workers`.
+            let card = Arc::new(card);
             pci_bus.add_device(card.clone())?;
             Some(card)
         }

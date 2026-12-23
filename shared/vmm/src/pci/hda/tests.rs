@@ -44,7 +44,8 @@ impl Guest {
         let mem = Arc::new(GuestMemory::new(4 << 20).unwrap());
         let (irq, sound) = (Arc::new(FakeIrqSink::new()), Arc::new(Recorder::default()));
         let cfg = HdaConfig { bdf: PciBdf::new(0, 5, 0), intx_intid: LINE, has_microphone };
-        let card = HdaPci::new(&cfg, mem.clone(), irq.clone(), sound.clone()).unwrap();
+        let card = HdaPci::new(&cfg, mem.clone(), irq.clone(), sound.clone());
+        card.start_worker().unwrap();
         Self { card, mem, irq, sound }
     }
 

@@ -17,6 +17,8 @@ const LIBRARY: &CStr = c"libpipewire-0.3.so.0";
 const FRAME_BYTES: usize = 4;
 /// About a third of a second. A power of two, for the ring's indexes.
 const RING_FRAMES: usize = 1 << 14;
+/// As long as PipeWire's own cycles are, so that it doesn't have to go faster for a VM.
+const CYCLE: usize = 1024;
 /// What is kept ready beyond a cycle, for a guest whose samples come unevenly.
 const SPARE_FRAMES: usize = RATE / 50;
 /// Between these it may move.
@@ -410,7 +412,7 @@ fn line(
     let properties = format!(
         "{{ media.type = Audio media.category = {category} media.role = Game media.name = \"{name}\" \
          application.name = Guesthouse application.icon-name = guesthouse node.name = \"Guesthouse {name}\" \
-         node.latency = 480/48000{target} }}"
+         node.latency = {CYCLE}/{RATE}{target} }}"
     );
     let text = |text: String| CString::new(text).map_err(|_| "a name with a zero in it".to_owned());
     let (properties, title) = (text(properties)?, text(format!("Guesthouse {name}"))?);
