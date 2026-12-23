@@ -32,12 +32,20 @@ const CHANGES: u32 = GENERIC_ALL
     | WRITE_DAC
     | WRITE_OWNER;
 
+/// The folders above are not looked at. Whoever may rename one of them could put another in its place, so they
+/// are taken to be the user's own, as the ones the app makes under the user's profile are. On a second drive
+/// Windows lets everybody who signed in rename folders, and to refuse those would refuse most people's. The
+/// PID file helps there: while it is open, Windows renames none of the folders it is in.
 pub(super) fn validate_or_create(run_dir: &Path) -> Result<(), String> {
     let user = own_user().map_err(|e| format!("find out which user this is: {e}"))?;
     let failed = |what: &str, e: io::Error| format!("{what} run_dir {}: {e}", run_dir.display());
     let folder = match open_itself(run_dir) {
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            create(run_dir, &user).map_err(|e| failed("create", e))?;
+            match create(run_dir, &user) {
+                // Another VMM was quicker. Its folder is looked at like any that was there.
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                made => made.map_err(|e| failed("create", e))?,
+            }
             open_itself(run_dir)
         }
         opened => opened,

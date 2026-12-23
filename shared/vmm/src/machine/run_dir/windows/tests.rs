@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 
 use std::process::Command;
+use std::sync::Barrier;
+use std::thread;
 
 use super::*;
 use crate::os::security::access_text_of;
@@ -28,6 +30,24 @@ fn a_new_run_folder_is_the_users_alone() {
     assert_eq!(who, [&user, SYSTEM, ADMINISTRATORS]);
     validate_or_create(&run).unwrap();
     assert_eq!(fs::read(run.join("console.log")).unwrap(), b"hello");
+}
+
+#[test]
+fn several_that_make_the_same_folder_at_once_all_get_it() {
+    const VMMS: usize = 4;
+    let temp = tempfile::tempdir().unwrap();
+    for round in 0..100 {
+        let run = temp.path().join(format!("not-{round}")).join("there");
+        let all = Barrier::new(VMMS);
+        thread::scope(|scope| {
+            for _ in 0..VMMS {
+                scope.spawn(|| {
+                    all.wait();
+                    validate_or_create(&run).unwrap();
+                });
+            }
+        });
+    }
 }
 
 #[test]

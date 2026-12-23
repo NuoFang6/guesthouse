@@ -2,13 +2,12 @@
 //! How other programs of the user reach a running machine: the control pipe, the serial console's pipe and
 //! the PID file.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::Value;
 
+use self::pid_file::PidFile;
 use super::{Q35Board, WhpResetCause, WhpVcpuManager};
 use crate::arch::x86_64::serial::{Com1SerialPipe, SERIAL_PIPE_ENDS};
 use crate::arch::x86_64::{Ich9PmDevice, X86PFlash};
@@ -18,47 +17,22 @@ use crate::devices::AcpiGed;
 use crate::machine::disks::pause::flush_disks;
 use crate::machine::input::MachineInputRouter;
 use crate::machine::{DiskController, MachineConfig};
-use crate::os::{PipeEnd, keep_private, make_private, open_nofollow, serve_pipe};
+use crate::os::{PipeEnd, serve_pipe};
 use crate::pci::{AhciPci, HdaPci, NvmePci, XhciPci};
 use crate::psci::ExitReason;
 use crate::storage::patience::PAUSE_PATIENCE;
 use crate::traits::{AccelStats, BlockStats, VmControlTarget, VmStatus, VmmInputEvent};
 use crate::virtio::VirtioBlkDevice;
 
-/// Says which process this is, for as long as it lives.
-struct PidFile(PathBuf);
-
-impl PidFile {
-    fn write(path: PathBuf) -> Result<Self, String> {
-        let failed = |e| format!("write --pid-file {}: {e}", path.display());
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(failed)?;
-        }
-        let mut options = OpenOptions::new();
-        make_private(options.create(true).write(true).truncate(false));
-        let mut file = open_nofollow(&mut options, &path).map_err(failed)?;
-        if !file.metadata().map_err(failed)?.is_file() {
-            return Err(format!("--pid-file {} must be a regular file", path.display()));
-        }
-        keep_private(&file).map_err(failed)?;
-        file.set_len(0).map_err(failed)?;
-        writeln!(file, "{}", std::process::id()).map_err(failed)?;
-        Ok(Self(path))
-    }
-}
-
-impl Drop for PidFile {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
+mod pid_file;
 
 /// The names that the machine is known by, taken before it is made. A second one that is given the same
 /// names fails here, and leaves the first one's PID file alone.
 pub(super) struct Names {
+    // Before the pipes. Who waits for their names to be free then finds this one free too.
+    pid_file: Option<PidFile>,
     control: Option<BoundControlServer>,
     serial: Option<Vec<PipeEnd>>,
-    pid_file: Option<PidFile>,
 }
 
 impl Names {
@@ -68,8 +42,8 @@ impl Names {
         let control = control.transpose().map_err(|e| format!("--vmm-sock: {e}"))?;
         let serial = cfg.serial_sock.as_deref().map(|name| serve_pipe(name.as_os_str(), SERIAL_PIPE_ENDS));
         let serial = serial.transpose().map_err(|e| format!("--serial-sock: {e}"))?;
-        let pid_file = cfg.resolved_pid_file().map(PidFile::write).transpose()?;
-        Ok(Self { control, serial, pid_file })
+        let pid_file = cfg.resolved_pid_file().map(PidFile::take).transpose()?;
+        Ok(Self { pid_file, control, serial })
     }
 
     /// Let clients in.
@@ -79,16 +53,16 @@ impl Names {
         let serial = serial.transpose().map_err(|e| format!("serve --serial-sock: {e}"))?;
         let control = self.control.map(|control| control.start(Arc::new(target)));
         let control = control.transpose().map_err(|e| format!("serve --vmm-sock: {e}"))?;
-        Ok(Doors { _control: control, _serial: serial, _pid_file: self.pid_file })
+        Ok(Doors { _pid_file: self.pid_file, _control: control, _serial: serial })
     }
 }
 
-/// Dropping it closes the pipes and takes the PID file away.
+/// Dropping it takes the PID file away and closes the pipes, in the order of [`Names`].
 #[derive(Default)]
 pub(super) struct Doors {
+    _pid_file: Option<PidFile>,
     _control: Option<ControlServer>,
     _serial: Option<Com1SerialPipe>,
-    _pid_file: Option<PidFile>,
 }
 
 /// What the control pipe's requests work on.
