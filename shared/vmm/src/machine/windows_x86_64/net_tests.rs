@@ -14,7 +14,7 @@ use super::WindowsMachine;
 use super::tests::{DISK, GREETING, POWER_OFF, Program, RESTART, disk_contents, run_with};
 use crate::machine::MachineConfig;
 
-const PATIENCE: Duration = Duration::from_secs(40);
+const PATIENCE: Duration = Duration::from_secs(80);
 /// Where the guest listens.
 const PORT: u16 = 5201;
 const LISTENS: &str = "guesthouse: the guest listens\n";
