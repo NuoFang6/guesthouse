@@ -17,7 +17,8 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce, GetTokenInformation,
-    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    TOKEN_APPCONTAINER_INFORMATION, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER, TokenAppContainerSid,
     TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
@@ -119,8 +120,33 @@ pub fn own_user() -> io::Result<String> {
     user_of(unsafe { GetCurrentProcess() })
 }
 
+/// The SID of the container this process runs in, if whoever started it put it in one.
+pub fn own_container() -> io::Result<Option<String>> {
+    let mut container = Answer::default();
+    // SAFETY: a pseudo handle, which is always valid.
+    ask_token(unsafe { GetCurrentProcess() }, TokenAppContainerSid, &mut container)?;
+    // SAFETY: Windows wrote such a structure there, and its SID, if there is one, is in the buffer too, which has
+    // stayed where it was.
+    unsafe {
+        let sid = (*container.as_ptr().cast::<TOKEN_APPCONTAINER_INFORMATION>()).TokenAppContainer;
+        (!sid.is_null()).then(|| sid_text(sid)).transpose()
+    }
+}
+
 /// The SID of the user that a process runs as.
 pub(super) fn user_of(process: HANDLE) -> io::Result<String> {
+    let mut user = Answer::default();
+    ask_token(process, TokenUser, &mut user)?;
+    // SAFETY: Windows wrote a `TOKEN_USER` there, and its SID is in the buffer too, which has stayed where it was.
+    unsafe { sid_text((*user.as_ptr().cast::<TOKEN_USER>()).User.Sid) }
+}
+
+/// Room for what a token says of one SID: a pointer into this very buffer, and the SID there, which is never longer
+/// than 68 bytes. As `u64`, so that it is aligned.
+type Answer = [u64; 16];
+
+/// Asks a process's token. What the answer points to is in `answer` itself, so it isn't to be moved.
+fn ask_token(process: HANDLE, class: TOKEN_INFORMATION_CLASS, answer: &mut Answer) -> io::Result<()> {
     let mut token: HANDLE = null_mut();
     // SAFETY: Windows checks the handle, and there is a place for the token.
     if unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut token) } == 0 {
@@ -128,24 +154,18 @@ pub(super) fn user_of(process: HANDLE) -> io::Result<String> {
     }
     // SAFETY: a new handle that nothing else owns.
     let token = unsafe { OwnedHandle::from_raw_handle(token.cast()) };
-    // The user and the SID it points to, which is never longer than 68 bytes. As `u64`, so that it is aligned.
-    let mut user = [0u64; 16];
-    let mut size = size_of_val(&user) as u32;
+    let mut size = size_of_val(answer) as u32;
     // SAFETY: the buffer is writable for the size given.
     let ok = unsafe {
         GetTokenInformation(
             token.as_raw_handle().cast(),
-            TokenUser,
-            user.as_mut_ptr().cast(),
+            class,
+            answer.as_mut_ptr().cast(),
             size,
             &raw mut size,
         )
     };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: Windows wrote a `TOKEN_USER` there, and its SID is in the buffer too.
-    unsafe { sid_text((*user.as_ptr().cast::<TOKEN_USER>()).User.Sid) }
+    if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
 /// Something that an entry of an access list lets somebody do.
