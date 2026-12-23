@@ -13,6 +13,7 @@ use std::path::Path;
 pub const NO_SNAPSHOTS: &str = "This disk can't hold snapshots, as it is not a file.";
 pub const NO_GROWING: &str = "This disk can't be made larger here, as it is not a file.";
 const NOT_THIS_KIND: &str = "The native backend runs no macOS or Android machines.";
+pub(crate) const NO_UBUNTU: &str = "The native backend doesn't run Ubuntu machines yet.";
 const NO_NEW_WINDOWS: &str = "Windows can't be installed on the native backend, as its setup has no driver \
     for a network card there. Make the machine on the QEMU backend, start it there once, and switch it then.";
 const NOT_FROM_DRIVE: &str = "The native backend starts a machine from its disk image only, and not from a \
@@ -51,6 +52,9 @@ pub(crate) fn check_start_disk(machine: &Machine) -> Result<()> {
 pub fn check_native(context: &Context, machine: &Machine) -> Result<()> {
     if machine.macos() || machine.android() {
         return Err(Failure::new(NOT_THIS_KIND));
+    }
+    if machine.kind == Kind::Linux {
+        return Err(Failure::new(NO_UBUNTU));
     }
     check_start_disk(machine)?;
     if find_native_vmm_binaries(&context.paths).is_none() {
@@ -149,6 +153,8 @@ mod tests {
         assert_eq!(check_native(&context, &on_drive).unwrap_err().0, NOT_FROM_DRIVE);
         let mac = Machine { opencore: "/m/opencore.qcow2".into(), ..machine.clone() };
         assert_eq!(check_native(&context, &mac).unwrap_err().0, NOT_THIS_KIND);
+        let ubuntu = Machine { kind: Kind::Linux, ..machine.clone() };
+        assert_eq!(check_native(&context, &ubuntu).unwrap_err().0, NO_UBUNTU);
         let mut fedora = context.clone();
         fedora.paths.firmware.code = scratch.write("firmware/CODE.qcow2", b"QFI\xfb");
         assert!(check_native(&fedora, &machine).unwrap_err().0.contains("raw .fd"));

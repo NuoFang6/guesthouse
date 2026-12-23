@@ -38,8 +38,13 @@ fn it_is_offered_only_where_the_machine_has_another_backend() {
     assert!(offer(&context, &native).is_some());
     with_native_backend(&scratch, &context);
     assert_eq!(offer(&context, &machine), Some(Offer { standing: Standing::Ready, kept: None }));
-    let mac = Machine { opencore: "/m/opencore.qcow2".into(), ..machine };
+    let mac = Machine { opencore: "/m/opencore.qcow2".into(), ..machine.clone() };
     assert_eq!(offer(&context, &mac), None);
+    let ubuntu = Machine { kind: Kind::Linux, ..machine };
+    assert_eq!(refusal(&context, &ubuntu), crate::native_limits::NO_UBUNTU);
+    let host = RecordingHost::default();
+    let mut task = Task::new(&context, &host, SWITCH_TASK, ubuntu);
+    assert_eq!(switch(&mut task, VmmBackend::Native).unwrap_err().0, crate::native_limits::NO_UBUNTU);
 }
 
 #[test]
