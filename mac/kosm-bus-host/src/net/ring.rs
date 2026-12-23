@@ -584,6 +584,20 @@ impl NetRxRings {
         alloc_arena_slot(qs.arena_head, arena_tail, qs.arena_size, aligned).is_some()
     }
 
+    /// Whether some RX queue has room for a frame of this length. If none has, the guest rings after it
+    /// took something out.
+    pub(crate) fn can_push_rx_or_asks(&self, frame_len: usize) -> bool {
+        let any = || (0..self.rx.len()).any(|q| self.can_push_rx(q, frame_len));
+        if any() {
+            return true;
+        }
+        for q in 0..self.rx.len() {
+            dekker_mark_sleeping(&self.rx_hdr(q).prod_sleeping);
+        }
+        // It may have done so just before it was asked.
+        any()
+    }
+
     /// Enqueues one Ethernet frame into RX queue `q` with `KOSM_NET_DESC_F_DATA_VALID` set.
     ///
     /// Returns `Ok(())` on success or `Err(())` if the RX ring or arena is currently full

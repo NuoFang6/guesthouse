@@ -2,6 +2,124 @@
 //! What the NAT does while its guest does nothing.
 
 use super::*;
+use crate::net::ring::NetRingSet;
+use guesthouse_kosm_bus_proto::KOSM_NET_RING_ENTRIES;
+
+/// A guest that takes no frames, as a paused machine, while downloads go on. The NAT has more for it than
+/// the ring holds, and must neither turn in circles until there is room nor miss it when there is.
+#[test]
+fn a_guest_that_stands_still_costs_nothing_and_loses_nothing() {
+    // Of each one, 1 MiB may be on the way, which in frames of this size is most of the ring.
+    const CONNECTIONS: usize = 4;
+    const SIZE: usize = 6 * 1024 * 1024;
+    let dir = TempDir::new("quiet");
+    let cfg = NetConfig {
+        num_queues: 1,
+        mtu: 1500,
+        host_fwds: vec![NetHostFwd { host_port: 0, guest_port: 5201, udp: false }],
+        ..NetConfig::default()
+    };
+    let svc = NetService::start(dir.path(), &cfg, Arc::new(HostCallbacks::default())).unwrap();
+    let mut shm = GuestShm::map(svc.shm_fd());
+    let port = svc.bound_hostfwd_ports()[0].0;
+    let send = move || {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let data: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
+        stream.write_all(&data).unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
+    };
+    let senders: Vec<_> = (0..CONNECTIONS).map(|_| thread::spawn(send)).collect();
+
+    let mut dev =
+        GuestSmolDevice { mtu: cfg.mtu as usize, rx_queue: VecDeque::new(), tx_queue: VecDeque::new() };
+    let mac = EthernetAddress(cfg.mac);
+    let config = IfaceConfig::new(HardwareAddress::Ethernet(mac));
+    let mut iface = Interface::new(config, &mut dev, SmolInstant::from_micros(0));
+    iface.update_ip_addrs(|addrs| addrs.push(IpCidr::new(IpAddress::Ipv4(GUEST_IPV4), 24)).unwrap());
+    dev.rx_queue.push_back(build_arp_reply(GW_MAC, GW_IPV4, mac, GUEST_IPV4).to_vec());
+    let mut sockets = SocketSet::new(Vec::new());
+    let mut downloads = Vec::new();
+    for _ in 0..CONNECTIONS {
+        let mut socket = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; 4 * 1024 * 1024]),
+            tcp::SocketBuffer::new(vec![0u8; 65_536]),
+        );
+        socket.set_ack_delay(None);
+        socket.listen(5201).unwrap();
+        downloads.push((sockets.add(socket), 0usize));
+    }
+
+    let started = Instant::now();
+    let mut stood_still = 0;
+    while downloads.iter().any(|(handle, _)| sockets.get::<tcp::Socket>(*handle).state() != TcpState::Closed)
+    {
+        let got: usize = downloads.iter().map(|(_, got)| got).sum();
+        assert!(started.elapsed() < Duration::from_secs(60), "{got} bytes came");
+        if stood_still < 3 && got > (stood_still + 1) * 4 * 1024 * 1024 {
+            stood_still += 1;
+            // Until everything on the way has come.
+            thread::sleep(Duration::from_millis(500));
+            let ring = shm.ring_hdr(shm.hdr().rx_ring_off[0].load(Ordering::Relaxed));
+            let waiting = ring.head.load(Ordering::Acquire) - ring.tail.load(Ordering::Acquire);
+            assert_eq!(waiting, u64::from(KOSM_NET_RING_ENTRIES), "the ring is full");
+            let before = svc.smol_poll_count();
+            thread::sleep(Duration::from_millis(300));
+            let turns = svc.smol_poll_count() - before;
+            assert!(turns < 20, "the NAT went round {turns} times for a guest that stands still");
+        }
+        while let Some((_, frame, _)) = shm.try_recv_rx(&svc) {
+            dev.rx_queue.push_back(frame);
+        }
+        let now = SmolInstant::from_micros(started.elapsed().as_micros() as i64);
+        iface.poll(now, &mut dev, &mut sockets);
+        for (handle, got) in &mut downloads {
+            let socket = sockets.get_mut::<tcp::Socket>(*handle);
+            if socket.can_recv() {
+                socket
+                    .recv(|data| {
+                        assert!(data.iter().zip(*got..).all(|(byte, at)| usize::from(*byte) == at % 251));
+                        *got += data.len();
+                        (data.len(), ())
+                    })
+                    .unwrap();
+            } else if socket.state() == TcpState::CloseWait {
+                socket.close();
+            }
+        }
+        while let Some(frame) = dev.tx_queue.front() {
+            if !shm.send_tx(&svc, 0, frame, 0, 0) {
+                break;
+            }
+            dev.tx_queue.pop_front();
+        }
+        thread::yield_now();
+    }
+    assert!(downloads.iter().all(|(_, got)| *got == SIZE), "{downloads:?}");
+    assert_eq!(stood_still, 3);
+    senders.into_iter().for_each(|sender| sender.join().unwrap());
+}
+
+/// The guest only rings when it was asked to, and nothing else may come from it for a long time.
+#[test]
+fn a_guest_with_a_full_ring_is_asked_to_ring() {
+    const LEN: usize = 1514;
+    let dir = TempDir::new("full_ring");
+    let cfg = NetConfig { num_queues: 1, ..NetConfig::default() };
+    let shm = crate::net::init_net_shm(dir.path(), &cfg).unwrap();
+    let callbacks = Arc::new(HostCallbacks::default());
+    let (_, mut rings) = NetRingSet::new(Arc::clone(&shm.shm), callbacks, 1, shm.arena_size).into_parts();
+    let ring = shm.shm.ring_hdr_at(shm.shm.net_header().rx_ring_off[0].load(Ordering::Relaxed) as usize);
+    for _ in 0..KOSM_NET_RING_ENTRIES {
+        assert!(rings.can_push_rx_or_asks(LEN));
+        rings.push_rx(0, &[0; LEN]).unwrap();
+    }
+    assert_eq!(ring.prod_sleeping.load(Ordering::Acquire), 0, "not while there was room");
+    assert!(!rings.can_push_rx_or_asks(LEN));
+    assert_ne!(ring.prod_sleeping.load(Ordering::Acquire), 0);
+    ring.tail.fetch_add(1, Ordering::AcqRel);
+    assert!(rings.can_push_rx_or_asks(LEN));
+}
 
 /// `127.0.0.1` answers pings on every PC, and a ping of it never leaves this one.
 #[cfg(windows)]

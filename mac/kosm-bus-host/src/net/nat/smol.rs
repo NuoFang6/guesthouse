@@ -83,6 +83,12 @@ impl EgressSink {
         false
     }
 
+    /// [`Self::has_space_for`] before a wait: without space, the guest rings once it has made some.
+    pub(super) fn has_space_or_asks_for_it(&self, frame_len: usize) -> bool {
+        // The frames in `deferred` have asked for it already.
+        self.deferred.is_empty() && self.rings.can_push_rx_or_asks(frame_len)
+    }
+
     pub(super) fn send_frame(&mut self, frame: &[u8]) {
         if !self.deferred.is_empty() {
             self.drain_deferred();
