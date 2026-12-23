@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
+//! A Linux guest leaves something in the TPM through its own driver, and finds it again after a restart, in
+//! another VM, and after the VMM was killed.
+
+use std::process::{Command, Stdio};
+
+use super::*;
+use crate::devices::{BuiltinTpm2Backend, TpmBackend};
+
+const LEFT: &[u8; 16] = b"kept by the TPM!";
+const STORED: &str = "guest: stored\n";
+const REFUSED: &str = "guest: the TPM refused\n";
+/// Set for the process that is there to be killed, to the folder with its files.
+const TO_BE_KILLED: &str = "GUESTHOUSE_TEST_TPM_KILL";
+
+/// A command with an empty password for the first of its `handles`.
+fn command(code: u32, handles: &[u32], params: &[u8]) -> Vec<u8> {
+    let mut body: Vec<u8> = handles.iter().flat_map(|handle| handle.to_be_bytes()).collect();
+    body.extend_from_slice(&[0, 0, 0, 9, 0x40, 0, 0, 9, 0, 0, 0, 0, 0]);
+    body.extend_from_slice(params);
+    let mut command = vec![0x80, 0x02];
+    command.extend_from_slice(&(10 + body.len() as u32).to_be_bytes());
+    command.extend_from_slice(&code.to_be_bytes());
+    command.extend_from_slice(&body);
+    command
+}
+
+/// A guest that reads the NV index. If that is there, it writes what is in it and turns the machine off.
+/// Otherwise it makes the index, leaves [`LEFT`] in it, and restarts, or waits for what comes.
+fn keeper(then_restart: bool) -> Vec<u8> {
+    const OWNER: u32 = 0x4000_0001;
+    const INDEX: u32 = 0x0150_0001;
+    const WRITE: u32 = 1;
+    const OPEN: u32 = 2;
+    const PAUSE: u32 = 34;
+    const MOUNT: u32 = 165;
+    const REBOOT: u32 = 169;
+    const READ_WRITE: u64 = 2;
+    // 0 to 2 are the console.
+    const TPM: u64 = 3;
+    const MAGIC: [u64; 2] = [0xfee1_dead, 672_274_793];
+
+    /// Sends the command, has the answer on the stack, and jumps if it isn't a success. Returns where the
+    /// jump's distance goes.
+    fn ask(program: &mut Program, command: &[u8]) -> usize {
+        let at = Program::BASE + Program::TEXTS + program.texts.len() as u64;
+        program.texts.extend_from_slice(command);
+        program.call(WRITE, &[TPM, at, command.len() as u64]);
+        program.code.extend_from_slice(&[
+            0xbf, 3, 0, 0, 0, // mov edi, the TPM
+            0x48, 0x89, 0xe6, // mov rsi, rsp
+            0xba, 0, 0x10, 0, 0, // mov edx, 4096
+            0x31, 0xc0, 0x0f, 0x05, // read
+            0x83, 0x7c, 0x24, 6, 0, // cmp dword [rsp + 6], 0, which is the answer's code
+            0x0f, 0x85, 0, 0, 0, 0, // jne
+        ]);
+        program.code.len()
+    }
+    fn land(program: &mut Program, jump: usize) {
+        let distance = (program.code.len() - jump) as u32;
+        program.code[jump - 4..jump].copy_from_slice(&distance.to_le_bytes());
+    }
+
+    let size = LEFT.len() as u8;
+    let mut define = vec![0, 0, 0, 14];
+    define.extend_from_slice(&INDEX.to_be_bytes());
+    define.extend_from_slice(&[0, 0x0b, 0, 2, 0, 2, 0, 0, 0, size]); // SHA-256, the owner reads and writes.
+    let write = [&[0, size][..], LEFT, &[0, 0]].concat();
+
+    let mut program = Program::default();
+    let (devices, folder, tpm) = (program.text("devtmpfs"), program.text("/dev"), program.text("/dev/tpm0"));
+    let (greeting, stored, refused) = (program.text(GREETING), program.text(STORED), program.text(REFUSED));
+    program.code.extend_from_slice(&[0x48, 0x81, 0xec, 0, 0x10, 0, 0]); // sub rsp, 4096
+    program.call(MOUNT, &[devices, folder, devices, 0, 0]);
+    program.call(OPEN, &[tpm, READ_WRITE]);
+    let not_there = ask(&mut program, &command(0x14e, &[OWNER, INDEX], &[0, size, 0, 0]));
+    program.code.extend_from_slice(&[
+        0xbf, 1, 0, 0, 0, // mov edi, the console
+        0x48, 0x8d, 0x74, 0x24, 16, // lea rsi, [rsp + 16], where the data begins
+        0xba, size, 0, 0, 0, // mov edx
+        0xb8, 1, 0, 0, 0, 0x0f, 0x05, // write
+    ]);
+    program.call(WRITE, &[1, greeting, GREETING.len() as u64]);
+    program.call(REBOOT, &[MAGIC[0], MAGIC[1], POWER_OFF]);
+    land(&mut program, not_there);
+    let failed = [
+        ask(&mut program, &command(0x12a, &[OWNER], &define)),
+        ask(&mut program, &command(0x137, &[OWNER, INDEX], &write)),
+    ];
+    program.call(WRITE, &[1, stored, STORED.len() as u64]);
+    if then_restart {
+        program.call(REBOOT, &[MAGIC[0], MAGIC[1], RESTART]);
+    }
+    program.call(PAUSE, &[]);
+    for jump in failed {
+        land(&mut program, jump);
+    }
+    program.call(WRITE, &[1, refused, REFUSED.len() as u64]);
+    program.call(REBOOT, &[MAGIC[0], MAGIC[1], POWER_OFF]);
+    program.elf()
+}
+
+/// Runs the guest to its end, and returns that with what it wrote.
+fn run_in(folder: &Path, kernel: PathBuf, then_restart: bool) -> (ExitReason, String) {
+    let console = folder.join("console.log");
+    std::fs::write(folder.join("initrd"), initrd(keeper(then_restart))).unwrap();
+    let cfg = MachineConfig {
+        cpus: 1,
+        memory_mb: 256,
+        kernel: Some(kernel),
+        initrd: Some(folder.join("initrd")),
+        append: Some("console=ttyS0 earlyprintk=serial,ttyS0 panic=-1".into()),
+        console_log: Some(console.clone()),
+        tpm_builtin: true,
+        tpm_state: Some(folder.join("tpm.state")),
+        ..MachineConfig::default()
+    };
+    let machine = WindowsMachine::new(&cfg).unwrap();
+    end_after(&machine, Duration::from_secs(60));
+    let end = machine.run();
+    drop(machine);
+    (end, String::from_utf8_lossy(&std::fs::read(&console).unwrap()).into_owned())
+}
+
+/// How often the TPM was started, this time included, and whether the last to use it took its leave.
+fn starts(folder: &Path) -> (u32, bool) {
+    let tpm = BuiltinTpm2Backend::open(&folder.join("tpm.state")).unwrap();
+    tpm.execute(&[0x80, 1, 0, 0, 0, 12, 0, 0, 1, 0x44, 0, 0]);
+    let clock = tpm.execute(&[0x80, 1, 0, 0, 0, 10, 0, 0, 1, 0x81]);
+    (u32::from_be_bytes(clock[26..30].try_into().unwrap()), clock[34] == 1)
+}
+
+fn found(log: &str) -> usize {
+    log.matches(std::str::from_utf8(LEFT).unwrap()).count()
+}
+
+#[test]
+fn linux_finds_what_it_left_in_the_tpm_after_a_restart_and_in_another_vm() {
+    let (Ok(()), Some(kernel)) = (WhpPartition::available(), kernel()) else {
+        eprintln!("skipped: no hypervisor, or no kernel to boot");
+        return;
+    };
+    let _turn = one_at_a_time();
+    let folder = tempfile::tempdir().unwrap();
+    BuiltinTpm2Backend::make_state(&folder.path().join("tpm.state")).unwrap();
+    let (end, log) = run_in(folder.path(), kernel.clone(), true);
+    assert_eq!(end, ExitReason::PowerOff, "{log}");
+    assert_eq!((log.matches(STORED.trim_end()).count(), found(&log)), (1, 1), "{log}");
+    let (end, log) = run_in(folder.path(), kernel, true);
+    assert_eq!(end, ExitReason::PowerOff, "{log}");
+    assert_eq!((log.matches(STORED.trim_end()).count(), found(&log)), (0, 1), "{log}");
+    // Linux itself told the TPM each time that it goes.
+    assert_eq!(starts(folder.path()), (4, true));
+}
+
+#[test]
+fn a_killed_vmm_takes_nothing_from_the_tpm_that_the_guest_was_told_is_there() {
+    let (Ok(()), Some(kernel)) = (WhpPartition::available(), kernel()) else {
+        eprintln!("skipped: no hypervisor, or no kernel to boot");
+        return;
+    };
+    if let Some(folder) = std::env::var_os(TO_BE_KILLED) {
+        run_in(Path::new(&folder), kernel, false);
+        return;
+    }
+    let _turn = one_at_a_time();
+    let folder = tempfile::tempdir().unwrap();
+    let state = folder.path().join("tpm.state");
+    BuiltinTpm2Backend::make_state(&state).unwrap();
+    let name = std::thread::current().name().unwrap().to_owned();
+    let mut vmm = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &name])
+        .env(TO_BE_KILLED, folder.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let late = Instant::now() + Duration::from_secs(60);
+    let log = || {
+        String::from_utf8_lossy(&std::fs::read(folder.path().join("console.log")).unwrap_or_default())
+            .into_owned()
+    };
+    while !log().contains(STORED.trim_end()) && vmm.try_wait().unwrap().is_none() && Instant::now() < late {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // It has the file, and no other VM gets it.
+    let taken = BuiltinTpm2Backend::open(&state).err().map(|error| error.kind());
+    vmm.kill().unwrap();
+    vmm.wait().unwrap();
+    let before = log();
+    assert!(before.contains(STORED.trim_end()), "{before}");
+    assert_eq!(taken, Some(std::io::ErrorKind::ResourceBusy));
+
+    let (end, log) = run_in(folder.path(), kernel, false);
+    assert_eq!(end, ExitReason::PowerOff, "{log}");
+    assert_eq!((log.matches(STORED.trim_end()).count(), found(&log)), (0, 1), "{log}");
+}
