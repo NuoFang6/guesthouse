@@ -386,6 +386,19 @@ fn pause_midway(machine: &WindowsMachine, stream: &TcpStream, data: &[u8]) {
 /// The gateway's address stands for this PC, whose own services are none of the guest's business.
 #[test]
 fn a_guest_does_not_reach_the_host_s_loopback_unless_that_is_allowed() {
+    only_forwards_work(forward_and(false));
+}
+
+/// What `--net-host-loopback` allows is closed again.
+#[test]
+fn a_guest_that_is_restricted_reaches_nothing_and_answers_forwards() {
+    only_forwards_work(|cfg| {
+        forward_and(true)(cfg);
+        cfg.net_restrict = true;
+    });
+}
+
+fn only_forwards_work(change: impl FnOnce(&mut MachineConfig)) {
     let data = disk_contents();
     let (server, port) = listener((Ipv4Addr::LOCALHOST, 0).into());
     server.set_nonblocking(true).unwrap();
@@ -402,7 +415,7 @@ fn a_guest_does_not_reach_the_host_s_loopback_unless_that_is_allowed() {
     guest.listen();
     guest.answer(PART);
     guest.hang_up();
-    run_with(forward_and(false), &[guest.end(POWER_OFF)], |machine, console| {
+    run_with(change, &[guest.end(POWER_OFF)], |machine, console| {
         hear(machine, console, LISTENS, 1);
         there_and_back(&connect(forwarded_port(machine)), &data[..PART]);
         assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock, "the guest came through");

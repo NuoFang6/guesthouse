@@ -318,7 +318,8 @@ pub struct MachineConfig {
     pub fs_cache_ms: u32,
     pub net_queues: u16,
     pub net_host_loopback: bool,
-    /// The guest reaches its host and nothing further. A Windows host only, as elsewhere the net helper is told.
+    /// The guest reaches nothing by itself, not even its host, and only answers what the forwards bring it. A
+    /// Windows host only, as elsewhere the net helper is told.
     pub net_restrict: bool,
     pub net_guestfwds: Vec<NetGuestFwd>,
     pub audio_rate: u32,

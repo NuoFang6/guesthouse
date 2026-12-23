@@ -22,6 +22,11 @@ pub(super) fn add(
     irq_of: impl Fn(PciBdf) -> Arc<dyn IrqChip>,
 ) -> Result<Option<Arc<HelperNetCard>>, String> {
     let Some(bdf) = slots.net_bdf else { return Ok(None) };
+    if cfg.net_restrict && cfg.net_host_loopback {
+        eprintln!(
+            "guesthouse-vmm: --net-host-loopback 1 does nothing here, as --net-restrict 1 closes that way too"
+        );
+    }
     let setup = NetHelperSetup {
         mac: cfg.mac,
         mtu: cfg.mtu.into(),

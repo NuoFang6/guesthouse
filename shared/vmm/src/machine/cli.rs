@@ -629,7 +629,7 @@ Options:
   --fs-cache-ms <ms>              Kosm-FS metadata cache timeout in ms (default: 5000)
   --net-queues <N>                Kosm-Net queue pairs (1..=4, default: 2)
   --net-host-loopback <0|1>       Allow guest access to host loopback (default: 0)
-  --net-restrict <0|1>            Keep the guest from everything but this PC (Windows, default: 0)
+  --net-restrict <0|1>            Let the guest reach nothing and only answer forwards (Windows, default: 0)
   --net-guestfwd <ip:port:sock>   Forward guest TCP IP:port to host Unix socket (repeatable)
   --audio-rate <hz>               Kosm-Audio sample rate in Hz (default: 48000)
   --audio-channels <N>            Kosm-Audio channel count (1 or 2, default: 2)
