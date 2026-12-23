@@ -18,7 +18,7 @@ pub mod display;
 #[cfg(windows)]
 pub mod draw;
 #[cfg(windows)]
-mod frame_memory;
+pub mod frame_memory;
 #[cfg(windows)]
 pub mod guest_slots;
 #[cfg(windows)]

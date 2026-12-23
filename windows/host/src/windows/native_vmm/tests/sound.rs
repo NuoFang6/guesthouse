@@ -4,6 +4,14 @@ use super::*;
 
 /// Whoever serves the pipe then, it isn't the helper.
 #[test]
+fn nothing_plays_a_machines_sound_with_the_rights_of_a_service() {
+    let helper = Some(PathBuf::from(SOUND_HELPER));
+    assert_eq!(that_may_play(helper.clone(), true), (helper.clone(), None));
+    assert!(matches!(that_may_play(helper, false), (None, Some(Event::Problem(_)))));
+    assert_eq!(that_may_play(None, false), (None, None));
+}
+
+#[test]
 fn a_sound_helper_that_has_ended_is_not_there_though_its_pipe_is() {
     let watched = Watched::default();
     let listed = watched.running.begin("guesthouse-test").unwrap();

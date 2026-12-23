@@ -1,0 +1,214 @@
+//! What keeps the VMM from the rest of this PC, and what others do for it that it can't do there.
+//!
+//! Each machine's VMM is in a jail of its own, which lets it at the machine's files and at nothing else of the
+//! user's. It can connect to nothing in there, so the guest's network is another program in another jail.
+//! Direct3D doesn't start in there, so the VMM puts the guest's picture in memory that it shares with the viewers.
+//! Neither can it open what it's given by name, so it inherits all of this.
+
+use super::Vmm;
+#[cfg(test)]
+use super::start_in;
+use crate::identity::MachineId;
+use crate::native_vmm::{GuestNetwork, PIPES_INSIDE, Pipes, Use};
+use guesthouse_frames_core::memory;
+use guesthouse_hcs::handles::{Rights, copy, shared_memory};
+#[cfg(test)]
+use guesthouse_hcs::process::Process;
+use guesthouse_jail::windows::{Handles, Jail, Jailed};
+use kosm_bus_host::NetHostFwd;
+use kosm_bus_host::net::{NetHelperProgram, NetHelperSetup, StartedNetHelper, start_net_helper};
+use std::ffi::OsStr;
+use std::io::{self, PipeReader};
+use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// The most that the VMM may take for itself. The guest's memory and its pictures aren't part of that.
+const MEMORY: usize = 1 << 30;
+/// The first word of the VMM's command line where it's to be a guest's network and nothing else.
+pub(super) const NET_HELPER: &str = "net-helper";
+/// The longest frame that the guest's card takes, as the VMM has it by itself.
+pub(super) const MTU: u32 = 1500;
+
+pub(super) enum Keeper {
+    /// The machine's own.
+    Jail { jail: Jail, machine: u128 },
+    /// Nothing does, for what stands in for the VMM in a test.
+    #[cfg(test)]
+    Nothing,
+}
+
+impl Keeper {
+    pub(super) fn of(machine: MachineId) -> Self {
+        Keeper::Jail { jail: Jail::for_machine(machine.0, MEMORY), machine: machine.0 }
+    }
+
+    /// Whether what it starts gets at no more than it's let at. It's all that says so.
+    pub(super) fn is_a_jail(&self) -> bool {
+        match self {
+            Keeper::Jail { .. } => true,
+            #[cfg(test)]
+            Keeper::Nothing => false,
+        }
+    }
+
+    /// Lets the VMM at `files` each time it starts, and from now on no more at those `set_aside`, which it may
+    /// have been let at before.
+    pub(super) fn with(self, files: &[(PathBuf, Use)], set_aside: &[PathBuf]) -> Result<Self, String> {
+        match self {
+            Keeper::Jail { mut jail, machine } => {
+                for file in set_aside {
+                    jail.take_back(file).map_err(|error| error.to_string())?;
+                }
+                for (file, how) in files {
+                    jail = match how {
+                        Use::Reads => jail.reads(file),
+                        Use::Changes => jail.changes(file),
+                    };
+                }
+                Ok(Keeper::Jail { jail, machine })
+            }
+            #[cfg(test)]
+            Keeper::Nothing => Ok(self),
+        }
+    }
+
+    /// A start's pipes, by the names that the VMM knows them by, and by those that everybody else does.
+    pub(super) fn pipes(&self, name: &str, tag: &str) -> Result<(Pipes, Pipes), String> {
+        match self {
+            Keeper::Jail { jail, .. } => {
+                let place = jail.pipe("").map_err(|error| error.to_string())?;
+                Ok((Pipes::in_a_container(PIPES_INSIDE, name, tag), Pipes::in_a_container(&place, name, tag)))
+            }
+            #[cfg(test)]
+            Keeper::Nothing => {
+                let pipes = Pipes::new(crate::native_vmm::PIPES, name, tag);
+                Ok((pipes.clone(), pipes))
+            }
+        }
+    }
+
+    /// The container that the VMM is in, for a pipe that it is to be let at.
+    pub(super) fn container(&self) -> Result<Option<String>, String> {
+        match self {
+            Keeper::Jail { jail, .. } => jail.sid().map(Some).map_err(|error| error.to_string()),
+            #[cfg(test)]
+            Keeper::Nothing => Ok(None),
+        }
+    }
+
+    /// Starts what the VMM needs beside it. `program` is the VMM's.
+    pub(super) fn beside(&self, program: &Path, network: Option<&GuestNetwork>) -> Result<Beside, String> {
+        match self {
+            Keeper::Jail { machine, .. } => Beside::start(program, network, *machine),
+            #[cfg(test)]
+            Keeper::Nothing => Ok(Beside::default()),
+        }
+    }
+
+    /// Starts the VMM. What it says as its errors can be read.
+    pub(super) fn start(
+        &self,
+        vmm: &Vmm,
+        program: &Path,
+        line: &[&OsStr],
+        given: Vec<OwnedHandle>,
+    ) -> Result<(Child, PipeReader), String> {
+        match self {
+            Keeper::Jail { jail, .. } => {
+                let (errors, write) = io::pipe().map_err(|error| error.to_string())?;
+                let failed = |error| format!("{} didn't start: {error}", program.display());
+                let handles = Handles { stderr: Some(write.into()), ..Handles::default() };
+                let started = Arc::new(jail.spawn_with(program, line, handles, given).map_err(failed)?);
+                // Windows' own word for it, before anybody relies on it.
+                let is_in = started.container().map_err(failed)?;
+                if is_in.is_none() || is_in != self.container()? {
+                    let _ = started.kill();
+                    return Err(format!("{} isn't in its container, so it was ended.", program.display()));
+                }
+                *vmm.jailed() = Some(Arc::clone(&started));
+                Ok((Child::Jailed(started), errors))
+            }
+            #[cfg(test)]
+            Keeper::Nothing => {
+                let (started, errors) = start_in(vmm, program, line)?;
+                Ok((Child::Free(started), errors))
+            }
+        }
+    }
+}
+
+/// The VMM's process.
+pub(super) enum Child {
+    Jailed(Arc<Jailed>),
+    #[cfg(test)]
+    Free(Process),
+}
+
+impl Child {
+    pub(super) fn id(&self) -> u32 {
+        match self {
+            Child::Jailed(child) => child.id(),
+            #[cfg(test)]
+            Child::Free(child) => child.id(),
+        }
+    }
+
+    /// Its exit code, once it has ended.
+    pub(super) fn try_wait(&self) -> io::Result<Option<u32>> {
+        match self {
+            Child::Jailed(child) => child.try_wait(),
+            #[cfg(test)]
+            Child::Free(child) => child.try_wait(),
+        }
+    }
+}
+
+/// What is there for one process of the VMM, and goes with this. Of the network that is all of its program, as
+/// one that was taken over needn't end by itself.
+#[derive(Default)]
+pub(super) struct Beside {
+    network: Option<Jailed>,
+    /// Where the VMM puts the guest's pictures, for each viewer to read.
+    pub(super) memory: Option<Arc<OwnedHandle>>,
+    /// What the VMM inherits, and what its command line says of that.
+    pub(super) handles: Vec<OwnedHandle>,
+    pub(super) words: Vec<String>,
+}
+
+impl Beside {
+    fn start(program: &Path, network: Option<&GuestNetwork>, machine: u128) -> Result<Self, String> {
+        let mut beside = Self::default();
+        if let Some(network) = network {
+            let started = start_network(program, network, machine)
+                .map_err(|error| format!("The guest's network didn't start: {error}"))?;
+            beside.network = Some(started.helper);
+            let (handles, option) = started.for_vmm.into_parts();
+            beside.handles.extend(handles);
+            beside.words.extend(["--net-helper-handles".to_owned(), option]);
+        }
+        let shared = |error| format!("The memory for the guest's picture wasn't made: {error}");
+        let memory = shared_memory(memory::SIZE).map_err(shared)?;
+        let its_own = copy(memory.as_handle(), Rights::ReadAndWrite).map_err(shared)?;
+        beside.words.extend(["--frame-memory".to_owned(), (its_own.as_raw_handle() as usize).to_string()]);
+        beside.handles.push(its_own);
+        beside.memory = Some(Arc::new(memory));
+        Ok(beside)
+    }
+}
+
+/// The guest gets to other computers and not to this PC, whose own services it could reach otherwise.
+fn start_network(program: &Path, network: &GuestNetwork, machine: u128) -> io::Result<StartedNetHelper> {
+    let program = NetHelperProgram { path: program.to_owned(), arguments: vec![NET_HELPER.into()] };
+    let forwards = network.forwards.iter();
+    let setup = NetHelperSetup {
+        mac: network.mac,
+        mtu: MTU,
+        host_loopback: false,
+        host_only: false,
+        host_fwds: forwards
+            .map(|&(host_port, guest_port)| NetHostFwd { host_port, guest_port, udp: false })
+            .collect(),
+    };
+    start_net_helper(&program, &setup, machine)
+}

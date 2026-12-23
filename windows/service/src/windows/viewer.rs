@@ -10,17 +10,21 @@
 //! what answered, says it's waiting, and the service keeps trying the rest and hands each socket
 //! over as it answers, until the viewer closes or [`KEEP_TRYING`] has passed.
 //!
-//! A machine on Guesthouse's own VMM has no such sockets. Its viewer is told the VMM's pipes and opens them.
-//! The VMM shows the picture to the last viewer that came, so nothing takes it from a window that is open or
+//! A machine on Guesthouse's own VMM has no such sockets. Nobody but the service may open the pipes of its VMM,
+//! which is in a container, so the service opens them for the viewer, and gives it the memory with the guest's
+//! pictures to read. The VMM shows the picture to the last viewer that came, so nothing takes it from a window that is open or
 //! opening, and a window ends what has it ([`super::shown`]).
 
 use std::collections::HashMap;
+use std::os::windows::io::AsHandle;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use guesthouse_frames_core::wire::{GUEST_PORT, SESSION_PORT};
+use guesthouse_hcs::handles::{Rights, give};
 use guesthouse_hcs::hvsock::handoff::{Handoff, OwnVmm};
 use guesthouse_hcs::hvsock::{HvStream, parse_guid};
+use guesthouse_hcs::serial::{SerialPort, Server};
 use guesthouse_hcs::system::ComputeSystem;
 use guesthouse_host_windows::windows::native_vmm::Reach;
 
@@ -29,6 +33,8 @@ use super::shown::{Begun, By, Shown};
 
 /// The viewer's program, beside the service's.
 const VIEWER: &str = "guesthouse-viewer.exe";
+/// Has it save one picture, and show and take nothing.
+const SNAPSHOT: &str = "--snapshot";
 /// How long the guest's screen may take to answer. A guest without one doesn't answer at all.
 const SCREEN_PATIENCE: Duration = Duration::from_secs(3);
 /// How long a Windows guest's helper may take; a Linux guest has none.
@@ -36,6 +42,8 @@ const HELPER_PATIENCE: Duration = Duration::from_millis(500);
 /// How long after the viewer opens the service keeps trying a socket that didn't answer: a slow
 /// first boot with a desktop, or someone signing in a while after.
 const KEEP_TRYING: Duration = Duration::from_secs(60 * 60);
+/// How long a pipe of the VMM's whose places are all taken is tried.
+const PLACE_PATIENCE: Duration = Duration::from_secs(5);
 /// The pause between tries, which is also how soon the service notices the viewer has closed.
 const BETWEEN_TRIES: Duration = Duration::from_secs(1);
 /// How long the service keeps its own copies of the sockets: the viewer makes its copies as it
@@ -81,7 +89,7 @@ pub fn capture_preview(machine: Machine, card: Option<&str>) -> Result<(), Strin
         }
         map.insert(name.to_owned(), Instant::now());
     }
-    let mut args = vec!["--snapshot"];
+    let mut args = vec![SNAPSHOT];
     push_card_arg(&mut args, card);
     open_with_args(machine, &args, alone.then_some(&begun))
 }
@@ -103,10 +111,10 @@ pub(super) fn open_with_args(machine: Machine, args: &[&str], begun: Option<&Beg
     let Machine { id, name, linux, own_vmm } = machine;
     if let Some(reach) = own_vmm {
         // Nothing more will come, so its input closes as this returns.
-        let record = own_handoff(name, reach).record();
+        let only_looks = args.contains(&SNAPSHOT);
         let viewer = session::start_viewer(&program, args, |pid| {
             begun.map_or(Ok(()), |begun| begun.started(pid))?;
-            Ok(record)
+            Ok(own_handoff(name, reach, pid, only_looks)?.record())
         });
         return viewer.map(drop);
     }
@@ -129,11 +137,32 @@ pub(super) fn open_with_args(machine: Machine, args: &[&str], begun: Option<&Beg
     Ok(())
 }
 
-/// The record for the viewer of the machine `name` that Guesthouse's own VMM runs.
-pub fn own_handoff(name: &str, reach: &Reach) -> Handoff {
-    let (frames, input) = (reach.pipes.frames.clone(), reach.pipes.input.clone());
-    let own_vmm = Some(OwnVmm::Named { process: reach.process, frames, input });
-    Handoff { vm: 0, name: name.to_owned(), screen: None, helper: None, own_vmm }
+/// The record for the viewer of the machine `name` that Guesthouse's own VMM runs, which is process `pid`. What
+/// it needs is put into that process, and one that `only_looks` gets no way to type.
+pub fn own_handoff(name: &str, reach: &Reach, pid: u32, only_looks: bool) -> Result<Handoff, String> {
+    let Reach { pipes, process, memory } = reach;
+    let own_vmm = match memory {
+        // Its VMM puts the pictures into the process that opened the pipe.
+        None => {
+            let (frames, input) = (pipes.frames.clone(), pipes.input.clone());
+            OwnVmm::Named { process: *process, frames, input }
+        }
+        Some(memory) => {
+            let end = Instant::now() + PLACE_PATIENCE;
+            let failed = |what: &str, error: String| format!("{name}'s {what}: {error}");
+            let open = |pipe: &str, what: &str| {
+                let port = SerialPort::open_by(pipe, &[Server::Process(*process)], end)
+                    .map_err(|error| failed(what, error.to_string()))?;
+                give(port.as_handle(), pid, Rights::Same).map_err(|error| failed(what, error.to_string()))
+            };
+            let frames = open(&pipes.frames, "screen")?;
+            let input = (!only_looks).then(|| open(&pipes.input, "keyboard and pointer")).transpose()?;
+            let memory = give(memory.as_handle(), pid, Rights::Read)
+                .map_err(|error| failed("pictures", error.to_string()))?;
+            OwnVmm::Open { frames, input, memory }
+        }
+    };
+    Ok(Handoff { vm: 0, name: name.to_owned(), screen: None, helper: None, own_vmm: Some(own_vmm) })
 }
 
 /// The record for the viewer of process `pid`, with the sockets given shared with it.

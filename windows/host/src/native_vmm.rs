@@ -1,15 +1,16 @@
-//! A machine on Guesthouse's own VMM, `guesthouse-vmm`, in place of Hyper-V: its command line, and what
-//! of the machine's settings the VMM has nothing for on Windows yet. A machine is refused rather than
-//! started without something its settings promise.
+//! A machine on Guesthouse's own VMM, `guesthouse-vmm`, in place of Hyper-V: its command line, the files it's
+//! let at and the network it needs, and what of the machine's settings the VMM has nothing for on Windows yet.
+//! A machine is refused rather than started without something its settings promise.
 //!
 //! `windows::native_vmm` starts it. Nothing here does, so it builds and is tested on every system.
 
 use crate::machine::Guest;
 use crate::record::{Record, files_disk};
 use crate::settings::{BootSettings, GpuChoice};
+use crate::snapshots;
 use serde_json::json;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 #[cfg(test)]
 mod tests;
@@ -22,7 +23,8 @@ const HYPER_V: &str = "off";
 /// Where a Linux guest's sshd listens on its network.
 const SSH: u16 = 22;
 
-/// What a guest starts from.
+/// What a guest starts from. All but the firmware's variables is the same for every machine, and is where
+/// Windows lets every container read it, as the VMM's own program has to be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Start {
     /// UEFI firmware, as raw images: its code, and the machine's own copy of its variables.
@@ -31,8 +33,12 @@ pub enum Start {
     Kernel { kernel: PathBuf, initrd: PathBuf, append: String },
 }
 
-/// Where pipes are, for a VMM and those who open its pipes.
+/// Where pipes are.
 pub const PIPES: &str = r"\\.\pipe\";
+/// Where a program in a container makes its own, which others open by another name.
+pub const PIPES_INSIDE: &str = r"\\.\pipe\LOCAL\";
+/// What a machine's pipes are called there, where no other machine's are.
+const INSIDE: &str = "machine";
 
 /// The pipes of a running machine, by their full names. The VMM serves them all but the sound's.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +62,12 @@ impl Pipes {
         Self { control: pipe("vmm"), frames: pipe("frames"), input: pipe("input"), sound: pipe("sound") }
     }
 
+    /// The same for a VMM in a container, whose pipes are at `place`. The sound helper is in none, so its pipe
+    /// is where it always is.
+    pub fn in_a_container(place: &str, name: &str, tag: &str) -> Self {
+        Self { sound: Self::new(PIPES, name, tag).sound, ..Self::new(place, INSIDE, tag) }
+    }
+
     /// What the VMM's command line has besides for those it serves.
     pub fn words(&self) -> [&str; 6] {
         ["--frame-sock", &self.frames, "--input-sock", &self.input, "--vmm-sock", &self.control]
@@ -66,9 +78,12 @@ impl Pipes {
         ["--sound-sock", &self.sound]
     }
 
-    /// The sound helper's command line. It gets no microphone, as nobody was asked for one.
-    pub fn sound_helper_line<'a>(&'a self, name: &'a str) -> [&'a str; 5] {
-        ["sound-helper", "--sock", &self.sound, "--name", name]
+    /// The sound helper's command line, for a VMM in `container` if it's in one. It gets no microphone, as
+    /// nobody was asked for one.
+    pub fn sound_helper_line<'a>(&'a self, name: &'a str, container: Option<&'a str>) -> Vec<&'a str> {
+        let container = container.map(|container| ["--container", container]);
+        let line = ["sound-helper", "--sock", &self.sound, "--name", name];
+        line.into_iter().chain(container.into_iter().flatten()).collect()
     }
 }
 
@@ -76,19 +91,42 @@ impl Pipes {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
     pub start: Option<Start>,
-    /// Whether it gets no more rights than a user has.
+    /// Whether it's started in a jail, where it gets at the machine's files and nothing else.
     pub has_few_rights: bool,
     /// Where the VMM keeps what the guest writes on its serial port.
     pub console_log: PathBuf,
 }
 
-/// The VMM's command line for the machine `settings` and `record` describe, all but its [`Pipes`], or
-/// everything that keeps the VMM from running it, in words for the person.
-pub fn command_line(
-    settings: &BootSettings,
-    record: &Record,
-    launch: &Launch,
-) -> Result<Vec<OsString>, String> {
+/// What the VMM does with a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Use {
+    Reads,
+    Changes,
+}
+
+/// What it takes to run a machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Needs {
+    /// The VMM's command line, all but its [`Pipes`] and what its jail has it say.
+    pub line: Vec<OsString>,
+    /// The machine's own files, all that the VMM is let at. They are made by the service, and are in the
+    /// machine's folder, as it's the service that lets a guest's program at them, which may change any file.
+    pub files: Vec<(PathBuf, Use)>,
+    pub network: Option<GuestNetwork>,
+}
+
+/// The guest's network, which another program beside the VMM is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestNetwork {
+    /// Its card's address, which the VMM is told too.
+    pub mac: [u8; 6],
+    /// The ports of this PC that lead to one of the guest's, for this PC alone.
+    pub forwards: Vec<(u16, u16)>,
+}
+
+/// What the VMM needs to run the machine `settings` and `record` describe, or everything that keeps it from
+/// that, in words for the person.
+pub fn needs(settings: &BootSettings, record: &Record, launch: &Launch) -> Result<Needs, String> {
     let missing = missing(settings, record, launch);
     let start = match &launch.start {
         Some(start) if missing.is_empty() => start,
@@ -100,16 +138,20 @@ pub fn command_line(
             ));
         }
     };
-    let mut line = Vec::new();
+    let (mut line, mut files) = (Vec::new(), Vec::new());
     let mut push = |option: &str, value: OsString| line.extend([option.into(), value]);
+    let mut lets_at = |file: &Path, how: Use| files.push((file.to_owned(), how));
     push("--guest", if record.guest == Guest::Windows { "windows" } else { "linux" }.into());
     push("--cpus", settings.processors.to_string().into());
     push("--memory-mb", settings.memory_mb.to_string().into());
     push("--hyperv", HYPER_V.into());
+    // It runs no guest if it finds that anything of its jail is missing.
+    push("--require-sandbox", "1".into());
     match start {
         Start::Firmware { code, vars } => {
             push("--code", code.into());
             push("--vars", vars.into());
+            lets_at(vars, Use::Changes);
         }
         Start::Kernel { kernel, initrd, append } => {
             push("--kernel", kernel.into());
@@ -117,25 +159,46 @@ pub fn command_line(
             push("--append", append.into());
         }
     }
-    // A disk that is made on a snapshot says itself where that is.
+    // A disk that is made on a snapshot says itself where that is. The VMM is let at the one that it's known to
+    // be made on, whatever it says, as a guest that took a VMM over can have written that.
+    for snapshot in snapshots::chain(&settings.disk)? {
+        lets_at(&snapshot, Use::Reads);
+    }
     for (disk, read_only) in disks(settings) {
+        lets_at(&disk, if read_only { Use::Reads } else { Use::Changes });
         let path = disk.to_str().ok_or_else(|| format!("{} isn't written in Unicode.", disk.display()))?;
         push("--disk-spec", json!({"path": path, "read_only": read_only}).to_string().into());
     }
-    if settings.network {
-        if let Some(address) = &record.mac {
-            push("--mac", address.replace('-', ":").into());
-        }
-        for (here, there) in forwards(settings, record) {
-            push("--hostfwd", format!("tcp:{here}:{there}").into());
-        }
+    let network = if settings.network {
+        let written = record.mac.as_deref().unwrap_or_default();
+        let mac = address(written)
+            .ok_or_else(|| format!("{written:?} isn't an address that a network card can have."))?;
+        push("--mac", written.replace('-', ":").into());
+        Some(GuestNetwork { mac, forwards: forwards(settings, record) })
     } else {
         push("--no-net", "1".into());
-    }
+        None
+    };
     // With a keyboard and a tablet on USB, which the viewer's go to.
     push("--xhci", "1".into());
     push("--console-log", (&launch.console_log).into());
-    Ok(line)
+    lets_at(&launch.console_log, Use::Changes);
+    if let Some((file, _)) = files.iter().find(|(file, _)| !is_beside(file, &settings.disk)) {
+        return Err(format!("{} isn't in the machine's folder, so the VMM isn't let at it.", file.display()));
+    }
+    Ok(Needs { line, files, network })
+}
+
+/// Whether `file` is in the folder that `disk` is in, or in one there.
+fn is_beside(file: &Path, disk: &Path) -> bool {
+    let inside = disk.parent().and_then(|folder| file.strip_prefix(folder).ok());
+    inside.is_some_and(|inside| inside.components().all(|part| matches!(part, Component::Normal(_))))
+}
+
+/// A network card's address, of six bytes with a dash between each two.
+fn address(written: &str) -> Option<[u8; 6]> {
+    let bytes = written.split('-').map(|byte| u8::from_str_radix(byte, 16));
+    bytes.collect::<Result<Vec<u8>, _>>().ok()?.try_into().ok()
 }
 
 /// What keeps the VMM from running the machine on Windows. Each goes from here once the VMM has it.
@@ -176,8 +239,8 @@ fn disks(settings: &BootSettings) -> Vec<(PathBuf, bool)> {
     [(settings.disk.clone(), false)].into_iter().chain(files.map(|files| (files, true))).collect()
 }
 
-/// The ports of this PC that lead to one of the guest's. The VMM listens on them itself, on the loopback
-/// alone. A Linux guest's SSH is one of them, as there is no Hyper-V socket to reach it on.
+/// The ports of this PC that lead to one of the guest's. They are listened on for the guest's network, on the
+/// loopback alone. A Linux guest's SSH is one of them, as there is no Hyper-V socket to reach it on.
 fn forwards(settings: &BootSettings, record: &Record) -> Vec<(u16, u16)> {
     let ssh = settings.ssh_port.filter(|_| record.guest == Guest::Linux).map(|port| (port, SSH));
     let others = settings.forwards.iter().map(|forward| (forward.host_port, forward.guest_port));

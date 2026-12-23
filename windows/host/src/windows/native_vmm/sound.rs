@@ -2,7 +2,6 @@
 
 use super::{Vmm, each_line, start_in};
 use crate::events::Sink;
-use crate::native_vmm::Pipes;
 use guesthouse_hcs::named_pipe;
 use guesthouse_hcs::process::Process;
 use std::os::windows::process::ExitStatusExt;
@@ -22,16 +21,16 @@ pub(super) struct SoundHelper(pub(super) Process);
 impl SoundHelper {
     pub(super) fn start(
         program: &Path,
-        name: &str,
-        pipes: &Pipes,
+        line: &[&str],
+        pipe: &str,
         vmm: &Vmm,
         sink: &Arc<dyn Sink>,
     ) -> Result<Self, String> {
-        let (process, errors) = start_in(vmm, program, &pipes.sound_helper_line(name))?;
+        let (process, errors) = start_in(vmm, program, line)?;
         let helper = Self(process);
         let sink = Arc::clone(sink);
         thread::spawn(move || each_line(errors, |line| sink.note(line)));
-        helper.wait_for_place(&pipes.sound).map_err(|error| format!("{} {error}", program.display()))?;
+        helper.wait_for_place(pipe).map_err(|error| format!("{} {error}", program.display()))?;
         Ok(helper)
     }
 

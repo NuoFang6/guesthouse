@@ -1,6 +1,6 @@
 //! A machine on Guesthouse's own VMM from end to end, as far as that goes without a window and without the
-//! service's rights: the service's own code starts the real VMM with a Linux guest, and the viewer's own code
-//! sees its screen and types on it. Nothing leaves this PC.
+//! service's rights: the service's own code starts the real VMM with a Linux guest in its jail, and the viewer's
+//! own code sees its screen and types on it, which takes no graphics card. Nothing leaves this PC.
 
 #[path = "../../../../host/src/windows/native_vmm/tests/guest.rs"]
 #[allow(dead_code)] // the host's tests have the rest
@@ -19,19 +19,20 @@ use guesthouse_frames_core::input::Input;
 use guesthouse_hcs::disk;
 use guesthouse_hcs::hvsock::handoff::Handoff;
 use guesthouse_hcs::native_control::NativeControl;
+use guesthouse_hcs::serial::{SerialPort, Server};
 use guesthouse_host_windows::machine::Guest;
 use guesthouse_host_windows::native_vmm::Start;
 use guesthouse_host_windows::record::Record;
+use guesthouse_host_windows::snapshots;
+use guesthouse_host_windows::windows::RealDisks;
 use guesthouse_host_windows::windows::native_vmm::{self, Parts, Reach, Running};
-use guesthouse_screen_windows::d3d::Device;
 use guesthouse_screen_windows::link::Link;
 use guesthouse_vm_control_core::VmmControl;
-use needs::{built, skipped, vmm_and_kernel};
+use needs::{built, for_every_container, skipped, vmm_and_kernel};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::process::{Command, Stdio};
 use std::time::Instant;
-use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 
 /// How long each step may take, which is far more than it does even on a busy PC.
 const LIMIT: Duration = Duration::from_secs(180);
@@ -71,21 +72,20 @@ fn wait_for<T>(what: &str, mut is_there: impl FnMut() -> Option<T>) -> T {
 struct Viewer {
     link: Link,
     view: GuestView,
-    device: Device,
-    pictures: Vec<ID3D11Texture2D>,
+    /// Where the VMM's pictures are in its memory.
+    places: Vec<u64>,
 }
 
 impl Viewer {
     /// As the service starts one, which gets the hand-over and nothing else.
     fn open(reach: &Reach) -> Self {
-        let record = own_handoff(NAME, reach).record();
+        let record = own_handoff(NAME, reach, std::process::id(), false).unwrap().record();
         let handoff = Handoff::read_record(&mut record.as_slice()).unwrap().unwrap();
         let format = Format { fourcc: u32::from_le_bytes(*b"XR24"), modifier: 0 };
         Self {
             link: Link::open_vmm(handoff.own_vmm.unwrap(), false).unwrap(),
             view: GuestView::new(vec![format], 60_000, None),
-            device: Device::on_preferred_card(None).unwrap(),
-            pictures: Vec::new(),
+            places: Vec::new(),
         }
     }
 
@@ -94,17 +94,19 @@ impl Viewer {
     fn look(&mut self) -> Result<Option<[u8; 3]>, String> {
         for packet in self.link.take() {
             if let Change::Buffers { handles, .. } = self.view.take(packet?).unwrap() {
-                self.pictures = handles.iter().map(|handle| self.device.open(*handle).unwrap()).collect();
-                self.link.close_opened(handles.into_iter());
+                self.places = handles;
             }
         }
         let mut colour = None;
         if let Some(frame) = self.view.next_frame() {
-            let (pixels, width, height) = self.device.pixels(&self.pictures[frame.slot as usize]).unwrap();
+            let picture = frame.descriptor;
+            let place = self.places[frame.slot as usize];
+            let pixels = self.link.memory().unwrap().copy(place, &picture).unwrap();
             self.view.shown(frame);
-            if (width, height) == (guest::WIDTH, guest::HEIGHT) {
-                let mut drawn =
-                    pixels[..(width * guest::DRAWN * 4) as usize].chunks(4).map(|pixel| &pixel[..3]);
+            if (picture.width, picture.height) == (guest::WIDTH, guest::HEIGHT) {
+                let rows = pixels.chunks(picture.stride as usize).take(guest::DRAWN as usize);
+                let drawn = rows.flat_map(|row| row[..picture.width as usize * 4].chunks(4));
+                let mut drawn = drawn.map(|pixel| &pixel[..3]);
                 let first = drawn.next().unwrap();
                 colour = drawn.all(|pixel| pixel == first).then(|| first.try_into().unwrap());
             }
@@ -164,7 +166,8 @@ fn has_a_preview(reach: &Reach, folder: &Path) {
     let mut command = Command::new(program);
     let mut viewer =
         command.arg("--snapshot").env("LOCALAPPDATA", folder).stdin(Stdio::piped()).spawn().unwrap();
-    viewer.stdin.take().unwrap().write_all(&own_handoff(NAME, reach).record()).unwrap();
+    let given = own_handoff(NAME, reach, viewer.id(), true).unwrap();
+    viewer.stdin.take().unwrap().write_all(&given.record()).unwrap();
     let started = Instant::now();
     let ended = loop {
         match viewer.try_wait().unwrap() {
@@ -179,6 +182,39 @@ fn has_a_preview(reach: &Reach, folder: &Path) {
     assert!(ended.is_some_and(|status| status.success()), "{ended:?}: {said:?}");
     let picture = fs::read(folder.join(format!(r"Guesthouse\previews\{NAME}.jpg"))).unwrap();
     assert!(picture.starts_with(&[0xff, 0xd8]), "{picture:?}");
+}
+
+/// What the VMM says of its own sandbox.
+fn sandbox(reach: &Reach) -> String {
+    let port = SerialPort::open(&reach.pipes.control, &[Server::Process(reach.process)]).unwrap();
+    let (end, mut answer) = (Instant::now() + LIMIT, Vec::new());
+    port.write_all_until(b"{\"op\":\"status\"}\n", end).unwrap();
+    while !answer.ends_with(b"\n") {
+        let mut piece = [0; 256];
+        let read = port.read_until(&mut piece, end).unwrap();
+        assert_ne!(read, 0, "{answer:?}");
+        answer.extend_from_slice(&piece[..read]);
+    }
+    let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+    answer["sandbox"].as_str().unwrap().to_owned()
+}
+
+/// The files of the machine in `folder` that some container is let at, and whether it may change them.
+fn let_at(folder: &Path) -> Vec<(String, bool)> {
+    let snapshots = fs::read_dir(folder.join("snapshots")).into_iter().flatten();
+    let mut found: Vec<_> = fs::read_dir(folder)
+        .unwrap()
+        .chain(snapshots)
+        .filter_map(|file| {
+            let file = file.unwrap();
+            let list = Command::new("icacls").arg(file.path()).output().unwrap().stdout;
+            let list = String::from_utf8_lossy(&list).into_owned();
+            let line = list.lines().find(|line| line.contains("S-1-15-2-"))?;
+            Some((file.file_name().into_string().unwrap(), line.contains('W')))
+        })
+        .collect();
+    found.sort();
+    found
 }
 
 /// Two ports that nothing on this PC has now.
@@ -217,6 +253,9 @@ fn a_machine_is_seen_and_typed_at_paused_stopped_and_started_again_on_the_own_vm
     assert_eq!(setup.root, files);
     fs::write(files.join("kernel"), guest::with_a_screen(kernel)).unwrap();
     fs::write(files.join("initrd"), guest::files()).unwrap();
+    for installed in ["kernel", "initrd"] {
+        for_every_container(&files.join(installed));
+    }
 
     let service = &setup.service;
     let machine = NewMachine { card: Card::None, ..new_machine(&setup, NAME) };
@@ -243,6 +282,12 @@ fn a_machine_is_seen_and_typed_at_paused_stopped_and_started_again_on_the_own_vm
     let first = running.reach(&id).unwrap();
     let mut viewer = Viewer::open(&first);
     viewer.sees(BLUE);
+    // By then it has a guest. It's let at that one's files, and at nothing that says what it is to the service.
+    assert_eq!(sandbox(&first), "applied");
+    let folder = disk.parent().unwrap();
+    let file = |name: &str| name.replace("DISK", disk.file_stem().unwrap().to_str().unwrap());
+    let own = [(file("DISK.console.log"), true), (file("DISK.vhdx"), true)];
+    assert_eq!(let_at(folder), own);
     wait_for("the guest never listened", || {
         log(service, NAME).contains(&Event::Guest(guest::LISTENS.into())).then_some(())
     });
@@ -286,24 +331,27 @@ fn a_machine_is_seen_and_typed_at_paused_stopped_and_started_again_on_the_own_vm
         });
     };
     stop();
-    assert_eq!(running.reach(&id), None);
+    assert!(running.reach(&id).is_none());
     wait_for("the window still waits for a VMM that has gone", || viewer.look().err());
     assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, web)).is_err(), "something still has its port");
 
     // On a snapshot of its disk it has the colour it was left with.
-    let parent = disk.with_file_name("parent.vhdx");
-    fs::rename(&disk, &parent).unwrap();
-    disk::create_differencing_vhdx(&disk, &parent).unwrap();
-    let kept = fs::read(&parent).unwrap();
+    snapshots::take(&disk, "red or green", 1, &RealDisks).unwrap();
+    let [parent] = &snapshots::chain(&disk).unwrap()[..] else { panic!("one snapshot") };
+    let kept = fs::read(parent).unwrap();
     start_and_run(service, NAME);
     let second = running.reach(&id).unwrap();
     assert!(second.process != first.process && second.pipes != first.pipes);
     let mut viewer = Viewer::open(&second);
     viewer.sees(GREEN);
+    let mut with_a_snapshot = own.to_vec();
+    with_a_snapshot.push((parent.file_name().unwrap().to_str().unwrap().to_owned(), false));
+    with_a_snapshot.sort();
+    assert_eq!(let_at(folder), with_a_snapshot);
     viewer.turns(TYPE_RED, RED);
     assert_eq!(hears(ssh, LIMIT).as_ref(), Some(&answer));
     stop();
-    assert!(fs::read(&parent).unwrap() == kept, "the snapshot was written to");
+    assert!(fs::read(parent).unwrap() == kept, "the snapshot was written to");
 
     let problems = network::problems(service, NAME);
     assert_eq!(problems, [""; 0]);

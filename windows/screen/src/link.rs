@@ -119,7 +119,7 @@ impl Link {
 
     /// Where the VMM puts the pictures, if that's no texture. A ring's handles are places in there then, and no
     /// handles of this process.
-    pub(crate) fn memory(&self) -> Option<&FrameMemory> {
+    pub fn memory(&self) -> Option<&FrameMemory> {
         match &self.stream {
             Stream::Guest(_) => None,
             Stream::Vmm(pipes) => pipes.memory.as_ref(),
