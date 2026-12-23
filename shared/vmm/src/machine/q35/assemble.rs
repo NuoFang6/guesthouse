@@ -401,6 +401,10 @@ impl<'a> Q35Builder<'a> {
                 memory_mb: cfg.memory_mb,
                 product: "Guesthouse x86_64".to_string(),
                 oem_strings: cfg.smbios_oem.clone(),
+                platform: SmbiosPlatform::Pc {
+                    processor: PcProcessor::of_this_pc(),
+                    low_ram: mem.low_size() as u64,
+                },
                 ..SmbiosConfig::default()
             };
             let smbios_blobs = smbios::build_smbios3(&smbios_cfg);

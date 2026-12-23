@@ -68,7 +68,7 @@ pub use pci::{
 pub use pci::{KosmBusPciConfig, PvgFwdConfig, PvgFwdPci};
 pub use pio::{PioDevice, PioRegion, PioRouter, PioRouterBuilder, PioRouterError};
 pub use psci::{ExitReason, PsciAction, PsciCoordinator, VcpuPowerState};
-pub use smbios::{SmbiosBlobs, SmbiosConfig};
+pub use smbios::{PcProcessor, SmbiosBlobs, SmbiosConfig, SmbiosPlatform};
 pub use traits::{
     AccelStats, BlockStats, FakeIoeventEntry, FakeIoeventRegistry, IoeventAddr, IoeventDataMatch,
     IoeventRegistry, IrqChip, IrqSink, MmioDevice, MsiMessage, NoopIoeventRegistry, Stage2Mapper,
