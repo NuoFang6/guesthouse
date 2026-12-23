@@ -3,16 +3,16 @@
 #       [-Python FILE] [-Nasm FILE] [-Iasl FILE] [-Target RELEASE|DEBUG] [-Jobs 3]
 #       [-PlatformKey FILE] [-Revocations FILE] [-Flash]
 # README.md beside this says what comes out and why it is built like this. In short:
-# 1. checks that -Edk2 is a clean checkout of the commit below, with its submodules. Nothing in it is changed,
-#    and nothing is downloaded;
-# 2. builds EDK2's own tools from a copy, and with them OVMF for x64 with the options below;
+# 1. checks that -Edk2 is a clean checkout of the commit below, with its submodules, and takes out of git what that
+#    commit holds. So nothing in the checkout is changed, what git ignores there isn't used, and nothing is downloaded;
+# 2. builds EDK2's own tools from that, and with them OVMF for x64 with the options below;
 # 3. makes a variable store with the Secure Boot keys: our platform key, whose private half is never written
 #    anywhere, and Microsoft's certificates out of the same source. -Revocations is Microsoft's list of what may
-#    not start (DBXUpdate.bin for x64), which EDK2 doesn't have;
+#    not start (dbx_x64.efiauth2, the one named below), which EDK2 doesn't have;
 # 4. writes the licences, the checksums and what it was built from.
 # -Flash makes the other kind instead, which keeps its variables in a flash chip and has no Secure Boot.
-# -Out has to be empty or not there yet, so that nothing of an earlier build gets into this one. Keep its path
-# short: EDK2's own paths below it are long.
+# -Out has to be empty or not there yet, so that nothing of an earlier build gets into this one. Its path
+# has at most 75 characters: EDK2's own below it have up to 179, and nmake takes none over 259.
 # The same source, tools and options give the same OVMF_CODE.fd. -PlatformKey takes the platform-key.cer of an
 # earlier build, and then the variables are the same too.
 param([Parameter(Mandatory)][string]$Edk2, [Parameter(Mandatory)][string]$Out,
@@ -40,6 +40,18 @@ $certificates = @(
     @('db', 'mWindowsUefi2023', 'windows-2023', '076f1fea90ac29155ebf77c17682f75f1fdd1be196da302dc8461e350a9ae330'),
     @('db', 'mMicrosoftUefiCa', 'others-2011', '48e99b991f57fc52f76149599bff0a58c47154229b9f8d603ac40d3500248507'),
     @('db', 'mMicrosoftUefiCa2023', 'others-2023', 'f6124e34125bee3fe6d79a574eaa7b91c0e7bd9d929c1a321178efd611dad901'))
+
+# Microsoft's list of what may not start, from github.com/microsoft/secureboot_objects. A newer one belongs into a new
+# release, and then here.
+$revocationsFile = 'PostSignedObjects/SignedByKEK2023/dbx_x64.efiauth2'
+$revocationsCommit = '92b433ecf7154c7bf1b8f45245233bdde6cd14e5'
+$revocationsSha256 = '524c796ade42db0048b656f6cf3863832174ae7f58cad6986d1ccae1e3d3ecd1'
+
+# The submodules of EDK2 that OVMF needs.
+$submodules = 'CryptoPkg/Library/OpensslLib/openssl', 'BaseTools/Source/C/BrotliCompress/brotli',
+    'MdeModulePkg/Library/BrotliCustomDecompressLib/brotli', 'MdePkg/Library/BaseFdtLib/libfdt',
+    'MdePkg/Library/MipiSysTLib/mipisyst', 'CryptoPkg/Library/MbedTlsLib/mbedtls',
+    'SecurityPkg/DeviceSecurity/SpdmLib/libspdm'
 
 $options = [ordered]@{
     FD_SIZE_4MB           = ''      # Room for Windows' own variables and the lists of keys.
@@ -81,15 +93,34 @@ function Assert-Source {
     if ($head -ne $commit) { throw "$Edk2 is at '$head', and this builds $commit ($tag)." }
     $changed = & git -C $Edk2 status --porcelain --untracked-files=all --ignore-submodules=none
     if ($LASTEXITCODE -ne 0 -or $changed) { throw "$Edk2 is not as its commit has it:`n$($changed -join "`n")" }
-    # A line begins with '-' where one isn't there, and with '+' where it is at another commit. OVMF needs these.
-    $needed = 'CryptoPkg/Library/OpensslLib/openssl', 'BaseTools/Source/C/BrotliCompress/brotli',
-        'MdeModulePkg/Library/BrotliCustomDecompressLib/brotli', 'MdePkg/Library/BaseFdtLib/libfdt',
-        'MdePkg/Library/MipiSysTLib/mipisyst', 'CryptoPkg/Library/MbedTlsLib/mbedtls',
-        'SecurityPkg/DeviceSecurity/SpdmLib/libspdm'
-    $there = & git -C $Edk2 submodule status -- $needed
-    if ($LASTEXITCODE -ne 0 -or @($there).Count -ne $needed.Count -or $there -match '^[-+U]') {
+    # A line begins with '-' where one isn't there, and with '+' where it is at another commit.
+    $there = & git -C $Edk2 submodule status -- $submodules
+    if ($LASTEXITCODE -ne 0 -or @($there).Count -ne $submodules.Count -or $there -match '^[-+U]') {
         throw "Submodules of $Edk2 are missing or at another commit:`n$($there -join "`n")"
     }
+}
+
+# Writes what the commit holds into $source, byte by byte. Without what needs the right to make symbolic links on
+# Windows: an emulator for Linux, and all of brotli but its C code.
+function Export-Source {
+    $archive = Join-Path $work 'source.tar'
+    foreach ($module in @('.') + $submodules) {
+        $from = Join-Path $Edk2 $module
+        $to = Join-Path $source $module
+        $paths = if ($module -eq '.') { '.', ':(exclude)EmulatorPkg' } elseif ($module -like '*/brotli') { 'c', 'LICENSE' } else { '.' }
+        New-Item -ItemType Directory -Force $to | Out-Null
+        Invoke-Native "git archive of $module" { & git -C $from -c core.autocrlf=false archive --format=tar -o $archive HEAD -- $paths }
+        Invoke-Native "unpacking $module" { & "$env:SystemRoot\System32\tar.exe" -xf $archive -C $to }
+    }
+    Remove-Item -LiteralPath $archive
+}
+
+# The compiler, the linker, nmake, the assembler and Python take options from these, and vcvarsall.bat keeps what is in
+# the last four. Nobody would see that in what comes out. Only this process loses them.
+function Clear-Option {
+    $names = 'CL', '_CL_', 'LINK', '_LINK_', 'ML', 'MAKEFLAGS', 'INIT', 'NASMENV', 'INCLUDE', 'LIB', 'LIBPATH', 'EXTERNAL_INCLUDE'
+    Get-ChildItem env: | Where-Object { $_.Name -in $names -or $_.Name -like 'PYTHON*' } |
+        ForEach-Object { Remove-Item -LiteralPath "env:$($_.Name)" }
 }
 
 # Takes the compiler's environment into this process, and nothing outside it.
@@ -133,12 +164,8 @@ function Write-StackValue([string]$Folder) {
 }
 
 # The driver that speaks with the VMM about variables was never built with this compiler. It refuses three numbers
-# that are given on in fewer bits, and an #if between the arguments of a macro. The build takes a module from its
-# own folder first, so EDK2's stays as it is.
+# that are given on in fewer bits, and an #if between the arguments of a macro.
 function Repair-VariableDriver {
-    $module = 'OvmfPkg\VirtMmCommunicationDxe'
-    New-Item -ItemType Directory (Join-Path $work 'OvmfPkg') | Out-Null
-    Copy-Item -Recurse -LiteralPath (Join-Path $Edk2 $module) -Destination (Join-Path $work $module)
     $changes = @(
         @('VirtMmCommunication.c', 'VirtMmHwPioTransfer \(CommBufferVirtual, BufferSize,',
             'VirtMmHwPioTransfer (CommBufferVirtual, (UINT32)BufferSize,', 2),
@@ -146,7 +173,7 @@ function Repair-VariableDriver {
         @('QemuMmio.c', 'UEFI_VARS_REG_CMD_STS, Cmd\)', 'UEFI_VARS_REG_CMD_STS, (UINT16)Cmd)', 1))
     foreach ($change in $changes) {
         $name, $pattern, $new, $times = $change
-        $file = Join-Path $work "$module\$name"
+        $file = Join-Path $source "OvmfPkg\VirtMmCommunicationDxe\$name"
         $text = [System.IO.File]::ReadAllText($file)
         if ([regex]::Matches($text, $pattern).Count -ne $times) { throw "$file is not what this repairs: $pattern" }
         [System.IO.File]::WriteAllText($file, [regex]::Replace($text, $pattern, $new))
@@ -165,10 +192,10 @@ function Build-StoreTool {
 
 # Writes Microsoft's certificates out of EDK2's source, and gives back what the store's tool is told about them.
 function Export-Certificate([string]$Folder) {
-    $source = [System.IO.File]::ReadAllText((Join-Path $Edk2 'OvmfPkg\EnrollDefaultKeys\AuthData.c'))
+    $text = [System.IO.File]::ReadAllText((Join-Path $source 'OvmfPkg\EnrollDefaultKeys\AuthData.c'))
     foreach ($certificate in $certificates) {
         $list, $symbol, $name, $sha256 = $certificate
-        $array = [regex]::Match($source, "CONST UINT8  $symbol\[\] = \{([^}]*)\}")
+        $array = [regex]::Match($text, "CONST UINT8  $symbol\[\] = \{([^}]*)\}")
         $bytes = [regex]::Matches($array.Groups[1].Value, '0x([0-9a-fA-F]{2})') | ForEach-Object { [Convert]::ToByte($_.Groups[1].Value, 16) }
         $file = Join-Path $Folder "$name.cer"
         [System.IO.File]::WriteAllBytes($file, [byte[]]$bytes)
@@ -178,7 +205,8 @@ function Export-Certificate([string]$Folder) {
 }
 
 # A key pair that only this process ever has, and a certificate for it. Whoever has the private half could change
-# all other keys of every machine, so nobody has it. The owner of a machine can still change them in its setup.
+# all other keys of every machine, so nobody has it. The owner of a machine can still change them in its setup, if the
+# host lets them.
 function New-PlatformKey([string]$File) {
     $key = [System.Security.Cryptography.RSACng]::new(2048)
     try {
@@ -193,6 +221,7 @@ function New-PlatformKey([string]$File) {
 
 $Edk2 = (Resolve-Path -LiteralPath $Edk2).ProviderPath.TrimEnd('\')
 Assert-Source
+Clear-Option
 $Python = Find-Program $Python
 $Nasm = Find-Program $Nasm
 $Iasl = Find-Program $Iasl
@@ -200,18 +229,26 @@ $said = (& $Nasm -v) -join ' '
 if (-not $said.StartsWith($nasmVersion)) { throw "$Nasm is '$said', and this needs $nasmVersion." }
 $said = (& $Iasl -v) -join ' '
 if ($said -notmatch $iaslVersion) { throw "$Iasl is '$said', and this needs version $iaslVersion." }
+$said = (& $Python -c 'import sys; print(sys.version)') -join ' '
+if ($LASTEXITCODE -ne 0 -or -not $said) { throw "$Python doesn't run." }
+$pythonVersion = "Python $said"
 foreach ($file in $PlatformKey, $Revocations) {
     if ($file -and -not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "There is no $file" }
 }
+if ($Revocations -and (Get-Sha256 $Revocations) -ne $revocationsSha256) {
+    throw "$Revocations is not the list this knows: $revocationsFile of commit $revocationsCommit, SHA-256 $revocationsSha256."
+}
 
+$Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out).TrimEnd('\')
+if ($Out.Length -gt 75) { throw "The path $Out has $($Out.Length) characters. EDK2 can only be built with 75 at most." }
 New-Item -ItemType Directory -Force $Out | Out-Null
-$Out = (Resolve-Path -LiteralPath $Out).ProviderPath.TrimEnd('\')
 if (Get-ChildItem -Force -LiteralPath $Out | Select-Object -First 1) { throw "$Out is not empty. Give a new folder." }
 $work = Join-Path $Out 'work'
-$tools = Join-Path $work 'BaseTools'
+$source = Join-Path $work 'edk2'
+$tools = Join-Path $source 'BaseTools'
 $conf = Join-Path $work 'Conf'
 New-Item -ItemType Directory $work, $conf | Out-Null
-Copy-Item -Recurse -LiteralPath (Join-Path $Edk2 'BaseTools') -Destination $tools
+Export-Source
 foreach ($name in 'target', 'tools_def', 'build_rule') {
     Copy-Item -LiteralPath (Join-Path $tools "Conf\$name.template") (Join-Path $conf "$name.txt")
 }
@@ -228,7 +265,7 @@ if (Get-ChildItem -LiteralPath (Split-Path $Python) -Filter 'python*._pth') {
 if (-not $Flash) { $storeTool = Build-StoreTool }
 Import-Compiler
 $env:WORKSPACE = $work
-$env:PACKAGES_PATH = $Edk2
+$env:PACKAGES_PATH = $source
 $env:EDK_TOOLS_PATH = $tools
 $env:BASE_TOOLS_PATH = $tools
 $env:EDK_TOOLS_BIN = Join-Path $tools 'Bin\Win32'
@@ -242,7 +279,7 @@ $env:IASL_PREFIX = (Split-Path $Iasl) + '\'
 $env:PATH = "$($env:EDK_TOOLS_BIN);$tools\BinWrappers\WindowsLike;$($env:PATH)"
 
 # Its makefiles look for EDK2's headers three folders up from their own.
-$env:EDK2_PATH = $Edk2
+$env:EDK2_PATH = $source
 $subdirs = Join-Path $tools 'Source\C\Makefiles\NmakeSubdirs.py'
 Push-Location (Join-Path $tools 'Source\C')
 try { Invoke-Native "the build of EDK2's tools" { & $Python $subdirs --jobs $Jobs all (Join-Path $tools 'Source\C') } }
@@ -252,6 +289,9 @@ if (-not $Flash) { Repair-VariableDriver }
 $built = Join-Path $work "Build\OvmfX64\${Target}_VS2022"
 Write-StackValue $built
 $defines = foreach ($name in $options.Keys) { '-D'; if ($options[$name]) { "$name=$($options[$name])" } else { $name } }
+# Three files of OpenSSL's put their own path into the firmware, with the name of whoever builds it. Without the folder
+# the firmware is the same wherever it's built.
+$env:CL = "/d1trimfile:`"$work\\`""
 Push-Location $work
 try {
     # Its log has all that the compiler says. EDK2's own summary leaves out why something failed.
@@ -269,10 +309,10 @@ foreach ($name in 'OVMF_CODE.fd', 'OVMF_VARS.fd') {
 
 $licences = Join-Path $Out 'licences'
 New-Item -ItemType Directory $licences | Out-Null
-Copy-Item -LiteralPath (Join-Path $Edk2 'License.txt') (Join-Path $licences 'EDK2.txt')
-Copy-Item -LiteralPath (Join-Path $Edk2 'CryptoPkg\Library\OpensslLib\openssl\LICENSE.txt') (Join-Path $licences 'OpenSSL.txt')
+Copy-Item -LiteralPath (Join-Path $source 'License.txt') (Join-Path $licences 'EDK2.txt')
+Copy-Item -LiteralPath (Join-Path $source 'CryptoPkg\Library\OpensslLib\openssl\LICENSE.txt') (Join-Path $licences 'OpenSSL.txt')
 
-$about = @("OVMF for x64 from $tag, commit $commit", "$Target build with MSVC $msvc, $nasmVersion and iasl $iaslVersion",
+$about = @("OVMF for x64 from $tag, commit $commit", "$Target build with MSVC $msvc, $nasmVersion and iasl $iaslVersion", $pythonVersion,
     "Options: $(($options.Keys | ForEach-Object { if ($options[$_]) { "$_=$($options[$_])" } else { $_ } }) -join ' ')")
 if (-not $Flash) {
     $keys = Join-Path $Out 'keys'
@@ -282,7 +322,12 @@ if (-not $Flash) {
     $arguments = @('--time', $keyDay, '--pk', $mine) + @(Export-Certificate $keys)
     if ($Revocations) {
         $arguments += '--dbx', (Resolve-Path -LiteralPath $Revocations).ProviderPath
-        $about += "Revoked programs: SHA-256 $(Get-Sha256 $Revocations) of the list"
+        $about += "Revoked programs: Microsoft's $revocationsFile of commit $revocationsCommit, SHA-256 $revocationsSha256"
+        # It has the licence of EDK2, with Microsoft as its holder.
+        $text = [System.IO.File]::ReadAllText((Join-Path $source 'License.txt'))
+        $theirs = $text -replace '^Copyright[^\r\n]*', 'Copyright (C) Microsoft Corporation'
+        if ($theirs -eq $text) { throw 'EDK2 has another License.txt than this knows.' }
+        [System.IO.File]::WriteAllText((Join-Path $licences 'secureboot_objects.txt'), $theirs)
     } else {
         $about += 'Revoked programs: none. This is not for a release: known bad boot loaders start.'
         Write-Warning 'Without -Revocations the store has no list of revoked programs. Known bad boot loaders start with it.'

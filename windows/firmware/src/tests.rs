@@ -173,7 +173,7 @@ fn what_is_no_key_is_refused() {
     assert_eq!(refused(|keys| keys.platform = b"-----BEGIN CERTIFICATE-----".into()), der);
     assert_eq!(refused(|keys| keys.allowed[0].push(0)), der);
     assert!(refused(|keys| keys.allowed.clear()).starts_with("without a key exchange key"));
-    let signed = "the revocations have to be a signed update, as DBXUpdate.bin is";
+    let signed = "the revocations have to be a signed update, as dbx_x64.efiauth2 is";
     // The lists alone, without what comes before them in the file.
     assert_eq!(refused(|keys| keys.revoked = Some(revocations(0, &[1])[40..].into())), signed);
     assert_eq!(refused(|keys| keys.revoked = Some(Vec::new())), signed);

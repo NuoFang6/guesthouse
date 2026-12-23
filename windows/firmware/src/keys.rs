@@ -48,7 +48,7 @@ pub struct Keys {
     pub exchange: Vec<Vec<u8>>,
     /// What is signed by one of these may start.
     pub allowed: Vec<Vec<u8>>,
-    /// What may not start even so, as Microsoft publishes it: a `DBXUpdate.bin`.
+    /// What may not start even so, as Microsoft publishes it: its `dbx_x64.efiauth2`.
     pub revoked: Option<Vec<u8>>,
 }
 
@@ -183,7 +183,7 @@ impl Keys {
         }
         if let Some(update) = &self.revoked {
             let Signed { time, value: revoked, .. } = Signed::read(update)
-                .ok_or("the revocations have to be a signed update, as DBXUpdate.bin is")?;
+                .ok_or("the revocations have to be a signed update, as dbx_x64.efiauth2 is")?;
             if !lists(revoked)?.iter().any(|list| list.kind == SHA256 && !list.entries.is_empty()) {
                 return Err("the revocations name no program".into());
             }

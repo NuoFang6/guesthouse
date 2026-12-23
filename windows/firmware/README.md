@@ -1,6 +1,6 @@
 # The firmware of native machines on Windows
 
-`build.ps1` builds [EDK2](https://github.com/tianocore/edk2)'s OVMF for x64 from a checkout you have, at the commit it names. It changes nothing in that checkout or on the PC, and downloads nothing. It needs Python, NASM, iasl, git, cargo and Visual Studio 2022's compiler, at the versions it names. In a new folder it leaves:
+`build.ps1` builds [EDK2](https://github.com/tianocore/edk2)'s OVMF for x64 from a checkout you have, at the commit it names. It takes the source out of git, so files that are only in the folder don't get in. It changes nothing in that checkout or on the PC, and downloads nothing. It needs Python, NASM, iasl, git, cargo and Visual Studio 2022's compiler, at the versions it names. In a new folder it leaves:
 
 | File | What it is |
 |---|---|
@@ -14,7 +14,7 @@ Each machine gets its own copy of one of the variable files, which `guesthouse-v
 
 ## The list of revoked programs
 
-EDK2 doesn't have it, and **a release needs it**: without it, boot loaders with known holes start with Secure Boot on. Take `DBXUpdate.bin` for x64 from Microsoft's [secureboot_objects](https://github.com/microsoft/secureboot_objects) (`PostSignedObjects/DBX`) and give it as `-Revocations`. Windows also adds to the list itself when it updates.
+EDK2 doesn't have it, and **a release needs it**: without it, boot loaders with known holes start with Secure Boot on. Take `PostSignedObjects/SignedByKEK2023/dbx_x64.efiauth2` from Microsoft's [secureboot_objects](https://github.com/microsoft/secureboot_objects) at commit `92b433ecf7154c7bf1b8f45245233bdde6cd14e5` (2026-09-01, 291 entries) and give it as `-Revocations`. The script knows it by its SHA-256, `524c796ade42db0048b656f6cf3863832174ae7f58cad6986d1ccae1e3d3ecd1`, and takes no other. A newer list has to be named in the script and here. The older `DBXUpdate.bin` is out of date. Windows also adds to the list itself when it updates.
 
 ## Where the variables are, and what that protects
 
@@ -36,7 +36,7 @@ The host decides the rest, with two options of `guesthouse-vmm`:
 | `--secure-boot 0` | Turns Secure Boot off for this machine. The keys stay, and stay protected. |
 | `--unlock-secure-boot-keys 1` | Lets the setup screen change the keys, until this process ends. So can any other program that starts before the system, so it is for this one purpose only. |
 
-Without the second, the setup screen says that it was refused. A machine without a platform key is in setup mode: there everybody can put keys in, and the platform key, which has to be the last, ends that.
+Without the second, the setup screen says that it was refused, or, for "Reset Secure Boot Keys", does nothing. A machine without a platform key is in setup mode: there everybody can put keys in, and the platform key, which has to be the last, ends that.
 
 What it doesn't do:
 

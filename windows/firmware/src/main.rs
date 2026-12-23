@@ -7,7 +7,7 @@ use guesthouse_firmware_store::keys::{self, CERTIFICATE, GUESTHOUSE, Keys, MICRO
 use guesthouse_firmware_store::{Guid, SECURITY_DATABASE, Store, Time, Variable};
 
 const USAGE: &str = "\
-guesthouse-firmware-store fill EMPTY.fd NEW.fd --time YYYY-MM-DD --pk CERT --kek CERT... --db CERT... [--dbx DBXUpdate.bin]
+guesthouse-firmware-store fill EMPTY.fd NEW.fd --time YYYY-MM-DD --pk CERT --kek CERT... --db CERT... [--dbx dbx_x64.efiauth2]
 guesthouse-firmware-store list VARS.fd";
 
 fn read(path: &str) -> Result<Vec<u8>, String> {
