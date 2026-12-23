@@ -165,10 +165,13 @@ fn a_pc_without_the_program_does_not_have_the_vmm() {
     assert!(native.reason.unwrap().contains("isn't installed"));
 }
 
-/// Where `cargo build -p guesthouse-vmm` put it: a folder above this test's own.
+/// Where `cargo build -p guesthouse-vmm` put it, a folder above this test's own, or the one
+/// `GUESTHOUSE_TEST_VMM` names.
 fn real_vmm() -> Option<PathBuf> {
+    let given = std::env::var_os("GUESTHOUSE_TEST_VMM").map(PathBuf::from);
     let test = std::env::current_exe().unwrap();
-    test.ancestors().map(|folder| folder.join(VMM)).find(|program| program.is_file())
+    let built = || test.ancestors().map(|folder| folder.join(VMM)).find(|program| program.is_file());
+    given.or_else(built)
 }
 
 /// The kernel that comes with WSL, or the one `GUESTHOUSE_TEST_KERNEL` names.
@@ -178,16 +181,16 @@ fn kernel() -> Option<PathBuf> {
     given.or_else(wsls).filter(|kernel| kernel.is_file())
 }
 
-#[test]
-fn the_real_vmm_runs_a_guest_on_a_raw_disk_to_its_end() {
-    let (Some(program), Some(kernel), Ok(())) = (real_vmm(), kernel(), whp::available()) else {
+/// The real VMM with a Linux guest that has a raw disk and runs `program`. Nothing where this PC has not
+/// all it takes.
+fn real(folder: &Folder, program: Vec<u8>, control_pipe: Option<String>) -> Option<Ready> {
+    let (Some(vmm), Some(kernel), Ok(())) = (real_vmm(), kernel(), whp::available()) else {
         eprintln!("skipped: it needs guesthouse-vmm built, a kernel, and the Windows Hypervisor Platform");
-        return;
+        return None;
     };
-    let folder = Folder::new("real");
     let (disk, initrd) = (folder.path("m.raw"), folder.path("initrd"));
     fs::write(&disk, guest::disk()).unwrap();
-    fs::write(&initrd, guest::initrd()).unwrap();
+    fs::write(&initrd, guest::initrd(program)).unwrap();
     let settings = BootSettings {
         memory_mb: 512,
         processors: 2,
@@ -195,21 +198,21 @@ fn the_real_vmm_runs_a_guest_on_a_raw_disk_to_its_end() {
         network: false,
         jail: false,
         vmm_backend: VmmBackend::Native,
-        ..BootSettings::new("guesthouse-test-real", disk.clone())
+        ..BootSettings::new("guesthouse-test-real", disk)
     };
     let launch = Launch {
         start: Some(Start::Kernel { kernel, initrd, append: "console=ttyS0 panic=-1".into() }),
         console_log: folder.path("console.log"),
-        // The VMM has none on Windows yet, and refuses to be given one.
-        control_pipe: None,
+        control_pipe,
     };
     let record = Record { guest: Guest::Linux, installed: true, ..Record::default() };
     let line = command_line(&settings, &record, &launch).unwrap();
-    let ready = Ready { name: settings.name, program, line, launch, jail: settings.jail };
+    Some(Ready { name: settings.name, program: vmm, line, launch, jail: settings.jail })
+}
 
-    let watched = Watched::default();
+/// Runs it with `meanwhile` beside it, and ends it if it takes too long.
+fn run_for_a_while(watched: &Watched, ready: &Ready, meanwhile: impl FnOnce()) {
     let (done, wait) = channel::<()>();
-    let (watched, ready) = (&watched, &ready);
     let (ran, late) = thread::scope(|scope| {
         let limit = scope.spawn(move || {
             let late = wait.recv_timeout(Duration::from_secs(90)) == Err(RecvTimeoutError::Timeout);
@@ -218,15 +221,47 @@ fn the_real_vmm_runs_a_guest_on_a_raw_disk_to_its_end() {
             }
             late
         });
-        let ran = watched.run(ready);
-        drop(done);
-        (ran, limit.join().unwrap())
+        let ran = scope.spawn(move || {
+            let ran = watched.run(ready);
+            drop(done);
+            ran
+        });
+        meanwhile();
+        (ran.join().unwrap(), limit.join().unwrap())
     });
     let said = watched.kept.0.lock().unwrap();
     assert!(!late, "the guest took too long: {said:?}");
     assert_eq!(ran, Ok(()), "{said:?}");
-    assert!(said.contains(&Event::Guest(guest::ON_THE_DISK.trim_end().into())), "{said:?}");
     assert!(said.contains(&Event::Note("The machine stopped.".into())), "{said:?}");
-    let after = fs::read(&disk).unwrap();
-    assert!(after[guest::WRITES_AT..].starts_with(guest::WRITTEN.as_bytes()), "{said:?}");
+}
+
+#[test]
+fn the_real_vmm_runs_a_guest_on_a_raw_disk_to_its_end() {
+    let folder = Folder::new("real");
+    let Some(ready) = real(&folder, guest::reads_and_writes(), None) else { return };
+    let watched = Watched::default();
+    run_for_a_while(&watched, &ready, || ());
+    assert!(watched.said(&Event::Guest(guest::ON_THE_DISK.trim_end().into())));
+    let after = fs::read(folder.path("m.raw")).unwrap();
+    assert!(after[guest::WRITES_AT..].starts_with(guest::WRITTEN.as_bytes()));
+}
+
+/// A guest that never ends by itself and doesn't mind the power button.
+#[test]
+#[ignore = "needs a guesthouse-vmm that takes --vmm-sock on Windows"]
+fn the_real_vmm_is_asked_on_its_pipe() {
+    let folder = Folder::new("asked");
+    let pipe = format!(r"\\.\pipe\guesthouse-test-vmm-{}", serial::pipe_tag().unwrap());
+    let Some(ready) = real(&folder, guest::waits(), Some(pipe)) else { return };
+    let watched = Watched::default();
+    run_for_a_while(&watched, &ready, || {
+        watched.wait_for(&Event::State(State::Running));
+        watched.wait_for(&Event::Guest(guest::WAITING.trim_end().into()));
+        watched.stop.store(true, Ordering::SeqCst);
+        watched.wait_for(&Event::State(State::Stopping));
+        thread::sleep(POLL * 5);
+        watched.stop.store(true, Ordering::SeqCst);
+    });
+    let said = watched.kept.0.lock().unwrap();
+    assert!(!said.iter().any(|event| matches!(event, Event::Problem(_))), "{said:?}");
 }

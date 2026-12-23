@@ -1,5 +1,4 @@
-//! A Linux guest's only program. It says what is at the start of its disk, writes something behind that,
-//! and turns the machine off.
+//! The only program of a Linux guest, for tests that need one.
 
 /// The line the disk starts with.
 pub const ON_THE_DISK: &str = "guesthouse: this was on the disk\n";
@@ -50,7 +49,8 @@ fn program(calls: &[(u32, &[u64])], data: &[u8]) -> Vec<u8> {
     elf
 }
 
-fn first_program() -> Vec<u8> {
+/// Says what is at the start of the disk, writes something behind that, and turns the machine off.
+pub fn reads_and_writes() -> Vec<u8> {
     let [read, write, open, seek, sync, mount, reboot] = [0, 1, 2, 8, 74, 165, 169];
     const POWER_OFF: u64 = 0x4321_fedc;
     // 0 to 2 are the console.
@@ -81,10 +81,19 @@ fn first_program() -> Vec<u8> {
     )
 }
 
+/// What [`waits`] says.
+pub const WAITING: &str = "guesthouse: waiting\n";
+
+/// Says so, and does nothing for ever.
+pub fn waits() -> Vec<u8> {
+    let [write, pause] = [1, 34];
+    program(&[(write, &[1, BASE + DATA, WAITING.len() as u64]), (pause, &[])], WAITING.as_bytes())
+}
+
 /// A `cpio` archive, as Linux unpacks into its first file system, with the program in it as `/init`.
-pub fn initrd() -> Vec<u8> {
+pub fn initrd(program: Vec<u8>) -> Vec<u8> {
     let mut archive = Vec::new();
-    for (name, mode, contents) in [("init", 0o100_755, first_program()), ("TRAILER!!!", 0, Vec::new())] {
+    for (name, mode, contents) in [("init", 0o100_755, program), ("TRAILER!!!", 0, Vec::new())] {
         let fields = [1, mode, 0, 0, 1, 0, contents.len(), 0, 0, 0, 0, name.len() + 1, 0];
         archive.extend(b"070701");
         archive.extend(fields.iter().flat_map(|field| format!("{field:08x}").into_bytes()));
