@@ -152,6 +152,12 @@ impl Stream {
             bytes - bytes % u64::from(format.frame_bytes())
         };
 
+        if self.clock.is_none()
+            && !is_output
+            && let Some(sound) = sound
+        {
+            sound.begin_recording();
+        }
         let (since, moved) = *self.clock.get_or_insert((now, 0));
         let total = bytes_in(now.saturating_duration_since(since));
         let mut due = total.saturating_sub(moved);
@@ -237,7 +243,13 @@ mod tests {
             self.0.lock().unwrap().extend_from_slice(samples);
         }
 
-        fn record(&self, _: Format, _: &mut [u8]) {}
+        fn begin_recording(&self) {
+            self.0.lock().unwrap().push(b'b');
+        }
+
+        fn record(&self, _: Format, _: &mut [u8]) {
+            self.0.lock().unwrap().push(b'r');
+        }
     }
 
     fn make_stream(lengths: &[(u32, bool)]) -> (Stream, GuestMemory, Capture) {
@@ -324,6 +336,27 @@ mod tests {
         assert!(played[PART as usize..].iter().all(|&b| b == 2));
         assert_eq!(stream.position(), 2880);
         assert!(!stream.interrupts());
+    }
+
+    #[test]
+    fn a_recording_says_when_it_begins_and_when_it_goes_on_after_a_pause() {
+        let (mut stream, mem, capture) = make_stream(&[(PART, false), (PART, false)]);
+        let mut now = Instant::now();
+        let mut goes_on = |stream: &mut Stream| {
+            for _ in 0..3 {
+                stream.step(now, &mem, false, Some(&capture));
+                now += Duration::from_millis(5);
+            }
+            std::mem::take(&mut *capture.0.lock().unwrap())
+        };
+        assert_eq!(goes_on(&mut stream), b"brr");
+        assert_eq!(goes_on(&mut stream), b"rrr");
+        stream.hold();
+        assert_eq!(goes_on(&mut stream), b"brr");
+        // The guest stops it and starts it again at once.
+        stream.write(0x00, 0, CONTROL_BITS);
+        stream.write(0x00, RUN, CONTROL_BITS);
+        assert_eq!(goes_on(&mut stream), b"brr");
     }
 
     #[test]

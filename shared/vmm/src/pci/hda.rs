@@ -62,6 +62,8 @@ const NO_SOFT_RESET: u16 = 1 << 3;
 /// so neither may wait.
 pub trait SoundEnd: Send + Sync {
     fn play(&self, format: Format, samples: &[u8]);
+    /// The guest starts to record, or goes on after a pause. What was heard before that is not for it.
+    fn begin_recording(&self) {}
     /// `samples` is silence. It stays that where there is nothing to give.
     fn record(&self, format: Format, samples: &mut [u8]);
 }
