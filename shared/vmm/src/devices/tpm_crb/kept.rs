@@ -29,6 +29,8 @@ pub(super) struct Asleep {
     pub(super) null_seed: [u8; 32],
     pub(super) context_key: [u8; 32],
     pub(super) context_counter: u64,
+    /// The sessions whose contexts the guest keeps, each with the number of the context that is good for it.
+    pub(super) saved_sessions: BTreeMap<u32, u64>,
     pub(super) pcr_update_counter: u32,
     pub(super) pcrs: [[u8; TPM_SHA256_DIGEST_SIZE]; PCRS_THAT_SLEEP],
 }
@@ -123,6 +125,11 @@ impl Kept {
                 out.extend_from_slice(&asleep.null_seed);
                 out.extend_from_slice(&asleep.context_key);
                 out.extend_from_slice(&asleep.context_counter.to_be_bytes());
+                out.push(asleep.saved_sessions.len() as u8);
+                for (session, number) in &asleep.saved_sessions {
+                    out.extend_from_slice(&session.to_be_bytes());
+                    out.extend_from_slice(&number.to_be_bytes());
+                }
                 out.extend_from_slice(&asleep.pcr_update_counter.to_be_bytes());
                 asleep.pcrs.iter().for_each(|pcr| out.extend_from_slice(pcr));
             }
@@ -157,13 +164,32 @@ impl Kept {
             1 => Leave::Clear,
             2 => {
                 let (null_seed, context_key) = (seed(r)?, seed(r)?);
-                let (context_counter, pcr_update_counter) = (r.read_u64()?, r.read_u32()?);
+                let context_counter = r.read_u64()?;
+                let mut saved_sessions = BTreeMap::new();
+                for _ in 0..r.read_u8()? {
+                    let (session, number) = (r.read_u32()?, r.read_u64()?);
+                    let known = [TPM_HT_HMAC_SESSION, TPM_HT_POLICY_SESSION].contains(&(session >> 24));
+                    if !known || number > context_counter || saved_sessions.insert(session, number).is_some()
+                    {
+                        return Err(TPM_RC_VALUE);
+                    }
+                }
+                if saved_sessions.len() > TPM_MAX_ACTIVE_SESSIONS {
+                    return Err(TPM_RC_VALUE);
+                }
+                let pcr_update_counter = r.read_u32()?;
                 let mut pcrs = [[0; 32]; PCRS_THAT_SLEEP];
                 for pcr in &mut pcrs {
                     *pcr = seed(r)?;
                 }
-                let asleep = Asleep { null_seed, context_key, context_counter, pcr_update_counter, pcrs };
-                Leave::State(Box::new(asleep))
+                Leave::State(Box::new(Asleep {
+                    null_seed,
+                    context_key,
+                    context_counter,
+                    saved_sessions,
+                    pcr_update_counter,
+                    pcrs,
+                }))
             }
             _ => return Err(TPM_RC_VALUE),
         };
@@ -344,6 +370,7 @@ impl BuiltinTpm2State {
             self.null_seed = asleep.null_seed;
             self.boot_context_key = asleep.context_key;
             self.context_counter = asleep.context_counter;
+            self.saved_sessions = asleep.saved_sessions;
             self.pcr_update_counter = asleep.pcr_update_counter;
             if resume {
                 self.pcr_sha256[..PCRS_THAT_SLEEP].copy_from_slice(&asleep.pcrs);
@@ -353,6 +380,7 @@ impl BuiltinTpm2State {
             kept.restart_count = 0;
             self.null_seed.copy_from_slice(&fresh[..32]);
             self.boot_context_key.copy_from_slice(&fresh[32..]);
+            self.saved_sessions.clear();
             self.pcr_update_counter = 0;
         }
         (self.reset_count, self.restart_count) = (kept.reset_count, kept.restart_count);
@@ -371,6 +399,7 @@ impl BuiltinTpm2State {
                 null_seed: self.null_seed,
                 context_key: self.boot_context_key,
                 context_counter: self.context_counter,
+                saved_sessions: self.saved_sessions.clone(),
                 pcr_update_counter: self.pcr_update_counter,
                 pcrs,
             }))

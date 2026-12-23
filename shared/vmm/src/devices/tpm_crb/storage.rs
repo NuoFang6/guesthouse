@@ -205,6 +205,8 @@ pub(super) const VAR_TPM_PROPERTIES: &[(u32, u32)] = &[
 
 pub(super) const CONTEXT_KIND_OBJECT: u8 = 1;
 pub(super) const CONTEXT_KIND_SESSION: u8 = 2;
+/// Before the encrypted part of a context: as two contexts begin alike, each needs an IV of its own.
+pub(super) const CONTEXT_IV: usize = 16;
 
 #[derive(Clone)]
 pub(super) struct LoadedObject {

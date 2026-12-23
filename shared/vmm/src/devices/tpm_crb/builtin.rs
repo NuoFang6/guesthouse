@@ -34,6 +34,9 @@ pub(super) struct BuiltinTpm2State {
     pub(super) context_counter: u64,
     pub(super) loaded_objects: BTreeMap<u32, LoadedObject>,
     pub(super) sessions: BTreeMap<u32, AuthSession>,
+    /// Those whose contexts the guest keeps, and the number of the one that is good. Only counted with a file,
+    /// see `keeper`.
+    pub(super) saved_sessions: BTreeMap<u32, u64>,
     /// What outlives the VMM, if there is a file for it.
     pub(super) keeper: Option<Keeper>,
 }
@@ -70,6 +73,7 @@ impl BuiltinTpm2State {
             context_counter: 0,
             loaded_objects: BTreeMap::new(),
             sessions: BTreeMap::new(),
+            saved_sessions: BTreeMap::new(),
             keeper: None,
         };
         let mut init_seeds = [0u8; 160];
@@ -105,6 +109,11 @@ impl BuiltinTpm2State {
         }
     }
 
+    pub(super) fn context_cipher_key(&self, hierarchy: u32) -> [u8; 16] {
+        let key = hmac_sha256(&self.context_mac_key(hierarchy), b"ENCRYPT\0");
+        key[..16].try_into().unwrap()
+    }
+
     pub(super) fn entity_name(&self, handle: u32) -> Vec<u8> {
         if let Some(obj) = self.loaded_objects.get(&handle) {
             obj.name.clone()
@@ -138,14 +147,14 @@ impl BuiltinTpm2State {
     }
 
     pub(super) fn allocate_session_handle(&self, session_type: u8) -> Result<u32, u32> {
-        if self.sessions.len() >= TPM_MAX_ACTIVE_SESSIONS {
+        if self.sessions.len() + self.saved_sessions.len() >= TPM_MAX_ACTIVE_SESSIONS {
             return Err(TPM_RC_SESSION_MEMORY);
         }
         let ht = if session_type == TPM_SE_HMAC { TPM_HT_HMAC_SESSION } else { TPM_HT_POLICY_SESSION };
         let base = ht << 24;
         for slot in 0..(TPM_MAX_ACTIVE_SESSIONS as u32) {
             let h = base | slot;
-            if !self.sessions.contains_key(&h) {
+            if !self.sessions.contains_key(&h) && !self.saved_sessions.contains_key(&h) {
                 return Ok(h);
             }
         }
@@ -229,8 +238,10 @@ impl BuiltinTpm2State {
             0x202 => self.nv_handles().len() as u32,
             0x203 => self.loaded_objects.len() as u32,
             0x204 => 3usize.saturating_sub(self.loaded_objects.len()) as u32,
-            0x205 => self.sessions.len() as u32,
-            0x206 => TPM_MAX_ACTIVE_SESSIONS.saturating_sub(self.sessions.len()) as u32,
+            0x205 => (self.sessions.len() + self.saved_sessions.len()) as u32,
+            0x206 => {
+                TPM_MAX_ACTIVE_SESSIONS.saturating_sub(self.sessions.len() + self.saved_sessions.len()) as u32
+            }
             0x207 => 3usize.saturating_sub(self.loaded_objects.len()) as u32,
             _ => baseline,
         }
@@ -341,6 +352,17 @@ impl BuiltinTpm2State {
                 let matching: Vec<u32> = match ht {
                     TPM_HT_NV_INDEX => self.nv_handles().into_iter().filter(|&h| h >= prop).collect(),
                     TPM_HT_TRANSIENT => self.loaded_objects.keys().copied().filter(|&h| h >= prop).collect(),
+                    // As the specification has it, these two mean the loaded and the saved ones. A guest that
+                    // has lost a context finds the session here and can flush it.
+                    TPM_HT_HMAC_SESSION if self.keeper.is_some() => {
+                        self.sessions.keys().copied().filter(|h| h & 0xFF_FFFF >= prop & 0xFF_FFFF).collect()
+                    }
+                    TPM_HT_POLICY_SESSION if self.keeper.is_some() => self
+                        .saved_sessions
+                        .keys()
+                        .copied()
+                        .filter(|h| h & 0xFF_FFFF >= prop & 0xFF_FFFF)
+                        .collect(),
                     TPM_HT_HMAC_SESSION | TPM_HT_POLICY_SESSION => {
                         self.sessions.keys().copied().filter(|&h| (h >> 24) == ht && h >= prop).collect()
                     }
@@ -632,6 +654,7 @@ impl TpmBackend for BuiltinTpm2Backend {
         st.pcr_update_counter = 0;
         st.loaded_objects.clear();
         st.sessions.clear();
+        st.saved_sessions.clear();
         st.reset_kept();
         Ok(())
     }

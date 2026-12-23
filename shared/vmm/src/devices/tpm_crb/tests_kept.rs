@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use std::sync::Arc;
 
-use super::crypto::{hmac_sha256_parts, sha256};
+use super::crypto::{hmac_sha256_parts, kdfa_sha256, sha256};
 use super::kept::{CLOCK_STEP, Keeper, Kept, Leave};
 use super::nv::{self, NvIndex};
 use super::proto::*;
@@ -162,14 +162,41 @@ fn pcrs(tpm: &BuiltinTpm2Backend) -> Vec<u8> {
 
 /// A new session of this kind: its handle, and the TPM's nonce.
 fn session(tpm: &BuiltinTpm2Backend, kind: u8) -> (Vec<u8>, Vec<u8>) {
-    let mut start = [TPM_RH_NULL.to_be_bytes(), TPM_RH_NULL.to_be_bytes()].concat();
+    bound_session(tpm, kind, TPM_RH_NULL).unwrap()
+}
+
+fn bound_session(tpm: &BuiltinTpm2Backend, kind: u8, bind: u32) -> Result<(Vec<u8>, Vec<u8>), u32> {
+    let mut start = [TPM_RH_NULL.to_be_bytes(), bind.to_be_bytes()].concat();
     push_tpm2b(&mut start, &[1; 16]);
     push_tpm2b(&mut start, &[]);
     start.push(kind);
     start.extend_from_slice(&TPM_ALG_NULL.to_be_bytes());
     start.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
-    let answer = plain(tpm, TPM2_CC_START_AUTH_SESSION, &start).unwrap();
-    (answer[..4].to_vec(), answer[6..].to_vec())
+    let answer = plain(tpm, TPM2_CC_START_AUTH_SESSION, &start)?;
+    Ok((answer[..4].to_vec(), answer[6..].to_vec()))
+}
+
+/// A write to the index that is proven with `key` in a session, as it goes over the wire.
+fn signed_write(tpm: &BuiltinTpm2Backend, session: &[u8], nonce: &[u8], key: &[u8], data: &[u8]) -> Vec<u8> {
+    let public = plain(tpm, TPM2_CC_NV_READ_PUBLIC, &INDEX.to_be_bytes()).unwrap();
+    let name = &public[2 + 14 + 2..];
+    let mut params = Vec::new();
+    push_tpm2b(&mut params, data);
+    params.extend_from_slice(&[0, 0]);
+    let command = [&TPM2_CC_NV_WRITE.to_be_bytes()[..], name, name, &params].concat();
+    let mut proof = session.to_vec();
+    push_tpm2b(&mut proof, &[1; 16]);
+    proof.push(TPMA_SESSION_CONTINUESESSION);
+    push_tpm2b(&mut proof, &hmac_sha256_parts(key, &[&sha256(&command), &[1; 16], nonce, &[1]]));
+    let mut body = [INDEX.to_be_bytes(), INDEX.to_be_bytes()].concat();
+    body.extend_from_slice(&(proof.len() as u32).to_be_bytes());
+    body.extend_from_slice(&proof);
+    body.extend_from_slice(&params);
+    body
+}
+
+fn send_write(tpm: &BuiltinTpm2Backend, body: &[u8]) -> Result<(), u32> {
+    send(tpm, TPM_ST_SESSIONS, TPM2_CC_NV_WRITE, body).map(drop)
 }
 
 #[derive(Debug, PartialEq)]
@@ -500,6 +527,138 @@ fn a_command_with_too_much_in_it_changes_nothing() {
     assert_eq!(read(&tpm, TPM_RH_OWNER, &[], 8, 0).unwrap(), b"precious");
 }
 
+/// Somebody without the password has seen a command go by, and the context of the session it was proven in.
+#[test]
+fn an_old_context_of_a_session_does_not_bring_an_old_command_back() {
+    let folder = Folder::new();
+    let tpm = folder.started();
+    define(&tpm, INDEX, AUTH_RW | NO_DA, b"secret", 8).unwrap();
+    write(&tpm, INDEX, b"secret", b"start...", 0).unwrap();
+    let (session, nonce) = session(&tpm, TPM_SE_HMAC);
+    let save = || plain(&tpm, TPM2_CC_CONTEXT_SAVE, &session).unwrap();
+    let load = |context: &[u8]| plain(&tpm, TPM2_CC_CONTEXT_LOAD, context).map(drop);
+    let first = save();
+    load(&first).unwrap();
+    assert_eq!(load(&first), Err(0x1cb), "it is loaded already");
+    let old = signed_write(&tpm, &session, &nonce, b"secret", b"old data");
+    send_write(&tpm, &old).unwrap();
+    write(&tpm, INDEX, b"secret", b"new data", 0).unwrap();
+    assert_eq!(send_write(&tpm, &old), Err(0x9a2));
+    // Not while it is loaded, nor saved again, nor flushed. Only its last context is good, and only once.
+    assert_eq!(load(&first), Err(0x1cb));
+    let second = save();
+    assert_eq!(load(&first), Err(0x1cb));
+    load(&second).unwrap();
+    let third = save();
+    assert_eq!(load(&second), Err(0x1cb));
+    plain(&tpm, TPM2_CC_FLUSH_CONTEXT, &session).unwrap();
+    assert_eq!(load(&third), Err(0x1cb));
+    assert_eq!(send_write(&tpm, &old), Err(TPM_RC_REFERENCE_S0));
+    assert_eq!(read(&tpm, INDEX, b"secret", 8, 0).unwrap(), b"new data");
+}
+
+#[test]
+fn a_saved_session_keeps_its_number_and_sleeps_with_the_guest() {
+    let folder = Folder::new();
+    let tpm = folder.started();
+    let list = |tpm: &BuiltinTpm2Backend, from: u32| {
+        let ask = [TPM_CAP_HANDLES.to_be_bytes(), from.to_be_bytes(), 100u32.to_be_bytes()].concat();
+        plain(tpm, TPM2_CC_GET_CAPABILITY, &ask).unwrap()[9..].to_vec()
+    };
+    let (saved, _) = session(&tpm, TPM_SE_HMAC);
+    let context = plain(&tpm, TPM2_CC_CONTEXT_SAVE, &saved).unwrap();
+    let (loaded, _) = session(&tpm, TPM_SE_HMAC);
+    assert!(saved != loaded, "or loading the context would replace another session");
+    assert_eq!((list(&tpm, 0x0200_0000), list(&tpm, 0x0300_0000)), (loaded, saved.clone()));
+    // Both count for the limit.
+    for _ in 2..TPM_MAX_ACTIVE_SESSIONS {
+        session(&tpm, TPM_SE_POLICY);
+    }
+    assert_eq!(bound_session(&tpm, TPM_SE_HMAC, TPM_RH_NULL), Err(TPM_RC_SESSION_MEMORY));
+    shutdown(&tpm, TPM_SU_STATE);
+    drop(tpm);
+
+    let tpm = folder.power_on();
+    startup(&tpm, TPM_SU_STATE).unwrap();
+    assert_eq!((list(&tpm, 0x0200_0000), list(&tpm, 0x0300_0000)), (vec![], saved));
+    plain(&tpm, TPM2_CC_CONTEXT_LOAD, &context).unwrap();
+    // A start from the beginning forgets them.
+    let (other, _) = session(&tpm, TPM_SE_HMAC);
+    let context = plain(&tpm, TPM2_CC_CONTEXT_SAVE, &other).unwrap();
+    tpm.reset().unwrap();
+    startup(&tpm, TPM_SU_CLEAR).unwrap();
+    assert!(list(&tpm, 0x0300_0000).is_empty());
+    assert_eq!(plain(&tpm, TPM2_CC_CONTEXT_LOAD, &context), Err(TPM_RC_INTEGRITY));
+}
+
+#[test]
+fn a_session_bound_to_an_index_has_its_password_in_the_key() {
+    let folder = Folder::new();
+    let tpm = folder.started();
+    define(&tpm, INDEX, AUTH_RW | NO_DA, b"secret", 8).unwrap();
+    write(&tpm, INDEX, b"secret", b"start...", 0).unwrap();
+    let bound = |password: &[u8]| {
+        let (session, nonce) = bound_session(&tpm, TPM_SE_HMAC, INDEX).unwrap();
+        let key = kdfa_sha256(password, b"ATH", &nonce, &[1; 16], 256);
+        (session, nonce, key)
+    };
+    let (session, nonce, key) = bound(b"secret");
+    send_write(&tpm, &signed_write(&tpm, &session, &nonce, &key, b"bound...")).unwrap();
+    assert_eq!(read(&tpm, INDEX, b"secret", 8, 0).unwrap(), b"bound...");
+    let (session, nonce, key) = bound(b"");
+    assert_eq!(send_write(&tpm, &signed_write(&tpm, &session, &nonce, &key, b"stranger")), Err(0x9a2));
+
+    // The owner makes the index anew, with another password. Its name is the same.
+    let (session, nonce, key) = bound(b"secret");
+    with(&tpm, TPM2_CC_NV_UNDEFINE_SPACE, &[TPM_RH_OWNER, INDEX], &[], &[]).unwrap();
+    assert_eq!(bound_session(&tpm, TPM_SE_HMAC, INDEX), Err(0x28b));
+    define(&tpm, INDEX, AUTH_RW | NO_DA, b"another", 8).unwrap();
+    write(&tpm, INDEX, b"another", b"start...", 0).unwrap();
+    assert_eq!(send_write(&tpm, &signed_write(&tpm, &session, &nonce, &key, b"stranger")), Err(0x9a2));
+    let both = [&key[..], b"another"].concat();
+    send_write(&tpm, &signed_write(&tpm, &session, &nonce, &both, b"new user")).unwrap();
+}
+
+#[test]
+fn a_context_shows_nothing_of_the_key_in_it() {
+    let folder = Folder::new();
+    let tpm = folder.started();
+    let mut params = Vec::new();
+    push_tpm2b(&mut params, &[0; 4]);
+    push_tpm2b(&mut params, &build_linux_null_primary_public_template());
+    params.extend_from_slice(&[0; 6]);
+    let answer = with(&tpm, TPM2_CC_CREATE_PRIMARY, &[TPM_RH_OWNER], &[], &params).unwrap();
+    let name = plain(&tpm, TPM2_CC_READ_PUBLIC, &answer[..4]).unwrap();
+    let context = plain(&tpm, TPM2_CC_CONTEXT_SAVE, &answer[..4]).unwrap();
+    // Not even its public part can be seen, which stands right after the private one.
+    let public = &name[name.len() - 40..name.len() - 8];
+    let parts = |bytes: &[u8]| bytes.windows(8).any(|part| name.windows(8).any(|other| part == other));
+    assert!(parts(public) && !parts(&context[18 + 32..]));
+    let again = plain(&tpm, TPM2_CC_CONTEXT_SAVE, &answer[..4]).unwrap();
+    assert!(context[18 + 32..][..64] != again[18 + 32..][..64], "each has its own beginning");
+    let loaded = plain(&tpm, TPM2_CC_CONTEXT_LOAD, &context).unwrap();
+    assert_eq!(plain(&tpm, TPM2_CC_READ_PUBLIC, &loaded[..4]).unwrap(), name);
+    for at in [18, 18 + 32, context.len() - 1] {
+        let mut changed = context.clone();
+        changed[at] ^= 1;
+        assert_eq!(plain(&tpm, TPM2_CC_CONTEXT_LOAD, &changed), Err(TPM_RC_INTEGRITY), "{at}");
+    }
+}
+
+/// What came with the file must not reach a TPM without one, on Linux and macOS above all.
+#[test]
+fn without_a_file_sessions_and_contexts_are_as_they_were() {
+    let tpm = BuiltinTpm2Backend::new();
+    startup(&tpm, TPM_SU_CLEAR).unwrap();
+    let (first, nonce) = session(&tpm, TPM_SE_HMAC);
+    let context = plain(&tpm, TPM2_CC_CONTEXT_SAVE, &first).unwrap();
+    assert!(context.windows(32).any(|part| part == nonce), "not encrypted");
+    assert_eq!(session(&tpm, TPM_SE_HMAC).0, first, "the number is free again");
+    for _ in 0..2 {
+        assert_eq!(plain(&tpm, TPM2_CC_CONTEXT_LOAD, &context).unwrap(), first);
+    }
+}
+
 #[test]
 fn an_index_opens_only_to_whom_its_attributes_name() {
     let folder = Folder::new();
@@ -621,6 +780,10 @@ fn a_full_tpm_says_so_and_still_fits_into_its_file() {
         define(&tpm, INDEX + n, AUTH_RW | NO_DA, &[1; 32], 0).unwrap();
     }
     assert_eq!(define(&tpm, INDEX - 1, OWNER_RW, &[], 0), Err(TPM_RC_NV_SPACE));
+    for _ in 0..TPM_MAX_ACTIVE_SESSIONS {
+        let (session, _) = session(&tpm, TPM_SE_HMAC);
+        plain(&tpm, TPM2_CC_CONTEXT_SAVE, &session).unwrap();
+    }
     shutdown(&tpm, TPM_SU_STATE);
     let length = folder.on_disk().encode().len();
     assert!(length <= MAX_STATE, "{length}");
@@ -698,6 +861,16 @@ fn a_state_beyond_the_limits_is_refused() {
     assert!(many(INDEX, nv::MAX_INDEXES, 0) && many(INDEX, whole, nv::MAX_INDEX));
     assert!(!many(INDEX, nv::MAX_INDEXES + 1, 0) && !many(INDEX, whole + 1, nv::MAX_INDEX));
     assert!(!many(0x8100_0001, 1, 0));
+    let sessions = |from: u32, count: usize, number: u64| {
+        with(&|kept| {
+            let Leave::State(asleep) = &mut kept.leave else { panic!("it sleeps") };
+            asleep.context_counter = 5;
+            asleep.saved_sessions = (from..).take(count).map(|session| (session, number)).collect();
+        })
+    };
+    assert!(sessions(0x0200_0000, TPM_MAX_ACTIVE_SESSIONS, 5) && sessions(0x0300_0000, 1, 1));
+    assert!(!sessions(0x0200_0000, TPM_MAX_ACTIVE_SESSIONS + 1, 5));
+    assert!(!sessions(0x0200_0000, 1, 6) && !sessions(0x8000_0000, 1, 5));
 }
 
 #[test]

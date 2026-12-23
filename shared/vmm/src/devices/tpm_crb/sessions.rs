@@ -11,8 +11,8 @@ use super::nv;
 use super::p256::{P256Jacobian, p256_derive_scalar, p256_point_from_be_bytes, p256_scalar_mul};
 use super::proto::*;
 use super::storage::{
-    AuthSession, CONTEXT_KIND_OBJECT, CONTEXT_KIND_SESSION, LoadedObject, ParsedAuthCmd, TpmReader,
-    command_meta, pad_coord_32, parse_ecc_parms, parse_sym_def, push_tpm2b,
+    AuthSession, CONTEXT_IV, CONTEXT_KIND_OBJECT, CONTEXT_KIND_SESSION, LoadedObject, ParsedAuthCmd,
+    TpmReader, command_meta, pad_coord_32, parse_ecc_parms, parse_sym_def, push_tpm2b,
 };
 
 impl BuiltinTpm2State {
@@ -165,17 +165,28 @@ impl BuiltinTpm2State {
 
     pub(super) fn handle_context_save(&mut self, handles: &[u32]) -> Result<(Option<u32>, Vec<u8>), u32> {
         let save_handle = handles[0];
-        let (sequence, saved_handle, hierarchy, inner_body) =
+        // Drawn first, so that a session isn't gone if there is none.
+        let mut iv = [0; CONTEXT_IV];
+        self.fill_random(&mut iv)?;
+        let (sequence, saved_handle, hierarchy, mut inner_body) =
             if let Some(obj) = self.loaded_objects.get(&save_handle) {
                 // Transient objects remain loaded after `ContextSave` until `FlushContext`.
                 (0u64, TPM_HT_TRANSIENT << 24, obj.hierarchy, obj.encode_context_body())
             } else if let Some(sess) = self.sessions.remove(&save_handle) {
                 // Active sessions are unloaded from volatile RAM upon `ContextSave`.
                 self.context_counter = self.context_counter.wrapping_add(1);
+                if self.keeper.is_some() {
+                    self.saved_sessions.insert(save_handle, self.context_counter);
+                }
                 (self.context_counter, save_handle, TPM_RH_NULL, sess.encode_context_body())
             } else {
                 return Err(TPM_RC_HANDLE);
             };
+        // The guest keeps this, and there are private keys in it, which with a file last as long as the TPM.
+        if self.keeper.is_some() {
+            aes128_cfb_encrypt(&self.context_cipher_key(hierarchy), iv, &mut inner_body);
+            inner_body.splice(..0, iv);
+        }
 
         let mac_key = self.context_mac_key(hierarchy);
         let mac = hmac_sha256_parts(
@@ -214,21 +225,34 @@ impl BuiltinTpm2State {
         if !constant_time_eq(stored_mac, &expected_mac) {
             return Err(TPM_RC_INTEGRITY);
         }
+        let mut inner_body = inner_body.to_vec();
+        if self.keeper.is_some() {
+            let iv =
+                inner_body.get(..CONTEXT_IV).and_then(|iv| iv.try_into().ok()).ok_or(TPM_RC_INTEGRITY)?;
+            inner_body.drain(..CONTEXT_IV);
+            aes128_cfb_decrypt(&self.context_cipher_key(hierarchy), iv, &mut inner_body);
+        }
 
-        match inner_body[0] {
+        match *inner_body.first().ok_or(TPM_RC_INTEGRITY)? {
             CONTEXT_KIND_OBJECT => {
-                let obj = LoadedObject::decode_context_body(inner_body)?;
+                let obj = LoadedObject::decode_context_body(&inner_body)?;
                 let new_handle = self.allocate_transient_handle()?;
                 self.loaded_objects.insert(new_handle, obj);
                 Ok((Some(new_handle), Vec::new()))
             }
             CONTEXT_KIND_SESSION => {
-                let sess = AuthSession::decode_context_body(inner_body)?;
+                let sess = AuthSession::decode_context_body(&inner_body)?;
+                // Only the last context of a session that isn't loaded. An older one has the nonce of then, and
+                // with that every command somebody has seen could be sent again.
+                if self.keeper.is_some() && self.saved_sessions.get(&saved_handle) != Some(&sequence) {
+                    return Err(TPM_RC_HANDLE | TPM_RC_P | 1 << 8);
+                }
                 if !self.sessions.contains_key(&saved_handle)
                     && self.sessions.len() >= TPM_MAX_ACTIVE_SESSIONS
                 {
                     return Err(TPM_RC_SESSION_MEMORY);
                 }
+                self.saved_sessions.remove(&saved_handle);
                 self.sessions.insert(saved_handle, sess);
                 Ok((Some(saved_handle), Vec::new()))
             }
@@ -241,6 +265,7 @@ impl BuiltinTpm2State {
         let flush_handle = r.read_u32()?;
         if self.loaded_objects.remove(&flush_handle).is_some()
             || self.sessions.remove(&flush_handle).is_some()
+            || self.saved_sessions.remove(&flush_handle).is_some()
         {
             Ok((None, Vec::new()))
         } else {
@@ -296,12 +321,12 @@ impl BuiltinTpm2State {
         // Resolve optional bound entity (`bind != TPM_RH_NULL`).
         let (bound_entity_name, bind_auth) = if bind == TPM_RH_NULL {
             (None, Vec::new())
-        } else if let Some(obj) = self.loaded_objects.get(&bind) {
-            (Some(obj.name.clone()), obj.auth_value.clone())
-        } else if (bind >> 24) == TPM_HT_TRANSIENT {
+        } else if (bind >> 24) == TPM_HT_TRANSIENT && !self.loaded_objects.contains_key(&bind) {
             return Err(TPM_RC_REFERENCE_H0 + 1);
+        } else if self.keeper.is_some() && (bind >> 24) == TPM_HT_NV_INDEX && self.nv_name(bind).is_none() {
+            return Err(TPM_RC_HANDLE | 2 << 8);
         } else {
-            (Some(bind.to_be_bytes().to_vec()), Vec::new())
+            (Some(self.bound_entity(bind)), self.entity_auth_value(bind))
         };
 
         let mut nonce_tpm = [0u8; 32];
@@ -339,6 +364,17 @@ impl BuiltinTpm2State {
         Ok((Some(session_handle), out))
     }
 
+    /// What a session remembers of the entity it is bound to. With a file that has the password in it, as the
+    /// owner can make another index with the same name and a password of its own, and whoever knew the old one
+    /// must not open that.
+    fn bound_entity(&self, handle: u32) -> Vec<u8> {
+        let mut entity = self.entity_name(handle);
+        if self.keeper.is_some() {
+            entity.extend_from_slice(&self.entity_auth_value(handle));
+        }
+        entity
+    }
+
     fn session_hmac_key(
         &self,
         session: &AuthSession,
@@ -349,8 +385,7 @@ impl BuiltinTpm2State {
         let mut key = session.session_key.clone();
         if auth_idx < auth_handles && auth_idx < handles.len() {
             let target_handle = handles[auth_idx];
-            let target_name = self.entity_name(target_handle);
-            if session.bound_entity_name.as_deref() != Some(target_name.as_slice()) {
+            if session.bound_entity_name.as_ref() != Some(&self.bound_entity(target_handle)) {
                 key.extend_from_slice(&self.entity_auth_value(target_handle));
             }
         }
