@@ -393,3 +393,24 @@ fn log_path(root: &Path, own_parent: bool) -> PathBuf {
         None => root.join("service.log"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use guesthouse_host_windows::events::Kept;
+
+    /// It's refused in the native VMM's own words, so that was asked and Hyper-V wasn't.
+    #[test]
+    fn a_machine_on_the_native_backend_is_not_hyper_vs_to_run() {
+        let folder = std::env::temp_dir().join(format!("gh-service-native-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let disk = folder.join("win.vhdx");
+        std::fs::write(&disk, b"vhdxfile").unwrap();
+        let settings =
+            BootSettings { vmm_backend: VmmBackend::Native, ..BootSettings::new("guesthouse-test", disk) };
+        let (sink, stop) = (Arc::new(Kept::default()), Arc::new(AtomicBool::new(false)));
+        let refused = HostWork::default().boot(&settings, sink, stop, GuestCtl::new()).unwrap_err();
+        assert!(refused.contains("Guesthouse's own VMM can't run this machine yet"), "{refused}");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+}
