@@ -147,6 +147,7 @@ fn missing(settings: &BootSettings, record: &Record, launch: &Launch) -> Vec<Str
         (settings.gpu != GpuChoice::None, "it has a graphics card"),
         (settings.bridge.is_some(), "it's bridged onto a network of this PC's"),
         (!settings.shares.is_empty(), "it shares folders of this PC's"),
+        (settings.remote_view, "other devices may view its screen"),
         // A Linux guest has none on Hyper-V either, whatever its settings say.
         (
             record.guest == Guest::Windows && settings.tpm,

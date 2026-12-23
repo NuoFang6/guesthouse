@@ -1,6 +1,8 @@
 use super::network::{log, net, problems, start_and_run, stop, wait_net};
+use super::remote_view::{info, refused, share, windows_machine};
 use super::*;
 use guesthouse_control::Forward;
+use guesthouse_remote_view_core::share::ShareState;
 
 fn native() -> MachineSettings {
     MachineSettings { vmm_backend: VmmBackend::Native, ..hardware(8192, Card::Default) }
@@ -93,4 +95,27 @@ fn its_vmm_makes_its_forwards_and_windows_is_told_of_none() {
     stop(service, "win");
     let booted = service.work.booted.lock().unwrap();
     assert_eq!(booted.iter().map(|boot| boot.forwards.clone()).collect::<Vec<_>>(), [both, vec![], vec![]]);
+}
+
+/// What passes other devices on to a guest looks for it on Hyper-V's network, where this one isn't.
+#[test]
+fn other_devices_do_not_view_a_machine_on_the_own_vmm() {
+    let setup = setup("native-view", has_it());
+    let service = &setup.service;
+    windows_machine(&setup, "win");
+    assert_eq!(change(service, native()), [Answer::Ok]);
+    let reason = refused(share(service, "win", Some(true)));
+    assert!(reason.contains("Native Backend"), "{reason}");
+    assert_eq!(change(service, hardware(8192, Card::Default)), [Answer::Ok]);
+    assert_eq!(info(share(service, "win", Some(true))).state, ShareState::Starting, "on, once it runs");
+
+    // It can be on from before, and then the machine's start is told, and it can still be turned off.
+    assert_eq!(change(service, native()), [Answer::Ok]);
+    start_and_run(service, "win");
+    assert!(service.work.booted.lock().unwrap().last().unwrap().remote_view);
+    stop(service, "win");
+    share(service, "win", Some(false));
+    start_and_run(service, "win");
+    assert!(!service.work.booted.lock().unwrap().last().unwrap().remote_view);
+    stop(service, "win");
 }

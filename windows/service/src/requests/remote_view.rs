@@ -18,9 +18,9 @@
 
 use super::{Service, Work, no_machine};
 use crate::machines::{ViewStanding, write_switch};
-use crate::store::Held;
+use crate::store::{Held, Settings};
 use guesthouse_control::Event as MachineEvent;
-use guesthouse_control::{Answer, NetworkMode};
+use guesthouse_control::{Answer, NetworkMode, VmmBackend};
 use guesthouse_host_windows::guest_ctl::GuestCtl;
 use guesthouse_host_windows::machine::Guest;
 use guesthouse_host_windows::network::{Protocol, parse_view_rule_name, view_rule_name};
@@ -137,7 +137,7 @@ pub(super) fn now_ms() -> Millis {
 
 /// Why `record`'s machine can't be viewed from other devices, if it can't: what turning it on
 /// refuses, and what a running machine's view says when it was turned on before.
-fn refusal(name: &str, record: &Record, network: bool) -> Option<String> {
+fn refusal(name: &str, record: &Record, settings: &Settings) -> Option<String> {
     if record.guest != Guest::Windows {
         return Some(NOT_WINDOWS.into());
     }
@@ -146,7 +146,14 @@ fn refusal(name: &str, record: &Record, network: bool) -> Option<String> {
             "{name} isn't set up yet. Its first start sets it up; turn this on once it has."
         ));
     }
-    (!network).then(|| {
+    // Its guest has an address in a network of its own, which this PC's relay doesn't reach.
+    if settings.vmm_backend == VmmBackend::Native {
+        return Some(format!(
+            "{name} runs on Guesthouse's own VMM, where other devices can't view it yet. Turn off Native Backend \
+             on its Hardware page first."
+        ));
+    }
+    (!settings.network).then(|| {
         format!("{name} has no network, so no other device can reach it. Turn its network on first.")
     })
 }
@@ -263,8 +270,8 @@ impl<W: Work> Service<W> {
         let _one_at_a_time = self.switching.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if on {
             let record = Record::load(&self.machines.store.disk(name)).unwrap_or_default();
-            let network = self.machines.lock()[name].settings.network;
-            if let Some(reason) = refusal(name, &record, network) {
+            let settings = self.machines.lock()[name].settings.clone();
+            if let Some(reason) = refusal(name, &record, &settings) {
                 return Err(reason);
             }
         }
@@ -426,14 +433,13 @@ impl<W: Work> Service<W> {
 
     /// The port and guest address `name`'s view should be open on now, or what it shows instead.
     fn wanted_view(&self, name: &str, record: &Record) -> Result<Wanted, ViewStanding> {
-        let (switch, network, said, bridged, given, told) = {
+        let (switch, settings, said, given, told) = {
             let entries = self.machines.lock();
             let entry = entries.get(name).ok_or_else(|| standing(ShareState::Off, None))?;
             (
                 entry.remote_view,
-                entry.settings.network,
+                entry.settings.clone(),
                 entry.run_address.clone(),
-                matches!(entry.settings.network_mode, NetworkMode::Bridged { .. }),
                 entry.boot_addresses.clone(),
                 entry.removed_told,
             )
@@ -442,7 +448,7 @@ impl<W: Work> Service<W> {
             (true, Some(port)) => port,
             _ => return Err(standing(ShareState::Off, None)),
         };
-        if let Some(reason) = refusal(name, record, network) {
+        if let Some(reason) = refusal(name, record, &settings) {
             return Err(standing(ShareState::Failed, Some(reason)));
         }
         // Not before the guest has been told again of the devices removed from it.
@@ -459,7 +465,7 @@ impl<W: Work> Service<W> {
         })?;
         // A bridged guest lets in only the addresses this PC had as it started. One this PC has
         // taken since, as a new lease or another network gives, is let in from its next start.
-        if bridged
+        if matches!(settings.network_mode, NetworkMode::Bridged { .. })
             && let Some(from) = self.work.source_towards(guest)
             && !given.contains(&from)
         {

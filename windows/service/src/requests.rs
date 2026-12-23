@@ -470,7 +470,10 @@ impl<W: Work> Service<W> {
         let store = &self.machines.store;
         let disk = store.disk(&name);
         drop_installer(store, &name, &disk);
-        let entry_settings = self.machines.lock()[&name].settings.clone();
+        let (entry_settings, remote_view) = {
+            let entries = self.machines.lock();
+            (entries[&name].settings.clone(), entries[&name].remote_view.allow_remote_view)
+        };
         // Each share is checked again at every start, as whoever is starting the machine, and held
         // open while it runs: what was checked when it was chosen could have been put in a link's
         // place since, and the boot gives the folder to the machine as the system. One refused
@@ -516,6 +519,7 @@ impl<W: Work> Service<W> {
             network: entry_settings.network,
             shares,
             forwards: forwards::forwards_of_its_vmm(&entry_settings),
+            remote_view,
             bridge: match &entry_settings.network_mode {
                 NetworkMode::Shared => None,
                 NetworkMode::Bridged { adapter } => Some(adapter.clone()),

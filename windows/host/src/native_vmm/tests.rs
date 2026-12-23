@@ -172,6 +172,7 @@ fn what_the_vmm_has_nothing_for_is_refused_by_name() {
         (BootSettings { gpu: GpuChoice::Default, ..machine() }, linux(), "a graphics card"),
         (BootSettings { network: true, bridge, ..machine() }, linux(), "bridged"),
         (BootSettings { shares: vec![share], ..machine() }, linux(), "shares folders"),
+        (BootSettings { remote_view: true, ..machine() }, linux(), "other devices"),
         (BootSettings { nested_virtualization: true, ..machine() }, linux(), "virtual machines of its own"),
         (BootSettings { processors: 65, ..machine() }, linux(), "more than 64 processors"),
     ] {
