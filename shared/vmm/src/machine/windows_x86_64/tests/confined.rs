@@ -18,6 +18,8 @@ const CASE: &str = "confined-case=";
 const FOLDER: &str = "confined-folder=";
 /// How long one may take, with a guest that hangs for as long as it is let.
 const LIMIT: Duration = Duration::from_secs(120);
+/// Whose container it is.
+const MACHINE: u128 = u128::from_be_bytes(*b"gh_vmm_confined_");
 /// For the guest's 512 MiB, and what its program has beside them.
 const MEMORY: usize = 768 << 20;
 
@@ -59,7 +61,7 @@ fn passes_in_a_child(case: &str, folder: &Path, start: Start) -> String {
             }
         }
         Start::Contained => {
-            let mut jail = Jail::for_machine("guesthouse.vmm-test", MEMORY);
+            let mut jail = Jail::for_machine(MACHINE, MEMORY);
             for file in std::fs::read_dir(folder).unwrap() {
                 jail = jail.changes(&file.unwrap().path());
             }

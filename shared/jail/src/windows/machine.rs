@@ -47,10 +47,14 @@ unsafe extern "system" {
 }
 
 impl Jail {
-    /// A jail for the program that runs one machine, which `name` is the container of. `memory_limit` is for
-    /// the guest's memory and the program's own.
-    pub fn for_machine(name: &str, memory_limit: usize) -> Self {
-        Jail { runs: Runs::Machine, ..Jail::new(name).memory_limit(memory_limit) }
+    /// A jail for the program that runs the machine `id`, which its container is named after. `memory_limit`
+    /// is for the guest's memory and the program's own.
+    ///
+    /// The id is one for the machine alone, made at random with it and kept with it, and not its name: a new
+    /// machine may get the name of one that is gone. What the old one could open, this jail's program can
+    /// open too, for as long as the files' access lists say so, see [`Jail::take_back`].
+    pub fn for_machine(id: u128, memory_limit: usize) -> Self {
+        Jail { runs: Runs::Machine, ..Jail::new(&container_name(id)).memory_limit(memory_limit) }
     }
 
     /// The name by which the pipe that the program makes as `\\.\pipe\LOCAL\<name>` is opened from outside.
@@ -63,6 +67,12 @@ impl Jail {
         let sid = text(container.sid)?;
         Ok(format!(r"\\.\pipe\Sessions\{session}\AppContainerNamedObjects\{sid}\{name}"))
     }
+}
+
+/// A number leaves no room for what Windows makes of a container's name: it takes capitals for small letters,
+/// stops at a zero, and gives a program from its Store's container to whoever says its family's name.
+fn container_name(id: u128) -> String {
+    format!("guesthouse.machine.{id:032x}")
 }
 
 /// This process's token with as little left of the user as the machine's files need, in the container.
@@ -119,7 +129,7 @@ struct Capability {
 
 impl Capability {
     fn named(name: &str) -> io::Result<Self> {
-        let name = wide(OsStr::new(name));
+        let name = wide(OsStr::new(name))?;
         let mut found = Capability { groups: (null_mut(), 0), sids: (null_mut(), 0) };
         // SAFETY: the name ends in a zero, and the rest are places for the two lists and their lengths.
         check(unsafe {
@@ -165,5 +175,20 @@ pub(super) fn text(sid: PSID) -> io::Result<String> {
         let copy = String::from_utf16_lossy(std::slice::from_raw_parts(text, length));
         LocalFree(text.cast());
         Ok(copy)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_machines_container_goes_by_its_id_alone() {
+        assert_eq!(container_name(0xAB), "guesthouse.machine.000000000000000000000000000000ab");
+        // Windows takes no longer name, and one from its Store has a `_` in it.
+        assert!(container_name(u128::MAX).len() <= 64 && !container_name(u128::MAX).contains('_'));
+        let pipe = |id| Jail::for_machine(id, 0).pipe("control").unwrap();
+        assert_eq!(pipe(1), pipe(1));
+        assert_ne!(pipe(1), pipe(1 << 127 | 1));
     }
 }

@@ -75,7 +75,7 @@ fn give_list(path: &Path, sddl: &str) {
     let mut descriptor = null_mut();
     // SAFETY: the text ends in a zero, and Windows makes a descriptor of it, to be freed.
     unsafe {
-        let text = wide(OsStr::new(sddl));
+        let text = wide(OsStr::new(sddl)).unwrap();
         check(ConvertStringSecurityDescriptorToSecurityDescriptorW(
             text.as_ptr(),
             SDDL_REVISION_1,
@@ -204,7 +204,7 @@ fn only_a_file_on_a_disk_is_opened() {
 fn files_are_opened_by_the_rights_of_the_thread() {
     let folder = Folder::new();
     let file = folder.file("disk");
-    let jail = Jail::for_machine("guesthouse.jail-test.one", 0);
+    let jail = Jail::for_machine(1, 0);
     let own = crate::windows::own_token(TOKEN_DUPLICATE | TOKEN_QUERY).unwrap();
     let mut low = [0u32; 17];
     let mut size = size_of_val(&low) as u32;

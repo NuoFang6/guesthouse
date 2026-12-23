@@ -27,8 +27,8 @@ use windows_sys::Win32::System::Threading::{
 
 /// The first argument that makes the program the jailed side.
 pub const INSIDE: &str = "--runs-the-machine";
-const MACHINE: &str = "guesthouse.jail-test.one";
-const ANOTHER: &str = "guesthouse.jail-test.another";
+const MACHINE: u128 = u128::from_be_bytes(*b"gh_jail_test_one");
+const ANOTHER: u128 = u128::from_be_bytes(*b"gh_jail_test_two");
 const MEMORY: usize = 256 << 20;
 /// More than a jail has when nothing is said of its memory.
 const MUCH: usize = 128 << 20;
@@ -64,12 +64,12 @@ fn one_base_for_many(folder: &Path) {
     assert_eq!(let_in, STARTERS * EACH_STARTS, "some lost their line to another's");
 }
 
-fn lets_in(base: &Path, starter: &str) {
+fn lets_in(base: &Path, starter: usize) {
     io::stdout().write_all(b".").unwrap();
     io::stdout().flush().unwrap();
     io::stdin().read_to_end(&mut Vec::new()).unwrap();
-    for machine in 0..EACH_STARTS {
-        Jail::for_machine(&format!("{ANOTHER}.{starter}.{machine}"), MEMORY).reads(base).let_in().unwrap();
+    for machine in starter * EACH_STARTS..(starter + 1) * EACH_STARTS {
+        Jail::for_machine(ANOTHER + 1 + machine as u128, MEMORY).reads(base).let_in().unwrap();
     }
 }
 
@@ -210,7 +210,7 @@ fn attempts(folder: &Path, port: u16, parent: u32) -> Vec<(&'static str, io::Res
 pub fn inside(arguments: &[String]) {
     match arguments[0].as_str() {
         "machine" => {}
-        "lets in" => return lets_in(Path::new(&arguments[1]), &arguments[2]),
+        "lets in" => return lets_in(Path::new(&arguments[1]), arguments[2].parse().unwrap()),
         // What another starts, to see whether it can.
         _ => return,
     }

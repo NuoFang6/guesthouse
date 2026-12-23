@@ -282,10 +282,11 @@ impl Turn {
         let failed =
             |error: io::Error| io::Error::new(error.kind(), format!("its access list is locked: {error}"));
         let mut descriptor = null_mut();
+        let (name, for_whom) = (wide(OsStr::new(TURN))?, wide(OsStr::new(TURN_IS_FOR))?);
         // SAFETY: the text ends in a zero, and `descriptor` is a place for what Windows makes of it.
         check(unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                wide(OsStr::new(TURN_IS_FOR)).as_ptr(),
+                for_whom.as_ptr(),
                 SDDL_REVISION_1,
                 &mut descriptor,
                 null_mut(),
@@ -298,7 +299,7 @@ impl Turn {
         };
         let access = MUTEX_MODIFY_STATE | SYNCHRONIZE;
         // SAFETY: the name ends in a zero, and the descriptor is the one that was just made.
-        let mutex = unsafe { CreateMutexExW(&attributes, wide(OsStr::new(TURN)).as_ptr(), 0, access) };
+        let mutex = unsafe { CreateMutexExW(&attributes, name.as_ptr(), 0, access) };
         let error = io::Error::last_os_error();
         // SAFETY: Windows made the descriptor with LocalAlloc for the caller to free, and nobody uses it now.
         unsafe { LocalFree(descriptor) };

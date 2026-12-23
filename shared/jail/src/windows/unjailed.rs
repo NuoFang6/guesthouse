@@ -27,8 +27,8 @@ pub fn start_unjailed(program: &Path, arguments: &[&OsStr], handles: Handles) ->
     startup.StartupInfo.hStdError = raw(&handles.stderr);
     startup.lpAttributeList = attributes.list;
 
-    let application = wide(program.as_os_str());
-    let mut command_line = wide(&command_line(program.as_os_str(), arguments));
+    let application = wide(program.as_os_str())?;
+    let mut command_line = wide(&command_line(program.as_os_str(), arguments))?;
     // SAFETY: an all-zero PROCESS_INFORMATION is valid for the call to fill.
     let mut started: PROCESS_INFORMATION = unsafe { zeroed() };
     // SAFETY: both strings end in a zero and outlive the call, the command line is writable as the call

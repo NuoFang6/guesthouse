@@ -273,8 +273,8 @@ impl Jail {
         startup.StartupInfo.hStdError = raw(&handles.stderr);
         startup.lpAttributeList = attributes.list;
 
-        let application = wide(program.as_os_str());
-        let mut command_line = wide(&command_line(program.as_os_str(), arguments));
+        let application = wide(program.as_os_str())?;
+        let mut command_line = wide(&command_line(program.as_os_str(), arguments))?;
         // SAFETY: an all-zero PROCESS_INFORMATION is valid for the call to fill.
         let mut started: PROCESS_INFORMATION = unsafe { zeroed() };
         // Suspended, so it's in its job before it runs a single instruction of its own. No console:
@@ -439,7 +439,7 @@ struct Container {
 impl Container {
     /// The container `profile`, made for this user the first time it's asked for.
     fn open(profile: &str) -> io::Result<Self> {
-        let name = wide(OsStr::new(profile));
+        let name = wide(OsStr::new(profile))?;
         let mut sid: PSID = null_mut();
         // SAFETY: the strings end in a zero and outlive the call, no capabilities are given, and
         // `sid` is a place for the container's SID.
@@ -455,7 +455,7 @@ impl Container {
 
     /// The container `name`, without a profile of it. Its SID is made from the name alone.
     fn derive(name: &str) -> io::Result<Self> {
-        let name = wide(OsStr::new(name));
+        let name = wide(OsStr::new(name))?;
         let mut sid: PSID = null_mut();
         // SAFETY: the name ends in a zero and outlives the call, and `sid` is a place for the SID.
         check_hresult(unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid) })?;
@@ -574,8 +574,15 @@ fn raw(handle: &Option<OwnedHandle>) -> HANDLE {
     handle.as_ref().map_or(null_mut(), |handle| handle.as_raw_handle())
 }
 
-fn wide(text: &OsStr) -> Vec<u16> {
-    text.encode_wide().chain(std::iter::once(0)).collect()
+/// `text` with the zero at its end that Windows wants. What comes after another one would be lost without a
+/// word: the end of a name, or a program's last arguments.
+fn wide(text: &OsStr) -> io::Result<Vec<u16>> {
+    let mut wide: Vec<u16> = text.encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("there is a zero in {text:?}")));
+    }
+    wide.push(0);
+    Ok(wide)
 }
 
 /// A command line as Windows' C runtime splits it back into the same arguments.
@@ -645,6 +652,22 @@ mod tests {
         assert_eq!(line, r#""C:\a b\x.exe" plain "say \"hi\"""#);
         assert_eq!(quoted(r"C:\path with space\"), r#""C:\path with space\\""#);
         assert_eq!(quoted(""), r#""""#);
+    }
+
+    #[test]
+    fn a_zero_ends_no_name_and_no_command_line_early() {
+        let program = std::env::current_exe().unwrap();
+        let handles = || {
+            let nowhere = std::fs::File::options().write(true).open("NUL").unwrap();
+            Handles { stdout: Some(nowhere.into()), ..Handles::default() }
+        };
+        let refused = [
+            Jail::new("guesthouse.jail-test\0.other").spawn(&program, &[], handles()),
+            Jail::for_machine(1, 1 << 20).spawn(&program, &[OsStr::new("--list\0")], handles()),
+        ];
+        for result in refused {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
     }
 
     #[test]
