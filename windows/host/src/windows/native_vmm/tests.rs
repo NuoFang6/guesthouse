@@ -12,6 +12,7 @@ use std::fs;
 use std::sync::mpsc::RecvTimeoutError;
 
 mod console;
+mod ends;
 mod guest;
 mod keeper;
 mod needs;
@@ -323,9 +324,33 @@ fn a_pc_without_the_program_does_not_have_the_vmm() {
 /// The real VMM with a Linux guest that has a raw disk and runs `program`. Nothing where this PC has not
 /// all it takes.
 fn real(folder: &Folder, program: Vec<u8>) -> Option<Ready> {
+    real_with(folder, program, real_settings(folder), None)
+}
+
+fn real_settings(folder: &Folder) -> BootSettings {
+    BootSettings {
+        memory_mb: 512,
+        processors: 2,
+        gpu: GpuChoice::None,
+        network: false,
+        jail: false,
+        vmm_backend: VmmBackend::Native,
+        ..BootSettings::new("guesthouse-test-real", folder.path("m.raw"))
+    }
+}
+
+/// The same machine again, if it was there before.
+fn real_with(
+    folder: &Folder,
+    program: Vec<u8>,
+    settings: BootSettings,
+    sound_helper: Option<PathBuf>,
+) -> Option<Ready> {
     let (vmm, kernel) = vmm_and_kernel()?;
-    let (disk, initrd) = (folder.path("m.raw"), folder.path("initrd"));
-    fs::write(&disk, guest::disk()).unwrap();
+    let initrd = folder.path("initrd");
+    if !settings.disk.exists() {
+        fs::write(&settings.disk, guest::disk()).unwrap();
+    }
     fs::write(&initrd, guest::initrd(program)).unwrap();
     let own_kernel = folder.path("kernel");
     fs::write(&own_kernel, fs::read(kernel).unwrap()).unwrap();
@@ -333,19 +358,10 @@ fn real(folder: &Folder, program: Vec<u8>) -> Option<Ready> {
     for installed in [&kernel, &initrd] {
         for_every_container(installed);
     }
-    let settings = BootSettings {
-        memory_mb: 512,
-        processors: 2,
-        gpu: GpuChoice::None,
-        network: false,
-        jail: false,
-        vmm_backend: VmmBackend::Native,
-        ..BootSettings::new("guesthouse-test-real", disk)
-    };
     let start = Some(Start::Kernel { kernel, initrd, append: "console=ttyS0 panic=-1".into() });
-    let record = Record { guest: Guest::Linux, installed: true, ..Record::default() };
+    let record = Record { guest: Guest::Linux, installed: true, ..Record::load(&settings.disk).unwrap() };
     record.save(&settings.disk).unwrap();
-    Some(ready(&settings, &Running::with(Parts { vmm, sound_helper: None, start })).unwrap())
+    Some(ready(&settings, &Running::with(Parts { vmm, sound_helper, start })).unwrap())
 }
 
 struct Ends<'a>(&'a Watched, &'a str);
