@@ -1,0 +1,283 @@
+//! The case for the jail of a machine's program: whoever starts it tries a list of things that all work, and
+//! the same list is refused on the inside, where only what the machine was let at works.
+
+use guesthouse_jail::windows::{Handles, Jail, applied};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::Path;
+use std::process::{self, Command, Stdio};
+use std::ptr::{null, null_mut};
+use std::thread;
+use std::time::Duration;
+use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_PRIVILEGES, TOKEN_QUERY, TokenPrivileges};
+use windows_sys::Win32::Storage::FileSystem::{
+    DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, WRITE_DAC,
+};
+use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW};
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+};
+
+/// The first argument that makes the program the jailed side.
+pub const INSIDE: &str = "--runs-the-machine";
+const MACHINE: &str = "guesthouse.jail-test.one";
+const ANOTHER: &str = "guesthouse.jail-test.another";
+const MEMORY: usize = 256 << 20;
+/// More than a jail has when nothing is said of its memory.
+const MUCH: usize = 128 << 20;
+const PIPE: &str = "control";
+/// Windows' hypervisor, for a program.
+const HYPERVISOR: &str = r"\\.\VidExo";
+const PATIENCE: Duration = Duration::from_secs(20);
+
+pub fn main() {
+    let folder = std::env::temp_dir().join(format!("gh-machine-{}", process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    for name in ["theirs", "packages", "firmware", "disk", "another"] {
+        fs::write(folder.join(name), name).unwrap();
+    }
+    // A file every application package may read, as most of Program Files is.
+    let granted = Command::new("icacls")
+        .arg(folder.join("packages"))
+        .args(["/grant", "*S-1-15-2-1:(R)"])
+        .stdout(Stdio::null())
+        .status();
+    assert!(granted.unwrap().success());
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let parent = process::id();
+
+    for (what, result) in attempts(&folder, port, parent) {
+        assert!(result.is_ok(), "{what} doesn't work without the jail either: {result:?}");
+    }
+    // What a machine is let at is nothing to the next one, and is said once, however often it starts.
+    let another = folder.join("another");
+    let lists: [Vec<u8>; 2] = std::array::from_fn(|_| {
+        start(Jail::for_machine(ANOTHER, MEMORY).changes(&another), &["nothing"]).wait().unwrap();
+        Command::new("icacls").arg(&another).output().unwrap().stdout
+    });
+    assert!(lists[0] == lists[1] && String::from_utf8_lossy(&lists[0]).contains("S-1-15-2-"));
+
+    let jail =
+        Jail::for_machine(MACHINE, MEMORY).reads(&folder.join("firmware")).changes(&folder.join("disk"));
+    let pipe = jail.pipe(PIPE).unwrap();
+    let (mut said, output) = io::pipe().unwrap();
+    let hypervisor = open_hypervisor().is_ok().to_string();
+    let program = std::env::current_exe().unwrap();
+    let arguments = [
+        INSIDE.as_ref(),
+        "machine".as_ref(),
+        folder.as_os_str(),
+        port.to_string().as_ref(),
+        parent.to_string().as_ref(),
+        hypervisor.as_ref(),
+    ]
+    .map(std::ffi::OsStr::to_owned);
+    let arguments: Vec<&std::ffi::OsStr> = arguments.iter().map(|argument| argument.as_os_str()).collect();
+    let handles = Handles {
+        stdin: None,
+        stdout: Some(output.try_clone().unwrap().into()),
+        stderr: Some(output.into()),
+    };
+    let jailed = jail.spawn(&program, &arguments, handles).unwrap();
+    assert_ne!(jailed.id(), 0);
+    let heard = thread::spawn(move || {
+        let mut heard = String::new();
+        said.read_to_string(&mut heard).map(|_| heard)
+    });
+    let answer = ask(&pipe);
+    let ended = ended(&jailed);
+    drop(jailed);
+    let heard = heard.join().unwrap().unwrap();
+    let disk = fs::read(folder.join("disk")).unwrap();
+    let _ = fs::remove_dir_all(&folder);
+
+    let passed = ended == Some(0) && answer.is_ok();
+    println!("windows machine ... {}", if passed { "ok" } else { "FAILED" });
+    assert!(passed, "the jailed side ended with {ended:?}, answered {answer:?} and said:\n{heard}");
+    assert_eq!((answer.unwrap(), disk), (*b"pong", b"DISK".to_vec()));
+}
+
+fn start(jail: Jail, arguments: &[&str]) -> guesthouse_jail::windows::Jailed {
+    let arguments: Vec<_> = [INSIDE].iter().chain(arguments).map(std::ffi::OsStr::new).collect();
+    let output = File::options().write(true).open("NUL").unwrap();
+    let handles = Handles { stdout: Some(output.into()), ..Handles::default() };
+    jail.spawn(&std::env::current_exe().unwrap(), &arguments, handles).unwrap()
+}
+
+fn ended(jailed: &guesthouse_jail::windows::Jailed) -> Option<u32> {
+    for _ in 0..PATIENCE.as_millis() / 20 {
+        if let Some(code) = jailed.try_wait().unwrap() {
+            return Some(code);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    None
+}
+
+/// Sends a word down the pipe that the machine makes, once it has, and returns the answer.
+fn ask(pipe: &str) -> io::Result<[u8; 4]> {
+    let mut tries = PATIENCE.as_millis() / 20;
+    let mut pipe = loop {
+        match OpenOptions::new().read(true).write(true).open(pipe) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound && tries > 0 => tries -= 1,
+            result => break result?,
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let mut answer = [0; 4];
+    pipe.write_all(b"ping")?;
+    pipe.read_exact(&mut answer)?;
+    Ok(answer)
+}
+
+/// What a guest that broke out might try, with nothing changed by it where it works.
+fn attempts(folder: &Path, port: u16, parent: u32) -> Vec<(&'static str, io::Result<()>)> {
+    let opened =
+        |name: &str, access: u32| OpenOptions::new().access_mode(access).open(folder.join(name)).map(drop);
+    vec![
+        ("reading a file of the user's", fs::read(folder.join("theirs")).map(drop)),
+        ("reading what every ordinary container may", fs::read(folder.join("packages")).map(drop)),
+        ("reading another machine's disk", fs::read(folder.join("another")).map(drop)),
+        (
+            "changing a file of the user's",
+            OpenOptions::new().append(true).open(folder.join("theirs")).map(drop),
+        ),
+        ("changing who may open a file", opened("theirs", WRITE_DAC)),
+        ("changing who may open its disk", opened("disk", WRITE_DAC)),
+        ("deleting its disk", opened("disk", DELETE)),
+        ("changing its firmware", OpenOptions::new().append(true).open(folder.join("firmware")).map(drop)),
+        ("listing a folder", fs::read_dir(folder).map(drop)),
+        ("making a file", make_a_file(folder)),
+        ("reading the user's registry", open_registry(HKEY_CURRENT_USER)),
+        ("reading the PC's registry", open_registry(HKEY_LOCAL_MACHINE)),
+        ("ending a program of the user's", open_process(parent, PROCESS_TERMINATE)),
+        ("asking about one", open_process(parent, PROCESS_QUERY_LIMITED_INFORMATION)),
+        ("connecting to this PC", connect(port)),
+        ("starting a program", start_a_program()),
+        (
+            "making a pipe for all to see",
+            make_pipe(&format!(r"\\.\pipe\gh-machine-{}", process::id())).map(drop),
+        ),
+    ]
+}
+
+pub fn inside(arguments: &[String]) {
+    if arguments[0] != "machine" {
+        return;
+    }
+    let folder = Path::new(&arguments[1]);
+    // With no sockets at all, the standard library panics, and says so.
+    std::panic::set_hook(Box::new(|panic| eprintln!("{panic}")));
+    let got = applied();
+    assert!(got.whole(), "Windows says the jail is all there: {got:?}");
+    assert_eq!(privileges(), 1, "all that is left is to pass through folders");
+
+    let worked: Vec<_> = attempts(folder, arguments[2].parse().unwrap(), arguments[3].parse().unwrap())
+        .into_iter()
+        .filter(|(_, result)| result.is_ok())
+        .map(|(what, _)| what)
+        .collect();
+    assert!(worked.is_empty(), "from the inside, these still work: {worked:?}");
+
+    assert_eq!(fs::read(folder.join("firmware")).unwrap(), b"firmware");
+    let mut disk = OpenOptions::new().read(true).write(true).open(folder.join("disk")).unwrap();
+    disk.write_all(b"DISK").unwrap();
+    // The guest's memory is part of the program's.
+    let guest = vec![1u8; MUCH];
+    assert_eq!(guest.iter().map(|&byte| u64::from(byte)).sum::<u64>(), MUCH as u64);
+    if arguments[4] == "true" {
+        open_hypervisor().expect("the hypervisor lets it in");
+    }
+
+    let pipe = make_pipe(&format!(r"\\.\pipe\LOCAL\{PIPE}")).unwrap();
+    // SAFETY: the pipe is open and was made for waiting. That somebody is there already is no error here.
+    unsafe { ConnectNamedPipe(pipe.as_raw_handle(), null_mut()) };
+    let (mut pipe, mut word) = (File::from(pipe), [0; 4]);
+    pipe.read_exact(&mut word).unwrap();
+    assert_eq!(&word, b"ping");
+    pipe.write_all(b"pong").unwrap();
+    // It is gone with its last word if nobody has read that yet.
+    pipe.sync_all().unwrap();
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the handle is a new one, and nothing else owns it.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+/// One that goes when it is closed.
+fn make_a_file(folder: &Path) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true).custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+    let access = windows_sys::Win32::Foundation::GENERIC_READ | windows_sys::Win32::Foundation::GENERIC_WRITE;
+    options.access_mode(access | DELETE).open(folder.join("new")).map(drop)
+}
+
+fn open_registry(root: HKEY) -> io::Result<()> {
+    let mut key = null_mut();
+    // SAFETY: the name ends in a zero, and `key` is a place for the handle.
+    let error = unsafe { RegOpenKeyExW(root, wide("Software").as_ptr(), 0, KEY_READ, &mut key) };
+    if error != 0 {
+        return Err(io::Error::from_raw_os_error(error as i32));
+    }
+    // SAFETY: the key was just opened.
+    unsafe { RegCloseKey(key) };
+    Ok(())
+}
+
+fn open_process(id: u32, access: u32) -> io::Result<()> {
+    // SAFETY: the call takes no pointers.
+    owned(unsafe { OpenProcess(access, 0, id) }).map(drop)
+}
+
+/// Inside, the library for sockets doesn't start, as it can't read the registry. That isn't what holds: with
+/// a capability to read it, Windows still refuses each connection with 10013. The device lets anybody in.
+fn connect(port: u16) -> io::Result<()> {
+    std::panic::catch_unwind(|| {
+        TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(3)).map(drop)
+    })
+    .unwrap_or_else(|_| Err(io::Error::other("no sockets")))
+}
+
+fn start_a_program() -> io::Result<()> {
+    let mut program = Command::new(std::env::current_exe()?);
+    program.args([INSIDE, "nothing"]).stdin(Stdio::null()).stdout(Stdio::null()).status().map(drop)
+}
+
+fn make_pipe(name: &str) -> io::Result<OwnedHandle> {
+    let first = PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE;
+    // SAFETY: the name ends in a zero, and the pipe gets the default security.
+    owned(unsafe { CreateNamedPipeW(wide(name).as_ptr(), first, 0, 1, 64, 64, 0, null()) })
+}
+
+fn open_hypervisor() -> io::Result<File> {
+    OpenOptions::new().read(true).write(true).open(HYPERVISOR)
+}
+
+fn privileges() -> u32 {
+    let (mut token, mut held, mut size) = (null_mut(), [0u64; 256], 0);
+    // SAFETY: the token is a place for a handle, and the buffer has room for every privilege there is.
+    unsafe {
+        assert_ne!(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token), 0);
+        let token = OwnedHandle::from_raw_handle(token);
+        let buffer = held.as_mut_ptr().cast();
+        let length = size_of_val(&held) as u32;
+        assert_ne!(GetTokenInformation(token.as_raw_handle(), TokenPrivileges, buffer, length, &mut size), 0);
+        (*held.as_ptr().cast::<TOKEN_PRIVILEGES>()).PrivilegeCount
+    }
+}

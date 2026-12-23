@@ -15,6 +15,8 @@
 //!
 //! Its standard input, output and error are the handles the parent gives, and nothing else is
 //! inherited. That's how the guest's bytes get in and the checked text gets out.
+//!
+//! A program that runs a guest gets a little more, see [`machine`].
 
 use std::ffi::OsStr;
 use std::io;
@@ -25,6 +27,7 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT,
@@ -35,7 +38,7 @@ use windows_sys::Win32::Security::Isolation::{
 };
 use windows_sys::Win32::Security::{
     ACL, DACL_SECURITY_INFORMATION, FreeSid, GetTokenInformation, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_CAPABILITIES, TOKEN_QUERY, TokenIsAppContainer,
+    SECURITY_CAPABILITIES, TOKEN_ACCESS_MASK, TOKEN_QUERY, TokenIsAppContainer,
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ};
 use windows_sys::Win32::System::JobObjects::{
@@ -45,17 +48,19 @@ use windows_sys::Win32::System::JobObjects::{
     JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_SUSPENDED, CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, GetProcessMitigationPolicy,
-    INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken,
-    PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY, PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
-    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ProcessChildProcessPolicy,
-    ProcessDynamicCodePolicy, ProcessSystemCallDisablePolicy, ResumeThread, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    CREATE_SUSPENDED, CreateProcessAsUserW, CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, GetProcessId,
+    GetProcessMitigationPolicy, INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    OpenProcessToken, PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
+    PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+    PROCESS_INFORMATION, ProcessChildProcessPolicy, ProcessDynamicCodePolicy, ProcessSystemCallDisablePolicy,
+    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject,
 };
 
 pub mod from_inside;
+mod machine;
 mod unjailed;
 
 pub use unjailed::start_unjailed;
@@ -96,18 +101,19 @@ const PROCESS_CREATION_CHILD_PROCESS_RESTRICTED: u32 = 1;
 /// The policy that leaves a container out of what's granted to all application packages, which
 /// makes it a less privileged one, as in Windows' SDK.
 const PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT: u32 = 1;
-/// The attributes a jailed start sets: its container, its handles, its mitigations, its
+/// The most attributes a jailed start sets: its container, its handles, its mitigations, its
 /// child-process policy and its all-packages policy.
 const ATTRIBUTES: u32 = 5;
 /// The most a jailed program may hold in memory, unless the caller says otherwise. What it does is
 /// read lines, so this is generous.
 const DEFAULT_MEMORY_LIMIT: usize = 64 << 20;
 
-/// A jail for one kind of program, named by its AppContainer profile.
+/// A jail for one kind of program, or for one machine's, named by its AppContainer.
 #[derive(Debug, Clone)]
 pub struct Jail {
     profile: String,
     memory_limit: usize,
+    machine: Option<machine::Machine>,
 }
 
 /// The standard handles a jailed program gets. Each is moved in and closed in the parent once the
@@ -130,7 +136,7 @@ impl Jail {
     /// `profile` names the AppContainer, which Windows keeps for the user between runs. It should
     /// be the same for every start of the same program, and different for different programs.
     pub fn new(profile: &str) -> Self {
-        Jail { profile: profile.to_owned(), memory_limit: DEFAULT_MEMORY_LIMIT }
+        Jail { profile: profile.to_owned(), memory_limit: DEFAULT_MEMORY_LIMIT, machine: None }
     }
 
     pub fn memory_limit(mut self, bytes: usize) -> Self {
@@ -140,8 +146,21 @@ impl Jail {
 
     /// Starts `program` with `arguments` in the jail.
     pub fn spawn(&self, program: &Path, arguments: &[&OsStr], handles: Handles) -> io::Result<Jailed> {
-        let container = Container::open(&self.profile)?;
-        container.may_run(program)?;
+        // The program of a machine is one for all of them, installed where Windows lets every container run
+        // it. A line for each in its access list would only make that longer.
+        let (container, token) = match &self.machine {
+            None => {
+                let container = Container::open(&self.profile)?;
+                container.may(program, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE)?;
+                (container, None)
+            }
+            Some(machine) => {
+                let container = Container::derive(&self.profile)?;
+                machine.let_in(&container)?;
+                let token = machine::token(&container)?;
+                (container, Some(token))
+            }
+        };
         let job = job(self.memory_limit)?;
 
         let inherited: Vec<RawHandle> = unique([&handles.stdin, &handles.stdout, &handles.stderr]);
@@ -160,11 +179,14 @@ impl Jail {
         let child_policy: u32 = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
         let packages_policy: u32 = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
         let attributes = AttributeList::new(ATTRIBUTES)?;
-        attributes.set(
-            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-            &raw mut capabilities,
-            size_of::<SECURITY_CAPABILITIES>(),
-        )?;
+        // A token that's in the container already brings this with it.
+        if token.is_none() {
+            attributes.set(
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                &raw mut capabilities,
+                size_of::<SECURITY_CAPABILITIES>(),
+            )?;
+        }
         attributes.set(
             PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
             inherited.as_ptr(),
@@ -199,20 +221,38 @@ impl Jail {
         // its standard handles are all it talks through.
         let flags = EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS | CREATE_SUSPENDED;
         // SAFETY: both strings end in a zero and outlive the call, the command line is writable as
-        // the call needs, and the startup information and its attribute list are filled above.
+        // the call needs, the startup information and its attribute list are filled above, and the token,
+        // where there is one, is open.
         check(unsafe {
-            CreateProcessW(
-                application.as_ptr(),
-                command_line.as_mut_ptr(),
-                null(),
-                null(),
-                1,
-                flags,
-                null(),
-                null(),
-                &raw const startup.StartupInfo,
-                &mut started,
-            )
+            let (application, line) = (application.as_ptr(), command_line.as_mut_ptr());
+            let startup = &raw const startup.StartupInfo;
+            match &token {
+                None => CreateProcessW(
+                    application,
+                    line,
+                    null(),
+                    null(),
+                    1,
+                    flags,
+                    null(),
+                    null(),
+                    startup,
+                    &mut started,
+                ),
+                Some(token) => CreateProcessAsUserW(
+                    token.as_raw_handle(),
+                    application,
+                    line,
+                    null(),
+                    null(),
+                    1,
+                    flags,
+                    null(),
+                    null(),
+                    startup,
+                    &mut started,
+                ),
+            }
         })?;
         // SAFETY: CreateProcessW gave both handles to this process, to own.
         let (process, thread) = unsafe {
@@ -237,14 +277,31 @@ impl Jail {
 impl Jailed {
     /// Waits for the program to end, and gives its exit code.
     pub fn wait(&self) -> io::Result<u32> {
+        self.wait_for(INFINITE)?.ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
+    }
+
+    /// Its exit code, if it has ended.
+    pub fn try_wait(&self) -> io::Result<Option<u32>> {
+        self.wait_for(0)
+    }
+
+    /// Its process id, which nothing else has while this is held.
+    pub fn id(&self) -> u32 {
         // SAFETY: the process handle is open.
-        if unsafe { WaitForSingleObject(self.process.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
-            return Err(io::Error::last_os_error());
+        unsafe { GetProcessId(self.process.as_raw_handle()) }
+    }
+
+    fn wait_for(&self, milliseconds: u32) -> io::Result<Option<u32>> {
+        // SAFETY: the process handle is open.
+        match unsafe { WaitForSingleObject(self.process.as_raw_handle(), milliseconds) } {
+            WAIT_OBJECT_0 => {}
+            WAIT_TIMEOUT => return Ok(None),
+            _ => return Err(io::Error::last_os_error()),
         }
         let mut code = 0;
         // SAFETY: as above, and `code` is a place for the exit code.
         check(unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut code) })?;
-        Ok(code)
+        Ok(Some(code))
     }
 
     pub fn kill(&self) -> io::Result<()> {
@@ -289,14 +346,16 @@ fn first_flag(policy: i32) -> bool {
     read != 0 && flags & 1 != 0
 }
 
-fn in_app_container() -> bool {
+fn own_token(access: TOKEN_ACCESS_MASK) -> io::Result<OwnedHandle> {
     let mut token: HANDLE = null_mut();
     // SAFETY: the pseudo-handle for this process needs no closing, and `token` is a place for one.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return false;
-    }
+    check(unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut token) })?;
     // SAFETY: OpenProcessToken gave the handle to this process, to own.
-    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    Ok(unsafe { OwnedHandle::from_raw_handle(token) })
+}
+
+fn in_app_container() -> bool {
+    let Ok(token) = own_token(TOKEN_QUERY) else { return false };
     let mut is: u32 = 0;
     let mut written = 0;
     // SAFETY: the answer is one 32-bit word, and the buffer is that word.
@@ -328,19 +387,25 @@ impl Container {
             CreateAppContainerProfile(name.as_ptr(), name.as_ptr(), name.as_ptr(), null(), 0, &mut sid)
         };
         if made == hresult_from_win32(ERROR_ALREADY_EXISTS) {
-            // SAFETY: as above.
-            let derived = unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid) };
-            check_hresult(derived)?;
-        } else {
-            check_hresult(made)?;
+            return Self::derive(profile);
         }
+        check_hresult(made)?;
         Ok(Container { sid })
     }
 
-    /// Lets the container read and run `program`, which it couldn't otherwise open: a user's files
-    /// grant nothing to AppContainers, and only system folders do.
-    fn may_run(&self, program: &Path) -> io::Result<()> {
-        let path = wide(program.as_os_str());
+    /// The container `name`, without a profile of it. Its SID is made from the name alone.
+    fn derive(name: &str) -> io::Result<Self> {
+        let name = wide(OsStr::new(name));
+        let mut sid: PSID = null_mut();
+        // SAFETY: the name ends in a zero and outlives the call, and `sid` is a place for the SID.
+        check_hresult(unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid) })?;
+        Ok(Container { sid })
+    }
+
+    /// Gives the container `access` to `file`, or to a folder but not to what is in it, which it couldn't
+    /// otherwise open: a user's files grant nothing to AppContainers, and only system folders do.
+    fn may(&self, file: &Path, access: u32) -> io::Result<()> {
+        let path = wide(file.as_os_str());
         let mut old: *mut ACL = null_mut();
         let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
         // SAFETY: the path ends in a zero, and the two out pointers are places for Windows' answer.
@@ -358,7 +423,7 @@ impl Container {
         };
         check_win32(read)?;
         let grant = EXPLICIT_ACCESS_W {
-            grfAccessPermissions: FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+            grfAccessPermissions: access,
             grfAccessMode: GRANT_ACCESS,
             grfInheritance: NO_INHERITANCE,
             Trustee: TRUSTEE_W {

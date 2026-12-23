@@ -13,6 +13,9 @@ mod windows;
 #[cfg(windows)]
 #[path = "kernel/windows_from_inside.rs"]
 mod windows_from_inside;
+#[cfg(windows)]
+#[path = "kernel/windows_machine.rs"]
+mod windows_machine;
 
 fn main() {
     #[cfg(target_os = "linux")]
@@ -24,12 +27,15 @@ fn main() {
         let arguments: Vec<String> = std::env::args().skip(1).collect();
         match arguments.first().map(String::as_str) {
             Some(windows_from_inside::INSIDE) => windows_from_inside::inside(&arguments[1..]),
+            Some(windows_machine::INSIDE) => windows_machine::inside(&arguments[1..]),
             Some("from_inside") => windows_from_inside::main(),
+            Some("machine") => windows_machine::main(),
             // The jailed side of the other case.
             Some(_) => windows::main(),
             None => {
                 windows::main();
                 windows_from_inside::main();
+                windows_machine::main();
             }
         }
     }

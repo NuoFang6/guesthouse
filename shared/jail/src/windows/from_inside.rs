@@ -9,10 +9,9 @@ use std::io;
 use std::mem::size_of;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
-use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, CreateWellKnownSid, GetSidSubAuthority, GetTokenInformation, LUID_AND_ATTRIBUTES,
-    SE_PRIVILEGE_REMOVED, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_ACCESS_MASK,
+    SE_PRIVILEGE_REMOVED, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SetTokenInformation,
     TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL,
     TOKEN_PRIVILEGES, TOKEN_QUERY, TokenIntegrityLevel, TokenPrivileges, WinUntrustedLabelSid,
 };
@@ -23,10 +22,10 @@ use windows_sys::Win32::System::JobObjects::{
     JobObjectExtendedLimitInformation, JobObjectNetRateControlInformation, SetInformationJobObject,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessMitigationPolicy, OpenProcessToken, PROCESS_MITIGATION_POLICY,
-    ProcessChildProcessPolicy, ProcessDynamicCodePolicy, ProcessExtensionPointDisablePolicy,
-    ProcessImageLoadPolicy, ProcessSignaturePolicy, ProcessStrictHandleCheckPolicy,
-    ProcessSystemCallDisablePolicy, SetProcessMitigationPolicy,
+    GetCurrentProcess, GetProcessMitigationPolicy, PROCESS_MITIGATION_POLICY, ProcessChildProcessPolicy,
+    ProcessDynamicCodePolicy, ProcessExtensionPointDisablePolicy, ProcessImageLoadPolicy,
+    ProcessSignaturePolicy, ProcessStrictHandleCheckPolicy, ProcessSystemCallDisablePolicy,
+    SetProcessMitigationPolicy,
 };
 
 /// The first flag of most policies is the policy itself, as in Windows' SDK.
@@ -139,17 +138,23 @@ pub fn give_up(parts: &[Part]) -> Vec<(Part, io::Error)> {
     wanted.filter_map(|part| part.give_up().err().map(|error| (part, error))).collect()
 }
 
-/// Turns the policy's `flags` on, and makes sure that they are.
+/// Turns the policy's `flags` on, unless whoever started this process did, and makes sure that they are.
 fn policy(policy: PROCESS_MITIGATION_POLICY, flags: u32) -> io::Result<()> {
-    let mut now: u32 = 0;
-    // SAFETY: each of these policies is one 32-bit word of flags, which is what both buffers are, and the
-    // pseudo-handle for this process needs no closing.
-    unsafe {
-        super::check(SetProcessMitigationPolicy(policy, (&raw const flags).cast(), size_of::<u32>()))?;
-        let process = GetCurrentProcess();
-        super::check(GetProcessMitigationPolicy(process, policy, (&raw mut now).cast(), size_of::<u32>()))?;
+    if policy_flags(policy)? & flags == flags {
+        return Ok(());
     }
-    took(now & flags == flags)
+    // SAFETY: each of these policies is one 32-bit word of flags, which is what the buffer is.
+    super::check(unsafe { SetProcessMitigationPolicy(policy, (&raw const flags).cast(), size_of::<u32>()) })?;
+    took(policy_flags(policy)? & flags == flags)
+}
+
+fn policy_flags(policy: PROCESS_MITIGATION_POLICY) -> io::Result<u32> {
+    let mut now: u32 = 0;
+    // SAFETY: as above, and the pseudo-handle for this process needs no closing.
+    super::check(unsafe {
+        GetProcessMitigationPolicy(GetCurrentProcess(), policy, (&raw mut now).cast(), size_of::<u32>())
+    })?;
+    Ok(now)
 }
 
 fn took(is_so: bool) -> io::Result<()> {
@@ -180,14 +185,6 @@ unsafe fn enter_job<T>(class: JOBOBJECTINFOCLASS, limit: &T) -> io::Result<()> {
     took(inside != 0)
 }
 
-fn own_token(access: TOKEN_ACCESS_MASK) -> io::Result<OwnedHandle> {
-    let mut token: HANDLE = null_mut();
-    // SAFETY: the pseudo-handle for this process needs no closing, and `token` is a place for one.
-    super::check(unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut token) })?;
-    // SAFETY: OpenProcessToken gave the handle to this process, to own.
-    Ok(unsafe { OwnedHandle::from_raw_handle(token) })
-}
-
 /// What Windows says of the token. In words, so that each of its structures is aligned in them.
 fn token_information(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u64>> {
     let mut size = 0;
@@ -202,7 +199,7 @@ fn token_information(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io:
 }
 
 fn remove_privileges() -> io::Result<()> {
-    let token = own_token(TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY)?;
+    let token = super::own_token(TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY)?;
     let mut held = token_information(&token, TokenPrivileges)?;
     let list: *mut TOKEN_PRIVILEGES = held.as_mut_ptr().cast();
     // SAFETY: Windows filled the buffer with this structure, and as many entries in it as it counts. The
@@ -220,7 +217,7 @@ fn remove_privileges() -> io::Result<()> {
 }
 
 fn distrust() -> io::Result<()> {
-    let token = own_token(TOKEN_ADJUST_DEFAULT | TOKEN_QUERY)?;
+    let token = super::own_token(TOKEN_ADJUST_DEFAULT | TOKEN_QUERY)?;
     let mut size = SECURITY_MAX_SID_SIZE;
     let mut sid = [0u32; SECURITY_MAX_SID_SIZE as usize / size_of::<u32>()];
     let sid = sid.as_mut_ptr().cast();
