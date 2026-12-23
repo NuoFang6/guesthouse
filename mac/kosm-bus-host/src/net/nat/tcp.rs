@@ -36,7 +36,15 @@ const TCP_PUMP_BURST: usize = 1024 * 1024;
 
 /// Half-open / async-connect / DNS-TCP idle eviction timeout.
 pub(super) const TCP_HALF_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+/// Shorter outbound IPv6 connect deadline so unreachable host IPv6 fails fast to IPv4.
+pub(super) const TCP_CONNECT_TIMEOUT_V6: Duration = Duration::from_secs(3);
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+pub(super) struct PendingSyn {
+    pub(super) frame: Box<[u8]>,
+    pub(super) isn: u32,
+    pub(super) deadline: Instant,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct TcpFourTuple {
@@ -49,15 +57,17 @@ pub(super) struct TcpFourTuple {
 pub(super) struct TcpConn {
     pub(super) smol_handle: SocketHandle,
     pub(super) host_fd: Option<OwnedFd>,
-    tuple: TcpFourTuple,
-    buf_bytes: usize,
+    pub(super) tuple: TcpFourTuple,
+    pub(super) buf_bytes: usize,
     pub(super) connecting: bool,
+    pub(super) pending_syn: Option<PendingSyn>,
+    pub(super) is_hostfwd: bool,
     pub(super) expected_unix_uid: Option<libc::uid_t>,
     pub(super) read_armed: bool,
     pub(super) write_armed: bool,
     pub(super) host_eof: bool,
     pub(super) guest_eof: bool,
-    in_ready_queue: bool,
+    pub(super) in_ready_queue: bool,
     pub(super) dns_filter: Option<DnsTcpFilter>,
     pub(super) last_activity: Instant,
 }
@@ -192,6 +202,8 @@ impl NetEngine {
                 tuple,
                 buf_bytes: total_buf,
                 connecting: false,
+                pending_syn: None,
+                is_hostfwd: false,
                 expected_unix_uid: None,
                 read_armed: false,
                 write_armed: false,
@@ -218,16 +230,34 @@ impl NetEngine {
         tuple: TcpFourTuple,
         target: TcpTarget,
     ) {
-        if let Some(&id) = self.tcp_tuples.get(&tuple) {
-            self.mark_tcp_ready(id);
-            self.enqueue_tcp_ingress(frame);
-            return;
-        }
-
         let flags = tcp_hdr[13];
         let is_syn = (flags & 0x02) != 0;
         let is_ack = (flags & 0x10) != 0;
         let is_rst = (flags & 0x04) != 0;
+        let isn = u32::from_be_bytes([tcp_hdr[4], tcp_hdr[5], tcp_hdr[6], tcp_hdr[7]]);
+
+        if let Some(&id) = self.tcp_tuples.get(&tuple) {
+            if let Some(pending_isn) = self.tcp_conns.get(&id).and_then(|c| c.pending_syn.as_ref().map(|p| p.isn)) {
+                if is_rst {
+                    self.remove_tcp_conn(id);
+                    return;
+                }
+                if is_syn && !is_ack {
+                    if pending_isn == isn {
+                        // Duplicate SYN retransmit while host connect is still in flight.
+                        return;
+                    }
+                    // New ISN replaces the stale pending attempt.
+                    self.remove_tcp_conn(id);
+                } else {
+                    return;
+                }
+            } else {
+                self.mark_tcp_ready(id);
+                self.enqueue_tcp_ingress(frame);
+                return;
+            }
+        }
 
         if !is_syn || is_ack || is_rst {
             // Let smoltcp emit RST for stray non-SYN packets (never for RST).
@@ -269,13 +299,27 @@ impl NetEngine {
         }
 
         let mut sock = new_smoltcp_tcp_socket(buf_sz);
-        let listen_ip = ip_addr_to_smol(tuple.remote_ip);
-        if sock.listen(IpEndpoint::new(listen_ip, tuple.remote_port)).is_err() {
-            self.kq.delete_read(host_fd.as_raw_fd());
-            self.kq.delete_write(host_fd.as_raw_fd());
-            self.enqueue_tcp_ingress(frame);
-            return;
+        if !connecting {
+            let listen_ip = ip_addr_to_smol(tuple.remote_ip);
+            if sock.listen(IpEndpoint::new(listen_ip, tuple.remote_port)).is_err() {
+                self.kq.delete_read(host_fd.as_raw_fd());
+                self.kq.delete_write(host_fd.as_raw_fd());
+                self.enqueue_tcp_ingress(frame);
+                return;
+            }
         }
+
+        let now = Instant::now();
+        let pending_syn = if connecting {
+            let timeout = if matches!(tuple.remote_ip, IpAddr::V6(_)) {
+                TCP_CONNECT_TIMEOUT_V6
+            } else {
+                TCP_HALF_OPEN_TIMEOUT
+            };
+            Some(PendingSyn { frame: frame.into(), isn, deadline: now + timeout })
+        } else {
+            None
+        };
 
         let smol_handle = self.sockets.add(sock);
         let total_buf = buf_sz * 2;
@@ -289,6 +333,8 @@ impl NetEngine {
                 tuple,
                 buf_bytes: total_buf,
                 connecting,
+                pending_syn,
+                is_hostfwd: false,
                 expected_unix_uid,
                 read_armed: !connecting,
                 write_armed: connecting,
@@ -296,10 +342,16 @@ impl NetEngine {
                 guest_eof: false,
                 in_ready_queue: false,
                 dns_filter: None,
-                last_activity: Instant::now(),
+                last_activity: now,
             },
         );
         self.stats.tcp_conns_opened.fetch_add(1, Ordering::Relaxed);
+
+        if connecting {
+            // Defer guest SYN-ACK until host connect() completes so unreachable IPv6 fails fast.
+            return;
+        }
+
         self.mark_tcp_ready(id);
 
         // Ensure neighbor entry is warm and feed this SYN immediately so the socket
@@ -371,6 +423,8 @@ impl NetEngine {
                     tuple,
                     buf_bytes: total_buf,
                     connecting: false,
+                    pending_syn: None,
+                    is_hostfwd: true,
                     expected_unix_uid: None,
                     read_armed: false,
                     write_armed: false,
@@ -410,24 +464,62 @@ impl NetEngine {
             self.kq.delete_write(fd);
             conn.write_armed = false;
             conn.connecting = false;
+            let pending = conn.pending_syn.take();
+            let smol_handle = conn.smol_handle;
+            let tuple = conn.tuple;
+            let expected_uid = conn.expected_unix_uid;
 
             if rc < 0 || so_err != 0 {
-                // Async connect failed: abort smoltcp socket and flush TCP RST to guest.
-                self.abort_and_remove_tcp_conn(id);
+                // Async connect failed: release slot and feed saved SYN without listener so
+                // smoltcp replies immediately with TCP RST (or abort if already listening).
+                if let Some(p) = pending {
+                    self.remove_tcp_conn(id);
+                    self.feed_new_tcp_syn(&p.frame);
+                } else {
+                    self.abort_and_remove_tcp_conn(id);
+                }
                 return;
             }
 
-            if let Some(expected_uid) = conn.expected_unix_uid
-                && verify_peer_uid(fd, expected_uid).is_err()
+            if let Some(uid) = expected_uid
+                && verify_peer_uid(fd, uid).is_err()
             {
-                // Async Unix guestfwd peer UID mismatch: close FD and abort connection.
-                self.abort_and_remove_tcp_conn(id);
+                if let Some(p) = pending {
+                    self.remove_tcp_conn(id);
+                    self.feed_new_tcp_syn(&p.frame);
+                } else {
+                    self.abort_and_remove_tcp_conn(id);
+                }
                 return;
             }
 
             let tag = make_tag(TAG_TCP_CONN, id);
-            if self.kq.add_read(fd, tag).is_ok() {
-                conn.read_armed = true;
+            if let Some(p) = pending {
+                let listen_ip = ip_addr_to_smol(tuple.remote_ip);
+                let listen_ok = self
+                    .sockets
+                    .get_mut::<tcp::Socket>(smol_handle)
+                    .listen(IpEndpoint::new(listen_ip, tuple.remote_port))
+                    .is_ok();
+                if !listen_ok {
+                    self.remove_tcp_conn(id);
+                    self.feed_new_tcp_syn(&p.frame);
+                    return;
+                }
+                if self.kq.add_read(fd, tag).is_ok()
+                    && let Some(c) = self.tcp_conns.get_mut(&id)
+                {
+                    c.read_armed = true;
+                    c.last_activity = Instant::now();
+                }
+                if matches!(tuple.guest_ip, IpAddr::V4(_)) {
+                    self.refresh_guest_neighbor(false);
+                }
+                self.feed_new_tcp_syn(&p.frame);
+            } else if self.kq.add_read(fd, tag).is_ok()
+                && let Some(c) = self.tcp_conns.get_mut(&id)
+            {
+                c.read_armed = true;
             }
         }
 
@@ -656,19 +748,26 @@ impl NetEngine {
         if self.tcp_conns.is_empty() {
             return;
         }
+        let now = Instant::now();
         let mut to_remove = std::mem::take(&mut self.reap_tcp_scratch);
         to_remove.clear();
         for (&id, conn) in &self.tcp_conns {
             let sock = self.sockets.get::<tcp::Socket>(conn.smol_handle);
             let state = sock.state();
-            let idle = conn.last_activity.elapsed();
-            let clean_done =
-                state == TcpState::Closed || (state == TcpState::TimeWait && conn.guest_eof && conn.host_eof);
-            let half_open_expired = (conn.connecting
-                || matches!(state, TcpState::Listen | TcpState::SynSent | TcpState::SynReceived))
-                && idle >= TCP_HALF_OPEN_TIMEOUT;
+            let idle = now.saturating_duration_since(conn.last_activity);
+            let is_pending = conn.pending_syn.is_some();
+            let clean_done = !is_pending
+                && (state == TcpState::Closed
+                    || (state == TcpState::TimeWait && conn.guest_eof && conn.host_eof));
+            let half_open_expired = if let Some(ref p) = conn.pending_syn {
+                now >= p.deadline
+            } else {
+                (conn.connecting
+                    || matches!(state, TcpState::Listen | TcpState::SynSent | TcpState::SynReceived))
+                    && idle >= TCP_HALF_OPEN_TIMEOUT
+            };
             let dns_idle_expired = conn.dns_filter.is_some() && idle >= TCP_HALF_OPEN_TIMEOUT;
-            let stale_idle = idle >= TCP_IDLE_TIMEOUT;
+            let stale_idle = !conn.is_hostfwd && idle >= TCP_IDLE_TIMEOUT;
             if clean_done {
                 to_remove.push((id, false));
             } else if half_open_expired || dns_idle_expired || stale_idle {
@@ -677,7 +776,13 @@ impl NetEngine {
         }
         for &(id, should_abort) in &to_remove {
             if should_abort {
-                self.abort_and_remove_tcp_conn(id);
+                let pending = self.tcp_conns.get_mut(&id).and_then(|c| c.pending_syn.take());
+                if let Some(p) = pending {
+                    self.remove_tcp_conn(id);
+                    self.feed_new_tcp_syn(&p.frame);
+                } else {
+                    self.abort_and_remove_tcp_conn(id);
+                }
             } else {
                 self.remove_tcp_conn(id);
             }
@@ -698,7 +803,7 @@ impl NetEngine {
         self.remove_tcp_conn(id);
     }
 
-    fn remove_tcp_conn(&mut self, id: usize) {
+    pub(super) fn remove_tcp_conn(&mut self, id: usize) {
         if let Some(conn) = self.tcp_conns.remove(&id) {
             self.tcp_buf_bytes = self.tcp_buf_bytes.saturating_sub(conn.buf_bytes);
             if let Some(fd) = conn.host_fd.as_ref() {
@@ -807,6 +912,8 @@ mod tests {
                 tuple,
                 buf_bytes: 32_768,
                 connecting: true,
+                pending_syn: None,
+                is_hostfwd: false,
                 expected_unix_uid: Some(wrong_uid),
                 read_armed: false,
                 write_armed: true,

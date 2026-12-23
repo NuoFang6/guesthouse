@@ -176,8 +176,11 @@ impl NetEngine {
                     remote_port: dst_port,
                 };
 
-                // Existing connection (including hostfwd from 10.0.2.2) always passes.
-                if let Some(&id) = self.tcp_tuples.get(&tuple) {
+                // Existing established connection (including hostfwd from 10.0.2.2) always passes;
+                // pending SYNs fall through to `handle_guest_tcp_frame` for retransmit/RST handling.
+                if let Some(&id) = self.tcp_tuples.get(&tuple)
+                    && self.tcp_conns.get(&id).is_some_and(|c| c.pending_syn.is_none())
+                {
                     self.mark_tcp_ready(id);
                     self.enqueue_tcp_ingress(frame);
                     return;
@@ -350,7 +353,9 @@ impl NetEngine {
                     remote_ip: IpAddr::V6(dst_ip),
                     remote_port: dst_port,
                 };
-                if let Some(&id) = self.tcp_tuples.get(&tuple) {
+                if let Some(&id) = self.tcp_tuples.get(&tuple)
+                    && self.tcp_conns.get(&id).is_some_and(|c| c.pending_syn.is_none())
+                {
                     self.mark_tcp_ready(id);
                     self.enqueue_tcp_ingress(frame);
                     return;
