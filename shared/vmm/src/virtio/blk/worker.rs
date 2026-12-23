@@ -18,6 +18,7 @@ use super::{
     VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT, VIRTIO_BLK_T_WRITE_ZEROES,
 };
 use crate::mem::{DmaGuard, GuestMemory};
+use crate::storage::look::Look;
 use crate::virtio::pci::VirtioInterrupt;
 use crate::virtio::queue::{Descriptor, UsedRing, Virtqueue};
 
@@ -329,8 +330,9 @@ pub(super) fn blk_queue_worker(
     let queue_inflight = Arc::new(QueueInflight::new());
     let mut scratch = BlkScratch::new();
     let batch_limit = queue.max_batch_size().min(BLK_MAX_DRAIN_BATCH);
+    let mut look = Look::default();
 
-    while wake.wait_for_work(&queue, &mem) {
+    while wake.wait_for_work(&queue, &mem, &mut look) {
         let avail = queue.avail_count(&mem);
         if avail == 0 {
             continue;
