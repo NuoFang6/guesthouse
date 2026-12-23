@@ -272,6 +272,9 @@ fn allow(variables: &mut [Variable], hashes: &[[u8; 32]]) {
     }
 }
 
+/// What the firmware says when it has tried everything.
+const NOTHING: &str = "No bootable option or device was found";
+
 struct Setup {
     folder: tempfile::TempDir,
     cfg: MachineConfig,
@@ -296,12 +299,27 @@ impl Setup {
         Self { folder, cfg }
     }
 
-    /// Run it to its end, but no longer than `limit`. Returns what came over the serial port since its start.
-    fn run(&self, limit: Duration) -> (ExitReason, String) {
+    /// Run it to its end, or until the firmware finds nothing to start, but no longer than [`LIMIT`]. Returns what
+    /// came over the serial port since its start.
+    fn run(&self) -> (ExitReason, String) {
         let console = self.folder.path().join("console.log");
         let machine = WindowsMachine::new(&self.cfg).unwrap();
-        end_after(&machine, limit);
-        let end = machine.run();
+        end_after(&machine, LIMIT);
+        let (over, stop) = (std::sync::atomic::AtomicBool::new(false), machine.vcpus.remote());
+        let end = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !over.load(std::sync::atomic::Ordering::Relaxed) {
+                    if String::from_utf8_lossy(&std::fs::read(&console).unwrap_or_default()).contains(NOTHING)
+                    {
+                        stop.request_shutdown(ExitReason::Fatal(NOTHING.into()));
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            });
+            let end = machine.run();
+            over.store(true, std::sync::atomic::Ordering::Relaxed);
+            end
+        });
         drop(machine);
         let log = String::from_utf8_lossy(&std::fs::read(&console).unwrap()).into_owned();
         if let Some(keep) = std::env::var_os("GUESTHOUSE_TEST_CONSOLE") {
@@ -339,7 +357,8 @@ fn counter(off_at: u8) -> Vec<u8> {
 }
 
 const PROGRAM: &str = "EFI/BOOT/BOOTX64.EFI";
-const LIMIT: Duration = Duration::from_secs(60);
+/// Long enough for a PC that is busy with other things.
+const LIMIT: Duration = Duration::from_secs(120);
 
 /// What the program said at each start.
 fn said(log: &str) -> Vec<&str> {
@@ -354,7 +373,7 @@ fn a_variable_is_there_after_a_reset_and_for_the_next_process() {
     for controller in [DiskController::Nvme, DiskController::Virtio, DiskController::Sata] {
         let vars = std::fs::read(&vars).unwrap();
         let machine = Setup::new(code.clone(), &vars, &fat(&[(PROGRAM, &counter(3))]), controller);
-        let (end, log) = machine.run(LIMIT);
+        let (end, log) = machine.run();
         assert_eq!(end, ExitReason::PowerOff, "{log}");
         // There is no "Count" at first, and no Secure Boot without keys. O is "not found", I "write protected"
         // and C "invalid parameter" or, for the keys, a change that is none.
@@ -366,7 +385,7 @@ fn a_variable_is_there_after_a_reset_and_for_the_next_process() {
         assert_eq!((count.vendor, count.attributes, count.data), (GUESTHOUSE, KEPT, vec![3]));
         // A new machine from the same files, whose program goes on to six.
         std::fs::write(machine.folder.path().join("disk.img"), fat(&[(PROGRAM, &counter(6))])).unwrap();
-        let (end, log) = machine.run(LIMIT);
+        let (end, log) = machine.run();
         assert_eq!((end, said(&log).len()), (ExitReason::PowerOff, 3), "{log}");
         assert!(said(&log)[0].starts_with("AA4 A0 I"), "{log}");
     }
@@ -379,9 +398,8 @@ fn secure_boot_starts_only_what_its_keys_allow() {
     let program = counter(3);
     let keys = std::fs::read(&vars).unwrap();
     let machine = Setup::new(code.clone(), &keys, &fat(&[(PROGRAM, &program)]), DiskController::Nvme);
-    let (end, log) = machine.run(Duration::from_secs(20));
-    // Nothing is left to start, so it waits until the time is over.
-    assert!(matches!(end, ExitReason::Fatal(_)), "{end:?} {log}");
+    let (end, log) = machine.run();
+    assert_eq!(end, ExitReason::Fatal(NOTHING.into()), "{log}");
     assert_eq!(said(&log), [""; 0], "{log}");
     assert!(log.contains("Access Denied") || log.contains("Security Violation"), "{log}");
 
@@ -389,8 +407,9 @@ fn secure_boot_starts_only_what_its_keys_allow() {
     for (hash, starts) in [(hash(&program), true), (hash(&counter(4)), false)] {
         let vars = changed(&vars, |variables| allow(variables, &[hash]));
         let machine = Setup::new(code.clone(), &vars, &fat(&[(PROGRAM, &program)]), DiskController::Nvme);
-        let (end, log) = machine.run(if starts { LIMIT } else { Duration::from_secs(20) });
+        let (end, log) = machine.run();
         if !starts {
+            assert_eq!(end, ExitReason::Fatal(NOTHING.into()), "{log}");
             assert_eq!(said(&log), [""; 0], "{log}");
             continue;
         }
@@ -479,7 +498,7 @@ fn linux_starts_with_secure_boot_and_changes_only_its_own_variables() {
     let machine = Setup::new(code, &vars, &disk("one", false), DiskController::Nvme);
     for (value, there) in [("one", false), ("two", true)] {
         std::fs::write(machine.folder.path().join("disk.img"), disk(value, there)).unwrap();
-        let (end, log) = machine.run(Duration::from_secs(90));
+        let (end, log) = machine.run();
         assert_eq!(end, ExitReason::PowerOff, "{log}");
         assert!(log.contains(GREETING.trim_end()), "{log}");
         assert!(log.contains("Secure boot enabled"), "{log}");
