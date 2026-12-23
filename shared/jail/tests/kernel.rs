@@ -17,6 +17,9 @@ mod windows_attempts;
 #[path = "kernel/windows_from_inside.rs"]
 mod windows_from_inside;
 #[cfg(windows)]
+#[path = "kernel/windows_helper.rs"]
+mod windows_helper;
+#[cfg(windows)]
 #[path = "kernel/windows_machine.rs"]
 mod windows_machine;
 #[cfg(windows)]
@@ -38,6 +41,8 @@ fn main() {
             Some("from_inside") => windows_from_inside::main(),
             Some("machine") => windows_machine::main(),
             Some("network") => windows_network::main(),
+            Some(windows_helper::INSIDE) => windows_helper::inside(&arguments[1..]),
+            Some("helper") => windows_helper::main(),
             // The jailed side of the other case.
             Some(_) => windows::main(),
             None => {
@@ -45,6 +50,7 @@ fn main() {
                 windows_from_inside::main();
                 windows_machine::main();
                 windows_network::main();
+                windows_helper::main();
             }
         }
     }

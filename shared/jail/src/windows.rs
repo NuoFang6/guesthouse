@@ -17,7 +17,8 @@
 //! inherited, the parent's environment included. That's how the guest's bytes get in and the checked
 //! text gets out.
 //!
-//! A program that runs a guest gets a little more, see [`machine`].
+//! A program that runs a guest gets a little more, see [`machine`], and one that helps it a little less, see
+//! [`helper`].
 
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -61,6 +62,7 @@ mod access;
 mod applied;
 mod environment;
 pub mod from_inside;
+mod helper;
 mod machine;
 mod network;
 mod unjailed;
@@ -133,6 +135,8 @@ enum Runs {
     Network,
     /// The same where the guest may reach this PC, which no container may.
     NetworkWithThisPc,
+    /// To do one thing for a machine, see [`helper`].
+    Helper,
 }
 
 /// The standard handles a jailed program gets. Each is moved in and closed in the parent once the
@@ -218,7 +222,9 @@ impl Jail {
     fn container(&self) -> io::Result<Container> {
         match self.runs {
             Runs::Reader => Container::open(&self.profile),
-            Runs::Machine | Runs::Network | Runs::NetworkWithThisPc => Container::derive(&self.profile),
+            Runs::Machine | Runs::Helper | Runs::Network | Runs::NetworkWithThisPc => {
+                Container::derive(&self.profile)
+            }
         }
     }
 
@@ -231,6 +237,18 @@ impl Jail {
 
     /// Starts `program` with `arguments` in the jail.
     pub fn spawn(&self, program: &Path, arguments: &[&OsStr], handles: Handles) -> io::Result<Jailed> {
+        self.spawn_with(program, arguments, handles, Vec::new())
+    }
+
+    /// The same for a program that gets more handles than the standard ones. Each keeps its number, by which the
+    /// arguments may name it.
+    pub fn spawn_with(
+        &self,
+        program: &Path,
+        arguments: &[&OsStr],
+        handles: Handles,
+        more: Vec<OwnedHandle>,
+    ) -> io::Result<Jailed> {
         let container = self.container()?;
         self.let_at_files(&container)?;
         // The program of a machine is one for all of them, installed where Windows lets every container run
@@ -244,10 +262,12 @@ impl Jail {
             Runs::Machine => Some(machine::token(&container, &machine::CAPABILITIES)?),
             Runs::Network => Some(machine::token(&container, &network::CAPABILITIES)?),
             Runs::NetworkWithThisPc => Some(network::token_with_this_pc()?),
+            Runs::Helper => Some(machine::token(&container, &[])?),
         };
         let job = job(self.memory_limit)?;
 
-        let inherited: Vec<RawHandle> = unique([&handles.stdin, &handles.stdout, &handles.stderr]);
+        let standard = [&handles.stdin, &handles.stdout, &handles.stderr];
+        let inherited = unique(standard.into_iter().flatten().chain(&more));
         for &handle in &inherited {
             // SAFETY: the handle is open, as an OwnedHandle the caller moved in.
             check(unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) })?;
@@ -356,7 +376,7 @@ impl Jail {
         if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
             return Err(io::Error::last_os_error());
         }
-        drop(handles);
+        drop((handles, more));
         Ok(Jailed { process, _job: job })
     }
 }
@@ -576,9 +596,9 @@ impl Drop for AttributeList {
 }
 
 /// The distinct handles among those given, as a handle may be given twice, as output and error.
-fn unique(handles: [&Option<OwnedHandle>; 3]) -> Vec<RawHandle> {
+fn unique<'a>(handles: impl Iterator<Item = &'a OwnedHandle>) -> Vec<RawHandle> {
     let mut found: Vec<RawHandle> = Vec::new();
-    for handle in handles.into_iter().flatten() {
+    for handle in handles {
         let raw = handle.as_raw_handle();
         if !found.contains(&raw) {
             found.push(raw);

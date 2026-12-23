@@ -127,7 +127,8 @@ pub(super) fn token(container: &Container, capabilities: &[&str]) -> io::Result<
         .collect();
     let capabilities = SECURITY_CAPABILITIES {
         AppContainerSid: container.sid,
-        Capabilities: capabilities.as_mut_ptr(),
+        // Windows refuses an empty list that is somewhere.
+        Capabilities: if capabilities.is_empty() { null_mut() } else { capabilities.as_mut_ptr() },
         CapabilityCount: capabilities.len() as u32,
         Reserved: 0,
     };

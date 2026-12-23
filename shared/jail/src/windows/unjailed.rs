@@ -6,7 +6,8 @@ use super::*;
 /// Starts `program` with `arguments`, and with `handles` as the only ones it gets of this process. There
 /// has to be one at least. Gives the process, which nothing ends when this is dropped.
 pub fn start_unjailed(program: &Path, arguments: &[&OsStr], handles: Handles) -> io::Result<OwnedHandle> {
-    let inherited: Vec<RawHandle> = unique([&handles.stdin, &handles.stdout, &handles.stderr]);
+    let inherited: Vec<RawHandle> =
+        unique([&handles.stdin, &handles.stdout, &handles.stderr].into_iter().flatten());
     for &handle in &inherited {
         // SAFETY: the handle is open, as an OwnedHandle the caller moved in.
         check(unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) })?;
