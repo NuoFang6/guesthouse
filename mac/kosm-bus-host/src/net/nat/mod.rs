@@ -4,7 +4,16 @@
 
 mod dispatch;
 mod dns_tcp;
+#[cfg(unix)]
+mod ping;
+#[cfg(windows)]
+#[path = "ping/windows.rs"]
+mod ping;
 mod smol;
+#[cfg(unix)]
+mod sockets;
+#[cfg(windows)]
+#[path = "sockets/windows.rs"]
 mod sockets;
 mod tags;
 mod tcp;
@@ -12,6 +21,7 @@ mod tcp;
 mod tests_v6;
 mod udp_icmp;
 
+use self::ping::IcmpPingEntry;
 use self::smol::{SmolShmDevice, build_smoltcp_iface};
 use self::sockets::{open_tcp_listener, open_udp_bound};
 use self::tags::{
@@ -20,10 +30,13 @@ use self::tags::{
 };
 use self::tcp::{HostFwdTcpListener, TCP_HALF_OPEN_TIMEOUT, TcpConn, TcpFourTuple};
 use self::udp_icmp::{
-    DNS_IDLE_TIMEOUT, DnsUdpEntry, HostFwdUdpSocket, ICMP_IDLE_TIMEOUT, IcmpPingEntry, UDP_IDLE_TIMEOUT,
-    UdpNatEntry, UdpNatKey,
+    DNS_IDLE_TIMEOUT, DnsUdpEntry, HostFwdUdpSocket, ICMP_IDLE_TIMEOUT, UDP_IDLE_TIMEOUT, UdpNatEntry,
+    UdpNatKey, dns_in_file,
 };
-#[cfg(target_os = "linux")]
+use crate::fd::AsRawFd;
+#[cfg(unix)]
+use crate::fd::OwnedFd;
+#[cfg(any(target_os = "linux", windows))]
 use crate::net::address_watch::AddressWatch;
 use crate::net::dhcp_dns::{
     ETH_HLEN, GUEST_IPV4, GW_IPV4, GW_IPV6_LL, GW_MAC, build_arp_reply, build_ipv6_icmp_frame,
@@ -44,7 +57,6 @@ use smoltcp::wire::EthernetAddress;
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -52,6 +64,11 @@ use std::time::{Duration, Instant};
 const NEIGHBOR_REFRESH_INTERVAL: Duration = Duration::from_secs(25);
 /// Cadence for background idle/timeout reaping (closed sockets & timer expirations reap immediately).
 const REAP_INTERVAL: Duration = Duration::from_millis(250);
+/// What a socket held to an interface gets once that has gone. Windows holds none to one.
+#[cfg(unix)]
+const INTERFACE_GONE: i32 = libc::ENODEV;
+#[cfg(windows)]
+const INTERFACE_GONE: i32 = windows_sys::Win32::Foundation::ERROR_DEV_NOT_EXIST as i32;
 
 /// Shared diagnostic counters observable by tests and monitoring.
 #[derive(Default)]
@@ -101,6 +118,7 @@ impl PreboundHostFwds {
     }
 
     /// Another descriptor of each TCP forward's listener.
+    #[cfg(unix)]
     pub(crate) fn tcp_listeners(&self) -> io::Result<Vec<OwnedFd>> {
         self.tcp.iter().map(|listener| listener.fd.try_clone()).collect()
     }
@@ -115,7 +133,7 @@ pub(super) struct NetEnvironment {
     nofile: usize,
     refresh: bool,
     reach: Reach,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     watch: Option<Arc<AddressWatch>>,
 }
 
@@ -127,7 +145,7 @@ impl NetEnvironment {
             nofile: current_nofile_limit(),
             refresh,
             reach: Reach::Anywhere,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             watch: None,
         }
     }
@@ -135,8 +153,9 @@ impl NetEnvironment {
     pub(super) fn for_helper(reach: Reach, bridged: bool) -> io::Result<Self> {
         let environment = match &reach {
             // Seatbelt permits periodic discovery. The Linux helper has the watch below for the
-            // addresses, and may no longer be able to read the resolver configuration.
-            Reach::Anywhere => Self::capture(snapshot_helper_dns(), cfg!(target_os = "macos")),
+            // addresses, and may no longer be able to read the resolver configuration. The one on
+            // Windows has the watch too, and asks for the name servers again.
+            Reach::Anywhere => Self::capture(snapshot_helper_dns(), cfg!(any(target_os = "macos", windows))),
             // The host's own name servers are never asked for these, so they aren't looked up, and
             // no refresh may bring them in later.
             Reach::HostOnly => Self::capture(Vec::new(), false),
@@ -144,19 +163,20 @@ impl NetEnvironment {
         };
         // A guest that could reach an address the host only got later would have every service there
         // that listens on all of them. A bridge hands each frame on, whomever it is for.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let watch =
             (!bridged && reach != Reach::HostOnly).then(|| AddressWatch::open().map(Arc::new)).transpose()?;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let _ = bridged;
         Ok(Self {
             reach,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             watch,
             ..environment
         })
     }
 
+    #[cfg(unix)]
     pub(super) fn uses_loopback_dns(&self) -> bool {
         self.upstream_dns.iter().any(|sa| sa.ip().is_loopback())
     }
@@ -191,7 +211,7 @@ pub(crate) struct NetEngine {
     ip_id: u16,
     next_id: usize,
     next_ephemeral_port: u16,
-    last_neighbor_refresh: Instant,
+    last_neighbor_refresh: Option<Instant>,
     last_dns_refresh: Option<Instant>,
     upstream_dns: Vec<SocketAddr>,
     /// What the resolver file said last. The servers above may come from the system itself.
@@ -318,7 +338,7 @@ impl NetEngine {
         let egress =
             EgressPolicy::from_snapshot(cfg.host_loopback, environment.host_ips, environment.refresh);
         let egress = if environment.reach == Reach::HostOnly { egress.closed() } else { egress };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let egress = match environment.watch {
             Some(watch) => egress.watching(watch),
             None => egress,
@@ -345,10 +365,14 @@ impl NetEngine {
             ip_id: 1,
             next_id: 1,
             next_ephemeral_port: 49_152,
-            last_neighbor_refresh: start_time - NEIGHBOR_REFRESH_INTERVAL,
+            last_neighbor_refresh: None,
             last_dns_refresh: environment.refresh.then_some(start_time),
+            dns_in_file: if environment.refresh {
+                dns_in_file(&environment.upstream_dns)
+            } else {
+                Vec::new()
+            },
             upstream_dns: environment.upstream_dns,
-            dns_in_file: if environment.refresh { discover_upstream_dns() } else { Vec::new() },
             tx_rings: Some(tx_rings),
             dev,
             iface,
@@ -382,6 +406,7 @@ impl NetEngine {
     }
 
     /// Reclaims pre-bound `hostfwd` sockets without starting the worker loop.
+    #[cfg(unix)]
     pub(crate) fn into_prebound(mut self) -> PreboundHostFwds {
         self.shutdown_all_sockets();
         PreboundHostFwds {
@@ -409,7 +434,7 @@ impl NetEngine {
     /// Says once in the log that the interface the guest is held to has gone. The kernel refuses its
     /// sockets by itself, and without this nothing would say why the guest is offline.
     pub(super) fn note_if_cut(&mut self, err: &io::Error) {
-        if self.told_cut || err.raw_os_error() != Some(libc::ENODEV) {
+        if self.told_cut || err.raw_os_error() != Some(INTERFACE_GONE) {
             return;
         }
         if let Some(interface) = self.reach.interface() {
@@ -456,10 +481,11 @@ impl NetEngine {
     /// internal neighbor cache never misses or stalls on ARP expiry for the guest NIC.
     fn refresh_guest_neighbor(&mut self, force: bool) {
         let now_std = Instant::now();
-        if !force && now_std.duration_since(self.last_neighbor_refresh) < NEIGHBOR_REFRESH_INTERVAL {
+        let is_recent = |last| now_std.duration_since(last) < NEIGHBOR_REFRESH_INTERVAL;
+        if !force && self.last_neighbor_refresh.is_some_and(is_recent) {
             return;
         }
-        self.last_neighbor_refresh = now_std;
+        self.last_neighbor_refresh = Some(now_std);
         let arp = build_arp_reply(self.guest_mac, GUEST_IPV4, GW_MAC, GW_IPV4);
         self.dev.push_ingress(&arp);
         let now = self.smol_now();
@@ -713,4 +739,9 @@ impl NetEngine {
             u.sessions.clear();
         }
     }
+}
+
+#[cfg(all(test, windows))]
+pub(super) fn test_tcp_client(port: u16) -> io::Result<crate::fd::OwnedFd> {
+    sockets::open_tcp_client(sockets::TcpTarget::V4(Ipv4Addr::LOCALHOST, port), None).map(|(fd, _)| fd)
 }

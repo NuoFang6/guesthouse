@@ -20,6 +20,9 @@ guesthouse-kosm-bus-proto = { path = "../../shared/kosm-bus-proto" }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 libc = "0.2"
+
+# The NAT.
+[target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies]
 smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ethernet", "iface-max-addr-count-4", "proto-ipv4", "proto-ipv6", "proto-dhcpv4", "proto-dns", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4", "socket-dns", "socket-raw"] }
 
 # The Linux seccomp implementation in guesthouse-jail requires x86_64.
@@ -45,6 +48,20 @@ windows = { version = "0.101", features = [
 # A container for the tests to be in.
 [target.'cfg(windows)'.dev-dependencies]
 windows = { version = "0.101", features = ["Win32_Security_Isolation"] }
+
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.61"
+features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_System_IO",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+]
 
 [lints]
 workspace = true

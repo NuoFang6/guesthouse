@@ -1,18 +1,16 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Wire-validated DNS proxy, peer-pinned outbound UDP NAT, bounded `hostfwd` UDP sessions,
-//! and unprivileged ICMPv4 ping proxy.
+//! Wire-validated DNS proxy, peer-pinned outbound UDP NAT, and bounded `hostfwd` UDP sessions.
 
 use super::NetEngine;
-use super::sockets::{open_icmp_v4_dgram, open_udp_client, recvfrom_addr, sendto_addr};
-use super::tags::{TAG_DNS_UDP, TAG_ICMP_PING, TAG_UDP_NAT, make_tag};
+use super::sockets::{open_udp_client, recvfrom_addr, sendto_addr};
+use super::tags::{TAG_DNS_UDP, TAG_UDP_NAT, make_tag};
+use crate::fd::{AsRawFd, OwnedFd};
 use crate::net::dhcp_dns::{
-    DNS_IPV4, DNS_IPV6_ULA, DNS_PORT, GUEST_IPV4, GW_IPV4, GW_MAC, build_ipv4_icmp_frame,
-    build_ipv4_udp_frame, build_ipv6_udp_frame,
+    DNS_IPV4, DNS_IPV6_ULA, DNS_PORT, GUEST_IPV4, GW_IPV4, GW_MAC, build_ipv4_udp_frame, build_ipv6_udp_frame,
 };
 use crate::net::egress::{discover_upstream_dns, validate_dns_query, validate_dns_response};
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -58,13 +56,10 @@ pub(super) struct DnsUdpEntry {
     pub(super) created: Instant,
 }
 
-pub(super) struct IcmpPingEntry {
-    id: usize,
-    pub(super) fd: OwnedFd,
-    guest_ip: Ipv4Addr,
-    target_ip: Ipv4Addr,
-    orig_ident: u16,
-    pub(super) last_used: Instant,
+/// What the file says at the start, where `used` are the servers in use. Windows has no file, and `used` are what it
+/// said. Asked once more it could name new ones, and those would never be taken.
+pub(super) fn dns_in_file(used: &[SocketAddr]) -> Vec<SocketAddr> {
+    if cfg!(windows) { used.to_vec() } else { discover_upstream_dns() }
 }
 
 /// The servers in use change only when the file does. The system's own resolver may have named others at the
@@ -397,118 +392,6 @@ impl NetEngine {
         false
     }
 
-    // -----------------------------------------------------------------------
-    // Unprivileged External ICMPv4 Ping Proxy (macOS SOCK_DGRAM IPPROTO_ICMP)
-    // -----------------------------------------------------------------------
-
-    pub(super) fn forward_guest_icmp_v4(&mut self, src_ip: Ipv4Addr, dst_ip: Ipv4Addr, icmp_pkt: &[u8]) {
-        if icmp_pkt.len() < 8 {
-            return;
-        }
-        let orig_ident = u16::from_be_bytes([icmp_pkt[4], icmp_pkt[5]]);
-        let key = (src_ip, dst_ip, orig_ident);
-
-        let fd = if let Some(&id) = self.icmp_by_key.get(&key) {
-            if let Some(entry) = self.icmp_by_id.get_mut(&id) {
-                entry.last_used = Instant::now();
-                entry.fd.as_raw_fd()
-            } else {
-                return;
-            }
-        } else {
-            if self.icmp_by_id.len() >= self.budget.max_icmp
-                || self.total_nat_sockets() >= self.budget.total_sockets
-            {
-                self.reap_expired_dgrams();
-                if (self.icmp_by_id.len() >= self.budget.max_icmp
-                    || self.total_nat_sockets() >= self.budget.total_sockets)
-                    && let Some(oldest_id) =
-                        self.icmp_by_id.values().min_by_key(|e| e.last_used).map(|e| e.id)
-                    && let Some(old) = self.icmp_by_id.remove(&oldest_id)
-                {
-                    self.kq.delete_read(old.fd.as_raw_fd());
-                    self.icmp_by_key.remove(&(old.guest_ip, old.target_ip, old.orig_ident));
-                }
-                if self.total_nat_sockets() >= self.budget.total_sockets {
-                    return;
-                }
-            }
-
-            let Ok(sock_fd) = open_icmp_v4_dgram(self.reach.interface()) else {
-                return;
-            };
-            let id = self.alloc_id();
-            if self.kq.add_read(sock_fd.as_raw_fd(), make_tag(TAG_ICMP_PING, id)).is_err() {
-                return;
-            }
-            let raw = sock_fd.as_raw_fd();
-            self.icmp_by_key.insert(key, id);
-            self.icmp_by_id.insert(
-                id,
-                IcmpPingEntry {
-                    id,
-                    fd: sock_fd,
-                    guest_ip: src_ip,
-                    target_ip: dst_ip,
-                    orig_ident,
-                    last_used: Instant::now(),
-                },
-            );
-            raw
-        };
-
-        if let Err(err) = sendto_addr(fd, icmp_pkt, SocketAddr::new(IpAddr::V4(dst_ip), 0)) {
-            self.note_if_cut(&err);
-        }
-    }
-
-    pub(super) fn read_icmp_ping(&mut self, id: usize) {
-        let Some((fd, guest_ip, target_ip, orig_ident)) = self.icmp_by_id.get_mut(&id).map(|e| {
-            e.last_used = Instant::now();
-            (e.fd.as_raw_fd(), e.guest_ip, e.target_ip, e.orig_ident)
-        }) else {
-            return;
-        };
-
-        let Some((len, peer)) = recvfrom_addr(fd, &mut self.dgram_scratch) else {
-            return;
-        };
-        let SocketAddr::V4(peer_v4) = peer else {
-            return;
-        };
-        // Drop unsolicited ICMP replies from peers other than the pinged destination.
-        if *peer_v4.ip() != target_ip {
-            self.stats.udp_spoof_dropped.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        // macOS SOCK_DGRAM IPPROTO_ICMP returns the IPv4 header + ICMP reply.
-        let raw = &self.dgram_scratch[..len];
-        let icmp_slice = if raw.len() >= 28 && (raw[0] >> 4) == 4 {
-            let ihl = usize::from(raw[0] & 0x0f) * 4;
-            if ihl >= 20 && raw.len() >= ihl + 8 {
-                &raw[ihl..]
-            } else {
-                return;
-            }
-        } else if raw.len() >= 8 {
-            raw
-        } else {
-            return;
-        };
-
-        let mut reply = icmp_slice.to_vec();
-        if reply.len() >= 8 && reply[0] == 0 {
-            // Restore original guest ICMP Echo identifier.
-            reply[4..6].copy_from_slice(&orig_ident.to_be_bytes());
-        }
-        self.ip_id = self.ip_id.wrapping_add(1);
-        if let Some(frame) =
-            build_ipv4_icmp_frame(GW_MAC, self.guest_mac, target_ip, guest_ip, self.ip_id, 0, &reply)
-        {
-            self.dev.tx_sink.send_frame(&frame);
-        }
-    }
-
     pub(super) fn reap_expired_dgrams(&mut self) {
         if self.dns_pending.is_empty()
             && self.udp_by_id.is_empty()
@@ -590,5 +473,13 @@ mod tests {
         let new = servers("198.51.100.53:53");
         take_new_dns(&mut used, &mut in_file, new.clone());
         assert_eq!((used, in_file), (new.clone(), new));
+    }
+
+    /// The network of a PC can come up while the helper starts.
+    #[cfg(windows)]
+    #[test]
+    fn servers_that_windows_names_right_after_the_first_ones_are_taken() {
+        let first = vec!["192.0.2.53:53".parse::<SocketAddr>().unwrap()];
+        assert_eq!(dns_in_file(&first), first);
     }
 }

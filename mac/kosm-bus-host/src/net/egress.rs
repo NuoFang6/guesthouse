@@ -3,15 +3,20 @@
 //! validation, CSPRNG seeding, and NAT socket budget helpers shared across
 //! Kosm-Net (`kosm-bus-host`) and VirtIO-Net (`guesthouse-vmm`).
 
-#[cfg(target_os = "linux")]
+#[cfg(windows)]
+mod windows;
+
+#[cfg(any(target_os = "linux", windows))]
 use super::address_watch::AddressWatch;
 use guesthouse_kosm_bus_proto::{
     KOSM_NET_DEFAULT_DNS_IPV4, KOSM_NET_DEFAULT_GUEST_IPV4, KOSM_NET_DEFAULT_GW_IPV4,
 };
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+#[cfg(windows)]
+pub(super) use windows::{current_nofile_limit, read_host_ips, snapshot_host_ips};
 
 /// Standard DNS wire header size (RFC 1035 Section 4.1.1).
 pub const DNS_HEADER_LEN: usize = 12;
@@ -59,7 +64,7 @@ pub fn random_u64() -> u64 {
     u64::from_ne_bytes(bytes)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub fn random_u64() -> u64 {
     crate::shm::csprng_u64().expect("getrandom for Kosm-Net")
 }
@@ -74,6 +79,7 @@ pub struct NatBudget {
     pub max_icmp: usize,
 }
 
+#[cfg(unix)]
 pub(super) fn current_nofile_limit() -> usize {
     let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     // SAFETY: `rl` is a valid mutable `libc::rlimit`.
@@ -326,7 +332,7 @@ pub struct EgressPolicy {
     extra_v6: Vec<Ipv6Addr>,
     extra_bcast_v4: Vec<Ipv4Addr>,
     last_refresh: Option<Instant>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     watch: Option<Arc<AddressWatch>>,
     /// The addresses changed and could not be read, so nothing is let out until they can.
     unread: bool,
@@ -347,7 +353,7 @@ impl EgressPolicy {
             extra_v6: Vec::new(),
             extra_bcast_v4: Vec::new(),
             last_refresh: refresh.then(Instant::now),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             watch: None,
             unread: false,
         }
@@ -355,7 +361,7 @@ impl EgressPolicy {
 
     /// The same policy, with the addresses the host has at the time of each check. The snapshot may
     /// be from long before.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(super) fn watching(self, watch: Arc<AddressWatch>) -> Self {
         Self { watch: Some(watch), unread: true, ..self }
     }
@@ -413,7 +419,7 @@ impl EgressPolicy {
     /// Refreshes the cached interfaces periodically when discovery is available.
     #[inline]
     pub fn maybe_refresh(&mut self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Some(watch) = &self.watch {
             if watch.changed() || self.unread {
                 let read = watch.addresses();
@@ -505,10 +511,10 @@ pub(super) fn directed_broadcast_v4(ip: Ipv4Addr, netmask: Ipv4Addr) -> Option<I
 }
 
 /// The address that means any router of a subnet (RFC 4291, 2.6.1), which is the host's too on each
-/// subnet it has an address in, once Linux forwards IPv6. It is in no list of the host's addresses, and
+/// subnet it has an address in, once it forwards IPv6. It is in no list of the host's addresses, and
 /// nothing tells of the forwarding being turned on, so it counts as the host's all the time. A prefix
 /// that leaves it no room has none (RFC 6164), as in the kernel.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub(super) fn subnet_router_anycast_v6(ip: Ipv6Addr, prefix: u32) -> Option<Ipv6Addr> {
     const LONGEST_PREFIX: u32 = 126;
     if !(1..=LONGEST_PREFIX).contains(&prefix) {
@@ -518,8 +524,10 @@ pub(super) fn subnet_router_anycast_v6(ip: Ipv6Addr, prefix: u32) -> Option<Ipv6
     (!anycast.is_unspecified()).then_some(anycast)
 }
 
+#[cfg(unix)]
 struct IfAddrsGuard(*mut libc::ifaddrs);
 
+#[cfg(unix)]
 impl Drop for IfAddrsGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -529,6 +537,7 @@ impl Drop for IfAddrsGuard {
     }
 }
 
+#[cfg(unix)]
 pub(super) fn snapshot_host_ips() -> HostIpSnapshot {
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: `head` is a valid out-pointer for `getifaddrs`.
@@ -815,9 +824,17 @@ pub fn parse_resolv_conf_servers(contents: &str) -> Vec<SocketAddr> {
 }
 
 /// Discovers host upstream DNS servers from `/etc/resolv.conf`, falling back to public resolvers.
+#[cfg(unix)]
 pub fn discover_upstream_dns() -> Vec<SocketAddr> {
     let contents = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
     parse_resolv_conf_servers(&contents)
+}
+
+/// The name servers of this PC's network adapters, or else public resolvers.
+#[cfg(windows)]
+pub fn discover_upstream_dns() -> Vec<SocketAddr> {
+    let servers = windows::dns_servers();
+    if servers.is_empty() { parse_resolv_conf_servers("") } else { servers }
 }
 
 /// Discovers the primary IPv4 upstream DNS server from `/etc/resolv.conf` (fallback `1.1.1.1:53`).

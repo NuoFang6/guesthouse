@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
+//! The net helper of a Windows host: the NAT in a process of its own, so that the one with the guest's
+//! memory needs no network and never looks into a packet.
+//!
+//! It is the same program started again, by the process whose guest it serves and for that guest only. There
+//! is no socket or pipe with a name that another program could find. What it needs comes over its standard
+//! input, with the numbers of handles that were put into it, and its first line of output says how it went.
+//! It ends when that input does, so it never outlives the machine.
+
+use super::nat::{NetEngine, NetEnvironment, NetStats, PreboundHostFwds};
+use super::reach::Reach;
+use super::ring::NetRingSet;
+use crate::fd::{AsRawFd, OwnedFd};
+use crate::shm::{Doorbell, PipePair, ShmRegion, drain_doorbell_fd, kick_doorbell_fd};
+use crate::{ClockOffsetHandler, HostCallbacks, NetConfig, NetHostFwd, RaiseMsixHandler};
+use guesthouse_kosm_bus_proto::{
+    KOSM_BUS_BAR4_NET_SIZE, KOSM_NET_MAX_DOORBELL_QUEUES, net_arena_size_for_queues, net_rx_queue,
+    net_tx_queue,
+};
+use smoltcp::wire::EthernetAddress;
+use std::io::{self, Read, Write};
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+
+/// What each line for the other process begins with, as a test's own output comes the same way.
+pub(super) const ANSWER: &str = "guesthouse-net-helper: ";
+const READY: &str = "ready";
+const FAILED: &str = "failed ";
+/// More than a forward for every port takes.
+const MOST_SETUP: u32 = 4 * 1024 * 1024;
+/// The one ring pair a virtio card has.
+const QUEUES: u16 = 1;
+
+/// What a guest's network is to be.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetHelperSetup {
+    pub mac: [u8; 6],
+    pub mtu: u32,
+    /// The guest may reach what listens on this PC, its loopback included.
+    pub host_loopback: bool,
+    /// The guest reaches nothing by itself, and only answers what the forwards bring it.
+    pub host_only: bool,
+    /// From a port of `127.0.0.1`, or from one that Windows picks for port 0.
+    pub host_fwds: Vec<NetHostFwd>,
+}
+
+/// The handles both processes have, by their numbers in the helper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SharedHandles {
+    pub(super) section: usize,
+    /// Set by the helper when the other side has something to do.
+    pub(super) wake: usize,
+    pub(super) tx_doorbell: usize,
+    pub(super) rx_doorbell: usize,
+    pub(super) reset: usize,
+}
+
+fn invalid(what: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what.into())
+}
+
+/// The setup as the helper reads it: its length, then words with a name each.
+pub(super) fn write_setup(
+    to: &mut impl Write,
+    setup: &NetHelperSetup,
+    handles: SharedHandles,
+) -> io::Result<()> {
+    let SharedHandles { section, wake, tx_doorbell, rx_doorbell, reset } = handles;
+    let mut mac = [0u8; 8];
+    mac[2..].copy_from_slice(&setup.mac);
+    let mac = u64::from_be_bytes(mac);
+    let mut text = format!(
+        "mac={mac} mtu={} host_loopback={} host_only={} section={section} wake={wake} \
+         tx_doorbell={tx_doorbell} rx_doorbell={rx_doorbell} reset={reset}",
+        setup.mtu,
+        u8::from(setup.host_loopback),
+        u8::from(setup.host_only),
+    );
+    for NetHostFwd { host_port, guest_port, udp } in &setup.host_fwds {
+        let kind = if *udp { "udp" } else { "tcp" };
+        text.push_str(&format!(" {kind}={host_port}:{guest_port}"));
+    }
+    let len = u32::try_from(text.len()).ok().filter(|len| *len <= MOST_SETUP);
+    let len = len.ok_or_else(|| invalid("the net helper's setup is too long"))?;
+    to.write_all(&len.to_le_bytes())?;
+    to.write_all(text.as_bytes())?;
+    to.flush()
+}
+
+fn read_setup(from: &mut impl Read) -> io::Result<(NetHelperSetup, SharedHandles)> {
+    let mut len = [0u8; 4];
+    from.read_exact(&mut len)?;
+    let len = u32::from_le_bytes(len);
+    if len > MOST_SETUP {
+        return Err(invalid("the net helper's setup is too long"));
+    }
+    let mut text = vec![0u8; len as usize];
+    from.read_exact(&mut text)?;
+    let text = String::from_utf8(text).map_err(|_| invalid("the net helper's setup is not text"))?;
+
+    let mut setup =
+        NetHelperSetup { mac: [0; 6], mtu: 0, host_loopback: false, host_only: false, host_fwds: Vec::new() };
+    let mut handles = SharedHandles { section: 0, wake: 0, tx_doorbell: 0, rx_doorbell: 0, reset: 0 };
+    for word in text.split_ascii_whitespace() {
+        let wrong = || invalid(format!("the net helper doesn't understand {word:?}"));
+        let (name, value) = word.split_once('=').ok_or_else(wrong)?;
+        if let "tcp" | "udp" = name {
+            let (host, guest) = value.split_once(':').ok_or_else(wrong)?;
+            setup.host_fwds.push(NetHostFwd {
+                host_port: host.parse().map_err(|_| wrong())?,
+                guest_port: guest.parse().map_err(|_| wrong())?,
+                udp: name == "udp",
+            });
+            continue;
+        }
+        let number: u64 = value.parse().map_err(|_| wrong())?;
+        let handle = usize::try_from(number).map_err(|_| wrong())?;
+        match name {
+            "mac" => setup.mac.copy_from_slice(&number.to_be_bytes()[2..]),
+            "mtu" => setup.mtu = u32::try_from(number).map_err(|_| wrong())?,
+            "host_loopback" => setup.host_loopback = number == 1,
+            "host_only" => setup.host_only = number == 1,
+            "section" => handles.section = handle,
+            "wake" => handles.wake = handle,
+            "tx_doorbell" => handles.tx_doorbell = handle,
+            "rx_doorbell" => handles.rx_doorbell = handle,
+            "reset" => handles.reset = handle,
+            _ => return Err(wrong()),
+        }
+    }
+    let SharedHandles { section, wake, tx_doorbell, rx_doorbell, reset } = handles;
+    if [section, wake, tx_doorbell, rx_doorbell, reset].contains(&0) {
+        return Err(invalid("the net helper got no handles"));
+    }
+    Ok((setup, handles))
+}
+
+/// What the helper says once it runs, or can't: the ports its forwards listen on, in the setup's order.
+fn answer_of(result: &io::Result<Vec<(u16, bool)>>) -> String {
+    match result {
+        Ok(ports) => {
+            let ports =
+                ports.iter().map(|(port, udp)| format!(" {port}/{}", if *udp { "udp" } else { "tcp" }));
+            format!("{ANSWER}{READY}{}\n", ports.collect::<String>())
+        }
+        Err(err) => format!("{ANSWER}{FAILED}{}\n", err.to_string().replace(['\r', '\n'], " ")),
+    }
+}
+
+/// Reads a line as [`answer_of`] writes it, without [`ANSWER`].
+pub(super) fn read_answer(line: &str) -> io::Result<Vec<(u16, bool)>> {
+    if let Some(why) = line.strip_prefix(FAILED) {
+        return Err(io::Error::other(why.to_owned()));
+    }
+    let unknown = || invalid("the net helper gave no answer that makes sense");
+    let ports = line.strip_prefix(READY).ok_or_else(unknown)?;
+    let port = |word: &str| {
+        let (port, kind) = word.split_once('/')?;
+        Some((port.parse().ok()?, kind == "udp"))
+    };
+    ports.split_ascii_whitespace().map(port).collect::<Option<_>>().ok_or_else(unknown)
+}
+
+/// Runs a net helper for the process that started this one, until that one ends or closes this one's
+/// input.
+pub fn run_net_helper() -> io::Result<()> {
+    let mut input = io::stdin().lock();
+    let started = read_setup(&mut input).and_then(|(setup, handles)| start(&setup, handles));
+    let mut output = io::stdout().lock();
+    output.write_all(answer_of(&started).as_bytes())?;
+    output.flush()?;
+    drop(output);
+    started?;
+    // Nothing more is said, so this only ends with the other process.
+    while !matches!(input.read(&mut [0u8; 64]), Ok(0) | Err(_)) {}
+    Ok(())
+}
+
+/// Takes a handle that the other process has put into this one.
+fn taken(number: usize) -> OwnedFd {
+    // SAFETY: the process that started this one made the handle for it, and told nobody else in here.
+    OwnedFd::Handle(unsafe { OwnedHandle::from_raw_handle(number as *mut _) })
+}
+
+/// Opens the forwards. If that fails, the message names the port, as a person has to free it.
+fn bind_forwards(forwards: &[NetHostFwd]) -> io::Result<PreboundHostFwds> {
+    PreboundHostFwds::bind(forwards).map_err(|err| {
+        let fails = |forward: &&NetHostFwd| PreboundHostFwds::bind(std::slice::from_ref(*forward)).is_err();
+        match forwards.iter().find(fails) {
+            Some(NetHostFwd { host_port, udp, .. }) => {
+                let kind = if *udp { "UDP" } else { "TCP" };
+                io::Error::new(err.kind(), format!("{kind} port {host_port} can't be forwarded: {err}"))
+            }
+            None => err,
+        }
+    })
+}
+
+fn start(setup: &NetHelperSetup, handles: SharedHandles) -> io::Result<Vec<(u16, bool)>> {
+    let shm = Arc::new(ShmRegion::map_fd(taken(handles.section), KOSM_BUS_BAR4_NET_SIZE as usize)?);
+    let wake = taken(handles.wake);
+    let mut doorbells: [Option<Doorbell>; KOSM_NET_MAX_DOORBELL_QUEUES as usize] =
+        [const { None }; KOSM_NET_MAX_DOORBELL_QUEUES as usize];
+    let of_queue_0 = [(net_tx_queue(0), handles.tx_doorbell), (net_rx_queue(0), handles.rx_doorbell)];
+    for (queue, handle) in of_queue_0 {
+        doorbells[queue.expect("queue 0") as usize] = Some(PipePair::from_event(taken(handle)));
+    }
+
+    let reach = if setup.host_only { Reach::HostOnly } else { Reach::Anywhere };
+    let environment = NetEnvironment::for_helper(reach, false)?;
+    let prebound = bind_forwards(&setup.host_fwds)?;
+    let ports = prebound.bound_ports().to_vec();
+
+    let callbacks = HostCallbacks {
+        // Both vectors mean the same to a card that looks at both rings.
+        raise_msix: RaiseMsixHandler::Rust(Arc::new(move |_| kick_doorbell_fd(wake.as_raw_fd()))),
+        clock_offset: ClockOffsetHandler::None,
+    };
+    let arena = net_arena_size_for_queues(QUEUES).expect("one queue has an arena");
+    let rings = NetRingSet::from_mapped(shm, Arc::new(callbacks), QUEUES, arena);
+    let config = NetConfig {
+        mac: setup.mac,
+        num_queues: QUEUES,
+        mtu: setup.mtu,
+        host_loopback: setup.host_loopback,
+        host_fwds: setup.host_fwds.clone(),
+        guest_fwds: Vec::new(),
+    };
+    let reset_flag = Arc::new(AtomicBool::new(false));
+    let doorbells = Arc::new(doorbells);
+    let engine = NetEngine::prepare_with_prebound(
+        &config,
+        setup.mtu,
+        EthernetAddress(setup.mac),
+        rings,
+        Arc::clone(&doorbells),
+        Arc::new(PipePair::new()?),
+        Arc::clone(&reset_flag),
+        Arc::new(NetStats::default()),
+        prebound,
+        environment,
+        // A virtio card says nothing of checksums, so the guest checks them.
+        true,
+    )
+    .map_err(|(_, err)| err)?
+    .engine;
+
+    let reset = taken(handles.reset);
+    thread::Builder::new().name("net-resets".to_owned()).spawn(move || {
+        let reset = reset.as_raw_fd();
+        // SAFETY: no memory is passed, and the handle is this thread's.
+        while unsafe { WaitForSingleObject(reset.handle(), INFINITE) } == WAIT_OBJECT_0 {
+            drain_doorbell_fd(reset);
+            reset_flag.store(true, Ordering::Release);
+            if let Some(doorbell) = &doorbells[0] {
+                doorbell.kick();
+            }
+        }
+    })?;
+    thread::Builder::new().name("kosm-net-io".to_owned()).spawn(move || {
+        engine.run();
+        // Nobody stops it, so it can't go on. The other side sees this process end and takes the link away.
+        eprintln!("guesthouse-net-helper: the network stopped by itself");
+        std::process::exit(1);
+    })?;
+    Ok(ports)
+}
+
+#[cfg(test)]
+#[path = "windows_tests.rs"]
+pub(super) mod tests;

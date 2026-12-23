@@ -5,17 +5,18 @@
 use super::NetEngine;
 use super::dns_tcp::DnsTcpFilter;
 use super::smol::{ip_addr_to_smol, new_smoltcp_tcp_socket};
-use super::sockets::{TcpTarget, configure_tcp_stream_fd, open_tcp_client};
+use super::sockets::{
+    PeerUid, TcpTarget, accept_tcp, configure_tcp_stream_fd, connect_result, end_sending, open_tcp_client,
+    own_uid, recv_some, send_some, verify_peer_uid,
+};
 use super::tags::{TAG_TCP_CONN, make_tag};
+use crate::fd::{AsRawFd, OwnedFd};
 use crate::net::dhcp_dns::{GUEST_IPV4, GW_IPV4};
-use crate::shm::verify_peer_uid;
 use smoltcp::iface::{PollIngressSingleResult, SocketHandle, SocketSet};
 use smoltcp::socket::tcp::{self, State as TcpState};
 use smoltcp::wire::{IpAddress, IpEndpoint};
 use std::io;
-use std::mem::size_of;
 use std::net::IpAddr;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -62,7 +63,7 @@ pub(super) struct TcpConn {
     pub(super) connecting: bool,
     pub(super) pending_syn: Option<PendingSyn>,
     pub(super) is_hostfwd: bool,
-    pub(super) expected_unix_uid: Option<libc::uid_t>,
+    pub(super) expected_unix_uid: Option<PeerUid>,
     pub(super) read_armed: bool,
     pub(super) write_armed: bool,
     pub(super) host_eof: bool,
@@ -80,6 +81,11 @@ impl TcpConn {
         let state = sockets.get::<tcp::Socket>(self.smol_handle).state();
         matches!(state, TcpState::Listen | TcpState::SynSent | TcpState::SynReceived)
     }
+}
+
+/// Whether a call on a socket only has to be made again, later or at once.
+pub(super) fn is_passing(err: &io::Error) -> bool {
+    matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
 }
 
 pub(super) struct HostFwdTcpListener {
@@ -273,8 +279,7 @@ impl NetEngine {
             return;
         }
 
-        // SAFETY: `geteuid` has no preconditions and never fails.
-        let expected_unix_uid = matches!(target, TcpTarget::Unix(_)).then(|| unsafe { libc::geteuid() });
+        let expected_unix_uid = matches!(target, TcpTarget::Unix(_)).then(own_uid);
 
         let (host_fd, connecting) = match open_tcp_client(target, self.reach.interface()) {
             Ok(pair) => pair,
@@ -377,17 +382,11 @@ impl NetEngine {
             if !self.has_tcp_capacity(buf_sz) {
                 break;
             }
-            // SAFETY: null sockaddr/len is valid for `accept`.
-            let raw = unsafe { libc::accept(listen_fd, std::ptr::null_mut(), std::ptr::null_mut()) };
-            if raw < 0 {
-                let err = io::Error::last_os_error().raw_os_error();
-                if err == Some(libc::EINTR) {
-                    continue;
-                }
-                break;
-            }
-            // SAFETY: `raw` is a newly accepted socket fd.
-            let host_fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            let host_fd = match accept_tcp(listen_fd) {
+                Ok(host_fd) => host_fd,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
             if configure_tcp_stream_fd(host_fd.as_raw_fd()).is_err() {
                 continue;
             }
@@ -451,18 +450,7 @@ impl NetEngine {
         };
 
         if conn.connecting && writable {
-            let mut so_err: libc::c_int = 0;
-            let mut len = size_of::<libc::c_int>() as libc::socklen_t;
-            // SAFETY: `so_err` is valid mutable `c_int` of length `len`.
-            let rc = unsafe {
-                libc::getsockopt(
-                    fd,
-                    libc::SOL_SOCKET,
-                    libc::SO_ERROR,
-                    (&mut so_err as *mut libc::c_int).cast(),
-                    &mut len,
-                )
-            };
+            let connected = connect_result(fd);
             self.kq.delete_write(fd);
             conn.write_armed = false;
             conn.connecting = false;
@@ -471,7 +459,7 @@ impl NetEngine {
             let tuple = conn.tuple;
             let expected_uid = conn.expected_unix_uid;
 
-            if rc < 0 || so_err != 0 {
+            if connected.is_err() {
                 // Async connect failed: release slot and feed saved SYN without listener so
                 // smoltcp replies immediately with TCP RST (or abort if already listening).
                 if let Some(p) = pending {
@@ -584,20 +572,12 @@ impl NetEngine {
                 if buf.is_empty() {
                     return (0, ());
                 }
-                // SAFETY: `fd` is a valid non-blocking stream socket with SO_NOSIGPIPE; `buf` is readable.
-                let n = unsafe { libc::send(fd, buf.as_ptr().cast(), buf.len(), crate::shm::SEND_FLAGS) };
-                if n > 0 {
-                    wrote = n as usize;
-                    (wrote, ())
-                } else if n < 0 {
-                    match io::Error::last_os_error().raw_os_error() {
-                        Some(libc::EAGAIN) | Some(libc::EINTR) => would_block = true,
-                        _ => fatal = true,
-                    }
-                    (0, ())
-                } else {
-                    (0, ())
+                match send_some(fd, buf) {
+                    Ok(n) => wrote = n,
+                    Err(err) if is_passing(&err) => would_block = true,
+                    Err(_) => fatal = true,
                 }
+                (wrote, ())
             });
             if fatal {
                 break;
@@ -638,8 +618,7 @@ impl NetEngine {
                 | TcpState::Closed
         );
         if guest_closed_write && !sock.can_recv() && !conn.guest_eof {
-            // SAFETY: `fd` is an open stream socket owned by `conn`.
-            unsafe { libc::shutdown(fd, libc::SHUT_WR) };
+            end_sending(fd);
             conn.guest_eof = true;
             progress = true;
         }
@@ -657,21 +636,13 @@ impl NetEngine {
                         if buf.is_empty() {
                             return (0, ());
                         }
-                        // SAFETY: `fd` is a valid non-blocking stream socket; `buf` is writable.
-                        let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
-                        if n > 0 {
-                            got = n as usize;
-                            (got, ())
-                        } else if n == 0 {
-                            eof = true;
-                            (0, ())
-                        } else {
-                            match io::Error::last_os_error().raw_os_error() {
-                                Some(libc::EAGAIN) | Some(libc::EINTR) => would_block = true,
-                                _ => fatal = true,
-                            }
-                            (0, ())
+                        match recv_some(fd, buf) {
+                            Ok(0) => eof = true,
+                            Ok(n) => got = n,
+                            Err(err) if is_passing(&err) => would_block = true,
+                            Err(_) => fatal = true,
                         }
+                        (got, ())
                     });
                     if fatal {
                         break;
@@ -820,7 +791,7 @@ impl NetEngine {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::net::nat::NetStats;

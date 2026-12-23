@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! End-to-end NAT, loopback isolation, PMTUD, `guestfwd`, and `hostfwd` tests for `NetService`.
 
+mod quiet;
 mod v6;
 
 use super::{GuestShm, TempDir, make_callbacks};
+#[cfg(unix)]
+use crate::NetGuestFwd;
 use crate::net::NetService;
 use crate::net::dhcp_dns::{
     DNS_IPV6_ULA, ETH_HLEN, ETH_P_IP, ETH_P_IPV6, EXT_WAN_MTU, GUEST_IPV4, GUEST_IPV6_PREFIX, GW_IPV4,
@@ -11,7 +14,7 @@ use crate::net::dhcp_dns::{
     build_ipv6_icmp_frame, build_ipv6_udp_frame, internet_checksum, is_blocked_outbound_ip,
     is_frame_to_host_loopback,
 };
-use crate::{HostCallbacks, NetConfig, NetGuestFwd, NetHostFwd};
+use crate::{HostCallbacks, NetConfig, NetHostFwd};
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketSet};
 use smoltcp::phy::{Checksum, ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{self, State as TcpState};
@@ -20,6 +23,7 @@ use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpo
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream, UdpSocket};
+#[cfg(unix)]
 use std::os::unix::net::UnixListener;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -269,6 +273,7 @@ fn pmtud_enforces_1500_wan_mtu_on_oversized_udp() {
 }
 
 #[test]
+#[cfg(unix)]
 fn guestfwd_unix_socket_roundtrip() {
     let dir = TempDir::new("guestfwd");
     let sock_path = dir.path().join("share.sock");
@@ -489,6 +494,7 @@ fn hostfwd_tcp_loopback_correctness_and_throughput() {
 }
 
 #[test]
+#[cfg(unix)]
 fn concurrent_guestfwd_same_destination_and_reset() {
     let dir = TempDir::new("guestfwd_multi");
     let sock_path = dir.path().join("multi.sock");

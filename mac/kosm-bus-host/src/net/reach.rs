@@ -2,9 +2,10 @@
 //! How far the traffic a guest starts may go. The host's own forwards into the guest work the same in
 //! every case, as they never leave the host's loopback.
 
+use crate::fd::RawFd;
+use std::ffi::c_int;
 use std::io;
 use std::net::IpAddr;
-use std::os::fd::RawFd;
 
 /// How far the traffic a guest starts may go.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -66,7 +67,7 @@ impl Reach {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutboundInterface {
     name: String,
-    index: libc::c_int,
+    index: c_int,
 }
 
 impl OutboundInterface {

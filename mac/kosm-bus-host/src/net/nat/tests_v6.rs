@@ -116,7 +116,10 @@ fn tcp_flags(frames: &[Vec<u8>]) -> Vec<u8> {
 
 #[test]
 fn an_ipv6_connection_to_the_host_or_a_link_is_never_opened() {
-    let listener = TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0)).unwrap();
+    // On Windows a listener on every address would have the firewall ask the person at the PC.
+    let everywhere: IpAddr =
+        if cfg!(windows) { Ipv4Addr::LOCALHOST.into() } else { Ipv6Addr::UNSPECIFIED.into() };
+    let listener = TcpListener::bind((everywhere, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
     let host_v4 = Ipv4Addr::new(192, 168, 77, 10);
@@ -431,7 +434,8 @@ fn idle_hostfwd_connection_survives_300s_reaper() {
         Some(smoltcp::time::Duration::from_secs(30))
     );
 
-    let aged = Instant::now() - Duration::from_secs(360);
+    // Windows counts from its start, and has no time before that.
+    let Some(aged) = Instant::now().checked_sub(Duration::from_secs(360)) else { return };
     nat.engine.tcp_conns.get_mut(&hostfwd_id).unwrap().last_activity = aged;
     nat.engine.tcp_conns.get_mut(&normal_id).unwrap().last_activity = aged;
     nat.engine.reap_closed_tcp();

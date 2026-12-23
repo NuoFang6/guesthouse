@@ -6,14 +6,14 @@
 //! points to a host loopback stub resolver.
 
 use super::NetEngine;
-use super::sockets::{TcpTarget, open_tcp_client};
+use super::sockets::{TcpTarget, end_sending, open_tcp_client, recv_some, send_some};
 use super::tags::{TAG_TCP_CONN, make_tag};
+use super::tcp::is_passing;
+use crate::fd::AsRawFd;
 use crate::net::egress::{DNS_HEADER_LEN, MAX_DNS_MESSAGE_LEN, validate_dns_query, validate_dns_response};
 use smoltcp::socket::tcp::{self, State as TcpState};
 use std::collections::VecDeque;
-use std::io;
 use std::net::SocketAddr;
-use std::os::fd::AsRawFd;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -148,27 +148,23 @@ impl NetEngine {
         if let Some(fd) = conn.host_fd.as_ref().map(AsRawFd::as_raw_fd) {
             while !filter.c2s_out.is_empty() {
                 let (head, _) = filter.c2s_out.as_slices();
-                // SAFETY: `fd` is a valid non-blocking TCP socket with SO_NOSIGPIPE.
-                let n = unsafe { libc::send(fd, head.as_ptr().cast(), head.len(), crate::shm::SEND_FLAGS) };
-                if n > 0 {
-                    filter.c2s_out.drain(..n as usize);
-                    progress = true;
-                    conn.last_activity = Instant::now();
-                } else if n < 0 {
-                    match io::Error::last_os_error().raw_os_error() {
-                        Some(libc::EAGAIN) | Some(libc::EINTR) => {
-                            if !conn.write_armed && self.kq.add_write(fd, tag).is_ok() {
-                                conn.write_armed = true;
-                            }
-                            break;
-                        }
-                        _ => {
-                            fatal = true;
-                            break;
-                        }
+                match send_some(fd, head) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        filter.c2s_out.drain(..n);
+                        progress = true;
+                        conn.last_activity = Instant::now();
                     }
-                } else {
-                    break;
+                    Err(err) if is_passing(&err) => {
+                        if !conn.write_armed && self.kq.add_write(fd, tag).is_ok() {
+                            conn.write_armed = true;
+                        }
+                        break;
+                    }
+                    Err(_) => {
+                        fatal = true;
+                        break;
+                    }
                 }
             }
 
@@ -196,8 +192,7 @@ impl NetEngine {
                 && filter.c2s_out.is_empty()
                 && !conn.guest_eof
             {
-                // SAFETY: `fd` is an open stream socket owned by `conn`.
-                unsafe { libc::shutdown(fd, libc::SHUT_WR) };
+                end_sending(fd);
                 conn.guest_eof = true;
                 progress = true;
             }
@@ -207,32 +202,30 @@ impl NetEngine {
                 let mut tmp = [0u8; 4098];
                 while filter.s2c_in.len() < MAX_DNS_TCP_FRAME_BUF {
                     let want = (MAX_DNS_TCP_FRAME_BUF - filter.s2c_in.len()).min(tmp.len());
-                    // SAFETY: `fd` is a valid non-blocking stream socket; `tmp[..want]` is writable.
-                    let n = unsafe { libc::recv(fd, tmp.as_mut_ptr().cast(), want, 0) };
-                    if n > 0 {
-                        filter.s2c_in.extend_from_slice(&tmp[..n as usize]);
-                        progress = true;
-                        conn.last_activity = Instant::now();
-                    } else if n == 0 {
-                        conn.host_eof = true;
-                        if conn.read_armed {
-                            self.kq.delete_read(fd);
-                            conn.read_armed = false;
+                    match recv_some(fd, &mut tmp[..want]) {
+                        Ok(0) => {
+                            conn.host_eof = true;
+                            if conn.read_armed {
+                                self.kq.delete_read(fd);
+                                conn.read_armed = false;
+                            }
+                            progress = true;
+                            break;
                         }
-                        progress = true;
-                        break;
-                    } else {
-                        match io::Error::last_os_error().raw_os_error() {
-                            Some(libc::EAGAIN) | Some(libc::EINTR) => {
-                                if !conn.read_armed && self.kq.add_read(fd, tag).is_ok() {
-                                    conn.read_armed = true;
-                                }
-                                break;
+                        Ok(n) => {
+                            filter.s2c_in.extend_from_slice(&tmp[..n]);
+                            progress = true;
+                            conn.last_activity = Instant::now();
+                        }
+                        Err(err) if is_passing(&err) => {
+                            if !conn.read_armed && self.kq.add_read(fd, tag).is_ok() {
+                                conn.read_armed = true;
                             }
-                            _ => {
-                                fatal = true;
-                                break;
-                            }
+                            break;
+                        }
+                        Err(_) => {
+                            fatal = true;
+                            break;
                         }
                     }
                 }

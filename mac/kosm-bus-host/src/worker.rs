@@ -36,6 +36,7 @@ impl ServiceWorker {
         Ok(())
     }
 
+    #[cfg(unix)]
     pub(crate) fn started(&self) -> bool {
         matches!(*self.state.lock().unwrap_or_else(|e| e.into_inner()), State::Started(_))
     }

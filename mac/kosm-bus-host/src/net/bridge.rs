@@ -8,29 +8,40 @@
 //! completes, the VMM can enter strict `(deny default)` Seatbelt while exchanging raw
 //! Ethernet frames over queue 0 TX/RX SHM rings with doorbells and an IRQ pipe.
 
-use super::helper_client::{NetHelperClient, spawn_irq_thread};
+#[cfg(windows)]
+mod windows;
+
+use super::helper_client::NetHelperClient;
+#[cfg(unix)]
+use super::helper_client::spawn_irq_thread;
+#[cfg(unix)]
 use super::helper_proto::NET_HELLO_F_TCP_TX_CSUM;
-use super::init_net_shm;
 use super::ring::{MAX_ACCEPT_FRAME_LEN, align_arena_len, alloc_arena_slot};
-use crate::shm::{
-    PipePair, ShmRegion, kick_doorbell_fd, set_cloexec, set_nonblock, shm_read_bytes, shm_write_bytes,
-};
+use super::{InitializedNetShm, init_net_shm};
+use crate::fd::{AsRawFd, OwnedFd, RawFd};
+use crate::shm::{PipePair, ShmRegion, kick_doorbell_fd, shm_read_bytes, shm_write_bytes};
+#[cfg(unix)]
+use crate::shm::{set_cloexec, set_nonblock};
+#[cfg(unix)]
 use crate::{ClockOffsetHandler, HostCallbacks, NetConfig, RaiseMsixHandler};
+#[cfg(unix)]
+use guesthouse_kosm_bus_proto::{KOSM_BUS_MSIX_NET_RX_BASE, KOSM_BUS_MSIX_NET_TX_BASE};
 use guesthouse_kosm_bus_proto::{
-    KOSM_BUS_MSIX_NET_RX_BASE, KOSM_BUS_MSIX_NET_TX_BASE, KOSM_NET_DESC_F_WRAPPED, KOSM_NET_MIN_FRAME_LEN,
-    KOSM_NET_RING_CTRL_OFF, KOSM_NET_RING_DESC_OFF, KOSM_NET_RING_ENTRIES, KosmNetDesc,
-    dekker_clear_sleeping, dekker_mark_sleeping, irq_arm, net_rx_ring_offset, net_tx_ring_offset,
+    KOSM_NET_DESC_F_WRAPPED, KOSM_NET_MIN_FRAME_LEN, KOSM_NET_RING_CTRL_OFF, KOSM_NET_RING_DESC_OFF,
+    KOSM_NET_RING_ENTRIES, KosmNetDesc, dekker_clear_sleeping, dekker_mark_sleeping, irq_arm,
+    net_rx_ring_offset, net_tx_ring_offset,
 };
 use std::io;
-use std::mem::size_of;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+#[cfg(unix)]
 use std::path::Path;
 use std::sync::atomic::{Ordering, fence};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const RESET_SYNC_TIMEOUT: Duration = Duration::from_millis(500);
+/// How long a reset waits for the helper's side of it. Windows gives a helper of low priority on a busy PC
+/// no turn for longer than the others do.
+const RESET_SYNC_TIMEOUT: Duration = Duration::from_millis(if cfg!(windows) { 5000 } else { 500 });
 
 struct TxProducerState {
     arena_head: u32,
@@ -74,6 +85,7 @@ impl NetHelperFrameBridge {
     /// Allocates an anonymous 1-queue SHM ring slab (`KOSM_BUS_BAR4_NET_SIZE`),
     /// connects to `helper_socket` via `HELLO` (`num_queues = 1`), and spawns the quiescent
     /// `kosm-net-irq` listener invoking `on_rx_ready` when host->guest frames arrive.
+    #[cfg(unix)]
     pub fn connect(
         run_dir: &Path,
         helper_socket: &Path,
@@ -101,6 +113,7 @@ impl NetHelperFrameBridge {
 
     /// [`Self::connect`] without a thread: the caller polls [`Self::wake_fd`] itself. A sandbox that
     /// holds for later threads only can then still be entered after this.
+    #[cfg(unix)]
     pub fn connect_unwatched(
         run_dir: &Path,
         helper_socket: &Path,
@@ -115,6 +128,7 @@ impl NetHelperFrameBridge {
         Ok(bridge)
     }
 
+    #[cfg(unix)]
     fn open(
         run_dir: &Path,
         helper_socket: &Path,
@@ -153,13 +167,23 @@ impl NetHelperFrameBridge {
         drop(tx_rd);
         drop(rx_rd);
 
+        Ok((Self::over(init, client, tx_wr, rx_wr)?, irq_rd))
+    }
+
+    /// The bridge over rings the helper has too, which nobody watches yet.
+    fn over(
+        init: InitializedNetShm,
+        client: NetHelperClient,
+        tx_db_wr: OwnedFd,
+        rx_db_wr: OwnedFd,
+    ) -> io::Result<Self> {
         let hdr = init.shm.net_header();
         let tx_ring = net_tx_ring_offset(0).expect("queue 0 tx ring offset") as usize;
         let rx_ring = net_rx_ring_offset(0).expect("queue 0 rx ring offset") as usize;
         let tx_arena_off = hdr.tx_arena_off[0].load(Ordering::Relaxed) as usize;
         let rx_arena_off = hdr.rx_arena_off[0].load(Ordering::Relaxed) as usize;
 
-        let bridge = Self {
+        Ok(Self {
             shm: init.shm,
             tx_ring_off: tx_ring,
             tx_ctrl_off: tx_ring + KOSM_NET_RING_CTRL_OFF as usize,
@@ -170,25 +194,25 @@ impl NetHelperFrameBridge {
             rx_desc_base_off: rx_ring + KOSM_NET_RING_DESC_OFF as usize,
             rx_arena_off,
             arena_size: init.arena_size,
-            tx_db_wr: tx_wr,
-            rx_db_wr: rx_wr,
+            tx_db_wr,
+            rx_db_wr,
             tx_state: Mutex::new(TxProducerState { arena_head: 0 }),
             rx_state: Mutex::new(()),
             client: Mutex::new(Some(client)),
             stop_pipe: Arc::new(PipePair::new()?),
             irq_worker: None,
             wake_rd: None,
-        };
-        Ok((bridge, irq_rd))
+        })
     }
 
-    /// Readable when the helper wants the caller, of a bridge from [`Self::connect_unwatched`].
+    /// Readable when the helper wants the caller, of a bridge that has no thread for that.
     pub fn wake_fd(&self) -> Option<RawFd> {
         self.wake_rd.as_ref().map(AsRawFd::as_raw_fd)
     }
 
     /// Takes wakes that have come, of which some may be left for the next poll: the helper must not keep
     /// the caller in here by writing on. `false` once the helper has gone, which no later wake undoes.
+    #[cfg(unix)]
     pub fn take_wakes(&self) -> bool {
         let Some(fd) = &self.wake_rd else { return true };
         let mut sink = [0u8; 256];
@@ -421,7 +445,7 @@ impl Drop for NetHelperFrameBridge {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::super::helper::{NetHelperConfig, NetHelperServer};
     use super::super::helper_test_support::TempDir;

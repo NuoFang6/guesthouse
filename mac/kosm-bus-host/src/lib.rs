@@ -10,21 +10,34 @@ pub mod ffi;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod audio;
+/// The descriptors of this host, under the same names on all of them.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) mod fd {
+    pub(crate) use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+}
+#[cfg(windows)]
+pub mod fd;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod fs;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod input;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod mmio;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub mod net;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod os_fd;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod os_poll;
 #[cfg(windows)]
+#[path = "os_poll/windows.rs"]
+mod os_poll;
+#[cfg(windows)]
 pub mod packet_pipe;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+mod shm;
+#[cfg(windows)]
+#[path = "shm/windows.rs"]
 mod shm;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod stream;
@@ -32,7 +45,7 @@ mod stream;
 pub mod usb;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod vdec_bridge;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod worker;
 
 use std::ffi::{c_int, c_void};
