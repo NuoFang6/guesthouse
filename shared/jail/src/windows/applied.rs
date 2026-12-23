@@ -1,6 +1,6 @@
 //! What the jail gave the process that asks, read back from Windows rather than taken on trust.
 
-use super::{check, first_flag, machine, own_token, token_information, wide};
+use super::{Jailed, check, first_flag, machine, own_token, token_information, token_of, wide};
 use std::ffi::OsStr;
 use std::io;
 use std::mem::size_of;
@@ -11,8 +11,9 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    AccessCheck, DuplicateTokenEx, GENERIC_MAPPING, PRIVILEGE_SET, SecurityIdentification, TOKEN_DUPLICATE,
-    TOKEN_QUERY, TokenCapabilities, TokenImpersonation, TokenIsAppContainer,
+    AccessCheck, DuplicateTokenEx, GENERIC_MAPPING, PRIVILEGE_SET, SecurityIdentification,
+    TOKEN_APPCONTAINER_INFORMATION, TOKEN_DUPLICATE, TOKEN_QUERY, TokenAppContainerSid, TokenCapabilities,
+    TokenImpersonation, TokenIsAppContainer,
 };
 use windows_sys::Win32::System::Threading::{
     ProcessChildProcessPolicy, ProcessDynamicCodePolicy, ProcessSystemCallDisablePolicy,
@@ -46,6 +47,18 @@ impl Applied {
     /// In a container as a jail makes them. One that is let at more doesn't count.
     pub fn contained(&self) -> bool {
         self.app_container && self.less_privileged && self.no_network
+    }
+}
+
+impl Jailed {
+    /// The SID of the container that Windows has the program in, if it's in one, for whoever starts it to
+    /// check. It's as [`Jail::sid`](super::Jail::sid) says it.
+    pub fn container(&self) -> io::Result<Option<String>> {
+        let token = token_of(self.process.as_raw_handle(), TOKEN_QUERY)?;
+        let found = token_information(&token, TokenAppContainerSid)?;
+        // SAFETY: Windows filled the buffer with this structure, and the SID that it leads to is behind it there.
+        let sid = unsafe { (*found.as_ptr().cast::<TOKEN_APPCONTAINER_INFORMATION>()).TokenAppContainer };
+        if sid.is_null() { Ok(None) } else { machine::text(sid).map(Some) }
     }
 }
 

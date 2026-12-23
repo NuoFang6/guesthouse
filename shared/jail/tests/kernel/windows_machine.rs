@@ -138,7 +138,7 @@ pub fn main() {
     let jail = Jail::for_machine(machine(MACHINE), MEMORY)
         .reads(&folder.join("firmware"))
         .changes(&folder.join("disk"));
-    let pipe = jail.pipe(PIPE).unwrap();
+    let (pipe, container) = (jail.pipe(PIPE).unwrap(), jail.sid().unwrap());
     let (mut said, output) = io::pipe().unwrap();
     let hypervisor = open_hypervisor().is_ok().to_string();
     let program = std::env::current_exe().unwrap();
@@ -162,6 +162,7 @@ pub fn main() {
     unsafe { std::env::set_var(SECRET, "secret") };
     let jailed = jail.variable(GIVEN, "given").spawn(&program, &arguments, handles).unwrap();
     assert_ne!(jailed.id(), 0);
+    assert_eq!(jailed.container().unwrap(), Some(container));
     let heard = thread::spawn(move || {
         let mut heard = String::new();
         said.read_to_string(&mut heard).map(|_| heard)

@@ -434,9 +434,14 @@ fn first_flag(policy: i32) -> bool {
 }
 
 fn own_token(access: TOKEN_ACCESS_MASK) -> io::Result<OwnedHandle> {
+    // SAFETY: the pseudo-handle for this process needs no closing.
+    token_of(unsafe { GetCurrentProcess() }, access)
+}
+
+fn token_of(process: HANDLE, access: TOKEN_ACCESS_MASK) -> io::Result<OwnedHandle> {
     let mut token: HANDLE = null_mut();
-    // SAFETY: the pseudo-handle for this process needs no closing, and `token` is a place for one.
-    check(unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut token) })?;
+    // SAFETY: Windows checks the process's handle, and `token` is a place for one.
+    check(unsafe { OpenProcessToken(process, access, &mut token) })?;
     // SAFETY: OpenProcessToken gave the handle to this process, to own.
     Ok(unsafe { OwnedHandle::from_raw_handle(token) })
 }

@@ -78,6 +78,8 @@ pub fn main() {
             stderr: Some(output.into()),
         };
         let jailed = jail.spawn(&std::env::current_exe().unwrap(), &arguments, handles).unwrap();
+        let container = (!may.contains(&THIS_PC)).then(|| jail.sid().unwrap());
+        assert_eq!(jailed.container().unwrap(), container);
         let mut heard = String::new();
         said.read_to_string(&mut heard).unwrap();
         let ended = jailed.wait().unwrap();
