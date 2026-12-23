@@ -3,9 +3,11 @@
 //! (`INQUIRY`, `READ_CAPACITY(10)`, multi-TRB `READ(10)`, live eject/swap), and USB HID
 //! Keyboard + Tablet parked Interrupt IN completion.
 
+use super::device::{SetupPacket, TransferResult, UsbDevice};
 use super::regs::*;
 use super::trb::Trb;
 use super::{XhciConfig, XhciPci};
+use crate::control::MAX_INPUT_EVENTS_PER_RPC;
 use crate::gic::FakeIrqSink;
 use crate::layout::RAM_BASE;
 use crate::mem::GuestMemory;
@@ -346,12 +348,16 @@ fn hid_keyboard_and_tablet_park_and_complete_on_input() {
     assert!(h.next_evt().is_none());
 
     // Inject pointer move + left button click -> wakes parked TD and writes 6-byte report.
-    assert!(h.xhci.inject_input(&[
-        VmmInputEvent::Abs { axis: 0, value: 1234 },
-        VmmInputEvent::Abs { axis: 1, value: 5678 },
-        VmmInputEvent::Button { code: 0x110, down: true },
-        VmmInputEvent::Sync,
-    ]));
+    assert!(
+        h.xhci
+            .inject_input(&[
+                VmmInputEvent::Abs { axis: 0, value: 1234 },
+                VmmInputEvent::Abs { axis: 1, value: 5678 },
+                VmmInputEvent::Button { code: 0x110, down: true },
+                VmmInputEvent::Sync,
+            ])
+            .unwrap()
+    );
     let ev = h.next_evt().expect("tablet report evt");
     assert_eq!((ev.status >> 24) & 0xff, CC_SUCCESS);
     let mut rep = [0u8; 6];
@@ -360,6 +366,72 @@ fn hid_keyboard_and_tablet_park_and_complete_on_input() {
     assert_eq!(u16::from_le_bytes([rep[1], rep[2]]), 1234);
     assert_eq!(u16::from_le_bytes([rep[3], rep[4]]), 5678);
     assert_eq!(rep[5], 0);
+}
+
+const fn key(code: u16, down: bool) -> VmmInputEvent {
+    VmmInputEvent::Key { code, down }
+}
+
+/// A controller whose keyboard the guest has set up.
+pub(crate) fn with_a_keyboard() -> Arc<XhciPci> {
+    let xhci = Harness::new(None).0.xhci;
+    let set_configuration = SetupPacket::from_bytes([0x00, 0x09, 0x01, 0, 0, 0, 0, 0]);
+    let _ = xhci.core.state.lock().unwrap().keyboard.handle_control(set_configuration, &[]);
+    assert!(xhci.has_keyboard_ready());
+    xhci
+}
+
+/// The keyboard's next report, as the guest's request gets it.
+fn report(xhci: &XhciPci) -> Option<Vec<u8>> {
+    match xhci.core.state.lock().unwrap().keyboard.handle_transfer(0x81, &[], 8) {
+        TransferResult::Complete(report) => Some(report),
+        _ => None,
+    }
+}
+
+const A: u16 = 30;
+const B: u16 = 48;
+const SHIFT: u16 = 42;
+
+/// Text comes in faster than a busy guest takes it. Whoever sends it has to hear of that, or letters are missing.
+#[test]
+fn keys_that_dont_fit_are_refused_and_no_other_is_lost() {
+    let xhci = with_a_keyboard();
+    let tap = |code| xhci.inject_input(&[key(code, true), key(code, false)]);
+    let mut taken = 0;
+    while taken < 1000 && tap([A, B][taken % 2]).unwrap_or(false) {
+        taken += 1;
+    }
+    assert_eq!(taken, 64, "a guest that takes nothing gets no more than that");
+    assert!(xhci.inject_key(A).is_err());
+    // Two reports later there is room for one more key, which waits its turn.
+    let mut reports = vec![report(&xhci).unwrap(), report(&xhci).unwrap()];
+    assert_eq!((tap(A), tap(B).is_err()), (Ok(true), true));
+    reports.extend(std::iter::from_fn(|| report(&xhci)));
+    let keys: Vec<u8> = reports.iter().map(|report| report[2]).collect();
+    assert_eq!(keys, [[4, 0, 5, 0].repeat(32), vec![4, 0]].concat());
+
+    // However large one batch may be, it fits once the guest is there.
+    let whole = [key(A, true), key(A, false)].repeat(MAX_INPUT_EVENTS_PER_RPC / 2);
+    assert_eq!(xhci.inject_input(&whole), Ok(true));
+    assert_eq!(std::iter::from_fn(|| report(&xhci)).count(), whole.len());
+}
+
+/// Worse than a letter that is missing is one that never ends.
+#[test]
+fn a_key_is_let_go_however_far_behind_the_guest_is() {
+    let xhci = with_a_keyboard();
+    xhci.inject_input(&[key(SHIFT, true), key(A, true)]).unwrap();
+    let mut taps = (0..1000).map(|_| xhci.inject_input(&[key(B, true), key(B, false)]));
+    assert!(taps.any(|tap| tap.is_err()), "there is no end to what it takes");
+    // Refused as a whole, so that it can be sent again. Nothing of it is in the guest's reports.
+    assert!(xhci.inject_input(&[key(A, false), key(B, true)]).is_err());
+    for _ in 0..1000 {
+        assert_eq!(xhci.inject_input(&[key(A, false), key(SHIFT, false), VmmInputEvent::Sync]), Ok(true));
+    }
+    let reports: Vec<_> = std::iter::from_fn(|| report(&xhci)).collect();
+    assert_eq!(reports[reports.len() - 3..], [[2, 0, 4, 0, 0, 0, 0, 0], [2, 0, 0, 0, 0, 0, 0, 0], [0; 8]]);
+    assert!(reports.len() <= MAX_INPUT_EVENTS_PER_RPC + 2, "to let go twice is not news: {}", reports.len());
 }
 
 #[test]
@@ -373,7 +445,7 @@ fn a_relative_mouse_is_a_port_of_its_own_and_has_the_buttons_once_it_moves_or_is
     assert_eq!(ports(&h), port_count(true, MORE_USB2_PORTS));
     assert_eq!(h.xhci.bar_read(0, XECP_OFFSET + 0x20, 4), 0x0200_0002);
     // Before the guest has set it up, what is meant for it goes to nobody.
-    assert!(!h.xhci.inject_input(&[Rel { axis: 0, value: 3 }]));
+    assert!(!h.xhci.inject_input(&[Rel { axis: 0, value: 3 }]).unwrap());
 
     let slot_id = h.setup_slot(PORT_HID_MOUSE as u8);
     h.configure_eps(slot_id, 1 << 3, true, false);
@@ -390,17 +462,17 @@ fn a_relative_mouse_is_a_port_of_its_own_and_has_the_buttons_once_it_moves_or_is
         h.mem.read_bytes(DATA_BUF, &mut bytes).unwrap();
         Some(bytes)
     };
-    assert!(h.xhci.inject_input(&[Rel { axis: 0, value: 200 }, Rel { axis: 1, value: -2 }]));
+    assert!(h.xhci.inject_input(&[Rel { axis: 0, value: 200 }, Rel { axis: 1, value: -2 }]).unwrap());
     assert_eq!(report(&mut h), Some([0, 127, 254, 0]));
     assert_eq!(report(&mut h), Some([0, 73, 0, 0]));
-    assert!(h.xhci.inject_input(&[Button { code: 2, down: true }, Wheel { axis: 0, value: 1 }]));
+    assert!(h.xhci.inject_input(&[Button { code: 2, down: true }, Wheel { axis: 0, value: 1 }]).unwrap());
     assert_eq!(report(&mut h), Some([2, 0, 0, 1]));
     // Back to the tablet with the button held: it is let go here, and the tablet has the next one.
     h.xhci.select_pointer(false);
     assert_eq!(report(&mut h), Some([0; 4]));
-    assert!(!h.xhci.inject_input(&[Button { code: 0, down: true }, Abs { axis: 0, value: 1 }]));
+    assert!(!h.xhci.inject_input(&[Button { code: 0, down: true }, Abs { axis: 0, value: 1 }]).unwrap());
     h.xhci.select_pointer(true);
-    assert!(h.xhci.inject_input(&[Button { code: 0, down: true }]));
+    assert!(h.xhci.inject_input(&[Button { code: 0, down: true }]).unwrap());
     assert_eq!(report(&mut h), Some([1, 0, 0, 0]));
     h.xhci.release_all_input();
     assert_eq!(report(&mut h), Some([0; 4]));
