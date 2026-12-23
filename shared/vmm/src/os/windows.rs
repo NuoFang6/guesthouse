@@ -40,8 +40,16 @@ use windows_sys::Win32::System::Threading::{
 
 use super::{PollEvent, RawObject, SUPERPAGE_ALIGN};
 
+mod console;
+mod pipe;
+pub mod security;
 #[cfg(test)]
 mod tests;
+
+pub use console::on_console_end;
+#[cfg(test)]
+pub(crate) use pipe::tests as pipe_tests;
+pub use pipe::{PipeEnd, serve_pipe};
 
 /// `WaitForMultipleObjects` takes 64 objects, and the poller's own is one of them.
 pub const MAX_POLLED_EVENTS: usize = 63;

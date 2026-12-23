@@ -32,6 +32,9 @@ pub fn dispatch_rpc_with_fd(
         drop(attached_fd);
         return (json!({"ok": false, "error": "missing 'op' field"}), false);
     };
+    if let Some(why) = target.refuses(req) {
+        return (json!({"ok": false, "error": why}), false);
+    }
     if op == "disc_change" && req["use_fd"].as_bool() == Some(true) {
         let force = req["force"].as_bool().unwrap_or(false);
         return match attached_fd {

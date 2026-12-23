@@ -31,7 +31,6 @@ pub mod vcpu;
 pub mod virtio;
 
 pub use acpi::{AcpiBlobs, AcpiConfig, AcpiGicMsiMode, Arm64HypervAcpiConfig};
-#[cfg(unix)]
 pub use control::ControlServer;
 #[cfg(unix)]
 pub use devices::SwtpmBackend;

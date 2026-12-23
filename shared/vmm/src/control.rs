@@ -1,23 +1,25 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! What the host asks of a running VM, as JSON-RPC: the requests, the input they carry, and the server on
-//! `<run_dir>/vmm.sock`. Windows has no server yet.
+//! `<run_dir>/vmm.sock`, or on a named pipe on Windows.
 
-#[cfg(unix)]
 mod client;
 pub mod held;
 pub mod input;
 mod ops;
+#[cfg(windows)]
+mod pipe_server;
 #[cfg(target_os = "linux")]
 pub mod qmp_input;
 #[cfg(unix)]
 mod scm;
 #[cfg(unix)]
 mod server;
-#[cfg(unix)]
 mod worker;
 
 pub use input::{MAX_INPUT_EVENTS_PER_RPC, parse_send_input_events, qcode_to_evdev};
 pub use ops::{dispatch_rpc, dispatch_rpc_with_fd};
+#[cfg(windows)]
+pub use pipe_server::{BoundControlServer, ControlServer};
 #[cfg(unix)]
 pub use server::{BoundControlServer, ControlServer};
 #[cfg(target_os = "linux")]
