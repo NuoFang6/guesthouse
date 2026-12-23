@@ -62,7 +62,7 @@ fn process_alive(pid: u32) -> bool {
     }
 }
 
-fn record_live_viewer(name: &str, pid: u32) {
+pub(super) fn record_live_viewer(name: &str, pid: u32) {
     let mut guard = LIVE_VIEWERS.lock().unwrap();
     let map = guard.get_or_insert_with(HashMap::new);
     let list = map.entry(name.to_owned()).or_default();

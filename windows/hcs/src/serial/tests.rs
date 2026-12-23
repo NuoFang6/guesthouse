@@ -293,18 +293,19 @@ fn another_thread_can_end_a_read_that_waits_and_the_port_goes_on() {
     let (done, wait) = std::sync::mpsc::channel::<()>();
     let server = serve(&name, move |_| wait.recv());
     let port = SerialPort::open(&name, &[Server::Process(std::process::id())]).unwrap();
-    thread::scope(|scope| {
+    let (read, wrote) = thread::scope(|scope| {
         let reader = scope.spawn(|| port.read(&mut [0; 16]));
         let started = Instant::now();
-        while !reader.is_finished() {
-            assert!(started.elapsed() < Duration::from_secs(10), "the read waits on");
+        while !reader.is_finished() && started.elapsed() < Duration::from_secs(10) {
             port.cancel();
             thread::sleep(Duration::from_millis(1));
         }
-        let ended = reader.join().unwrap().unwrap_err();
-        assert_eq!(ended.raw_os_error(), Some(ERROR_OPERATION_ABORTED as i32));
+        let wrote = port.write_all(b"still there");
+        // The other end goes, which ends a read that still waits too, as something else.
+        drop(done);
+        (reader.join().unwrap(), wrote)
     });
-    assert!(port.write_all(b"still there").is_ok());
-    drop(done);
+    assert_eq!(read.unwrap_err().raw_os_error(), Some(ERROR_OPERATION_ABORTED as i32));
+    assert!(wrote.is_ok());
     let _ = server.join().unwrap();
 }

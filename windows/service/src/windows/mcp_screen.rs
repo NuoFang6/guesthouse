@@ -3,22 +3,26 @@
 
 use windows_sys::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
 
-use super::viewer::{Machine, has_live_viewer, open_with_args, push_card_arg};
+use super::viewer::{Machine, has_live_viewer, open_with_args, push_card_arg, record_live_viewer};
 
 /// Generates a unique per-session pipe name and starts `guesthouse-viewer.exe --mcp-pipe <PIPE>`.
 pub fn open(machine: Machine, card: Option<&str>) -> Result<String, String> {
-    if machine.own_vmm.is_some() && has_live_viewer(machine.name) {
-        let name = machine.name;
+    let (name, alone) = (machine.name, machine.own_vmm.is_some());
+    if alone && has_live_viewer(name) {
         return Err(format!(
-            "{name}'s window is open, and Guesthouse's own VMM shows its screen in one place at a time. Close it \
-             first."
+            "{name}'s screen is open already, and Guesthouse's own VMM shows it in one place at a time. Close \
+             that first."
         ));
     }
     let pipe = random_pipe_name()?;
     let mut args: Vec<&str> =
         if machine.linux { vec!["--mcp-pipe", &pipe, "--linux"] } else { vec!["--mcp-pipe", &pipe] };
     push_card_arg(&mut args, card);
-    open_with_args(machine, &args)?;
+    let viewer = open_with_args(machine, &args)?;
+    if alone {
+        // So that no preview takes the screen from it.
+        record_live_viewer(name, viewer);
+    }
     Ok(pipe)
 }
 

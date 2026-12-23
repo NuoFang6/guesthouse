@@ -405,11 +405,11 @@ A machine runs on Hyper-V unless its Native Backend switch is on, which is exper
 
 **No machine the app makes starts on it yet**, as three things that every one of them needs aren't there: a program of fewer rights to run the VMM in, firmware with Secure Boot, and, for Windows, a TPM that keeps its state. A machine is refused with all that's missing named, rather than started without it, and nothing of it is changed: with the switch off again, Hyper-V runs it as before. What is refused is in one place, `windows/host/src/native_vmm.rs`, and so is the VMM's command line.
 
-What a machine has on it, as far as tests with a small Linux guest go:
+What a machine has on it, as far as tests with a small Linux guest go (`windows/service/src/requests/tests/native_vmm_live.rs` runs one from end to end, once `guesthouse-vmm` is built and where WSL's kernel is there):
 
 - Its disk, the same VHDX that Hyper-V uses, with the snapshots it's made on.
 - A network of its own behind this PC's, with the machine's own MAC address. Its port forwards, and a Linux guest's SSH port, are made by the VMM and reach the guest from this PC alone. Hyper-V's are reached from the network too, through Windows' own forwarding and its firewall. A port that another program has is left out and said in the log.
-- Its screen in Guesthouse's viewer, with the keyboard and the pointer. The viewer opens the VMM's pipes itself, and only the VMM's own process is taken for the one that serves them.
+- Its screen in Guesthouse's viewer, with the keyboard and the pointer. The viewer opens the VMM's pipes itself, and only the VMM's own process is taken for the one that serves them. The VMM shows the screen to the last viewer that came, so an MCP client has to wait until the machine's window is closed.
 - Sound, through `guesthouse-kosm-helper.exe` beside the service's program. A machine whose helper doesn't start runs without sound and says so. It never gets the microphone.
 
 What is refused by name: a graphics card, a bridged network, shared folders, nested virtualization, more than 64 processors, starting from this PC's own partitions, and a machine that isn't set up yet.
