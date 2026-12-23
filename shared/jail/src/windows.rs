@@ -167,7 +167,8 @@ impl Jail {
     }
 
     /// Lets the program read the file `path`, and do nothing else with it, whatever it was let do before. A
-    /// link isn't followed, and a file that has another name by a hard link is refused.
+    /// link isn't followed, and a file that has another name by a hard link is refused. So is one on a network
+    /// share, which the program couldn't open.
     pub fn reads(self, path: &Path) -> Self {
         self.may(path, FILE_GENERIC_READ)
     }

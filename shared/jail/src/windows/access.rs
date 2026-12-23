@@ -17,10 +17,12 @@ use std::ptr::{null, null_mut};
 use std::slice;
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+    FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, FileFsDeviceInformation, NtCreateFile,
+    NtQueryVolumeInformationFile,
 };
+use windows_sys::Wdk::System::SystemServices::{FILE_FS_DEVICE_INFORMATION, FILE_REMOTE_DEVICE};
 use windows_sys::Win32::Foundation::{
-    HANDLE, LocalFree, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError,
+    HANDLE, LocalFree, NTSTATUS, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError,
     STATUS_FILE_IS_A_DIRECTORY, STATUS_REPARSE_POINT_ENCOUNTERED, UNICODE_STRING, WAIT_ABANDONED,
     WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
@@ -71,6 +73,11 @@ pub(super) fn set(path: &Path, container: &Container, access: Option<u32>) -> io
     let file = open(path)?;
     if access.is_some() && names(&file)? > 1 {
         return Err(io::Error::other("it is another file too, by a hard link, and so isn't shared"));
+    }
+    if is_remote(&file)? {
+        // So there is nothing to take away there either.
+        let why = "it is on a network share, where Windows lets no container without a network";
+        return access.map_or(Ok(()), |_| Err(io::Error::new(ErrorKind::Unsupported, why)));
     }
     set_line(&file, container.bytes(), access, keeps_lists(&file)?)
 }
@@ -139,8 +146,7 @@ fn open(path: &Path) -> io::Result<File> {
             Err(io::Error::other("there is a link on the way to it, which isn't followed"))
         }
         STATUS_FILE_IS_A_DIRECTORY => Err(ErrorKind::IsADirectory.into()),
-        // SAFETY: the call takes a number and gives one.
-        _ => Err(io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32)),
+        _ => Err(refused(status)),
     }
 }
 
@@ -150,6 +156,29 @@ fn names(file: &File) -> io::Result<u32> {
     // SAFETY: the file is open, and `information` is a place for the answer.
     check(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) })?;
     Ok(information.nNumberOfLinks)
+}
+
+/// Whether Windows gets at the file over its network, be it from this PC. The file's list may let a container
+/// in there, and Windows still doesn't.
+fn is_remote(file: &File) -> io::Result<bool> {
+    let mut device = FILE_FS_DEVICE_INFORMATION::default();
+    // SAFETY: the file is open, the rest are places for the answers, and the class goes with the structure.
+    let status = unsafe {
+        NtQueryVolumeInformationFile(
+            file.as_raw_handle(),
+            &mut zeroed(),
+            (&raw mut device).cast(),
+            size_of::<FILE_FS_DEVICE_INFORMATION>() as u32,
+            FileFsDeviceInformation,
+        )
+    };
+    if status < 0 { Err(refused(status)) } else { Ok(device.Characteristics & FILE_REMOTE_DEVICE != 0) }
+}
+
+/// What Windows' kernel said no with, as the rest of Windows says it.
+fn refused(status: NTSTATUS) -> io::Error {
+    // SAFETY: the call takes a number and gives one.
+    io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32)
 }
 
 /// Whether the file's volume keeps access lists. FAT and exFAT don't. Windows says there that a file has

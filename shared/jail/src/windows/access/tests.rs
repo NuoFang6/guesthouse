@@ -165,6 +165,24 @@ fn only_a_change_waits_for_its_turn() {
     assert_eq!(list(&file).matches("S-1-15-2-").count(), 2);
 }
 
+/// This PC's own disk by way of its network, which an administrator can open even with few rights.
+#[test]
+fn a_file_on_a_share_is_refused() {
+    let folder = Folder::new();
+    let file = folder.file("disk");
+    let container = container("guesthouse.jail-test.one");
+    let share = PathBuf::from(format!(r"\\localhost\{}", file.display().to_string().replacen(':', "$", 1)));
+    if let Err(error) = fs::metadata(&share) {
+        eprintln!("skipped: this PC's disk isn't shared with its administrators, or this isn't one: {error}");
+        return;
+    }
+    let before = list(&file);
+    let refused = set(&share, &container, Some(READ)).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Unsupported, "{refused}");
+    assert_eq!(list(&file), before);
+    set(&share, &container, None).unwrap();
+}
+
 #[test]
 fn a_link_leads_to_no_other_file() {
     let folder = Folder::new();

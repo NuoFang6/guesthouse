@@ -13,7 +13,7 @@ use std::process::{self, Command, Stdio};
 use std::ptr::{null, null_mut};
 use std::thread;
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{ERROR_NETWORK_ACCESS_DENIED, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::{
     GetTokenInformation, TOKEN_PRIVILEGES, TOKEN_QUERY, TokenCapabilities, TokenGroups, TokenPrivileges,
 };
@@ -121,6 +121,9 @@ pub fn main() {
 
     for (what, result) in attempts(&folder, port, parent) {
         assert!(result.is_ok(), "{what} doesn't work without the jail either: {result:?}");
+    }
+    if let Err(error) = read_by_the_network(&folder) {
+        eprintln!("this PC's disk isn't shared with its administrators, or this isn't one: {error}");
     }
     // What a machine is let at is nothing to the next one, and is said once, however often it starts.
     let another = folder.join("another");
@@ -248,6 +251,12 @@ fn attempts(folder: &Path, port: u16, parent: u32) -> Vec<(&'static str, io::Res
     ]
 }
 
+/// The machine's disk by way of the share that Windows makes of each drive for administrators.
+fn read_by_the_network(folder: &Path) -> io::Result<()> {
+    let disk = folder.join("disk").display().to_string().replacen(':', "$", 1);
+    fs::read(format!(r"\\localhost\{disk}")).map(drop)
+}
+
 /// Every limit that nothing in [`attempts`] would miss, read back from Windows.
 fn is_held() {
     // The hypervisor's, and the one for which of Windows' features are on. None is for a network.
@@ -315,6 +324,9 @@ pub fn inside(arguments: &[String]) {
         .map(|(what, _)| what)
         .collect();
     assert!(worked.is_empty(), "from the inside, these still work: {worked:?}");
+    // Its own disk, whose list lets it in. Should this work, a file on a share need not be refused.
+    let refused = read_by_the_network(folder).expect_err("a container is let into the network");
+    assert_eq!(refused.raw_os_error(), Some(ERROR_NETWORK_ACCESS_DENIED as i32), "{refused}");
 
     assert_eq!(fs::read(folder.join("firmware")).unwrap(), b"firmware");
     let mut disk = OpenOptions::new().read(true).write(true).open(folder.join("disk")).unwrap();
