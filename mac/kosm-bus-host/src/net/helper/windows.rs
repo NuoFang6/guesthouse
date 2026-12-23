@@ -72,11 +72,13 @@ fn invalid(what: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what.into())
 }
 
-/// The setup as the helper reads it: its length, then words with a name each.
+/// The setup as the helper reads it: its length, then words with a name each. With `sockets`, there is one
+/// for each forward, in their order.
 pub(super) fn write_setup(
     to: &mut impl Write,
     setup: &NetHelperSetup,
     handles: SharedHandles,
+    sockets: &[String],
 ) -> io::Result<()> {
     let SharedHandles { section, wake, tx_doorbell, rx_doorbell, reset } = handles;
     let mut mac = [0u8; 8];
@@ -93,6 +95,9 @@ pub(super) fn write_setup(
         let kind = if *udp { "udp" } else { "tcp" };
         text.push_str(&format!(" {kind}={host_port}:{guest_port}"));
     }
+    for socket in sockets {
+        text.push_str(&format!(" socket={socket}"));
+    }
     let len = u32::try_from(text.len()).ok().filter(|len| *len <= MOST_SETUP);
     let len = len.ok_or_else(|| invalid("the net helper's setup is too long"))?;
     to.write_all(&len.to_le_bytes())?;
@@ -100,7 +105,7 @@ pub(super) fn write_setup(
     to.flush()
 }
 
-fn read_setup(from: &mut impl Read) -> io::Result<(NetHelperSetup, SharedHandles)> {
+fn read_setup(from: &mut impl Read) -> io::Result<(NetHelperSetup, SharedHandles, Vec<String>)> {
     let mut len = [0u8; 4];
     from.read_exact(&mut len)?;
     let len = u32::from_le_bytes(len);
@@ -114,6 +119,7 @@ fn read_setup(from: &mut impl Read) -> io::Result<(NetHelperSetup, SharedHandles
     let mut setup =
         NetHelperSetup { mac: [0; 6], mtu: 0, host_loopback: false, host_only: false, host_fwds: Vec::new() };
     let mut handles = SharedHandles { section: 0, wake: 0, tx_doorbell: 0, rx_doorbell: 0, reset: 0 };
+    let mut sockets = Vec::new();
     for word in text.split_ascii_whitespace() {
         let wrong = || invalid(format!("the net helper doesn't understand {word:?}"));
         let (name, value) = word.split_once('=').ok_or_else(wrong)?;
@@ -124,6 +130,10 @@ fn read_setup(from: &mut impl Read) -> io::Result<(NetHelperSetup, SharedHandles
                 guest_port: guest.parse().map_err(|_| wrong())?,
                 udp: name == "udp",
             });
+            continue;
+        }
+        if name == "socket" {
+            sockets.push(value.to_owned());
             continue;
         }
         let number: u64 = value.parse().map_err(|_| wrong())?;
@@ -145,7 +155,7 @@ fn read_setup(from: &mut impl Read) -> io::Result<(NetHelperSetup, SharedHandles
     if [section, wake, tx_doorbell, rx_doorbell, reset].contains(&0) {
         return Err(invalid("the net helper got no handles"));
     }
-    Ok((setup, handles))
+    Ok((setup, handles, sockets))
 }
 
 /// What the helper says once it runs, or can't: the ports its forwards listen on, in the setup's order.
@@ -178,7 +188,8 @@ pub(super) fn read_answer(line: &str) -> io::Result<Vec<(u16, bool)>> {
 /// input.
 pub fn run_net_helper() -> io::Result<()> {
     let mut input = io::stdin().lock();
-    let started = read_setup(&mut input).and_then(|(setup, handles)| start(&setup, handles));
+    let started =
+        read_setup(&mut input).and_then(|(setup, handles, sockets)| start(&setup, handles, &sockets));
     let mut output = io::stdout().lock();
     output.write_all(answer_of(&started).as_bytes())?;
     output.flush()?;
@@ -196,7 +207,7 @@ fn taken(number: usize) -> OwnedFd {
 }
 
 /// Opens the forwards. If that fails, the message names the port, as a person has to free it.
-fn bind_forwards(forwards: &[NetHostFwd]) -> io::Result<PreboundHostFwds> {
+pub(super) fn bind_forwards(forwards: &[NetHostFwd]) -> io::Result<PreboundHostFwds> {
     PreboundHostFwds::bind(forwards).map_err(|err| {
         let fails = |forward: &&NetHostFwd| PreboundHostFwds::bind(std::slice::from_ref(*forward)).is_err();
         match forwards.iter().find(fails) {
@@ -209,7 +220,7 @@ fn bind_forwards(forwards: &[NetHostFwd]) -> io::Result<PreboundHostFwds> {
     })
 }
 
-fn start(setup: &NetHelperSetup, handles: SharedHandles) -> io::Result<Vec<(u16, bool)>> {
+fn start(setup: &NetHelperSetup, handles: SharedHandles, sockets: &[String]) -> io::Result<Vec<(u16, bool)>> {
     let shm = Arc::new(ShmRegion::map_fd(taken(handles.section), KOSM_BUS_BAR4_NET_SIZE as usize)?);
     let wake = taken(handles.wake);
     let mut doorbells: [Option<Doorbell>; KOSM_NET_MAX_DOORBELL_QUEUES as usize] =
@@ -220,8 +231,13 @@ fn start(setup: &NetHelperSetup, handles: SharedHandles) -> io::Result<Vec<(u16,
     }
 
     let reach = if setup.host_only { Reach::HostOnly } else { Reach::Anywhere };
-    let environment = NetEnvironment::for_helper(reach, false)?;
-    let prebound = bind_forwards(&setup.host_fwds)?;
+    // A guest that may reach this PC may do so by every address it has, and needs nobody to hear of new ones.
+    // Windows wouldn't tell its helper either, see `Jail::for_network_with_this_pc`.
+    let environment = NetEnvironment::for_helper(reach, setup.host_loopback)?;
+    let prebound = match sockets {
+        [] => bind_forwards(&setup.host_fwds)?,
+        sockets => PreboundHostFwds::taken(&setup.host_fwds, sockets)?,
+    };
     let ports = prebound.bound_ports().to_vec();
 
     let callbacks = HostCallbacks {

@@ -4,6 +4,8 @@
 
 mod dispatch;
 mod dns_tcp;
+#[cfg(windows)]
+mod given;
 #[cfg(unix)]
 mod ping;
 #[cfg(windows)]
