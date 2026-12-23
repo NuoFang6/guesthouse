@@ -523,6 +523,44 @@ fn a_signal_to_nobody_or_in_a_wrong_form_is_refused() {
     }
 }
 
+/// The hypervisor doesn't answer these itself, not even for a call of its own, and the guest is to go on. There is
+/// a device at the second address, which has no numbers for a call either.
+#[test]
+fn a_call_with_its_numbers_where_no_memory_is_gets_an_answer() {
+    const NOWHERE: u64 = 0x18_0000;
+    const A_DEVICE: u64 = 0x1_0000;
+    const FLUSH: u64 = 2;
+    let calls = [
+        (SLOW_SIGNAL, NOWHERE),
+        (SLOW_SIGNAL, A_DEVICE),
+        (POST, NOWHERE),
+        (POST, A_DEVICE),
+        (FLUSH, NOWHERE),
+    ];
+    for long in [true, false] {
+        let mut code = Code::default();
+        code.set_hypercalls_up();
+        for (input, at) in calls {
+            if long {
+                code.hypercall(input, at)
+            } else {
+                code.hypercall_32(input, [at, 0])
+            };
+        }
+        code.raw(&[0x89, 0xd0, 0xe7, 0x10 + ROOM as u8, 0xeb, 0xfe]); // mov eax, edx; out ROOM, eax; jmp to itself
+        let bridge = |vm: &Vm, bus: Arc<Bus>| {
+            let synic = Arc::clone(&bus.synic) as Arc<dyn SynicBackend>;
+            Some(VmbusBridge::new(Arc::clone(&vm.mem), synic, 5, 0, 0).unwrap() as Arc<dyn VmbusExitHandler>)
+        };
+        let Some(guest) = guest_on(long, 0, &code.0, bridge) else { return };
+        guest.cpus.start();
+        guest.wait_until("the guest is through", || !guest.wrote(ROOM).is_empty());
+        assert_eq!(guest.wrote(RESULT), [u64::from(HV_STATUS_INVALID_PARAMETER); 5], "64-bit: {long}");
+        assert!(long || guest.wrote(ROOM) == [0]);
+        assert!(guest.vm.device.seen().is_empty());
+    }
+}
+
 /// Nothing of a signal may be left over for later. See the head of [`super`] for what happened with that.
 #[test]
 fn a_storm_of_signals_that_nobody_takes_ends_like_one() {

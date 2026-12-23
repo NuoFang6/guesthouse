@@ -136,6 +136,10 @@ impl WhpVcpu {
             return WhpExit::Fatal(format!("processor {}: {err}", self.index));
         }
         let Aligned(exit) = exit;
+        let handled = |result: Result<(), VmmError>| match result {
+            Ok(()) => WhpExit::Handled,
+            Err(err) => WhpExit::Fatal(format!("processor {}: {err}", self.index)),
+        };
         let context = std::ptr::from_ref::<Self>(self).cast::<c_void>();
         let api = self.partition.api;
         let mut status = WHV_EMULATOR_STATUS { AsUINT32: 0 };
@@ -157,14 +161,18 @@ impl WhpVcpu {
                 ("a port access", result)
             }
             WHvRunVpExitReasonMemoryAccess => {
-                // SAFETY: as above, with the memory member.
+                // SAFETY: this exit reason goes with the memory member.
+                let access = unsafe { exit.Anonymous.MemoryAccess };
+                if synic::is_call(&access) {
+                    return handled(synic::refuse_address(&self.partition, self.index, &exit.VpContext));
+                }
+                // SAFETY: as with a port.
                 let result = unsafe {
-                    let access = &exit.Anonymous.MemoryAccess;
                     (api.WHvEmulatorTryMmioEmulation)(
                         self.emulator,
                         context,
                         &exit.VpContext,
-                        access,
+                        &access,
                         &mut status,
                     )
                 };
@@ -179,19 +187,13 @@ impl WhpVcpu {
             WHvRunVpExitReasonX64MsrAccess => {
                 // SAFETY: this exit reason goes with the MSR member.
                 let access = unsafe { exit.Anonymous.MsrAccess };
-                return match self.access_msr(&exit.VpContext, &access) {
-                    Ok(()) => WhpExit::Handled,
-                    Err(err) => WhpExit::Fatal(format!("processor {}: {err}", self.index)),
-                };
+                return handled(self.access_msr(&exit.VpContext, &access));
             }
             WHvRunVpExitReasonHypercall => {
                 // SAFETY: this exit reason goes with the hypercall member.
                 let call = unsafe { exit.Anonymous.Hypercall };
                 let vmbus = self.vmbus.as_deref();
-                return match synic::answer(&self.partition, self.index, vmbus, &exit.VpContext, &call) {
-                    Ok(()) => WhpExit::Handled,
-                    Err(err) => WhpExit::Fatal(format!("processor {}: {err}", self.index)),
-                };
+                return handled(synic::answer(&self.partition, self.index, vmbus, &exit.VpContext, &call));
             }
             WHvRunVpExitReasonSynicSintDeliverable => {
                 // SAFETY: this exit reason goes with the SINT member.
@@ -262,6 +264,14 @@ impl WhpVcpu {
 pub(super) fn after(context: &WHV_VP_EXIT_CONTEXT) -> u64 {
     // The low four bits are the length of the instruction.
     context.Rip.wrapping_add(u64::from(context._bitfield & 0xf))
+}
+
+pub(super) fn in_64_bit_mode(context: &WHV_VP_EXIT_CONTEXT) -> bool {
+    const LONG_MODE_ACTIVE: u16 = 1 << 4;
+    const LONG: u16 = 1 << 13;
+    // SAFETY: every bit pattern of both is a valid number.
+    let (state, code) = unsafe { (context.ExecutionState.AsUINT16, context.Cs.Anonymous.Attributes) };
+    state & LONG_MODE_ACTIVE != 0 && code & LONG != 0
 }
 
 /// Give a processor that has left the guest a fault at the instruction it left at.

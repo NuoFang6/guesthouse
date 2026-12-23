@@ -18,17 +18,22 @@ use windows_sys::core::HRESULT;
 
 use super::api::{Aligned, check};
 use super::partition::WhpPartition;
-use super::vcpu::{after, raise};
+use super::vcpu::{after, in_64_bit_mode, raise};
 use crate::devices::vmbus::{
     HV_EVENT_FLAGS_BYTE_COUNT, HV_MESSAGE_SIZE, HV_MESSAGE_TYPE_NONE, HV_STATUS_INVALID_CONNECTION_ID,
-    HV_STATUS_INVALID_HYPERCALL_CODE, HV_SYNIC_MAX_MSG_PAYLOAD, HV_SYNIC_SINT_COUNT, HV_X64_MSR_EOM,
-    HVCALL_SIGNAL_EVENT, HypercallInfo, SynicBackend, SynicMsrUpdate, VmbusExitHandler,
+    HV_STATUS_INVALID_HYPERCALL_CODE, HV_STATUS_INVALID_PARAMETER, HV_SYNIC_MAX_MSG_PAYLOAD,
+    HV_SYNIC_SINT_COUNT, HV_X64_MSR_EOM, HVCALL_SIGNAL_EVENT, HypercallInfo, SynicBackend, SynicMsrUpdate,
+    VmbusExitHandler,
 };
 use crate::error::VmmError;
 use crate::os::RawObject;
 
 #[cfg(test)]
 mod tests;
+
+/// The instructions for a hypercall, on Intel's processors and on AMD's.
+const VMCALL: [u8; 3] = [0x0f, 0x01, 0xc1];
+const VMMCALL: [u8; 3] = [0x0f, 0x01, 0xd9];
 
 /// Where `WHvX64RegisterDeliverabilityNotifications` has its 16 bits for the SINTs.
 const SINTS_SHIFT: u32 = 48;
@@ -190,11 +195,8 @@ pub(super) fn answer(
 ) -> Result<(), VmmError> {
     const CPL: u16 = 3;
     const PROTECTED: u16 = 1 << 2;
-    const LMA: u16 = 1 << 4;
-    const LONG: u16 = 1 << 13;
-    let number = |value| WHV_REGISTER_VALUE { Reg64: value };
-    // SAFETY: every bit pattern of both is a valid number.
-    let (state, code) = unsafe { (context.ExecutionState.AsUINT16, context.Cs.Anonymous.Attributes) };
+    // SAFETY: every bit pattern is a valid number.
+    let state = unsafe { context.ExecutionState.AsUINT16 };
     // SAFETY: every bit pattern is a valid number.
     let enabled = unsafe { partition.registers(vp, &[WHvX64RegisterHypercall])?[0].Reg64 } & 1 != 0;
     // Windows hands on calls that are none as well: only the guest's system may make one, not its programs, and
@@ -203,7 +205,7 @@ pub(super) fn answer(
         const INVALID_OPCODE: u32 = 6;
         return raise(partition, vp, INVALID_OPCODE, false);
     }
-    let longmode = state & LMA != 0 && code & LONG != 0;
+    let longmode = in_64_bit_mode(context);
     let pair = |high: u64, low: u64| (high & 0xffff_ffff) << 32 | low & 0xffff_ffff;
     let (input, params) = if longmode {
         (call.Rcx, [call.Rdx, call.R8])
@@ -217,7 +219,32 @@ pub(super) fn answer(
         None if input as u16 == HVCALL_SIGNAL_EVENT => u64::from(HV_STATUS_INVALID_CONNECTION_ID),
         None => u64::from(HV_STATUS_INVALID_HYPERCALL_CODE),
     };
-    let next = number(after(context));
+    finish(partition, vp, longmode, result, after(context))
+}
+
+/// Whether it is the instruction for a hypercall that got to where the guest has no memory. The hypervisor reads
+/// what it was given an address for before it looks at who is to carry out the call. A program's call, or one before
+/// the guest has turned them on, doesn't get this far.
+pub(super) fn is_call(access: &WHV_MEMORY_ACCESS_CONTEXT) -> bool {
+    let instruction = &access.InstructionBytes[..usize::from(access.InstructionByteCount).min(16)];
+    instruction.starts_with(&VMCALL) || instruction.starts_with(&VMMCALL)
+}
+
+/// Answer such a call. It would come again for as long as nothing is there.
+pub(super) fn refuse_address(
+    partition: &WhpPartition,
+    vp: u32,
+    context: &WHV_VP_EXIT_CONTEXT,
+) -> Result<(), VmmError> {
+    // Windows leaves the length of the instruction out here.
+    let next = after(&WHV_VP_EXIT_CONTEXT { _bitfield: VMCALL.len() as u8, ..*context });
+    finish(partition, vp, in_64_bit_mode(context), HV_STATUS_INVALID_PARAMETER.into(), next)
+}
+
+/// Give a guest the result of its hypercall, and have it go on at `next`.
+fn finish(partition: &WhpPartition, vp: u32, longmode: bool, result: u64, next: u64) -> Result<(), VmmError> {
+    let number = |value| WHV_REGISTER_VALUE { Reg64: value };
+    let next = number(next);
     if longmode {
         partition.set_registers(vp, &[WHvX64RegisterRax, WHvX64RegisterRip], &[number(result), next])
     } else {
