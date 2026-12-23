@@ -51,7 +51,7 @@ pub use client::ClientProcess;
 pub use console::on_console_end;
 #[cfg(test)]
 pub(crate) use pipe::tests as pipe_tests;
-pub use pipe::{PipeEnd, serve_pipe};
+pub use pipe::{PipeEnd, serve_pipe, serve_unbuffered_pipe};
 
 /// `WaitForMultipleObjects` takes 64 objects, and the poller's own is one of them.
 pub const MAX_POLLED_EVENTS: usize = 63;
