@@ -97,6 +97,8 @@ pub(crate) struct Q35Host {
     pub(crate) ovmf_vars: Option<(u64, u64, Arc<X86PFlash>)>,
     /// Whether the machine needs a timer chip because the hypervisor brings none.
     pub(crate) with_userspace_pit: bool,
+    /// The timer chip, if it is one that interrupts. Otherwise its counters are only there to be read.
+    pub(crate) pit: Option<Arc<PitSpeakerPort>>,
     /// The I/O APIC, if the hypervisor brings none.
     pub(crate) io_apic: Option<Arc<dyn MmioDevice>>,
 }
@@ -342,8 +344,16 @@ impl<'a> Q35Builder<'a> {
     pub(crate) fn finish(self, host: Q35Host) -> Result<Q35Board, String> {
         let Self { cfg, mem, irq, plan, smm, pci_bus, .. } = self;
         let Q35Plan { slots: slot_plan, acpi: acpi_cfg, gpupv_arena: gpupv_arena_bounds } = plan;
-        let Q35Host { vm_clock, on_poweroff, on_reset, ramfb_sink, ovmf_vars, with_userspace_pit, io_apic } =
-            host;
+        let Q35Host {
+            vm_clock,
+            on_poweroff,
+            on_reset,
+            ramfb_sink,
+            ovmf_vars,
+            with_userspace_pit,
+            pit,
+            io_apic,
+        } = host;
         let (low_ram, high_ram) = (acpi_cfg.low_ram_size, acpi_cfg.high_ram_size);
         let (mmio64_base, mmio64_size) = (acpi_cfg.pci_mmio64_base, acpi_cfg.pci_mmio64_size);
 
@@ -473,7 +483,7 @@ impl<'a> Q35Builder<'a> {
         // file for Linux hosts (`guest/windows/autounattend.xml`) sets `RealTimeIsUniversal`, so local
         // time, which Windows expects by default, would put these guests off by the time zone.
         let cmos = Arc::new(CmosRtc::new(low_ram, high_ram, cfg.cpus));
-        let pit_speaker = Arc::new(PitSpeakerPort::new());
+        let pit_speaker = pit.unwrap_or_else(|| Arc::new(PitSpeakerPort::new()));
         let ich9_pm = Arc::new(
             Ich9PmDevice::new_with_smm(Arc::clone(&irq), on_poweroff, smm.clone()).with_clock(vm_clock),
         );

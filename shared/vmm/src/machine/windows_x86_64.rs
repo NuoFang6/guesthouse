@@ -19,8 +19,8 @@ use crate::arch::x86_64::layout::{X86_HIGH_RAM_BASE, X86_LOW_RAM_BASE, X86_LOW_R
 use crate::arch::x86_64::{CpuidEntry, X86PFlash, igvm_parameter_areas};
 use crate::error::VmmError;
 use crate::hypervisor::whp::{
-    WhpClock, WhpIrqChip, WhpPartition, WhpResetCause, WhpStage2Mapper, WhpVcpuManager, WhpVcpuRemote,
-    enter_firmware, enter_linux,
+    WhpClock, WhpIrqChip, WhpPartition, WhpPit, WhpResetCause, WhpStage2Mapper, WhpVcpuManager,
+    WhpVcpuRemote, enter_firmware, enter_linux,
 };
 use crate::mem::GuestMemory;
 use crate::psci::ExitReason;
@@ -127,6 +127,7 @@ fn payload(
 struct WindowsMachine {
     // Before all they run on.
     vcpus: WhpVcpuManager,
+    _pit: WhpPit,
     board: Q35Board,
     boot: Arc<X86Boot>,
     last_saves: Arc<LastSaves>,
@@ -154,6 +155,7 @@ impl WindowsMachine {
         let nvram = ovmf_vars.as_ref().map(|(_, _, flash)| Arc::clone(flash));
 
         let irq = Arc::new(WhpIrqChip::new(Arc::clone(&partition)));
+        let pit = WhpPit::new(&partition, &irq).map_err(|e| format!("make the timer: {e}"))?;
         // The devices are there before the processors they turn off and reset.
         let remote = Arc::new(OnceLock::<WhpVcpuRemote>::new());
         let (off, again) = (Arc::clone(&remote), Arc::clone(&remote));
@@ -175,6 +177,7 @@ impl WindowsMachine {
             ramfb_sink: None,
             ovmf_vars,
             with_userspace_pit: true,
+            pit: Some(pit.ports()),
             io_apic: Some(irq.io_apic()),
         })?;
         board.com1.start_rx_timer().map_err(|e| format!("start COM1 RX timer: {e}"))?;
@@ -205,7 +208,7 @@ impl WindowsMachine {
             board.tpm_crb.as_ref(),
         )?;
         vcpus.limit_the_end(Arc::clone(&last_saves));
-        Ok(Self { vcpus, board, boot, last_saves, _mapper: mapper, mem })
+        Ok(Self { vcpus, _pit: pit, board, boot, last_saves, _mapper: mapper, mem })
     }
 
     fn reset_devices(&self) -> Result<(), VmmError> {

@@ -31,6 +31,11 @@ impl WhpIrqChip {
         Arc::clone(&self.io_apic) as Arc<dyn MmioDevice>
     }
 
+    /// See [`IoApic::tell_timer`].
+    pub(super) fn tell_timer(&self, tell: Box<dyn Fn(bool) + Send + Sync>) {
+        self.io_apic.tell_timer(tell);
+    }
+
     /// A processor said that it is done with a level-triggered interrupt.
     pub(super) fn end_of_interrupt(&self, vector: u32) {
         self.io_apic.end_of_interrupt(vector);

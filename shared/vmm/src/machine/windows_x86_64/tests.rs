@@ -11,6 +11,8 @@ use crate::arch::x86_64::layout::{PORT_COM1_BASE, PORT_PM_BASE};
 use crate::hypervisor::whp::tests::one_at_a_time;
 use crate::machine::{DiskController, DiskCowMode, DiskSpec, HypervMode};
 
+mod timer;
+
 const DISK: usize = 16 << 20;
 const GREETING: &str = "guesthouse: the first program runs\n";
 
@@ -145,6 +147,15 @@ fn end_after(machine: &WindowsMachine, limit: Duration) {
 /// what the guest wrote to its console and how long it took from its start to its end, or `None` where there
 /// is nothing to boot or to run it.
 fn run(programs: &[Vec<u8>], meanwhile: impl FnOnce(&WindowsMachine, &Path)) -> Option<(String, Duration)> {
+    run_with("", programs, meanwhile)
+}
+
+/// [`run`] with something more on the kernel's command line.
+fn run_with(
+    append: &str,
+    programs: &[Vec<u8>],
+    meanwhile: impl FnOnce(&WindowsMachine, &Path),
+) -> Option<(String, Duration)> {
     let (Ok(()), Some(kernel)) = (WhpPartition::available(), kernel()) else {
         eprintln!("skipped: no hypervisor, or no kernel to boot");
         return None;
@@ -161,7 +172,7 @@ fn run(programs: &[Vec<u8>], meanwhile: impl FnOnce(&WindowsMachine, &Path)) -> 
         memory_mb: 512,
         kernel: Some(kernel),
         initrd: Some(file("initrd")),
-        append: Some("console=ttyS0 earlyprintk=serial,ttyS0 panic=-1".into()),
+        append: Some(format!("console=ttyS0 earlyprintk=serial,ttyS0 panic=-1 {append}")),
         disks: vec![
             disk(&from, &disk_contents(), DiskController::Virtio),
             disk(&to, &vec![0; DISK], DiskController::Nvme),
@@ -205,10 +216,14 @@ fn linux_copies_half_a_disk_restarts_and_copies_the_rest() {
 
 #[test]
 fn linux_does_not_notice_a_pause() {
+    boot_and_pause("");
+}
+
+fn boot_and_pause(append: &str) {
     const PAUSE: Duration = Duration::from_millis(400);
     const PAUSES: u32 = 5;
     let mut paused = Duration::ZERO;
-    let Some((log, took)) = run(&[copy_and(0..DISK, POWER_OFF)], |machine, console| {
+    let Some((log, took)) = run_with(append, &[copy_and(0..DISK, POWER_OFF)], |machine, console| {
         let cpus = &machine.vcpus;
         // Its clock starts when it has unpacked itself.
         while std::fs::read(console).unwrap().is_empty() && cpus.status().exit_reason.is_none() {

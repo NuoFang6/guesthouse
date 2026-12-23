@@ -1,16 +1,21 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! PC system control port B and optional polled i8254 counters. Register the
 //! speaker at 0x61. Register its companion at 0x40 only without KVM PIT2.
+//! Channel 0 can interrupt as well, see [`PitSpeakerPort::with_interrupt`].
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::os::{counter_ticks_to_ns, host_counter_ticks};
 use crate::pio::PioDevice;
 
+mod interrupt;
+
+use interrupt::{Line, Wiring};
+pub use interrupt::{PitInterrupt, PitTick};
+
 const PIT_HZ: u64 = 1_193_182;
 
-fn ticks() -> u64 {
-    let ns = counter_ticks_to_ns(host_counter_ticks());
+fn ticks_at(ns: u64) -> u64 {
     (u128::from(ns) * u128::from(PIT_HZ) / 1_000_000_000) as u64
 }
 
@@ -23,6 +28,8 @@ struct Channel {
     read_high: bool,
     latch: Option<u16>,
     status: Option<u8>,
+    /// A whole count was written since the mode was.
+    loaded: bool,
 }
 
 impl Channel {
@@ -36,6 +43,7 @@ impl Channel {
             read_high: false,
             latch: None,
             status: None,
+            loaded: false,
         }
     }
 
@@ -97,6 +105,8 @@ impl Channel {
             _ => {
                 let Some(lo) = self.low_byte.take() else {
                     self.low_byte = Some(value);
+                    // Half a new count stops the old one in this mode only.
+                    self.loaded &= self.mode() != 0;
                     return;
                 };
                 u16::from_le_bytes([lo, value])
@@ -104,17 +114,20 @@ impl Channel {
         };
         self.reload = if count == 0 { 65536 } else { u64::from(count) };
         self.start = now;
+        self.loaded = true;
     }
 }
 
 struct Pit {
     channels: [Channel; 3],
     port_b: u8,
+    line: Line,
 }
 
 impl Pit {
     fn new() -> Self {
-        Self { channels: [Channel::new(true), Channel::new(true), Channel::new(false)], port_b: 0 }
+        let channels = [Channel::new(true), Channel::new(true), Channel::new(false)];
+        Self { channels, port_b: 0, line: Line::POWER_ON }
     }
 
     fn command(&mut self, cmd: u8, now: u64) {
@@ -127,6 +140,7 @@ impl Pit {
                 ch.read_high = false;
                 ch.latch = None;
                 ch.status = None;
+                ch.loaded = false;
             }
         } else {
             // 8254 read-back command, active-low count/status requests.
@@ -145,8 +159,32 @@ impl Pit {
     }
 }
 
+/// The chip behind its ports and its interrupt.
+struct Chip {
+    pit: Mutex<Pit>,
+    /// Without it channel 0 is only there to be read, and all of them count the host's time.
+    wiring: Option<Wiring>,
+}
+
+impl Chip {
+    fn lock(&self) -> MutexGuard<'_, Pit> {
+        self.pit.lock().unwrap()
+    }
+
+    fn now_ns(&self) -> u64 {
+        match &self.wiring {
+            Some(wiring) => wiring.clock.guest_time_ns(),
+            None => counter_ticks_to_ns(host_counter_ticks()),
+        }
+    }
+
+    fn ticks(&self) -> u64 {
+        ticks_at(self.now_ns())
+    }
+}
+
 pub struct PitSpeakerPort {
-    pit: Arc<Mutex<Pit>>,
+    chip: Arc<Chip>,
 }
 
 impl Default for PitSpeakerPort {
@@ -157,11 +195,11 @@ impl Default for PitSpeakerPort {
 
 impl PitSpeakerPort {
     pub fn new() -> Self {
-        Self { pit: Arc::new(Mutex::new(Pit::new())) }
+        Self { chip: Arc::new(Chip { pit: Mutex::new(Pit::new()), wiring: None }) }
     }
 
     pub fn pit_device(&self) -> I8254Pit {
-        I8254Pit { pit: Arc::clone(&self.pit) }
+        I8254Pit { chip: Arc::clone(&self.chip) }
     }
 }
 
@@ -170,8 +208,8 @@ impl PioDevice for PitSpeakerPort {
         if (offset, size) != (0, 1) {
             return u32::MAX;
         }
-        let pit = self.pit.lock().unwrap();
-        let now = ticks();
+        let pit = self.chip.lock();
+        let now = self.chip.ticks();
         // Refresh toggles every 18 PIT ticks. No parity or channel-check error.
         let refresh = ((now / 18) & 1) as u32;
         u32::from(pit.port_b) | (refresh << 4) | (u32::from(pit.channels[2].output(now)) << 5)
@@ -181,19 +219,19 @@ impl PioDevice for PitSpeakerPort {
         if (offset, size) != (0, 1) {
             return;
         }
-        let mut pit = self.pit.lock().unwrap();
+        let mut pit = self.chip.lock();
         pit.port_b = value as u8 & 15;
         let ch = &mut pit.channels[2];
         let gate = value & 1 != 0;
         if gate && !ch.gate {
-            ch.start = ticks();
+            ch.start = self.chip.ticks();
         }
         ch.gate = gate;
     }
 
     fn reset(&self) {
         // The companion I8254Pit shares this state.
-        *self.pit.lock().unwrap() = Pit::new();
+        *self.chip.lock() = Pit::new();
     }
 
     fn name(&self) -> &'static str {
@@ -202,9 +240,9 @@ impl PioDevice for PitSpeakerPort {
 }
 
 /// Counter, latch and read-back ports for firmware calibration when the
-/// in-kernel PIT is unavailable. Periodic IRQ delivery belongs to KVM PIT2.
+/// in-kernel PIT is unavailable. Where there is a KVM PIT2, periodic IRQ delivery belongs to it.
 pub struct I8254Pit {
-    pit: Arc<Mutex<Pit>>,
+    chip: Arc<Chip>,
 }
 
 impl PioDevice for I8254Pit {
@@ -212,18 +250,22 @@ impl PioDevice for I8254Pit {
         if offset >= 3 || size != 1 {
             return u32::MAX;
         }
-        u32::from(self.pit.lock().unwrap().channels[usize::from(offset)].read(ticks()))
+        u32::from(self.chip.lock().channels[usize::from(offset)].read(self.chip.ticks()))
     }
 
     fn pio_write(&self, offset: u16, size: usize, value: u32) {
         if size != 1 {
             return;
         }
-        let mut pit = self.pit.lock().unwrap();
+        let mut pit = self.chip.lock();
         match offset {
-            0..=2 => pit.channels[usize::from(offset)].write(value as u8, ticks()),
-            3 => pit.command(value as u8, ticks()),
+            0..=2 => pit.channels[usize::from(offset)].write(value as u8, self.chip.ticks()),
+            3 => pit.command(value as u8, self.chip.ticks()),
             _ => {}
+        }
+        if offset == 0 && pit.takes_new_count() {
+            drop(pit);
+            self.chip.tell();
         }
     }
 

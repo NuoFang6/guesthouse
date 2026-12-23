@@ -2,6 +2,7 @@
 //! One VM as Windows sees it, a partition.
 
 use std::ffi::c_void;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows_sys::Win32::System::Hypervisor::*;
@@ -44,6 +45,8 @@ pub struct WhpPartition {
     num_vcpus: u32,
     /// What the guest reaches of this process's memory.
     pub(super) mappings: Mappings,
+    /// Told when the guest's time stops and when it goes on. It must not hold a reference to the partition.
+    pub(super) time_stopped: OnceLock<Box<dyn Fn(bool) + Send + Sync>>,
     /// Given back after the partition is deleted.
     _only_one: OnlyOne,
 }
@@ -102,7 +105,14 @@ impl WhpPartition {
         // SAFETY: `handle` is a valid place for the new handle.
         check("WHvCreatePartition", unsafe { (api.WHvCreatePartition)(&mut handle) })?;
         // From here on dropping it deletes the partition.
-        let partition = Self { api, handle, num_vcpus, mappings: Mappings::default(), _only_one: only_one };
+        let partition = Self {
+            api,
+            handle,
+            num_vcpus,
+            mappings: Mappings::default(),
+            time_stopped: OnceLock::new(),
+            _only_one: only_one,
+        };
         partition.set_property(WHvPartitionPropertyCodeProcessorCount, &num_vcpus)?;
         partition.set_property(
             WHvPartitionPropertyCodeLocalApicEmulationMode,
@@ -168,17 +178,29 @@ impl WhpPartition {
     /// Put every processor and the time back to their start. Memory, mappings and processors stay.
     pub(super) fn reset(&self) -> Result<(), VmmError> {
         // SAFETY: the partition is live.
-        check("WHvResetPartition", unsafe { (self.api.WHvResetPartition)(self.handle) })
+        check("WHvResetPartition", unsafe { (self.api.WHvResetPartition)(self.handle) })?;
+        self.tell_time_stopped(false);
+        Ok(())
     }
 
     pub(super) fn suspend_time(&self) -> Result<(), VmmError> {
         // SAFETY: the partition is live.
-        check("WHvSuspendPartitionTime", unsafe { (self.api.WHvSuspendPartitionTime)(self.handle) })
+        check("WHvSuspendPartitionTime", unsafe { (self.api.WHvSuspendPartitionTime)(self.handle) })?;
+        self.tell_time_stopped(true);
+        Ok(())
     }
 
     pub(super) fn resume_time(&self) -> Result<(), VmmError> {
         // SAFETY: the partition is live.
-        check("WHvResumePartitionTime", unsafe { (self.api.WHvResumePartitionTime)(self.handle) })
+        check("WHvResumePartitionTime", unsafe { (self.api.WHvResumePartitionTime)(self.handle) })?;
+        self.tell_time_stopped(false);
+        Ok(())
+    }
+
+    fn tell_time_stopped(&self, stopped: bool) {
+        if let Some(tell) = self.time_stopped.get() {
+            tell(stopped);
+        }
     }
 
     /// The reference time, which Windows counts in units of 100 ns.
