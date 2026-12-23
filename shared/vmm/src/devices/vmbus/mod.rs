@@ -3,6 +3,8 @@
 
 mod channel;
 mod gpadl;
+#[cfg(any(target_os = "linux", windows))]
+pub mod netvsp;
 mod proto;
 mod ring;
 pub mod synic;
