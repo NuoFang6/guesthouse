@@ -2568,6 +2568,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "guesthouse-firmware-store"
+version = "0.24.0"
+
+[[package]]
 name = "guesthouse-frame-socket"
 version = "0.24.0"
 dependencies = [
