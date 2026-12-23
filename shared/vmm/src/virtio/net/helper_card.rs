@@ -8,7 +8,8 @@
 //! One thread serves both queues, and a vCPU only ever wakes it. A reset waits for that thread to let go of
 //! guest memory, which takes no longer than one frame, and never for the helper.
 
-use std::io;
+use std::fmt;
+use std::io::{self, Write as _};
 #[cfg(target_os = "linux")]
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -70,6 +71,22 @@ struct Shared {
     stop: AtomicBool,
     helper_gone: AtomicBool,
     complaints: AtomicU32,
+}
+
+/// While there is one, the thread may touch guest memory. Whoever takes the queues away waits for its end, which
+/// also comes if the thread panics.
+struct Serving<'a>(&'a Shared);
+
+impl Drop for Serving<'_> {
+    fn drop(&mut self) {
+        self.0.state().serving = false;
+        self.0.let_go.notify_all();
+    }
+}
+
+/// Writes a line to the log. `eprintln!` panics where nobody reads it any more, and a panic ends the VMM.
+pub(crate) fn say(line: fmt::Arguments<'_>) {
+    let _ = writeln!(io::stderr(), "guesthouse-vmm: {line}");
 }
 
 /// See the [module](self).
@@ -214,8 +231,6 @@ impl Shared {
     fn run(&self) {
         loop {
             let mut state = self.state();
-            state.serving = false;
-            self.let_go.notify_all();
             if state.end {
                 return;
             }
@@ -234,6 +249,7 @@ impl Shared {
             }
             state.serving = true;
             drop(state);
+            let _serving = Serving(self);
             self.serve(&mut driver);
         }
     }
@@ -245,7 +261,7 @@ impl Shared {
             return false;
         }
         self.helper_gone.store(true, Ordering::Release);
-        eprintln!("guesthouse-vmm: the net helper has gone, so the guest's network card has no link");
+        say(format_args!("the net helper has gone, so the guest's network card has no link"));
         true
     }
 
@@ -359,9 +375,9 @@ impl Shared {
         }
         queue.ready = false;
         if self.complaints.fetch_add(1, Ordering::Relaxed) < MAX_COMPLAINTS {
-            eprintln!(
-                "guesthouse-vmm: the guest broke the {name} queue of its network card, which waits for a reset"
-            );
+            say(format_args!(
+                "the guest broke the {name} queue of its network card, which waits for a reset"
+            ));
         }
         None
     }
