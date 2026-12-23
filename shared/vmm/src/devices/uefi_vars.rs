@@ -28,7 +28,7 @@ mod names;
 mod policy;
 mod service;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use service::{Check, Service};
 

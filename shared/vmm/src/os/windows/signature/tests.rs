@@ -3,6 +3,7 @@ use guesthouse_firmware_store::keys::{Signed, append, are_good};
 use guesthouse_firmware_store::{Guid, SECURITY_DATABASE};
 
 use super::*;
+use crate::devices::uefi_vars::tests::random::{Random, setting};
 
 const CONTENT: &[u8] = b"what is signed";
 
@@ -84,6 +85,34 @@ fn a_changed_signature_or_content_does_not_count() {
     for end in (0..good.len()).step_by(37) {
         assert!(!is_signed_by(&good[..end], CONTENT, &key, true), "{end}");
     }
+}
+
+/// Changed at random places, a signature never counts for anything but what it was made for, and nothing ends this
+/// process. Windows takes the certificates and the message apart, so they are what is changed most.
+#[test]
+fn a_random_change_makes_no_signature_good() {
+    let (mut random, key) = (Random(setting("FUZZ_SEED", 1)), vector("key"));
+    let mut still_good = 0;
+    for _ in 0..100 * setting("FUZZ_ROUNDS", 40) {
+        let name =
+            ["by_key", "by_key_sha384", "by_between", "by_last", "by_beyond", "by_two"][random.below(6)];
+        let (mut signature, mut key) = (vector(name), key.clone());
+        random.spoil(&mut signature);
+        if random.below(8) == 0 {
+            random.spoil(&mut key);
+        }
+        for issued in [false, true] {
+            assert!(!is_signed_by(&signature, b"something else", &key, issued), "{name}");
+            let good = is_signed_by(&signature, CONTENT, &key, issued);
+            assert!(
+                !good || name.starts_with("by_key") || (issued && ["by_between", "by_last"].contains(&name))
+            );
+            still_good += usize::from(good);
+        }
+        let noise: Vec<u8> = (0..random.below(600)).map(|_| random.next() as u8).collect();
+        assert!(!is_signed_by(&noise, CONTENT, &key, true));
+    }
+    assert!(still_good > 100, "{still_good}");
 }
 
 /// The certificates in a signature that may sign others.
