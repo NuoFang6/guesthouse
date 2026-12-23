@@ -21,8 +21,8 @@ use crate::kept_logs;
 use crate::log::write_log;
 use crate::machine::{Machine, sorted_names};
 use crate::native_vmm::{
-    KOSM_SWTPM_PID_FILE, NATIVE_FORWARDS_FILE, NativeForwardsNote, NativeHelperKind, NativeHelperSpec,
-    NativeTpmSpec, NativeVmmLaunchPlan, TPM_SUBDIR, VMM_NOTE_FILE,
+    KOSM_SWTPM_PID_FILE, NATIVE_FORWARDS_FILE, NamespaceHost, NativeForwardsNote, NativeHelperKind,
+    NativeHelperSpec, NativeTpmSpec, NativeVmmLaunchPlan, TPM_SUBDIR, VMM_NOTE_FILE,
 };
 use crate::processes::{kosm_helper_pids, memory_taken, passt_pid, qemu_pid};
 use crate::run_files::GUEST_SERIAL;

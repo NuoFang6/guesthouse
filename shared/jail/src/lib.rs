@@ -44,7 +44,7 @@ pub mod windows;
 #[cfg(target_os = "linux")]
 pub use plan::{Grant, Network, Plan, Ports};
 #[cfg(target_os = "linux")]
-pub use support::{Support, only_thread};
+pub use support::{Support, only_thread, unprivileged_namespaces};
 
 #[cfg(target_os = "linux")]
 use std::io;

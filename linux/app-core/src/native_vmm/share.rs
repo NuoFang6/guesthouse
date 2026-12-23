@@ -1,8 +1,8 @@
 //! The shared folder of a native machine, served where a guest finds it on QEMU too: over WebDAV at
 //! [`share_address`](crate::agent::share_address), which the guest needs nothing of ours for.
 
-use super::NativeHelperSpec;
 use super::reach::GuestReach;
+use super::{NativeHelperKind, NativeHelperSpec};
 use crate::context::Context;
 use crate::machine::Machine;
 use crate::share::{Access, FOLDER_OPENS_WITHIN, SHARE_ADDRESS};
@@ -27,8 +27,15 @@ const HELPER_LISTENS_WITHIN: Duration = Duration::from_secs(5);
 impl NativeHelperSpec {
     /// How long the helper is waited for. One that a folder is served beside only starts once that is open.
     pub(crate) fn ready_within(&self) -> Duration {
-        let shares = self.env.iter().any(|(name, _)| name == FOLDER_SETTING);
-        HELPER_LISTENS_WITHIN + if shares { FOLDER_OPENS_WITHIN } else { Duration::ZERO }
+        let extra = match self.kind {
+            // PipeWire may wait up to three seconds for each of playback and capture.
+            NativeHelperKind::Audio => Duration::from_secs(6),
+            NativeHelperKind::Net if self.env.iter().any(|(name, _)| name == FOLDER_SETTING) => {
+                FOLDER_OPENS_WITHIN
+            }
+            _ => Duration::ZERO,
+        };
+        HELPER_LISTENS_WITHIN + extra
     }
 }
 
@@ -44,6 +51,16 @@ fn in_words(why: &str) -> String {
         "The native backend can't give this guest its shared folder: {why}. Turn the shared folder off, \
          {unjailed}or use the QEMU backend."
     )
+}
+
+/// The row's words where the machine is jailed but its network helper isn't: it only gets its jail together
+/// with the way to the folder's server where Landlock can hold that way back, and goes without otherwise.
+pub(super) const HELPER_UNJAILED: &str = "The network helper isn't jailed, as this kernel's Landlock can't \
+                                          hold it back while it serves the shared folder.";
+
+/// Whether that is so on a kernel with this Landlock, for a guest that gets its folder.
+pub(super) fn costs_the_helper_its_jail(machine: &Machine, landlock_abi: u32) -> bool {
+    machine.start_without_jail && landlock_abi < SOCKET_RIGHT_ABI
 }
 
 /// The same for a machine that is to go to the native backend.
@@ -74,14 +91,10 @@ fn landlock_abi() -> u32 {
 
 /// Has the net helper bring the guest to the folder, and the folder's server run for as long as the
 /// helper does. The helper is started by the server's program, which becomes it: see `bin/share.rs`.
-pub(super) fn serve_beside(net: &mut NativeHelperSpec, plan: &VmPlan, jailed: bool) {
+pub(super) fn serve_beside(net: &mut NativeHelperSpec, plan: &VmPlan) {
     let Some(folder) = &plan.share else { return };
     let socket = plan.run_folder.join(SHARE_SOCKET).display().to_string();
     net.args.extend(["--guestfwd".to_owned(), format!("{SHARE_ADDRESS}:{HTTP_PORT}:{socket}")]);
-    if !jailed && landlock_abi() < SOCKET_RIGHT_ABI {
-        // The user starts the machine without a jail, and the helper would insist on one it can't have.
-        net.args.extend(["--require-sandbox".to_owned(), "0".to_owned()]);
-    }
     let helper = std::mem::replace(&mut net.program, plan.share_program.clone());
     let before = ["--socket".to_owned(), socket, "--".to_owned(), helper.display().to_string()];
     net.args.splice(..0, before);

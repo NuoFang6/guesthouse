@@ -158,11 +158,16 @@ fn serve(connection: RawFd, lines: &mut Option<Lines>) {
     }
 }
 
-/// Serves one VMM after another.
-pub(super) fn run(listener: &OwnedFd, mut lines: Option<Lines>) -> io::Result<()> {
+/// The app starts a helper for one VMM. A guest reboot keeps the same sound card and link.
+pub(super) fn run(listener: &OwnedFd, mut lines: Option<Lines>, one_session: bool) -> io::Result<()> {
     loop {
         match accept(listener.as_raw_fd()) {
-            Ok(connection) if is_own(connection.as_raw_fd()) => serve(connection.as_raw_fd(), &mut lines),
+            Ok(connection) if is_own(connection.as_raw_fd()) => {
+                serve(connection.as_raw_fd(), &mut lines);
+                if one_session {
+                    return Ok(());
+                }
+            }
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
