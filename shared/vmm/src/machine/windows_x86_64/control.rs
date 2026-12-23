@@ -19,7 +19,7 @@ use crate::machine::disks::pause::flush_disks;
 use crate::machine::input::MachineInputRouter;
 use crate::machine::{DiskController, MachineConfig};
 use crate::os::{PipeEnd, keep_private, make_private, open_nofollow, serve_pipe};
-use crate::pci::{AhciPci, NvmePci, XhciPci};
+use crate::pci::{AhciPci, HdaPci, NvmePci, XhciPci};
 use crate::psci::ExitReason;
 use crate::storage::patience::PAUSE_PATIENCE;
 use crate::traits::{AccelStats, BlockStats, VmControlTarget, VmStatus, VmmInputEvent};
@@ -105,6 +105,7 @@ pub(super) struct WindowsControlTarget {
     sata_disks: Vec<Arc<AhciPci>>,
     ahci: Option<Arc<AhciPci>>,
     xhci: Option<Arc<XhciPci>>,
+    sound: Option<Arc<HdaPci>>,
     com1: Arc<crate::arch::x86_64::Com1Serial>,
     input: MachineInputRouter,
 }
@@ -115,6 +116,7 @@ impl WindowsControlTarget {
         vcpus: &Arc<WhpVcpuManager>,
         board: &Q35Board,
         nvram: Option<Arc<X86PFlash>>,
+        sound: Option<Arc<HdaPci>>,
     ) -> Self {
         Self {
             vcpus: Arc::clone(vcpus),
@@ -128,6 +130,7 @@ impl WindowsControlTarget {
             sata_disks: board.sata_disks.clone(),
             ahci: board.ahci.clone(),
             xhci: board.xhci.clone(),
+            sound,
             com1: Arc::clone(&board.com1),
             input: MachineInputRouter::with_com1(None, board.xhci.clone(), Arc::clone(&board.com1)),
         }
@@ -150,7 +153,7 @@ impl VmControlTarget for WindowsControlTarget {
     fn refuses(&self, req: &Value) -> Option<&'static str> {
         match req["op"].as_str()? {
             "accel_stats" => Some("accel_stats is not there on Windows yet"),
-            "audio_mixer" => Some("audio_mixer is not there on Windows yet, a guest has no sound"),
+            "audio_mixer" => Some("audio_mixer is not there on Windows yet"),
             "usb_attach" | "usb_detach" => {
                 Some("the PC's USB devices can't be given to a guest on Windows yet")
             }
@@ -163,6 +166,9 @@ impl VmControlTarget for WindowsControlTarget {
 
     fn stop(&self) -> Result<(), String> {
         self.vcpus.stop().map_err(|e| e.to_string())?;
+        if let Some(sound) = &self.sound {
+            sound.set_paused(true);
+        }
         let nvme = self.nvme_primary.iter().chain(&self.nvme_extras);
         let mut errors = flush_disks(PAUSE_PATIENCE, nvme, &self.blk_devices, &self.sata_disks);
         if let Some(Err(err)) = self.nvram.as_ref().map(|nvram| nvram.flush()) {
@@ -172,7 +178,11 @@ impl VmControlTarget for WindowsControlTarget {
     }
 
     fn cont(&self) -> Result<(), String> {
-        self.vcpus.cont().map_err(|e| e.to_string())
+        self.vcpus.cont().map_err(|e| e.to_string())?;
+        if let Some(sound) = &self.sound {
+            sound.set_paused(false);
+        }
+        Ok(())
     }
 
     fn powerdown(&self) -> Result<(), String> {
@@ -231,7 +241,7 @@ impl VmControlTarget for WindowsControlTarget {
 
     /// Never asked for, see [`Self::refuses`].
     fn audio_mixer(&self, _desired: Option<(u8, bool)>) -> Result<(u8, bool), String> {
-        Err("the guest has no sound".to_string())
+        Err("not there on Windows yet".to_string())
     }
 
     /// Never asked for, see [`Self::refuses`].

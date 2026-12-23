@@ -3,6 +3,7 @@
 
 use std::ffi::OsStr;
 
+use kosm_bus_host::packet_pipe::PacketPipe;
 use serde_json::{Value, json};
 
 use super::*;
@@ -64,7 +65,8 @@ fn linux_is_paused_reset_and_ended_by_another_program() {
     let folder = tempfile::tempdir().unwrap();
     let file = |name: &str| folder.path().join(name);
     std::fs::write(file("initrd"), initrd(heartbeat())).unwrap();
-    let (vmm_sock, serial_sock) = (new_name(), new_name());
+    let (vmm_sock, serial_sock, sound_sock) = (new_name(), new_name(), new_name());
+    let _speaker = PacketPipe::serve(Path::new(&sound_sock)).unwrap();
     let cfg = MachineConfig {
         run_dir: file("run"),
         cpus: 2,
@@ -76,6 +78,7 @@ fn linux_is_paused_reset_and_ended_by_another_program() {
         disk_cow: DiskCowMode::Off,
         vmm_sock: Some(vmm_sock.clone().into()),
         serial_sock: Some(serial_sock.clone().into()),
+        sound_sock: Some(sound_sock.into()),
         ..MachineConfig::default()
     };
     let machine = WindowsMachine::new(&cfg).unwrap();
@@ -87,6 +90,7 @@ fn linux_is_paused_reset_and_ended_by_another_program() {
     assert!(err.starts_with("--vmm-sock"), "{err}");
     assert!(pid_file.exists());
 
+    let is_sound_paused = || machine.sound.as_ref().unwrap().is_paused();
     let mut console = Client::connect(&serial_sock);
     let end = std::thread::scope(|scope| {
         let guest = scope.spawn(|| machine.run());
@@ -99,12 +103,14 @@ fn linux_is_paused_reset_and_ended_by_another_program() {
 
         assert_eq!(ask(&vmm_sock, "stop"), json!({"ok": true}));
         assert_eq!(ask(&vmm_sock, "status")["paused"], true);
+        assert!(is_sound_paused());
         console.forget_after(Duration::from_millis(200));
         let said = console.forget_after(Duration::from_millis(800));
         assert_eq!(said, 0, "a paused guest says nothing");
         assert_eq!(ask(&vmm_sock, "cont"), json!({"ok": true}));
         console.line_with(ALIVE);
         assert_eq!(ask(&vmm_sock, "status")["running"], true);
+        assert!(!is_sound_paused());
 
         // The kernel sends back what is typed.
         console.say("typed by a program\n");

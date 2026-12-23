@@ -226,7 +226,7 @@ impl WindowsMachine {
         )?;
         vcpus.limit_the_end(Arc::clone(&last_saves));
         let vcpus = Arc::new(vcpus);
-        let doors = names.serve(WindowsControlTarget::new(cfg, &vcpus, &board, nvram))?;
+        let doors = names.serve(WindowsControlTarget::new(cfg, &vcpus, &board, nvram, sound.clone()))?;
         Ok(Self { vcpus, doors, _pit: pit, vmbus, board, sound, boot, last_saves, _mapper: mapper, mem })
     }
 
