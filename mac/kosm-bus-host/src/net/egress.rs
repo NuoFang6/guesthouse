@@ -760,6 +760,23 @@ pub fn validate_dns_query(pkt: &[u8]) -> Option<u16> {
     Some(tx_id)
 }
 
+/// The answer to `query`, which [`validate_dns_query`] took, that nobody can be asked now (RFC 1035's "server
+/// failure"). The guest then doesn't wait for one that won't come.
+pub(super) fn dns_failure(query: &[u8]) -> Option<Vec<u8>> {
+    const RESPONSE: u8 = 0x80;
+    const RECURSION_DESIRED: u8 = 0x01;
+    const RECURSION_AVAILABLE: u8 = 0x80;
+    const SERVER_FAILURE: u8 = 2;
+    let questions = u16::from_be_bytes([*query.get(4)?, *query.get(5)?]);
+    let end = (0..questions).try_fold(DNS_HEADER_LEN, |at, _| parse_dns_name(query, at)?.checked_add(4))?;
+    let mut answer = query.get(..end)?.to_vec();
+    answer[2] = RESPONSE | (answer[2] & RECURSION_DESIRED);
+    answer[3] = RECURSION_AVAILABLE | SERVER_FAILURE;
+    // It has the questions and nothing else.
+    answer[6..DNS_HEADER_LEN].fill(0);
+    Some(answer)
+}
+
 /// Validates that `pkt` is a DNS response matching `expected_tx_id` with `QR == 1`
 /// and bounded length `12..=4096`.
 pub fn validate_dns_response(pkt: &[u8], expected_tx_id: u16) -> bool {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! End-to-end NAT, loopback isolation, PMTUD, `guestfwd`, and `hostfwd` tests for `NetService`.
 
+mod dns;
 mod fragments;
 mod quiet;
 mod v6;

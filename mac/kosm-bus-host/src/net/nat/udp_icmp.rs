@@ -8,7 +8,7 @@ use crate::fd::{AsRawFd, OwnedFd};
 use crate::net::dhcp_dns::{
     DNS_IPV4, DNS_IPV6_ULA, DNS_PORT, GUEST_IPV4, GW_IPV4, GW_MAC, build_ipv4_udp_frame, build_ipv6_udp_frame,
 };
-use crate::net::egress::{discover_upstream_dns, validate_dns_query, validate_dns_response};
+use crate::net::egress::{discover_upstream_dns, dns_failure, validate_dns_query, validate_dns_response};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
@@ -103,6 +103,9 @@ impl NetEngine {
 
         self.refresh_upstream_dns();
         let Some(&upstream) = self.upstream_dns.first() else {
+            if let Some(answer) = dns_failure(payload) {
+                self.send_dns_answer(guest_ip, guest_port, &answer);
+            }
             return;
         };
 
@@ -146,6 +149,22 @@ impl NetEngine {
                 created: Instant::now(),
             },
         );
+    }
+
+    fn send_dns_answer(&mut self, guest_ip: IpAddr, guest_port: u16, answer: &[u8]) {
+        self.ip_id = self.ip_id.wrapping_add(1);
+        let (mac, id) = (self.guest_mac, self.ip_id);
+        let frame = match guest_ip {
+            IpAddr::V4(ip) => {
+                build_ipv4_udp_frame(GW_MAC, mac, DNS_IPV4, ip, DNS_PORT, guest_port, id, answer)
+            }
+            IpAddr::V6(ip) => {
+                build_ipv6_udp_frame(GW_MAC, mac, DNS_IPV6_ULA, ip, DNS_PORT, guest_port, answer)
+            }
+        };
+        if let Some(frame) = frame {
+            self.dev.tx_sink.send_frame(&frame);
+        }
     }
 
     pub(super) fn read_dns_udp(&mut self, id: usize) {
