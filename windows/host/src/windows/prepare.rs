@@ -17,10 +17,11 @@ use guesthouse_account_core::common::windows_name_problem;
 use guesthouse_hcs::disk::{self, Kind, VirtualDisk};
 use guesthouse_hcs::guest_volume::GuestVolume;
 use guesthouse_hcs::host;
+use guesthouse_hcs::process::start_apart;
 use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 
 /// UEFI's system partition, in MB, as Windows' own installer makes it.
 const SYSTEM_PARTITION_MB: u32 = 260;
@@ -258,12 +259,15 @@ pub(super) fn write(guest: &GuestVolume, relative: &str, contents: &str) -> Resu
 }
 
 fn run(command: &mut Command) -> Result<(), String> {
-    let status = command.status().map_err(|error| format!("{}: {error}", program(command)))?;
+    let ended = start_apart(|| command.spawn()).and_then(|mut child| child.wait());
+    let status = ended.map_err(|error| format!("{}: {error}", program(command)))?;
     if status.success() { Ok(()) } else { Err(format!("{} failed ({status}).", program(command))) }
 }
 
 fn run_captured(command: &mut Command) -> Result<String, String> {
-    let output = command.output().map_err(|error| format!("{}: {error}", program(command)))?;
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let ended = start_apart(|| command.spawn()).and_then(Child::wait_with_output);
+    let output = ended.map_err(|error| format!("{}: {error}", program(command)))?;
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
     if output.status.success() {
         Ok(text)

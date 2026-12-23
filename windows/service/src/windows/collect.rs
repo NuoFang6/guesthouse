@@ -3,6 +3,7 @@
 //! its crashes. Each is a [`Part`], gathered on its own, so one that fails is only missing.
 
 use crate::report_parts::{keep_events, registry_values};
+use guesthouse_hcs::process::start_apart;
 use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -31,13 +32,14 @@ fn system_program(name: &str) -> PathBuf {
 /// killed if it runs longer than `limit`, and a non-zero exit is an error with the first line it
 /// said on stderr.
 fn run(program: &str, args: &[&str], limit: Duration) -> Result<String, String> {
-    let mut child = Command::new(system_program(program))
+    let mut command = Command::new(system_program(program));
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .creation_flags(NO_WINDOW)
-        .spawn()
+        .creation_flags(NO_WINDOW);
+    let mut child = start_apart(|| command.spawn())
         .map_err(|error| format!("{program} could not be started: {error}."))?;
     // Read both pipes on threads, so a program that fills one can't stall waiting for us.
     let out = drain(child.stdout.take());

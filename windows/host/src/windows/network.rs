@@ -9,6 +9,7 @@ use crate::network::{self as portable, Netsh, Network, Protocol, Proxy, Run};
 use guesthouse_control::{Bridging, HyperV};
 use guesthouse_hcs::adapters;
 use guesthouse_hcs::host;
+use guesthouse_hcs::process::start_apart;
 use guesthouse_hcs::services::{self, Standing};
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
@@ -45,13 +46,14 @@ impl System32Netsh {
 impl Run for System32Netsh {
     fn run(&self, args: &[String]) -> Result<String, String> {
         let doing = args.iter().take(3).map(String::as_str).collect::<Vec<_>>().join(" ");
-        let mut child = Command::new(Self::path())
+        let mut command = Command::new(Self::path());
+        command
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
+            .creation_flags(CREATE_NO_WINDOW);
+        let mut child = start_apart(|| command.spawn())
             .map_err(|error| format!("netsh {doing} couldn't start: {error}"))?;
         // Both streams are read as they come, as a full pipe would stop netsh, and it would then only
         // ever end by timing out.

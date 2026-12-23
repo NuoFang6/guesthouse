@@ -6,18 +6,10 @@ use super::*;
 /// Starts `program` with `arguments`, and with `handles` as the only ones it gets of this process. There
 /// has to be one at least. Gives the process, which nothing ends when this is dropped.
 pub fn start_unjailed(program: &Path, arguments: &[&OsStr], handles: Handles) -> io::Result<OwnedHandle> {
-    let inherited: Vec<RawHandle> =
-        unique([&handles.stdin, &handles.stdout, &handles.stderr].into_iter().flatten());
-    for &handle in &inherited {
-        // SAFETY: the handle is open, as an OwnedHandle the caller moved in.
-        check(unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) })?;
-    }
+    let standard = [&handles.stdin, &handles.stdout, &handles.stderr];
+    let handed = HandedDown::new(standard.into_iter().flatten().map(AsHandle::as_handle))?;
     let attributes = AttributeList::new(1)?;
-    attributes.set(
-        PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-        inherited.as_ptr(),
-        size_of_val(inherited.as_slice()),
-    )?;
+    attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handed.list().as_ptr(), size_of_val(handed.list()))?;
 
     // SAFETY: an all-zero STARTUPINFOEXW is valid, and the fields used are set below.
     let mut startup: STARTUPINFOEXW = unsafe { zeroed() };

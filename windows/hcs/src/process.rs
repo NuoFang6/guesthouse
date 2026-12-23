@@ -3,18 +3,17 @@
 //! whoever made it, so programs that start at the same time get each other's.
 
 use crate::text::wide;
+use guesthouse_jail::windows::HandedDown;
+pub use guesthouse_jail::windows::start_apart;
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::OpenOptions;
 use std::io;
-use std::marker::PhantomData;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{
-    HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
-};
+use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
     GetExitCodeProcess, InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
@@ -29,25 +28,18 @@ mod tests;
 const ENDED: u32 = 1;
 
 /// What a new process gets of this one: the handles listed, and a job to be in. Windows reads the lists as
-/// the process starts, so this is kept until then.
+/// the process starts, so this is kept until then, and no longer, as no other program starts meanwhile.
 pub struct Given<'a> {
     list: Vec<u64>,
-    _handles: Vec<RawHandle>,
-    _job: Vec<RawHandle>,
-    _open: PhantomData<BorrowedHandle<'a>>,
+    handles: HandedDown<'a>,
+    job: Vec<RawHandle>,
 }
 
 impl<'a> Given<'a> {
-    /// `handles` are made ones that can be inherited, which a program that the standard library starts
-    /// before they are closed gets too. There has to be one at least.
+    /// `handles` can be inherited while this is there. A program that the standard library starts then gets them
+    /// too, unless it does with [`start_apart`]. There has to be one at least.
     pub fn new(handles: &[BorrowedHandle<'a>], job: Option<BorrowedHandle<'a>>) -> io::Result<Self> {
-        let mut raw: Vec<RawHandle> = handles.iter().map(AsRawHandle::as_raw_handle).collect();
-        raw.sort_unstable();
-        raw.dedup();
-        for &handle in &raw {
-            // SAFETY: the handle is open, as it's borrowed.
-            check(unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) })?;
-        }
+        let handles = HandedDown::new(handles.iter().copied())?;
         let job: Vec<RawHandle> = job.iter().map(AsRawHandle::as_raw_handle).collect();
         let count = 1 + job.len() as u32;
         let mut size = 0;
@@ -56,10 +48,10 @@ impl<'a> Given<'a> {
         let mut list = vec![0u64; size.div_ceil(size_of::<u64>())];
         // SAFETY: the buffer is as large as Windows said, and aligned.
         check(unsafe { InitializeProcThreadAttributeList(list.as_mut_ptr().cast(), count, 0, &mut size) })?;
-        let mut given = Self { list, _handles: raw, _job: job, _open: PhantomData };
+        let mut given = Self { list, handles, job };
         for (what, handles) in [
-            (PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &given._handles),
-            (PROC_THREAD_ATTRIBUTE_JOB_LIST, &given._job),
+            (PROC_THREAD_ATTRIBUTE_HANDLE_LIST, given.handles.list()),
+            (PROC_THREAD_ATTRIBUTE_JOB_LIST, &given.job[..]),
         ] {
             if handles.is_empty() {
                 continue;
@@ -71,7 +63,7 @@ impl<'a> Given<'a> {
                     0,
                     what as usize,
                     handles.as_ptr().cast(),
-                    size_of_val(handles.as_slice()),
+                    size_of_val(handles),
                     null_mut(),
                     null(),
                 )
@@ -140,6 +132,7 @@ impl Process {
                 &mut started,
             )
         })?;
+        drop(given);
         // SAFETY: CreateProcessW gave us both handles, to own.
         let (process, _thread) = unsafe {
             (OwnedHandle::from_raw_handle(started.hProcess), OwnedHandle::from_raw_handle(started.hThread))

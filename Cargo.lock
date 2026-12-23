@@ -2639,6 +2639,7 @@ dependencies = [
 name = "guesthouse-hcs"
 version = "0.24.0"
 dependencies = [
+ "guesthouse-jail",
  "guesthouse-vm-control-core",
  "serde",
  "serde_json",

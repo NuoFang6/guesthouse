@@ -63,12 +63,14 @@ mod access;
 mod applied;
 mod environment;
 pub mod from_inside;
+mod handed_down;
 mod helper;
 mod machine;
 mod network;
 mod unjailed;
 
 pub use applied::{Applied, applied};
+pub use handed_down::{HandedDown, start_apart};
 pub use unjailed::start_unjailed;
 
 /// Process mitigations, by the bits Windows' SDK gives them in the first word of
@@ -291,11 +293,7 @@ impl Jail {
         let job = job(self.memory_limit)?;
 
         let standard = [&handles.stdin, &handles.stdout, &handles.stderr];
-        let inherited = unique(standard.into_iter().flatten().chain(&more));
-        for &handle in &inherited {
-            // SAFETY: the handle is open, as an OwnedHandle the caller moved in.
-            check(unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) })?;
-        }
+        let handed = HandedDown::new(standard.into_iter().flatten().chain(&more).map(AsHandle::as_handle))?;
 
         let mut capabilities = SECURITY_CAPABILITIES {
             AppContainerSid: container.sid,
@@ -317,8 +315,8 @@ impl Jail {
         }
         attributes.set(
             PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-            inherited.as_ptr(),
-            size_of_val(inherited.as_slice()),
+            handed.list().as_ptr(),
+            size_of_val(handed.list()),
         )?;
         attributes.set(PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, &raw const mitigations, size_of::<u64>())?;
         attributes.set(
@@ -385,6 +383,7 @@ impl Jail {
                 ),
             }
         })?;
+        drop(handed);
         // SAFETY: CreateProcessW gave both handles to this process, to own.
         let (process, thread) = unsafe {
             (OwnedHandle::from_raw_handle(started.hProcess), OwnedHandle::from_raw_handle(started.hThread))
@@ -622,18 +621,6 @@ impl Drop for AttributeList {
         // SAFETY: the list was initialised, and its buffer is still alive.
         unsafe { DeleteProcThreadAttributeList(self.list) };
     }
-}
-
-/// The distinct handles among those given, as a handle may be given twice, as output and error.
-fn unique<'a>(handles: impl Iterator<Item = &'a OwnedHandle>) -> Vec<RawHandle> {
-    let mut found: Vec<RawHandle> = Vec::new();
-    for handle in handles {
-        let raw = handle.as_raw_handle();
-        if !found.contains(&raw) {
-            found.push(raw);
-        }
-    }
-    found
 }
 
 fn raw(handle: &Option<OwnedHandle>) -> HANDLE {
