@@ -24,6 +24,10 @@ const FLUSH: u32 = 3;
 const CLOSE: u32 = 4;
 const DRAIN: u32 = 5;
 const DISPLAY_ORDER: u32 = 1;
+const RESET: u32 = 4;
+
+/// A frame with its pixels: time, width, height, NV12.
+type Picture = (i64, u32, u32, Vec<u8>);
 
 impl Decoder {
     fn start(name: &str) -> Self {
@@ -31,26 +35,41 @@ impl Decoder {
     }
 
     fn with_stderr(name: &str, stderr: Stdio) -> Self {
+        Self::launch(name, stderr, |_| {}).0
+    }
+
+    /// One that answers a DECODE once its frame is decoded, or before (whatever this test's own
+    /// environment says).
+    fn with_mode(name: &str, synchronous: bool) -> Self {
+        Self::launch(name, Stdio::piped(), |command| Self::mode(command, synchronous)).0
+    }
+
+    fn mode(command: &mut Command, synchronous: bool) {
+        command.env("GUESTHOUSE_VDEC_SYNC", if synchronous { "1" } else { "0" });
+    }
+
+    /// The listener is for a decoder that is to connect again, for which its file has to be kept.
+    fn launch(name: &str, stderr: Stdio, set: impl FnOnce(&mut Command)) -> (Self, Listener) {
         let path = std::env::temp_dir().join(format!("vdec-{name}-{}.sock", std::process::id()));
-        let listener = UnixListener::bind(&path).unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_guesthouse-vdec"))
-            .arg("--socket")
-            .arg(&path)
-            .stderr(stderr)
-            .spawn()
-            .unwrap();
-        let mut poll = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-        // SAFETY: listener owns the descriptor for the whole call.
-        let ready = unsafe { libc::poll(&raw mut poll, 1, 5000) };
-        std::fs::remove_file(path).unwrap();
-        if ready != 1 {
+        let listener = Listener(UnixListener::bind(&path).unwrap(), path);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_guesthouse-vdec"));
+        command.arg("--socket").arg(&listener.1).stderr(stderr);
+        set(&mut command);
+        let mut child = command.spawn().unwrap();
+        let Some(stream) = listener.accept() else {
             let _ = child.kill();
             let _ = child.wait();
             panic!("decoder did not connect");
-        }
-        let (stream, _) = listener.accept().unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        Self(child, stream)
+        };
+        (Self(child, stream), listener)
+    }
+
+    /// Ends the decoder and returns what it wrote to its log.
+    fn log(mut self) -> String {
+        self.0.kill().unwrap();
+        let mut log = String::new();
+        self.0.stderr.take().unwrap().read_to_string(&mut log).unwrap();
+        log
     }
 
     fn send(&mut self, cmd: u32, session: u32, pts: i64, extra: u32, au: &[u8]) {
@@ -99,6 +118,10 @@ impl Decoder {
     }
 
     fn frames(&mut self, session: u32) -> Vec<(i64, u32, u32)> {
+        self.pictures(session).into_iter().map(|(pts, w, h, _)| (pts, w, h)).collect()
+    }
+
+    fn pictures(&mut self, session: u32) -> Vec<Picture> {
         let mut out = vec![];
         loop {
             let h = self.reply();
@@ -112,13 +135,34 @@ impl Decoder {
             assert_eq!(h[3], h[6] * h[7] * 3 / 2);
             let mut nv12 = vec![0; h[3] as usize];
             self.1.read_exact(&mut nv12).unwrap();
-            out.push((pts, h[6], h[7]));
+            out.push((pts, h[6], h[7], nv12));
         }
     }
 
     fn command(&mut self, session: u32, cmd: u32) -> Vec<(i64, u32, u32)> {
         self.send(cmd, session, 0, 0, &[]);
         self.frames(session)
+    }
+}
+
+struct Listener(UnixListener, std::path::PathBuf);
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.1);
+    }
+}
+
+impl Listener {
+    fn accept(&self) -> Option<UnixStream> {
+        let mut poll = libc::pollfd { fd: self.0.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: the listener owns the descriptor for the whole call.
+        if unsafe { libc::poll(&raw mut poll, 1, 5000) } != 1 {
+            return None;
+        }
+        let (stream, _) = self.0.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        Some(stream)
     }
 }
 
@@ -405,6 +449,260 @@ fn consecutive_h264_picture_numbers_do_not_wait_for_the_level_limit() {
         assert_eq!(decoder.frames(id), [(pts, 128, 96)]);
     }
     assert!(decoder.command(id, DRAIN).is_empty());
+}
+
+/// Codec, clip and where its access units begin: an IDR and four frames of 128x96, an IDR of 192x128.
+const CLIPS: [(u32, &[u8], [usize; 6]); 2] =
+    [(1, H264, [0, 166, 227, 267, 312, 343]), (2, HEVC, [0, 200, 254, 298, 335, 372])];
+/// When the first five are shown.
+const SHOWN: [i64; 5] = [0, 4, 2, 1, 3];
+
+/// The five frames of 128x96 as DECODEs, the first one shown at `start`. No answer is waited for.
+fn send_group(decoder: &mut Decoder, id: u32, clip: &[u8], at: &[usize; 6], start: i64) {
+    for (pair, shown) in at.windows(2).zip(SHOWN) {
+        decoder.send(DECODE, id, start + shown, 1, &clip[pair[0]..pair[1]]);
+    }
+}
+
+/// Everything that comes back for `groups` groups, a change of size, and `groups` more.
+fn play(decoder: &mut Decoder, codec: u32, clip: &[u8], at: &[usize; 6], groups: i64) -> Vec<Picture> {
+    let id = decoder.open(codec);
+    let mut out = vec![];
+    for start in [0, groups * 5 + 1] {
+        for group in 0..groups {
+            send_group(decoder, id, clip, at, start + group * 5);
+            for _ in SHOWN {
+                out.extend(decoder.pictures(id));
+            }
+        }
+        if start == 0 {
+            decoder.send(DECODE, id, groups * 5, 1, &clip[at[5]..]);
+            out.extend(decoder.pictures(id));
+        }
+    }
+    decoder.send(DRAIN, id, 0, 0, &[]);
+    out.extend(decoder.pictures(id));
+    assert!(decoder.command(id, CLOSE).is_empty());
+    out
+}
+
+#[test]
+fn asynchronous_decode_gives_the_frames_of_synchronous_decode_in_the_same_order() {
+    const GROUPS: i64 = 12;
+    for (codec, clip, at) in &CLIPS {
+        let mut asynchronous = Decoder::with_mode(&format!("async-{codec}"), false);
+        let mut synchronous = Decoder::with_mode(&format!("sync-{codec}"), true);
+        let expected = play(&mut synchronous, *codec, clip, at, GROUPS);
+        let actual = play(&mut asynchronous, *codec, clip, at, GROUPS);
+        for pictures in [&expected, &actual] {
+            let times: Vec<_> = pictures.iter().map(|p| p.0).collect();
+            assert_eq!(times, (0..=GROUPS * 10).collect::<Vec<_>>(), "codec {codec}");
+        }
+        for (a, e) in actual.iter().zip(&expected) {
+            assert_eq!((a.1, a.2), (e.1, e.2), "codec {codec}, frame {}", a.0);
+            assert!(a.3 == e.3, "codec {codec}, frame {}: other pixels", a.0);
+        }
+        // The square moves, so equal pixels are not the pixels of one frame throughout.
+        assert!(expected[0].3 != expected[1].3 && expected[1].3 != expected[2].3);
+        assert!(asynchronous.log().contains(", asynchronous)"));
+        assert!(!synchronous.log().contains(", asynchronous)"));
+    }
+}
+
+#[test]
+fn a_flush_drops_the_frames_that_are_still_being_decoded() {
+    for (codec, clip, at) in &CLIPS {
+        let mut synchronous = Decoder::with_mode(&format!("flush-sync-{codec}"), true);
+        let expected = play(&mut synchronous, *codec, clip, at, 1);
+        let mut decoder = Decoder::with_mode(&format!("flush-{codec}"), false);
+        let id = decoder.open(*codec);
+        for round in 0..20 {
+            // The FLUSH is there before the first answer is read, a different depth each time.
+            let units = 2 + round % 4;
+            for (pair, shown) in at.windows(2).zip(SHOWN).take(units) {
+                decoder.send(DECODE, id, 1000 + shown, 1, &clip[pair[0]..pair[1]]);
+            }
+            decoder.send(FLUSH, id, 0, 0, &[]);
+            send_group(&mut decoder, id, clip, at, 0);
+            decoder.send(DRAIN, id, 0, 0, &[]);
+            for _ in 0..units {
+                assert!(decoder.frames(id).iter().all(|f| f.0 >= 1000), "round {round}");
+            }
+            assert!(decoder.frames(id).is_empty(), "round {round}: a FLUSH has no frames");
+            let mut out = decoder.pictures(id);
+            assert_eq!(out.iter().map(|p| p.0).collect::<Vec<_>>(), [0], "the first frame does not wait");
+            for _ in 0..5 {
+                out.extend(decoder.pictures(id));
+            }
+            assert_eq!(out.len(), 5, "round {round}");
+            assert!(out[..] == expected[..5], "codec {codec}, round {round}");
+        }
+        assert!(decoder.command(id, CLOSE).is_empty());
+    }
+}
+
+#[test]
+fn a_session_can_end_while_its_frames_are_being_decoded() {
+    for (codec, clip, at) in &CLIPS {
+        let (mut decoder, listener) = Decoder::launch(&format!("end-{codec}"), Stdio::inherit(), |command| {
+            Decoder::mode(command, false);
+        });
+        let play_one = |decoder: &mut Decoder, id: u32| {
+            send_group(decoder, id, clip, at, 0);
+            decoder.send(DRAIN, id, 0, 0, &[]);
+            let times: Vec<_> = (0..6).flat_map(|_| decoder.frames(id)).map(|f| f.0).collect();
+            assert_eq!(times, [0, 1, 2, 3, 4]);
+        };
+        // CLOSE, more often than there are sessions, next to one that goes on.
+        let other = decoder.open(*codec);
+        for _ in 0..20 {
+            let id = decoder.open(*codec);
+            send_group(&mut decoder, id, clip, at, 1000);
+            decoder.send(CLOSE, id, 0, 0, &[]);
+            for _ in SHOWN {
+                assert!(decoder.frames(id).iter().all(|f| f.0 >= 1000));
+            }
+            assert!(decoder.frames(id).is_empty());
+            play_one(&mut decoder, other);
+        }
+        // The next owner's OPEN ends the session of one that went away.
+        send_group(&mut decoder, other, clip, at, 1000);
+        decoder.send(OPEN, DISPLAY_ORDER | RESET, 7, *codec, &[]);
+        for _ in SHOWN {
+            decoder.frames(other);
+        }
+        let h = decoder.reply();
+        assert_eq!((h[1], h[4], h[8]), (0x81, 7, DISPLAY_ORDER | RESET));
+        play_one(&mut decoder, h[2]);
+        // The connection ends, and the same process connects again.
+        for _ in 0..5 {
+            let id = decoder.open(*codec);
+            send_group(&mut decoder, id, clip, at, 1000);
+            decoder.1.shutdown(std::net::Shutdown::Both).unwrap();
+            decoder.1 = listener.accept().expect("it connects again");
+            assert!(decoder.0.try_wait().unwrap().is_none());
+            let fresh = decoder.open(*codec);
+            play_one(&mut decoder, fresh);
+        }
+    }
+}
+
+/// One DECODE's or DRAIN's answer: ERR.extra (0 for DONE) and the frames before it.
+fn answer(decoder: &mut Decoder, id: u32) -> (u32, Vec<Picture>) {
+    let mut out = vec![];
+    loop {
+        let h = decoder.reply();
+        assert_eq!(h[2], id);
+        if h[1] != 0x82 {
+            assert_eq!((h[1] == 0x84, h[3]), (h[8] != 0, 0), "{h:?}");
+            return (h[8], out);
+        }
+        let mut nv12 = vec![0; h[3] as usize];
+        decoder.1.read_exact(&mut nv12).unwrap();
+        out.push((i64::from(h[4]) | (i64::from(h[5]) << 32), h[6], h[7], nv12));
+    }
+}
+
+/// The clip's second access unit with everything behind the slice's NAL header overwritten.
+fn corrupt(clip: &[u8], at: &[usize; 6], codec: u32) -> Vec<u8> {
+    let mut unit = clip[at[1]..at[2]].to_vec();
+    let start = unit.windows(3).rposition(|w| w == [0, 0, 1]).unwrap() + 3;
+    unit[start + codec as usize..].fill(0xff);
+    unit
+}
+
+#[test]
+fn a_corrupt_unit_fails_neither_the_idr_after_it_nor_a_drain() {
+    for (codec, clip, at) in &CLIPS {
+        let bad = corrupt(clip, at, *codec);
+        let idr = &clip[..at[1]];
+        let mut synchronous = Decoder::with_mode(&format!("bad-sync-{codec}"), true);
+        let id = synchronous.open(*codec);
+        synchronous.send(DECODE, id, 0, 1, idr);
+        let (end, good) = answer(&mut synchronous, id);
+        assert_eq!((end, good.len()), (0, 1));
+        synchronous.send(DECODE, id, 1, 1, &bad);
+        assert_eq!(answer(&mut synchronous, id), (3, vec![]), "codec {codec}: VideoToolbox refuses the unit");
+
+        let mut decoder = Decoder::with_mode(&format!("bad-{codec}"), false);
+        let id = decoder.open(*codec);
+        for round in 0..20 {
+            let what = format!("codec {codec}, round {round}");
+            // All of it is there before the first answer is read.
+            decoder.send(DECODE, id, 0, 1, idr);
+            decoder.send(DECODE, id, 1, 1, &bad);
+            decoder.send(DECODE, id, 10, 1, idr);
+            decoder.send(DRAIN, id, 0, 0, &[]);
+            decoder.send(DECODE, id, 20, 1, idr);
+            decoder.send(DECODE, id, 21, 1, &bad);
+            decoder.send(DRAIN, id, 0, 0, &[]);
+            let answers: Vec<_> = (0..7).map(|_| answer(&mut decoder, id)).collect();
+            for n in [0, 2, 3, 4, 6] {
+                assert_eq!(answers[n].0, 0, "{what}: answer {n} is a DONE");
+            }
+            // The unit's own answer says it only if VideoToolbox was that fast.
+            assert!([1, 5].iter().all(|n| matches!(answers[*n].0, 0 | 3)), "{what}");
+            let frames: Vec<_> = answers.into_iter().flat_map(|a| a.1).collect();
+            assert_eq!(frames.iter().map(|f| f.0).collect::<Vec<_>>(), [0, 10, 20], "{what}");
+            assert!(frames.iter().all(|f| f.3 == good[0].3), "{what}: other pixels");
+        }
+        assert!(decoder.command(id, CLOSE).is_empty());
+        assert!(decoder.log().contains(", asynchronous)"));
+    }
+}
+
+#[test]
+fn frames_with_the_same_time_keep_their_order_in_asynchronous_decode() {
+    for (codec, clip, at) in &CLIPS {
+        let play = |synchronous: bool| {
+            let mut decoder = Decoder::with_mode(&format!("same-{codec}-{synchronous}"), synchronous);
+            let id = decoder.open(*codec);
+            let mut out = vec![];
+            for times in [[0, 2, 1, 0, 1], [0, 0, 0, 0, 0], [0, 1, 1, 1, 1]].repeat(8) {
+                for (pair, pts) in at.windows(2).zip(times) {
+                    decoder.send(DECODE, id, pts, 1, &clip[pair[0]..pair[1]]);
+                }
+                decoder.send(DRAIN, id, 0, 0, &[]);
+                let group: Vec<_> = (0..6).flat_map(|_| decoder.pictures(id)).collect();
+                assert_eq!(group.len(), 5);
+                assert!(group.is_sorted_by_key(|p| p.0));
+                out.extend(group);
+            }
+            out
+        };
+        assert!(play(false) == play(true), "codec {codec}");
+    }
+}
+
+/// The decoder itself between a guest that has sent everything at once, a VideoToolbox that ends
+/// the units as it is told, and a pvg-host that takes surfaces or does not. One thread, so every run
+/// is the same. A picture's width is the number of its unit.
+const HARNESS: &str = include_str!("async_harness.m");
+
+#[test]
+fn units_keep_their_order_and_their_place_however_videotoolbox_ends_them() {
+    let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir =
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("harness-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("harness.m");
+    std::fs::write(&source, HARNESS).unwrap();
+    // As it is shipped, and the measurement build.
+    for (name, define) in [("shipped", "-UVDEC_TIMING"), ("timing", "-DVDEC_TIMING")] {
+        let program = dir.join(name);
+        let mut clang = Command::new("xcrun");
+        clang.args(["clang", "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]);
+        clang.args(["-Wall", "-Wextra", "-Werror", "-fobjc-arc", define, "-lcompression", "-I"]).arg(here);
+        for framework in
+            ["Foundation", "CoreFoundation", "CoreMedia", "CoreVideo", "IOSurface", "VideoToolbox"]
+        {
+            clang.args(["-framework", framework]);
+        }
+        assert!(clang.arg(&source).arg("-o").arg(&program).status().unwrap().success());
+        let run = Command::new(&program).arg(here.join("tests/resize.h264")).output().unwrap();
+        assert!(run.status.success(), "{name}: {}", String::from_utf8_lossy(&run.stderr));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

@@ -24,6 +24,11 @@
 /* A program asks for every profile several times over. */
 #define KOSM_VDEC_ASK_AGAIN_S 10
 #define KOSM_VDEC_MIN_SIDE    64		/* VideoToolbox makes no VP9 or AV1 decoder for less */
+/* Pictures left on the host (no frame memory). It has 32 places for them
+ * (VDEC_MACH_MAX_SLOTS), and one that is strict about it takes no 33rd. */
+#define KOSM_VDEC_HOST_KEEP   28
+/* ERR.extra of a host that does not know the session: it was started anew. */
+#define KOSM_VDEC_ERR_UNKNOWN_SESSION 2u
 
 /* Pictures of all videos together (mac/vdec's MAX_PICTURE_AREA): two of
  * 8192x4320, eight of 3840x2160. */
@@ -92,6 +97,7 @@ struct kosm_va_surface {
 	bool has_host_frame, lost;
 	uint32_t host_session_id;
 	uint32_t host_surface_handle;
+	uint64_t host_order;	/* when it came: the oldest goes first */
 };
 
 struct kosm_va_buffer {
@@ -155,12 +161,14 @@ struct kosm_va_context {
 	uint32_t num_slices;
 	VABufferID early_data;   /* came before the slices in it (Chromium's AV1) */
 	bool bad_picture;        /* more slices than there is room for, or buffers too short */
+	bool repeatable;         /* decoding it once more leaves the references right */
 };
 
 struct kosm_va_driver {
 	pthread_mutex_t lock;
 	int vdec_fd;
 	bool vdec_fresh;	/* just opened: the next session starts the host over */
+	uint64_t host_pictures;	/* that were ever left on the host */
 	/* What the host said of the codecs it is asked for (vdec_ask_host). */
 	bool asked;
 	uint32_t decodes;	/* one bit for each of kProfiles */
@@ -285,12 +293,18 @@ static bool vdec_read_first_ok(int fd, uint64_t nonce, struct vdec_msg_hdr *rsp)
 	}
 }
 
+/* A host that was started anew does not know the sessions from before. Not of
+ * READ_SURFACE's answer: there the same number names an unknown picture too. */
+static bool vdec_session_unknown(const struct vdec_msg_hdr *rsp) {
+	return rsp->cmd == VDEC_RSP_ERR && rsp->extra == KOSM_VDEC_ERR_UNKNOWN_SESSION;
+}
+
 /* Ends the context's session. false: the channel is gone. */
 static bool vdec_session_close(struct kosm_va_driver *d, struct kosm_va_context *c) {
 	struct vdec_msg_hdr rsp;
 	if (c->host_session != 0 && d->vdec_fd >= 0 &&
 	    (!kosm_vdec_send_hdr(d->vdec_fd, VDEC_CMD_CLOSE, c->host_session, 0, 0, 0, 0, 0) ||
-	     !kosm_vdec_read_all(d->vdec_fd, &rsp, sizeof(rsp))))
+	     !kosm_vdec_read_all(d->vdec_fd, &rsp, sizeof(rsp)) || vdec_session_unknown(&rsp)))
 		vdec_close_fd(d);
 	vdec_session_forget(c);
 	return d->vdec_fd >= 0;
@@ -373,7 +387,8 @@ static void vdec_host_surface_free(struct kosm_va_driver *d, uint32_t session, u
 	struct vdec_msg_hdr rsp;
 	if (d->vdec_fd < 0) return;
 	if (!kosm_vdec_send_hdr(d->vdec_fd, VDEC_CMD_FREE_SURFACE, session, 0, 0, 0, 0, handle) ||
-	    !kosm_vdec_read_all(d->vdec_fd, &rsp, sizeof(rsp)) || rsp.magic != VDEC_MAGIC)
+	    !kosm_vdec_read_all(d->vdec_fd, &rsp, sizeof(rsp)) || rsp.magic != VDEC_MAGIC ||
+	    vdec_session_unknown(&rsp))
 		vdec_close_fd(d);
 }
 
@@ -381,6 +396,23 @@ static void vdec_surface_release_host(struct kosm_va_driver *d, struct kosm_va_s
 	if (!s->has_host_frame) return;
 	s->has_host_frame = false;
 	vdec_host_surface_free(d, s->host_session_id, s->host_surface_handle);
+}
+
+/* Gives back the oldest picture left on the host if more than `keep` are
+ * there. Its surface has lost it. */
+static bool vdec_host_drop_oldest(struct kosm_va_driver *d, uint32_t keep) {
+	struct kosm_va_surface *oldest = NULL;
+	uint32_t count = 0;
+	for (int i = 0; i < KOSM_VA_MAX_SURFACES; i++) {
+		struct kosm_va_surface *s = &d->surfaces[i];
+		if (!s->used || !s->has_host_frame) continue;
+		count++;
+		if (!oldest || s->host_order < oldest->host_order) oldest = s;
+	}
+	if (count <= keep) return false;
+	oldest->lost = true;
+	vdec_surface_release_host(d, oldest);
+	return true;
 }
 
 static bool vdec_scratch(struct kosm_va_driver *d, size_t size) {

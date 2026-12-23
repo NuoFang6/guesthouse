@@ -111,6 +111,7 @@ static bool mach_import_surface(uint32_t session_id, uint64_t frame_id, int64_t 
 		msg.req.width = w;
 		msg.req.height = h;
 		msg.req.fourcc = fourcc;
+		/* Leave flags=0 until guest VA-API callers retry on VDEC_ERR_BACKPRESSURE. */
 		msg.req.flags = 0;
 		msg.req.frame_id = frame_id;
 		msg.req.pts = (uint64_t)pts;
@@ -299,7 +300,7 @@ static void frame_emit_iosurface(struct vdec_session *s, int64_t pts, CVPixelBuf
 	size_t w = CVPixelBufferGetWidth(pb);
 	size_t h = CVPixelBufferGetHeight(pb);
 	uint32_t fourcc = pb_fourcc(pb);
-	uint64_t fid = ++s->frame_count;
+	uint64_t fid = s->frame_count + 1;
 
 	vdec_mach_import_ack_msg ack;
 	memset(&ack, 0, sizeof(ack));
@@ -316,6 +317,7 @@ static void frame_emit_iosurface(struct vdec_session *s, int64_t pts, CVPixelBuf
 		s->send_err = 1;
 		return;
 	}
+	s->frame_count = fid;
 	if (ack.evicted_handle) exported_drop_handle(s, ack.evicted_handle);
 	exported_store(s, ack.surface_handle, fourcc, pts, pb);
 

@@ -1,6 +1,94 @@
 /* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1 */
 #pragma once
 
+static bool write_plane_rows(struct vdec_transport *io, const uint8_t *src, size_t stride,
+			     size_t row_bytes, size_t rows) {
+	if (stride == row_bytes)
+		return write_all(io, src, row_bytes * rows);
+	uint8_t chunk[65536];
+	if (row_bytes > sizeof(chunk)) {
+		for (size_t row = 0; row < rows; row++) {
+			if (!write_all(io, src + row * stride, row_bytes))
+				return false;
+		}
+		return true;
+	}
+	size_t filled = 0;
+	for (size_t row = 0; row < rows; row++) {
+		if (filled + row_bytes > sizeof(chunk)) {
+			if (!write_all(io, chunk, filled))
+				return false;
+			filled = 0;
+		}
+		memcpy(chunk + filled, src + row * stride, row_bytes);
+		filled += row_bytes;
+	}
+	return filled == 0 || write_all(io, chunk, filled);
+}
+
+#ifdef VDEC_TIMING
+/* The writers count a frame for the last DECODE, whose slot display order has closed by then. Once
+ * every slot is used that one is no longer the last DECODE's: nothing is counted any more. */
+static void timing_written(struct vdec_session *s) {
+	if (!s->timing || s->ntiming >= VDEC_TIMING_MAX) return;
+	const size_t slot = s->display_order && s->ntiming > 0 ? s->ntiming - 1 : s->ntiming;
+	s->timing[slot].written = mach_absolute_time();
+}
+#endif
+
+/* Streams packed NV12/P010 rows directly from the locked CVPixelBuffer without allocating a
+ * full-frame staging buffer (used when output is immediate and uncompressed). */
+static void frame_write_pb_raw(struct vdec_session *s, int64_t pts, CVPixelBufferRef pb) {
+	if (s->send_err) return;
+	if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+		s->send_err = 1;
+		return;
+	}
+	size_t w = CVPixelBufferGetWidth(pb);
+	size_t h = CVPixelBufferGetHeight(pb);
+	size_t uv_h = (h + 1) / 2;
+	size_t bpc = pb_fourcc(pb) == VDEC_FOURCC_P010 ? 2 : 1;
+	size_t row_bytes = w * bpc;
+	size_t y_bytes = row_bytes * h;
+	size_t uv_row = chroma_row(w) * bpc;
+	size_t uv_bytes = uv_row * uv_h;
+	size_t total = y_bytes + uv_bytes;
+	const uint8_t *y_src = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+	size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+	const uint8_t *uv_src = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+	size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+	bool fits = w && h && w <= VDEC_MAX_SIDE && h <= VDEC_MAX_SIDE &&
+		    CVPixelBufferGetPlaneCount(pb) == 2 && y_src && uv_src && y_stride >= row_bytes &&
+		    uv_stride >= uv_row && CVPixelBufferGetHeightOfPlane(pb, 0) >= h &&
+		    CVPixelBufferGetHeightOfPlane(pb, 1) >= uv_h;
+	if (!fits) {
+		CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+		s->send_err = 1;
+		return;
+	}
+	uint32_t extra = ((uint32_t)w & 0xffffu) | (((uint32_t)chroma_row(w) & 0xffffu) << 16);
+#ifdef VDEC_TIMING
+	if (s->timing && s->ntiming < VDEC_TIMING_MAX)
+		s->timing[s->ntiming].copied = mach_absolute_time();
+#endif
+	bool ok = send_hdr(s->io, VDEC_RSP_FRAME, s->id, (uint32_t)total, (uint64_t)pts, (uint32_t)w, (uint32_t)h, extra) &&
+		  write_plane_rows(s->io, y_src, y_stride, row_bytes, h) &&
+		  write_plane_rows(s->io, uv_src, uv_stride, uv_row, uv_h);
+	CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+	if (!ok) {
+		s->send_err = 1;
+		return;
+	}
+	s->frame_count++;
+	s->nv12_bytes += total;
+	s->payload_bytes += total;
+#ifdef VDEC_TIMING
+	timing_written(s);
+#endif
+	s->last_out_pts = pts;
+	s->any_out = true;
+}
+
 static void frame_write(struct vdec_session *s, int64_t pts, size_t w, size_t h,
 			const uint8_t *nv12, size_t bytes) {
 	if (s->send_err) return;
@@ -26,29 +114,48 @@ static void frame_write(struct vdec_session *s, int64_t pts, size_t w, size_t h,
 		s->send_err = 1;
 	free(block);
 #ifdef VDEC_TIMING
-	/* In display order held frames are written after the DECODE's slot was closed: they count
-	 * for that DECODE (the last one written). */
-	size_t slot = s->display_order && s->ntiming > 0 ? s->ntiming - 1 : s->ntiming;
-	if (s->timing && slot < VDEC_TIMING_MAX) s->timing[slot].written = mach_absolute_time();
+	timing_written(s);
 #endif
 	s->last_out_pts = pts;
 	s->any_out = true;
 }
 
+#ifdef VDEC_TIMING
+/* In asynchronous mode the last DECODE may still be inside VideoToolbox, so its slot gets back what
+ * it had, and the time goes to the DECODE the frame came from, if that one has a slot. The last
+ * slot of all also gets it back in a synchronous session. */
+static void timing_move(struct vdec_session *s, size_t slot, uint64_t before) {
+	if (!s->timing || !s->ntiming || (!s->async_mode && s->ntiming < VDEC_TIMING_MAX)) return;
+	s->timing[s->ntiming - 1].written = before;
+	if (s->async_mode && !s->send_err && slot < s->ntiming) s->timing[slot].written = mach_absolute_time();
+}
+#endif
+
 /* Writes the earliest held frames until at most `keep` wait. */
 static void held_emit(struct vdec_session *s, size_t keep) {
-	while (s->nheld > keep) {
+	while (s->nheld > keep && !s->send_err) {
 		struct vdec_held f = s->held[0];
-		s->nheld--;
-		g_held_bytes -= f.bytes;
-		memmove(&s->held[0], &s->held[1], sizeof(s->held[0]) * s->nheld);
+#ifdef VDEC_TIMING
+		const uint64_t before = s->timing && s->ntiming ? s->timing[s->ntiming - 1].written : 0;
+#endif
 		if (f.pb) {
 			frame_emit_iosurface(s, f.pts, f.pb);
+			if (s->backpressure)
+				break; /* retain picture until guest calls FREE_SURFACE + DRAIN */
+			s->nheld--;
+			g_held_bytes -= f.bytes;
+			memmove(&s->held[0], &s->held[1], sizeof(s->held[0]) * s->nheld);
 			CVPixelBufferRelease(f.pb);
 		} else {
+			s->nheld--;
+			g_held_bytes -= f.bytes;
+			memmove(&s->held[0], &s->held[1], sizeof(s->held[0]) * s->nheld);
 			frame_write(s, f.pts, f.w, f.h, f.nv12, f.bytes);
 			free(f.nv12);
 		}
+#ifdef VDEC_TIMING
+		timing_move(s, f.slot, before);
+#endif
 	}
 }
 
@@ -80,27 +187,46 @@ static void held_insert(struct vdec_session *s, uint8_t *nv12, CVPixelBufferRef 
 		}
 		if (s->reorder < MAX_HELD - 1) s->reorder++;
 	}
-	if (s->nheld == MAX_HELD) held_emit(s, MAX_HELD - 1);
+	if (s->nheld == MAX_HELD) {
+		held_emit(s, MAX_HELD - 1);
+		if (s->nheld == MAX_HELD) {
+			if (pb)
+				CVPixelBufferRelease(pb);
+			else
+				free(nv12);
+			return;
+		}
+	}
 	size_t i = s->nheld;
 	while (i > 0 && s->held[i - 1].pts > pts) i--;
 	memmove(&s->held[i + 1], &s->held[i], sizeof(s->held[0]) * (s->nheld - i));
 	s->held[i] = (struct vdec_held){ .nv12 = nv12, .pb = pb, .bytes = bytes, .w = (uint32_t)w, .h = (uint32_t)h,
 					 .pts = pts };
+#ifdef VDEC_TIMING
+	s->held[i].slot = s->hold_slot;
+#endif
 	s->nheld++;
 	g_held_bytes += bytes;
 	/* Over the connection's budget: this session's earliest frames leave now. Either that
 	 * brings the total back under it or this session holds nothing, so the total stays
 	 * bounded by the budget whatever the other sessions hold. */
-	while (g_held_bytes > MAX_HELD_BYTES && s->nheld > 0) held_emit(s, s->nheld - 1);
+	while (g_held_bytes > MAX_HELD_BYTES && s->nheld > 0 && !s->backpressure && !s->send_err)
+		held_emit(s, s->nheld - 1);
 }
+
+#include "vdec_async.h"
 
 static void dec_callback(void *decompressionOutputRefCon, void *sourceFrameRefCon,
 			 OSStatus status, VTDecodeInfoFlags infoFlags,
 			 CVImageBufferRef imageBuffer, CMTime pts, CMTime dur) {
 	struct vdec_session *s = decompressionOutputRefCon;
-	(void)sourceFrameRefCon;
 	(void)infoFlags;
 	(void)dur;
+	if (s->async_mode) {
+		async_callback(s, (uintptr_t)sourceFrameRefCon, status, (CVPixelBufferRef)imageBuffer,
+			       CMTIME_IS_VALID(pts) ? pts.value : 0);
+		return;
+	}
 	if (status != noErr || !imageBuffer) s->send_err = s->dec_err = 1;
 	if (s->send_err || s->unseen) return;
 #ifdef VDEC_TIMING
@@ -128,6 +254,10 @@ static void dec_callback(void *decompressionOutputRefCon, void *sourceFrameRefCo
 		frame_emit_iosurface(s, pts_val, pb);
 		return;
 	}
+	if (!s->display_order && (!s->lz4 || s->prefer_raw)) {
+		frame_write_pb_raw(s, pts_val, (CVPixelBufferRef)imageBuffer);
+		return;
+	}
 	size_t w = 0, h = 0, total = 0;
 	uint8_t *packed = frame_pack((CVPixelBufferRef)imageBuffer, &w, &h, &total);
 	if (!packed) { s->send_err = 1; return; }
@@ -143,10 +273,18 @@ static void dec_callback(void *decompressionOutputRefCon, void *sourceFrameRefCo
 }
 
 static void session_destroy(struct vdec_session *s) {
-	if (s->lz4 && s->frame_count && log_line()) {
-		fprintf(stderr, "guesthouse-vdec: session %u: %llu frames, %llu NV12 bytes, %llu payload bytes\n",
-			s->id, (unsigned long long)s->frame_count, (unsigned long long)s->nv12_bytes,
-			(unsigned long long)s->payload_bytes);
+	/* First of all: no callback runs any more behind this. */
+	async_drop(s);
+	if (s->frame_count && log_line()) {
+		if (s->iosurface) {
+			fprintf(stderr, "guesthouse-vdec: session %u: iosurface, %llu frames\n",
+				s->id, (unsigned long long)s->frame_count);
+		} else {
+			const char *mode = s->lz4 ? "lz4-capable" : "raw";
+			fprintf(stderr, "guesthouse-vdec: session %u: %s, %llu frames, %llu NV12 bytes, %llu payload bytes\n",
+				s->id, mode, (unsigned long long)s->frame_count, (unsigned long long)s->nv12_bytes,
+				(unsigned long long)s->payload_bytes);
+		}
 	}
 #ifdef VDEC_TIMING
 	if (s->timing) {
@@ -165,10 +303,13 @@ static void session_destroy(struct vdec_session *s) {
 	}
 #endif
 	if (s->dec) {
-		VTDecompressionSessionWaitForAsynchronousFrames(s->dec);
 		VTDecompressionSessionInvalidate(s->dec);
 		CFRelease(s->dec);
 		s->dec = NULL;
+	}
+	if (s->async_sync_init) {
+		pthread_cond_destroy(&s->async_cv);
+		pthread_mutex_destroy(&s->async_mu);
 	}
 	if (s->fmt) {
 		CFRelease(s->fmt);
@@ -239,6 +380,8 @@ static bool decoder_for(struct vdec_session *s, CMVideoFormatDescriptionRef fmt)
 		CFRelease(fmt);
 		return false;
 	}
+	/* Frames of the sets before are put in order by the depth of those sets. */
+	if (s->async_mode) async_wait_and_drain(s);
 	if (s->display_order) session_reorder(s);
 
 	if (s->dec) {
@@ -280,12 +423,13 @@ static bool decoder_for(struct vdec_session *s, CMVideoFormatDescriptionRef fmt)
 						   (__bridge CFDictionaryRef)attrs,
 						   &cb, &s->dec);
 	s->params_dirty = false;
-	if (st == noErr && s->dec && s->display_order && log_line()) {
+	if (st == noErr && s->dec && log_line()) {
 		CFTypeRef hardware = NULL;
 		VTSessionCopyProperty(s->dec, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
 				      kCFAllocatorDefault, &hardware);
-		fprintf(stderr, "guesthouse-vdec: session %u: hardware %s\n", s->id,
-			hardware == kCFBooleanTrue ? "yes" : hardware == kCFBooleanFalse ? "no" : "unknown");
+		fprintf(stderr, "guesthouse-vdec: session %u: hardware %s (%s%s)\n", s->id,
+			hardware == kCFBooleanTrue ? "yes" : hardware == kCFBooleanFalse ? "no" : "unknown",
+			s->iosurface ? "iosurface" : "bytes", s->async_mode ? ", asynchronous" : "");
 		if (hardware) CFRelease(hardware);
 	}
 	if (st != noErr || !s->dec) return false;
@@ -330,12 +474,59 @@ static bool h264_consecutive(struct vdec_session *s, const uint8_t *slice, size_
 	return true;
 }
 
-/* One unit into the session's decoder. The callback has run when it returns. */
+/* A sample into the decoder of an asynchronous session, after async_make_room(). A unit gets its
+ * number here and nowhere before, so one that failed earlier leaves no gap, and from here on every
+ * end of it goes through async_put(). */
+static OSStatus async_submit(struct vdec_session *s, CMSampleBufferRef sb, bool idr) {
+	struct vdec_async_unit unit;
+	pthread_mutex_lock(&s->async_mu);
+	if (s->async_inflight >= MAX_ASYNC_INFLIGHT || s->nready + s->async_inflight >= MAX_ASYNC_READY) {
+		pthread_mutex_unlock(&s->async_mu);
+		return kVTAllocationFailedErr;
+	}
+	const uint64_t seq = ++s->async_seq;
+	if (idr) s->last_idr_seq = seq;
+	for (size_t i = 0; i < MAX_ASYNC_INFLIGHT; i++) {
+		if (s->async_unit[i].seq) continue;
+		s->async_unit[i].seq = seq;
+#ifdef VDEC_TIMING
+		s->async_unit[i].slot = s->ntiming;
+#endif
+		s->async_inflight++;
+		break;
+	}
+	pthread_mutex_unlock(&s->async_mu);
+	VTDecodeInfoFlags info = 0;
+	OSStatus st = VTDecompressionSessionDecodeFrame(s->dec, sb, kVTDecodeFrame_EnableAsynchronousDecompression,
+							async_ref(seq, idr), &info);
+	/* After an error no callback comes, and that of a unit dropped inside the call, if there is one,
+	 * has run. In every other case the callback takes the unit off the list, now or later. */
+	const bool dropped = (info & kVTDecodeInfo_FrameDropped) && !(info & kVTDecodeInfo_Asynchronous);
+	if (st != noErr || dropped) {
+		pthread_mutex_lock(&s->async_mu);
+		if (async_unit_end(s, seq, &unit)) async_put(s, (struct vdec_async_out){ .seq = seq });
+		pthread_mutex_unlock(&s->async_mu);
+	}
+	return st;
+}
+
+/* One unit into the session's decoder. The callback has run when it returns, unless the session is
+ * an asynchronous one. */
 static bool submit_unit(struct vdec_session *s, const uint8_t *unit, size_t len, uint64_t pts) {
 	bool ok = true;
 	CMBlockBufferRef bb = NULL;
-	OSStatus st = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, (void *)unit, len,
-							 kCFAllocatorNull, NULL, 0, len, 0, &bb);
+	void *copy = NULL;
+	if (s->async_mode) {
+		/* VideoToolbox reads the unit after the caller has freed it: the block buffer gets a
+		 * copy, and frees it. */
+		copy = malloc(len);
+		if (!copy) return false;
+		memcpy(copy, unit, len);
+	}
+	OSStatus st = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, copy ? copy : (void *)unit, len,
+							 copy ? kCFAllocatorMalloc : kCFAllocatorNull, NULL, 0, len,
+							 0, &bb);
+	if (copy && (st != noErr || !bb)) free(copy);
 	if (st == noErr && bb) {
 		CMSampleBufferRef sb = NULL;
 		CMSampleTimingInfo ti = {
@@ -351,7 +542,8 @@ static bool submit_unit(struct vdec_session *s, const uint8_t *unit, size_t len,
 #endif
 			/* With neither asynchronous nor temporal processing enabled,
 			 * VideoToolbox completes the callback before returning. */
-			st = VTDecompressionSessionDecodeFrame(s->dec, sb, 0, NULL, NULL);
+			st = s->async_mode ? async_submit(s, sb, s->cur_idr)
+					   : VTDecompressionSessionDecodeFrame(s->dec, sb, 0, NULL, NULL);
 #ifdef VDEC_TIMING
 			if (s->timing && s->ntiming < VDEC_TIMING_MAX) s->timing[s->ntiming++].waited = mach_absolute_time();
 #endif
@@ -424,22 +616,39 @@ static bool parse_and_decode(struct vdec_session *s, const uint8_t *buf, size_t 
 		/* In continuous playback an IDR without leading pictures can
 		 * stay behind the queued frames. Emptying the queue here would
 		 * stall one DECODE on several full serial transfers every GOP. */
-		bool continuous = no_leading && !s->params_dirty && s->nheld &&
-				  s->held[s->nheld - 1].pts <= (int64_t)pts;
+		const bool waiting = frames_waiting(s) > 0;
+		const int64_t newest = s->async_mode ? s->async_newest : waiting ? s->held[s->nheld - 1].pts : 0;
+		bool continuous = no_leading && !s->params_dirty && waiting && newest <= (int64_t)pts;
 		if (!ensure_decoder(s)) {
 			free(avcc);
 			return false;
 		}
 		/* Every frame decoded before an IDR or BLA is shown before it. */
-		if (s->display_order && idr && !continuous) held_emit(s, 0);
+		if (s->display_order && idr && !continuous) {
+			if (s->async_mode) async_wait_and_drain(s);
+			held_emit(s, 0);
+		}
+		if (!async_make_room(s)) {
+			free(avcc);
+			return false;
+		}
+		const bool alone = frames_waiting(s) == 0;
+		if (alone || s->async_newest < (int64_t)pts) s->async_newest = (int64_t)pts;
 		s->cur_idr = idr;
-		s->order.consecutive = s->display_order && !s->nheld && s->codec == VDEC_CODEC_H264 &&
+		s->order.consecutive = s->display_order && alone && s->codec == VDEC_CODEC_H264 &&
 				       h264_consecutive(s, slice, slice_len, idr);
 		ok = submit_unit(s, avcc, avcc_len, pts);
 		/* H.264 IDRs and HEVC random access pictures without leading
 		 * pictures are first in display order. Don't wait for the DPB
 		 * to fill before a player can paint a seek preview. */
 		if (s->display_order) {
+			/* An asynchronous session waits only for a picture that is due now, which every
+			 * one is in a stream that declares no reordering. For any other the answer
+			 * takes along what is ready, and the rest leaves with a later one. */
+			if (s->async_mode && ((no_leading && !continuous) || s->order.consecutive || !s->reorder))
+				async_wait_and_drain(s);
+			else
+				async_drain_ready(s);
 			bool immediate = (no_leading && !continuous) || (s->order.consecutive && !s->late);
 			held_emit(s, immediate ? 0 : s->reorder);
 		}
