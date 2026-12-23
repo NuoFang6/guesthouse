@@ -649,6 +649,10 @@ fn a_machine_for_the_native_backend_has_a_raw_disk_and_raw_firmware_settings() {
     let refused = create_with(&context, &windows, &extras).unwrap_err().0;
     assert!(refused.starts_with("Windows can't be installed on the native backend"), "{refused}");
     assert!(sorted_names(&context.paths.machines).is_empty(), "a refusal makes nothing");
+    let ubuntu = NewMachine { kind: Kind::Linux, windows_disc: false, ..new.clone() };
+    let refused = create_with(&context, &ubuntu, &extras).unwrap_err().0;
+    assert_eq!(refused, crate::native_limits::NO_UBUNTU);
+    assert!(sorted_names(&context.paths.machines).is_empty(), "a refusal makes nothing");
     let raw = scratch.write("firmware/keys.fd", vec![7; 1 << 16]);
     let template = scratch.path("firmware/keys.qcow2");
     let made = std::process::Command::new("qemu-img")
