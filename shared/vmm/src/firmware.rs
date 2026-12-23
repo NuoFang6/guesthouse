@@ -55,6 +55,10 @@ fn write_uniform_file_range(file: &File, mut offset: u64, end: u64, byte: u8) ->
     while offset < end {
         let take = ((end - offset) as usize).min(chunk.len());
         file.write_all_at(&chunk[..take], offset)?;
+        #[cfg(test)]
+        if tests::STOP_AFTER_CHUNK.replace(false) {
+            return Err(io::Error::other("interrupted flash extension"));
+        }
         offset += take as u64;
     }
     Ok(())
@@ -547,8 +551,7 @@ impl PFlashNvram {
         }
         let storage = SparseFlashStorage::load_from_file(&file, PFLASH1_SIZE as usize, cur_len as usize)?;
         if cur_len < PFLASH1_SIZE {
-            file.set_len(PFLASH1_SIZE)?;
-            // Initialize newly extended NVRAM tail to 0xFF (erased NOR flash state).
+            // Grow only as the erased bytes reach the file. A later open resumes at EOF.
             write_uniform_file_range(&file, cur_len, PFLASH1_SIZE, 0xff)?;
         }
         Ok(Self::new_inner(storage, Some(file), PFLASH_SECTOR_SIZE))
@@ -565,7 +568,6 @@ impl PFlashNvram {
             let to_read = cur_len.min(size);
             let s = SparseFlashStorage::load_from_file(f, size, to_read)?;
             if cur_len < size {
-                f.set_len(size as u64)?;
                 write_uniform_file_range(f, cur_len as u64, size as u64, 0xff)?;
             }
             s
