@@ -6,7 +6,6 @@
 //! goes to a [`SoundEnd`], and this module knows nothing of the host's sound.
 
 mod codec;
-#[cfg(unix)]
 mod link;
 mod stream;
 #[cfg(test)]
@@ -14,7 +13,6 @@ mod tests;
 
 use self::codec::Codec;
 pub use self::codec::Format;
-#[cfg(unix)]
 pub use self::link::SoundLink;
 use self::stream::Stream;
 use crate::mem::GuestMemory;

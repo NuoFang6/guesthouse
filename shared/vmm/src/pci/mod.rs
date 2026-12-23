@@ -30,9 +30,7 @@ pub use gpupv::{
     GPUPV_RENDER_DEFAULT_DEVICE_ID, GPUPV_RENDER_DEFAULT_HOSTCAPS, GPUPV_RENDER_DEFAULT_LUID,
     GPUPV_RENDER_DEFAULT_VENDOR_ID, GPUPV_RENDER_DEFAULT_VERSION, GpupvRenderConfig, GpupvRenderPci,
 };
-#[cfg(unix)]
-pub use hda::SoundLink;
-pub use hda::{HdaConfig, HdaPci, SoundEnd};
+pub use hda::{HdaConfig, HdaPci, SoundEnd, SoundLink};
 pub use kosm_bus::KosmBusPci;
 #[cfg(unix)]
 pub use kosm_bus::KosmBusPciConfig;

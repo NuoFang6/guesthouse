@@ -330,8 +330,9 @@ impl MachineConfig {
         if self.sound_microphone && self.sound_sock.is_none() {
             return Err("--sound-microphone 1 requires --sound-sock <path>".to_string());
         }
-        if self.sound_sock.is_some() && !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-            return Err("--sound-sock is for x86_64 Linux hosts only".to_string());
+        if self.sound_sock.is_some() && !cfg!(all(target_arch = "x86_64", any(target_os = "linux", windows)))
+        {
+            return Err("--sound-sock is for x86_64 Linux and Windows hosts only".to_string());
         }
         self.virtio_serial.validate()?;
         match (&self.link_net_helper_sock, self.link_net_mac) {

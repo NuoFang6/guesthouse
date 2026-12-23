@@ -2,12 +2,22 @@
 //! The sound card's way out: packets to `guesthouse-kosm-helper sound-helper`, which has the host's sound.
 //! The VMM connects before its jail and never waits for the other end.
 
+#[cfg(windows)]
+#[path = "link_windows.rs"]
+mod windows;
+
 use super::SoundEnd;
 use super::codec::Format;
+#[cfg(windows)]
+use kosm_bus_host::packet_pipe::PacketPipe;
 use std::collections::VecDeque;
+#[cfg(unix)]
 use std::io;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -31,11 +41,23 @@ struct Microphone {
     is_flowing: bool,
 }
 
+#[cfg(unix)]
+type Socket = OwnedFd;
+#[cfg(windows)]
+type Socket = PacketPipe;
+
 pub struct SoundLink {
-    socket: OwnedFd,
+    socket: Socket,
     microphone: Mutex<Microphone>,
 }
 
+impl SoundLink {
+    fn over(socket: Socket) -> Self {
+        Self { socket, microphone: Mutex::default() }
+    }
+}
+
+#[cfg(unix)]
 impl SoundLink {
     pub fn connect(path: &Path) -> io::Result<Self> {
         // SAFETY: an address of zeroes is a valid one of no family, and it is filled in below.
@@ -62,10 +84,6 @@ impl SoundLink {
             }
             Ok(Self::over(socket))
         }
-    }
-
-    fn over(socket: OwnedFd) -> Self {
-        Self { socket, microphone: Mutex::default() }
     }
 
     /// What the helper has no room for is lost, as the guest's clock goes on.
@@ -154,7 +172,11 @@ mod tests {
     const MONO: Format = Format { channels: 1 };
     const STEREO: Format = Format { channels: 2 };
 
+    #[cfg(windows)]
+    use super::windows::pair;
+
     /// A link, and the helper's end of it.
+    #[cfg(unix)]
     fn pair() -> (SoundLink, SoundLink) {
         let mut ends = [0; 2];
         let kind = if cfg!(target_os = "macos") { libc::SOCK_DGRAM } else { libc::SOCK_SEQPACKET };
