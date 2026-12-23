@@ -462,6 +462,6 @@ fn ctrl_c_ctrl_break_and_closing_the_console_end_the_machine_cleanly() {
         assert_eq!(code, 0, "{what}: {code:#x}\n{said}");
         // Only the machine's orderly end takes it away.
         assert_eq!(place.pid(), None, "{what}");
-        assert!(said.contains("sandbox=none"), "{what}: it was not in the console\n{said}");
+        assert!(said.contains("sandbox=partial container=no"), "{what}: it was not in the console\n{said}");
     }
 }
