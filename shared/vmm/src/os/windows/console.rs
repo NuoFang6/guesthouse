@@ -31,14 +31,15 @@ unsafe extern "system" fn handle(event: u32) -> BOOL {
                 thread::park();
             }
         }
-        // Somebody signs out. To a program of theirs Windows doesn't say it, and another's goes on.
+        // Somebody signs out, which Windows says to services only, and those go on.
         _ => 0,
     }
 }
 
-/// Call `ask` whenever the user presses Ctrl-C or Ctrl-Break, closes the console or shuts Windows down. It
-/// has to see to it that the process ends, and must not wait for that. From here on nothing but the end of
-/// the process undoes this, so a second Ctrl-C can't cut off what the first one began.
+/// Call `ask` whenever the user presses Ctrl-C or Ctrl-Break or closes the console, or Windows shuts down. The
+/// last it says to services only: a user's program without a window is ended without a word then.
+/// `ask` has to see to it that the process ends, and must not wait for that. From here on nothing but the end
+/// of the process undoes this, so a second Ctrl-C can't cut off what the first one began.
 ///
 /// For one caller in a process.
 pub fn on_console_end(ask: impl Fn() + Send + Sync + 'static) -> io::Result<()> {

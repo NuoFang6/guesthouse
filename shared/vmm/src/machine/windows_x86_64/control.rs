@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
+//! How other programs of the user reach a running machine: the control pipe, the serial console's pipe and
+//! the PID file.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde_json::Value;
+
+use super::{Q35Board, WhpResetCause, WhpVcpuManager};
+use crate::arch::x86_64::serial::{Com1SerialPipe, SERIAL_PIPE_ENDS};
+use crate::arch::x86_64::{Ich9PmDevice, X86PFlash};
+use crate::control::held::InputOrder;
+use crate::control::{BoundControlServer, ControlServer};
+use crate::devices::AcpiGed;
+use crate::machine::disks::pause::flush_disks;
+use crate::machine::input::MachineInputRouter;
+use crate::machine::{DiskController, MachineConfig};
+use crate::os::{PipeEnd, keep_private, make_private, open_nofollow, serve_pipe};
+use crate::pci::{AhciPci, NvmePci, XhciPci};
+use crate::psci::ExitReason;
+use crate::storage::patience::PAUSE_PATIENCE;
+use crate::traits::{AccelStats, BlockStats, VmControlTarget, VmStatus, VmmInputEvent};
+use crate::virtio::VirtioBlkDevice;
+
+/// Says which process this is, for as long as it lives.
+struct PidFile(PathBuf);
+
+impl PidFile {
+    fn write(path: PathBuf) -> Result<Self, String> {
+        let failed = |e| format!("write --pid-file {}: {e}", path.display());
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(failed)?;
+        }
+        let mut options = OpenOptions::new();
+        make_private(options.create(true).write(true).truncate(false));
+        let mut file = open_nofollow(&mut options, &path).map_err(failed)?;
+        if !file.metadata().map_err(failed)?.is_file() {
+            return Err(format!("--pid-file {} must be a regular file", path.display()));
+        }
+        keep_private(&file).map_err(failed)?;
+        file.set_len(0).map_err(failed)?;
+        writeln!(file, "{}", std::process::id()).map_err(failed)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for PidFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// The names that the machine is known by, taken before it is made. A second one that is given the same
+/// names fails here, and leaves the first one's PID file alone.
+pub(super) struct Names {
+    control: Option<BoundControlServer>,
+    serial: Option<Vec<PipeEnd>>,
+    pid_file: Option<PidFile>,
+}
+
+impl Names {
+    pub(super) fn take(cfg: &MachineConfig) -> Result<Self, String> {
+        // A folder can't hold a pipe, so there is none unless it is given a name.
+        let control = cfg.vmm_sock.as_deref().map(|name| ControlServer::bind(name.as_os_str()));
+        let control = control.transpose().map_err(|e| format!("--vmm-sock: {e}"))?;
+        let serial = cfg.serial_sock.as_deref().map(|name| serve_pipe(name.as_os_str(), SERIAL_PIPE_ENDS));
+        let serial = serial.transpose().map_err(|e| format!("--serial-sock: {e}"))?;
+        let pid_file = cfg.resolved_pid_file().map(PidFile::write).transpose()?;
+        Ok(Self { control, serial, pid_file })
+    }
+
+    /// Let clients in.
+    pub(super) fn serve(self, target: WindowsControlTarget) -> Result<Doors, String> {
+        let com1 = Arc::clone(&target.com1);
+        let serial = self.serial.map(|ends| com1.attach_pipe(ends));
+        let serial = serial.transpose().map_err(|e| format!("serve --serial-sock: {e}"))?;
+        let control = self.control.map(|control| control.start(Arc::new(target)));
+        let control = control.transpose().map_err(|e| format!("serve --vmm-sock: {e}"))?;
+        Ok(Doors { _control: control, _serial: serial, _pid_file: self.pid_file })
+    }
+}
+
+/// Dropping it closes the pipes and takes the PID file away.
+#[derive(Default)]
+pub(super) struct Doors {
+    _control: Option<ControlServer>,
+    _serial: Option<Com1SerialPipe>,
+    _pid_file: Option<PidFile>,
+}
+
+/// What the control pipe's requests work on.
+pub(super) struct WindowsControlTarget {
+    vcpus: Arc<WhpVcpuManager>,
+    acpi_ged: Arc<AcpiGed>,
+    ich9_pm: Arc<Ich9PmDevice>,
+    nvram: Option<Arc<X86PFlash>>,
+    /// The controller the machine's own disk is on. That disk is the first of its kind in the lists below.
+    primary_disk: Option<DiskController>,
+    nvme_primary: Option<Arc<NvmePci>>,
+    nvme_extras: Vec<Arc<NvmePci>>,
+    blk_devices: Vec<Arc<VirtioBlkDevice>>,
+    sata_disks: Vec<Arc<AhciPci>>,
+    ahci: Option<Arc<AhciPci>>,
+    xhci: Option<Arc<XhciPci>>,
+    com1: Arc<crate::arch::x86_64::Com1Serial>,
+    input: MachineInputRouter,
+}
+
+impl WindowsControlTarget {
+    pub(super) fn new(
+        cfg: &MachineConfig,
+        vcpus: &Arc<WhpVcpuManager>,
+        board: &Q35Board,
+        nvram: Option<Arc<X86PFlash>>,
+    ) -> Self {
+        Self {
+            vcpus: Arc::clone(vcpus),
+            acpi_ged: Arc::clone(&board.acpi_ged),
+            ich9_pm: Arc::clone(&board.ich9_pm),
+            nvram,
+            primary_disk: cfg.disks.first().map(|disk| disk.effective_controller(cfg.disk_controller)),
+            nvme_primary: board.nvme_primary.clone(),
+            nvme_extras: board.nvme_extras.clone(),
+            blk_devices: board.blk_devices.clone(),
+            sata_disks: board.sata_disks.clone(),
+            ahci: board.ahci.clone(),
+            xhci: board.xhci.clone(),
+            com1: Arc::clone(&board.com1),
+            input: MachineInputRouter::with_com1(None, board.xhci.clone(), Arc::clone(&board.com1)),
+        }
+    }
+
+    fn usb_disc(&self) -> Option<&XhciPci> {
+        self.xhci.as_deref().filter(|xhci| xhci.has_cdrom())
+    }
+
+    fn sata_disc(&self) -> Result<&AhciPci, String> {
+        self.ahci.as_deref().ok_or_else(|| "disc drive is not attached".to_string())
+    }
+}
+
+impl VmControlTarget for WindowsControlTarget {
+    fn status(&self) -> VmStatus {
+        self.vcpus.status()
+    }
+
+    fn refuses(&self, req: &Value) -> Option<&'static str> {
+        match req["op"].as_str()? {
+            "accel_stats" => Some("accel_stats is not there on Windows yet"),
+            "audio_mixer" => Some("audio_mixer is not there on Windows yet, a guest has no sound"),
+            "usb_attach" | "usb_detach" => {
+                Some("the PC's USB devices can't be given to a guest on Windows yet")
+            }
+            "disc_change" if req["use_fd"] == true => {
+                Some("use_fd is not there on Windows, name the disc's path")
+            }
+            _ => None,
+        }
+    }
+
+    fn stop(&self) -> Result<(), String> {
+        self.vcpus.stop().map_err(|e| e.to_string())?;
+        let nvme = self.nvme_primary.iter().chain(&self.nvme_extras);
+        let mut errors = flush_disks(PAUSE_PATIENCE, nvme, &self.blk_devices, &self.sata_disks);
+        if let Some(Err(err)) = self.nvram.as_ref().map(|nvram| nvram.flush()) {
+            errors.push(format!("flush OVMF NVRAM failed: {err}"));
+        }
+        if errors.is_empty() { Ok(()) } else { Err(format!("VM remains paused: {}", errors.join(", "))) }
+    }
+
+    fn cont(&self) -> Result<(), String> {
+        self.vcpus.cont().map_err(|e| e.to_string())
+    }
+
+    fn powerdown(&self) -> Result<(), String> {
+        // Linux guests listen to the first, and Windows ones to the second.
+        self.acpi_ged.trigger_powerdown();
+        self.ich9_pm.power_button();
+        Ok(())
+    }
+
+    fn reset(&self) -> Result<(), String> {
+        if self.vcpus.status().exit_reason.is_some() {
+            return Err("the VM is shutting down".to_string());
+        }
+        self.vcpus.request_reset(WhpResetCause::Host);
+        Ok(())
+    }
+
+    fn quit(&self) {
+        self.vcpus.request_shutdown(ExitReason::Quit);
+    }
+
+    fn send_key(&self, qcode: &str) -> Result<(), String> {
+        self.input.send_key(qcode)
+    }
+
+    fn send_input(&self, events: &[VmmInputEvent]) -> Result<(), String> {
+        self.input.send_input(events)
+    }
+
+    fn input_order(&self) -> Option<Arc<InputOrder>> {
+        Some(Arc::clone(&self.input.order))
+    }
+
+    fn has_relative_mouse(&self) -> bool {
+        self.input.has_relative_mouse()
+    }
+
+    fn select_pointer(&self, relative: bool) -> Result<(), String> {
+        self.input.select_pointer(relative)
+    }
+
+    fn block_stats(&self) -> BlockStats {
+        let moved = self.primary_disk.and_then(|controller| match controller {
+            DiskController::Nvme => self.nvme_primary.as_ref().map(|disk| (disk.rd_bytes(), disk.wr_bytes())),
+            DiskController::Virtio => self.blk_devices.first().map(|disk| (disk.rd_bytes(), disk.wr_bytes())),
+            DiskController::Sata => self.sata_disks.first()?.disk_bytes(),
+        });
+        let (hd_rd_bytes, hd_wr_bytes) = moved.unwrap_or_default();
+        let cd_rd_bytes = match (self.usb_disc(), &self.ahci) {
+            (Some(xhci), _) => xhci.cd_rd_bytes(),
+            (None, Some(ahci)) => ahci.cd_rd_bytes(),
+            (None, None) => 0,
+        };
+        BlockStats { hd_wr_bytes, hd_rd_bytes, cd_rd_bytes }
+    }
+
+    /// Never asked for, see [`Self::refuses`].
+    fn audio_mixer(&self, _desired: Option<(u8, bool)>) -> Result<(u8, bool), String> {
+        Err("the guest has no sound".to_string())
+    }
+
+    /// Never asked for, see [`Self::refuses`].
+    fn accel_stats(&self) -> AccelStats {
+        AccelStats::default()
+    }
+
+    fn tso_enabled(&self) -> bool {
+        true
+    }
+
+    fn sandbox_status(&self) -> (&'static str, Vec<String>) {
+        ("none", vec!["there is none on Windows yet".to_string()])
+    }
+
+    fn change_disc(&self, path: Option<&str>, force: bool) -> Result<(), String> {
+        let path = path.map(Path::new);
+        match self.usb_disc() {
+            Some(xhci) => xhci.change_disc(path, force).map_err(|e| e.to_string()),
+            None => self.sata_disc()?.change_disc(0, path, force),
+        }
+    }
+
+    fn eject_disc(&self) -> Result<(), String> {
+        match self.usb_disc() {
+            Some(xhci) => xhci.eject_disc(false).map_err(|e| e.to_string()),
+            None => self.sata_disc()?.eject_disc(0, false),
+        }
+    }
+}
