@@ -11,6 +11,8 @@ use std::sync::Arc;
 use super::host_drive::{open_handed_drive, take_handed};
 #[cfg(target_os = "linux")]
 use super::reflink::open_kept_throwaway;
+#[cfg(windows)]
+use super::vhdx;
 use super::{BlockBackend, create_unlinked_delta, open_raw_backend, open_throwaway_backend};
 use crate::machine::{DiskCowMode, DiskSpec, MachineConfig};
 
@@ -30,6 +32,10 @@ pub fn open_machine_disk(
     let failed = |e| format!("open --disk {}: {e}", path.display());
     let (flush, nocache) = (disk.flush.unwrap_or(cfg.disk_flush), cfg.disk_nocache);
     let cow = disk.cow.unwrap_or(cfg.disk_cow);
+    #[cfg(windows)]
+    if vhdx::has_extension(path) {
+        return vhdx::open(path, disk.read_only, cow, || scratch_beside(path), serial, flush).map_err(failed);
+    }
     if disk.read_only || cow == DiskCowMode::Off {
         return open_raw_backend(path, serial, flush, nocache, disk.read_only)
             .map(|(backend, _)| backend)

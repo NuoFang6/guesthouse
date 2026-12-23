@@ -77,6 +77,11 @@ smoltcp = { version = "0.14", default-features = false, features = [
 [dev-dependencies]
 tempfile = "3"
 
+# Has Windows itself make and read disks for the tests.
+[target.'cfg(windows)'.dev-dependencies.windows-sys]
+version = "0.61"
+features = ["Win32_Storage_Vhd"]
+
 [lints]
 workspace = true
 
