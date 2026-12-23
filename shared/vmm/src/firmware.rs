@@ -514,6 +514,8 @@ pub struct PFlashNvram {
 struct PFlashNvramInner {
     storage: SparseFlashStorage,
     file: Option<File>,
+    /// Clearing CFI status does not put missing bytes back into the file.
+    retry: Option<std::ops::Range<usize>>,
     wcycle: u8,
     cmd: u8,
     status: u8,
@@ -581,6 +583,7 @@ impl PFlashNvram {
             inner: Mutex::new(PFlashNvramInner {
                 storage,
                 file,
+                retry: None,
                 wcycle: 0,
                 cmd: 0x00,
                 status: STATUS_READY,
@@ -598,9 +601,17 @@ impl PFlashNvram {
 
     /// Flush backing `vars.fd` to stable storage.
     pub fn sync(&self) -> io::Result<()> {
-        let inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
         if let Some(ref f) = inner.file {
-            f.sync_data()?;
+            if let Some(range) = &inner.retry {
+                inner.storage.persist_range(f, range.start, range.end)?;
+            }
+            if let Err(err) = f.sync_data() {
+                // A writeback error need not recur and does not identify the lost bytes.
+                inner.retry = Some(0..inner.storage.len());
+                return Err(err);
+            }
+            inner.retry = None;
         }
         Ok(())
     }
@@ -620,6 +631,9 @@ impl PFlashNvramInner {
         if let Some(ref f) = self.file {
             let end = offset.saturating_add(len).min(self.storage.len());
             if offset < end && self.storage.persist_range(f, offset, end).is_err() {
+                let retry = self.retry.get_or_insert(offset..end);
+                retry.start = retry.start.min(offset);
+                retry.end = retry.end.max(end);
                 self.status |= STATUS_PROG_ERR;
             }
         }
