@@ -204,7 +204,8 @@ void kosm_region_drop(RUXNWDDM_KOSM_REGION *region)
 	kosm_ctx_drop(ctx);
 }
 
-static NTSTATUS region_let_go_locked(RUXNWDDM_KOSM_CTX *ctx, RUXNWDDM_KOSM_REGION *region)
+static NTSTATUS region_let_go_locked(RUXNWDDM_KOSM_CTX *ctx, RUXNWDDM_KOSM_REGION *region,
+				     BOOLEAN close_sent)
 {
 	struct kosm_k_region_free rec;
 	KIRQL irql;
@@ -216,7 +217,8 @@ static NTSTATUS region_let_go_locked(RUXNWDDM_KOSM_CTX *ctx, RUXNWDDM_KOSM_REGIO
 	rec.serial = region->serial;
 	rec.free_seq = (ULONG)(ctx->frees + 1ULL);
 
-	st = kosm_kring_put(ctx->kosm, &rec, sizeof(rec));
+	// After CTX_CLOSE no FREE is sent: "closed" releases the region.
+	st = close_sent ? STATUS_DEVICE_REMOVED : kosm_kring_put(ctx->kosm, &rec, sizeof(rec));
 	if (!NT_SUCCESS(st) && !ctx->closed && !kosm_helper_gone(ctx->kosm))
 		return st;	// Still in ctx->regions, so the caller can retry.
 	ctx->regions[region->id] = NULL;
@@ -279,6 +281,7 @@ static NTSTATUS ctx_open(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 	KeInitializeSpinLock(&ctx->wait_lock);
 	InitializeListHead(&ctx->waiter_list);
 	InitializeListHead(&ctx->binds);
+	InitializeListHead(&ctx->close_link);
 	InitializeListHead(&ctx->reap_link);
 	ctx->refs = 1;
 	ctx->queues = queues;
@@ -680,7 +683,7 @@ static NTSTATUS region_free_escape(RUXNWDDM_KOSM_CTX *ctx,
 		ruxnwddm_unlock(&ctx->lock);
 		return STATUS_NOT_FOUND;
 	}
-	st = region_let_go_locked(ctx, region);
+	st = region_let_go_locked(ctx, region, FALSE);
 	ruxnwddm_unlock(&ctx->lock);
 	return st;
 }
@@ -708,7 +711,7 @@ BOOLEAN kosm_quiesce_surface_regions(RUXNWDDM_KOSM *kosm)
 			RUXNWDDM_KOSM_REGION *region = ctx->regions[slot];
 
 			if (region && region->kind == KOSM_REGION_SURFACE &&
-			    !NT_SUCCESS(region_let_go_locked(ctx, region))) {
+			    !NT_SUCCESS(region_let_go_locked(ctx, region, FALSE))) {
 				ruxnwddm_unlock(&ctx->lock);
 				kosm_ctx_drop(ctx);
 				return FALSE;
@@ -724,6 +727,7 @@ static void close_ctx(RUXNWDDM_KOSM_CTX *ctx)
 {
 	RUXNWDDM_KOSM *kosm = ctx->kosm;
 	struct kosm_k_ctx_close rec;
+	BOOLEAN close_sent;
 	ULONG i;
 	KIRQL irql;
 
@@ -734,9 +738,16 @@ static void close_ctx(RUXNWDDM_KOSM_CTX *ctx)
 	ruxnwddm_lock(&ctx->lock);
 	ctx->closed = TRUE;
 	kosm_ctx_wake(ctx, TRUE);
+	*(volatile ULONG *)&ctx->hdr->state = KOSM_STATE_CLOSED;
+	*(volatile ULONG *)&kosm->kb->ctx_wait[ctx->index] = KOSM_WAIT_CLOSE;
+
+	RtlZeroMemory(&rec, sizeof(rec));
+	rec.hdr = KOSM_HDR(KOSM_OP_K_CTX_CLOSE, KOSM_WORDS(rec), ctx->index);
+	rec.open_serial = ctx->open_serial;
+	close_sent = NT_SUCCESS(kosm_kring_put(kosm, &rec, sizeof(rec)));
 	for (i = 1; i < KOSM_REGIONS; i++) {
 		if (ctx->regions[i])
-			region_let_go_locked(ctx, ctx->regions[i]);
+			region_let_go_locked(ctx, ctx->regions[i], close_sent);
 	}
 	ruxnwddm_unlock(&ctx->lock);
 
@@ -744,18 +755,11 @@ static void close_ctx(RUXNWDDM_KOSM_CTX *ctx)
 	unmap_user(&ctx->dev_mdl, &ctx->dev_va, ctx->process);
 	ctx_unmap_block(ctx);
 
-	*(volatile ULONG *)&ctx->hdr->state = KOSM_STATE_CLOSED;
-	*(volatile ULONG *)&kosm->kb->ctx_wait[ctx->index] = KOSM_WAIT_CLOSE;
-
-	RtlZeroMemory(&rec, sizeof(rec));
-	rec.hdr = KOSM_HDR(KOSM_OP_K_CTX_CLOSE, KOSM_WORDS(rec), ctx->index);
-	rec.open_serial = ctx->open_serial;
-	if (NT_SUCCESS(kosm_kring_put(kosm, &rec, sizeof(rec))) || kosm_helper_gone(kosm)) {
-		kosm_ctx_hold(ctx);
+	kosm_ctx_hold(ctx);
+	if (close_sent || kosm_helper_gone(kosm))
 		kosm_reap_add_ctx(kosm, ctx);
-	} else {
-		kosm_ctx_hold(ctx);
-	}
+	else
+		kosm_reap_add_pending_close(kosm, ctx);
 	kosm_ctx_drop(ctx);
 }
 

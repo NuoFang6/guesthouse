@@ -9,8 +9,7 @@
 
 #define PRIV_SLAB_BYTES		(16u << 20)
 #define MOST_PRIV_SLABS		128u
-#define MOST_PRIV_FREE		512u
-#define MOST_PRIV_RETIRE	1024u
+_Static_assert(PRIV_SLAB_BYTES + 65536ull <= UINT32_MAX, "private slab offsets must fit in 32 bits");
 
 struct priv_block {
 	uint64_t offset;
@@ -23,20 +22,25 @@ struct priv_slab {
 	uint64_t size;
 	uint64_t base_gpu;
 	uint64_t base_shift;
-	struct priv_block free[MOST_PRIV_FREE];
-	unsigned free_count;
+	struct priv_block *free;
+	unsigned free_count, free_cap, outstanding;
 };
 
 struct priv_retire {
-	uint32_t heap_id;
+	struct priv_slab *slab;
 	uint32_t offset;
 	uint32_t length;
+	uint32_t buf_id;
+	bool pending_work;
 	uint64_t after_commit;
 };
 
+// Creation and final release both hold winemetal's object lock.
 static struct priv_slab priv_slabs[MOST_PRIV_SLABS];
-static struct priv_retire priv_retires[MOST_PRIV_RETIRE];
-static unsigned priv_retire_count;
+static struct priv_retire *priv_retires;
+static unsigned priv_retire_count, priv_retire_cap, priv_outstanding;
+static uint64_t priv_earliest = UINT64_MAX;
+static bool priv_pending_work;
 
 static ULONG64 align_up(ULONG64 v, ULONG64 a)
 {
@@ -232,9 +236,12 @@ obj_handle_t wm_kosm_new_buffer(struct WMTBufferInfo *info, bool visibility_next
 		uint64_t gpu = 0, hoff = 0, alen = 0;
 		uint64_t need = info->length ? info->length : 256;
 
-		if (gpu64k && alloc_private_aligned(need, 65536, &hid, &hoff, &alen)) {
-			if (!create_host_buffer(hid, hoff, need, 0, &bid, &gpu))
+		if (alloc_private_aligned(need, gpu64k ? 65536 : 256, &hid, &hoff, &alen)) {
+			if (!try_create_host_buffer(hid, hoff, need, 0, &bid, &gpu)) {
+				wm_kosm_priv_free_deferred(hid, (uint32_t)hoff, (uint32_t)alen,
+							   bid, wm_kosm_destroy_commit_no());
 				return 0;
+			}
 		} else if (gpu64k) {
 			uint64_t total = 0, shift = 0, hgpu = 0;
 
@@ -244,8 +251,6 @@ obj_handle_t wm_kosm_new_buffer(struct WMTBufferInfo *info, bool visibility_next
 				wm_kosm_defer_id_destroy(hid, wm_kosm_last_commit());
 				return 0;
 			}
-			// Buffer owns hid; track as dedicated heap via slab_offset=0, region_id=hid?
-			// Simpler: create buffer standalone if 64K isn't needed or store helper_lib_id = hid.
 		} else {
 			if (!create_host_buffer(0, 0, need, 0, &bid, &gpu))
 				return 0;
@@ -253,9 +258,14 @@ obj_handle_t wm_kosm_new_buffer(struct WMTBufferInfo *info, bool visibility_next
 		}
 		h = new_object(K_BUFFER);
 		if (!h) {
-			wm_kosm_defer_id_destroy(bid, wm_kosm_last_commit());
-			if (hid && !alen)
-				wm_kosm_defer_id_destroy(hid, wm_kosm_last_commit());
+			if (alen) {
+				wm_kosm_priv_free_deferred(hid, (uint32_t)hoff, (uint32_t)alen,
+							   bid, wm_kosm_destroy_commit_no());
+			} else {
+				wm_kosm_defer_id_destroy(bid, wm_kosm_last_commit());
+				if (hid)
+					wm_kosm_defer_id_destroy(hid, wm_kosm_last_commit());
+			}
 			return 0;
 		}
 		k = &objects[h].u.kosm;
@@ -270,7 +280,8 @@ obj_handle_t wm_kosm_new_buffer(struct WMTBufferInfo *info, bool visibility_next
 			k->region_id = hid;
 			k->slab_offset = (uint32_t)hoff;
 			k->slab_alloc_size = (uint32_t)alen;
-		} else if (hid && !alen) {
+		} else if (hid) {
+			// WK_BUFFER destruction also retires this dedicated heap.
 			k->helper_lib_id = hid;
 		}
 		WMT_MEMPTR_SET(info->memory, NULL);

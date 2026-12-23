@@ -108,6 +108,7 @@ uint64_t wm_kosm_completed(void);
 uint64_t wm_kosm_last_commit(void);
 uint64_t wm_kosm_next_commit_no(void);
 uint64_t wm_kosm_destroy_commit_no(void);
+bool wm_kosm_has_uncommitted_work(void);
 void wm_kosm_uncommitted_inc(void);
 void wm_kosm_uncommitted_dec(void);
 uint32_t wm_kosm_vs_table(void);
@@ -169,6 +170,7 @@ void wm_kosm_inline_retire(struct wm_kosm_slab *slab, uint32_t offset, uint32_t 
 			   uint64_t after_commit);
 
 bool wm_kosm_stage_blob(const void *bytes, uint32_t size, uint32_t *region_out, uint32_t *offset_out);
+void wm_kosm_destroy_id_now(uint32_t id);
 void wm_kosm_defer_id_destroy(uint32_t id, uint64_t after_commit);
 void wm_kosm_reap(void);
 
@@ -176,7 +178,8 @@ void wm_kosm_reap(void);
 obj_handle_t wm_kosm_destroy_object(obj_handle_t h);
 uint32_t wm_kosm_bpp(uint32_t fmt);
 uint32_t wm_kosm_bc_bytes(uint32_t fmt);
-void wm_kosm_priv_free_deferred(uint32_t heap_id, uint32_t offset, uint32_t len, uint64_t after_commit);
+void wm_kosm_priv_free_deferred(uint32_t heap_id, uint32_t offset, uint32_t len,
+				uint32_t buf_id, uint64_t after_commit);
 bool wm_kosm_placed_return(const struct wm_kosm_obj *k, uint64_t after);
 void wm_kosm_placed_flush(uint32_t heap_id);
 uint32_t wm_kosm_placed_reclaim(void);

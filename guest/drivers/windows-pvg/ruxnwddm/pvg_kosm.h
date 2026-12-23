@@ -125,6 +125,7 @@ struct _RUXNWDDM_KOSM_CTX {
 	volatile LONG refs;
 	ULONG waiters[KOSM_WAIT_KINDS];
 	LIST_ENTRY binds;
+	LIST_ENTRY close_link;
 	ULONG bind_queue_count;
 	ULONG bind_event_count;
 	ULONG reaping;
@@ -205,6 +206,7 @@ struct _RUXNWDDM_KOSM {
 
 	LIST_ENTRY reap_regions;
 	LIST_ENTRY reap_ctxs;
+	LIST_ENTRY pending_closes;
 	PIO_WORKITEM reap_item;
 	volatile LONG reap_busy;
 	KEVENT reap_idle;
@@ -259,6 +261,7 @@ void kosm_pool_free(RUXNWDDM_KOSM *kosm, INT slab_idx, ULONG first_page,
 		    ULONG pages, RUXNWDDM_PAGES *direct);
 void kosm_reap_add_region(RUXNWDDM_KOSM *kosm, RUXNWDDM_KOSM_REGION *region);
 void kosm_reap_add_ctx(RUXNWDDM_KOSM *kosm, RUXNWDDM_KOSM_CTX *ctx);
+void kosm_reap_add_pending_close(RUXNWDDM_KOSM *kosm, RUXNWDDM_KOSM_CTX *ctx);
 void kosm_count_add(RUXNWDDM_KOSM *kosm, ULONG64 *counter, LONG64 delta);
 
 // pvg_kosm_surface.c
