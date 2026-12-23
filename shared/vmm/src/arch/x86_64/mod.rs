@@ -33,7 +33,7 @@ pub use igvm_params::{clear_igvm_parameter_areas, igvm_parameter_areas};
 pub use layout::*;
 pub use msrs::default_boot_msrs;
 pub use pflash::{X86PFlash, X86PFlashBacking};
-pub use pit::{I8254Pit, PitSpeakerPort};
+pub use pit::{I8254Pit, PitInterrupt, PitSpeakerPort, PitTick};
 pub use pm::{FwCfgPio, Ich9PmDevice, PciLegacyConfigPio, ResetControlPort, x86_acpi_ged};
 pub use q35::{Ich9LpcBridge, Q35HostBridge};
 pub use serial::Com1Serial;

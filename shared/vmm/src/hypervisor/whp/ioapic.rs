@@ -4,11 +4,12 @@
 //! KVM has one in the kernel. Windows has the local APICs only, and says when a guest is done with
 //! a level-triggered interrupt. This is an 82093AA with 24 pins, as KVM's is.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::System::Hypervisor::*;
 
+use crate::arch::x86_64::GSI_PIT;
 use crate::error::VmmError;
 use crate::traits::MmioDevice;
 
@@ -56,10 +57,12 @@ const fn is_level(entry: u64) -> bool {
 }
 
 type Deliver = Box<dyn Fn(&WHV_INTERRUPT_CONTROL) -> Result<(), VmmError> + Send + Sync>;
+type TimerMasked = Box<dyn Fn(bool) + Send + Sync>;
 
 pub(super) struct IoApic {
     state: Mutex<State>,
     deliver: Deliver,
+    timer_masked: OnceLock<TimerMasked>,
     complaints: AtomicU32,
 }
 
@@ -83,7 +86,18 @@ fn message(entry: u64) -> Result<WHV_INTERRUPT_CONTROL, VmmError> {
 
 impl IoApic {
     pub(super) fn new(deliver: Deliver) -> Self {
-        Self { state: Mutex::new(State::POWER_ON), deliver, complaints: AtomicU32::new(0) }
+        Self {
+            state: Mutex::new(State::POWER_ON),
+            deliver,
+            timer_masked: OnceLock::new(),
+            complaints: AtomicU32::new(0),
+        }
+    }
+
+    /// Have the timer told when its pin is masked and when it no longer is. It is masked now. `tell` is called
+    /// with the lock held, so it can't use a line.
+    pub(super) fn tell_timer(&self, tell: TimerMasked) {
+        let _ = self.timer_masked.set(tell);
     }
 
     /// Raise or lower what is wired to `pin`.
@@ -168,6 +182,7 @@ impl MmioDevice for IoApic {
                 let index = usize::from(select.wrapping_sub(REG_TABLE));
                 let Some(pin) = state.pins.get_mut(index / 2) else { return };
                 let half = value & 0xffff_ffff;
+                let was_masked = pin.entry & MASKED != 0;
                 if index % 2 == 1 {
                     pin.entry = half << 32 | pin.entry & 0xffff_ffff;
                 } else {
@@ -177,8 +192,15 @@ impl MmioDevice for IoApic {
                 if !is_level(pin.entry) {
                     pin.entry &= !IN_SERVICE;
                 }
+                let masked = pin.entry & MASKED != 0;
                 if let Err(err) = self.serve_level(pin) {
                     self.complain(index / 2, &err);
+                }
+                if index / 2 == GSI_PIT as usize
+                    && masked != was_masked
+                    && let Some(tell) = self.timer_masked.get()
+                {
+                    tell(masked);
                 }
             }
             _ => {}
@@ -186,7 +208,11 @@ impl MmioDevice for IoApic {
     }
 
     fn reset(&self) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).reset();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.reset();
+        if let Some(tell) = self.timer_masked.get() {
+            tell(true);
+        }
     }
 
     fn name(&self) -> &'static str {
@@ -315,6 +341,24 @@ mod tests {
         }
         assert_eq!(*sent.lock().unwrap(), [(4, 0, 0), (4, 0, 0)]);
         assert_eq!(read(&apic, 0x10), 0x8400, "nobody will say that it is done");
+    }
+
+    #[test]
+    fn the_timer_is_told_when_its_pin_is_masked() {
+        let (apic, _) = ioapic();
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let into = Arc::clone(&told);
+        apic.tell_timer(Box::new(move |masked| into.lock().unwrap().push(masked)));
+        write(&apic, 0x18, 0x30); // Another pin.
+        write(&apic, 0x15, 0x0100_0000);
+        assert!(told.lock().unwrap().is_empty());
+        write(&apic, 0x14, 0x30);
+        write(&apic, 0x14, 0x31);
+        assert_eq!(*told.lock().unwrap(), [false]);
+        write(&apic, 0x14, 0x1_0031);
+        write(&apic, 0x14, 0x31);
+        apic.reset();
+        assert_eq!(*told.lock().unwrap(), [false, true, false, true]);
     }
 
     #[test]

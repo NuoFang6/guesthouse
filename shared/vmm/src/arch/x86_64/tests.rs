@@ -6,6 +6,7 @@ mod chipset;
 mod clocks;
 mod direct_linux;
 mod pflash;
+mod pit;
 #[cfg(unix)]
 mod serial_socket;
 mod uart;

@@ -307,6 +307,7 @@ pub(crate) fn assemble_q35_platform(
         ramfb_sink,
         ovmf_vars,
         with_userspace_pit,
+        pit: None,
         io_apic: None,
     })?;
     Ok(AssembledQ35Platform {

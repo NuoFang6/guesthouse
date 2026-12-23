@@ -31,6 +31,11 @@ impl WhpIrqChip {
         Arc::clone(&self.io_apic) as Arc<dyn MmioDevice>
     }
 
+    /// See [`IoApic::tell_timer`].
+    pub(super) fn tell_timer(&self, tell: Box<dyn Fn(bool) + Send + Sync>) {
+        self.io_apic.tell_timer(tell);
+    }
+
     /// A processor said that it is done with a level-triggered interrupt.
     pub(super) fn end_of_interrupt(&self, vector: u32) {
         self.io_apic.end_of_interrupt(vector);
@@ -88,6 +93,13 @@ impl IrqChip for WhpIrqChip {
             _ if (irq as usize) < PINS => self.io_apic.set_line(irq as usize, level),
             _ => Err(VmmError::bad_argument(format!("the I/O APIC has no pin {irq}"))),
         }
+    }
+
+    /// The line is down afterwards, also when the guest has set its pin to something that can't be sent.
+    fn pulse_irq_line(&self, irq: u32) -> Result<(), VmmError> {
+        let sent = self.set_irq_line(irq, true);
+        self.set_irq_line(irq, false)?;
+        sent
     }
 
     fn send_msi_message(&self, msg: MsiMessage) -> Result<(), VmmError> {
