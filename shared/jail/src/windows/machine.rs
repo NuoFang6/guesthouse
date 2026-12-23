@@ -14,11 +14,10 @@
 //! It has no network, this PC's own services included. It's Windows' own filter that refuses each connection,
 //! as the program is in a container without a capability for it.
 
-use super::{Container, Jail, check, wide};
+use super::{Container, Jail, Runs, check, wide};
 use std::ffi::OsStr;
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{HANDLE, LocalFree};
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
@@ -27,7 +26,6 @@ use windows_sys::Win32::Security::{
     SECURITY_CAPABILITIES, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
     TOKEN_QUERY, WinBuiltinAdministratorsSid,
 };
-use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_GENERIC_WRITE};
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
@@ -48,42 +46,11 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-/// What a machine's program is let at, besides what every program in a container is.
-#[derive(Debug, Clone, Default)]
-pub(super) struct Machine {
-    grants: Vec<(PathBuf, u32)>,
-}
-
-impl Machine {
-    pub(super) fn let_in(&self, container: &Container) -> io::Result<()> {
-        self.grants.iter().try_for_each(|(path, access)| {
-            container
-                .may(path, *access)
-                .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
-        })
-    }
-}
-
 impl Jail {
     /// A jail for the program that runs one machine, which `name` is the container of. `memory_limit` is for
     /// the guest's memory and the program's own.
     pub fn for_machine(name: &str, memory_limit: usize) -> Self {
-        Jail { machine: Some(Machine::default()), ..Jail::new(name).memory_limit(memory_limit) }
-    }
-
-    /// Lets the machine read the file `path`.
-    pub fn reads(self, path: &Path) -> Self {
-        self.grant(path, FILE_GENERIC_READ)
-    }
-
-    /// Lets the machine read and change the file `path`, but not delete it.
-    pub fn changes(self, path: &Path) -> Self {
-        self.grant(path, FILE_GENERIC_READ | FILE_GENERIC_WRITE)
-    }
-
-    fn grant(mut self, path: &Path, access: u32) -> Self {
-        self.machine.get_or_insert_default().grants.push((path.to_owned(), access));
-        self
+        Jail { runs: Runs::Machine, ..Jail::new(name).memory_limit(memory_limit) }
     }
 
     /// The name by which the pipe that the program makes as `\\.\pipe\LOCAL\<name>` is opened from outside.
@@ -188,7 +155,7 @@ impl Drop for Capability {
     }
 }
 
-fn text(sid: PSID) -> io::Result<String> {
+pub(super) fn text(sid: PSID) -> io::Result<String> {
     let mut text = null_mut();
     // SAFETY: the SID is valid, and `text` is a place for the string.
     check(unsafe { ConvertSidToStringSidW(sid, &mut text) })?;

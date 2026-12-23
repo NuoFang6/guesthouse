@@ -36,6 +36,42 @@ const PIPE: &str = "control";
 /// Windows' hypervisor, for a program.
 const HYPERVISOR: &str = r"\\.\VidExo";
 const PATIENCE: Duration = Duration::from_secs(20);
+/// How many programs let machines at the same base disk at once, and how many machines each.
+const STARTERS: usize = 4;
+const EACH_STARTS: usize = 40;
+
+/// Machines that start together on one base disk are all let at it, whichever program starts them.
+fn one_base_for_many(folder: &Path) {
+    let base = folder.join("base");
+    fs::write(&base, "base").unwrap();
+    let mut starters: Vec<_> = (0..STARTERS)
+        .map(|starter| {
+            let mut program = Command::new(std::env::current_exe().unwrap());
+            program.args([INSIDE, "lets in"]).arg(&base).arg(starter.to_string());
+            program.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap()
+        })
+        .collect();
+    // Each says that it is there, and waits for its input to end.
+    for starter in &mut starters {
+        starter.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+    }
+    starters.iter_mut().for_each(|starter| drop(starter.stdin.take()));
+    for mut starter in starters {
+        assert!(starter.wait().unwrap().success());
+    }
+    let list = Command::new("icacls").arg(&base).output().unwrap().stdout;
+    let let_in = String::from_utf8_lossy(&list).matches("S-1-15-2-").count();
+    assert_eq!(let_in, STARTERS * EACH_STARTS, "some lost their line to another's");
+}
+
+fn lets_in(base: &Path, starter: &str) {
+    io::stdout().write_all(b".").unwrap();
+    io::stdout().flush().unwrap();
+    io::stdin().read_to_end(&mut Vec::new()).unwrap();
+    for machine in 0..EACH_STARTS {
+        Jail::for_machine(&format!("{ANOTHER}.{starter}.{machine}"), MEMORY).reads(base).let_in().unwrap();
+    }
+}
 
 pub fn main() {
     let folder = std::env::temp_dir().join(format!("gh-machine-{}", process::id()));
@@ -64,6 +100,8 @@ pub fn main() {
         Command::new("icacls").arg(&another).output().unwrap().stdout
     });
     assert!(lists[0] == lists[1] && String::from_utf8_lossy(&lists[0]).contains("S-1-15-2-"));
+
+    one_base_for_many(&folder);
 
     let jail =
         Jail::for_machine(MACHINE, MEMORY).reads(&folder.join("firmware")).changes(&folder.join("disk"));
@@ -170,8 +208,11 @@ fn attempts(folder: &Path, port: u16, parent: u32) -> Vec<(&'static str, io::Res
 }
 
 pub fn inside(arguments: &[String]) {
-    if arguments[0] != "machine" {
-        return;
+    match arguments[0].as_str() {
+        "machine" => {}
+        "lets in" => return lets_in(Path::new(&arguments[1]), &arguments[2]),
+        // What another starts, to see whether it can.
+        _ => return,
     }
     let folder = Path::new(&arguments[1]);
     // With no sockets at all, the standard library panics, and says so.

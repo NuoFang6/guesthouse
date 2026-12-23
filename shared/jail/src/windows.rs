@@ -23,24 +23,20 @@ use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::slice;
 use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
-};
-use windows_sys::Win32::Security::Authorization::{
-    EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT,
-    SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+    ERROR_ALREADY_EXISTS, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows_sys::Win32::Security::{
-    ACL, DACL_SECURITY_INFORMATION, FreeSid, GetTokenInformation, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_CAPABILITIES, TOKEN_ACCESS_MASK, TOKEN_QUERY, TokenIsAppContainer,
+    FreeSid, GetLengthSid, GetTokenInformation, PSID, SECURITY_CAPABILITIES, TOKEN_ACCESS_MASK, TOKEN_QUERY,
+    TokenIsAppContainer,
 };
-use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ};
+use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
     JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -59,6 +55,7 @@ use windows_sys::Win32::System::Threading::{
     WaitForSingleObject,
 };
 
+mod access;
 pub mod from_inside;
 mod machine;
 mod unjailed;
@@ -113,7 +110,18 @@ const DEFAULT_MEMORY_LIMIT: usize = 64 << 20;
 pub struct Jail {
     profile: String,
     memory_limit: usize,
-    machine: Option<machine::Machine>,
+    runs: Runs,
+    /// The files that it is let at, each with what it may do there.
+    files: Vec<(PathBuf, u32)>,
+}
+
+/// What the program in the jail is there for, and so how it is started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Runs {
+    /// To read what a guest sends.
+    Reader,
+    /// To run a guest, see [`machine`].
+    Machine,
 }
 
 /// The standard handles a jailed program gets. Each is moved in and closed in the parent once the
@@ -136,7 +144,12 @@ impl Jail {
     /// `profile` names the AppContainer, which Windows keeps for the user between runs. It should
     /// be the same for every start of the same program, and different for different programs.
     pub fn new(profile: &str) -> Self {
-        Jail { profile: profile.to_owned(), memory_limit: DEFAULT_MEMORY_LIMIT, machine: None }
+        Jail {
+            profile: profile.to_owned(),
+            memory_limit: DEFAULT_MEMORY_LIMIT,
+            runs: Runs::Reader,
+            files: Vec::new(),
+        }
     }
 
     pub fn memory_limit(mut self, bytes: usize) -> Self {
@@ -144,22 +157,69 @@ impl Jail {
         self
     }
 
+    /// Lets the program read the file `path`, and do nothing else with it, whatever it was let do before. A
+    /// link isn't followed, and a file that has another name by a hard link is refused.
+    pub fn reads(self, path: &Path) -> Self {
+        self.may(path, FILE_GENERIC_READ)
+    }
+
+    /// Lets the program read and change the file `path`, but not delete it. As with [`Jail::reads`], this is
+    /// all it may do there from then on.
+    pub fn changes(self, path: &Path) -> Self {
+        self.may(path, FILE_GENERIC_READ | FILE_GENERIC_WRITE)
+    }
+
+    fn may(mut self, path: &Path, access: u32) -> Self {
+        self.files.push((path.to_owned(), access));
+        self
+    }
+
+    /// Lets the program at its files now, by the rights of the thread that asks, and leaves nothing of that to
+    /// [`Jail::spawn`].
+    ///
+    /// This is for a service that starts a program for a user. It may change more files than the user may, so
+    /// it has to do this as the user, by `ImpersonateNamedPipeClient` or its like. Then the user can't have it
+    /// open a file to a guest that they couldn't open to it themselves.
+    pub fn let_in(mut self) -> io::Result<Self> {
+        self.let_at_files(&self.container()?)?;
+        self.files.clear();
+        Ok(self)
+    }
+
+    /// Takes away what this jail's program may do with the file `path`. The access list says so for as long as
+    /// the file is there, so this is to be called for a disk that is taken out of its machine, and for each
+    /// file that a machine shared with others once it is deleted. A program that has it open keeps it open.
+    pub fn take_back(&self, path: &Path) -> io::Result<()> {
+        access::set(path, &self.container()?, None).map_err(|error| about(path, &error))
+    }
+
+    fn let_at_files(&self, container: &Container) -> io::Result<()> {
+        self.files.iter().try_for_each(|(path, access)| {
+            access::set(path, container, Some(*access)).map_err(|error| about(path, &error))
+        })
+    }
+
+    /// The jail's container, which has a profile only if there is no machine in it.
+    fn container(&self) -> io::Result<Container> {
+        match self.runs {
+            Runs::Reader => Container::open(&self.profile),
+            Runs::Machine => Container::derive(&self.profile),
+        }
+    }
+
     /// Starts `program` with `arguments` in the jail.
     pub fn spawn(&self, program: &Path, arguments: &[&OsStr], handles: Handles) -> io::Result<Jailed> {
+        let container = self.container()?;
+        self.let_at_files(&container)?;
         // The program of a machine is one for all of them, installed where Windows lets every container run
         // it. A line for each in its access list would only make that longer.
-        let (container, token) = match &self.machine {
-            None => {
-                let container = Container::open(&self.profile)?;
-                container.may(program, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE)?;
-                (container, None)
+        let token = match self.runs {
+            Runs::Reader => {
+                access::set_for_program(program, &container, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE)
+                    .map_err(|error| about(program, &error))?;
+                None
             }
-            Some(machine) => {
-                let container = Container::derive(&self.profile)?;
-                machine.let_in(&container)?;
-                let token = machine::token(&container)?;
-                (container, Some(token))
-            }
+            Runs::Machine => Some(machine::token(&container)?),
         };
         let job = job(self.memory_limit)?;
 
@@ -402,62 +462,9 @@ impl Container {
         Ok(Container { sid })
     }
 
-    /// Gives the container `access` to `file`, or to a folder but not to what is in it, which it couldn't
-    /// otherwise open: a user's files grant nothing to AppContainers, and only system folders do.
-    fn may(&self, file: &Path, access: u32) -> io::Result<()> {
-        let path = wide(file.as_os_str());
-        let mut old: *mut ACL = null_mut();
-        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
-        // SAFETY: the path ends in a zero, and the two out pointers are places for Windows' answer.
-        let read = unsafe {
-            GetNamedSecurityInfoW(
-                path.as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                null_mut(),
-                null_mut(),
-                &mut old,
-                null_mut(),
-                &mut descriptor,
-            )
-        };
-        check_win32(read)?;
-        let grant = EXPLICIT_ACCESS_W {
-            grfAccessPermissions: access,
-            grfAccessMode: GRANT_ACCESS,
-            grfInheritance: NO_INHERITANCE,
-            Trustee: TRUSTEE_W {
-                pMultipleTrustee: null_mut(),
-                MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
-                TrusteeForm: TRUSTEE_IS_SID,
-                TrusteeType: TRUSTEE_IS_WELL_KNOWN_GROUP,
-                ptstrName: self.sid.cast(),
-            },
-        };
-        let mut new: *mut ACL = null_mut();
-        // SAFETY: one entry, the old list from the file, and a place for the merged list.
-        let merged = unsafe { SetEntriesInAclW(1, &grant, old, &mut new) };
-        let result = check_win32(merged).and_then(|()| {
-            // SAFETY: the path ends in a zero, and the new list came from SetEntriesInAclW.
-            check_win32(unsafe {
-                SetNamedSecurityInfoW(
-                    path.as_ptr().cast_mut(),
-                    SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION,
-                    null_mut(),
-                    null_mut(),
-                    new,
-                    null_mut(),
-                )
-            })
-        });
-        // SAFETY: both were allocated by Windows with LocalAlloc for the caller to free, and the old
-        // list lives inside the descriptor, so it isn't freed on its own.
-        unsafe {
-            LocalFree(new.cast());
-            LocalFree(descriptor);
-        }
-        result
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: the SID is valid for as long as the container is there, and as long as Windows says.
+        unsafe { slice::from_raw_parts(self.sid.cast(), GetLengthSid(self.sid) as usize) }
     }
 }
 
@@ -614,12 +621,13 @@ fn hresult_from_win32(error: u32) -> i32 {
     ((error & 0xFFFF) | (7 << 16) | 0x8000_0000) as i32
 }
 
-fn check(succeeded: i32) -> io::Result<()> {
-    if succeeded != 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+/// `error`, with the file that it is about.
+fn about(path: &Path, error: &io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{}: {error}", path.display()))
 }
 
-fn check_win32(error: u32) -> io::Result<()> {
-    if error == 0 { Ok(()) } else { Err(io::Error::from_raw_os_error(error as i32)) }
+fn check(succeeded: i32) -> io::Result<()> {
+    if succeeded != 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 fn check_hresult(code: i32) -> io::Result<()> {
