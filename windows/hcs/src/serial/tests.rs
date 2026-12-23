@@ -286,3 +286,25 @@ fn an_account_this_process_may_not_read_is_read_as_the_system() {
         }
     }
 }
+
+#[test]
+fn another_thread_can_end_a_read_that_waits_and_the_port_goes_on() {
+    let name = pipe_name();
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    let server = serve(&name, move |_| wait.recv());
+    let port = SerialPort::open(&name, &[Server::Process(std::process::id())]).unwrap();
+    thread::scope(|scope| {
+        let reader = scope.spawn(|| port.read(&mut [0; 16]));
+        let started = Instant::now();
+        while !reader.is_finished() {
+            assert!(started.elapsed() < Duration::from_secs(10), "the read waits on");
+            port.cancel();
+            thread::sleep(Duration::from_millis(1));
+        }
+        let ended = reader.join().unwrap().unwrap_err();
+        assert_eq!(ended.raw_os_error(), Some(ERROR_OPERATION_ABORTED as i32));
+    });
+    assert!(port.write_all(b"still there").is_ok());
+    drop(done);
+    let _ = server.join().unwrap();
+}

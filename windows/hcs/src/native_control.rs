@@ -11,9 +11,7 @@ use crate::control::{Stop, VmmControl};
 use crate::serial::{OpenError, SerialPort, Server};
 use serde_json::{Value, json};
 use std::io::{self, ErrorKind};
-use std::thread;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
 
 #[cfg(test)]
 mod tests;
@@ -21,8 +19,6 @@ mod tests;
 const PATIENCE: Duration = Duration::from_secs(2);
 /// `stop` waits for the guest's disks.
 const STOP_PATIENCE: Duration = Duration::from_secs(30);
-/// How often a pipe with every connection taken is tried again.
-const TAKEN_POLL: Duration = Duration::from_millis(20);
 /// The longest answer, as on Linux.
 const MOST_BYTES: usize = 64 * 1024;
 
@@ -60,18 +56,10 @@ impl NativeControl {
     }
 
     fn open(&self, end: Instant) -> io::Result<SerialPort> {
-        loop {
-            match SerialPort::open(&self.pipe, &[Server::Process(self.process)]) {
-                Ok(port) => return Ok(port),
-                Err(OpenError::Io(error))
-                    if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) && Instant::now() < end =>
-                {
-                    thread::sleep(TAKEN_POLL);
-                }
-                Err(OpenError::Io(error)) => return Err(error),
-                Err(other) => return Err(io::Error::new(ErrorKind::PermissionDenied, other.to_string())),
-            }
-        }
+        SerialPort::open_by(&self.pipe, &[Server::Process(self.process)], end).map_err(|error| match error {
+            OpenError::Io(error) => error,
+            other => io::Error::new(ErrorKind::PermissionDenied, other.to_string()),
+        })
     }
 
     fn count(&self, name: &str) -> io::Result<Option<u64>> {

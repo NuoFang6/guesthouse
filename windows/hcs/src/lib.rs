@@ -61,6 +61,8 @@ pub mod iscsi;
 #[cfg(windows)]
 pub mod job;
 #[cfg(windows)]
+pub mod named_pipe;
+#[cfg(windows)]
 pub mod native_control;
 #[cfg(windows)]
 pub mod network;

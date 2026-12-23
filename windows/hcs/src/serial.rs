@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_MORE_DATA,
-    ERROR_OPERATION_ABORTED, ERROR_PIPE_NOT_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LUID,
-    LocalFree, WAIT_OBJECT_0,
+    ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE, LUID, LocalFree, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
@@ -43,6 +43,8 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, SetThreadToken, WaitForSingleObject,
 };
 
+/// How often a pipe with every place taken is tried again.
+const TAKEN_POLL: Duration = Duration::from_millis(20);
 /// How many random bytes name each boot's pipes.
 const TAG_BYTES: usize = 16;
 /// The system's own account.
@@ -172,6 +174,27 @@ impl SerialPort {
             Some(Ok(sid)) if accounts.contains(&sid.as_str()) => Ok(SerialPort { pipe }),
             _ => Err(OpenError::OtherServer { expected: servers.to_vec(), process, account }),
         }
+    }
+
+    /// The same, for a pipe that others open too: it's tried again until `end` while every place is taken.
+    pub fn open_by(pipe: &str, servers: &[Server], end: Instant) -> Result<SerialPort, OpenError> {
+        loop {
+            match Self::open(pipe, servers) {
+                Err(OpenError::Io(error))
+                    if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) && Instant::now() < end =>
+                {
+                    std::thread::sleep(TAKEN_POLL);
+                }
+                opened => return opened,
+            }
+        }
+    }
+
+    /// Ends each read and write that waits now on another thread, as an error there. One that starts right
+    /// after isn't, so whoever wants a thread to stop calls this until it has.
+    pub fn cancel(&self) {
+        // SAFETY: the pipe is open, and Windows takes back what it has of ours before each of them ends.
+        unsafe { CancelIoEx(self.pipe.as_raw_handle(), null()) };
     }
 
     /// Reads what the guest has written, waiting for it: 0 once the guest has closed the port.
