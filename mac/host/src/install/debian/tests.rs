@@ -67,7 +67,8 @@ fn the_setup_sets_the_password_the_service_and_the_backports_kernel_then_says_fi
     let script = setup_script();
     assert!(!script.contains('@'), "every name is filled in");
     assert!(script.contains(&format!("chpasswd < \"$here/{ACCOUNT_FILE}\"")));
-    assert!(script.contains("systemctl enable guesthouse-driver.service"));
+    assert!(script.contains("/etc/systemd/system/guesthouse-driver.service || fail service"));
+    assert!(script.contains("/etc/udev/rules.d/90-guesthouse-driver.rules || fail service"));
     assert!(script.contains("install -t trixie-backports linux-image-arm64"));
     assert!(script.contains("echo \"$account\" > /etc/guesthouse/desktop-user"));
     assert!(script.contains("/etc/cloud/cloud-init.disabled"));

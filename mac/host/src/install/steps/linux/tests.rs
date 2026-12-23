@@ -8,12 +8,12 @@ use crate::install::state::{InstallInfo, Source};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-/// The setup of Ubuntu machine `m` under `root`, with the firmware in `firmware`.
-fn setup(root: &Path, firmware: PathBuf) -> Setup {
+/// The setup of machine `m` with `guest` under `root`, with the firmware in `firmware`.
+fn setup(root: &Path, firmware: PathBuf, guest: Guest) -> Setup {
     Setup {
         machines: root.join("Machines"),
         id: "m".into(),
-        guest: Guest::Ubuntu,
+        guest,
         disk_gb: 1,
         mac_user: "nick".into(),
         account: None,
@@ -29,9 +29,9 @@ fn setup(root: &Path, firmware: PathBuf) -> Setup {
     }
 }
 
-/// Ubuntu installed by the stand-ins as far as the guest's own installer, from a machine folder
+/// `guest` installed by the stand-ins as far as the guest's own installer, from a machine folder
 /// and QEMU's folder with the firmware in it.
-fn install_system(name: &str) -> (PathBuf, FakeGuest, serde_json::Value) {
+fn install_system(name: &str, guest: Guest) -> (PathBuf, FakeGuest, serde_json::Value) {
     let root = std::env::temp_dir().join(format!("gh-linux-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let machines = root.join("Machines");
@@ -46,11 +46,12 @@ fn install_system(name: &str) -> (PathBuf, FakeGuest, serde_json::Value) {
     for (file, text) in [("edk2-aarch64-code.fd", "code"), ("edk2-aarch64-vars.fd", "vars")] {
         fs::write(qemu.join(file), text).unwrap();
     }
-    let mut control = FakeGuest::quick(Guest::Ubuntu);
+    let mut control = FakeGuest::quick(guest);
     control.real_pause_ms = 0;
     let mut network = FakeNetwork;
-    let mut steps = RealSteps { setup: setup(&root, qemu), transport: &mut network, control: &mut control };
-    let mut info = InstallInfo::new("m", &Plan::for_guest(Guest::Ubuntu), Source::Download);
+    let mut steps =
+        RealSteps { setup: setup(&root, qemu, guest), transport: &mut network, control: &mut control };
+    let mut info = InstallInfo::new("m", &Plan::for_guest(guest), Source::Download);
     let mut changed = |_: &InstallInfo| {};
     let clock = || 0;
     // Up to the driver step, which has no package here.
@@ -70,7 +71,7 @@ fn install_system(name: &str) -> (PathBuf, FakeGuest, serde_json::Value) {
 
 #[test]
 fn the_installer_starts_by_its_kernel_with_the_unattended_line() {
-    let (root, control, file) = install_system("boot");
+    let (root, control, file) = install_system("boot", Guest::Ubuntu);
     let folder = root.join("Machines/m");
     assert_eq!(control.extracted, ["casper/vmlinuz", "casper/initrd"]);
     assert_eq!(file["installer_kernel"], "installer-boot/casper/vmlinuz");
@@ -83,13 +84,19 @@ fn the_installer_starts_by_its_kernel_with_the_unattended_line() {
 }
 
 #[test]
-fn the_answer_disc_carries_the_drivers_service_and_the_answers_put_it_in() {
-    let (root, control, _) = install_system("service");
-    let (label, text) = &control.discs[0];
-    assert_eq!(label, "CIDATA");
-    assert!(text.contains(ubuntu::DRIVER_SERVICE) && text.contains(ubuntu::DRIVER_RUNNER));
-    assert!(text.contains(&format!("systemctl enable {}", ubuntu::DRIVER_SERVICE_FILE)));
-    let _ = fs::remove_dir_all(root);
+fn every_answer_disc_puts_in_the_drivers_service_and_its_udev_rule_and_enables_neither() {
+    for guest in Guest::LINUX {
+        let (root, control, _) = install_system(guest.name(), guest);
+        let (label, text) = &control.discs[0];
+        assert_eq!(label, "CIDATA");
+        for contents in [ubuntu::DRIVER_SERVICE, ubuntu::DRIVER_RUNNER, ubuntu::DRIVER_RULES] {
+            assert!(text.contains(contents), "{guest:?}'s disc is missing {contents}");
+        }
+        let rule = format!("/etc/udev/rules.d/{}", ubuntu::DRIVER_RULES_FILE);
+        assert!(text.lines().any(|line| line.contains("install -D") && line.contains(&rule)), "{guest:?}");
+        assert!(!text.contains(&format!("systemctl enable {}", ubuntu::DRIVER_SERVICE_FILE)), "{guest:?}");
+        let _ = fs::remove_dir_all(root);
+    }
 }
 
 #[test]
@@ -102,8 +109,11 @@ fn the_first_start_waits_for_a_guest_that_is_restarting_after_its_driver() {
         ..FakeGuest::default()
     };
     let mut network = FakeNetwork;
-    let mut steps =
-        RealSteps { setup: setup(&root, root.clone()), transport: &mut network, control: &mut control };
+    let mut steps = RealSteps {
+        setup: setup(&root, root.clone(), Guest::Ubuntu),
+        transport: &mut network,
+        control: &mut control,
+    };
     let ended = steps.linux_first_start(true, &mut |_| true);
     assert!(matches!(ended, Ok(Ended::Done)), "{:?}", ended.err());
     // It was not started a second time.
@@ -122,7 +132,7 @@ fn the_driver_step_waits_for_a_guest_that_is_restarting_too() {
         ..FakeGuest::default()
     };
     let mut site = crate::install::fake::FakeSite::default();
-    let setup = setup(&root, root.clone());
+    let setup = setup(&root, root.clone(), Guest::Ubuntu);
     driver::fetch_package_of(&LINUX, &mut site, &setup.downloads).unwrap();
     let ended = RealSteps { setup, transport: &mut site, control: &mut control }.linux_driver(&mut |_| true);
     assert!(matches!(ended, Ok(Ended::Done)), "{:?}", ended.err());

@@ -237,7 +237,9 @@ impl NetEngine {
         let isn = u32::from_be_bytes([tcp_hdr[4], tcp_hdr[5], tcp_hdr[6], tcp_hdr[7]]);
 
         if let Some(&id) = self.tcp_tuples.get(&tuple) {
-            if let Some(pending_isn) = self.tcp_conns.get(&id).and_then(|c| c.pending_syn.as_ref().map(|p| p.isn)) {
+            if let Some(pending_isn) =
+                self.tcp_conns.get(&id).and_then(|c| c.pending_syn.as_ref().map(|p| p.isn))
+            {
                 if is_rst {
                     self.remove_tcp_conn(id);
                     return;

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! What the NAT promises for TCP over IPv6, frame by frame on an engine that no thread runs.
 
-use super::*;
 use super::tcp::{PendingSyn, TCP_CONNECT_TIMEOUT_V6};
+use super::*;
 use crate::net::dhcp_dns::{ETH_P_IPV6, GW_IPV6_ULA, IPPROTO_ICMPV6, IPPROTO_TCP};
 use crate::net::tests::{TempDir, prepare_test_engine};
 use crate::shm::ShmRegion;
@@ -308,27 +308,23 @@ fn idle_hostfwd_connection_survives_300s_reaper() {
     use smoltcp::phy::ChecksumCapabilities;
     use smoltcp::socket::tcp::State as TcpState;
     use smoltcp::wire::{
-        EthernetFrame, EthernetProtocol, EthernetRepr, Ipv4Packet, Ipv4Repr, IpProtocol,
-        TcpControl, TcpPacket, TcpRepr,
+        EthernetFrame, EthernetProtocol, EthernetRepr, IpProtocol, Ipv4Packet, Ipv4Repr, TcpControl,
+        TcpPacket, TcpRepr,
     };
 
-    fn make_ipv4_tcp(
-        src_mac: EthernetAddress,
-        dst_mac: EthernetAddress,
-        src_ip: Ipv4Addr,
-        dst_ip: Ipv4Addr,
-        src_port: u16,
-        dst_port: u16,
+    fn make_ipv4_syn_ack(
+        guest_mac: EthernetAddress,
+        guest_port: u16,
+        gw_port: u16,
         seq: u32,
-        ack: Option<u32>,
-        control: TcpControl,
+        ack: u32,
     ) -> Vec<u8> {
         let tcp = TcpRepr {
-            src_port,
-            dst_port,
-            control,
+            src_port: guest_port,
+            dst_port: gw_port,
+            control: TcpControl::Syn,
             seq_number: smoltcp::wire::TcpSeqNumber(seq as i32),
-            ack_number: ack.map(|a| smoltcp::wire::TcpSeqNumber(a as i32)),
+            ack_number: Some(smoltcp::wire::TcpSeqNumber(ack as i32)),
             window_len: 16384,
             window_scale: None,
             max_seg_size: None,
@@ -338,13 +334,13 @@ fn idle_hostfwd_connection_survives_300s_reaper() {
             payload: &[],
         };
         let ip = Ipv4Repr {
-            src_addr: src_ip.into(),
-            dst_addr: dst_ip.into(),
+            src_addr: crate::net::dhcp_dns::GUEST_IPV4,
+            dst_addr: crate::net::dhcp_dns::GW_IPV4,
             next_header: IpProtocol::Tcp,
             payload_len: tcp.buffer_len(),
             hop_limit: 64,
         };
-        let eth = EthernetRepr { src_addr: src_mac, dst_addr: dst_mac, ethertype: EthernetProtocol::Ipv4 };
+        let eth = EthernetRepr { src_addr: guest_mac, dst_addr: GW_MAC, ethertype: EthernetProtocol::Ipv4 };
         let mut buf = vec![0u8; eth.buffer_len() + ip.buffer_len() + tcp.buffer_len()];
         let mut ef = EthernetFrame::new_unchecked(&mut buf);
         eth.emit(&mut ef);
@@ -415,23 +411,11 @@ fn idle_hostfwd_connection_survives_300s_reaper() {
                 }
             })
             .expect("expected outbound SYN from smoltcp");
-        let syn_ack = make_ipv4_tcp(
-            nat.engine.guest_mac,
-            GW_MAC,
-            crate::net::dhcp_dns::GUEST_IPV4,
-            crate::net::dhcp_dns::GW_IPV4,
-            guest_port,
-            gw_port,
-            1000,
-            Some(syn_seq.wrapping_add(1)),
-            TcpControl::Syn,
-        );
+        let syn_ack =
+            make_ipv4_syn_ack(nat.engine.guest_mac, guest_port, gw_port, 1000, syn_seq.wrapping_add(1));
         nat.engine.process_guest_frame(&syn_ack);
         let _ = nat.answers();
-        assert_eq!(
-            nat.engine.sockets.get::<smoltcp::socket::tcp::Socket>(sh).state(),
-            TcpState::Established
-        );
+        assert_eq!(nat.engine.sockets.get::<smoltcp::socket::tcp::Socket>(sh).state(), TcpState::Established);
         (id, sh)
     }
 

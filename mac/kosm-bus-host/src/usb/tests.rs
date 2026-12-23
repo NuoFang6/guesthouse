@@ -302,6 +302,29 @@ fn client_times_out_and_discards_a_stalled_session() {
     assert!(client.reset(42).unwrap_err().contains("disconnected"));
 }
 
+/// A Mac gives a bulk read without data up after two seconds, and a control transfer after five.
+#[test]
+fn a_slow_device_does_not_end_the_session_of_the_others() {
+    let dir = TestDir::new();
+    let socket_path = dir.0.join("usb.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+    let client = UsbHelperClient::connect(&socket_path).unwrap();
+    assert!(client.rpc_timeout > Duration::from_secs(5));
+    let (mut peer, _) = listener.accept().unwrap();
+    let helper = std::thread::spawn(move || {
+        for wait in [Duration::from_millis(1600), Duration::ZERO] {
+            assert!(read_frame(&mut peer).unwrap().is_some());
+            std::thread::sleep(wait);
+            write_frame(&mut peer, &UsbResponse::Ok.encode().unwrap()).unwrap();
+        }
+        // Open until the client has read it all: a Mac takes no timeout for a socket whose other end is closed.
+        peer
+    });
+    client.reset(1).unwrap();
+    client.reset(2).unwrap();
+    drop(helper.join().unwrap());
+}
+
 #[test]
 fn frame_writes_resume_after_interrupted_writes_and_flushes() {
     #[derive(Default)]

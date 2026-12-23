@@ -151,12 +151,14 @@ cat "$here/@ACCOUNT_FILE@" | chpasswd || fail password
 case $(getent shadow "$account" | cut -d: -f2) in '$'*) ;; *) fail password ;; esac
 install -D -m 0755 "$here/@RUNNER@" /usr/local/sbin/guesthouse-driver || fail service
 install -D -m 0644 "$here/@SERVICE@" /etc/systemd/system/@SERVICE@ || fail service
+install -D -m 0644 "$here/@DRIVER_RULES@" /etc/udev/rules.d/@DRIVER_RULES@ || fail service
 install -D -m 0755 "$here/@SHARE_RUNNER@" /usr/local/sbin/guesthouse-share || fail service
 install -D -m 0644 "$here/@SHARE_SERVICE@" /etc/systemd/system/@SHARE_SERVICE@ || fail service
 install -D -m 0755 "$here/@AGENT_RUNNER@" /usr/local/sbin/@AGENT_RUNNER@ || fail service
 install -D -m 0644 "$here/@AGENT_SERVICE@" /etc/systemd/system/@AGENT_SERVICE@ || fail service
-restorecon -F /usr/local/sbin/guesthouse-driver /etc/systemd/system/@SERVICE@ /usr/local/sbin/guesthouse-share /etc/systemd/system/@SHARE_SERVICE@ /usr/local/sbin/@AGENT_RUNNER@ /etc/systemd/system/@AGENT_SERVICE@ 2> /dev/null || true
-systemctl enable @SERVICE@ || fail service
+restorecon -F /usr/local/sbin/guesthouse-driver /etc/systemd/system/@SERVICE@ /etc/udev/rules.d/@DRIVER_RULES@ \
+	/usr/local/sbin/guesthouse-share /etc/systemd/system/@SHARE_SERVICE@ \
+	/usr/local/sbin/@AGENT_RUNNER@ /etc/systemd/system/@AGENT_SERVICE@ 2> /dev/null || true
 systemctl enable @SHARE_SERVICE@ || fail service
 systemctl enable @AGENT_SERVICE@ || fail service
 echo "$account" > /etc/guesthouse/desktop-user
@@ -216,7 +218,9 @@ SHA256 (Fedora-Cloud-Base-UEFI-UKI-45-1.4.aarch64.qcow2) = 222222222222222222222
         assert!(!script.contains('@'), "every name is filled in");
         assert!(script.contains("cat \"$here/guesthouse-account\" | chpasswd || fail password"));
         assert!(script.contains("getent shadow \"$account\""));
-        assert!(script.contains("systemctl enable guesthouse-driver.service"));
+        assert!(script.contains("/etc/systemd/system/guesthouse-driver.service || fail service"));
+        assert!(script.lines().any(|line| line.starts_with("restorecon ")
+            && line.contains("/etc/udev/rules.d/90-guesthouse-driver.rules")));
         assert!(!script.contains("linux-image") && !script.contains("dnf"));
         assert!(script.find("say guesthouse-install-finished").unwrap() > script.find("localectl").unwrap());
     }

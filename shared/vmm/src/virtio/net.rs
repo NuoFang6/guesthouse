@@ -643,16 +643,16 @@ fn net_bridge_worker_main(
         bridge.arm_rx_irq();
         tx_q.arm_notification(&mem);
         rx_q.arm_notification(&mem);
-        if let Some(head) = held_tx {
-            if bridge.push_frame(&tx_frame[VIRTIO_NET_HDR_LEN..]) != FramePush::Full {
-                held_tx = None;
-                let retry_old_used = tx_q.next_used;
-                tx_q.push_used_no_notify(&mem, head, 0);
-                if tx_q.should_notify_since(&mem, retry_old_used) {
-                    interrupt.notify_queue(1);
-                }
-                continue;
+        if let Some(head) = held_tx
+            && bridge.push_frame(&tx_frame[VIRTIO_NET_HDR_LEN..]) != FramePush::Full
+        {
+            held_tx = None;
+            let retry_old_used = tx_q.next_used;
+            tx_q.push_used_no_notify(&mem, head, 0);
+            if tx_q.should_notify_since(&mem, retry_old_used) {
+                interrupt.notify_queue(1);
             }
+            continue;
         }
         if tx_count >= TX_BATCH_LIMIT
             || rx_count >= RX_BATCH_LIMIT

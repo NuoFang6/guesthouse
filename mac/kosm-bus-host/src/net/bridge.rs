@@ -453,6 +453,8 @@ mod tests {
             assert!(!reader.join().unwrap());
         });
         assert_eq!(ring.tail.load(Ordering::Acquire), cap);
+        // The reader may have been done before the helper wrote on once more. The next one finds that.
+        fill();
         assert!(bridge.has_rx_frames());
     }
 
