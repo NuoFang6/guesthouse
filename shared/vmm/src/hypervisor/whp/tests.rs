@@ -311,6 +311,49 @@ fn a_register_nobody_has_is_a_fault_and_amds_are_there() {
     }
 }
 
+/// Those that Windows as a guest, or OpenVMM on its behalf, takes for granted on an AMD processor. Which of
+/// them the PC's Windows carries out itself is its own business.
+#[test]
+fn amds_registers_are_read_and_written_without_a_fault() {
+    if !super::cpuid::host_is_amd() {
+        return;
+    }
+    #[rustfmt::skip]
+    let code = [
+        0x0f, 0x32,       // rdmsr
+        0x66, 0xe7, 0x10, // out 0x10, eax
+        0x0f, 0x30,       // wrmsr
+        0xe6, 0x11,       // out 0x11, al
+        0xf4,             // hlt
+    ];
+    let Some(mut guest) = guest(&code, 0) else { return };
+    // out 0x12, al; hlt
+    guest.mem.write_bytes(0x1100, &[0xe6, 0x12, 0xf4]).unwrap();
+    guest.mem.write_u32_le(13 * 4, 0x1100).unwrap();
+    let registers = [0xc001_0010, 0xc001_0015, 0xc001_001f, 0xc001_0055, 0xc001_0115]
+        .into_iter()
+        .chain(0xc001_0000..=0xc001_0007)
+        .chain(0xc001_0140..=0xc001_0141)
+        .chain(0xc001_1020..=0xc001_102c);
+    let mut faults = Vec::new();
+    for msr in registers {
+        for (writes, what) in [(1, "read"), (2, "write")] {
+            if writes == 1 {
+                start_in_real_mode(&guest.partition, 0, 0).unwrap();
+                let value = WHV_REGISTER_VALUE { Reg64: msr };
+                guest.partition.set_registers(0, &[WHvX64RegisterRcx], &[value]).unwrap();
+            }
+            let before = guest.ports.seen().len();
+            guest.run_until_port_writes(before + 1);
+            if guest.ports.seen()[before].0 == 2 {
+                faults.push(format!("{what} of 0x{msr:x}"));
+                break;
+            }
+        }
+    }
+    assert!(faults.is_empty(), "{faults:?}");
+}
+
 #[test]
 fn registers_are_set_from_any_address() {
     #[repr(C, align(16))]
