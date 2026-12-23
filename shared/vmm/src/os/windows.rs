@@ -40,12 +40,14 @@ use windows_sys::Win32::System::Threading::{
 
 use super::{PollEvent, RawObject, SUPERPAGE_ALIGN};
 
+mod client;
 mod console;
 mod pipe;
 pub mod security;
 #[cfg(test)]
 mod tests;
 
+pub use client::ClientProcess;
 pub use console::on_console_end;
 #[cfg(test)]
 pub(crate) use pipe::tests as pipe_tests;

@@ -203,7 +203,7 @@ impl PipeEnd {
         Ok(end)
     }
 
-    fn raw(&self) -> HANDLE {
+    pub(super) fn raw(&self) -> HANDLE {
         self.pipe.as_raw_handle().cast()
     }
 

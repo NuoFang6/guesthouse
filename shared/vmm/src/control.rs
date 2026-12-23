@@ -10,7 +10,9 @@ mod ops;
 mod pipe_server;
 #[cfg(target_os = "linux")]
 pub mod qmp_input;
-#[cfg(target_os = "linux")]
+#[cfg(windows)]
+pub mod qmp_pipe;
+#[cfg(any(target_os = "linux", windows))]
 mod qmp_words;
 #[cfg(unix)]
 mod scm;
