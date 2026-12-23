@@ -313,13 +313,14 @@ the request. The plugin receives no agent credentials, command output or attache
 
 ### Live RAM and external plugins
 
-On Linux, **Set RAM automatically** chooses the starting size of a Windows GPU-PV
-machine. In a regular build that size stays fixed until shutdown. Only a
-[Live RAM test build](headless.md#windows-live-memory-preview) can adjust it while
-Windows runs. Installing a plugin cannot enable that controller.
+On Linux, the “Set RAM automatically” option chooses how much RAM a Windows GPU-PV
+machine starts with. In a regular build that amount stays fixed until shutdown.
+In a [Live RAM test build](headless.md#windows-live-memory-preview), Guesthouse can
+also adjust it while Windows runs.
 
-An external plugin can follow changes with `memory-status`. The v1 API has no request
-to resize RAM. A manifest that asks for `memory-request` or `memory-start` is rejected.
+An external plugin can follow those changes with `memory-status`. The v1 API is
+read-only for RAM. It cannot enable the controller or request a change in size.
+The manifest check rejects `memory-request` and `memory-start`.
 
 To check a reader, use a disposable Windows image and the same workload in both builds.
 Start the machine directly with automatic RAM on. Record readings at startup, under
