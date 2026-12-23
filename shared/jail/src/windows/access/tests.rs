@@ -3,6 +3,8 @@ use crate::windows::Jail;
 use std::fs;
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+use std::time::Duration;
 use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
 use windows_sys::Win32::Security::{
     DuplicateTokenEx, RevertToSelf, SID_AND_ATTRIBUTES, SecurityImpersonation, SetTokenInformation,
@@ -139,6 +141,28 @@ fn a_file_without_a_list_keeps_having_none() {
     set_line(&open(&file).unwrap(), container.bytes(), Some(READ), false).unwrap();
     assert_eq!(list(&file), "D:NO_ACCESS_CONTROL");
     assert!(keeps_lists(&open(&file).unwrap()).unwrap());
+}
+
+/// With the lock held by somebody else, as it is for a moment each time another machine starts.
+#[test]
+fn only_a_change_waits_for_its_turn() {
+    let folder = Folder::new();
+    let file = folder.file("disk");
+    let for_one = |access| set(&file, &container("guesthouse.jail-test.one"), access);
+    let for_another = |access| set(&file, &container("guesthouse.jail-test.another"), access);
+    for_one(Some(READ)).unwrap();
+    let turn = Turn::wait().unwrap();
+    thread::scope(|scope| {
+        let [there, gone] = scope.spawn(|| [for_one(Some(READ)), for_another(None)]).join().unwrap();
+        there.unwrap();
+        gone.unwrap();
+        let new = scope.spawn(|| for_another(Some(READ)));
+        thread::sleep(Duration::from_millis(200));
+        assert!(!new.is_finished());
+        drop(turn);
+        new.join().unwrap().unwrap();
+    });
+    assert_eq!(list(&file).matches("S-1-15-2-").count(), 2);
 }
 
 #[test]

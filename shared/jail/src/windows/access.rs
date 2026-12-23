@@ -177,24 +177,31 @@ fn set_line(file: &File, sid: &[u8], access: Option<u32>, keeps_lists: bool) -> 
     if !keeps_lists {
         return Ok(());
     }
+    // All that a machine's second start does, so that it waits for nobody and needs no turn.
+    if change(file, sid, access)?.is_none() {
+        return Ok(());
+    }
     let _turn = Turn::wait()?;
     for _ in 0..TRIES {
-        let Some((list, control)) = read(file)? else {
-            // Everybody may open it, but for programs in a container. A list with only that in it would
-            // keep out everybody else.
-            return match access {
-                None => Ok(()),
-                Some(_) => Err(io::Error::other("it has no access list to let a container in by")),
-            };
-        };
-        let wanted = with_line(&list, sid, access)?;
-        // At first because it was so before, and then because it is what Windows says was written.
-        if wanted == list {
-            return Ok(());
-        }
+        // Nothing to change is what Windows says of a list that was written, too.
+        let Some((wanted, control)) = change(file, sid, access)? else { return Ok(()) };
         write(file, &wanted, control)?;
     }
     Err(io::Error::other("its access list isn't what was written to it"))
+}
+
+/// The list that is to be written, with how it goes with its folder's, unless the file has it already.
+fn change(file: &File, sid: &[u8], access: Option<u32>) -> io::Result<Option<(Vec<u8>, u16)>> {
+    let Some((list, control)) = read(file)? else {
+        // Everybody may open it, but for programs in a container. A list with only that in it would keep out
+        // everybody else.
+        return match access {
+            None => Ok(None),
+            Some(_) => Err(io::Error::other("it has no access list to let a container in by")),
+        };
+    };
+    let wanted = with_line(&list, sid, access)?;
+    Ok((wanted != list).then_some((wanted, control)))
 }
 
 /// `list` with one entry for `sid`, that allows `access`, or with none.
