@@ -40,6 +40,9 @@ const HDR10: Colour = Colour { primaries: 9, transfer: 16, matrix: 0, full_range
 const FIRST_FRAME_WAIT: Duration = Duration::from_millis(1500);
 /// How long a producer that has stopped taking viewers is waited for.
 const CONNECT_WAIT: Duration = Duration::from_secs(2);
+/// Of one picture: twice what 8K takes with four bytes a pixel, and more. Memory that was never written costs the
+/// other side nothing, and would cost the app all of it.
+const MOST_PICTURE_BYTES: usize = 512 << 20;
 
 pub(crate) struct RawFrame {
     pub pixels: Vec<u8>,
@@ -257,6 +260,9 @@ fn read_slot(held: &Held, frame: Frame) -> Result<RawFrame, String> {
         .ok()
         .and_then(|stride| stride.checked_mul(desc.height as usize))
         .ok_or_else(|| "frame buffer overflow".to_owned())?;
+    if total > MOST_PICTURE_BYTES {
+        return Err("the picture is larger than any screen here".into());
+    }
     // The ring's size is only what the other side says it is, and this much memory is about to be asked for.
     let shared = file.metadata().map_err(|e| format!("size of memfd: {e}"))?.len();
     if !desc.fits(shared) {
