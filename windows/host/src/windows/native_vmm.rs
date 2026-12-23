@@ -5,14 +5,15 @@
 //!
 //! The command line, and what is refused before anything starts, is `crate::native_vmm`'s.
 
-use super::boot::{end_earlier, relay};
+use super::boot::end_earlier;
 use crate::events::{Sink, State};
-use crate::guest_ctl::{GuestCtl, read_lines};
+use crate::guest_ctl::GuestCtl;
 use crate::machine::Guest;
 use crate::native_vmm::{Launch, PIPES, Pipes, Start, command_line};
 use crate::printable::{LINE_LIMIT, printable};
 use crate::record::Record;
 use crate::settings::BootSettings;
+use console::{Following, empty, read_guest};
 use guesthouse_control::NativeVmm;
 use guesthouse_hcs::control::VmmControl;
 use guesthouse_hcs::job::Job;
@@ -23,8 +24,7 @@ use guesthouse_hcs::{host, serial, whp};
 use sound::SoundHelper;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::fs::File;
-use std::io::{BufRead, BufReader, PipeReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, PipeReader, Read};
 use std::os::windows::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
@@ -34,6 +34,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod console;
 mod sound;
 #[cfg(test)]
 mod tests;
@@ -46,7 +47,7 @@ const SOUND_HELPER: &str = "guesthouse-kosm-helper.exe";
 const RESTARTS: u32 = 75;
 /// What it puts before all it says.
 const PREFIX: &str = "guesthouse-vmm: ";
-/// How often the VMM, and the file with the guest's console, are looked at.
+/// How often the VMM is looked at.
 const POLL: Duration = Duration::from_millis(200);
 /// How long its control pipe may take to answer once it has started, for which it makes the whole machine.
 const PIPE_PATIENCE: Duration = Duration::from_secs(20);
@@ -486,53 +487,5 @@ fn each_line(source: impl Read, mut then: impl FnMut(&str)) {
     {
         then(&printable(&line));
         line.clear();
-    }
-}
-
-fn read_guest(console: Following, jail: bool, sink: &dyn Sink, ctl: &GuestCtl) {
-    if !jail {
-        return read_lines(console, &mut |_: &str| (), sink, ctl);
-    }
-    match relay(console) {
-        Ok((jailed, lines)) => {
-            read_lines(lines, &mut |_: &str| (), sink, ctl);
-            let _ = jailed.wait();
-        }
-        Err(error) => sink.problem(format!(
-            "What the guest writes on its serial port isn't shown, as its reader couldn't be jailed: {error}"
-        )),
-    }
-}
-
-/// The file at `path` with nothing in it, open to be read. What an earlier run left would be shown as
-/// this one's.
-#[allow(clippy::disallowed_methods)] // the host's own file beside the machine's disk
-fn empty(path: &Path) -> std::io::Result<File> {
-    File::create(path)?;
-    File::open(path)
-}
-
-/// A file another process writes, read as it grows until `over`.
-struct Following {
-    file: File,
-    over: Arc<AtomicBool>,
-}
-
-impl Read for Following {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        loop {
-            // Asked before the read, so nothing written before the end is missed.
-            let over = self.over.load(Ordering::SeqCst);
-            let read = self.file.read(buffer)?;
-            if read > 0 || over || buffer.is_empty() {
-                return Ok(read);
-            }
-            // The VMM cuts the file short when it's full, and goes on from there.
-            let length = self.file.metadata()?.len();
-            if length < self.file.stream_position()? {
-                self.file.seek(SeekFrom::Start(length))?;
-            }
-            thread::sleep(POLL);
-        }
     }
 }

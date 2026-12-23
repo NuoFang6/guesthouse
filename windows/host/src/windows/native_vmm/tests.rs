@@ -9,6 +9,7 @@ use guesthouse_hcs::named_pipe;
 use std::fs;
 use std::sync::mpsc::RecvTimeoutError;
 
+mod console;
 mod guest;
 mod sound;
 mod stops;
