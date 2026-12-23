@@ -13,12 +13,12 @@ use super::{Introduced, Shared, introduce, limited};
 use crate::fd::{AsRawFd, OwnedFd};
 use crate::shm::new_event;
 use crate::{NetConfig, NetHostFwd};
-use guesthouse_jail::windows::{Handles, Jail, Jailed};
+use guesthouse_jail::windows::{Handles, Jail, Jailed, name_handles, take_named};
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
 use std::path::Path;
-use windows_sys::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
+use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Memory::{SECTION_MAP_READ, SECTION_MAP_WRITE};
 use windows_sys::Win32::System::Threading::{
     EVENT_MODIFY_STATE, PROCESS_SYNCHRONIZE, SYNCHRONIZATION_SYNCHRONIZE,
@@ -58,11 +58,7 @@ impl NetHelperHandles {
     pub fn into_parts(self) -> (Vec<OwnedHandle>, String) {
         let Self { section, wake, tx_doorbell, rx_doorbell, reset, helper, lifeline } = self;
         let handles = [section, wake, tx_doorbell, rx_doorbell, reset, helper, lifeline];
-        let words = NAMES.iter().zip(&handles).map(|(name, handle)| {
-            let number = handle.as_raw_handle() as usize;
-            format!("{name}={number}")
-        });
-        let option = words.collect::<Vec<_>>().join(",");
+        let option = name_handles(NAMES, &handles);
         (handles.into(), option)
     }
 
@@ -71,34 +67,9 @@ impl NetHelperHandles {
     /// # Safety
     /// They have to be this process's for nothing but this, and may be taken only once.
     pub unsafe fn from_option(option: &str) -> io::Result<Self> {
-        let invalid = |why: String| io::Error::new(io::ErrorKind::InvalidInput, why);
-        let mut numbers = [0usize; NAMES.len()];
-        for word in option.split(',') {
-            let known = word.split_once('=').and_then(|(name, number)| {
-                let place = NAMES.iter().position(|known| *known == name)?;
-                Some((place, number.parse().ok().filter(|number| *number != 0)?))
-            });
-            let Some((place, number)) = known else {
-                return Err(invalid(format!("{word:?} names no handle of a net helper")));
-            };
-            if numbers.contains(&number) || numbers[place] != 0 {
-                return Err(invalid(format!("{word:?} is there twice")));
-            }
-            numbers[place] = number;
-        }
-        if let Some(missing) = numbers.iter().position(|number| *number == 0) {
-            return Err(invalid(format!("the net helper's {} is missing", NAMES[missing])));
-        }
-        for (name, number) in NAMES.iter().zip(numbers) {
-            // SAFETY: no memory is passed, and Windows checks the handle.
-            if unsafe { SetHandleInformation(number as HANDLE, HANDLE_FLAG_INHERIT, 0) } == 0 {
-                let error = io::Error::last_os_error();
-                return Err(io::Error::new(error.kind(), format!("the net helper's {name}: {error}")));
-            }
-        }
-        // SAFETY: the handle is open, as it was just changed, and the caller says that it is for this.
-        let take = |number: usize| unsafe { OwnedHandle::from_raw_handle(number as _) };
-        let [section, wake, tx_doorbell, rx_doorbell, reset, helper, lifeline] = numbers.map(take);
+        // SAFETY: as the caller says.
+        let handles = unsafe { take_named("net helper", NAMES, option) }?;
+        let [section, wake, tx_doorbell, rx_doorbell, reset, helper, lifeline] = handles;
         Ok(Self { section, wake, tx_doorbell, rx_doorbell, reset, helper, lifeline })
     }
 }
