@@ -3105,6 +3105,7 @@ name = "guesthouse-vmm"
 version = "0.24.0"
 dependencies = [
  "guesthouse-frame-socket",
+ "guesthouse-frames-core",
  "guesthouse-gpu-worker-proto",
  "guesthouse-hvf-sys",
  "guesthouse-jail",
@@ -3120,6 +3121,7 @@ dependencies = [
  "serde_json",
  "smoltcp",
  "tempfile",
+ "windows 0.101.0",
  "windows-sys 0.61.2",
 ]
 

@@ -30,7 +30,7 @@ pub(super) const DATA_BUF: u64 = RAM_BASE + 0x20000;
 const DATA_BUF2: u64 = RAM_BASE + 0x21000;
 
 pub(super) struct Harness {
-    pub(super) xhci: XhciPci,
+    pub(super) xhci: Arc<XhciPci>,
     pub(super) mem: Arc<GuestMemory>,
     pub(super) irq: Arc<FakeIrqSink>,
     pub(super) cmd_off: u64,
@@ -64,7 +64,11 @@ impl Harness {
             relative_mouse,
         };
         let xhci = XhciPci::new(cfg, Arc::clone(&mem), irq.clone()).unwrap();
+        (Self::on(xhci.into(), mem, irq), tmp)
+    }
 
+    /// Set up one that is there, as a guest's driver does.
+    fn on(xhci: Arc<XhciPci>, mem: Arc<GuestMemory>, irq: Arc<FakeIrqSink>) -> Self {
         // Program ERST (1 segment, 64 TRBs).
         let mut erst_ent = [0u8; 16];
         erst_ent[0..8].copy_from_slice(&EVT_RING.to_le_bytes());
@@ -78,7 +82,7 @@ impl Harness {
         xhci.bar_write(0, RT_IR0_BASE + IR_IMAN, 4, u64::from(IMAN_IE));
         xhci.bar_write(0, OP_USBCMD, 4, u64::from(USBCMD_RS | USBCMD_INTE));
 
-        (Self { xhci, mem, irq, cmd_off: 0, evt_off: 0 }, tmp)
+        Self { xhci, mem, irq, cmd_off: 0, evt_off: 0 }
     }
 
     pub(super) fn push_cmd(&mut self, trb: Trb) {
@@ -210,6 +214,39 @@ impl Harness {
         let mut out = vec![0u8; len as usize];
         self.mem.read_bytes(DATA_BUF, &mut out).unwrap();
         out
+    }
+}
+
+/// A guest's driver for the keyboard (port 1) or the tablet (port 2) of a machine.
+#[cfg(windows)]
+pub(crate) struct HidDriver {
+    harness: Harness,
+    slot: u8,
+    asked: u64,
+}
+
+#[cfg(windows)]
+impl HidDriver {
+    pub(crate) fn new(xhci: Arc<XhciPci>, mem: Arc<GuestMemory>, port: u8) -> Self {
+        let mut harness = Harness::on(xhci, mem, Arc::new(FakeIrqSink::new()));
+        let slot = harness.setup_slot(port);
+        harness.configure_eps(slot, 1 << 3, true, false);
+        // SET_CONFIGURATION = 1.
+        harness.send_ep0_in(slot, [0x00, 0x09, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00], 0);
+        Self { harness, slot, asked: 0 }
+    }
+
+    /// Ask for a report, and wait until there is one.
+    pub(crate) fn report<const LEN: usize>(&mut self) -> [u8; LEN] {
+        let h = &mut self.harness;
+        let request = Trb { param: DATA_BUF, status: LEN as u32, control: (TRB_NORMAL << 10) | (1 << 5) | 1 };
+        assert!(request.write(&h.mem, EP1_IN_RING + self.asked * 16));
+        self.asked += 1;
+        h.xhci.bar_write(0, DBOFF + u64::from(self.slot) * 4, 4, 3);
+        assert_eq!((h.wait_evt().status >> 24) & 0xff, CC_SUCCESS);
+        let mut report = [0; LEN];
+        h.mem.read_bytes(DATA_BUF, &mut report).unwrap();
+        report
     }
 }
 

@@ -40,9 +40,10 @@ pub use unix::*;
 pub(crate) use windows::pipe_tests;
 #[cfg(windows)]
 pub use windows::{
-    PipeEnd, WakePipe, advise_anon_reclaim, advise_anon_reuse, advise_guest_ram, configure_disk_nocache,
-    discard_guest_ram, local_time_offset_secs, map_guest_ram, new_notify_event, on_console_end, reflink_file,
-    security, serve_pipe, set_sparse, signal_event, take_event, unmap_guest_ram,
+    ClientProcess, PipeEnd, WakePipe, advise_anon_reclaim, advise_anon_reuse, advise_guest_ram,
+    configure_disk_nocache, discard_guest_ram, end_if_thread_was_left_behind, leave_thread_behind,
+    local_time_offset_secs, map_guest_ram, new_notify_event, on_console_end, reflink_file, security,
+    serve_pipe, serve_unbuffered_pipe, set_sparse, signal_event, take_event, unmap_guest_ram,
 };
 
 use std::fs::File;

@@ -212,6 +212,8 @@ impl State {
 
 fn give_up(why: &str) -> ! {
     eprintln!("guesthouse-vmm: {why}");
+    #[cfg(windows)]
+    crate::os::end_if_thread_was_left_behind(EXIT_NOT_SAVED as u8);
     std::process::exit(EXIT_NOT_SAVED)
 }
 

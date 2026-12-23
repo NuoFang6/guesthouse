@@ -115,9 +115,15 @@ unsafe fn sid_text(sid: PSID) -> io::Result<String> {
 
 /// The SID of the user this process runs as.
 pub fn own_user() -> io::Result<String> {
+    // SAFETY: a pseudo handle, which is always valid.
+    user_of(unsafe { GetCurrentProcess() })
+}
+
+/// The SID of the user that a process runs as.
+pub(super) fn user_of(process: HANDLE) -> io::Result<String> {
     let mut token: HANDLE = null_mut();
-    // SAFETY: this process's pseudo handle, and a place for the token.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) } == 0 {
+    // SAFETY: Windows checks the handle, and there is a place for the token.
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut token) } == 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: a new handle that nothing else owns.

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows_sys::Wdk::Storage::FileSystem::FILE_PIPE_REJECT_REMOTE_CLIENTS;
+use windows_sys::Wdk::Storage::FileSystem::{FILE_PIPE_CONNECTED_STATE, FILE_PIPE_REJECT_REMOTE_CLIENTS};
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY};
 use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 
@@ -108,6 +108,15 @@ impl Client {
             thread::sleep(Duration::from_millis(1));
         }
     }
+}
+
+pub(crate) fn has_client(end: &PipeEnd) -> bool {
+    end.state().is_some_and(|state| state.NamedPipeState == FILE_PIPE_CONNECTED_STATE)
+}
+
+/// Break this end, so that Windows refuses all that is asked of it from here on.
+pub(crate) fn spoil(end: &mut PipeEnd) {
+    end.pipe = new_event().unwrap();
 }
 
 fn wait_for(mut ready: impl FnMut() -> bool) {
@@ -290,4 +299,52 @@ fn a_pipe_needs_its_full_name() {
         let err = serve_pipe(name.as_ref(), 1).err().unwrap();
         assert_eq!(err.kind(), ErrorKind::InvalidInput, "{name}");
     }
+}
+
+#[test]
+fn an_unbuffered_pipe_says_whether_all_was_read() {
+    let name = new_name();
+    let mut end = serve_unbuffered_pipe(&name, 1).unwrap().remove(0);
+    let mut client = Client::connect(&name);
+    wait_for(|| end.accept().unwrap());
+    assert_eq!(end.write(b"hello").unwrap(), 5);
+    assert!(!end.all_read().unwrap());
+    client.pipe.read_exact(&mut [0; 4]).unwrap();
+    assert!(!end.all_read().unwrap(), "a part is not all");
+    assert_eq!(end.write(b"!").unwrap_err().kind(), ErrorKind::WouldBlock);
+    client.pipe.read_exact(&mut [0; 1]).unwrap();
+    assert!(end.all_read().unwrap());
+    assert!(end.hang_up());
+
+    // One that goes without having read it.
+    end.listen().unwrap();
+    let client = Client::connect(&name);
+    wait_for(|| end.accept().unwrap());
+    end.write(b"hello").unwrap();
+    drop(client);
+    wait_for(|| end.all_read().is_err());
+    assert!(!end.hang_up());
+
+    // And whoever reads while we hang up has either all of it or not, and we know which.
+    let mut counts = [0; 2];
+    for round in 0..2000 {
+        end.listen().unwrap();
+        let mut client = Client::connect(&name);
+        wait_for(|| end.accept().unwrap());
+        let reader = thread::spawn(move || {
+            let mut heard = 0;
+            while let Ok(len @ 1..) = client.pipe.read(&mut [0; 64]) {
+                heard += len;
+            }
+            heard
+        });
+        assert_eq!(end.write(&[7; 100]).unwrap(), 100);
+        for _ in 0..round % 100 * 400 {
+            std::hint::spin_loop();
+        }
+        let all_read = end.hang_up();
+        assert_eq!(all_read, reader.join().unwrap() == 100, "round {round}");
+        counts[usize::from(all_read)] += 1;
+    }
+    println!("not read {}, read {}", counts[0], counts[1]);
 }

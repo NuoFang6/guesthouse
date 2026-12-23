@@ -83,7 +83,7 @@ fn cdrom_and_answer_disc_report_distinct_usb_serials_and_check_bot_requests() {
     xhci.bar_write(0, RT_IR0_BASE + IR_IMAN, 4, u64::from(IMAN_IE));
     xhci.bar_write(0, OP_USBCMD, 4, u64::from(USBCMD_RS | USBCMD_INTE));
 
-    let mut h = Harness { xhci, mem, irq: Arc::new(FakeIrqSink::new()), cmd_off: 0, evt_off: 0 };
+    let mut h = Harness { xhci: xhci.into(), mem, irq: Arc::new(FakeIrqSink::new()), cmd_off: 0, evt_off: 0 };
     // Connected USB 2.0 ports start in Polling state with CSC=1, PED=0.
     let p1 = h.xhci.bar_read(0, PORT_REGS_BASE, 4) as u32;
     assert_eq!(p1 & PORTSC_PLS_MASK, PORTSC_PLS_POLLING);
@@ -398,7 +398,7 @@ fn usb_stick_enumerates_on_port_9_and_persists_multipacket_write_and_sense() {
     xhci.bar_write(0, RT_IR0_BASE + IR_IMAN, 4, u64::from(IMAN_IE));
     xhci.bar_write(0, OP_USBCMD, 4, u64::from(USBCMD_RS | USBCMD_INTE));
 
-    let mut h = Harness { xhci, mem, irq: Arc::new(FakeIrqSink::new()), cmd_off: 0, evt_off: 0 };
+    let mut h = Harness { xhci: xhci.into(), mem, irq: Arc::new(FakeIrqSink::new()), cmd_off: 0, evt_off: 0 };
     let boot_evts = h.drain_evts();
     let ports: Vec<u8> = boot_evts.iter().map(|e| ((e.param >> 24) & 0xff) as u8).collect();
     assert_eq!(ports, vec![1, 2, 5, 6, 9]);

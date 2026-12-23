@@ -2,78 +2,22 @@
 //! `<run_dir>/input.sock`: the keyboard and pointer of the VM's window, in the words QEMU's own monitor
 //! takes them in, so that a window needn't know what runs its VM (`Guest` in `linux/app-core/src/input.rs`).
 //!
-//! As much of QMP as that is: the greeting, `qmp_capabilities`, `query-mice`, `input-send-event`, and
-//! `mouse_set` through `human-monitor-command`. The guest's restarts are told as QEMU's `RESET` event. One
-//! client is served at a time and the next waits, as with QEMU, so two windows never type at once.
-//!
-//! What comes is a window's, which is the user's own program, but nothing here counts on that: a line, a
-//! batch and what waits to be sent have a most, commands come no faster than [`MOST_COMMANDS`] a
-//! [`WINDOW`], and keys and buttons a client leaves held are let go when it goes.
+//! What is said is in `qmp_words`. One client is served at a time and the next waits, as with QEMU, so two
+//! windows never type at once. Keys and buttons a client leaves held are let go when it goes.
 
-use std::collections::VecDeque;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde_json::{Value, json};
-
-use super::held::{Held, InputTarget};
-use super::input::{
-    KOSM_BTN_EXTRA, KOSM_BTN_LEFT, KOSM_BTN_MIDDLE, KOSM_BTN_RIGHT, KOSM_BTN_SIDE, MAX_EVDEV_KEY,
-    MAX_INPUT_EVENTS_PER_RPC, qcode_to_evdev,
-};
+use super::held::InputTarget;
+use super::qmp_words::Talk;
 use super::{bind_socket_0600, configure_client_socket, remove_owned_socket};
 use crate::os::{EventPoller, PollEvent, WakePipe, verify_peer_euid};
-use crate::traits::{VmControlTarget, VmmInputEvent};
-
-/// A batch of the most events, written long, is a small part of this.
-const LONGEST_LINE: usize = 64 * 1024;
-/// Answers a client has not taken. One that takes none is let go of.
-const MOST_UNSENT: usize = 64 * 1024;
-/// A window sends a pointer's motion 250 times a second. This leaves room for a fast wheel and typing at
-/// the same time, and none for a flood.
-const MOST_COMMANDS: u32 = 400;
-const WINDOW: Duration = Duration::from_millis(100);
-/// How often, and how long apart, events that let something go are tried when the guest's queue is full.
-const RELEASE_TRIES: u32 = 20;
-const RELEASE_WAIT: Duration = Duration::from_millis(1);
-const TABLET_RANGE: i64 = 32_767;
-
-/// QEMU's names, which the window tells the two by, and the numbers `mouse_set` takes.
-const TABLET: (&str, u64) = ("QEMU HID Tablet", 1);
-const MOUSE: (&str, u64) = ("QEMU HID Mouse", 2);
-
-/// Keys whose PC scan code is not their Linux code: the ones with an `E0` before them, which QEMU's
-/// numbers write as the high bit.
-const EXTENDED_KEYS: [(u64, u16); 22] = [
-    (0x9c, 96),
-    (0x9d, 97),
-    (0xa0, 113),
-    (0xae, 114),
-    (0xb0, 115),
-    (0xb5, 98),
-    (0xb7, 99),
-    (0xb8, 100),
-    (0xc6, 119),
-    (0xc7, 102),
-    (0xc8, 103),
-    (0xc9, 104),
-    (0xcb, 105),
-    (0xcd, 106),
-    (0xcf, 107),
-    (0xd0, 108),
-    (0xd1, 109),
-    (0xd2, 110),
-    (0xd3, 111),
-    (0xdb, 125),
-    (0xdc, 126),
-    (0xdd, 127),
-];
+use crate::traits::VmControlTarget;
 
 struct Shared {
     stop: AtomicBool,
@@ -181,16 +125,16 @@ fn serve(listener: &UnixListener, poller: &EventPoller, shared: &Shared, target:
         let resets = shared.resets.load(Ordering::Acquire);
         if let Some(served) = &mut client {
             for _ in told..resets {
-                served.tell_reset();
+                served.talk.tell_reset();
             }
             let fd = served.stream.as_raw_fd();
-            let goes_on = !came(fd) || served.read(target, &shared.stop).is_ok();
+            let goes_on = !came(fd) || served.talk.read(&mut served.stream, target, &shared.stop).is_ok();
             let sent = goes_on && served.flush(poller).is_ok();
             if !sent {
                 let _ = poller.deregister(fd);
                 if let Some(gone) = client.take() {
                     // The window closed, or crashed, with these held.
-                    target.let_go(gone.held);
+                    target.let_go(gone.talk.held);
                 }
                 // The next in the queue, if there is one, is there at once.
                 if poller.register(door, door as u64, true, false).is_err() {
@@ -206,20 +150,14 @@ fn serve(listener: &UnixListener, poller: &EventPoller, shared: &Shared, target:
         told = resets;
     }
     if let Some(last) = client {
-        target.let_go(last.held);
+        target.let_go(last.talk.held);
     }
 }
 
 struct Client {
     stream: UnixStream,
-    /// What came of a line that hasn't ended.
-    unread: Vec<u8>,
-    unsent: VecDeque<u8>,
+    talk: Talk,
     waits_to_send: bool,
-    greeted: bool,
-    held: Held,
-    window: Instant,
-    commands: u32,
 }
 
 impl Client {
@@ -229,55 +167,15 @@ impl Client {
         verify_peer_euid(fd)?;
         configure_client_socket(&stream)?;
         poller.register(fd, fd as u64, true, false)?;
-        let mut client = Self {
-            stream,
-            unread: Vec::new(),
-            unsent: VecDeque::new(),
-            waits_to_send: false,
-            greeted: false,
-            held: Held::default(),
-            window: Instant::now(),
-            commands: 0,
-        };
-        client.say(&json!({"QMP": {
-            "version": {"qemu": {"major": 0, "minor": 0, "micro": 0}, "package": "guesthouse-vmm"},
-            "capabilities": [],
-        }}));
+        let mut client = Self { stream, talk: Talk::new(), waits_to_send: false };
         client.flush(poller)?;
         Ok(client)
     }
 
-    fn say(&mut self, message: &Value) {
-        self.unsent.extend(message.to_string().bytes());
-        self.unsent.push_back(b'\n');
-    }
-
-    fn tell_reset(&mut self) {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-        self.say(&json!({
-            "timestamp": {"seconds": now.as_secs(), "microseconds": now.subsec_micros()},
-            "event": "RESET",
-            "data": {"guest": true, "reason": "guest-reset"},
-        }));
-    }
-
     /// An error is a client to let go of.
     fn flush(&mut self, poller: &EventPoller) -> io::Result<()> {
-        while !self.unsent.is_empty() {
-            match self.stream.write(self.unsent.as_slices().0) {
-                Ok(0) => return Err(ErrorKind::WriteZero.into()),
-                Ok(sent) => {
-                    self.unsent.drain(..sent);
-                }
-                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
-            }
-        }
-        if self.unsent.len() > MOST_UNSENT {
-            return Err(io::Error::other("the client takes no answers"));
-        }
-        let waits = !self.unsent.is_empty();
+        self.talk.flush(&mut self.stream)?;
+        let waits = self.talk.waits_to_send();
         if waits != self.waits_to_send {
             let fd = self.stream.as_raw_fd();
             poller.modify(fd, fd as u64, true, waits)?;
@@ -285,215 +183,20 @@ impl Client {
         }
         Ok(())
     }
-
-    /// Takes what is there, one buffer of it, and does each whole line. The rest wakes the poller again.
-    fn read(&mut self, target: &InputTarget<'_>, stop: &AtomicBool) -> io::Result<()> {
-        let mut buffer = [0u8; 8192];
-        let read = match self.stream.read(&mut buffer) {
-            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
-            Ok(read) => read,
-            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
-                return Ok(());
-            }
-            Err(error) => return Err(error),
-        };
-        self.unread.extend_from_slice(&buffer[..read]);
-        let mut done = 0;
-        while let Some(length) = self.unread[done..].iter().position(|byte| *byte == b'\n') {
-            if stop.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            self.pace();
-            let line = done..done + length;
-            done += length + 1;
-            if !self.unread[line.clone()].trim_ascii().is_empty() {
-                let answer = match serde_json::from_slice::<Value>(&self.unread[line]) {
-                    Ok(request) => self.answer(&request, target),
-                    Err(_) => refusal("GenericError", "JSON parse error"),
-                };
-                self.say(&answer);
-            }
-        }
-        self.unread.drain(..done);
-        if self.unread.len() > LONGEST_LINE {
-            return Err(ErrorKind::InvalidData.into());
-        }
-        Ok(())
-    }
-
-    /// Holds up a client that sends too much. It waits in its socket, and nobody else for this thread.
-    fn pace(&mut self) {
-        if self.window.elapsed() >= WINDOW {
-            (self.window, self.commands) = (Instant::now(), 0);
-        }
-        self.commands += 1;
-        if self.commands > MOST_COMMANDS {
-            thread::sleep(WINDOW.saturating_sub(self.window.elapsed()));
-            (self.window, self.commands) = (Instant::now(), 1);
-        }
-    }
-
-    fn answer(&mut self, request: &Value, target: &InputTarget<'_>) -> Value {
-        let mut answer = match self.done(request, target) {
-            Ok(value) => json!({"return": value}),
-            Err(refused) => refused,
-        };
-        if let Some(id) = request.get("id") {
-            answer["id"] = id.clone();
-        }
-        answer
-    }
-
-    fn done(&mut self, request: &Value, target: &InputTarget<'_>) -> Result<Value, Value> {
-        let command = request["execute"].as_str().unwrap_or_default();
-        let given = &request["arguments"];
-        if command == "qmp_capabilities" {
-            self.greeted = true;
-            return Ok(json!({}));
-        }
-        if !self.greeted {
-            return Err(refusal(
-                "CommandNotFound",
-                "Expecting capabilities negotiation with 'qmp_capabilities'",
-            ));
-        }
-        match command {
-            "query-mice" => {
-                let mouse = |(name, index): (&str, u64), absolute| json!({"name": name, "index": index, "current": absolute, "absolute": absolute});
-                let mut mice = vec![mouse(TABLET, true)];
-                if target.vm.has_relative_mouse() {
-                    mice.push(mouse(MOUSE, false));
-                }
-                Ok(Value::Array(mice))
-            }
-            "input-send-event" => self.send(given, target).map(|()| json!({})),
-            "human-monitor-command" => {
-                let line = given["command-line"].as_str().unwrap_or_default();
-                let index: Option<u64> =
-                    line.trim().strip_prefix("mouse_set ").and_then(|index| index.trim().parse().ok());
-                match index {
-                    Some(index) if index == TABLET.1 || index == MOUSE.1 => {
-                        target
-                            .vm
-                            .select_pointer(index == MOUSE.1)
-                            .map_err(|why| refusal("GenericError", &why))?;
-                        Ok(json!(""))
-                    }
-                    _ => Err(refusal(
-                        "GenericError",
-                        "only mouse_set of a mouse query-mice names is known here",
-                    )),
-                }
-            }
-            _ => Err(refusal("CommandNotFound", &format!("The command {command:.64} has not been found"))),
-        }
-    }
-
-    fn send(&mut self, given: &Value, target: &InputTarget<'_>) -> Result<(), Value> {
-        let wrong = |why: &str| refusal("GenericError", why);
-        let list = given["events"].as_array().ok_or_else(|| wrong("Parameter 'events' is missing"))?;
-        if list.len() > MAX_INPUT_EVENTS_PER_RPC {
-            return Err(wrong("too many events at once"));
-        }
-        // All of them are understood before any is sent.
-        let mut events = Vec::with_capacity(list.len());
-        for event in list {
-            events.extend(event_of(event).map_err(wrong)?);
-        }
-        // QEMU drops what is typed at a paused guest too, which would get it all at once when it goes on.
-        // What lets go still goes, or it would find a key held that nobody holds.
-        if target.vm.status().paused {
-            events.retain(is_letting_go);
-        }
-        if events.is_empty() {
-            return Ok(());
-        }
-        let released = self.held.clone().take_released(&events);
-        // What is refused is not held: the guest never had it, and may have nothing to press it on.
-        // A full queue may lose a motion, and the next one says as much. The window takes no notice of an error,
-        // and won't say a second time that a key is up.
-        let releases = released.releases();
-        let tries = if events.iter().any(is_letting_go) { RELEASE_TRIES } else { 0 };
-        if let Err(why) = target.send_or_owe(&events, released, tries, RELEASE_WAIT) {
-            let _ = self.held.take_released(&releases);
-            return Err(wrong(&why));
-        }
-        self.held.update(&events);
-        Ok(())
-    }
-}
-
-fn is_letting_go(event: &VmmInputEvent) -> bool {
-    matches!(event, VmmInputEvent::Key { down: false, .. } | VmmInputEvent::Button { down: false, .. })
-}
-
-fn refusal(class: &str, why: &str) -> Value {
-    json!({"error": {"class": class, "desc": why}})
-}
-
-/// One of QEMU's `InputEvent`s. A wheel is a button there, which turns when it is pressed.
-fn event_of(event: &Value) -> Result<Option<VmmInputEvent>, &'static str> {
-    let data = &event["data"];
-    let down = || data["down"].as_bool().ok_or("an event without 'down'");
-    let axis = || match data["axis"].as_str() {
-        Some("x") => Ok(0),
-        Some("y") => Ok(1),
-        _ => Err("an axis that is neither x nor y"),
-    };
-    let value = || data["value"].as_i64().ok_or("an axis without a value");
-    Ok(Some(match event["type"].as_str() {
-        Some("key") => {
-            VmmInputEvent::Key { code: key_of(&data["key"]).ok_or("an unknown key")?, down: down()? }
-        }
-        Some("btn") => {
-            let down = down()?;
-            let turned = |axis, value| down.then_some(VmmInputEvent::Wheel { axis, value });
-            let code = match data["button"].as_str() {
-                Some("left") => KOSM_BTN_LEFT,
-                Some("middle") => KOSM_BTN_MIDDLE,
-                Some("right") => KOSM_BTN_RIGHT,
-                Some("side") => KOSM_BTN_SIDE,
-                Some("extra") => KOSM_BTN_EXTRA,
-                Some("wheel-up") => return Ok(turned(0, 1)),
-                Some("wheel-down") => return Ok(turned(0, -1)),
-                Some("wheel-right") => return Ok(turned(1, 1)),
-                Some("wheel-left") => return Ok(turned(1, -1)),
-                _ => return Err("an unknown button"),
-            };
-            VmmInputEvent::Button { code, down }
-        }
-        Some("abs") => VmmInputEvent::Abs { axis: axis()?, value: value()?.clamp(0, TABLET_RANGE) as i32 },
-        Some("rel") => {
-            let value = value()?.clamp(-TABLET_RANGE, TABLET_RANGE) as i32;
-            VmmInputEvent::Rel { axis: axis()?, value }
-        }
-        _ => return Err("an unknown kind of event"),
-    }))
-}
-
-/// A key by its PC scan code, as the window sends it, or by QEMU's name for it.
-fn key_of(key: &Value) -> Option<u16> {
-    match key["type"].as_str()? {
-        "qcode" => qcode_to_evdev(key["data"].as_str()?),
-        "number" => {
-            let number = key["data"].as_u64()?;
-            let extended = EXTENDED_KEYS.iter().find(|(code, _)| *code == number).map(|found| found.1);
-            // Of the others, a scan code is the Linux code.
-            extended.or_else(|| u16::try_from(number).ok().filter(|code| (1..=MAX_EVDEV_KEY).contains(code)))
-        }
-        _ => None,
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::ControlServer;
     use crate::control::held::InputOrder;
-    use crate::traits::{AccelStats, BlockStats, VmStatus};
-    use std::io::BufReader;
+    use crate::control::qmp_words::{MOST_COMMANDS, RELEASE_TRIES, RELEASE_WAIT, WINDOW};
+    use crate::control::{ControlServer, MAX_INPUT_EVENTS_PER_RPC};
+    use crate::traits::{AccelStats, BlockStats, VmStatus, VmmInputEvent};
+    use serde_json::{Value, json};
+    use std::io::{BufReader, Read, Write};
     use std::os::unix::fs::MetadataExt;
     use std::sync::Mutex;
+    use std::time::{Duration, Instant};
 
     const SOON: Duration = Duration::from_secs(5);
 

@@ -54,6 +54,16 @@ fn access_text(user: &str) -> String {
 /// Make the pipe with this full name, `\\.\pipe\...`, for `clients` programs of this user at a time. Each of
 /// the instances waits for one. Fails when anybody has the name already.
 pub fn serve_pipe(name: &OsStr, clients: usize) -> io::Result<Vec<PipeEnd>> {
+    serve(name, clients, BUFFER)
+}
+
+/// The same, but nothing that is written waits in the pipe: a write is over once the client has read all of it,
+/// which [`PipeEnd::all_read`] and [`PipeEnd::hang_up`] tell.
+pub fn serve_unbuffered_pipe(name: &OsStr, clients: usize) -> io::Result<Vec<PipeEnd>> {
+    serve(name, clients, 0)
+}
+
+fn serve(name: &OsStr, clients: usize, kept: u32) -> io::Result<Vec<PipeEnd>> {
     let prefix = name.as_encoded_bytes().get(..PREFIX.len());
     if !prefix.is_some_and(|start| start.eq_ignore_ascii_case(PREFIX.as_bytes()))
         || name.len() == PREFIX.len()
@@ -64,7 +74,7 @@ pub fn serve_pipe(name: &OsStr, clients: usize) -> io::Result<Vec<PipeEnd>> {
     let wide = wide(name)?;
     let access = Descriptor::from_text(&access_text(&own_user()?))?;
     let make = |index| {
-        PipeEnd::new(&wide, &access, clients, index == 0).map_err(|e| {
+        PipeEnd::new(&wide, &access, clients, kept, index == 0).map_err(|e| {
             let err = format!("make the pipe {}: {e} Another program may have its name.", name.display());
             io::Error::new(e.kind(), err)
         })
@@ -173,10 +183,12 @@ pub struct PipeEnd {
     /// Why there is no more to read.
     end: Option<i32>,
     output: Request,
+    /// Whether something written to this client was not read in full.
+    unread_words: bool,
 }
 
 impl PipeEnd {
-    fn new(name: &[u16], access: &Descriptor, instances: usize, first: bool) -> io::Result<Self> {
+    fn new(name: &[u16], access: &Descriptor, instances: usize, kept: u32, first: bool) -> io::Result<Self> {
         let first = if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
         let attributes = access.attributes();
         // SAFETY: the name ends in a zero, and it and the attributes live through the call.
@@ -186,7 +198,7 @@ impl PipeEnd {
                 PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | first,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 instances as u32,
-                BUFFER,
+                kept,
                 BUFFER,
                 0,
                 &raw const attributes,
@@ -198,12 +210,12 @@ impl PipeEnd {
         // SAFETY: a new handle that nothing else owns.
         let pipe = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
         let (input, output) = (Request::new()?, Request::new()?);
-        let mut end = Self { pipe, input, unread: 0..0, end: None, output };
+        let mut end = Self { pipe, input, unread: 0..0, end: None, output, unread_words: false };
         end.listen()?;
         Ok(end)
     }
 
-    fn raw(&self) -> HANDLE {
+    pub(super) fn raw(&self) -> HANDLE {
         self.pipe.as_raw_handle().cast()
     }
 
@@ -217,7 +229,8 @@ impl PipeEnd {
         self.output.event.as_raw_handle() as RawObject
     }
 
-    fn listen(&mut self) -> io::Result<()> {
+    /// Wait for a client, after [`Self::hang_up`].
+    pub fn listen(&mut self) -> io::Result<()> {
         let next = self.input.next();
         // SAFETY: our own pipe, and memory that stays until the request is over.
         let ok = unsafe { ConnectNamedPipe(self.raw(), next) };
@@ -289,7 +302,7 @@ impl PipeEnd {
     /// Like a socket that doesn't block: how much of it was taken, or `WouldBlock` while the client has yet
     /// to read what was written before.
     pub fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.output.result(&self.pipe, false)?;
+        self.last_write(false)?;
         let len = data.len().min(CHUNK);
         if len == 0 {
             return Ok(0);
@@ -299,7 +312,21 @@ impl PipeEnd {
         unsafe { copy.copy_from(data.as_ptr(), len) };
         // SAFETY: our own pipe, and memory that stays until the request is over.
         let ok = unsafe { WriteFile(self.raw(), copy, len as u32, null_mut(), next) };
-        self.output.started(ok).map(|()| len)
+        self.output.started(ok).inspect_err(|_| self.unread_words = true).map(|()| len)
+    }
+
+    fn last_write(&mut self, wait: bool) -> io::Result<()> {
+        let result = self.output.result(&self.pipe, wait);
+        self.unread_words |= result.as_ref().is_err_and(|e| e.kind() != ErrorKind::WouldBlock);
+        result.map(drop)
+    }
+
+    /// On an unbuffered pipe, whether the client has read all that was written.
+    pub fn all_read(&mut self) -> io::Result<bool> {
+        match self.last_write(false) {
+            Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(false),
+            result => result.map(|()| true),
+        }
     }
 
     /// What Windows says of this end, if it does.
@@ -329,15 +356,24 @@ impl PipeEnd {
         // SAFETY: our own pipe. Without a structure all of its requests are meant.
         unsafe { CancelIoEx(self.raw(), null()) };
         let _ = self.input.result(&self.pipe, true);
-        let _ = self.output.result(&self.pipe, true);
+        let _ = self.last_write(true);
+    }
+
+    /// Send the client away, along with what it has not read. On an unbuffered pipe this says whether that was
+    /// nothing. It is certain, as the client can read no more from here on.
+    pub fn hang_up(&mut self) -> bool {
+        // Before the requests are ended. One that is cancelled while the client reads the last of it may count
+        // as cancelled, although all of it was read.
+        // SAFETY: our own pipe.
+        unsafe { DisconnectNamedPipe(self.raw()) };
+        self.cancel();
+        (self.unread, self.end) = (0..0, None);
+        !std::mem::take(&mut self.unread_words)
     }
 
     /// Send the client away, along with what it has not read, and wait for the next one.
     pub fn disconnect(&mut self) -> io::Result<()> {
-        self.cancel();
-        // SAFETY: our own pipe.
-        unsafe { DisconnectNamedPipe(self.raw()) };
-        (self.unread, self.end) = (0..0, None);
+        self.hang_up();
         self.listen()
     }
 }

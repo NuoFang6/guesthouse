@@ -141,6 +141,12 @@ pub trait RamFbFrameSink: Send + Sync {
     /// Publish a tightly packed 32-bpp framebuffer snapshot (`pixels.len() >= stride * height`).
     fn publish_frame(&self, width: u32, height: u32, stride: u32, fourcc: u32, pixels: &[u8]);
 
+    /// Publish the picture from where the guest drew it, if it has changed. Says whether it did, or `None`
+    /// from a sink that wants a copy, through [`Self::publish_frame`].
+    fn publish_in_place(&self, _mem: &GuestMemory, _cfg: &RamFbConfig) -> Option<bool> {
+        None
+    }
+
     /// Unix descriptors, or events on Windows, of the listener and the viewers, monitored by the quiescent `ramfb`
     /// publisher thread so incoming viewer connections, `Hello`/`Release` packets, and disconnects
     /// wake the publisher immediately without periodic polling.
@@ -160,10 +166,18 @@ pub trait RamFbFrameSink: Send + Sync {
         true
     }
 
+    /// Whether a viewer has no picture at all yet. It gets one from a paused guest too.
+    fn lacks_a_picture(&self) -> bool {
+        false
+    }
+
     /// Non-blocking socket/session maintenance invoked on wake or socket readiness (accept pending
     /// viewers, enforce peer credentials, process `Hello`/`Release`/disconnects, and push any
     /// cached frame to newly ready viewers).
     fn service(&self) {}
+
+    /// The publisher ends. Called on its thread, for what must not hold up any other.
+    fn close(&self) {}
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -320,6 +334,9 @@ impl RamFb {
         if self.mem.checked_offset(fb.addr, fb.byte_len).is_none() {
             return false;
         }
+        if let Some(published) = self.sink.publish_in_place(&self.mem, &fb.to_config()) {
+            return published;
+        }
         let Some(row_bytes) = (fb.width as usize).checked_mul(4) else {
             return false;
         };
@@ -413,7 +430,8 @@ impl RamFb {
                     };
                     let has_viewers = ramfb.sink.has_viewers();
 
-                    let timeout = if is_active && !is_paused && has_viewers {
+                    let goes_on = !is_paused || ramfb.sink.lacks_a_picture();
+                    let timeout = if is_active && goes_on && has_viewers {
                         let now = Instant::now();
                         let due = last_seen_gen != Some(cur_gen)
                             || next_capture_at.is_none_or(|deadline| now >= deadline);
@@ -450,6 +468,7 @@ impl RamFb {
                         Err(_) => break,
                     }
                 }
+                ramfb.sink.close();
             })
             .expect("spawn ramfb-publisher thread");
 
@@ -498,14 +517,28 @@ impl RamFbPublisher {
 
     /// Stop the publisher thread immediately and wait for it to exit.
     pub fn stop(&mut self) {
+        self.stop_within(None);
+    }
+
+    /// The same, but if there is a `limit` wait no longer than that. Says whether the thread has ended. One that
+    /// hasn't is left to itself.
+    pub fn stop_within(&mut self, limit: Option<Duration>) -> bool {
         self.stop_flag.store(true, Ordering::Release);
         {
             // Serialize with the worker's wait-predicate check to prevent lost wakeups.
             let _guard = self.ramfb.state.lock().unwrap_or_else(|e| e.into_inner());
             self.wake_pipe.force_wake();
         }
+        let mut ended = true;
         if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+            let started = Instant::now();
+            while limit.is_some_and(|limit| started.elapsed() < limit) && !handle.is_finished() {
+                thread::sleep(Duration::from_millis(1));
+            }
+            ended = limit.is_none() || handle.is_finished();
+            if ended {
+                let _ = handle.join();
+            }
         }
         {
             let mut st = self.ramfb.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -513,6 +546,7 @@ impl RamFbPublisher {
                 st.wake_pipe = None;
             }
         }
+        ended
     }
 }
 
@@ -527,6 +561,17 @@ mod linux_sink;
 
 #[cfg(target_os = "linux")]
 pub use linux_sink::FrameSocketRamFbSink;
+
+#[cfg(windows)]
+mod cards;
+#[cfg(windows)]
+mod gpu;
+#[cfg(windows)]
+mod view;
+#[cfg(windows)]
+pub(crate) mod windows_sink;
+#[cfg(windows)]
+pub use windows_sink::FramePipeRamFbSink;
 
 #[cfg(test)]
 mod tests;

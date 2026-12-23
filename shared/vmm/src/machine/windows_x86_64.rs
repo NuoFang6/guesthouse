@@ -71,8 +71,6 @@ fn refuse_what_is_missing(cfg: &MachineConfig) -> Result<(), String> {
         ("--ipa-bits", cfg.ipa_bits.is_some()),
         ("--cpu-pin", cfg.cpu_pin.is_some()),
         ("--halt-poll-ns", cfg.halt_poll_ns.is_some()),
-        ("--input-sock", cfg.input_sock.is_some()),
-        ("--frame-sock", cfg.frame_sock.is_some()),
         ("--camera-sock", cfg.camera_sock.is_some()),
         ("--usb-helper-sock", cfg.usb_helper_sock.is_some()),
         ("--tpm-socket", cfg.tpm_socket.is_some()),
@@ -191,7 +189,7 @@ impl WindowsMachine {
                     vcpus.request_reset(WhpResetCause::GuestPort);
                 }
             }),
-            ramfb_sink: None,
+            ramfb_sink: names.frames(),
             ovmf_vars,
             with_userspace_pit: true,
             pit: Some(pit.ports()),
@@ -270,6 +268,7 @@ impl WindowsMachine {
                 Ok(()) => {
                     resets += 1;
                     log_reset(resets, &cause, started.elapsed());
+                    self.doors.guest_reset();
                 }
                 // Ended meanwhile. That reason stands.
                 Err(_) if self.vcpus.status().exit_reason.is_some() => {}
@@ -289,7 +288,7 @@ impl Drop for WindowsMachine {
         self.vcpus.request_shutdown(ExitReason::Quit);
         self.vcpus.wait();
         self.last_saves.vcpus_have_ended();
-        self.doors = Doors::default();
+        self.doors.close();
         // Nothing before this may wait for a disk.
         self.last_saves.wait();
         self.board.pci_bus.reset_all();
