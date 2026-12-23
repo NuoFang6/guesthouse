@@ -21,11 +21,22 @@ struct Channel {
     vp: AtomicU32,
     synic: Arc<dyn SynicBackend>,
     rings: Mutex<Option<Rings>>,
+    /// The guest hasn't heard of what is in its ring. Only used with the rings locked.
+    owes_signal: AtomicBool,
 }
 
 impl Channel {
     fn signal(&self) -> Result<(), VmmError> {
         self.synic.signal_event_flag(self.vp.load(Ordering::Acquire), VMBUS_MESSAGE_SINT, self.relid as u16)
+    }
+
+    /// Signals if that is due after a look at the rings. The guest can have the interrupt masked for a moment,
+    /// which says nothing about the rings, where everything is as it should be by now. As the next packet isn't
+    /// the first in the ring and needs no signal of its own, the one that was lost is made up for with it.
+    fn tell(&self, due: bool) {
+        if due || self.owes_signal.load(Ordering::Relaxed) {
+            self.owes_signal.store(self.signal().is_err(), Ordering::Relaxed);
+        }
     }
 }
 
@@ -63,25 +74,17 @@ impl VmbusChannelTransport for Channel {
     ) -> Result<bool, VmmError> {
         let guard = self.rings.lock().unwrap();
         let ring = &guard.as_ref().ok_or_else(closed)?.to_guest;
-        let Some(signal) = ring.send(kind, flags, transaction_id, payload)? else {
-            return Ok(false);
-        };
-        if signal {
-            self.signal()?;
-        }
-        Ok(true)
+        let sent = ring.send(kind, flags, transaction_id, payload)?;
+        self.tell(sent == Some(true));
+        Ok(sent.is_some())
     }
 
     fn try_recv_packet(&self) -> Result<Option<VmbusPacket>, VmmError> {
         let guard = self.rings.lock().unwrap();
         let ring = &guard.as_ref().ok_or_else(closed)?.from_guest;
-        let Some((packet, signal)) = ring.recv()? else {
-            return Ok(None);
-        };
-        if signal {
-            self.signal()?;
-        }
-        Ok(Some(packet))
+        let received = ring.recv()?;
+        self.tell(received.as_ref().is_some_and(|(_, signal)| *signal));
+        Ok(received.map(|(packet, _)| packet))
     }
 
     fn notify_guest(&self) -> Result<(), VmmError> {
@@ -153,6 +156,7 @@ impl Binding {
             vp: AtomicU32::new(request.vp),
             synic,
             rings: Mutex::new(Some(rings)),
+            owes_signal: AtomicBool::new(false),
         });
         let binding =
             Arc::new(Self { gpadl: request.gpadl, channel, device, event, callback: Mutex::new(()) });
