@@ -524,6 +524,17 @@ fn the_files_a_disk_is_built_on_are_recorded_only_as_its_header_names_them() {
         "a start takes it"
     );
     assert!(said(&context, "show work").0.contains("backing-files"));
+    // All of a raw disk is the guest's, which may have it begin as one that is built on another.
+    let raw = disk.with_extension("raw");
+    fs::rename(&disk, &raw).unwrap();
+    let native = Machine {
+        disk: raw.display().to_string(),
+        vmm_backend: crate::vmm_backend::VmmBackend::Native,
+        backing_files: Vec::new(),
+        ..machine
+    };
+    native.save(&context).unwrap();
+    assert!(refused_with(base.to_str().unwrap()).contains("raw disks"));
 }
 
 #[test]

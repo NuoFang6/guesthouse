@@ -5,6 +5,7 @@ use super::args::Forwarding;
 use super::{backend, drive, run_task};
 use crate::context::Context;
 use crate::disk_image::backing::chain_to_record;
+use crate::disk_image::format::DiskFormat;
 use crate::display::{Driver, DriverPackage, forget_note, read_state};
 use crate::failure::{Failure, Result};
 use crate::gpu_identity::{Shown, maker_name, read_state as read_identity, write_state as write_identity};
@@ -515,6 +516,11 @@ pub(super) fn set(
         }
         "backing-files" => {
             must_be_off(context, &machine)?;
+            if DiskFormat::of_main(&machine) == DiskFormat::Raw {
+                return Err(Failure::new(
+                    "A machine on the native backend has raw disks, which are built on no file.",
+                ));
+            }
             let files: Vec<PathBuf> = match value {
                 "none" => Vec::new(),
                 named => std::env::split_paths(named).map(std::path::absolute).collect::<io::Result<_>>()?,

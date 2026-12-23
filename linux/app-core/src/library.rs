@@ -465,10 +465,18 @@ pub fn will_stay_text(context: &Context, machine: &Machine, owned: bool) -> Stri
     }
 }
 
+/// The disks from before a switch of its backend that are not in the machine's folder. What names them is in
+/// there, and goes with it, as may a folder on the way to one, so each is named as the file system finds it.
+pub fn kept_elsewhere(context: &Context, machine: &Machine) -> Vec<String> {
+    let real = |disk: String| fs::canonicalize(&disk).map_or(disk, |real| real.display().to_string());
+    crate::old_disk::elsewhere(context, machine).into_iter().map(real).collect()
+}
+
 /// Which files of a machine that has gone are still there. Nobody else would ever say, as nothing in the app
-/// names them any more.
-pub fn left_behind(context: &Context, machine: &Machine) -> Option<String> {
-    let found = extra_disks_that_stay(context, machine, false);
+/// names them any more. `kept` is what [`kept_elsewhere`] said before it went.
+pub fn left_behind(context: &Context, machine: &Machine, kept: &[String]) -> Option<String> {
+    let mut found = extra_disks_that_stay(context, machine, false);
+    found.extend(kept.iter().filter(|disk| Path::new(disk).exists()).cloned());
     let (disks, them) = if found.len() == 1 { ("an extra disk", "it") } else { ("extra disks", "them") };
     let name = &machine.name;
     (!found.is_empty()).then(|| {

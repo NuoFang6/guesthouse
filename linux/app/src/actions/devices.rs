@@ -15,7 +15,7 @@ pub mod usb;
 use crate::app::{App, Message};
 use facts::DevicesFacts;
 use guesthouse_app_core::actions::{LEAN_TASK, RECIPE_TASK, SCAN_ALL_TASK};
-use guesthouse_app_core::library::{delete, left_behind, remove_entry};
+use guesthouse_app_core::library::{delete, kept_elsewhere, left_behind, remove_entry};
 use guesthouse_app_core::machine::Machine;
 use guesthouse_app_core::profile;
 use guesthouse_app_core::tasks::State;
@@ -454,8 +454,9 @@ fn answered(app: &mut App, yes: bool) {
             app.areas.devices.removing = Some(id.clone());
             let what = if owned { "delete" } else { "remove" };
             app.jobs.spawn(format!("{what} {id}"), move |context| {
+                let kept = kept_elsewhere(context, &machine);
                 let done = if owned { delete(context, &machine) } else { remove_entry(context, &machine) };
-                let done = done.map(|()| left_behind(context, &machine)).map_err(|failure| failure.0);
+                let done = done.map(|()| left_behind(context, &machine, &kept)).map_err(|failure| failure.0);
                 Message::Devices(DevicesMsg::Removed(machine.id.clone(), done))
             });
         }

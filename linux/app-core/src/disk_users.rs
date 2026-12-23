@@ -108,6 +108,9 @@ pub(crate) fn check_stands_by_itself(context: &Context, file: &Path) -> Result<(
     let machines = &context.paths.machines;
     for id in sorted_names(machines).into_iter().filter(|id| !id.starts_with('.')) {
         let folder = machines.join(&id);
+        if !folder.is_dir() {
+            continue;
+        }
         let settings = read(&folder.join(MACHINE_FILE))?;
         let mut inner = Vec::new();
         for part in ["vars", "opencore", "android_data", "backing_files"] {

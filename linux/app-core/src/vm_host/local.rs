@@ -490,8 +490,11 @@ impl LocalHost<'_> {
             crate::stopped::saved(self.context, machine)?;
         }
         let backend = VmmBackend::resolve(machine.vmm_backend, env_override, native_binaries.is_some())?;
-        // QEMU opens whatever a disk's header names, jailed or not, and it may have written the header.
-        plan.checked_backing_files()?;
+        // QEMU opens whatever a disk's header names, jailed or not, and it may have written the header. All of a
+        // raw disk is the guest's, and what it begins with is no header.
+        if backend == VmmBackend::Qemu {
+            plan.checked_backing_files()?;
+        }
         self.context.make_run_folder(Some(plan.slot))?;
         // What the plugins' program hands out while this VM runs. Without it, it hands out none.
         let _ = crate::plugins::keep_started_ports(

@@ -521,6 +521,21 @@ fn a_switch_that_fails_late_takes_only_what_it_made() {
     assert!(switched(&context, VmmBackend::Qemu).unwrap_err().0.contains("/dev/null is no file"));
 }
 
+/// Writing the disks again can take long, and `set` doesn't wait for it.
+#[test]
+fn a_setting_changed_while_the_disks_are_written_stays_and_another_disk_stops_the_switch() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let machine = on_qemu(&scratch, &context);
+    let setup = Setup { backend: VmmBackend::Native, disk: "/new.raw".into(), ..Setup::of(&machine) };
+    Machine { start_snapshots: 1, ..machine.clone() }.save(&context).unwrap();
+    let next = as_saved(&context, &machine, &setup).unwrap();
+    assert_eq!((next.start_snapshots, Setup::of(&next)), (1, setup.clone()));
+    let other = Machine { extra_disks: vec![ExtraDisk::attached("/x.qcow2".into())], ..machine.clone() };
+    other.save(&context).unwrap();
+    assert!(as_saved(&context, &machine, &setup).unwrap_err().0.contains("not switched"));
+}
+
 /// Its settings were changed by hand, as they had to be before there was a switch.
 #[test]
 fn a_machine_moved_by_hand_gets_the_disk_its_backend_takes() {

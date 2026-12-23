@@ -89,6 +89,37 @@ fn native_backend_without_binary_returns_clear_failure_and_starts_nothing() {
     assert_eq!(read_pid(&daemon_pid), None, "daemon must not start when native binary is missing");
 }
 
+/// A guest had its raw disk begin as a qcow2 that is built on a file of the user's.
+#[test]
+fn a_raw_disk_is_never_read_as_one_that_is_built_on_a_file() {
+    use crate::vmm_backend::{NativeVmmBinaries, VmmBackend};
+
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let secret = scratch.write("secret", vec![7; 4096]);
+    let disk = scratch.path("disk.raw");
+    let made = Command::new("qemu-img")
+        .args(["create", "-q", "-f", "qcow2", "-F", "raw", "-b"])
+        .args([&secret, &disk])
+        .status();
+    assert!(made.unwrap().success());
+    let machine = Machine {
+        kind: Kind::Plain,
+        vmm_backend: VmmBackend::Native,
+        ..Machine::new("work", "Work", disk.to_str().unwrap(), "/v")
+    };
+    let plan = VmPlan::new(&context, &machine, Boot::Plain { iso: String::new() }, slots::first(), 0);
+    let bins = NativeVmmBinaries {
+        vmm: scratch.path("guesthouse-vmm"),
+        kosm_helper: None,
+        nvfwd_worker: None,
+        virgl_worker: None,
+    };
+    let said =
+        LocalHost::new(&context).start_with_resolution(&plan, &machine, None, Some(bins)).unwrap_err().0;
+    assert!(said.contains("was overwritten") && !said.contains("backing-files"), "{said}");
+}
+
 #[test]
 fn native_start_refuses_a_host_drive_it_cannot_take_before_anything_runs() {
     use crate::machine::Drive;
