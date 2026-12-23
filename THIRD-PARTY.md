@@ -9,6 +9,7 @@ Everything in this repo is under the RUXN Personal Use License 1.1 ([LICENSE](LI
 - The function numbers, the layout of `NV_LOGICAL_GPU_DATA` and the status code in the Windows guest's NVAPI wrapper, `guest/nvapi-shim/`, come from NVIDIA's [NVAPI SDK](https://github.com/NVIDIA/nvapi) (`nvapi_interface.h`, `nvapi.h` and `nvapi_lite_common.h`), under the MIT licence. Its notice is below.
 - The tables in the `nvfwd` device in `qemu/qemu-gpupv.patch` (`nv_tables.h`, `nv_tables_extra.h`, `fd_controls.h`, `class_tables.h`, `uvm_tables.h`), and `guest/linux/guest/fd_controls.h` and `guest/linux/guest/nv_tables_extra.h`, are made from those same modules, and each carries that notice. The offsets in `rm_layout.h` and `rusd.c` are from their public headers. Most of the numbers in `guest/linux/allow.txt` are from those headers too.
 - The Time Synchronization channel in `qemu/qemu-gpupv.patch` follows Linux's `hv_util.c`. Its instance ID and message layout come from Microsoft's [OpenVMM](https://github.com/microsoft/openvmm), under the MIT licence.
+- How the Windows VMM's NAT has a connection to a closed port of this PC refused at once (`take_the_first_refusal` in `mac/kosm-bus-host/src/net/nat/sockets/windows.rs`) comes from OpenVMM too, from `disable_connection_retries` in its `net_consomme`, at commit ef9ac0059435. Its notice is below.
 - The DMA engine's copy packet in `linux/backend-amd/src/sdma_copy.rs` follows the one in Mesa's `src/amd/common/ac_cmdbuf_sdma.c`, under the MIT licence.
 - The commands that close an encode session in `linux/backend-amd/src/video_close.rs`, and the packet numbers a session is read by there, follow Mesa's `src/gallium/drivers/radeonsi/radeon_vcn_enc_1_2.c`, `src/amd/common/ac_vcn.h` and `src/amd/common/ac_vcn_enc.h`, under the MIT licence.
 - The xe query numbers and layouts in `linux/backend-intel/src/ioctl.rs` and `xe_query.rs` come from Linux's `include/uapi/drm/xe_drm.h`, under the MIT licence. The hwconfig key numbers in `linux/backend-intel/src/hwconfig.rs` come from Mesa's `src/intel/dev/intel_hwconfig_types.h`, under the MIT licence.
@@ -492,6 +493,32 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+```
+
+## OpenVMM
+
+```
+MIT License
+
+Copyright (c) Microsoft Corporation.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE
 ```
 
 ## winfsp_wrs_sys

@@ -11,12 +11,13 @@ use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 use windows_sys::Win32::Networking::WinSock::{
-    AF_INET, AF_INET6, FIONBIO, INVALID_SOCKET, IPPROTO_TCP, IPPROTO_UDP, SD_SEND, SIO_UDP_CONNRESET,
-    SO_ERROR, SO_EXCLUSIVEADDRUSE, SO_RCVBUF, SO_SNDBUF, SOCK_DGRAM, SOCK_STREAM, SOCKADDR_IN, SOCKADDR_IN6,
-    SOCKADDR_INET, SOCKET, SOCKET_ERROR, SOL_SOCKET, TCP_NODELAY, WSA_FLAG_NO_HANDLE_INHERIT,
-    WSA_FLAG_OVERLAPPED, WSADATA, WSAECONNRESET, WSAENETRESET, WSAEWOULDBLOCK, WSAGetLastError, WSAIoctl,
-    WSASocketW, WSAStartup, accept, bind, connect, getsockname, getsockopt, ioctlsocket, listen, recv,
-    recvfrom, send, sendto, setsockopt, shutdown,
+    AF_INET, AF_INET6, FIONBIO, INVALID_SOCKET, IPPROTO_TCP, IPPROTO_UDP, SD_SEND, SIO_TCP_INITIAL_RTO,
+    SIO_UDP_CONNRESET, SO_ERROR, SO_EXCLUSIVEADDRUSE, SO_RCVBUF, SO_SNDBUF, SOCK_DGRAM, SOCK_STREAM,
+    SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET, SOCKET, SOCKET_ERROR, SOL_SOCKET,
+    TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS, TCP_INITIAL_RTO_PARAMETERS, TCP_NODELAY,
+    WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED, WSADATA, WSAECONNRESET, WSAENETRESET, WSAEWOULDBLOCK,
+    WSAGetLastError, WSAIoctl, WSASocketW, WSAStartup, accept, bind, connect, getsockname, getsockopt,
+    ioctlsocket, listen, recv, recvfrom, send, sendto, setsockopt, shutdown,
 };
 
 /// As on the other hosts (1 MiB).
@@ -169,6 +170,9 @@ pub(super) fn open_tcp_client(
     };
     let fd = open_outbound(family, SOCK_STREAM, IPPROTO_TCP, only_through)?;
     configure_tcp_stream_fd(fd.as_raw_fd())?;
+    if address.ip().is_loopback() {
+        let _ = take_the_first_refusal(fd.as_raw_fd());
+    }
     let (address, len) = winsock_address(address);
     // SAFETY: `address` is readable for `len` bytes.
     if unsafe { connect(raw(fd.as_raw_fd()), (&raw const address).cast(), len) } != SOCKET_ERROR {
@@ -176,6 +180,20 @@ pub(super) fn open_tcp_client(
     }
     let err = last_error();
     if err.raw_os_error() == Some(WSAEWOULDBLOCK) { Ok((fd, true)) } else { Err(err) }
+}
+
+/// Windows asks again for two seconds where a port refused a connection, even one of this PC, and the guest
+/// waits that long to hear of it. That it can be told not to, and how, comes from Microsoft's OpenVMM
+/// (`disable_connection_retries` in `net_consomme`, MIT, see THIRD-PARTY.md).
+fn take_the_first_refusal(fd: RawFd) -> io::Result<()> {
+    let once = TCP_INITIAL_RTO_PARAMETERS {
+        // As the system has it.
+        Rtt: u16::MAX,
+        // The header has it as a byte, `(UCHAR)-2`.
+        MaxSynRetransmissions: TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS as u8,
+    };
+    // SAFETY: this structure is what this request reads.
+    unsafe { tell(fd, SIO_TCP_INITIAL_RTO, &once) }
 }
 
 /// Binds to `127.0.0.1` for this program alone. Without that option another program could take the port too,
@@ -217,16 +235,23 @@ pub(super) fn open_udp_client(ipv6: bool, only_through: Option<&OutboundInterfac
 /// Unless told otherwise, a UDP socket on Windows gives an error for a datagram it sent earlier to where
 /// nobody listens, in place of the next one that arrives.
 fn ignore_unreachable_peers(fd: RawFd) -> io::Result<()> {
-    let report = 0u32;
+    // SAFETY: a 32-bit number is what this request reads.
+    unsafe { tell(fd, SIO_UDP_CONNRESET, &0u32) }
+}
+
+/// # Safety
+///
+/// `request` is one that reads a `T` and gives nothing back.
+unsafe fn tell<T>(fd: RawFd, request: u32, what: &T) -> io::Result<()> {
     let mut returned = 0u32;
-    // SAFETY: the request reads one 32-bit number and gives nothing back, and without an overlapped structure
-    // it is over when the call returns.
+    // SAFETY: `what` is readable for its size, and without an overlapped structure the request is over when the
+    // call returns.
     counted(unsafe {
         WSAIoctl(
             raw(fd),
-            SIO_UDP_CONNRESET,
-            (&raw const report).cast(),
-            size_of::<u32>() as u32,
+            request,
+            std::ptr::from_ref(what).cast(),
+            size_of::<T>() as u32,
             null_mut(),
             0,
             &raw mut returned,
@@ -303,3 +328,7 @@ pub(super) fn recvfrom_addr(fd: RawFd, buf: &mut [u8]) -> Option<(usize, SocketA
         }
     }
 }
+
+#[cfg(test)]
+#[path = "windows_tests.rs"]
+mod tests;
