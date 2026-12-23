@@ -252,13 +252,16 @@ fn a_reset_holds_no_lock_while_it_waits() {
 /// gets a network that has forgotten everything all the same.
 #[test]
 fn a_reset_that_nobody_wants_any_more_is_finished_by_the_next_one() {
+    // This one never does its part, so only the look at whether it is still wanted ends the wait.
+    let idle = NetHelperFrameBridge::spawn(&program("idle"), &setup()).unwrap();
+    assert!(!idle.reset(|| false));
     let bridge = NetHelperFrameBridge::spawn(&program("helper"), &setup()).unwrap();
     ask_for_an_address(&bridge);
     for _ in 0..20 {
-        // The helper is asked once, and does it at some time during these.
-        let first = bridge.reset(|| false);
+        // The helper is asked once, and does it at some time during these. It may have done it before the
+        // first of them looks, which then says so.
+        bridge.reset(|| false);
         assert!(bridge.reset(|| true));
         ask_for_an_address(&bridge);
-        assert!(!first, "nobody looked whether it was still wanted");
     }
 }
