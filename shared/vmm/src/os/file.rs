@@ -71,6 +71,12 @@ pub fn make_private(options: &mut OpenOptions) -> &mut OpenOptions {
     options
 }
 
+/// A new file at `path` that only this account may open.
+#[cfg(unix)]
+pub fn create_secret(path: &Path) -> io::Result<File> {
+    open_nofollow(make_private(OpenOptions::new().read(true).write(true).create_new(true)), path)
+}
+
 /// The same for a file that was there already.
 pub fn keep_private(file: &File) -> io::Result<()> {
     #[cfg(unix)]
