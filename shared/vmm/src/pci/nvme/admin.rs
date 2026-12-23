@@ -101,7 +101,7 @@ impl NvmeCore {
         id[72] = 6; // RAB
         id[73..76].copy_from_slice(&[0x00, 0x00, 0x00]); // IEEE OUI
         id[76] = 0; // CMIC
-        id[77] = NVME_MDTS; // MDTS = 7 (512 KiB)
+        id[77] = NVME_MDTS; // MDTS = 8 (1 MiB)
         let cntlid = u16::from(self.bdf.dev).max(1);
         id[78..80].copy_from_slice(&cntlid.to_le_bytes()); // CNTLID
         id[80..84].copy_from_slice(&NVME_SPEC_VER_1_4.to_le_bytes()); // VER = 1.4.0
@@ -175,7 +175,10 @@ impl NvmeCore {
         let iv = ((cmd.dw11 >> 16) & 0xffff) as u16;
         let prp1 = cmd.prp1;
 
-        let cc = self.ctrl.lock().unwrap().cc;
+        let (cc, max_cqs) = {
+            let st = self.ctrl.lock().unwrap();
+            (st.cc, st.negotiated_ncq)
+        };
         let iosqes = (cc >> CC_IOSQES_SHIFT) & CC_IOSQES_MASK;
         let iocqes = (cc >> CC_IOCQES_SHIFT) & CC_IOCQES_MASK;
         if (iosqes != 0 && iosqes != 6) || (iocqes != 0 && iocqes != 4) {
@@ -208,6 +211,10 @@ impl NvmeCore {
             if db.cqs[idx].is_some() {
                 return NVME_INVALID_QID | NVME_DNR;
             }
+            let active_cqs = db.cqs[1..].iter().flatten().count();
+            if active_cqs >= usize::from(max_cqs) {
+                return NVME_INVALID_QID | NVME_DNR;
+            }
             db.cqs[idx] = Some(Arc::new(CompletionQueue::new(
                 cqid,
                 prp1,
@@ -219,6 +226,7 @@ impl NvmeCore {
             db.publish_snapshot(&self.doorbell_snap);
         }
         self.ctrl.lock().unwrap().qs_created = true;
+        self.stats.created_cq.fetch_add(1, Ordering::Relaxed);
         NVME_SUCCESS
     }
 
@@ -277,9 +285,14 @@ impl NvmeCore {
 
         let sq_idx = usize::from(sqid);
         let cq_idx = usize::from(cqid);
+        let max_sqs = self.ctrl.lock().unwrap().negotiated_nsq;
         let cq = {
             let db = self.doorbells.read().unwrap();
             if db.io_sqs[sq_idx].is_some() {
+                return NVME_INVALID_QID | NVME_DNR;
+            }
+            let active_sqs = db.io_sqs[1..].iter().flatten().count();
+            if active_sqs >= usize::from(max_sqs) {
                 return NVME_INVALID_QID | NVME_DNR;
             }
             let Some(ref cq) = db.cqs[cq_idx] else {
@@ -295,6 +308,7 @@ impl NvmeCore {
         let worker_mem = Arc::clone(&self.mem);
         let worker_irq = Arc::clone(&self.irq);
         let worker_counters = Arc::clone(&self.counters);
+        let worker_stats = Arc::clone(&self.stats);
         let worker_vwc = Arc::clone(&self.vwc_enabled);
         let worker_pool = Arc::clone(&self.io_pool);
         let thread_name = format!("nvme-{}-sq{sqid}", self.serial);
@@ -311,6 +325,7 @@ impl NvmeCore {
                 worker_mem,
                 worker_irq,
                 worker_counters,
+                worker_stats,
                 worker_vwc,
                 worker_pool,
             );
@@ -325,6 +340,7 @@ impl NvmeCore {
             db.io_sqs[sq_idx] = Some(IoSqEntry { size: entries, cq, wake, worker: Some(handle) });
             db.publish_snapshot(&self.doorbell_snap);
         }
+        self.stats.created_sq.fetch_add(1, Ordering::Relaxed);
         NVME_SUCCESS
     }
 
@@ -416,8 +432,17 @@ impl NvmeCore {
                     if nsqr == 0xffff || ncqr == 0xffff {
                         return (0, NVME_INVALID_FIELD | NVME_DNR);
                     }
-                    let alloc = u32::from(self.max_io_queues - 1);
-                    ((alloc << 16) | alloc, NVME_SUCCESS)
+                    let req_nsq = nsqr + 1;
+                    let req_ncq = ncqr + 1;
+                    let nsq = req_nsq.min(u32::from(self.max_io_queues)) as u16;
+                    let ncq = req_ncq.min(u32::from(self.max_io_queues)) as u16;
+                    st.negotiated_nsq = nsq;
+                    st.negotiated_ncq = ncq;
+                    self.stats.fid07_req_nsq.store(req_nsq, Ordering::Relaxed);
+                    self.stats.fid07_req_ncq.store(req_ncq, Ordering::Relaxed);
+                    self.stats.fid07_granted_nsq.store(u32::from(nsq), Ordering::Relaxed);
+                    self.stats.fid07_granted_ncq.store(u32::from(ncq), Ordering::Relaxed);
+                    ((u32::from(ncq - 1) << 16) | u32::from(nsq - 1), NVME_SUCCESS)
                 }
                 FID_INTERRUPT_COALESCING => {
                     let val = cmd.dw11 & 0xffff;
@@ -533,8 +558,12 @@ impl NvmeCore {
                 }
             }
             FID_NUMBER_OF_QUEUES => {
-                let alloc = u32::from(self.max_io_queues - 1);
-                (alloc << 16) | alloc
+                if use_default {
+                    let alloc = u32::from(self.max_io_queues - 1);
+                    (alloc << 16) | alloc
+                } else {
+                    (u32::from(st.negotiated_ncq - 1) << 16) | u32::from(st.negotiated_nsq - 1)
+                }
             }
             FID_INTERRUPT_COALESCING => {
                 if use_default {

@@ -666,3 +666,149 @@ fn perf_15_nvme_dsm_coalescing_4k_geometry_and_vwc_feature() {
     fence(Ordering::SeqCst);
     h2.nvme.shutdown();
 }
+
+struct StaggeredReadBackend {
+    state: Mutex<StaggeredState>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct StaggeredState {
+    read1_entered: bool,
+    read1_release: bool,
+    read2_entered: bool,
+    overlap_arrived: usize,
+    overlap_ok: bool,
+}
+
+impl StaggeredReadBackend {
+    fn new() -> Self {
+        Self { state: Mutex::new(StaggeredState::default()), cv: Condvar::new() }
+    }
+}
+
+impl BlockBackend for StaggeredReadBackend {
+    fn capacity_bytes(&self) -> u64 {
+        DISK_SIZE
+    }
+    fn logical_block_size(&self) -> u32 {
+        512
+    }
+    fn physical_block_size(&self) -> u32 {
+        4096
+    }
+    fn discard_granularity(&self) -> u32 {
+        4096
+    }
+    fn writeback(&self) -> bool {
+        true
+    }
+    fn read_only(&self) -> bool {
+        false
+    }
+    fn serial(&self) -> &str {
+        "nvme-stag0"
+    }
+    unsafe fn readv(&self, offset: u64, slices: &mut [(*mut u8, usize)]) -> io::Result<()> {
+        let idx = offset / 4096;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        if idx == 1 {
+            let mut st = self.state.lock().unwrap();
+            st.read1_entered = true;
+            self.cv.notify_all();
+            while !st.read1_release {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting to release read 1");
+                st = self.cv.wait_timeout(st, rem).unwrap().0;
+            }
+        } else if idx == 2 || idx == 3 {
+            let mut st = self.state.lock().unwrap();
+            if idx == 2 {
+                st.read2_entered = true;
+            }
+            st.overlap_arrived += 1;
+            if st.overlap_arrived == 2 {
+                st.overlap_ok = true;
+            }
+            self.cv.notify_all();
+            while st.overlap_arrived < 2 {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "staggered reads serialized instead of overlapping on pool");
+                st = self.cv.wait_timeout(st, rem).unwrap().0;
+            }
+        }
+        for &(ptr, len) in slices.iter() {
+            // SAFETY: caller validated `[ptr, ptr + len)` inside GuestMemory.
+            unsafe { core::ptr::write_bytes(ptr, idx as u8, len) };
+        }
+        Ok(())
+    }
+    unsafe fn writev(&self, _offset: u64, _slices: &[(*const u8, usize)]) -> io::Result<()> {
+        Ok(())
+    }
+    fn flush(&self) -> io::Result<()> {
+        Ok(())
+    }
+    fn discard(&self, _offset: u64, _len: u64) -> io::Result<()> {
+        Ok(())
+    }
+    fn write_zeroes(&self, _offset: u64, _len: u64, _unmap: bool) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn staggered_doorbell_reads_overlap_on_worker_pool() {
+    let backend = Arc::new(StaggeredReadBackend::new());
+    let mut h = NvmeTestHarness::with_backend(4, Arc::clone(&backend) as Arc<dyn BlockBackend>);
+    h.enable_controller(0);
+    h.enable_msix(&[(0, MSI_INTID_BASE), (1, MSI_INTID_BASE + 1)]);
+    create_io_q1(&mut h, 64);
+
+    let mut sq_tail = 0u16;
+    let mut cq_head = 0u16;
+    let mut cq_phase = 1u16;
+
+    // Kick read 1 (enters inline fast path and pauses in backend).
+    h.write_sqe(IO_SQ1_GPA, sq_tail, IO_READ, 1, 1, RD_DATA_BASE, 0, 8, 0, 7, 0);
+    sq_tail += 1;
+    h.reg_write(REG_DOORBELL_BASE + 8, 4, u64::from(sq_tail));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    {
+        let mut st = backend.state.lock().unwrap();
+        while !st.read1_entered {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "read 1 never entered backend");
+            st = backend.cv.wait_timeout(st, rem).unwrap().0;
+        }
+        // Kick read 2 while read 1 is still in flight, then release read 1.
+        h.write_sqe(IO_SQ1_GPA, sq_tail, IO_READ, 2, 1, RD_DATA_BASE + 4096, 0, 16, 0, 7, 0);
+        sq_tail += 1;
+        h.reg_write(REG_DOORBELL_BASE + 8, 4, u64::from(sq_tail));
+        st.read1_release = true;
+        backend.cv.notify_all();
+
+        // Wait until read 2 enters pool worker 1, then kick read 3 so both overlap.
+        while !st.read2_entered {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "read 2 never entered backend");
+            st = backend.cv.wait_timeout(st, rem).unwrap().0;
+        }
+        h.write_sqe(IO_SQ1_GPA, sq_tail, IO_READ, 3, 1, RD_DATA_BASE + 8192, 0, 24, 0, 7, 0);
+        sq_tail += 1;
+        h.reg_write(REG_DOORBELL_BASE + 8, 4, u64::from(sq_tail));
+    }
+
+    let mut seen = [false; 3];
+    for _ in 0..3 {
+        let (cid, _, status) = h.reap_cqe(IO_CQ1_GPA, 1, &mut cq_head, &mut cq_phase, 64);
+        assert_eq!(status, NVME_SUCCESS);
+        seen[usize::from(cid - 1)] = true;
+    }
+    assert!(seen.iter().all(|&s| s));
+    assert!(backend.state.lock().unwrap().overlap_ok);
+    assert!(h.nvme.core.stats.pool_dispatches.load(Ordering::Relaxed) >= 2);
+    assert!(h.nvme.core.stats.peak_inflight_ops.load(Ordering::Relaxed) >= 2);
+    h.nvme.shutdown();
+}

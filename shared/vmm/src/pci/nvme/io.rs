@@ -403,6 +403,7 @@ pub(super) struct NvmeIoJob {
     mem: Arc<GuestMemory>,
     irq: Arc<IrqCoordinator>,
     counters: Arc<IoCounters>,
+    stats: Arc<NvmeStats>,
     vwc_enabled: Arc<AtomicBool>,
 }
 
@@ -424,12 +425,23 @@ fn execute_nvme_pool_job(job: NvmeIoJob, mut ctx: PoolJobContext, scratch: &mut 
         mem,
         irq,
         counters,
+        stats,
         vwc_enabled,
     } = job;
 
     let vwc = vwc_enabled.load(Ordering::Acquire);
-    let (dw0, status, rd_add, wr_add) =
-        execute_io_cmd_inner(&cmd, page_size, backend.as_ref(), &mem, vwc, scratch, Some(&mut ctx));
+    stats.enter_op();
+    let (dw0, status, rd_add, wr_add) = execute_io_cmd_inner(
+        &cmd,
+        page_size,
+        backend.as_ref(),
+        &mem,
+        vwc,
+        scratch,
+        Some(&mut ctx),
+        Some(stats.as_ref()),
+    );
+    stats.leave_op();
     counters.add_rd(rd_add);
     counters.add_wr(wr_add);
     cq.post_reserved_cqe_io(slot, &mem, &sq_head_atomic, sqid, cmd.cid, dw0, status, &irq, is_fast);
@@ -478,6 +490,7 @@ pub(super) fn io_sq_worker(
     mem: Arc<GuestMemory>,
     irq: Arc<IrqCoordinator>,
     counters: Arc<IoCounters>,
+    stats: Arc<NvmeStats>,
     vwc_enabled: Arc<AtomicBool>,
     io_pool: Arc<BoundedIoPool<NvmeIoJob, IoScratch>>,
 ) {
@@ -487,6 +500,7 @@ pub(super) fn io_sq_worker(
     let mut scratch = IoScratch::new();
 
     'queue: while let Some(mut tail) = wake.wait_for_work(head) {
+        let mut force_pool_next_read = false;
         while head != tail && !wake.is_stopped() {
             let avail = if tail >= head { tail - head } else { size - head + tail };
             let Some(first_cmd) = read_nvme_cmd_no_fence(&mem, base_gpa, head) else {
@@ -497,13 +511,20 @@ pub(super) fn io_sq_worker(
             let next_head = (head + 1) % size;
 
             // Zero-hop synchronous fast path for QD=1 regular read/write (`PERF-01`).
+            // Recheck the doorbell tail and avoid consecutive inline reads once a staggered
+            // arrival lands while a prior inline read is in flight.
+            let is_read = first_cmd.opcode == IO_READ;
             if avail == 1
                 && sq_inflight.is_empty()
+                && !(is_read && force_pool_next_read)
+                && wake.tail.load(Ordering::Acquire) == tail
                 && is_fast_rw_cmd(&first_cmd, backend.as_ref(), &vwc_enabled)
             {
                 head = next_head;
                 sq_head_atomic.store(head, Ordering::Release);
                 let vwc = vwc_enabled.load(Ordering::Acquire);
+                stats.inline_dispatches.fetch_add(1, Ordering::Relaxed);
+                stats.enter_op();
                 let (dw0, status, rd_add, wr_add) = execute_io_cmd_inner(
                     &first_cmd,
                     page_size,
@@ -512,7 +533,9 @@ pub(super) fn io_sq_worker(
                     vwc,
                     &mut scratch,
                     None,
+                    Some(stats.as_ref()),
                 );
+                stats.leave_op();
                 counters.add_rd(rd_add);
                 counters.add_wr(wr_add);
                 if matches!(
@@ -526,12 +549,15 @@ pub(super) fn io_sq_worker(
                 ) {
                     break;
                 }
-                tail = wake.tail.load(Ordering::Acquire);
+                let new_tail = wake.tail.load(Ordering::Acquire);
+                force_pool_next_read = is_read && new_tail != tail;
+                tail = new_tail;
                 continue;
             }
 
-            // Burst (`avail > 1`) or blocking command (`FLUSH`/`DSM`/`WRITE_ZEROES`/FUA):
-            // dispatch onto the controller-shared bounded parallel I/O pool.
+            // Burst (`avail > 1`), staggered read arrival, or blocking command
+            // (`FLUSH`/`DSM`/`WRITE_ZEROES`/FUA): dispatch onto the bounded parallel I/O pool.
+            force_pool_next_read = false;
             cq.begin_fast_batch();
             let mut dispatched = 0u32;
             let mut pending_cmd = Some((first_cmd, next_head));
@@ -579,10 +605,12 @@ pub(super) fn io_sq_worker(
                     mem: Arc::clone(&mem),
                     irq: Arc::clone(&irq),
                     counters: Arc::clone(&counters),
+                    stats: Arc::clone(&stats),
                     vwc_enabled: Arc::clone(&vwc_enabled),
                 };
                 match io_pool.submit(job, kind, Arc::clone(&sq_inflight), &wake.stop) {
                     SubmitOutcome::Accepted => {
+                        stats.pool_dispatches.fetch_add(1, Ordering::Relaxed);
                         dispatched += 1;
                     }
                     SubmitOutcome::Stopped(stopped_job) => {
@@ -611,6 +639,7 @@ pub(super) fn io_sq_worker(
 // NVM I/O Command Execution
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn execute_io_cmd_inner(
     cmd: &NvmeCmd,
     page_size: u64,
@@ -619,11 +648,15 @@ fn execute_io_cmd_inner(
     vwc_enabled: bool,
     scratch: &mut IoScratch,
     pool_ctx: Option<&mut PoolJobContext>,
+    stats: Option<&NvmeStats>,
 ) -> (u32, u16, u64, u64) {
     match cmd.opcode {
         IO_FLUSH => {
             if cmd.nsid != NVME_NSID_PRIMARY && cmd.nsid != NVME_NSID_BROADCAST {
                 return (0, NVME_INVALID_NSID | NVME_DNR, 0, 0);
+            }
+            if let Some(s) = stats {
+                s.record_flush();
             }
             if let Some(ctx) = pool_ctx.as_deref() {
                 ctx.wait_flush_barrier();
@@ -641,6 +674,9 @@ fn execute_io_cmd_inner(
                 Ok(v) => v,
                 Err(st) => return (0, st, 0, 0),
             };
+            if let Some(s) = stats {
+                s.record_read(byte_len as u64);
+            }
             let _dma_guard = mem.begin_dma();
             if let Err(st) = walk_prp_into(
                 mem,
@@ -670,6 +706,10 @@ fn execute_io_cmd_inner(
                 Ok(v) => v,
                 Err(st) => return (0, st, 0, 0),
             };
+            let fua = (cmd.dw12 & (1 << 30)) != 0;
+            if let Some(s) = stats {
+                s.record_write(byte_len as u64, fua);
+            }
             let dma = mem.begin_dma();
             if let Err(st) = walk_prp_into(
                 mem,
@@ -692,7 +732,6 @@ fn execute_io_cmd_inner(
             }
             match write_res {
                 Ok(()) => {
-                    let fua = (cmd.dw12 & (1 << 30)) != 0;
                     let need_flush = fua || (backend.writeback() && !vwc_enabled);
                     if need_flush && backend.flush().is_err() {
                         return (0, NVME_WRITE_FAULT | NVME_DNR, 0, 0);
@@ -808,7 +847,7 @@ pub(super) fn execute_io_cmd(
     scratch: &mut IoScratch,
 ) -> (u32, u16) {
     let (dw0, status, rd_add, wr_add) =
-        execute_io_cmd_inner(cmd, page_size, backend, mem, backend.writeback(), scratch, None);
+        execute_io_cmd_inner(cmd, page_size, backend, mem, backend.writeback(), scratch, None, None);
     if rd_add > 0 {
         rd_bytes.fetch_add(rd_add, Ordering::Relaxed);
     }

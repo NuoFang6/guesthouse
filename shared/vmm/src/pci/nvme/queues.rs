@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use super::regs::NVME_MAX_QUEUES_SLOTS;
+use super::regs::{NVME_MAX_QUEUES_SLOTS, NvmeStats};
 use crate::mem::GuestMemory;
 use crate::pci::bus::SnapshotCell;
 use crate::pci::msix::MsixState;
@@ -94,6 +94,7 @@ struct IntxState {
 pub(super) struct IrqCoordinator {
     msix: Arc<MsixState>,
     pub(super) irq_sink: Arc<dyn IrqSink>,
+    stats: Arc<NvmeStats>,
     intx_intid: u32,
     intx_disabled: AtomicBool,
     intms: AtomicU32,
@@ -102,10 +103,16 @@ pub(super) struct IrqCoordinator {
 }
 
 impl IrqCoordinator {
-    pub(super) fn new(msix: Arc<MsixState>, irq_sink: Arc<dyn IrqSink>, intx_intid: u32) -> Self {
+    pub(super) fn new(
+        msix: Arc<MsixState>,
+        irq_sink: Arc<dyn IrqSink>,
+        intx_intid: u32,
+        stats: Arc<NvmeStats>,
+    ) -> Self {
         Self {
             msix,
             irq_sink,
+            stats,
             intx_intid,
             intx_disabled: AtomicBool::new(false),
             intms: AtomicU32::new(0),
@@ -166,7 +173,9 @@ impl IrqCoordinator {
     #[inline]
     fn try_raise_msix(&self, vector: u16) -> bool {
         if self.msix.is_enabled() {
-            self.msix.raise(vector, self.irq_sink.as_ref());
+            if self.msix.raise(vector, self.irq_sink.as_ref()) {
+                self.stats.msix_irqs.fetch_add(1, Ordering::Relaxed);
+            }
             true
         } else {
             false
@@ -207,6 +216,9 @@ impl IrqCoordinator {
             && st.cq_pending_mask != 0;
         if want != st.asserted {
             st.asserted = want;
+            if want {
+                self.stats.intx_irqs.fetch_add(1, Ordering::Relaxed);
+            }
             let _ = self.irq_sink.set_spi(self.intx_intid, want);
         }
     }
