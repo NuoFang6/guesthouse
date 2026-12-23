@@ -23,6 +23,7 @@ impl Vmbus {
         vcpus: &Arc<OnceLock<WhpVcpuRemote>>,
     ) -> Result<Option<Self>, String> {
         let Some(bus) = &acpi.vmbus else { return Ok(None) };
+        partition.can_have_vmbus().map_err(|e| format!("--hyperv on: {e}"))?;
         let synic = Arc::new(WhpSynic::new(Arc::clone(partition)));
         let bridge = VmbusBridge::new(Arc::clone(mem), synic, bus.irq, bus.mmio_base, bus.mmio_size)
             .map_err(|e| format!("make the VMBus: {e}"))?;

@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::devices::vmbus::{HV_STATUS_INVALID_CONNECTION_ID, HVCALL_SIGNAL_EVENT, HypercallInfo};
-use crate::hypervisor::whp::WhpResetCause;
+use crate::hypervisor::whp::{WhpPartition, WhpResetCause};
 
 const CLOCKS: usize = 40;
 const BETWEEN: Duration = Duration::from_millis(100);
@@ -49,6 +49,43 @@ fn offsets(disk: &[u8]) -> Vec<f64> {
 
 fn greetings(console: &Path) -> usize {
     String::from_utf8_lossy(&std::fs::read(console).unwrap()).matches(GREETING.trim_end()).count()
+}
+
+/// As on a PC with another Windows. Only a machine with a VMBus needs what is missing there.
+#[test]
+fn a_windows_that_keeps_the_guests_calls_to_itself_is_told_by_name() {
+    const HYPERCALL_EXIT: u64 = 1 << 5;
+    const UNKNOWN_SYNIC_CONNECTION: u64 = 1 << 10;
+    if WhpPartition::available().is_err() {
+        return;
+    }
+    let _turn = one_at_a_time();
+    let mem = Arc::new(GuestMemory::new_shm(0, 1 << 20).unwrap());
+    let both = HYPERCALL_EXIT | UNKNOWN_SYNIC_CONNECTION;
+    for (offered, named) in [
+        (both, vec![]),
+        (HYPERCALL_EXIT, vec!["UnknownSynicConnection"]),
+        (0, vec!["HypercallExit", "UnknownSynicConnection"]),
+    ] {
+        let partition = Arc::new(WhpPartition::with_exits(1, offered).unwrap());
+        for hyperv in [HypervMode::Off, HypervMode::On] {
+            let acpi =
+                build_x86_acpi_config(&MachineConfig { hyperv, ..Default::default() }, &mem, false).unwrap();
+            match Vmbus::new(&acpi, &partition, &mem, &Arc::default()) {
+                Ok(vmbus) => {
+                    assert_eq!(vmbus.is_some(), hyperv == HypervMode::On);
+                    assert!(vmbus.is_none() || named.is_empty());
+                }
+                Err(refused) => {
+                    assert!(hyperv == HypervMode::On && !named.is_empty(), "{refused}");
+                    for name in named.iter().chain(&["--hyperv on", "Windows Hypervisor Platform"]) {
+                        assert!(refused.contains(name), "{refused}");
+                    }
+                    println!("{refused}");
+                }
+            }
+        }
+    }
 }
 
 /// A guest that is reset from outside had no chance to close its channels. They must not write into what the

@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows_sys::Win32::System::Hypervisor::*;
+use windows_sys::core::BOOL;
 
 use super::api::{Aligned, Api, api, check};
 use super::cpuid::{HYPERV_FEATURES, host_is_amd, may_post_messages, one_socket};
@@ -18,6 +19,9 @@ const X64_MSR_EXIT: u64 = 1 << 1;
 const HYPERCALL_EXIT: u64 = 1 << 5;
 /// The guest's signals to a connection Windows doesn't know, which are all of them. They come as hypercalls.
 const UNKNOWN_SYNIC_CONNECTION: u64 = 1 << 10;
+/// What a VMBus can't do without, under the names in Windows' own header.
+const VMBUS_EXITS: [(u64, &str); 2] =
+    [(HYPERCALL_EXIT, "HypercallExit"), (UNKNOWN_SYNIC_CONNECTION, "UnknownSynicConnection")];
 /// In `WHV_X64_MSR_EXIT_BITMAP`.
 const UNHANDLED_MSRS: u64 = 1;
 
@@ -42,11 +46,24 @@ impl Drop for OnlyOne {
     }
 }
 
+/// What this PC's Windows says of itself under `code`. `T` has to be what its header has for that.
+fn capability<T: Copy + Default>(api: &Api, code: WHV_CAPABILITY_CODE) -> Result<T, VmmError> {
+    let mut value = T::default();
+    // SAFETY: the buffer is as long as said, and each `T` here is made of numbers, for which all bits will do.
+    let result = unsafe {
+        (api.WHvGetCapability)(code, (&raw mut value).cast(), size_of::<T>() as u32, std::ptr::null_mut())
+    };
+    check("WHvGetCapability", result)?;
+    Ok(value)
+}
+
 /// Owned partition. Its processors and mappings hold a reference to it, so it goes last.
 pub struct WhpPartition {
     pub(super) api: &'static Api,
     pub(super) handle: WHV_PARTITION_HANDLE,
     num_vcpus: u32,
+    /// What Windows hands on to us, in `WHV_EXTENDED_VM_EXITS`.
+    exits: u64,
     /// What the guest reaches of this process's memory.
     pub(super) mappings: Mappings,
     /// Told when the guest's time stops and when it goes on. It must not hold a reference to the partition.
@@ -59,18 +76,7 @@ impl WhpPartition {
     /// Whether this PC can run a partition, and if not, why.
     pub fn available() -> Result<(), VmmError> {
         let api = api()?;
-        let mut present = 0u32;
-        // SAFETY: the buffer is as long as said, and this capability is a 32-bit boolean.
-        let result = unsafe {
-            (api.WHvGetCapability)(
-                WHvCapabilityCodeHypervisorPresent,
-                (&raw mut present).cast(),
-                size_of::<u32>() as u32,
-                std::ptr::null_mut(),
-            )
-        };
-        check("WHvGetCapability", result)?;
-        if present == 0 {
+        if capability::<BOOL>(api, WHvCapabilityCodeHypervisorPresent)? == 0 {
             return Err(VmmError::unsupported(
                 "the Windows hypervisor is not running, virtualization may be off in the firmware",
             ));
@@ -80,17 +86,8 @@ impl WhpPartition {
 
     /// Those of [`HYPERV_FEATURES`] that this PC's Windows has.
     fn hyperv_features(api: &Api) -> Result<WHV_SYNTHETIC_PROCESSOR_FEATURES_BANKS, VmmError> {
-        let mut banks = WHV_SYNTHETIC_PROCESSOR_FEATURES_BANKS::default();
-        // SAFETY: the buffer is the structure this capability is described with, and as long as said.
-        let result = unsafe {
-            (api.WHvGetCapability)(
-                WHvCapabilityCodeSyntheticProcessorFeaturesBanks,
-                (&raw mut banks).cast(),
-                size_of_val(&banks) as u32,
-                std::ptr::null_mut(),
-            )
-        };
-        check("WHvGetCapability", result)?;
+        let mut banks: WHV_SYNTHETIC_PROCESSOR_FEATURES_BANKS =
+            capability(api, WHvCapabilityCodeSyntheticProcessorFeaturesBanks)?;
         // SAFETY: every bit pattern is a valid number.
         let [there] = unsafe { banks.Anonymous.AsUINT64 };
         banks.Anonymous.AsUINT64 = [there & HYPERV_FEATURES];
@@ -99,11 +96,20 @@ impl WhpPartition {
 
     /// Create a partition for `num_vcpus` processors, each with a local APIC in the hypervisor.
     pub fn new(num_vcpus: u32) -> Result<Self, VmmError> {
+        Self::available()?;
+        Self::with_exits(num_vcpus, capability(api()?, WHvCapabilityCodeExtendedVmExits)?)
+    }
+
+    /// `offered` is what this PC's Windows can hand on. A test may take away from that.
+    pub(crate) fn with_exits(num_vcpus: u32, offered: u64) -> Result<Self, VmmError> {
         if num_vcpus == 0 {
             return Err(VmmError::bad_argument("a VM needs at least one processor"));
         }
-        Self::available()?;
         let api = api()?;
+        // Registers and hypercalls that Windows doesn't know come to us, see `msr` and `synic`. Without a VMBus
+        // a guest gets by with what Windows says to its calls.
+        let wanted = VMBUS_EXITS.iter().fold(0, |all, (exit, _)| all | exit);
+        let exits = X64_MSR_EXIT | wanted & offered;
         let only_one = OnlyOne::take()?;
         let mut handle: WHV_PARTITION_HANDLE = 0;
         // SAFETY: `handle` is a valid place for the new handle.
@@ -113,6 +119,7 @@ impl WhpPartition {
             api,
             handle,
             num_vcpus,
+            exits,
             mappings: Mappings::default(),
             time_stopped: OnceLock::new(),
             _only_one: only_one,
@@ -122,11 +129,7 @@ impl WhpPartition {
             WHvPartitionPropertyCodeLocalApicEmulationMode,
             &WHvX64LocalApicEmulationModeX2Apic,
         )?;
-        // Registers and hypercalls that Windows doesn't know come to us, see `msr` and `synic`.
-        partition.set_property(
-            WHvPartitionPropertyCodeExtendedVmExits,
-            &(X64_MSR_EXIT | HYPERCALL_EXIT | UNKNOWN_SYNIC_CONNECTION),
-        )?;
+        partition.set_property(WHvPartitionPropertyCodeExtendedVmExits, &exits)?;
         partition.set_property(WHvPartitionPropertyCodeX64MsrExitBitmap, &UNHANDLED_MSRS)?;
         partition.set_property(
             WHvPartitionPropertyCodeSyntheticProcessorFeaturesBanks,
@@ -135,6 +138,19 @@ impl WhpPartition {
         // SAFETY: the handle is live, and its properties are set before this as Windows asks.
         check("WHvSetupPartition", unsafe { (api.WHvSetupPartition)(handle) })?;
         Ok(partition)
+    }
+
+    /// Whether Windows hands on what the guest says to a VMBus, and if not, what it lacks.
+    pub fn can_have_vmbus(&self) -> Result<(), VmmError> {
+        let missing = VMBUS_EXITS.iter().filter(|(exit, _)| self.exits & exit == 0);
+        let missing: Vec<_> = missing.map(|(_, name)| *name).collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(VmmError::unsupported(format!(
+            "a VMBus on this version of Windows, whose Windows Hypervisor Platform has no {}",
+            missing.join(" and no ")
+        )))
     }
 
     #[inline]
