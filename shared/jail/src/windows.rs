@@ -23,7 +23,7 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::slice;
@@ -62,6 +62,7 @@ mod applied;
 mod environment;
 pub mod from_inside;
 mod machine;
+mod network;
 mod unjailed;
 
 pub use applied::{Applied, applied};
@@ -128,6 +129,10 @@ enum Runs {
     Reader,
     /// To run a guest, see [`machine`].
     Machine,
+    /// To be a guest's network, see [`network`].
+    Network,
+    /// The same where the guest may reach this PC, which no container may.
+    NetworkWithThisPc,
 }
 
 /// The standard handles a jailed program gets. Each is moved in and closed in the parent once the
@@ -209,11 +214,11 @@ impl Jail {
         })
     }
 
-    /// The jail's container, which has a profile only if there is no machine in it.
+    /// The jail's container, which has a profile only if it isn't one for a single machine.
     fn container(&self) -> io::Result<Container> {
         match self.runs {
             Runs::Reader => Container::open(&self.profile),
-            Runs::Machine => Container::derive(&self.profile),
+            Runs::Machine | Runs::Network | Runs::NetworkWithThisPc => Container::derive(&self.profile),
         }
     }
 
@@ -237,6 +242,8 @@ impl Jail {
                 None
             }
             Runs::Machine => Some(machine::token(&container, &machine::CAPABILITIES)?),
+            Runs::Network => Some(machine::token(&container, &network::CAPABILITIES)?),
+            Runs::NetworkWithThisPc => Some(network::token_with_this_pc()?),
         };
         let job = job(self.memory_limit)?;
 
@@ -351,6 +358,13 @@ impl Jail {
         }
         drop(handles);
         Ok(Jailed { process, _job: job })
+    }
+}
+
+/// For putting handles into it, and for a copy that can do less.
+impl AsHandle for Jailed {
+    fn as_handle(&self) -> BorrowedHandle<'_> {
+        self.process.as_handle()
     }
 }
 
