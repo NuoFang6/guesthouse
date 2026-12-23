@@ -347,15 +347,6 @@ pub(super) struct Recording {
 }
 
 impl Stream for Recording {
-    /// Nobody should have to wonder whether a microphone that is only stopped hears them.
-    fn rest(&mut self) -> bool {
-        false
-    }
-
-    fn go_on(&mut self) -> std::result::Result<(), String> {
-        Ok(())
-    }
-
     fn exchange(&mut self, with: &mut dyn FnMut(&mut [u8])) -> std::result::Result<(), String> {
         let mut take = || -> Result<()> {
             // SAFETY: Windows hands out `frames` frames, which are copied before they are given back.

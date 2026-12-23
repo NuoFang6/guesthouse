@@ -28,7 +28,7 @@ fn main() {
 
 #[cfg(windows)]
 fn main() {
-    const USAGE: &str = r"Usage: guesthouse-kosm-helper sound-helper --sock \\.\pipe\<name> [--name <machine>] [--capture <0|1>]";
+    const USAGE: &str = r"Usage: guesthouse-kosm-helper sound-helper --sock \\.\pipe\<name> [--name <machine>] [--capture <0|1>] [--container <SID>]";
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.split_first() {
         Some((mode, args)) if mode == "sound-helper" => sound_windows::run(args),

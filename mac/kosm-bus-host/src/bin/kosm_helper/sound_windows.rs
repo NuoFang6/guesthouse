@@ -3,8 +3,13 @@
 //! the guest records. The VMM has a pipe to this program and none to the audio service, which is reached
 //! through COM and loads much into a process that a jail would have to allow.
 //!
-//! The packets are those of `sound-helper` on Linux (`sound.rs`). One thread reads them and never waits for
-//! the sound. The speaker and the microphone each have a thread of their own, which may.
+//! The packets are those of `sound-helper` on Linux (`sound.rs`), after a first one by which the VMM is told
+//! from somebody who only looks for the pipe. One thread reads them and never waits for the sound. The speaker
+//! and the microphone each have a thread of their own, which may.
+//!
+//! For whoever starts it: one for each start of a machine, with a new random name for the pipe, and the VMM
+//! once that is there ([`kosm_bus_host::packet_pipe`]). A VMM in a container (`Jail::for_machine`) only gets in
+//! if `--container` has that one's SID.
 
 mod wasapi;
 
@@ -12,7 +17,7 @@ mod wasapi;
 mod tests;
 
 use super::pace::{FRAME_BYTES, Pace, Ring};
-use kosm_bus_host::packet_pipe::PacketPipe;
+use kosm_bus_host::packet_pipe::{Container, PacketPipe};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,8 +50,12 @@ const PATIENCE_AT_THE_END: Duration = Duration::from_millis(500);
 trait Stream {
     /// Stops it for now, and says whether [`Self::go_on`] can start it again, which takes much less time
     /// than to open one. One that can't is closed.
-    fn rest(&mut self) -> bool;
-    fn go_on(&mut self) -> Result<(), String>;
+    fn rest(&mut self) -> bool {
+        false
+    }
+    fn go_on(&mut self) -> Result<(), String> {
+        Err("it can't be stopped for a while".to_owned())
+    }
     /// Passes on each stretch of samples that is due, to be filled for a speaker or taken from a microphone.
     /// An error is the stream's end.
     fn exchange(&mut self, with: &mut dyn FnMut(&mut [u8])) -> Result<(), String>;
@@ -60,6 +69,8 @@ trait Device {
 
 /// The guest's side of a line.
 trait End {
+    /// Whether a stream that isn't used is kept, stopped, or closed.
+    const KEEPS_STREAM: bool;
     /// A stream was opened.
     fn begin(&mut self) {}
     fn exchange(&mut self, samples: &mut [u8]);
@@ -153,7 +164,8 @@ impl<D: Device, E: End> Line<D, E> {
         }
         if !self.signals.is_wanted(now) {
             if !std::mem::replace(&mut self.is_resting, true) {
-                self.stream = self.stream.take().and_then(|mut stream| stream.rest().then_some(stream));
+                let rests = |stream: &mut D::Stream| E::KEEPS_STREAM && stream.rest();
+                self.stream = self.stream.take().and_then(|mut stream| rests(&mut stream).then_some(stream));
             }
             self.again = None;
             self.end.drop_all();
@@ -227,6 +239,8 @@ struct Played {
 }
 
 impl End for Played {
+    const KEEPS_STREAM: bool = true;
+
     fn begin(&mut self) {
         // A device that was slow to open let the newest go by, and what is left is of before.
         if self.ring.is_full() {
@@ -248,6 +262,9 @@ impl End for Played {
 struct Heard(Arc<PacketPipe>);
 
 impl End for Heard {
+    /// Nobody should have to wonder whether a microphone that is only stopped hears them.
+    const KEEPS_STREAM: bool = false;
+
     fn exchange(&mut self, samples: &mut [u8]) {
         for packet in samples.chunks(LONGEST_PACKET / FRAME_BYTES * FRAME_BYTES) {
             let _ = self.0.send(packet);
@@ -279,6 +296,7 @@ struct Arguments {
     pipe: PathBuf,
     name: String,
     has_microphone: bool,
+    container: Option<Container>,
 }
 
 fn parse(args: &[String]) -> Result<Arguments, String> {
@@ -296,6 +314,7 @@ fn parse(args: &[String]) -> Result<Arguments, String> {
                     other => return Err(format!("--capture is 0 or 1, not '{other}'")),
                 }
             }
+            "--container" => found.container = Some(value?.parse()?),
             other => return Err(format!("sound-helper: unknown flag '{other}'")),
         }
     }
@@ -305,16 +324,44 @@ fn parse(args: &[String]) -> Result<Arguments, String> {
     Ok(found)
 }
 
+/// Waits until the VMM is there, and says whether it came in time. It has something to say at once. Whoever
+/// leaves without a word only looked for the pipe.
+fn meet(pipe: &PacketPipe, patience: Duration) -> io::Result<bool> {
+    let until = Instant::now() + patience;
+    let left = || until.saturating_duration_since(Instant::now());
+    while !left().is_zero() {
+        // Windows may end a wait a little early.
+        if !pipe.accept(left())? {
+            continue;
+        }
+        if let Ok(Some(1..)) = pipe.receive(&mut [0; LONGEST_PACKET], Some(left())) {
+            return Ok(true);
+        }
+        pipe.let_go()?;
+    }
+    Ok(false)
+}
+
 /// Serves one VMM, and ends with it. A PC without sound has a guest without sound, not one that doesn't
 /// start.
 pub(super) fn run(args: &[String]) -> Result<(), String> {
-    let Arguments { pipe, name, has_microphone } = parse(args)?;
+    run_on(args, Speaker::new, Microphone::new)
+}
+
+/// [`run`] with these ways to a speaker and to a microphone, each of which is made on the thread that uses it.
+fn run_on<S: Device, M: Device>(
+    args: &[String],
+    speaker_of: impl FnOnce(&str, Arc<Signals>) -> S + Send + 'static,
+    microphone_of: impl FnOnce(&str, Arc<Signals>) -> M + Send + 'static,
+) -> Result<(), String> {
+    let Arguments { pipe, name, has_microphone, container } = parse(args)?;
     let failed = |what: &str| {
         let what = format!("sound-helper: {what} {}", pipe.display());
         move |error: io::Error| format!("{what}: {error}")
     };
-    let served = Arc::new(PacketPipe::serve(&pipe).map_err(failed("make the pipe"))?);
-    if !served.accept(VMM_PATIENCE).map_err(failed("wait at"))? {
+    let served = PacketPipe::serve_for(&pipe, container.as_ref()).map_err(failed("make the pipe"))?;
+    let served = Arc::new(served);
+    if !meet(&served, VMM_PATIENCE).map_err(failed("wait at"))? {
         return Err(format!("sound-helper: no VMM came to {}", pipe.display()));
     }
     let no_thread = |error: io::Error| format!("sound-helper: start a line: {error}");
@@ -324,14 +371,14 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
     let end = Played { ring: Arc::clone(&ring), pace: Pace::default() };
     let title = name.clone();
     let mut lines = vec![(
-        start("speaker", &speaker, move |signals| Speaker::new(&title, signals), end).map_err(no_thread)?,
+        start("speaker", &speaker, move |signals| speaker_of(&title, signals), end).map_err(no_thread)?,
         Arc::clone(&speaker),
     )];
 
     let microphone = if has_microphone {
         let signals = Arc::new(Signals::new(MICROPHONE_LINGERS).map_err(no_thread)?);
         let end = Heard(Arc::clone(&served));
-        let line = start("microphone", &signals, move |signals| Microphone::new(&name, signals), end)
+        let line = start("microphone", &signals, move |signals| microphone_of(&name, signals), end)
             .map_err(no_thread)?;
         lines.push((line, Arc::clone(&signals)));
         Some(signals)

@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The link on a named pipe, which is what Windows has for a socket that keeps its packets apart.
 
-use super::SoundLink;
+use super::{HEADER, SoundLink};
 use kosm_bus_host::packet_pipe::PacketPipe;
 use std::io;
 use std::path::Path;
 use std::time::Duration;
 
 impl SoundLink {
-    /// `path` is the pipe's full name, `\\.\pipe\...`.
+    /// `path` is the pipe's full name, `\\.\pipe\...`. The helper has made it before this.
     pub fn connect(path: &Path) -> io::Result<Self> {
-        PacketPipe::connect(path).map(Self::over)
+        let pipe = PacketPipe::connect(path)?;
+        // Whoever opens it and says nothing only looked whether it is there, and the helper waits on.
+        pipe.send(&[0; HEADER])?;
+        Ok(Self::over(pipe))
     }
 
     /// What the helper has no room for is lost, as the guest's clock goes on.
@@ -33,5 +36,10 @@ pub(super) fn pair() -> (SoundLink, SoundLink) {
     let helper = PacketPipe::serve(name.as_ref()).unwrap();
     let link = SoundLink::connect(name.as_ref()).unwrap();
     assert!(helper.accept(Duration::ZERO).unwrap());
+    assert_eq!(
+        helper.receive(&mut [0xff; 16], Some(Duration::ZERO)).unwrap(),
+        Some(HEADER),
+        "it says that it is there"
+    );
     (link, SoundLink::over(helper))
 }

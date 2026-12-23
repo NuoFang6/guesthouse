@@ -61,6 +61,7 @@ mod tests {
         let helper = PacketPipe::serve(&name).unwrap();
         let machine = WindowsMachine::new(&cfg).unwrap();
         assert!(helper.accept(Duration::ZERO).unwrap());
+        assert_eq!(helper.receive(&mut [0; 16], Some(Duration::ZERO)).unwrap(), Some(4), "the VMM is there");
         let card = machine.sound.as_ref().unwrap();
         // As a guest finds it, by its place on the bus.
         assert_eq!(machine.board.pci_bus.config_read(card.bdf(), 0, 4), 0x293e_8086);

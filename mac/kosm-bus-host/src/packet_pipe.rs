@@ -149,7 +149,8 @@ impl PacketPipe {
         let pipe = raw(&self.pipe);
         match make(pipe, overlapped) {
             Err(error) if code(&error) == Some(ERROR_IO_PENDING) => {
-                let patience = patience.map_or(INFINITE, |time| time.as_millis() as u32);
+                // Rounded up, or it would end before its time.
+                let patience = patience.map_or(INFINITE, |time| time.as_nanos().div_ceil(1_000_000) as u32);
                 // SAFETY: our own event, pipe and request.
                 unsafe {
                     if WaitForSingleObject(raw(&event), patience) != WAIT_OBJECT_0 {

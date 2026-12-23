@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The lines on a made-up PC with a made-up clock, and the speaker once on the PC's own, in silence.
 
+mod run;
+
 use super::*;
 use crate::pace::RATE;
 use std::cell::RefCell;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc;
 
@@ -242,8 +243,12 @@ fn sound_from_before_a_slow_device_was_open_is_not_heard() {
     assert!(heard[0] >= before && is_in_order(&heard), "{} of {before}", heard[0]);
 }
 
+fn name(of: &str) -> PathBuf {
+    format!(r"\\.\pipe\guesthouse-test-{of}-{}", std::process::id()).into()
+}
+
 fn pipe(of: &str) -> (Arc<PacketPipe>, PacketPipe) {
-    let name = PathBuf::from(format!(r"\\.\pipe\guesthouse-test-{of}-{}", std::process::id()));
+    let name = name(of);
     let served = Arc::new(PacketPipe::serve(&name).unwrap());
     let vmm = PacketPipe::connect(&name).unwrap();
     assert!(served.accept(Duration::ZERO).unwrap());
@@ -293,97 +298,6 @@ fn a_stuck_audio_service_holds_up_neither_the_vmm_nor_the_end() {
     while !serving.is_finished() {
         assert!(Instant::now() < until, "it still serves");
         thread::sleep(Duration::from_millis(5));
-    }
-}
-
-/// Hears frames that count up, a period at a time.
-struct FakeMicrophone {
-    opened: Arc<Mutex<u32>>,
-    signals: Arc<Signals>,
-}
-
-struct Hearing(Arc<Signals>, u32);
-
-impl Device for FakeMicrophone {
-    type Stream = Hearing;
-
-    fn open(&mut self) -> Result<Hearing, String> {
-        *self.opened.lock().unwrap() += 1;
-        self.signals.ready.set();
-        Ok(Hearing(Arc::clone(&self.signals), 1))
-    }
-}
-
-impl Stream for Hearing {
-    fn rest(&mut self) -> bool {
-        false
-    }
-
-    fn go_on(&mut self) -> Result<(), String> {
-        unreachable!("it was closed")
-    }
-
-    fn exchange(&mut self, with: &mut dyn FnMut(&mut [u8])) -> Result<(), String> {
-        let mut samples: Vec<u8> =
-            (self.1..self.1 + PERIOD_FRAMES as u32).flat_map(u32::to_ne_bytes).collect();
-        self.1 += PERIOD_FRAMES as u32;
-        with(&mut samples);
-        thread::sleep(PERIOD);
-        self.0.ready.set();
-        Ok(())
-    }
-}
-
-#[test]
-fn the_microphone_is_open_only_while_the_guest_records_and_only_where_there_is_one() {
-    let (served, vmm) = pipe("microphone");
-    let opened = Arc::new(Mutex::new(0));
-    let microphone = Arc::new(Signals::new(MICROPHONE_LINGERS).unwrap());
-    let count = Arc::clone(&opened);
-    let device = move |signals| FakeMicrophone { opened: count, signals };
-    let line = start("microphone", &microphone, device, Heard(Arc::clone(&served))).unwrap();
-    let (ring, speaker) = (Ring::new(), Signals::new(PLAYBACK_LINGERS).unwrap());
-    let mut packet = [0; LONGEST_PACKET];
-
-    thread::scope(|scope| {
-        let serving = scope.spawn(|| serve(&served, &ring, &speaker, Some(&microphone)));
-        // Playing is no recording.
-        vmm.send(&[PLAY, 0, 0, 0, 1, 2, 3, 4]).unwrap();
-        assert_eq!(vmm.receive(&mut packet, Some(Duration::from_millis(100))).unwrap(), None);
-        assert_eq!(*opened.lock().unwrap(), 0);
-
-        vmm.send(&[RECORD, 0, 0, 0]).unwrap();
-        let mut last = 0;
-        for _ in 0..10 {
-            let size = vmm.receive(&mut packet, Some(Duration::from_secs(5))).unwrap().unwrap();
-            assert_eq!(size, PERIOD_FRAMES * FRAME_BYTES);
-            for frame in packet[..size].as_chunks::<FRAME_BYTES>().0 {
-                last += 1;
-                assert_eq!(u32::from_ne_bytes(*frame), last);
-            }
-        }
-        // It isn't asked for again, so it is let go, and then nothing comes.
-        thread::sleep(MICROPHONE_LINGERS * 2);
-        while vmm.receive(&mut packet, Some(Duration::ZERO)).unwrap().is_some() {}
-        assert_eq!(vmm.receive(&mut packet, Some(Duration::from_millis(100))).unwrap(), None);
-        assert_eq!(*opened.lock().unwrap(), 1);
-        drop(vmm);
-        serving.join().unwrap();
-    });
-    microphone.end();
-    line.join().unwrap();
-}
-
-#[test]
-fn a_microphone_is_given_only_where_it_is_asked_for() {
-    let parse = |args: &[&str]| parse(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>());
-    let plain = parse(&["--sock", r"\\.\pipe\x", "--name", "Work"]).unwrap();
-    assert_eq!(plain, Arguments { pipe: r"\\.\pipe\x".into(), name: "Work".into(), has_microphone: false });
-    assert!(parse(&["--sock", r"\\.\pipe\x", "--capture", "1"]).unwrap().has_microphone);
-    for wrong in
-        [&["--capture", "1"][..], &["--sock"], &["--sock", "x", "--capture", "yes"], &["--loud", "1"]]
-    {
-        assert!(parse(wrong).is_err(), "{wrong:?}");
     }
 }
 
