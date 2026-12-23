@@ -21,7 +21,7 @@ use crate::mem::GuestMemory;
 use crate::pci::bus::{PCI_COMMAND_MEMORY, PciBdf, PciBus};
 use crate::pci::ecam::PciEcamDevice;
 use crate::virtio::pci::VirtioPciDevice;
-use crate::virtio::queue::{Descriptor, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
+use crate::virtio::queue::{Descriptor, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, read_u16_le, write_u16_le};
 
 const TEST_DISK_SIZE: u64 = 4 * 1024 * 1024;
 const Q0_DESC: u64 = RAM_BASE;
@@ -133,7 +133,7 @@ impl BlkTestHarness {
         }
 
         let ring_slot = self.avail_idx % 64;
-        self.mem.write_bytes(Q0_AVAIL + 4 + 2 * u64::from(ring_slot), &head.to_le_bytes()).unwrap();
+        write_u16_le(&self.mem, Q0_AVAIL + 4 + 2 * u64::from(ring_slot), head).unwrap();
         self.avail_idx = self.avail_idx.wrapping_add(1);
         (head, status_gpa)
     }
@@ -147,7 +147,7 @@ impl BlkTestHarness {
 
     /// Offers what is queued, and says nothing to the device.
     pub(super) fn offer(&self) {
-        self.mem.write_bytes(Q0_AVAIL + 2, &self.avail_idx.to_le_bytes()).unwrap();
+        write_u16_le(&self.mem, Q0_AVAIL + 2, self.avail_idx).unwrap();
     }
 
     pub(super) fn kick(&self) {
@@ -159,9 +159,7 @@ impl BlkTestHarness {
         let target = self.used_seen.wrapping_add(count);
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            let mut b = [0u8; 2];
-            self.mem.read_bytes(Q0_USED + 2, &mut b).unwrap();
-            let cur = u16::from_le_bytes(b);
+            let cur = read_u16_le(&self.mem, Q0_USED + 2).unwrap();
             if cur.wrapping_sub(self.used_seen) >= count {
                 let mut heads = Vec::with_capacity(usize::from(count));
                 for i in 0..count {

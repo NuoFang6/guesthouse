@@ -15,7 +15,7 @@ use crate::mem::GuestMemory;
 use crate::pci::bus::{PCI_COMMAND_MEMORY, PciBdf, PciBus};
 use crate::pci::ecam::PciEcamDevice;
 use crate::virtio::pci::VirtioPciDevice;
-use crate::virtio::queue::{VRING_DESC_F_INDIRECT, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
+use crate::virtio::queue::{VRING_DESC_F_INDIRECT, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, write_u16_le};
 
 fn write_desc(mem: &GuestMemory, table: u64, idx: u16, addr: u64, len: u32, flags: u16, next: u16) {
     let mut raw = [0u8; 16];
@@ -637,7 +637,7 @@ fn virtio_blk_reset_completes_under_continuous_avail_ring_flood() {
         let mut idx = 0u16;
         while !flood_flag.load(Ordering::Relaxed) {
             idx = idx.wrapping_add(1);
-            let _ = flood_mem.write_bytes(avail + 2, &idx.to_le_bytes());
+            let _ = write_u16_le(&flood_mem, avail + 2, idx);
         }
     });
 

@@ -14,7 +14,9 @@ use super::*;
 use crate::gic::FakeIrqSink;
 use crate::mem::GuestMemory;
 use crate::pci::PciDevice;
-use crate::virtio::queue::{VRING_DESC_F_INDIRECT, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
+use crate::virtio::queue::{
+    VRING_DESC_F_INDIRECT, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, read_u16_le, write_u16_le,
+};
 use crate::virtio::{VIRTIO_F_VERSION_1, VirtioPciDevice};
 
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -134,7 +136,7 @@ impl Driver {
         let offered = self.rings[q].0;
         self.mem.write_bytes(ring + 4 + 2 * u64::from(offered % SIZE), &head.to_le_bytes()).unwrap();
         self.rings[q].0 = offered.wrapping_add(1);
-        self.mem.write_bytes(ring + 2, &self.rings[q].0.to_le_bytes()).unwrap();
+        write_u16_le(&self.mem, ring + 2, self.rings[q].0).unwrap();
         self.pci.bar_write(4, 0x1000 + 4 * q as u64, 2, q as u64);
     }
 
@@ -156,9 +158,7 @@ impl Driver {
     }
 
     fn used(&self, q: usize) -> u16 {
-        let mut raw = [0; 2];
-        self.mem.read_bytes(self.base(q) + 2 * PAGE + 2, &mut raw).unwrap();
-        u16::from_le_bytes(raw)
+        read_u16_le(&self.mem, self.base(q) + 2 * PAGE + 2).unwrap()
     }
 
     /// The next chain that came back: its first part and the bytes the device wrote.

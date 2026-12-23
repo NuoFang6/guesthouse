@@ -11,6 +11,7 @@ use super::tests_perf::{BlkTestHarness, DATA_BASE, Q0_AVAIL, Q0_USED};
 use super::*;
 use crate::storage::held_disk::{HeldDisk, SOON};
 use crate::virtio::VIRTIO_RING_F_EVENT_IDX;
+use crate::virtio::queue::{read_u16_le, write_u16_le};
 
 /// As many as the harness gives the ring.
 const QUEUE: u64 = 64;
@@ -42,9 +43,7 @@ impl Driver {
     }
 
     fn index(&self, at: u64) -> u16 {
-        let mut index = [0; 2];
-        self.h.mem.read_bytes(at, &mut index).unwrap();
-        u16::from_le_bytes(index)
+        read_u16_le(&self.h.mem, at).unwrap()
     }
 
     fn give(&mut self, count: u16) {
@@ -129,7 +128,7 @@ fn a_ring_that_makes_no_sense_ends_the_look() {
         // Further ahead than the ring is long. The driver says so again and again.
         let index = driver.given.wrapping_add(nonsense);
         for _ in 0..100 {
-            driver.h.mem.write_bytes(Q0_AVAIL + 2, &index.to_le_bytes()).unwrap();
+            write_u16_le(&driver.h.mem, Q0_AVAIL + 2, index).unwrap();
             driver.h.bus.mmio64_device().write(driver.h.bar4_rel + 0x1000, 2, 0);
         }
         driver.h.blk.flush_sync(SOON).unwrap();

@@ -335,8 +335,9 @@ impl UsedRing {
     }
 }
 
+/// In one piece, as `write_u16_le` below and as a guest does it. For the tests' drivers as well.
 #[inline]
-fn read_u16_le(mem: &GuestMemory, gpa: u64) -> Option<u16> {
+pub(crate) fn read_u16_le(mem: &GuestMemory, gpa: u64) -> Option<u16> {
     with_u16(mem, gpa, |word| word.load(Ordering::Relaxed)).map(u16::from_le).or_else(|| {
         let mut b = [0u8; 2];
         mem.read_bytes(gpa, &mut b)?;
@@ -345,7 +346,7 @@ fn read_u16_le(mem: &GuestMemory, gpa: u64) -> Option<u16> {
 }
 
 #[inline]
-fn write_u16_le(mem: &GuestMemory, gpa: u64, val: u16) -> Option<()> {
+pub(crate) fn write_u16_le(mem: &GuestMemory, gpa: u64, val: u16) -> Option<()> {
     with_u16(mem, gpa, |word| word.store(val.to_le(), Ordering::Relaxed))
         .or_else(|| mem.write_bytes(gpa, &val.to_le_bytes()))
 }
