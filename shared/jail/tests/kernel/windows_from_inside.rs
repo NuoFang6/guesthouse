@@ -73,7 +73,7 @@ pub fn main() {
     let port = listener.local_addr().unwrap().port().to_string();
     let pipes = ["parent", "said"].map(|whose| make_pipe(&pipe_name(whose)).unwrap());
 
-    let ran: Vec<_> = ["everything", "programs", "window", "no window", "handle"]
+    let ran: Vec<_> = ["everything", "programs", "window", "window elsewhere", "no window", "handle"]
         .into_iter()
         .map(|what| {
             let mut child = Command::new(&program);
@@ -103,6 +103,7 @@ pub fn inside(arguments: &[String]) {
         }
         "programs" => programs(),
         "window" => window(),
+        "window elsewhere" => window_elsewhere(),
         "no window" => no_window(),
         "handle" => handle(),
         // What another child starts, to see whether it can.
@@ -207,6 +208,14 @@ fn window() {
     let parts: Vec<Part> = failed.iter().map(|(part, _)| *part).collect();
     assert_eq!(parts, [Part::WindowSystem], "{failed:?}");
     assert!(make_code().is_err());
+}
+
+/// Windows says yes to a thread that hasn't used the window system, whatever the others did.
+fn window_elsewhere() {
+    load(Path::new("user32.dll"), LOAD_LIBRARY_SEARCH_SYSTEM32).unwrap();
+    let failed = std::thread::spawn(|| give_up(&[Part::WindowSystem])).join().unwrap();
+    let parts: Vec<Part> = failed.iter().map(|(part, _)| *part).collect();
+    assert_eq!(parts, [Part::WindowSystem], "{failed:?}");
 }
 
 fn handle() {

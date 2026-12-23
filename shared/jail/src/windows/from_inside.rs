@@ -23,12 +23,14 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOBOBJECT_NET_RATE_CONTROL_INFORMATION, JOBOBJECTINFOCLASS,
     JobObjectExtendedLimitInformation, JobObjectNetRateControlInformation, SetInformationJobObject,
 };
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetProcessMitigationPolicy, PROCESS_MITIGATION_POLICY, ProcessChildProcessPolicy,
     ProcessDynamicCodePolicy, ProcessExtensionPointDisablePolicy, ProcessImageLoadPolicy,
     ProcessSignaturePolicy, ProcessStrictHandleCheckPolicy, ProcessSystemCallDisablePolicy,
     SetProcessMitigationPolicy,
 };
+use windows_sys::core::w;
 
 /// The first flag of most policies is the policy itself, as in Windows' SDK.
 const ON: u32 = 1;
@@ -54,7 +56,8 @@ pub enum Part {
     OthersLibraries,
     /// Nothing is loaded into it for the sake of a window, a keyboard or a network provider.
     Extensions,
-    /// It makes no win32k calls. Windows refuses this one once `user32.dll` is loaded.
+    /// It makes no win32k calls. It has to be asked for before `user32.dll` is loaded: a thread that has made
+    /// one can go on with them.
     WindowSystem,
     /// Using a handle that isn't valid stops it. Closing one doesn't.
     BadHandles,
@@ -117,7 +120,7 @@ impl Part {
                 policy(ProcessImageLoadPolicy, IMAGE_LOADS)
             }
             Part::Extensions => policy(ProcessExtensionPointDisablePolicy, ON),
-            Part::WindowSystem => policy(ProcessSystemCallDisablePolicy, ON),
+            Part::WindowSystem => no_window_system(),
             Part::BadHandles => policy(ProcessStrictHandleCheckPolicy, RAISE_AND_STAY),
             Part::Privileges => remove_privileges(),
             Part::OtherComputers => {
@@ -150,6 +153,19 @@ fn policy(policy: PROCESS_MITIGATION_POLICY, flags: u32) -> io::Result<()> {
     // SAFETY: each of these policies is one 32-bit word of flags, which is what the buffer is.
     super::check(unsafe { SetProcessMitigationPolicy(policy, (&raw const flags).cast(), size_of::<u32>()) })?;
     took(policy_flags(policy)? & flags == flags)
+}
+
+/// Windows refuses the policy only to a thread that has called win32k itself. Asked from another one it says
+/// yes, and the first still makes windows. A library that calls it does so on whichever thread loads it, so
+/// one that is there counts as a call. The policy is still asked for then, for the threads to come.
+fn no_window_system() -> io::Result<()> {
+    let already = policy_flags(ProcessSystemCallDisablePolicy)? & ON != 0;
+    // SAFETY: names of libraries that end in a zero, which are only looked for.
+    let used = [w!("user32.dll"), w!("win32u.dll")]
+        .into_iter()
+        .any(|name| !unsafe { GetModuleHandleW(name) }.is_null());
+    policy(ProcessSystemCallDisablePolicy, ON)?;
+    if already || !used { Ok(()) } else { Err(io::Error::other("it has used it already")) }
 }
 
 fn policy_flags(policy: PROCESS_MITIGATION_POLICY) -> io::Result<u32> {
