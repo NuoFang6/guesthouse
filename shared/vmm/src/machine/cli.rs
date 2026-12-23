@@ -308,6 +308,9 @@ impl MachineConfig {
                     let v = next_val("--net-restrict", &mut iter)?;
                     cfg.net_restrict = parse_bool_flag("--net-restrict", &v)?;
                 }
+                "--net-helper-handles" => {
+                    cfg.net_helper_handles = Some(next_val("--net-helper-handles", &mut iter)?);
+                }
                 "--net-guestfwd" => {
                     let v = next_val("--net-guestfwd", &mut iter)?;
                     cfg.net_guestfwds.push(parse_net_guestfwd(&v)?);
@@ -663,6 +666,7 @@ Options:
   --net-queues <N>                Kosm-Net queue pairs (1..=4, default: 2)
   --net-host-loopback <0|1>       Allow guest access to host loopback (default: 0)
   --net-restrict <0|1>            Let the guest reach nothing and only answer forwards (Windows, default: 0)
+  --net-helper-handles <list>     Handles of a net helper that is running already, by number (Windows)
   --net-guestfwd <ip:port:sock>   Forward guest TCP IP:port to host Unix socket (repeatable)
   --audio-rate <hz>               Kosm-Audio sample rate in Hz (default: 48000)
   --audio-channels <N>            Kosm-Audio channel count (1 or 2, default: 2)

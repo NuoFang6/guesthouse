@@ -5,14 +5,17 @@
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::os::windows::io::IntoRawHandle;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use kosm_bus_host::NetHostFwd;
+use kosm_bus_host::net::{NetHelperSetup, StartedNetHelper, start_net_helper};
 
 use super::WindowsMachine;
 use super::tests::{DISK, GREETING, POWER_OFF, Program, RESTART, all_of, disk_contents, run_with};
 use crate::machine::MachineConfig;
+use crate::virtio::HelperNetCard;
 
 const PATIENCE: Duration = Duration::from_secs(80);
 /// Where the guest listens.
@@ -398,7 +401,40 @@ fn a_guest_that_is_restricted_reaches_nothing_and_answers_forwards() {
     });
 }
 
+/// As the service has it, whose VMM runs in a container and can't start a helper. This test has both ends.
+#[test]
+fn a_guest_works_with_a_net_helper_that_was_started_for_its_vmm_in_a_container() {
+    let MachineConfig { mac, mtu, .. } = MachineConfig::default();
+    let host_fwds = vec![NetHostFwd { host_port: 0, guest_port: PORT, udp: false }];
+    let setup = NetHelperSetup { mac, mtu: mtu.into(), host_loopback: false, host_only: false, host_fwds };
+    let program = HelperNetCard::this_program().unwrap();
+    let StartedNetHelper { helper, ports, for_vmm } =
+        start_net_helper(&program, &setup, u128::from_be_bytes(*b"gh_vmm_test_net1")).unwrap();
+    let (handles, option) = for_vmm.into_parts();
+    let given = |cfg: &mut MachineConfig| {
+        // They are the machine's from here on.
+        handles.into_iter().for_each(|handle| _ = handle.into_raw_handle());
+        cfg.net_helper_handles = Some(option);
+    };
+    if !only_forwards_work_at(given, |_| ports[0].0) {
+        return;
+    }
+    let gone = (0..500).any(|_| {
+        thread::sleep(Duration::from_millis(10));
+        helper.try_wait().unwrap().is_some()
+    });
+    assert!(gone, "the helper stays without its machine");
+}
+
 fn only_forwards_work(change: impl FnOnce(&mut MachineConfig)) {
+    only_forwards_work_at(change, forwarded_port);
+}
+
+/// Says whether there was a hypervisor and a kernel to try it with.
+fn only_forwards_work_at(
+    change: impl FnOnce(&mut MachineConfig),
+    port_to_guest: impl FnOnce(&WindowsMachine) -> u16,
+) -> bool {
     let data = disk_contents();
     let (server, port) = listener((Ipv4Addr::LOCALHOST, 0).into());
     server.set_nonblocking(true).unwrap();
@@ -417,7 +453,8 @@ fn only_forwards_work(change: impl FnOnce(&mut MachineConfig)) {
     guest.hang_up();
     run_with(change, &[guest.end(POWER_OFF)], |machine, console| {
         hear(machine, console, LISTENS, 1);
-        there_and_back(&connect(forwarded_port(machine)), &data[..PART]);
+        there_and_back(&connect(port_to_guest(machine)), &data[..PART]);
         assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock, "the guest came through");
-    });
+    })
+    .is_some()
 }

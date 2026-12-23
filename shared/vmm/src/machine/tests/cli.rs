@@ -889,6 +889,27 @@ fn cli_parser_validates_ipa_bits_override_and_ram_ceiling() {
 }
 
 #[test]
+fn a_net_helper_that_runs_already_was_told_what_the_guest_may_reach() {
+    let parse = |more: &[&str]| {
+        let args = ["--run-dir", "/tmp/r", "--kernel", "/vmlinuz", "--net-helper-handles", "section=4"];
+        MachineConfig::parse_args(args.iter().chain(more).copied())
+    };
+    if !cfg!(windows) {
+        assert!(parse(&[]).err().unwrap().contains("only taken on Windows"));
+        return;
+    }
+    let CliParseOutcome::Run(cfg) = parse(&[]).unwrap() else { panic!("expected Run") };
+    assert_eq!(cfg.net_helper_handles.as_deref(), Some("section=4"));
+    for told in
+        [["--hostfwd", "tcp:0:22"], ["--net-restrict", "1"], ["--net-host-loopback", "1"], ["--no-net", "1"]]
+    {
+        let refused = parse(&told).err().unwrap();
+        let why = format!("--net-helper-handles conflicts with {}", told[0]);
+        assert!(refused.contains(&why), "{refused}");
+    }
+}
+
+#[test]
 fn a_guest_is_kept_to_its_host_only_where_the_vmm_starts_the_network() {
     let args = ["--run-dir", "/tmp/r", "--kernel", "/vmlinuz", "--net-restrict", "1"];
     let parsed = MachineConfig::parse_args(args);

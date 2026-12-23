@@ -344,6 +344,9 @@ pub struct MachineConfig {
     /// The guest reaches nothing by itself, not even its host, and only answers what the forwards bring it. A
     /// Windows host only, as elsewhere the net helper is told.
     pub net_restrict: bool,
+    /// The net helper that whoever started this process started for it, as `StartedNetHelper` says it. The VMM
+    /// starts none then, which it couldn't in a container. A Windows host only.
+    pub net_helper_handles: Option<String>,
     pub net_guestfwds: Vec<NetGuestFwd>,
     pub audio_rate: u32,
     pub audio_channels: u16,
@@ -484,6 +487,7 @@ impl Default for MachineConfig {
             net_queues: DEFAULT_NET_QUEUES,
             net_host_loopback: false,
             net_restrict: false,
+            net_helper_handles: None,
             net_guestfwds: Vec::new(),
             audio_rate: DEFAULT_AUDIO_RATE,
             audio_channels: DEFAULT_AUDIO_CHANNELS,
