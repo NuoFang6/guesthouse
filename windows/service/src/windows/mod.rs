@@ -16,7 +16,7 @@ mod viewer;
 use crate::report_parts::{tail_file, without_refusals};
 use crate::requests::{Opened, Service, ViewSettings, Work, open_relay};
 use crate::store::Store;
-use guesthouse_control::{CardInfo, PIPE};
+use guesthouse_control::{CardInfo, NativeVmm, PIPE, VmmBackend};
 use guesthouse_hcs::gpu;
 use guesthouse_hcs::host;
 use guesthouse_hcs::system::ComputeSystem;
@@ -24,7 +24,7 @@ use guesthouse_host_windows::events::Sink;
 use guesthouse_host_windows::guest_ctl::GuestCtl;
 use guesthouse_host_windows::settings::{BootSettings, PrepareSettings};
 use guesthouse_host_windows::windows::network as host_network;
-use guesthouse_host_windows::windows::{self as host_work, boot, drive_setup, prepare};
+use guesthouse_host_windows::windows::{self as host_work, boot, drive_setup, native_vmm, prepare};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -43,6 +43,8 @@ const GRACE: Duration = Duration::from_secs(60);
 #[derive(Default)]
 pub struct HostWork {
     network: host_network::RealNetwork,
+    /// The machines on Guesthouse's own VMM.
+    native: native_vmm::Running,
 }
 
 impl Work for HostWork {
@@ -90,8 +92,15 @@ impl Work for HostWork {
         stop: Arc<AtomicBool>,
         ctl: GuestCtl,
     ) -> Result<(), String> {
+        if settings.vmm_backend == VmmBackend::Native {
+            return native_vmm::boot(settings, sink, stop, ctl, &self.native);
+        }
         console_certificate_before(&settings.name, sink.as_ref());
         boot::boot_with(settings, sink, stop, ctl)
+    }
+
+    fn native_vmm(&self) -> NativeVmm {
+        native_vmm::available()
     }
 
     fn cards(&self) -> Vec<CardInfo> {
@@ -216,6 +225,12 @@ impl Work for HostWork {
     }
 
     fn end(&self, id: &str) {
+        if let Some(ended) = self.native.end(id) {
+            if let Err(error) = ended {
+                log(&format!("{id} couldn't be stopped: {error}"));
+            }
+            return;
+        }
         if let Some(machine) = ComputeSystem::open(id) {
             log(&format!("{id} was still running, with nothing watching it, so it's stopped."));
             if let Err(error) = machine.terminate() {
