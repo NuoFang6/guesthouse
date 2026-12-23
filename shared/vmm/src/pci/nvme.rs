@@ -13,6 +13,7 @@
 //! - Dedicated per-I/O-SQ worker threads parked on `Mutex`/`Condvar` (zero idle wakeups/s).
 
 mod admin;
+mod direct_write;
 mod io;
 mod queues;
 mod regs;
@@ -426,7 +427,7 @@ impl NvmePci {
         let _admin = self.core.admin_lock.lock().unwrap_or_else(|e| e.into_inner());
 
         if do_shutdown {
-            self.core.io_pool.wait_pending_writes();
+            self.core.wait_pending_writes();
             let flushed = self.core.backend.flush();
             let mut st = self.core.ctrl.lock().unwrap_or_else(|e| e.into_inner());
             // SHN has no completion entry. End the driver's SHST poll even on failure and
@@ -668,6 +669,14 @@ impl NvmeCore {
             }
         }
         handles
+    }
+
+    /// The admin lock keeps the queues in place. Direct writes have no pool ticket.
+    fn wait_pending_writes(&self) {
+        for sq in self.doorbell_snap.load().io_sqs.iter().flatten() {
+            sq.wake.direct_writes.wait();
+        }
+        self.io_pool.wait_pending_writes();
     }
 
     /// Whether no worker hands the disk anything more, and the disk has all it was handed.
