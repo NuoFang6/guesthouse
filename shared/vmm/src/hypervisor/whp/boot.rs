@@ -1,11 +1,19 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! The registers a kernel is entered with when no firmware ran before it.
+//! The registers that firmware starts with, and a kernel when no firmware ran before it.
 
 use windows_sys::Win32::System::Hypervisor::*;
 
 use super::partition::WhpPartition;
 use crate::arch::x86_64::DirectLinuxBootInfo;
 use crate::error::VmmError;
+
+/// Put processor 0 where a PC starts, 16 bytes below 4 GiB. Windows has it below 1 MiB, where only a BIOS has
+/// a copy of itself.
+pub fn enter_firmware(partition: &WhpPartition) -> Result<(), VmmError> {
+    let [mut code] = partition.registers(0, &[WHvX64RegisterCs])?;
+    code.Segment.Base = 0xffff_0000;
+    partition.set_registers(0, &[WHvX64RegisterCs], &[code])
+}
 
 /// Put processor 0 at the 64-bit entry of a kernel that was loaded for a direct boot, with interrupts off.
 /// The same state as `linux_long_mode_vcpu_state` gives it on KVM.

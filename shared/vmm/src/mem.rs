@@ -463,7 +463,7 @@ impl GuestMemory {
         self.dma_waiters.fetch_sub(1, Ordering::SeqCst);
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", windows)))]
     pub(crate) fn dma_drain_pending(&self) -> bool {
         // Acquiring this after registration means the drain entered Condvar::wait.
         let _lock = self.dma_drained.0.lock().unwrap();

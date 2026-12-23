@@ -4,31 +4,21 @@
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use super::tests::one_at_a_time;
 use super::*;
-use crate::arch::x86_64::*;
-use crate::error::VmmError;
-use crate::hypervisor::IrqChip;
-use crate::mem::GuestMemory;
-use crate::mmio::MmioRouter;
-use crate::pci::{NvmePci, NvmePciConfig, PciBdf, PciBus};
-use crate::pio::PioRouter;
-use crate::psci::ExitReason;
-use crate::storage::open_raw_backend;
-use crate::virtio::{BlockBackend, BlockFlushMode, VirtioBlkDevice, VirtioPciDevice};
+use crate::arch::x86_64::layout::{PORT_COM1_BASE, PORT_PM_BASE};
+use crate::hypervisor::whp::tests::one_at_a_time;
+use crate::machine::{DiskController, DiskCowMode, DiskSpec, HypervMode};
 
-const RAM: usize = 512 << 20;
 const DISK: usize = 16 << 20;
 const GREETING: &str = "guesthouse: the first program runs\n";
 
-fn kernel() -> Option<Vec<u8>> {
+fn kernel() -> Option<PathBuf> {
     let path = std::env::var_os("GUESTHOUSE_TEST_KERNEL").map(PathBuf::from).or_else(|| {
         Some(PathBuf::from(std::env::var_os("ProgramFiles")?).join("WSL").join("tools").join("kernel"))
     })?;
-    std::fs::read(path).ok()
+    path.is_file().then_some(path)
 }
 
 /// A static program for the guest: a list of system calls, and the texts they name.
@@ -120,9 +110,9 @@ fn disk_contents() -> Vec<u8> {
     (0..DISK as u64 / 8).flat_map(|n| (n + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes()).collect()
 }
 
-fn disk(path: &Path, contents: &[u8]) -> Arc<dyn BlockBackend> {
+fn disk(path: &Path, contents: &[u8], controller: DiskController) -> DiskSpec {
     std::fs::write(path, contents).unwrap();
-    open_raw_backend(path, "disk".into(), BlockFlushMode::Full, false, false).unwrap().0
+    DiskSpec { controller: Some(controller), ..DiskSpec::from_path(path.into()) }
 }
 
 /// An initial file system with `/init` in it.
@@ -141,133 +131,68 @@ fn initrd(program: Vec<u8>) -> Vec<u8> {
     archive
 }
 
+/// A guest that hangs must fail its test, not hang it.
+fn end_after(machine: &WindowsMachine, limit: Duration) {
+    let late = machine.vcpus.remote();
+    std::thread::spawn(move || {
+        std::thread::sleep(limit);
+        late.request_shutdown(ExitReason::Fatal("the guest took too long".into()));
+    });
+}
+
 /// Boot the kernel once for each of `programs`: all but the last have to restart the machine, and the last
-/// one has to turn it off. `meanwhile` runs once the first has started, and gets the
-/// file with the console. Returns what the guest wrote to its
-/// console and how long it took from its start to its end, or `None` where there is nothing to boot or to run it.
-fn run(programs: &[Vec<u8>], meanwhile: impl FnOnce(&WhpVcpuManager, &Path)) -> Option<(String, Duration)> {
+/// one has to turn it off. `meanwhile` runs while the first does, and gets the file with the console. Returns
+/// what the guest wrote to its console and how long it took from its start to its end, or `None` where there
+/// is nothing to boot or to run it.
+fn run(programs: &[Vec<u8>], meanwhile: impl FnOnce(&WindowsMachine, &Path)) -> Option<(String, Duration)> {
     let (Ok(()), Some(kernel)) = (WhpPartition::available(), kernel()) else {
         eprintln!("skipped: no hypervisor, or no kernel to boot");
         return None;
     };
     let _turn = one_at_a_time();
     let folder = tempfile::tempdir().unwrap();
-    let console = folder.path().join("console.log");
-    let partition = Arc::new(WhpPartition::new(2).unwrap());
-    let mem = Arc::new(GuestMemory::new_shm(0, RAM).unwrap());
-    let (mmio64_base, mmio64_size) = x86_pcie_mmio64_window(X86_HIGH_RAM_BASE);
-    let acpi = X86AcpiConfig {
-        num_cpus: 2,
-        low_ram_size: RAM as u64,
-        high_ram_size: 0,
-        tpm_enabled: false,
-        smm_enabled: false,
-        pci_mmio64_base: mmio64_base,
-        pci_mmio64_size: mmio64_size,
-        vmbus: None,
+    let file = |name: &str| folder.path().join(name);
+    let (console, from, to) = (file("console.log"), file("from.img"), file("to.img"));
+    // One after the other. The machine reads it again at each restart.
+    let all: Vec<_> = programs.iter().map(|program| initrd(program.clone())).collect();
+    std::fs::write(file("initrd"), &all[0]).unwrap();
+    let cfg = MachineConfig {
+        cpus: 2,
+        memory_mb: 512,
+        kernel: Some(kernel),
+        initrd: Some(file("initrd")),
+        append: Some("console=ttyS0 earlyprintk=serial,ttyS0 panic=-1".into()),
+        disks: vec![
+            disk(&from, &disk_contents(), DiskController::Virtio),
+            disk(&to, &vec![0; DISK], DiskController::Nvme),
+        ],
+        disk_cow: DiskCowMode::Off,
+        console_log: Some(console.clone()),
+        tpm_builtin: true,
+        ..MachineConfig::default()
     };
-    let load = |program: &[u8]| {
-        let cmdline = "console=ttyS0 earlyprintk=serial,ttyS0 panic=-1";
-        let initrd = initrd(program.to_vec());
-        load_direct_linux_bzimage_with_acpi(&mem, &kernel, Some(&initrd), cmdline, &acpi).unwrap()
-    };
-    let entry = Arc::new(Mutex::new(load(&programs[0])));
-    let mapper = WhpStage2Mapper::new(Arc::clone(&partition));
-    mapper.map_guest_memory(&mem).unwrap();
-
-    let irq = Arc::new(WhpIrqChip::new(Arc::clone(&partition)));
-    let line = Arc::clone(&irq) as Arc<dyn IrqChip>;
-    let remote = Arc::new(OnceLock::<WhpVcpuRemote>::new());
-    let (off, again) = (Arc::clone(&remote), Arc::clone(&remote));
-    let on_poweroff = Arc::new(move || off.get().unwrap().request_shutdown(ExitReason::PowerOff));
-    let on_reset = Arc::new(move || again.get().unwrap().request_reset(WhpResetCause::GuestPort));
-    let pci = PciBus::new_with_windows(X86_PCIE_MMIO32_BASE, X86_PCIE_MMIO32_SIZE, mmio64_base, mmio64_size);
-    pci.add_device(Arc::new(Q35HostBridge::new())).unwrap();
-    pci.add_device(Arc::new(Ich9LpcBridge::new())).unwrap();
-    let (from, to) = (folder.path().join("from.img"), folder.path().join("to.img"));
-    let blk = Arc::new(VirtioBlkDevice::new(disk(&from, &disk_contents()), 2));
-    let at = PciBdf::new(0, 2, 0);
-    let transport = VirtioPciDevice::new(at, blk.clone(), Arc::clone(&mem), Arc::clone(&line));
-    pci.add_device(Arc::new(transport)).unwrap();
-    let cfg =
-        NvmePciConfig { bdf: PciBdf::new(0, 3, 0), intx_intid: GSI_PCIE_INTA + 3, ..Default::default() };
-    let nvme = NvmePci::new(cfg, disk(&to, &vec![0; DISK]), Arc::clone(&mem), Arc::clone(&line));
-    let nvme = Arc::new(nvme);
-    pci.add_device(nvme.clone()).unwrap();
-    let pci = Arc::new(pci);
-    let mut mmio = MmioRouter::builder();
-    mmio.register(X86_PCIE_ECAM_BASE, X86_PCIE_ECAM_SIZE, pci.ecam_device())
-        .register(X86_PCIE_MMIO32_BASE, X86_PCIE_MMIO32_SIZE, pci.mmio32_device())
-        .register(mmio64_base, mmio64_size, pci.mmio64_device())
-        .register(X86_ACPI_GED_BASE, X86_ACPI_GED_SIZE, Arc::new(x86_acpi_ged(Arc::clone(&line))))
-        .register(X86_IOAPIC_BASE, 0x1000, irq.io_apic());
-    let mmio = Arc::new(mmio.build().unwrap());
-    let com1 = Arc::new(Com1Serial::new(Arc::clone(&line), Some(&console)).unwrap());
-    let speaker = Arc::new(PitSpeakerPort::new());
-    let clock = Arc::new(WhpClock::new(Arc::clone(&partition)));
-    let mut pio = PioRouter::builder();
-    pio.register(PORT_PIT_BASE, 4, Arc::new(speaker.pit_device()))
-        .register(PORT_SPEAKER, 1, speaker)
-        .register(PORT_CMOS_BASE, 2, Arc::new(CmosRtc::new(RAM as u64, 0, 2)))
-        .register(PORT_COM1_BASE, 8, com1.clone())
-        .register(PORT_PM_BASE, 64, Arc::new(Ich9PmDevice::new(line, on_poweroff).with_clock(clock)))
-        .register(PORT_PCI_CFG_BASE, 8, Arc::new(PciLegacyConfigPio::new(Arc::clone(&pci), on_reset)));
-    let pio = Arc::new(pio.build().unwrap());
-
-    let start = Arc::clone(&entry);
-    let cpus = WhpVcpuManager::new(
-        partition,
-        irq,
-        Arc::clone(&mem),
-        Arc::clone(&pio),
-        Arc::clone(&mmio),
-        Box::new(
-            move |index, partition| {
-                if index == 0 { enter_linux(partition, &start.lock().unwrap()) } else { Ok(()) }
-            },
-        ),
-    )
-    .unwrap();
-    let _ = remote.set(cpus.remote());
-    // A kernel that hangs must fail the test, not hang it.
-    let late = cpus.remote();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(90));
-        late.request_shutdown(ExitReason::Fatal("the kernel took too long".into()));
-    });
-    let started = Instant::now();
-    cpus.start();
-    meanwhile(&cpus, &console);
-    let mut restarts = 0;
-    while cpus.wait_for_reset().is_some() {
-        restarts += 1;
-        let Some(program) = programs.get(restarts) else {
-            cpus.request_shutdown(ExitReason::Reset);
-            break;
-        };
-        let devices = || {
-            pci.reset_all();
-            pio.reset_all();
-            mmio.reset_all();
-            pci.wait_quiet(Duration::from_secs(10)).map_err(VmmError::hypervisor)?;
-            *entry.lock().unwrap() = load(program);
-            Ok(())
-        };
-        cpus.perform_reset(Duration::from_secs(30), devices).unwrap();
+    let machine = WindowsMachine::new(&cfg).unwrap();
+    end_after(&machine, Duration::from_secs(90));
+    if let Some(next) = all.get(1) {
+        std::fs::write(file("initrd"), next).unwrap();
     }
-    let end = cpus.wait();
-    let took = started.elapsed();
-    com1.flush();
+    let (end, took) = std::thread::scope(|scope| {
+        let guest = scope.spawn(|| {
+            let started = Instant::now();
+            (machine.run(), started.elapsed())
+        });
+        meanwhile(&machine, &console);
+        guest.join().unwrap()
+    });
+    // The files belong to it until it is gone.
+    drop(machine);
     let log = String::from_utf8_lossy(&std::fs::read(&console).unwrap()).into_owned();
     if let Some(keep) = std::env::var_os("GUESTHOUSE_TEST_CONSOLE") {
         std::fs::write(keep, &log).unwrap();
     }
-    assert_eq!((restarts + 1, end), (programs.len(), ExitReason::PowerOff), "{log}");
+    assert_eq!(end, ExitReason::PowerOff, "{log}");
     assert_eq!(log.matches(GREETING.trim_end()).count(), programs.len(), "{log}");
     assert_eq!(log.matches("Brought up 1 node, 2 CPUs").count(), programs.len(), "{log}");
-    assert!(blk.shutdown() && nvme.shutdown());
-    // The files belong to the devices until all that hold those are gone.
-    drop((cpus, blk, nvme, pci, pio, mmio));
     // Not `assert_eq`, which would print both disks.
     assert!(std::fs::read(&to).unwrap() == disk_contents(), "the copy differs\n{log}");
     Some((log, took))
@@ -283,9 +208,10 @@ fn linux_does_not_notice_a_pause() {
     const PAUSE: Duration = Duration::from_millis(400);
     const PAUSES: u32 = 5;
     let mut paused = Duration::ZERO;
-    let Some((log, took)) = run(&[copy_and(0..DISK, POWER_OFF)], |cpus, console| {
+    let Some((log, took)) = run(&[copy_and(0..DISK, POWER_OFF)], |machine, console| {
+        let cpus = &machine.vcpus;
         // Its clock starts when it has unpacked itself.
-        while std::fs::read(console).unwrap().is_empty() && cpus.status().running {
+        while std::fs::read(console).unwrap().is_empty() && cpus.status().exit_reason.is_none() {
             std::thread::sleep(Duration::from_millis(5));
         }
         for _ in 0..PAUSES {
@@ -311,5 +237,89 @@ fn linux_does_not_notice_a_pause() {
     assert!(guest < running, "the guest counted {guest} s of the {running} s that it ran\n{log}");
     for complaint in ["detected stalls", "soft lockup", "timekeeping watchdog", "I/O error"] {
         assert!(!log.contains(complaint), "{log}");
+    }
+}
+
+/// A firmware of one page that writes to itself and says what is there then, and what is in its first
+/// variable. If that is empty, it writes one and resets
+/// the machine, and otherwise it turns the machine off.
+fn firmware() -> Vec<u8> {
+    let com1 = PORT_COM1_BASE.to_le_bytes();
+    let control = (PORT_PM_BASE + 4).to_le_bytes();
+    #[rustfmt::skip]
+    let code = [
+        0xba, com1[0], com1[1],             // mov dx, com1
+        0x2e, 0xc6, 0x06, 0x00, 0xf8, b'W', // mov byte cs:[0xf800], 'W', in the middle of this page
+        0x2e, 0xa0, 0x00, 0xf8, 0xee,       // out what is there
+        0x2e, 0xa0, 0x00, 0xe0, 0xee,       // out cs:[0xe000], the variables are below this page
+        0x3c, 0xff, 0x75, 0x1b,             // jump to the end if it isn't empty
+        0x2e, 0xc6, 0x06, 0x00, 0xe0, 0x40, // tell the flash to program a byte
+        0x2e, 0xc6, 0x06, 0x00, 0xe0, b'V',
+        0x2e, 0xc6, 0x06, 0x00, 0xe0, 0xff, // and to read as memory again
+        0xba, 0xf9, 0x0c, 0xb0, 0x06, 0xee, // reset, port 0xcf9
+        0xf4, 0xeb, 0xfd,
+        0xba, control[0], control[1],       // power off, as ACPI does
+        0xb8, 0x00, 0x34, 0xef,
+        0xf4, 0xeb, 0xfd,
+    ];
+    let mut page = vec![0xf4; 4096];
+    page[0x800] = b'R';
+    page[..code.len()].copy_from_slice(&code);
+    // Where a processor starts, 16 bytes below 4 GiB: a jump to the page's first byte.
+    page[0xff0..0xff3].copy_from_slice(&[0xe9, 0x0d, 0xf0]);
+    page
+}
+
+#[test]
+fn firmware_starts_from_its_flash_and_finds_its_variable_after_a_reset() {
+    if WhpPartition::available().is_err() {
+        eprintln!("skipped: no hypervisor");
+        return;
+    }
+    let _turn = one_at_a_time();
+    let folder = tempfile::tempdir().unwrap();
+    let file = |name: &str| folder.path().join(name);
+    std::fs::write(file("code.fd"), firmware()).unwrap();
+    std::fs::write(file("vars.fd"), [0xff; 4096]).unwrap();
+    let cfg = MachineConfig {
+        cpus: 1,
+        memory_mb: 64,
+        code_path: file("code.fd"),
+        vars_path: file("vars.fd"),
+        console_log: Some(file("console.log")),
+        ..MachineConfig::default()
+    };
+    let run = || {
+        let machine = WindowsMachine::new(&cfg).unwrap();
+        end_after(&machine, Duration::from_secs(10));
+        let end = machine.run();
+        drop(machine);
+        (end, std::fs::read(file("console.log")).unwrap())
+    };
+    assert_eq!(run(), (ExitReason::PowerOff, vec![b'R', 0xff, b'R', b'V']));
+    let mut variables = [0xff; 4096];
+    variables[0] = b'V';
+    assert!(std::fs::read(file("vars.fd")).unwrap() == variables);
+    // It is still there for the next machine, and nothing the guest wrote got into the firmware.
+    assert_eq!(run(), (ExitReason::PowerOff, vec![b'R', b'V']));
+    assert!(std::fs::read(file("code.fd")).unwrap() == firmware());
+}
+
+#[test]
+fn what_windows_lacks_is_refused_by_its_name() {
+    let plain = MachineConfig { kernel: Some("vmlinuz".into()), ..MachineConfig::default() };
+    refuse_what_is_missing(&plain).unwrap();
+    let asked = MachineConfig {
+        hyperv: HypervMode::On,
+        vmm_sock: Some("vmm.sock".into()),
+        cpu_pin: Some("0-3".into()),
+        balloon: true,
+        disk_nocache: true,
+        gpupv_global_sock: Some("gpu.sock".into()),
+        ..plain
+    };
+    let refused = Machine::run(asked).unwrap_err();
+    for name in ["--hyperv", "--vmm-sock", "--cpu-pin", "--balloon", "--disk-nocache", "--gpupv"] {
+        assert!(refused.contains(name), "{refused}");
     }
 }

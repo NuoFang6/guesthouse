@@ -6,11 +6,11 @@ mod cow;
 pub(crate) mod held_disk;
 #[cfg(target_os = "linux")]
 mod host_drive;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod last_saves;
 #[cfg(target_os = "linux")]
 mod lock;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod machine_disk;
 #[cfg(target_os = "linux")]
 mod nbd;
@@ -30,13 +30,18 @@ use std::sync::Arc;
 
 #[cfg(unix)]
 use crate::os::open_nofollow;
+// For a file that only one VM may write. Windows keeps the others out, elsewhere nobody does yet.
+#[cfg(not(windows))]
+pub(crate) use crate::os::open_nofollow as open_own;
 use crate::os::{FileExt, IoVec};
+#[cfg(windows)]
+pub(crate) use share::open_claimed as open_own;
 
 pub use crate::virtio::{BlockBackend, BlockFlushMode, FileBlockBackend};
 pub use cow::{COW_CLUSTER_SIZE, CowOverlayBackend};
 #[cfg(target_os = "linux")]
 pub use host_drive::{HostDriveBackend, open_handed_drive};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub use machine_disk::open_machine_disk;
 #[cfg(target_os = "linux")]
 pub use nbd::NbdBackend;

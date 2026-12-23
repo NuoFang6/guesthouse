@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use super::smm::current_vcpu_in_smm;
 use crate::os::{FileExt, PrivatePages, open_nofollow, sync_file_barrier};
+use crate::storage::open_own;
 use crate::traits::MmioDevice;
 
 const SECTOR_SIZE: usize = 4096;
@@ -21,7 +22,10 @@ const ERASE_ERROR: u8 = 0x20;
 const PROGRAM_ERROR: u8 = 0x10;
 
 fn open_image(path: &Path, writable: bool) -> io::Result<(File, usize)> {
-    let file = open_nofollow(OpenOptions::new().read(true).write(writable), path)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(writable);
+    // Two VMs with the same variables would write over each other's.
+    let file = if writable { open_own(&mut options, path) } else { open_nofollow(&mut options, path) }?;
     let meta = file.metadata()?;
     if !meta.is_file()
         || !(1..=MAX_IMAGE_SIZE).contains(&meta.len())
@@ -436,6 +440,19 @@ mod tests {
             Storage::Nvram(nvram) => (nvram.syncs, nvram.dirty.len()),
             Storage::Rom(_) => unreachable!(),
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn two_vms_cannot_have_the_same_variables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("OVMF_VARS.fd");
+        std::fs::write(&path, vec![0xff; SECTOR_SIZE]).unwrap();
+        let first = X86PFlash::open_nvram(&path, false).unwrap();
+        let second = X86PFlash::open_nvram(&path, false).err().unwrap();
+        assert_eq!(second.kind(), io::ErrorKind::ResourceBusy);
+        drop(first);
+        X86PFlash::open_nvram(&path, false).unwrap();
     }
 
     /// As OVMF's `QemuFlashWrite` does it.

@@ -89,12 +89,12 @@ pub(crate) fn resolve_q35_high_mmio_layout(
 
     let page = (host_page_size() as u64).max(4096);
     let ram_ceiling = high_ram_end.max(X86_HIGH_RAM_BASE);
-    let explicit_base = cfg.vmbus_mmio_base_explicit || cfg.vmbus_mmio_base != GPUPV_VMBUS_WINDOW_BASE;
+    let explicit_base = cfg.vmbus_mmio_base_explicit || cfg.vmbus_mmio_base != DEFAULT_VMBUS_MMIO_BASE;
     let default_pci_end = default_pci_base
         .checked_add(default_pci_size)
         .ok_or_else(|| "Q35 PCI MMIO64 window overflows u64".to_string())?;
 
-    if explicit_base && cfg.vmbus_mmio_base < GPUPV_VMBUS_WINDOW_BASE {
+    if explicit_base && cfg.vmbus_mmio_base < DEFAULT_VMBUS_MMIO_BASE {
         let base = cfg.vmbus_mmio_base;
         let size = cfg.vmbus_mmio_size;
         if base == 0 || !base.is_multiple_of(page) {
@@ -188,7 +188,7 @@ pub(crate) fn resolve_q35_high_mmio_layout(
 
 /// Follow OVMF's CPUID limits without changing the address width presented
 /// to the OS. Without 1 GiB pages OVMF caps its identity map at 40 bits.
-pub(super) fn ovmf_gpa_limit(cpuid: &[CpuidEntry]) -> u64 {
+pub(crate) fn ovmf_gpa_limit(cpuid: &[CpuidEntry]) -> u64 {
     let has_1g_pages = cpuid.iter().any(|e| e.function == 0x8000_0001 && e.edx & (1 << 26) != 0);
     let widths = cpuid.iter().find(|e| e.function == 0x8000_0008).map_or(36, |e| e.eax);
     let mut bits = widths & 0xff;
@@ -204,7 +204,7 @@ impl Q35HighMmioLayout {
     /// their physical address space despite an explicit size hint. Route
     /// through that upper bound, moving the lower bound above any GPU-PV
     /// regions in the way. This is a decoder range, with no RAM allocation.
-    pub(super) fn fit_ovmf_mmio64(&mut self, high_ram_end: u64, limit: u64) -> Result<(), String> {
+    pub(crate) fn fit_ovmf_mmio64(&mut self, high_ram_end: u64, limit: u64) -> Result<(), String> {
         const GIB: u64 = 1 << 30;
         let mut base = self.pci_mmio64_base.min(limit / 2).max(high_ram_end);
         if let (Some((vmbus_base, _)), Some(arena)) = (self.vmbus, &self.gpupv_arena)
@@ -225,7 +225,7 @@ impl Q35HighMmioLayout {
 /// PlatformGetFirstNonAddress rounds the size up to whole GiB and aligns
 /// the base to the largest power of two in that size. The router ends at a
 /// power of two, so any power-of-two aperture no larger than it fits.
-pub(super) fn install_ovmf_mmio64(
+pub(crate) fn install_ovmf_mmio64(
     fw: &FwCfg,
     base: u64,
     size: u64,
@@ -256,7 +256,7 @@ pub(super) fn install_ovmf_mmio64(
 
 /// Compute a non-overlapping VMBus MMIO window `(base, size)` above RAM and Q35 PCI MMIO64.
 ///
-/// When using the default [`GPUPV_VMBUS_WINDOW_BASE`] and `pci_mmio64_end > base`, shifts `base`
+/// When using the default [`DEFAULT_VMBUS_MMIO_BASE`] and `pci_mmio64_end > base`, shifts `base`
 /// upward to the next 1 GiB boundary above `pci_mmio64_end`. If the caller explicitly supplied a
 /// window that overlaps RAM, Q35 chipset space, or PCI MMIO64, returns a clear config error.
 pub(crate) fn resolve_vmbus_mmio_window(
@@ -283,7 +283,7 @@ pub(crate) fn resolve_vmbus_mmio_window(
         .checked_add(pci_mmio64_size)
         .ok_or_else(|| "Q35 PCI MMIO64 window overflows u64".to_string())?;
     let ram_ceiling = high_ram_end.max(X86_HIGH_RAM_BASE);
-    let explicit_base = cfg.vmbus_mmio_base_explicit || base != GPUPV_VMBUS_WINDOW_BASE;
+    let explicit_base = cfg.vmbus_mmio_base_explicit || base != DEFAULT_VMBUS_MMIO_BASE;
 
     if !explicit_base && pci_mmio64_end > base {
         let shifted = pci_mmio64_end

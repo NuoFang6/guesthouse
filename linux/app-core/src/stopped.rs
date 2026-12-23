@@ -18,7 +18,7 @@ const LAST_WORDS_LINES: usize = 3;
 const STOPPED_BY_ITSELF: &str =
     "It stopped, and this app didn't stop it. Unless the guest shut itself down, the log has more.";
 
-/// What `guesthouse-vmm` says as it ends (`log_exit` in `shared/vmm/src/machine/linux_x86_64/reset.rs` and
+/// What `guesthouse-vmm` says as it ends (`log_exit` in `shared/vmm/src/machine/q35/reset.rs` and
 /// `exit_code_for_outcome` in its `main.rs`). It has no monitor that would say it as QEMU's does, and its
 /// exit status, 75 for a restart, goes to a parent that has long gone by then.
 const NATIVE_POWER_OFF: &str = "guesthouse-vmm: VM stopped (guest power off)";

@@ -3,7 +3,7 @@
 //! `--disk-cow`.
 
 pub(super) mod pause;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub(super) mod saves;
 
 use std::path::PathBuf;

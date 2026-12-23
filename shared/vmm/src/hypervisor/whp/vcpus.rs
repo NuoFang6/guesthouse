@@ -7,7 +7,7 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,7 @@ use crate::mmio::MmioRouter;
 use crate::os::apply_vcpu_thread_qos;
 use crate::pio::PioRouter;
 use crate::psci::ExitReason;
+use crate::storage::last_saves::LastSaves;
 use crate::traits::VmStatus;
 use crate::vcpu::DEFAULT_STOP_TIMEOUT;
 
@@ -93,6 +94,7 @@ struct Shared {
     changed: Condvar,
     /// Whether a processor has to look at the state before it goes on. Changed under its lock only.
     look: AtomicBool,
+    last_saves: OnceLock<Arc<LastSaves>>,
 }
 
 impl Shared {
@@ -171,6 +173,9 @@ impl Shared {
     }
 
     fn end(&self, reason: ExitReason) {
+        if let Some(saves) = self.last_saves.get() {
+            saves.end_is_asked();
+        }
         let mut state = self.lock();
         if state.end.is_none() {
             state.end = Some(reason);
@@ -279,6 +284,7 @@ impl WhpVcpuManager {
             }),
             changed: Condvar::new(),
             look: AtomicBool::new(true),
+            last_saves: OnceLock::new(),
         });
         // From here on dropping it ends the threads there are.
         let manager = Self { shared, threads: Mutex::new(Vec::with_capacity(vcpus.len())) };
@@ -404,6 +410,11 @@ impl WhpVcpuManager {
         state.reset = None;
         self.shared.update(&state);
         Ok(())
+    }
+
+    /// Whoever ends the VM from now on starts the clock of `saves` with it.
+    pub(crate) fn limit_the_end(&self, saves: Arc<LastSaves>) {
+        let _ = self.shared.last_saves.set(saves);
     }
 
     /// End the VM. The first reason given is the one that counts.

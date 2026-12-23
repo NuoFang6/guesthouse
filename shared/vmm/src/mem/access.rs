@@ -261,4 +261,13 @@ impl GuestMemory {
         }
         zeroed
     }
+
+    /// The same on Windows, which doesn't say what was never touched. So all of it is written.
+    #[cfg(windows)]
+    pub fn zero_all(&self) -> usize {
+        self.drain_inflight_dma();
+        // SAFETY: all of the mapping and no more, which only raw pointers access.
+        unsafe { self.ptr.as_ptr().write_bytes(0, self.size) };
+        self.size
+    }
 }

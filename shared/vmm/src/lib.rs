@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Native Rust virtual machine monitor (`guesthouse-vmm`: Apple `Hypervisor.framework` on macOS,
-//! Linux KVM on Linux). On Windows its devices build and are tested, and it runs no guest yet.
-// What only a machine uses.
+//! Linux KVM on Linux, the Hypervisor Platform on Windows).
+// What only the machines of the other hosts use so far.
 #![cfg_attr(windows, allow(dead_code))]
 
 pub mod acpi;
@@ -52,7 +52,8 @@ pub use layout::IpaLayout;
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64"),
-    all(target_os = "linux", target_arch = "aarch64")
+    all(target_os = "linux", target_arch = "aarch64"),
+    all(windows, target_arch = "x86_64")
 ))]
 pub use machine::Machine;
 pub use machine::{CLI_USAGE, CliParseOutcome, DiskController, DiskCowMode, GuestOs, MachineConfig};

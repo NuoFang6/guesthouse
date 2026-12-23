@@ -86,11 +86,8 @@ pub(crate) fn load_ovmf_flash(
     Ok(OvmfFlashImages { code_flash, code_base, vars: Some((vars_base, vars_size, vars_flash)) })
 }
 
-pub(super) fn read_fw_cfg_file(path: &Path, name: &str) -> Result<Vec<u8>, String> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(path)
+pub(crate) fn read_fw_cfg_file(path: &Path, name: &str) -> Result<Vec<u8>, String> {
+    let file = open_nofollow(OpenOptions::new().read(true), path)
         .map_err(|e| format!("open --fw-cfg-file {name}={}: {e}", path.display()))?;
     let meta = file.metadata().map_err(|e| format!("stat --fw-cfg-file {name}={}: {e}", path.display()))?;
     if !meta.file_type().is_file() {

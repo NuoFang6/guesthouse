@@ -8,6 +8,7 @@ use windows_sys::Win32::System::Hypervisor::*;
 
 use super::api::check;
 use super::partition::WhpPartition;
+use crate::arch::x86_64::X86PFlashBacking;
 use crate::error::VmmError;
 use crate::hypervisor::Stage2Mapper;
 use crate::mem::GuestMemory;
@@ -85,6 +86,12 @@ impl WhpStage2Mapper {
             self.insert(span.host_ptr, span.gpa, span.size, true, Some(owner))?;
         }
         Ok(())
+    }
+
+    /// Map a firmware image read-only, and keep it.
+    pub fn map_rom(&self, rom: Arc<X86PFlashBacking>, ipa: u64) -> Result<(), VmmError> {
+        let bytes = (*rom).as_ref();
+        self.insert(bytes.as_ptr().cast_mut(), ipa, bytes.len(), false, Some(Arc::clone(&rom) as _))
     }
 
     fn insert(

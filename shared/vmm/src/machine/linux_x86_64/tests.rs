@@ -4,12 +4,24 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::*;
 use kvm_ioctls::VcpuFd;
 
-use crate::arch::x86_64::layout::{X86_IOAPIC_BASE, X86_LAPIC_BASE};
-use crate::arch::x86_64::{NoopSmiInjector, NoopSmmMemoryController};
-use crate::machine::{CliParseOutcome, DiskCowMode, DiskSpec};
+use crate::arch::x86_64::layout::{
+    GSI_PCIE_INTD, PORT_COM1_BASE, PORT_FW_CFG_BASE, PORT_PCI_CFG_BASE, PORT_PM_BASE, X86_ACPI_GED_BASE,
+    X86_ACPI_GED_SIZE, X86_IOAPIC_BASE, X86_LAPIC_BASE, X86_PCIE_ECAM_BASE, X86_PCIE_ECAM_SIZE,
+    X86_PCIE_MMIO32_BASE, X86_PCIE_MMIO32_SIZE, X86_TPM_CRB_BASE, X86_TPM_CRB_SIZE, X86_TPM_PPI_BASE,
+    X86_TPM_PPI_SIZE,
+};
+use crate::arch::x86_64::{Com1Serial, CpuidEntry, NoopSmiInjector, NoopSmmMemoryController};
+use crate::devices::FwCfg;
+use crate::devices::gpupv::GPUPV_VMBUS_WINDOW_BASE;
+use crate::layout::INTID_PCIE_INTA;
+use crate::machine::q35::{
+    MAX_OVMF_FLASH_BYTES, Q35_RESERVED_PCI_SLOTS, Q35PciIrqs, install_ovmf_mmio64,
+    resolve_q35_high_mmio_layout, resolve_vmbus_mmio_window,
+};
+use crate::machine::{CliParseOutcome, DiskController, DiskCowMode, DiskSpec, PciSlotPlan};
 use crate::mem::FakeStage2Mapper;
 use crate::pci::ecam::PciEcamDevice;
-use crate::traits::FakeIoeventRegistry;
+use crate::traits::{FakeIoeventRegistry, MsiMessage};
 
 #[derive(Default)]
 struct RecordingIrqChip {
@@ -462,7 +474,7 @@ fn q35_platform_assembly_wires_pcie_nvme_fw_cfg_com1_reset_and_poweroff_without_
 
 #[test]
 fn pre_jail_bind_splits_and_ovmf_flash_loader_work_cleanly() {
-    use std::io::BufReader;
+    use std::io::{BufReader, Read};
     use std::os::unix::net::UnixStream;
 
     use crate::pio::PioDevice;

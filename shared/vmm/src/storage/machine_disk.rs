@@ -1,19 +1,17 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! What serves each of a machine's disks on Linux: the image itself, a throwaway run's copy of it, or a
-//! drive of the host's.
+//! What serves each of a machine's disks on Linux and Windows: the image itself, a throwaway run's copy of
+//! it, or on Linux a drive of the host's.
 
 use std::fs::File;
 use std::io;
-use std::os::fd::RawFd;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
 
-use super::host_drive::take_handed;
+#[cfg(target_os = "linux")]
+use super::host_drive::{open_handed_drive, take_handed};
+#[cfg(target_os = "linux")]
 use super::reflink::open_kept_throwaway;
-use super::{
-    BlockBackend, create_unlinked_delta, open_handed_drive, open_raw_backend, open_throwaway_backend,
-};
+use super::{BlockBackend, create_unlinked_delta, open_raw_backend, open_throwaway_backend};
 use crate::machine::{DiskCowMode, DiskSpec, MachineConfig};
 
 /// Opens `disk`, which the guest sees as `serial`. What it says of itself goes before what the machine's
@@ -23,6 +21,7 @@ pub fn open_machine_disk(
     disk: &DiskSpec,
     serial: String,
 ) -> Result<Arc<dyn BlockBackend>, String> {
+    #[cfg(target_os = "linux")]
     if let Some(handed) = disk.handed {
         return open_handed_drive(handed, serial.clone())
             .map_err(|e| format!("take the host drive {serial} at fd {}: {e}", handed.fd));
@@ -36,12 +35,13 @@ pub fn open_machine_disk(
             .map(|(backend, _)| backend)
             .map_err(failed);
     }
-    match disk.scratch_fd {
-        Some(fd) => open_kept_throwaway(path, || take_scratch(fd), cow, serial, flush, nocache),
-        None => open_throwaway_backend(path, || scratch_beside(path), cow, serial, flush, nocache)
-            .map(|(backend, _)| backend),
+    #[cfg(target_os = "linux")]
+    if let Some(fd) = disk.scratch_fd {
+        return open_kept_throwaway(path, || take_scratch(fd), cow, serial, flush, nocache).map_err(failed);
     }
-    .map_err(failed)
+    open_throwaway_backend(path, || scratch_beside(path), cow, serial, flush, nocache)
+        .map(|(backend, _)| backend)
+        .map_err(failed)
 }
 
 /// Where a throwaway run on the image at `path` writes: a file in the same folder, so that it can share
@@ -56,7 +56,10 @@ fn scratch_beside(path: &Path) -> io::Result<File> {
 
 /// The file the launcher left open. It is written over, so one that somebody could still have a use for is not
 /// taken. One that isn't empty is from an earlier VMM of the same run.
-fn take_scratch(fd: RawFd) -> io::Result<File> {
+#[cfg(target_os = "linux")]
+fn take_scratch(fd: std::os::fd::RawFd) -> io::Result<File> {
+    use std::os::unix::fs::MetadataExt;
+
     let file = File::from(take_handed(fd)?);
     let meta = file.metadata()?;
     if !meta.is_file() || meta.nlink() != 0 {
@@ -71,6 +74,7 @@ fn take_scratch(fd: RawFd) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(target_os = "linux")]
     use std::os::fd::IntoRawFd;
     use std::path::PathBuf;
 
@@ -137,6 +141,7 @@ mod tests {
         assert_eq!(names, ["system.raw"], "with no name, not even while it runs");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_run_goes_on_in_the_next_vmm_with_what_it_wrote_in_the_last() {
         const CLUSTER: usize = crate::storage::COW_CLUSTER_SIZE;
@@ -180,6 +185,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_scratch_file_handed_over_open_takes_the_writes_and_a_file_with_a_name_is_refused() {
         let dir = tempfile::tempdir().unwrap();

@@ -1,134 +1,26 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! What an x86_64 vCPU starts from, at power-on and again after every warm reset: CPUID, MSRs,
-//! registers and LAPIC, plus the payload of a direct Linux boot.
+//! registers and LAPIC.
 
-use std::fs::{File, OpenOptions};
-use std::ops::Range;
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
-use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use kvm_bindings::{KVM_MP_STATE_RUNNABLE, KVM_MP_STATE_UNINITIALIZED, Msrs, kvm_mp_state, kvm_msr_entry};
 use kvm_ioctls::VcpuFd;
 
 use crate::arch::x86_64::{
-    CpuidEntry, DirectLinuxBootInfo, HypervConfig, X86AcpiConfig, clear_igvm_parameter_areas, cpuid_to_kvm,
-    default_boot_msrs, filter_cpuid_entries, linux_long_mode_vcpu_state, load_direct_linux_bzimage_with_acpi,
-    merge_hyperv_cpuid, ovmf_reset_vcpu_state,
+    CpuidEntry, HypervConfig, cpuid_to_kvm, default_boot_msrs, filter_cpuid_entries,
+    linux_long_mode_vcpu_state, merge_hyperv_cpuid, ovmf_reset_vcpu_state,
 };
-use crate::devices::fw_cfg::{MAX_INITRD_BYTES, MAX_KERNEL_BYTES};
 use crate::error::VmmError;
 use crate::hypervisor::kvm::reset::VcpuBaseline;
 use crate::hypervisor::kvm::{KvmHypervCaps, KvmSynicBackend, KvmVcpuInit, KvmVmClock, kvm_err};
-use crate::mem::GuestMemory;
+use crate::machine::q35::boot::X86Boot;
 
 /// LAPIC LVT0 (`ExtINT`) and LVT1 (`NMI`) register offsets inside `kvm_lapic_state.regs`.
 const APIC_LVT0_OFFSET: usize = 0x350;
 const APIC_LVT1_OFFSET: usize = 0x360;
 const APIC_MODE_EXTINT: u32 = 0x700;
 const APIC_MODE_NMI: u32 = 0x400;
-
-/// A `--kernel` or `--initrd` file, kept open because the jail has no way to open it again.
-struct BootFile {
-    file: File,
-    label: &'static str,
-    max_bytes: usize,
-}
-
-impl BootFile {
-    fn open(path: &Path, label: &'static str, max_bytes: usize) -> Result<Self, String> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(path)
-            .map_err(|e| format!("open {label} {}: {e}", path.display()))?;
-        let meta = file.metadata().map_err(|e| format!("stat {label} {}: {e}", path.display()))?;
-        if !meta.file_type().is_file() {
-            return Err(format!("{label} {} must be a regular file", path.display()));
-        }
-        Ok(Self { file, label, max_bytes })
-    }
-
-    fn read(&self) -> Result<Vec<u8>, String> {
-        let label = self.label;
-        // The length comes from the descriptor. statx, which metadata() uses, is refused in jail.
-        let len = file_len(&self.file).map_err(|e| format!("stat {label}: {e}"))?;
-        if len == 0 {
-            return Err(format!("{label} is empty"));
-        }
-        if len > self.max_bytes as u64 {
-            return Err(format!("{label} size {len} exceeds cap {}", self.max_bytes));
-        }
-        let mut buf = vec![0u8; len as usize];
-        self.file.read_exact_at(&mut buf, 0).map_err(|e| format!("read {label}: {e}"))?;
-        Ok(buf)
-    }
-}
-
-fn file_len(mut file: &File) -> std::io::Result<u64> {
-    std::io::Seek::seek(&mut file, std::io::SeekFrom::End(0))
-}
-
-/// Kernel, initrd and command line of a direct Linux boot. The running guest overwrites their
-/// copies in RAM, so every reset loads them from their files again.
-pub(super) struct DirectLinuxBoot {
-    kernel: BootFile,
-    initrd: Option<BootFile>,
-    cmdline: String,
-    acpi: X86AcpiConfig,
-}
-
-impl DirectLinuxBoot {
-    pub(super) fn open(
-        kernel: &Path,
-        initrd: Option<&Path>,
-        cmdline: &str,
-        acpi: X86AcpiConfig,
-    ) -> Result<Self, String> {
-        Ok(Self {
-            kernel: BootFile::open(kernel, "--kernel", MAX_KERNEL_BYTES)?,
-            initrd: initrd.map(|p| BootFile::open(p, "--initrd", MAX_INITRD_BYTES)).transpose()?,
-            cmdline: cmdline.to_owned(),
-            acpi,
-        })
-    }
-
-    fn load(&self, mem: &GuestMemory) -> Result<DirectLinuxBootInfo, String> {
-        let kernel = self.kernel.read()?;
-        let initrd = self.initrd.as_ref().map(BootFile::read).transpose()?;
-        load_direct_linux_bzimage_with_acpi(mem, &kernel, initrd.as_deref(), &self.cmdline, &self.acpi)
-    }
-}
-
-/// Where the boot processor starts.
-pub(super) enum X86Boot {
-    /// The reset vector in the OVMF code flash.
-    Ovmf {
-        /// RAM it takes parameters from, which has to read as zero.
-        parameter_areas: Vec<Range<u64>>,
-    },
-    Direct {
-        linux: DirectLinuxBoot,
-        info: Mutex<DirectLinuxBootInfo>,
-    },
-}
-
-impl X86Boot {
-    pub(super) fn direct(linux: DirectLinuxBoot, mem: &GuestMemory) -> Result<Self, String> {
-        let info = Mutex::new(linux.load(mem)?);
-        Ok(Self::Direct { linux, info })
-    }
-
-    /// Put the boot payload back into guest RAM. Firmware lives in flash, and needs only the RAM
-    /// clean that it reads parameters from.
-    pub(super) fn reload(&self, mem: &GuestMemory) -> Result<(), String> {
-        match self {
-            Self::Ovmf { parameter_areas } => clear_igvm_parameter_areas(mem, parameter_areas),
-            Self::Direct { linux, info } => *info.lock().unwrap() = linux.load(mem)?,
-        }
-        Ok(())
-    }
-}
 
 pub(super) struct X86KvmVcpuInit {
     base_cpuid: Vec<CpuidEntry>,

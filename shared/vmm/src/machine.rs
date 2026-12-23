@@ -24,6 +24,8 @@ mod linux_control_target;
 mod linux_x86_64;
 #[cfg(target_os = "linux")]
 mod net_cards;
+#[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+mod q35;
 mod run_dir;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod runtime;
@@ -33,6 +35,8 @@ mod tests;
 #[cfg(test)]
 mod topology_tests;
 mod validate;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod windows_x86_64;
 
 use crate::devices::vmbus::VmbusGuid;
 use crate::layout::host_page_size;
@@ -54,6 +58,8 @@ pub(crate) use slots::PciSlotPlan;
 #[cfg(test)]
 pub(crate) use slots::extra_disk_bdf;
 use std::path::PathBuf;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub use windows_x86_64::Machine;
 
 #[cfg(target_os = "linux")]
 pub const DEFAULT_VMBUS_MMIO_BASE: u64 = crate::devices::gpupv::GPUPV_VMBUS_WINDOW_BASE;
@@ -454,7 +460,8 @@ impl Default for MachineConfig {
             audio_volume: DEFAULT_AUDIO_VOLUME,
             audio_muted: false,
             audio_capture: false,
-            balloon: true,
+            // Windows can't take single pages of a guest's RAM back, so there it would be of no use.
+            balloon: !cfg!(windows),
             require_sandbox: false,
             cpu_pin: None,
             halt_poll_ns: None,

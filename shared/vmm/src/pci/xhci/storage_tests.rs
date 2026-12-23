@@ -360,6 +360,8 @@ fn usb_stick_enumerates_on_port_9_and_persists_multipacket_write_and_sense() {
     assert_eq!((res, st), (512, 0x02));
     assert_eq!(&std::fs::read(&stick_path).unwrap()[0..512], &[0u8; 512][..]);
 
+    // The controller opens it next, and only one may have it.
+    drop(stick);
     // Full XhciPci enumeration: cdrom (5), answer_disc (6), and usb_stick (9) with 9 ports total.
     let mut cd = tempfile::NamedTempFile::new().unwrap();
     cd.write_all(&vec![0u8; 2048]).unwrap();

@@ -59,7 +59,7 @@ impl MmioDevice for Recorder {
 }
 
 /// A process has one VM at a time, and the tests are one process.
-pub(super) fn one_at_a_time() -> MutexGuard<'static, ()> {
+pub(crate) fn one_at_a_time() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
