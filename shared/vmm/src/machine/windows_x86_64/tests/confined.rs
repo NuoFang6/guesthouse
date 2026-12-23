@@ -254,7 +254,7 @@ fn a_required_sandbox_is_whole_or_the_guest_does_not_start() {
     assert_eq!(std::fs::read(folder.path().join("console.log")).unwrap(), b"", "the guest ran");
 
     // The second one finds what the first wrote.
-    for wrote in [&[0xff, b'V'][..], b"V"] {
+    for wrote in [&[b'R', 0xff, b'R', b'V'][..], b"RV"] {
         let said = passes_in_a_child("whole", folder.path(), Start::Contained);
         assert!(said.contains("guesthouse-vmm: sandbox=applied container=yes "), "{said}");
         assert_eq!(std::fs::read(folder.path().join("console.log")).unwrap(), wrote);
