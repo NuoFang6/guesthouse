@@ -40,6 +40,7 @@ A crate's folder name drops its host's word (`windows/app` is `app-windows`'s fo
 | `sensors` | The host card's newest readings, each process's part of an NVIDIA card, and each guest's video memory by its daemon's books, in small files any process of the user can read. |
 | `jail` | What a guest-facing process may still do once it's jailed: Landlock, seccomp, and no new privileges on Linux; an AppContainer, process mitigations and a job on Windows; a sandbox profile on macOS. |
 | `tpm` | What a machine's virtual TPM and those who start it share: the file with its state, the frames that go through the pipes to a TPM in a process of its own, and on Windows how that process is started. Its folder is `shared/tpm` and its package `guesthouse-tpm`. |
+| `tpm-program` | That process on a Windows host, `guesthouse-tpm.exe`: TCG's reference TPM in a jail, and what its C code stands on. Its folder is `windows/tpm`, whose README says how the C code gets in. |
 | `backend` | The `Backend` trait: what a GPU vendor must provide. Also the decision on whether to start. |
 | `backend-standin` | A pretend GPU, for tests only. |
 | `backend-nvidia` | The NVIDIA backend: the host's resource manager, channels, and what the guest's driver expects to hear. |

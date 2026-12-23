@@ -3060,6 +3060,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "guesthouse-tpm-program"
+version = "0.24.0"
+dependencies = [
+ "guesthouse-jail",
+ "guesthouse-tpm",
+ "tempfile",
+]
+
+[[package]]
 name = "guesthouse-transport"
 version = "0.24.0"
 
