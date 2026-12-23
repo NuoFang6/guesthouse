@@ -15,7 +15,7 @@
 fn main() -> std::process::ExitCode {
     use guesthouse_hcs::hvsock::handoff::Handoff;
     use guesthouse_screen_windows::handed::{self, Later};
-    use guesthouse_screen_windows::{link::Link, mcp_pipe, vail, viewer};
+    use guesthouse_screen_windows::{link::Link, mcp_pipe, preview, vail, viewer};
     use std::io::Write;
     use windows::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -61,6 +61,11 @@ fn main() -> std::process::ExitCode {
     };
     // SAFETY: sets this process's own DPI handling before any window is made.
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    // Before anything is connected, as the own VMM shows the picture to whoever came last.
+    if snapshot_only && preview::live_viewer_window_open(&handoff.name) {
+        report("preview snapshot skipped: live viewer window is already open");
+        return std::process::ExitCode::SUCCESS;
+    }
     let screen = if let Some(vmm) = &handoff.own_vmm {
         Link::open_vmm(vmm, snapshot_only).map(Some)
     } else {
