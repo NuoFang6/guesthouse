@@ -78,7 +78,10 @@ pub(super) fn check_raw_file(file: &File, size: u64) -> io::Result<()> {
             return Err(unsupported_qcow2());
         }
         if &magic == b"vhdxfile" {
-            let what = "a VHDX disk image is served on Windows alone, under a name that ends in .vhdx";
+            // The owner mustn't be led to rename it: a VHDX can name another file of the host as the disk below.
+            let what = "the raw disk image starts as a VHDX file does. A guest may have written that to its disk \
+                        itself, so don't rename the file to have it opened as a VHDX: the guest could choose \
+                        then which files of this computer it reads";
             return Err(io::Error::new(io::ErrorKind::InvalidInput, what));
         }
     }

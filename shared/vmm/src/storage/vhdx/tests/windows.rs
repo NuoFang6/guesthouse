@@ -451,7 +451,7 @@ fn the_name_says_what_is_a_vhdx() {
     let file = Maker::dynamic(3 * M, M, 512).build();
     fs::write(&raw, &file).unwrap();
     fs::write(&named, vec![0x5a; 4 * M]).unwrap();
-    assert!(ours(&raw).err().unwrap().contains("ends in .vhdx"));
+    assert!(ours(&raw).err().unwrap().contains("don't rename the file"));
     assert!(ours(&named).err().unwrap().contains("not a VHDX file"));
     assert!(fs::read(&raw).unwrap() == file && fs::read(&named).unwrap() == vec![0x5a; 4 * M]);
 }
