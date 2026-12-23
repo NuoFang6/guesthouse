@@ -866,3 +866,15 @@ fn cli_parser_validates_ipa_bits_override_and_ram_ceiling() {
             .contains("36-bit IPA RAM ceiling")
     );
 }
+
+#[test]
+fn a_guest_is_kept_to_its_host_only_where_the_vmm_starts_the_network() {
+    let args = ["--run-dir", "/tmp/r", "--kernel", "/vmlinuz", "--net-restrict", "1"];
+    let parsed = MachineConfig::parse_args(args);
+    if cfg!(windows) {
+        let CliParseOutcome::Run(cfg) = parsed.unwrap() else { panic!("expected Run") };
+        assert!(cfg.net_restrict && !MachineConfig::default().net_restrict);
+    } else {
+        assert!(parsed.err().unwrap().contains("--net-restrict"));
+    }
+}

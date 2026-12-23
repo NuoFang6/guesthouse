@@ -253,6 +253,11 @@ impl MachineConfig {
         if self.tpm_socket.is_some() && self.tpm_builtin {
             return Err("--tpm-socket and --tpm-builtin 1 are mutually exclusive".to_string());
         }
+        if self.net_restrict && !cfg!(windows) {
+            return Err(
+                "--net-restrict is only taken on Windows, elsewhere the net helper has it".to_string()
+            );
+        }
         if self.no_net && self.kosm_net_active() {
             return Err("--no-net 1 conflicts with --kosm-bus containing 'net'".to_string());
         }

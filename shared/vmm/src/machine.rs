@@ -318,6 +318,8 @@ pub struct MachineConfig {
     pub fs_cache_ms: u32,
     pub net_queues: u16,
     pub net_host_loopback: bool,
+    /// The guest reaches its host and nothing further. A Windows host only, as elsewhere the net helper is told.
+    pub net_restrict: bool,
     pub net_guestfwds: Vec<NetGuestFwd>,
     pub audio_rate: u32,
     pub audio_channels: u16,
@@ -454,6 +456,7 @@ impl Default for MachineConfig {
             fs_cache_ms: DEFAULT_FS_CACHE_MS,
             net_queues: DEFAULT_NET_QUEUES,
             net_host_loopback: false,
+            net_restrict: false,
             net_guestfwds: Vec::new(),
             audio_rate: DEFAULT_AUDIO_RATE,
             audio_channels: DEFAULT_AUDIO_CHANNELS,

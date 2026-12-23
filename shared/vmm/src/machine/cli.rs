@@ -283,6 +283,10 @@ impl MachineConfig {
                     let v = next_val("--net-host-loopback", &mut iter)?;
                     cfg.net_host_loopback = parse_bool_flag("--net-host-loopback", &v)?;
                 }
+                "--net-restrict" => {
+                    let v = next_val("--net-restrict", &mut iter)?;
+                    cfg.net_restrict = parse_bool_flag("--net-restrict", &v)?;
+                }
                 "--net-guestfwd" => {
                     let v = next_val("--net-guestfwd", &mut iter)?;
                     cfg.net_guestfwds.push(parse_net_guestfwd(&v)?);
@@ -625,6 +629,7 @@ Options:
   --fs-cache-ms <ms>              Kosm-FS metadata cache timeout in ms (default: 5000)
   --net-queues <N>                Kosm-Net queue pairs (1..=4, default: 2)
   --net-host-loopback <0|1>       Allow guest access to host loopback (default: 0)
+  --net-restrict <0|1>            Keep the guest from everything but this PC (Windows, default: 0)
   --net-guestfwd <ip:port:sock>   Forward guest TCP IP:port to host Unix socket (repeatable)
   --audio-rate <hz>               Kosm-Audio sample rate in Hz (default: 48000)
   --audio-channels <N>            Kosm-Audio channel count (1 or 2, default: 2)

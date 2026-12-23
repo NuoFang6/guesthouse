@@ -29,8 +29,12 @@ use crate::pci::HdaPci;
 use crate::psci::ExitReason;
 use crate::storage::last_saves::LastSaves;
 use crate::traits::IrqChip;
+use crate::virtio::HelperNetCard;
 
 mod control;
+mod net_card;
+#[cfg(test)]
+mod net_tests;
 mod sound;
 #[cfg(test)]
 mod tests;
@@ -49,9 +53,6 @@ impl Machine {
         on_console_end(move || vcpus.request_shutdown(ExitReason::Quit))
             .map_err(|e| format!("watch the console: {e}"))?;
         eprintln!("guesthouse-vmm: sandbox=none (there is none on Windows yet)");
-        if !cfg.no_net {
-            eprintln!("guesthouse-vmm: the guest has no network card (there is none on Windows yet)");
-        }
         let reason = machine.run();
         log_exit(&reason);
         // Saves what is left to save.
@@ -77,7 +78,6 @@ fn refuse_what_is_missing(cfg: &MachineConfig) -> Result<(), String> {
         ("--tpm-socket", cfg.tpm_socket.is_some()),
         ("--net-helper-sock", cfg.net_helper_sock.is_some()),
         ("--link-net-helper-sock", cfg.link_net_helper_sock.is_some()),
-        ("--hostfwd", !cfg.hostfwds.is_empty()),
         ("--net-guestfwd", !cfg.net_guestfwds.is_empty()),
         ("--fs-path", cfg.fs_path.is_some()),
         ("--fs-supervisor-sock", cfg.fs_supervisor_sock.is_some()),
@@ -141,6 +141,7 @@ struct WindowsMachine {
     sound: Option<Arc<HdaPci>>,
     boot: Arc<X86Boot>,
     last_saves: Arc<LastSaves>,
+    net_card: Option<Arc<HelperNetCard>>,
     _mapper: WhpStage2Mapper,
     mem: Arc<GuestMemory>,
 }
@@ -175,6 +176,9 @@ impl WindowsMachine {
         let builder =
             Q35Builder::new(cfg, Arc::clone(&mem), Arc::clone(&irq) as Arc<dyn IrqChip>, plan, None)?;
         let sound = sound::add_card(cfg, &mem, &builder)?;
+        let net_card = net_card::add(cfg, &builder.plan.slots, &builder.pci_bus, &mem, |bdf| {
+            builder.pci_irqs.for_device(bdf)
+        })?;
         let board = builder.finish(Q35Host {
             vm_clock: Arc::new(WhpClock::new(Arc::clone(&partition))),
             on_poweroff: Arc::new(move || {
@@ -194,6 +198,9 @@ impl WindowsMachine {
             io_apic: Some(irq.io_apic()),
         })?;
         board.com1.start_rx_timer().map_err(|e| format!("start COM1 RX timer: {e}"))?;
+        if let Some(card) = &net_card {
+            card.start_worker().map_err(|e| format!("start the network card: {e}"))?;
+        }
 
         let start = Arc::clone(&boot);
         let vcpus = WhpVcpuManager::new(
@@ -227,7 +234,19 @@ impl WindowsMachine {
         vcpus.limit_the_end(Arc::clone(&last_saves));
         let vcpus = Arc::new(vcpus);
         let doors = names.serve(WindowsControlTarget::new(cfg, &vcpus, &board, nvram, sound.clone()))?;
-        Ok(Self { vcpus, doors, _pit: pit, vmbus, board, sound, boot, last_saves, _mapper: mapper, mem })
+        Ok(Self {
+            vcpus,
+            doors,
+            _pit: pit,
+            vmbus,
+            board,
+            sound,
+            boot,
+            last_saves,
+            net_card,
+            _mapper: mapper,
+            mem,
+        })
     }
 
     fn reset_devices(&self) -> Result<(), VmmError> {
