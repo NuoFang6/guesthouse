@@ -158,9 +158,26 @@ impl View {
         Self { medium, real, over }
     }
 
-    /// How long the file is once its log is replayed.
+    /// How long the file is, or would be if all of its log were replayed.
     pub(super) fn len(&self) -> u64 {
         self.over.as_ref().map_or(self.real, |over| over.len)
+    }
+
+    /// How long it is now.
+    pub(super) fn real_len(&self) -> u64 {
+        self.real
+    }
+
+    /// Nothing is in the file behind `len`. So whatever the log does there is left out, and the file doesn't
+    /// become longer than this.
+    pub(super) fn end_at(&mut self, len: u64) {
+        let Some(over) = &mut self.over else { return };
+        over.len = len;
+        over.pages.retain(|at, _| at + PAGE as u64 <= len);
+        over.zeros.retain(|zeros| zeros.start < len);
+        if let Some(last) = over.zeros.last_mut() {
+            last.end = last.end.min(len);
+        }
     }
 
     /// Replays the log for good. A crash in the middle of it is no harm, as the log is still there.
@@ -169,8 +186,9 @@ impl View {
         if over.len > self.real {
             self.medium.set_len(over.len)?;
         }
+        // Behind the old end all is zeros already.
         for zeros in &over.zeros {
-            self.medium.write_zeros(zeros.start, zeros.end - zeros.start)?;
+            self.medium.write_zeros(zeros.start, zeros.end.min(self.real).saturating_sub(zeros.start))?;
         }
         for (at, page) in &over.pages {
             self.medium.write(*at, &page[..])?;

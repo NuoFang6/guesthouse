@@ -24,6 +24,7 @@ mod layout;
 mod log;
 mod medium;
 mod parent;
+mod space;
 mod table;
 #[cfg(test)]
 pub(super) mod tests;
@@ -38,7 +39,8 @@ use self::bits::{Guid, MIB, damaged, unknown};
 use self::header::{Headers, News};
 use self::layout::{Locator, Piece, Regions, Shape, read_metadata};
 use self::medium::{Medium, Memory, View};
-use self::table::{Block, Space, State, Table};
+use self::space::Space;
+use self::table::{Block, State, Table};
 use super::{BlockBackend, BlockFlushMode, CowOverlayBackend, check_range, checked_len, share};
 use crate::machine::DiskCowMode;
 use crate::mem::volatile_zero_guest;
@@ -61,6 +63,8 @@ struct Options {
     read_only: bool,
     /// The files of the disks that are made on this one.
     above: Vec<PathBuf>,
+    /// How much memory their tables leave for this one's and those below.
+    memory: u64,
 }
 
 /// What changes with the guest's writes.
@@ -132,7 +136,13 @@ pub(super) fn open(
     if throwaway && cow == DiskCowMode::Reflink {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "a VHDX can't be shared with a copy of it"));
     }
-    let options = Options { serial, flush_mode, read_only: read_only || throwaway, above: Vec::new() };
+    let options = Options {
+        serial,
+        flush_mode,
+        read_only: read_only || throwaway,
+        above: Vec::new(),
+        memory: table::MOST_MEMORY,
+    };
     let disk = Arc::new(VhdxBackend::open(path, options)?);
     if throwaway {
         return Ok(Arc::new(CowOverlayBackend::new(disk, scratch()?, flush_mode)?));
@@ -149,14 +159,14 @@ impl VhdxBackend {
         }
         let mut above = options.above.clone();
         above.push(parent::real(path));
-        Self::on(Medium::File(file), options, |locator| parent::open(path, locator, above))
+        Self::on(Medium::File(file), options, |locator, memory| parent::open(path, locator, above, memory))
     }
 
     /// Checks all there is to check before the first write.
     fn on(
         medium: Medium,
         options: Options,
-        find_parent: impl FnOnce(&Locator) -> io::Result<Arc<Self>>,
+        find_parent: impl FnOnce(&Locator, u64) -> io::Result<Arc<Self>>,
     ) -> io::Result<Self> {
         let len = medium.len()?;
         let mut identifier = [0; 8];
@@ -185,17 +195,11 @@ impl VhdxBackend {
         let mut view = View::new(medium, len, replay);
         let regions = Regions::read(&view, &log)?;
         let (shape, locator) = read_metadata(&view, &regions)?;
-        let (table, space) = Table::read(&view, &regions, &shape)?;
-        // The log may have the file grow, but not to more than a disk like this can need.
-        let whole = regions.taken.iter().map(|range| range.end - range.start).sum::<u64>()
-            + shape.blocks() * shape.block
-            + shape.blocks().div_ceil(shape.chunk()) * MIB;
-        if view.len() > len.max(whole.saturating_mul(2)) {
-            return Err(damaged(format!("its log makes it {} bytes long", view.len())));
-        }
+        let (table, space, needed) = Table::read(&view, &regions, &shape, options.memory)?;
+        view.end_at(needed);
         let below = match &locator {
             Some(locator) => {
-                let below = find_parent(locator)?;
+                let below = find_parent(locator, options.memory - table.memory())?;
                 if below.shape.sector != shape.sector {
                     return Err(damaged("the disk it is made on has other sectors"));
                 }

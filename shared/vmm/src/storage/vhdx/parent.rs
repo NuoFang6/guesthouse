@@ -17,8 +17,13 @@ use crate::storage::{BlockFlushMode, share};
 const LONGEST_CHAIN: usize = 128;
 
 /// Opens the disk that the one at `child` is made on, only to be read. `above` are the files of the disks that
-/// are made on it, `child` the last of them.
-pub(super) fn open(child: &Path, locator: &Locator, above: Vec<PathBuf>) -> io::Result<Arc<VhdxBackend>> {
+/// are made on it, `child` the last of them, and `memory` is what they leave for tables.
+pub(super) fn open(
+    child: &Path,
+    locator: &Locator,
+    above: Vec<PathBuf>,
+    memory: u64,
+) -> io::Result<Arc<VhdxBackend>> {
     let refused = |why: String| {
         let what = format!("the disk {} is made on can't be used: {why}", child.display());
         io::Error::new(io::ErrorKind::InvalidData, what)
@@ -42,6 +47,7 @@ pub(super) fn open(child: &Path, locator: &Locator, above: Vec<PathBuf>) -> io::
                     flush_mode: BlockFlushMode::None,
                     read_only: true,
                     above,
+                    memory,
                 };
                 return match VhdxBackend::open(&path, options) {
                     Ok(parent) if parent.data_guid() == locator.linkage => Ok(Arc::new(parent)),

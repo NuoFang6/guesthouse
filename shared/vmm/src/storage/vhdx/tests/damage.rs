@@ -227,7 +227,11 @@ fn a_log_that_would_do_harm_is_not_replayed() {
         ("past its end", vec![(descriptor + 16, number(1 << 40))]),
         ("past its end", vec![(descriptor, kind.clone()), (descriptor + 8, number(1 << 60))]),
         ("bytes of it were written", vec![(entry + 48, number(1 << 40))]),
-        ("its log makes it", vec![(entry + 56, number(1 << 50))]),
+        // It names a place far away for the third block, too.
+        (
+            "its log makes it",
+            vec![(entry + 56, number(1 << 50)), (entry + 4096 + 16, number(1 << 49 | PRESENT))],
+        ),
         ("none of them is whole", vec![(LOG, vec![0; M])]),
         // The table and the metadata are checked as they are after it.
         ("the table of its blocks", vec![(descriptor + 16, number(METADATA as u64))]),
@@ -263,6 +267,150 @@ fn a_log_that_would_do_harm_is_not_replayed() {
     let len = bits::le32(&torn, entry + 8) as usize;
     torn[entry + len - 1] ^= 1;
     assert!(open_file(&torn).0.is_ok());
+}
+
+/// The log says how long the file is to be. It gets no longer than what is in it needs, or a small file from
+/// somebody else could fill the owner's drive.
+#[test]
+fn a_log_makes_the_file_no_longer_than_it_must_be() {
+    let (mut file, entry) = with_a_log();
+    let len = file.len() as u64;
+    put(&mut file, entry + 56, &(1u64 << 50).to_le_bytes());
+    seal_entry(&mut file, entry);
+    let whole = Arc::new(Fake::new(Image::of(&file)));
+    let wanted = read(&open_with(&whole, None, options(BlockFlushMode::Full, true)).unwrap(), 0, 3 * M);
+    let disk = open(&whole, None).unwrap();
+    assert_eq!(whole.len(), len);
+    assert_same(&read(&disk, 0, 3 * M), &wanted, "replayed");
+
+    // The file is without its last block, as if its length had not been saved.
+    let short = file.len() - M;
+    file.truncate(short);
+    put(&mut file, entry + 48, &(short as u64).to_le_bytes());
+    let opened = |mut file: Vec<u8>| {
+        seal_entry(&mut file, entry);
+        let file = Arc::new(Fake::new(Image::of(&file)));
+        (open(&file, None).map(drop), file)
+    };
+    let (done, shorter) = opened(file.clone());
+    done.unwrap();
+    assert_eq!(shorter.len(), len, "as long as before, and no longer");
+
+    // A place is made for a block only where one like it could be.
+    let last = short.max(8 * M) + MOST_CHANGED * M;
+    for (at, fits) in [(last - M, true), (last, false)] {
+        let mut far = file.clone();
+        put(&mut far, entry + 4096 + 16, &(at as u64 | PRESENT).to_le_bytes());
+        let (done, far) = opened(far);
+        assert_eq!(done.is_ok(), fits, "a block at {at}: {done:?}");
+        assert_eq!(far.len(), if fits { last } else { short } as u64);
+    }
+
+    // Zeros up to where the file would end are written only over what is there.
+    let descriptor = entry + 64;
+    put(&mut file, descriptor, b"zero\0\0\0\0");
+    put(&mut file, descriptor + 8, &(1u64 << 49).to_le_bytes());
+    put(&mut file, descriptor + 16, &(short as u64 - 4096).to_le_bytes());
+    let (done, zeros) = opened(file);
+    done.unwrap();
+    let events = zeros.events();
+    let written = events.iter().map(|event| if let Event::Write(_, data) = event { data.len() } else { 0 });
+    assert!(written.sum::<usize>() < 64 << 10);
+}
+
+/// A disk may say that it is large. Only what is in its table takes memory.
+#[test]
+fn the_largest_disk_takes_little_memory_while_it_is_empty() {
+    const TIB: usize = 1 << 40;
+    const LARGEST: usize = 64 * TIB;
+    let mut file = Maker::dynamic(LARGEST, M, 512).build();
+    // An entry for each MiB, and one more for each chunk, which are 4096 of them.
+    let table = (LARGEST / M / 4096 * 4097 * 8).next_multiple_of(M);
+    in_both(&mut file, LISTS, 16 + 24, &(table as u32).to_le_bytes());
+    let mut image = Image::of(&file);
+    image.len = (TABLE + table) as u64;
+    let file = Arc::new(Fake::new(image.clone()));
+    let disk = open(&file, None).unwrap();
+    assert_eq!(disk.capacity_bytes(), LARGEST as u64);
+    assert_eq!(disk.tables.read().unwrap().table.memory(), 0);
+    let places = [0, 5 * TIB + 4096, 40 * TIB - 512, LARGEST - 512];
+    for (index, at) in places.into_iter().enumerate() {
+        write(&disk, at, &[index as u8 + 1; 512]).unwrap();
+    }
+    drop(disk);
+    let disk = open(&file, None).unwrap();
+    for (index, at) in places.into_iter().enumerate() {
+        assert_same(&read(&disk, at, 512), &[index as u8 + 1; 512], "far away");
+    }
+    assert_eq!(disk.tables.read().unwrap().table.memory(), 4 * 4096);
+    assert_eq!(file.len(), image.len + 4 * M as u64);
+    drop(disk);
+
+    // The disks of a chain share what there is.
+    let with = |memory| Options { memory, ..options(BlockFlushMode::Full, true) };
+    assert!(open_with(&file, None, with(4 * 4096)).is_ok());
+    let error = open_with(&file, None, with(4 * 4096 - 1)).err().unwrap().to_string();
+    assert!(error.contains("more than is held in memory"), "{error}");
+    let (child, _, below, _) = on_every_state(512);
+    let medium = Medium::Fake(Arc::new(Fake::new(Image::of(&child.build()))));
+    let mut left = 0;
+    let disk = VhdxBackend::on(medium, with(10 * 4096), |_, memory| {
+        left = memory;
+        Ok(below)
+    });
+    let memory = disk.unwrap().tables.read().unwrap().table.memory();
+    assert_eq!((memory, left), (2 * 4096, 8 * 4096), "its blocks and the list of their sectors");
+    // No drive is as large as that, but a file with holes can say it is.
+    image.len = 1 << 50;
+    let error = open(&Arc::new(Fake::new(image)), None).err().unwrap().to_string();
+    assert!(error.contains("more than any disk needs"), "{error}");
+}
+
+/// A block that isn't there can have a place that is kept for it. If something else is there, or nothing can be,
+/// the block must get another one, and the table must no longer name that one: Windows would write there.
+#[test]
+fn a_place_that_is_kept_for_a_block_is_used_only_if_nothing_else_is_there() {
+    let mut maker = Maker::dynamic(1030 * M, M, 512);
+    maker.blocks.push((9, PRESENT, Some(vec![9; M])));
+    let mut file = maker.build();
+    let (end, block) = (file.len() as u64, 4 * M as u64);
+    let free = end;
+    file.extend_from_slice(&[0xdd; M]);
+    // The table, the block 9, twice the same, behind the end of the file, too far away for any file, and a good one.
+    let kept = [TABLE as u64, block, free + 4 * M as u64, free + 4 * M as u64, u64::MAX << 20, free, free];
+    for (number, at) in kept.into_iter().enumerate() {
+        let state = [ZERO, UNMAPPED, UNDEFINED, ABSENT][number % 4];
+        put(&mut file, TABLE + number * 8, &(at | state).to_le_bytes());
+    }
+    let image = Image::of(&file);
+    let file = Arc::new(Fake::new(image));
+    let disk = open(&file, None).unwrap();
+    assert_eq!(disk.tables.read().unwrap().table.block(5).at, free);
+    // Of another page of the table, so that the first one is written only for what was wrong with it.
+    write(&disk, 1000 * M, &[10; M]).unwrap();
+    disk.flush().unwrap();
+    let table = file.image().bytes();
+    for number in [0, 1, 2, 3, 4, 6] {
+        let entry = bits::le64(&table, TABLE + number * 8);
+        assert_eq!(entry & !7, 0, "block {number} has {entry:#x}");
+    }
+    for number in 0..7 {
+        write(&disk, number * M + 512, &[number as u8 + 1; 512]).unwrap();
+    }
+    drop(disk);
+    let disk = open(&file, None).unwrap();
+    for number in 0..7 {
+        let mut wanted = vec![0; M];
+        wanted[512..1024].fill(number as u8 + 1);
+        assert_same(&read(&disk, number * M, M), &wanted, "with a place of its own");
+    }
+    assert_same(&read(&disk, 9 * M, M), &[9; M], "what is in its place");
+    assert_same(&read(&disk, 1000 * M, M), &[10; M], "the first that was written");
+    let places: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 9, 1000]
+        .map(|number| disk.tables.read().unwrap().table.block(number).at)
+        .into();
+    assert_eq!(places[5], free, "it keeps the good one");
+    assert!((1..9).all(|index| !places[..index].contains(&places[index])), "{places:x?}");
 }
 
 /// Whatever is in the file, nothing here panics, and nothing is written past the end of it.

@@ -29,7 +29,7 @@ const PARENT_LOCATOR: Guid = Guid::new(0xa8d35f2d_b30b_454d_abf7_d3d84834ab0c);
 const VHDX_PARENT: Guid = Guid::new(0xb04aefb7_d19e_4a81_b789_25b8e9445913);
 
 const LONGEST_ITEM: u32 = 1 << 20;
-const LARGEST_DISK: u64 = 64 << 40;
+pub(super) const LARGEST_DISK: u64 = 64 << 40;
 /// How many sectors one block of the sector bitmap speaks for.
 const BITMAP_SECTORS: u64 = 1 << 23;
 

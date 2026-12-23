@@ -197,6 +197,30 @@ fn we_and_windows_read_what_the_other_has_written() {
     assert_same(&read(ours(&copy).unwrap().as_ref(), 0, model.len()), &model, "copied by Windows");
 }
 
+/// As large as Windows makes them, with files of less than 100 MiB. In blocks of 1 MiB the table alone is a file of
+/// 512 MiB, so that isn't made here.
+#[test]
+fn the_largest_disks_of_windows_are_used() {
+    const TIB: usize = 1 << 40;
+    let dir = tempfile::tempdir().unwrap();
+    for (size, block) in [(64 * TIB, 32 * M), (16 * TIB, 2 * M)] {
+        let path = dir.path().join(format!("{block}.vhdx"));
+        make(&path, &New { size, block, sector: 512, ..New::default() });
+        let before = fs::metadata(&path).unwrap().len();
+        for round in 1..3 {
+            let disk = ours(&path).unwrap();
+            assert_eq!(disk.capacity_bytes(), size as u64);
+            for at in [0, size / 3 / M * M, size - 4096] {
+                assert_same(&read(disk.as_ref(), at, 4096), &[round - 1; 4096], "from before");
+                write(disk.as_ref(), at, &[round; 4096]).unwrap();
+            }
+            drop(disk);
+            assert_eq!(size_by_windows(&open_by_windows(&path, false).unwrap()), size as u64);
+        }
+        assert!(fs::metadata(&path).unwrap().len() <= before + 3 * block as u64);
+    }
+}
+
 #[test]
 fn a_chain_of_snapshots_reads_the_same_in_windows() {
     let dir = tempfile::tempdir().unwrap();

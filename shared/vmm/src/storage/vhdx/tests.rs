@@ -33,7 +33,7 @@ impl Random {
 }
 
 fn options(flush_mode: BlockFlushMode, read_only: bool) -> Options {
-    Options { serial: "vhdx".into(), flush_mode, read_only, above: Vec::new() }
+    Options { serial: "vhdx".into(), flush_mode, read_only, above: Vec::new(), memory: table::MOST_MEMORY }
 }
 
 /// Opens `fake`, on top of `below` if it is made on another.
@@ -46,7 +46,7 @@ fn open_with(
     below: Option<&Arc<VhdxBackend>>,
     options: Options,
 ) -> io::Result<VhdxBackend> {
-    VhdxBackend::on(Medium::Fake(Arc::clone(fake)), options, |_| {
+    VhdxBackend::on(Medium::Fake(Arc::clone(fake)), options, |_, _| {
         below.cloned().ok_or_else(|| io::ErrorKind::NotFound.into())
     })
 }

@@ -1,20 +1,24 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! The table that says where in the file each block of the disk is, and what of the file is free.
+//! The table that says where in the file each block of the disk is.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io;
-use std::ops::Range;
 
+use super::MOST_CHANGED;
 use super::bits::{MIB, PAGE, Page, damaged, unknown};
-use super::layout::{Regions, Shape};
+use super::layout::{LARGEST_DISK, Regions, Shape};
 use super::medium::View;
+use super::space::Space;
 
-const ENTRIES_PER_PAGE: usize = PAGE / 8;
+const ENTRIES: usize = PAGE / 8;
 /// The state is in the lowest three bits and the place, in MiB, from bit 20 on. Between them is nothing.
 const STATE: u64 = 7;
 const NOTHING: u64 = (MIB - 1) & !STATE;
-/// The longest table there is memory for: a disk of 16 TiB in blocks of 2 MiB.
-const LONGEST_TABLE: u64 = 64 * MIB;
+/// How much memory the tables of a disk and of all that it is made on may take when they are read. The largest
+/// that Windows makes has 512 MiB once it is full: 64 TiB in blocks of 1 MiB.
+pub(super) const MOST_MEMORY: u64 = 1 << 30;
+/// No disk needs a longer file, and what is free of it is kept in memory.
+const LONGEST_FILE: u64 = 2 * LARGEST_DISK;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u64)]
@@ -62,9 +66,10 @@ impl Block {
 }
 
 pub(super) struct Table {
-    /// As in the file, up to the end of the last page that is used.
-    entries: Vec<u64>,
-    /// How many of them are the disk's.
+    /// Its pages, as in the file. There is none in memory for one that is all zeros, as most are on a disk that is
+    /// large and nearly empty.
+    pages: Vec<Option<Box<[u64; ENTRIES]>>>,
+    /// How many entries are the disk's.
     count: u64,
     place: u64,
     chunk: u64,
@@ -72,9 +77,44 @@ pub(super) struct Table {
     changed: BTreeSet<usize>,
 }
 
+/// What the file has room for, and what of it is taken so far.
+struct Room {
+    space: Space,
+    /// How long the file is with its log replayed.
+    len: u64,
+    /// How far its blocks may reach.
+    most: u64,
+    /// How long it must be for all that is in it.
+    needed: u64,
+}
+
+impl Room {
+    /// Puts `what` of `size` bytes at `at`. The file may lack all but the first `used` of them.
+    fn put(&mut self, what: impl FnOnce() -> String, at: u64, size: u64, used: u64) -> io::Result<()> {
+        let Some(end) = at.checked_add(size).filter(|_| at + used <= self.len) else {
+            return Err(damaged(format!("{} at {at} is past its end", what())));
+        };
+        if at + used > self.most {
+            return Err(damaged(format!("its log makes it {end} bytes long")));
+        }
+        if !self.space.is_free(&(at..end)) {
+            return Err(damaged(format!("it has two things at {at}")));
+        }
+        self.space.fill(&(at..end));
+        self.needed = self.needed.max(end.min(self.len));
+        Ok(())
+    }
+}
+
 impl Table {
-    /// Reads it, and checks that everything it names is in the file and nothing is there twice.
-    pub(super) fn read(view: &View, regions: &Regions, shape: &Shape) -> io::Result<(Self, Space)> {
+    /// Reads it, and checks that everything it names is in the file and nothing is there twice. It may take
+    /// `memory` bytes. Says how long the file must be, too: its log can name a length that nothing in it needs.
+    pub(super) fn read(
+        view: &View,
+        regions: &Regions,
+        shape: &Shape,
+        memory: u64,
+    ) -> io::Result<(Self, Space, u64)> {
         let (blocks, chunk) = (shape.blocks(), shape.chunk());
         let count = match shape.child {
             true => blocks.div_ceil(chunk) * (chunk + 1),
@@ -84,92 +124,143 @@ impl Table {
         if bytes > regions.table.end - regions.table.start {
             return Err(damaged("the table of its blocks is too short for the disk"));
         }
-        if bytes > LONGEST_TABLE {
-            return Err(unknown(format!(
-                "the table of its blocks has {bytes} bytes, more than is held in memory"
-            )));
+        let mut pages = Vec::with_capacity(bytes as usize / PAGE);
+        let mut left = memory / PAGE as u64;
+        let mut buf = vec![0; bytes.min(MIB) as usize];
+        for done in (0..bytes).step_by(buf.len()) {
+            let part = &mut buf[..(bytes - done).min(MIB) as usize];
+            view.read(regions.table.start + done, part)?;
+            for page in part.as_chunks::<PAGE>().0 {
+                if *page == [0; PAGE] {
+                    pages.push(None);
+                    continue;
+                }
+                left = left.checked_sub(1).ok_or_else(|| {
+                    unknown(
+                        "its table, with those of the disks it is made on, is more than is held in memory",
+                    )
+                })?;
+                let entries = page.as_chunks::<8>().0;
+                pages.push(Some(Box::new(std::array::from_fn(|index| u64::from_le_bytes(entries[index])))));
+            }
         }
-        let mut raw = vec![0; bytes as usize];
-        view.read(regions.table.start, &mut raw)?;
-        let entries = raw.as_chunks::<8>().0.iter().map(|entry| u64::from_le_bytes(*entry)).collect();
-        let mut table = Self { entries, count, place: regions.table.start, chunk, changed: BTreeSet::new() };
-        let space = table.check(view.len(), regions, shape)?;
-        Ok((table, space))
+        let mut table = Self { pages, count, place: regions.table.start, chunk, changed: BTreeSet::new() };
+        let room = table.check(view, regions, shape)?;
+        Ok((table, room.space.of_a_file(room.needed), room.needed))
     }
 
-    fn check(&mut self, len: u64, regions: &Regions, shape: &Shape) -> io::Result<Space> {
-        let mut taken = regions.taken.clone();
-        let mut kept = Vec::new();
-        for number in 0..shape.blocks() {
-            let block = Block::parse(self.entries[self.slot(number)])?;
-            if !block.here() {
-                if block.at != 0 {
-                    kept.push((block.at, number));
+    /// How much memory it takes.
+    pub(super) fn memory(&self) -> u64 {
+        (self.pages.iter().flatten().count() * PAGE) as u64
+    }
+
+    fn check(&mut self, view: &View, regions: &Regions, shape: &Shape) -> io::Result<Room> {
+        let real = view.real_len();
+        if real > LONGEST_FILE {
+            return Err(unknown(format!("it is {real} bytes long, more than any disk needs")));
+        }
+        let whole = regions.taken.iter().map(|range| range.end - range.start).sum::<u64>()
+            + shape.blocks() * shape.block
+            + shape.blocks().div_ceil(self.chunk) * MIB;
+        // A block that was given up keeps its place until the next entry of the log, so there can be more of them
+        // in the file than on the disk.
+        let most = real.max(whole) + MOST_CHANGED as u64 * shape.block;
+        let mut room = Room { space: Space::default(), len: view.len(), most, needed: real };
+        for region in &regions.taken {
+            let size = region.end - region.start;
+            room.put(|| "a region".into(), region.start, size, size)?;
+        }
+        let mut kept = false;
+        for slot in self.slots() {
+            let entry = self.entry(slot);
+            if entry == 0 {
+                continue;
+            }
+            let Some(number) = self.block_at(slot) else {
+                // A disk that isn't made on another has no entry behind its last blocks.
+                if let Some(at) = self.bitmap(slot / (self.chunk + 1) * self.chunk)? {
+                    room.put(|| "the list of its sectors".into(), at, MIB, MIB)?;
                 }
+                continue;
+            };
+            // The table goes on up to the end of the last chunk.
+            if number >= shape.blocks() {
+                continue;
+            }
+            let block = Block::parse(entry)?;
+            if !block.here() {
+                kept |= block.at != 0;
                 continue;
             }
             // Of the last block, the file may lack what the disk doesn't have.
-            if block.at.checked_add(shape.used(number)).is_none_or(|end| end > len) {
-                return Err(damaged(format!("its block {number} is at {}, past its end", block.at)));
-            }
+            room.put(|| format!("its block {number}"), block.at, shape.block, shape.used(number))?;
             if block.state == State::Partial && !shape.child {
                 return Err(damaged(format!("its block {number} is half in a disk it isn't made on")));
             }
             if block.state == State::Partial && self.bitmap(number)?.is_none() {
                 return Err(damaged(format!("its block {number} has no list of its sectors")));
             }
-            taken.push(block.at..block.at + shape.block);
         }
-        for first in (0..shape.blocks()).step_by(self.chunk as usize) {
-            // A disk that isn't made on another has no entry behind its last blocks.
-            if self.bitmap_slot(first) < self.count
-                && let Some(at) = self.bitmap(first)?
-            {
-                if at.checked_add(MIB).is_none_or(|end| end > len) {
-                    return Err(damaged(format!("the list of its sectors at {at} is past its end")));
-                }
-                taken.push(at..at + MIB);
-            }
+        if kept {
+            self.check_kept(&mut room, shape);
         }
-        taken.sort_unstable_by_key(|range| range.start);
-        if let Some(pair) = taken.windows(2).find(|pair| pair[0].end > pair[1].start) {
-            return Err(damaged(format!("it has two things at {}", pair[1].start)));
-        }
-        // A place that is kept for a block is worth something only if nothing else is there. It isn't free
-        // either, as Windows would write the block to it.
-        kept.sort_unstable();
-        let mut end = 0;
-        let mut ours = Vec::new();
-        for (at, number) in kept {
-            let place = at..at.saturating_add(shape.block);
-            let next = taken.partition_point(|range| range.end <= place.start);
-            if place.start < end
-                || place.end > len
-                || taken.get(next).is_some_and(|next| next.start < place.end)
-            {
-                let slot = self.slot(number);
-                self.entries[slot] &= STATE;
+        Ok(room)
+    }
+
+    /// A place that is kept for a block is worth something only if nothing else is there. It isn't free either, as
+    /// Windows would write the block to it. One that is worth nothing is taken out of the table, and out of the
+    /// file's with the first change of it: it could become another block's place, and the file would name both.
+    fn check_kept(&mut self, room: &mut Room, shape: &Shape) {
+        for slot in self.slots() {
+            let entry = self.entry(slot);
+            let Some(number) = self.block_at(slot).filter(|number| *number < shape.blocks()) else {
+                continue;
+            };
+            let at = entry & !(MIB - 1);
+            if at == 0 || Block::parse(entry).is_ok_and(Block::here) {
                 continue;
             }
-            end = place.end;
-            ours.push(place);
+            let fits = at.checked_add(shape.used(number)).is_some_and(|end| end <= room.needed);
+            if fits && room.space.is_free(&(at..at + shape.block)) {
+                room.space.fill(&(at..at + shape.block));
+            } else {
+                self.set_entry(slot, entry & STATE);
+            }
         }
-        taken.extend(ours);
-        taken.sort_unstable_by_key(|range| range.start);
-        Ok(Space::between(&taken, len))
     }
 
-    fn slot(&self, block: u64) -> usize {
-        (block + block / self.chunk) as usize
+    /// The entries that are the disk's, but for those of pages that are all zeros.
+    fn slots(&self) -> impl Iterator<Item = u64> + use<> {
+        let pages: Vec<usize> = (0..self.pages.len()).filter(|page| self.pages[*page].is_some()).collect();
+        let count = self.count;
+        let slots = pages.into_iter().flat_map(|page| page * ENTRIES..(page + 1) * ENTRIES);
+        slots.map(|slot| slot as u64).filter(move |slot| *slot < count)
     }
 
-    fn bitmap_slot(&self, block: u64) -> u64 {
-        block / self.chunk * (self.chunk + 1) + self.chunk
+    /// Which block the entry at `slot` is of. Behind those of a chunk is one for the list of their sectors.
+    fn block_at(&self, slot: u64) -> Option<u64> {
+        let (chunk, within) = (slot / (self.chunk + 1), slot % (self.chunk + 1));
+        (within != self.chunk).then_some(chunk * self.chunk + within)
+    }
+
+    fn slot(&self, block: u64) -> u64 {
+        block + block / self.chunk
+    }
+
+    fn entry(&self, slot: u64) -> u64 {
+        self.pages[slot as usize / ENTRIES].as_ref().map_or(0, |page| page[slot as usize % ENTRIES])
+    }
+
+    fn set_entry(&mut self, slot: u64, entry: u64) {
+        let (page, within) = (slot as usize / ENTRIES, slot as usize % ENTRIES);
+        self.pages[page].get_or_insert_with(|| Box::new([0; ENTRIES]))[within] = entry;
+        self.changed.insert(page);
     }
 
     /// Where the list is that says which sectors of `block`, and of the others of its chunk, are here.
     pub(super) fn bitmap(&self, block: u64) -> io::Result<Option<u64>> {
-        let entry = Block::parse(self.entries[self.bitmap_slot(block) as usize])?;
+        let slot = block / self.chunk * (self.chunk + 1) + self.chunk;
+        let entry = Block::parse(self.entry(slot))?;
         match entry.state {
             State::Present => Ok(Some(entry.at)),
             State::Absent => Ok(None),
@@ -178,13 +269,11 @@ impl Table {
     }
 
     pub(super) fn block(&self, number: u64) -> Block {
-        Block::parse(self.entries[self.slot(number)]).expect("checked when it was read")
+        Block::parse(self.entry(self.slot(number))).expect("checked when it was read")
     }
 
     pub(super) fn set(&mut self, number: u64, block: Block) {
-        let slot = self.slot(number);
-        self.entries[slot] = block.at | block.state as u64;
-        self.changed.insert(slot / ENTRIES_PER_PAGE);
+        self.set_entry(self.slot(number), block.at | block.state as u64);
     }
 
     pub(super) fn is_changed(&self) -> bool {
@@ -195,8 +284,8 @@ impl Table {
     pub(super) fn take_changed(&mut self, most: usize) -> Vec<(u64, Page)> {
         let page = |number: usize| {
             let mut page = [0; PAGE];
-            let entries = &self.entries[number * ENTRIES_PER_PAGE..][..ENTRIES_PER_PAGE];
-            for (to, entry) in page.as_chunks_mut::<8>().0.iter_mut().zip(entries) {
+            let entries = self.pages[number].as_ref().expect("a page that has changed is in memory");
+            for (to, entry) in page.as_chunks_mut::<8>().0.iter_mut().zip(entries.iter()) {
                 *to = entry.to_le_bytes();
             }
             (self.place + (number * PAGE) as u64, page)
@@ -204,95 +293,5 @@ impl Table {
         let pages = self.changed.iter().take(most).map(|number| page(*number)).collect();
         self.changed = self.changed.iter().skip(most).copied().collect();
         pages
-    }
-}
-
-/// What of the file nothing is in.
-#[derive(Debug)]
-pub(super) struct Space {
-    /// How long each free piece is, by where it starts. All of it can hold what was there before.
-    free: BTreeMap<u64, u64>,
-    /// Behind this nothing is.
-    end: u64,
-    /// Behind this nothing ever was, so it reads as zeros.
-    new: u64,
-}
-
-impl Space {
-    /// Between what is `taken`, in order, of a file of `len` bytes.
-    fn between(taken: &[Range<u64>], len: u64) -> Self {
-        let mut space = Self { free: BTreeMap::new(), end: 0, new: len };
-        for range in taken {
-            if range.start > space.end {
-                space.free.insert(space.end, range.start - space.end);
-            }
-            space.end = space.end.max(range.end);
-        }
-        let end = len.next_multiple_of(MIB);
-        if end > space.end {
-            space.free.insert(space.end, end - space.end);
-            space.end = end;
-        }
-        space
-    }
-
-    /// A place for `len` bytes, and how many of them, from its start, may not be zeros.
-    pub(super) fn take(&mut self, len: u64) -> (u64, u64) {
-        let fits = self.free.iter().find(|(_, free)| **free >= len).map(|(at, free)| (*at, *free));
-        // The piece at the end needs no fitting, as the file can grow.
-        let last = self
-            .free
-            .last_key_value()
-            .map(|(at, free)| (*at, *free))
-            .filter(|(at, free)| at + free == self.end);
-        let at = match fits.or(last) {
-            Some((at, free)) => {
-                self.free.remove(&at);
-                if free > len {
-                    self.free.insert(at + len, free - len);
-                }
-                at
-            }
-            None => self.end,
-        };
-        let end = at + len;
-        self.end = self.end.max(end);
-        let old = self.new.clamp(at, end) - at;
-        self.new = self.new.max(end);
-        (at, old)
-    }
-
-    pub(super) fn give_back(&mut self, at: u64, mut len: u64) {
-        if let Some(next) = self.free.remove(&(at + len)) {
-            len += next;
-        }
-        match self.free.range_mut(..at).next_back() {
-            Some((before, free)) if before + *free == at => *free += len,
-            _ => drop(self.free.insert(at, len)),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn free_space_is_used_before_the_file_grows_and_only_what_is_new_is_known_to_be_zeros() {
-        const M: u64 = MIB;
-        // A hole of two, one of one, and half a MiB at the end that nothing is in.
-        let mut space = Space::between(&[0..4 * M, 6 * M..8 * M, 9 * M..10 * M], 10 * M + M / 2);
-        assert_eq!(space.take(2 * M), (4 * M, 2 * M));
-        assert_eq!(space.take(2 * M), (10 * M, M / 2), "from the end on, where only the first half is old");
-        assert_eq!(space.take(M), (8 * M, M));
-        assert_eq!(space.take(2 * M), (12 * M, 0));
-        space.give_back(4 * M, 2 * M);
-        space.give_back(12 * M, 2 * M);
-        space.give_back(10 * M, 2 * M);
-        assert_eq!(space.take(4 * M), (10 * M, 4 * M), "joined, and no longer new");
-        assert_eq!(space.take(M), (4 * M, M));
-        assert_eq!(space.take(3 * M), (14 * M, 0));
-        assert_eq!(space.take(M), (5 * M, M));
-        assert!(space.free.is_empty(), "{space:?}");
     }
 }
