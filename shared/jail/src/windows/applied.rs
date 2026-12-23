@@ -120,6 +120,36 @@ mod tests {
     use super::super::Container;
     use super::*;
 
+    #[test]
+    fn a_jail_with_any_part_missing_is_not_whole() {
+        let all = Applied {
+            app_container: true,
+            less_privileged: true,
+            no_network: true,
+            no_win32k_calls: true,
+            no_dynamic_code: true,
+            no_child_processes: true,
+        };
+        assert!(all.whole() && all.contained());
+        let without_a_part_of_the_container = [
+            Applied { app_container: false, ..all },
+            Applied { less_privileged: false, ..all },
+            Applied { no_network: false, ..all },
+        ];
+        for less in without_a_part_of_the_container {
+            assert!(!less.whole() && !less.contained(), "{less:?}");
+        }
+        // These a process can take from itself, in a container or not.
+        let without_another = [
+            Applied { no_win32k_calls: false, ..all },
+            Applied { no_dynamic_code: false, ..all },
+            Applied { no_child_processes: false, ..all },
+        ];
+        for less in without_another {
+            assert!(!less.whole() && less.contained(), "{less:?}");
+        }
+    }
+
     /// Tokens that no program was started with, as the jail starts none that has more than it should.
     #[test]
     fn a_container_with_more_than_a_jails_is_not_taken_for_one() {
