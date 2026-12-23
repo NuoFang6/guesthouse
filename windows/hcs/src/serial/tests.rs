@@ -18,14 +18,14 @@ use windows_sys::Win32::System::Pipes::{
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 /// A pipe name no other test, or run, has.
-fn pipe_name() -> String {
+pub(crate) fn pipe_name() -> String {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     format!(r"\\.\pipe\guesthouse-serial-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst))
 }
 
 /// One instance of pipe `name`, served by this process, waiting for its client on a thread of its
 /// own; `then` runs on that thread once the client has connected.
-fn serve<T: Send + 'static>(
+pub(crate) fn serve<T: Send + 'static>(
     name: &str,
     then: impl FnOnce(&OwnedHandle) -> T + Send + 'static,
 ) -> thread::JoinHandle<T> {
@@ -210,6 +210,37 @@ fn whoever_serves_the_port_may_only_identify_who_opened_it() {
     let port = SerialPort::open(&name, &[Server::Process(std::process::id())]).unwrap();
     port.write_all(b"x").unwrap();
     assert_eq!(server.join().unwrap(), Some(SecurityIdentification));
+}
+
+#[test]
+fn a_read_or_write_gives_up_at_its_end_and_the_port_goes_on() {
+    let name = pipe_name();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let server = serve(&name, move |pipe| {
+        let _ = wait.recv();
+        let (mut got, mut moved) = ([0u8; 1], 0);
+        // SAFETY: the instance is ours, connected, and the buffers outlive the calls.
+        unsafe {
+            WriteFile(pipe.as_raw_handle(), b"late".as_ptr(), 4, &mut moved, null_mut());
+            // Until the port is let go, as what is written goes with the pipe.
+            while ReadFile(pipe.as_raw_handle(), got.as_mut_ptr(), 1, &mut moved, null_mut()) != 0 {}
+        }
+    });
+    let port = SerialPort::open(&name, &[Server::Process(std::process::id())]).unwrap();
+    let started = Instant::now();
+    let patience = Duration::from_millis(150);
+    let mut buffer = [0u8; 16];
+    let error = port.read_until(&mut buffer, started + patience).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(started.elapsed() >= patience);
+    // More than the pipe holds, with nobody reading it.
+    let error = port.write_all_until(&vec![0; 1 << 20], Instant::now() + patience).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    go.send(()).unwrap();
+    let read = port.read_until(&mut buffer, Instant::now() + Duration::from_secs(10)).unwrap();
+    assert_eq!(&buffer[..read], b"late");
+    drop(port);
+    server.join().unwrap();
 }
 
 #[test]

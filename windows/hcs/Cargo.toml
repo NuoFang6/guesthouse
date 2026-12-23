@@ -54,6 +54,9 @@ features = [
     "Win32_System_HostComputeSystem",
     "Win32_System_Hypervisor",
     "Win32_System_IO",
+    # A job that ends Guesthouse's own VMM with the service, and whether this PC can run it.
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
     # GetNamedPipeServerProcessId, and the test's own pipe server.
     "Win32_System_Pipes",
     "Win32_System_Ioctl",
