@@ -1,9 +1,25 @@
 // SPDX-License-Identifier: MIT
 #include <windows.h>
+#include <winioctl.h>
 #include <stdlib.h>
 #include <string.h>
 #include "vdec_proto.h"
 #include "nv12_lz4.h"
+
+/* Keep in sync with guest/drivers/windows-kosm-bus/include/kosmbus.h. */
+#define IOCTL_KOSM_STREAM_GET_INFO \
+	CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801u, METHOD_BUFFERED, FILE_READ_ACCESS)
+
+struct kosm_stream_info {
+	uint32_t channel_id;
+	uint32_t tx_ring_size;
+	uint32_t rx_ring_size;
+	uint32_t host_connected;
+	uint32_t direct_shm;
+	uint32_t epoch;
+	uint64_t tx_pending_bytes;
+	uint64_t rx_available_bytes;
+};
 
 /* The budget covers a whole command, including all partial transfers.
  * A DRAIN or a format change can return up to 256 MiB at once. */
@@ -12,6 +28,7 @@
 
 struct port_io {
 	OVERLAPPED op;
+	struct kosm_stream_info info;
 	BYTE data[65536];
 };
 
@@ -25,6 +42,7 @@ struct vdec_conn {
 	HANDLE pipe;
 	CRITICAL_SECTION lock;
 	uint32_t session_id;
+	BOOL kosm_stream;
 	BOOL compress;
 	BOOL rejected;
 	BYTE *scratch;
@@ -45,8 +63,9 @@ static BOOL transfer(struct vdec_conn *c, const BYTE *src, BYTE *dst, DWORD len,
 {
 	struct port_io *io = c->io;
 	while (len) {
-		/* vioser delivers at most one 4 KiB descriptor per read. */
-		DWORD limit = src ? sizeof(io->data) : 4096;
+		/* Legacy vioser delivers at most one 4 KiB descriptor per read; Kosm-Bus streams
+		 * accept full-buffer reads up to sizeof(io->data) (64 KiB). */
+		DWORD limit = (src || c->kosm_stream) ? sizeof(io->data) : 4096;
 		DWORD n = len < limit ? len : limit, done = 0;
 		if (GetTickCount64() >= c->deadline) return FALSE;
 		if (src) memcpy(io->data, src, n);
@@ -140,6 +159,26 @@ struct vdec_conn *vdec_open(uint32_t codec, uint32_t width, uint32_t height,
 	c->deadline = GetTickCount64() + COMMAND_MS;
 	c->io = calloc(1, sizeof(*c->io));
 	if (!c->io || !(c->io->op.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL))) goto failed;
+	{
+		DWORD got = 0;
+		ResetEvent(c->io->op.hEvent);
+		BOOL qok = DeviceIoControl(h, IOCTL_KOSM_STREAM_GET_INFO, NULL, 0,
+					   &c->io->info, sizeof(c->io->info), &got, &c->io->op);
+		if (!qok && GetLastError() == ERROR_IO_PENDING) {
+			ULONGLONG now = GetTickCount64();
+			DWORD left = now < c->deadline ? (DWORD)(c->deadline - now) : 0;
+			if (WaitForSingleObject(c->io->op.hEvent, left) != WAIT_OBJECT_0) {
+				CancelIoEx(h, &c->io->op);
+				retired = c->io;
+				c->io = NULL;
+				goto failed;
+			}
+			qok = GetOverlappedResult(h, &c->io->op, &got, FALSE);
+		}
+		if (qok && got == sizeof(c->io->info) && c->io->info.rx_ring_size > 0)
+			c->kosm_stream = TRUE;
+		ResetEvent(c->io->op.hEvent);
+	}
 	/* The port has one owner at a time, so whatever sessions the Mac side still has belong to a
 	 * program that is gone: RESET ends them. The number sent as pts comes back with the OK that
 	 * answers this OPEN, and not with a reply that was on its way to that program.
