@@ -256,7 +256,7 @@ fn a_machine_is_seen_and_typed_at_paused_stopped_and_started_again_on_the_own_vm
 
     viewer.turns(TYPE_RED, RED);
 
-    // Paused it does nothing, and a new window still sees it.
+    // Paused it does nothing, and a new window still sees it. What is typed at it then is lost.
     let control = NativeControl::new(&first.pipes.control, first.process);
     control.stop().unwrap();
     assert_eq!(control.is_running().unwrap(), Some(false));
@@ -265,9 +265,15 @@ fn a_machine_is_seen_and_typed_at_paused_stopped_and_started_again_on_the_own_vm
     has_a_preview(&first, &files);
     let mut viewer = Viewer::open(&first);
     viewer.sees(RED);
+    viewer.types(TYPE_GREEN);
+    // Time for it to get there, as it would count once the guest goes on.
+    thread::sleep(Duration::from_millis(500));
     control.cont().unwrap();
     assert_eq!(control.is_running().unwrap(), Some(true));
     assert_eq!(hears(web, LIMIT).as_ref(), Some(&answer));
+    thread::sleep(Duration::from_millis(500));
+    let seen = viewer.look().unwrap();
+    assert!(seen.is_none_or(|seen| seen == RED), "{seen:?}");
     viewer.turns(TYPE_GREEN, GREEN);
 
     // It doesn't mind being asked to shut down, so it's asked twice.
