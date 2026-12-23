@@ -94,6 +94,11 @@ impl NetEngine {
         if ihl < 20 || ip_len < ihl || ip_len > ip.len() {
             return;
         }
+        // Only the first piece of a packet has the ports, and its datagram isn't whole. Nobody puts them
+        // together here.
+        if u16::from_be_bytes([ip[6], ip[7]]) & 0x3fff != 0 {
+            return;
+        }
         let ip_proto = ip[9];
         let src_ip = Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]);
         let dst_ip = Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]);
