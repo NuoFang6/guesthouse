@@ -556,7 +556,9 @@ stage_app() {
     target_folder=${CARGO_TARGET_DIR:-$REPO/target}
     # shellcheck disable=SC2046 # empty, or the flag and its value
     (cd "$REPO" && cargo build --release --locked -p guesthouse-app-core \
-        -p guesthouse-clock-helper -p guesthouse-daemon $(daemon_features))
+        -p guesthouse-clock-helper -p guesthouse-daemon \
+        -p guesthouse-vmm -p guesthouse-kosm-bus-host -p guesthouse-virgl-worker \
+        $(daemon_features))
     # The lab's stand-in card is never in a build for people. Its switch's name is only in a daemon
     # built with it.
     ! grep -q -a GUESTHOUSE_INTEL_LAB_FAKE_CARD "$target_folder/release/guesthouse-daemon" ||
@@ -564,9 +566,12 @@ stage_app() {
     mkdir -p "$OUT/stage"
     stage_intel_probe
     for program in guesthouse-check guesthouse-daemon guesthouse-jail guesthouse-share guesthouse-task guesthouse-vm guesthouse-partitions \
-        guesthouse-report guesthouse-remote-view guesthouse-plugin-host guesthouse-clock-helper; do
+        guesthouse-report guesthouse-remote-view guesthouse-plugin-host guesthouse-clock-helper \
+        guesthouse-vmm guesthouse-kosm-helper guesthouse-virgl-worker; do
         cp "$target_folder/release/$program" "$OUT/stage/"
     done
+    # guesthouse-kosm-helper looks for it beside itself.
+    sh "$REPO/mac/fsd/build.sh" --out "$OUT/stage/guesthouse-fsd" || die "the shared folders' file service didn't build."
     if [ -n "${GUESTHOUSE_MCP_DIR:-}" ]; then
         [ -f "$GUESTHOUSE_MCP_DIR/ruxn-mcp" ] || die "GUESTHOUSE_MCP_DIR has no ruxn-mcp binary: $GUESTHOUSE_MCP_DIR"
         cp "$GUESTHOUSE_MCP_DIR/ruxn-mcp" "$OUT/stage/ruxn-mcp"
