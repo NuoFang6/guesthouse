@@ -427,9 +427,15 @@ impl NvmePci {
 
         if do_shutdown {
             self.core.io_pool.wait_pending_writes();
-            let _ = self.core.backend.flush();
+            let flushed = self.core.backend.flush();
             let mut st = self.core.ctrl.lock().unwrap_or_else(|e| e.into_inner());
+            // SHN has no completion entry. End the driver's SHST poll even on failure and
+            // latch the controller error until reset so the guest can tell the difference.
             st.csts = (st.csts & !CSTS_SHST_MASK) | CSTS_SHST_COMPLETE;
+            if let Err(err) = flushed {
+                st.csts |= CSTS_CFS;
+                eprintln!("guesthouse-vmm: NVMe shutdown flush failed for {}: {err}", self.core.serial);
+            }
         } else if do_clear_shst {
             let mut st = self.core.ctrl.lock().unwrap_or_else(|e| e.into_inner());
             st.csts &= !CSTS_SHST_MASK;
