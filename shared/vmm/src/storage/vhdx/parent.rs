@@ -105,6 +105,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_chain_has_an_end() {
+        let locator = Locator { linkage: Guid::ZERO, paths: Vec::new() };
+        for (count, wanted) in
+            [(LONGEST_CHAIN, "it names no place"), (LONGEST_CHAIN + 1, "more than 128 disks")]
+        {
+            let above = (0..count).map(|number| format!(r"C:\\vm\\{number}.vhdx").into()).collect();
+            let error = open(Path::new(r"C:\\vm\\disk.vhdx"), &locator, above, 0).err().unwrap().to_string();
+            assert!(error.contains(wanted), "{error}");
+        }
+    }
+
+    #[test]
     fn a_parent_is_looked_for_on_this_computer_only() {
         let child = Path::new(r"C:\vm\disk.vhdx");
         for (path, found) in [

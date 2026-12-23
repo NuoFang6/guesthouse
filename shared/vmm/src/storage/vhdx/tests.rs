@@ -7,6 +7,7 @@ mod damage;
 pub(super) mod fake;
 mod faults;
 mod maker;
+mod replay;
 pub(crate) mod windows;
 
 use std::sync::Arc;
@@ -290,6 +291,36 @@ fn a_flush_puts_the_data_on_the_disk_before_the_table_and_does_nothing_twice() {
         write(&disk, block * M, &[4; 512]).unwrap();
     }
     assert!(large.events().iter().any(touches_table));
+}
+
+/// Whoever knows a file by the numbers in its headers has to see that it isn't the same any more, a disk that is
+/// made on this one above all. Either header may be the one that is left.
+#[test]
+fn a_file_gets_new_numbers_before_anything_in_it_changes() {
+    let file = Arc::new(Fake::new(Image::of(&Maker::dynamic(4 * M, M, 512).build())));
+    let numbers = |bytes: &[u8]| {
+        [64 << 10, 128 << 10].map(|at| (bits::Guid::at(bytes, at + 16), bits::Guid::at(bytes, at + 32)))
+    };
+    let old = numbers(&file.image().bytes());
+    let disk = open(&file, None).unwrap();
+    read(&disk, 0, M);
+    disk.flush().unwrap();
+    assert_eq!(file.event_count(), 0, "it was only read");
+    write(&disk, 0, &[1; 512]).unwrap();
+    let new = numbers(&file.image().bytes());
+    assert_eq!(new[0], new[1]);
+    assert!(new[0].0 != old[0].0 && new[0].1 != old[0].1);
+    let events = file.events();
+    let headers = |event: &Event| matches!(event, Event::Write(at, _) if *at < M as u64);
+    assert!(headers(&events[0]) && headers(&events[2]));
+    assert!(matches!((&events[1], &events[3]), (Event::Sync, Event::Sync)));
+    assert!(!events[4..].iter().any(headers));
+    write(&disk, M, &[1; 512]).unwrap();
+    drop(disk);
+    assert_eq!(numbers(&file.image().bytes()), new, "once for each time it's open");
+    write(&open(&file, None).unwrap(), 0, &[2; 512]).unwrap();
+    let again = numbers(&file.image().bytes());
+    assert!(again[0].0 != new[0].0 && again[0].1 != new[0].1);
 }
 
 fn touches_table(event: &Event) -> bool {

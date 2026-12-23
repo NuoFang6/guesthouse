@@ -296,3 +296,51 @@ fn nobody_changes_the_table_while_a_flush_fails() {
     let disk = open(&Arc::new(Fake::new(image)), None).unwrap();
     assert!([1, 2].contains(&id_of(0, &read(&disk, 0, SECTOR))), "what the first flush saved is in the log");
 }
+
+/// With `--disk-flush none` the guest is told that it needn't flush. So the table can't wait for that: if our
+/// process ends without a word, what the guest wrote is there, as the system has it.
+#[test]
+fn a_process_that_dies_without_flushes_leaves_all_that_was_written() {
+    let start = Image::of(&Maker::dynamic(DISK, M, SECTOR).build());
+    let file = Arc::new(Fake::new(start.clone()));
+    let disk = open_with(&file, None, options(BlockFlushMode::None, false)).unwrap();
+    for (index, block) in BLOCKS.into_iter().enumerate() {
+        write(&disk, block * M, &stamped(index + 1, block * M / SECTOR, 8)).unwrap();
+        disk.discard((BLOCKS[0] * M) as u64, M as u64).unwrap();
+        // The disk is still open.
+        let left = open(&Arc::new(Fake::new(file.image())), None).unwrap();
+        for (index, block) in BLOCKS.into_iter().enumerate().take(index + 1).skip(1) {
+            assert_eq!(id_of(block * M / SECTOR, &read(&left, block * M, SECTOR)), index + 1);
+        }
+        assert_same(&read(&left, BLOCKS[0] * M, M), &vec![0; M], "given up");
+    }
+}
+
+/// A full drive, for one. The request fails, and the next one finds all as it was.
+#[test]
+fn a_block_that_could_not_be_written_leaves_its_place_to_the_next() {
+    for kind in [Kind::Length, Kind::Write] {
+        let file = Arc::new(Fake::new(Image::of(&Maker::dynamic(DISK, M, SECTOR).build())));
+        let before = file.len();
+        let disk = open(&file, None).unwrap();
+        // The file's numbers are changed first, with writes of their own.
+        disk.write_zeroes(0, M as u64, true).unwrap();
+        write(&disk, 2 * M, &stamped(1, 2 * M / SECTOR, 8)).unwrap();
+        for round in 0..20 {
+            file.fail_once(kind, 0, Duration::ZERO);
+            write(&disk, 600 * M, &stamped(2, 600 * M / SECTOR, 8)).unwrap_err();
+            assert_same(&read(&disk, 600 * M, M), &vec![0; M], &format!("{kind:?} failed, round {round}"));
+        }
+        write(&disk, 600 * M, &stamped(3, 600 * M / SECTOR, 8)).unwrap();
+        disk.flush().unwrap();
+        drop(disk);
+        assert_eq!(file.len(), before + 2 * M as u64);
+        let disk = open(&file, None).unwrap();
+        assert_eq!(id_of(600 * M / SECTOR, &read(&disk, 600 * M, SECTOR)), 3);
+        assert_same(
+            &read(&disk, 600 * M + 8 * SECTOR, M - 8 * SECTOR),
+            &vec![0; M - 8 * SECTOR],
+            "behind it",
+        );
+    }
+}
