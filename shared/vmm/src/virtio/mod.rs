@@ -17,9 +17,11 @@ pub use balloon::VirtioBalloonDevice;
 pub use blk::{BlockBackend, BlockFlushMode, FileBlockBackend, VirtioBlkDevice};
 #[cfg(target_os = "linux")]
 pub use gpu::{VirtioGpuConfig, VirtioGpuDevice};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub use net::HelperNetCard;
 pub use net::HostFwd;
+#[cfg(windows)]
+pub use net::NET_HELPER;
 #[cfg(target_os = "macos")]
 pub use net::{NetStack, VirtioNetConfig, VirtioNetDevice};
 pub use pci::{VirtioActivateContext, VirtioDevice, VirtioInterrupt, VirtioPciDevice, VirtioShmRegion};

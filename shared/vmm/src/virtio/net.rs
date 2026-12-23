@@ -14,10 +14,10 @@
 //!   link-local, multicast/broadcast, IPv6 transition prefixes, and host interface IPs
 //!   when `host_loopback = false`.
 //!
-//! A Linux host has none of this in its VMM: its card is [`HelperNetCard`], whose network is the net
-//! helper's.
+//! A Linux or Windows host has none of this in its VMM: its card is [`HelperNetCard`], whose network is the
+//! net helper's.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod helper_card;
 #[cfg(target_os = "macos")]
 mod ipv6;
@@ -28,8 +28,10 @@ mod stack;
 #[cfg(target_os = "macos")]
 mod sys;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub use helper_card::HelperNetCard;
+#[cfg(windows)]
+pub use helper_card::NET_HELPER;
 #[cfg(target_os = "macos")]
 use std::{
     io,

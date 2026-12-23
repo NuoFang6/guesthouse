@@ -16,8 +16,11 @@ const MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x67, 0x68, 0x02];
 #[test]
 fn the_helper_itself() {
     match std::env::var(CHILD).as_deref() {
-        // The test harness would complain that nobody reads its output any more.
-        Ok("helper") => std::process::exit(run_net_helper().is_err().into()),
+        Ok("helper") => {
+            // The harness has begun a line, and would complain at its end that nobody reads any more.
+            println!();
+            std::process::exit(run_net_helper().is_err().into())
+        }
         Ok("silent") => std::process::exit(3),
         _ => {}
     }
@@ -25,7 +28,9 @@ fn the_helper_itself() {
 
 fn command(what: &str) -> Command {
     let mut command = Command::new(std::env::current_exe().unwrap());
-    command.args(["--exact", "net::helper::tests::the_helper_itself", "--nocapture"]).env(CHILD, what);
+    let test = "net::helper::tests::the_helper_itself";
+    // With more threads, the harness says so after a minute, and ends as nobody reads that.
+    command.args(["--exact", test, "--nocapture", "--test-threads=1"]).env(CHILD, what);
     command
 }
 

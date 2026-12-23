@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
+//! The card between a guest's driver on its PCI registers and a net helper of its own, which is this test
+//! program started again. What the guest talks to is that helper's gateway and a socket of the test's.
+
+use std::cell::Cell;
+use std::net::{Ipv4Addr, UdpSocket};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use kosm_bus_host::NetHostFwd;
+use kosm_bus_host::fd::RawFd;
+use kosm_bus_host::net::{NetHelperSetup, run_net_helper};
+
+use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::System::Threading::TerminateProcess;
+
+use super::test_guest::*;
+use super::*;
+use crate::virtio::queue::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
+
+const HELPER: &str = "GUESTHOUSE_VMM_TEST_NET_HELPER";
+const GUEST_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
+const GATEWAY_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
+const GUEST_PORT: u16 = 7;
+/// Ethernet, IPv4 and UDP.
+const HEADERS: usize = 14 + 20 + 8;
+
+/// Not a test by itself, but what the others start as the helper.
+#[test]
+fn the_helper_itself() {
+    match std::env::var(HELPER).as_deref() {
+        Ok("helper") => {
+            // The harness has begun a line, and would complain at its end that nobody reads any more.
+            println!();
+            std::process::exit(run_net_helper().is_err().into())
+        }
+        // It says that it is ready, and then never does anything until its owner has gone.
+        Ok("silent") => {
+            println!("\nguesthouse-net-helper: ready");
+            let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+            std::process::exit(0);
+        }
+        _ => {}
+    }
+}
+
+/// This test program as a net helper.
+pub(super) fn helper(what: &str) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    let test = "virtio::net::helper_card::tests::the_helper_itself";
+    // With more threads, the harness says so after a minute, and ends as nobody reads that.
+    command.args(["--exact", test, "--nocapture", "--test-threads=1"]).env(HELPER, what);
+    command
+}
+
+fn setup() -> NetHelperSetup {
+    let host_fwds = vec![NetHostFwd { host_port: 0, guest_port: GUEST_PORT, udp: true }];
+    NetHelperSetup { mac: MAC, mtu: 1500, host_loopback: false, host_only: false, host_fwds }
+}
+
+struct Rig {
+    guest: Guest,
+    /// Its datagrams come to the guest's [`GUEST_PORT`].
+    peer: UdpSocket,
+    offered: Cell<u16>,
+}
+
+impl Rig {
+    fn new() -> Self {
+        let card = HelperNetCard::spawn(&setup()).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        peer.connect((Ipv4Addr::LOCALHOST, card.bound_ports()[0].0)).unwrap();
+        peer.set_read_timeout(Some(PATIENCE)).unwrap();
+        Self { guest: Guest::new(card), peer, offered: Cell::new(0) }
+    }
+
+    /// Brings a driver up, and has the gateway answer it: what is sent before that isn't for this driver.
+    fn driver_up_and_heard(&self) {
+        self.guest.driver_up();
+        self.offered.set(0);
+        self.guest.send(1, &who_has_the_gateway());
+        let answer = self.next_frame(|frame| frame[12..14] == [8, 6]);
+        assert_eq!(answer[20..22], [0, 2], "an answer");
+        assert_eq!((&answer[..6], &answer[28..32]), (&MAC[..], &GATEWAY_IP.octets()[..]));
+        self.guest.wait_used(TX_QUEUE, 1);
+    }
+
+    /// Gives the card a buffer in three pieces, so that the header and the frame both cross from one to the
+    /// next, until `wanted` takes the frame that came.
+    fn next_frame(&self, wanted: impl Fn(&[u8]) -> bool) -> Vec<u8> {
+        let pieces = [
+            (0, BUFFERS + BUFFER, 5, 3),
+            (3, BUFFERS + 2 * BUFFER, 27, 1),
+            (1, BUFFERS + 3 * BUFFER, 2000, 0),
+        ];
+        loop {
+            for (at, addr, len, next) in pieces {
+                let more = if next == 0 { 0 } else { VRING_DESC_F_NEXT };
+                self.guest.describe(RINGS[0], at, (addr, len, VRING_DESC_F_WRITE | more, next));
+            }
+            self.offered.set(self.offered.get() + 1);
+            self.guest.offer(RX_QUEUE, self.offered.get(), 0);
+            self.guest.wait_used(RX_QUEUE, self.offered.get());
+            let mut got = vec![0u8; self.guest.used_len(RX_QUEUE, self.offered.get()) as usize];
+            let (first, rest) = got.split_at_mut(5);
+            let (second, third) = rest.split_at_mut(27);
+            for (piece, (_, addr, ..)) in [first, second, third].into_iter().zip(pieces) {
+                self.guest.mem.read_bytes(addr, piece).unwrap();
+            }
+            assert_eq!(got[..12], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]);
+            if wanted(&got[12..]) {
+                return got.split_off(12);
+            }
+        }
+    }
+
+    /// The next datagram for the guest, with its headers.
+    fn next_datagram(&self) -> Vec<u8> {
+        self.next_frame(|frame| frame[23] == 17 && frame[36..38] == GUEST_PORT.to_be_bytes())
+    }
+}
+
+fn who_has_the_gateway() -> Vec<u8> {
+    let mut frame = vec![0xff; 6];
+    frame.extend(MAC);
+    // An Ethernet address for an IPv4 one is asked for.
+    frame.extend([8, 6, 0, 1, 8, 0, 6, 4, 0, 1]);
+    frame.extend(MAC);
+    frame.extend(GUEST_IP.octets());
+    frame.extend([0; 6]);
+    frame.extend(GATEWAY_IP.octets());
+    frame
+}
+
+/// The same datagram back to where it came from. No checksum changes with that.
+fn back(mut frame: Vec<u8>) -> Vec<u8> {
+    for (one, other, len) in [(0, 6, 6), (26, 30, 4), (34, 36, 2)] {
+        let (before, after) = frame.split_at_mut(other);
+        before[one..one + len].swap_with_slice(&mut after[..len]);
+    }
+    frame
+}
+
+#[test]
+fn frames_go_both_ways_whole_and_a_reset_card_works_again() {
+    let rig = Rig::new();
+    assert_eq!(rig.guest.link(), 1);
+    for round in 1..=3u8 {
+        rig.driver_up_and_heard();
+        // As much as a frame can have.
+        let data: Vec<u8> = (0..1472u32).map(|n| (n as u8) ^ round).collect();
+        for count in 2..=4 {
+            rig.peer.send(&data).unwrap();
+            let frame = rig.next_datagram();
+            assert_eq!(frame.len(), 1514);
+            assert!(frame[HEADERS..] == data);
+            rig.guest.send(count, &back(frame));
+            let mut answer = [0; 2048];
+            let len = rig.peer.recv(&mut answer).unwrap();
+            assert!(answer[..len] == data);
+        }
+    }
+}
+
+/// What came for a driver that had no buffer for it isn't for the one after it.
+#[test]
+fn nothing_from_before_a_reset_reaches_the_next_driver() {
+    let rig = Rig::new();
+    rig.driver_up_and_heard();
+    // The card itself holds the first one, and the others wait in the helper's ring.
+    for _ in 0..3 {
+        rig.peer.send(b"old").unwrap();
+    }
+    thread::sleep(Duration::from_millis(100));
+    rig.guest.driver_up();
+    rig.offered.set(0);
+    // The helper takes a moment over the reset, and what comes before that is lost as well.
+    thread::sleep(Duration::from_millis(300));
+    rig.peer.send(b"new").unwrap();
+    assert_eq!(rig.next_datagram()[HEADERS..], *b"new");
+}
+
+/// A ring that contradicts itself stops that queue, without a thread that spins on it, until a reset.
+#[test]
+fn a_broken_ring_stops_its_queue_until_the_card_is_reset() {
+    let rig = Rig::new();
+    for (what, break_it) in WAYS_TO_BREAK_A_RING {
+        rig.guest.driver_up();
+        rig.offered.set(0);
+        break_it(&rig.guest, BUFFERS + 0x8000);
+        thread::sleep(Duration::from_millis(50));
+        let asleep = rig.guest.thread_time();
+        thread::sleep(Duration::from_millis(200));
+        assert!(rig.guest.thread_time() - asleep < 50, "{what}: the card's thread spins");
+        assert_eq!(rig.guest.used(TX_QUEUE), 0, "{what}");
+
+        // Receiving goes on beside it, and a reset puts all of it right.
+        rig.peer.send(what.as_bytes()).unwrap();
+        assert_eq!(rig.next_datagram()[HEADERS..], *what.as_bytes());
+        rig.driver_up_and_heard();
+    }
+}
+
+#[test]
+fn a_helper_that_goes_takes_the_link_down_and_the_guest_can_still_reset() {
+    let rig = Rig::new();
+    rig.driver_up_and_heard();
+    end_the_helper(&rig.guest.card);
+    let end = Instant::now() + PATIENCE;
+    while rig.guest.link() != 0 {
+        assert!(Instant::now() < end, "the link stays up");
+        thread::sleep(Duration::from_millis(1));
+    }
+    // What is sent now goes nowhere, and the guest gets its buffers back.
+    for count in 2..=4 {
+        rig.guest.send(count, &[1; 60]);
+        rig.guest.wait_used(TX_QUEUE, count);
+    }
+    rig.guest.driver_up();
+    rig.guest.send(1, &[1; 60]);
+    rig.guest.wait_used(TX_QUEUE, 1);
+    let before = rig.guest.thread_time();
+    thread::sleep(Duration::from_millis(200));
+    assert!(rig.guest.thread_time() - before < 50, "the card's thread spins on the helper's end");
+}
+
+/// A vCPU that resets the card, or sends by it, doesn't wait for a helper that says nothing.
+#[test]
+fn a_silent_helper_holds_up_no_vcpu() {
+    let silent = NetHelperSetup { host_fwds: Vec::new(), ..setup() };
+    let guest = Guest::new(HelperNetCard::spawn_as(&mut helper("silent"), &silent).unwrap());
+    let begin = Instant::now();
+    for _ in 0..20 {
+        guest.driver_up();
+        guest.offer_index(TX_QUEUE, 1);
+    }
+    assert!(begin.elapsed() < Duration::from_millis(500), "{:?}", begin.elapsed());
+}
+
+/// Ends it as a crash would.
+fn end_the_helper(card: &HelperNetCard) {
+    let Some(RawFd::Handle(process)) = card.shared.bridge.helper_process() else { panic!("there is one") };
+    // SAFETY: the process is the helper this test started, and the card holds the handle.
+    assert_ne!(unsafe { TerminateProcess(process as HANDLE, 9) }, 0);
+}
