@@ -15,7 +15,7 @@ use crate::gic::IrqEvent;
 use crate::layout::{MSI_INTID_BASE, RAM_BASE};
 use crate::mem::GuestMemory;
 use crate::storage::held_disk::{HeldDisk, SOON, until};
-use crate::storage::look::tests::two_run_at_once;
+use crate::storage::look::tests::{found_something, soon};
 
 /// Small, so that it is often full and begins anew often.
 const QUEUE: u16 = 8;
@@ -50,15 +50,6 @@ fn put(mem: &GuestMemory, doorbell: u64, old: u16, new: u16) -> bool {
     mem.write_u32_le(DOORBELLS + doorbell, new.into()).unwrap();
     fence(Ordering::SeqCst);
     wants(mem, doorbell, old, new)
-}
-
-/// Doesn't sleep, which would take far longer than the thread looks.
-fn soon(what: &str, done: impl Fn() -> bool) {
-    let end = Instant::now() + SOON;
-    while !done() {
-        assert!(Instant::now() < end, "{what}");
-        spin_loop();
-    }
 }
 
 impl Driver {
@@ -117,15 +108,17 @@ impl Driver {
         }
     }
 
-    /// Waits for `count` completions.
-    fn wait(&self, count: u16) {
+    /// Waits for `count` completions, and returns what [`soon`] does.
+    fn wait(&self, count: u16) -> bool {
+        let mut seen = false;
         for nth in self.head..self.head + count {
             let entry = IO_CQ1_GPA + 16 * u64::from(nth % QUEUE) + 12;
             let there = || self.h.mem.read_u32_le(entry).unwrap() >> 16;
             let phase = self.phase ^ (nth / QUEUE);
-            soon("a command was lost", || there() & 1 == u32::from(phase));
+            seen = soon("a command was lost", || there() & 1 == u32::from(phase));
             assert_eq!(there() >> 1, u32::from(NVME_SUCCESS));
         }
+        seen
     }
 
     /// Says in memory that it has taken `count` completions, and returns whether the controller has to be told.
@@ -136,12 +129,13 @@ impl Driver {
         put(&self.h.mem, CQ_HEAD, old, self.head)
     }
 
-    fn take(&mut self, count: u16) {
-        self.wait(count);
+    fn take(&mut self, count: u16) -> bool {
+        let seen = self.wait(count);
         if self.took(count) {
             self.head_writes += 1;
             self.h.reg_write(REG_DOORBELL_BASE + CQ_HEAD, 4, 0);
         }
+        seen
     }
 
     fn written(&self) -> u32 {
@@ -224,9 +218,8 @@ fn a_driver_can_go_by_the_events_for_the_admin_queue_too() {
 #[test]
 fn no_command_is_lost_whenever_it_comes() {
     const ROUNDS: u32 = 30_000;
-    let two_ran = two_run_at_once();
     let mut driver = Driver::new(true);
-    let mut given = 0;
+    let (mut given, mut at_once) = (0, 0);
     for round in 0..ROUNDS {
         // From right after the last one until long after the thread has gone to sleep.
         let end = Instant::now() + Duration::from_nanos(u64::from(round.wrapping_mul(7919) % 80_000));
@@ -240,15 +233,12 @@ fn no_command_is_lost_whenever_it_comes() {
         if count > first {
             driver.give(count - first);
         }
-        driver.take(count);
+        at_once += u32::from(driver.take(count));
         given += u32::from(count);
     }
     assert_eq!(driver.written(), given);
     assert!(driver.tail_writes > 0);
-    if two_ran && two_run_at_once() {
-        let found = driver.h.mem.looks.found.load(Ordering::SeqCst);
-        assert!(found > 0, "{} tail writes", driver.tail_writes);
-    }
+    found_something(&driver.h.mem, at_once, ROUNDS);
     assert_eq!(driver.head_writes, 0, "it was asked to say what it took, and nobody waited for that");
 }
 

@@ -179,44 +179,33 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::layout::host_page_size;
+    use crate::storage::held_disk::SOON;
 
     fn ram() -> GuestMemory {
         GuestMemory::new_shm(0, host_page_size()).unwrap()
     }
 
-    /// Whether two threads of ours run at the same time. Where the PC has no processor for the second, a guest does
-    /// nothing while we look, and no look finds anything.
-    pub(crate) fn two_run_at_once() -> bool {
-        const TURNS: u32 = 200;
-        let (turn, over) = (AtomicU32::new(0), AtomicBool::new(false));
-        let wait_for = |wanted: u32| {
-            while turn.load(Ordering::Acquire) != wanted && !over.load(Ordering::Acquire) {
-                spin_loop();
-            }
-        };
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                for nth in 0..TURNS {
-                    wait_for(2 * nth + 1);
-                    turn.fetch_add(1, Ordering::AcqRel);
-                }
-            });
-            turn.store(1, Ordering::Release);
-            // It has begun with this one.
-            wait_for(2);
-            let started = Instant::now();
-            for nth in 1..TURNS {
-                turn.fetch_add(1, Ordering::AcqRel);
-                while turn.load(Ordering::Acquire) != 2 * nth + 2 {
-                    if started.elapsed() > TIME * TURNS {
-                        over.store(true, Ordering::Release);
-                        return false;
-                    }
-                    spin_loop();
-                }
-            }
-            true
-        })
+    /// Waits for what another thread does. Doesn't sleep, which would take far longer than a look. Returns whether it saw
+    /// that happen, from one moment to the next: then both of them ran, each on a processor of its own.
+    pub(crate) fn soon(what: &str, done: impl Fn() -> bool) -> bool {
+        let started = Instant::now();
+        let mut not_yet = None;
+        while !done() {
+            let now = Instant::now();
+            assert!(now - started < SOON, "{what}");
+            not_yet = Some(now);
+            // The other thread may need this processor.
+            if now - started > 4 * TIME { std::thread::yield_now() } else { spin_loop() }
+        }
+        not_yet.is_some_and(|at| at.elapsed() < Duration::from_micros(2))
+    }
+
+    /// Whether the looks have found something, if the PC let them: a guest that has to wait for our processor does
+    /// nothing while we look. `at_once` says how often the two ran at the same time, out of `rounds`.
+    pub(crate) fn found_something(mem: &GuestMemory, at_once: u32, rounds: u32) {
+        let found = mem.looks.found.load(Ordering::SeqCst);
+        eprintln!("{found} finds, and {at_once} of {rounds} times both threads ran");
+        assert!(found > 0 || at_once < rounds / 10);
     }
 
     #[test]

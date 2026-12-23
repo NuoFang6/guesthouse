@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use super::tests_perf::{BlkTestHarness, DATA_BASE, Q0_AVAIL, Q0_USED};
 use super::*;
 use crate::storage::held_disk::{HeldDisk, SOON};
-use crate::storage::look::tests::two_run_at_once;
+use crate::storage::look::tests::{found_something, soon};
 use crate::virtio::VIRTIO_RING_F_EVENT_IDX;
 use crate::virtio::queue::{read_u16_le, write_u16_le};
 
@@ -63,14 +63,11 @@ impl Driver {
         }
     }
 
-    /// Until everything it gave has been done.
-    fn wait(&self) {
-        let end = Instant::now() + SOON;
-        while self.index(Q0_USED + 2) != self.given {
-            assert!(Instant::now() < end, "a request was lost, after {} notifications", self.notified);
-            spin_loop();
-        }
+    /// Until everything it gave has been done. Returns what [`soon`] does.
+    fn wait(&self) -> bool {
+        let seen = soon("a request was lost", || self.index(Q0_USED + 2) == self.given);
         fence(Ordering::Acquire);
+        seen
     }
 }
 
@@ -85,23 +82,19 @@ fn pause(time: Duration) {
 #[test]
 fn no_request_is_lost_whenever_it_comes() {
     const ROUNDS: u32 = 30_000;
-    let two_ran = two_run_at_once();
     let mut driver = Driver::new();
-    let mut given = 0;
+    let (mut given, mut at_once) = (0, 0);
     for round in 0..ROUNDS {
         // From right after the last one until long after the thread has gone to sleep.
         pause(Duration::from_nanos(u64::from(round.wrapping_mul(7919) % 80_000)));
         let count = 1 + round % 3;
         driver.give(count as u16);
-        driver.wait();
+        at_once += u32::from(driver.wait());
         given += count;
     }
     assert_eq!(driver.disk.written.load(Ordering::Acquire), given);
     assert!(driver.notified > 0);
-    if two_ran && two_run_at_once() {
-        let found = driver.h.mem.looks.found.load(Ordering::SeqCst);
-        assert!(found > 0, "{} notifications", driver.notified);
-    }
+    found_something(&driver.h.mem, at_once, ROUNDS);
 }
 
 #[test]
