@@ -662,7 +662,9 @@ fn windows_for_the_native_backend_is_made_on_qemu_and_keeps_the_choice() {
     let new = NewMachine { name: "Usual".into(), ..new };
     let usual = create_with(&context, &new, &Extras::default()).unwrap();
     assert!(!is_made_for_native(&context, &usual));
-    assert_eq!(sorted_names(&usual.folder(&context)).len() + 1, sorted_names(&made.folder(&context)).len());
+    let more = |name: &String| !usual.folder(&context).join(name).exists();
+    let of_its_own: Vec<_> = sorted_names(&made.folder(&context)).into_iter().filter(more).collect();
+    assert_eq!(of_its_own, ["made-for-native", "virtio-disk-refused"], "the choice, and its disk's place");
 }
 
 #[test]

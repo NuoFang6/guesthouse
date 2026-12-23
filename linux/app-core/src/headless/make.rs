@@ -475,7 +475,9 @@ pub(super) fn install(context: &Context, machine: &Machine, wait: bool, out: &mu
         return Ok(writeln!(out, "{name} has started Apple's installer. The rest is done in its window.")?);
     }
     writeln!(out, "{name} is installed.")?;
-    say_kept(&load(context, &machine.id)?, context, out)
+    let made = load(context, &machine.id)?;
+    // One that didn't start on the native backend is back on the disk it had, and the note says so.
+    if made.vmm_backend == VmmBackend::Native { say_kept(&made, context, out) } else { Ok(()) }
 }
 
 pub(super) fn remove(context: &Context, machine: &Machine, yes: bool, out: &mut dyn Write) -> Result<()> {

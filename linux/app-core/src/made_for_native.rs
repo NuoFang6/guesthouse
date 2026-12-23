@@ -20,7 +20,11 @@ pub fn is_made_for_native(context: &Context, machine: &Machine) -> bool {
     machine.installing && file(context, machine).is_file()
 }
 
+/// Keeps the choice, and the disk on NVMe. The first start on QEMU would move it to QEMU's virtio, and a
+/// Windows that starts from that one can't go. It stays there also if the machine doesn't get to go, so its
+/// user can still switch it, and is moved when they ask, as any disk kept off virtio is.
 pub(crate) fn keep(context: &Context, machine: &Machine) -> Result<()> {
+    crate::actions::leave_virtio(context, machine)?;
     Ok(fs::write(file(context, machine), "")?)
 }
 

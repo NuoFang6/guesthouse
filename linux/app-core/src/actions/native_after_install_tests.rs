@@ -100,6 +100,11 @@ fn rig(native_fails: bool, change: impl Fn(&mut Machine)) -> Rig {
     Rig { _scratch: scratch, context, host, machine }
 }
 
+fn kept_off_virtio(context: &Context, machine: &Machine) -> bool {
+    let [_, kept] = crate::actions::virtio_disk_state_files(context, machine);
+    kept.is_file()
+}
+
 impl Rig {
     /// What the install says at its end, and the machine it leaves.
     fn finish(&self) -> (String, Machine) {
@@ -120,6 +125,7 @@ fn windows_goes_to_the_native_backend_after_its_first_start_on_qemu() {
     assert_eq!(rig.host.inner.said(), ["stop 100", "start gpu", "native"]);
     assert_eq!(machine.vmm_backend, VmmBackend::Native);
     assert!(machine.disk.ends_with("/disk.raw"), "{}", machine.disk);
+    assert!(!kept_off_virtio(&rig.context, &machine), "it can move to the virtio disk there");
     let kept = old_disk(&rig.context, &machine).unwrap().kept;
     assert_eq!((kept.backend, kept.disk), (VmmBackend::Qemu, rig.machine.disk.clone()));
 }
@@ -130,6 +136,7 @@ fn a_windows_that_does_not_start_there_is_back_on_qemu_and_up() {
     let (said, machine) = rig.finish();
     assert!(said.starts_with(ON_QEMU) && said.contains(NO_ANSWER), "{said}");
     assert_eq!((machine.vmm_backend, &machine.disk), (VmmBackend::Qemu, &rig.machine.disk));
+    assert!(kept_off_virtio(&rig.context, &machine), "its user can switch it again");
     let calls = rig.host.inner.said();
     assert_eq!(calls[calls.len() - 2..], ["start gpu", "qemu"], "{calls:?}");
 }
