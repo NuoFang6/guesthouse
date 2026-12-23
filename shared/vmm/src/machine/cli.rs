@@ -20,7 +20,11 @@ const DEFAULT_WINDOWS_PVG_SLOT: u8 = 0x06;
 pub enum CliParseOutcome {
     Version,
     Help,
-    ProbeKvm { json: bool },
+    ProbeKvm {
+        json: bool,
+    },
+    /// Make the state of a new TPM in this file.
+    NewTpmState(PathBuf),
     Run(Box<MachineConfig>),
 }
 
@@ -217,6 +221,12 @@ impl MachineConfig {
                 "--tpm-builtin" => {
                     let v = next_val("--tpm-builtin", &mut iter)?;
                     tpm_builtin_opt = Some(parse_bool_flag("--tpm-builtin", &v)?);
+                }
+                "--tpm-state" => {
+                    cfg.tpm_state = Some(PathBuf::from(next_val("--tpm-state", &mut iter)?));
+                }
+                "--new-tpm-state" => {
+                    return Ok(CliParseOutcome::NewTpmState(next_val("--new-tpm-state", &mut iter)?.into()));
                 }
                 "--pvg-slot" => {
                     let v = next_val("--pvg-slot", &mut iter)?;
@@ -625,6 +635,9 @@ Options:
   --balloon <0|1>                 Attach virtio-balloon-pci at 00:05.0 (default: 1, not there on Windows)
   --tpm-socket <path>             Attach TPM 2.0 CRB backed by external swtpm Unix control socket
   --tpm-builtin <0|1>             Attach TPM 2.0 CRB backed by built-in in-process emulator (default: 0)
+  --tpm-state <path>              Keep the built-in TPM's state in this file from one start to the next
+                                  (Windows hosts only; the file has to be there, see --new-tpm-state)
+  --new-tpm-state <path>          Make that file for a new TPM and exit. One that is there is left alone
   --pvg-slot <slot>               Profil B PCI slot 1..=31 or hex (default: 0x10 Linux, 0x06 Windows)
   --pvg-socket <path>             Attach pvg-fwd at 00:<pvg-slot>.0 connected to host.sock
   --pvg-rom <path>                PCI Option ROM (kosmfb.rom) for pvg-fwd

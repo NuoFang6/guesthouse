@@ -149,6 +149,16 @@ fn tpm_backend(cfg: &MachineConfig) -> Result<Option<Arc<dyn TpmBackend>>, Strin
             .map_err(|e| format!("connect --tpm-socket {}: {e}", sock.display()))?;
         return Ok(Some(Arc::new(backend)));
     }
+    if let Some(path) = &cfg.tpm_state {
+        let backend = BuiltinTpm2Backend::open(path).map_err(|e| {
+            format!(
+                "the TPM's state in {} can't be used: {e}. The machine doesn't start with a new TPM instead, \
+                 as that would lose the keys in the old one",
+                path.display()
+            )
+        })?;
+        return Ok(Some(Arc::new(backend)));
+    }
     if cfg.tpm_builtin {
         let backend = BuiltinTpm2Backend::try_new().map_err(|e| format!("init builtin TPM2: {e}"))?;
         return Ok(Some(Arc::new(backend)));

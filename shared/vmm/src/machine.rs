@@ -313,6 +313,8 @@ pub struct MachineConfig {
     pub pid_file: Option<PathBuf>,
     pub tpm_socket: Option<PathBuf>,
     pub tpm_builtin: bool,
+    /// Where the built-in TPM keeps its state. Without it, each start has a new TPM.
+    pub tpm_state: Option<PathBuf>,
     pub pvg_slot: u8,
     pub pvg_socket: Option<PathBuf>,
     pub pvg_rom: Option<PathBuf>,
@@ -458,6 +460,7 @@ impl Default for MachineConfig {
             pid_file: None,
             tpm_socket: None,
             tpm_builtin: false,
+            tpm_state: None,
             pvg_slot: DEFAULT_LINUX_PVG_SLOT,
             pvg_socket: None,
             pvg_rom: None,
