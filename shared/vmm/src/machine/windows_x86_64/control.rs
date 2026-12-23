@@ -3,6 +3,7 @@
 //! the PID file.
 
 use std::fs::OpenOptions;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -309,5 +310,16 @@ impl VmControlTarget for WindowsControlTarget {
             Some(xhci) => xhci.eject_disc(false).map_err(|e| e.to_string()),
             None => self.sata_disc()?.eject_disc(0, false),
         }
+    }
+
+    fn screendump(&self, path: &str) -> Result<(u32, u32), String> {
+        let ramfb = self.ramfb.as_ref().ok_or("the machine has no screen, which --frame-sock gives it")?;
+        let picture = ramfb.picture().ok_or("the guest shows nothing")?;
+        // Never over a file that is there.
+        let file = OpenOptions::new().write(true).create_new(true).open(path);
+        let mut file = BufWriter::new(file.map_err(|e| format!("make '{path}': {e}"))?);
+        let written = picture.write_bmp(&mut file).and_then(|()| file.flush());
+        written.map_err(|e| format!("write '{path}': {e}"))?;
+        Ok((picture.width, picture.height))
     }
 }

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Offloaded control-plane operations worker (`vmm-control-op`).
 //!
-//! Blocking barrier and removable-media RPCs (`stop`, `cont`, `disc_change`, `disc_eject`)
-//! run on this dedicated worker thread so the main [`crate::os::EventPoller`] loop keeps serving
+//! Blocking barrier, removable-media and picture RPCs (`stop`, `cont`, `disc_change`, `disc_eject`,
+//! `screendump`) run on this dedicated worker thread so the main [`crate::os::EventPoller`] loop keeps serving
 //! `status` and `quit` without stalling even during slow vCPU barriers or bounded disc swaps.
 
 use std::io;
@@ -63,7 +63,16 @@ pub(super) struct PendingReply {
 pub(super) fn is_offloaded_op(req: &Value) -> bool {
     matches!(
         req["op"].as_str(),
-        Some("stop" | "cont" | "disc_change" | "disc_eject" | "usb_list" | "usb_attach" | "usb_detach")
+        Some(
+            "stop"
+                | "cont"
+                | "disc_change"
+                | "disc_eject"
+                | "screendump"
+                | "usb_list"
+                | "usb_attach"
+                | "usb_detach"
+        )
     )
 }
 
