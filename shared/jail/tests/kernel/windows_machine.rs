@@ -41,8 +41,8 @@ use windows_sys::Win32::System::Threading::{
 
 /// The first argument that makes the program the jailed side.
 pub const INSIDE: &str = "--runs-the-machine";
-const MACHINE: u128 = u128::from_be_bytes(*b"gh_jail_test_one");
-const ANOTHER: u128 = u128::from_be_bytes(*b"gh_jail_test_two");
+const MACHINE: &[u8; 12] = b"gh_jail_test";
+const ANOTHER: &[u8; 12] = b"gh_jail_next";
 const MEMORY: usize = 256 << 20;
 /// More than a jail has when nothing is said of its memory.
 const MUCH: usize = 128 << 20;
@@ -60,6 +60,14 @@ const PATIENCE: Duration = Duration::from_secs(20);
 /// How many programs let machines at the same base disk at once, and how many machines each.
 const STARTERS: usize = 4;
 const EACH_STARTS: usize = 40;
+
+/// A machine of this run alone. Two that share one also share its pipe, and answer for each other.
+fn machine(which: &[u8; 12]) -> u128 {
+    let mut id = [0; 16];
+    id[..4].copy_from_slice(&process::id().to_be_bytes());
+    id[4..].copy_from_slice(which);
+    u128::from_be_bytes(id)
+}
 
 /// Machines that start together on one base disk are all let at it, whichever program starts them.
 fn one_base_for_many(folder: &Path) {
@@ -89,8 +97,8 @@ fn lets_in(base: &Path, starter: usize) {
     io::stdout().write_all(b".").unwrap();
     io::stdout().flush().unwrap();
     io::stdin().read_to_end(&mut Vec::new()).unwrap();
-    for machine in starter * EACH_STARTS..(starter + 1) * EACH_STARTS {
-        Jail::for_machine(ANOTHER + 1 + machine as u128, MEMORY).reads(base).let_in().unwrap();
+    for number in starter * EACH_STARTS..(starter + 1) * EACH_STARTS {
+        Jail::for_machine(machine(ANOTHER) + number as u128, MEMORY).reads(base).let_in().unwrap();
     }
 }
 
@@ -117,15 +125,16 @@ pub fn main() {
     // What a machine is let at is nothing to the next one, and is said once, however often it starts.
     let another = folder.join("another");
     let lists: [Vec<u8>; 2] = std::array::from_fn(|_| {
-        start(Jail::for_machine(ANOTHER, MEMORY).changes(&another), &["nothing"]).wait().unwrap();
+        start(Jail::for_machine(machine(ANOTHER), MEMORY).changes(&another), &["nothing"]).wait().unwrap();
         Command::new("icacls").arg(&another).output().unwrap().stdout
     });
     assert!(lists[0] == lists[1] && String::from_utf8_lossy(&lists[0]).contains("S-1-15-2-"));
 
     one_base_for_many(&folder);
 
-    let jail =
-        Jail::for_machine(MACHINE, MEMORY).reads(&folder.join("firmware")).changes(&folder.join("disk"));
+    let jail = Jail::for_machine(machine(MACHINE), MEMORY)
+        .reads(&folder.join("firmware"))
+        .changes(&folder.join("disk"));
     let pipe = jail.pipe(PIPE).unwrap();
     let (mut said, output) = io::pipe().unwrap();
     let hypervisor = open_hypervisor().is_ok().to_string();
