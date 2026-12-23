@@ -331,6 +331,25 @@ fn a_full_store_still_has_room_for_the_firmware() {
     vars.set(GLOBAL, "BootOrder", KEPT, &[0; 9000]).unwrap();
 }
 
+#[test]
+fn only_one_machine_at_a_time_has_the_file() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("vars.fd");
+    std::fs::write(&path, &*with_keys().0.lock().unwrap()).unwrap();
+    let mem = Arc::new(GuestMemory::new_shm(0, 0x10_0000).unwrap());
+    let first = UefiVars::open(&path, Arc::clone(&mem)).unwrap();
+    assert!(UefiVars::open(&path, Arc::clone(&mem)).err().unwrap().contains("vars.fd"));
+    first.state().service.set(OURS, "kept", KEPT, b"one").unwrap();
+    // It can still be looked at.
+    std::fs::read(&path).unwrap();
+    drop(first);
+    let next = UefiVars::open(&path, Arc::clone(&mem)).unwrap();
+    assert_eq!(next.state().service.get(&OURS, "kept").unwrap().data, b"one");
+    drop(next);
+    std::fs::write(&path, b"nothing like it").unwrap();
+    assert!(UefiVars::open(&path, mem).is_err());
+}
+
 /// A machine's memory with the device beside it, spoken to as OVMF does.
 struct Guest {
     mem: Arc<GuestMemory>,

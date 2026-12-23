@@ -50,6 +50,8 @@ pub use machine_disk::open_machine_disk;
 #[cfg(target_os = "linux")]
 pub use nbd::NbdBackend;
 pub use reflink::{ThrowawayImageMode, create_unlinked_delta, open_throwaway_backend};
+#[cfg(windows)]
+pub(crate) use share::open_claimed;
 #[cfg(target_os = "linux")]
 pub use uring::IoUringBlockBackend;
 
@@ -100,7 +102,7 @@ fn open_image(path: &Path, read_only: bool) -> io::Result<File> {
     #[cfg(unix)]
     let file = open_nofollow(&mut options, path)?;
     #[cfg(windows)]
-    let file = share::open_claimed(&mut options, path)?;
+    let file = open_claimed(&mut options, path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "disk image must be a regular file"));

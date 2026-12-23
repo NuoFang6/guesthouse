@@ -18,7 +18,8 @@ use guesthouse_firmware_store::Store;
 use guesthouse_firmware_store::change::Medium;
 
 use crate::mem::GuestMemory;
-use crate::os::{FileExt, open_nofollow, sync_file_barrier};
+use crate::os::{FileExt, sync_file_barrier};
+use crate::storage::open_claimed;
 use crate::traits::MmioDevice;
 
 mod messages;
@@ -85,7 +86,8 @@ impl UefiVars {
     /// `path` is a file as EDK2's build makes it, `OVMF_VARS.fd`.
     pub fn open(path: &Path, mem: Arc<GuestMemory>) -> Result<Self, String> {
         let fail = |e: io::Error| format!("{}: {e}", path.display());
-        let mut file = open_nofollow(OpenOptions::new().read(true).write(true), path).map_err(fail)?;
+        // A second machine that writes it too would damage it.
+        let mut file = open_claimed(OpenOptions::new().read(true).write(true), path).map_err(fail)?;
         let meta = file.metadata().map_err(fail)?;
         if !meta.is_file() || meta.len() > MOST_FILE {
             return Err(format!("{} is not a file of up to {MOST_FILE} bytes", path.display()));
