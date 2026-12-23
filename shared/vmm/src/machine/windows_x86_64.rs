@@ -28,7 +28,7 @@ use crate::mem::GuestMemory;
 use crate::os::on_console_end;
 use crate::pci::HdaPci;
 use crate::psci::ExitReason;
-use crate::sandbox::jail_wanted;
+use crate::sandbox::{SandboxReport, jail_wanted};
 use crate::storage::last_saves::LastSaves;
 use crate::traits::IrqChip;
 use crate::virtio::HelperNetCard;
@@ -62,7 +62,8 @@ impl Machine {
         on_console_end(move || vcpus.request_shutdown(ExitReason::Quit))
             .map_err(|e| format!("watch the console: {e}"))?;
         // All it works with is open, and no processor has run yet.
-        crate::sandbox::windows::enter(cfg.require_sandbox)?;
+        let status = crate::sandbox::windows::enter(cfg.require_sandbox)?;
+        let _ = machine.sandbox.set(SandboxReport::from_status(&status));
         let reason = machine.run();
         log_exit(&reason);
         // Saves what is left to save.
@@ -146,6 +147,8 @@ struct WindowsMachine {
     // Before all they run on.
     vcpus: Arc<WhpVcpuManager>,
     doors: Doors,
+    /// What the process took from itself, for who asks on the control pipe. Nothing until it has.
+    sandbox: Arc<OnceLock<SandboxReport>>,
     _pit: WhpPit,
     vmbus: Option<Vmbus>,
     board: Q35Board,
@@ -250,10 +253,13 @@ impl WindowsMachine {
         )?;
         vcpus.limit_the_end(Arc::clone(&last_saves));
         let vcpus = Arc::new(vcpus);
-        let doors = names.serve(WindowsControlTarget::new(cfg, &vcpus, &board, nvram, sound.clone()))?;
+        let target = WindowsControlTarget::new(cfg, &vcpus, &board, nvram, sound.clone());
+        let sandbox = Arc::clone(&target.sandbox);
+        let doors = names.serve(target)?;
         Ok(Self {
             vcpus,
             doors,
+            sandbox,
             _pit: pit,
             vmbus,
             board,

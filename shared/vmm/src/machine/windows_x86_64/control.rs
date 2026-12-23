@@ -4,7 +4,7 @@
 
 use std::fs::OpenOptions;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -24,6 +24,7 @@ use crate::machine::{DiskController, MachineConfig};
 use crate::os::{OwnedObject, PipeEnd, frame_memory, leave_thread_behind, open_nofollow, serve_pipe};
 use crate::pci::{AhciPci, HdaPci, NvmePci, XhciPci};
 use crate::psci::ExitReason;
+use crate::sandbox::SandboxReport;
 use crate::storage::patience::PAUSE_PATIENCE;
 use crate::traits::{AccelStats, BlockStats, VmControlTarget, VmStatus, VmmInputEvent};
 use crate::virtio::VirtioBlkDevice;
@@ -141,6 +142,7 @@ pub(super) struct WindowsControlTarget {
     ramfb: Option<Arc<RamFb>>,
     com1: Arc<crate::arch::x86_64::Com1Serial>,
     input: MachineInputRouter,
+    pub(super) sandbox: Arc<OnceLock<SandboxReport>>,
 }
 
 impl WindowsControlTarget {
@@ -167,6 +169,7 @@ impl WindowsControlTarget {
             ramfb: board.ramfb.clone(),
             com1: Arc::clone(&board.com1),
             input: MachineInputRouter::with_com1(None, board.xhci.clone(), Arc::clone(&board.com1)),
+            sandbox: Arc::default(),
         }
     }
 
@@ -184,6 +187,11 @@ impl WindowsControlTarget {
     fn sata_disc(&self) -> Result<&AhciPci, String> {
         self.ahci.as_deref().ok_or_else(|| "disc drive is not attached".to_string())
     }
+
+    /// Whether the process has confined itself in a container, where it finds its way to no file any more.
+    fn is_contained(&self) -> bool {
+        self.sandbox.get().is_some() && guesthouse_jail::windows::applied().contained()
+    }
 }
 
 impl VmControlTarget for WindowsControlTarget {
@@ -200,6 +208,10 @@ impl VmControlTarget for WindowsControlTarget {
             }
             "disc_change" if req["use_fd"] == true => {
                 Some("use_fd is not there on Windows, name the disc's path")
+            }
+            // It can still be taken out.
+            "disc_change" if req["path"].is_string() && self.is_contained() => {
+                Some("the VMM opens no more files in its sandbox, so another disc needs a new start")
             }
             _ => None,
         }
@@ -297,7 +309,10 @@ impl VmControlTarget for WindowsControlTarget {
     }
 
     fn sandbox_status(&self) -> (&'static str, Vec<String>) {
-        ("none", vec!["there is none on Windows yet".to_string()])
+        match self.sandbox.get() {
+            Some(report) => (report.state, report.reasons.iter().map(|reason| reason.to_string()).collect()),
+            None => ("unknown", Vec::new()),
+        }
     }
 
     fn change_disc(&self, path: Option<&str>, force: bool) -> Result<(), String> {
