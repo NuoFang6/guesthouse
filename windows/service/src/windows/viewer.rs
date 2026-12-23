@@ -11,16 +11,12 @@
 //! over as it answers, until the viewer closes or [`KEEP_TRYING`] has passed.
 //!
 //! A machine on Guesthouse's own VMM has no such sockets. Its viewer is told the VMM's pipes and opens them.
-//! The VMM shows the picture to the last viewer that came, so nothing takes it from a window that is open.
+//! The VMM shows the picture to the last viewer that came, so nothing takes it from a window that is open or
+//! opening, and a window ends what has it ([`super::shown`]).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-
-use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-use windows_sys::Win32::System::Threading::{
-    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-};
 
 use guesthouse_frames_core::wire::{GUEST_PORT, SESSION_PORT};
 use guesthouse_hcs::hvsock::handoff::{Handoff, OwnVmm};
@@ -29,6 +25,7 @@ use guesthouse_hcs::system::ComputeSystem;
 use guesthouse_host_windows::windows::native_vmm::Reach;
 
 use super::session::{self, Viewer};
+use super::shown::{Begun, By, Shown};
 
 /// The viewer's program, beside the service's.
 const VIEWER: &str = "guesthouse-viewer.exe";
@@ -45,44 +42,9 @@ const BETWEEN_TRIES: Duration = Duration::from_secs(1);
 /// is given them, and a socket handed over closes if every copy has gone before then.
 const KEPT: Duration = Duration::from_secs(30);
 
-static LIVE_VIEWERS: Mutex<Option<HashMap<String, Vec<u32>>>> = Mutex::new(None);
+/// Those started from here. On Hyper-V only a window is among them, as each has the screen for itself there.
+pub(super) static SHOWN: Shown = Shown::new();
 static LAST_SNAPSHOT: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
-
-fn process_alive(pid: u32) -> bool {
-    // SAFETY: queries exit status of a viewer process we previously launched.
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return false;
-        }
-        let mut code = 0u32;
-        let alive = GetExitCodeProcess(handle, &mut code) != 0 && code == STILL_ACTIVE as u32;
-        CloseHandle(handle);
-        alive
-    }
-}
-
-pub(super) fn record_live_viewer(name: &str, pid: u32) {
-    let mut guard = LIVE_VIEWERS.lock().unwrap();
-    let map = guard.get_or_insert_with(HashMap::new);
-    let list = map.entry(name.to_owned()).or_default();
-    list.retain(|&p| process_alive(p));
-    if !list.contains(&pid) {
-        list.push(pid);
-    }
-}
-
-pub(super) fn has_live_viewer(name: &str) -> bool {
-    let mut guard = LIVE_VIEWERS.lock().unwrap();
-    let Some(map) = guard.as_mut() else {
-        return false;
-    };
-    let Some(list) = map.get_mut(name) else {
-        return false;
-    };
-    list.retain(|&p| process_alive(p));
-    !list.is_empty()
-}
 
 /// A running machine, as its viewer needs it.
 #[derive(Clone, Copy)]
@@ -101,17 +63,16 @@ pub struct Machine<'a> {
 pub fn open(machine: Machine, card: Option<&str>) -> Result<(), String> {
     let mut args = Vec::new();
     push_card_arg(&mut args, card);
-    let pid = open_with_args(machine, &args)?;
-    record_live_viewer(machine.name, pid);
-    Ok(())
+    let begun = SHOWN.begin(machine.name, By::Window, machine.own_vmm.is_some());
+    let begun = begun.map_err(|_| format!("{}'s screen is open already.", machine.name))?;
+    open_with_args(machine, &args, Some(&begun))
 }
 
 /// Saves a one-shot preview JPEG of `machine` when no live viewer window is open for it.
 pub fn capture_preview(machine: Machine, card: Option<&str>) -> Result<(), String> {
     let name = machine.name;
-    if has_live_viewer(name) {
-        return Ok(());
-    }
+    let alone = machine.own_vmm.is_some();
+    let Ok(begun) = SHOWN.begin(name, By::Preview, alone) else { return Ok(()) };
     {
         let mut guard = LAST_SNAPSHOT.lock().unwrap();
         let map = guard.get_or_insert_with(HashMap::new);
@@ -122,8 +83,7 @@ pub fn capture_preview(machine: Machine, card: Option<&str>) -> Result<(), Strin
     }
     let mut args = vec!["--snapshot"];
     push_card_arg(&mut args, card);
-    open_with_args(machine, &args)?;
-    Ok(())
+    open_with_args(machine, &args, alone.then_some(&begun))
 }
 
 pub(super) fn push_card_arg<'a>(args: &mut Vec<&'a str>, card: Option<&'a str>) {
@@ -133,7 +93,8 @@ pub(super) fn push_card_arg<'a>(args: &mut Vec<&'a str>, card: Option<&'a str>) 
     }
 }
 
-pub(super) fn open_with_args(machine: Machine, args: &[&str]) -> Result<u32, String> {
+/// Starts the viewer, and tells `begun` of it before it runs.
+pub(super) fn open_with_args(machine: Machine, args: &[&str], begun: Option<&Begun>) -> Result<(), String> {
     let program = std::env::current_exe()
         .ok()
         .and_then(|exe| Some(exe.parent()?.join(VIEWER)))
@@ -143,7 +104,11 @@ pub(super) fn open_with_args(machine: Machine, args: &[&str]) -> Result<u32, Str
     if let Some(reach) = own_vmm {
         // Nothing more will come, so its input closes as this returns.
         let record = own_handoff(name, reach).record();
-        return session::start_viewer(&program, args, move |_| Ok(record)).map(|viewer| viewer.pid);
+        let viewer = session::start_viewer(&program, args, |pid| {
+            begun.map_or(Ok(()), |begun| begun.started(pid))?;
+            Ok(record)
+        });
+        return viewer.map(drop);
     }
     let machine = ComputeSystem::open(id).ok_or_else(|| format!("{name} isn't running."))?;
     let properties =
@@ -154,14 +119,14 @@ pub(super) fn open_with_args(machine: Machine, args: &[&str]) -> Result<u32, Str
     let helper = HvStream::connect(vm, SESSION_PORT, HELPER_PATIENCE).ok();
     let first = (screen.clone(), helper.clone());
     let name_owned = name.to_owned();
-    let viewer = session::start_viewer(&program, args, move |pid| {
+    let viewer = session::start_viewer(&program, args, |pid| {
+        begun.map_or(Ok(()), |begun| begun.started(pid))?;
         Ok(handoff(vm, &name_owned, pid, first.0.as_ref(), first.1.as_ref())?.record())
     })?;
-    let pid = viewer.pid;
     let name = name.to_owned();
     let wants_helper = !linux;
     std::thread::spawn(move || keep_trying(&viewer, vm, &name, screen, helper, wants_helper));
-    Ok(pid)
+    Ok(())
 }
 
 /// The record for the viewer of the machine `name` that Guesthouse's own VMM runs.
