@@ -10,6 +10,8 @@
 pub mod hvf;
 #[cfg(target_os = "linux")]
 pub mod kvm;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod whp;
 
 use std::sync::Mutex;
 
