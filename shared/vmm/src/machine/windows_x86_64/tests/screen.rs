@@ -157,6 +157,13 @@ fn hear(client: &mut Client) -> Value {
     serde_json::from_str(&client.line().expect("an answer")).unwrap()
 }
 
+/// On a connection of its own, as an idle one is ended after a while.
+fn ask(control: &std::ffi::OsStr, op: &str) {
+    let mut control = Client::connect(control);
+    control.say(&format!("{}\n", json!({"op": op})));
+    assert_eq!(hear(&mut control), json!({"ok": true}));
+}
+
 /// A window's keyboard, once it has said what a window says first.
 fn keyboard(name: &std::ffi::OsStr) -> Client {
     let mut keyboard = Client::connect(name);
@@ -226,13 +233,10 @@ fn a_guest_is_seen_and_typed_at_by_other_programs_through_a_pause_and_a_restart(
         viewer.wait_for(&picture_after(b'a'));
 
         // One that comes while the guest is paused sees what it had drawn last.
-        let mut control = Client::connect(&control);
-        control.say("{\"op\": \"stop\"}\n");
-        assert_eq!(hear(&mut control), json!({"ok": true}));
+        ask(&control, "stop");
         let mut viewer = OtherProcess::start(&frames);
         assert_eq!(viewer.ask("show"), picture_after(b'a').text());
-        control.say("{\"op\": \"cont\"}\n");
-        assert_eq!(hear(&mut control), json!({"ok": true}));
+        ask(&control, "cont");
         press(&mut keys, "b");
         viewer.wait_for(&picture_after(b'b'));
 
