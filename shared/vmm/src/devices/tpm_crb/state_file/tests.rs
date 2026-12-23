@@ -128,7 +128,7 @@ fn a_write_cut_short_anywhere_leaves_the_state_before_it() {
 #[test]
 fn two_saves_that_go_wrong_one_after_the_other_never_cost_the_state_before_them() {
     let sectors = (STATE + SIZE).div_ceil(512);
-    let faults = (0..=sectors).map(Fault::Write).chain([Fault::Flush]).map(Some).chain([None]);
+    let faults = (0..=sectors).map(Fault::Write).chain([Fault::Flush, Fault::Forget]).map(Some).chain([None]);
     let mut cuts = 0;
     for fault in faults {
         for (which, killed) in (0..1 << sectors).flat_map(|which| [(which, false), (which, true)]) {
@@ -136,11 +136,19 @@ fn two_saves_that_go_wrong_one_after_the_other_never_cost_the_state_before_them(
             let disk = Disk::new(&state(0));
             let (mut file, _) = over(&disk).unwrap();
             file.save(&state(1)).unwrap();
+            // What gets to the disk by itself does that before the system forgets the rest, or after a save.
+            if fault == Some(Fault::Forget) {
+                disk.fail(Fault::Flush);
+                file.save(&state(2)).unwrap_err();
+                disk.trickle(which);
+            }
             disk.fail(fault);
             let mut last = if file.save(&state(2)).is_ok() { 2 } else { 1 };
             assert_eq!(last == 2, fault.is_none());
             disk.fail(None);
-            disk.trickle(which);
+            if fault != Some(Fault::Forget) {
+                disk.trickle(which);
+            }
             for cut in disk.power_cuts() {
                 let after = found(&cut);
                 assert!(after == state(last) || after == state(2), "{what}");

@@ -4,6 +4,7 @@
 //! What was written can be read at once, by the next process too, but is on the disk only after a flush. Up to
 //! then any of its sectors may be there and the others not.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::sync::{Arc, Mutex};
 
@@ -18,6 +19,8 @@ pub(in crate::devices::tpm_crb) enum Fault {
     Write(usize),
     /// All that was written stays where it is.
     Flush,
+    /// The same, and the system takes it for written, as Linux does. No later flush brings it to the disk.
+    Forget,
     /// This many calls still work, and then none.
     After(usize),
 }
@@ -25,6 +28,8 @@ pub(in crate::devices::tpm_crb) enum Fault {
 struct Inner {
     cache: Vec<u8>,
     disk: Vec<u8>,
+    /// The sectors that the system won't write any more, unless somebody writes to them again.
+    forgotten: BTreeSet<usize>,
     fault: Option<Fault>,
 }
 
@@ -34,7 +39,11 @@ pub(in crate::devices::tpm_crb) struct Disk(Arc<Mutex<Inner>>);
 
 impl Disk {
     pub(in crate::devices::tpm_crb) fn of(bytes: Vec<u8>) -> Self {
-        Self(Arc::new(Mutex::new(Inner { cache: bytes.clone(), disk: bytes, fault: None })))
+        Self::with(bytes.clone(), bytes, BTreeSet::new())
+    }
+
+    fn with(cache: Vec<u8>, disk: Vec<u8>, forgotten: BTreeSet<usize>) -> Self {
+        Self(Arc::new(Mutex::new(Inner { cache, disk, forgotten, fault: None })))
     }
 
     pub(in crate::devices::tpm_crb) fn empty() -> Self {
@@ -57,9 +66,7 @@ impl Disk {
     }
 
     fn not_flushed(&self) -> Vec<usize> {
-        let inner = self.0.lock().unwrap();
-        let differ = |&at: &usize| inner.cache[at..][..SECTOR] != inner.disk[at..][..SECTOR];
-        (0..inner.disk.len()).step_by(SECTOR).filter(differ).collect()
+        self.0.lock().unwrap().not_flushed()
     }
 
     /// Windows writes some sectors of its cache to the disk by itself: those whose bit is set, counted among
@@ -78,10 +85,9 @@ impl Disk {
         let sectors = self.not_flushed();
         assert!(sectors.len() < 16, "{} sectors", sectors.len());
         let inner = self.0.lock().unwrap();
-        let (cache, disk) = (inner.cache.clone(), inner.disk.clone());
+        let (cache, disk, forgotten) = (inner.cache.clone(), inner.disk.clone(), inner.forgotten.clone());
         (0..1u32 << sectors.len()).map(move |which| {
-            let cut =
-                Self(Arc::new(Mutex::new(Inner { cache: cache.clone(), disk: disk.clone(), fault: None })));
+            let cut = Self::with(cache.clone(), disk.clone(), forgotten.clone());
             cut.trickle(which);
             let left = cut.0.lock().unwrap().disk.clone();
             Self::of(left)
@@ -90,6 +96,12 @@ impl Disk {
 }
 
 impl Inner {
+    fn not_flushed(&self) -> Vec<usize> {
+        let differ = |&at: &usize| self.cache[at..][..SECTOR] != self.disk[at..][..SECTOR];
+        let sectors = (0..self.disk.len()).step_by(SECTOR).filter(differ);
+        sectors.filter(|at| !self.forgotten.contains(at)).collect()
+    }
+
     fn call(&mut self) -> io::Result<()> {
         if let Some(Fault::After(left)) = &mut self.fault {
             *left = left.checked_sub(1).ok_or(io::ErrorKind::StorageFull)?;
@@ -111,7 +123,9 @@ impl Storage for Disk {
             Some(Fault::Write(sectors)) => bytes.len().min(sectors * SECTOR),
             _ => bytes.len(),
         };
-        inner.cache[offset as usize..][..far].copy_from_slice(&bytes[..far]);
+        let start = offset as usize;
+        inner.cache[start..][..far].copy_from_slice(&bytes[..far]);
+        inner.forgotten.retain(|&at| at + SECTOR <= start || at >= start + far);
         if matches!(inner.fault, Some(Fault::Write(_))) {
             Err(io::ErrorKind::StorageFull.into())
         } else {
@@ -122,10 +136,17 @@ impl Storage for Disk {
     fn flush(&self) -> io::Result<()> {
         let mut inner = self.0.lock().unwrap();
         inner.call()?;
-        if inner.fault == Some(Fault::Flush) {
+        let sectors = inner.not_flushed();
+        if inner.fault == Some(Fault::Forget) {
+            inner.forgotten.extend(&sectors);
+        }
+        if matches!(inner.fault, Some(Fault::Flush | Fault::Forget)) {
             return Err(io::ErrorKind::StorageFull.into());
         }
-        inner.disk = inner.cache.clone();
+        let Inner { cache, disk, .. } = &mut *inner;
+        for at in sectors {
+            disk[at..][..SECTOR].copy_from_slice(&cache[at..][..SECTOR]);
+        }
         Ok(())
     }
 }

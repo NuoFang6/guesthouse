@@ -219,18 +219,11 @@ impl StateFile {
         let mut head = [0; HEAD];
         storage.read(&mut head, 0)?;
         check_head(&head, kind)?;
-        // A VMM that was killed may have written a state and not flushed it. It would be read from the cache,
-        // and the first save would then go over the only one on the disk.
-        storage.flush().map_err(|error| {
-            let why = format!("what was written to it before can't be brought to the disk: {error}");
-            io::Error::new(error.kind(), why)
-        })?;
-        let mut found = [None, None];
-        for (place, found) in found.iter_mut().enumerate() {
-            let mut bytes = vec![0; PLACE];
-            storage.read(&mut bytes, offset(place))?;
-            *found = read(&head, place, &bytes);
+        let mut places = [vec![0; PLACE], vec![0; PLACE]];
+        for (place, bytes) in places.iter_mut().enumerate() {
+            storage.read(bytes, offset(place))?;
         }
+        let found = [0, 1].map(|place| read(&head, place, &places[place]));
         let is_last = found.iter().all(Option::is_some);
         let whole = found.into_iter().enumerate().filter_map(|(place, found)| Some((place, found?)));
         let Some((last, (number, state))) = whole.max_by_key(|(_, (number, _))| *number) else {
@@ -239,6 +232,13 @@ impl StateFile {
         if number > LAST_NUMBER {
             return Err(refuse("the number of its last state makes no sense"));
         }
+        // The last VMM may have written this and not flushed it, or the flush failed. It was read from the cache
+        // then, and the first save would go over the only state on the disk. A flush alone isn't enough: Linux
+        // takes what it couldn't write for written. So the same bytes are written again, which can't harm them.
+        storage.write(&places[last], offset(last)).and_then(|()| storage.flush()).map_err(|error| {
+            let why = format!("what was written to it before can't be brought to the disk: {error}");
+            io::Error::new(error.kind(), why)
+        })?;
         Ok((Self { storage, head, last, number, pace: Pace::new(Instant::now()) }, Found { state, is_last }))
     }
 
