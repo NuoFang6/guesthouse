@@ -15,6 +15,8 @@ use std::time::Duration;
 
 /// How often a running machine is looked at for an address to forward to, and for having stopped.
 const POLL: Duration = Duration::from_millis(100);
+/// Why a forward from before this was refused isn't made.
+const ON_ITS_SSH_PORT: &str = "its own SSH is on that port. Give the forward another one.";
 
 /// Where a machine's forwards were pointed, and which of them were made.
 struct Made {
@@ -121,6 +123,7 @@ impl<W: Work> Service<W> {
     fn make_forwards(&self, name: &str, wanted: (Ipv4Addr, Vec<Forward>)) -> Made {
         let _one_at_a_time = self.forwarding.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let network = self.work.network();
+        let ssh = self.machines.lock().get(name).and_then(|entry| entry.settings.ssh_port);
         let (address, forwards) = (wanted.0, &wanted.1);
         let mut made = Made { wanted: wanted.clone(), ports: Vec::new() };
         if !network.ip_helper_running() {
@@ -153,6 +156,10 @@ impl<W: Work> Service<W> {
                     Event::Problem(format!("Port {port} of this PC isn't forwarded to the guest: {reason}")),
                 );
             };
+            if ssh == Some(port) {
+                why_not(ON_ITS_SSH_PORT.into());
+                continue;
+            }
             if present.iter().any(|proxy| proxy.listen_port == port) {
                 // An entry of Guesthouse's own that an earlier run couldn't take away is cleared. One
                 // that no rule of Guesthouse's marks is someone else's.

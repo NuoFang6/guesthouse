@@ -86,7 +86,17 @@ impl<W: Work> Service<W> {
         }
         let saved = {
             let mut entries = self.machines.lock();
-            // This PC's ports are the machines' together: one is one machine's forward only.
+            // This PC's ports are the machines' together: one is one machine's forward or SSH port only.
+            // A forward from before that was so may stay, and its machine's next start says that it isn't made.
+            let kept = &entries[&name].settings.forwards;
+            let new = |port: u16| {
+                wanted.forwards.iter().any(|forward| forward.host_port == port && !kept.contains(forward))
+            };
+            if let Some(port) = entries[&name].settings.ssh_port.filter(|port| new(*port)) {
+                return Answer::Refused {
+                    reason: format!("This PC's port {port} is {name}'s own SSH port. Forward another one."),
+                };
+            }
             let asker = connection.asker();
             for (other, entry) in entries.iter().filter(|(other, _)| **other != name) {
                 let other = if asker.may_use(entry) { other.as_str() } else { "another machine" };
@@ -98,6 +108,11 @@ impl<W: Work> Service<W> {
                             "This PC's port {} is forwarded to {other} already.",
                             taken.host_port
                         ),
+                    };
+                }
+                if let Some(port) = entry.settings.ssh_port.filter(|port| new(*port)) {
+                    return Answer::Refused {
+                        reason: format!("This PC's port {port} is {other}'s SSH port. Forward another one."),
                     };
                 }
             }

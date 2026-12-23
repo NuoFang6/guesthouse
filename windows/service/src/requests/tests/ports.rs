@@ -1,7 +1,10 @@
 //! Each Linux guest's SSH port on this PC's loopback: its own, kept between starts, and chosen again
 //! when it's found busy.
 
+use super::network::{net, problems, start_and_run, stop};
 use super::*;
+use guesthouse_control::Forward;
+use std::time::Instant;
 
 /// A setup whose machines are all Ubuntu guests, with ports in `busy` taken by other programs.
 pub(super) fn linux_setup(test: &str, busy: &[u16]) -> Setup {
@@ -104,4 +107,62 @@ fn an_ubuntu_guest_from_before_the_port_is_given_one_when_the_service_starts() {
     store.save("old", &settings).unwrap();
     let again = Service::new(store, Pretend::default());
     assert_eq!(ports(&again), [("old".to_owned(), Some(2201))]);
+}
+
+fn forwards_to_22(ports: &[u16]) -> MachineSettings {
+    let forwards = ports.iter().map(|&host_port| Forward { host_port, guest_port: 22 }).collect();
+    MachineSettings { forwards, ..hardware(8192, Card::Default) }
+}
+
+/// Both would listen on the port, and whichever came second couldn't.
+#[test]
+fn a_port_is_either_forwarded_or_a_machines_ssh_port() {
+    let linux = linux_setup("ports-forwards", &[]);
+    let service = &linux.service;
+    ask(service, Request::Create { machine: new_machine(&linux, "win") });
+    ask(service, Request::Create { machine: new_machine(&linux, "other") });
+    for (port, whose) in [(2201, "win's own SSH"), (2202, "other's SSH")] {
+        match &change(service, forwards_to_22(&[port]))[..] {
+            [Answer::Refused { reason }] => {
+                assert!(reason.contains(&format!("port {port} ")) && reason.contains(whose), "{reason}");
+            }
+            changed => panic!("{changed:?}"),
+        }
+    }
+    // A port that is forwarded isn't given to a machine for its SSH either.
+    assert_eq!(change(service, forwards_to_22(&[2203])), [Answer::Ok]);
+    ask(service, Request::Create { machine: new_machine(&linux, "third") });
+    service.work.busy_ports.lock().unwrap().push(2201);
+    start_and_run(service, "win");
+    stop(service, "win");
+    let expected = [("other", 2202), ("third", 2204), ("win", 2205)];
+    assert_eq!(ports(service), expected.map(|(name, port)| (name.to_owned(), Some(port))));
+}
+
+/// From before that was refused. The machine starts and keeps its SSH port, and is told which forward isn't
+/// made and why.
+#[test]
+fn a_machine_whose_forward_is_on_its_ssh_port_is_told_so() {
+    let linux = linux_setup("ports-both", &[]);
+    let service = &linux.service;
+    ask(service, Request::Create { machine: new_machine(&linux, "win") });
+    let both = forwards_to_22(&[2201]);
+    service.machines().lock().get_mut("win").unwrap().settings.forwards = both.forwards.clone();
+    // It takes other changes.
+    assert_eq!(change(service, MachineSettings { memory_mb: 4096, ..both }), [Answer::Ok]);
+    start_and_run(service, "win");
+    wait_for_problem(service, "win");
+    let [problem] = &problems(service, "win")[..] else { panic!("{:?}", problems(service, "win")) };
+    assert!(problem.contains("Port 2201 ") && problem.contains("its own SSH"), "{problem}");
+    assert_eq!(net(service).calls, [""; 0], "nothing is made for it");
+    stop(service, "win");
+    assert_eq!(ports(service), [("win".to_owned(), Some(2201))]);
+}
+
+fn wait_for_problem(service: &Arc<Service<Pretend>>, name: &str) {
+    let started = Instant::now();
+    while problems(service, name).is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(20), "no problem was told");
+        thread::sleep(Duration::from_millis(5));
+    }
 }
