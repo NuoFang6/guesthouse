@@ -1,7 +1,25 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Reading, writing and clearing guest memory.
 
+use std::ops::Deref;
+use std::sync::atomic::AtomicU16;
+
 use super::*;
+
+/// Two bytes of guest RAM that the guest writes in one piece, for as long as somebody reads them.
+pub(crate) struct GuestU16<'a> {
+    word: &'a AtomicU16,
+    _dma: DmaGuard<'a>,
+}
+
+impl Deref for GuestU16<'_> {
+    type Target = AtomicU16;
+
+    #[inline]
+    fn deref(&self) -> &AtomicU16 {
+        self.word
+    }
+}
 
 /// Copy from concurrently guest-accessible RAM with relaxed atomic loads.
 /// Use the same aligned word width as VMBus and SynIC. Protocol-specific
@@ -187,6 +205,24 @@ impl GuestMemory {
             volatile_copy_to_guest(src, dst);
         }
         Some(())
+    }
+
+    /// A place that is written while the other side reads it, as a ring's index is. Copied by bytes, the step from
+    /// 255 to 256 can be read as 0 or 511. `None` for one that isn't aligned, and one outside memory.
+    ///
+    /// Who reads it again and again keeps it, as each new transfer writes to a count that all devices share. But
+    /// not for long: closing SMRAM and clearing the memory wait for it.
+    #[inline]
+    pub(crate) fn u16_at(&self, gpa: u64) -> Option<GuestU16<'_>> {
+        let dma = self.begin_dma();
+        let (at, _) = self.resolve_slices(gpa, size_of::<u16>())?;
+        let word = at.cast::<u16>();
+        if !word.is_aligned() {
+            return None;
+        }
+        // SAFETY: `word` is aligned and its two bytes are guest RAM, mapped for as long as `self` is borrowed,
+        // which every side of the VMM accesses by atomics or through raw copies.
+        Some(GuestU16 { word: unsafe { AtomicU16::from_ptr(word) }, _dma: dma })
     }
 
     /// Read a little-endian `u32` at `gpa`.
