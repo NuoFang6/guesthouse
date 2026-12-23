@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::regs::*;
-use super::tests::{IDENT_BUF_GPA, IO_CQ1_GPA, IO_SQ1_GPA, NvmeTestHarness, WR_DATA_BASE};
+use super::tests::{ACQ_GPA, ASQ_GPA, IDENT_BUF_GPA, IO_CQ1_GPA, IO_SQ1_GPA, NvmeTestHarness, WR_DATA_BASE};
 use super::tests_perf::create_io_q1;
 use crate::gic::IrqEvent;
 use crate::layout::{MSI_INTID_BASE, RAM_BASE};
@@ -180,6 +180,45 @@ fn the_driver_can_turn_them_on_once_until_a_reset() {
     let (mut head, mut phase) = (0, 1);
     assert_eq!(h.reap_cqe(IO_CQ1_GPA, 1, &mut head, &mut phase, QUEUE), (9, 0, NVME_SUCCESS));
     assert_eq!(configure(&mut h, EVENTS, DOORBELLS), NVME_SUCCESS);
+}
+
+/// The specification leaves it to the driver whether it does so for the admin queue as well.
+#[test]
+fn a_driver_can_go_by_the_events_for_the_admin_queue_too() {
+    const SQ: u16 = 5;
+    const CQ: u16 = 4;
+    let mut h = NvmeTestHarness::new(4);
+    (h.asq_size, h.acq_size) = (SQ, CQ);
+    h.enable_controller(0);
+    // What is there before counts for nothing.
+    for place in [DOORBELLS, DOORBELLS + 4, EVENTS, EVENTS + 4] {
+        h.mem.write_u32_le(place, 3).unwrap();
+    }
+    h.write_sqe(ASQ_GPA, 0, ADM_DOORBELL_BUFFER_CONFIG, 9, 0, DOORBELLS, EVENTS, 0, 0, 0, 0);
+    h.reg_write(REG_DOORBELL_BASE, 4, 1);
+    let (mut tail, mut head, mut phase) = (1, 0, 1);
+    assert_eq!(h.reap_cqe(ACQ_GPA, 0, &mut head, &mut phase, CQ), (9, 0, NVME_SUCCESS));
+    assert_eq!([0, 4].map(|at| h.mem.read_u32_le(DOORBELLS + at)), [Some(1), Some(0)]);
+    assert!(put(&h.mem, 4, 0, head), "nobody hears that the command was taken");
+    h.reg_write(REG_DOORBELL_BASE + 4, 4, head.into());
+    let mut give = |h: &NvmeTestHarness, cid: u16| {
+        let old = tail;
+        tail = (tail + 1) % SQ;
+        h.write_sqe(ASQ_GPA, old, ADM_IDENTIFY, cid, 0, IDENT_BUF_GPA, 0, 1, 0, 0, 0);
+        assert!(put(&h.mem, 0, old, tail), "command {cid} goes unheard");
+        h.reg_write(REG_DOORBELL_BASE, 4, tail.into());
+    };
+    // One more each time than there is room for completions, until all of them had to wait once.
+    for round in 0..40 {
+        let cids = round * CQ..(round + 1) * CQ;
+        cids.clone().for_each(|cid| give(&h, cid));
+        for cid in cids {
+            let old = head;
+            assert_eq!(h.reap_cqe(ACQ_GPA, 0, &mut head, &mut phase, CQ), (cid, 0, NVME_SUCCESS));
+            assert!(put(&h.mem, 4, old, head), "nobody hears that {cid} was taken");
+            h.reg_write(REG_DOORBELL_BASE + 4, 4, head.into());
+        }
+    }
 }
 
 #[test]

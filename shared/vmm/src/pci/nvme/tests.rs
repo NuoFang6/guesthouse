@@ -48,8 +48,8 @@ pub(super) struct NvmeTestHarness {
     asq_tail: u16,
     acq_head: u16,
     acq_phase: u16,
-    asq_size: u16,
-    acq_size: u16,
+    pub(super) asq_size: u16,
+    pub(super) acq_size: u16,
     next_cid: u16,
 }
 

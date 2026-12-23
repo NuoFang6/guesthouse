@@ -373,7 +373,7 @@ impl CompletionQueue {
 
     /// Up to where the guest has taken completions.
     #[inline]
-    fn head(&self) -> u16 {
+    pub(super) fn head(&self) -> u16 {
         if let Some(head) = self.shadow.get().and_then(|shadow| shadow.read()) {
             self.head.store(head, Ordering::SeqCst);
         }

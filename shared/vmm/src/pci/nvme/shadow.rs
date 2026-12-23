@@ -3,8 +3,8 @@
 //! Buffer Config turns on.
 //!
 //! The driver writes how far it is to a page of its memory, and to the register only to wake the controller. Up to
-//! where it needn't do even that, the controller tells it in a second page. Linux uses them for its I/O queues, and a
-//! driver that doesn't goes on with the registers. Offered only where a queue's thread looks for new commands
+//! where it needn't do even that, the controller tells it in a second page. A driver that doesn't use them goes on with
+//! the registers, as Linux does for the admin queue. Offered only where a queue's thread looks for new commands
 //! before it sleeps, see [`crate::storage::look`].
 
 use std::sync::atomic::{Ordering, fence};
@@ -92,7 +92,17 @@ impl NvmeCore {
             return NVME_CMD_SEQ_ERROR | NVME_DNR;
         }
         *self.shadow_pages() = Some(pages);
+        let tail = {
+            let st = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
+            st.admin_sq.as_ref().map_or(0, |sq| sq.tail)
+        };
+        let _ = self.mem.write_u32_le(pages.doorbells, tail.into());
+        self.wake_past_admin_tail(tail);
         let db = self.doorbells.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref cq) = db.cqs[0] {
+            let _ = self.mem.write_u32_le(pages.doorbells + 4, cq.head().into());
+            self.wake_past_admin_head(cq);
+        }
         for (qid, cq) in db.cqs.iter().enumerate().skip(1) {
             cq.iter().for_each(|cq| self.shadow_cq(qid, cq));
         }
@@ -100,6 +110,24 @@ impl NvmeCore {
             sq.iter().for_each(|sq| self.shadow_sq(qid, sq.size, &sq.wake));
         }
         NVME_SUCCESS
+    }
+
+    /// What counts for the admin queue is the register, as nobody looks at it in memory. So the driver has to be told
+    /// to write there each time it goes on from where the register is. For the submission queue's tail with the admin
+    /// lock held, and before the commands up to there run: once one is done, the driver may give the next.
+    pub(super) fn wake_past_admin_tail(&self, tail: u16) {
+        if let Some(pages) = *self.shadow_pages() {
+            let _ = self.mem.write_u32_le(pages.events, tail.into());
+        }
+    }
+
+    /// The same for the completion queue. Its head may move at any time, so it is read with the pages held, and the
+    /// last one to write the event has seen the last head.
+    pub(super) fn wake_past_admin_head(&self, cq: &CompletionQueue) {
+        let pages = self.shadow_pages();
+        if let Some(pages) = *pages {
+            let _ = self.mem.write_u32_le(pages.events + 4, cq.head().into());
+        }
     }
 
     /// For a completion queue that the driver doesn't use yet, or not while it turns shadow doorbells on.

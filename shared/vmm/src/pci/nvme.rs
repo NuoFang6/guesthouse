@@ -545,7 +545,9 @@ impl NvmePci {
             let Some(ref admin_cq) = db.cqs[0] else {
                 return;
             };
-            admin_cq.update_head(new_head, &self.core.irq)
+            let advanced = admin_cq.update_head(new_head, &self.core.irq);
+            self.core.wake_past_admin_head(admin_cq);
+            advanced
         };
         if advanced && self.core.admin_sq_pending.load(Ordering::Acquire) {
             let _admin = self.core.admin_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -568,6 +570,7 @@ impl NvmePci {
             }
             sq.tail = new_tail;
         }
+        self.core.wake_past_admin_tail(new_tail);
         let _ = self.core.drain_admin_sq_locked(ADMIN_SYNC_BUDGET, true);
     }
 }
