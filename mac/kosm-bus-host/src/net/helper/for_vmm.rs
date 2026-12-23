@@ -4,9 +4,9 @@
 use super::*;
 use crate::net::dhcp_dns::GW_MAC;
 use crate::net::{NetHelperHandles, StartedNetHelper, start_net_helper};
-use guesthouse_jail::windows::Jailed;
+use guesthouse_jail::windows::{Handles, Jail, Jailed};
+use std::ffi::{OsStr, OsString};
 use std::os::windows::io::IntoRawHandle;
-use std::process::{Command, Stdio};
 
 const MACHINE: u128 = u128::from_be_bytes(*b"gh_net_test_helm");
 /// Where the VMM's side finds its option.
@@ -109,23 +109,26 @@ fn a_guest_that_may_reach_this_pc_does_so_with_a_jailed_helper_too() {
     assert_eq!(next_frame(&bridge, |frame| to_port(frame, 17, 4000))[42..], *b"answer");
 }
 
+/// As the service does it: neither of the two processes could have started the other.
 #[test]
-fn a_process_takes_a_helper_over_by_the_numbers_of_handles_it_inherits() {
+fn a_vmm_in_its_container_takes_a_helper_over_by_the_numbers_of_its_handles() {
     let started = start_net_helper(&program("helper"), &setup(), MACHINE + 2).unwrap();
     let (handles, option) = started.for_vmm.into_parts();
-    for handle in &handles {
-        let raw = handle.as_raw_handle().cast();
-        // SAFETY: no memory is passed, and the handle is open.
-        assert_ne!(unsafe { SetHandleInformation(raw, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) }, 0);
-    }
     let vmm = program("vmm");
-    let mut command = Command::new(vmm.path);
-    let vmm = command.args(vmm.arguments).env(OPTION, option).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let vmm = vmm.spawn().unwrap();
-    // The VMM's are the only ones left.
-    drop(handles);
-    let output = vmm.wait_with_output().unwrap();
-    assert_eq!(output.status.code(), Some(7), "{}", String::from_utf8_lossy(&output.stderr));
+    let arguments: Vec<&OsStr> = vmm.arguments.iter().map(OsString::as_os_str).collect();
+    let (mut said, output) = io::pipe().unwrap();
+    let standard = Handles {
+        stdin: None,
+        stdout: Some(output.try_clone().unwrap().into()),
+        stderr: Some(output.into()),
+    };
+    let vmm = Jail::for_machine(MACHINE + 2, 1 << 30)
+        .variable(OPTION, option)
+        .spawn_with(&vmm.path, &arguments, standard, handles)
+        .unwrap();
+    let mut heard = String::new();
+    said.read_to_string(&mut heard).unwrap();
+    assert_eq!(vmm.wait().unwrap(), 7, "{heard}");
     assert!(ends_by_itself(&started.helper), "the helper stays without its VMM");
 }
 
