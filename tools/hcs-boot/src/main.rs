@@ -158,8 +158,9 @@ impl Options {
             memory_mb: self.memory_mb,
             processors: self.processors,
             tpm: self.tpm,
-            // Nesting is a setting of the app's, through the service.
+            // Nesting and Guesthouse's own VMM are settings of the app's, through the service.
             nested_virtualization: false,
+            vmm_backend: Default::default(),
             network: self.network,
             jail: self.jail,
             gpu: self.gpu_choice(),
@@ -169,8 +170,10 @@ impl Options {
             // port and the report.
             console_access: Vec::new(),
             nvapi_wrapper: self.nvapi_wrapper,
-            // Sharing a folder, and bridging, are the app's, through the service.
+            // Sharing a folder or the screen, forwarding a port, and bridging are the app's, through the service.
             shares: Vec::new(),
+            forwards: Vec::new(),
+            remote_view: false,
             bridge: None,
             // The loopback's port for SSH is the service's, as it keeps each machine's.
             ssh_port: self.ssh_port,

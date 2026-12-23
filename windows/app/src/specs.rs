@@ -80,7 +80,7 @@ fn network(machine: &Machine) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use guesthouse_control::{DriveSource, State, System};
+    use guesthouse_control::{DriveSource, State, System, VmmBackend};
     use std::path::PathBuf;
 
     fn machine() -> Machine {
@@ -101,6 +101,7 @@ mod tests {
             network_mode: NetworkMode::Shared,
             forwards: Vec::new(),
             nested_virtualization: false,
+            vmm_backend: VmmBackend::HyperV,
             ssh_port: None,
             size_gb: Some(128),
             folder: PathBuf::new(),

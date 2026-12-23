@@ -315,6 +315,10 @@ pub fn run(
                         pictures =
                             handles.iter().map(|handle| open(&draw, &device, *handle, report)).collect();
                     }
+                    if let Some(link) = &link {
+                        let opened = handles.iter().zip(&pictures).filter(|(_, picture)| picture.is_some());
+                        link.close_opened(opened.map(|(&handle, _)| handle));
+                    }
                     let opened = pictures.iter().flatten().count();
                     report(&format!("ring {generation}: {} buffers, {opened} opened", handles.len()));
                     retiring.extend(current.take().map(|frame| (draw.last_value(), frame)));

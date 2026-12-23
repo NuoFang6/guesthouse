@@ -18,14 +18,14 @@ use windows_sys::Win32::System::Pipes::{
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 /// A pipe name no other test, or run, has.
-fn pipe_name() -> String {
+pub(crate) fn pipe_name() -> String {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     format!(r"\\.\pipe\guesthouse-serial-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst))
 }
 
 /// One instance of pipe `name`, served by this process, waiting for its client on a thread of its
 /// own; `then` runs on that thread once the client has connected.
-fn serve<T: Send + 'static>(
+pub(crate) fn serve<T: Send + 'static>(
     name: &str,
     then: impl FnOnce(&OwnedHandle) -> T + Send + 'static,
 ) -> thread::JoinHandle<T> {
@@ -213,6 +213,38 @@ fn whoever_serves_the_port_may_only_identify_who_opened_it() {
 }
 
 #[test]
+fn a_read_or_write_gives_up_at_its_end_and_the_port_goes_on() {
+    let name = pipe_name();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let server = serve(&name, move |pipe| {
+        let _ = wait.recv();
+        let (mut got, mut moved) = ([0u8; 1], 0);
+        // SAFETY: the instance is ours, connected, and the buffers outlive the calls.
+        unsafe {
+            WriteFile(pipe.as_raw_handle(), b"late".as_ptr(), 4, &mut moved, null_mut());
+            // Until the port is let go, as what is written goes with the pipe.
+            while ReadFile(pipe.as_raw_handle(), got.as_mut_ptr(), 1, &mut moved, null_mut()) != 0 {}
+        }
+    });
+    let port = SerialPort::open(&name, &[Server::Process(std::process::id())]).unwrap();
+    let started = Instant::now();
+    let patience = Duration::from_millis(150);
+    let mut buffer = [0u8; 16];
+    let error = port.read_until(&mut buffer, started + patience).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    // Not before. How much later is up to how busy this PC is.
+    assert!((patience..Duration::from_secs(20)).contains(&started.elapsed()), "{:?}", started.elapsed());
+    // More than the pipe holds, with nobody reading it.
+    let error = port.write_all_until(&vec![0; 1 << 20], Instant::now() + patience).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    go.send(()).unwrap();
+    let read = port.read_until(&mut buffer, Instant::now() + Duration::from_secs(10)).unwrap();
+    assert_eq!(&buffer[..read], b"late");
+    drop(port);
+    server.join().unwrap();
+}
+
+#[test]
 fn each_boot_has_pipe_names_of_its_own() {
     let (one, two) = (pipe_tag().unwrap(), pipe_tag().unwrap());
     assert_eq!(one.len(), 2 * TAG_BYTES);
@@ -253,4 +285,27 @@ fn an_account_this_process_may_not_read_is_read_as_the_system() {
             assert!(error.to_string().contains("the system's identity couldn't be taken on"), "{error}")
         }
     }
+}
+
+#[test]
+fn another_thread_can_end_a_read_that_waits_and_the_port_goes_on() {
+    let name = pipe_name();
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    let server = serve(&name, move |_| wait.recv());
+    let port = SerialPort::open(&name, &[Server::Process(std::process::id())]).unwrap();
+    let (read, wrote) = thread::scope(|scope| {
+        let reader = scope.spawn(|| port.read(&mut [0; 16]));
+        let started = Instant::now();
+        while !reader.is_finished() && started.elapsed() < Duration::from_secs(10) {
+            port.cancel();
+            thread::sleep(Duration::from_millis(1));
+        }
+        let wrote = port.write_all(b"still there");
+        // The other end goes, which ends a read that still waits too, as something else.
+        drop(done);
+        (reader.join().unwrap(), wrote)
+    });
+    assert_eq!(read.unwrap_err().raw_os_error(), Some(ERROR_OPERATION_ABORTED as i32));
+    assert!(wrote.is_ok());
+    let _ = server.join().unwrap();
 }

@@ -231,7 +231,7 @@ pub fn ended_words(reason: Option<&str>) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use guesthouse_control::{Card, NetworkMode};
+    use guesthouse_control::{Card, NetworkMode, VmmBackend};
     use std::path::PathBuf;
 
     fn machine(name: &str, state: State, working: Option<&str>) -> Machine {
@@ -252,6 +252,7 @@ mod tests {
             network_mode: NetworkMode::Shared,
             forwards: Vec::new(),
             nested_virtualization: false,
+            vmm_backend: VmmBackend::HyperV,
             ssh_port: None,
             size_gb: None,
             folder: PathBuf::new(),

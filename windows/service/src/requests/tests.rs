@@ -36,7 +36,14 @@ struct Pretend {
     profiles: Vec<String>,
     /// Each drive machine readied to be set up (or have the setup taken out).
     drive_setups: Mutex<Vec<(guesthouse_control::DriveSource, bool)>>,
+    /// Whether this PC has Guesthouse's own VMM. It hasn't, unless a test says.
+    native_vmm: NativeVmm,
+    /// Runs its machines for real, where a test says how.
+    boots: Option<Box<Boots>>,
 }
+
+type Boots =
+    dyn Fn(&BootSettings, Arc<dyn Sink>, Arc<AtomicBool>, GuestCtl) -> Result<(), String> + Send + Sync;
 
 /// The user who asks, in these tests, but where one says otherwise.
 const USER: &str = "S-1-5-21-1-2-3-1001";
@@ -145,6 +152,10 @@ impl LineWriter for Port {
 }
 
 impl Work for Pretend {
+    fn native_vmm(&self) -> NativeVmm {
+        self.native_vmm.clone()
+    }
+
     /// One drive like the owner's: an EFI and a Linux partition, and Windows' own mounted at X:.
     fn drives(&self) -> Vec<guesthouse_control::HostDrive> {
         let partition = |number: u32, kind: &str, mounted: &[&str]| guesthouse_control::HostPartition {
@@ -221,6 +232,9 @@ impl Work for Pretend {
         ctl: GuestCtl,
     ) -> Result<(), String> {
         self.booted.lock().unwrap().push(settings.clone());
+        if let Some(boots) = &self.boots {
+            return boots(settings, sink, stop, ctl);
+        }
         sink.console(&format!(r"\\.\pipe\{}-{}-console", settings.name, self.booted.lock().unwrap().len()));
         sink.state(State::Running);
         ctl.attach(Arc::new(Port { remoteman: Arc::clone(&self.remoteman), ctl: ctl.clone() }), true);
@@ -477,7 +491,9 @@ fn status(service: &Arc<Service<Pretend>>) -> Vec<Machine> {
 }
 
 fn wait_for(service: &Arc<Service<Pretend>>, name: &str, state: State) {
-    for _ in 0..400 {
+    let started = std::time::Instant::now();
+    // Far more than it takes even on a busy PC.
+    while started.elapsed() < Duration::from_secs(120) {
         if service
             .machines()
             .lock()
@@ -488,7 +504,7 @@ fn wait_for(service: &Arc<Service<Pretend>>, name: &str, state: State) {
         }
         thread::sleep(Duration::from_millis(5));
     }
-    panic!("{name} never became {state:?}");
+    panic!("{name} never became {state:?}: {:?}", network::log(service, name));
 }
 
 #[test]
@@ -652,6 +668,7 @@ fn settings_change_while_off_are_kept_and_reach_the_next_boot() {
         network_mode: NetworkMode::Shared,
         forwards: Vec::new(),
         nested_virtualization: false,
+        vmm_backend: VmmBackend::HyperV,
     };
     assert_eq!(change(service, wanted.clone()), [Answer::Ok]);
     let machine = &status(service)[0];
@@ -683,6 +700,7 @@ fn hardware(memory_mb: u64, card: Card) -> MachineSettings {
         network_mode: NetworkMode::Shared,
         forwards: Vec::new(),
         nested_virtualization: false,
+        vmm_backend: VmmBackend::HyperV,
     }
 }
 
@@ -898,6 +916,9 @@ mod fetch;
 mod hyper_v;
 mod image;
 mod mcp;
+mod native_vmm;
+#[cfg(windows)]
+mod native_vmm_live;
 mod nested;
 mod network;
 mod owners;

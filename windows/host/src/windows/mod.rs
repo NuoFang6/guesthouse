@@ -7,6 +7,7 @@ pub mod drive_setup;
 pub mod hyper_v;
 pub mod linux;
 mod linux_boot;
+pub mod native_vmm;
 pub mod network;
 pub mod partition_disk;
 pub mod prepare;

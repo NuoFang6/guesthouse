@@ -87,6 +87,20 @@ fn processor(hw: &HardwareDraftVm, locked: &str, cx: &PageCx) -> Section {
             hw,
             cx,
         ))
+        .children(hw.show_native.then(|| {
+            switch(
+                "hw-native",
+                (
+                    "Native Backend (Experimental)",
+                    "Guesthouse's own VMM runs the machine in place of Hyper-V. It's new, and can't run \
+                     the machines made here yet. Starting one says what it lacks.",
+                ),
+                hw.native,
+                UiAction::HardwareToggleNative,
+                hw,
+                cx,
+            )
+        }))
 }
 
 fn graphics(hw: &HardwareDraftVm, cx: &PageCx) -> Section {

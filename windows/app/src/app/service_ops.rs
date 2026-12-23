@@ -190,6 +190,7 @@ impl Main {
                 machine.network_mode = settings.network_mode;
                 machine.forwards = settings.forwards;
                 machine.nested_virtualization = settings.nested_virtualization;
+                machine.vmm_backend = settings.vmm_backend;
             }
             self.follow_draft();
             return;

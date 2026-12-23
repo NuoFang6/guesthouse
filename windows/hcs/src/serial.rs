@@ -15,10 +15,12 @@ use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_MORE_DATA,
-    ERROR_PIPE_NOT_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LUID, LocalFree,
+    ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE, LUID, LocalFree, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
@@ -34,13 +36,15 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
-use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentThread, OpenProcess, OpenProcessToken, OpenThreadToken,
-    PROCESS_QUERY_LIMITED_INFORMATION, SetThreadToken,
+    PROCESS_QUERY_LIMITED_INFORMATION, SetThreadToken, WaitForSingleObject,
 };
 
+/// How often a pipe with every place taken is tried again.
+const TAKEN_POLL: Duration = Duration::from_millis(20);
 /// How many random bytes name each boot's pipes.
 const TAG_BYTES: usize = 16;
 /// The system's own account.
@@ -172,15 +176,50 @@ impl SerialPort {
         }
     }
 
+    /// The same, for a pipe that others open too: it's tried again until `end` while every place is taken.
+    pub fn open_by(pipe: &str, servers: &[Server], end: Instant) -> Result<SerialPort, OpenError> {
+        loop {
+            match Self::open(pipe, servers) {
+                Err(OpenError::Io(error))
+                    if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) && Instant::now() < end =>
+                {
+                    std::thread::sleep(TAKEN_POLL);
+                }
+                opened => return opened,
+            }
+        }
+    }
+
+    /// Ends each read and write that waits now on another thread, as an error there. One that starts right
+    /// after isn't, so whoever wants a thread to stop calls this until it has.
+    pub fn cancel(&self) {
+        // SAFETY: the pipe is open, and Windows takes back what it has of ours before each of them ends.
+        unsafe { CancelIoEx(self.pipe.as_raw_handle(), null()) };
+    }
+
     /// Reads what the guest has written, waiting for it: 0 once the guest has closed the port.
     pub fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.operation(buffer.as_mut_ptr(), buffer.len(), true)
+        self.operation(buffer.as_mut_ptr(), buffer.len(), true, None)
+    }
+
+    /// The same, but gives up with `TimedOut` at `end`.
+    pub fn read_until(&self, buffer: &mut [u8], end: Instant) -> io::Result<usize> {
+        self.operation(buffer.as_mut_ptr(), buffer.len(), true, Some(end))
     }
 
     /// Writes all of `bytes` to the guest, while a read may be waiting.
-    pub fn write_all(&self, mut bytes: &[u8]) -> io::Result<()> {
+    pub fn write_all(&self, bytes: &[u8]) -> io::Result<()> {
+        self.write(bytes, None)
+    }
+
+    /// The same, but gives up with `TimedOut` at `end`, when some of it may have gone.
+    pub fn write_all_until(&self, bytes: &[u8], end: Instant) -> io::Result<()> {
+        self.write(bytes, Some(end))
+    }
+
+    fn write(&self, mut bytes: &[u8], end: Option<Instant>) -> io::Result<()> {
         while !bytes.is_empty() {
-            let written = self.operation(bytes.as_ptr().cast_mut(), bytes.len(), false)?;
+            let written = self.operation(bytes.as_ptr().cast_mut(), bytes.len(), false, end)?;
             if written == 0 {
                 return Err(io::ErrorKind::WriteZero.into());
             }
@@ -189,9 +228,15 @@ impl SerialPort {
         Ok(())
     }
 
-    /// One overlapped read or write, waited for: how many bytes went. A pipe whose other end has
-    /// gone reads as 0, the end.
-    fn operation(&self, buffer: *mut u8, length: usize, read: bool) -> io::Result<usize> {
+    /// One overlapped read or write, waited for until `end` if there is one: how many bytes went. A
+    /// pipe whose other end has gone reads as 0, the end.
+    fn operation(
+        &self,
+        buffer: *mut u8,
+        length: usize,
+        read: bool,
+        end: Option<Instant>,
+    ) -> io::Result<usize> {
         let length = u32::try_from(length).unwrap_or(u32::MAX);
         // SAFETY: a new manual-reset event of ours, closed below.
         let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
@@ -212,6 +257,13 @@ impl SerialPort {
                 WriteFile(handle, buffer, length, std::ptr::null_mut(), &mut operation)
             };
             let error = if started == 0 { GetLastError() } else { 0 };
+            // Windows has the buffer until the operation is over, a cancelled one too.
+            if error == ERROR_IO_PENDING
+                && let Some(end) = end
+                && WaitForSingleObject(event, milliseconds_to(end)) != WAIT_OBJECT_0
+            {
+                CancelIoEx(handle, &operation);
+            }
             if started == 0 && error != ERROR_IO_PENDING && error != ERROR_MORE_DATA {
                 Err(error)
             } else if GetOverlappedResult(handle, &operation, &mut moved, 1) == 0 {
@@ -228,9 +280,16 @@ impl SerialPort {
         match result {
             Ok(()) => Ok(moved as usize),
             Err(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED) if read => Ok(0),
+            Err(ERROR_OPERATION_ABORTED) if end.is_some() => Err(io::ErrorKind::TimedOut.into()),
             Err(error) => Err(io::Error::from_raw_os_error(error as i32)),
         }
     }
+}
+
+/// The time left until `end`, rounded up so that a wait for it isn't over before.
+fn milliseconds_to(end: Instant) -> u32 {
+    let left = end.saturating_duration_since(Instant::now()) + Duration::from_micros(999);
+    u32::try_from(left.as_millis()).unwrap_or(u32::MAX - 1)
 }
 
 /// The ID of the process serving the pipe `pipe` is open on.
@@ -428,4 +487,4 @@ fn token_user(token: HANDLE) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

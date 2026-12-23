@@ -5,8 +5,10 @@
 //! double.
 
 use super::{Service, Work};
-use guesthouse_control::{Event, Forward, NetworkMode};
+use crate::store::Settings;
+use guesthouse_control::{Event, Forward, NetworkMode, VmmBackend};
 use guesthouse_host_windows::network::{Protocol, parse_rule_name, rule_name, usable_guest_address};
+use guesthouse_host_windows::ssh::HAS_THE_PORT;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -21,6 +23,15 @@ struct Made {
     wanted: (Ipv4Addr, Vec<Forward>),
     /// The ports of this PC with a rule and an entry now.
     ports: Vec<u16>,
+}
+
+/// The forwards that Guesthouse's own VMM is to make itself for a machine with these `settings`. Its start
+/// says which of them it makes.
+pub(super) fn forwards_of_its_vmm(settings: &Settings) -> Vec<Forward> {
+    let makes_them = settings.vmm_backend == VmmBackend::Native
+        && settings.network
+        && settings.network_mode == NetworkMode::Shared;
+    if makes_them { settings.forwards.clone() } else { Vec::new() }
 }
 
 impl<W: Work> Service<W> {
@@ -64,6 +75,7 @@ impl<W: Work> Service<W> {
             let entry = entries.get(name)?;
             let settings = &entry.settings;
             if !settings.network
+                || settings.vmm_backend == VmmBackend::Native
                 || settings.network_mode != NetworkMode::Shared
                 || settings.forwards.is_empty()
             {
@@ -89,6 +101,7 @@ impl<W: Work> Service<W> {
     fn make_forwards(&self, name: &str, wanted: (Ipv4Addr, Vec<Forward>)) -> Made {
         let _one_at_a_time = self.forwarding.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let network = self.work.network();
+        let ssh = self.machines.lock().get(name).and_then(|entry| entry.settings.ssh_port);
         let (address, forwards) = (wanted.0, &wanted.1);
         let mut made = Made { wanted: wanted.clone(), ports: Vec::new() };
         if !network.ip_helper_running() {
@@ -121,6 +134,10 @@ impl<W: Work> Service<W> {
                     Event::Problem(format!("Port {port} of this PC isn't forwarded to the guest: {reason}")),
                 );
             };
+            if ssh == Some(port) {
+                why_not(HAS_THE_PORT.into());
+                continue;
+            }
             if present.iter().any(|proxy| proxy.listen_port == port) {
                 // An entry of Guesthouse's own that an earlier run couldn't take away is cleared. One
                 // that no rule of Guesthouse's marks is someone else's.

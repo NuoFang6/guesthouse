@@ -34,6 +34,8 @@ pub mod vail;
 #[cfg(windows)]
 pub mod viewer;
 #[cfg(windows)]
+mod vmm_input;
+#[cfg(windows)]
 mod window;
 #[cfg(windows)]
 pub mod window_input;

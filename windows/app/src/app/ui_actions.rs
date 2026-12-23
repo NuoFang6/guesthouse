@@ -2,7 +2,7 @@
 
 use std::sync::atomic::Ordering;
 
-use guesthouse_control::{Card, NetworkMode};
+use guesthouse_control::{Card, NetworkMode, VmmBackend};
 use guesthouse_ui::{TextFieldId, UiAction};
 
 use super::*;
@@ -149,6 +149,12 @@ impl Main {
             UiAction::HardwareToggleNested => {
                 self.edit(|d| d.nested_virtualization = !d.nested_virtualization)
             }
+            UiAction::HardwareToggleNative => self.edit(|d| {
+                d.vmm_backend = match d.vmm_backend {
+                    VmmBackend::HyperV => VmmBackend::Native,
+                    VmmBackend::Native => VmmBackend::HyperV,
+                }
+            }),
             UiAction::UndoMachineSettings => self.update(Message::UndoSettings),
             UiAction::SaveHardware => self.save_settings(),
             UiAction::ToggleNetworkEnabled => self.edit(|d| d.network = !d.network),

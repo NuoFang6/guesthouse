@@ -63,6 +63,7 @@ impl<W: Work> Service<W> {
                     network_mode: entry.settings.network_mode.clone(),
                     forwards: entry.settings.forwards.clone(),
                     nested_virtualization: entry.settings.nested_virtualization,
+                    vmm_backend: entry.settings.vmm_backend,
                     ssh_port: entry.settings.ssh_port,
                     size_gb: entry.settings.size_gb,
                     folder: self.machines.store.recorded(name),
@@ -95,6 +96,7 @@ impl<W: Work> Service<W> {
             machines,
             cards,
             bridging,
+            native_vmm: self.work.native_vmm(),
         }
     }
 

@@ -11,12 +11,13 @@ mod pipe;
 mod scm;
 mod security;
 mod session;
-mod viewer;
+mod shown;
+pub(crate) mod viewer;
 
 use crate::report_parts::{tail_file, without_refusals};
 use crate::requests::{Opened, Service, ViewSettings, Work, open_relay};
 use crate::store::Store;
-use guesthouse_control::{CardInfo, PIPE};
+use guesthouse_control::{CardInfo, NativeVmm, PIPE, VmmBackend};
 use guesthouse_hcs::gpu;
 use guesthouse_hcs::host;
 use guesthouse_hcs::system::ComputeSystem;
@@ -24,7 +25,7 @@ use guesthouse_host_windows::events::Sink;
 use guesthouse_host_windows::guest_ctl::GuestCtl;
 use guesthouse_host_windows::settings::{BootSettings, PrepareSettings};
 use guesthouse_host_windows::windows::network as host_network;
-use guesthouse_host_windows::windows::{self as host_work, boot, drive_setup, prepare};
+use guesthouse_host_windows::windows::{self as host_work, boot, drive_setup, native_vmm, prepare};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -32,6 +33,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use viewer::Machine;
 
 /// How much of the service's log and the installer's a report takes: their ends.
 const LOG_TAIL: u64 = 512 * 1024;
@@ -43,6 +45,8 @@ const GRACE: Duration = Duration::from_secs(60);
 #[derive(Default)]
 pub struct HostWork {
     network: host_network::RealNetwork,
+    /// The machines on Guesthouse's own VMM.
+    native: native_vmm::Running,
 }
 
 impl Work for HostWork {
@@ -90,8 +94,15 @@ impl Work for HostWork {
         stop: Arc<AtomicBool>,
         ctl: GuestCtl,
     ) -> Result<(), String> {
+        if settings.vmm_backend == VmmBackend::Native {
+            return native_vmm::boot(settings, sink, stop, ctl, &self.native);
+        }
         console_certificate_before(&settings.name, sink.as_ref());
         boot::boot_with(settings, sink, stop, ctl)
+    }
+
+    fn native_vmm(&self) -> NativeVmm {
+        native_vmm::available()
     }
 
     fn cards(&self) -> Vec<CardInfo> {
@@ -188,7 +199,7 @@ impl Work for HostWork {
     }
 
     fn open_viewer(&self, id: &str, name: &str, linux: bool, card: Option<&str>) -> Result<(), String> {
-        let opened = viewer::open(id, name, linux, card);
+        let opened = viewer::open(Machine { id, name, linux, own_vmm: self.native.reach(id).as_ref() }, card);
         log(&format!(
             "{name}'s viewer: {}",
             opened.as_ref().map_or_else(|error| error.as_str(), |()| "started")
@@ -203,7 +214,8 @@ impl Work for HostWork {
         linux: bool,
         card: Option<&str>,
     ) -> Result<String, String> {
-        let opened = mcp_screen::open(id, name, linux, card);
+        let opened =
+            mcp_screen::open(Machine { id, name, linux, own_vmm: self.native.reach(id).as_ref() }, card);
         log(&format!(
             "{name}'s mcp screen: {}",
             opened.as_ref().map_or_else(|error| error.as_str(), String::as_str)
@@ -212,10 +224,16 @@ impl Work for HostWork {
     }
 
     fn capture_preview(&self, id: &str, name: &str, linux: bool, card: Option<&str>) -> Result<(), String> {
-        viewer::capture_preview(id, name, linux, card)
+        viewer::capture_preview(Machine { id, name, linux, own_vmm: self.native.reach(id).as_ref() }, card)
     }
 
     fn end(&self, id: &str) {
+        if let Some(ended) = self.native.end(id) {
+            if let Err(error) = ended {
+                log(&format!("{id} couldn't be stopped: {error}"));
+            }
+            return;
+        }
         if let Some(machine) = ComputeSystem::open(id) {
             log(&format!("{id} was still running, with nothing watching it, so it's stopped."));
             if let Err(error) = machine.terminate() {
@@ -376,5 +394,26 @@ fn log_path(root: &Path, own_parent: bool) -> PathBuf {
     match root.parent().filter(|_| own_parent) {
         Some(parent) => parent.join("service.log"),
         None => root.join("service.log"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use guesthouse_host_windows::events::Kept;
+
+    /// It's refused in the native VMM's own words, so that was asked and Hyper-V wasn't.
+    #[test]
+    fn a_machine_on_the_native_backend_is_not_hyper_vs_to_run() {
+        let folder = std::env::temp_dir().join(format!("gh-service-native-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let disk = folder.join("win.vhdx");
+        std::fs::write(&disk, b"vhdxfile").unwrap();
+        let settings =
+            BootSettings { vmm_backend: VmmBackend::Native, ..BootSettings::new("guesthouse-test", disk) };
+        let (sink, stop) = (Arc::new(Kept::default()), Arc::new(AtomicBool::new(false)));
+        let refused = HostWork::default().boot(&settings, sink, stop, GuestCtl::new()).unwrap_err();
+        assert!(refused.contains("Guesthouse's own VMM can't run this machine yet"), "{refused}");
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

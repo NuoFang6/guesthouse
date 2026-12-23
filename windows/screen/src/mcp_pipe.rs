@@ -189,7 +189,8 @@ pub fn run(
     res.map_err(|e| format!("mcp-pipe io: {e}"))
 }
 
-/// Grabs one frame from `connection` without opening a window and atomically writes the preview JPEG.
+/// Grabs one frame from `connection` without opening a window and atomically writes the preview JPEG. Not for a
+/// machine whose window is open: the connection alone can have taken the picture from it.
 pub fn snapshot_once(
     vm: u128,
     connection: Connection,
@@ -197,10 +198,6 @@ pub fn snapshot_once(
     folder: &std::path::Path,
     report: Report,
 ) -> Result<(), String> {
-    if crate::preview::live_viewer_window_open(name) {
-        report("preview snapshot skipped: live viewer window is already open");
-        return Ok(());
-    }
     let device = Device::on_preferred_card(connection.card.as_deref()).map_err(|e| format!("d3d11: {e}"))?;
     report(&format!("snapshot on {}", device.adapter));
     let mut state = PumpState {
@@ -476,6 +473,10 @@ fn drain_packets(state: &mut PumpState) {
                 {
                     state.device = other;
                     state.pictures = handles.iter().map(|h| state.device.open(*h).ok()).collect();
+                }
+                if let Some(link) = &state.link {
+                    let opened = handles.iter().zip(&state.pictures).filter(|(_, picture)| picture.is_some());
+                    link.close_opened(opened.map(|(&handle, _)| handle));
                 }
             }
             Ok(Change::MakeSlots(wanted)) => {

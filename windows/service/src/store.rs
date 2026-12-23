@@ -8,7 +8,7 @@
 //! being renamed away and replaced, and trusts it only if the service's own check of it passes. A
 //! place that fails the check, or isn't there, is a problem the machine is listed with.
 
-use guesthouse_control::{Card, Forward, NetworkMode, Share, valid_name};
+use guesthouse_control::{Card, Forward, NetworkMode, Share, VmmBackend, valid_name};
 use guesthouse_remote_view_core::revoked;
 use guesthouse_remote_view_core::switch::SWITCH_FILE;
 use serde::{Deserialize, Serialize};
@@ -72,6 +72,13 @@ pub struct Settings {
     /// Whether the guest may run virtual machines of its own. A machine from before this has it off.
     #[serde(default)]
     pub nested_virtualization: bool,
+    /// What runs it. A machine on Hyper-V says nothing of it, as every machine did before.
+    #[serde(
+        default,
+        deserialize_with = "VmmBackend::or_hyper_v",
+        skip_serializing_if = "VmmBackend::is_default"
+    )]
+    pub vmm_backend: VmmBackend,
     /// The port on this PC's loopback that reaches an Ubuntu guest's SSH. It's chosen once, kept, and
     /// never shared with another machine, and chosen again only if it's busy at a start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -112,6 +119,7 @@ impl Settings {
             network_mode: NetworkMode::Shared,
             forwards: Vec::new(),
             nested_virtualization: false,
+            vmm_backend: VmmBackend::HyperV,
             ssh_port: None,
             size_gb: None,
             owner: None,
@@ -439,6 +447,26 @@ mod tests {
             serde_json::from_str(r#"{"memory_mb": 8192, "processors": 4, "card": {"card": "default"}}"#)
                 .unwrap();
         assert_eq!(old, settings());
+    }
+
+    /// The file of a machine on Hyper-V is as it was before there was a choice, and what a version
+    /// doesn't know in it is passed over, as an older one passes over the choice.
+    #[test]
+    fn what_runs_a_machine_is_written_only_when_it_was_chosen() {
+        let store = store("backend");
+        let file = store.folder("m").join(SETTINGS);
+        store.make("m").unwrap();
+        store.save("m", &settings()).unwrap();
+        assert!(!fs::read_to_string(&file).unwrap().contains("vmm_backend"));
+        let native = Settings { vmm_backend: VmmBackend::Native, ..settings() };
+        store.save("m", &native).unwrap();
+        assert_eq!(store.load(), [("m".to_owned(), native)]);
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.contains("\"vmm_backend\": \"native\""));
+        let newer = text.replace("\"native\"", "\"another\", \"something_newer\": {\"on\": true}");
+        fs::write(&file, newer).unwrap();
+        assert_eq!(store.load(), [("m".to_owned(), settings())]);
+        let _ = fs::remove_dir_all(store.root());
     }
 
     #[test]

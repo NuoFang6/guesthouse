@@ -18,10 +18,12 @@ pub mod protocol;
 pub mod report;
 pub mod screen;
 pub mod updates;
+mod vmm_backend;
 
 pub use drive_setup::{DriveCheck, DriveSetupPlan, Support};
 pub use events::{Event, State};
 pub use guesthouse_remote_view_core::share::ShareInfo;
+pub use vmm_backend::{NativeVmm, VmmBackend};
 
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead};
@@ -196,6 +198,13 @@ pub struct MachineSettings {
     /// which reads as off.
     #[serde(default)]
     pub nested_virtualization: bool,
+    /// What runs it. An app from before there was more than one sends none, which reads as Hyper-V.
+    #[serde(
+        default,
+        deserialize_with = "VmmBackend::or_hyper_v",
+        skip_serializing_if = "VmmBackend::is_default"
+    )]
+    pub vmm_backend: VmmBackend,
 }
 
 /// What a new machine is made from and given.
@@ -505,6 +514,9 @@ pub enum Answer {
         /// A service from before bridging doesn't say, which reads as not available.
         #[serde(default)]
         bridging: Bridging,
+        /// Whether machines can be given Guesthouse's own VMM here.
+        #[serde(default)]
+        native_vmm: NativeVmm,
     },
     /// Done as asked.
     Ok,
@@ -606,6 +618,13 @@ pub struct Machine {
     /// Whether the guest may run virtual machines of its own, which is off unless turned on.
     #[serde(default)]
     pub nested_virtualization: bool,
+    /// What runs it. A service from before there was more than one says none, which reads as Hyper-V.
+    #[serde(
+        default,
+        deserialize_with = "VmmBackend::or_hyper_v",
+        skip_serializing_if = "VmmBackend::is_default"
+    )]
+    pub vmm_backend: VmmBackend,
     /// The port on this PC's loopback that reaches an Ubuntu guest's SSH over a Hyper-V socket
     /// while it runs, with no network. Only an Ubuntu guest has one.
     #[serde(default)]

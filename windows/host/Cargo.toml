@@ -44,5 +44,9 @@ if-addrs = "0.16"
 [target.'cfg(windows)'.dependencies]
 guesthouse-jail.workspace = true
 
+# The VMM's own reading of a command line, which the tests hold the one made here to.
+[target.'cfg(windows)'.dev-dependencies]
+guesthouse-vmm = { path = "../../shared/vmm" }
+
 [lints]
 workspace = true

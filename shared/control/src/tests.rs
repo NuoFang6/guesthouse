@@ -55,6 +55,7 @@ fn requests_are_tagged_by_what_they_ask() {
         network_mode: NetworkMode::Shared,
         forwards: Vec::new(),
         nested_virtualization: false,
+        vmm_backend: VmmBackend::HyperV,
     };
     assert_eq!(
         older,
@@ -199,6 +200,7 @@ fn a_change_carries_the_settings_and_an_older_status_reads_with_defaults() {
         network_mode: NetworkMode::Shared,
         forwards: Vec::new(),
         nested_virtualization: true,
+        vmm_backend: VmmBackend::HyperV,
     };
     let value = serde_json::to_value(Request::Change { name: "win".into(), settings }).unwrap();
     assert_eq!(value["ask"], json!("change"));

@@ -5,7 +5,7 @@
 
 use crate::error::Error;
 use crate::system::ComputeSystem;
-pub use guesthouse_vm_control_core::VmmControl;
+pub use guesthouse_vm_control_core::{Stop, VmmControl};
 use std::io;
 
 /// The machine HCS knows by this name. It's opened anew for each question, so a call that waits for

@@ -8,6 +8,7 @@
 //!
 //! - `system`: computecore.dll, which creates, starts, changes and stops a machine.
 //! - `control`: a running machine asked by the trait every host asks its own through.
+//! - `native_control`: the same for one on Guesthouse's own VMM.
 //! - `network`: computenetwork.dll, the network a machine's card is plugged into.
 //! - `adapters`: the host's network adapters, and which of them a machine can be bridged onto.
 //! - `services`: whether a Windows service is installed and running, and in which process.
@@ -20,6 +21,9 @@
 //! - `worker`: the account a machine's worker process runs as. It builds everywhere.
 //! - `neighbours`: which network card answers at an address. How a card is written builds everywhere.
 //! - `host`: whether this process is elevated, which HCS needs, and Ctrl+C.
+//! - `job`: processes that end when this one does.
+//! - `process`: a program started in such a job, with no handle of this process that isn't meant for it.
+//! - `whp`: whether this PC can run Guesthouse's own VMM, which has no use for HCS.
 //! - `partitions`: a host drive's GPT, and its partitions opened and locked for a guest's disk.
 //! - `iscsi`: Windows' own iSCSI initiator, which makes Guesthouse's target's disk one Windows has.
 //! - `dns_sd`: announcing a service through Windows' own mDNS responder. What to do after each of
@@ -56,9 +60,17 @@ pub mod host;
 #[cfg(windows)]
 pub mod iscsi;
 #[cfg(windows)]
+pub mod job;
+#[cfg(windows)]
+pub mod named_pipe;
+#[cfg(windows)]
+pub mod native_control;
+#[cfg(windows)]
 pub mod network;
 #[cfg(windows)]
 pub mod partitions;
+#[cfg(windows)]
+pub mod process;
 #[cfg(windows)]
 pub mod serial;
 #[cfg(windows)]
@@ -67,6 +79,8 @@ pub mod services;
 pub mod system;
 #[cfg(windows)]
 mod text;
+#[cfg(windows)]
+pub mod whp;
 pub mod worker;
 
 #[cfg(windows)]

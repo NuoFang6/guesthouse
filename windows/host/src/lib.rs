@@ -3,6 +3,8 @@
 //! `guesthouse-hcs-boot` on the command line or the Guesthouse service for the app, so it says what
 //! it's doing through an [`events::Sink`] and is told what to do by [`settings`].
 //!
+//! A machine may be given Guesthouse's own VMM in place of HCS, which [`native_vmm`] is about.
+//!
 //! What a machine is and what goes on its disks builds on every system, so its tests run anywhere.
 //! [`windows`], the work itself, is Windows only.
 
@@ -16,6 +18,7 @@ pub mod guest;
 pub mod guest_ctl;
 pub mod hyper_v;
 pub mod machine;
+pub mod native_vmm;
 pub mod network;
 pub mod printable;
 pub mod record;
