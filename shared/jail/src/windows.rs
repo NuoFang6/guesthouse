@@ -55,6 +55,9 @@ use windows_sys::Win32::System::Threading::{
     STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
+mod unjailed;
+pub use unjailed::start_unjailed;
+
 /// Process mitigations, by the bits Windows' SDK gives them in the first word of
 /// `PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY`. Each policy has four bits, and 1 in them is "always on".
 mod mitigation {
