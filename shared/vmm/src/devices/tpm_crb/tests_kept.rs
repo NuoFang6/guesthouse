@@ -485,7 +485,7 @@ fn the_clock_loses_nothing_when_much_is_saved() {
 }
 
 /// The newest state goes bad after the guest was told of it. What the older one says of the guest's leave and of
-/// the clock was true then.
+/// the clock was true then. Saves that fail after that change nothing about it.
 #[test]
 fn after_a_loss_the_older_state_is_not_taken_for_an_orderly_end() {
     let folder = Folder::new();
@@ -498,17 +498,26 @@ fn after_a_loss_the_older_state_is_not_taken_for_an_orderly_end() {
     let number = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
     let newest = if number(4096) > number(36864) { 4096 } else { 36864 };
     bytes[newest + 100] ^= 1;
-    let tpm = on(&Disk::of(bytes));
-    assert_eq!(startup(&tpm, TPM_SU_STATE), Err(0x1c4));
-    startup(&tpm, TPM_SU_CLEAR).unwrap();
-    assert!(!clock(&tpm).safe);
-    // Nobody knows how far the clock had got, so waiting doesn't help.
-    tpm.with_keeper(|keeper| keeper.turn_clock(CLOCK_STEP * 3));
-    assert!(!clock(&tpm).safe);
-    shutdown(&tpm, TPM_SU_CLEAR);
-    tpm.reset().unwrap();
-    startup(&tpm, TPM_SU_CLEAR).unwrap();
-    assert!(!clock(&tpm).safe);
+    for failed_saves in 0..3 {
+        let disk = Disk::of(bytes.clone());
+        let tpm = on(&disk);
+        for _ in 0..failed_saves {
+            disk.fail(Fault::Flush);
+            assert_eq!(startup(&tpm, TPM_SU_CLEAR), Err(TPM_RC_FAILURE));
+            disk.fail(None);
+            tpm.reset().unwrap();
+        }
+        assert_eq!(startup(&tpm, TPM_SU_STATE), Err(0x1c4), "{failed_saves}");
+        startup(&tpm, TPM_SU_CLEAR).unwrap();
+        assert!(!clock(&tpm).safe, "{failed_saves}");
+        // Nobody knows how far the clock had got, so waiting doesn't help.
+        tpm.with_keeper(|keeper| keeper.turn_clock(CLOCK_STEP * 3));
+        assert!(!clock(&tpm).safe, "{failed_saves}");
+        shutdown(&tpm, TPM_SU_CLEAR);
+        tpm.reset().unwrap();
+        startup(&tpm, TPM_SU_CLEAR).unwrap();
+        assert!(!clock(&tpm).safe, "{failed_saves}");
+    }
 }
 
 #[test]

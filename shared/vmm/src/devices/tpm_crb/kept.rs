@@ -62,8 +62,8 @@ pub(super) struct Kept {
 /// With the file they go to.
 pub(super) struct Keeper {
     pub(super) kept: Kept,
-    /// What is on the disk for certain. After a save that failed the TPM goes on from this. The file may show
-    /// something newer then, but only out of the host's cache.
+    /// What is on the disk for certain, with what [`Self::with`] doubts of it. After a save that failed the TPM
+    /// goes on from this. The file may show something newer then, but only out of the host's cache.
     saved: Kept,
     pub(super) file: StateFile,
     /// When the clock had the value in `kept`.
@@ -230,8 +230,7 @@ impl Keeper {
     }
 
     pub(super) fn with((file, Found { state, is_last }): (StateFile, Found)) -> io::Result<Self> {
-        let saved = Kept::decode(&state)?;
-        let mut kept = saved.clone();
+        let mut kept = Kept::decode(&state)?;
         if !is_last {
             // A newer state may be lost. Then the guest didn't sleep where this one says so, and the clock has
             // shown a time that nobody knows any more, so it never says again that it can't repeat itself.
@@ -239,8 +238,9 @@ impl Keeper {
             kept.safe_from = u64::MAX;
         }
         Ok(Self {
+            // The doubt too, or a save that fails would end it.
+            saved: kept.clone(),
             kept,
-            saved,
             file,
             clock_at: Instant::now(),
             failed: false,
