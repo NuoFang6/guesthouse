@@ -130,11 +130,13 @@ impl Nvram {
     /// what it changed in another sector before goes to the disk first.
     fn update(&mut self, offset: usize, len: usize, change: impl FnOnce(&mut [u8])) -> io::Result<()> {
         let sector = offset & !(SECTOR_SIZE - 1);
-        let earlier = if self.dirty.iter().any(|&base| base != sector) { self.flush() } else { Ok(()) };
+        if self.dirty.iter().any(|&base| base != sector) {
+            self.flush()?;
+        }
         change(&mut self.bytes[offset..offset + len]);
         let Some(file) = &self.file else { return Ok(()) };
         self.dirty.extend((sector..offset + len).step_by(SECTOR_SIZE));
-        earlier.and(file.write_all_at(&self.bytes[offset..offset + len], offset as u64))
+        file.write_all_at(&self.bytes[offset..offset + len], offset as u64)
     }
 }
 
@@ -483,6 +485,25 @@ mod tests {
         assert_eq!(nvram(&flash), (4, 1));
         MmioDevice::reset(&flash);
         assert_eq!(nvram(&flash), (5, 0));
+    }
+
+    #[test]
+    fn a_failed_flush_leaves_the_next_sector_untouched_until_retry() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let bytes = vec![0xff; 2 * SECTOR_SIZE];
+        file.as_file().write_all_at(&bytes, 0).unwrap();
+        let mut vars = Nvram::new(bytes, Some(file.reopen().unwrap()));
+        vars.update(0, 1, |b| b[0] = 1).unwrap();
+        let writable = vars.file.replace(File::open(file.path()).unwrap());
+        vars.update(SECTOR_SIZE, 1, |b| b[0] = 2).unwrap_err();
+        assert_eq!(vars.bytes[SECTOR_SIZE], 0xff);
+        vars.file = writable;
+        vars.flush().unwrap();
+        assert_eq!(std::fs::read(file.path()).unwrap()[SECTOR_SIZE], 0xff);
+        vars.update(SECTOR_SIZE, 1, |b| b[0] = 2).unwrap();
+        vars.flush().unwrap();
+        let saved = std::fs::read(file.path()).unwrap();
+        assert_eq!((saved[0], saved[SECTOR_SIZE]), (1, 2));
     }
 
     #[test]
