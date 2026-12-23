@@ -5,7 +5,8 @@
 //! double.
 
 use super::{Service, Work};
-use guesthouse_control::{Event, Forward, NetworkMode};
+use crate::store::Settings;
+use guesthouse_control::{Event, Forward, NetworkMode, VmmBackend};
 use guesthouse_host_windows::network::{Protocol, parse_rule_name, rule_name, usable_guest_address};
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +25,36 @@ struct Made {
 }
 
 impl<W: Work> Service<W> {
+    /// The forwards that Guesthouse's own VMM is to make itself as it starts `name`. It listens for this PC
+    /// alone, so nothing of Windows is changed for them. It doesn't start with a port that is taken, so
+    /// those are left out.
+    pub(super) fn forwards_of_its_vmm(&self, name: &str, settings: &Settings) -> Vec<Forward> {
+        if settings.vmm_backend != VmmBackend::Native
+            || !settings.network
+            || settings.network_mode != NetworkMode::Shared
+        {
+            return Vec::new();
+        }
+        let is_free = |forward: &&Forward| {
+            let (here, there) = (forward.host_port, forward.guest_port);
+            let free = self.work.port_free(here);
+            self.machines.tell(
+                name,
+                if free {
+                    Event::Note(format!(
+                        "Port {here} of this PC leads to port {there} of the guest, for this PC alone."
+                    ))
+                } else {
+                    Event::Problem(format!(
+                        "Port {here} of this PC isn't forwarded to the guest: another program is using it."
+                    ))
+                },
+            );
+            free
+        };
+        settings.forwards.iter().filter(is_free).copied().collect()
+    }
+
     /// Keeps `name`'s forwards as its settings and its guest's address say, until `over` is set, and
     /// takes them away then. It runs on a thread of its own for as long as the machine does, so a
     /// slow `netsh` holds up nothing.
@@ -64,6 +95,7 @@ impl<W: Work> Service<W> {
             let entry = entries.get(name)?;
             let settings = &entry.settings;
             if !settings.network
+                || settings.vmm_backend == VmmBackend::Native
                 || settings.network_mode != NetworkMode::Shared
                 || settings.forwards.is_empty()
             {
