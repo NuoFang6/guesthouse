@@ -151,9 +151,8 @@ fn copy_regular_file_if_present(src: &Path, dst: &Path) -> Result<(), String> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("Cannot open {} for the duplicate: {e}", src.display())),
     };
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("Cannot inspect {} for the duplicate: {e}", src.display()))?;
+    let meta =
+        file.metadata().map_err(|e| format!("Cannot inspect {} for the duplicate: {e}", src.display()))?;
     if !meta.is_file() {
         return Err(format!("{} is not a regular file.", src.display()));
     }
