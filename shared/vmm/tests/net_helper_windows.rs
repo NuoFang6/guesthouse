@@ -8,13 +8,9 @@ use std::process::{Command, Stdio};
 
 use guesthouse_vmm::virtio::NET_HELPER;
 use kosm_bus_host::NetHostFwd;
-use kosm_bus_host::net::{NetHelperFrameBridge, NetHelperSetup};
+use kosm_bus_host::net::{NetHelperFrameBridge, NetHelperProgram, NetHelperSetup};
 
-fn program() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_guesthouse-vmm"));
-    command.arg(NET_HELPER);
-    command
-}
+const PROGRAM: &str = env!("CARGO_BIN_EXE_guesthouse-vmm");
 
 #[test]
 fn the_program_serves_a_network_when_it_is_told_to() {
@@ -25,7 +21,8 @@ fn the_program_serves_a_network_when_it_is_told_to() {
         host_only: false,
         host_fwds: vec![NetHostFwd { host_port, guest_port: 80, udp: false }],
     };
-    let network = NetHelperFrameBridge::spawn(&mut program(), &setup(0)).unwrap();
+    let program = NetHelperProgram { path: PROGRAM.into(), arguments: vec![NET_HELPER.into()] };
+    let network = NetHelperFrameBridge::spawn(&program, &setup(0)).unwrap();
     let port = network.bound_ports()[0].0;
     TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
     drop(network);
@@ -34,14 +31,15 @@ fn the_program_serves_a_network_when_it_is_told_to() {
 
     let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = taken.local_addr().unwrap().port();
-    let refused = NetHelperFrameBridge::spawn(&mut program(), &setup(port)).err().unwrap().to_string();
+    let refused = NetHelperFrameBridge::spawn(&program, &setup(port)).err().unwrap().to_string();
     assert!(refused.contains(&format!("TCP port {port} can't be forwarded")), "{refused}");
 }
 
 /// Somebody who starts it by hand is told, and no network runs.
 #[test]
 fn a_setup_that_makes_no_sense_is_refused() {
-    let mut child = program().stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut command = Command::new(PROGRAM);
+    let mut child = command.arg(NET_HELPER).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     child.stdin.take().unwrap().write_all(b"\x04\0\0\0what").unwrap();
     let output = child.wait_with_output().unwrap();
     assert!(!output.status.success());

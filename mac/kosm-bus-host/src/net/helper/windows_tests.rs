@@ -5,33 +5,35 @@ use super::*;
 use crate::net::dhcp_dns::{DHCP_CLIENT_PORT, DHCP_SERVER_PORT, GUEST_IPV4, build_ipv4_udp_frame};
 use crate::net::{FramePush, NetHelperFrameBridge};
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
-use std::process::Command;
+use std::os::windows::io::AsRawHandle;
 use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
 
-const CHILD: &str = "GUESTHOUSE_NET_HELPER_TEST";
+/// Stands before what the child is to be, where the harness sees only the name of a test to leave out.
+const CHILD: &str = "--skip=as-a-";
 const PATIENCE_MS: u32 = 20_000;
 const MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x67, 0x68, 0x02];
 
 /// Not a test by itself, but what the others start as the helper.
 #[test]
 fn the_helper_itself() {
-    match std::env::var(CHILD).as_deref() {
-        Ok("helper") => {
+    match std::env::args().find_map(|argument| argument.strip_prefix(CHILD).map(str::to_owned)).as_deref() {
+        Some("helper") => {
             // The harness has begun a line, and would complain at its end that nobody reads any more.
             println!();
             std::process::exit(run_net_helper().is_err().into())
         }
-        Ok("silent") => std::process::exit(3),
+        Some("silent") => std::process::exit(3),
         _ => {}
     }
 }
 
-fn command(what: &str) -> Command {
-    let mut command = Command::new(std::env::current_exe().unwrap());
+fn program(what: &str) -> NetHelperProgram {
     let test = "net::helper::tests::the_helper_itself";
     // With more threads, the harness says so after a minute, and ends as nobody reads that.
-    command.args(["--exact", test, "--nocapture", "--test-threads=1"]).env(CHILD, what);
-    command
+    let mut arguments: Vec<_> = ["--exact", test, "--nocapture", "--test-threads=1"].map(Into::into).into();
+    arguments.push(format!("{CHILD}{what}").into());
+    NetHelperProgram { path: std::env::current_exe().unwrap(), arguments }
 }
 
 fn setup() -> NetHelperSetup {
@@ -119,7 +121,7 @@ fn a_setup_and_an_answer_arrive_as_they_were_sent() {
 
 #[test]
 fn a_helper_gives_an_address_and_does_so_again_after_a_reset() {
-    let bridge = NetHelperFrameBridge::spawn(&mut command("helper"), &setup()).unwrap();
+    let bridge = NetHelperFrameBridge::spawn(&program("helper"), &setup()).unwrap();
     // The router (3) and the name server (6).
     let options = ask_for_an_address(&bridge);
     for option in [[3, 4, 10, 0, 2, 2], [6, 4, 10, 0, 2, 3]] {
@@ -127,7 +129,7 @@ fn a_helper_gives_an_address_and_does_so_again_after_a_reset() {
     }
     for _ in 0..3 {
         let started = Instant::now();
-        bridge.reset();
+        assert!(bridge.reset(|| true));
         assert!(started.elapsed() < Duration::from_secs(5), "the helper answered the reset");
         ask_for_an_address(&bridge);
     }
@@ -136,7 +138,7 @@ fn a_helper_gives_an_address_and_does_so_again_after_a_reset() {
 #[test]
 fn a_guest_that_only_its_host_may_reach_is_told_of_no_way_out() {
     let setup = NetHelperSetup { host_only: true, ..setup() };
-    let bridge = NetHelperFrameBridge::spawn(&mut command("helper"), &setup).unwrap();
+    let bridge = NetHelperFrameBridge::spawn(&program("helper"), &setup).unwrap();
     let options = ask_for_an_address(&bridge);
     let mut at = 0;
     while options[at] != 255 {
@@ -148,8 +150,7 @@ fn a_guest_that_only_its_host_may_reach_is_told_of_no_way_out() {
 #[test]
 fn a_forward_brings_a_port_of_this_pc_to_the_guest_and_a_taken_one_is_named() {
     let host_fwds = vec![forward(0, 80, false), forward(0, 53, true)];
-    let bridge =
-        NetHelperFrameBridge::spawn(&mut command("helper"), &NetHelperSetup { host_fwds, ..setup() });
+    let bridge = NetHelperFrameBridge::spawn(&program("helper"), &NetHelperSetup { host_fwds, ..setup() });
     let bridge = bridge.unwrap();
     let ports = bridge.bound_ports();
     let [(tcp, false), (udp, true)] = ports[..] else { panic!("{ports:?}") };
@@ -169,31 +170,66 @@ fn a_forward_brings_a_port_of_this_pc_to_the_guest_and_a_taken_one_is_named() {
     let _holder = TcpListener::bind(("127.0.0.1", taken)).unwrap();
     let setup =
         NetHelperSetup { host_fwds: vec![forward(0, 80, false), forward(taken, 81, false)], ..setup() };
-    let refused = NetHelperFrameBridge::spawn(&mut command("helper"), &setup).err().unwrap().to_string();
+    let refused = NetHelperFrameBridge::spawn(&program("helper"), &setup).err().unwrap().to_string();
     assert!(refused.contains(&format!("TCP port {taken}")), "{refused}");
 }
 
 #[test]
 fn neither_side_outlives_the_other_unnoticed() {
-    let bridge = NetHelperFrameBridge::spawn(&mut command("helper"), &setup()).unwrap();
+    let bridge = NetHelperFrameBridge::spawn(&program("helper"), &setup()).unwrap();
     // A handle of its own, as the bridge's goes with it.
     let process = crate::net::helper_client::tests::copy_of(bridge.helper_process().unwrap());
     assert!(bridge.take_wakes() && !ready_within(process.as_raw_fd(), 0));
     drop(bridge);
     assert!(ready_within(process.as_raw_fd(), 0), "the helper ends with the bridge");
 
-    let bridge = NetHelperFrameBridge::spawn(&mut command("helper"), &setup()).unwrap();
+    let bridge = NetHelperFrameBridge::spawn(&program("helper"), &setup()).unwrap();
     let process = bridge.helper_process().unwrap();
     crate::net::helper_client::tests::end(process);
     assert!(ready_within(process, PATIENCE_MS));
     assert!(!bridge.take_wakes());
     // It has nobody to wait for.
     let started = Instant::now();
-    bridge.reset();
+    assert!(bridge.reset(|| true));
     assert!(started.elapsed() < Duration::from_secs(1));
 
-    let silent = NetHelperFrameBridge::spawn(&mut command("silent"), &setup()).err().unwrap();
+    let silent = NetHelperFrameBridge::spawn(&program("silent"), &setup()).err().unwrap();
     assert!(silent.to_string().contains("without a word"), "{silent}");
-    let missing = NetHelperFrameBridge::spawn(&mut Command::new("no-such-program-here"), &setup());
+    let missing = NetHelperFrameBridge::spawn(
+        &NetHelperProgram { path: "no-such-program-here".into(), arguments: Vec::new() },
+        &setup(),
+    );
     assert!(missing.err().unwrap().to_string().contains("starting the net helper"));
+}
+
+/// A handle that some other part of the program made for a child of its own is none of the helper's
+/// business. Here it is the writing end of a pipe, whose reader sees the end only once nobody has it.
+#[test]
+fn the_helper_gets_no_handle_but_its_own() {
+    let (mut reader, writer) = io::pipe().unwrap();
+    let raw = writer.as_raw_handle().cast();
+    // SAFETY: no memory is passed, and the handle is open.
+    assert_ne!(unsafe { SetHandleInformation(raw, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) }, 0);
+    let bridge = NetHelperFrameBridge::spawn(&program("helper"), &setup()).unwrap();
+    drop(writer);
+    let (tell, told) = std::sync::mpsc::channel();
+    let watch = thread::spawn(move || tell.send(reader.read(&mut [0u8; 1]).unwrap()));
+    assert_eq!(told.recv_timeout(Duration::from_secs(5)), Ok(0), "the helper has the pipe too");
+    drop(bridge);
+    watch.join().unwrap().unwrap();
+}
+
+/// A driver that goes while its card still waits for the helper isn't waited for, and the one after it
+/// gets a network that has forgotten everything all the same.
+#[test]
+fn a_reset_that_nobody_wants_any_more_is_finished_by_the_next_one() {
+    let bridge = NetHelperFrameBridge::spawn(&program("helper"), &setup()).unwrap();
+    ask_for_an_address(&bridge);
+    for _ in 0..20 {
+        // The helper is asked once, and does it at some time during these.
+        let first = bridge.reset(|| false);
+        assert!(bridge.reset(|| true));
+        ask_for_an_address(&bridge);
+        assert!(!first, "nobody looked whether it was still wanted");
+    }
 }

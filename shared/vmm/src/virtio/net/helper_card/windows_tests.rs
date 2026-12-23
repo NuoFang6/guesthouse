@@ -4,12 +4,11 @@
 
 use std::cell::Cell;
 use std::net::{Ipv4Addr, UdpSocket};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use kosm_bus_host::NetHostFwd;
 use kosm_bus_host::fd::RawFd;
-use kosm_bus_host::net::{NetHelperSetup, run_net_helper};
+use kosm_bus_host::net::{NetHelperProgram, NetHelperSetup, run_net_helper};
 
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Threading::TerminateProcess;
@@ -18,7 +17,8 @@ use super::test_guest::*;
 use super::*;
 use crate::virtio::queue::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
 
-const HELPER: &str = "GUESTHOUSE_VMM_TEST_NET_HELPER";
+/// Stands before what the child is to be, where the harness sees only the name of a test to leave out.
+const CHILD: &str = "--skip=as-a-";
 const GUEST_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
 const GATEWAY_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 const GUEST_PORT: u16 = 7;
@@ -28,16 +28,16 @@ const HEADERS: usize = 14 + 20 + 8;
 /// Not a test by itself, but what the others start as the helper.
 #[test]
 fn the_helper_itself() {
-    match std::env::var(HELPER).as_deref() {
-        Ok("helper") => {
+    match std::env::args().find_map(|argument| argument.strip_prefix(CHILD).map(str::to_owned)).as_deref() {
+        Some("helper") => {
             // The harness has begun a line, and would complain at its end that nobody reads any more.
             println!();
             std::process::exit(run_net_helper().is_err().into())
         }
-        // It says that it is ready, and then never does anything until its owner has gone.
-        Ok("silent") => {
+        // It says that it is ready, and then never does anything, not even when its owner has gone.
+        Some("silent") => {
             println!("\nguesthouse-net-helper: ready");
-            let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+            thread::sleep(Duration::from_secs(60));
             std::process::exit(0);
         }
         _ => {}
@@ -45,12 +45,12 @@ fn the_helper_itself() {
 }
 
 /// This test program as a net helper.
-pub(super) fn helper(what: &str) -> Command {
-    let mut command = Command::new(std::env::current_exe().unwrap());
+pub(super) fn helper(what: &str) -> NetHelperProgram {
     let test = "virtio::net::helper_card::tests::the_helper_itself";
     // With more threads, the harness says so after a minute, and ends as nobody reads that.
-    command.args(["--exact", test, "--nocapture", "--test-threads=1"]).env(HELPER, what);
-    command
+    let mut arguments: Vec<_> = ["--exact", test, "--nocapture", "--test-threads=1"].map(Into::into).into();
+    arguments.push(format!("{CHILD}{what}").into());
+    NetHelperProgram { path: std::env::current_exe().unwrap(), arguments }
 }
 
 fn setup() -> NetHelperSetup {
@@ -224,17 +224,45 @@ fn a_helper_that_goes_takes_the_link_down_and_the_guest_can_still_reset() {
     assert!(rig.guest.thread_time() - before < 50, "the card's thread spins on the helper's end");
 }
 
-/// A vCPU that resets the card, or sends by it, doesn't wait for a helper that says nothing.
-#[test]
-fn a_silent_helper_holds_up_no_vcpu() {
+fn guest_with_a_silent_helper() -> Guest {
     let silent = NetHelperSetup { host_fwds: Vec::new(), ..setup() };
-    let guest = Guest::new(HelperNetCard::spawn_as(&mut helper("silent"), &silent).unwrap());
+    Guest::new(HelperNetCard::spawn_as(&helper("silent"), &silent).unwrap())
+}
+
+/// A vCPU that resets the card, or sends by it, doesn't wait for a helper that says nothing, and neither
+/// does the end of the machine.
+#[test]
+fn a_silent_helper_holds_up_neither_a_vcpu_nor_the_end() {
+    let guest = guest_with_a_silent_helper();
     let begin = Instant::now();
     for _ in 0..20 {
         guest.driver_up();
         guest.offer_index(TX_QUEUE, 1);
     }
     assert!(begin.elapsed() < Duration::from_millis(500), "{:?}", begin.elapsed());
+    // The card's thread waits for the helper's side of the reset by now.
+    thread::sleep(Duration::from_millis(100));
+    let begin = Instant::now();
+    drop(guest);
+    assert!(begin.elapsed() < Duration::from_secs(1), "{:?}", begin.elapsed());
+}
+
+/// The driver came up on a card whose helper never did its part of the reset.
+#[test]
+fn a_helper_that_ends_during_a_reset_is_missed_at_once() {
+    let guest = guest_with_a_silent_helper();
+    guest.driver_up();
+    thread::sleep(Duration::from_millis(100));
+    let before = guest.thread_time();
+    thread::sleep(Duration::from_millis(500));
+    assert!(guest.thread_time() - before < 50, "the card's thread spins while it waits");
+    assert_eq!(guest.link(), 1);
+    let begin = Instant::now();
+    end_the_helper(&guest.card);
+    while guest.link() != 0 {
+        assert!(begin.elapsed() < Duration::from_secs(1), "nobody noticed");
+        thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// Ends it as a crash would.

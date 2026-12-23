@@ -2,10 +2,9 @@
 //! What the card has besides on a Windows host: it starts its helper itself, and its thread sleeps on events.
 
 use std::io;
-use std::process::Command;
 
 use kosm_bus_host::fd::RawFd;
-use kosm_bus_host::net::{NetHelperFrameBridge, NetHelperSetup};
+use kosm_bus_host::net::{NetHelperFrameBridge, NetHelperProgram, NetHelperSetup};
 
 use super::HelperNetCard;
 use crate::os::{EventPoller, PollEvent, WakePipe};
@@ -18,6 +17,12 @@ pub(super) struct Wake {
     everything: EventPoller,
     /// For after the helper's end, whose event stays signaled.
     only_kicks: EventPoller,
+}
+
+/// Has the helper forget the guest's connections. That takes as long as the helper does, or until the driver
+/// isn't there any more that it is for.
+pub(super) fn reset(bridge: &NetHelperFrameBridge, wanted: impl Fn() -> bool) {
+    bridge.reset(wanted);
 }
 
 impl Wake {
@@ -63,18 +68,16 @@ impl HelperNetCard {
     /// [`NET_HELPER`]. No thread runs here before [`Self::start_worker`].
     pub fn spawn(setup: &NetHelperSetup) -> io::Result<Self> {
         #[cfg(test)]
-        let mut command = super::tests::helper("helper");
+        let program = super::tests::helper("helper");
         #[cfg(not(test))]
-        let mut command = Command::new(std::env::current_exe()?);
-        #[cfg(not(test))]
-        command.arg(NET_HELPER);
-        Self::spawn_as(&mut command, setup)
+        let program = NetHelperProgram { path: std::env::current_exe()?, arguments: vec![NET_HELPER.into()] };
+        Self::spawn_as(&program, setup)
     }
 
-    pub(super) fn spawn_as(command: &mut Command, setup: &NetHelperSetup) -> io::Result<Self> {
+    pub(super) fn spawn_as(program: &NetHelperProgram, setup: &NetHelperSetup) -> io::Result<Self> {
         let mtu = u16::try_from(setup.mtu)
             .map_err(|_| io::Error::other(format!("no card has an MTU of {}", setup.mtu)))?;
-        Self::over(NetHelperFrameBridge::spawn(command, setup)?, setup.mac, mtu)
+        Self::over(NetHelperFrameBridge::spawn(program, setup)?, setup.mac, mtu)
     }
 
     /// The ports of this PC that lead to the guest, in the order they were asked for, and whether each is a

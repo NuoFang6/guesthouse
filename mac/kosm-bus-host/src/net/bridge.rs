@@ -36,15 +36,20 @@ use std::io;
 use std::path::Path;
 use std::sync::atomic::{Ordering, fence};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+#[cfg(unix)]
+use std::thread;
+use std::thread::JoinHandle;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
-/// How long a reset waits for the helper's side of it. Windows gives a helper of low priority on a busy PC
-/// no turn for longer than the others do.
-const RESET_SYNC_TIMEOUT: Duration = Duration::from_millis(if cfg!(windows) { 5000 } else { 500 });
+#[cfg(unix)]
+const RESET_SYNC_TIMEOUT: Duration = Duration::from_millis(500);
 
 struct TxProducerState {
     arena_head: u32,
+    /// Both rings' epochs when the helper was asked for a reset that hasn't shown in them yet.
+    #[cfg(windows)]
+    asked_at: Option<(u32, u32)>,
 }
 
 /// What became of a frame given to [`NetHelperFrameBridge::push_frame`].
@@ -196,7 +201,11 @@ impl NetHelperFrameBridge {
             arena_size: init.arena_size,
             tx_db_wr,
             rx_db_wr,
-            tx_state: Mutex::new(TxProducerState { arena_head: 0 }),
+            tx_state: Mutex::new(TxProducerState {
+                arena_head: 0,
+                #[cfg(windows)]
+                asked_at: None,
+            }),
             rx_state: Mutex::new(()),
             client: Mutex::new(Some(client)),
             stop_pipe: Arc::new(PipePair::new()?),
@@ -392,13 +401,13 @@ impl NetHelperFrameBridge {
 
     /// Sends `NET_REQ_RESET` over `NetHelperClient`, waits for the helper's ring epoch bump,
     /// and drains/resets local TX and RX ring cursors cleanly.
+    #[cfg(unix)]
     pub fn reset(&self) {
         let mut tx = self.tx_state.lock().unwrap_or_else(|e| e.into_inner());
         let _rx_guard = self.rx_state.lock().unwrap_or_else(|e| e.into_inner());
 
         let tx_hdr = self.shm.ring_hdr_at(self.tx_ring_off);
         let rx_hdr = self.shm.ring_hdr_at(self.rx_ring_off);
-        let rx_ctrl = self.shm.net_ring_ctrl_at(self.rx_ctrl_off);
         let prev_tx_epoch = tx_hdr.epoch.load(Ordering::Acquire);
         let prev_rx_epoch = rx_hdr.epoch.load(Ordering::Acquire);
 
@@ -420,7 +429,14 @@ impl NetHelperFrameBridge {
                 thread::sleep(Duration::from_millis(1));
             }
         }
+        self.start_over(&mut tx);
+    }
 
+    /// This side's part of a reset, with both rings locked.
+    fn start_over(&self, tx: &mut TxProducerState) {
+        let tx_hdr = self.shm.ring_hdr_at(self.tx_ring_off);
+        let rx_hdr = self.shm.ring_hdr_at(self.rx_ring_off);
+        let rx_ctrl = self.shm.net_ring_ctrl_at(self.rx_ctrl_off);
         tx.arena_head = 0;
         let rx_head = rx_hdr.head.load(Ordering::Acquire);
         rx_hdr.tail.store(rx_head, Ordering::Release);

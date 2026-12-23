@@ -42,7 +42,7 @@ pub use tap::TapBridgedBackend;
 
 pub use bridge::{FramePush, NetHelperFrameBridge};
 #[cfg(windows)]
-pub use helper::{NetHelperSetup, run_net_helper};
+pub use helper::{NetHelperProgram, NetHelperSetup, run_net_helper};
 pub use reach::{OnlyThrough, OutboundInterface, Reach};
 
 #[cfg(all(test, unix))]

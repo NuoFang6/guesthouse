@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The VMM's side of the net helper process on Windows: starting it, and noticing that it has gone.
 
-use super::helper::{ANSWER, NetHelperSetup, SharedHandles, read_answer, write_setup};
+use super::helper::{ANSWER, NetHelperProgram, NetHelperSetup, SharedHandles, read_answer, write_setup};
 use crate::fd::{AsRawFd, OwnedFd, RawFd};
 use crate::shm::{kick_doorbell_fd, new_event};
-use std::io::{self, Read};
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::os::windows::process::CommandExt;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use guesthouse_jail::windows::{Handles, start_unjailed};
+use std::ffi::{OsStr, OsString};
+use std::io::{self, PipeReader, PipeWriter, Read};
+use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::null_mut;
 use std::sync::mpsc;
 use std::thread;
@@ -15,13 +15,13 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::{DuplicateHandle, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Memory::{SECTION_MAP_READ, SECTION_MAP_WRITE};
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, EVENT_MODIFY_STATE, GetCurrentProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    EVENT_MODIFY_STATE, GetCurrentProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
     SYNCHRONIZATION_SYNCHRONIZE, TerminateProcess, WaitForSingleObject,
 };
 
 /// A busy PC takes its time to start a program.
 const START_PATIENCE: Duration = Duration::from_secs(30);
-/// How long the helper may take to end by itself.
+/// How long Windows may take to clear away a helper that was ended.
 const END_PATIENCE_MS: u32 = 2000;
 /// More than a helper has to say before its answer, also the one a test starts.
 const MOST_OUTPUT: usize = 1024 * 1024;
@@ -39,7 +39,7 @@ pub(super) struct NetHelperClient {
     /// Only good for waiting for its end and for ending it.
     process: OwnedFd,
     /// The helper runs for as long as this is open.
-    lifeline: Option<ChildStdin>,
+    _lifeline: PipeWriter,
     reset: OwnedFd,
     ports: Vec<(u16, bool)>,
 }
@@ -52,8 +52,17 @@ fn duplicate(handle: HANDLE, process: HANDLE, rights: u32) -> io::Result<HANDLE>
     if done == 0 { Err(io::Error::last_os_error()) } else { Ok(copy) }
 }
 
+/// Ends a helper, which has nothing to save, and which may not be able to end by itself.
+fn end(process: HANDLE) {
+    // SAFETY: a helper this process started, by a handle it has for it. No memory is passed.
+    unsafe {
+        TerminateProcess(process, 1);
+        WaitForSingleObject(process, END_PATIENCE_MS);
+    }
+}
+
 /// Finds the helper's answer in what it writes.
-fn wait_for_answer(output: &mut ChildStdout) -> io::Result<Vec<(u16, bool)>> {
+fn wait_for_answer(output: &mut impl Read) -> io::Result<Vec<(u16, bool)>> {
     let mut text = Vec::new();
     let mut chunk = [0u8; 1024];
     while text.len() < MOST_OUTPUT {
@@ -74,28 +83,38 @@ fn wait_for_answer(output: &mut ChildStdout) -> io::Result<Vec<(u16, bool)>> {
 }
 
 impl NetHelperClient {
-    /// Starts `command`, which has to end up in [`super::helper::run_net_helper`], and waits until its
-    /// network runs.
-    pub(super) fn spawn(command: &mut Command, setup: &NetHelperSetup, shared: &Shared) -> io::Result<Self> {
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
+    /// Starts the helper and waits until its network runs.
+    pub(super) fn spawn(
+        program: &NetHelperProgram,
+        setup: &NetHelperSetup,
+        shared: &Shared,
+    ) -> io::Result<Self> {
+        let (its_input, input) = io::pipe()?;
+        let (output, its_output) = io::pipe()?;
+        let handles = Handles {
+            stdin: Some(its_input.into()),
+            stdout: Some(its_output.into()),
+            // A program without a console has none.
+            stderr: io::stderr().as_handle().try_clone_to_owned().ok(),
+        };
+        let arguments: Vec<&OsStr> = program.arguments.iter().map(OsString::as_os_str).collect();
+        let owned = start_unjailed(&program.path, &arguments, handles)
             .map_err(|err| io::Error::new(err.kind(), format!("starting the net helper: {err}")))?;
-        let started = Self::introduce(&mut child, setup, shared);
+        let process: HANDLE = owned.as_raw_handle().cast();
+        let started = Self::introduce(process, input, output, setup, shared);
         if started.is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
+            end(process);
         }
         started
     }
 
-    fn introduce(child: &mut Child, setup: &NetHelperSetup, shared: &Shared) -> io::Result<Self> {
-        let (Some(mut input), Some(mut output)) = (child.stdin.take(), child.stdout.take()) else {
-            return Err(io::Error::other("the net helper has no input or output"));
-        };
-        let process: HANDLE = child.as_raw_handle().cast();
+    fn introduce(
+        process: HANDLE,
+        mut input: PipeWriter,
+        mut output: PipeReader,
+        setup: &NetHelperSetup,
+        shared: &Shared,
+    ) -> io::Result<Self> {
         let reset = OwnedFd::Handle(new_event()?);
         let give = |fd: RawFd, rights| Ok::<_, io::Error>(duplicate(fd.handle(), process, rights)? as usize);
         const LISTEN: u32 = SYNCHRONIZATION_SYNCHRONIZE | EVENT_MODIFY_STATE;
@@ -131,7 +150,7 @@ impl NetHelperClient {
         let limited = duplicate(process, this, PROCESS_SYNCHRONIZE | PROCESS_TERMINATE)?;
         // SAFETY: a new handle that nothing else owns.
         let limited = unsafe { OwnedHandle::from_raw_handle(limited.cast()) };
-        Ok(Self { process: OwnedFd::Handle(limited), lifeline: Some(input), reset, ports })
+        Ok(Self { process: OwnedFd::Handle(limited), _lifeline: input, reset, ports })
     }
 
     /// The ports the forwards listen on, in the setup's order, and whether each is a UDP one.
@@ -144,7 +163,8 @@ impl NetHelperClient {
         self.process.as_raw_fd()
     }
 
-    fn ended(&self, patience_ms: u32) -> bool {
+    /// Whether the helper has ended, or does so within this time.
+    pub(super) fn ended(&self, patience_ms: u32) -> bool {
         // SAFETY: no memory is passed, and the handle is our own.
         unsafe { WaitForSingleObject(self.process.as_raw_fd().handle(), patience_ms) == WAIT_OBJECT_0 }
     }
@@ -167,11 +187,7 @@ impl NetHelperClient {
 
 impl Drop for NetHelperClient {
     fn drop(&mut self) {
-        self.lifeline = None;
-        if !self.ended(END_PATIENCE_MS) {
-            // SAFETY: the helper this process started, by the handle it got for it.
-            unsafe { TerminateProcess(self.process.as_raw_fd().handle(), 1) };
-        }
+        end(self.process.as_raw_fd().handle());
     }
 }
 

@@ -227,7 +227,7 @@ impl Shared {
             };
             // Nothing of the traffic before a reset may reach the driver after it. The helper can take its
             // time over this, so nobody waits for it: a driver that has gone by then is not served.
-            self.bridge.reset();
+            wake::reset(&self.bridge, || self.state().resets == driver.resets);
             let mut state = self.state();
             if state.resets != driver.resets {
                 continue;

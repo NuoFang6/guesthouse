@@ -11,6 +11,11 @@ use crate::devices::vmbus::synic::new_eventfd;
 
 pub(super) struct Wake(File);
 
+/// Has the helper forget the guest's connections.
+pub(super) fn reset(bridge: &NetHelperFrameBridge, _wanted: impl Fn() -> bool) {
+    bridge.reset();
+}
+
 impl Wake {
     pub(super) fn new(_bridge: &NetHelperFrameBridge) -> io::Result<Self> {
         new_eventfd().map(Self)

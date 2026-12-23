@@ -18,8 +18,10 @@ use guesthouse_kosm_bus_proto::{
     net_tx_queue,
 };
 use smoltcp::wire::EthernetAddress;
+use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -34,6 +36,13 @@ const FAILED: &str = "failed ";
 const MOST_SETUP: u32 = 4 * 1024 * 1024;
 /// The one ring pair a virtio card has.
 const QUEUES: u16 = 1;
+
+/// A program that ends up in [`run_net_helper`] when it is started like this.
+#[derive(Clone, Debug)]
+pub struct NetHelperProgram {
+    pub path: PathBuf,
+    pub arguments: Vec<OsString>,
+}
 
 /// What a guest's network is to be.
 #[derive(Clone, Debug, PartialEq, Eq)]
