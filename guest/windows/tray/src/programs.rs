@@ -1,10 +1,10 @@
 //! "Is this program on the card?": the programs with a window, and the adapter each draws on, from
-//! Windows' "GPU Engine" counters, whose instances name a process, an adapter by its LUID and an
-//! engine's kind. Two things are flagged, and only these: a program drawing on Microsoft's Basic
-//! Render Driver (software), and a program the person gave its own "Optimizations for windowed
-//! games: off" in Windows' graphics settings, which keeps a copy of every frame. The host's own
-//! "Faster Programs in a Window" entries are per folder in HKLM's Direct3D key, not these, so they
-//! are never flagged.
+//! Windows' "GPU Engine" counters and, for paravirtual adapters those counters leave out, graphics
+//! kernel statistics. Two things are flagged, and only these: a program drawing on Microsoft's Basic
+//! Render Driver (software) with no real GPU, and a program the person gave its own "Optimizations
+//! for windowed games: off" in Windows' graphics settings, which keeps a copy of every frame. The
+//! host's own "Faster Programs in a Window" entries are per folder in HKLM's Direct3D key, not
+//! these, so they are never flagged.
 
 use crate::facts::{Label, Tone};
 
@@ -45,6 +45,17 @@ pub fn is_software(adapter: &str) -> bool {
     adapter.to_ascii_lowercase().contains("basic render")
 }
 
+/// Sorts and deduplicates adapter names, dropping Basic Render whenever a real GPU is also listed
+/// so an idle software engine beside the card does not pollute the row.
+pub fn normalize_adapters(mut adapters: Vec<String>) -> Vec<String> {
+    adapters.sort();
+    adapters.dedup();
+    if adapters.iter().any(|a| !is_software(a)) {
+        adapters.retain(|a| !is_software(a));
+    }
+    adapters
+}
+
 /// A program with a window, as the tab lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program {
@@ -66,7 +77,7 @@ pub struct Verdict {
 }
 
 pub fn verdict(program: &Program) -> Verdict {
-    if program.adapters.iter().any(|a| is_software(a)) {
+    if !program.adapters.is_empty() && program.adapters.iter().all(|a| is_software(a)) {
         return Verdict {
             label: Label { text: "Software rendering".into(), tone: Tone::Warning },
             why: Some(

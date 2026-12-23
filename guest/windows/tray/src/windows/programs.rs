@@ -1,7 +1,8 @@
 //! The Programs tab's readings (src/programs.rs judges them): the windows on this desktop, Windows'
-//! "GPU Engine" counters for which process draws on which adapter, the adapters' names by LUID
-//! (D3DKMT), and the person's per-program graphics settings. It exists only while the tab shows:
-//! the counters' query is opened when the tab opens and closed when it closes.
+//! "GPU Engine" counters for which process draws on which adapter, graphics-kernel statistics for
+//! paravirtual render adapters (which those counters leave out), the adapters' names by LUID
+//! (D3DKMT and DXGI), and the person's per-program graphics settings. It exists only while the tab
+//! shows: the counters' query is opened when the tab opens and closed when it closes.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -9,11 +10,13 @@ use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Wdk::Graphics::Direct3D::{
-    D3DKMT_ADAPTERINFO, D3DKMT_ADAPTERREGISTRYINFO, D3DKMT_CLOSEADAPTER, D3DKMT_ENUMADAPTERS2,
-    D3DKMT_QUERYADAPTERINFO, D3DKMTCloseAdapter, D3DKMTEnumAdapters2, D3DKMTQueryAdapterInfo,
-    KMTQAITYPE_ADAPTERREGISTRYINFO,
+    D3DKMT_ADAPTERINFO, D3DKMT_ADAPTERREGISTRYINFO, D3DKMT_ADAPTERTYPE, D3DKMT_CLOSEADAPTER,
+    D3DKMT_ENUMADAPTERS2, D3DKMT_QUERYADAPTERINFO, D3DKMT_QUERYSTATISTICS, D3DKMT_QUERYSTATISTICS_ADAPTER,
+    D3DKMT_QUERYSTATISTICS_PROCESS_NODE, D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT, D3DKMTCloseAdapter,
+    D3DKMTEnumAdapters2, D3DKMTQueryAdapterInfo, D3DKMTQueryStatistics, KMTQAITYPE_ADAPTERREGISTRYINFO,
+    KMTQAITYPE_ADAPTERTYPE,
 };
-use windows_sys::Win32::Foundation::{HWND, LPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LUID};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
 };
@@ -23,8 +26,8 @@ use windows_sys::Win32::System::Performance::{
 };
 use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW,
+    GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId,
@@ -42,12 +45,26 @@ const PREFERENCES_KEY: &str = r"Software\Microsoft\DirectX\UserGpuPreferences";
 /// WARP, Direct3D's software renderer, which a program drawing without the GPU loads.
 const SOFTWARE_DLL: &str = "d3d10warp.dll";
 const SOFTWARE_NAME: &str = "Microsoft Basic Render Driver";
+/// D3DKMT_ADAPTERTYPE bits from d3dkmthk.h.
+const ADAPTER_RENDER: u32 = 1 << 0;
+const ADAPTER_SOFTWARE: u32 = 1 << 2;
+const ADAPTER_INDIRECT_DISPLAY: u32 = 1 << 6;
+const ADAPTER_PARAVIRTUALIZED: u32 = 1 << 7;
+/// Bounds segment and node queries per adapter even if a driver reports huge counts.
+const MAX_STAT_ITEMS: u32 = 64;
+
+struct ParavirtualAdapter {
+    luid: Luid,
+    segments: u32,
+    nodes: u32,
+}
 
 /// The open counters, and what was learnt of each process, kept only for those still running.
 pub struct Gpu {
     query: Owned,
     counter: PDH_HCOUNTER,
     adapters: HashMap<Luid, String>,
+    paravirtual: Vec<ParavirtualAdapter>,
     software: HashMap<u32, bool>,
 }
 
@@ -69,9 +86,9 @@ impl Gpu {
             return None;
         }
         // DXGI's names first: under GPU-PV the kernel's registry names don't resolve.
-        let mut names = adapters();
+        let (mut names, paravirtual) = adapters();
         names.extend(dxgi_adapters());
-        Some(Gpu { query, counter, adapters: names, software: HashMap::new() })
+        Some(Gpu { query, counter, adapters: names, paravirtual, software: HashMap::new() })
     }
 
     /// The programs with a window now, each with the adapters it draws on.
@@ -87,14 +104,24 @@ impl Gpu {
         for (pid, title) in windows {
             let path = image_path(pid).unwrap_or_default();
             let exe = path.rsplit('\\').next().unwrap_or("").to_owned();
-            let mut adapters: Vec<String> = engines
-                .get(&pid)
-                .into_iter()
-                .flatten()
-                .map(|luid| self.adapters.get(luid).cloned().unwrap_or_else(|| "Unknown adapter".to_owned()))
-                .collect();
-            adapters.sort();
-            adapters.dedup();
+            let mut luids: HashSet<Luid> = engines.get(&pid).into_iter().flatten().copied().collect();
+            if !self.paravirtual.is_empty()
+                && let Some(process) = open_for_stats(pid)
+            {
+                for adapter in &self.paravirtual {
+                    if !luids.contains(&adapter.luid) && process_uses_adapter(process.raw(), adapter) {
+                        luids.insert(adapter.luid);
+                    }
+                }
+            }
+            let mut adapters = programs::normalize_adapters(
+                luids
+                    .into_iter()
+                    .map(|luid| {
+                        self.adapters.get(&luid).cloned().unwrap_or_else(|| "Unknown adapter".to_owned())
+                    })
+                    .collect(),
+            );
             if adapters.is_empty()
                 && *self.software.entry(pid).or_insert_with(|| loads_module(pid, SOFTWARE_DLL))
             {
@@ -140,18 +167,20 @@ impl Gpu {
     }
 }
 
-/// Each adapter's name by its LUID, as Windows' kernel lists them.
-fn adapters() -> HashMap<Luid, String> {
+/// Each adapter's name by its LUID, and the paravirtual render adapters (which Windows' GPU
+/// Engine counters omit), as Windows' kernel lists them.
+fn adapters() -> (HashMap<Luid, String>, Vec<ParavirtualAdapter>) {
     let mut out = HashMap::new();
+    let mut paravirtual = Vec::new();
     let mut list = D3DKMT_ENUMADAPTERS2 { NumAdapters: 0, pAdapters: null_mut() };
     // SAFETY: first the count, then room for that many; each adapter opened is closed below.
     if unsafe { D3DKMTEnumAdapters2(&mut list) } < 0 || list.NumAdapters == 0 {
-        return out;
+        return (out, paravirtual);
     }
     let mut found: Vec<D3DKMT_ADAPTERINFO> = vec![unsafe { zeroed() }; list.NumAdapters as usize];
     list.pAdapters = found.as_mut_ptr();
     if unsafe { D3DKMTEnumAdapters2(&mut list) } < 0 {
-        return out;
+        return (out, paravirtual);
     }
     found.truncate(list.NumAdapters as usize);
     for adapter in &found {
@@ -170,10 +199,94 @@ fn adapters() -> HashMap<Luid, String> {
         };
         let luid = (adapter.AdapterLuid.HighPart as u32, adapter.AdapterLuid.LowPart);
         out.insert(luid, if name.is_empty() { "Unnamed adapter".to_owned() } else { name });
+        if is_paravirtual_render(adapter.hAdapter)
+            && let Some((segments, nodes)) = adapter_counts(luid)
+            && (segments > 0 || nodes > 0)
+        {
+            paravirtual.push(ParavirtualAdapter { luid, segments, nodes });
+        }
         // SAFETY: opened by the enumeration.
         unsafe { D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER { hAdapter: adapter.hAdapter }) };
     }
-    out
+    (out, paravirtual)
+}
+
+fn to_luid(luid: Luid) -> LUID {
+    LUID { LowPart: luid.1, HighPart: luid.0 as i32 }
+}
+
+/// Whether an open adapter handle is a paravirtual hardware render adapter (not Basic Render and
+/// not an indirect display adapter).
+fn is_paravirtual_render(handle: u32) -> bool {
+    // SAFETY: plain struct filled by the query for an open adapter handle.
+    let mut kind: D3DKMT_ADAPTERTYPE = unsafe { zeroed() };
+    let mut query = D3DKMT_QUERYADAPTERINFO {
+        hAdapter: handle,
+        Type: KMTQAITYPE_ADAPTERTYPE,
+        pPrivateDriverData: (&mut kind as *mut D3DKMT_ADAPTERTYPE).cast(),
+        PrivateDriverDataSize: size_of::<D3DKMT_ADAPTERTYPE>() as u32,
+    };
+    if unsafe { D3DKMTQueryAdapterInfo(&mut query) } < 0 {
+        return false;
+    }
+    let bits = unsafe { kind.Anonymous.Value };
+    (bits & ADAPTER_RENDER != 0)
+        && (bits & ADAPTER_PARAVIRTUALIZED != 0)
+        && (bits & ADAPTER_SOFTWARE == 0)
+        && (bits & ADAPTER_INDIRECT_DISPLAY == 0)
+}
+
+/// An adapter's segment and node counts from graphics-kernel statistics, clamped defensively.
+fn adapter_counts(luid: Luid) -> Option<(u32, u32)> {
+    // SAFETY: plain struct whose result is written in place by D3DKMTQueryStatistics.
+    let mut query: D3DKMT_QUERYSTATISTICS = unsafe { zeroed() };
+    query.Type = D3DKMT_QUERYSTATISTICS_ADAPTER;
+    query.AdapterLuid = to_luid(luid);
+    if unsafe { D3DKMTQueryStatistics((&mut query as *mut D3DKMT_QUERYSTATISTICS).cast_const()) } < 0 {
+        return None;
+    }
+    let info = unsafe { query.QueryResult.AdapterInformation };
+    Some((info.NbSegments.min(MAX_STAT_ITEMS), info.NodeCount.min(MAX_STAT_ITEMS)))
+}
+
+fn open_for_stats(pid: u32) -> Option<Owned> {
+    // SAFETY: handle is closed when Owned drops. Try full query access first, then limited.
+    Owned::handle(unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, 0, pid) })
+        .or_else(|| Owned::handle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) }))
+}
+
+/// Whether a process has committed memory or running time on a paravirtual render adapter.
+fn process_uses_adapter(process: *mut c_void, adapter: &ParavirtualAdapter) -> bool {
+    let luid = to_luid(adapter.luid);
+    for segment in 0..adapter.segments {
+        // SAFETY: plain struct filled in place by D3DKMTQueryStatistics.
+        let mut query: D3DKMT_QUERYSTATISTICS = unsafe { zeroed() };
+        query.Type = D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT;
+        query.AdapterLuid = luid;
+        query.hProcess = process;
+        query.Anonymous.QueryProcessSegment.SegmentId = segment;
+        if unsafe { D3DKMTQueryStatistics((&mut query as *mut D3DKMT_QUERYSTATISTICS).cast_const()) } < 0 {
+            break;
+        }
+        if unsafe { query.QueryResult.ProcessSegmentInformation.BytesCommitted } > 0 {
+            return true;
+        }
+    }
+    for node in 0..adapter.nodes {
+        // SAFETY: plain struct filled in place by D3DKMTQueryStatistics.
+        let mut query: D3DKMT_QUERYSTATISTICS = unsafe { zeroed() };
+        query.Type = D3DKMT_QUERYSTATISTICS_PROCESS_NODE;
+        query.AdapterLuid = luid;
+        query.hProcess = process;
+        query.Anonymous.QueryProcessNode.NodeId = node;
+        if unsafe { D3DKMTQueryStatistics((&mut query as *mut D3DKMT_QUERYSTATISTICS).cast_const()) } < 0 {
+            break;
+        }
+        if unsafe { query.QueryResult.ProcessNodeInformation.RunningTime } > 0 {
+            return true;
+        }
+    }
+    false
 }
 
 /// DXGI's adapters by LUID, read once in the window's process, which is short-lived: each DXGI
