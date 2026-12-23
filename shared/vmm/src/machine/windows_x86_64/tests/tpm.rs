@@ -10,6 +10,8 @@ use crate::devices::{BuiltinTpm2Backend, TpmBackend};
 const LEFT: &[u8; 16] = b"kept by the TPM!";
 const STORED: &str = "guest: stored\n";
 const REFUSED: &str = "guest: the TPM refused\n";
+/// A guest is through in seconds. On a PC that has much else to do it takes more than a minute.
+const LONG: Duration = Duration::from_secs(240);
 /// Set for the process that is there to be killed, to the folder with its files.
 const TO_BE_KILLED: &str = "GUESTHOUSE_TEST_TPM_KILL";
 
@@ -116,7 +118,7 @@ fn run_in(folder: &Path, kernel: PathBuf, then_restart: bool) -> (ExitReason, St
         ..MachineConfig::default()
     };
     let machine = WindowsMachine::new(&cfg).unwrap();
-    end_after(&machine, Duration::from_secs(60));
+    end_after(&machine, LONG);
     let end = std::thread::scope(|scope| {
         let guest = scope.spawn(|| machine.run());
         while !guest.is_finished() {
@@ -186,7 +188,7 @@ fn a_killed_vmm_takes_nothing_from_the_tpm_that_the_guest_was_told_is_there() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let late = Instant::now() + Duration::from_secs(60);
+    let late = Instant::now() + LONG;
     let log = || {
         String::from_utf8_lossy(&std::fs::read(folder.path().join("console.log")).unwrap_or_default())
             .into_owned()
