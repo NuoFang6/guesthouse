@@ -15,6 +15,7 @@ use guesthouse_firmware_store::{
 };
 
 use super::policy::Policies;
+use crate::machine::SecureBoot;
 
 /// An `EFI_STATUS` that is an error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,7 +46,7 @@ const FIRMWARE_SHARE: usize = 0x4000;
 /// What there is for variables that go when the machine restarts.
 const PASSING_ROOM: usize = 0x4_0000;
 
-/// EDK2's `gEfiSecureBootEnableDisableGuid`: whether the owner wants Secure Boot, beside the keys.
+/// EDK2's `gEfiSecureBootEnableDisableGuid`: whether Secure Boot is wanted, beside the keys. The host says that.
 const ENABLE_VENDOR: Guid =
     guid(0xf0a3_0bc7, 0xaf08, 0x4556, [0x99, 0xc4, 0x00, 0x10, 0x09, 0xc9, 0x3a, 0x44]);
 const ENABLE: &str = "SecureBootEnable";
@@ -66,9 +67,10 @@ const SIGNATURE_KINDS: [Guid; 4] = [
 /// How far the machine's start is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Phase {
-    /// Only the firmware's own code has run, and its setup screen.
+    /// Only the firmware's own code has run.
     Firmware,
-    /// It has started a program of somebody else, or is about to.
+    /// It has started a program, or is about to. Its own setup screen is one too, and nothing here can tell that from
+    /// somebody else's.
     Programs,
     /// The operating system has ended the firmware's boot services.
     System,
@@ -97,6 +99,7 @@ pub(super) struct Service<M> {
     pub(super) policies: Policies,
     phase: Phase,
     check: Check,
+    host: SecureBoot,
     /// The file couldn't be written. Nobody knows what is in it then, but `kept` is what counts.
     broken: bool,
 }
@@ -114,8 +117,20 @@ fn same(variable: &Variable, vendor: &Guid, name: &str) -> bool {
 }
 
 impl<M: Medium> Service<M> {
-    pub(super) fn new(mut store: Store, mut medium: M, check: Check) -> Result<Self, String> {
+    pub(super) fn new(
+        mut store: Store,
+        mut medium: M,
+        check: Check,
+        host: SecureBoot,
+    ) -> Result<Self, String> {
         store.recover(&mut medium).map_err(|e| format!("repair the variables: {e}"))?;
+        // A file that another hypervisor has used can hold these, and what is kept would count more than what the
+        // host says.
+        for (vendor, name) in [(ENABLE_VENDOR, ENABLE), (CUSTOM_VENDOR, CUSTOM)] {
+            if store.variables()?.iter().any(|variable| same(variable, &vendor, name)) {
+                store.delete(vendor, name, &mut medium).map_err(|e| format!("delete {name}: {e}"))?;
+            }
+        }
         let kept = store.variables()?;
         let mut service = Self {
             store,
@@ -125,6 +140,7 @@ impl<M: Medium> Service<M> {
             policies: Policies::default(),
             phase: Phase::Firmware,
             check,
+            host,
             broken: false,
         };
         service.restart();
@@ -168,16 +184,21 @@ impl<M: Medium> Service<M> {
     /// `SetupMode` follows the platform key at once. `SecureBoot` says how this start is, so an operating system
     /// that changes the key doesn't change it.
     fn report_mode(&mut self) {
-        let keys = self.find(&GLOBAL, "PK").is_some();
+        let keys = self.has_platform_key();
         self.report("SetupMode", vec![u8::from(!keys)]);
         if self.phase < Phase::System {
-            // Without a word of the owner's, keys mean on.
-            let wanted = self.find(&ENABLE_VENDOR, ENABLE).is_none_or(|enable| enable.data != [0]);
-            self.report("SecureBoot", vec![u8::from(keys && wanted)]);
-            if keys && self.find(&ENABLE_VENDOR, ENABLE).is_none() {
-                self.pass(ENABLE_VENDOR, ENABLE, NON_VOLATILE | BOOT_SERVICE, vec![1]);
+            let on = u8::from(keys && self.host.on);
+            self.report("SecureBoot", vec![on]);
+            // For the setup screen, which shows it only while there are keys.
+            self.passing.retain(|other| !same(other, &ENABLE_VENDOR, ENABLE));
+            if keys {
+                self.pass(ENABLE_VENDOR, ENABLE, NON_VOLATILE | BOOT_SERVICE, vec![on]);
             }
         }
+    }
+
+    pub(super) fn has_platform_key(&self) -> bool {
+        self.find(&GLOBAL, "PK").is_some()
     }
 
     fn find(&self, vendor: &Guid, name: &str) -> Option<&Variable> {
@@ -252,10 +273,13 @@ impl<M: Medium> Service<M> {
             return Err(WRITE_PROTECTED);
         }
         // Who can write these can turn Secure Boot off. EDK2 lets every program do it that runs before the system.
-        let switch = matches!((&vendor, name), (&ENABLE_VENDOR, ENABLE) | (&CUSTOM_VENDOR, CUSTOM));
+        // Here not even the firmware can, as nobody knows for sure that it is the firmware who asks.
+        if matches!((&vendor, name), (&ENABLE_VENDOR, ENABLE) | (&CUSTOM_VENDOR, CUSTOM)) {
+            return self.set_switch(vendor, name, asked, data);
+        }
         // So can a program that the firmware starts on its own before the system. No system needs one.
         let early = vendor == GLOBAL && (name.starts_with("Driver") || name.starts_with("SysPrep"));
-        if (switch || early) && self.phase != Phase::Firmware {
+        if early && self.phase != Phase::Firmware {
             return Err(WRITE_PROTECTED);
         }
         self.policies.allow(&vendor, name, asked, data.len(), |vendor, name| {
@@ -284,20 +308,25 @@ impl<M: Medium> Service<M> {
         if self.phase == Phase::System && attributes & (RUNTIME | NON_VOLATILE) != RUNTIME | NON_VOLATILE {
             return Err(INVALID);
         }
-        if (vendor, name) == (CUSTOM_VENDOR, CUSTOM) {
-            // Never outlives the start in which the user is at the setup screen.
-            self.pass(vendor, name, attributes, data.into());
-            return Ok(());
-        }
         let mut value = there.filter(|_| appends).map_or_else(Vec::new, |old| old.data.clone());
         value.extend(data);
         if value.is_empty() {
             return Ok(());
         }
-        self.write(Variable { vendor, name: name.into(), attributes, time: Time::default(), data: value })?;
-        if (vendor, name) == (ENABLE_VENDOR, ENABLE) {
-            self.report_mode();
+        self.write(Variable { vendor, name: name.into(), attributes, time: Time::default(), data: value })
+    }
+
+    /// The setup screen's two. It may write again what is there, and turn `CustomMode` on where the host allows that or
+    /// it opens nothing, as there is no platform key. That never outlives this start of the machine.
+    fn set_switch(&mut self, vendor: Guid, name: &str, asked: u32, data: &[u8]) -> Result<(), Refused> {
+        let there = self.find(&vendor, name).is_some_and(|old| (old.attributes, &*old.data) == (asked, data));
+        let custom = name == CUSTOM
+            && asked == NON_VOLATILE | BOOT_SERVICE
+            && (data == [0] || (data == [1] && (self.host.keys_unlocked || !self.has_platform_key())));
+        if self.phase == Phase::System || !(there || custom) {
+            return Err(WRITE_PROTECTED);
         }
+        self.pass(vendor, name, asked, data.into());
         Ok(())
     }
 
@@ -317,14 +346,15 @@ impl<M: Medium> Service<M> {
         let change = Signed::read(data).ok_or(VIOLATION)?;
         let time = change.time.seconds().ok_or(VIOLATION)?;
         let there = self.find(&vendor, name);
-        let setup = self.find(&GLOBAL, "PK").is_none();
-        let custom = self.phase == Phase::Firmware
+        let setup = !self.has_platform_key();
+        let custom = self.host.keys_unlocked
+            && self.phase < Phase::System
             && self.find(&CUSTOM_VENDOR, CUSTOM).is_some_and(|custom| custom.data == [1]);
+        // An old change can't be played again. One that only adds may come late.
+        if !custom && !appends && there.is_some_and(|old| old.time.seconds() >= Some(time)) {
+            return Err(VIOLATION);
+        }
         if !setup && !custom {
-            // An old change can't be played again. One that only adds may come late.
-            if !appends && there.is_some_and(|old| old.time.seconds() >= Some(time)) {
-                return Err(VIOLATION);
-            }
             let asked = attributes | if appends { APPEND } else { 0 };
             let name: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
             let content = [&name, &vendor[..], &asked.to_le_bytes(), &change.time.0, change.value].concat();
@@ -402,13 +432,7 @@ impl<M: Medium> Service<M> {
         }
         self.kept.retain(|other| !same(other, vendor, name));
         self.passing.retain(|other| !same(other, vendor, name));
-        if (vendor, name) == (&GLOBAL, "PK")
-            && self.kept.iter().any(|other| same(other, &ENABLE_VENDOR, ENABLE))
-        {
-            // An "off" was about the keys that were there. The next ones mean on again.
-            return self.remove(&ENABLE_VENDOR, ENABLE);
-        }
-        if (vendor, name) == (&GLOBAL, "PK") || (vendor, name) == (&ENABLE_VENDOR, ENABLE) {
+        if (vendor, name) == (&GLOBAL, "PK") {
             self.report_mode();
         }
         Ok(())

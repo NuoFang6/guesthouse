@@ -185,6 +185,23 @@ impl SmmMode {
     }
 }
 
+/// What the host decides about Secure Boot, for `--uefi-vars`. Nothing in the guest can change it, not even the
+/// firmware.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SecureBoot {
+    /// Whether it is on, once there is a platform key.
+    pub on: bool,
+    /// Whether the firmware's setup screen may change the keys without a signature, for as long as this process runs.
+    /// Any other program could too that Secure Boot lets start before the system.
+    pub keys_unlocked: bool,
+}
+
+impl Default for SecureBoot {
+    fn default() -> Self {
+        Self { on: true, keys_unlocked: false }
+    }
+}
+
 /// x86_64 Hyper-V enlightenments and VMBus policy (`--hyperv [auto|on|off]`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum HypervMode {
@@ -262,6 +279,8 @@ pub struct MachineConfig {
     pub vars_path: PathBuf,
     /// Instead of `vars_path`, on Windows: this process keeps the variables, and the guest can only ask for them.
     pub uefi_vars: Option<PathBuf>,
+    /// What only the host decides about them. The guest's firmware can't.
+    pub secure_boot: SecureBoot,
     pub disks: Vec<DiskSpec>,
     pub cdrom: Option<PathBuf>,
     pub answer_disc: Option<PathBuf>,
@@ -407,6 +426,7 @@ impl Default for MachineConfig {
             code_path: PathBuf::new(),
             vars_path: PathBuf::new(),
             uefi_vars: None,
+            secure_boot: SecureBoot::default(),
             disks: Vec::new(),
             cdrom: None,
             answer_disc: None,

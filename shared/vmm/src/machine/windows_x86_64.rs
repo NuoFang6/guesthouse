@@ -180,7 +180,8 @@ impl WindowsMachine {
         let mut builder =
             Q35Builder::new(cfg, Arc::clone(&mem), Arc::clone(&irq) as Arc<dyn IrqChip>, plan, None)?;
         if let Some(path) = &cfg.uefi_vars {
-            let vars = UefiVars::open(path, Arc::clone(&mem)).map_err(|e| format!("--uefi-vars {e}"))?;
+            let vars = UefiVars::open(path, Arc::clone(&mem), cfg.secure_boot)
+                .map_err(|e| format!("--uefi-vars {e}"))?;
             builder.uefi_vars = Some(Arc::new(vars));
         }
         let sound = sound::add_card(cfg, &mem, &builder)?;

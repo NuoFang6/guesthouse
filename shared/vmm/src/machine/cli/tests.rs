@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use super::*;
-use crate::machine::resolve_smm_enabled;
+use crate::machine::{SecureBoot, resolve_smm_enabled};
 
 #[test]
 fn smm_mode_cli_parsing_and_resolve_smm_enabled_matrix() {
@@ -605,17 +605,26 @@ fn nvfwd_virgl_and_fw_cfg_cli_parsing_and_validation() {
 #[test]
 fn the_variables_are_either_in_a_flash_or_outside_of_the_guest() {
     let parse = |args: &[&str]| match MachineConfig::parse_args(args.iter().copied()) {
-        Ok(CliParseOutcome::Run(cfg)) => Ok(cfg.uefi_vars),
+        Ok(CliParseOutcome::Run(cfg)) => Ok((cfg.uefi_vars, cfg.secure_boot)),
         Ok(_) => panic!("expected Run"),
         Err(error) => Err(error),
     };
     let outside = ["--uefi-vars", "/vm/vars.fd"];
+    let decided = ["--secure-boot", "off", "--unlock-secure-boot-keys", "1"];
+    let chosen = parse(&[&["--code", "/fw/code.fd"], &outside[..], &decided].concat());
     let alone = parse(&[&["--code", "/fw/code.fd"], &outside[..]].concat());
     if cfg!(all(windows, target_arch = "x86_64")) {
-        assert_eq!(alone, Ok(Some("/vm/vars.fd".into())));
+        let path = Some("/vm/vars.fd".into());
+        assert_eq!(alone, Ok((path.clone(), SecureBoot { on: true, keys_unlocked: false })));
+        assert_eq!(chosen, Ok((path, SecureBoot { on: false, keys_unlocked: true })));
     } else {
         assert!(alone.is_err());
     }
     parse(&[&["--code", "/fw/code.fd", "--vars", "/vm/other.fd"], &outside[..]].concat()).unwrap_err();
     parse(&[&["--kernel", "/boot/vmlinuz"], &outside[..]].concat()).unwrap_err();
+    // A guest that has its variables itself would decide itself.
+    for option in decided.chunks(2) {
+        let flash = ["--code", "/fw/code.fd", "--vars", "/vm/other.fd"];
+        assert!(parse(&[&flash, option].concat()).unwrap_err().contains("need --uefi-vars"));
+    }
 }

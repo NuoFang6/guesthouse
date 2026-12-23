@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use guesthouse_firmware_store::Store;
 use guesthouse_firmware_store::change::Medium;
 
+use crate::machine::SecureBoot;
 use crate::mem::GuestMemory;
 use crate::os::{FileExt, sync_file_barrier};
 use crate::storage::open_claimed;
@@ -91,7 +92,7 @@ pub struct UefiVars<M = VarsFile> {
 
 impl UefiVars {
     /// `path` is a file as EDK2's build makes it, `OVMF_VARS.fd`.
-    pub fn open(path: &Path, mem: Arc<GuestMemory>) -> Result<Self, String> {
+    pub fn open(path: &Path, mem: Arc<GuestMemory>, host: SecureBoot) -> Result<Self, String> {
         let fail = |e: io::Error| format!("{}: {e}", path.display());
         // A second machine that writes it too would damage it.
         let file = open_claimed(OpenOptions::new().read(true).write(true), path).map_err(fail)?;
@@ -102,13 +103,26 @@ impl UefiVars {
         let mut file = VarsFile(file);
         let named = |e| format!("{}: {e}", path.display());
         let store = Store::open(file.read().map_err(fail)?).map_err(named)?;
-        Self::new(store, file, mem, crate::os::is_signed_by).map_err(named)
+        let vars = Self::new(store, file, mem, crate::os::is_signed_by, host).map_err(named)?;
+        if host.on && !vars.state().service.has_platform_key() {
+            eprintln!(
+                "guesthouse-vmm: Secure Boot is off, as there is no platform key in {}",
+                path.display()
+            );
+        }
+        Ok(vars)
     }
 }
 
 impl<M: Medium> UefiVars<M> {
-    fn new(store: Store, medium: M, mem: Arc<GuestMemory>, check: Check) -> Result<Self, String> {
-        let service = Service::new(store, medium, check)?;
+    fn new(
+        store: Store,
+        medium: M,
+        mem: Arc<GuestMemory>,
+        check: Check,
+        host: SecureBoot,
+    ) -> Result<Self, String> {
+        let service = Service::new(store, medium, check, host)?;
         Ok(Self { mem, state: Mutex::new(State { service, status: DONE, size: 0, address: 0 }) })
     }
 

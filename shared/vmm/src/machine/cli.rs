@@ -85,6 +85,14 @@ impl MachineConfig {
                 "--uefi-vars" => {
                     cfg.uefi_vars = Some(PathBuf::from(next_val("--uefi-vars", &mut iter)?));
                 }
+                "--secure-boot" => {
+                    cfg.secure_boot.on =
+                        parse_bool_flag("--secure-boot", &next_val("--secure-boot", &mut iter)?)?;
+                }
+                "--unlock-secure-boot-keys" => {
+                    let v = next_val("--unlock-secure-boot-keys", &mut iter)?;
+                    cfg.secure_boot.keys_unlocked = parse_bool_flag("--unlock-secure-boot-keys", &v)?;
+                }
                 "--disk" => {
                     cfg.disks.push(DiskSpec::from_path(PathBuf::from(next_val("--disk", &mut iter)?)))
                 }
@@ -583,6 +591,10 @@ Options:
   --vars <path>                   Persistent UEFI NVRAM flash image (vars.fd)
   --uefi-vars <path>              Such a file kept outside of the guest, for firmware built with QEMU_PV_VARS
                                   (Windows hosts only, instead of --vars)
+  --secure-boot <0|1>             With --uefi-vars: whether Secure Boot is on, once there is a platform key. The
+                                  guest can't change it (default: 1)
+  --unlock-secure-boot-keys <0|1> With --uefi-vars: let the firmware's setup screen change the keys without a
+                                  signature, until this process ends (default: 0)
   --disk <path>                   Raw disk image, or on Windows a .vhdx (repeatable; first is primary boot disk)
   --disk-spec <json>              Structured disk JSON: {\"path\",\"read_only\",\"controller\",\"serial\",\"cow\",\"flush\"} (repeatable);
                                   \"cow\" and \"flush\" are not there on macOS, and {\"fd\",\"kind\":\"block\"|\"nbd\"} for \"path\",

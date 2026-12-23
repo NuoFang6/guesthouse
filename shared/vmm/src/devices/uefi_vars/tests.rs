@@ -90,8 +90,12 @@ const EXCHANGE: u8 = 2;
 const STRANGER: u8 = 9;
 
 fn service(file: &Bytes) -> Service<Bytes> {
+    service_of(file, SecureBoot::default())
+}
+
+fn service_of(file: &Bytes, host: SecureBoot) -> Service<Bytes> {
     let store = Store::open(file.0.lock().unwrap().clone()).unwrap();
-    Service::new(store, file.clone(), check).unwrap()
+    Service::new(store, file.clone(), check, host).unwrap()
 }
 
 fn file(variables: &[(Guid, &str, u32, Vec<u8>)]) -> Bytes {
@@ -140,26 +144,62 @@ fn what_is_set_is_there_after_a_restart_and_in_a_new_process() {
     assert_eq!(vars.set(OURS, "kept", 0, b""), Err(NOT_FOUND));
 }
 
+const SWITCH: u32 = NON_VOLATILE | BOOT_SERVICE;
+
 #[test]
-fn keys_turn_secure_boot_on_and_the_owner_can_turn_it_off_before_programs_run() {
+fn only_the_host_turns_secure_boot_on_or_off() {
     assert_eq!(modes(&service(&file(&[]))), [[0], [1]]);
+    // As another hypervisor could have left it: off, and open for every key.
     let file = with_keys();
-    let mut vars = service(&file);
-    assert_eq!(modes(&vars), [[1], [0]]);
-    vars.set(ENABLE, "SecureBootEnable", NON_VOLATILE | BOOT_SERVICE, &[0]).unwrap();
-    vars.restart();
-    assert_eq!(modes(&vars), [[0], [0]]);
-    vars.set(ENABLE, "SecureBootEnable", NON_VOLATILE | BOOT_SERVICE, &[1]).unwrap();
+    let mut store = Store::open(file.0.lock().unwrap().clone()).unwrap();
+    for (vendor, name, value) in [(ENABLE, "SecureBootEnable", 0), (CUSTOM, "CustomMode", 1)] {
+        let (name, time, data) = (name.into(), Time::default(), vec![value]);
+        store.add(&Variable { vendor, name, attributes: SWITCH, time, data }).unwrap();
+    }
+    *file.0.lock().unwrap() = store.into_file();
+    for on in [true, false] {
+        let host = SecureBoot { on, ..SecureBoot::default() };
+        let mut vars = service_of(&file, host);
+        let as_ever = |vars: &Service<Bytes>| {
+            assert_eq!(modes(vars), [[u8::from(on)], [0]]);
+            if vars.phase() < Phase::System {
+                assert_eq!(value(vars, ENABLE, "SecureBootEnable").unwrap(), [u8::from(on)]);
+                assert_eq!(value(vars, CUSTOM, "CustomMode").unwrap(), [0]);
+            }
+        };
+        as_ever(&vars);
+        for phase in [Phase::Firmware, Phase::Programs, Phase::System] {
+            vars.reach(phase);
+            for (vendor, name, other) in
+                [(ENABLE, "SecureBootEnable", u8::from(!on)), (CUSTOM, "CustomMode", 1)]
+            {
+                for (attributes, data) in
+                    [(SWITCH, &[other][..]), (SWITCH, &[1, 1]), (KEPT, &[other]), (SWITCH, &[]), (0, &[])]
+                {
+                    assert_eq!(vars.set(vendor, name, attributes, data), Err(WRITE_PROTECTED), "{name}");
+                }
+            }
+            as_ever(&vars);
+        }
+        vars.restart();
+        as_ever(&vars);
+        // The setup screen writes what is there again when it is left.
+        vars.set(ENABLE, "SecureBootEnable", SWITCH, &[u8::from(on)]).unwrap();
+        vars.set(CUSTOM, "CustomMode", SWITCH, &[0]).unwrap();
+        as_ever(&vars);
+    }
+    let left = Store::open(file.0.lock().unwrap().clone()).unwrap().variables().unwrap();
+    assert!(left.iter().all(|variable| [GLOBAL, SECURITY_DATABASE].contains(&variable.vendor)));
+}
+
+#[test]
+fn what_starts_before_the_system_is_the_firmware_s_to_say() {
+    let mut vars = service(&with_keys());
     for phase in [Phase::Programs, Phase::System] {
         vars.reach(phase);
-        for (vendor, name, off) in [(ENABLE, "SecureBootEnable", 0), (CUSTOM, "CustomMode", 1)] {
-            for (attributes, data) in [(NON_VOLATILE | BOOT_SERVICE, &[off][..]), (0, &[])] {
-                assert_eq!(vars.set(vendor, name, attributes, data), Err(WRITE_PROTECTED), "{name}");
-            }
+        for name in ["DriverOrder", "Driver0000", "SysPrepOrder", "SysPrep0000"] {
+            assert_eq!(vars.set(GLOBAL, name, KEPT, &[0; 2]), Err(WRITE_PROTECTED));
         }
-    }
-    for name in ["DriverOrder", "Driver0000", "SysPrepOrder", "SysPrep0000"] {
-        assert_eq!(vars.set(GLOBAL, name, KEPT, &[0; 2]), Err(WRITE_PROTECTED));
     }
     vars.set(GLOBAL, "BootOrder", KEPT, &[0; 2]).unwrap();
     for name in ["SecureBoot", "SetupMode", "SignatureSupport", "VendorKeys"] {
@@ -168,7 +208,6 @@ fn keys_turn_secure_boot_on_and_the_owner_can_turn_it_off_before_programs_run() 
     // A later phase doesn't end because somebody names an earlier one.
     vars.reach(Phase::Firmware);
     assert_eq!(vars.phase(), Phase::System);
-    assert_eq!(modes(&service(&file)), [[1], [0]]);
 }
 
 #[test]
@@ -256,37 +295,77 @@ fn a_list_grows_by_what_is_new_in_it() {
 fn the_platform_key_s_holder_can_take_it_out_and_the_next_one_put_theirs_in() {
     let file = with_keys();
     let mut vars = service(&file);
-    vars.set(ENABLE, "SecureBootEnable", NON_VOLATILE | BOOT_SERVICE, &[0]).unwrap();
-    assert_eq!(modes(&vars), [[0], [0]]);
     let delete = signed(GLOBAL, "PK", KEYS, 1, &[], PLATFORM, false);
     vars.set(GLOBAL, "PK", KEYS, &delete).unwrap();
     assert_eq!(modes(&vars), [[0], [1]]);
+    // The setup screen hides its switch then.
+    assert_eq!(value(&vars, ENABLE, "SecureBootEnable"), Err(NOT_FOUND));
     // No signature counts in setup mode, but the value still has to be keys.
     let two = [key(5), key(6)].concat();
     for bad in [&two, &hash(1)] {
         let change = signed(GLOBAL, "PK", KEYS, 2, bad, STRANGER, false);
         assert_eq!(vars.set(GLOBAL, "PK", KEYS, &change), Err(INVALID));
     }
+    // And be newer than what is there.
+    let sign = |day| signed(GLOBAL, "KEK", KEYS, day, &key(6), STRANGER, false);
+    let mut old = sign(1);
+    old[..2].copy_from_slice(&2020u16.to_le_bytes());
+    assert_eq!(vars.set(GLOBAL, "KEK", KEYS, &old), Err(VIOLATION));
+    vars.set(GLOBAL, "KEK", KEYS, &sign(3)).unwrap();
+    assert_eq!(vars.set(GLOBAL, "KEK", KEYS, &sign(3)), Err(VIOLATION));
+
     let change = signed(GLOBAL, "PK", KEYS, 2, &key(5), STRANGER, false);
     vars.set(GLOBAL, "PK", KEYS, &change).unwrap();
     assert_eq!(modes(&vars), [[1], [0]]);
     assert_eq!(modes(&service(&file)), [[1], [0]]);
+    // From here on a signature is needed again.
+    assert_eq!(vars.set(GLOBAL, "KEK", KEYS, &sign(4)), Err(VIOLATION));
 }
 
+/// Even the firmware can't, unless the host has allowed it: a hole in it would be one for the keys as well.
 #[test]
-fn only_the_setup_screen_changes_keys_without_a_signature() {
-    let change = signed(SECURITY_DATABASE, "db", KEYS, 1, &key(7), STRANGER, false);
-    for phase in [Phase::Firmware, Phase::Programs, Phase::System] {
-        let file = with_keys();
-        let mut vars = service(&file);
-        vars.set(CUSTOM, "CustomMode", NON_VOLATILE | BOOT_SERVICE, &[1]).unwrap();
-        vars.reach(phase);
-        let done = vars.set(SECURITY_DATABASE, "db", KEYS, &change);
-        assert_eq!(done, if phase == Phase::Firmware { Ok(()) } else { Err(VIOLATION) });
-        // The next start is without it.
-        vars.restart();
-        assert_eq!(value(&vars, CUSTOM, "CustomMode").unwrap(), [0]);
+fn nobody_changes_keys_without_a_signature_until_the_host_unlocks_them() {
+    let keys = [(GLOBAL, "PK"), (GLOBAL, "KEK"), (SECURITY_DATABASE, "db"), (SECURITY_DATABASE, "dbx")];
+    for keys_unlocked in [false, true] {
+        for phase in [Phase::Firmware, Phase::Programs, Phase::System] {
+            let may = keys_unlocked && phase != Phase::System;
+            let file = with_keys();
+            let before = file.0.lock().unwrap().clone();
+            let mut vars = service_of(&file, SecureBoot { keys_unlocked, ..SecureBoot::default() });
+            // Each start anew, but not in a new process.
+            for day in [1, 2] {
+                let open = vars.set(CUSTOM, "CustomMode", SWITCH, &[1]);
+                assert_eq!(open, if keys_unlocked { Ok(()) } else { Err(WRITE_PROTECTED) });
+                vars.reach(phase);
+                for (vendor, name) in keys {
+                    let change = signed(vendor, name, KEYS, day, &key(7), STRANGER, false);
+                    let done = vars.set(vendor, name, KEYS, &change);
+                    assert_eq!(done, if may { Ok(()) } else { Err(VIOLATION) }, "{name}");
+                    let delete = signed(vendor, name, KEYS, 9, &[], STRANGER, false);
+                    assert!(name == "PK" || may == vars.set(vendor, name, KEYS, &delete).is_ok());
+                }
+                assert!(may || *file.0.lock().unwrap() == before);
+                // The next start is without it.
+                vars.restart();
+                assert_eq!(value(&vars, CUSTOM, "CustomMode").unwrap(), [0]);
+            }
+        }
     }
+}
+
+/// Without a platform key the setup screen puts keys in as ever, but the first one closes that.
+#[test]
+fn setup_mode_ends_with_the_platform_key() {
+    let mut vars = service(&file(&[]));
+    vars.set(CUSTOM, "CustomMode", SWITCH, &[1]).unwrap();
+    for (vendor, name) in [(SECURITY_DATABASE, "db"), (GLOBAL, "KEK"), (GLOBAL, "PK")] {
+        vars.set(vendor, name, KEYS, &signed(vendor, name, KEYS, 1, &key(7), STRANGER, false)).unwrap();
+    }
+    assert_eq!(value(&vars, CUSTOM, "CustomMode").unwrap(), [1]);
+    let change = signed(SECURITY_DATABASE, "db", KEYS, 2, &key(8), STRANGER, false);
+    assert_eq!(vars.set(SECURITY_DATABASE, "db", KEYS, &change), Err(VIOLATION));
+    vars.set(CUSTOM, "CustomMode", SWITCH, &[0]).unwrap();
+    assert_eq!(vars.set(CUSTOM, "CustomMode", SWITCH, &[1]), Err(WRITE_PROTECTED));
 }
 
 #[test]
@@ -343,17 +422,18 @@ fn only_one_machine_at_a_time_has_the_file() {
     let path = folder.path().join("vars.fd");
     std::fs::write(&path, &*with_keys().0.lock().unwrap()).unwrap();
     let mem = Arc::new(GuestMemory::new_shm(0, 0x10_0000).unwrap());
-    let first = UefiVars::open(&path, Arc::clone(&mem)).unwrap();
-    assert!(UefiVars::open(&path, Arc::clone(&mem)).err().unwrap().contains("vars.fd"));
+    let open = |mem| UefiVars::open(&path, mem, SecureBoot::default());
+    let first = open(Arc::clone(&mem)).unwrap();
+    assert!(open(Arc::clone(&mem)).err().unwrap().contains("vars.fd"));
     first.state().service.set(OURS, "kept", KEPT, b"one").unwrap();
     // It can still be looked at.
     std::fs::read(&path).unwrap();
     drop(first);
-    let next = UefiVars::open(&path, Arc::clone(&mem)).unwrap();
+    let next = open(Arc::clone(&mem)).unwrap();
     assert_eq!(next.state().service.get(&OURS, "kept").unwrap().data, b"one");
     drop(next);
     std::fs::write(&path, b"nothing like it").unwrap();
-    assert!(UefiVars::open(&path, mem).is_err());
+    assert!(open(mem).is_err());
 }
 
 /// A machine's memory with the device beside it, spoken to as OVMF does.
@@ -373,7 +453,7 @@ impl Guest {
     fn new(file: Bytes) -> Self {
         let mem = Arc::new(GuestMemory::new_shm(0, 0x10_0000).unwrap());
         let store = Store::open(file.0.lock().unwrap().clone()).unwrap();
-        let vars = UefiVars::new(store, file, Arc::clone(&mem), check).unwrap();
+        let vars = UefiVars::new(store, file, Arc::clone(&mem), check, SecureBoot::default()).unwrap();
         let guest = Self { mem, vars };
         guest.set_up();
         guest
@@ -564,7 +644,8 @@ impl Medium for Full {
 fn a_file_that_can_t_be_written_is_said_and_written_once_it_can_be() {
     let (file, full) = (with_keys(), Arc::new(AtomicBool::new(false)));
     let store = Store::open(file.0.lock().unwrap().clone()).unwrap();
-    let mut vars = Service::new(store, Full(file.clone(), full.clone()), check).unwrap();
+    let mut vars =
+        Service::new(store, Full(file.clone(), full.clone()), check, SecureBoot::default()).unwrap();
     vars.set(OURS, "a", KEPT, b"before").unwrap();
     full.store(true, Ordering::Relaxed);
     assert_eq!(vars.set(OURS, "a", KEPT, b"refused"), Err(service::DEVICE_ERROR));

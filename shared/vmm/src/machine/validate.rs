@@ -82,6 +82,9 @@ impl MachineConfig {
             if self.kernel.is_some() || !self.vars_path.as_os_str().is_empty() {
                 return Err("--uefi-vars takes the place of --vars and needs --code".to_string());
             }
+        } else if self.secure_boot != SecureBoot::default() {
+            // Without that device nobody would follow them.
+            return Err("--secure-boot and --unlock-secure-boot-keys need --uefi-vars".to_string());
         }
         if let Some(ref spec) = self.cpu_pin
             && spec.trim().is_empty()

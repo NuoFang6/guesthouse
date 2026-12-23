@@ -11,6 +11,7 @@ use super::*;
 use crate::devices::tpm_crb::sha256;
 
 mod leftovers;
+mod setup_screen;
 
 const KEPT: u32 = NON_VOLATILE | BOOT_SERVICE | RUNTIME;
 /// EDK2's `gEfiSecureBootEnableDisableGuid`.
@@ -426,6 +427,20 @@ fn secure_boot_starts_only_what_its_keys_allow() {
         }
         assert!(after.iter().all(|variable| variable.name != "PK" || variable.data[..16] == CERTIFICATE));
     }
+}
+
+/// The host's word counts for the firmware as well: whatever is on the disk starts then, but the keys are as safe.
+#[test]
+fn the_host_turns_secure_boot_off() {
+    let (Some(code), Some(vars)) = (built("OVMF_CODE.fd"), built("OVMF_VARS.secboot.fd")) else { return };
+    let _turn = one_at_a_time();
+    let vars = std::fs::read(vars).unwrap();
+    let mut machine = Setup::new(code, &vars, &fat(&[(PROGRAM, &counter(2))]), DiskController::Nvme);
+    machine.cfg.secure_boot.on = false;
+    let (end, log) = machine.run();
+    assert_eq!(end, ExitReason::PowerOff, "{log}");
+    // Off is what `SecureBootEnable` says already.
+    assert_eq!(said(&log), ["OA1 A0 A[[", "AA2 A0 A[["], "{log}");
 }
 
 /// Adds the entry that starts `\EFI\BOOT\BOOTX64.EFI` with this command line.
