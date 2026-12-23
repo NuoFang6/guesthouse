@@ -3,10 +3,10 @@ use guesthouse_jail::{Grant, Plan, Support, disable_dumpable, filters, landlock,
 use guesthouse_share_core::{Access, Share, run_stdio_confined, serve_listener};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
-use rustix::process::{Signal, set_parent_process_death_signal};
+use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, set_parent_process_death_signal};
 use std::ffi::OsString;
 use std::io::{Error, Read, Result, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::{CommandExt, parent_id};
 use std::path::Path;
@@ -92,8 +92,11 @@ fn comes_within(said: &impl AsFd, patience: Duration) -> Result<bool> {
 /// Serves the folder on `socket` until `parent` ends.
 fn serve(socket: &Path, parent: u32) -> Result<()> {
     set_parent_process_death_signal(Some(Signal::KILL))?;
+    let ended = || Error::other("the program it serves the folder for has ended");
+    let pid = i32::try_from(parent).ok().and_then(Pid::from_raw).ok_or_else(ended)?;
+    let program = pidfd_open(pid, PidfdFlags::empty())?;
     if parent_id() != parent {
-        return Err(Error::other("the program it serves the folder for has ended"));
+        return Err(ended());
     }
     // What a program was started with stays to be read in `/proc`, whatever it does to its variables. This
     // closes that, and its memory, to the user's other programs.
@@ -106,8 +109,20 @@ fn serve(socket: &Path, parent: u32) -> Result<()> {
     if std::env::var_os(JAIL).is_none_or(|word| word != NO_JAIL) {
         confine(folder.as_ref(), access)?;
     }
+    // Only now, as the jail's rules for files hold for this thread and those it starts from here on.
+    end_with(program)?;
     std::io::stdout().write_all(READY)?;
     serve_listener(share, &listener)
+}
+
+/// Ends this process when `program` does. The kernel sends the signal of a parent's death with the parent's
+/// own rights, and the net helper's jail lets it signal nobody, so that signal doesn't come from there.
+fn end_with(program: OwnedFd) -> Result<()> {
+    let wait = move || {
+        while poll(&mut [PollFd::new(&program, PollFlags::IN)], None) == Err(Errno::INTR) {}
+        std::process::exit(0)
+    };
+    std::thread::Builder::new().spawn(wait).map(drop)
 }
 
 /// What faces the guest here reaches the folder and nothing else, no network and no other file.
