@@ -1,6 +1,85 @@
 /* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1 */
 #pragma once
 
+static bool write_plane_rows(struct vdec_transport *io, const uint8_t *src, size_t stride,
+			     size_t row_bytes, size_t rows) {
+	if (stride == row_bytes)
+		return write_all(io, src, row_bytes * rows);
+	uint8_t chunk[65536];
+	if (row_bytes > sizeof(chunk)) {
+		for (size_t row = 0; row < rows; row++) {
+			if (!write_all(io, src + row * stride, row_bytes))
+				return false;
+		}
+		return true;
+	}
+	size_t filled = 0;
+	for (size_t row = 0; row < rows; row++) {
+		if (filled + row_bytes > sizeof(chunk)) {
+			if (!write_all(io, chunk, filled))
+				return false;
+			filled = 0;
+		}
+		memcpy(chunk + filled, src + row * stride, row_bytes);
+		filled += row_bytes;
+	}
+	return filled == 0 || write_all(io, chunk, filled);
+}
+
+/* Streams packed NV12/P010 rows directly from the locked CVPixelBuffer without allocating a
+ * full-frame staging buffer (used when output is immediate and uncompressed). */
+static void frame_write_pb_raw(struct vdec_session *s, int64_t pts, CVPixelBufferRef pb) {
+	if (s->send_err) return;
+	if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+		s->send_err = 1;
+		return;
+	}
+	size_t w = CVPixelBufferGetWidth(pb);
+	size_t h = CVPixelBufferGetHeight(pb);
+	size_t uv_h = (h + 1) / 2;
+	size_t bpc = pb_fourcc(pb) == VDEC_FOURCC_P010 ? 2 : 1;
+	size_t row_bytes = w * bpc;
+	size_t y_bytes = row_bytes * h;
+	size_t uv_row = chroma_row(w) * bpc;
+	size_t uv_bytes = uv_row * uv_h;
+	size_t total = y_bytes + uv_bytes;
+	const uint8_t *y_src = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+	size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+	const uint8_t *uv_src = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+	size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+	bool fits = w && h && w <= VDEC_MAX_SIDE && h <= VDEC_MAX_SIDE &&
+		    CVPixelBufferGetPlaneCount(pb) == 2 && y_src && uv_src && y_stride >= row_bytes &&
+		    uv_stride >= uv_row && CVPixelBufferGetHeightOfPlane(pb, 0) >= h &&
+		    CVPixelBufferGetHeightOfPlane(pb, 1) >= uv_h;
+	if (!fits) {
+		CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+		s->send_err = 1;
+		return;
+	}
+	uint32_t extra = ((uint32_t)w & 0xffffu) | (((uint32_t)chroma_row(w) & 0xffffu) << 16);
+#ifdef VDEC_TIMING
+	if (s->timing && s->ntiming < VDEC_TIMING_MAX)
+		s->timing[s->ntiming].copied = mach_absolute_time();
+#endif
+	bool ok = send_hdr(s->io, VDEC_RSP_FRAME, s->id, (uint32_t)total, (uint64_t)pts, (uint32_t)w, (uint32_t)h, extra) &&
+		  write_plane_rows(s->io, y_src, y_stride, row_bytes, h) &&
+		  write_plane_rows(s->io, uv_src, uv_stride, uv_row, uv_h);
+	CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+	if (!ok) {
+		s->send_err = 1;
+		return;
+	}
+	s->frame_count++;
+	s->nv12_bytes += total;
+	s->payload_bytes += total;
+#ifdef VDEC_TIMING
+	size_t slot = s->display_order && s->ntiming > 0 ? s->ntiming - 1 : s->ntiming;
+	if (s->timing && slot < VDEC_TIMING_MAX) s->timing[slot].written = mach_absolute_time();
+#endif
+	s->last_out_pts = pts;
+	s->any_out = true;
+}
+
 static void frame_write(struct vdec_session *s, int64_t pts, size_t w, size_t h,
 			const uint8_t *nv12, size_t bytes) {
 	if (s->send_err) return;
@@ -37,15 +116,20 @@ static void frame_write(struct vdec_session *s, int64_t pts, size_t w, size_t h,
 
 /* Writes the earliest held frames until at most `keep` wait. */
 static void held_emit(struct vdec_session *s, size_t keep) {
-	while (s->nheld > keep) {
+	while (s->nheld > keep && !s->send_err) {
 		struct vdec_held f = s->held[0];
-		s->nheld--;
-		g_held_bytes -= f.bytes;
-		memmove(&s->held[0], &s->held[1], sizeof(s->held[0]) * s->nheld);
 		if (f.pb) {
 			frame_emit_iosurface(s, f.pts, f.pb);
+			if (s->backpressure)
+				break; /* retain picture until guest calls FREE_SURFACE + DRAIN */
+			s->nheld--;
+			g_held_bytes -= f.bytes;
+			memmove(&s->held[0], &s->held[1], sizeof(s->held[0]) * s->nheld);
 			CVPixelBufferRelease(f.pb);
 		} else {
+			s->nheld--;
+			g_held_bytes -= f.bytes;
+			memmove(&s->held[0], &s->held[1], sizeof(s->held[0]) * s->nheld);
 			frame_write(s, f.pts, f.w, f.h, f.nv12, f.bytes);
 			free(f.nv12);
 		}
@@ -80,7 +164,16 @@ static void held_insert(struct vdec_session *s, uint8_t *nv12, CVPixelBufferRef 
 		}
 		if (s->reorder < MAX_HELD - 1) s->reorder++;
 	}
-	if (s->nheld == MAX_HELD) held_emit(s, MAX_HELD - 1);
+	if (s->nheld == MAX_HELD) {
+		held_emit(s, MAX_HELD - 1);
+		if (s->nheld == MAX_HELD) {
+			if (pb)
+				CVPixelBufferRelease(pb);
+			else
+				free(nv12);
+			return;
+		}
+	}
 	size_t i = s->nheld;
 	while (i > 0 && s->held[i - 1].pts > pts) i--;
 	memmove(&s->held[i + 1], &s->held[i], sizeof(s->held[0]) * (s->nheld - i));
@@ -91,7 +184,8 @@ static void held_insert(struct vdec_session *s, uint8_t *nv12, CVPixelBufferRef 
 	/* Over the connection's budget: this session's earliest frames leave now. Either that
 	 * brings the total back under it or this session holds nothing, so the total stays
 	 * bounded by the budget whatever the other sessions hold. */
-	while (g_held_bytes > MAX_HELD_BYTES && s->nheld > 0) held_emit(s, s->nheld - 1);
+	while (g_held_bytes > MAX_HELD_BYTES && s->nheld > 0 && !s->backpressure && !s->send_err)
+		held_emit(s, s->nheld - 1);
 }
 
 static void dec_callback(void *decompressionOutputRefCon, void *sourceFrameRefCon,
@@ -128,6 +222,10 @@ static void dec_callback(void *decompressionOutputRefCon, void *sourceFrameRefCo
 		frame_emit_iosurface(s, pts_val, pb);
 		return;
 	}
+	if (!s->display_order && (!s->lz4 || s->prefer_raw)) {
+		frame_write_pb_raw(s, pts_val, (CVPixelBufferRef)imageBuffer);
+		return;
+	}
 	size_t w = 0, h = 0, total = 0;
 	uint8_t *packed = frame_pack((CVPixelBufferRef)imageBuffer, &w, &h, &total);
 	if (!packed) { s->send_err = 1; return; }
@@ -143,10 +241,16 @@ static void dec_callback(void *decompressionOutputRefCon, void *sourceFrameRefCo
 }
 
 static void session_destroy(struct vdec_session *s) {
-	if (s->lz4 && s->frame_count && log_line()) {
-		fprintf(stderr, "guesthouse-vdec: session %u: %llu frames, %llu NV12 bytes, %llu payload bytes\n",
-			s->id, (unsigned long long)s->frame_count, (unsigned long long)s->nv12_bytes,
-			(unsigned long long)s->payload_bytes);
+	if (s->frame_count && log_line()) {
+		if (s->iosurface) {
+			fprintf(stderr, "guesthouse-vdec: session %u: iosurface, %llu frames\n",
+				s->id, (unsigned long long)s->frame_count);
+		} else {
+			const char *mode = s->lz4 ? "lz4-capable" : "raw";
+			fprintf(stderr, "guesthouse-vdec: session %u: %s, %llu frames, %llu NV12 bytes, %llu payload bytes\n",
+				s->id, mode, (unsigned long long)s->frame_count, (unsigned long long)s->nv12_bytes,
+				(unsigned long long)s->payload_bytes);
+		}
 	}
 #ifdef VDEC_TIMING
 	if (s->timing) {
@@ -280,12 +384,13 @@ static bool decoder_for(struct vdec_session *s, CMVideoFormatDescriptionRef fmt)
 						   (__bridge CFDictionaryRef)attrs,
 						   &cb, &s->dec);
 	s->params_dirty = false;
-	if (st == noErr && s->dec && s->display_order && log_line()) {
+	if (st == noErr && s->dec && log_line()) {
 		CFTypeRef hardware = NULL;
 		VTSessionCopyProperty(s->dec, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
 				      kCFAllocatorDefault, &hardware);
-		fprintf(stderr, "guesthouse-vdec: session %u: hardware %s\n", s->id,
-			hardware == kCFBooleanTrue ? "yes" : hardware == kCFBooleanFalse ? "no" : "unknown");
+		fprintf(stderr, "guesthouse-vdec: session %u: hardware %s (%s)\n", s->id,
+			hardware == kCFBooleanTrue ? "yes" : hardware == kCFBooleanFalse ? "no" : "unknown",
+			s->iosurface ? "iosurface" : "bytes");
 		if (hardware) CFRelease(hardware);
 	}
 	if (st != noErr || !s->dec) return false;
