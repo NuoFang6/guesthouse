@@ -70,14 +70,19 @@ impl Jail {
         Jail { runs: Runs::Machine, ..Jail::new(&container_name(id)).memory_limit(memory_limit) }
     }
 
+    /// The container's SID, for the access list of something that only it is to be let at. It has that whether
+    /// Windows was told of the container yet or not.
+    pub fn sid(&self) -> io::Result<String> {
+        text(Container::derive(&self.profile)?.sid)
+    }
+
     /// The name by which the pipe that the program makes as `\\.\pipe\LOCAL\<name>` is opened from outside.
     /// It can make them nowhere else.
     pub fn pipe(&self, name: &str) -> io::Result<String> {
-        let container = Container::derive(&self.profile)?;
+        let sid = self.sid()?;
         let mut session = 0;
         // SAFETY: `session` is a place for the answer.
         check(unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) })?;
-        let sid = text(container.sid)?;
         Ok(format!(r"\\.\pipe\Sessions\{session}\AppContainerNamedObjects\{sid}\{name}"))
     }
 }
