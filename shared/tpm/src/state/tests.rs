@@ -51,10 +51,10 @@ fn what_was_saved_last_is_there_for_the_next_one() {
     let folder = tempfile::tempdir().unwrap();
     for kind in [Kind::Builtin, Kind::Full] {
         let path = new_file(folder.path(), kind);
+        assert_eq!(id(&File::open(&path).unwrap(), kind).unwrap(), ID);
         for round in 1..=5 {
             let (mut file, before) = open(&path, kind).unwrap();
             assert!(before == Found { state: state(round - 1), is_last: true }, "round {round}");
-            assert_eq!(file.id(), ID);
             for saved in [state(99), state(round)] {
                 file.save(&saved).unwrap();
             }

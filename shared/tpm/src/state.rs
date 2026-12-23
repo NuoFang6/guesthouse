@@ -182,7 +182,12 @@ fn check_head(head: &[u8; HEAD], kind: Kind) -> io::Result<()> {
         return Err(refuse("it is damaged at its beginning"));
     }
     if number(20) != kind as u32 {
-        return Err(refuse("another kind of TPM made it, and this one can't read it"));
+        let made_by = match number(20) {
+            1 => "the small one that is built in",
+            2 => "the full one",
+            _ => "one that this Guesthouse doesn't know",
+        };
+        return Err(refuse(format!("another kind of TPM made it, {made_by}, and this one can't read it")));
     }
     Ok(())
 }
@@ -250,17 +255,32 @@ impl Found {
     }
 }
 
+/// What the maker of the state in `file` called it, if `kind` can read it. Whether the state itself is whole shows
+/// when it's opened.
+pub fn id(file: &File, kind: Kind) -> io::Result<Id> {
+    let about = file.metadata()?;
+    let mut head = [0; HEAD];
+    // First, as a state of the other TPM has another length, and should be called what it is.
+    if about.is_file() && about.len() >= HEAD as u64 {
+        file.read(&mut head, 0)?;
+        check_head(&head, kind)?;
+    }
+    if !about.is_file() || about.len() != kind.length() {
+        return Err(refuse(format!(
+            "it isn't the state of a TPM that Guesthouse made, or not all of it: it has {} bytes, not {}",
+            about.len(),
+            kind.length()
+        )));
+    }
+    let mut id = [0; 16];
+    id.copy_from_slice(&head[24..HEAD_FIELDS]);
+    Ok(id)
+}
+
 impl StateFile {
     /// The state in `file`, which has to be open for this process alone to write to.
     pub fn open(file: File, kind: Kind) -> io::Result<(Self, Found)> {
-        let about = file.metadata()?;
-        if !about.is_file() || about.len() != kind.length() {
-            return Err(refuse(format!(
-                "it isn't the state of a TPM that Guesthouse made, or not all of it: it has {} bytes, not {}",
-                about.len(),
-                kind.length()
-            )));
-        }
+        id(&file, kind)?;
         Self::over(Box::new(file), kind)
     }
 
@@ -304,19 +324,14 @@ impl StateFile {
         Ok(())
     }
 
-    /// What the file's maker called it.
-    pub fn id(&self) -> &[u8] {
-        &self.head[24..HEAD_FIELDS]
-    }
-
     /// As after a guest that has saved a lot.
-    #[cfg(any(test, feature = "test-disk"))]
+    #[cfg(any(test, feature = "testing"))]
     pub fn use_up(&mut self) {
         self.pace.use_up();
     }
 }
 
-#[cfg(any(test, feature = "test-disk"))]
+#[cfg(any(test, feature = "testing"))]
 pub mod disk;
 #[cfg(test)]
 mod tests;

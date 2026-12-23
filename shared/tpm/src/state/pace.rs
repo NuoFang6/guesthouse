@@ -45,7 +45,7 @@ impl Pace {
     }
 
     /// As after a guest that has saved a lot.
-    #[cfg(any(test, feature = "test-disk"))]
+    #[cfg(any(test, feature = "testing"))]
     pub(super) fn use_up(&mut self) {
         (self.in_hand, self.counted) = (0, Instant::now());
     }

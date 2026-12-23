@@ -6,6 +6,9 @@
 //! (`windows/tpm`), since it is a lot of C that reads what a guest wrote. Both keep their [`state`] in the same
 //! kind of file, and the VMM talks to the second through [`wire`].
 
+#[cfg(any(test, feature = "testing"))]
+pub mod guest;
+pub mod log;
 pub mod state;
 #[cfg(windows)]
 pub mod windows;

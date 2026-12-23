@@ -88,7 +88,7 @@ smoltcp = { version = "0.14", default-features = false, features = [
 ] }
 
 [dev-dependencies]
-guesthouse-tpm = { path = "../tpm", features = ["test-disk"] }
+guesthouse-tpm = { path = "../tpm", features = ["testing"] }
 tempfile = "3"
 
 # Has Windows itself make and read disks for the tests.
