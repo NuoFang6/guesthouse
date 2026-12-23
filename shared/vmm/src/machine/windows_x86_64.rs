@@ -53,7 +53,8 @@ impl Machine {
         let vcpus = machine.vcpus.remote();
         on_console_end(move || vcpus.request_shutdown(ExitReason::Quit))
             .map_err(|e| format!("watch the console: {e}"))?;
-        eprintln!("guesthouse-vmm: sandbox=none (there is none on Windows yet)");
+        // All it works with is open, and no processor has run yet.
+        crate::sandbox::windows::enter(cfg.require_sandbox)?;
         let reason = machine.run();
         log_exit(&reason);
         // Saves what is left to save.
@@ -64,7 +65,6 @@ impl Machine {
 
 fn refuse_what_is_missing(cfg: &MachineConfig) -> Result<(), String> {
     let missing = [
-        ("--require-sandbox", cfg.require_sandbox),
         ("--gpupv-* options", cfg.has_any_gpupv_option()),
         ("--smm on", cfg.smm == SmmMode::On),
         ("--balloon 1", cfg.balloon),

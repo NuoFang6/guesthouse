@@ -18,10 +18,10 @@ fn linux_without_hypervs_clocks_copies_restarts_and_copies_the_rest() {
 
 #[test]
 fn linux_without_hypervs_clocks_does_not_notice_a_pause() {
-    pauses_go_unnoticed(HypervMode::Off, PLAIN_PC);
+    in_a_folder(|place| pauses_go_unnoticed(place, HypervMode::Off, PLAIN_PC));
 }
 
 #[test]
 fn linux_with_no_timer_but_the_chip_does_not_notice_a_pause() {
-    pauses_go_unnoticed(HypervMode::Off, "nopv nolapic_timer");
+    in_a_folder(|place| pauses_go_unnoticed(place, HypervMode::Off, "nopv nolapic_timer"));
 }
