@@ -158,7 +158,8 @@ impl Usb {
             entered,
             release: Mutex::new(release),
         });
-        Arc::get_mut(&mut h.xhci.core).unwrap().irq_sink = irq.clone();
+        let xhci = Arc::get_mut(&mut h.xhci).unwrap();
+        Arc::get_mut(&mut xhci.core).unwrap().irq_sink = irq.clone();
         self.configure(&mut h);
         if !initially_high {
             h.xhci.bar_write(0, RT_IR0_BASE + IR_IMAN, 4, u64::from(IMAN_IP | IMAN_IE));

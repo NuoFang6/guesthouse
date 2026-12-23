@@ -238,8 +238,8 @@ impl MachineConfig {
             if p.as_os_str().is_empty() {
                 return Err("--input-sock path must not be empty".to_string());
             }
-            if !cfg!(target_os = "linux") {
-                return Err("--input-sock is only served on Linux".to_string());
+            if !cfg!(any(target_os = "linux", windows)) {
+                return Err("--input-sock is only served on Linux and Windows".to_string());
             }
         }
         if !(1..=31).contains(&self.pvg_slot) {

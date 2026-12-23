@@ -649,8 +649,10 @@ Options:
   --halt-poll-ns <ns>             Per-VM KVM halt-poll cap in nanoseconds (0 disables; Linux KVM)
   --disk-cow <mode>               Throwaway disk CoW mode, not on macOS: off | auto | reflink | overlay (default: off).
                                   Writes go to a nameless file beside the image, or to a disk spec's \"scratch_fd\"
-  --input-sock <path>             Linux: the window's keyboard and pointer, in QMP (0600, peer euid)
-  --frame-sock <path>             Linux ramfb guesthouse-frame-socket listener path
+  --input-sock <path>             Linux: the window's keyboard and pointer, in QMP (0600, peer euid); on Windows
+                                  a pipe's full name
+  --frame-sock <path>             Linux ramfb guesthouse-frame-socket listener path; on Windows a pipe's full name,
+                                  for the firmware's and the boot's picture
   --kvm-fd <fd>                   Pre-opened /dev/kvm file descriptor (>= 3; Linux KVM)
   --ram-fd <fd>                   Pre-opened sealed memfd for guest RAM handover (>= 3; Linux KVM)
   --no-namespaces [0|1]           Skip unprivileged Linux user/net/ipc/uts namespace isolation

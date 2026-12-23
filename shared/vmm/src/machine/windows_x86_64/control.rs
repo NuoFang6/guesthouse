@@ -13,8 +13,10 @@ use super::{Q35Board, WhpResetCause, WhpVcpuManager};
 use crate::arch::x86_64::serial::{Com1SerialPipe, SERIAL_PIPE_ENDS};
 use crate::arch::x86_64::{Ich9PmDevice, X86PFlash};
 use crate::control::held::InputOrder;
+use crate::control::qmp_pipe::{BoundInputPipe, InputPipe};
 use crate::control::{BoundControlServer, ControlServer};
 use crate::devices::AcpiGed;
+use crate::devices::ramfb::{FramePipeRamFbSink, RamFb, RamFbFrameSink, RamFbPublisher};
 use crate::machine::disks::pause::flush_disks;
 use crate::machine::input::MachineInputRouter;
 use crate::machine::{DiskController, MachineConfig};
@@ -27,6 +29,9 @@ use crate::virtio::VirtioBlkDevice;
 
 mod pid_file;
 
+/// As on Linux. A viewer gets fewer when fewer differ.
+const PICTURES_PER_SECOND: u32 = 30;
+
 /// The names that the machine is known by, taken before it is made. A second one that is given the same
 /// names fails here, and leaves the first one's PID file alone.
 pub(super) struct Names {
@@ -34,6 +39,8 @@ pub(super) struct Names {
     pid_file: Option<PidFile>,
     control: Option<BoundControlServer>,
     serial: Option<Vec<PipeEnd>>,
+    input: Option<BoundInputPipe>,
+    frames: Option<Arc<FramePipeRamFbSink>>,
 }
 
 impl Names {
@@ -43,18 +50,37 @@ impl Names {
         let control = control.transpose().map_err(|e| format!("--vmm-sock: {e}"))?;
         let serial = cfg.serial_sock.as_deref().map(|name| serve_pipe(name.as_os_str(), SERIAL_PIPE_ENDS));
         let serial = serial.transpose().map_err(|e| format!("--serial-sock: {e}"))?;
+        let input = cfg.input_sock.as_deref().map(|name| BoundInputPipe::bind(name.as_os_str()));
+        let input = input.transpose().map_err(|e| format!("--input-sock: {e}"))?;
+        let frames = cfg.frame_sock.as_deref().map(|name| FramePipeRamFbSink::bind(name.as_os_str()));
+        let frames = frames.transpose().map_err(|e| format!("--frame-sock: {e}"))?.map(Arc::new);
         let pid_file = cfg.resolved_pid_file().map(PidFile::take).transpose()?;
-        Ok(Self { pid_file, control, serial })
+        Ok(Self { pid_file, control, serial, input, frames })
+    }
+
+    /// Whom the guest's picture goes to, if anybody.
+    pub(super) fn frames(&self) -> Option<Arc<dyn RamFbFrameSink>> {
+        self.frames.clone().map(|frames| frames as _)
     }
 
     /// Let clients in.
     pub(super) fn serve(self, target: WindowsControlTarget) -> Result<Doors, String> {
+        let target = Arc::new(target);
         let com1 = Arc::clone(&target.com1);
         let serial = self.serial.map(|ends| com1.attach_pipe(ends));
         let serial = serial.transpose().map_err(|e| format!("serve --serial-sock: {e}"))?;
-        let control = self.control.map(|control| control.start(Arc::new(target)));
+        let control = self.control.map(|control| control.start(Arc::clone(&target) as _));
         let control = control.transpose().map_err(|e| format!("serve --vmm-sock: {e}"))?;
-        Ok(Doors { _pid_file: self.pid_file, _control: control, _serial: serial })
+        let publisher = target.ramfb.as_ref().map(|ramfb| ramfb.start_publisher(PICTURES_PER_SECOND));
+        let input = self.input.map(|input| input.start(target));
+        let input = input.transpose().map_err(|e| format!("serve --input-sock: {e}"))?;
+        Ok(Doors {
+            _pid_file: self.pid_file,
+            _control: control,
+            _serial: serial,
+            input,
+            _publisher: publisher,
+        })
     }
 }
 
@@ -64,6 +90,17 @@ pub(super) struct Doors {
     _pid_file: Option<PidFile>,
     _control: Option<ControlServer>,
     _serial: Option<Com1SerialPipe>,
+    input: Option<InputPipe>,
+    _publisher: Option<RamFbPublisher>,
+}
+
+impl Doors {
+    /// The guest restarted.
+    pub(super) fn guest_reset(&self) {
+        if let Some(input) = &self.input {
+            input.guest_reset();
+        }
+    }
 }
 
 /// What the control pipe's requests work on.
@@ -81,6 +118,7 @@ pub(super) struct WindowsControlTarget {
     ahci: Option<Arc<AhciPci>>,
     xhci: Option<Arc<XhciPci>>,
     sound: Option<Arc<HdaPci>>,
+    ramfb: Option<Arc<RamFb>>,
     com1: Arc<crate::arch::x86_64::Com1Serial>,
     input: MachineInputRouter,
 }
@@ -106,8 +144,16 @@ impl WindowsControlTarget {
             ahci: board.ahci.clone(),
             xhci: board.xhci.clone(),
             sound,
+            ramfb: board.ramfb.clone(),
             com1: Arc::clone(&board.com1),
             input: MachineInputRouter::with_com1(None, board.xhci.clone(), Arc::clone(&board.com1)),
+        }
+    }
+
+    /// A paused guest draws nothing, so nobody needs to look.
+    fn pause_picture(&self, paused: bool) {
+        if let Some(ramfb) = &self.ramfb {
+            ramfb.set_paused(paused);
         }
     }
 
@@ -144,6 +190,7 @@ impl VmControlTarget for WindowsControlTarget {
         if let Some(sound) = &self.sound {
             sound.set_paused(true);
         }
+        self.pause_picture(true);
         let nvme = self.nvme_primary.iter().chain(&self.nvme_extras);
         let mut errors = flush_disks(PAUSE_PATIENCE, nvme, &self.blk_devices, &self.sata_disks);
         if let Some(Err(err)) = self.nvram.as_ref().map(|nvram| nvram.flush()) {
@@ -157,6 +204,7 @@ impl VmControlTarget for WindowsControlTarget {
         if let Some(sound) = &self.sound {
             sound.set_paused(false);
         }
+        self.pause_picture(false);
         Ok(())
     }
 

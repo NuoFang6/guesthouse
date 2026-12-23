@@ -14,6 +14,7 @@ use crate::hypervisor::whp::tests::one_at_a_time;
 use crate::machine::{DiskController, DiskCowMode, DiskSpec, HypervMode, NetGuestFwd};
 
 mod control;
+mod screen;
 mod timer;
 mod vmbus;
 
@@ -403,14 +404,22 @@ fn what_windows_lacks_is_refused_by_its_name() {
         gpupv_vgpu_sock: Some("vgpu.sock".into()),
         usb_helper_sock: Some("usb.sock".into()),
         cpu_pin: Some("0-3".into()),
+        halt_poll_ns: Some(0),
         balloon: true,
         disk_nocache: true,
         net_guestfwds: vec![NetGuestFwd { guest_ipv4: 0, guest_port: 80, unix_path: "share.sock".into() }],
         ..plain
     };
     let refused = Machine::run(asked).unwrap_err();
-    for name in ["--gpupv", "--usb-helper-sock", "--cpu-pin", "--balloon", "--disk-nocache", "--net-guestfwd"]
-    {
+    for name in [
+        "--gpupv",
+        "--usb-helper-sock",
+        "--cpu-pin",
+        "--halt-poll-ns",
+        "--balloon",
+        "--disk-nocache",
+        "--net-guestfwd",
+    ] {
         assert!(refused.contains(name), "{refused}");
     }
 }
