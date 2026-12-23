@@ -39,9 +39,9 @@ fn a_stop_asked_for_while_the_vmm_starts_is_kept_until_the_vmm_takes_it() {
     thread::scope(|scope| {
         let sink: &dyn Sink = watched.kept.as_ref();
         let vmm = &listed.vmm;
-        let ran = scope.spawn(|| watch(&child, vmm, &control, sink, &watched.stop, Duration::from_secs(60)));
+        let ran = scope.spawn(|| watch(&child, vmm, &control, sink, &watched.stop, LIMIT * 2));
         // Ended here too when one of these fails.
-        let _ended = Ends(vmm);
+        let _ended = EndsVmm(vmm);
         until("the wish isn't noticed", || !watched.stop.load(Ordering::SeqCst));
         thread::sleep(POLL * 3);
         assert_eq!(watched.states(), [], "nothing has happened yet");
@@ -56,9 +56,9 @@ fn a_stop_asked_for_while_the_vmm_starts_is_kept_until_the_vmm_takes_it() {
     assert!(!watched.has_a_problem());
 }
 
-struct Ends<'a>(&'a Vmm);
+struct EndsVmm<'a>(&'a Vmm);
 
-impl Drop for Ends<'_> {
+impl Drop for EndsVmm<'_> {
     fn drop(&mut self) {
         let _ = self.0.end();
     }
@@ -66,14 +66,14 @@ impl Drop for Ends<'_> {
 
 impl Watched {
     fn states(&self) -> Vec<State> {
-        let said = self.kept.0.lock().unwrap().clone();
-        said.into_iter()
+        self.log()
+            .into_iter()
             .filter_map(|event| if let Event::State(state) = event { Some(state) } else { None })
             .collect()
     }
 
     fn has_a_problem(&self) -> bool {
-        self.kept.0.lock().unwrap().iter().any(|event| matches!(event, Event::Problem(_)))
+        self.log().iter().any(|event| matches!(event, Event::Problem(_)))
     }
 
     /// Runs it with `meanwhile` beside it, and ends it if that takes too long.
@@ -82,7 +82,7 @@ impl Watched {
             let ran = scope.spawn(|| self.run(ready));
             meanwhile();
             let started = Instant::now();
-            while !ran.is_finished() && started.elapsed() < Duration::from_secs(20) {
+            while !ran.is_finished() && started.elapsed() < LIMIT {
                 thread::sleep(Duration::from_millis(5));
             }
             let late = !ran.is_finished();

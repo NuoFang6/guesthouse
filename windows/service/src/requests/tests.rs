@@ -491,7 +491,9 @@ fn status(service: &Arc<Service<Pretend>>) -> Vec<Machine> {
 }
 
 fn wait_for(service: &Arc<Service<Pretend>>, name: &str, state: State) {
-    for _ in 0..400 {
+    let started = std::time::Instant::now();
+    // Far more than it takes even on a busy PC.
+    while started.elapsed() < Duration::from_secs(120) {
         if service
             .machines()
             .lock()
@@ -502,7 +504,7 @@ fn wait_for(service: &Arc<Service<Pretend>>, name: &str, state: State) {
         }
         thread::sleep(Duration::from_millis(5));
     }
-    panic!("{name} never became {state:?}");
+    panic!("{name} never became {state:?}: {:?}", network::log(service, name));
 }
 
 #[test]

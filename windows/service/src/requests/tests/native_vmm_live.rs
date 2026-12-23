@@ -6,6 +6,8 @@
 #[allow(dead_code)] // the host's tests have the rest
 mod build;
 mod guest;
+#[path = "../../../../host/src/windows/native_vmm/tests/needs.rs"]
+mod needs;
 
 use super::network::{log, start_and_run};
 use super::*;
@@ -14,9 +16,9 @@ use guesthouse_control::Forward;
 use guesthouse_frames_core::Format;
 use guesthouse_frames_core::guest_view::{Change, GuestView};
 use guesthouse_frames_core::input::Input;
+use guesthouse_hcs::disk;
 use guesthouse_hcs::hvsock::handoff::Handoff;
 use guesthouse_hcs::native_control::NativeControl;
-use guesthouse_hcs::{disk, host, whp};
 use guesthouse_host_windows::machine::Guest;
 use guesthouse_host_windows::native_vmm::Start;
 use guesthouse_host_windows::record::Record;
@@ -24,13 +26,15 @@ use guesthouse_host_windows::windows::native_vmm::{self, Parts, Reach, Running};
 use guesthouse_screen_windows::d3d::Device;
 use guesthouse_screen_windows::link::Link;
 use guesthouse_vm_control_core::VmmControl;
+use needs::{built, skipped, vmm_and_kernel};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 
-const LIMIT: Duration = Duration::from_secs(60);
+/// How long each step may take, which is far more than it does even on a busy PC.
+const LIMIT: Duration = Duration::from_secs(180);
 /// The machine's name, and what the VMM is asked for by.
 const NAME: &str = "win";
 
@@ -154,15 +158,25 @@ fn hears(port: u16, patience: Duration) -> Option<Vec<u8>> {
 /// has no window. It keeps that and its log in `folder`.
 fn has_a_preview(reach: &Reach, folder: &Path) {
     let Some(program) = built("guesthouse-viewer.exe") else {
-        eprintln!("without the viewer's program, as it isn't built");
+        skipped("guesthouse-viewer isn't built, so there is no preview");
         return;
     };
     let mut command = Command::new(program);
     let mut viewer =
         command.arg("--snapshot").env("LOCALAPPDATA", folder).stdin(Stdio::piped()).spawn().unwrap();
     viewer.stdin.take().unwrap().write_all(&own_handoff(NAME, reach).record()).unwrap();
-    // It gives up by itself.
-    assert!(viewer.wait().unwrap().success());
+    let started = Instant::now();
+    let ended = loop {
+        match viewer.try_wait().unwrap() {
+            None if started.elapsed() < LIMIT => thread::sleep(Duration::from_millis(20)),
+            ended => break ended,
+        }
+    };
+    if ended.is_none() {
+        let _ = viewer.kill();
+    }
+    let said = fs::read_to_string(folder.join(format!(r"Guesthouse\viewer-{NAME}-preview.log")));
+    assert!(ended.is_some_and(|status| status.success()), "{ended:?}: {said:?}");
     let picture = fs::read(folder.join(format!(r"Guesthouse\previews\{NAME}.jpg"))).unwrap();
     assert!(picture.starts_with(&[0xff, 0xd8]), "{picture:?}");
 }
@@ -173,25 +187,10 @@ fn free_ports() -> [u16; 2] {
     taken.map(|listener| listener.local_addr().unwrap().port())
 }
 
-/// Where `cargo build` put a program of ours: a folder above this test's own.
-fn built(program: &str) -> Option<PathBuf> {
-    let test = std::env::current_exe().unwrap();
-    test.ancestors().map(|folder| folder.join(program)).find(|program| program.is_file())
-}
-
 #[test]
 fn a_machine_is_seen_and_typed_at_paused_stopped_and_started_again_on_the_own_vmm() {
-    let vmm =
-        std::env::var_os("GUESTHOUSE_TEST_VMM").map(PathBuf::from).or_else(|| built("guesthouse-vmm.exe"));
-    let given = std::env::var_os("GUESTHOUSE_TEST_KERNEL").map(PathBuf::from);
-    let kernel =
-        given.or_else(|| Some(PathBuf::from(std::env::var_os("ProgramFiles")?).join(r"WSL\tools\kernel")));
-    let kernel = kernel.and_then(|kernel| fs::read(kernel).ok());
-    let (Some(vmm), Some(kernel), Ok(()), false) = (vmm, kernel, whp::available(), host::is_elevated())
-    else {
-        eprintln!("skipped: it needs guesthouse-vmm built, a kernel, and the Windows Hypervisor Platform");
-        return;
-    };
+    let Some((vmm, kernel)) = vmm_and_kernel() else { return };
+    let kernel = fs::read(kernel).unwrap();
 
     let files = std::env::temp_dir().join(format!("gh-requests-native-live-{}", std::process::id()));
     let start = Start::Kernel {

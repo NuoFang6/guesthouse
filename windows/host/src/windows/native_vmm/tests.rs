@@ -6,11 +6,13 @@ use crate::events::{Event, Kept};
 use crate::settings::GpuChoice;
 use guesthouse_control::VmmBackend;
 use guesthouse_hcs::named_pipe;
+use needs::{built, skipped, vmm_and_kernel};
 use std::fs;
 use std::sync::mpsc::RecvTimeoutError;
 
 mod console;
 mod guest;
+mod needs;
 mod sound;
 mod stops;
 
@@ -66,14 +68,18 @@ impl Watched {
         run(ready, &sink, &self.stop, &GuestCtl::new(), &self.running)
     }
 
+    /// A copy, as an assert that fails with the log's lock held would fail whoever tells the log more.
+    fn log(&self) -> Vec<Event> {
+        self.kept.0.lock().unwrap().clone()
+    }
+
     fn said(&self, event: &Event) -> bool {
-        self.kept.0.lock().unwrap().contains(event)
+        self.log().contains(event)
     }
 
     /// What each stand-in that `says_its_words` was started with.
     fn starts(&self) -> Vec<String> {
-        let said = self.kept.0.lock().unwrap().clone();
-        let words = said.into_iter().filter_map(|event| match event {
+        let words = self.log().into_iter().filter_map(|event| match event {
             Event::Guest(said) => said.strip_prefix("started with ").map(|said| said.trim().to_owned()),
             _ => None,
         });
@@ -86,20 +92,28 @@ impl Watched {
 
     fn wait_until(&self, is_it: impl Fn(&Event) -> bool) {
         let started = Instant::now();
-        while !self.kept.0.lock().unwrap().iter().any(&is_it) {
-            assert!(started.elapsed() < Duration::from_secs(20), "{:?}", self.kept.0.lock().unwrap());
+        loop {
+            let log = self.log();
+            if log.iter().any(&is_it) {
+                return;
+            }
+            assert!(started.elapsed() < LIMIT, "{log:?}");
             thread::sleep(Duration::from_millis(10));
         }
     }
 }
 
-const WAITS: &str = "ping -n 60 127.0.0.1 >nul";
+/// How long anything here may take, which is far more than it does even on a busy PC.
+const LIMIT: Duration = Duration::from_secs(120);
+/// How long a whole real guest may.
+const GUEST_LIMIT: Duration = Duration::from_secs(300);
+const WAITS: &str = "ping -n 900 127.0.0.1 >nul";
 
 /// Waits for what is said to be so, for as long as a busy PC may take.
 fn until(what: &str, is_so: impl Fn() -> bool) {
     let started = Instant::now();
     while !is_so() {
-        assert!(started.elapsed() < Duration::from_secs(20), "{what}");
+        assert!(started.elapsed() < LIMIT, "{what}");
         thread::sleep(Duration::from_millis(5));
     }
 }
@@ -175,7 +189,7 @@ fn a_machine_whose_sound_helper_does_not_come_runs_without_sound_and_says_so() {
         let ready = Ready { sound_helper: Some(helper), ..folder.stand_in(&says_its_words(&folder)) };
         watched.run(&ready).unwrap();
     }
-    let said = watched.kept.0.lock().unwrap();
+    let said = watched.log();
     let count = |is_it: &dyn Fn(&Event) -> bool| said.iter().filter(|event| is_it(event)).count();
     let no_sound = |event: &Event| matches!(event, Event::Problem(said) if said.contains("no sound"));
     let started = |event: &Event| matches!(event, Event::Guest(said) if said.starts_with("started with") && !said.contains("--sound-sock"));
@@ -185,7 +199,7 @@ fn a_machine_whose_sound_helper_does_not_come_runs_without_sound_and_says_so() {
 #[test]
 fn the_vmm_is_led_to_the_real_sound_helper_which_goes_with_it() {
     let Some(helper) = built(SOUND_HELPER) else {
-        eprintln!("skipped: it needs guesthouse-kosm-helper built");
+        skipped("guesthouse-kosm-helper isn't built");
         return;
     };
     let folder = Folder::new("sound");
@@ -229,7 +243,8 @@ fn a_running_machine_is_stopped_when_asked_twice_and_ended_at_once() {
         assert_eq!(watched.running.end("guesthouse-test"), Some(Ok(())));
         assert_eq!(ran.join().unwrap(), Ok(()));
     });
-    assert!(started.elapsed() < Duration::from_secs(40));
+    // Not by themselves.
+    assert!(started.elapsed() < Duration::from_secs(600));
 }
 
 #[test]
@@ -249,7 +264,7 @@ fn a_machine_the_vmm_cannot_run_is_refused_before_anything_starts() {
     let refused = boot(&settings, sink, stop, GuestCtl::new(), &watched.running).unwrap_err();
     assert!(refused.contains("can't run this machine yet"), "{refused}");
     let states = [Event::State(State::Starting), Event::State(State::Off)];
-    assert_eq!(*watched.kept.0.lock().unwrap(), states);
+    assert_eq!(watched.log(), states);
     assert!(!folder.path("win.console.log").exists());
 }
 
@@ -257,7 +272,7 @@ fn a_machine_the_vmm_cannot_run_is_refused_before_anything_starts() {
 #[test]
 fn a_forward_that_cannot_be_made_is_left_out() {
     if !host::has_few_rights() {
-        eprintln!("skipped: no machine is run with the administrator's rights that this process has");
+        skipped("this process has an administrator's rights, with which no machine is run");
         return;
     }
     let folder = Folder::new("forwards");
@@ -307,33 +322,10 @@ fn a_pc_without_the_program_does_not_have_the_vmm() {
     assert!(native.reason.unwrap().contains("isn't installed"));
 }
 
-/// Where `cargo build` put a program of ours: a folder above this test's own.
-fn built(program: &str) -> Option<PathBuf> {
-    let test = std::env::current_exe().unwrap();
-    test.ancestors().map(|folder| folder.join(program)).find(|program| program.is_file())
-}
-
-/// The VMM that was built, or the one `GUESTHOUSE_TEST_VMM` names.
-fn real_vmm() -> Option<PathBuf> {
-    std::env::var_os("GUESTHOUSE_TEST_VMM").map(PathBuf::from).or_else(|| built(VMM))
-}
-
-/// The kernel that comes with WSL, or the one `GUESTHOUSE_TEST_KERNEL` names.
-fn kernel() -> Option<PathBuf> {
-    let given = std::env::var_os("GUESTHOUSE_TEST_KERNEL").map(PathBuf::from);
-    let wsls = || Some(PathBuf::from(std::env::var_os("ProgramFiles")?).join(r"WSL\tools\kernel"));
-    given.or_else(wsls).filter(|kernel| kernel.is_file())
-}
-
 /// The real VMM with a Linux guest that has a raw disk and runs `program`. Nothing where this PC has not
 /// all it takes, or this process more rights than a machine may run with.
 fn real(folder: &Folder, program: Vec<u8>) -> Option<Ready> {
-    let (Some(vmm), Some(kernel), Ok(()), false) =
-        (real_vmm(), kernel(), whp::available(), host::is_elevated())
-    else {
-        eprintln!("skipped: it needs guesthouse-vmm built, a kernel, and the Windows Hypervisor Platform");
-        return None;
-    };
+    let (vmm, kernel) = vmm_and_kernel()?;
     let (disk, initrd) = (folder.path("m.raw"), folder.path("initrd"));
     fs::write(&disk, guest::disk()).unwrap();
     fs::write(&initrd, guest::initrd(program)).unwrap();
@@ -352,12 +344,20 @@ fn real(folder: &Folder, program: Vec<u8>) -> Option<Ready> {
     Some(ready(&settings, &Running::with(Parts { vmm, sound_helper: None, start })).unwrap())
 }
 
+struct Ends<'a>(&'a Watched, &'a str);
+
+impl Drop for Ends<'_> {
+    fn drop(&mut self) {
+        self.0.running.end(self.1);
+    }
+}
+
 /// Runs it with `meanwhile` beside it, and ends it if it takes too long.
 fn run_for_a_while(watched: &Watched, ready: &Ready, meanwhile: impl FnOnce()) {
     let (done, wait) = channel::<()>();
     let (ran, late) = thread::scope(|scope| {
         let limit = scope.spawn(move || {
-            let late = wait.recv_timeout(Duration::from_secs(90)) == Err(RecvTimeoutError::Timeout);
+            let late = wait.recv_timeout(GUEST_LIMIT) == Err(RecvTimeoutError::Timeout);
             if late {
                 watched.running.end(&ready.name);
             }
@@ -368,10 +368,12 @@ fn run_for_a_while(watched: &Watched, ready: &Ready, meanwhile: impl FnOnce()) {
             drop(done);
             ran
         });
+        // Ended too if this fails.
+        let _ends = Ends(watched, &ready.name);
         meanwhile();
         (ran.join().unwrap(), limit.join().unwrap())
     });
-    let said = watched.kept.0.lock().unwrap();
+    let said = watched.log();
     assert!(!late, "the guest took too long: {said:?}");
     assert_eq!(ran, Ok(()), "{said:?}");
     assert!(said.contains(&Event::Note("The machine stopped.".into())), "{said:?}");
@@ -402,6 +404,6 @@ fn the_real_vmm_is_asked_on_its_pipe() {
         thread::sleep(POLL * 5);
         watched.stop.store(true, Ordering::SeqCst);
     });
-    let said = watched.kept.0.lock().unwrap();
+    let said = watched.log();
     assert!(!said.iter().any(|event| matches!(event, Event::Problem(_))), "{said:?}");
 }

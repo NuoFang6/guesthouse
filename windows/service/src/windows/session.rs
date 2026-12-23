@@ -348,7 +348,7 @@ fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{PipeReader, PipeWriter, Read, pipe};
+    use std::io::{PipeReader, PipeWriter, Read, Write, pipe};
     use std::os::windows::io::AsRawHandle;
     use std::path::PathBuf;
     use std::sync::mpsc::channel;
@@ -379,7 +379,9 @@ mod tests {
     #[test]
     fn a_viewer_gets_its_input_and_nothing_that_is_there_for_another_program() {
         let Some(viewer) = viewer() else {
-            eprintln!("skipped: guesthouse-viewer isn't built");
+            // Past the test harness, which keeps what a test that passes says to itself.
+            let _ =
+                writeln!(std::io::stderr(), "a viewer's start isn't tested: guesthouse-viewer isn't built");
             return;
         };
         let mut own = HANDLE::default();

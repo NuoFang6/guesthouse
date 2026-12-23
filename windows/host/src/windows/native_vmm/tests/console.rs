@@ -37,7 +37,7 @@ fn what_the_guest_writes_once_its_log_was_cut_is_shown_too() {
     over.store(true, Ordering::SeqCst);
     reads.join().unwrap();
     assert!(cuts > 1, "it was cut {cuts} times");
-    let said = watched.kept.0.lock().unwrap().clone();
+    let said = watched.log();
     let shown: Vec<String> = said
         .into_iter()
         .filter_map(|event| if let Event::Guest(said) = event { Some(said) } else { None })
