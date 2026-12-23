@@ -127,6 +127,7 @@ fn the_next_viewer_doesnt_wait_for_a_card_that_hangs() {
     guest.set_mode(&ODD);
     let mut viewer = Viewer::connect(&guest.name);
     viewer.show();
+    guest.settle(&mut viewer);
     cards.rules().slow = names[..1].to_vec();
     guest.draw(&ODD, 2);
     wait_until_copying(&guest);
