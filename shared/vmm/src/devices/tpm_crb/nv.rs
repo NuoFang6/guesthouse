@@ -5,6 +5,8 @@
 //! the owner or the platform opens. What this TPM can't enforce is refused when the index is defined, rather
 //! than taken and not done: policies, locks, counters, and a password that needs the lockout against guessing.
 
+use std::collections::BTreeMap;
+
 use super::builtin::BuiltinTpm2State;
 use super::crypto::{constant_time_eq, sha256};
 use super::proto::*;
@@ -61,6 +63,28 @@ impl NvIndex {
         out.extend_from_slice(&sha256(&self.public_area(handle)));
         out
     }
+
+    /// Whether this TPM has such an index. It holds for one in the state file too, which somebody may have made
+    /// by hand.
+    pub(super) fn check(&self) -> Result<(), u32> {
+        let attributes = self.attributes & !WRITTEN;
+        if self.auth.len() > TPM_SHA256_DIGEST_SIZE {
+            return Err(parameter(TPM_RC_SIZE, 1));
+        }
+        if self.data.len() > MAX_INDEX {
+            return Err(parameter(TPM_RC_SIZE, 2));
+        }
+        let known = attributes & !(READERS | WRITERS | NO_DA | PLATFORM_CREATE) == 0;
+        let of_use = attributes & READERS != 0 && attributes & WRITERS != 0;
+        let guessable = !self.auth.is_empty() && attributes & NO_DA == 0;
+        if known && of_use && !guessable { Ok(()) } else { Err(parameter(TPM_RC_ATTRIBUTES, 2)) }
+    }
+}
+
+/// Whether one more index with `size` bytes of data fits.
+pub(super) fn has_room(nv: &BTreeMap<u32, NvIndex>, size: usize) -> bool {
+    let used: usize = nv.values().map(|index| index.data.len()).sum();
+    nv.len() < MAX_INDEXES && used + size <= MAX_DATA
 }
 
 /// Zeros at the end of a password don't count.
@@ -128,6 +152,8 @@ impl BuiltinTpm2State {
         let mut r = TpmReader::new(params);
         let out = match cc {
             TPM2_CC_NV_DEFINE_SPACE => self.nv_define(handles[0], &mut r)?,
+            // Before anything is changed, as in the others.
+            TPM2_CC_NV_UNDEFINE_SPACE if !params.is_empty() => return Err(TPM_RC_SIZE),
             TPM2_CC_NV_UNDEFINE_SPACE => self.nv_undefine(handles[0], handles[1])?,
             TPM2_CC_NV_WRITE => self.nv_write(handles[0], handles[1], &mut r)?,
             TPM2_CC_NV_READ => self.nv_read(handles[0], handles[1], &mut r)?,
@@ -159,18 +185,15 @@ impl BuiltinTpm2State {
         if name_alg != TPM_ALG_SHA256 {
             return Err(parameter(TPM_RC_HASH, 2));
         }
-        if auth.len() > TPM_SHA256_DIGEST_SIZE {
-            return Err(parameter(TPM_RC_SIZE, 1));
-        }
-        if !policy.is_empty() || size > MAX_INDEX {
+        if !policy.is_empty() {
             return Err(parameter(TPM_RC_SIZE, 2));
         }
-        let known = attributes & !(READERS | WRITERS | NO_DA | PLATFORM_CREATE) == 0;
-        let of_use = attributes & READERS != 0 && attributes & WRITERS != 0;
-        let guessable = !auth.is_empty() && attributes & NO_DA == 0;
-        if !known || !of_use || guessable {
+        if attributes & WRITTEN != 0 {
             return Err(parameter(TPM_RC_ATTRIBUTES, 2));
         }
+        // What was never written reads as ones, as in flash.
+        let index = NvIndex { attributes, auth, data: vec![0xff; size] };
+        index.check()?;
         // Whoever makes it has to be able to remove it.
         let creator = if attributes & PLATFORM_CREATE != 0 { TPM_RH_PLATFORM } else { TPM_RH_OWNER };
         if by != creator {
@@ -180,12 +203,10 @@ impl BuiltinTpm2State {
         if nv.contains_key(&number) {
             return Err(TPM_RC_NV_DEFINED);
         }
-        let used: usize = nv.values().map(|index| index.data.len()).sum();
-        if nv.len() >= MAX_INDEXES || used + size > MAX_DATA {
+        if !has_room(nv, size) {
             return Err(TPM_RC_NV_SPACE);
         }
-        // What was never written reads as ones, as in flash.
-        nv.insert(number, NvIndex { attributes, auth, data: vec![0xff; size] });
+        nv.insert(number, index);
         Ok(Vec::new())
     }
 

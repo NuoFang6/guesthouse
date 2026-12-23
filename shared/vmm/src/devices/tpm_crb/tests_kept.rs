@@ -485,6 +485,22 @@ fn after_a_loss_the_older_state_is_not_taken_for_an_orderly_end() {
 }
 
 #[test]
+fn a_command_with_too_much_in_it_changes_nothing() {
+    let folder = Folder::new();
+    let tpm = folder.started();
+    let extra = [definition(INDEX, OWNER_RW, &[], 8), vec![0]].concat();
+    assert_eq!(with(&tpm, TPM2_CC_NV_DEFINE_SPACE, &[TPM_RH_OWNER], &[], &extra), Err(0x2d5));
+    assert!(folder.on_disk().nv.is_empty());
+    define(&tpm, INDEX, OWNER_RW, &[], 8).unwrap();
+    write(&tpm, TPM_RH_OWNER, &[], b"precious", 0).unwrap();
+    let undefine = [TPM_RH_OWNER, INDEX];
+    assert_eq!(with(&tpm, TPM2_CC_NV_UNDEFINE_SPACE, &undefine, &[], &[0]), Err(TPM_RC_SIZE));
+    let long = [&[0, 8][..], b"12345678", &[0, 0, 0]].concat();
+    assert_eq!(with(&tpm, TPM2_CC_NV_WRITE, &undefine, &[], &long), Err(0x1d5));
+    assert_eq!(read(&tpm, TPM_RH_OWNER, &[], 8, 0).unwrap(), b"precious");
+}
+
+#[test]
 fn an_index_opens_only_to_whom_its_attributes_name() {
     let folder = Folder::new();
     let tpm = folder.started();
@@ -654,9 +670,34 @@ fn a_state_reads_back_as_it_was_and_no_part_of_it_is_taken_for_all() {
         assert!(Kept::decode(&bytes[..length]).is_err(), "{length}");
     }
     assert!(Kept::decode(&[&bytes[..], &[0]].concat()).is_err());
-    let mut strange = kept.clone();
-    strange.nv.insert(0x8100_0001, NvIndex { attributes: OWNER_RW, auth: vec![], data: vec![] });
-    assert!(Kept::decode(&strange.encode()).is_err());
+}
+
+/// Whatever [`define`] refuses isn't taken from a file either, where somebody can have put it by hand.
+#[test]
+fn a_state_beyond_the_limits_is_refused() {
+    let tpm = Folder::new().started();
+    shutdown(&tpm, TPM_SU_STATE);
+    let kept = tpm.with_keeper(|keeper| keeper.kept.clone());
+    let with = |change: &dyn Fn(&mut Kept)| {
+        let mut strange = kept.clone();
+        change(&mut strange);
+        Kept::decode(&strange.encode()).is_ok()
+    };
+    let index = |attributes: u32, auth: usize, data: usize| {
+        let index = NvIndex { attributes, auth: vec![1; auth], data: vec![0; data] };
+        with(&|kept| drop(kept.nv.insert(INDEX, index.clone())))
+    };
+    assert!(index(OWNER_RW | NO_DA, 32, nv::MAX_INDEX) && index(OWNER_RW | 1 << 29, 0, 0));
+    assert!(!index(OWNER_RW | NO_DA, 33, 8) && !index(OWNER_RW, 0, nv::MAX_INDEX + 1));
+    assert!(!index(OWNER_RW, 1, 8) && !index(OWNER_RW | 1 << 13, 0, 8) && !index(0, 0, 8));
+    let many = |from: u32, count: usize, size: usize| {
+        let index = NvIndex { attributes: OWNER_RW, auth: vec![], data: vec![0; size] };
+        with(&|kept| kept.nv.extend((from..).take(count).map(|number| (number, index.clone()))))
+    };
+    let whole = nv::MAX_DATA / nv::MAX_INDEX;
+    assert!(many(INDEX, nv::MAX_INDEXES, 0) && many(INDEX, whole, nv::MAX_INDEX));
+    assert!(!many(INDEX, nv::MAX_INDEXES + 1, 0) && !many(INDEX, whole + 1, nv::MAX_INDEX));
+    assert!(!many(0x8100_0001, 1, 0));
 }
 
 #[test]

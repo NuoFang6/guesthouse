@@ -523,6 +523,15 @@ impl BuiltinTpm2State {
             wire_params
         };
 
+        // Fresh nonces for the sessions of this command. They are drawn before it is executed, so that one that
+        // changed something never ends in an error for want of them.
+        let mut new_nonces: Vec<[u8; 32]> = vec![[0u8; 32]; auth_cmds.len()];
+        for (auth_cmd, fresh) in auth_cmds.iter().zip(&mut new_nonces) {
+            if auth_cmd.session_handle != TPM_RS_PW && self.fill_random(fresh).is_err() {
+                return tpm2_simple_response(TPM_RC_FAILURE);
+            }
+        }
+
         // Execute core TPM 2.0 command handler.
         let (rsp_handle, mut rsp_params) = match self.dispatch_command(cc, &handles, exec_params) {
             Ok(res) => res,
@@ -544,17 +553,7 @@ impl BuiltinTpm2State {
             return rsp;
         }
 
-        // Roll fresh `nonceTPM` for every active session used in this command (fail-closed on CSPRNG error).
-        let mut new_nonces: Vec<[u8; 32]> = vec![[0u8; 32]; auth_cmds.len()];
-        for (idx, auth_cmd) in auth_cmds.iter().enumerate() {
-            if auth_cmd.session_handle != TPM_RS_PW {
-                let mut fresh = [0u8; 32];
-                if self.fill_random(&mut fresh).is_err() {
-                    return tpm2_simple_response(TPM_RC_FAILURE);
-                }
-                new_nonces[idx] = fresh;
-            }
-        }
+        // Roll the `nonceTPM` of every active session used in this command.
         for (idx, auth_cmd) in auth_cmds.iter().enumerate() {
             if auth_cmd.session_handle != TPM_RS_PW
                 && let Some(sess) = self.sessions.get_mut(&auth_cmd.session_handle)

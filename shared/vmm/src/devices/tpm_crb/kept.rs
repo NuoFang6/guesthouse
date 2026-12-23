@@ -12,7 +12,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::builtin::BuiltinTpm2State;
-use super::nv::NvIndex;
+use super::nv::{self, NvIndex};
 use super::proto::*;
 use super::state_file::{Found, Kind, StateFile};
 use super::storage::{TpmReader, push_tpm2b};
@@ -137,7 +137,8 @@ impl Kept {
         out
     }
 
-    /// The hash in the file was right, so anything else than what [`Self::encode`] writes is a mistake here.
+    /// The hash in the file was right, so anything else than what [`Self::encode`] writes for a TPM within its
+    /// limits is a mistake here, or somebody made the file by hand.
     pub(super) fn decode(bytes: &[u8]) -> io::Result<Self> {
         let mut r = TpmReader::new(bytes);
         let kept = Self::read(&mut r).ok().filter(|_| r.remaining() == 0);
@@ -172,7 +173,9 @@ impl Kept {
             let attributes = r.read_u32()?;
             let index =
                 NvIndex { attributes, auth: r.read_tpm2b()?.to_vec(), data: r.read_tpm2b()?.to_vec() };
-            if handle >> 24 != TPM_HT_NV_INDEX || nv.insert(handle, index).is_some() {
+            index.check()?;
+            let fits = handle >> 24 == TPM_HT_NV_INDEX && nv::has_room(&nv, index.data.len());
+            if !fits || nv.insert(handle, index).is_some() {
                 return Err(TPM_RC_VALUE);
             }
         }
