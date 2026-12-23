@@ -454,6 +454,11 @@ impl HdaPci {
         Ok(())
     }
 
+    #[cfg(all(test, windows))]
+    pub(crate) fn is_paused(&self) -> bool {
+        self.shared.lock().is_paused
+    }
+
     /// While the machine is paused its rings stand still, or the last of its sound would go round and round.
     pub fn set_paused(&self, is_paused: bool) {
         let mut st = self.shared.lock();

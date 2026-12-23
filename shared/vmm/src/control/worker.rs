@@ -6,7 +6,6 @@
 //! `status` and `quit` without stalling even during slow vCPU barriers or bounded disc swaps.
 
 use std::io;
-use std::os::fd::{OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -15,14 +14,14 @@ use serde_json::Value;
 
 use super::MAX_CLIENTS;
 use super::ops::dispatch_rpc_with_fd;
-use super::server::wake_pipe;
+use crate::os::{OwnedObject, RawObject};
 use crate::traits::VmControlTarget;
 
 pub(super) struct OpRequest {
     pub(super) client_id: u64,
-    pub(super) fd: RawFd,
+    pub(super) fd: RawObject,
     pub(super) req: Value,
-    pub(super) attached_fd: Option<OwnedFd>,
+    pub(super) attached_fd: Option<OwnedObject>,
 }
 
 /// The control loop's end of the worker.
@@ -43,7 +42,7 @@ impl OpSender {
     pub(super) fn answer(
         &self,
         req: &Value,
-        attached_fd: Option<OwnedFd>,
+        attached_fd: Option<OwnedObject>,
         target: &dyn VmControlTarget,
     ) -> (Value, bool) {
         let (mut reply, quit) = dispatch_rpc_with_fd(req, attached_fd, target);
@@ -56,7 +55,7 @@ impl OpSender {
 
 pub(super) struct PendingReply {
     pub(super) client_id: u64,
-    pub(super) fd: RawFd,
+    pub(super) fd: RawObject,
     pub(super) bytes: Vec<u8>,
 }
 
@@ -83,7 +82,7 @@ pub(super) fn spawn_op_worker(
     target: Arc<dyn VmControlTarget>,
     stop: Arc<AtomicBool>,
     pending_replies: Arc<Mutex<Vec<PendingReply>>>,
-    wake_write: Arc<OwnedFd>,
+    wake: impl Fn() + Send + 'static,
 ) -> io::Result<(OpSender, JoinHandle<()>)> {
     let (requests, op_rx) = mpsc::sync_channel::<OpRequest>(MAX_CLIENTS);
     let stopping = Arc::new(AtomicBool::new(false));
@@ -103,7 +102,7 @@ pub(super) fn spawn_op_worker(
                 fd: item.fd,
                 bytes,
             });
-            wake_pipe(&wake_write);
+            wake();
         }
     })?;
     Ok((op_tx, handle))

@@ -7,6 +7,9 @@ use std::fs::{self, DirBuilder, Metadata};
 use std::io;
 use std::path::Path;
 
+#[cfg(windows)]
+mod windows;
+
 /// Validate an existing `run_dir` (refusing symlinks, foreign owners, or group/other access)
 /// or create it with owner-only `0700` permissions.
 #[cfg(unix)]
@@ -32,13 +35,12 @@ pub fn validate_or_create_run_dir(run_dir: &Path) -> Result<(), String> {
     check_access(run_dir, &meta)
 }
 
-/// Nothing here looks at who may open a folder on Windows yet, so none is accepted.
+/// Check an existing `run_dir` (no link or junction, and only the user, Windows and its administrators may
+/// change what is in it), or create it for just those three. Others may be able to read in one that was
+/// there, which is up to whoever made it.
 #[cfg(windows)]
 pub fn validate_or_create_run_dir(run_dir: &Path) -> Result<(), String> {
-    if run_dir.as_os_str().is_empty() {
-        return Ok(());
-    }
-    Err(format!("run_dir {}: who may open it can't be checked on Windows yet", run_dir.display()))
+    if run_dir.as_os_str().is_empty() { Ok(()) } else { windows::validate_or_create(run_dir) }
 }
 
 #[cfg(unix)]

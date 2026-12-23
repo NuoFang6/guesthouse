@@ -36,11 +36,13 @@ pub use pages::PrivatePages;
 pub(crate) use linux::next_data_range;
 #[cfg(unix)]
 pub use unix::*;
+#[cfg(all(test, windows))]
+pub(crate) use windows::pipe_tests;
 #[cfg(windows)]
 pub use windows::{
-    WakePipe, advise_anon_reclaim, advise_anon_reuse, advise_guest_ram, configure_disk_nocache,
-    discard_guest_ram, local_time_offset_secs, map_guest_ram, new_notify_event, reflink_file, set_sparse,
-    signal_event, take_event, unmap_guest_ram,
+    PipeEnd, WakePipe, advise_anon_reclaim, advise_anon_reuse, advise_guest_ram, configure_disk_nocache,
+    discard_guest_ram, local_time_offset_secs, map_guest_ram, new_notify_event, on_console_end, reflink_file,
+    security, serve_pipe, set_sparse, signal_event, take_event, unmap_guest_ram,
 };
 
 use std::fs::File;

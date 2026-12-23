@@ -632,10 +632,12 @@ Options:
   --audio-muted <0|1>             Kosm-Audio initial mute state (default: 0)
   --audio-capture <0|1>           Enable Kosm-Audio capture ring (default: 0)
   --console-log <path>            Serial console log file path (up to 16 MiB; on Linux with its newest end, on a Mac appended to)
-  --serial-sock <path>            Interactive PL011 Unix stream socket path (0600, getpeereid)
+  --serial-sock <path>            Interactive PL011 Unix stream socket path (0600, getpeereid); on Windows COM1
+                                  on a pipe, by its full name, \\\\.\\pipe\\...
   --virtio-serial <0|1>           Linux: attach a virtio-serial-pci controller, also without a port (default: 0)
   --virtio-serial-port <name=sock> Linux: named port on that controller, served on a Unix socket (0600; repeatable)
-  --vmm-sock <path>               Control Unix socket path (default: <run-dir>/vmm.sock)
+  --vmm-sock <path>               Control Unix socket path (default: <run-dir>/vmm.sock); on Windows a pipe's
+                                  full name, and no default
   --pid-file <path>               PID file path (default: <run-dir>/vmm.pid)
   --require-sandbox <0|1>         Fail startup if strict OS sandbox cannot be entered (default: 0)
   --cpu-pin <spec>                Pin vCPUs to host CPUs, e.g. 0-3 or 2,3,6,7 (Linux KVM)

@@ -18,9 +18,13 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+mod pipe;
 #[cfg(unix)]
 mod socket;
 
+#[cfg(windows)]
+pub use pipe::{Com1SerialPipe, SERIAL_PIPE_ENDS};
 #[cfg(unix)]
 pub(crate) use socket::bind_socket_0600;
 #[cfg(unix)]

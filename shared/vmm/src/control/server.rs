@@ -9,7 +9,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs::{self, DirBuilder};
 use std::io::{self, ErrorKind, Write};
@@ -22,61 +22,19 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
+use serde_json::json;
 
-use super::held::{Held, InputTarget};
-use super::worker::{OpRequest, OpSender, PendingReply, is_offloaded_op, spawn_op_worker};
-use super::{MAX_CLIENTS, MAX_REQUEST_BYTES, parse_send_input_events, scm};
+use super::client::{self, CLIENT_IDLE_TIMEOUT, append_checked_input, process_buffered_lines};
+use super::held::InputTarget;
+use super::worker::{OpSender, PendingReply, spawn_op_worker};
+use super::{MAX_CLIENTS, scm};
 use crate::os::{
     EventPoller, PollEvent, create_nonblocking_pipe, disable_sigpipe, drain_raw_fd, get_random_bytes,
     verify_peer_euid, wake_raw_fd,
 };
 use crate::traits::VmControlTarget;
 
-/// Idle timeout for non-persistent connected clients (or stalled partial lines).
-const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
-/// Maximum queued outgoing bytes per client before disconnecting a stalled reader.
-const MAX_WRITE_BUF_BYTES: usize = 256 * 1024;
-
-struct ClientConn {
-    id: u64,
-    stream: UnixStream,
-    read_buf: Vec<u8>,
-    pending_fd: Option<OwnedFd>,
-    write_buf: VecDeque<u8>,
-    last_activity: Instant,
-    in_flight: bool,
-    eof: bool,
-    close_after_write: bool,
-    quit_after_write: bool,
-    want_read_event: bool,
-    want_write_event: bool,
-    /// True once this client has issued a valid `send_input` RPC (e.g. `rmhost` / `mcp-screen`),
-    /// allowing it to stay persistently connected with 0 idle wakeups while cleanly idle.
-    persistent_input: bool,
-    /// Keys and buttons currently held down by this client (auto-released on disconnect).
-    held: Held,
-}
-
-impl ClientConn {
-    fn queue_json(&mut self, val: &Value) -> bool {
-        let mut line = val.to_string();
-        line.push('\n');
-        self.queue_bytes(line.as_bytes())
-    }
-
-    fn queue_bytes(&mut self, data: &[u8]) -> bool {
-        if self.write_buf.len().saturating_add(data.len()) > MAX_WRITE_BUF_BYTES {
-            return false;
-        }
-        self.write_buf.extend(data);
-        true
-    }
-
-    fn is_idle_exempt(&self) -> bool {
-        self.in_flight || (self.persistent_input && self.read_buf.is_empty() && self.write_buf.is_empty())
-    }
-}
+type ClientConn = client::ClientConn<UnixStream>;
 
 /// Pre-bound `<run_dir>/vmm.sock` listener and event poller created while single-threaded
 /// (prior to entering strict Linux Landlock/seccomp confinement) and started afterwards.
@@ -113,12 +71,13 @@ impl BoundControlServer {
         let inode = self.inode;
 
         let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::clone(&wake_write);
         let pending_replies = Arc::new(Mutex::new(Vec::<PendingReply>::new()));
         let (op_tx, op_handle) = spawn_op_worker(
             Arc::clone(&target),
             Arc::clone(&stop),
             Arc::clone(&pending_replies),
-            Arc::clone(&wake_write),
+            move || wake_pipe(&wake),
         )
         .inspect_err(|_| {
             remove_owned_socket(&socket_path, inode);
@@ -455,7 +414,7 @@ pub(super) fn configure_client_socket(stream: &UnixStream) -> io::Result<()> {
 }
 
 #[inline]
-pub(super) fn wake_pipe(fd: &OwnedFd) {
+fn wake_pipe(fd: &OwnedFd) {
     wake_raw_fd(fd.as_raw_fd());
 }
 
@@ -612,25 +571,7 @@ fn accept_new_clients(
                 }
                 let id = *next_client_id;
                 *next_client_id = next_client_id.wrapping_add(1);
-                clients.insert(
-                    fd,
-                    ClientConn {
-                        id,
-                        stream,
-                        read_buf: Vec::new(),
-                        pending_fd: None,
-                        write_buf: VecDeque::new(),
-                        last_activity: Instant::now(),
-                        in_flight: false,
-                        eof: false,
-                        close_after_write: false,
-                        quit_after_write: false,
-                        want_read_event: true,
-                        want_write_event: false,
-                        persistent_input: false,
-                        held: Held::default(),
-                    },
-                );
+                clients.insert(fd, ClientConn::new(id, stream));
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => break,
             Err(_) => break,
@@ -739,115 +680,6 @@ fn handle_client_read(
         remove_client(poller, clients, fd, target);
     } else {
         flush_client_writes(poller, fd, clients, target);
-    }
-}
-
-/// Append incoming bytes while strictly capping total buffered unread input per client
-/// (and any single JSON-RPC line) at [`MAX_REQUEST_BYTES`].
-fn append_checked_input(client: &mut ClientConn, incoming: &[u8]) -> bool {
-    if client.read_buf.len().saturating_add(incoming.len()) > MAX_REQUEST_BYTES {
-        let _ = client.queue_json(&json!({"ok": false, "error": "request exceeds maximum line length"}));
-        client.read_buf.clear();
-        client.close_after_write = true;
-        return false;
-    }
-    client.read_buf.extend_from_slice(incoming);
-    true
-}
-
-fn process_buffered_lines(fd: RawFd, client: &mut ClientConn, target: &InputTarget<'_>, op_tx: &OpSender) {
-    while !client.in_flight && !client.close_after_write {
-        let line_bytes = if let Some(nl) = client.read_buf.iter().position(|&b| b == b'\n') {
-            client.read_buf.drain(..=nl).collect::<Vec<u8>>()
-        } else if client.eof && !client.read_buf.is_empty() {
-            std::mem::take(&mut client.read_buf)
-        } else {
-            break;
-        };
-
-        let attached_fd = client.pending_fd.take();
-
-        let line = match String::from_utf8(line_bytes) {
-            Ok(s) => s,
-            Err(err) => {
-                drop(attached_fd);
-                let _ = client.queue_json(&json!({"ok": false, "error": format!("invalid utf-8: {err}")}));
-                client.close_after_write = true;
-                break;
-            }
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            drop(attached_fd);
-            continue;
-        }
-
-        let req = match serde_json::from_str::<Value>(trimmed) {
-            Ok(v) => v,
-            Err(err) => {
-                drop(attached_fd);
-                let _ = client.queue_json(&json!({"ok": false, "error": format!("invalid json: {err}")}));
-                continue;
-            }
-        };
-
-        if is_offloaded_op(&req) {
-            let op_fd = if req["op"].as_str() == Some("disc_change") && req["use_fd"].as_bool() == Some(true)
-            {
-                attached_fd
-            } else {
-                drop(attached_fd);
-                None
-            };
-            match op_tx.try_send(OpRequest { client_id: client.id, fd, req, attached_fd: op_fd }) {
-                Ok(()) => {
-                    client.in_flight = true;
-                    break;
-                }
-                Err(err) => {
-                    drop(err);
-                    let _ = client.queue_json(&json!({"ok": false, "error": "control op queue busy"}));
-                    continue;
-                }
-            }
-        }
-
-        if req["op"].as_str() == Some("send_input") {
-            drop(attached_fd);
-            let reply = match parse_send_input_events(&req) {
-                Ok(events) => {
-                    client.persistent_input = true;
-                    if events.is_empty() {
-                        json!({"ok": true})
-                    } else {
-                        match target.send(&events) {
-                            Ok(()) => {
-                                client.held.update(&events);
-                                json!({"ok": true})
-                            }
-                            Err(err) => json!({"ok": false, "error": err}),
-                        }
-                    }
-                }
-                Err(err) => json!({"ok": false, "error": err}),
-            };
-            if !client.queue_json(&reply) {
-                client.close_after_write = true;
-                break;
-            }
-            continue;
-        }
-
-        let (reply, is_quit) = op_tx.answer(&req, attached_fd, target.vm);
-        if !client.queue_json(&reply) {
-            client.close_after_write = true;
-            break;
-        }
-        if is_quit {
-            client.quit_after_write = true;
-            client.close_after_write = true;
-            break;
-        }
     }
 }
 

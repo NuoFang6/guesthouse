@@ -11,6 +11,7 @@ use crate::arch::x86_64::layout::{PORT_COM1_BASE, PORT_PM_BASE};
 use crate::hypervisor::whp::tests::one_at_a_time;
 use crate::machine::{DiskController, DiskCowMode, DiskSpec, HypervMode};
 
+mod control;
 mod timer;
 mod vmbus;
 
@@ -63,6 +64,13 @@ impl Program {
         self.code.push(0xb8); // mov eax
         self.code.extend_from_slice(&number.to_le_bytes());
         self.code.extend_from_slice(&[0x0f, 0x05]); // syscall
+    }
+
+    /// Go on at `to`, a place in the code.
+    fn jump(&mut self, to: usize) {
+        let from = self.code.len() + 5;
+        self.code.push(0xe9);
+        self.code.extend_from_slice(&(to as i32 - from as i32).to_le_bytes());
     }
 
     fn elf(self) -> Vec<u8> {
@@ -351,14 +359,14 @@ fn what_windows_lacks_is_refused_by_its_name() {
     let asked = MachineConfig {
         gpupv_global_sock: Some("global.sock".into()),
         gpupv_vgpu_sock: Some("vgpu.sock".into()),
-        vmm_sock: Some("vmm.sock".into()),
+        usb_helper_sock: Some("usb.sock".into()),
         cpu_pin: Some("0-3".into()),
         balloon: true,
         disk_nocache: true,
         ..plain
     };
     let refused = Machine::run(asked).unwrap_err();
-    for name in ["--gpupv", "--vmm-sock", "--cpu-pin", "--balloon", "--disk-nocache"] {
+    for name in ["--gpupv", "--usb-helper-sock", "--cpu-pin", "--balloon", "--disk-nocache"] {
         assert!(refused.contains(name), "{refused}");
     }
 }

@@ -8,6 +8,7 @@ use std::arch::x86_64::__cpuid;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use self::control::{Doors, Names, WindowsControlTarget};
 use super::disks::saves::last_saves;
 use super::q35::boot::{DirectLinuxBoot, X86Boot};
 use super::q35::reset::{RESET_PHASE_TIMEOUT, log_exit, log_reset};
@@ -23,11 +24,13 @@ use crate::hypervisor::whp::{
     WhpVcpuRemote, enter_firmware, enter_linux,
 };
 use crate::mem::GuestMemory;
+use crate::os::on_console_end;
 use crate::pci::HdaPci;
 use crate::psci::ExitReason;
 use crate::storage::last_saves::LastSaves;
 use crate::traits::IrqChip;
 
+mod control;
 mod sound;
 #[cfg(test)]
 mod tests;
@@ -42,6 +45,9 @@ impl Machine {
     /// Run until the guest's end. It restarts inside of this.
     pub fn run(cfg: MachineConfig) -> Result<ExitReason, String> {
         let machine = WindowsMachine::new(&cfg)?;
+        let vcpus = machine.vcpus.remote();
+        on_console_end(move || vcpus.request_shutdown(ExitReason::Quit))
+            .map_err(|e| format!("watch the console: {e}"))?;
         eprintln!("guesthouse-vmm: sandbox=none (there is none on Windows yet)");
         if !cfg.no_net {
             eprintln!("guesthouse-vmm: the guest has no network card (there is none on Windows yet)");
@@ -64,9 +70,6 @@ fn refuse_what_is_missing(cfg: &MachineConfig) -> Result<(), String> {
         ("--ipa-bits", cfg.ipa_bits.is_some()),
         ("--cpu-pin", cfg.cpu_pin.is_some()),
         ("--halt-poll-ns", cfg.halt_poll_ns.is_some()),
-        ("--pid-file", cfg.pid_file.is_some()),
-        ("--vmm-sock", cfg.vmm_sock.is_some()),
-        ("--serial-sock", cfg.serial_sock.is_some()),
         ("--input-sock", cfg.input_sock.is_some()),
         ("--frame-sock", cfg.frame_sock.is_some()),
         ("--camera-sock", cfg.camera_sock.is_some()),
@@ -129,7 +132,8 @@ fn payload(
 /// Dropping it ends the guest and saves what is left to save.
 struct WindowsMachine {
     // Before all they run on.
-    vcpus: WhpVcpuManager,
+    vcpus: Arc<WhpVcpuManager>,
+    doors: Doors,
     _pit: WhpPit,
     vmbus: Option<Vmbus>,
     board: Q35Board,
@@ -147,6 +151,7 @@ impl WindowsMachine {
         refuse_what_is_missing(cfg)?;
         cfg.validate()?;
         validate_or_create_run_dir(&cfg.run_dir)?;
+        let names = Names::take(cfg)?;
 
         let partition = WhpPartition::new(cfg.cpus).map_err(|e| format!("make a VM: {e}"))?;
         let partition = Arc::new(partition);
@@ -216,11 +221,13 @@ impl WindowsMachine {
             board.nvme_primary.iter().chain(&board.nvme_extras),
             &board.blk_devices,
             &board.sata_disks,
-            nvram.map(|nvram| move || nvram.flush()),
+            nvram.clone().map(|nvram| move || nvram.flush()),
             board.tpm_crb.as_ref(),
         )?;
         vcpus.limit_the_end(Arc::clone(&last_saves));
-        Ok(Self { vcpus, _pit: pit, vmbus, board, sound, boot, last_saves, _mapper: mapper, mem })
+        let vcpus = Arc::new(vcpus);
+        let doors = names.serve(WindowsControlTarget::new(cfg, &vcpus, &board, nvram, sound.clone()))?;
+        Ok(Self { vcpus, doors, _pit: pit, vmbus, board, sound, boot, last_saves, _mapper: mapper, mem })
     }
 
     fn reset_devices(&self) -> Result<(), VmmError> {
@@ -263,6 +270,7 @@ impl Drop for WindowsMachine {
         self.vcpus.request_shutdown(ExitReason::Quit);
         self.vcpus.wait();
         self.last_saves.vcpus_have_ended();
+        self.doors = Doors::default();
         // Nothing before this may wait for a disk.
         self.last_saves.wait();
         self.board.pci_bus.reset_all();

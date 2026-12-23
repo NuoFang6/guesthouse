@@ -151,6 +151,11 @@ pub trait VmControlTarget: Send + Sync {
     /// Query current VM execution state.
     fn status(&self) -> VmStatus;
 
+    /// Why a request can't be served on this host at all, if so. Asked before anything else.
+    fn refuses(&self, _req: &serde_json::Value) -> Option<&'static str> {
+        None
+    }
+
     /// Pause all vCPUs synchronously and freeze guest virtual time.
     fn stop(&self) -> Result<(), String>;
 
