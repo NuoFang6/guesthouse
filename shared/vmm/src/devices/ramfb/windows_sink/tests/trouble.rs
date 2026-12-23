@@ -142,7 +142,8 @@ fn the_next_viewer_doesnt_wait_for_a_card_that_hangs() {
 
 #[test]
 fn a_guest_cannot_fill_the_log() {
-    let guest = Guest::with_cards(StandIn::for_software());
+    let cards = StandIn::for_software();
+    let guest = Guest::with_cards(cards.clone());
     let red = Format { fourcc: DRM_FORMAT_XRGB8888, modifier: LINEAR };
     let mut viewer = Viewer::with_formats(&guest.name, &[red]);
     let unknown = [DRM_FORMAT_XBGR8888, DRM_FORMAT_ABGR8888].map(|fourcc| RamFbConfig { fourcc, ..ODD });
@@ -157,6 +158,8 @@ fn a_guest_cannot_fill_the_log() {
     }
     assert_eq!(guest.complaints(), 3);
     assert_eq!(guest.sink.sink().complaints.left, Complaints::MOST - 3);
+    // None of it is a card's fault, which would be left alone for a while.
+    assert!(cards.rules().opened.is_empty());
     // The viewer is still there for the next one.
     let drawn = guest.draw(&ODD, 1);
     guest.set_mode(&ODD);
