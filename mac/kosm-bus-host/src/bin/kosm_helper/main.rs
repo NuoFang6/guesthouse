@@ -9,6 +9,8 @@
 //! - `audio-helper`: pre-binds `audio-sup.sock` (+ optional `mic.sock`), enters strict OS
 //!   confinement (`plans::audio_helper` on macOS; zero-grant Landlock + `kosm_audio_helper`
 //!   seccomp on Linux), and serves audio + host-gated microphone ingest over `SCM_RIGHTS`.
+//! - `sound-helper` (Linux): connects to the user's PipeWire, enters the same seccomp filter, and plays and
+//!   records for the VMM's sound card.
 //! - `net-helper`: pre-binds `net-sup.sock` (+ hostfwds or TAP/bridge FD), enters strict OS
 //!   confinement (`plans::net_helper` on macOS; Landlock + `kosm_net_helper` seccomp on Linux),
 //!   and runs `smoltcp` NAT or raw L2 bridged packet relay over `SCM_RIGHTS`.
@@ -47,6 +49,10 @@ mod swtpm;
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+mod pipewire;
+#[cfg(target_os = "linux")]
+mod sound;
 
 #[cfg(target_os = "macos")]
 mod macos {

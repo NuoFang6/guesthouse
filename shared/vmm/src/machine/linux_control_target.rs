@@ -21,7 +21,7 @@ use crate::machine::disks::{pause::flush_disks, saves};
 use crate::machine::input::MachineInputRouter;
 use crate::machine::linux_x86_64::AssembledQ35Platform;
 use crate::os::{EventPoller, PollEvent, create_nonblocking_pipe};
-use crate::pci::{AhciPci, KosmBusPci, NvmePci, XhciPci};
+use crate::pci::{AhciPci, HdaPci, KosmBusPci, NvmePci, XhciPci};
 use crate::psci::ExitReason;
 use crate::sandbox::SandboxReport;
 use crate::storage::last_saves::LastSaves;
@@ -56,6 +56,7 @@ pub(crate) struct LinuxControlTarget {
     pub(crate) sata_disks: Vec<Arc<AhciPci>>,
     pub(crate) ahci: Option<Arc<AhciPci>>,
     pub(crate) xhci: Option<Arc<XhciPci>>,
+    pub(crate) sound: Option<Arc<HdaPci>>,
     pub(crate) usb_helper: Option<Arc<kosm_bus_host::UsbHelperClient>>,
     pub(crate) kosm_bus: Option<Arc<KosmBusPci>>,
     pub(crate) timesync: Option<Arc<HvTimeSync>>,
@@ -109,6 +110,9 @@ impl VmControlTarget for LinuxControlTarget {
     fn stop(&self) -> Result<(), String> {
         // 1. Synchronously pause all KVM vCPUs and freeze `KvmVmClock` (`KVM_GET_CLOCK`).
         self.coord.stop().map_err(|e| e.to_string())?;
+        if let Some(sound) = &self.sound {
+            sound.set_paused(true);
+        }
         // 2. Flush all block devices (NVMe + virtio-blk) and optional OVMF NVRAM.
         let nvme = self.nvme_primary.iter().chain(&self.nvme_extras);
         let mut errors = flush_disks(PAUSE_PATIENCE, nvme, &self.blk_devices, &self.sata_disks);
@@ -140,6 +144,9 @@ impl VmControlTarget for LinuxControlTarget {
         }
         if let Some(ref fb) = self.ramfb {
             fb.set_paused(false);
+        }
+        if let Some(sound) = &self.sound {
+            sound.set_paused(false);
         }
         // 3. The guest's wall clock is behind now. A `cont` on a running VM must not touch it.
         if was_paused && let Some(ref timesync) = self.timesync {
@@ -584,6 +591,7 @@ mod tests {
             sata_disks: Vec::new(),
             ahci: None,
             xhci: None,
+            sound: None,
             usb_helper: None,
             kosm_bus: None,
             timesync: None,
@@ -783,6 +791,7 @@ mod tests {
             sata_disks: Vec::new(),
             ahci: None,
             xhci: Some(Arc::clone(&xhci)),
+            sound: None,
             usb_helper: Some(Arc::clone(&client)),
             kosm_bus: None,
             timesync: None,

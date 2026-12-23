@@ -68,7 +68,7 @@ const SOUND_CHECK_SECONDS: &str = "3";
 /// What versions before the memfds left in shared memory, which goes once nothing holds it.
 const OLD_SHARED_FILES: [&str; 3] = ["iomem", "ram", "display"];
 
-/// Environment variables explicitly forwarded to `audio-helper` after `env_clear()`.
+/// Environment variables explicitly forwarded to `sound-helper` after `env_clear()`.
 const AUDIO_HELPER_ENV_ALLOWLIST: [&str; 3] = ["XDG_RUNTIME_DIR", "PIPEWIRE_RUNTIME_DIR", "PULSE_SERVER"];
 
 /// Which machine a run folder's logs are from. Slots are shared, so the folder alone can't say, and

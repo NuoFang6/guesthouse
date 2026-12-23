@@ -566,3 +566,18 @@ fn the_controller_moves_no_other_device() {
         assert_eq!(PciSlotPlan { virtio_serial_bdf: None, ..plan }, with(false, link));
     }
 }
+
+#[test]
+fn the_sound_card_moves_no_other_device() {
+    use crate::machine::{MachineConfig, PciSlotPlan};
+    let with = |has_sound: bool| {
+        let mut config = MachineConfig { cdrom: Some("/a.iso".into()), ..Default::default() };
+        config.link_net_helper_sock = Some("/link.sock".into());
+        config.virtio_serial.controller = true;
+        config.sound_sock = has_sound.then(|| "/sound.sock".into());
+        PciSlotPlan::from_config(&config).unwrap()
+    };
+    let plan = with(true);
+    assert_eq!(plan.sound_bdf, Some(PciBdf::new(0, 0x1b, 0)));
+    assert_eq!(PciSlotPlan { sound_bdf: None, ..plan }, with(false));
+}

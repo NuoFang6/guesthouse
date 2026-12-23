@@ -64,13 +64,13 @@ fn linux_guest_launch_plan_covers_ovmf_direct_kernel_and_helpers() {
     assert_eq!(flag_value(&native.args, "--vmm-sock"), Some(run.join(VMM_CONTROL_SOCKET).to_str().unwrap()));
     assert_eq!(flag_value(&native.args, "--frame-sock"), Some(run.join(FRAME_SOCKET).to_str().unwrap()));
     assert_eq!(flag_value(&native.args, "--serial-sock"), Some(run.join(SERIAL_SOCKET).to_str().unwrap()));
-    assert_eq!(flag_value(&native.args, "--kosm-bus"), Some("input+stream+fs+audio"));
+    assert_eq!(flag_value(&native.args, "--kosm-bus"), Some("input+stream+fs"));
     assert_eq!(
         flag_value(&native.args, "--net-helper-sock"),
         Some(run.join(NET_HELPER_SOCKET).to_str().unwrap())
     );
     assert_eq!(
-        flag_value(&native.args, "--audio-helper-sock"),
+        flag_value(&native.args, "--sound-sock"),
         Some(run.join(AUDIO_HELPER_SOCKET).to_str().unwrap())
     );
     assert_eq!(
@@ -82,7 +82,7 @@ fn linux_guest_launch_plan_covers_ovmf_direct_kernel_and_helpers() {
     assert_eq!(flag_value(&native.args, "--require-sandbox"), Some("1"));
     assert_eq!(flag_value(&native.args, "--hyperv"), None);
 
-    // Helpers: net-helper, audio-helper, fs-supervisor (no usb-helper for Linux by default), all `--detached`.
+    // Helpers: net-helper, sound-helper, fs-supervisor (no usb-helper for Linux by default), all `--detached`.
     let kinds: Vec<NativeHelperKind> = native.helpers.iter().map(|h| h.kind).collect();
     assert_eq!(kinds, [NativeHelperKind::Net, NativeHelperKind::Audio, NativeHelperKind::Fs]);
     for helper in &native.helpers {
@@ -106,7 +106,10 @@ fn linux_guest_launch_plan_covers_ovmf_direct_kernel_and_helpers() {
         "Linux guests must not emit Windows GUEST_AGENT_PORT forward: {:?}",
         native.forwards
     );
-    assert_eq!(native.helpers[1].args[0], "audio-helper");
+    assert_eq!(native.helpers[1].args[0], "sound-helper");
+    assert_eq!(flag_value(&native.args, "--sound-microphone"), Some("0"));
+    assert_eq!(flag_value(&native.helpers[1].args, "--name"), Some(machine.name.as_str()));
+    assert_eq!(flag_value(&native.helpers[1].args, "--sink"), None);
     assert_eq!(native.helpers[2].args[0], "fs-supervisor");
     assert_eq!(flag_value(&native.helpers[2].args, "--share-path"), Some("/home/user/shared"));
     assert_eq!(flag_value(&native.helpers[2].args, "--writable"), Some("0"));

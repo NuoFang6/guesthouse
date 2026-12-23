@@ -3,24 +3,26 @@
 
 use super::*;
 
-pub(super) fn build_audio_helper(helper_bin: &Path, run_dir: &Path, capture: bool) -> NativeHelperSpec {
+pub(super) fn build_audio_helper(
+    helper_bin: &Path,
+    run_dir: &Path,
+    plan: &VmPlan,
+    machine: &Machine,
+) -> NativeHelperSpec {
     let socket = run_dir.join(AUDIO_HELPER_SOCKET);
-    let args = vec![
+    let mut args = vec![
         NativeHelperKind::Audio.subcommand().to_owned(),
         "--detached".to_owned(),
         "--socket".to_owned(),
         socket.display().to_string(),
-        "--rate".to_owned(),
-        AUDIO_SAMPLE_RATE.to_string(),
-        "--channels".to_owned(),
-        AUDIO_CHANNELS.to_string(),
-        "--volume".to_owned(),
-        AUDIO_VOLUME.to_string(),
-        "--muted".to_owned(),
-        "0".to_owned(),
+        "--name".to_owned(),
+        machine.name.clone(),
         "--capture".to_owned(),
-        bool01(capture),
+        bool01(machine.microphone && machine.sound),
     ];
+    if let Some(sink) = plan.sound.as_ref().and_then(|sound| sound.sink.clone()) {
+        args.extend(["--sink".to_owned(), sink]);
+    }
     NativeHelperSpec {
         kind: NativeHelperKind::Audio,
         program: helper_bin.to_path_buf(),
