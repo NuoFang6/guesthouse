@@ -1,0 +1,42 @@
+# The firmware of native machines on Windows
+
+`build.ps1` builds [EDK2](https://github.com/tianocore/edk2)'s OVMF for x64 from a checkout you have, at the commit it names. It changes nothing in that checkout or on the PC, and downloads nothing. It needs Python, NASM, iasl, git, cargo and Visual Studio 2022's compiler, at the versions it names. In a new folder it leaves:
+
+| File | What it is |
+|---|---|
+| `OVMF_CODE.fd` | The firmware. The same source and tools give the same file, wherever the folder is. |
+| `OVMF_VARS.fd` | Empty variables. A machine that starts with them has no Secure Boot until somebody puts keys in. |
+| `OVMF_VARS.secboot.fd` | Variables with the keys, so Secure Boot is on from the first start. |
+| `keys/` | The certificates in it. `platform-key.cer` is made new in each build, unless `-PlatformKey` names an older one. Its private half is never written anywhere. |
+| `licences/`, `built-from.txt`, `SHA256SUMS` | What a release has to carry, and what this was made from. |
+
+Each machine gets its own copy of one of the variable files, which `guesthouse-vmm --code OVMF_CODE.fd --uefi-vars COPY.fd` keeps up to date.
+
+## The list of revoked programs
+
+EDK2 doesn't have it, and **a release needs it**: without it, boot loaders with known holes start with Secure Boot on. Take `DBXUpdate.bin` for x64 from Microsoft's [secureboot_objects](https://github.com/microsoft/secureboot_objects) (`PostSignedObjects/DBX`) and give it as `-Revocations`. Windows also adds to the list itself when it updates.
+
+## Where the variables are, and what that protects
+
+Secure Boot is worth as much as the variables with its keys. On a PC, and in QEMU with KVM, System Management Mode keeps the operating system from writing them past the firmware. The Windows Hypervisor Platform has no such mode. With the variables in a flash chip, a guest's kernel could write whatever it likes into them, and OVMF refuses to start with Secure Boot like that.
+
+So the guest gets no flash with variables. `guesthouse-vmm` keeps them, and the firmware asks it for each one (EDK2's `QEMU_PV_VARS`, `shared/vmm/src/devices/uefi_vars.rs`). The rules of the UEFI specification are checked there, where nothing in the guest reaches.
+
+With it, not even the guest's kernel can
+
+- change or delete the keys (`PK`, `KEK`, `db`, `dbx`) without a signature by the holder of the right one, or play an old signed change again,
+- turn Secure Boot off, or get into the mode in which the setup screen changes keys without a signature,
+- see or change what the firmware keeps for itself, or have a program start before the system (`Driver####`, `SysPrep####`).
+
+What it doesn't do:
+
+- Someone at the machine's window can turn Secure Boot off or change keys in the firmware's setup, as on a PC. Only until a system or another program was started, though; after that the machine has to restart first.
+- It protects the guest from what runs in it, not from this PC. Whoever can write the machine's files can change its variables.
+- Memory the firmware has while the system runs isn't guarded. A kernel can change the firmware's code there, but gains nothing by it: the check isn't in the guest.
+- A variable that belongs to whoever signed it first (authenticated, but none of the keys) is refused. Nothing we start has needed one.
+
+`build.ps1 -Flash` makes the other kind, with its variables in a flash chip (`--vars`) and without Secure Boot.
+
+## The tool
+
+`guesthouse-firmware-store`, the crate in this folder, reads and writes EDK2's variable files. `list FILE` shows what is in one, and `fill` is what `build.ps1` puts the keys in with.
