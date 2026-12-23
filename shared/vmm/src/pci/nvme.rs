@@ -917,4 +917,6 @@ mod tests_io;
 #[cfg(test)]
 mod tests_perf;
 #[cfg(test)]
+mod tests_poll;
+#[cfg(test)]
 mod tests_waits;

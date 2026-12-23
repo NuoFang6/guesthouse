@@ -157,11 +157,7 @@ mod tests {
     /// A link, and the helper's end of it.
     fn pair() -> (SoundLink, SoundLink) {
         let mut ends = [0; 2];
-        let kind = if cfg!(target_os = "macos") {
-            libc::SOCK_DGRAM
-        } else {
-            libc::SOCK_SEQPACKET
-        };
+        let kind = if cfg!(target_os = "macos") { libc::SOCK_DGRAM } else { libc::SOCK_SEQPACKET };
         // SAFETY: the call writes two descriptors into `ends`, and each is owned from here on.
         let [link, helper] = unsafe {
             assert_eq!(
