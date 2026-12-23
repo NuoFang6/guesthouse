@@ -137,7 +137,9 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
                              --windows-server-index opts into experimental GPU-PV for a specific
                              x64 Windows Server 2025 Desktop Experience image (Standard or Datacenter).
                              Use media that installs without a product key. GPU support is unverified.
-                             --backend native has guesthouse-vmm run it, with a raw disk, and not QEMU
+                             --backend native has guesthouse-vmm run it, with a raw disk, and not QEMU.
+                             It is experimental. Windows installs on QEMU and moves by itself at the end.
+                             It runs no Ubuntu machines yet
   new NAME --kind macos [--disk GIB] [--cores N] [--ram GIB]
   new NAME --kind android [--iso IMAGE] [--play on|off] [--disk GIB] [--cores N] [--ram GIB]
   install MACHINE [--no-wait]

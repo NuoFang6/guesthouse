@@ -31,6 +31,7 @@ mod lean;
 mod live_ram;
 mod macos;
 mod macos_install;
+mod native_after_install;
 mod nv_store;
 mod nvme_move;
 mod on_drive;

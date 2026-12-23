@@ -4,6 +4,7 @@ use super::complete_host_driver;
 use super::desktop::{BOOT_LINE, SERIAL_FILE, count, wait_for_desktop};
 use super::display;
 use super::identity::set_up_identity;
+use super::native_after_install;
 use super::recipe;
 use super::{KEY_POLL, Task, guest_tools, plan_for, start_if_there_is_room};
 use crate::agent::{QUICK_SECONDS, guest_script, make_password, make_token};
@@ -459,8 +460,10 @@ pub fn install(task: &mut Task) -> Result<()> {
     task.machine.save(context)?;
     crate::throwaway::installed(task.context, &task.machine)?;
     if !context.second_instance() {
-        start_if_there_is_room(task, "Windows")?;
+        start_if_there_is_room(task, "Windows")
+            .map_err(|why| native_after_install::first_start_failed(task, why))?;
     }
+    native_after_install::after_install(task);
     // Last, and after all of it has succeeded: what a recipe's steps do can't undo the install.
     recipe::after_install(task);
     Ok(())

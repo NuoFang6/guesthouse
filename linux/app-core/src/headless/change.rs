@@ -11,6 +11,7 @@ use crate::gpu_identity::{Shown, maker_name, read_state as read_identity, write_
 use crate::gpu_maker::GpuMaker;
 use crate::limits::{cores_range, ram_field};
 use crate::machine::{Kind, Machine, SCREENS, macos_rates, read_refresh};
+use crate::made_for_native::is_made_for_native;
 use crate::network::{Forward, Mode, Protocol, read_port};
 use crate::network_settings::{
     add_forward, read_forward, remove_forward, set_bridge, set_dns, set_network, set_only_through,
@@ -640,7 +641,8 @@ pub(super) fn show(context: &Context, machine: &Machine, out: &mut dyn Write) ->
             line(out, "ram-ceiling", &format!("{} GiB", plan.ceiling_gib))?;
         }
     }
-    line(out, backend::SETTING, &machine.vmm_backend.as_str())?;
+    let then = if is_made_for_native(context, machine) { ", and native once it is installed" } else { "" };
+    line(out, backend::SETTING, &format!("{}{then}", machine.vmm_backend.as_str()))?;
     if let Some(old) = crate::old_disk::old_disk(context, machine) {
         line(out, "old-disk", &old.kept.disk)?;
     }
