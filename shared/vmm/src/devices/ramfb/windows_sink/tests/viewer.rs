@@ -2,11 +2,13 @@
 //! A viewer without a window. It goes by the rules of the real one, which are `GuestView`'s, and opens what it
 //! gets with Direct3D 11 as that does. Then it looks at the pixels.
 
+use std::ffi::c_void;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Lines, Read, Write};
+use std::mem::transmute;
 use std::os::windows::io::AsRawHandle;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,16 +16,16 @@ use guesthouse_frames_core::guest_view::{Change, GuestView};
 use guesthouse_frames_core::wire::Reassembly;
 use guesthouse_frames_core::{Format, Frame};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::IDXGIAdapter1;
 use windows::Win32::System::Memory::{FILE_MAP_READ, MapViewOfFile};
-use windows::core::Interface;
+use windows::core::{HRESULT, Interface, s, w};
 use windows_sys::Wdk::Foundation::{NtQueryObject, ObjectBasicInformation};
 use windows_sys::Win32::Foundation::GetHandleInformation;
 use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 
-use super::super::super::gpu::Direct3D;
+use super::super::super::gpu::{Direct3D, function};
 use super::*;
 use crate::os::pipe_tests::Client;
 
@@ -66,24 +68,33 @@ impl Seen {
 
 pub(crate) struct Card(ID3D11Device1, ID3D11DeviceContext);
 
+type CreateDevice = unsafe extern "system" fn(
+    adapter: *mut c_void,
+    kind: D3D_DRIVER_TYPE,
+    software: *mut c_void,
+    flags: D3D11_CREATE_DEVICE_FLAG,
+    levels: *const D3D_FEATURE_LEVEL,
+    count: u32,
+    sdk: u32,
+    device: *mut Option<ID3D11Device>,
+    level: *mut D3D_FEATURE_LEVEL,
+    context: *mut Option<ID3D11DeviceContext>,
+) -> HRESULT;
+
 impl Card {
+    /// As in the VMM, Direct3D is only loaded here. The other tests of this program confine themselves, which
+    /// one that is linked to it can't do whole.
     pub(crate) fn on(adapter: &IDXGIAdapter1) -> Self {
         let (mut device, mut context) = (None, None);
-        // SAFETY: places for both, and no memory of ours besides.
+        let (kind, flags) = (D3D_DRIVER_TYPE_UNKNOWN, D3D11_CREATE_DEVICE_BGRA_SUPPORT);
+        let (none, sdk) = (null_mut(), D3D11_SDK_VERSION);
+        // SAFETY: the function is of this type in Windows' SDK. Places for both, and no memory of ours besides.
         unsafe {
-            D3D11CreateDevice(
-                adapter,
-                D3D_DRIVER_TYPE_UNKNOWN,
-                Default::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
+            let create = function(w!("d3d11.dll"), s!("D3D11CreateDevice")).unwrap();
+            let create: CreateDevice = transmute(create);
+            let to = (&raw mut device, &raw mut context);
+            create(adapter.as_raw(), kind, none, flags, null(), 0, sdk, to.0, null_mut(), to.1).unwrap();
         }
-        .unwrap();
         Self(device.unwrap().cast().unwrap(), context.unwrap())
     }
 
