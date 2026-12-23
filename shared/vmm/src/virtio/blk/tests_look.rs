@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use super::tests_perf::{BlkTestHarness, DATA_BASE, Q0_AVAIL, Q0_USED};
 use super::*;
 use crate::storage::held_disk::{HeldDisk, SOON};
+use crate::storage::look::tests::two_run_at_once;
 use crate::virtio::VIRTIO_RING_F_EVENT_IDX;
 use crate::virtio::queue::{read_u16_le, write_u16_le};
 
@@ -84,6 +85,7 @@ fn pause(time: Duration) {
 #[test]
 fn no_request_is_lost_whenever_it_comes() {
     const ROUNDS: u32 = 30_000;
+    let two_ran = two_run_at_once();
     let mut driver = Driver::new();
     let mut given = 0;
     for round in 0..ROUNDS {
@@ -95,7 +97,28 @@ fn no_request_is_lost_whenever_it_comes() {
         given += count;
     }
     assert_eq!(driver.disk.written.load(Ordering::Acquire), given);
-    assert!(driver.notified > 0 && driver.notified < ROUNDS, "{}", driver.notified);
+    assert!(driver.notified > 0);
+    if two_ran && two_run_at_once() {
+        let found = driver.h.mem.looks.found.load(Ordering::SeqCst);
+        assert!(found > 0, "{} notifications", driver.notified);
+    }
+}
+
+#[test]
+fn the_driver_does_not_notify_a_thread_that_looks() {
+    let mut driver = Driver::new();
+    driver.h.mem.looks.be_patient();
+    // It has nothing to go on from before that.
+    driver.give(1);
+    driver.wait();
+    let notified = driver.notified;
+    for _ in 0..50 {
+        // Long enough to fall asleep.
+        std::thread::sleep(Duration::from_millis(2));
+        driver.give(1);
+        assert_eq!(driver.notified, notified, "the thread sleeps");
+        driver.wait();
+    }
 }
 
 #[test]

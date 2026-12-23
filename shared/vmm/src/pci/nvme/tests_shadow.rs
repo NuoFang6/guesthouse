@@ -13,7 +13,9 @@ use super::tests::{IDENT_BUF_GPA, IO_CQ1_GPA, IO_SQ1_GPA, NvmeTestHarness, WR_DA
 use super::tests_perf::create_io_q1;
 use crate::gic::IrqEvent;
 use crate::layout::{MSI_INTID_BASE, RAM_BASE};
+use crate::mem::GuestMemory;
 use crate::storage::held_disk::{HeldDisk, SOON, until};
+use crate::storage::look::tests::two_run_at_once;
 
 /// Small, so that it is often full and begins anew often.
 const QUEUE: u16 = 8;
@@ -35,6 +37,19 @@ struct Driver {
 
 fn configure(h: &mut NvmeTestHarness, doorbells: u64, events: u64) -> u16 {
     h.submit_admin(ADM_DOORBELL_BUFFER_CONFIG, 0, doorbells, events, 0, 0, 0, 0).1
+}
+
+/// Whether the controller wants to hear at the register that a doorbell goes on from `old` to `new`.
+fn wants(mem: &GuestMemory, doorbell: u64, old: u16, new: u16) -> bool {
+    let event = mem.read_u32_le(EVENTS + doorbell).unwrap() as u16;
+    new.wrapping_sub(event).wrapping_sub(1) < new.wrapping_sub(old)
+}
+
+/// Moves a doorbell on in memory, and returns whether the controller has to be told.
+fn put(mem: &GuestMemory, doorbell: u64, old: u16, new: u16) -> bool {
+    mem.write_u32_le(DOORBELLS + doorbell, new.into()).unwrap();
+    fence(Ordering::SeqCst);
+    wants(mem, doorbell, old, new)
 }
 
 /// Doesn't sleep, which would take far longer than the thread looks.
@@ -71,12 +86,12 @@ impl Driver {
         create_io_q1(&mut self.h, QUEUE);
     }
 
-    /// Whether the controller wants to hear at the register that a doorbell goes on from `old` to `new`.
-    fn put(&self, doorbell: u64, old: u16, new: u16) -> bool {
-        self.h.mem.write_u32_le(DOORBELLS + doorbell, new.into()).unwrap();
-        fence(Ordering::SeqCst);
-        let event = self.h.mem.read_u32_le(EVENTS + doorbell).unwrap() as u16;
-        new.wrapping_sub(event).wrapping_sub(1) < new.wrapping_sub(old)
+    /// Waits until the thread is asleep, or about to be, and wants to hear of the next command or of `count`
+    /// completions that are taken.
+    fn falls_asleep(&self, doorbell: u64, count: u16) {
+        let old = if doorbell == SQ_TAIL { self.tail } else { self.head };
+        soon("the thread does not sleep", || wants(&self.h.mem, doorbell, old, (old + count) % QUEUE));
+        thread::sleep(Duration::from_millis(1));
     }
 
     /// Puts `count` writes into the queue, and returns whether the controller has to be told.
@@ -87,7 +102,7 @@ impl Driver {
             self.tail = (self.tail + 1) % QUEUE;
         }
         fence(Ordering::Release);
-        self.put(SQ_TAIL, old, self.tail)
+        put(&self.h.mem, SQ_TAIL, old, self.tail)
     }
 
     fn tell(&mut self) {
@@ -102,20 +117,28 @@ impl Driver {
         }
     }
 
-    /// Waits for `count` completions and takes them.
-    fn take(&mut self, count: u16) {
-        let old = self.head;
-        for _ in 0..count {
-            let entry = IO_CQ1_GPA + 16 * u64::from(self.head) + 12;
+    /// Waits for `count` completions.
+    fn wait(&self, count: u16) {
+        for nth in self.head..self.head + count {
+            let entry = IO_CQ1_GPA + 16 * u64::from(nth % QUEUE) + 12;
             let there = || self.h.mem.read_u32_le(entry).unwrap() >> 16;
-            soon("a command was lost", || there() & 1 == u32::from(self.phase));
+            let phase = self.phase ^ (nth / QUEUE);
+            soon("a command was lost", || there() & 1 == u32::from(phase));
             assert_eq!(there() >> 1, u32::from(NVME_SUCCESS));
-            self.head = (self.head + 1) % QUEUE;
-            if self.head == 0 {
-                self.phase ^= 1;
-            }
         }
-        if self.put(CQ_HEAD, old, self.head) {
+    }
+
+    /// Says in memory that it has taken `count` completions, and returns whether the controller has to be told.
+    fn took(&mut self, count: u16) -> bool {
+        let old = self.head;
+        self.phase ^= (self.head + count) / QUEUE;
+        self.head = (self.head + count) % QUEUE;
+        put(&self.h.mem, CQ_HEAD, old, self.head)
+    }
+
+    fn take(&mut self, count: u16) {
+        self.wait(count);
+        if self.took(count) {
             self.head_writes += 1;
             self.h.reg_write(REG_DOORBELL_BASE + CQ_HEAD, 4, 0);
         }
@@ -162,6 +185,7 @@ fn the_driver_can_turn_them_on_once_until_a_reset() {
 #[test]
 fn no_command_is_lost_whenever_it_comes() {
     const ROUNDS: u32 = 30_000;
+    let two_ran = two_run_at_once();
     let mut driver = Driver::new(true);
     let mut given = 0;
     for round in 0..ROUNDS {
@@ -181,8 +205,28 @@ fn no_command_is_lost_whenever_it_comes() {
         given += u32::from(count);
     }
     assert_eq!(driver.written(), given);
-    assert!(driver.tail_writes > 0 && driver.tail_writes < ROUNDS, "{}", driver.tail_writes);
+    assert!(driver.tail_writes > 0);
+    if two_ran && two_run_at_once() {
+        let found = driver.h.mem.looks.found.load(Ordering::SeqCst);
+        assert!(found > 0, "{} tail writes", driver.tail_writes);
+    }
     assert_eq!(driver.head_writes, 0, "it was asked to say what it took, and nobody waited for that");
+}
+
+#[test]
+fn the_driver_does_not_tell_a_thread_that_looks() {
+    let mut driver = Driver::new(true);
+    driver.h.mem.looks.be_patient();
+    // It has nothing to go on from before that.
+    driver.give(1);
+    driver.take(1);
+    // Once around the queue the driver takes what the controller wrote last for news.
+    while driver.tail != 0 {
+        // Long enough to fall asleep.
+        thread::sleep(Duration::from_millis(2));
+        assert!(!driver.offer(1), "the thread sleeps at {}", driver.tail);
+        driver.take(1);
+    }
 }
 
 #[test]
@@ -229,6 +273,40 @@ fn a_pause_does_not_miss_a_write_that_the_guest_was_stopped_at() {
         }
         driver.take(1);
         driver.h.nvme.sync(SOON).unwrap();
+    }
+}
+
+#[test]
+fn a_pause_wakes_a_thread_that_the_guest_did_not_get_to_tell() {
+    let mut driver = Driver::new(true);
+    for _ in 0..20 {
+        driver.falls_asleep(SQ_TAIL, 1);
+        assert!(driver.offer(1));
+        driver.h.nvme.sync(SOON).unwrap();
+        // Before the guest goes on.
+        driver.wait(1);
+        driver.tell();
+        driver.take(1);
+        driver.h.nvme.sync(SOON).unwrap();
+    }
+}
+
+#[test]
+fn a_pause_wakes_a_thread_that_waits_for_room_the_guest_has_made() {
+    let mut driver = Driver::new(true);
+    for round in 1..=20 {
+        let room = QUEUE - 1;
+        driver.give(room);
+        soon("the writes did not end", || driver.written() == round * u32::from(QUEUE + 1) - 2);
+        driver.give(2);
+        driver.falls_asleep(CQ_HEAD, room);
+        // It takes them all, and is stopped before it writes to the register.
+        driver.wait(room);
+        assert!(driver.took(room));
+        driver.h.nvme.sync(SOON).unwrap();
+        assert_eq!(driver.written(), round * u32::from(QUEUE + 1));
+        driver.h.reg_write(REG_DOORBELL_BASE + CQ_HEAD, 4, 0);
+        driver.take(2);
     }
 }
 

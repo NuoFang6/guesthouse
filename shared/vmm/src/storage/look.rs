@@ -241,6 +241,7 @@ pub(crate) mod tests {
         let started = Instant::now();
         assert!(!Look::default().out(&mem, 0, 1, |_| false));
         assert!(started.elapsed() >= TIME);
+        assert!(mem.looks.done.load(Ordering::Relaxed) >= TIME.as_nanos() as u64, "that costs something");
     }
 
     #[test]
@@ -266,6 +267,20 @@ pub(crate) mod tests {
         assert_eq!(leave_out(MOST_LEFT_OUT, Some(false)), 0);
         assert_eq!([31, 15, 7, 3, 1, 0].map(|before| leave_out(before, late)), [15, 7, 3, 1, 1, 1]);
         assert_eq!([0, 1, 3, 15, 31].map(|before| leave_out(before, None)), [1, 3, 7, 31, 31]);
+
+        let mem = ram();
+        for _ in 0..200 {
+            let (mut look, first) = (Look::default(), Cell::new(true));
+            // Now and then the PC makes it too late.
+            let found = look.out(&mem, 0, 1, |_| {
+                let started = Instant::now();
+                while first.get() && started.elapsed() < TIME * 4 / 5 {
+                    spin_loop();
+                }
+                !first.replace(false)
+            });
+            assert!(!found || !look.out(&mem, 0, 2, |_| true), "left out");
+        }
     }
 
     #[test]

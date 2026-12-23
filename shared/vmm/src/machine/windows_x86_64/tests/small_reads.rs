@@ -82,24 +82,32 @@ fn time(before: u64, count: u32, read: impl Fn() -> u64) -> Option<Duration> {
 
 #[test]
 fn linux_tells_the_disks_less_than_it_asks_of_them() {
-    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 
     let count = std::env::var("GUESTHOUSE_TEST_READS").map_or(2000, |n| n.parse().unwrap());
     run(HypervMode::Off, "", &[copy_and_read(count)], |machine, _| {
         let blk = &machine.board.blk_devices[0];
         let nvme = machine.board.nvme_primary.iter().chain(&machine.board.nvme_extras).next().unwrap();
+        // Each time that a thread went to sleep without having found anything, the guest has to tell it once. How often
+        // that is goes by how busy the PC is.
+        let slept = || machine.mem.looks.gave_up.load(SeqCst);
+        let told = || (blk.notified.load(Relaxed), nvme.register_doorbells() as u32);
         // The whole disk is read once before, for the copy.
+        let copied = time(0, DISK as u32 / PIECE, || blk.rd_bytes()).map(|_| (slept(), told()));
+        let (slept_before, before) = copied.expect("the copy");
         let virtio = time(DISK as u64, count, || blk.rd_bytes()).expect("the reads of the virtio disk");
-        let (notified, doorbells) = (blk.notified.load(Relaxed), nvme.register_doorbells());
+        let (notified, slept_between, between) = (told().0 - before.0, slept(), told());
         let nvme_took = time(0, count, || nvme.rd_bytes()).expect("the reads of the NVMe disk");
-        let doorbells = nvme.register_doorbells() - doorbells;
+        let (doorbells, slept_after) = (told().1 - between.1, slept());
         for (name, took) in [("virtio", virtio), ("NVMe", nvme_took)] {
             let each = took / (count * 8 / 10);
             eprintln!("{name}: {:.0} reads a second, {each:.1?} each", 1.0 / each.as_secs_f64());
         }
         eprintln!("{count} reads of each: {notified} notifications, {doorbells} doorbells");
-        // How many they are goes by how busy the PC is, and at worst it is one for each read. Without shadow doorbells
-        // it is one more for each completion.
-        assert!(notified <= count + count / 10 && doorbells <= (count + count / 10) as usize);
+        // Without a look it is one for each read, and without shadow doorbells one more for each completion.
+        let few = count / 20;
+        assert!(
+            notified <= slept_between - slept_before + few && doorbells <= slept_after - slept_between + few
+        );
     });
 }
