@@ -78,7 +78,7 @@ pub(super) fn pad_coord_32(src: &[u8]) -> Result<[u8; 32], u32> {
 // ---------------------------------------------------------------------------
 
 // `TPMA_CC` bitfields (TCG TPM 2.0 Part 2 Table 29).
-const TPMA_CC_NV: u32 = 1 << 22;
+pub(super) const TPMA_CC_NV: u32 = 1 << 22;
 const TPMA_CC_FLUSHED: u32 = 1 << 24;
 pub(super) const TPMA_CC_CHANDLES_SHIFT: u32 = 25;
 pub(super) const TPMA_CC_RHANDLE: u32 = 1 << 28;

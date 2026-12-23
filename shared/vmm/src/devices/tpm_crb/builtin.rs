@@ -4,11 +4,14 @@
 
 use std::collections::BTreeMap;
 use std::io;
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::Instant;
 
 use super::TpmBackend;
 use super::crypto::{hmac_sha256, sha256};
+use super::kept::{self, Keeper};
+use super::nv;
 use super::proto::*;
 use super::storage::{
     AuthSession, FIXED_TPM_PROPERTIES, LoadedObject, SUPPORTED_ALGS, SUPPORTED_COMMANDS,
@@ -16,21 +19,23 @@ use super::storage::{
 };
 
 pub(super) struct BuiltinTpm2State {
-    started: bool,
+    pub(super) started: bool,
     pub(super) locality: u8,
     pub(super) pcr_sha256: [[u8; TPM_SHA256_DIGEST_SIZE]; TPM_PCR_COUNT],
-    pcr_update_counter: u32,
-    reset_count: u32,
-    restart_count: u32,
+    pub(super) pcr_update_counter: u32,
+    pub(super) reset_count: u32,
+    pub(super) restart_count: u32,
     boot_instant: Instant,
     pub(super) null_seed: [u8; 32],
-    owner_seed: [u8; 32],
-    endorsement_seed: [u8; 32],
-    platform_seed: [u8; 32],
+    pub(super) owner_seed: [u8; 32],
+    pub(super) endorsement_seed: [u8; 32],
+    pub(super) platform_seed: [u8; 32],
     pub(super) boot_context_key: [u8; 32],
     pub(super) context_counter: u64,
     pub(super) loaded_objects: BTreeMap<u32, LoadedObject>,
     pub(super) sessions: BTreeMap<u32, AuthSession>,
+    /// What outlives the VMM, if there is a file for it.
+    pub(super) keeper: Option<Keeper>,
 }
 
 /// Fill `dst` using the provided OS CSPRNG callback (`0` = success, non-zero = failure).
@@ -65,6 +70,7 @@ impl BuiltinTpm2State {
             context_counter: 0,
             loaded_objects: BTreeMap::new(),
             sessions: BTreeMap::new(),
+            keeper: None,
         };
         let mut init_seeds = [0u8; 160];
         st.fill_random(&mut init_seeds)
@@ -102,13 +108,19 @@ impl BuiltinTpm2State {
     pub(super) fn entity_name(&self, handle: u32) -> Vec<u8> {
         if let Some(obj) = self.loaded_objects.get(&handle) {
             obj.name.clone()
+        } else if let Some(name) = self.nv_name(handle) {
+            name
         } else {
             handle.to_be_bytes().to_vec()
         }
     }
 
     pub(super) fn entity_auth_value(&self, handle: u32) -> Vec<u8> {
-        if let Some(obj) = self.loaded_objects.get(&handle) { obj.auth_value.clone() } else { Vec::new() }
+        if let Some(obj) = self.loaded_objects.get(&handle) {
+            obj.auth_value.clone()
+        } else {
+            self.nv_auth(handle).unwrap_or_default().to_vec()
+        }
     }
 
     pub(super) fn allocate_transient_handle(&self) -> Result<u32, u32> {
@@ -143,6 +155,9 @@ impl BuiltinTpm2State {
     fn handle_startup(&mut self, params: &[u8]) -> Result<(Option<u32>, Vec<u8>), u32> {
         let mut r = TpmReader::new(params);
         let startup_type = r.read_u16()?;
+        if self.keeper.is_some() {
+            return self.start_kept(startup_type).map(|()| (None, Vec::new()));
+        }
         match startup_type {
             TPM_SU_CLEAR => {
                 if self.started {
@@ -190,7 +205,11 @@ impl BuiltinTpm2State {
         if shutdown_type != TPM_SU_CLEAR && shutdown_type != TPM_SU_STATE {
             return Err(TPM_RC_VALUE);
         }
-        self.started = false;
+        if self.keeper.is_some() {
+            self.leave_kept(shutdown_type);
+        } else {
+            self.started = false;
+        }
         Ok((None, Vec::new()))
     }
 
@@ -207,6 +226,7 @@ impl BuiltinTpm2State {
 
     fn live_var_property(&self, id: u32, baseline: u32) -> u32 {
         match id {
+            0x202 => self.nv_handles().len() as u32,
             0x203 => self.loaded_objects.len() as u32,
             0x204 => 3usize.saturating_sub(self.loaded_objects.len()) as u32,
             0x205 => self.sessions.len() as u32,
@@ -214,6 +234,25 @@ impl BuiltinTpm2State {
             0x207 => 3usize.saturating_sub(self.loaded_objects.len()) as u32,
             _ => baseline,
         }
+    }
+
+    /// What is different with a file to keep things in.
+    fn fixed_property(&self, id: u32, baseline: u32) -> u32 {
+        match id {
+            _ if self.keeper.is_none() => baseline,
+            0x117 => nv::MAX_INDEX as u32,
+            0x119 => kept::CLOCK_STEP as u32,
+            0x129 | 0x12A => self.commands().len() as u32,
+            0x12C => nv::MAX_BUFFER as u32,
+            _ => baseline,
+        }
+    }
+
+    pub(super) fn commands(&self) -> Vec<u32> {
+        let nv = if self.keeper.is_some() { nv::COMMANDS } else { &[] };
+        let mut all = [SUPPORTED_COMMANDS, nv].concat();
+        all.sort_unstable_by_key(|attributes| attributes & 0xFFFF);
+        all
     }
 
     fn handle_get_capability(&self, params: &[u8]) -> Result<(Option<u32>, Vec<u8>), u32> {
@@ -243,7 +282,8 @@ impl BuiltinTpm2State {
 
                 body.extend_from_slice(&(take as u32).to_be_bytes());
                 for &(id, val) in &matching[..take] {
-                    let effective = if is_var { self.live_var_property(id, val) } else { val };
+                    let effective =
+                        if is_var { self.live_var_property(id, val) } else { self.fixed_property(id, val) };
                     body.extend_from_slice(&id.to_be_bytes());
                     body.extend_from_slice(&effective.to_be_bytes());
                 }
@@ -262,8 +302,9 @@ impl BuiltinTpm2State {
                 }
             }
             TPM_CAP_COMMANDS => {
-                let start_idx = SUPPORTED_COMMANDS.partition_point(|&cca| (cca & 0xFFFF) < prop);
-                let matching = &SUPPORTED_COMMANDS[start_idx..];
+                let commands = self.commands();
+                let start_idx = commands.partition_point(|&cca| (cca & 0xFFFF) < prop);
+                let matching = &commands[start_idx..];
                 let take = matching.len().min(max_count);
                 more_data = u8::from(matching.len() > take);
 
@@ -298,6 +339,7 @@ impl BuiltinTpm2State {
             TPM_CAP_HANDLES => {
                 let ht = prop >> 24;
                 let matching: Vec<u32> = match ht {
+                    TPM_HT_NV_INDEX => self.nv_handles().into_iter().filter(|&h| h >= prop).collect(),
                     TPM_HT_TRANSIENT => self.loaded_objects.keys().copied().filter(|&h| h >= prop).collect(),
                     TPM_HT_HMAC_SESSION | TPM_HT_POLICY_SESSION => {
                         self.sessions.keys().copied().filter(|&h| (h >> 24) == ht && h >= prop).collect()
@@ -417,13 +459,15 @@ impl BuiltinTpm2State {
 
     fn handle_read_clock(&self) -> Result<(Option<u32>, Vec<u8>), u32> {
         let elapsed_ms = self.boot_instant.elapsed().as_millis() as u64;
+        let clock = self.keeper.as_ref().map_or(elapsed_ms, Keeper::clock);
+        let safe = self.keeper.as_ref().is_none_or(|keeper| clock >= keeper.kept.safe_from);
         // `TPMS_TIME_INFO` (8B time + 8B clock + 4B reset + 4B restart + 1B safe).
         let mut out = Vec::with_capacity(25);
         out.extend_from_slice(&elapsed_ms.to_be_bytes());
-        out.extend_from_slice(&elapsed_ms.to_be_bytes());
+        out.extend_from_slice(&clock.to_be_bytes());
         out.extend_from_slice(&self.reset_count.to_be_bytes());
         out.extend_from_slice(&self.restart_count.to_be_bytes());
-        out.push(1); // clockInfo.safe = YES
+        out.push(u8::from(safe)); // clockInfo.safe
         Ok((None, out))
     }
 
@@ -477,6 +521,9 @@ impl BuiltinTpm2State {
             TPM2_CC_CONTEXT_LOAD => self.handle_context_load(params),
             TPM2_CC_FLUSH_CONTEXT => self.handle_flush_context(params),
             TPM2_CC_START_AUTH_SESSION => self.handle_start_auth_session(handles, params),
+            _ if self.keeper.is_some() && nv::command_meta(cc).is_some() => {
+                self.nv_command(cc, handles, params)
+            }
             _ => Err(TPM_RC_COMMAND_CODE),
         }
     }
@@ -494,6 +541,24 @@ impl BuiltinTpm2Backend {
     /// if `libc::getentropy()` fails.
     pub fn try_new() -> io::Result<Self> {
         Ok(Self { state: Mutex::new(BuiltinTpm2State::try_new()?) })
+    }
+
+    /// The TPM whose state is in the file at `path`, which has to be there. It is this TPM's alone from now
+    /// on, and has each change before the guest hears of it.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let mut state = BuiltinTpm2State::try_new()?;
+        state.keep_in(Keeper::open(path)?);
+        Ok(Self { state: Mutex::new(state) })
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_keeper(&self, change: impl FnOnce(&mut Keeper)) {
+        change(self.state.lock().unwrap().keeper.as_mut().unwrap());
+    }
+
+    /// Make the file at `path` for a new TPM. One that is there already is left alone.
+    pub fn make_state(path: &Path) -> io::Result<()> {
+        kept::make(path)
     }
 
     /// Construct a fresh in-process TPM 2.0 backend with zeroed SHA-256 PCR banks.
@@ -529,7 +594,7 @@ impl TpmBackend for BuiltinTpm2Backend {
             return tpm2_simple_response(TPM_RC_FAILURE);
         };
 
-        st.execute_command(tag, cc, payload)
+        st.run(tag, cc, payload)
     }
 
     fn set_locality(&self, locality: u8) {
@@ -556,7 +621,7 @@ impl TpmBackend for BuiltinTpm2Backend {
         st.pcr_update_counter = 0;
         st.loaded_objects.clear();
         st.sessions.clear();
-        Ok(())
+        st.reset_kept()
     }
 
     fn backend_name(&self) -> &'static str {

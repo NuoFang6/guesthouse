@@ -7,6 +7,7 @@ use super::crypto::{
     Sha256, aes128_cfb_decrypt, aes128_cfb_encrypt, constant_time_eq, hmac_sha256_parts, kdfa_sha256,
     kdfe_sha256, sha256,
 };
+use super::nv;
 use super::p256::{P256Jacobian, p256_derive_scalar, p256_point_from_be_bytes, p256_scalar_mul};
 use super::proto::*;
 use super::storage::{
@@ -357,7 +358,9 @@ impl BuiltinTpm2State {
     }
 
     pub(super) fn execute_command(&mut self, tag: u16, cc: u32, payload: &[u8]) -> Vec<u8> {
-        let Some(meta) = command_meta(cc) else {
+        let nv = self.keeper.as_ref().and_then(|_| nv::command_meta(cc));
+        let guards_nv = nv.is_some();
+        let Some(meta) = nv.or_else(|| command_meta(cc)) else {
             return tpm2_simple_response(TPM_RC_COMMAND_CODE);
         };
 
@@ -412,6 +415,10 @@ impl BuiltinTpm2State {
             }
         }
 
+        if guards_nv && auth_cmds.len() < meta.auth_handles {
+            return tpm2_simple_response(TPM_RC_AUTH_MISSING);
+        }
+
         let wire_params = &payload[r.pos..];
 
         // Verify authorization sessions & compute `cpHash` over wire parameters BEFORE decryption
@@ -437,13 +444,11 @@ impl BuiltinTpm2State {
                     {
                         return tpm2_simple_response(TPM_RC_ATTRIBUTES);
                     }
-                    if idx < meta.auth_handles && idx < handles.len() {
-                        let expected_pw = self.entity_auth_value(handles[idx]);
-                        if !constant_time_eq(&auth_cmd.hmac, &expected_pw) {
-                            return tpm2_simple_response(
-                                TPM_RC_BAD_AUTH | TPM_RC_S | (((idx as u32) + 1) << 8),
-                            );
-                        }
+                    if idx < meta.auth_handles
+                        && idx < handles.len()
+                        && !self.password_fits(handles[idx], &auth_cmd.hmac)
+                    {
+                        return tpm2_simple_response(TPM_RC_BAD_AUTH | TPM_RC_S | (((idx as u32) + 1) << 8));
                     }
                     session_keys_for_cmd.push(Vec::new());
                     continue;
@@ -456,6 +461,10 @@ impl BuiltinTpm2State {
                 let Some(sess) = self.sessions.get(&auth_cmd.session_handle) else {
                     return tpm2_simple_response(TPM_RC_REFERENCE_S0 + idx as u32);
                 };
+                // Nothing here checks what a policy session has shown, so it opens nothing.
+                if guards_nv && ht == TPM_HT_POLICY_SESSION && idx < meta.auth_handles {
+                    return tpm2_simple_response(TPM_RC_AUTH_UNAVAILABLE);
+                }
 
                 let hmac_key = self.session_hmac_key(sess, idx, meta.auth_handles, &handles);
 

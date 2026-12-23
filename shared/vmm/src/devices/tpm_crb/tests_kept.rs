@@ -1,0 +1,536 @@
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
+//! The built-in TPM with a file for its state: what it remembers, when that is on the disk, and who may read
+//! and write its NV indexes.
+
+use std::path::{Path, PathBuf};
+
+use super::kept::{CLOCK_STEP, Keeper, Kept, Leave};
+use super::nv::{self, NvIndex};
+use super::proto::*;
+use super::state_file::MAX_STATE;
+use super::storage::push_tpm2b;
+use super::tests_builtin::build_linux_null_primary_public_template;
+use super::{BuiltinTpm2Backend, TpmBackend};
+
+const INDEX: u32 = 0x0150_0001;
+const OWNER_RW: u32 = 0x0002_0002;
+const AUTH_RW: u32 = 0x0004_0004;
+const NO_DA: u32 = 1 << 25;
+
+struct Folder(tempfile::TempDir);
+
+impl Folder {
+    fn new() -> Self {
+        let folder = Self(tempfile::tempdir().unwrap());
+        BuiltinTpm2Backend::make_state(&folder.path()).unwrap();
+        folder
+    }
+
+    fn path(&self) -> PathBuf {
+        self.0.path().join("tpm.state")
+    }
+
+    /// The machine starts, after whatever ended it before.
+    fn power_on(&self) -> BuiltinTpm2Backend {
+        BuiltinTpm2Backend::open(&self.path()).unwrap()
+    }
+
+    fn started(&self) -> BuiltinTpm2Backend {
+        let tpm = self.power_on();
+        startup(&tpm, TPM_SU_CLEAR).unwrap();
+        tpm
+    }
+
+    /// What is on the disk now, with the TPM still running.
+    fn on_disk(&self) -> Kept {
+        let copy = self.0.path().join("copy");
+        std::fs::write(&copy, std::fs::read(self.path()).unwrap()).unwrap();
+        Keeper::open(&copy).unwrap().kept
+    }
+}
+
+/// The answer after its header, or the code it was refused with.
+fn send(tpm: &BuiltinTpm2Backend, tag: u16, cc: u32, body: &[u8]) -> Result<Vec<u8>, u32> {
+    let mut command = tag.to_be_bytes().to_vec();
+    command.extend_from_slice(&(10 + body.len() as u32).to_be_bytes());
+    command.extend_from_slice(&cc.to_be_bytes());
+    command.extend_from_slice(body);
+    let answer = tpm.execute(&command);
+    match u32::from_be_bytes(answer[6..10].try_into().unwrap()) {
+        TPM_RC_SUCCESS => Ok(answer[10..].to_vec()),
+        rc => Err(rc),
+    }
+}
+
+fn plain(tpm: &BuiltinTpm2Backend, cc: u32, body: &[u8]) -> Result<Vec<u8>, u32> {
+    send(tpm, TPM_ST_NO_SESSIONS, cc, body)
+}
+
+/// With `password` for the first of `handles`.
+fn with(
+    tpm: &BuiltinTpm2Backend,
+    cc: u32,
+    handles: &[u32],
+    password: &[u8],
+    params: &[u8],
+) -> Result<Vec<u8>, u32> {
+    let mut body: Vec<u8> = handles.iter().flat_map(|handle| handle.to_be_bytes()).collect();
+    body.extend_from_slice(&(9 + password.len() as u32).to_be_bytes());
+    body.extend_from_slice(&TPM_RS_PW.to_be_bytes());
+    push_tpm2b(&mut body, &[]);
+    body.push(0);
+    push_tpm2b(&mut body, password);
+    body.extend_from_slice(params);
+    send(tpm, TPM_ST_SESSIONS, cc, &body)
+}
+
+fn startup(tpm: &BuiltinTpm2Backend, how: u16) -> Result<Vec<u8>, u32> {
+    plain(tpm, TPM2_CC_STARTUP, &how.to_be_bytes())
+}
+
+fn shutdown(tpm: &BuiltinTpm2Backend, how: u16) {
+    plain(tpm, TPM2_CC_SHUTDOWN, &how.to_be_bytes()).unwrap();
+}
+
+fn definition(index: u32, attributes: u32, auth: &[u8], size: u16) -> Vec<u8> {
+    let mut public = index.to_be_bytes().to_vec();
+    public.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
+    public.extend_from_slice(&attributes.to_be_bytes());
+    push_tpm2b(&mut public, &[]);
+    public.extend_from_slice(&size.to_be_bytes());
+    let mut params = Vec::new();
+    push_tpm2b(&mut params, auth);
+    push_tpm2b(&mut params, &public);
+    params
+}
+
+fn define(tpm: &BuiltinTpm2Backend, index: u32, attributes: u32, auth: &[u8], size: u16) -> Result<(), u32> {
+    let params = definition(index, attributes, auth, size);
+    with(tpm, TPM2_CC_NV_DEFINE_SPACE, &[TPM_RH_OWNER], &[], &params).map(drop)
+}
+
+fn write(tpm: &BuiltinTpm2Backend, by: u32, password: &[u8], data: &[u8], offset: u16) -> Result<(), u32> {
+    let mut params = Vec::new();
+    push_tpm2b(&mut params, data);
+    params.extend_from_slice(&offset.to_be_bytes());
+    with(tpm, TPM2_CC_NV_WRITE, &[by, INDEX], password, &params).map(drop)
+}
+
+fn read(tpm: &BuiltinTpm2Backend, by: u32, password: &[u8], size: u16, offset: u16) -> Result<Vec<u8>, u32> {
+    let params = [size.to_be_bytes(), offset.to_be_bytes()].concat();
+    let answer = with(tpm, TPM2_CC_NV_READ, &[by, INDEX], password, &params)?;
+    // After the size of the parameters and that of the data.
+    Ok(answer[6..6 + usize::from(size)].to_vec())
+}
+
+/// The name of the key made from a hierarchy's seed: the same one as long as the seed is the same.
+fn key_of(tpm: &BuiltinTpm2Backend, hierarchy: u32) -> Vec<u8> {
+    let mut params = Vec::new();
+    push_tpm2b(&mut params, &[0; 4]);
+    push_tpm2b(&mut params, &build_linux_null_primary_public_template());
+    params.extend_from_slice(&[0; 6]);
+    let answer = with(tpm, TPM2_CC_CREATE_PRIMARY, &[hierarchy], &[], &params).unwrap();
+    let handle = answer[..4].to_vec();
+    let public = usize::from(u16::from_be_bytes([answer[8], answer[9]]));
+    plain(tpm, TPM2_CC_FLUSH_CONTEXT, &handle).unwrap();
+    answer[10..10 + public].to_vec()
+}
+
+fn extend(tpm: &BuiltinTpm2Backend, pcr: u32) {
+    let params = [&1u32.to_be_bytes()[..], &TPM_ALG_SHA256.to_be_bytes(), &[7; 32]].concat();
+    with(tpm, TPM2_CC_PCR_EXTEND, &[pcr], &[], &params).unwrap();
+}
+
+fn pcrs(tpm: &BuiltinTpm2Backend) -> Vec<u8> {
+    plain(tpm, TPM2_CC_PCR_READ, &[0, 0, 0, 1, 0, 11, 3, 0xff, 0xff, 0xff]).unwrap()
+}
+
+#[derive(Debug, PartialEq)]
+struct Clock {
+    clock: u64,
+    resets: u32,
+    restarts: u32,
+    safe: bool,
+}
+
+fn clock(tpm: &BuiltinTpm2Backend) -> Clock {
+    let answer = plain(tpm, TPM2_CC_READ_CLOCK, &[]).unwrap();
+    Clock {
+        clock: u64::from_be_bytes(answer[8..16].try_into().unwrap()),
+        resets: u32::from_be_bytes(answer[16..20].try_into().unwrap()),
+        restarts: u32::from_be_bytes(answer[20..24].try_into().unwrap()),
+        safe: answer[24] == 1,
+    }
+}
+
+#[test]
+fn a_tpm_is_the_same_one_after_a_new_start_of_the_vmm() {
+    let folder = Folder::new();
+    let hierarchies = [TPM_RH_OWNER, TPM_RH_ENDORSEMENT, TPM_RH_PLATFORM];
+    let tpm = folder.started();
+    let keys = hierarchies.map(|hierarchy| key_of(&tpm, hierarchy));
+    let null = key_of(&tpm, TPM_RH_NULL);
+    define(&tpm, INDEX, OWNER_RW, &[], 8).unwrap();
+    write(&tpm, TPM_RH_OWNER, &[], b"remember", 0).unwrap();
+    // Killed: nothing tells the TPM.
+    drop(tpm);
+
+    let tpm = folder.started();
+    assert!(keys == hierarchies.map(|hierarchy| key_of(&tpm, hierarchy)));
+    assert!(null != key_of(&tpm, TPM_RH_NULL), "this one is new at each start");
+    assert_eq!(read(&tpm, TPM_RH_OWNER, &[], 8, 0).unwrap(), b"remember");
+    drop(tpm);
+
+    // Another file is another TPM, and so is one without a file.
+    let other = Folder::new();
+    assert!(keys[0] != key_of(&other.started(), TPM_RH_OWNER));
+    assert!(keys[0] != key_of(&BuiltinTpm2Backend::new(), TPM_RH_OWNER));
+}
+
+#[test]
+fn each_change_is_on_the_disk_before_its_answer() {
+    let folder = Folder::new();
+    let tpm = folder.started();
+    assert_eq!(folder.on_disk().reset_count, 1);
+    define(&tpm, INDEX, OWNER_RW, &[], 4).unwrap();
+    assert!(folder.on_disk().nv[&INDEX].data == [0xff; 4]);
+    write(&tpm, TPM_RH_OWNER, &[], b"ab", 1).unwrap();
+    assert!(folder.on_disk().nv[&INDEX].data == [0xff, b'a', b'b', 0xff]);
+    shutdown(&tpm, TPM_SU_CLEAR);
+    assert!(folder.on_disk().leave == Leave::Clear);
+    with(&tpm, TPM2_CC_NV_UNDEFINE_SPACE, &[TPM_RH_OWNER, INDEX], &[], &[]).unwrap();
+    let kept = folder.on_disk();
+    assert!(kept.nv.is_empty() && kept.leave == Leave::None);
+    // What changes nothing that lasts doesn't write.
+    let before = std::fs::read(folder.path()).unwrap();
+    extend(&tpm, 7);
+    key_of(&tpm, TPM_RH_OWNER);
+    clock(&tpm);
+    assert!(std::fs::read(folder.path()).unwrap() == before);
+}
+
+#[test]
+fn a_change_that_cannot_be_saved_is_not_promised() {
+    let folder = Folder::new();
+    let tpm = folder.started();
+    define(&tpm, INDEX, OWNER_RW, &[], 8).unwrap();
+    tpm.with_keeper(|keeper| keeper.file.fail = true);
+    assert_eq!(write(&tpm, TPM_RH_OWNER, &[], b"remember", 0), Err(TPM_RC_FAILURE));
+    // Nothing more comes from it, or a guest might build on what isn't there after the next start.
+    assert_eq!(read(&tpm, TPM_RH_OWNER, &[], 8, 0), Err(TPM_RC_FAILURE));
+    assert_eq!(plain(&tpm, TPM2_CC_GET_RANDOM, &[0, 8]), Err(TPM_RC_FAILURE));
+    // The guest restarts, and the disk works again.
+    tpm.with_keeper(|keeper| keeper.file.fail = false);
+    tpm.reset().unwrap();
+    startup(&tpm, TPM_SU_CLEAR).unwrap();
+    assert_eq!(read(&tpm, TPM_RH_OWNER, &[], 8, 0), Err(TPM_RC_NV_UNINITIALIZED));
+}
+
+#[test]
+fn it_starts_once_and_first_of_all() {
+    let folder = Folder::new();
+    let tpm = folder.power_on();
+    assert_eq!(plain(&tpm, TPM2_CC_GET_RANDOM, &[0, 8]), Err(TPM_RC_INITIALIZE));
+    assert_eq!(startup(&tpm, 2), Err(0x1c4));
+    startup(&tpm, TPM_SU_CLEAR).unwrap();
+    assert_eq!(startup(&tpm, TPM_SU_CLEAR), Err(TPM_RC_INITIALIZE));
+    // It is still there after a shutdown, as the guest may change its mind.
+    shutdown(&tpm, TPM_SU_CLEAR);
+    plain(&tpm, TPM2_CC_GET_RANDOM, &[0, 8]).unwrap();
+    assert_eq!(startup(&tpm, TPM_SU_CLEAR), Err(TPM_RC_INITIALIZE));
+    tpm.reset().unwrap();
+    assert_eq!(plain(&tpm, TPM2_CC_GET_RANDOM, &[0, 8]), Err(TPM_RC_INITIALIZE));
+    startup(&tpm, TPM_SU_CLEAR).unwrap();
+}
+
+/// The same for a guest's restart, which only resets the TPM, and for a new process.
+#[test]
+fn a_restart_counts_and_forgets_the_measurements() {
+    for new_process in [false, true] {
+        let folder = Folder::new();
+        let mut tpm = folder.started();
+        let fresh = pcrs(&tpm);
+        define(&tpm, INDEX, OWNER_RW, &[], 8).unwrap();
+        write(&tpm, TPM_RH_OWNER, &[], b"remember", 0).unwrap();
+        let mut last = 0;
+        for resets in 1..=3 {
+            let now = clock(&tpm);
+            assert_eq!((now.resets, now.restarts), (resets, 0));
+            assert!(now.clock >= last, "the clock never goes back");
+            last = now.clock;
+            extend(&tpm, 0);
+            assert!(pcrs(&tpm) != fresh);
+            shutdown(&tpm, TPM_SU_CLEAR);
+            if new_process {
+                drop(tpm);
+                tpm = folder.power_on();
+            } else {
+                tpm.reset().unwrap();
+            }
+            // Nothing to go back to: a guest can't keep the measurements of its last start like this.
+            assert_eq!(startup(&tpm, TPM_SU_STATE), Err(0x1c4));
+            startup(&tpm, TPM_SU_CLEAR).unwrap();
+            assert!(pcrs(&tpm) == fresh);
+            assert_eq!(read(&tpm, TPM_RH_OWNER, &[], 8, 0).unwrap(), b"remember");
+        }
+    }
+}
+
+#[test]
+fn a_sleeping_guest_finds_its_measurements_and_contexts_again() {
+    let folder = Folder::new();
+    let tpm = folder.started();
+    for pcr in [0, 7, 15, 16, 23] {
+        extend(&tpm, pcr);
+    }
+    let null = key_of(&tpm, TPM_RH_NULL);
+    let asleep = pcrs(&tpm);
+    shutdown(&tpm, TPM_SU_STATE);
+    // Only looking doesn't spoil it.
+    assert!(pcrs(&tpm) == asleep);
+    drop(tpm);
+
+    let tpm = folder.power_on();
+    startup(&tpm, TPM_SU_STATE).unwrap();
+    assert!(null == key_of(&tpm, TPM_RH_NULL));
+    let now = clock(&tpm);
+    assert_eq!((now.resets, now.restarts, now.safe), (1, 1, true));
+    // The counter, the selection and the number of digests come before them, and each has its size.
+    let digest = |all: &[u8], pcr: usize| all[4 + 10 + 4 + pcr * 34 + 2..][..32].to_vec();
+    let awake = pcrs(&tpm);
+    assert!(awake[..4] == asleep[..4], "the counter of changes goes on");
+    for pcr in 0..16 {
+        assert!(digest(&awake, pcr) == digest(&asleep, pcr), "PCR {pcr}");
+    }
+    for pcr in 16..24 {
+        assert!(digest(&awake, pcr) == [0; 32], "PCR {pcr}");
+    }
+    // That state was good for one start.
+    drop(tpm);
+    assert_eq!(startup(&folder.power_on(), TPM_SU_STATE), Err(0x1c4));
+}
+
+#[test]
+fn a_saved_state_is_void_once_something_changes() {
+    let folder = Folder::new();
+    let tpm = folder.started();
+    shutdown(&tpm, TPM_SU_STATE);
+    // Measured after that, which a start from the saved state would hide.
+    extend(&tpm, 7);
+    drop(tpm);
+    let tpm = folder.power_on();
+    assert_eq!(startup(&tpm, TPM_SU_STATE), Err(0x1c4));
+    startup(&tpm, TPM_SU_CLEAR).unwrap();
+}
+
+#[test]
+fn a_hibernated_guest_restarts_with_its_contexts_and_new_measurements() {
+    let folder = Folder::new();
+    let tpm = folder.started();
+    let (fresh, null) = (pcrs(&tpm), key_of(&tpm, TPM_RH_NULL));
+    extend(&tpm, 0);
+    shutdown(&tpm, TPM_SU_STATE);
+    drop(tpm);
+    let tpm = folder.started();
+    assert!(null == key_of(&tpm, TPM_RH_NULL));
+    let now = clock(&tpm);
+    assert_eq!((now.resets, now.restarts), (1, 1));
+    assert!(pcrs(&tpm)[14..] == fresh[14..], "all but the counter of changes");
+}
+
+#[test]
+fn the_clock_goes_on_and_says_when_it_may_repeat_itself() {
+    let folder = Folder::new();
+    let tpm = folder.started();
+    assert!(clock(&tpm).safe, "a new one has shown nothing yet");
+    drop(tpm);
+    let tpm = folder.started();
+    assert!(!clock(&tpm).safe);
+    tpm.with_keeper(|keeper| keeper.turn_clock(CLOCK_STEP));
+    let before = clock(&tpm);
+    assert!(before.safe && before.clock >= CLOCK_STEP);
+    // Reading it was enough to save it, once in a step.
+    assert!(folder.on_disk().clock >= CLOCK_STEP);
+    tpm.with_keeper(|keeper| keeper.turn_clock(CLOCK_STEP / 2));
+    let lost = clock(&tpm).clock;
+    drop(tpm);
+    // Killed. It goes back to what is in the file, says so, and stops saying so only when it is past
+    // everything it can have shown before.
+    let tpm = folder.started();
+    let now = clock(&tpm);
+    assert!(now.clock < lost && now.clock >= before.clock && !now.safe, "{now:?}");
+    tpm.with_keeper(|keeper| keeper.turn_clock(CLOCK_STEP / 2));
+    assert!(!clock(&tpm).safe);
+    tpm.with_keeper(|keeper| keeper.turn_clock(CLOCK_STEP / 2));
+    let now = clock(&tpm);
+    assert!(now.safe && now.clock > lost, "{now:?}");
+    shutdown(&tpm, TPM_SU_CLEAR);
+    drop(tpm);
+    let after = clock(&folder.started());
+    assert!(after.safe && after.clock >= now.clock, "{after:?}");
+}
+
+#[test]
+fn an_index_opens_only_to_whom_its_attributes_name() {
+    let folder = Folder::new();
+    let tpm = folder.started();
+    define(&tpm, INDEX, AUTH_RW | NO_DA, b"secret\0", 8).unwrap();
+    assert_eq!(read(&tpm, INDEX, b"secret", 8, 0), Err(TPM_RC_NV_UNINITIALIZED));
+    for wrong in [&b""[..], b"secre", b"Secret", b"secret!"] {
+        assert_eq!(write(&tpm, INDEX, wrong, b"12345678", 0), Err(0x9a2), "{wrong:?}");
+        assert_eq!(read(&tpm, INDEX, wrong, 8, 0), Err(0x9a2), "{wrong:?}");
+    }
+    write(&tpm, INDEX, b"secret", b"12345678", 0).unwrap();
+    // Zeros at the end of a password don't count.
+    assert_eq!(read(&tpm, INDEX, b"secret\0\0", 8, 0).unwrap(), b"12345678");
+    for by in [TPM_RH_OWNER, TPM_RH_PLATFORM, TPM_RH_NULL, TPM_RH_ENDORSEMENT, INDEX + 1] {
+        assert_eq!(read(&tpm, by, &[], 8, 0), Err(TPM_RC_NV_AUTHORIZATION), "{by:x}");
+        assert_eq!(write(&tpm, by, &[], b"x", 0), Err(TPM_RC_NV_AUTHORIZATION), "{by:x}");
+    }
+    // The other way round: the owner's, and its own password is good for nothing.
+    with(&tpm, TPM2_CC_NV_UNDEFINE_SPACE, &[TPM_RH_OWNER, INDEX], &[], &[]).unwrap();
+    define(&tpm, INDEX, OWNER_RW, &[], 8).unwrap();
+    assert_eq!(write(&tpm, INDEX, &[], b"x", 0), Err(TPM_RC_NV_AUTHORIZATION));
+    write(&tpm, TPM_RH_OWNER, &[], b"x", 0).unwrap();
+    assert_eq!(read(&tpm, INDEX, &[], 8, 0), Err(TPM_RC_NV_AUTHORIZATION));
+}
+
+#[test]
+fn an_index_never_opens_without_proof_or_with_a_policy_session() {
+    let folder = Folder::new();
+    let tpm = folder.started();
+    define(&tpm, INDEX, OWNER_RW, &[], 8).unwrap();
+    write(&tpm, TPM_RH_OWNER, &[], b"12345678", 0).unwrap();
+    let handles = [TPM_RH_OWNER.to_be_bytes(), INDEX.to_be_bytes()].concat();
+    let read_all = [&handles[..], &[0, 8, 0, 0]].concat();
+    assert_eq!(plain(&tpm, TPM2_CC_NV_READ, &read_all), Err(TPM_RC_AUTH_MISSING));
+    let remove = [&TPM_RH_OWNER.to_be_bytes()[..], &INDEX.to_be_bytes()].concat();
+    assert_eq!(plain(&tpm, TPM2_CC_NV_UNDEFINE_SPACE, &remove), Err(TPM_RC_AUTH_MISSING));
+    for kind in [TPM_SE_POLICY, TPM_SE_TRIAL] {
+        let mut start = [TPM_RH_NULL.to_be_bytes(), TPM_RH_NULL.to_be_bytes()].concat();
+        push_tpm2b(&mut start, &[1; 16]);
+        push_tpm2b(&mut start, &[]);
+        start.push(kind);
+        start.extend_from_slice(&TPM_ALG_NULL.to_be_bytes());
+        start.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
+        let session = plain(&tpm, TPM2_CC_START_AUTH_SESSION, &start).unwrap()[..4].to_vec();
+        let proof = [&session[..], &[0, 0, 1, 0, 0]].concat();
+        let body = [&handles[..], &9u32.to_be_bytes(), &proof, &[0, 8, 0, 0]].concat();
+        assert_eq!(send(&tpm, TPM_ST_SESSIONS, TPM2_CC_NV_READ, &body), Err(TPM_RC_AUTH_UNAVAILABLE));
+    }
+}
+
+#[test]
+fn what_it_cannot_enforce_is_refused_when_it_is_asked_for() {
+    let folder = Folder::new();
+    let tpm = folder.started();
+    const ATTRIBUTES: u32 = 0x2c2;
+    const SIZE: u32 = 0x2d5;
+    // Each of the policies, kinds, locks and the like.
+    let known = OWNER_RW | AUTH_RW | NO_DA | 0x0001_0001;
+    for bit in (0..32).map(|n| 1 << n).filter(|bit| bit & (known | 1 << 30) == 0) {
+        assert_eq!(define(&tpm, INDEX, OWNER_RW | bit, &[], 8), Err(ATTRIBUTES), "{bit:x}");
+    }
+    assert_eq!(define(&tpm, INDEX, AUTH_RW, b"guess me", 8), Err(ATTRIBUTES));
+    for one_way in [0x2, 0x2_0000] {
+        assert_eq!(define(&tpm, INDEX, one_way, &[], 8), Err(ATTRIBUTES));
+    }
+    assert_eq!(define(&tpm, INDEX, OWNER_RW | 1 << 30, &[], 8), Err(0x182), "the platform's");
+    assert_eq!(define(&tpm, INDEX, OWNER_RW, &[], nv::MAX_INDEX as u16 + 1), Err(SIZE));
+    assert_eq!(define(&tpm, 0x8101_0001, OWNER_RW, &[], 8), Err(0x2cb));
+    let mut policy = definition(INDEX, OWNER_RW, &[], 8);
+    // An empty password, the size of the public area, and 10 bytes of that come first.
+    policy.splice(14..16, [&[0, 32][..], &[1; 32]].concat());
+    policy[3] += 32;
+    assert_eq!(with(&tpm, TPM2_CC_NV_DEFINE_SPACE, &[TPM_RH_OWNER], &[], &policy), Err(SIZE));
+    assert!(folder.on_disk().nv.is_empty());
+
+    define(&tpm, INDEX, OWNER_RW, &[], 8).unwrap();
+    assert_eq!(define(&tpm, INDEX, OWNER_RW, &[], 8), Err(TPM_RC_NV_DEFINED));
+    assert_eq!(write(&tpm, TPM_RH_OWNER, &[], b"123", 6), Err(TPM_RC_NV_RANGE));
+    write(&tpm, TPM_RH_OWNER, &[], b"12", 6).unwrap();
+    assert_eq!(read(&tpm, TPM_RH_OWNER, &[], 3, 6), Err(TPM_RC_NV_RANGE));
+    assert_eq!(read(&tpm, TPM_RH_OWNER, &[], 8, u16::MAX), Err(TPM_RC_NV_RANGE));
+}
+
+#[test]
+fn a_full_tpm_says_so_and_still_fits_into_its_file() {
+    let folder = Folder::new();
+    let tpm = folder.started();
+    let size = nv::MAX_INDEX as u16;
+    let whole = (nv::MAX_DATA / nv::MAX_INDEX) as u32;
+    for n in 0..whole {
+        define(&tpm, INDEX + n, AUTH_RW | NO_DA, &[1; 32], size).unwrap();
+    }
+    assert_eq!(define(&tpm, INDEX + whole, OWNER_RW, &[], 1), Err(TPM_RC_NV_SPACE));
+    for n in whole..nv::MAX_INDEXES as u32 {
+        define(&tpm, INDEX + n, AUTH_RW | NO_DA, &[1; 32], 0).unwrap();
+    }
+    assert_eq!(define(&tpm, INDEX - 1, OWNER_RW, &[], 0), Err(TPM_RC_NV_SPACE));
+    shutdown(&tpm, TPM_SU_STATE);
+    let length = folder.on_disk().encode().len();
+    assert!(length <= MAX_STATE, "{length}");
+}
+
+#[test]
+fn it_lists_what_it_has() {
+    let folder = Folder::new();
+    let tpm = folder.started();
+    let list = |tpm: &BuiltinTpm2Backend, what: u32, from: u32| {
+        let ask = [what.to_be_bytes(), from.to_be_bytes(), 100u32.to_be_bytes()].concat();
+        let answer = plain(tpm, TPM2_CC_GET_CAPABILITY, &ask).unwrap();
+        answer[9..].chunks(4).map(|n| u32::from_be_bytes(n.try_into().unwrap())).collect::<Vec<_>>()
+    };
+    let commands = list(&tpm, TPM_CAP_COMMANDS, 0);
+    assert!(commands.is_sorted_by_key(|attributes| attributes & 0xffff));
+    for command in nv::COMMANDS {
+        assert!(commands.contains(command));
+    }
+    let count = |tpm: &BuiltinTpm2Backend| list(tpm, TPM_CAP_TPM_PROPERTIES, 0x129)[1] as usize;
+    assert_eq!(count(&tpm), commands.len());
+    assert!(list(&tpm, TPM_CAP_HANDLES, 0x0100_0000).is_empty());
+    define(&tpm, INDEX, OWNER_RW, &[], 8).unwrap();
+    assert_eq!(list(&tpm, TPM_CAP_HANDLES, 0x0100_0000), [INDEX]);
+    assert_eq!(list(&tpm, TPM_CAP_TPM_PROPERTIES, 0x202)[..2], [0x202, 1]);
+    // Without a file it has none of this, as ever.
+    let plain_one = BuiltinTpm2Backend::new();
+    startup(&plain_one, TPM_SU_CLEAR).unwrap();
+    assert_eq!(list(&plain_one, TPM_CAP_COMMANDS, 0).len(), commands.len() - nv::COMMANDS.len());
+    assert_eq!(count(&plain_one), commands.len() - nv::COMMANDS.len());
+    assert_eq!(define(&plain_one, INDEX, OWNER_RW, &[], 8), Err(TPM_RC_COMMAND_CODE));
+}
+
+#[test]
+fn a_state_reads_back_as_it_was_and_no_part_of_it_is_taken_for_all() {
+    let folder = Folder::new();
+    let tpm = folder.started();
+    define(&tpm, INDEX, AUTH_RW | NO_DA, b"secret", 8).unwrap();
+    write(&tpm, INDEX, b"secret", b"12345678", 0).unwrap();
+    extend(&tpm, 3);
+    shutdown(&tpm, TPM_SU_STATE);
+    let kept = folder.on_disk();
+    assert!(matches!(kept.leave, Leave::State(_)));
+    let bytes = kept.encode();
+    assert!(Kept::decode(&bytes).unwrap() == kept);
+    for length in 0..bytes.len() {
+        assert!(Kept::decode(&bytes[..length]).is_err(), "{length}");
+    }
+    assert!(Kept::decode(&[&bytes[..], &[0]].concat()).is_err());
+    let mut strange = kept.clone();
+    strange.nv.insert(0x8100_0001, NvIndex { attributes: OWNER_RW, auth: vec![], data: vec![] });
+    assert!(Kept::decode(&strange.encode()).is_err());
+}
+
+#[test]
+fn a_file_that_is_no_state_never_becomes_a_new_tpm() {
+    let folder = Folder::new();
+    let open = |path: &Path| BuiltinTpm2Backend::open(path).err().expect("refused").to_string();
+    let bad = folder.0.path().join("bad");
+    std::fs::write(&bad, b"").unwrap();
+    assert!(open(&bad).contains("not all of it"));
+    assert_eq!(std::fs::read(&bad).unwrap(), b"");
+    let missing = folder.0.path().join("missing");
+    open(&missing);
+    assert!(!missing.exists());
+    assert!(BuiltinTpm2Backend::make_state(&folder.path()).is_err());
+}

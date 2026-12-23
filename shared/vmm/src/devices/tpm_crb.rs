@@ -5,9 +5,12 @@
 
 mod builtin;
 mod crypto;
+mod kept;
+mod nv;
 mod p256;
 mod proto;
 mod sessions;
+mod state_file;
 mod storage;
 #[cfg(unix)]
 mod swtpm;
@@ -416,3 +419,5 @@ impl MmioDevice for TpmCrb {
 mod tests;
 #[cfg(test)]
 mod tests_builtin;
+#[cfg(test)]
+mod tests_kept;
