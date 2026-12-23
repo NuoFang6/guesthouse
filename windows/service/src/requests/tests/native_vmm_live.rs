@@ -82,7 +82,7 @@ impl Viewer {
         let handoff = Handoff::read_record(&mut record.as_slice()).unwrap().unwrap();
         let format = Format { fourcc: u32::from_le_bytes(*b"XR24"), modifier: 0 };
         Self {
-            link: Link::open_vmm(&handoff.own_vmm.unwrap(), false).unwrap(),
+            link: Link::open_vmm(handoff.own_vmm.unwrap(), false).unwrap(),
             view: GuestView::new(vec![format], 60_000, None),
             device: Device::on_preferred_card(None).unwrap(),
             pictures: Vec::new(),

@@ -132,7 +132,7 @@ pub(super) fn open_with_args(machine: Machine, args: &[&str], begun: Option<&Beg
 /// The record for the viewer of the machine `name` that Guesthouse's own VMM runs.
 pub fn own_handoff(name: &str, reach: &Reach) -> Handoff {
     let (frames, input) = (reach.pipes.frames.clone(), reach.pipes.input.clone());
-    let own_vmm = Some(OwnVmm { process: reach.process, frames, input });
+    let own_vmm = Some(OwnVmm::Named { process: reach.process, frames, input });
     Handoff { vm: 0, name: name.to_owned(), screen: None, helper: None, own_vmm }
 }
 

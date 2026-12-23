@@ -48,6 +48,7 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitFo
 use windows::core::PCWSTR;
 
 use crate::d3d::Device;
+use crate::frame_memory::FrameMemory;
 use crate::guest_slots::HeadlessSlots;
 use crate::handed::{self, Later};
 use crate::link::Link;
@@ -145,6 +146,18 @@ fn pixel_format(fmt: DXGI_FORMAT) -> Result<PixelFormat, String> {
     }
 }
 
+/// The card to open the machine's pictures on. There is none where they are in memory, as nothing is drawn here.
+fn card_for(connection: &Connection) -> Result<Option<Device>, String> {
+    if connection.screen.as_ref().is_some_and(|screen| screen.memory().is_some()) {
+        return Ok(None);
+    }
+    Device::on_preferred_card(connection.card.as_deref()).map(Some).map_err(|e| format!("d3d11: {e}"))
+}
+
+fn name_of(card: &Option<Device>) -> &str {
+    card.as_ref().map_or("no card", |card| &card.adapter)
+}
+
 /// Runs the headless named-pipe server for `pipe_name` until the client disconnects.
 pub fn run(
     vm: u128,
@@ -154,8 +167,8 @@ pub fn run(
     report: Report,
 ) -> Result<(), String> {
     let pipe = create_restricted_pipe(pipe_name)?;
-    let device = Device::on_preferred_card(connection.card.as_deref()).map_err(|e| format!("d3d11: {e}"))?;
-    report(&format!("mcp-pipe on {} ({pipe_name}, linux={linux})", device.adapter));
+    let device = card_for(&connection)?;
+    report(&format!("mcp-pipe on {} ({pipe_name}, linux={linux})", name_of(&device)));
 
     let event = unsafe { CreateEventW(None, false, false, None) }.map_err(|e| e.to_string())?;
     let wake = std::sync::Arc::new(Wake(event));
@@ -198,8 +211,8 @@ pub fn snapshot_once(
     folder: &std::path::Path,
     report: Report,
 ) -> Result<(), String> {
-    let device = Device::on_preferred_card(connection.card.as_deref()).map_err(|e| format!("d3d11: {e}"))?;
-    report(&format!("snapshot on {}", device.adapter));
+    let device = card_for(&connection)?;
+    report(&format!("snapshot on {}", name_of(&device)));
     let mut state = PumpState {
         vm,
         device,
@@ -211,6 +224,7 @@ pub fn snapshot_once(
         view: new_guest_view(None),
         asked: None,
         pictures: Vec::new(),
+        places: Vec::new(),
         guest_slots: None,
         current: None,
         frame_number: 0,
@@ -305,7 +319,8 @@ struct PendingShot {
 
 struct PumpState {
     vm: u128,
-    device: Device,
+    /// See [`card_for`].
+    device: Option<Device>,
     linux: bool,
     link: Option<Link>,
     link_closed: bool,
@@ -314,6 +329,8 @@ struct PumpState {
     view: GuestView,
     asked: Option<Mode>,
     pictures: Vec<Option<ID3D11Texture2D>>,
+    /// Where the own VMM puts them, when that's in memory.
+    places: Vec<u64>,
     guest_slots: Option<HeadlessSlots>,
     current: Option<Frame>,
     frame_number: u32,
@@ -329,7 +346,7 @@ fn new_guest_view(asked: Option<Mode>) -> GuestView {
 
 fn run_pump(
     vm: u128,
-    device: Device,
+    device: Option<Device>,
     connection: Connection,
     linux: bool,
     cmd_rx: Receiver<PumpCmd>,
@@ -346,6 +363,7 @@ fn run_pump(
         view: new_guest_view(None),
         asked: None,
         pictures: Vec::new(),
+        places: Vec::new(),
         guest_slots: None,
         current: None,
         frame_number: 0,
@@ -465,14 +483,20 @@ fn drain_packets(state: &mut PumpState) {
                 if let Some(prev) = state.current.take() {
                     release_frame(state, prev);
                 }
-                state.pictures = handles.iter().map(|h| state.device.open(*h).ok()).collect();
+                if state.link.as_ref().is_some_and(|link| link.memory().is_some()) {
+                    state.places = handles;
+                    continue;
+                }
+                let open = |device: &Device| handles.iter().map(|h| device.open(*h).ok()).collect();
+                let Some(device) = &state.device else { continue };
+                state.pictures = open(device);
                 if state.pictures.iter().all(Option::is_none)
                     && state.guest_slots.is_none()
                     && let Some(&first) = handles.first()
-                    && let Some(other) = Device::on_card_opening(first, &state.device.adapter)
+                    && let Some(other) = Device::on_card_opening(first, &device.adapter)
                 {
-                    state.device = other;
-                    state.pictures = handles.iter().map(|h| state.device.open(*h).ok()).collect();
+                    state.pictures = open(&other);
+                    state.device = Some(other);
                 }
                 if let Some(link) = &state.link {
                     let opened = handles.iter().zip(&state.pictures).filter(|(_, picture)| picture.is_some());
@@ -483,15 +507,16 @@ fn drain_packets(state: &mut PumpState) {
                 if let Some(prev) = state.current.take() {
                     release_frame(state, prev);
                 }
-                match HeadlessSlots::make(&state.device, state.vm, wanted) {
+                let Some(device) = &state.device else { continue };
+                match HeadlessSlots::make(device, state.vm, wanted) {
                     Ok((slots, handles)) => {
                         state.view.slots_made(wanted, handles);
                         state.guest_slots = Some(slots);
                     }
                     Err(_) if state.guest_slots.is_none() => {
-                        for other in Device::other_cards(&state.device.adapter) {
+                        for other in Device::other_cards(&device.adapter) {
                             if let Ok((slots, handles)) = HeadlessSlots::make(&other, state.vm, wanted) {
-                                state.device = other;
+                                state.device = Some(other);
                                 state.view.slots_made(wanted, handles);
                                 state.guest_slots = Some(slots);
                                 break;
@@ -543,7 +568,9 @@ fn capture_current(state: &mut PumpState, ask: &ScreenshotAsk) -> Result<Capture
     let frame = state.current.ok_or_else(|| RpcError::timeout("no frame available yet"))?;
     let mine = state.guest_slots.as_ref().is_some_and(|s| s.wanted.generation == frame.generation);
     let started = Instant::now();
-    let image = if mine {
+    let image = if let Some(memory) = state.link.as_ref().and_then(Link::memory) {
+        read_from_memory(memory, &state.places, &frame, ask).map_err(RpcError::transport)?
+    } else if mine {
         let slots = state.guest_slots.as_mut().ok_or_else(|| RpcError::transport("missing slots"))?;
         // Keep the keyed mutex held while `state.current` owns this frame so repeated screenshots
         // on a still screen succeed; `release_frame` gives the slot back when a newer frame arrives.
@@ -561,7 +588,7 @@ fn capture_current(state: &mut PumpState, ask: &ScreenshotAsk) -> Result<Capture
             return Err(RpcError::timeout("guest still holds frame slot"));
         }
         let tex = slots.take(frame.slot).ok_or_else(|| RpcError::timeout("guest still holds frame slot"))?;
-        readback_texture(&state.device, tex, &ask.format, ask.quality, ask.max_width)
+        readback_texture(card(&state.device)?, tex, &ask.format, ask.quality, ask.max_width)
             .map_err(RpcError::transport)?
     } else {
         let tex = state
@@ -569,7 +596,7 @@ fn capture_current(state: &mut PumpState, ask: &ScreenshotAsk) -> Result<Capture
             .get(frame.slot as usize)
             .and_then(Option::as_ref)
             .ok_or_else(|| RpcError::transport("missing guest buffer texture"))?;
-        readback_texture(&state.device, tex, &ask.format, ask.quality, ask.max_width)
+        readback_texture(card(&state.device)?, tex, &ask.format, ask.quality, ask.max_width)
             .map_err(RpcError::transport)?
     };
     Ok(CapturedFrame {
@@ -579,7 +606,34 @@ fn capture_current(state: &mut PumpState, ask: &ScreenshotAsk) -> Result<Capture
     })
 }
 
+fn card(device: &Option<Device>) -> Result<&Device, RpcError> {
+    device.as_ref().ok_or_else(|| RpcError::transport("no graphics card is open"))
+}
+
+/// Encodes a picture of the own VMM's as it is in its memory.
+fn read_from_memory(
+    memory: &FrameMemory,
+    places: &[u64],
+    frame: &Frame,
+    ask: &ScreenshotAsk,
+) -> Result<EncodedImage, String> {
+    let place = *places.get(frame.slot as usize).ok_or("a picture in a slot that there isn't")?;
+    let picture = &frame.descriptor;
+    let pixels = memory.copy(place, picture)?;
+    let (width, height, stride) = (picture.width, picture.height, picture.stride as usize);
+    // The other one that the view takes has no alpha, and may have anything in its place.
+    let has_alpha = picture.format.fourcc == u32::from_le_bytes(*b"AR24");
+    let format = if has_alpha { PixelFormat::Bgra8 } else { PixelFormat::Bgrx8 };
+    encode_screenshot(
+        FrameView { pixels: &pixels, width, height, stride, format },
+        EncodeOptions { format: &ask.format, quality: ask.quality, max_width: ask.max_width },
+    )
+}
+
 fn current_dimensions(state: &PumpState) -> (u32, u32) {
+    if let (Some(frame), Some(_)) = (&state.current, state.link.as_ref().and_then(Link::memory)) {
+        return (frame.descriptor.width, frame.descriptor.height);
+    }
     if let Some(slots) = &state.guest_slots {
         return (slots.wanted.width, slots.wanted.height);
     }

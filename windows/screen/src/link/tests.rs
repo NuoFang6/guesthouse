@@ -3,15 +3,17 @@
 use super::*;
 use std::fs::File;
 use std::io::BufReader;
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::{AsHandle, FromRawHandle};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 
 use guesthouse_basics::capped_line::read_capped_line;
 use guesthouse_frames_core::guest_view::{Change, GuestView};
 use guesthouse_frames_core::input::{BUTTON_LEFT, Input};
+use guesthouse_frames_core::memory::PLACE;
 use guesthouse_frames_core::wire::Handles;
 use guesthouse_frames_core::{Colour, Descriptor, Format, Frame, Ring};
+use guesthouse_hcs::handles::{Rights, give};
 use serde_json::{Value, json};
 use windows::Win32::Foundation::GetHandleInformation;
 use windows::Win32::Graphics::Direct3D11::{
@@ -27,6 +29,7 @@ use windows::Win32::System::Pipes::{
 use windows::core::{HSTRING, Interface};
 
 use crate::d3d::Device;
+use crate::frame_memory::tests::{Painter, rows};
 
 pub(crate) const LIMIT: Duration = Duration::from_secs(10);
 const XRGB: Format = Format { fourcc: u32::from_le_bytes(*b"XR24"), modifier: 0 };
@@ -83,7 +86,7 @@ pub(crate) fn answer_all(pipe: File, commands: &Sender<Value>) {
 }
 
 fn vmm(frames: &Served, input: &str) -> OwnVmm {
-    OwnVmm { process: std::process::id(), frames: frames.name.clone(), input: input.into() }
+    OwnVmm::Named { process: std::process::id(), frames: frames.name.clone(), input: input.into() }
 }
 
 fn picture(slot: u32, width: u32, height: u32) -> Packet {
@@ -151,7 +154,7 @@ fn the_vmms_pictures_are_shown_and_their_handles_do_not_pile_up() {
         return;
     };
     let frames = Served::new();
-    let mut link = Link::open_vmm(&vmm(&frames, ""), true).unwrap();
+    let mut link = Link::open_vmm(vmm(&frames, ""), true).unwrap();
     let mut server = frames.client();
     let mut view = GuestView::new(vec![XRGB], 60_000, None);
     link.send(view.outgoing()).unwrap();
@@ -198,7 +201,7 @@ fn the_vmms_pictures_are_shown_and_their_handles_do_not_pile_up() {
 #[test]
 fn the_keyboard_and_the_pointer_go_to_the_input_pipe_and_the_rest_to_the_other() {
     let (frames, input) = (Served::new(), Served::new());
-    let mut link = Link::open_vmm(&vmm(&frames, &input.name), false).unwrap();
+    let mut link = Link::open_vmm(vmm(&frames, &input.name), false).unwrap();
     let mut server = frames.client();
     let (sender, commands) = channel();
     let serving = thread::spawn(move || answer_all(input.client(), &sender));
@@ -241,8 +244,7 @@ fn the_keyboard_and_the_pointer_go_to_the_input_pipe_and_the_rest_to_the_other()
 #[test]
 fn a_link_ends_while_the_vmm_says_nothing_and_a_pipe_of_another_process_is_let_go() {
     let (frames, input) = (Served::new(), Served::new());
-    let vmm = vmm(&frames, &input.name);
-    let link = Link::open_vmm(&vmm, false).unwrap();
+    let link = Link::open_vmm(vmm(&frames, &input.name), false).unwrap();
     let ends = [frames.client(), input.client()];
     let (sender, over) = channel();
     thread::spawn(move || {
@@ -256,15 +258,69 @@ fn a_link_ends_while_the_vmm_says_nothing_and_a_pipe_of_another_process_is_let_g
     over.recv_timeout(LIMIT).expect("the link's threads go on");
 
     let frames = Served::new();
-    let other = OwnVmm { process: 4, frames: frames.name.clone(), ..vmm };
-    let refused = Link::open_vmm(&other, true).err().expect("it took the pipe of another");
+    let other = OwnVmm::Named { process: 4, frames: frames.name.clone(), input: String::new() };
+    let refused = Link::open_vmm(other, true).err().expect("it took the pipe of another");
     assert!(refused.contains("picture") && refused.contains("process 4"), "{refused}");
+}
+
+/// As the service does it for a VMM in its container: it opens both pipes, and puts them and the memory into the
+/// viewer's process, which is this one here.
+#[test]
+fn pictures_come_from_memory_over_a_pipe_that_the_service_opened() {
+    let (frames, input) = (Served::new(), Served::new());
+    let painter = Painter::new();
+    let this = std::process::id();
+    let given = |pipe: &str| {
+        let pipe = SerialPort::open(pipe, &[Server::Process(this)]).unwrap();
+        give(pipe.as_handle(), this, Rights::Same).unwrap()
+    };
+    let memory = give(painter.for_viewer().as_handle(), this, Rights::Same).unwrap();
+    let vmm = OwnVmm::Open { frames: given(&frames.name), input: Some(given(&input.name)), memory };
+    let mut link = Link::open_vmm(vmm, true).unwrap();
+    // It only looks, so nothing holds the other pipe.
+    assert_eq!(input.client().read(&mut [0]).unwrap_or(0), 0);
+
+    let mut server = frames.client();
+    let mut view = GuestView::new(vec![XRGB], 60_000, None);
+    link.send(view.outgoing()).unwrap();
+    let places = [PLACE as u64, 0, 2 * PLACE as u64];
+    let rows = rows(5, 32, 64 * 4);
+    painter.paint(places[2], &rows);
+    let ring = Ring { generation: 1, slots: 3, size: 64 * 4 * 32 };
+    for packet in [
+        Packet::Message(Message::Ring(ring)),
+        Packet::Handles(Handles { generation: 1, handles: places.to_vec() }),
+        picture(2, 64, 32),
+    ] {
+        server.write_all(&packet.encode()).unwrap();
+    }
+    let started = Instant::now();
+    let mut told = Vec::new();
+    let frame = loop {
+        assert!(started.elapsed() < LIMIT, "no picture came");
+        for packet in link.take() {
+            if let Ok(Change::Buffers { handles, .. }) = view.take(packet.unwrap()) {
+                told = handles;
+            }
+        }
+        if let Some(frame) = view.next_frame() {
+            break frame;
+        }
+    };
+    assert_eq!(told, places);
+    // They are no handles of this program, whatever has the same number.
+    let own = File::open(std::env::current_exe().unwrap()).unwrap();
+    let number = std::os::windows::io::AsRawHandle::as_raw_handle(&own) as u64;
+    link.close_opened([number].into_iter());
+    assert!(is_open(number));
+    let seen = link.memory().unwrap().copy(told[frame.slot as usize], &frame.descriptor).unwrap();
+    assert!(seen == rows, "another picture");
 }
 
 #[test]
 fn a_vmm_that_goes_is_the_end_of_the_link() {
     let frames = Served::new();
-    let link = Link::open_vmm(&vmm(&frames, ""), true).unwrap();
+    let link = Link::open_vmm(vmm(&frames, ""), true).unwrap();
     drop(frames.client());
     assert_eq!(next(&link), [Err("the guest closed the stream".to_owned())]);
 }

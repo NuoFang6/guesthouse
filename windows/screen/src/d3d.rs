@@ -2,14 +2,16 @@
 //! process opens with `OpenSharedResource1` (D3D11 opened them in the lab's test, as D3D12 did).
 
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+#[cfg(test)]
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_SDK_VERSION,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11Device1,
     ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIFactory1,
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1,
 };
 use windows::core::Interface;
 
@@ -136,14 +138,29 @@ impl Device {
         out
     }
 
+    /// On Windows' own renderer, which needs no graphics card and leaves those of this PC alone.
+    #[cfg(test)]
+    pub(crate) fn on_no_card() -> windows::core::Result<Self> {
+        Self::make(None, D3D_DRIVER_TYPE_WARP, "no card".to_owned())
+    }
+
     fn on(adapter: &IDXGIAdapter1, name: String) -> windows::core::Result<Self> {
+        Self::make(Some(adapter), D3D_DRIVER_TYPE_UNKNOWN, name)
+    }
+
+    fn make(
+        adapter: Option<&IDXGIAdapter1>,
+        kind: D3D_DRIVER_TYPE,
+        name: String,
+    ) -> windows::core::Result<Self> {
+        let adapter: Option<IDXGIAdapter> = adapter.map(Interface::cast).transpose()?;
         // SAFETY: COM calls on interfaces this owns.
         unsafe {
             let mut device: Option<ID3D11Device> = None;
             let mut context: Option<ID3D11DeviceContext> = None;
             D3D11CreateDevice(
-                adapter,
-                D3D_DRIVER_TYPE_UNKNOWN,
+                adapter.as_ref(),
+                kind,
                 Default::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 None,

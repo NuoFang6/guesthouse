@@ -4,7 +4,8 @@
 //!
 //! A Linux guest shares its compositor's buffers with the host (dxgkrnl's share-with-host), which
 //! puts their handles in the process registered as the VM's display process ([`vail`]). A Windows
-//! guest gets buffers the host makes and pushes into its display driver's process instead.
+//! guest gets buffers the host makes and pushes into its display driver's process instead. Only Guesthouse's own
+//! VMM, which has no graphics card in its container, has each picture copied once (`frame_memory`).
 
 // No Windows in it: the bar's rules and layout, tested anywhere.
 pub mod bar;
@@ -16,6 +17,8 @@ pub mod d3d;
 pub mod display;
 #[cfg(windows)]
 pub mod draw;
+#[cfg(windows)]
+mod frame_memory;
 #[cfg(windows)]
 pub mod guest_slots;
 #[cfg(windows)]

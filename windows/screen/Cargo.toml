@@ -50,6 +50,8 @@ windows = { version = "0.101", features = [
     "Win32_System_Environment",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
+    # The memory with the pictures of Guesthouse's own VMM (`frame_memory`).
+    "Win32_System_Memory",
     "Win32_System_Performance",
     "Win32_System_Pipes",
     "Win32_System_RemoteDesktop",

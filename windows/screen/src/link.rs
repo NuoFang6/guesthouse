@@ -6,6 +6,7 @@
 
 use std::cell::Cell;
 use std::io::{self, Read, Write};
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::thread::{self, JoinHandle};
@@ -19,6 +20,7 @@ use guesthouse_hcs::serial::{SerialPort, Server};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 
+use crate::frame_memory::FrameMemory;
 use crate::vmm_input::{VmmInput, stop};
 
 /// How long a pipe whose places are all taken is tried.
@@ -51,6 +53,8 @@ struct VmmPipes {
     reader: Option<JoinHandle<()>>,
     /// Not there for a viewer that only looks.
     input: Option<VmmInput>,
+    /// Where the pictures are, if they aren't textures.
+    memory: Option<FrameMemory>,
     /// The size of the last picture, which the pointer's place is in.
     picture: Cell<Option<(u32, u32)>>,
 }
@@ -82,25 +86,44 @@ impl Link {
         Ok(Self { stream: Stream::Guest(stream), packets, arrived })
     }
 
-    /// The pipes of Guesthouse's own VMM. It puts the pictures into the process that opened them, so it's the
-    /// viewer that calls this. One that `only_looks` leaves the input to another.
-    pub fn open_vmm(vmm: &OwnVmm, only_looks: bool) -> Result<Self, String> {
-        let end = Instant::now() + PLACE_PATIENCE;
-        let open = |pipe: &str, what: &str| {
-            SerialPort::open_by(pipe, &[Server::Process(vmm.process)], end)
-                .map_err(|error| format!("the VMM's pipe for the {what}: {error}"))
+    /// The pipes of Guesthouse's own VMM, those that the service opened or by their names. A VMM without a
+    /// container puts the pictures into the process that opened them, so it's the viewer that calls this. One that
+    /// `only_looks` leaves the input to another.
+    pub fn open_vmm(vmm: OwnVmm, only_looks: bool) -> Result<Self, String> {
+        let (frames, input, memory) = match vmm {
+            OwnVmm::Open { frames, input, memory } => {
+                // SAFETY: the service put these three into this process for nothing but this, and says so once.
+                let own = |handle: u64| unsafe { OwnedHandle::from_raw_handle(handle as _) };
+                let port = |pipe| SerialPort::from_opened(own(pipe));
+                let (frames, input) = (port(frames), input.map(port));
+                (frames, input.filter(|_| !only_looks), Some(FrameMemory::map(&own(memory))?))
+            }
+            OwnVmm::Named { process, frames, input } => {
+                let end = Instant::now() + PLACE_PATIENCE;
+                let open = |pipe: &str, what: &str| {
+                    SerialPort::open_by(pipe, &[Server::Process(process)], end)
+                        .map_err(|error| format!("the VMM's pipe for the {what}: {error}"))
+                };
+                let frames = open(&frames, "picture")?;
+                let input = (!only_looks).then(|| open(&input, "keyboard and the pointer")).transpose()?;
+                (frames, input, None)
+            }
         };
-        let frames = Arc::new(open(&vmm.frames, "picture")?);
-        let input = if only_looks {
-            None
-        } else {
-            let port = open(&vmm.input, "keyboard and the pointer")?;
-            Some(VmmInput::start(port).map_err(|error| error.to_string())?)
-        };
+        let frames = Arc::new(frames);
+        let input = input.map(VmmInput::start).transpose().map_err(|error| error.to_string())?;
         let port = Arc::clone(&frames);
         let (packets, arrived, reader) = read_packets(move |bytes| port.read(bytes))?;
-        let pipes = VmmPipes { frames, reader: Some(reader), input, picture: Cell::new(None) };
+        let pipes = VmmPipes { frames, reader: Some(reader), input, memory, picture: Cell::new(None) };
         Ok(Self { stream: Stream::Vmm(pipes), packets, arrived })
+    }
+
+    /// Where the VMM puts the pictures, if that's no texture. A ring's handles are places in there then, and no
+    /// handles of this process.
+    pub(crate) fn memory(&self) -> Option<&FrameMemory> {
+        match &self.stream {
+            Stream::Guest(_) => None,
+            Stream::Vmm(pipes) => pipes.memory.as_ref(),
+        }
     }
 
     /// Set when packets have come; [`Link::take`] then has them.
@@ -144,7 +167,7 @@ impl Link {
     /// them to the viewer. A guest on Hyper-V keeps its own. Only those that `opened` may be given: the
     /// numbers come from the VMM, and another could be a handle of this program's.
     pub fn close_opened(&self, opened: impl Iterator<Item = u64>) {
-        if let Stream::Vmm(_) = self.stream {
+        if matches!(&self.stream, Stream::Vmm(pipes) if pipes.memory.is_none()) {
             let mut handles: Vec<u64> = opened.collect();
             handles.sort_unstable();
             handles.dedup();
