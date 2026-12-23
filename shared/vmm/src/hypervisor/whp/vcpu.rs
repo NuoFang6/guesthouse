@@ -263,7 +263,8 @@ impl WhpVcpu {
 /// Where the guest goes on after the instruction it left at. Behind the last address comes the first.
 pub(super) fn after(context: &WHV_VP_EXIT_CONTEXT) -> u64 {
     // The low four bits are the length of the instruction.
-    context.Rip.wrapping_add(u64::from(context._bitfield & 0xf))
+    let next = context.Rip.wrapping_add(u64::from(context._bitfield & 0xf));
+    if in_64_bit_mode(context) { next } else { next & 0xffff_ffff }
 }
 
 pub(super) fn in_64_bit_mode(context: &WHV_VP_EXIT_CONTEXT) -> bool {

@@ -455,8 +455,17 @@ fn a_process_has_one_vm_at_a_time() {
 
 #[test]
 fn the_first_address_comes_after_the_last() {
-    let next = |rip| after(&WHV_VP_EXIT_CONTEXT { Rip: rip, _bitfield: 0xf3, ..Default::default() });
-    assert_eq!([0x1000, u64::MAX - 2, u64::MAX].map(next), [0x1003, 0, 2]);
+    let mut context = WHV_VP_EXIT_CONTEXT { _bitfield: 0xf3, ..Default::default() };
+    let next = |context, rip| after(&WHV_VP_EXIT_CONTEXT { Rip: rip, ..context });
+    // Also of 32-bit code that a system in long mode runs.
+    for (state, code) in [(0, 0), (0, 1 << 13), (1 << 4, 0)] {
+        context.ExecutionState.AsUINT16 = state;
+        context.Cs.Anonymous.Attributes = code;
+        assert_eq!([0x1000, 0xffff_fffd, 0xffff_ffff].map(|rip| next(context, rip)), [0x1003, 0, 2]);
+    }
+    context.Cs.Anonymous.Attributes = 1 << 13;
+    let rips = [0x1000, 0xffff_ffff, u64::MAX - 2, u64::MAX];
+    assert_eq!(rips.map(|rip| next(context, rip)), [0x1003, 0x1_0000_0002, 0, 2]);
 }
 
 #[test]
