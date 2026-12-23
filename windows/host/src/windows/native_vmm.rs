@@ -55,6 +55,12 @@ const SOUND_PATIENCE: Duration = Duration::from_secs(5);
 const SOUND_POLL: Duration = Duration::from_millis(10);
 /// How long the last it said may take to be read once it has ended.
 const WORDS_PATIENCE: Duration = Duration::from_secs(2);
+/// How long to wait before it's started again for a guest that restarts.
+const RESTART_PAUSE: Duration = Duration::from_secs(1);
+/// A guest that restarts sooner than this after its start has hardly come up.
+const QUICK_RESTART: Duration = Duration::from_secs(30);
+/// How many such restarts in a row there may be.
+const MOST_QUICK_RESTARTS: u32 = 5;
 
 /// Whether this PC can run a machine on it: the program is here, and Windows has what it runs on.
 pub fn available() -> NativeVmm {
@@ -204,6 +210,7 @@ struct Ready {
     console_log: PathBuf,
     /// How long the VMM's control pipe may take to answer once it has started.
     patience: Duration,
+    restart_pause: Duration,
     /// How its SSH is reached, in words.
     ssh: Option<String>,
     /// Whether what the guest writes is read in the jail.
@@ -245,6 +252,7 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
         line,
         console_log: launch.console_log,
         patience: PIPE_PATIENCE,
+        restart_pause: RESTART_PAUSE,
         ssh,
         jail: settings.jail,
     })
@@ -258,10 +266,44 @@ fn run(
     running: &Running,
 ) -> Result<(), String> {
     let listed = running.begin(&ready.name)?;
-    while once(ready, &listed.vmm, sink, stop, ctl)? {
+    let (vmm, mut restarts) = (&listed.vmm, Restarts::default());
+    // A stop asked for while no VMM runs has nothing to stop but the next one's start.
+    while !vmm.was_ended() && !stop.swap(false, Ordering::SeqCst) {
+        let started = Instant::now();
+        if !once(ready, vmm, sink, stop, ctl)? {
+            return Ok(());
+        }
+        restarts.again_after(started.elapsed())?;
         sink.note("The guest restarts.");
+        let paused = Instant::now();
+        while paused.elapsed() < ready.restart_pause && !vmm.was_ended() && !stop.load(Ordering::SeqCst) {
+            thread::sleep(POLL.min(ready.restart_pause));
+        }
     }
+    sink.note("The machine stopped.");
     Ok(())
+}
+
+/// The restarts of a guest that hardly came up in between. One that does nothing else would keep this PC
+/// busy forever.
+#[derive(Default)]
+struct Restarts {
+    quick: u32,
+}
+
+impl Restarts {
+    /// Counts one after the guest ran for `ran`, or says that it was one too many.
+    fn again_after(&mut self, ran: Duration) -> Result<(), String> {
+        self.quick = if ran < QUICK_RESTART { self.quick + 1 } else { 0 };
+        if self.quick <= MOST_QUICK_RESTARTS {
+            return Ok(());
+        }
+        Err(format!(
+            "The guest restarted {} times in a row, each time within {} seconds, so it isn't started again.",
+            self.quick,
+            QUICK_RESTART.as_secs()
+        ))
+    }
 }
 
 /// One process of the VMM, from its start to its end. True if the guest restarts in another one.
@@ -312,7 +354,11 @@ fn once(
             Ok(false)
         }
         // One that was asked to stop isn't started again.
-        RESTARTS => Ok(!asked),
+        RESTARTS if asked => {
+            sink.note("The machine stopped.");
+            Ok(false)
+        }
+        RESTARTS => Ok(true),
         _ if said.is_empty() => Err(format!("Guesthouse's own VMM failed ({shown}), and said nothing.")),
         _ => Err(format!("Guesthouse's own VMM failed ({shown}). The last it said: {said}")),
     }
@@ -349,12 +395,13 @@ fn watch(
     patience: Duration,
 ) -> Result<(u32, bool), String> {
     let started = Instant::now();
-    let (mut up, mut asked) = (false, false);
+    // `asked` is what is wanted of the guest, and `told` whether the VMM has taken it.
+    let (mut up, mut asked, mut told, mut failed) = (false, false, false, false);
     loop {
         if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
             return Ok((status, asked));
         }
-        if !up && !asked {
+        if !up {
             up = match control.is_running() {
                 Ok(_) => true,
                 Err(_) if started.elapsed() < patience => false,
@@ -365,21 +412,39 @@ fn watch(
             };
             if up {
                 sink.state(State::Running);
+                if asked {
+                    sink.state(State::Stopping);
+                }
             }
         }
-        if !stop.swap(false, Ordering::SeqCst) {
-            thread::sleep(POLL);
-        } else if asked {
-            sink.note("Stopping it now.");
-            stop_at_once(child, vmm, control)?;
-        } else {
+        if stop.swap(false, Ordering::SeqCst) {
+            if asked {
+                sink.note("Stopping it now.");
+                stop_at_once(child, vmm, control)?;
+                continue;
+            }
             asked = true;
-            sink.state(State::Stopping);
-            sink.note("Asking the guest to shut down. Asking again stops it at once.");
-            if let Err(error) = control.powerdown() {
-                sink.problem(format!("The guest couldn't be asked to shut down: {error}"));
+            if up {
+                sink.state(State::Stopping);
+                sink.note("Asking the guest to shut down. Asking again stops it at once.");
+            } else {
+                sink.note(
+                    "The guest is asked to shut down once it has started. Asking again stops it at once.",
+                );
             }
         }
+        if up && asked && !told {
+            match control.powerdown() {
+                Ok(()) => told = true,
+                // Tried again until the VMM takes it, and said once.
+                Err(error) if !failed => {
+                    failed = true;
+                    sink.problem(format!("The guest couldn't be asked to shut down yet: {error}"));
+                }
+                Err(_) => {}
+            }
+        }
+        thread::sleep(POLL);
     }
 }
 

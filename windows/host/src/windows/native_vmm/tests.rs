@@ -9,6 +9,7 @@ use std::fs;
 use std::sync::mpsc::RecvTimeoutError;
 
 mod guest;
+mod stops;
 
 /// A folder of the test's own, gone with it.
 struct Folder(PathBuf);
@@ -36,6 +37,7 @@ impl Folder {
             console_log: self.path("console.log"),
             // It has no pipe to answer on.
             patience: Duration::ZERO,
+            restart_pause: Duration::from_millis(10),
             ssh: None,
             jail: false,
         }
@@ -89,6 +91,15 @@ impl Watched {
 }
 
 const WAITS: &str = "ping -n 60 127.0.0.1 >nul";
+
+/// Waits for what is said to be so, for as long as a busy PC may take.
+fn until(what: &str, is_so: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !is_so() {
+        assert!(started.elapsed() < Duration::from_secs(20), "{what}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
 
 #[test]
 fn a_vmm_that_fails_is_told_with_the_last_it_said() {
