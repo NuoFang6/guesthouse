@@ -64,7 +64,6 @@ impl Held {
     }
 
     /// Takes out what these events let go, for a guest that didn't take them.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) fn take_released(&mut self, events: &[VmmInputEvent]) -> Self {
         let mut after = self.clone();
         after.update(events);
@@ -166,13 +165,8 @@ impl<'a> InputTarget<'a> {
         self.order.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(super) fn send(&self, events: &[VmmInputEvent]) -> Result<(), String> {
-        self.owed().send(self.vm, events)
-    }
-
     /// Tries it `tries` times more, `wait` apart, and then owes the guest what they would have let go.
     /// Nobody else's input gets in between, which could be the same key.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) fn send_or_owe(
         &self,
         events: &[VmmInputEvent],

@@ -159,12 +159,18 @@ pub(super) fn process_buffered_lines<S>(
                     if events.is_empty() {
                         json!({"ok": true})
                     } else {
-                        match target.send(&events) {
+                        // Not every client looks at the answer, and it won't say a second time that a key is up.
+                        let released = client.held.clone().take_released(&events);
+                        let releases = released.releases();
+                        match target.send_or_owe(&events, released, 0, Duration::ZERO) {
                             Ok(()) => {
                                 client.held.update(&events);
                                 json!({"ok": true})
                             }
-                            Err(err) => json!({"ok": false, "error": err}),
+                            Err(err) => {
+                                let _ = client.held.take_released(&releases);
+                                json!({"ok": false, "error": err})
+                            }
                         }
                     }
                 }

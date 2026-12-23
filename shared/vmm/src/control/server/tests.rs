@@ -484,6 +484,19 @@ fn a_full_guest_still_has_the_keys_of_a_gone_client_let_go_and_nobody_waits_for_
     target.full.store(false, Ordering::SeqCst);
     assert_eq!(wait(), [vec![up(30), up(42), VmmInputEvent::Sync]]);
 
+    // One that stays lets a key go in a batch that is refused, and may not look at the answer.
+    let mut stays = UnixStream::connect(&sock).unwrap();
+    assert!(press(&mut stays, [30, 42]));
+    target.take_inputs();
+    target.full.store(true, Ordering::SeqCst);
+    let events =
+        json!([{"kind": "key", "code": 30, "down": false}, {"kind": "key", "code": 31, "down": true}]);
+    assert_eq!(rpc_on(&mut stays, json!({"op": "send_input", "events": events}))["ok"], false);
+    target.full.store(false, Ordering::SeqCst);
+    assert_eq!(wait(), [vec![up(30), VmmInputEvent::Sync]]);
+    drop(stays);
+    assert_eq!(wait(), [vec![up(42), VmmInputEvent::Sync]]);
+
     // The next client presses one of them. That is before it in the guest, or not at all.
     let mut gone = UnixStream::connect(&sock).unwrap();
     assert!(press(&mut gone, [30, 42]));
