@@ -60,6 +60,7 @@ fn manager(vm: &Vm, hook: impl Fn(u16) + Send + Sync + 'static) -> WhpVcpuManage
         Arc::clone(&vm.mem),
         Arc::new(pio.build().unwrap()),
         Arc::clone(&vm.mmio),
+        None,
         // The others wait for the first to start them.
         Box::new(|index, partition| if index == 0 { start_in_real_mode(partition, 0, APIC) } else { Ok(()) }),
     )

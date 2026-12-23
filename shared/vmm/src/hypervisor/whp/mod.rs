@@ -6,6 +6,7 @@
 //! - [`WhpIrqChip`] (`IrqChip`): message-signaled interrupts, and lines through an I/O APIC of our own
 //! - [`WhpVcpu`]: one virtual processor, its exits handed to the port and memory routers
 //! - [`WhpVcpuManager`]: all of them, started, paused, reset and ended together
+//! - [`WhpSynic`] (`SynicBackend`): messages and events between a VMBus and the guest
 //! - [`WhpClock`] (`VmClock`): the guest's time, which stands still in a pause
 //! - [`WhpPit`]: the timer chip's interrupt, from a thread of ours
 //!
@@ -23,6 +24,7 @@ mod memory;
 mod msr;
 mod partition;
 mod pit;
+mod synic;
 mod vcpu;
 mod vcpus;
 
@@ -35,5 +37,6 @@ pub use irq::WhpIrqChip;
 pub use memory::WhpStage2Mapper;
 pub use partition::WhpPartition;
 pub use pit::WhpPit;
+pub use synic::WhpSynic;
 pub use vcpu::{WhpExit, WhpVcpu, WhpVcpuCanceller};
 pub use vcpus::{WhpResetCause, WhpVcpuManager, WhpVcpuRemote, WhpVcpuSetup};

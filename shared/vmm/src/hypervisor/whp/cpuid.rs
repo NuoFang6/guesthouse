@@ -98,6 +98,12 @@ pub(super) fn one_socket(count: u32, amd: bool) -> Vec<WHV_X64_CPUID_RESULT2> {
     leaves
 }
 
+/// The leaf with what a guest may do, and in it the one hypercall that Windows leaves to us.
+pub(super) fn may_post_messages() -> WHV_X64_CPUID_RESULT2 {
+    const POST_MESSAGES: u32 = 1 << 4;
+    Change { ebx: (POST_MESSAGES, POST_MESSAGES), ..Default::default() }.of(0x4000_0003, None, None)
+}
+
 /// `leaf` in which processor `vcpu` finds its place among `count`.
 fn place_of(leaf: u32, vcpu: u32, count: u32) -> [WHV_X64_CPUID_RESULT2; 3] {
     // For each level: how far to shift an APIC ID for the next one, how many processors, and its kind.
@@ -159,7 +165,7 @@ mod tests {
     fn a_guest_sees_the_cores_of_one_socket() {
         let Some(vm) = vm(6, &[]) else { return };
         let mut vcpus: Vec<_> = (0..6).map(|index| processor(&vm, index)).collect();
-        vm.partition.describe_processors().unwrap();
+        vm.partition.describe_processors(false).unwrap();
         for index in [0, 1, 5, 0, 5] {
             if index == 0 {
                 vm.partition.reset().unwrap(); // It changes nothing about this.
@@ -191,6 +197,14 @@ mod tests {
             [(3, "synthetic timers"), (5, "hypercalls"), (9, "the reference TSC"), (11, "frequencies")]
         {
             assert_ne!(features & 1 << bit, 0, "{what} in 0x{features:x}");
+        }
+        // Windows leaves the guest's messages to us, so it hears of them only where we take them.
+        const POST_MESSAGES: u32 = 1 << 4;
+        const SIGNAL_EVENTS: u32 = 1 << 5;
+        for (vmbus, expected) in [(false, SIGNAL_EVENTS), (true, POST_MESSAGES | SIGNAL_EVENTS)] {
+            vm.partition.describe_processors(vmbus).unwrap();
+            let rights = ask(&vm, vcpu, 0, CPUID, 0x4000_0003, 0)[1];
+            assert_eq!(rights & (POST_MESSAGES | SIGNAL_EVENTS), expected, "0x{rights:x}");
         }
         for (msr, what) in [(0x4000_0022, "TSC"), (0x4000_0023, "local APIC")] {
             let [low, _, _, high] = ask(&vm, vcpu, 0, RDMSR, 0, msr);

@@ -55,6 +55,7 @@ fn guest() -> Option<Guest> {
         Arc::clone(&vm.mem),
         Arc::new(pio.build().unwrap()),
         Arc::clone(&vm.mmio),
+        None,
         Box::new(|index, partition| start_in_real_mode(partition, index, APIC)),
     );
     Some(Guest { cpus: cpus.unwrap(), pit, vm })

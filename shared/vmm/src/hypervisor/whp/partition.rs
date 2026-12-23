@@ -8,12 +8,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::System::Hypervisor::*;
 
 use super::api::{Aligned, Api, api, check};
-use super::cpuid::{HYPERV_FEATURES, host_is_amd, one_socket};
+use super::cpuid::{HYPERV_FEATURES, host_is_amd, may_post_messages, one_socket};
 use super::memory::Mappings;
 use crate::error::VmmError;
 
 /// In `WHV_EXTENDED_VM_EXITS`.
 const X64_MSR_EXIT: u64 = 1 << 1;
+/// Those that Windows carries out itself never get here.
+const HYPERCALL_EXIT: u64 = 1 << 5;
 /// In `WHV_X64_MSR_EXIT_BITMAP`.
 const UNHANDLED_MSRS: u64 = 1;
 
@@ -118,8 +120,8 @@ impl WhpPartition {
             WHvPartitionPropertyCodeLocalApicEmulationMode,
             &WHvX64LocalApicEmulationModeX2Apic,
         )?;
-        // Registers that Windows doesn't know come to us, see `msr`.
-        partition.set_property(WHvPartitionPropertyCodeExtendedVmExits, &X64_MSR_EXIT)?;
+        // Registers and hypercalls that Windows doesn't know come to us, see `msr` and `synic`.
+        partition.set_property(WHvPartitionPropertyCodeExtendedVmExits, &(X64_MSR_EXIT | HYPERCALL_EXIT))?;
         partition.set_property(WHvPartitionPropertyCodeX64MsrExitBitmap, &UNHANDLED_MSRS)?;
         partition.set_property(
             WHvPartitionPropertyCodeSyntheticProcessorFeaturesBanks,
@@ -227,8 +229,11 @@ impl WhpPartition {
 
     /// Make the processors the cores of one socket. All of them have to be there: Windows refuses a list
     /// that names one it doesn't know, and a later list takes the place of the whole one before.
-    pub(super) fn describe_processors(&self) -> Result<(), VmmError> {
-        let leaves = one_socket(self.num_vcpus, host_is_amd());
+    ///
+    /// With `vmbus` the guest also hears that it may post messages, which we take for it.
+    pub(super) fn describe_processors(&self, vmbus: bool) -> Result<(), VmmError> {
+        let mut leaves = one_socket(self.num_vcpus, host_is_amd());
+        leaves.extend(vmbus.then(may_post_messages));
         self.set_property_list(WHvPartitionPropertyCodeCpuidResultList2, &leaves)
     }
 

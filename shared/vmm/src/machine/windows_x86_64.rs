@@ -193,6 +193,7 @@ impl WindowsMachine {
             Arc::clone(&mem),
             Arc::clone(&board.pio),
             Arc::clone(&board.mmio),
+            None,
             // The other processors wait until one of the guest's starts them.
             Box::new(move |index, partition| match (&*start, index) {
                 (X86Boot::Direct { info, .. }, 0) => {

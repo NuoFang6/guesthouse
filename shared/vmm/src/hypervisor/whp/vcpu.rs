@@ -19,6 +19,8 @@ use super::cpuid::host_is_amd;
 use super::irq::WhpIrqChip;
 use super::msr;
 use super::partition::WhpPartition;
+use super::synic;
+use crate::devices::vmbus::VmbusExitHandler;
 use crate::error::VmmError;
 use crate::mem::GuestMemory;
 use crate::mmio::MmioRouter;
@@ -65,6 +67,7 @@ pub struct WhpVcpu {
     mem: Arc<GuestMemory>,
     pio: Arc<PioRouter>,
     mmio: Arc<MmioRouter>,
+    vmbus: Option<Arc<dyn VmbusExitHandler>>,
     /// A device's panic, which can't unwind through the emulator. [`Self::run`] goes on with it.
     panicked: Cell<Option<Box<dyn Any + Send>>>,
 }
@@ -105,7 +108,12 @@ impl WhpVcpu {
             unsafe { (partition.api.WHvEmulatorDestroyEmulator)(emulator) };
             return Err(err);
         }
-        Ok(Self { partition, index, emulator, irq, mem, pio, mmio, panicked: Cell::new(None) })
+        Ok(Self { partition, index, emulator, irq, mem, pio, mmio, vmbus: None, panicked: Cell::new(None) })
+    }
+
+    /// Hand the guest's messages for a VMBus to this one.
+    pub fn set_vmbus(&mut self, vmbus: Arc<dyn VmbusExitHandler>) {
+        self.vmbus = Some(vmbus);
     }
 
     pub fn canceller(&self) -> WhpVcpuCanceller {
@@ -176,6 +184,23 @@ impl WhpVcpu {
                     Err(err) => WhpExit::Fatal(format!("processor {}: {err}", self.index)),
                 };
             }
+            WHvRunVpExitReasonHypercall => {
+                // SAFETY: this exit reason goes with the hypercall member.
+                let call = unsafe { exit.Anonymous.Hypercall };
+                let vmbus = self.vmbus.as_deref();
+                return match synic::answer(&self.partition, self.index, vmbus, &exit.VpContext, &call) {
+                    Ok(()) => WhpExit::Handled,
+                    Err(err) => WhpExit::Fatal(format!("processor {}: {err}", self.index)),
+                };
+            }
+            WHvRunVpExitReasonSynicSintDeliverable => {
+                // SAFETY: this exit reason goes with the SINT member.
+                let sints = unsafe { exit.Anonymous.SynicSintDeliverable.DeliverableSints };
+                if let Some(vmbus) = &self.vmbus {
+                    synic::room_for_messages(vmbus.as_ref(), self.index, sints);
+                }
+                return WhpExit::Handled;
+            }
             WHvRunVpExitReasonNone => return WhpExit::Handled,
             WHvRunVpExitReasonCanceled => return WhpExit::Cancelled,
             WHvRunVpExitReasonX64Halt => return WhpExit::Halted,
@@ -229,19 +254,28 @@ impl WhpVcpu {
             return self.partition.set_registers(self.index, &names, &values);
         }
         msr::report_missing(msr);
-        const PENDING: u32 = 1;
-        /// Windows refuses this fault without one, and leaves it out itself in real mode.
-        const WITH_ERROR_CODE: u32 = 1 << 8;
-        let fault = WHV_REGISTER_VALUE {
-            ExceptionEvent: WHV_X64_PENDING_EXCEPTION_EVENT {
-                Anonymous: WHV_X64_PENDING_EXCEPTION_EVENT_0 {
-                    _bitfield: PENDING | WITH_ERROR_CODE | GENERAL_PROTECTION << 16,
-                    ..Default::default()
-                },
-            },
-        };
-        self.partition.set_registers(self.index, &[WHvRegisterPendingEvent], &[fault])
+        // Windows refuses this fault without an error code, and leaves it out itself in real mode.
+        raise(&self.partition, self.index, GENERAL_PROTECTION, true)
     }
+}
+
+/// Give a processor that has left the guest a fault at the instruction it left at.
+pub(super) fn raise(
+    partition: &WhpPartition,
+    index: u32,
+    fault: u32,
+    with_error_code: bool,
+) -> Result<(), VmmError> {
+    const PENDING: u32 = 1;
+    let event = WHV_REGISTER_VALUE {
+        ExceptionEvent: WHV_X64_PENDING_EXCEPTION_EVENT {
+            Anonymous: WHV_X64_PENDING_EXCEPTION_EVENT_0 {
+                _bitfield: PENDING | u32::from(with_error_code) << 8 | fault << 16,
+                ..Default::default()
+            },
+        },
+    };
+    partition.set_registers(index, &[WHvRegisterPendingEvent], &[event])
 }
 
 impl Drop for WhpVcpu {

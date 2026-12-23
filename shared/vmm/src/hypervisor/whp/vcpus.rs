@@ -15,6 +15,7 @@ use super::clock::WhpClock;
 use super::irq::WhpIrqChip;
 use super::partition::WhpPartition;
 use super::vcpu::{WhpExit, WhpVcpu, WhpVcpuCanceller};
+use crate::devices::vmbus::VmbusExitHandler;
 use crate::error::VmmError;
 use crate::hypervisor::VmClock;
 use crate::mem::GuestMemory;
@@ -95,6 +96,7 @@ struct Shared {
     /// Whether a processor has to look at the state before it goes on. Changed under its lock only.
     look: AtomicBool,
     last_saves: OnceLock<Arc<LastSaves>>,
+    resumed: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl Shared {
@@ -243,6 +245,10 @@ impl WhpVcpuRemote {
             shared.end(reason);
         }
     }
+
+    pub fn is_paused(&self) -> bool {
+        self.0.upgrade().is_some_and(|shared| shared.lock().paused)
+    }
 }
 
 /// A VM's processors. Dropping it ends the VM and waits for their threads.
@@ -252,23 +258,29 @@ pub struct WhpVcpuManager {
 }
 
 impl WhpVcpuManager {
-    /// Make every processor of the partition. They wait for [`Self::start`].
+    /// Make every processor of the partition. They wait for [`Self::start`]. Without a `vmbus` the guest's
+    /// messages for one are answered as on a PC that knows of none.
     pub fn new(
         partition: Arc<WhpPartition>,
         irq: Arc<WhpIrqChip>,
         mem: Arc<GuestMemory>,
         pio: Arc<PioRouter>,
         mmio: Arc<MmioRouter>,
+        vmbus: Option<Arc<dyn VmbusExitHandler>>,
         setup: WhpVcpuSetup,
     ) -> Result<Self, VmmError> {
         let mut vcpus = Vec::with_capacity(partition.num_vcpus() as usize);
         for index in 0..partition.num_vcpus() {
             let (irq, mem) = (Arc::clone(&irq), Arc::clone(&mem));
             let (pio, mmio) = (Arc::clone(&pio), Arc::clone(&mmio));
-            vcpus.push(WhpVcpu::new(Arc::clone(&partition), index, irq, mem, pio, mmio)?);
+            let mut vcpu = WhpVcpu::new(Arc::clone(&partition), index, irq, mem, pio, mmio)?;
+            if let Some(vmbus) = &vmbus {
+                vcpu.set_vmbus(Arc::clone(vmbus));
+            }
+            vcpus.push(vcpu);
             setup(index, &partition)?;
         }
-        partition.describe_processors()?;
+        partition.describe_processors(vmbus.is_some())?;
         let shared = Arc::new(Shared {
             clock: WhpClock::new(Arc::clone(&partition)),
             partition,
@@ -285,6 +297,7 @@ impl WhpVcpuManager {
             changed: Condvar::new(),
             look: AtomicBool::new(true),
             last_saves: OnceLock::new(),
+            resumed: OnceLock::new(),
         });
         // From here on dropping it ends the threads there are.
         let manager = Self { shared, threads: Mutex::new(Vec::with_capacity(vcpus.len())) };
@@ -348,9 +361,19 @@ impl WhpVcpuManager {
             self.shared.clock.resume_clock(0)?;
             state.frozen = false;
         }
-        state.paused = false;
+        let was_paused = std::mem::take(&mut state.paused);
         self.shared.update(&state);
+        // It may ask whether the VM is paused.
+        drop(state);
+        if was_paused && let Some(resumed) = self.shared.resumed.get() {
+            resumed();
+        }
         Ok(())
+    }
+
+    /// Have `then` called whenever the VM goes on after a pause.
+    pub fn when_resumed(&self, then: Box<dyn Fn() + Send + Sync>) {
+        let _ = self.shared.resumed.set(then);
     }
 
     /// Hold every processor for a reset, and return at once. The thread in [`Self::wait_for_reset`] carries

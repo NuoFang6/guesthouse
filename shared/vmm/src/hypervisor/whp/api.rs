@@ -8,12 +8,12 @@ use std::ffi::{CStr, c_void};
 use std::io;
 use std::sync::OnceLock;
 
-use windows_sys::Win32::Foundation::HMODULE;
+use windows_sys::Win32::Foundation::{HANDLE, HMODULE};
 use windows_sys::Win32::System::Hypervisor::*;
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
-use windows_sys::core::{HRESULT, w};
+use windows_sys::core::{BOOL, HRESULT, w};
 
 use crate::error::VmmError;
 
@@ -102,6 +102,12 @@ functions! {
             WHV_PARTITION_HANDLE, u32, u64, WHV_TRANSLATE_GVA_FLAGS, *mut WHV_TRANSLATE_GVA_RESULT, *mut u64,
         );
         WHvRequestInterrupt(WHV_PARTITION_HANDLE, *const WHV_INTERRUPT_CONTROL, u32);
+        WHvPostVirtualProcessorSynicMessage(WHV_PARTITION_HANDLE, u32, u32, *const c_void, u32);
+        WHvSignalVirtualProcessorSynicEvent(WHV_PARTITION_HANDLE, WHV_SYNIC_EVENT_PARAMETERS, *mut BOOL);
+        WHvCreateNotificationPort(
+            WHV_PARTITION_HANDLE, *const WHV_NOTIFICATION_PORT_PARAMETERS, HANDLE, *mut *mut c_void,
+        );
+        WHvDeleteNotificationPort(WHV_PARTITION_HANDLE, *const c_void);
     }
     emulation {
         WHvEmulatorCreateEmulator(*const WHV_EMULATOR_CALLBACKS, *mut *mut c_void);
