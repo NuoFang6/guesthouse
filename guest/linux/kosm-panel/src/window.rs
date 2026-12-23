@@ -9,7 +9,7 @@ use crate::guest::Seen;
 use crate::view::Panel;
 #[cfg(windows)]
 use crate::windows::Panel;
-use gpui::{App, AppContext, Size, TitlebarOptions, Window, WindowBounds, WindowOptions, px};
+use gpui::{App, AppContext, Size, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, px};
 #[cfg(target_os = "linux")]
 use guesthouse_ui::setup::watch_button_layout;
 use guesthouse_ui::theme::BackdropWindow;
@@ -32,10 +32,21 @@ const HEIGHT: f32 = 640.0;
 const MIN_WIDTH: f32 = 600.0;
 const MIN_HEIGHT: f32 = 420.0;
 
+/// Which page the window opens on (`--page performance`, `--page monitor`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FirstPage {
+    #[default]
+    Default,
+    Performance,
+    Monitor,
+}
+
 /// Runs the window until it closes. `Err` says why none opened.
-pub fn run(#[cfg(target_os = "linux")] seen: Seen, monitor_first: bool) -> Result<(), String> {
+pub fn run(#[cfg(target_os = "linux")] seen: Seen, first: FirstPage) -> Result<(), String> {
     let failed = Arc::new(Mutex::new(None));
     let no_window = failed.clone();
+    let open_panel: Arc<Mutex<Option<WeakEntity<Panel>>>> = Arc::new(Mutex::new(None));
+    let store_panel = open_panel.clone();
     gpui_platform::application().run(move |cx| {
         let fail = move |why: &str, cx: &mut App| {
             *no_window.lock().unwrap_or_else(|e| e.into_inner()) = Some(why.to_owned());
@@ -74,11 +85,19 @@ pub fn run(#[cfg(target_os = "linux")] seen: Seen, monitor_first: bool) -> Resul
                 window.set_window_title(TITLE);
                 window_placement::place_window_centered_on_cursor_monitor(window, WIDTH, HEIGHT);
                 #[cfg(target_os = "linux")]
-                let view = cx.new(|cx| Panel::new(seen, backdrop, monitor_first, cx));
+                let view = cx.new(|cx| Panel::new(seen, backdrop, first, cx));
                 #[cfg(windows)]
-                let view = cx.new(|cx| Panel::new(backdrop, monitor_first, cx));
+                let view = cx.new(|cx| Panel::new(backdrop, first, cx));
+                *store_panel.lock().unwrap_or_else(|e| e.into_inner()) = Some(view.downgrade());
                 view.update(cx, |_, cx| {
                     cx.observe_window_appearance(window, |_, window, _| window.refresh()).detach();
+                    // Refresh when returning from a full-screen or 1080p benchmark window.
+                    cx.observe_window_activation(window, |_, window, _| window.refresh()).detach();
+                });
+                let closing = view.downgrade();
+                window.on_window_should_close(cx, move |_, cx| {
+                    let _ = closing.update(cx, |panel, cx| panel.stop_benchmark(cx));
+                    true
                 });
                 #[cfg(target_os = "linux")]
                 follow_button_layout(&view, cx);
@@ -93,7 +112,10 @@ pub fn run(#[cfg(target_os = "linux")] seen: Seen, monitor_first: bool) -> Resul
         })
         .detach();
         // The program ends with its window, however it was closed.
-        cx.on_window_closed(|cx, _| {
+        cx.on_window_closed(move |cx, _| {
+            if let Some(panel) = open_panel.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = panel.update(cx, |panel, cx| panel.stop_benchmark(cx));
+            }
             if cx.windows().is_empty() {
                 cx.quit();
             }
@@ -101,6 +123,8 @@ pub fn run(#[cfg(target_os = "linux")] seen: Seen, monitor_first: bool) -> Resul
         .detach();
         cx.activate(true);
     });
+    // Give any GravityMark run thread up to 1 s to kill its child and remove its temp folder.
+    crate::performance::gravitymark::shutdown_runs();
     match failed.lock().unwrap_or_else(|e| e.into_inner()).take() {
         Some(why) => Err(why),
         None => Ok(()),

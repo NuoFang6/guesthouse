@@ -8,8 +8,9 @@ use crate::fex::{self, Home};
 use crate::field::{Field, OnPress, field_box};
 use crate::guest::{self, CONF, Seen};
 use crate::monitor::page::Monitor;
+use crate::performance::page::Performance;
 use crate::root::{self, Ask};
-use crate::window::TITLE;
+use crate::window::{FirstPage, TITLE};
 use crate::{pages, steam};
 use gpui::{
     AppContext, ClipboardItem, Context, Div, Entity, FocusHandle, InteractiveElement, IntoElement,
@@ -25,17 +26,19 @@ use std::rc::Rc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     Status,
+    Performance,
     Monitor,
     Programs,
     X86,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 4] = [Tab::Status, Tab::Monitor, Tab::Programs, Tab::X86];
+    pub const ALL: [Tab; 5] = [Tab::Status, Tab::Performance, Tab::Monitor, Tab::Programs, Tab::X86];
 
     pub fn label(self) -> &'static str {
         match self {
             Tab::Status => "Status",
+            Tab::Performance => "Performance",
             Tab::Monitor => "Monitor",
             Tab::Programs => "Programs",
             Tab::X86 => "x86-64 programs",
@@ -62,6 +65,8 @@ pub struct Panel {
     pub buttons: Option<ButtonLayout>,
     focus: FocusHandle,
     pub tab: Tab,
+    /// The Performance page, a view of its own.
+    pub performance: Entity<Performance>,
     /// The Monitor page, a view of its own.
     pub monitor: Entity<Monitor>,
     pub seen: Seen,
@@ -88,17 +93,25 @@ fn trimmed(text: &str) -> &str {
 }
 
 impl Panel {
-    /// The window's view, on the Monitor page when it was asked for.
-    pub fn new(seen: Seen, backdrop: BackdropMode, monitor_first: bool, cx: &mut Context<Self>) -> Self {
+    /// The window's view, opening on the page asked for on the command line.
+    pub fn new(seen: Seen, backdrop: BackdropMode, first: FirstPage, cx: &mut Context<Self>) -> Self {
         let conf = seen.conf();
+        let performance = cx.new(|cx| Performance::new(backdrop, cx));
+        cx.observe(&performance, |_, _, cx| cx.notify()).detach();
         let monitor = cx.new(|cx| Monitor::new(backdrop, cx));
-        let tab = if monitor_first { Tab::Monitor } else { Tab::Status };
-        monitor.update(cx, |monitor, cx| monitor.set_visible(monitor_first, cx));
+        let tab = match first {
+            FirstPage::Default => Tab::Status,
+            FirstPage::Performance => Tab::Performance,
+            FirstPage::Monitor => Tab::Monitor,
+        };
+        performance.update(cx, |perf, cx| perf.set_visible(tab == Tab::Performance, cx));
+        monitor.update(cx, |monitor, cx| monitor.set_visible(tab == Tab::Monitor, cx));
         let mut panel = Self {
             backdrop,
             buttons: None,
             focus: cx.focus_handle(),
             tab,
+            performance,
             monitor,
             file_default: conf.default.route,
             conf,
@@ -125,12 +138,19 @@ impl Panel {
     pub fn show(&mut self, tab: Tab, cx: &mut Context<Self>) {
         self.tab = tab;
         self.end_edit();
+        self.performance.update(cx, |perf, cx| perf.set_visible(tab == Tab::Performance, cx));
         self.monitor.update(cx, |monitor, cx| monitor.set_visible(tab == Tab::Monitor, cx));
         cx.notify();
     }
 
     /// Looks at the guest again; what it finds replaces what the pages show.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.tab == Tab::Performance {
+            if !self.performance.read(cx).can_refresh() {
+                return;
+            }
+            self.performance.update(cx, |perf, cx| perf.refresh(cx));
+        }
         if self.tab == Tab::Monitor {
             self.monitor.update(cx, |monitor, cx| monitor.look_at_driver(cx));
         }
@@ -143,6 +163,11 @@ impl Panel {
             });
         })
         .detach();
+    }
+
+    /// Stops any benchmark running on the Performance page before the window closes.
+    pub fn stop_benchmark(&mut self, cx: &mut Context<Self>) {
+        self.performance.update(cx, |perf, _| perf.stop_run_now());
     }
 
     /// The Programs page takes the file as it was last read, unless it has changes of its own.
@@ -420,6 +445,7 @@ impl Panel {
     }
 
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_benchmark(cx);
         window.remove_window();
         cx.quit();
     }

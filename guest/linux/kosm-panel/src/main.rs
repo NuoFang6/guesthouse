@@ -16,6 +16,8 @@ mod guest;
 mod monitor;
 #[cfg(target_os = "linux")]
 mod pages;
+#[cfg(any(unix, windows))]
+mod performance;
 #[cfg(unix)]
 mod root;
 #[cfg(unix)]
@@ -31,11 +33,30 @@ mod windows;
 
 use std::process::ExitCode;
 
-/// `--page monitor` opens the window on its Monitor page: the app menu's second entry, say.
+/// `--page performance` or `--page monitor` opens the window on that page.
 #[cfg(any(windows, target_os = "linux"))]
-fn monitor_asked() -> bool {
+fn first_page_of(args: &[String]) -> window::FirstPage {
+    args.windows(2)
+        .rev()
+        .find_map(|pair| {
+            if pair[0] != "--page" {
+                return None;
+            }
+            if pair[1].eq_ignore_ascii_case("performance") {
+                Some(window::FirstPage::Performance)
+            } else if pair[1].eq_ignore_ascii_case("monitor") {
+                Some(window::FirstPage::Monitor)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(window::FirstPage::Default)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn first_page_asked() -> window::FirstPage {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    args.windows(2).any(|pair| pair[0] == "--page" && pair[1].eq_ignore_ascii_case("monitor"))
+    first_page_of(&args)
 }
 
 /// The Monitor page starts a windowless publisher with `--in-game [CORNER]`.
@@ -62,6 +83,10 @@ const PROGRAM: &str = "guesthouse-kosm-panel";
 
 #[cfg(unix)]
 fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    if let Some(code) = performance::support::child(&std::env::args().skip(1).collect::<Vec<_>>()) {
+        return code;
+    }
     #[cfg(target_os = "linux")]
     if let Some(corner) = overlay_asked() {
         let went = overlay(corner);
@@ -91,7 +116,7 @@ fn main() -> ExitCode {
 fn open(seen: &guest::Seen) -> Result<(), String> {
     // Before anything of GPUI's: it panics where no window can open.
     guesthouse_ui::check_window().map_err(|why| why.to_string())?;
-    window::run(seen.clone(), monitor_asked())
+    window::run(seen.clone(), first_page_asked())
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -103,11 +128,15 @@ fn open(_seen: &guest::Seen) -> Result<(), String> {
 fn main() -> ExitCode {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 
+    if let Some(code) = performance::support::child(&std::env::args().skip(1).collect::<Vec<_>>()) {
+        return code;
+    }
+
     // GPUI reports window errors as a Result, but initial D3D11 device creation can panic
     // before open_window runs. A GUI-subsystem executable has no terminal to show either error.
     let run = || match overlay_asked() {
         Some(corner) => overlay(corner),
-        None => window::run(monitor_asked()),
+        None => window::run(first_page_asked()),
     };
     let message = match std::panic::catch_unwind(run) {
         Ok(Ok(())) => return ExitCode::SUCCESS,
@@ -132,4 +161,20 @@ fn main() -> ExitCode {
 fn main() -> ExitCode {
     eprintln!("{PROGRAM} is for a Linux guest");
     ExitCode::FAILURE
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod tests {
+    use super::*;
+    use crate::window::FirstPage;
+
+    #[test]
+    fn page_flag_picks_first_page() {
+        let args = |words: &[&str]| words.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(first_page_of(&args(&[])), FirstPage::Default);
+        assert_eq!(first_page_of(&args(&["--page", "performance"])), FirstPage::Performance);
+        assert_eq!(first_page_of(&args(&["--page", "Performance"])), FirstPage::Performance);
+        assert_eq!(first_page_of(&args(&["--page", "monitor"])), FirstPage::Monitor);
+        assert_eq!(first_page_of(&args(&["--page", "unknown"])), FirstPage::Default);
+    }
 }
