@@ -239,3 +239,22 @@ fn a_ring_that_is_not_there_stops_its_stream_and_a_reset_stops_them_all() {
     thread::sleep(Duration::from_millis(15));
     assert!(guest.irq.take_events().is_empty());
 }
+
+#[test]
+fn wall_clock_stops_while_paused_and_continues_without_jumping() {
+    let guest = Guest::new(false);
+    guest.start();
+    guest.card.set_paused(true);
+    let frozen = guest.read(0x30, 4);
+    thread::sleep(Duration::from_millis(30));
+    assert_eq!(guest.read(0x30, 4), frozen, "WALCLK must not advance while paused");
+
+    guest.card.set_paused(false);
+    let resumed = guest.read(0x30, 4);
+    assert!(
+        resumed.wrapping_sub(frozen) < 15_000 * CLOCK_MHZ as u32,
+        "WALCLK jumped across pause: frozen={frozen} resumed={resumed}"
+    );
+    thread::sleep(Duration::from_millis(10));
+    assert_ne!(guest.read(0x30, 4), resumed, "WALCLK must advance after unpause");
+}

@@ -102,6 +102,7 @@ struct State {
     told: u32,
     is_line_high: bool,
     is_paused: bool,
+    paused_at: Option<Instant>,
     is_ending: bool,
 }
 
@@ -134,6 +135,7 @@ impl State {
             told: 0,
             is_line_high: false,
             is_paused: false,
+            paused_at: None,
             is_ending: false,
         }
     }
@@ -141,7 +143,9 @@ impl State {
     /// Back to power-on, but for what the host has set and the line it still holds.
     fn reset(&mut self, has_microphone: bool) {
         let (is_line_high, is_paused, is_ending) = (self.is_line_high, self.is_paused, self.is_ending);
-        *self = Self { is_line_high, is_paused, is_ending, ..Self::new(has_microphone) };
+        let fresh = Self::new(has_microphone);
+        let paused_at = is_paused.then_some(fresh.since);
+        *self = Self { is_line_high, is_paused, paused_at, is_ending, ..fresh };
     }
 
     /// What has happened, and in the top bit whether the guest wants an interrupt for any of it.
@@ -165,7 +169,10 @@ impl State {
             0x0c => u32::from(self.wake_enable) | u32::from(self.codecs_changed) << 16,
             0x20 => self.interrupt_enable,
             0x24 => self.interrupts(),
-            0x30 => (now.saturating_duration_since(self.since).as_nanos() * CLOCK_MHZ / 1000) as u32,
+            0x30 => {
+                (self.paused_at.unwrap_or(now).saturating_duration_since(self.since).as_nanos() * CLOCK_MHZ
+                    / 1000) as u32
+            }
             0x34 | 0x38 => self.held,
             0x40 => self.commands as u32,
             0x44 => (self.commands >> 32) as u32,
@@ -440,7 +447,18 @@ impl HdaPci {
 
     /// While the machine is paused its rings stand still, or the last of its sound would go round and round.
     pub fn set_paused(&self, is_paused: bool) {
-        self.shared.lock().is_paused = is_paused;
+        let mut st = self.shared.lock();
+        let now = Instant::now();
+        if is_paused && !st.is_paused {
+            st.is_paused = true;
+            st.paused_at = Some(now);
+        } else if !is_paused && st.is_paused {
+            if let Some(paused_at) = st.paused_at.take() {
+                st.since += now.saturating_duration_since(paused_at);
+            }
+            st.is_paused = false;
+        }
+        drop(st);
         self.shared.changed.notify_all();
     }
 

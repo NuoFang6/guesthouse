@@ -358,6 +358,9 @@ impl Line {
         unsafe {
             (library.lock)(self.main_loop);
             (library.set_active)(self.flow.stream.load(Ordering::Acquire), is_active);
+            if !is_active {
+                self.flow.ring.skip(self.flow.ring.waiting());
+            }
             (library.unlock)(self.main_loop);
         }
     }
