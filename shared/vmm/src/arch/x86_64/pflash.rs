@@ -2,7 +2,6 @@
 //! Q35 byte-wide Intel CFI flash. The code bank can be mapped directly as a
 //! KVM read-only slot. The variables bank handles all accesses through MMIO.
 
-use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::path::Path;
@@ -91,8 +90,9 @@ fn cfi_table(len: usize) -> [u8; 0x40] {
 struct Nvram {
     bytes: Vec<u8>,
     file: Option<File>,
-    /// Sectors that may not be on the disk yet, or not even in the file after an error.
-    dirty: BTreeSet<usize>,
+    /// Sectors that may not be on the disk yet, or not even in the file after an error. The one changed
+    /// last is the last.
+    dirty: Vec<usize>,
     #[cfg(test)]
     syncs: usize,
 }
@@ -102,7 +102,7 @@ impl Nvram {
         Self {
             bytes,
             file,
-            dirty: BTreeSet::new(),
+            dirty: Vec::new(),
             #[cfg(test)]
             syncs: 0,
         }
@@ -113,29 +113,32 @@ impl Nvram {
         if self.dirty.is_empty() {
             return Ok(());
         }
-        for &base in &self.dirty {
+        // Each on the disk before the next is written, and still in the list if it doesn't get there.
+        while let Some(&base) = self.dirty.first() {
             file.write_all_at(&self.bytes[base..base + SECTOR_SIZE], base as u64)?;
+            sync_file_barrier(file)?;
+            #[cfg(test)]
+            {
+                self.syncs += 1;
+            }
+            self.dirty.remove(0);
         }
-        sync_file_barrier(file)?;
-        #[cfg(test)]
-        {
-            self.syncs += 1;
-        }
-        // Retain every dirty sector across write or barrier failure for a later retry.
-        self.dirty.clear();
         Ok(())
     }
 
     /// Change bytes of one sector. Firmware recovers from a power cut by the order of its writes, so
-    /// what it changed in another sector before goes to the disk first.
+    /// what it changed in another sector before goes to the disk first. If that fails, the change is
+    /// still made here, as OVMF looks at no status and would program over bytes it takes for erased. The
+    /// file gets it once what came before is there.
     fn update(&mut self, offset: usize, len: usize, change: impl FnOnce(&mut [u8])) -> io::Result<()> {
         let sector = offset & !(SECTOR_SIZE - 1);
-        if self.dirty.iter().any(|&base| base != sector) {
-            self.flush()?;
-        }
+        let earlier = if self.dirty.iter().any(|&base| base != sector) { self.flush() } else { Ok(()) };
         change(&mut self.bytes[offset..offset + len]);
         let Some(file) = &self.file else { return Ok(()) };
-        self.dirty.extend((sector..offset + len).step_by(SECTOR_SIZE));
+        let changed = (sector..offset + len).step_by(SECTOR_SIZE);
+        self.dirty.retain(|base| !changed.clone().any(|new| new == *base));
+        self.dirty.extend(changed);
+        earlier?;
         file.write_all_at(&self.bytes[offset..offset + len], offset as u64)
     }
 }
@@ -488,22 +491,50 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_flush_leaves_the_next_sector_untouched_until_retry() {
+    fn a_sector_changed_while_an_earlier_one_cannot_be_saved_waits_for_it_and_loses_nothing() {
         let file = tempfile::NamedTempFile::new().unwrap();
-        let bytes = vec![0xff; 2 * SECTOR_SIZE];
-        file.as_file().write_all_at(&bytes, 0).unwrap();
-        let mut vars = Nvram::new(bytes, Some(file.reopen().unwrap()));
+        let old = vec![0x5a; 2 * SECTOR_SIZE];
+        file.as_file().write_all_at(&old, 0).unwrap();
+        let mut vars = Nvram::new(old, Some(file.reopen().unwrap()));
+        let read = || std::fs::read(file.path()).unwrap();
         vars.update(0, 1, |b| b[0] = 1).unwrap();
         let writable = vars.file.replace(File::open(file.path()).unwrap());
-        vars.update(SECTOR_SIZE, 1, |b| b[0] = 2).unwrap_err();
-        assert_eq!(vars.bytes[SECTOR_SIZE], 0xff);
+
+        // OVMF erases the next sector, doesn't hear that it failed, and programs it, which only clears bits.
+        vars.update(SECTOR_SIZE, SECTOR_SIZE, |b| b.fill(0xff)).unwrap_err();
+        vars.update(SECTOR_SIZE, 1, |b| b[0] &= 0xa5).unwrap_err();
+        assert_eq!(read()[SECTOR_SIZE], 0x5a, "not before what was changed first");
+        assert_eq!(vars.dirty, [0, SECTOR_SIZE]);
+
         vars.file = writable;
         vars.flush().unwrap();
-        assert_eq!(std::fs::read(file.path()).unwrap()[SECTOR_SIZE], 0xff);
-        vars.update(SECTOR_SIZE, 1, |b| b[0] = 2).unwrap();
-        vars.flush().unwrap();
-        let saved = std::fs::read(file.path()).unwrap();
-        assert_eq!((saved[0], saved[SECTOR_SIZE]), (1, 2));
+        let saved = read();
+        assert_eq!((saved[0], saved[SECTOR_SIZE], saved[SECTOR_SIZE + 1]), (1, 0xa5, 0xff));
+        assert!(vars.dirty.is_empty());
+    }
+
+    #[test]
+    fn a_sector_changed_again_goes_to_the_disk_after_the_others() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let read_only = File::open(file.path()).unwrap();
+        let mut vars = Nvram::new(vec![0xff; 3 * SECTOR_SIZE], Some(read_only));
+        for sector in [1, 0, 2, 0] {
+            vars.update(sector * SECTOR_SIZE, 1, |b| b[0] = 0).unwrap_err();
+        }
+        assert_eq!(vars.dirty, [SECTOR_SIZE, 2 * SECTOR_SIZE, 0]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_later_sector_stays_out_of_a_file_that_would_take_it_but_not_the_earlier_one() {
+        // A file that can't grow has room for the first sector only.
+        let file = File::from(crate::os::create_guest_ram_fd(SECTOR_SIZE).unwrap());
+        let mut vars = Nvram::new(vec![0x5a; 2 * SECTOR_SIZE], Some(file.try_clone().unwrap()));
+        vars.update(SECTOR_SIZE, 1, |b| b[0] = 1).unwrap_err();
+        vars.update(0, 1, |b| b[0] = 2).unwrap_err();
+        let mut first = [0xee];
+        file.read_exact_at(&mut first, 0).unwrap();
+        assert_eq!(first, [0]);
     }
 
     #[test]
