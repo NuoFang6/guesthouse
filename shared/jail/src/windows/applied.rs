@@ -12,7 +12,7 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     AccessCheck, DuplicateTokenEx, GENERIC_MAPPING, PRIVILEGE_SET, SecurityIdentification, TOKEN_DUPLICATE,
-    TOKEN_QUERY, TokenImpersonation, TokenIsAppContainer,
+    TOKEN_QUERY, TokenCapabilities, TokenImpersonation, TokenIsAppContainer,
 };
 use windows_sys::Win32::System::Threading::{
     ProcessChildProcessPolicy, ProcessDynamicCodePolicy, ProcessSystemCallDisablePolicy,
@@ -70,8 +70,8 @@ pub fn applied() -> Applied {
 fn container_of(token: &OwnedHandle) -> io::Result<(bool, bool, bool)> {
     // Windows answers with one 32-bit word.
     let app_container = token_information(token, TokenIsAppContainer)?[0] as u32 != 0;
-    let capabilities = machine::capabilities(token)?;
-    let networks = capabilities.iter().any(|capability| NETWORKS.contains(&capability.as_str()));
+    let capabilities = machine::groups(token, TokenCapabilities)?;
+    let networks = capabilities.iter().any(|(capability, _)| NETWORKS.contains(&capability.as_str()));
     // Windows has no name for this that a program could ask for, so it's asked for what it means.
     let less_privileged =
         !may_read(token, FOR_EVERY_CONTAINER)? && may_read(token, FOR_LESS_PRIVILEGED_ONES_TOO)?;

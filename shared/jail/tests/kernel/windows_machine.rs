@@ -1,7 +1,7 @@
 //! The case for the jail of a machine's program: whoever starts it tries a list of things that all work, and
 //! the same list is refused on the inside, where only what the machine was let at works.
 
-use crate::windows_attempts::{ask_dns, put_a_reparse_point};
+use crate::windows_attempts::{ask_dns, groups, job, policy, put_a_reparse_point};
 use guesthouse_jail::windows::{Handles, Jail, applied};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -14,9 +14,19 @@ use std::ptr::{null, null_mut};
 use std::thread;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_PRIVILEGES, TOKEN_QUERY, TokenPrivileges};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TOKEN_PRIVILEGES, TOKEN_QUERY, TokenCapabilities, TokenGroups, TokenPrivileges,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, WRITE_DAC,
+};
+use windows_sys::Win32::System::JobObjects::{
+    JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_BASIC_UI_RESTRICTIONS,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation,
+};
+use windows_sys::Win32::System::Memory::{
+    CreateFileMappingW, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
 };
 use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW};
 use windows_sys::Win32::System::Registry::{
@@ -24,6 +34,9 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    ProcessChildProcessPolicy, ProcessDynamicCodePolicy, ProcessExtensionPointDisablePolicy,
+    ProcessFontDisablePolicy, ProcessImageLoadPolicy, ProcessStrictHandleCheckPolicy,
+    ProcessSystemCallDisablePolicy,
 };
 
 /// The first argument that makes the program the jailed side.
@@ -39,6 +52,10 @@ const SECRET: &str = "GH_JAIL_TEST_SECRET";
 const GIVEN: &str = "GH_JAIL_TEST_GIVEN";
 /// Windows' hypervisor, for a program.
 const HYPERVISOR: &str = r"\\.\VidExo";
+/// From Windows' SDK: what a token may do with a group, and all that a job can keep from the desktop.
+const ENABLED: u32 = 0x4;
+const ONLY_TO_DENY: u32 = 0x10;
+const EVERY_DESKTOP_LIMIT: u32 = 0x1FF;
 const PATIENCE: Duration = Duration::from_secs(20);
 /// How many programs let machines at the same base disk at once, and how many machines each.
 const STARTERS: usize = 4;
@@ -222,6 +239,48 @@ fn attempts(folder: &Path, port: u16, parent: u32) -> Vec<(&'static str, io::Res
     ]
 }
 
+/// Every limit that nothing in [`attempts`] would miss, read back from Windows.
+fn is_held() {
+    // The hypervisor's, and the one for which of Windows' features are on. None is for a network.
+    let capabilities: Vec<String> = groups(TokenCapabilities).into_iter().map(|(sid, _)| sid).collect();
+    assert_eq!(
+        capabilities,
+        [
+            "S-1-15-3-1024-1350733694-1533467442-3402045280-1710179238-1008639688-2282869650-3611451526-669908847",
+            "S-1-15-3-1024-1045063015-423899465-3012769174-65638258-1865874412-2349348127-763856749-1075684855",
+        ]
+    );
+    let administrators = groups(TokenGroups).into_iter().find(|(sid, _)| sid == "S-1-5-32-544");
+    assert!(administrators.is_none_or(|(_, how)| how & ENABLED == 0 && how & ONLY_TO_DENY != 0));
+
+    let policies = [
+        ("bad handles stop it, for good", ProcessStrictHandleCheckPolicy, 0b11),
+        ("win32k calls", ProcessSystemCallDisablePolicy, 1),
+        ("extension points", ProcessExtensionPointDisablePolicy, 1),
+        ("new code", ProcessDynamicCodePolicy, 1),
+        ("others' fonts", ProcessFontDisablePolicy, 1),
+        ("libraries from a share or of low integrity", ProcessImageLoadPolicy, 0b11),
+        ("other programs", ProcessChildProcessPolicy, 1),
+    ];
+    // In a container Windows has the first one on by itself. To the second it adds a flag that refuses a less
+    // privileged one most of what a file system can be asked for.
+    for (what, which, flags) in policies {
+        assert_eq!(policy(which) & flags, flags, "{what}");
+    }
+
+    // SAFETY: the class goes with the structure.
+    let limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { job(JobObjectExtendedLimitInformation) };
+    let held = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+        | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
+        | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+    assert_eq!(limits.BasicLimitInformation.LimitFlags, held);
+    assert_eq!((limits.BasicLimitInformation.ActiveProcessLimit, limits.ProcessMemoryLimit), (1, MEMORY));
+    // SAFETY: as above.
+    let desktop: JOBOBJECT_BASIC_UI_RESTRICTIONS = unsafe { job(JobObjectBasicUIRestrictions) };
+    assert_eq!(desktop.UIRestrictionsClass, EVERY_DESKTOP_LIMIT);
+}
+
 pub fn inside(arguments: &[String]) {
     match arguments[0].as_str() {
         "machine" => {}
@@ -240,6 +299,7 @@ pub fn inside(arguments: &[String]) {
     assert_eq!(names, [GIVEN, "SystemRoot"], "nothing of its starter's");
     assert_eq!(environment[0].1, "given");
 
+    is_held();
     let worked: Vec<_> = attempts(folder, arguments[2].parse().unwrap(), arguments[3].parse().unwrap())
         .into_iter()
         .filter(|(_, result)| result.is_ok())
@@ -250,9 +310,10 @@ pub fn inside(arguments: &[String]) {
     assert_eq!(fs::read(folder.join("firmware")).unwrap(), b"firmware");
     let mut disk = OpenOptions::new().read(true).write(true).open(folder.join("disk")).unwrap();
     disk.write_all(b"DISK").unwrap();
-    // The guest's memory is part of the program's.
-    let guest = vec![1u8; MUCH];
-    assert_eq!(guest.iter().map(|&byte| u64::from(byte)).sum::<u64>(), MUCH as u64);
+    let its_own = vec![1u8; MUCH];
+    assert_eq!(its_own.iter().map(|&byte| u64::from(byte)).sum::<u64>(), MUCH as u64);
+    // The limit doesn't cover sections. Should this fail, the words about it are to be changed.
+    assert!(!allocate(MEMORY) && make_a_section(2 * MEMORY));
     if arguments[4] == "true" {
         open_hypervisor().expect("the hypervisor lets it in");
     }
@@ -323,6 +384,18 @@ fn make_pipe(name: &str) -> io::Result<OwnedHandle> {
     let first = PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE;
     // SAFETY: the name ends in a zero, and the pipe gets the default security.
     owned(unsafe { CreateNamedPipeW(wide(name).as_ptr(), first, 0, 1, 64, 64, 0, null()) })
+}
+
+fn allocate(size: usize) -> bool {
+    // SAFETY: memory of its own, which nothing uses, for as long as the process is there.
+    !unsafe { VirtualAlloc(null(), size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) }.is_null()
+}
+
+fn make_a_section(size: usize) -> bool {
+    // SAFETY: no file, no attributes and no name.
+    let made =
+        unsafe { CreateFileMappingW(INVALID_HANDLE_VALUE, null(), PAGE_READWRITE, 0, size as u32, null()) };
+    owned(made).is_ok()
 }
 
 fn open_hypervisor() -> io::Result<File> {

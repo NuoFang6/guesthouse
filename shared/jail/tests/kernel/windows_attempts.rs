@@ -1,12 +1,20 @@
-//! What both of Windows' cases for a machine's program try.
+//! What both of Windows' cases for a machine's program try, and what they read back from Windows.
 
 use std::fs::File;
 use std::io;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{DNS_ERROR_RCODE_NAME_ERROR, DNS_ERROR_RECORD_DOES_NOT_EXIST};
 use windows_sys::Win32::NetworkManagement::Dns::{DNS_QUERY_NO_WIRE_QUERY, DNS_TYPE_A, DnsQuery_W};
+use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows_sys::Win32::Security::{
+    GetTokenInformation, SID_AND_ATTRIBUTES, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
+};
 use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::JobObjects::{JOBOBJECTINFOCLASS, QueryInformationJobObject};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetProcessMitigationPolicy, OpenProcessToken, PROCESS_MITIGATION_POLICY,
+};
 use windows_sys::w;
 
 /// From Windows' SDK.
@@ -47,4 +55,55 @@ pub fn put_a_reparse_point(file: &File) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The flags of a mitigation policy of this process.
+pub fn policy(policy: PROCESS_MITIGATION_POLICY) -> u32 {
+    let mut flags = 0u32;
+    // SAFETY: each policy that is asked for here is one 32-bit word of flags, which is what the buffer is.
+    let read = unsafe {
+        let buffer = (&raw mut flags).cast();
+        GetProcessMitigationPolicy(GetCurrentProcess(), policy, buffer, size_of::<u32>())
+    };
+    assert_ne!(read, 0, "{}", io::Error::last_os_error());
+    flags
+}
+
+/// What the job that this process was put in last says of `class`.
+///
+/// # Safety
+/// `T` must be the structure that `class` is described with.
+pub unsafe fn job<T: Default>(class: JOBOBJECTINFOCLASS) -> T {
+    let mut found = T::default();
+    // SAFETY: the structure is what the caller promised, and as long as said. No job means this process's.
+    let read = unsafe {
+        let buffer = (&raw mut found).cast();
+        QueryInformationJobObject(null_mut(), class, buffer, size_of::<T>() as u32, null_mut())
+    };
+    assert_ne!(read, 0, "{}", io::Error::last_os_error());
+    found
+}
+
+/// The groups or the capabilities of this process, each with what Windows does with it.
+pub fn groups(class: TOKEN_INFORMATION_CLASS) -> Vec<(String, u32)> {
+    let (mut token, mut found, mut size) = (null_mut(), vec![0u64; 4096], 0);
+    // SAFETY: the token is a place for a handle. Windows fills the buffer, which is as long as said, with the
+    // structure and as many entries as it counts, and gives texts that end in a zero. They are few, and the
+    // process ends soon, so nobody frees them.
+    unsafe {
+        assert_ne!(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token), 0);
+        let token = OwnedHandle::from_raw_handle(token);
+        let (buffer, length) = (found.as_mut_ptr().cast(), size_of_val(found.as_slice()) as u32);
+        assert_ne!(GetTokenInformation(token.as_raw_handle(), class, buffer, length, &mut size), 0);
+        let list: *const TOKEN_GROUPS = found.as_ptr().cast();
+        let entries = (&raw const (*list).Groups).cast::<SID_AND_ATTRIBUTES>();
+        (0..(*list).GroupCount as usize)
+            .map(|index| {
+                let (entry, mut text) = (*entries.add(index), null_mut());
+                assert_ne!(ConvertSidToStringSidW(entry.Sid, &mut text), 0);
+                let length = (0..).take_while(|&at| *text.add(at) != 0).count();
+                (String::from_utf16_lossy(std::slice::from_raw_parts(text, length)), entry.Attributes)
+            })
+            .collect()
+    }
 }

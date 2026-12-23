@@ -1,7 +1,7 @@
 //! The case for a process that gives up what it can by itself: the test program runs itself, and that child
 //! tries each thing while it still may, gives up all of them, and tries again.
 
-use crate::windows_attempts::{ask_dns, put_a_reparse_point};
+use crate::windows_attempts::{ask_dns, job, policy, put_a_reparse_point};
 use guesthouse_jail::windows::from_inside::{Part, give_up};
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -28,8 +28,10 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
     SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
 };
 use windows_sys::Win32::System::JobObjects::{
-    JOB_OBJECT_NET_RATE_CONTROL_ENABLE, JOB_OBJECT_NET_RATE_CONTROL_MAX_BANDWIDTH,
-    JOBOBJECT_NET_RATE_CONTROL_INFORMATION, JobObjectNetRateControlInformation, QueryInformationJobObject,
+    JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_NET_RATE_CONTROL_ENABLE,
+    JOB_OBJECT_NET_RATE_CONTROL_MAX_BANDWIDTH, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOBOBJECT_NET_RATE_CONTROL_INFORMATION, JobObjectExtendedLimitInformation,
+    JobObjectNetRateControlInformation,
 };
 use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows_sys::Win32::System::Memory::{
@@ -38,9 +40,10 @@ use windows_sys::Win32::System::Memory::{
 use windows_sys::Win32::System::Pipes::CreateNamedPipeW;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, RegOpenKeyExW};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessMitigationPolicy, OpenProcess, OpenProcessToken, PROCESS_ACCESS_RIGHTS,
-    PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-    PROCESS_VM_READ, PROCESS_VM_WRITE, ProcessExtensionPointDisablePolicy, SetEvent, SetThreadToken,
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_ACCESS_RIGHTS, PROCESS_CREATE_THREAD,
+    PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_READ,
+    PROCESS_VM_WRITE, ProcessChildProcessPolicy, ProcessExtensionPointDisablePolicy, ProcessImageLoadPolicy,
+    SetEvent, SetThreadToken,
 };
 
 /// The first argument that makes the program the side that gives things up. What to do there is the next one.
@@ -70,7 +73,7 @@ pub fn main() {
     let port = listener.local_addr().unwrap().port().to_string();
     let pipes = ["parent", "said"].map(|whose| make_pipe(&pipe_name(whose)).unwrap());
 
-    let ran: Vec<_> = ["everything", "window", "no window", "handle"]
+    let ran: Vec<_> = ["everything", "programs", "window", "no window", "handle"]
         .into_iter()
         .map(|what| {
             let mut child = Command::new(&program);
@@ -98,6 +101,7 @@ pub fn inside(arguments: &[String]) {
                 arguments[3].parse().unwrap(),
             );
         }
+        "programs" => programs(),
         "window" => window(),
         "no window" => no_window(),
         "handle" => handle(),
@@ -151,8 +155,10 @@ fn everything(folder: &Path, port: u16, parent: u32) {
         assert!(REFUSALS.contains(&code), "{what} failed, and not for being refused: {error}");
     }
     assert_eq!(privileges(), 0);
-    // These two are asked for only: one takes a program that hooks others, the other a second computer.
+    // These three are asked for only: one takes a program that hooks others, one a share, and one a second
+    // computer.
     assert!(extension_points_are_off());
+    assert_eq!(policy(ProcessImageLoadPolicy), 0b111);
     assert_eq!(network_limit(), Some(1));
 
     // What it has and what Windows brings along works on.
@@ -173,6 +179,18 @@ fn everything(folder: &Path, port: u16, parent: u32) {
     let said = format!(r"\\.\pipe\gh-gives-up-said-{parent}");
     File::open(said).expect("it can read a pipe of the user's");
     put_a_reparse_point(&open).expect("it can put a reparse point on what it has open");
+}
+
+/// On its own, as Windows tells a process only of the job that it entered last. Either would do without the
+/// other.
+fn programs() {
+    let failed = give_up(&[Part::Programs]);
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(policy(ProcessChildProcessPolicy), 1);
+    // SAFETY: the class goes with the structure.
+    let limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { job(JobObjectExtendedLimitInformation) };
+    assert_eq!(limits.BasicLimitInformation.LimitFlags, JOB_OBJECT_LIMIT_ACTIVE_PROCESS);
+    assert_eq!(limits.BasicLimitInformation.ActiveProcessLimit, 1);
 }
 
 /// On its own, as the last part keeps `user32.dll` out too.
@@ -273,25 +291,13 @@ fn privileges() -> u32 {
 }
 
 fn extension_points_are_off() -> bool {
-    let mut flags = 0u32;
-    // SAFETY: this policy is one 32-bit word of flags, which is what the buffer is.
-    let read = unsafe {
-        let (process, policy) = (GetCurrentProcess(), ProcessExtensionPointDisablePolicy);
-        GetProcessMitigationPolicy(process, policy, (&raw mut flags).cast(), size_of::<u32>())
-    };
-    check(read != 0).unwrap();
-    flags & 1 != 0
+    policy(ProcessExtensionPointDisablePolicy) & 1 != 0
 }
 
 /// The bytes a second that the job this process is in lets through, if it has such a limit.
 fn network_limit() -> Option<u64> {
-    let mut limit = JOBOBJECT_NET_RATE_CONTROL_INFORMATION::default();
-    // SAFETY: the class goes with the structure, which is as long as said. No job means this one's.
-    let read = unsafe {
-        let (class, len) = (JobObjectNetRateControlInformation, size_of_val(&limit) as u32);
-        QueryInformationJobObject(null_mut(), class, (&raw mut limit).cast(), len, null_mut())
-    };
-    check(read != 0).unwrap();
+    // SAFETY: the class goes with the structure.
+    let limit: JOBOBJECT_NET_RATE_CONTROL_INFORMATION = unsafe { job(JobObjectNetRateControlInformation) };
     let on = JOB_OBJECT_NET_RATE_CONTROL_ENABLE | JOB_OBJECT_NET_RATE_CONTROL_MAX_BANDWIDTH;
     (limit.ControlFlags & on == on).then_some(limit.MaxBandwidth)
 }

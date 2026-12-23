@@ -14,7 +14,7 @@
 //! It has no network, this PC's own services included. It's Windows' own filter that refuses each connection,
 //! as the program is in a container without a capability for it.
 
-use super::{Container, Jail, Runs, check, token_information, wide};
+use super::{Container, Jail, Runs, check, own_token, token_information, wide};
 use std::ffi::{CStr, OsStr};
 use std::io;
 use std::mem::transmute;
@@ -25,7 +25,7 @@ use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
     CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, DeriveCapabilitySidsFromName, PSID,
     SECURITY_CAPABILITIES, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
-    TOKEN_GROUPS, TOKEN_QUERY, TokenCapabilities, WinBuiltinAdministratorsSid,
+    TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
@@ -36,6 +36,8 @@ use windows_sys::w;
 /// second it may read which of Windows' new features are on. The hypervisor's library asks that each time it
 /// sets a processor's registers, and takes a hundred times as long where it is refused.
 pub(super) const CAPABILITIES: [&str; 2] = ["hypervisorPlatform", "featureStagingInfo"];
+/// The group that it is in only for what that is denied, if its user is in it.
+const NOT_ITS_GROUP: WELL_KNOWN_SID_TYPE = WinBuiltinAdministratorsSid;
 /// In `SID_AND_ATTRIBUTES`, for a capability, as in Windows' SDK.
 const SE_GROUP_ENABLED: u32 = 4;
 
@@ -86,16 +88,14 @@ fn container_name(id: u128) -> String {
     format!("guesthouse.machine.{id:032x}")
 }
 
-/// This process's token with as little left of the user as the machine's files need, in the container.
-pub(super) fn token(container: &Container, capabilities: &[&str]) -> io::Result<OwnedHandle> {
-    let create_app_container_token = look_up(c"CreateAppContainerToken")?;
-    let own = super::own_token(TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY)?;
+/// The token without its privileges but one, and with `group` only for what that is denied.
+fn less_of(own: &OwnedHandle, group: WELL_KNOWN_SID_TYPE) -> io::Result<OwnedHandle> {
     let mut size = SECURITY_MAX_SID_SIZE;
-    let mut administrators = [0u32; SECURITY_MAX_SID_SIZE as usize / size_of::<u32>()];
-    let administrators: PSID = administrators.as_mut_ptr().cast();
+    let mut sid = [0u32; SECURITY_MAX_SID_SIZE as usize / size_of::<u32>()];
+    let sid: PSID = sid.as_mut_ptr().cast();
     // SAFETY: the buffer is as long as said, which is enough for any SID.
-    check(unsafe { CreateWellKnownSid(WinBuiltinAdministratorsSid, null_mut(), administrators, &mut size) })?;
-    let denied = [SID_AND_ATTRIBUTES { Sid: administrators, Attributes: 0 }];
+    check(unsafe { CreateWellKnownSid(group, null_mut(), sid, &mut size) })?;
+    let denied = [SID_AND_ATTRIBUTES { Sid: sid, Attributes: 0 }];
     let mut less: HANDLE = null_mut();
     // SAFETY: the token is open, the one list has as many entries as said, and `less` is a place for a handle.
     check(unsafe {
@@ -112,8 +112,14 @@ pub(super) fn token(container: &Container, capabilities: &[&str]) -> io::Result<
         )
     })?;
     // SAFETY: CreateRestrictedToken gave the handle to this process, to own.
-    let less = unsafe { OwnedHandle::from_raw_handle(less) };
+    Ok(unsafe { OwnedHandle::from_raw_handle(less) })
+}
 
+/// This process's token with as little left of the user as the machine's files need, in the container.
+pub(super) fn token(container: &Container, capabilities: &[&str]) -> io::Result<OwnedHandle> {
+    let create_app_container_token = look_up(c"CreateAppContainerToken")?;
+    let own = own_token(TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY)?;
+    let less = less_of(&own, NOT_ITS_GROUP)?;
     let named = capabilities.iter().map(|name| Capability::named(name)).collect::<io::Result<Vec<_>>>()?;
     let mut capabilities: Vec<_> = named
         .iter()
@@ -132,14 +138,17 @@ pub(super) fn token(container: &Container, capabilities: &[&str]) -> io::Result<
     Ok(unsafe { OwnedHandle::from_raw_handle(contained) })
 }
 
-/// The capabilities of the token's container, by their SIDs.
-pub(super) fn capabilities(token: &OwnedHandle) -> io::Result<Vec<String>> {
-    let found = token_information(token, TokenCapabilities)?;
+/// The token's groups, or its container's capabilities, each by its SID and with what it is good for.
+pub(super) fn groups(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<(String, u32)>> {
+    let found = token_information(token, class)?;
     let found: *const TOKEN_GROUPS = found.as_ptr().cast();
     // SAFETY: Windows filled the buffer with this structure, and as many entries in it as it counts.
     unsafe {
         let entries = (&raw const (*found).Groups).cast::<SID_AND_ATTRIBUTES>();
-        (0..(*found).GroupCount as usize).map(|index| text((*entries.add(index)).Sid)).collect()
+        (0..(*found).GroupCount as usize)
+            .map(|index| *entries.add(index))
+            .map(|entry| Ok((text(entry.Sid)?, entry.Attributes)))
+            .collect()
     }
 }
 
@@ -204,6 +213,7 @@ pub(super) fn text(sid: PSID) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::Security::{TokenGroups, WinBuiltinUsersSid};
 
     #[test]
     fn a_machines_container_goes_by_its_id_alone() {
@@ -213,6 +223,21 @@ mod tests {
         let pipe = |id| Jail::for_machine(id, 0).pipe("control").unwrap();
         assert_eq!(pipe(1), pipe(1));
         assert_ne!(pipe(1), pipe(1 << 127 | 1));
+    }
+
+    /// With a group that every user is in, as this one's may be an administrator only once elevated.
+    #[test]
+    fn a_group_is_left_only_for_what_it_is_denied() {
+        let own = own_token(TOKEN_DUPLICATE | TOKEN_QUERY).unwrap();
+        let how = |token: &OwnedHandle, group: &str| {
+            let groups = groups(token, TokenGroups).unwrap();
+            groups.into_iter().find_map(|(sid, how)| (sid == group).then_some(how & 0x14))
+        };
+        let users = less_of(&own, WinBuiltinUsersSid).unwrap();
+        assert_eq!([how(&own, "S-1-5-32-545"), how(&users, "S-1-5-32-545")], [Some(4), Some(0x10)]);
+        let administrators = less_of(&own, NOT_ITS_GROUP).unwrap();
+        assert_ne!(how(&administrators, "S-1-5-32-544"), Some(4));
+        assert_eq!(how(&administrators, "S-1-5-32-545"), Some(4));
     }
 
     #[test]
