@@ -11,6 +11,9 @@ mod macos;
 #[path = "kernel/windows.rs"]
 mod windows;
 #[cfg(windows)]
+#[path = "kernel/windows_apart.rs"]
+mod windows_apart;
+#[cfg(windows)]
 #[path = "kernel/windows_attempts.rs"]
 mod windows_attempts;
 #[cfg(windows)]
@@ -38,6 +41,8 @@ fn main() {
             Some(windows_from_inside::INSIDE) => windows_from_inside::inside(&arguments[1..]),
             Some(windows_machine::INSIDE) => windows_machine::inside(&arguments[1..]),
             Some(windows_network::INSIDE) => windows_network::inside(&arguments[1..]),
+            Some(windows_apart::WAITS | windows_apart::TRIES) => windows_apart::inside(&arguments),
+            Some("apart") => windows_apart::main(),
             Some("from_inside") => windows_from_inside::main(),
             Some("machine") => windows_machine::main(),
             Some("network") => windows_network::main(),
@@ -47,6 +52,7 @@ fn main() {
             Some(_) => windows::main(),
             None => {
                 windows::main();
+                windows_apart::main();
                 windows_from_inside::main();
                 windows_machine::main();
                 windows_network::main();

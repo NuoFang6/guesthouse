@@ -1,7 +1,7 @@
 //! The case for the jail of a machine's helper: it gets the file it was handed and no other, and no more
 //! handles than it was given.
 
-use crate::windows_attempts::groups;
+use crate::windows_attempts::capabilities;
 use guesthouse_jail::windows::{Handles, Jail, applied};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
@@ -10,7 +10,6 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::process;
 use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
-use windows_sys::Win32::Security::TokenCapabilities;
 
 /// The first argument that makes the program the jailed side.
 pub const INSIDE: &str = "--helps-a-machine";
@@ -61,7 +60,7 @@ pub fn main() {
 
 pub fn inside(arguments: &[String]) {
     assert!(applied().whole(), "{:?}", applied());
-    assert!(groups(TokenCapabilities).is_empty(), "not one capability");
+    assert!(capabilities().is_empty(), "not one that opens anything");
     assert_eq!(io::read_to_string(io::stdin()).unwrap(), "go");
     let number: usize = arguments[0].parse().unwrap();
     // SAFETY: whoever started this gave it the handle.
