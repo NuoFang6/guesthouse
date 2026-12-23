@@ -239,6 +239,27 @@ fn signal_fallback_rescind_release_reset_and_unload() {
     assert!(g.bridge.bus.lock().unwrap().worker.is_none());
 }
 
+/// The guest's call tells it what became of its own message. That we have no place for the reply is another
+/// matter, and none of what waited for that comes later.
+#[test]
+fn a_message_that_was_carried_out_is_no_error_where_its_reply_is_lost() {
+    let g = Guest::new();
+    g.connect(VMBUS_VERSION_WIN10_V5_3);
+    g.establish();
+    g.synic.sint_off.store(true, Ordering::Release);
+    assert_eq!(g.post_on(1, &message(3, &[])), HV_STATUS_SUCCESS);
+    assert_eq!(g.post_on(1, &open(3, 0)), HV_STATUS_SUCCESS);
+    assert!(g.device.handle.lock().unwrap().as_ref().unwrap().is_open());
+    assert_eq!(g.post_on(1, &message(99, &[])), HV_STATUS_INVALID_PARAMETER, "there is no such message");
+    g.synic.sint_off.store(false, Ordering::Release);
+    g.eom();
+    g.no_replies();
+    g.post(&message(7, &[1]));
+    g.post(&open(3, 0));
+    assert_eq!(g.reply(6), message(6, &[1, 99, 0]));
+    g.no_replies();
+}
+
 /// The guest of the next boot knows nothing of the last one. It negotiates again, on another
 /// connection if it is another system, and uses the same handles for new pages.
 #[test]

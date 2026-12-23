@@ -94,20 +94,16 @@ pub(super) struct Contact {
 }
 
 impl Bus {
-    pub fn drain(&mut self, synic: &dyn SynicBackend) -> Result<(), u16> {
+    /// Send what waits for the guest, as far as there is room. What it has no place for is lost, as it has turned
+    /// that off or never set it up. No call of the guest fails for it: its own message was carried out before this.
+    pub fn drain(&mut self, synic: &dyn SynicBackend) {
         while let Some((vp, msg)) = self.pending.front() {
-            match synic.post_message(*vp, VMBUS_MESSAGE_SINT, HV_MESSAGE_TYPE_VMBUS, msg) {
-                Ok(()) => {
-                    self.pending.pop_front();
-                }
-                Err(VmmError::Busy) => break,
-                Err(_) => {
-                    self.pending.pop_front();
-                    return Err(HV_STATUS_INVALID_PARAMETER);
-                }
+            let sent = synic.post_message(*vp, VMBUS_MESSAGE_SINT, HV_MESSAGE_TYPE_VMBUS, msg);
+            if sent == Err(VmmError::Busy) {
+                break;
             }
+            self.pending.pop_front();
         }
-        Ok(())
     }
 
     fn offered(&self, relid: u32) -> bool {
@@ -327,7 +323,8 @@ impl VmbusBridge {
                     return Err(HV_STATUS_INVALID_CONNECTION_ID);
                 }
                 bus.control(self, connection, &post[16..16 + size])?;
-                bus.drain(self.synic.as_ref())
+                bus.drain(self.synic.as_ref());
+                Ok(())
             }
             HVCALL_SIGNAL_EVENT => {
                 let input = if fast || call.signal_event_inlined {

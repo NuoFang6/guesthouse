@@ -27,6 +27,8 @@ struct Synic {
     replies: Mutex<VecDeque<Vec<u8>>>,
     events: Mutex<Vec<(u32, u16)>>,
     slot_busy: AtomicBool,
+    /// The guest has no place for messages.
+    sint_off: AtomicBool,
     single_slot: AtomicBool,
     eventfd_supported: AtomicBool,
     eventfd: Mutex<Option<(u32, RawObject)>>,
@@ -42,6 +44,9 @@ impl SynicBackend for Synic {
     fn post_message(&self, vp: u32, sint: u8, ty: u32, bytes: &[u8]) -> Result<(), VmmError> {
         assert_eq!((vp, sint, ty), (1, 2, 1));
         assert!(bytes.len() <= 240);
+        if self.sint_off.load(Ordering::Acquire) {
+            return Err(VmmError::NoDevice);
+        }
         if self.slot_busy.load(Ordering::Acquire) {
             return Err(VmmError::Busy);
         }
