@@ -2,6 +2,8 @@
 //! Boots a real Linux kernel, the one that comes with WSL, up to programs of our own that copy one disk to
 //! another, and restart or power off. A PC without WSL skips it. Another kernel can be given in `GUESTHOUSE_TEST_KERNEL`.
 
+mod vhdx;
+
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

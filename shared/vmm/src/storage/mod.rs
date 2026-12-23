@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Raw sparse disks and throwaway images for the VirtIO-Blk and NVMe controllers.
+//! Raw sparse disks, on Windows VHDX files, and throwaway images for the VirtIO-Blk and NVMe controllers.
 
 mod cow;
 #[cfg(test)]
@@ -22,6 +22,10 @@ mod sectors;
 mod share;
 #[cfg(target_os = "linux")]
 mod uring;
+#[cfg(windows)]
+mod vhdx;
+#[cfg(all(test, windows))]
+pub(crate) use vhdx::tests::windows as vhdx_by_windows;
 
 use std::fs::File;
 use std::io;
@@ -67,11 +71,18 @@ pub(super) fn has_qcow2_extension(path: &Path) -> bool {
 }
 
 pub(super) fn check_raw_file(file: &File, size: u64) -> io::Result<()> {
-    let mut magic = [0; 4];
+    let mut magic = [0; 8];
     if size >= magic.len() as u64 {
         file.read_exact_at(&mut magic, 0)?;
-        if &magic == b"QFI\xfb" {
+        if magic.starts_with(b"QFI\xfb") {
             return Err(unsupported_qcow2());
+        }
+        if &magic == b"vhdxfile" {
+            // The owner mustn't be led to rename it: a VHDX can name another file of the host as the disk below.
+            let what = "the raw disk image starts as a VHDX file does. A guest may have written that to its disk \
+                        itself, so don't rename the file to have it opened as a VHDX: the guest could choose \
+                        then which files of this computer it reads";
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, what));
         }
     }
     Ok(())
