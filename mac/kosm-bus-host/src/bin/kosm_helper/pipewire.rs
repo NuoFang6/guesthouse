@@ -6,6 +6,7 @@
 //! and then only started and stopped.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -365,8 +366,22 @@ pub(super) struct Lines {
     pub(super) microphone: Option<Line>,
 }
 
-/// Connects to the user's PipeWire. `sink` is a device to play on in place of the default one.
+/// Where its client looks for the user's PipeWire, the first of these that is set.
+const FOLDER_VARIABLES: [&str; 2] = ["PIPEWIRE_RUNTIME_DIR", "XDG_RUNTIME_DIR"];
+const SOCKET: &str = "pipewire-0";
+
+/// The user's PipeWire, if there is one.
+pub(super) fn socket() -> Option<PathBuf> {
+    let set = |name| std::env::var_os(name).filter(|folder| !folder.is_empty());
+    let folder = FOLDER_VARIABLES.into_iter().find_map(set)?;
+    Some(Path::new(&folder).join(SOCKET)).filter(|socket| socket.exists())
+}
+
+/// Connects to the user's PipeWire. Only for a process that has no other thread yet. `sink` is a device to play on in place of the default one.
 pub(super) fn connect(name: &str, sink: Option<&str>, has_microphone: bool) -> Result<Lines, String> {
+    // SAFETY: no other thread is there to read the environment. The client then takes its settings from
+    // where it is installed, and not from the user's folders, which the jail doesn't open to it.
+    unsafe { std::env::set_var("PIPEWIRE_NO_CONFIG", "true") };
     let library = Arc::new(Library::load()?);
     // SAFETY: the library allows no arguments, and the loop's name ends in a zero.
     let main_loop = unsafe {

@@ -204,3 +204,23 @@ fn detached_and_no_pdeathsig_flags_parse_across_all_linux_helpers() {
         }
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn the_sound_helper_reaches_the_sound_and_no_folder_of_the_users() {
+    use guesthouse_jail::{Grant, Network};
+
+    let socket = PathBuf::from("/run/user/1000/pipewire-0");
+    let plan = sound_helper_plan(Some(socket.clone()));
+    assert_eq!(plan.network, Network::none());
+    assert_eq!(plan.paths.last(), Some(&(Grant::Socket, socket)));
+    let is_reading = |grant| matches!(grant, Grant::Read | Grant::Run);
+    let others = &plan.paths[..plan.paths.len() - 1];
+    assert!(others.iter().all(|(grant, path)| {
+        is_reading(*grant)
+            && ["/usr", "/etc", "/nix/store", "/run/current-system", "/run/opengl-driver"]
+                .iter()
+                .any(|system| path.starts_with(system))
+    }));
+    assert_eq!(sound_helper_plan(None).paths, others);
+}

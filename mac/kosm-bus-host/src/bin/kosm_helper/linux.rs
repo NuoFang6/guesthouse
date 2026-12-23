@@ -676,12 +676,49 @@ fn parse_sound_helper_args(args: &[String]) -> Result<SoundHelperArgs, String> {
     Ok(found)
 }
 
+/// What PipeWire's client needs until it is connected: its library with the parts that loads, and the socket.
+#[cfg(target_arch = "x86_64")]
+fn sound_helper_plan(socket: Option<PathBuf>) -> guesthouse_jail::Plan {
+    use guesthouse_jail::{Grant, system};
+
+    let mut plan = guesthouse_jail::Plan::default();
+    system::grant_programs(&mut plan);
+    for file in ["/etc/ld.so.cache", system::LINKED_SETTINGS, "/etc/nsswitch.conf", "/etc/passwd"] {
+        plan.grant(Grant::Read, file);
+    }
+    if let Some(socket) = socket {
+        plan.grant(Grant::Socket, socket);
+    }
+    plan
+}
+
 /// The VMM's sound card on the host's PipeWire. A PC where that can't be reached has a guest without sound,
 /// not one that doesn't start.
 fn run_sound_helper(initial_ppid: libc::pid_t, args: &[String]) -> Result<(), String> {
     let args = parse_sound_helper_args(args)?;
     if !args.detached && !arm_parent_death_signal(initial_ppid)? {
         return Ok(());
+    }
+    let listener = super::sound::listen(&canonicalize_parent(args.socket_path))
+        .map_err(|e| format!("bind sound-helper: {e}"))?;
+
+    let is_jailed = should_jail("sound-helper", !args.skips_sandbox, 4);
+    #[cfg(not(target_arch = "x86_64"))]
+    if is_jailed {
+        fail_unsupported_arch("sound-helper")?;
+    }
+    #[cfg(target_arch = "x86_64")]
+    let filter = guesthouse_jail::filters::kosm_audio_helper();
+    // PipeWire's client has threads, and Landlock only holds the ones that come after it. So that goes
+    // first, with what the client reads and connects to on its way. The filter then takes that away from
+    // every thread, as it has no call that opens a file, or makes or connects a socket.
+    #[cfg(target_arch = "x86_64")]
+    if is_jailed {
+        check_linux_jail_prereqs_abi(true, 4).map_err(|e| format!("sound-helper: {e}"))?;
+        guesthouse_jail::seccomp::ready(&filter)
+            .map_err(|e| format!("sound-helper: compile seccomp filter: {e}"))?;
+        guesthouse_jail::landlock::apply(&sound_helper_plan(super::pipewire::socket()))
+            .map_err(|e| format!("sound-helper: apply Landlock plan: {e}"))?;
     }
     let lines = match super::pipewire::connect(&args.name, args.sink.as_deref(), args.has_microphone) {
         Ok(lines) => Some(lines),
@@ -690,21 +727,11 @@ fn run_sound_helper(initial_ppid: libc::pid_t, args: &[String]) -> Result<(), St
             None
         }
     };
-    let listener = super::sound::listen(&canonicalize_parent(args.socket_path))
-        .map_err(|e| format!("bind sound-helper: {e}"))?;
-
-    if should_jail("sound-helper", !args.skips_sandbox, 4) {
-        #[cfg(target_arch = "x86_64")]
-        {
-            let plan = guesthouse_jail::Plan { paths: Vec::new(), network: guesthouse_jail::Network::none() };
-            // For every thread, PipeWire's too. It has no call that opens a file or makes a socket.
-            let filter = guesthouse_jail::filters::kosm_audio_helper();
-            apply_landlock_and_seccomp("sound-helper", 4, &plan, &filter)?;
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            fail_unsupported_arch("sound-helper")?;
-        }
+    #[cfg(target_arch = "x86_64")]
+    if is_jailed {
+        guesthouse_jail::disable_dumpable().map_err(|e| format!("sound-helper: mark non-dumpable: {e}"))?;
+        guesthouse_jail::seccomp::install(&filter, guesthouse_jail::seccomp::Threads::All)
+            .map_err(|e| format!("sound-helper: install seccomp filter: {e}"))?;
     }
     super::sound::run(&listener, lines).map_err(|e| format!("run sound-helper: {e}"))
 }
