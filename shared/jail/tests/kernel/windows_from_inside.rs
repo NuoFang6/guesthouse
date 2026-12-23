@@ -1,6 +1,7 @@
 //! The case for a process that gives up what it can by itself: the test program runs itself, and that child
 //! tries each thing while it still may, gives up all of them, and tries again.
 
+use crate::windows_attempts::{ask_dns, put_a_reparse_point};
 use guesthouse_jail::windows::from_inside::{Part, give_up};
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -67,7 +68,7 @@ pub fn main() {
     }
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port().to_string();
-    let pipe = make_pipe(&pipe_name("parent")).unwrap();
+    let pipes = ["parent", "said"].map(|whose| make_pipe(&pipe_name(whose)).unwrap());
 
     let ran: Vec<_> = ["everything", "window", "no window", "handle"]
         .into_iter()
@@ -77,7 +78,7 @@ pub fn main() {
             (what, child.output().unwrap())
         })
         .collect();
-    drop(pipe);
+    drop(pipes);
     let _ = fs::remove_dir_all(&folder);
     for (what, output) in ran {
         let wanted = if what == "handle" { STATUS_INVALID_HANDLE } else { 0 };
@@ -168,6 +169,10 @@ fn everything(folder: &Path, port: u16, parent: u32) {
     open_process(parent, PROCESS_TERMINATE).expect("it can end the user's other processes");
     let address = SocketAddr::from(([127, 0, 0, 1], port));
     TcpStream::connect_timeout(&address, Duration::from_secs(CONNECT_SECONDS)).expect("it reaches this PC");
+    ask_dns().expect("it has Windows ask for names");
+    let said = format!(r"\\.\pipe\gh-gives-up-said-{parent}");
+    File::open(said).expect("it can read a pipe of the user's");
+    put_a_reparse_point(&open).expect("it can put a reparse point on what it has open");
 }
 
 /// On its own, as the last part keeps `user32.dll` out too.

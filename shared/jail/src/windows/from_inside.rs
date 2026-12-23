@@ -1,7 +1,9 @@
 //! What a process that already runs can take from itself, for one that has to open what it works with
 //! before it can do without. It is less than [`super::Jail`] gives. The process stays its user's, so it can
 //! still read what the user can, and nothing here changes that: Windows settles who a process is when it
-//! starts. Whoever says that a process is confined this way has to say that too.
+//! starts. It can also put a reparse point, which is what Windows' links are, on each file that it has open
+//! to write, and have Windows ask other computers for the address of a name. Whoever says that a process is
+//! confined this way has to say that too. In a container of [`super::Jail::for_machine`] it can do none of it.
 //!
 //! Each part is read back from Windows after it is set, and none can be taken back from inside.
 
@@ -10,10 +12,10 @@ use std::mem::size_of;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Security::{
-    AdjustTokenPrivileges, CreateWellKnownSid, GetSidSubAuthority, GetTokenInformation, LUID_AND_ATTRIBUTES,
-    SE_PRIVILEGE_REMOVED, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SetTokenInformation,
-    TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL,
-    TOKEN_PRIVILEGES, TOKEN_QUERY, TokenIntegrityLevel, TokenPrivileges, WinUntrustedLabelSid,
+    AdjustTokenPrivileges, CreateWellKnownSid, GetSidSubAuthority, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_REMOVED,
+    SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_MANDATORY_LABEL, TOKEN_PRIVILEGES, TOKEN_QUERY, TokenIntegrityLevel,
+    TokenPrivileges, WinUntrustedLabelSid,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
@@ -60,10 +62,12 @@ pub enum Part {
     Privileges,
     /// Windows' packet scheduler lets one byte a second through from it to other computers, so no new
     /// connection comes about. It isn't a wall: this PC itself stays in reach, and so does what a UDP socket
-    /// made before this talks to. A network card without the scheduler isn't held to it.
+    /// made before this talks to. So does Windows' DNS service, which asks other computers whatever name it is
+    /// asked for. A network card without the scheduler isn't held to it.
     OtherComputers,
     /// It is of untrusted integrity, so it can change nothing it hasn't opened yet: no file, no registry
-    /// key, no other process's memory, no pipe.
+    /// key, no other process's memory, and it can write to no pipe. It can still read a pipe that the user
+    /// may, and change the files that it has open, their being files included.
     Changes,
 }
 
@@ -92,8 +96,8 @@ impl Part {
             Part::WindowSystem => "call the window system",
             Part::BadHandles => "use bad handles",
             Part::Privileges => "use privileges",
-            Part::OtherComputers => "connect to other computers",
-            Part::Changes => "change files, the registry or other processes",
+            Part::OtherComputers => "connect to other computers itself",
+            Part::Changes => "open files, the registry or other processes to change them",
         }
     }
 
@@ -185,22 +189,9 @@ unsafe fn enter_job<T>(class: JOBOBJECTINFOCLASS, limit: &T) -> io::Result<()> {
     took(inside != 0)
 }
 
-/// What Windows says of the token. In words, so that each of its structures is aligned in them.
-fn token_information(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u64>> {
-    let mut size = 0;
-    // SAFETY: asking only for the size, with no buffer. It fails, as it should, saying how much.
-    unsafe { GetTokenInformation(token.as_raw_handle(), class, null_mut(), 0, &mut size) };
-    let mut buffer = vec![0u64; (size as usize).div_ceil(size_of::<u64>())];
-    // SAFETY: the buffer is at least `size` bytes.
-    super::check(unsafe {
-        GetTokenInformation(token.as_raw_handle(), class, buffer.as_mut_ptr().cast(), size, &mut size)
-    })?;
-    Ok(buffer)
-}
-
 fn remove_privileges() -> io::Result<()> {
     let token = super::own_token(TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY)?;
-    let mut held = token_information(&token, TokenPrivileges)?;
+    let mut held = super::token_information(&token, TokenPrivileges)?;
     let list: *mut TOKEN_PRIVILEGES = held.as_mut_ptr().cast();
     // SAFETY: Windows filled the buffer with this structure, and as many entries in it as it counts. The
     // call only reads them, as nothing is asked for in return.
@@ -211,7 +202,7 @@ fn remove_privileges() -> io::Result<()> {
         }
         AdjustTokenPrivileges(token.as_raw_handle(), 0, list, 0, null_mut(), null_mut())
     })?;
-    let left = token_information(&token, TokenPrivileges)?;
+    let left = super::token_information(&token, TokenPrivileges)?;
     // SAFETY: as above.
     took(unsafe { (*left.as_ptr().cast::<TOKEN_PRIVILEGES>()).PrivilegeCount } == 0)
 }
@@ -234,7 +225,7 @@ fn distrust() -> io::Result<()> {
             size_of::<TOKEN_MANDATORY_LABEL>() as u32,
         )
     })?;
-    let now = token_information(&token, TokenIntegrityLevel)?;
+    let now = super::token_information(&token, TokenIntegrityLevel)?;
     // SAFETY: Windows filled the buffer with this structure and the SID that it names. An integrity level's
     // SID has one number after its authority, the level.
     let level = unsafe {

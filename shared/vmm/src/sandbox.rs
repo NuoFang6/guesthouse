@@ -24,7 +24,7 @@ pub enum SandboxStatus {
     /// literals on macOS; `PR_SET_NO_NEW_PRIVS` + zero-grant Landlock + `vmm_strict` seccomp-BPF
     /// allow-list on Linux) is active for the lifetime of this process.
     Applied { unlink_rules: usize },
-    /// The process is confined, but for these parts, which the host didn't take. Windows only.
+    /// The process is confined, but can still do these things. Windows only.
     Partial { missing: Vec<&'static str> },
     /// Sandbox was skipped via `GUESTHOUSE_JAIL=off` in a debug build.
     DisabledByEnv,

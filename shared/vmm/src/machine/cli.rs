@@ -677,7 +677,8 @@ Options:
   --vmm-sock <path>               Control Unix socket path (default: <run-dir>/vmm.sock); on Windows a pipe's
                                   full name, and no default
   --pid-file <path>               PID file path (default: <run-dir>/vmm.pid)
-  --require-sandbox <0|1>         Fail startup if strict OS sandbox cannot be entered (default: 0)
+  --require-sandbox <0|1>         Fail startup if strict OS sandbox cannot be entered (default: 0);
+                                  on Windows it also has to be started in a container of its own
   --cpu-pin <spec>                Pin vCPUs to host CPUs, e.g. 0-3 or 2,3,6,7 (Linux KVM)
   --halt-poll-ns <ns>             Per-VM KVM halt-poll cap in nanoseconds (0 disables; Linux KVM)
   --disk-cow <mode>               Throwaway disk CoW mode, not on macOS: off | auto | reflink | overlay (default: off).

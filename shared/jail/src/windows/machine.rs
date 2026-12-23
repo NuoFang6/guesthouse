@@ -1,5 +1,5 @@
 //! What a jail gives a program that runs a guest, for whoever starts it. It needs three things that
-//! [`Jail::new`] has no use for: the hypervisor, the machine's own files, and more memory.
+//! [`Jail::new`] has no use for: the hypervisor, files, and more memory.
 //!
 //! Each machine has a container of its own, so a guest that breaks out of one machine's program finds
 //! another's files as closed as the user's. Nothing of it is kept in the registry, unlike a profile, only a
@@ -14,41 +14,52 @@
 //! It has no network, this PC's own services included. It's Windows' own filter that refuses each connection,
 //! as the program is in a container without a capability for it.
 
-use super::{Container, Jail, Runs, check, wide};
-use std::ffi::OsStr;
+use super::{Container, Jail, Runs, check, token_information, wide};
+use std::ffi::{CStr, OsStr};
 use std::io;
+use std::mem::transmute;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
-use windows_sys::Win32::Foundation::{HANDLE, LocalFree};
+use windows_sys::Win32::Foundation::{FARPROC, HANDLE, LocalFree};
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
     CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, DeriveCapabilitySidsFromName, PSID,
     SECURITY_CAPABILITIES, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
-    TOKEN_QUERY, WinBuiltinAdministratorsSid,
+    TOKEN_GROUPS, TOKEN_QUERY, TokenCapabilities, WinBuiltinAdministratorsSid,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+use windows_sys::w;
 
 /// The capabilities it is given. The first is the one that Windows' hypervisor lets a program in by. With the
 /// second it may read which of Windows' new features are on. The hypervisor's library asks that each time it
 /// sets a processor's registers, and takes a hundred times as long where it is refused.
-const CAPABILITIES: [&str; 2] = ["hypervisorPlatform", "featureStagingInfo"];
+pub(super) const CAPABILITIES: [&str; 2] = ["hypervisorPlatform", "featureStagingInfo"];
 /// In `SID_AND_ATTRIBUTES`, for a capability, as in Windows' SDK.
 const SE_GROUP_ENABLED: u32 = 4;
 
-// In the SDK's securitybaseapi.h, and not in `windows-sys`.
-#[link(name = "kernelbase", kind = "raw-dylib")]
-unsafe extern "system" {
-    fn CreateAppContainerToken(
-        token: HANDLE,
-        capabilities: *const SECURITY_CAPABILITIES,
-        contained: *mut HANDLE,
-    ) -> i32;
+/// `CreateAppContainerToken`, which is in no header of the SDK and not in `windows-sys`. It takes a token and
+/// a container, and gives the token in that container.
+type CreateAppContainerToken =
+    unsafe extern "system" fn(HANDLE, *const SECURITY_CAPABILITIES, *mut HANDLE) -> i32;
+
+/// Looked up when it is needed, so that a Windows without it can still start the programs that have this in
+/// them, and says what it lacks.
+fn look_up(name: &CStr) -> io::Result<CreateAppContainerToken> {
+    // SAFETY: both names end in a zero. The library is in every process from its start to its end.
+    let found = unsafe { GetProcAddress(GetModuleHandleW(w!("kernelbase.dll")), name.as_ptr().cast()) };
+    let missing = || io::Error::new(io::ErrorKind::Unsupported, format!("this Windows has no {name:?}"));
+    // SAFETY: that is how Windows defines the one function that this is asked for.
+    found
+        .map(|found| unsafe { transmute::<FARPROC, CreateAppContainerToken>(Some(found)) })
+        .ok_or_else(missing)
 }
 
 impl Jail {
     /// A jail for the program that runs the machine `id`, which its container is named after. `memory_limit`
-    /// is for the guest's memory and the program's own.
+    /// is for the program alone, see [`Jail::memory_limit`]: the guest's memory is a section, and isn't held
+    /// to it.
     ///
     /// The id is one for the machine alone, made at random with it and kept with it, and not its name: a new
     /// machine may get the name of one that is gone. What the old one could open, this jail's program can
@@ -76,7 +87,8 @@ fn container_name(id: u128) -> String {
 }
 
 /// This process's token with as little left of the user as the machine's files need, in the container.
-pub(super) fn token(container: &Container) -> io::Result<OwnedHandle> {
+pub(super) fn token(container: &Container, capabilities: &[&str]) -> io::Result<OwnedHandle> {
+    let create_app_container_token = look_up(c"CreateAppContainerToken")?;
     let own = super::own_token(TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY)?;
     let mut size = SECURITY_MAX_SID_SIZE;
     let mut administrators = [0u32; SECURITY_MAX_SID_SIZE as usize / size_of::<u32>()];
@@ -102,7 +114,7 @@ pub(super) fn token(container: &Container) -> io::Result<OwnedHandle> {
     // SAFETY: CreateRestrictedToken gave the handle to this process, to own.
     let less = unsafe { OwnedHandle::from_raw_handle(less) };
 
-    let named = CAPABILITIES.map(Capability::named).into_iter().collect::<io::Result<Vec<_>>>()?;
+    let named = capabilities.iter().map(|name| Capability::named(name)).collect::<io::Result<Vec<_>>>()?;
     let mut capabilities: Vec<_> = named
         .iter()
         .map(|capability| SID_AND_ATTRIBUTES { Sid: capability.sid(), Attributes: SE_GROUP_ENABLED })
@@ -115,9 +127,20 @@ pub(super) fn token(container: &Container) -> io::Result<OwnedHandle> {
     };
     let mut contained: HANDLE = null_mut();
     // SAFETY: the token is open, the SIDs outlive the call, and `contained` is a place for a handle.
-    check(unsafe { CreateAppContainerToken(less.as_raw_handle(), &capabilities, &mut contained) })?;
+    check(unsafe { create_app_container_token(less.as_raw_handle(), &capabilities, &mut contained) })?;
     // SAFETY: CreateAppContainerToken gave the handle to this process, to own.
     Ok(unsafe { OwnedHandle::from_raw_handle(contained) })
+}
+
+/// The capabilities of the token's container, by their SIDs.
+pub(super) fn capabilities(token: &OwnedHandle) -> io::Result<Vec<String>> {
+    let found = token_information(token, TokenCapabilities)?;
+    let found: *const TOKEN_GROUPS = found.as_ptr().cast();
+    // SAFETY: Windows filled the buffer with this structure, and as many entries in it as it counts.
+    unsafe {
+        let entries = (&raw const (*found).Groups).cast::<SID_AND_ATTRIBUTES>();
+        (0..(*found).GroupCount as usize).map(|index| text((*entries.add(index)).Sid)).collect()
+    }
 }
 
 /// The SIDs Windows makes of a capability's name: some for a token's groups, which only services look at, and
@@ -190,5 +213,10 @@ mod tests {
         let pipe = |id| Jail::for_machine(id, 0).pipe("control").unwrap();
         assert_eq!(pipe(1), pipe(1));
         assert_ne!(pipe(1), pipe(1 << 127 | 1));
+    }
+
+    #[test]
+    fn a_windows_without_the_call_says_so() {
+        assert_eq!(look_up(c"CreateNoSuchToken").unwrap_err().kind(), io::ErrorKind::Unsupported);
     }
 }

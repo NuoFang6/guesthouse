@@ -11,6 +11,9 @@ mod macos;
 #[path = "kernel/windows.rs"]
 mod windows;
 #[cfg(windows)]
+#[path = "kernel/windows_attempts.rs"]
+mod windows_attempts;
+#[cfg(windows)]
 #[path = "kernel/windows_from_inside.rs"]
 mod windows_from_inside;
 #[cfg(windows)]

@@ -34,8 +34,8 @@ use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows_sys::Win32::Security::{
-    FreeSid, GetLengthSid, GetTokenInformation, PSID, SECURITY_CAPABILITIES, TOKEN_ACCESS_MASK, TOKEN_QUERY,
-    TokenIsAppContainer,
+    FreeSid, GetLengthSid, GetTokenInformation, PSID, SECURITY_CAPABILITIES, TOKEN_ACCESS_MASK,
+    TOKEN_INFORMATION_CLASS,
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE};
 use windows_sys::Win32::System::JobObjects::{
@@ -51,17 +51,18 @@ use windows_sys::Win32::System::Threading::{
     LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken, PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
     PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
     PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-    PROCESS_INFORMATION, ProcessChildProcessPolicy, ProcessDynamicCodePolicy, ProcessSystemCallDisablePolicy,
-    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
-    WaitForSingleObject,
+    PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
+    UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 mod access;
+mod applied;
 mod environment;
 pub mod from_inside;
 mod machine;
 mod unjailed;
 
+pub use applied::{Applied, applied};
 pub use unjailed::start_unjailed;
 
 /// Process mitigations, by the bits Windows' SDK gives them in the first word of
@@ -156,6 +157,8 @@ impl Jail {
         }
     }
 
+    /// The most that the program may allocate for itself. Sections don't count, and no job of Windows' holds a
+    /// program back there: whoever gets into it can take as much memory that way as the PC has to give.
     pub fn memory_limit(mut self, bytes: usize) -> Self {
         self.memory_limit = bytes;
         self
@@ -230,7 +233,7 @@ impl Jail {
                     .map_err(|error| about(program, &error))?;
                 None
             }
-            Runs::Machine => Some(machine::token(&container)?),
+            Runs::Machine => Some(machine::token(&container, &machine::CAPABILITIES)?),
         };
         let job = job(self.memory_limit)?;
 
@@ -384,33 +387,6 @@ impl Jailed {
     }
 }
 
-/// What the jail gave the process that asks, read back from Windows rather than taken on trust.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Applied {
-    pub app_container: bool,
-    pub no_win32k_calls: bool,
-    pub no_dynamic_code: bool,
-    pub no_child_processes: bool,
-}
-
-impl Applied {
-    pub fn whole(&self) -> bool {
-        self.app_container && self.no_win32k_calls && self.no_dynamic_code && self.no_child_processes
-    }
-}
-
-/// What this process got, for a jailed program to check, or to say.
-pub fn applied() -> Applied {
-    Applied {
-        app_container: in_app_container(),
-        // Each policy's first flag is the one that matters here: win32k calls refused, dynamic code
-        // refused, child processes refused.
-        no_win32k_calls: first_flag(ProcessSystemCallDisablePolicy),
-        no_dynamic_code: first_flag(ProcessDynamicCodePolicy),
-        no_child_processes: first_flag(ProcessChildProcessPolicy),
-    }
-}
-
 fn first_flag(policy: i32) -> bool {
     let mut flags: u32 = 0;
     // SAFETY: each of these policies is one 32-bit word of flags, and the buffer is that word.
@@ -428,21 +404,17 @@ fn own_token(access: TOKEN_ACCESS_MASK) -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(token) })
 }
 
-fn in_app_container() -> bool {
-    let Ok(token) = own_token(TOKEN_QUERY) else { return false };
-    let mut is: u32 = 0;
-    let mut written = 0;
-    // SAFETY: the answer is one 32-bit word, and the buffer is that word.
-    let read = unsafe {
-        GetTokenInformation(
-            token.as_raw_handle(),
-            TokenIsAppContainer,
-            (&raw mut is).cast(),
-            size_of::<u32>() as u32,
-            &mut written,
-        )
-    };
-    read != 0 && is != 0
+/// What Windows says of the token. In words, so that each of its structures is aligned in them.
+fn token_information(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u64>> {
+    let mut size = 0;
+    // SAFETY: asking only for the size, with no buffer. It fails, as it should, saying how much.
+    unsafe { GetTokenInformation(token.as_raw_handle(), class, null_mut(), 0, &mut size) };
+    let mut buffer = vec![0u64; (size as usize).div_ceil(size_of::<u64>())];
+    // SAFETY: the buffer is at least `size` bytes.
+    check(unsafe {
+        GetTokenInformation(token.as_raw_handle(), class, buffer.as_mut_ptr().cast(), size, &mut size)
+    })?;
+    Ok(buffer)
 }
 
 /// An AppContainer's SID, freed when dropped.

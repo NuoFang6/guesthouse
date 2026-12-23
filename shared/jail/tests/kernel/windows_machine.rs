@@ -1,6 +1,7 @@
 //! The case for the jail of a machine's program: whoever starts it tries a list of things that all work, and
 //! the same list is refused on the inside, where only what the machine was let at works.
 
+use crate::windows_attempts::{ask_dns, put_a_reparse_point};
 use guesthouse_jail::windows::{Handles, Jail, applied};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -205,6 +206,14 @@ fn attempts(folder: &Path, port: u16, parent: u32) -> Vec<(&'static str, io::Res
         ("ending a program of the user's", open_process(parent, PROCESS_TERMINATE)),
         ("asking about one", open_process(parent, PROCESS_QUERY_LIMITED_INFORMATION)),
         ("connecting to this PC", connect(port)),
+        ("asking Windows for a name's address", ask_dns()),
+        (
+            "putting a reparse point on its disk",
+            OpenOptions::new()
+                .write(true)
+                .open(folder.join("disk"))
+                .and_then(|disk| put_a_reparse_point(&disk)),
+        ),
         ("starting a program", start_a_program()),
         (
             "making a pipe for all to see",

@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use super::*;
 use crate::hypervisor::whp::tests::load_the_window_system;
 use crate::storage::{BlockFlushMode, open_raw_backend};
-use guesthouse_jail::windows::{Handles, Jail, applied};
+use guesthouse_jail::windows::{Handles, Jail};
 
 const CHILD: &str = "machine::windows_x86_64::tests::confined::child";
 /// Before what the child is to do, in its arguments. The test runner takes them for the names of more tests,
@@ -20,8 +20,8 @@ const FOLDER: &str = "confined-folder=";
 const LIMIT: Duration = Duration::from_secs(120);
 /// Whose container it is.
 const MACHINE: u128 = u128::from_be_bytes(*b"gh_vmm_confined_");
-/// For the guest's 512 MiB, and what its program has beside them.
-const MEMORY: usize = 768 << 20;
+/// For what the program has beside the guest's memory.
+const MEMORY: usize = 256 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Start {
@@ -113,7 +113,11 @@ fn child() {
             assert_eq!(end, ExitReason::PowerOff);
             println!("wrote {wrote:?}.");
         }
-        "whole" => assert_eq!(run_whole(&folder), Ok(ExitReason::PowerOff)),
+        "whole" if applied().contained() => assert_eq!(run_whole(&folder), Ok(ExitReason::PowerOff)),
+        "whole" => {
+            let refused = run_whole(&folder).unwrap_err();
+            assert!(refused.contains("it can still read what the user can"), "{refused}");
+        }
         "without a part" => {
             load_the_window_system();
             let refused = run_whole(&folder).unwrap_err();
@@ -146,7 +150,7 @@ fn is_confined(folder: &Path) {
     assert!(started.is_err(), "it can start a program");
     // The user's own files are out of reach only of a program that was started in a container.
     let theirs = std::fs::read(std::env::current_exe().unwrap());
-    assert_eq!(theirs.is_err(), applied().app_container);
+    assert_eq!(theirs.is_err(), applied().contained());
 }
 
 /// With a kernel, where this PC can boot one. A child that didn't would not be confined either, and fail.
@@ -244,10 +248,14 @@ fn a_required_sandbox_is_whole_or_the_guest_does_not_start() {
     assert!(said.contains("still_can=[call the window system ("), "{said}");
     assert_eq!(std::fs::read(folder.path().join("console.log")).unwrap(), b"", "the guest ran");
 
+    let said = passes_in_a_child("whole", folder.path(), Start::Plain);
+    assert!(said.contains("sandbox=partial container=no cannot=[start programs, "), "{said}");
+    assert_eq!(std::fs::read(folder.path().join("console.log")).unwrap(), b"", "the guest ran");
+
     // The second one finds what the first wrote.
-    for (start, wrote) in [(Start::Plain, &[0xff, b'V'][..]), (Start::Contained, b"V")] {
-        let said = passes_in_a_child("whole", folder.path(), start);
-        assert!(said.contains("guesthouse-vmm: sandbox=applied "), "{said}");
+    for wrote in [&[0xff, b'V'][..], b"V"] {
+        let said = passes_in_a_child("whole", folder.path(), Start::Contained);
+        assert!(said.contains("guesthouse-vmm: sandbox=applied container=yes "), "{said}");
         assert_eq!(std::fs::read(folder.path().join("console.log")).unwrap(), wrote);
     }
 }

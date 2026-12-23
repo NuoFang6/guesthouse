@@ -15,6 +15,8 @@ use crate::arch::x86_64::layout::{PORT_COM1_BASE, PORT_PM_BASE};
 use crate::hypervisor::whp::tests::one_at_a_time;
 use crate::machine::{DiskController, DiskCowMode, DiskSpec, HypervMode, NetGuestFwd};
 use crate::sandbox::SandboxStatus;
+use guesthouse_jail::windows::applied;
+use guesthouse_jail::windows::from_inside::Part;
 
 mod confined;
 mod control;
@@ -334,9 +336,15 @@ pub(super) fn all_of(mut file: &File) -> Vec<u8> {
     all
 }
 
+/// Every part that a process takes from itself has to take, and more isn't required of one that nobody started
+/// in a container.
 fn confine() {
-    let status = crate::sandbox::windows::enter(true).unwrap();
-    assert_eq!(status, SandboxStatus::Applied { unlink_rules: 0 });
+    match crate::sandbox::windows::enter(applied().contained()).unwrap() {
+        SandboxStatus::Partial { missing } => {
+            assert!(Part::ALL.iter().all(|part| !missing.contains(&part.name())), "{missing:?}");
+        }
+        status => assert_eq!(status, SandboxStatus::Applied { unlink_rules: 0 }),
+    }
 }
 
 /// Runs `test` in a folder of its own.

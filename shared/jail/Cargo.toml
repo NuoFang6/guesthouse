@@ -28,6 +28,7 @@ features = [
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
     "Win32_System_RemoteDesktop",
     "Win32_System_Threading",
 ]
@@ -36,9 +37,8 @@ features = [
 [target.'cfg(windows)'.dev-dependencies.windows-sys]
 version = "0.61"
 features = [
+    "Win32_NetworkManagement_Dns",
     "Win32_System_Diagnostics_Debug",
-    "Win32_System_IO",
-    "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Pipes",
     "Win32_System_Registry",
