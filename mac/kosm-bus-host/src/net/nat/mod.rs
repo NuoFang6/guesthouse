@@ -194,6 +194,8 @@ pub(crate) struct NetEngine {
     last_neighbor_refresh: Instant,
     last_dns_refresh: Option<Instant>,
     upstream_dns: Vec<SocketAddr>,
+    /// What the resolver file said last. The servers above may come from the system itself.
+    dns_in_file: Vec<SocketAddr>,
 
     tx_rings: Option<NetTxRings>,
     dev: SmolShmDevice,
@@ -346,6 +348,7 @@ impl NetEngine {
             last_neighbor_refresh: start_time - NEIGHBOR_REFRESH_INTERVAL,
             last_dns_refresh: environment.refresh.then_some(start_time),
             upstream_dns: environment.upstream_dns,
+            dns_in_file: if environment.refresh { discover_upstream_dns() } else { Vec::new() },
             tx_rings: Some(tx_rings),
             dev,
             iface,
