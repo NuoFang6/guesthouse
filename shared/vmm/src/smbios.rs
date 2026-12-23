@@ -51,6 +51,48 @@ const DEFAULT_CPU_SPEED_MHZ: u16 = 3200;
 /// Nominal memory speed in MT/s reported in Type 17.
 const DEFAULT_MEM_SPEED_MTS: u16 = 6400;
 
+/// What the tables say that depends on the kind of machine.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SmbiosPlatform {
+    #[default]
+    AppleSilicon,
+    /// A PC, with `low_ram` bytes from address 0 on and the rest from 4 GiB on.
+    Pc { processor: PcProcessor, low_ram: u64 },
+}
+
+/// A PC's processor, as it describes itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PcProcessor {
+    pub manufacturer: String,
+    pub name: String,
+    /// `eax` and above it `edx` of CPUID leaf 1.
+    pub id: u64,
+}
+
+impl PcProcessor {
+    /// The one this runs on, which is the one the guest gets.
+    #[cfg(target_arch = "x86_64")]
+    pub fn of_this_pc() -> Self {
+        use std::arch::x86_64::__cpuid;
+        let text = |registers: &[u32]| {
+            let bytes: Vec<u8> = registers.iter().flat_map(|register| register.to_le_bytes()).collect();
+            String::from_utf8_lossy(&bytes).trim_matches([' ', '\0']).to_string()
+        };
+        let (vendor, one) = (__cpuid(0), __cpuid(1));
+        let name = if __cpuid(0x8000_0000).eax >= 0x8000_0004 {
+            let parts = [0x8000_0002, 0x8000_0003, 0x8000_0004].map(__cpuid);
+            text(parts.map(|leaf| [leaf.eax, leaf.ebx, leaf.ecx, leaf.edx]).as_flattened())
+        } else {
+            String::new()
+        };
+        Self {
+            manufacturer: text(&[vendor.ebx, vendor.edx, vendor.ecx]),
+            name,
+            id: u64::from(one.edx) << 32 | u64::from(one.eax),
+        }
+    }
+}
+
 /// Configuration parameters for SMBIOS 3.0 table generation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SmbiosConfig {
@@ -70,6 +112,7 @@ pub struct SmbiosConfig {
     pub uuid: [u8; 16],
     /// Optional OEM strings emitted in Type 11 when non-empty (e.g. `ds=nocloud;...`).
     pub oem_strings: Vec<String>,
+    pub platform: SmbiosPlatform,
 }
 
 impl Default for SmbiosConfig {
@@ -83,6 +126,7 @@ impl Default for SmbiosConfig {
             serial: "GH-0001".to_string(),
             uuid: DEFAULT_SMBIOS_UUID,
             oem_strings: Vec::new(),
+            platform: SmbiosPlatform::default(),
         }
     }
 }
@@ -192,10 +236,13 @@ fn encode_smbios_uuid(rfc4122: &[u8; 16]) -> [u8; 16] {
     ]
 }
 
-fn emit_type0_bios(out: &mut Vec<u8>) {
+fn emit_type0_bios(cfg: &SmbiosConfig, out: &mut Vec<u8>) {
     let mut t = TableBuilder::new(0, HANDLE_TYPE_0);
     t.push_str("Guesthouse"); // Vendor
-    t.push_str("EDK2-AAVMF"); // BIOS Version
+    t.push_str(match cfg.platform {
+        SmbiosPlatform::AppleSilicon => "EDK2-AAVMF",
+        SmbiosPlatform::Pc { .. } => "EDK2-OVMF",
+    }); // BIOS Version
     t.push_u16(0x0000); // BIOS Starting Address Segment (0 for non-PC / UEFI)
     t.push_str("12/19/2026"); // BIOS Release Date (mm/dd/yyyy)
     t.push_u8(0x00); // BIOS ROM Size
@@ -219,7 +266,10 @@ fn emit_type1_system(cfg: &SmbiosConfig, out: &mut Vec<u8>) {
     t.push_bytes(&encode_smbios_uuid(&cfg.uuid));
     t.push_u8(0x06); // Wake-up Type: Power Switch
     t.push_str("guesthouse-vmm"); // SKU Number
-    t.push_str("Apple Silicon VM"); // Family
+    t.push_str(match cfg.platform {
+        SmbiosPlatform::AppleSilicon => "Apple Silicon VM",
+        SmbiosPlatform::Pc { .. } => "Guesthouse VM",
+    }); // Family
     t.finish(out);
 }
 
@@ -262,14 +312,21 @@ fn emit_type4_processor(cfg: &SmbiosConfig, out: &mut Vec<u8>) {
     let cpus = cfg.num_cpus.max(1);
     let count_u8 = if cpus > u32::from(u8::MAX) { u8::MAX } else { cpus as u8 };
     let count_u16 = cpus.min(u32::from(u16::MAX)) as u16;
+    // The last is Processor Family 2: ARMv8, or unknown, as a PC's has its name to tell.
+    let (manufacturer, name, id, family) = match &cfg.platform {
+        SmbiosPlatform::AppleSilicon => ("Apple", "Apple Silicon ARM64", 0, 0x0101),
+        SmbiosPlatform::Pc { processor, .. } => {
+            (processor.manufacturer.as_str(), processor.name.as_str(), processor.id, 0x0002)
+        }
+    };
 
     let mut t = TableBuilder::new(4, HANDLE_TYPE_4);
     t.push_str("CPU0"); // Socket Designation
     t.push_u8(0x03); // Processor Type: Central Processor
     t.push_u8(0xFE); // Processor Family: indicator to use Processor Family 2
-    t.push_str("Apple"); // Processor Manufacturer
-    t.push_u64(0); // Processor ID
-    t.push_str("Apple Silicon ARM64"); // Processor Version
+    t.push_str(manufacturer); // Processor Manufacturer
+    t.push_u64(id); // Processor ID
+    t.push_str(name); // Processor Version
     t.push_u8(0x00); // Voltage
     t.push_u16(0); // External Clock (Unknown)
     t.push_u16(DEFAULT_CPU_SPEED_MHZ); // Max Speed (MHz)
@@ -286,7 +343,7 @@ fn emit_type4_processor(cfg: &SmbiosConfig, out: &mut Vec<u8>) {
     t.push_u8(count_u8); // Core Enabled
     t.push_u8(count_u8); // Thread Count
     t.push_u16(0x00FC); // Processor Characteristics (64-bit, multi-core, NX, virt, power)
-    t.push_u16(0x0101); // Processor Family 2: ARMv8
+    t.push_u16(family); // Processor Family 2
     t.push_u16(count_u16); // Core Count 2 (SMBIOS 3.0)
     t.push_u16(count_u16); // Core Enabled 2 (SMBIOS 3.0)
     t.push_u16(count_u16); // Thread Count 2 (SMBIOS 3.0)
@@ -366,8 +423,20 @@ fn emit_type17_memory_device(cfg: &SmbiosConfig, out: &mut Vec<u8>) {
 }
 
 fn emit_type19_mem_array_mapped_addr(cfg: &SmbiosConfig, out: &mut Vec<u8>) {
-    let start = RAM_BASE;
     let size_bytes = cfg.memory_mb.saturating_mul(1024 * 1024);
+    match cfg.platform {
+        SmbiosPlatform::AppleSilicon => emit_type19_range(HANDLE_TYPE_19, RAM_BASE, size_bytes, out),
+        SmbiosPlatform::Pc { low_ram, .. } => {
+            let low = size_bytes.min(low_ram);
+            emit_type19_range(HANDLE_TYPE_19, 0, low, out);
+            if size_bytes > low {
+                emit_type19_range(HANDLE_TYPE_19 + 1, 1 << 32, size_bytes - low, out);
+            }
+        }
+    }
+}
+
+fn emit_type19_range(handle: u16, start: u64, size_bytes: u64, out: &mut Vec<u8>) {
     let end = if size_bytes > 0 { start.saturating_add(size_bytes - 1) } else { start };
     let start_kb = start / 1024;
     let end_kb = end / 1024;
@@ -379,7 +448,7 @@ fn emit_type19_mem_array_mapped_addr(cfg: &SmbiosConfig, out: &mut Vec<u8>) {
             (u32::MAX, u32::MAX, start, end)
         };
 
-    let mut t = TableBuilder::new(19, HANDLE_TYPE_19);
+    let mut t = TableBuilder::new(19, handle);
     t.push_u32(std_start);
     t.push_u32(std_end);
     t.push_u16(HANDLE_TYPE_16); // Memory Array Handle -> Type 16
@@ -423,7 +492,7 @@ fn build_smbios3_anchor(tables_len: usize) -> Vec<u8> {
 /// Build the SMBIOS 3.0 `_SM3_` anchor and concatenated structure table blob for `cfg`.
 pub fn build_smbios3(cfg: &SmbiosConfig) -> SmbiosBlobs {
     let mut tables = Vec::with_capacity(512);
-    emit_type0_bios(&mut tables);
+    emit_type0_bios(cfg, &mut tables);
     emit_type1_system(cfg, &mut tables);
     emit_type2_baseboard(cfg, &mut tables);
     emit_type3_enclosure(cfg, &mut tables);
@@ -683,6 +752,45 @@ mod tests {
     }
 
     #[test]
+    fn a_pc_is_described_with_its_own_processor_and_its_ram_around_the_gap() {
+        const LOW: u64 = 2 << 30;
+        let processor =
+            PcProcessor { manufacturer: "Maker".into(), name: "A Processor".into(), id: 0x1_0000_0002 };
+        let tables_of = |memory_mb| {
+            let platform = SmbiosPlatform::Pc { processor: processor.clone(), low_ram: LOW };
+            build_smbios3(&SmbiosConfig { memory_mb, platform, ..SmbiosConfig::default() }).tables
+        };
+        let ranges = |tables: &[ParsedTable<'_>]| -> Vec<_> {
+            let ranges = tables.iter().filter(|t| t.table_type == 19);
+            ranges.map(|t| (t.handle, read_u32(t.formatted, 4), read_u32(t.formatted, 8))).collect()
+        };
+        let blob = tables_of(8192);
+        let tables = walk_smbios_tables(&blob);
+        let t4 = tables.iter().find(|t| t.table_type == 4).unwrap();
+        assert_eq!(t4.get_str(t4.formatted[7]), Some("Maker"));
+        assert_eq!(read_u64(t4.formatted, 8), 0x1_0000_0002);
+        assert_eq!(t4.get_str(t4.formatted[16]), Some("A Processor"));
+        assert_ne!(read_u16(t4.formatted, 40), 0x0101, "ARMv8");
+        for table in &tables {
+            assert!(!table.strings.iter().any(|text| text.contains("Apple") || text.contains("AAVMF")));
+        }
+        // In KiB, the last one included.
+        let (low, four_gib) = ((LOW >> 10) as u32, 4 << 20);
+        let above = four_gib + (6 << 20) - 1;
+        assert_eq!(ranges(&tables), [(0x1300, 0, low - 1), (0x1301, four_gib, above)]);
+        assert_eq!(ranges(&walk_smbios_tables(&tables_of(1024))), [(0x1300, 0, (1 << 20) - 1)]);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn this_pc_has_a_processor_with_a_name() {
+        let processor = PcProcessor::of_this_pc();
+        assert_eq!(processor.manufacturer.len(), 12, "{processor:?}");
+        assert!(processor.name.is_ascii() && !processor.name.contains('\0'), "{processor:?}");
+        assert_ne!(processor.id, 0);
+    }
+
+    #[test]
     fn oem_strings_emit_type11_when_configured() {
         let cfg = SmbiosConfig {
             oem_strings: vec!["ds=nocloud;i=gh-01".to_string(), "guesthouse.mode=win11".to_string()],
@@ -760,6 +868,7 @@ mod tests {
             serial: String::new(),
             uuid: [0u8; 16],
             oem_strings: vec!["\0".to_string(), "k=v\0tail".to_string()],
+            platform: SmbiosPlatform::default(),
         };
         let blobs = build_smbios3(&cfg);
         let sum = blobs.anchor.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));

@@ -311,6 +311,49 @@ fn a_register_nobody_has_is_a_fault_and_amds_are_there() {
     }
 }
 
+/// Those that Windows as a guest, or OpenVMM on its behalf, takes for granted on an AMD processor. Which of
+/// them the PC's Windows carries out itself is its own business.
+#[test]
+fn amds_registers_are_read_and_written_without_a_fault() {
+    if !super::cpuid::host_is_amd() {
+        return;
+    }
+    #[rustfmt::skip]
+    let code = [
+        0x0f, 0x32,       // rdmsr
+        0x66, 0xe7, 0x10, // out 0x10, eax
+        0x0f, 0x30,       // wrmsr
+        0xe6, 0x11,       // out 0x11, al
+        0xf4,             // hlt
+    ];
+    let Some(mut guest) = guest(&code, 0) else { return };
+    // out 0x12, al; hlt
+    guest.mem.write_bytes(0x1100, &[0xe6, 0x12, 0xf4]).unwrap();
+    guest.mem.write_u32_le(13 * 4, 0x1100).unwrap();
+    let registers = [0xc001_0010, 0xc001_0015, 0xc001_001f, 0xc001_0055, 0xc001_0115]
+        .into_iter()
+        .chain(0xc001_0000..=0xc001_0007)
+        .chain(0xc001_0140..=0xc001_0141)
+        .chain(0xc001_1020..=0xc001_102c);
+    let mut faults = Vec::new();
+    for msr in registers {
+        for (writes, what) in [(1, "read"), (2, "write")] {
+            if writes == 1 {
+                start_in_real_mode(&guest.partition, 0, 0).unwrap();
+                let value = WHV_REGISTER_VALUE { Reg64: msr };
+                guest.partition.set_registers(0, &[WHvX64RegisterRcx], &[value]).unwrap();
+            }
+            let before = guest.ports.seen().len();
+            guest.run_until_port_writes(before + 1);
+            if guest.ports.seen()[before].0 == 2 {
+                faults.push(format!("{what} of 0x{msr:x}"));
+                break;
+            }
+        }
+    }
+    assert!(faults.is_empty(), "{faults:?}");
+}
+
 #[test]
 fn registers_are_set_from_any_address() {
     #[repr(C, align(16))]
@@ -377,6 +420,37 @@ fn a_message_interrupt_wakes_a_halted_guest() {
     guest.irq.send_msi_message(MsiMessage::new(0, 0xfee0_0000, 0x40)).unwrap();
     guest.run_until_port_writes(2);
     assert_eq!(guest.ports.seen()[1], (1, 1, 0x99));
+}
+
+/// Windows as a guest reads this register to wait, as soon as Hyper-V's leaves have it.
+#[test]
+fn a_guest_idles_by_hyper_vs_register_until_an_interrupt() {
+    #[rustfmt::skip]
+    let code = [
+        0x66, 0xc7, 0x06, 0xf0, 0x00, 0xff, 0x01, 0x00, 0x00, // mov dword [0xf0], 0x1ff  local APIC on
+        0xfa,                                                 // cli
+        0xe6, 0x10,                                           // out 0x10, al
+        0x66, 0xb9, 0xf0, 0x00, 0x00, 0x40,                   // mov ecx, 0x400000f0
+        0x0f, 0x32,                                           // rdmsr
+        0xe6, 0x12,                                           // out 0x12, al
+        0xfb,                                                 // sti
+        0xf4,                                                 // hlt
+        0xeb, 0xfd,                                           // jmp back to hlt
+    ];
+    let ports = |guest: &Guest| guest.ports.seen().iter().map(|write| write.0).collect::<Vec<_>>();
+    let Some(mut guest) = guest(&code, 0xfee0_0000) else { return };
+    guest.mem.write_bytes(0x1100, &[0xe6, 0x11, 0xcf]).unwrap(); // out 0x11, al; iret
+    guest.mem.write_u32_le(0x40 * 4, 0x1100).unwrap();
+    guest.mem.write_bytes(0x1200, &[0xe6, 0x13, 0xf4]).unwrap(); // out 0x13, al; hlt
+    guest.mem.write_u32_le(13 * 4, 0x1200).unwrap();
+    guest.run_until_port_writes(1);
+    guest.port_writes_after_a_moment();
+    assert_eq!(ports(&guest), [0], "it waits, and has no fault");
+
+    // Interrupts are off, and one ends the wait all the same. It is taken once they are on.
+    guest.irq.send_msi_message(MsiMessage::new(0, 0xfee0_0000, 0x40)).unwrap();
+    guest.run_until_port_writes(3);
+    assert_eq!(ports(&guest), [0, 2, 1]);
 }
 
 #[test]

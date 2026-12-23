@@ -42,7 +42,7 @@ use crate::mmio::MmioRouter;
 use crate::os::{RawObject, open_nofollow};
 use crate::pci::{AhciConfig, AhciPci, NvmePci, NvmePciConfig, PciBdf, PciBus, XhciConfig, XhciPci};
 use crate::pio::{PioDevice, PioRouter};
-use crate::smbios::{self, SmbiosConfig};
+use crate::smbios::{self, PcProcessor, SmbiosConfig, SmbiosPlatform};
 use crate::storage::open_machine_disk;
 use crate::traits::{IrqChip, MmioDevice, MsiMessage, VmClock};
 use crate::virtio::{RamSwapBackend, VirtioBalloonDevice, VirtioBlkDevice, VirtioPciDevice, VirtioRngDevice};

@@ -20,6 +20,7 @@ pub(super) const HYPERV_FEATURES: u64 = 1 // HypervisorPresent
     | 1 << 7 // AccessHypercallRegs
     | 1 << 8 // AccessVpIndex
     | 1 << 9 // AccessPartitionReferenceTsc
+    | 1 << 10 // AccessGuestIdleReg, which Windows names to the guest in any case
     | 1 << 11 // AccessFrequencyRegs
     | 1 << 15 // EnableExtendedGvaRangesForFlushVirtualAddressList
     | 1 << 18 // FastHypercallOutput
