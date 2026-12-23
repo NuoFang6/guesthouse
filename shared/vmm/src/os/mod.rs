@@ -44,9 +44,9 @@ pub(crate) use windows::pipe_tests;
 pub use windows::{
     ClientProcess, PipeEnd, WakePipe, advise_anon_reclaim, advise_anon_reuse, advise_guest_ram,
     configure_disk_nocache, create_secret, discard_guest_ram, end_if_thread_was_left_behind, frame_memory,
-    is_signed_by, keep_for_us, leave_thread_behind, local_time_offset_secs, make_removable, map_guest_ram,
+    is_signed_by, leave_thread_behind, local_time_offset_secs, make_removable, map_guest_ram,
     net_helper_handles, new_notify_event, on_console_end, reflink_file, remove_opened, security, serve_pipe,
-    serve_unbuffered_pipe, set_sparse, signal_event, take_event, unmap_guest_ram,
+    serve_unbuffered_pipe, set_sparse, signal_event, take_event, tpm_handles, unmap_guest_ram,
 };
 
 use std::fs::File;

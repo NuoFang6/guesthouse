@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
 use guesthouse_tpm::log::pass_on;
-use guesthouse_tpm::windows::{Jailed, Started};
+use guesthouse_tpm::windows::{Jailed, Started, TpmHandles, TpmsProcess};
 use guesthouse_tpm::wire::{FAILURE, Reply, Request};
 
 use super::{Answer, TpmBackend, state_file};
@@ -52,6 +52,22 @@ impl Program for Jailed {
     #[cfg(test)]
     fn id(&self) -> u32 {
         Jailed::id(self)
+    }
+}
+
+/// One that somebody else has started.
+impl Program for TpmsProcess {
+    fn kill(&self) {
+        TpmsProcess::kill(self);
+    }
+
+    fn has_ended(&self) -> bool {
+        TpmsProcess::has_ended(self)
+    }
+
+    #[cfg(test)]
+    fn id(&self) -> u32 {
+        unreachable!("the VMM isn't told")
     }
 }
 
@@ -186,6 +202,12 @@ impl TpmProcess {
     pub fn start(program: &Path, state: &Path) -> io::Result<Self> {
         let file = state_file::open_alone(state)?;
         let Started { process, requests, replies, log } = guesthouse_tpm::windows::start(program, file)?;
+        Self::over(Arc::new(process), requests, replies, log, LIMITS)
+    }
+
+    /// Takes over a TPM that whoever started this process has started for it.
+    pub fn adopt(handles: TpmHandles) -> io::Result<Self> {
+        let TpmHandles { requests, replies, log, process } = handles;
         Self::over(Arc::new(process), requests, replies, log, LIMITS)
     }
 

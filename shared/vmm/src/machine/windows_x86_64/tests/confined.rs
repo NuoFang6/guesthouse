@@ -20,6 +20,7 @@ use crate::storage::{BlockFlushMode, open_raw_backend};
 use crate::virtio::HelperNetCard;
 use guesthouse_jail::windows::{Handles, Jail};
 
+mod handed_tpm;
 mod whole;
 
 const CHILD: &str = "machine::windows_x86_64::tests::confined::child";
@@ -163,6 +164,8 @@ fn child() {
             assert_eq!(end, ExitReason::PowerOff, "{log}");
             println!("left and found {:?}.", tpm::left_and_found(&log));
         }
+        "handed tpm" => handed_tpm::child(place, true),
+        "handed tpm, waits" => handed_tpm::child(place, false),
         "firmware" => {
             let (end, wrote) = run_firmware(place);
             assert_eq!(end, ExitReason::PowerOff);

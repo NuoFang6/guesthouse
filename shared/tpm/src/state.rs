@@ -166,7 +166,8 @@ fn head(kind: Kind, id: &Id) -> [u8; HEAD] {
     head
 }
 
-fn check_head(head: &[u8; HEAD], kind: Kind) -> io::Result<()> {
+/// The number of the [`Kind`] that made the state with this head.
+fn made_by(head: &[u8; HEAD]) -> io::Result<u32> {
     let number = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
     if head[..16] != MAGIC[..] {
         return Err(refuse("it isn't the state of a TPM that Guesthouse made, or its beginning is lost"));
@@ -181,8 +182,13 @@ fn check_head(head: &[u8; HEAD], kind: Kind) -> io::Result<()> {
     if head[HEAD_FIELDS..] != Sha256::digest(&head[..HEAD_FIELDS])[..] {
         return Err(refuse("it is damaged at its beginning"));
     }
-    if number(20) != kind as u32 {
-        let made_by = match number(20) {
+    Ok(number(20))
+}
+
+fn check_head(head: &[u8; HEAD], kind: Kind) -> io::Result<()> {
+    let made_by = made_by(head)?;
+    if made_by != kind as u32 {
+        let made_by = match made_by {
             1 => "the small one that is built in",
             2 => "the full one",
             _ => "one that this Guesthouse doesn't know",
@@ -253,6 +259,20 @@ impl Found {
              the TPM after it is lost",
         )
     }
+}
+
+/// Which TPM made the state in `file`, for whoever has to start that one.
+pub fn kind(file: &File) -> io::Result<Kind> {
+    let mut head = [0; HEAD];
+    file.read(&mut head, 0).map_err(|error| match error.kind() {
+        io::ErrorKind::UnexpectedEof => {
+            refuse("it isn't the state of a TPM that Guesthouse made: it is too short")
+        }
+        _ => error,
+    })?;
+    // The number of one that this Guesthouse doesn't know is refused as the full TPM's.
+    let kind = if made_by(&head)? == Kind::Builtin as u32 { Kind::Builtin } else { Kind::Full };
+    id(file, kind).map(|_| kind)
 }
 
 /// What the maker of the state in `file` called it, if `kind` can read it. Whether the state itself is whole shows

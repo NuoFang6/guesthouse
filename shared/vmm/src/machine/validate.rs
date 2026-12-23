@@ -277,6 +277,21 @@ impl MachineConfig {
                 "--net-restrict is only taken on Windows, elsewhere the net helper has it".to_string()
             );
         }
+        if self.tpm_handles.is_some() {
+            if !cfg!(windows) {
+                return Err("--tpm-handles is only taken on Windows".to_string());
+            }
+            let others = [
+                ("--tpm-program", self.tpm_program.is_some()),
+                ("--tpm-builtin 1", self.tpm_builtin),
+                ("--tpm-socket", self.tpm_socket.is_some()),
+                // Its state is nothing the VMM should know of.
+                ("--tpm-state", self.tpm_state.is_some()),
+            ];
+            if let Some((option, _)) = others.iter().find(|(_, there)| *there) {
+                return Err(format!("--tpm-handles conflicts with {option}"));
+            }
+        }
         if self.tpm_program.is_some() {
             if self.tpm_builtin || self.tpm_socket.is_some() {
                 return Err("--tpm-program is a TPM of its own, and goes with neither --tpm-builtin 1 nor \
@@ -290,8 +305,9 @@ impl MachineConfig {
             }
             if self.require_sandbox {
                 return Err(
-                    "--tpm-program doesn't go with --require-sandbox 1 yet: that takes a container, \
-                     and in one the VMM can start no other program"
+                    "--tpm-program doesn't go with --require-sandbox 1: that takes a container, and in one \
+                     the VMM can start no other program. Whoever starts it there starts the TPM too, and hands \
+                     it over with --tpm-handles"
                         .to_string(),
                 );
             }

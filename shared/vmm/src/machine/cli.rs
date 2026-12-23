@@ -228,6 +228,9 @@ impl MachineConfig {
                 "--tpm-program" => {
                     cfg.tpm_program = Some(PathBuf::from(next_val("--tpm-program", &mut iter)?));
                 }
+                "--tpm-handles" => {
+                    cfg.tpm_handles = Some(next_val("--tpm-handles", &mut iter)?);
+                }
                 "--tpm-state" => {
                     cfg.tpm_state = Some(PathBuf::from(next_val("--tpm-state", &mut iter)?));
                 }
@@ -658,7 +661,8 @@ Options:
   --tpm-program <path>            Attach the full TPM 2.0, which Windows guests need: guesthouse-tpm.exe, started
                                   for this machine in a jail of its own (Windows hosts only). It needs
                                   --tpm-state, with a file that --new-full-tpm-state made, and doesn't go with
-                                  --require-sandbox 1 yet
+                                  --require-sandbox 1, which takes --tpm-handles
+  --tpm-handles <list>            Handles of a full TPM that is running already, by number (Windows)
   --tpm-state <path>              Keep the TPM's state in this file from one start to the next
                                   (Windows hosts only; the file has to be there, see --new-tpm-state). It is
                                   refused if other accounts may open it. An old copy put back in its place
