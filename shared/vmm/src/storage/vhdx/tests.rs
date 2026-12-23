@@ -6,7 +6,7 @@ mod crash;
 mod damage;
 pub(super) mod fake;
 mod maker;
-mod windows;
+pub(crate) mod windows;
 
 use std::sync::Arc;
 

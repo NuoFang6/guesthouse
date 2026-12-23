@@ -24,6 +24,8 @@ mod share;
 mod uring;
 #[cfg(windows)]
 mod vhdx;
+#[cfg(all(test, windows))]
+pub(crate) use vhdx::tests::windows as vhdx_by_windows;
 
 use std::fs::File;
 use std::io;

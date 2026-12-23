@@ -13,9 +13,10 @@ use windows_sys::Win32::Storage::Vhd::{
     CREATE_VIRTUAL_DISK_PARAMETERS, CREATE_VIRTUAL_DISK_VERSION_2, CreateVirtualDisk, GET_VIRTUAL_DISK_INFO,
     GET_VIRTUAL_DISK_INFO_SIZE, GetVirtualDiskInformation, MERGE_VIRTUAL_DISK_FLAG_NONE,
     MERGE_VIRTUAL_DISK_PARAMETERS, MERGE_VIRTUAL_DISK_VERSION_2, MergeVirtualDisk,
-    OPEN_VIRTUAL_DISK_FLAG_NONE, OPEN_VIRTUAL_DISK_PARAMETERS, OPEN_VIRTUAL_DISK_VERSION_1,
-    OPEN_VIRTUAL_DISK_VERSION_2, OpenVirtualDisk, RESIZE_VIRTUAL_DISK_FLAG_NONE,
-    RESIZE_VIRTUAL_DISK_PARAMETERS, RESIZE_VIRTUAL_DISK_VERSION_1, ResizeVirtualDisk,
+    OPEN_VIRTUAL_DISK_FLAG_NO_PARENTS, OPEN_VIRTUAL_DISK_FLAG_NONE, OPEN_VIRTUAL_DISK_PARAMETERS,
+    OPEN_VIRTUAL_DISK_VERSION_1, OPEN_VIRTUAL_DISK_VERSION_2, OpenVirtualDisk, RESIZE_VIRTUAL_DISK_FLAG_NONE,
+    RESIZE_VIRTUAL_DISK_PARAMETERS, RESIZE_VIRTUAL_DISK_VERSION_1, ResizeVirtualDisk, SET_VIRTUAL_DISK_INFO,
+    SET_VIRTUAL_DISK_INFO_0_0, SET_VIRTUAL_DISK_INFO_PARENT_PATH_WITH_DEPTH, SetVirtualDiskInformation,
     VIRTUAL_DISK_ACCESS_NONE, VIRTUAL_DISK_ACCESS_READ, VIRTUAL_STORAGE_TYPE,
     VIRTUAL_STORAGE_TYPE_DEVICE_VHD, VIRTUAL_STORAGE_TYPE_DEVICE_VHDX, VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT,
 };
@@ -31,13 +32,13 @@ fn wide(path: &Path) -> Vec<u16> {
 
 /// What Windows is to make. A fixed `.vhd` is the plain contents with 512 bytes behind them.
 #[derive(Default)]
-struct New<'a> {
-    size: usize,
-    block: usize,
-    sector: usize,
-    fixed: bool,
-    parent: Option<&'a Path>,
-    source: Option<&'a Path>,
+pub(crate) struct New<'a> {
+    pub(crate) size: usize,
+    pub(crate) block: usize,
+    pub(crate) sector: usize,
+    pub(crate) fixed: bool,
+    pub(crate) parent: Option<&'a Path>,
+    pub(crate) source: Option<&'a Path>,
 }
 
 fn kind(path: &Path) -> VIRTUAL_STORAGE_TYPE {
@@ -48,7 +49,7 @@ fn kind(path: &Path) -> VIRTUAL_STORAGE_TYPE {
     }
 }
 
-fn make(path: &Path, new: &New<'_>) {
+pub(crate) fn make(path: &Path, new: &New<'_>) {
     let (parent, source) = (new.parent.map(wide), new.source.map(wide));
     let mut parameters =
         CREATE_VIRTUAL_DISK_PARAMETERS { Version: CREATE_VIRTUAL_DISK_VERSION_2, ..Default::default() };
@@ -124,7 +125,7 @@ fn size_by_windows(disk: &Opened) -> u64 {
 }
 
 /// What Windows finds on the disk.
-fn read_by_windows(path: &Path) -> Vec<u8> {
+pub(crate) fn read_by_windows(path: &Path) -> Vec<u8> {
     let plain = path.with_extension("copy.vhd");
     make(&plain, &New { source: Some(path), sector: 512, fixed: true, ..New::default() });
     let mut contents = fs::read(&plain).unwrap();
@@ -134,7 +135,7 @@ fn read_by_windows(path: &Path) -> Vec<u8> {
 }
 
 /// Has Windows write `contents` to a new VHDX.
-fn written_by_windows(path: &Path, contents: &[u8], new: New<'_>) {
+pub(crate) fn written_by_windows(path: &Path, contents: &[u8], new: New<'_>) {
     let plain = path.with_extension("source.vhd");
     make(&plain, &New { size: contents.len(), sector: 512, fixed: true, ..New::default() });
     let file = File::options().write(true).open(&plain).unwrap();
@@ -234,6 +235,50 @@ fn a_chain_of_snapshots_reads_the_same_in_windows() {
     let refused = ours(&second).err().unwrap();
     assert!(refused.contains("1.vhdx was written to since"), "{refused}");
     assert!(open_by_windows(&second, true).is_err());
+}
+
+/// The app moves a machine by copying its folder, telling each disk where its own snapshot is now, and only
+/// then deleting the old copy, which until then is as good a match.
+#[test]
+fn a_machine_that_was_moved_is_read_from_its_new_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let place = |name: &str| dir.path().join(name);
+    let mut model = some_contents(8 * M);
+    for folder in ["old", "old/snapshots", "new", "new/snapshots"] {
+        fs::create_dir(place(folder)).unwrap();
+    }
+    let new = New { block: M, sector: 512, ..New::default() };
+    written_by_windows(&place("old/snapshots/1.vhdx"), &model, new);
+    make(&place("old/disk.vhdx"), &New { parent: Some(&place("old/snapshots/1.vhdx")), ..New::default() });
+    let disk = ours(&place("old/disk.vhdx")).unwrap();
+    play(disk.as_ref(), &mut model, &mut Random(31), 12);
+    drop(disk);
+    // The snapshot has another name than it had.
+    fs::copy(place("old/snapshots/1.vhdx"), place("new/snapshots/2.vhdx")).unwrap();
+    fs::copy(place("old/disk.vhdx"), place("new/disk.vhdx")).unwrap();
+
+    let mut parameters =
+        OPEN_VIRTUAL_DISK_PARAMETERS { Version: OPEN_VIRTUAL_DISK_VERSION_2, ..Default::default() };
+    let mut handle: HANDLE = null_mut();
+    let (path, parent) = (wide(&place("new/disk.vhdx")), wide(&place("new/snapshots/2.vhdx")));
+    let mut info =
+        SET_VIRTUAL_DISK_INFO { Version: SET_VIRTUAL_DISK_INFO_PARENT_PATH_WITH_DEPTH, ..Default::default() };
+    info.Anonymous.ParentPathWithDepthInfo =
+        SET_VIRTUAL_DISK_INFO_0_0 { ChildDepth: 1, ParentFilePath: parent.as_ptr() };
+    parameters.Anonymous.Version2.GetInfoOnly = 0;
+    // SAFETY: every pointer is to a value that outlives the calls, and the paths end in a zero.
+    unsafe {
+        let (kind, flags) = (kind(&place("new/disk.vhdx")), OPEN_VIRTUAL_DISK_FLAG_NO_PARENTS);
+        let none = VIRTUAL_DISK_ACCESS_NONE;
+        assert_eq!(OpenVirtualDisk(&kind, path.as_ptr(), none, flags, &parameters, &mut handle), 0);
+        let opened = Opened(handle);
+        assert_eq!(SetVirtualDiskInformation(opened.0, &info), 0);
+    }
+    let disk = ours(&place("new/disk.vhdx")).unwrap();
+    assert_same(&read(disk.as_ref(), 0, model.len()), &model, "moved");
+    // What it reads from is held against changes, and the old copy isn't.
+    let writable = |name: &str| File::options().write(true).open(place(name)).is_ok();
+    assert!(writable("old/snapshots/1.vhdx") && !writable("new/snapshots/2.vhdx"));
 }
 
 /// A disk that is in part in the one below, sector by sector, as Hyper-V makes them and we don't.

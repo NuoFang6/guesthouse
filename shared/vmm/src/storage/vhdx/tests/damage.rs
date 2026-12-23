@@ -346,6 +346,20 @@ fn a_chain_that_ends_nowhere_or_in_itself_is_refused_at_once() {
     maker.parent = Some((guid(0), vec![("relative_path", name(0))]));
     std::fs::write(dir.path().join(&last), maker.build()).unwrap();
     assert!(open().contains(&format!("{} is made on itself", name(0))));
+    // A path that has come to lead there is passed over for one that is still right.
+    let one = dir.path().join("one.vhdx");
+    let right = dir.path().join("two.vhdx").display().to_string();
+    maker.data_guid = guid(50);
+    maker.parent =
+        Some((guid(50), vec![("relative_path", "one.vhdx".into()), ("absolute_win32_path", right)]));
+    std::fs::write(&one, maker.build()).unwrap();
+    let mut two = Maker::fixed(&[7; M], M, 512);
+    two.data_guid = guid(50);
+    std::fs::write(dir.path().join("two.vhdx"), two.build()).unwrap();
+    let disk = VhdxBackend::open(&one, options(BlockFlushMode::Full, false)).unwrap();
+    assert_same(&read(&disk, 0, M), &[7; M], "from the right one");
+    drop(disk);
+    maker.data_guid = guid(COUNT - 1);
     maker.parent = None;
     std::fs::write(dir.path().join(&last), maker.build()).unwrap();
     let whole = VhdxBackend::open(&dir.path().join(name(0)), options(BlockFlushMode::Full, true));

@@ -574,7 +574,7 @@ Options:
   --ipa-bits <36|40>              Guest IPA width override, macOS only (default: host max up to 40)
   --code <path>                   Read-only UEFI code flash image (edk2-aarch64-code.fd)
   --vars <path>                   Persistent UEFI NVRAM flash image (vars.fd)
-  --disk <path>                   Raw disk image (repeatable; first is primary boot disk)
+  --disk <path>                   Raw disk image, or on Windows a .vhdx (repeatable; first is primary boot disk)
   --disk-spec <json>              Structured disk JSON: {\"path\",\"read_only\",\"controller\",\"serial\",\"cow\",\"flush\"} (repeatable);
                                   \"cow\" and \"flush\" are not there on macOS, and {\"fd\",\"kind\":\"block\"|\"nbd\"} for \"path\",
                                   for a host drive left open, is Linux only

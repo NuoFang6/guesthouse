@@ -22,7 +22,7 @@ mod medium;
 mod parent;
 mod table;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use std::fs::File;
 use std::io;

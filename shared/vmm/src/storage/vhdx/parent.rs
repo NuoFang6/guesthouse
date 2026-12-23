@@ -31,8 +31,10 @@ pub(super) fn open(child: &Path, locator: &Locator, above: Vec<PathBuf>) -> io::
         // The first that is the right one is the only one opened with all that it is made on. Otherwise each
         // disk of a chain would have the rest of it opened once for each of its paths.
         match is_it(&path, locator.linkage) {
+            // Disks get renamed, so the path from one to the other can lead back to where it started. One that
+            // was never written to has the same data as the one it is made on.
             Ok(true) if above.contains(&real(&path)) => {
-                return Err(refused(format!("{} is made on itself", path.display())));
+                why.push(format!("{} is made on itself", path.display()));
             }
             Ok(true) => {
                 let options = Options {
