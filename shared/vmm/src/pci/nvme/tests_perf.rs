@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::io::coalesce_lba_ranges;
+use super::queues::{SqWake, parse_poll_us};
 use super::regs::*;
 use super::tests::*;
 use crate::gic::IrqEvent;
@@ -42,6 +43,97 @@ pub(super) fn create_io_q1(h: &mut NvmeTestHarness, entries: u16) {
         0,
     );
     assert_eq!(st, NVME_SUCCESS);
+}
+
+#[test]
+fn poll_us_is_off_by_default_and_capped() {
+    for (value, ns) in [
+        (None, 0),
+        (Some("0"), 0),
+        (Some("50"), 50_000),
+        (Some("200"), 200_000),
+        (Some("999"), 200_000),
+        (Some("abc"), 0),
+    ] {
+        assert_eq!(parse_poll_us(value), ns, "{value:?}");
+    }
+}
+
+#[test]
+fn sq_wake_polls_tail_without_a_condvar_notification() {
+    // Allow scheduler slack beyond the production cap. A missed poll would
+    // block until request_stop because the tail store deliberately skips kick.
+    let wake = SqWake::with_poll_ns(1_000_000_000);
+    let ready = Barrier::new(2);
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            ready.wait();
+            tx.send(wake.wait_for_work(0)).unwrap();
+        });
+        ready.wait();
+        thread::sleep(Duration::from_millis(1));
+        wake.tail.store(3, Ordering::Release);
+        let result = rx.recv_timeout(Duration::from_millis(500));
+        wake.request_stop();
+        assert_eq!(result.unwrap(), Some(3));
+        assert_eq!(wake.poll_skip.load(Ordering::Relaxed), 0);
+    });
+}
+
+#[test]
+fn sq_wake_poll_miss_skips_sixteen_waits_then_retries() {
+    let off = SqWake::with_poll_ns(0);
+    off.kick(1);
+    assert_eq!(off.poll_tail(0), None);
+    assert_eq!(off.poll_skip.load(Ordering::Relaxed), 0);
+
+    let wake = SqWake::with_poll_ns(1);
+    assert_eq!(wake.poll_tail(0), None);
+    assert_eq!(wake.poll_skip.load(Ordering::Relaxed), 16);
+    wake.kick(1);
+    for remaining in (0..16).rev() {
+        assert_eq!(wake.poll_tail(0), None);
+        assert_eq!(wake.poll_skip.load(Ordering::Relaxed), remaining);
+    }
+    assert_eq!(wake.poll_tail(0), Some(1));
+    assert_eq!(wake.poll_skip.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn sq_wake_stop_interrupts_poll_without_backoff() {
+    let wake = SqWake::with_poll_ns(1_000_000_000);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            thread::sleep(Duration::from_millis(1));
+            wake.request_stop();
+        });
+        assert_eq!(wake.poll_tail(0), None);
+        assert!(wake.is_stopped());
+        assert_eq!(wake.poll_skip.load(Ordering::Relaxed), 0);
+    });
+}
+
+#[test]
+fn nvme_depth_buckets_are_opt_in_and_include_both_endpoints() {
+    for (stats, enabled) in [(NvmeStats::disabled(), false), (NvmeStats::new(), true)] {
+        for depth in 1..=10 {
+            stats.record_unreaped(depth);
+        }
+        for depth in [1, 1, 2, 3, 4, 7, 8, u16::MAX] {
+            stats.record_sq_avail(depth);
+        }
+        let unreaped = stats.unreaped_cq.each_ref().map(|n| n.load(Ordering::Relaxed));
+        let avail = stats.sq_avail.each_ref().map(|n| n.load(Ordering::Relaxed));
+        assert_eq!(unreaped, if enabled { [1, 2, 4, 3] } else { [0; 4] });
+        assert_eq!(avail, if enabled { [2, 2, 2, 2] } else { [0; 4] });
+        let expected = if enabled {
+            "inline_unreaped[1/2-3/4-7/8+]=1/2/4/3 sq_avail[1/2-3/4-7/8+]=2/2/2/2"
+        } else {
+            "inline_unreaped[1/2-3/4-7/8+]=0/0/0/0 sq_avail[1/2-3/4-7/8+]=0/0/0/0"
+        };
+        assert!(stats.summary("test").contains(expected));
+    }
 }
 
 #[test]
@@ -100,6 +192,15 @@ fn disabling_nvme_stats_preserves_io_and_leaves_counters_zero() {
         assert_eq!(s.is_enabled(), enabled);
         assert_eq!(s.has_activity(), enabled);
         assert_eq!(s.inflight_ops.load(Ordering::Relaxed), 0);
+        // Each command was submitted alone and reaped before the next doorbell.
+        let inline = s.inline_dispatches.load(Ordering::Relaxed);
+        assert_eq!(s.unreaped_cq.each_ref().map(|n| n.load(Ordering::Relaxed)), [inline, 0, 0, 0]);
+        // Never more than one command waits, but a stalled worker's pool batch can take the next
+        // one too, so there may be fewer dispatch rounds than the seven commands.
+        let samples: u64 = s.sq_avail.iter().map(|n| n.load(Ordering::Relaxed)).sum();
+        let rounds = if enabled { 1..=7 } else { 0..=0 };
+        assert!(rounds.contains(&samples), "sq_avail samples: {samples}");
+        assert_eq!(s.sq_avail[0].load(Ordering::Relaxed), samples);
         for counter in [
             &s.created_sq,
             &s.created_cq,

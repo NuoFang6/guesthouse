@@ -502,6 +502,7 @@ pub(super) fn io_sq_worker(
         let mut force_pool_next_read = false;
         while head != tail && !wake.is_stopped() {
             let avail = if tail >= head { tail - head } else { size - head + tail };
+            stats.record_sq_avail(avail);
             let Some(first_cmd) = read_nvme_cmd_no_fence(&mem, base_gpa, head) else {
                 // It stays the next one, and this would look at it again and again. So the queue rests until
                 // the driver deletes it or resets the controller.
