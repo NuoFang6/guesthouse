@@ -11,7 +11,7 @@ pub(crate) mod regs;
 mod worker;
 
 use std::io;
-use std::os::fd::OwnedFd;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -29,6 +29,7 @@ use worker::{AhciShared, AhciWorker, AsyncJob, HbaState, execute_async_job};
 
 use crate::layout::INTID_PCIE_INTA;
 use crate::mem::GuestMemory;
+use crate::os::OwnedObject;
 use crate::pci::bus::{BarDef, BarKind, PCI_COMMAND_INTX_DISABLE, PciBdf, PciDevice};
 use crate::pci::msi::{MSI_CAP_SIZE, MsiState};
 use crate::storage::BlockBackend;
@@ -303,19 +304,19 @@ impl AhciPci {
 
     /// Live-swap the disc mounted on Port 0 using a pre-opened regular-file descriptor (e.g.
     /// passed over `SCM_RIGHTS` while `guesthouse-vmm` runs under strict Seatbelt confinement).
-    pub fn change_disc_fd(&self, fd: OwnedFd, force: bool) -> Result<(), DiscError> {
+    pub fn change_disc_fd(&self, fd: OwnedObject, force: bool) -> Result<(), DiscError> {
         self.change_disc_fd_on_port(0, fd, force)
     }
 
     /// Live-swap the disc mounted on `port` using a pre-opened regular-file descriptor.
-    pub fn change_disc_fd_on_port(&self, port: usize, fd: OwnedFd, force: bool) -> Result<(), DiscError> {
+    pub fn change_disc_fd_on_port(&self, port: usize, fd: OwnedObject, force: bool) -> Result<(), DiscError> {
         self.change_disc_fd_with_timeout(port, fd, force, SWAP_MEDIA_TIMEOUT)
     }
 
     pub(super) fn change_disc_fd_with_timeout(
         &self,
         port: usize,
-        fd: OwnedFd,
+        fd: OwnedObject,
         force: bool,
         timeout: Duration,
     ) -> Result<(), DiscError> {

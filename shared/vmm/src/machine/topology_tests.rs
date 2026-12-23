@@ -8,6 +8,7 @@ mod hyperv;
 mod q35;
 
 use super::*;
+use std::path::Path;
 
 #[cfg(target_os = "macos")]
 #[test]
@@ -26,7 +27,8 @@ fn profil_b_multifunc_topology_and_pause_resume_clock_resync() {
     use crate::mem::{FakeStage2Mapper, GuestMemory};
     use crate::pci::bus::{PCI_COMMAND_MEMORY, PciBus, PciHostBridge};
     use crate::pci::ecam::PciEcamDevice;
-    use crate::pci::kosm_bus::{KosmBusPci, KosmBusPciConfig, parse_service_mask};
+    use crate::pci::kosm_bus::{KosmBusPci, KosmBusPciConfig};
+    use crate::pci::parse_service_mask;
     use crate::pci::pvg_fwd::{
         PVG_FWD_CLOCK, PVG_FWD_DOORBELL, PVG_FWD_HELLO, PVG_FWD_KOSM_ONLY_BIT, PVG_FWD_KOSM_PAGE,
         PVG_FWD_KOSM_READY_BIT, PVG_FWD_KOSM_SETUP, PVG_FWD_MESSAGE_BYTES, PVG_FWD_RANGE, PVG_FWD_READY,
@@ -297,7 +299,7 @@ fn disk_spec_cli_parsing_and_mixed_ro_nvme_virtio_pci_topology() {
         BlockBackend, BlockFlushMode, FileBlockBackend, VirtioBlkDevice, VirtioDevice, VirtioPciDevice,
     };
 
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let root_img = dir.path().join("root.img");
     let ro_virtio_img = dir.path().join("ro-virtio.img");
     let ro_nvme_img = dir.path().join("ro-nvme.img");

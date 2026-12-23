@@ -4,7 +4,7 @@
 //! `ArmVirtQemu`, Linux `usb-storage`, and Windows 11 ARM64 WinPE boot ISOs natively.
 
 use std::io;
-use std::os::fd::OwnedFd;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,6 +15,7 @@ use super::device::{
     handle_common_standard_control, string_descriptor,
 };
 use super::regs::SPEED_SUPER;
+use crate::os::OwnedObject;
 use crate::pci::ahci::atapi::{AsyncReadOutcome, AtapiExec, AtapiOutcome, AtapiState};
 use crate::pci::ahci::media::{CdromMedia, PrdtWriter};
 use crate::pci::ahci::regs::MAX_ATAPI_TRANSFER_BYTES;
@@ -151,7 +152,7 @@ impl UsbMassStorageCdrom {
         self.swap_media(new_media, force)
     }
 
-    pub(super) fn change_disc_fd(&mut self, fd: OwnedFd, force: bool) -> Result<(), DiscError> {
+    pub(super) fn change_disc_fd(&mut self, fd: OwnedObject, force: bool) -> Result<(), DiscError> {
         let media = CdromMedia::from_fd(fd).map_err(|e| DiscError::InvalidMedia(e.to_string()))?;
         self.swap_media(Some(media), force)
     }

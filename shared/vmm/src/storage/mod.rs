@@ -18,14 +18,19 @@ pub(crate) mod patience;
 mod reflink;
 #[cfg(target_os = "linux")]
 mod sectors;
+#[cfg(windows)]
+mod share;
 #[cfg(target_os = "linux")]
 mod uring;
 
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::Arc;
+
+#[cfg(unix)]
+use crate::os::open_nofollow;
+use crate::os::{FileExt, IoVec};
 
 pub use crate::virtio::{BlockBackend, BlockFlushMode, FileBlockBackend};
 pub use cow::{COW_CLUSTER_SIZE, CowOverlayBackend};
@@ -68,16 +73,18 @@ pub(super) fn check_raw_file(file: &File, size: u64) -> io::Result<()> {
 }
 
 /// The raw image at `path`, checked on the descriptor that then serves the guest, so the file can't be
-/// another one by then. On Linux it is claimed for as long as it is open, so nobody else writes to it.
+/// another one by then. On Linux and Windows it is claimed for as long as it is open, so nobody else writes
+/// to it.
 fn open_image(path: &Path, read_only: bool) -> io::Result<File> {
     if has_qcow2_extension(path) {
         return Err(unsupported_qcow2());
     }
-    let file = File::options()
-        .read(true)
-        .write(!read_only)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(path)?;
+    let mut options = File::options();
+    options.read(true).write(!read_only);
+    #[cfg(unix)]
+    let file = open_nofollow(&mut options, path)?;
+    #[cfg(windows)]
+    let file = share::open_claimed(&mut options, path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "disk image must be a regular file"));
@@ -174,9 +181,9 @@ fn transfer<P: Copy>(
     mut slices: &[(P, usize)],
     to_ptr: impl Fn(P) -> *mut u8,
     write: bool,
-    mut issue: impl FnMut(u64, &[libc::iovec]) -> io::Result<usize>,
+    mut issue: impl FnMut(u64, &[IoVec]) -> io::Result<usize>,
 ) -> io::Result<()> {
-    let mut batch = [libc::iovec { iov_base: std::ptr::null_mut(), iov_len: 0 }; IOV_CAP];
+    let mut batch = [IoVec { iov_base: std::ptr::null_mut(), iov_len: 0 }; IOV_CAP];
     while !slices.is_empty() {
         let mut count = 0;
         while count < batch.len() && !slices.is_empty() {
@@ -194,7 +201,7 @@ fn transfer<P: Copy>(
                 prev.iov_len = merged;
                 continue;
             }
-            batch[count] = libc::iovec { iov_base: ptr.cast(), iov_len: len };
+            batch[count] = IoVec { iov_base: ptr.cast(), iov_len: len };
             count += 1;
         }
 

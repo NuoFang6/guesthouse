@@ -173,12 +173,14 @@ fn pflash_rejects_symlinks_nonregular_and_invalid_image_sizes() {
     let link = dir.path().join("symlink");
     let file = fs::File::create(&path).unwrap();
     file.set_len(4096).unwrap();
-    symlink(&path, &link).unwrap();
+    let linked = test_link(&path, &link);
     let invalid = |path: &std::path::Path| {
         assert!(X86PFlash::open_rom(path).is_err());
         assert!(X86PFlash::open_nvram(path, true).is_err());
     };
-    invalid(&link);
+    if linked {
+        invalid(&link);
+    }
     invalid(dir.path());
     for len in [0, 4095, 4097, (16 << 20) + 4096] {
         file.set_len(len).unwrap();

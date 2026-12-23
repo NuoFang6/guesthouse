@@ -332,10 +332,12 @@ fn translate_to_kosm_events(events: &[VmmInputEvent], active_pointer: u32) -> Ve
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::fs::OpenOptions;
     #[cfg(target_os = "macos")]
     use std::io::{Read, Seek, SeekFrom};
 
+    #[cfg(unix)]
     use guesthouse_kosm_bus_proto::{
         KOSM_BUS_BAR4_INPUT_SIZE, KOSM_INPUT_SHM_FILE, KOSM_INPUT_SLICE_CAPACITY, KOSM_IRQ_ARMED, KosmRingHdr,
     };
@@ -351,12 +353,15 @@ mod tests {
     use crate::gic::IrqEvent;
     #[cfg(target_os = "macos")]
     use crate::layout::{GICM_DOORBELL_IPA, MSI_INTID_BASE, PCIE_MMIO32_BASE};
+    #[cfg(unix)]
     use crate::mem::FakeStage2Mapper;
+    #[cfg(unix)]
     use crate::pci::bus::PciBdf;
     #[cfg(target_os = "macos")]
     use crate::pci::bus::{PCI_COMMAND_MEMORY, PciBus};
     #[cfg(target_os = "macos")]
     use crate::pci::ecam::PciEcamDevice;
+    #[cfg(unix)]
     use crate::pci::parse_kosm_bus_services;
     use crate::traits::MmioDevice;
 
@@ -569,6 +574,7 @@ mod tests {
         assert!(router.send_input(&[VmmInputEvent::Abs { axis: 0, value: 100 }]).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn handoff_to_kosm_input_releases_held_xhci_keys_and_buttons() {
         use crate::mem::GuestMemory;

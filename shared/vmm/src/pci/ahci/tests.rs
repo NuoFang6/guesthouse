@@ -3,11 +3,7 @@
 //! PCI config/BAR 5, MSI/INTx delivery, COMRESET/SRST, ATA commands, dual-port hot-swap,
 //! and untrusted guest DMA validation.
 
-use std::ffi::CString;
-use std::fs::{self, File, OpenOptions};
-use std::os::fd::OwnedFd;
-use std::os::unix::fs::symlink;
-use std::os::unix::net::UnixStream;
+use std::fs::{File, OpenOptions};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
@@ -20,6 +16,7 @@ pub(super) use super::tests_harness::*;
 use super::{AhciConfig, AhciPci, CdromMedia, DiscError, SWAP_MEDIA_TIMEOUT};
 use crate::gic::IrqEvent;
 use crate::layout::{GICM_DOORBELL_IPA, INTID_PCIE_INTA, MSI_INTID_BASE, RAM_BASE};
+use crate::os::{OwnedObject, test_link};
 use crate::pci::bus::{
     BarKind, PCI_COMMAND_INTX_DISABLE, PCI_COMMAND_MASTER, PCI_COMMAND_MEMORY, PciBdf, PciBus, PciDevice,
 };
@@ -393,24 +390,24 @@ fn cdrom_media_rejects_symlinks_and_directories() {
     let dir = TempDir::new().expect("tempdir");
     let target = write_pattern_iso(&dir, "real.iso", 2048, 0x42);
     let link = dir.path().join("link.iso");
-    symlink(&target, &link).expect("create symlink");
 
     // Symlink rejected by O_NOFOLLOW.
-    assert!(CdromMedia::open(&link).is_err());
+    assert!(!test_link(&target, &link) || CdromMedia::open(&link).is_err());
     // Directory rejected by regular-file fstat check.
     assert!(CdromMedia::open(dir.path()).is_err());
     // Named pipe (FIFO) rejected without blocking (O_NONBLOCK + regular-file check).
-    let fifo = dir.path().join("pipe.iso");
-    let cfifo = CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
-    // SAFETY: valid NUL-terminated path passed to mkfifo(2) inside test tempdir.
-    assert_eq!(unsafe { libc::mkfifo(cfifo.as_ptr(), 0o600) }, 0);
-    assert!(CdromMedia::open(&fifo).is_err());
+    #[cfg(unix)]
+    {
+        let fifo = dir.path().join("pipe.iso");
+        let cfifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: valid NUL-terminated path passed to mkfifo(2) inside test tempdir.
+        assert_eq!(unsafe { libc::mkfifo(cfifo.as_ptr(), 0o600) }, 0);
+        assert!(CdromMedia::open(&fifo).is_err());
+    }
     // Regular file succeeds.
     let media = CdromMedia::open(&target).expect("open regular file");
     assert_eq!(media.byte_len(), 2048);
     assert_eq!(media.sector_count(), 1);
-    let _ = fs::remove_file(&link);
-    let _ = fs::remove_file(&fifo);
 }
 
 #[test]
@@ -551,11 +548,14 @@ fn async_atapi_read_offloads_mmio_synchronizes_change_disc_fd_and_joins_on_reset
     let _ = h.irq.take_events();
 
     // 1. CdromMedia::from_fd validates regular readable files and rejects sockets / write-only FDs.
-    let (sock_a, _sock_b) = UnixStream::pair().unwrap();
-    assert!(CdromMedia::from_fd(OwnedFd::from(sock_a)).is_err());
+    #[cfg(unix)]
+    {
+        let (sock_a, _sock_b) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(CdromMedia::from_fd(OwnedObject::from(sock_a)).is_err());
+    }
     let wo_path = h._dir.path().join("writeonly.iso");
     let wo_file = OpenOptions::new().write(true).create(true).truncate(true).open(&wo_path).unwrap();
-    assert!(CdromMedia::from_fd(OwnedFd::from(wo_file)).is_err());
+    assert!(CdromMedia::from_fd(OwnedObject::from(wo_file)).is_err());
 
     // 2. Install a barrier hook in the worker so the READ(10) stays paused in flight.
     let entered = Arc::new(Barrier::new(2));
@@ -595,7 +595,7 @@ fn async_atapi_read_offloads_mmio_synchronizes_change_disc_fd_and_joins_on_reset
 
     // Spawn concurrent `change_disc_fd` on Port 0 while the read is in flight; it must wait cleanly.
     let new_iso = write_pattern_iso(&h._dir, "disc-c.iso", 4 * 2048, 0x99);
-    let new_fd = OwnedFd::from(File::open(&new_iso).unwrap());
+    let new_fd = OwnedObject::from(File::open(&new_iso).unwrap());
     let ahci_swap = Arc::clone(&h.ahci);
     let swap_handle = thread::spawn(move || ahci_swap.change_disc_fd(new_fd, true));
     thread::sleep(Duration::from_millis(15));
@@ -630,7 +630,7 @@ fn async_atapi_read_offloads_mmio_synchronizes_change_disc_fd_and_joins_on_reset
     lock_cdb[0] = 0x1e;
     lock_cdb[4] = 0x01;
     let _ = h.issue_atapi(0, lock_cdb, 0, false);
-    let fd_locked = OwnedFd::from(File::open(&new_iso).unwrap());
+    let fd_locked = OwnedObject::from(File::open(&new_iso).unwrap());
     assert_eq!(h.ahci.change_disc_fd(fd_locked, false), Err(DiscError::TrayLocked));
 
     // Reset returns immediately without blocking on a parked read, discards stale completions,
@@ -749,7 +749,7 @@ fn concurrent_controller_resets_and_atapi_reads_never_leak_in_flight_or_wedge_di
         if swap_i % 2 == 0 {
             h.ahci.change_disc(0, Some(&iso_b), true).expect("concurrent change_disc must succeed");
         } else {
-            let fd = OwnedFd::from(File::open(&iso_c).unwrap());
+            let fd = OwnedObject::from(File::open(&iso_c).unwrap());
             h.ahci.change_disc_fd(fd, true).expect("concurrent change_disc_fd must succeed");
         }
         assert!(t0.elapsed() < Duration::from_millis(500), "disc swap stalled during reset storm");
@@ -763,7 +763,7 @@ fn concurrent_controller_resets_and_atapi_reads_never_leak_in_flight_or_wedge_di
     // After the storm, final swaps (path and FD) complete promptly and `in_flight_mask` drains to 0.
     let t_final = Instant::now();
     h.ahci.change_disc(0, Some(&iso_b), true).expect("post-race change_disc must succeed");
-    let fd_c = OwnedFd::from(File::open(&iso_c).unwrap());
+    let fd_c = OwnedObject::from(File::open(&iso_c).unwrap());
     h.ahci.change_disc_fd(fd_c, true).expect("post-race change_disc_fd must succeed");
     assert!(t_final.elapsed() < Duration::from_millis(500), "post-race disc swap hung or leaked in_flight");
     assert_eq!(h.ahci.port_in_flight_mask(0), 0, "in_flight_mask leaked after reset/read race");
@@ -809,7 +809,7 @@ fn swap_port_media_respects_bounded_timeout_when_read_stalls() {
     entered.wait();
 
     // Bounded `change_disc_fd_with_timeout` returns a busy error promptly instead of hanging.
-    let fd_b = OwnedFd::from(File::open(&iso_b).unwrap());
+    let fd_b = OwnedObject::from(File::open(&iso_b).unwrap());
     let t0 = Instant::now();
     let err_fd = h
         .ahci
@@ -839,7 +839,7 @@ fn swap_port_media_respects_bounded_timeout_when_read_stalls() {
     h.mem.read_bytes(DATA_BASE_P0, &mut orig_buf).unwrap();
     assert_eq!(orig_buf[0], 0x2a, "timed-out swap must leave original disc intact");
 
-    let fd_b2 = OwnedFd::from(File::open(&iso_b).unwrap());
+    let fd_b2 = OwnedObject::from(File::open(&iso_b).unwrap());
     h.ahci.change_disc_fd(fd_b2, true).expect("swap succeeds once stalled read clears");
     let _ = h.issue_atapi(0, [0u8; 12], 0, false); // consume Unit Attention
     let _ = h.request_sense(0);

@@ -3,8 +3,6 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 
 use super::regs::{
@@ -12,6 +10,7 @@ use super::regs::{
     PRDT_ENTRY_BYTES,
 };
 use crate::mem::GuestMemory;
+use crate::os::{FileExt, OwnedObject, file_access, open_nofollow};
 
 /// Read-only ISO disc image attached to an AHCI ATAPI CD-ROM port.
 #[derive(Debug)]
@@ -25,11 +24,7 @@ impl CdromMedia {
     /// Open `path` read-only with `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK` and verify via `fstat`
     /// that it refers to a regular file (rejecting symlinks, directories, FIFOs, and device nodes).
     pub fn open(path: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(path)?;
-        Self::from_fd(OwnedFd::from(file))
+        Self::from_fd(open_nofollow(OpenOptions::new().read(true), path)?.into())
     }
 
     /// Construct [`CdromMedia`] from an already-opened file descriptor (such as one received via
@@ -37,40 +32,29 @@ impl CdromMedia {
     ///
     /// Sets `FD_CLOEXEC`, verifies the descriptor is readable and refers to a regular file
     /// (`S_ISREG`) via `fstat`, and derives the byte length and 2048-byte sector count.
-    pub fn from_fd(fd: OwnedFd) -> io::Result<Self> {
-        let raw = fd.as_raw_fd();
+    pub fn from_fd(fd: OwnedObject) -> io::Result<Self> {
         // SAFETY: `fd` is a valid owned file descriptor.
+        #[cfg(unix)]
         unsafe {
-            let _ = libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC);
+            let _ = libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&fd), libc::F_SETFD, libc::FD_CLOEXEC);
         }
-        // SAFETY: `raw` is a valid open file descriptor.
-        let fl = unsafe { libc::fcntl(raw, libc::F_GETFL) };
-        if fl < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if (fl & libc::O_ACCMODE) == libc::O_WRONLY {
+        let file = File::from(fd);
+        if !file_access(&file)?.read {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "CD-ROM media fd must be opened for reading",
             ));
         }
 
-        // SAFETY: `libc::stat` is a plain C struct; zero-initializing before `fstat` is valid.
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: `raw` is a valid open descriptor and `st` is a valid writable `stat` buffer.
-        if unsafe { libc::fstat(raw, &raw mut st) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        let meta = file.metadata()?;
+        if !meta.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "CD-ROM media fd must refer to a regular file",
             ));
         }
-        let byte_len = u64::try_from(st.st_size)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "CD-ROM media fd has negative size"))?;
+        let byte_len = meta.len();
         let sector_count = byte_len.div_ceil(CDROM_SECTOR_SIZE as u64);
-        let file = File::from(fd);
         Ok(Self { file, byte_len, sector_count })
     }
 

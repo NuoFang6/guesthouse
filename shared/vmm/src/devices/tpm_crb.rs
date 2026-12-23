@@ -9,11 +9,13 @@ mod p256;
 mod proto;
 mod sessions;
 mod storage;
+#[cfg(unix)]
 mod swtpm;
 
 use std::sync::{Arc, Mutex};
 
 pub use builtin::BuiltinTpm2Backend;
+#[cfg(unix)]
 pub use swtpm::SwtpmBackend;
 
 use crate::layout::TPM_CRB_BASE;

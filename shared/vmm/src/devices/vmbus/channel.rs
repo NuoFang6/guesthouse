@@ -2,14 +2,12 @@
 //! Channel lifetime and notification dispatch. A device can keep its handle
 //! after close, but that handle must never access the released guest pages.
 
-use std::fs::File;
-use std::io::{self, Read};
-use std::os::fd::{AsRawFd, RawFd};
+use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 
-use crate::os::{EventPoller, PollEvent, WakePipe};
+use crate::os::{AsRawObject, EventPoller, OwnedObject, PollEvent, RawObject, WakePipe, take_event};
 
 use super::ring::Rings;
 use super::{
@@ -109,7 +107,7 @@ pub(super) struct Binding {
     pub gpadl: u32,
     channel: Arc<Channel>,
     device: Arc<dyn VmbusDevice>,
-    event: Option<File>,
+    event: Option<OwnedObject>,
     // Serialize synchronous hypercalls and eventfd callbacks with on_close.
     callback: Mutex<()>,
 }
@@ -122,18 +120,21 @@ pub(super) struct OpenRequest<'a> {
     pub user_data: &'a [u8; 120],
 }
 
-#[cfg(target_os = "linux")]
-fn bind_event(synic: &dyn SynicBackend, relid: u32) -> Result<Option<File>, VmmError> {
-    let event = super::synic::new_eventfd()?;
-    match synic.register_eventfd(relid, event.as_raw_fd()) {
+#[cfg(not(target_os = "macos"))]
+fn bind_event(synic: &dyn SynicBackend, relid: u32) -> Result<Option<OwnedObject>, VmmError> {
+    #[cfg(target_os = "linux")]
+    let event = OwnedObject::from(super::synic::new_eventfd()?);
+    #[cfg(windows)]
+    let event = crate::os::new_notify_event()?;
+    match synic.register_eventfd(relid, event.as_raw_object()) {
         Ok(()) => Ok(Some(event)),
         Err(VmmError::Unsupported(_) | VmmError::NoDevice | VmmError::Os(libc::ENOTTY)) => Ok(None),
         Err(e) => Err(e),
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn bind_event(_: &dyn SynicBackend, _: u32) -> Result<Option<File>, VmmError> {
+#[cfg(target_os = "macos")]
+fn bind_event(_: &dyn SynicBackend, _: u32) -> Result<Option<OwnedObject>, VmmError> {
     Ok(None)
 }
 
@@ -182,7 +183,7 @@ impl Binding {
 
     fn unbind(&self, worker: Option<&Worker>) {
         if let Some(event) = &self.event {
-            let fd = event.as_raw_fd();
+            let fd = event.as_raw_object();
             if let Some(worker) = worker {
                 let _ = worker.dispatch.poller.deregister(fd);
                 worker.dispatch.wake.wake();
@@ -257,7 +258,7 @@ impl Worker {
 impl Dispatch {
     fn register(&self, binding: &Binding) -> io::Result<()> {
         if let Some(event) = &binding.event {
-            self.poller.register(event.as_raw_fd(), u64::from(binding.channel.relid), true, false)?;
+            self.poller.register(event.as_raw_object(), u64::from(binding.channel.relid), true, false)?;
         }
         Ok(())
     }
@@ -277,21 +278,19 @@ impl Dispatch {
                 }
                 let Some(bus) = bus.upgrade() else { return };
                 if event.token & EOM_TAG != 0 {
-                    let fd = event.token as RawFd;
-                    let mut counter = [0u8; 8];
-                    // SAFETY: the worker holds the backend owning this nonblocking
-                    // eventfd. One eight-byte read consumes all coalesced EOMs.
-                    if unsafe { libc::read(fd, counter.as_mut_ptr().cast(), 8) } == 8 {
+                    // The worker holds the backend owning this event. Taking it once
+                    // consumes all coalesced EOMs.
+                    if take_event((event.token & !EOM_TAG) as RawObject) {
                         VmbusBridge::retry_pending(&bus, synic);
                     }
                     continue;
                 }
                 let binding = bus.lock().unwrap().binding(event.token as u32);
                 // A stale event from an earlier open can't notify a new channel:
-                // the new eventfd must itself contain a counter.
+                // the new event must itself be signaled.
                 if let Some(binding) = binding
-                    && let Some(mut fd) = binding.event.as_ref()
-                    && fd.read_exact(&mut [0; 8]).is_ok()
+                    && let Some(event) = binding.event.as_ref()
+                    && take_event(event.as_raw_object())
                 {
                     binding.notify();
                 }

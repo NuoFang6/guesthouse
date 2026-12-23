@@ -3,7 +3,6 @@
 
 use std::process::ExitCode;
 
-#[cfg(unix)]
 fn install_abort_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let thread = std::thread::current();
@@ -16,10 +15,8 @@ fn install_abort_panic_hook() {
 /// The exit status for a guest that restarts. Whoever started this process starts it again; the
 /// agent knows the status and the line said with it (`NATIVE_RESTART_*` in `mac/host/src/vmm`).
 /// On x86_64 KVM the guest restarts inside the process, and only a failure to do so ends here.
-#[cfg(unix)]
 const EXIT_RESTART: u8 = 75;
 
-#[cfg(unix)]
 fn exit_code_for_outcome(res: Result<guesthouse_vmm::ExitReason, String>) -> ExitCode {
     use guesthouse_vmm::ExitReason;
     match res {
@@ -39,14 +36,15 @@ fn exit_code_for_outcome(res: Result<guesthouse_vmm::ExitReason, String>) -> Exi
     }
 }
 
-#[cfg(unix)]
 fn main() -> ExitCode {
     use guesthouse_vmm::{CLI_USAGE, CliParseOutcome, MachineConfig};
 
     install_abort_panic_hook();
+    #[cfg(unix)]
     guesthouse_vmm::os::ignore_sigpipe();
     // SAFETY: `umask` is safe at single-threaded startup and restricts newly created
     // sockets, PID files, and logs to owner-only permissions (`0600`/`0700`).
+    #[cfg(unix)]
     unsafe {
         libc::umask(0o077);
     }
@@ -103,15 +101,8 @@ fn main() -> ExitCode {
     }
 }
 
-#[cfg(not(unix))]
-fn main() -> ExitCode {
-    eprintln!("guesthouse-vmm: unsupported host operating system");
-    ExitCode::FAILURE
-}
-
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use std::os::unix::process::ExitStatusExt;
     use std::process::Command;
 
     use super::*;
@@ -158,8 +149,12 @@ mod tests {
             .expect("spawn panic hook child process");
 
         assert!(!output.status.success(), "child must terminate abnormally on panic");
+        // Windows has no signals: there it is the exit code of a process that ends itself at once.
+        #[cfg(windows)]
+        assert_eq!(output.status.code(), Some(0xc000_0409_u32 as i32));
+        #[cfg(unix)]
         assert_eq!(
-            output.status.signal(),
+            std::os::unix::process::ExitStatusExt::signal(&output.status),
             Some(libc::SIGABRT),
             "panic hook must abort process with SIGABRT, got status {:?}, stderr={}",
             output.status,

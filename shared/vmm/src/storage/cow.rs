@@ -5,13 +5,12 @@
 
 use std::fs::File;
 use std::io;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::{BlockBackend, BlockFlushMode, IOV_CAP, check_range, checked_len, transfer, write_zeroes_at};
 use crate::mem::{volatile_copy_from_guest, volatile_zero_guest};
+use crate::os::{AsRawObject, FileAccess, FileExt, file_access, read_vectored_at, write_vectored_at};
 use crate::virtio::blk::backend::CacheLinePadded;
 
 pub const COW_CLUSTER_SIZE: usize = 64 * 1024;
@@ -83,12 +82,7 @@ impl CowOverlayBackend {
         if !base.read_only() || capacity == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a nonempty read-only base"));
         }
-        // SAFETY: F_GETFL takes only the live descriptor and command, with no pointer arguments.
-        let flags = unsafe { libc::fcntl(delta.as_raw_fd(), libc::F_GETFL) };
-        if flags < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if flags & (libc::O_ACCMODE | libc::O_APPEND) != libc::O_RDWR || !delta.metadata()?.is_file() {
+        if file_access(&delta)? != (FileAccess { read: true, write: true }) || !delta.metadata()?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "expected a positional read/write delta",
@@ -254,19 +248,13 @@ impl CowOverlayBackend {
         to_ptr: impl Fn(P) -> *mut u8,
         write: bool,
     ) -> io::Result<()> {
-        let fd = self.delta.as_raw_fd();
+        let raw = self.delta.as_raw_object();
         transfer(offset, slices, to_ptr, write, |pos, iovs| {
-            let count = iovs.len() as libc::c_int;
             // SAFETY: transfer holds the iovec array live for this call. The caller
             // guarantees the corresponding read or write access for each guest span.
-            let rc = unsafe {
-                if write {
-                    libc::pwritev(fd, iovs.as_ptr(), count, pos as libc::off_t)
-                } else {
-                    libc::preadv(fd, iovs.as_ptr(), count, pos as libc::off_t)
-                }
-            };
-            if rc < 0 { Err(io::Error::last_os_error()) } else { Ok(rc as usize) }
+            unsafe {
+                if write { write_vectored_at(raw, pos, iovs) } else { read_vectored_at(raw, pos, iovs) }
+            }
         })
     }
 
@@ -293,7 +281,7 @@ impl CowOverlayBackend {
                 if unmap {
                     // Unsupported hole punching only affects space reclamation. Zero
                     // remains authoritative for reads even if old extents survive.
-                    crate::os::punch_hole_file(self.delta.as_raw_fd(), range.start, range.size as u64)?;
+                    crate::os::punch_hole_file(self.delta.as_raw_object(), range.start, range.size as u64)?;
                 }
                 return Ok(ClusterState::Zero);
             }

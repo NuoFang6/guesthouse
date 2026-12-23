@@ -66,6 +66,25 @@ impl fmt::Display for VmmError {
 
 impl std::error::Error for VmmError {}
 
+#[cfg(windows)]
+impl From<io::Error> for VmmError {
+    fn from(err: io::Error) -> Self {
+        use io::ErrorKind;
+
+        let Some(code) = err.raw_os_error() else { return Self::Hypervisor(err.to_string()) };
+        match err.kind() {
+            ErrorKind::InvalidInput => Self::BadArgument(err.to_string()),
+            ErrorKind::ResourceBusy => Self::Busy,
+            ErrorKind::OutOfMemory | ErrorKind::StorageFull => Self::NoResources,
+            ErrorKind::PermissionDenied => Self::Denied,
+            ErrorKind::AlreadyExists => Self::Exists,
+            ErrorKind::Unsupported => Self::Unsupported(err.to_string()),
+            _ => Self::Os(code),
+        }
+    }
+}
+
+#[cfg(unix)]
 impl From<io::Error> for VmmError {
     fn from(err: io::Error) -> Self {
         if let Some(code) = err.raw_os_error() {
@@ -110,18 +129,26 @@ mod tests {
 
     #[test]
     fn vmm_error_display_and_io_conversion() {
-        let e = VmmError::from(io::Error::from_raw_os_error(libc::EEXIST));
+        #[cfg(unix)]
+        let (exists, denied, busy, other) = (libc::EEXIST, libc::EACCES, libc::EBUSY, libc::EIO);
+        #[cfg(windows)]
+        let (exists, denied, busy, other) = {
+            use windows_sys::Win32::Foundation as f;
+            let codes = (f::ERROR_ALREADY_EXISTS, f::ERROR_ACCESS_DENIED, f::ERROR_BUSY, f::ERROR_CRC);
+            (codes.0 as i32, codes.1 as i32, codes.2 as i32, codes.3 as i32)
+        };
+        let e = VmmError::from(io::Error::from_raw_os_error(exists));
         assert_eq!(e, VmmError::Exists);
         assert!(e.to_string().contains("exists"));
 
-        let e_perm = VmmError::from(io::Error::from_raw_os_error(libc::EACCES));
+        let e_perm = VmmError::from(io::Error::from_raw_os_error(denied));
         assert_eq!(e_perm, VmmError::Denied);
 
-        let e_busy = VmmError::from(io::Error::from_raw_os_error(libc::EBUSY));
+        let e_busy = VmmError::from(io::Error::from_raw_os_error(busy));
         assert_eq!(e_busy, VmmError::Busy);
 
-        let e_other = VmmError::from(io::Error::from_raw_os_error(libc::EIO));
-        assert_eq!(e_other, VmmError::Os(libc::EIO));
+        let e_other = VmmError::from(io::Error::from_raw_os_error(other));
+        assert_eq!(e_other, VmmError::Os(other));
         assert!(e_other.to_string().contains("OS error"));
     }
 }

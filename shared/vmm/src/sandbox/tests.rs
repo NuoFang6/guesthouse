@@ -4,6 +4,7 @@ use super::*;
 use std::ffi::c_char;
 #[cfg(target_os = "macos")]
 use std::fs;
+#[cfg(unix)]
 use std::fs::File;
 #[cfg(target_os = "macos")]
 use std::io::ErrorKind;
@@ -235,12 +236,14 @@ fn enter_strict_fails_closed_on_missing_parent_without_entering_sandbox() {
     let missing = Path::new("/nonexistent-guesthouse-vmm-sandbox-dir/vmm.sock");
     // Clear env override check only if debug env wasn't explicitly set to off.
     if jail_wanted() {
+        #[cfg_attr(windows, allow(unused_variables))]
         let err = enter_strict(&[missing]).expect_err("missing parent must fail closed");
         #[cfg(target_os = "macos")]
         assert!(err.contains("Seatbelt"), "unexpected error: {err}");
         #[cfg(target_os = "linux")]
         assert!(err.contains("Landlock"), "unexpected error: {err}");
         // Process remains unconfined because plan construction failed before apply.
+        #[cfg(unix)]
         assert!(File::open("/etc/passwd").is_ok());
     }
 }

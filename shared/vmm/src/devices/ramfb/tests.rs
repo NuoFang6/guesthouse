@@ -499,7 +499,7 @@ fn linux_frame_socket_enforces_peer_euid_on_accept() {
     use guesthouse_frame_socket::{Format, FrameSocket, Hello, Message};
 
     static VERIFY_CALLS: AtomicUsize = AtomicUsize::new(0);
-    fn reject_peer(_fd: RawFd) -> io::Result<()> {
+    fn reject_peer(_fd: RawObject) -> io::Result<()> {
         VERIFY_CALLS.fetch_add(1, Ordering::SeqCst);
         Err(io::Error::new(ErrorKind::PermissionDenied, "uid mismatch"))
     }

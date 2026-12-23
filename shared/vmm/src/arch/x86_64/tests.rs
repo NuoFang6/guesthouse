@@ -6,22 +6,22 @@ mod chipset;
 mod clocks;
 mod direct_linux;
 mod pflash;
+#[cfg(unix)]
+mod serial_socket;
 mod uart;
 
 use super::msrs::*;
 use super::*;
 use crate::acpi::{AcpiBlobs, aml, loader::*};
 use crate::devices::FwCfg;
-use crate::devices::pl011::MAX_SERIAL_CLIENTS;
+use crate::os::test_link;
 use crate::pci::{PciBdf, PciBus, PciDevice};
 use crate::traits::MmioDevice;
 use crate::{GuestMemory, IrqChip, MsiMessage, PioDevice, PioRouter, VmmError};
 use acpi::{check_acpi, e820_records};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Write};
-use std::os::unix::fs::{PermissionsExt, symlink};
-use std::os::unix::net::UnixStream;
+
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

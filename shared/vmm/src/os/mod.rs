@@ -1,29 +1,86 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Host operating-system abstraction layer for `guesthouse-vmm` (`macos.rs` and `linux.rs`).
+//! Host operating-system abstraction layer for `guesthouse-vmm` (`macos.rs`, `linux.rs` and `windows.rs`).
 //!
 //! Keeps OS primitives (event polling, peer credentials, guest RAM backing objects, memory
 //! reclaim/hugepage advice, disk sync/hole-punch/reflink, monotonic clocks, and vCPU thread QoS)
-//! strictly separated from hypervisor backends (HVF vs. KVM).
+//! strictly separated from hypervisor backends (HVF, KVM and WHP).
 
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
 
 #[cfg(target_os = "linux")]
 use linux as imp;
 #[cfg(target_os = "macos")]
 use macos as imp;
+#[cfg(windows)]
+use windows as imp;
+
+mod file;
+#[cfg(test)]
+pub(crate) use file::test_link;
+mod pages;
+
+pub use file::{
+    FileAccess, FileExt, IoVec, file_access, keep_private, make_private, open_nofollow, read_vectored_at,
+    write_vectored_at,
+};
+pub use pages::PrivatePages;
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux::next_data_range;
+#[cfg(unix)]
+pub use unix::*;
+#[cfg(windows)]
+pub use windows::{
+    WakePipe, advise_anon_reclaim, advise_anon_reuse, advise_guest_ram, configure_disk_nocache,
+    discard_guest_ram, local_time_offset_secs, map_guest_ram, new_notify_event, reflink_file, set_sparse,
+    signal_event, take_event, unmap_guest_ram,
+};
 
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+/// The system's number for an open file, socket, event or piece of shared memory: a descriptor on Unix, a
+/// handle on Windows.
+#[cfg(unix)]
+pub type RawObject = std::os::fd::RawFd;
+#[cfg(windows)]
+pub type RawObject = isize;
+
+/// A [`RawObject`] that is closed when it is dropped.
+#[cfg(unix)]
+pub type OwnedObject = std::os::fd::OwnedFd;
+#[cfg(windows)]
+pub type OwnedObject = std::os::windows::io::OwnedHandle;
+
+/// The [`RawObject`] behind something that is open.
+pub trait AsRawObject {
+    fn as_raw_object(&self) -> RawObject;
+}
+
+#[cfg(unix)]
+impl<T: std::os::fd::AsRawFd> AsRawObject for T {
+    #[inline]
+    fn as_raw_object(&self) -> RawObject {
+        self.as_raw_fd()
+    }
+}
+
+#[cfg(windows)]
+impl<T: std::os::windows::io::AsRawHandle> AsRawObject for T {
+    #[inline]
+    fn as_raw_object(&self) -> RawObject {
+        self.as_raw_handle() as RawObject
+    }
+}
 
 /// 2 MiB alignment threshold used for superpages / Transparent Huge Pages.
 pub const SUPERPAGE_ALIGN: usize = 2 * 1024 * 1024;
@@ -34,7 +91,10 @@ pub const SUPERPAGE_ALIGN: usize = 2 * 1024 * 1024;
 pub fn host_page_size() -> usize {
     static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
     *PAGE_SIZE.get_or_init(|| {
+        #[cfg(windows)]
+        let raw = imp::host_page_size();
         // SAFETY: `sysconf(_SC_PAGESIZE)` is a read-only POSIX query with no pointer arguments.
+        #[cfg(unix)]
         let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         let parsed = usize::try_from(raw).ok().filter(|&p| p >= 4096 && p.is_power_of_two());
         parsed.unwrap_or(4096)
@@ -54,7 +114,7 @@ pub struct PollEvent {
     pub error_or_hup: bool,
 }
 
-/// Quiescent OS readiness poller (`kqueue` on macOS, `epoll` on Linux).
+/// Quiescent OS readiness poller (`kqueue` on macOS, `epoll` on Linux, event objects on Windows).
 ///
 /// Passing `timeout = None` to [`Self::wait`] sleeps indefinitely in the kernel (0 idle wakeups/s).
 pub struct EventPoller {
@@ -68,8 +128,9 @@ impl EventPoller {
     }
 
     /// Underlying kernel poller descriptor.
+    #[cfg(unix)]
     #[inline]
-    pub fn raw_fd(&self) -> RawFd {
+    pub fn raw_fd(&self) -> RawObject {
         self.inner.raw_fd()
     }
 
@@ -78,17 +139,17 @@ impl EventPoller {
     /// Callers must pass at least one of `readable` / `writable` (do not rely on
     /// `register(fd, token, false, false)` for hangup detection) and use [`Self::modify`]
     /// to update interests on an already-registered descriptor.
-    pub fn register(&self, fd: RawFd, token: u64, readable: bool, writable: bool) -> io::Result<()> {
+    pub fn register(&self, fd: RawObject, token: u64, readable: bool, writable: bool) -> io::Result<()> {
         self.inner.register(fd, token, readable, writable)
     }
 
     /// Update an already-registered `fd`'s interest flags and `token`.
-    pub fn modify(&self, fd: RawFd, token: u64, readable: bool, writable: bool) -> io::Result<()> {
+    pub fn modify(&self, fd: RawObject, token: u64, readable: bool, writable: bool) -> io::Result<()> {
         self.inner.modify(fd, token, readable, writable)
     }
 
     /// Remove `fd` from the poller (missing or already-closed descriptors are ignored cleanly).
-    pub fn deregister(&self, fd: RawFd) -> io::Result<()> {
+    pub fn deregister(&self, fd: RawObject) -> io::Result<()> {
         self.inner.deregister(fd)
     }
 
@@ -98,137 +159,6 @@ impl EventPoller {
     pub fn wait(&self, out: &mut [PollEvent], timeout: Option<Duration>) -> io::Result<usize> {
         self.inner.wait(out, timeout)
     }
-}
-
-/// Create a non-blocking, close-on-exec pipe pair `(read_end, write_end)` with `SIGPIPE`
-/// suppressed on the write end where supported by the OS.
-pub fn create_nonblocking_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0 as libc::c_int; 2];
-    // SAFETY: `fds` is a valid 2-element output array for `pipe(2)`.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: both descriptors were returned by `pipe(2)`.
-    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-    for fd in [read_fd.as_raw_fd(), write_fd.as_raw_fd()] {
-        // SAFETY: newly created pipe descriptors owned by `read_fd` / `write_fd`.
-        unsafe {
-            if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let flags = libc::fcntl(fd, libc::F_GETFL, 0);
-            if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-    }
-    set_pipe_nosigpipe(write_fd.as_raw_fd());
-    Ok((read_fd, write_fd))
-}
-
-/// Write a single non-blocking wake byte to a pipe descriptor created by [`create_nonblocking_pipe`].
-#[inline]
-pub fn wake_raw_fd(fd: RawFd) {
-    let byte = [1u8; 1];
-    // SAFETY: non-blocking 1-byte write to a valid pipe write descriptor.
-    let _ = unsafe { libc::write(fd, byte.as_ptr().cast(), 1) };
-}
-
-/// Drain all currently buffered wake bytes from a non-blocking pipe read descriptor.
-#[inline]
-pub fn drain_raw_fd(fd: RawFd) {
-    let mut buf = [0u8; 64];
-    // SAFETY: non-blocking read into a valid stack buffer.
-    while unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
-}
-
-/// Coalescing non-blocking wake pipe suitable for registering with [`EventPoller`].
-pub struct WakePipe {
-    read_fd: OwnedFd,
-    write_fd: OwnedFd,
-    notified: AtomicBool,
-}
-
-impl WakePipe {
-    pub fn new() -> io::Result<Self> {
-        let (read_fd, write_fd) = create_nonblocking_pipe()?;
-        Ok(Self { read_fd, write_fd, notified: AtomicBool::new(false) })
-    }
-
-    #[inline]
-    pub fn read_raw(&self) -> RawFd {
-        self.read_fd.as_raw_fd()
-    }
-
-    #[inline]
-    pub fn write_raw(&self) -> RawFd {
-        self.write_fd.as_raw_fd()
-    }
-
-    /// Coalesced wake: writes at most one byte until [`Self::drain`] clears `notified`.
-    #[inline]
-    pub fn wake(&self) {
-        if !self.notified.swap(true, Ordering::AcqRel) {
-            wake_raw_fd(self.write_fd.as_raw_fd());
-        }
-    }
-
-    /// Unconditional wake (bypasses coalescing flag, e.g. for shutdown).
-    #[inline]
-    pub fn force_wake(&self) {
-        wake_raw_fd(self.write_fd.as_raw_fd());
-    }
-
-    /// Drain all pending bytes and re-arm coalescing with `SeqCst` ordering.
-    #[inline]
-    pub fn drain(&self) {
-        drain_raw_fd(self.read_fd.as_raw_fd());
-        self.notified.store(false, Ordering::SeqCst);
-    }
-}
-
-/// Ignore `SIGPIPE` process-wide (needed on Linux where per-FD `SO_NOSIGPIPE`/`F_SETNOSIGPIPE`
-/// does not exist and sockets/pipes may be written via standard `Write` trait impls).
-pub fn ignore_sigpipe() {
-    // SAFETY: installing `SIG_IGN` for `SIGPIPE` is async-signal-safe and standard POSIX practice.
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-    }
-}
-
-/// Suppress `SIGPIPE` on a socket descriptor (`SO_NOSIGPIPE` on macOS, no-op on Linux).
-#[inline]
-pub fn disable_sigpipe(fd: RawFd) {
-    imp::disable_sigpipe(fd);
-}
-
-/// Suppress `SIGPIPE` on a pipe write descriptor (`F_SETNOSIGPIPE` on macOS, no-op on Linux).
-#[inline]
-pub fn set_pipe_nosigpipe(fd: RawFd) {
-    imp::set_pipe_nosigpipe(fd);
-}
-
-/// Query the effective UID of the connected peer of an `AF_UNIX` stream socket
-/// (`getpeereid` on macOS, `SO_PEERCRED` on Linux).
-#[inline]
-pub fn peer_euid(fd: RawFd) -> io::Result<libc::uid_t> {
-    imp::peer_euid(fd)
-}
-
-/// Verify that the peer of an `AF_UNIX` stream socket runs under the same effective UID as this
-/// process (`peer_euid == geteuid()`).
-pub fn verify_peer_euid(fd: RawFd) -> io::Result<()> {
-    let euid = peer_euid(fd)?;
-    // SAFETY: `geteuid` has no preconditions and never fails.
-    let my_uid = unsafe { libc::geteuid() };
-    if euid != my_uid {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("peer uid {euid} does not match expected uid {my_uid}"),
-        ));
-    }
-    Ok(())
 }
 
 /// Fill `buf` with cryptographically secure OS random bytes (`getentropy` / `getrandom`).
@@ -245,61 +175,11 @@ pub fn get_random_u64() -> io::Result<u64> {
     Ok(u64::from_ne_bytes(bytes))
 }
 
-/// Allocate an anonymous, shareable, `FD_CLOEXEC` guest RAM backing descriptor sized to `size`
-/// bytes (unlinked POSIX SHM on macOS; sealed `memfd` on Linux).
+/// Allocate anonymous, shareable backing for `size` bytes of guest RAM, which a child process doesn't
+/// inherit (unlinked POSIX SHM on macOS; sealed `memfd` on Linux; a section on Windows).
 #[inline]
-pub fn create_guest_ram_fd(size: usize) -> io::Result<OwnedFd> {
+pub fn create_guest_ram_fd(size: usize) -> io::Result<OwnedObject> {
     imp::create_guest_ram_fd(size)
-}
-
-/// Apply host VM memory advice to a newly mapped guest RAM region
-/// (`MADV_HUGEPAGE` on Linux for 2 MiB-aligned mappings >= 2 MiB; no-op on macOS).
-///
-/// # Safety
-/// `[ptr, ptr + len)` must be a valid `mmap` region owned by the caller.
-#[inline]
-pub unsafe fn advise_guest_ram(ptr: *mut u8, len: usize) {
-    // SAFETY: forwarded to platform implementation with identical preconditions.
-    unsafe { imp::advise_guest_ram(ptr, len) };
-}
-
-/// Reclaim host pages backing `[ptr, ptr + len)` (at file offset `file_offset` within `fd`)
-/// for a shared guest RAM mapping.
-///
-/// # Safety
-/// `ptr` must be aligned to `host_page_size()`, `[ptr, ptr + len)` must be a valid shared
-/// mapping of `fd` at `file_offset`, and `len` must be a multiple of `host_page_size()`.
-#[inline]
-pub unsafe fn discard_guest_ram(ptr: *mut u8, len: usize, fd: RawFd, file_offset: u64) {
-    // SAFETY: forwarded to platform implementation with identical preconditions.
-    unsafe { imp::discard_guest_ram(ptr, len, fd, file_offset) };
-}
-
-/// Reclaim anonymous private pages backing `[ptr, ptr + len)` (e.g. `RamSwapBackend`).
-///
-/// # Safety
-/// `ptr` and `len` must be page-aligned within a valid private anonymous mapping.
-#[inline]
-pub unsafe fn advise_anon_reclaim(ptr: *mut u8, len: usize) {
-    // SAFETY: forwarded to platform implementation with identical preconditions.
-    unsafe { imp::advise_anon_reclaim(ptr, len) };
-}
-
-/// Notify the host OS that previously reclaimed anonymous private pages are being reused.
-///
-/// # Safety
-/// `ptr` and `len` must be page-aligned within a valid private anonymous mapping.
-#[inline]
-pub unsafe fn advise_anon_reuse(ptr: *mut u8, len: usize) {
-    // SAFETY: forwarded to platform implementation with identical preconditions.
-    unsafe { imp::advise_anon_reuse(ptr, len) };
-}
-
-/// Configure optional host page-cache bypass on a raw disk image descriptor
-/// (`F_NOCACHE` on macOS; best-effort hint on Linux).
-#[inline]
-pub fn configure_disk_nocache(fd: RawFd, nocache: bool) {
-    imp::configure_disk_nocache(fd, nocache);
 }
 
 /// Flush disk data with barrier semantics (`F_BARRIERFSYNC` + `sync_data` fallback on macOS;
@@ -320,15 +200,8 @@ pub fn sync_file_full(file: &File) -> io::Result<()> {
 ///
 /// Returns `Ok(true)` if the hole was punched, `Ok(false)` if unsupported on the filesystem.
 #[inline]
-pub fn punch_hole_file(fd: RawFd, offset: u64, len: u64) -> io::Result<bool> {
+pub fn punch_hole_file(fd: RawObject, offset: u64, len: u64) -> io::Result<bool> {
     imp::punch_hole_file(fd, offset, len)
-}
-
-/// Clone file extents from `src_fd` into `dst_fd` via filesystem reflink (`FICLONE` on Linux
-/// Btrfs/XFS). Returns `Ok(false)` when unsupported by the OS or filesystem.
-#[inline]
-pub fn reflink_file(src_fd: RawFd, dst_fd: RawFd) -> io::Result<bool> {
-    imp::reflink_file(src_fd, dst_fd)
 }
 
 /// Monotonic host counter ticks (`mach_absolute_time()` on macOS; `CLOCK_MONOTONIC` ns on Linux).
@@ -343,16 +216,12 @@ pub fn counter_ticks_to_ns(ticks: u64) -> u64 {
     imp::counter_ticks_to_ns(ticks)
 }
 
-/// Per-thread CPU time consumed by the calling OS thread in nanoseconds (`CLOCK_THREAD_CPUTIME_ID`).
+/// Per-thread CPU time consumed by the calling OS thread in nanoseconds (`CLOCK_THREAD_CPUTIME_ID`;
+/// `GetThreadTimes` on Windows, which counts whole clock ticks).
+#[cfg(windows)]
 #[inline]
 pub fn current_thread_cpu_ns() -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: `ts` is a valid writable POSIX `timespec`.
-    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-    if rc != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0 {
-        return 0;
-    }
-    (ts.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec as u64)
+    imp::current_thread_cpu_ns()
 }
 
 /// Apply host low-latency scheduling hints to the calling vCPU thread.
@@ -365,7 +234,8 @@ pub fn apply_vcpu_thread_qos() -> bool {
 mod tests {
     use super::*;
     use std::io::{Read, Seek, SeekFrom, Write};
-    use std::os::unix::net::UnixStream;
+    #[cfg(unix)]
+    use std::os::{fd::AsRawFd, unix::net::UnixStream};
 
     #[test]
     fn host_page_size_is_valid_power_of_two() {
@@ -377,6 +247,7 @@ mod tests {
     #[test]
     fn event_poller_and_wake_pipe_lifecycle() {
         let poller = EventPoller::new().expect("EventPoller::new");
+        #[cfg(unix)]
         assert!(poller.raw_fd() >= 0);
 
         let pipe = WakePipe::new().expect("WakePipe::new");
@@ -412,22 +283,26 @@ mod tests {
         pipe.drain();
 
         // Register writable interest and modify to a new token.
-        let write_token = 0xdead_beef_cafe_babeu64;
-        poller.register(pipe.write_raw(), 99, false, true).expect("register write fd");
-        poller.modify(pipe.write_raw(), write_token, false, true).expect("modify writable");
-        let n = poller.wait(&mut events, Some(Duration::from_millis(100))).expect("wait writable");
-        assert_eq!(n, 1);
-        assert_eq!(events[0].token, write_token);
-        assert!(events[0].writable);
+        #[cfg(unix)]
+        {
+            let write_token = 0xdead_beef_cafe_babeu64;
+            poller.register(pipe.write_raw(), 99, false, true).expect("register write fd");
+            poller.modify(pipe.write_raw(), write_token, false, true).expect("modify writable");
+            let n = poller.wait(&mut events, Some(Duration::from_millis(100))).expect("wait writable");
+            assert_eq!(n, 1);
+            assert_eq!(events[0].token, write_token);
+            assert!(events[0].writable);
 
-        // Deregister active fds, already-removed fds, and invalid fds cleanly.
-        poller.deregister(pipe.write_raw()).expect("deregister write fd");
-        poller.deregister(pipe.write_raw()).expect("double deregister ignored");
+            // Deregister active fds, already-removed fds, and invalid fds cleanly.
+            poller.deregister(pipe.write_raw()).expect("deregister write fd");
+            poller.deregister(pipe.write_raw()).expect("double deregister ignored");
+        }
         poller.deregister(pipe.read_raw()).expect("deregister read fd");
         poller.deregister(-1).expect("invalid fd deregister ignored");
         assert_eq!(poller.wait(&mut [], Some(Duration::from_millis(5))).unwrap(), 0);
     }
 
+    #[cfg(unix)]
     #[test]
     fn verify_peer_euid_on_unix_stream_pair() {
         let (a, b) = UnixStream::pair().expect("UnixStream::pair");
@@ -457,6 +332,7 @@ mod tests {
         let _ = get_random_u64().expect("get_random_u64");
     }
 
+    #[cfg(unix)]
     #[test]
     fn create_guest_ram_fd_seals_and_discards_pages() {
         let page = host_page_size();
@@ -523,6 +399,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn anon_reclaim_and_reuse_on_private_mapping() {
         let size = 2 * host_page_size();
@@ -570,13 +447,13 @@ mod tests {
         let data = vec![0xaa_u8; 64 * 1024];
         file.write_all(&data).expect("write tempfile");
 
-        configure_disk_nocache(file.as_raw_fd(), true);
-        configure_disk_nocache(file.as_raw_fd(), false);
+        configure_disk_nocache(file.as_raw_object(), true);
+        configure_disk_nocache(file.as_raw_object(), false);
         sync_file_barrier(&file).expect("sync_file_barrier");
         sync_file_full(&file).expect("sync_file_full");
 
-        assert!(!punch_hole_file(file.as_raw_fd(), 4096, 0).expect("zero-len punch_hole"));
-        let punched = punch_hole_file(file.as_raw_fd(), 4096, 16384).expect("punch_hole_file");
+        assert!(!punch_hole_file(file.as_raw_object(), 4096, 0).expect("zero-len punch_hole"));
+        let punched = punch_hole_file(file.as_raw_object(), 4096, 16384).expect("punch_hole_file");
         if punched {
             let mut verify = vec![0u8; data.len()];
             file.seek(SeekFrom::Start(0)).expect("seek");
@@ -594,7 +471,7 @@ mod tests {
             .truncate(true)
             .open(&dst_path)
             .expect("create clone tempfile");
-        let _ = reflink_file(file.as_raw_fd(), dst.as_raw_fd()).expect("reflink_file");
+        let _ = reflink_file(file.as_raw_object(), dst.as_raw_object()).expect("reflink_file");
     }
 
     #[test]

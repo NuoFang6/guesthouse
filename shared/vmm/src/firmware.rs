@@ -14,15 +14,14 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
-use std::ptr::NonNull;
 use std::sync::Mutex;
 
 use crate::layout::{
     PFLASH_SECTOR_COUNT, PFLASH_SECTOR_SIZE, PFLASH0_BASE, PFLASH0_SIZE, PFLASH1_SIZE, host_page_size,
 };
 use crate::mem::GuestPhysReader;
+use crate::os::{FileExt, PrivatePages, open_nofollow};
 use crate::traits::MmioDevice;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -281,13 +280,9 @@ fn build_cfi_table(num_blocks: usize, sector_len: usize) -> [u8; 0x52] {
 
 /// Page-aligned anonymous buffer backing `pflash0` (suitable for direct Stage-2 `READ_EXEC`).
 struct AlignedFlashBuf {
-    ptr: NonNull<u8>,
+    pages: PrivatePages,
     len: usize,
 }
-
-// SAFETY: `AlignedFlashBuf` uniquely owns its `mmap` allocation.
-unsafe impl Send for AlignedFlashBuf {}
-unsafe impl Sync for AlignedFlashBuf {}
 
 impl AlignedFlashBuf {
     fn new(len: usize) -> io::Result<Self> {
@@ -297,54 +292,25 @@ impl AlignedFlashBuf {
                 "pflash0 size must be a non-zero multiple of the host page size",
             ));
         }
-        // SAFETY: anonymous private mmap for read-only firmware image.
-        let raw = unsafe {
-            libc::mmap(
-                core::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
-                0,
-            )
-        };
-        if raw == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        let ptr = NonNull::new(raw.cast::<u8>())
-            .ok_or_else(|| io::Error::other("mmap returned null for pflash0"))?;
-        Ok(Self { ptr, len })
+        Ok(Self { pages: PrivatePages::new(len)?, len })
     }
 
     fn as_slice(&self) -> &[u8] {
         // SAFETY: buffer is valid for `self.len` bytes for the lifetime of `self`.
-        unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+        unsafe { core::slice::from_raw_parts(self.pages.as_ptr(), self.len) }
     }
 
     fn as_mut_slice(&mut self) -> &mut [u8] {
         // SAFETY: `&mut self` guarantees exclusive access during initial firmware load.
-        unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+        unsafe { core::slice::from_raw_parts_mut(self.pages.as_ptr(), self.len) }
     }
 
     fn host_ptr(&self) -> *mut u8 {
-        self.ptr.as_ptr()
+        self.pages.as_ptr()
     }
 
     fn protect_read_only(&self) -> io::Result<()> {
-        // SAFETY: `self.ptr` and `self.len` are page-aligned and came from `libc::mmap`.
-        if unsafe { libc::mprotect(self.ptr.as_ptr().cast(), self.len, libc::PROT_READ) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-}
-
-impl Drop for AlignedFlashBuf {
-    fn drop(&mut self) {
-        // SAFETY: `self.ptr` and `self.len` originated from `libc::mmap`.
-        unsafe {
-            libc::munmap(self.ptr.as_ptr().cast(), self.len);
-        }
+        self.pages.protect_read_only()
     }
 }
 
@@ -368,10 +334,7 @@ impl PFlashRom {
     /// Load a UEFI code firmware image from `path`, zero-padded to [`PFLASH0_SIZE`] (64 MiB),
     /// rejecting symlinks/non-regular files and protecting the host mapping read-only.
     pub fn from_file(path: &Path) -> io::Result<Self> {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(path)?;
+        let mut file = open_nofollow(OpenOptions::new().read(true), path)?;
         let meta = file.metadata()?;
         if !meta.file_type().is_file() {
             return Err(io::Error::new(
@@ -564,13 +527,8 @@ impl PFlashNvram {
     /// rejecting symlinks/non-regular files and allocating host RAM only for 64 KiB blocks
     /// containing non-uniform (`!= 0x00`, `!= 0xFF`) data.
     pub fn open(path: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(path)?;
+        let file =
+            open_nofollow(OpenOptions::new().read(true).write(true).create(true).truncate(false), path)?;
         let meta = file.metadata()?;
         if !meta.file_type().is_file() {
             return Err(io::Error::new(
@@ -930,7 +888,7 @@ mod tests;
 #[cfg(test)]
 mod hardening_tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use crate::os::test_link;
 
     #[test]
     fn pflash_open_rejects_symlinks_and_directories() {
@@ -942,18 +900,18 @@ mod hardening_tests {
 
         let code_link = dir.path().join("code-link.fd");
         let vars_link = dir.path().join("vars-link.fd");
-        symlink(&code, &code_link).unwrap();
-        symlink(&vars, &vars_link).unwrap();
-
-        assert!(PFlashRom::from_file(&code_link).is_err(), "symlink pflash0 must fail");
+        if test_link(&code, &code_link) && test_link(&vars, &vars_link) {
+            assert!(PFlashRom::from_file(&code_link).is_err(), "symlink pflash0 must fail");
+            assert!(PFlashNvram::open(&vars_link).is_err(), "symlink pflash1 must fail");
+        }
         assert!(PFlashRom::from_file(dir.path()).is_err(), "directory pflash0 must fail");
         assert!(PFlashRom::from_file(&code).is_ok());
 
-        assert!(PFlashNvram::open(&vars_link).is_err(), "symlink pflash1 must fail");
         assert!(PFlashNvram::open(dir.path()).is_err(), "directory pflash1 must fail");
         assert!(PFlashNvram::open(&vars).is_ok());
     }
 
+    #[cfg(unix)]
     #[test]
     fn pflash0_host_mapping_is_mprotected_read_only() {
         let rom = PFlashRom::from_bytes(&[0x1f, 0x20, 0x03, 0xd5]).unwrap();

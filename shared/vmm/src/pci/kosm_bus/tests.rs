@@ -5,7 +5,12 @@ use crate::layout::{GICM_DOORBELL_IPA, MSI_INTID_BASE};
 use crate::mem::FakeStage2Mapper;
 use crate::pci::bus::{PCI_COMMAND_MEMORY, PciBus};
 use crate::pci::ecam::PciEcamDevice;
+use crate::pci::{parse_kosm_bus_services, parse_service_mask};
 use guesthouse_kosm_bus_proto::{KOSM_BUS_MAGIC, KOSM_BUS_REG_MAGIC};
+use kosm_bus_host::{
+    KOSM_BUS_HOST_SVC_AUDIO, KOSM_BUS_HOST_SVC_FS, KOSM_BUS_HOST_SVC_INPUT, KOSM_BUS_HOST_SVC_MEMCTRL,
+    KOSM_BUS_HOST_SVC_NET, KOSM_BUS_HOST_SVC_STREAM,
+};
 
 #[test]
 fn kosm_bus_pci_maps_bar4_slices_in_stage2_and_raises_msix_on_resume() {

@@ -5,7 +5,6 @@
 //! these thread-safe boundaries without modifying the core hypervisor modules.
 
 use std::fmt;
-use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +14,7 @@ pub use crate::hypervisor::{
     FakeIoeventEntry, FakeIoeventRegistry, IoeventAddr, IoeventDataMatch, IoeventRegistry, IrqChip,
     IrqChip as IrqSink, MsiMessage, NoopIoeventRegistry, Stage2Mapper, VmClock,
 };
+use crate::os::OwnedObject;
 
 /// Thread-safe memory-mapped I/O device registered with [`crate::mmio::MmioRouter`].
 pub trait MmioDevice: Send + Sync {
@@ -227,7 +227,7 @@ pub trait VmControlTarget: Send + Sync {
 
     /// Optional removable disc media change via an `SCM_RIGHTS` file descriptor
     /// (`disc_change` RPC with `use_fd: true`), usable under strict Seatbelt confinement.
-    fn change_disc_fd(&self, _fd: OwnedFd, _force: bool) -> Result<(), DiscError> {
+    fn change_disc_fd(&self, _fd: OwnedObject, _force: bool) -> Result<(), DiscError> {
         Err(DiscError::Unsupported("disc drive is not attached".to_string()))
     }
 

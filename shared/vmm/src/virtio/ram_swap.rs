@@ -7,12 +7,12 @@
 //! 4 KiB subpage is cleared.
 
 use std::io;
-use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use crate::layout::host_page_size;
 use crate::mem::{volatile_copy_to_guest, volatile_zero_guest};
+use crate::os::PrivatePages;
 use crate::virtio::blk::BlockBackend;
 
 const SUBPAGE_SIZE: usize = 4096;
@@ -24,7 +24,7 @@ const NUM_STRIPES: usize = 64;
 
 /// Anonymous `mmap`-backed swap storage with 4 KiB sub-page tracking and host page reclaim.
 pub struct RamSwapBackend {
-    ptr: NonNull<u8>,
+    pages: PrivatePages,
     size: u64,
     serial: String,
     host_page: usize,
@@ -36,11 +36,6 @@ pub struct RamSwapBackend {
     #[cfg(test)]
     madvise_reusable_calls: AtomicU64,
 }
-
-// SAFETY: `RamSwapBackend` owns its anonymous mmap and serializes per-host-page state &
-// sub-page mutations through 64-way striped mutexes.
-unsafe impl Send for RamSwapBackend {}
-unsafe impl Sync for RamSwapBackend {}
 
 impl RamSwapBackend {
     /// Allocate a lazy-faulted anonymous swap backing store of `size_bytes` (must be a non-zero
@@ -69,22 +64,7 @@ impl RamSwapBackend {
         let map_len = usize::try_from(size_bytes)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "ram-swap size overflows usize"))?;
 
-        // SAFETY: private anonymous mmap is zero-filled on demand (0 RSS until written).
-        let raw = unsafe {
-            libc::mmap(
-                core::ptr::null_mut(),
-                map_len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
-                0,
-            )
-        };
-        if raw == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        let ptr = NonNull::new(raw.cast::<u8>())
-            .ok_or_else(|| io::Error::other("mmap returned null for ram-swap"))?;
+        let pages = PrivatePages::new(map_len)?;
 
         let num_hpages = map_len / host_page;
         let mut stripes = Vec::with_capacity(NUM_STRIPES);
@@ -96,7 +76,7 @@ impl RamSwapBackend {
             (0..num_hpages).map(|_| AtomicU32::new(0)).collect::<Vec<_>>().into_boxed_slice();
 
         Ok(Self {
-            ptr,
+            pages,
             size: size_bytes,
             serial,
             host_page,
@@ -142,8 +122,8 @@ impl RamSwapBackend {
         }
         #[cfg(test)]
         self.madvise_reusable_calls.fetch_add(1, Ordering::Relaxed);
-        // SAFETY: `start_hp + count <= self.hpage_state.len()` inside `self.ptr..self.ptr + self.size`.
-        let page_ptr = unsafe { self.ptr.as_ptr().add(start_hp * self.host_page) };
+        // SAFETY: `start_hp + count <= self.hpage_state.len()` inside the pages.
+        let page_ptr = unsafe { self.pages.as_ptr().add(start_hp * self.host_page) };
         let len = count * self.host_page;
         // SAFETY: this run covers whole pages inside our private anonymous mapping.
         unsafe { crate::os::advise_anon_reclaim(page_ptr, len) };
@@ -153,7 +133,7 @@ impl RamSwapBackend {
     fn madvise_reuse(&self, hp: usize) {
         // SAFETY: `hp` indexes a complete page in our private anonymous mapping.
         unsafe {
-            let page_ptr = self.ptr.as_ptr().add(hp * self.host_page);
+            let page_ptr = self.pages.as_ptr().add(hp * self.host_page);
             crate::os::advise_anon_reuse(page_ptr, self.host_page);
         }
     }
@@ -209,13 +189,13 @@ impl RamSwapBackend {
             let _guard = self.stripes[hp & (NUM_STRIPES - 1)].lock().unwrap();
             let state = self.hpage_state[hp].load(Ordering::Relaxed);
             if (state & bit) != 0 {
-                // SAFETY: `[offset, offset + len)` lies inside `self.ptr..self.ptr + self.size`.
+                // SAFETY: `[offset, offset + len)` lies inside the pages.
                 unsafe {
-                    core::ptr::write_bytes(self.ptr.as_ptr().add(offset as usize), 0, len);
+                    core::ptr::write_bytes(self.pages.as_ptr().add(offset as usize), 0, len);
                 }
                 // SAFETY: `sub_idx * SUBPAGE_SIZE` is within bounds and locked by stripe.
                 let sub_slice = unsafe {
-                    core::slice::from_raw_parts(self.ptr.as_ptr().add(sub_idx * SUBPAGE_SIZE), SUBPAGE_SIZE)
+                    core::slice::from_raw_parts(self.pages.as_ptr().add(sub_idx * SUBPAGE_SIZE), SUBPAGE_SIZE)
                 };
                 if is_all_zero(sub_slice) {
                     let new_mask = (state & self.full_sub_mask) & !bit;
@@ -232,15 +212,6 @@ impl RamSwapBackend {
 
         if reclaimed {
             self.finish_discard_runs(&[(hp, 1)]);
-        }
-    }
-}
-
-impl Drop for RamSwapBackend {
-    fn drop(&mut self) {
-        // SAFETY: `ptr` and `size` originated from `libc::mmap`.
-        unsafe {
-            libc::munmap(self.ptr.as_ptr().cast(), self.size as usize);
         }
     }
 }
@@ -299,7 +270,7 @@ impl BlockBackend for RamSwapBackend {
                     if (state & bit) != 0 {
                         // SAFETY: stripe lock held; `cur + chunk <= self.size`; `dst_ptr` valid for `chunk`.
                         unsafe {
-                            let src_slice = core::slice::from_raw_parts(self.ptr.as_ptr().add(cur), chunk);
+                            let src_slice = core::slice::from_raw_parts(self.pages.as_ptr().add(cur), chunk);
                             volatile_copy_to_guest(src_slice, dst_ptr);
                         }
                     } else {
@@ -363,7 +334,7 @@ impl BlockBackend for RamSwapBackend {
                         // Single-pass volatile copy directly from guest RAM into swap mmap (1x copy).
                         // SAFETY: stripe lock held; `cur + SUBPAGE_SIZE <= self.size`; guest slices valid.
                         let dst = unsafe {
-                            core::slice::from_raw_parts_mut(self.ptr.as_ptr().add(cur), SUBPAGE_SIZE)
+                            core::slice::from_raw_parts_mut(self.pages.as_ptr().add(cur), SUBPAGE_SIZE)
                         };
                         let all_zero = unsafe {
                             volatile_gather_into_is_zero(slices, &mut slice_idx, &mut slice_off, dst)
@@ -376,14 +347,14 @@ impl BlockBackend for RamSwapBackend {
                     }
                 } else if (cur_mask & bit) != 0 {
                     // SAFETY: stripe lock held; `cur + chunk <= self.size`; guest slices valid.
-                    let dst = unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr().add(cur), chunk) };
+                    let dst = unsafe { core::slice::from_raw_parts_mut(self.pages.as_ptr().add(cur), chunk) };
                     let chunk_zero =
                         unsafe { volatile_gather_into_is_zero(slices, &mut slice_idx, &mut slice_off, dst) };
                     if chunk_zero {
                         // SAFETY: `sub_idx * SUBPAGE_SIZE` is within bounds and locked by stripe.
                         let sub_slice = unsafe {
                             core::slice::from_raw_parts(
-                                self.ptr.as_ptr().add(sub_idx * SUBPAGE_SIZE),
+                                self.pages.as_ptr().add(sub_idx * SUBPAGE_SIZE),
                                 SUBPAGE_SIZE,
                             )
                         };
@@ -401,7 +372,7 @@ impl BlockBackend for RamSwapBackend {
                     // Zero only the non-overwritten prefix/suffix of this sub-page, then copy once.
                     // SAFETY: stripe lock held; `[sub_base .. sub_base + SUBPAGE_SIZE)` is in bounds.
                     unsafe {
-                        let sub_base = self.ptr.as_ptr().add(sub_idx * SUBPAGE_SIZE);
+                        let sub_base = self.pages.as_ptr().add(sub_idx * SUBPAGE_SIZE);
                         if sub_off > 0 {
                             core::ptr::write_bytes(sub_base, 0, sub_off);
                         }
@@ -409,7 +380,7 @@ impl BlockBackend for RamSwapBackend {
                         if tail_start < SUBPAGE_SIZE {
                             core::ptr::write_bytes(sub_base.add(tail_start), 0, SUBPAGE_SIZE - tail_start);
                         }
-                        let dst = core::slice::from_raw_parts_mut(self.ptr.as_ptr().add(cur), chunk);
+                        let dst = core::slice::from_raw_parts_mut(self.pages.as_ptr().add(cur), chunk);
                         if !volatile_gather_into_is_zero(slices, &mut slice_idx, &mut slice_off, dst) {
                             state |= bit;
                         }

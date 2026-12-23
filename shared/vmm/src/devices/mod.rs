@@ -20,4 +20,6 @@ pub use fw_cfg::FwCfg;
 pub use ged::Ged;
 pub use pl011::Pl011;
 pub use pl031::Pl031;
-pub use tpm_crb::{BuiltinTpm2Backend, SwtpmBackend, TpmBackend, TpmCrb};
+#[cfg(unix)]
+pub use tpm_crb::SwtpmBackend;
+pub use tpm_crb::{BuiltinTpm2Backend, TpmBackend, TpmCrb};

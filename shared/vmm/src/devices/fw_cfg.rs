@@ -14,13 +14,14 @@ mod tests;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+
 use std::path::Path;
 use std::sync::atomic::{Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::ThreadId;
 
 use crate::mem::GuestMemory;
+use crate::os::{FileExt, open_nofollow};
 use crate::pci::PciBdf;
 use crate::traits::MmioDevice;
 
@@ -151,11 +152,7 @@ fn open_boot_file(
     max_bytes: usize,
     allow_empty: bool,
 ) -> io::Result<(File, usize)> {
-    // O_NONBLOCK prevents hanging if `path` is a FIFO before we check `is_file()`.
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(path)?;
+    let file = open_nofollow(OpenOptions::new().read(true), path)?;
     let meta = file.metadata()?;
     if !meta.file_type().is_file() {
         return Err(io::Error::new(ErrorKind::InvalidInput, format!("{label} path is not a regular file")));

@@ -41,7 +41,7 @@ fn wait_used_idx(mem: &GuestMemory, used_gpa: u64, want: u16) {
 
 #[test]
 fn virtio_blk_multi_queue_rw_flush_discard_get_id_and_indirect() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let img_path = dir.path().join("disk.raw");
     {
         let mut f = File::create(&img_path).unwrap();
@@ -288,10 +288,11 @@ fn file_block_backend_coalesces_clean_and_concurrent_flushes_linearizably() {
     backend.flush().unwrap();
     assert_eq!(backend.sync_calls.load(Ordering::Relaxed), after_second + 1);
 
-    // 5. On Linux a sync after one that failed succeeds, whatever the kernel has dropped.
+    // 5. On Linux a sync after one that failed succeeds, whatever the kernel has dropped. Windows drops
+    //    what it can't write as well.
     backend.write_zeroes(16384, 4096, false).unwrap();
     assert!(backend.flush_with_sync(|| Err(std::io::Error::other("sync failed"))).is_err());
-    assert_eq!(backend.flush().is_err(), cfg!(target_os = "linux"));
+    assert_eq!(backend.flush().is_err(), !cfg!(target_os = "macos"));
     assert_eq!(backend.sync_calls.load(Ordering::Relaxed), after_second + 2, "and is still made");
 }
 

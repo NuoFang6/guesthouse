@@ -4,6 +4,7 @@ mod cli;
 
 use super::*;
 use std::net::Ipv4Addr;
+use std::path::Path;
 
 #[test]
 fn extra_disk_bdf_starts_at_slot_6_and_skips_pvg_slot() {
@@ -103,6 +104,17 @@ fn no_net_flag_omits_virtio_net_slot_and_rejects_kosm_net_conflict() {
     assert!(conflict.is_err());
 }
 
+#[cfg(windows)]
+#[test]
+fn a_run_dir_nobody_can_check_is_refused_and_not_made() {
+    let base = tempfile::tempdir().unwrap();
+    let run_dir = base.path().join("run");
+    assert!(validate_or_create_run_dir(&run_dir).unwrap_err().contains("can't be checked"));
+    assert!(!run_dir.exists());
+    assert!(validate_or_create_run_dir(base.path()).is_err(), "nor one that is there");
+}
+
+#[cfg(unix)]
 #[test]
 fn t_rundir_1_refuses_0755_run_dir_enforces_0600_sock_and_shm_cloexec() {
     use std::fs::{self, Permissions};

@@ -2,9 +2,8 @@
 //! Hyper-V Synthetic Interrupt Controller (SynIC) contract & protocol constants shared between
 //! KVM Hyper-V bindings (`hypervisor/kvm/hyperv.rs`) and the VMBus bridge (`devices/vmbus`).
 
-use std::os::fd::RawFd;
-
 use crate::error::VmmError;
+use crate::os::RawObject;
 
 #[cfg(target_os = "linux")]
 pub(crate) fn new_eventfd() -> std::io::Result<std::fs::File> {
@@ -89,11 +88,12 @@ pub trait SynicBackend: Send + Sync {
     /// Atomically set bit `flag` (`0..2048`) in `vp_index`'s SIEFP page for `sint` and raise SINT.
     fn signal_event_flag(&self, vp_index: u32, sint: u8, flag: u16) -> Result<(), VmmError>;
 
-    /// Register a kernel `eventfd` for fast `HvSignalEvent(conn_id)` delivery (`KVM_HYPERV_EVENTFD`).
-    fn register_eventfd(&self, conn_id: u32, fd: RawFd) -> Result<(), VmmError>;
+    /// Register an `eventfd`, or an event object on Windows, for fast `HvSignalEvent(conn_id)` delivery
+    /// (`KVM_HYPERV_EVENTFD`).
+    fn register_eventfd(&self, conn_id: u32, fd: RawObject) -> Result<(), VmmError>;
 
     /// Unregister a previously bound `KVM_HYPERV_EVENTFD` connection ID.
-    fn unregister_eventfd(&self, conn_id: u32, fd: RawFd) -> Result<(), VmmError>;
+    fn unregister_eventfd(&self, conn_id: u32, fd: RawObject) -> Result<(), VmmError>;
 
     /// Record a guest SynIC MSR write (`SCONTROL`, `SIMP`, `SIEFP`, `SINTx`, `EOM`) for `vcpu_idx`.
     fn on_synic_msr(&self, update: SynicMsrUpdate);
@@ -102,10 +102,10 @@ pub trait SynicBackend: Send + Sync {
     /// are cleared by the hypervisor without a notification.
     fn reset(&self) {}
 
-    /// Optional `(vp_index, RawFd)` eventfds signaled by KVM (`KVM_IRQFD_FLAG_RESAMPLE`) when
+    /// Optional `(vp_index, RawObject)` eventfds signaled by KVM (`KVM_IRQFD_FLAG_RESAMPLE`) when
     /// the guest acknowledges a message SINT via `HV_X64_MSR_EOM`. The backend keeps these
     /// nonblocking descriptors open for its lifetime.
-    fn eom_resample_fds(&self) -> Vec<(u32, RawFd)> {
+    fn eom_resample_fds(&self) -> Vec<(u32, RawObject)> {
         Vec::new()
     }
 }
@@ -138,11 +138,11 @@ impl SynicBackend for NoopSynicBackend {
         Err(VmmError::unsupported("Hyper-V SynIC is not enabled"))
     }
 
-    fn register_eventfd(&self, _conn_id: u32, _fd: RawFd) -> Result<(), VmmError> {
+    fn register_eventfd(&self, _conn_id: u32, _fd: RawObject) -> Result<(), VmmError> {
         Err(VmmError::unsupported("Hyper-V eventfd is not enabled"))
     }
 
-    fn unregister_eventfd(&self, _conn_id: u32, _fd: RawFd) -> Result<(), VmmError> {
+    fn unregister_eventfd(&self, _conn_id: u32, _fd: RawObject) -> Result<(), VmmError> {
         Err(VmmError::unsupported("Hyper-V eventfd is not enabled"))
     }
 
