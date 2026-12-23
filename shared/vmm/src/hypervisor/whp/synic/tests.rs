@@ -31,8 +31,8 @@ const TASK: u64 = 0xe000;
 
 const CONNECTION: u32 = 7;
 const VECTOR: u64 = 0x41;
-/// What the guest writes to its ports, four bytes wide: the first number of a message, that it made room for another,
-/// the flags of its events, and the result of a hypercall.
+/// What the guest writes to its ports, four bytes wide: the first number of a message, that it made room for
+/// another, the flags of its events, and the result of a hypercall.
 const MESSAGE: u64 = 0;
 const ROOM: u64 = 4;
 const FLAGS: u64 = 8;
