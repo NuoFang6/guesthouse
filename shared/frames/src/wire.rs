@@ -51,7 +51,8 @@ const SLOTS_WANTED: u16 = 7;
 const CLIPBOARD: u16 = 8;
 const HEADER: usize = 8;
 
-/// The buffers of a ring's slots, in slot order, as handle values in the process that opens them.
+/// The buffers of a ring's slots, in slot order, as handle values in the process that opens them, or as places in
+/// the memory that a producer shares with its viewer ([`crate::memory`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Handles {
     pub generation: u32,

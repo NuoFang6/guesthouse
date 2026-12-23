@@ -19,6 +19,7 @@ use super::*;
 use crate::devices::fw_cfg::FwCfg;
 use crate::os::pipe_tests::{Client, new_name};
 
+pub(crate) mod memory;
 pub(crate) mod stand_in;
 pub(crate) mod trouble;
 pub(crate) mod viewer;

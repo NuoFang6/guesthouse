@@ -567,9 +567,13 @@ mod cards;
 #[cfg(windows)]
 mod gpu;
 #[cfg(windows)]
+mod memory;
+#[cfg(windows)]
 mod view;
 #[cfg(windows)]
 pub(crate) mod windows_sink;
+#[cfg(windows)]
+pub use memory::FrameMemory;
 #[cfg(windows)]
 pub use windows_sink::FramePipeRamFbSink;
 

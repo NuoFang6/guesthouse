@@ -363,6 +363,10 @@ pub struct MachineConfig {
     pub disk_cow: DiskCowMode,
     /// Optional Linux `guesthouse-frame-socket` path for `ramfb` boot display (`--frame-sock <path>`).
     pub frame_sock: Option<PathBuf>,
+    /// The memory that whoever started this process made for the guest's pictures, by the number of its handle.
+    /// Without it a viewer gets a graphics card's textures, which a VMM in a sandbox can't make. A Windows host
+    /// only.
+    pub frame_memory: Option<usize>,
     /// Where the VM's window sends its keyboard and pointer, in QMP's words (`--input-sock <path>`, Linux).
     pub input_sock: Option<PathBuf>,
     /// Optional pre-opened `/dev/kvm` descriptor passed by a launcher (`--kvm-fd <fd>`).
@@ -501,6 +505,7 @@ impl Default for MachineConfig {
             halt_poll_ns: None,
             disk_cow: DiskCowMode::Off,
             frame_sock: None,
+            frame_memory: None,
             input_sock: None,
             kvm_fd: None,
             no_namespaces: false,

@@ -26,6 +26,7 @@ use windows_sys::Win32::Foundation::GetHandleInformation;
 use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 
 use super::super::super::gpu::{Direct3D, function};
+use super::memory::Window;
 use super::*;
 use crate::os::pipe_tests::Client;
 
@@ -157,6 +158,8 @@ pub(crate) struct Viewer {
     card: Option<Card>,
     pub(crate) handles: Vec<u64>,
     textures: Vec<ID3D11Texture2D>,
+    /// Where the pictures are if they are no textures.
+    pub(crate) memory: Option<Window>,
     /// On its screen, so to say.
     current: Option<Frame>,
     /// What that shows.
@@ -177,11 +180,23 @@ impl Viewer {
             card: None,
             handles: Vec::new(),
             textures: Vec::new(),
+            memory: None,
             current: None,
             seen: None,
         };
         viewer.answer();
         viewer
+    }
+
+    /// One that was given the memory with the pictures.
+    pub(crate) fn connect_with(name: &OsStr, memory: Window) -> Self {
+        Self { memory: Some(memory), ..Self::connect(name) }
+    }
+
+    /// What is on its screen, and where in the memory that is.
+    pub(crate) fn shown_from_memory(&self) -> Option<(Seen, u64, Frame)> {
+        let frame = self.current?;
+        Some((self.seen.clone()?, self.handles[frame.slot as usize], frame))
     }
 
     pub(crate) fn answer(&mut self) {
@@ -222,13 +237,15 @@ impl Viewer {
             };
             match self.view.take(packet).unwrap() {
                 Change::Buffers { handles, .. } => {
-                    let mut card = self.card.take().unwrap_or_else(Card::largest);
-                    // It changes its card only while it holds nothing of the last one.
-                    if self.current.is_none() && card.try_open(handles[0]).is_err() {
-                        card = Card::opening(handles[0]);
+                    if self.memory.is_none() {
+                        let mut card = self.card.take().unwrap_or_else(Card::largest);
+                        // It changes its card only while it holds nothing of the last one.
+                        if self.current.is_none() && card.try_open(handles[0]).is_err() {
+                            card = Card::opening(handles[0]);
+                        }
+                        self.textures = handles.iter().map(|&handle| card.open(handle)).collect();
+                        self.card = Some(card);
                     }
-                    self.textures = handles.iter().map(|&handle| card.open(handle)).collect();
-                    self.card = Some(card);
                     self.handles = handles;
                     if let Some(old) = self.current.take() {
                         self.view.shown(old);
@@ -244,7 +261,11 @@ impl Viewer {
     /// Show the next picture in the place of this one.
     pub(crate) fn show_within(&mut self, limit: Duration) -> Result<&Seen, &'static str> {
         let frame = self.wait(limit)?;
-        let seen = self.card.as_ref().unwrap().look(&self.textures[frame.slot as usize]);
+        let slot = frame.slot as usize;
+        let seen = match &self.memory {
+            Some(memory) => memory.look(self.handles[slot], &frame.descriptor),
+            None => self.card.as_ref().unwrap().look(&self.textures[slot]),
+        };
         assert_eq!((seen.width, seen.height), (frame.descriptor.width, frame.descriptor.height));
         if let Some(old) = self.current.replace(frame) {
             self.view.shown(old);

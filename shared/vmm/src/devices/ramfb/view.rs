@@ -11,6 +11,7 @@ use windows::Win32::System::Memory::{
 };
 
 use super::RamFbConfig;
+use crate::mem::volatile_copy_from_guest;
 use crate::os::RawObject;
 
 /// What a view of a section starts at a multiple of. Direct3D 12 also wants a heap's size to be one.
@@ -66,6 +67,23 @@ impl View {
 
     pub(super) fn cfg(&self) -> &RamFbConfig {
         &self.cfg
+    }
+
+    /// Copy the picture with the processor, each row right after the one before it.
+    ///
+    /// # Safety
+    /// There must be room for it at `to`, for this process to write to, that nothing else here refers to.
+    pub(super) unsafe fn copy_to(&self, to: NonNull<u8>) {
+        let length = self.cfg.width as usize * 4;
+        for row in 0..self.cfg.height as usize {
+            // SAFETY: the row is in the view, as `new` was told, and the caller answers for where it goes. The guest
+            // may be writing to it, which these loads allow for.
+            unsafe {
+                let from = self.first.as_ptr().add(self.start + row * self.cfg.stride as usize);
+                let to = std::slice::from_raw_parts_mut(to.as_ptr().add(row * length), length);
+                volatile_copy_from_guest(from, to);
+            }
+        }
     }
 
     /// A number that is another one when the picture is. The processor reads all of it for that, and writes

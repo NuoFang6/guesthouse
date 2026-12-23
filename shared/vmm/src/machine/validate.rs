@@ -245,6 +245,14 @@ impl MachineConfig {
         {
             return Err("--frame-sock path must not be empty".to_string());
         }
+        if self.frame_memory.is_some() {
+            if !cfg!(windows) {
+                return Err("--frame-memory is only taken on Windows".to_string());
+            }
+            if self.frame_sock.is_none() {
+                return Err("--frame-memory requires --frame-sock <path>".to_string());
+            }
+        }
         if let Some(ref p) = self.input_sock {
             if p.as_os_str().is_empty() {
                 return Err("--input-sock path must not be empty".to_string());

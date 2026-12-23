@@ -2,9 +2,12 @@
 //! What whoever started this process had it inherit, and named by number on its command line.
 
 use std::io;
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use kosm_bus_host::net::NetHelperHandles;
+
+use crate::devices::ramfb::FrameMemory;
 
 /// This process's side of its net helper, by what `--net-helper-handles` says. That works once, as a number
 /// may be another handle's when the one it named is closed.
@@ -16,4 +19,18 @@ pub fn net_helper_handles(option: &str) -> io::Result<NetHelperHandles> {
     // SAFETY: whoever started this process gave it these handles for this and nothing else, and says so on
     // its command line. They weren't taken before.
     unsafe { NetHelperHandles::from_option(option) }
+}
+
+/// The memory for the guest's pictures, by the number that `--frame-memory` gives. That works once too.
+pub fn frame_memory(number: usize) -> io::Result<FrameMemory> {
+    static TAKEN: AtomicBool = AtomicBool::new(false);
+    if TAKEN.swap(true, Ordering::Relaxed) {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "this process has its memory already"));
+    }
+    if number == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "0 is no handle"));
+    }
+    // SAFETY: as above, for this handle.
+    let section = unsafe { OwnedHandle::from_raw_handle(number as _) };
+    FrameMemory::map(&section)
 }

@@ -54,7 +54,7 @@ mod tests;
 pub use access::{create_secret, only_for_us};
 pub use client::ClientProcess;
 pub use console::on_console_end;
-pub use inherited::net_helper_handles;
+pub use inherited::{frame_memory, net_helper_handles};
 pub use left_behind::{end_if_thread_was_left_behind, leave_thread_behind};
 #[cfg(test)]
 pub(crate) use pipe::tests as pipe_tests;

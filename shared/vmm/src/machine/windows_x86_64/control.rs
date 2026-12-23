@@ -21,7 +21,7 @@ use crate::devices::ramfb::{FramePipeRamFbSink, RamFb, RamFbFrameSink, RamFbPubl
 use crate::machine::disks::pause::flush_disks;
 use crate::machine::input::MachineInputRouter;
 use crate::machine::{DiskController, MachineConfig};
-use crate::os::{OwnedObject, PipeEnd, leave_thread_behind, open_nofollow, serve_pipe};
+use crate::os::{OwnedObject, PipeEnd, frame_memory, leave_thread_behind, open_nofollow, serve_pipe};
 use crate::pci::{AhciPci, HdaPci, NvmePci, XhciPci};
 use crate::psci::ExitReason;
 use crate::storage::patience::PAUSE_PATIENCE;
@@ -44,7 +44,7 @@ pub(super) struct Names {
     control: Option<BoundControlServer>,
     serial: Option<Vec<PipeEnd>>,
     input: Option<BoundInputPipe>,
-    frames: Option<Arc<FramePipeRamFbSink>>,
+    frames: Option<Arc<dyn RamFbFrameSink>>,
 }
 
 impl Names {
@@ -56,15 +56,14 @@ impl Names {
         let serial = serial.transpose().map_err(|e| format!("--serial-sock: {e}"))?;
         let input = cfg.input_sock.as_deref().map(|name| BoundInputPipe::bind(name.as_os_str()));
         let input = input.transpose().map_err(|e| format!("--input-sock: {e}"))?;
-        let frames = cfg.frame_sock.as_deref().map(|name| FramePipeRamFbSink::bind(name.as_os_str()));
-        let frames = frames.transpose().map_err(|e| format!("--frame-sock: {e}"))?.map(Arc::new);
+        let frames = cfg.frame_sock.as_deref().map(|name| frame_sink(name, cfg.frame_memory)).transpose()?;
         let pid_file = cfg.resolved_pid_file().map(PidFile::take).transpose()?;
         Ok(Self { pid_file, control, serial, input, frames })
     }
 
     /// Whom the guest's picture goes to, if anybody.
     pub(super) fn frames(&self) -> Option<Arc<dyn RamFbFrameSink>> {
-        self.frames.clone().map(|frames| frames as _)
+        self.frames.clone()
     }
 
     /// Let clients in.
@@ -80,6 +79,15 @@ impl Names {
         let input = input.transpose().map_err(|e| format!("serve --input-sock: {e}"))?;
         Ok(Doors { _pid_file: self.pid_file, _control: control, _serial: serial, input, publisher })
     }
+}
+
+/// The pipe that viewers come to, with the pictures in memory if there is some for them.
+fn frame_sink(name: &Path, memory: Option<usize>) -> Result<Arc<dyn RamFbFrameSink>, String> {
+    let name = name.as_os_str();
+    let failed = |e| format!("--frame-sock: {e}");
+    let Some(memory) = memory else { return Ok(Arc::new(FramePipeRamFbSink::bind(name).map_err(failed)?)) };
+    let memory = frame_memory(memory).map_err(|e| format!("--frame-memory: {e}"))?;
+    Ok(Arc::new(FramePipeRamFbSink::bind_in_memory(name, memory).map_err(failed)?))
 }
 
 /// Dropping it takes the PID file away and closes the pipes, in the order of [`Names`], and waits for the graphics

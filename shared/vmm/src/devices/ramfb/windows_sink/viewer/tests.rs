@@ -37,7 +37,7 @@ fn handles_are_the_viewers_from_when_it_has_read_of_them() {
             assert!(started.elapsed() < Duration::from_secs(30));
             thread::sleep(Duration::from_millis(1));
         }
-        let mut viewer = Viewer::new(0, end.client_process().unwrap());
+        let mut viewer = Viewer::new(0, Some(end.client_process().unwrap()));
         // Events are as good as textures here.
         let objects: Vec<OwnedHandle> = (0..RING_SLOTS).map(|_| new_notify_event().unwrap()).collect();
         let raw: Vec<_> = objects.iter().map(|object| object.as_raw_handle() as RawObject).collect();

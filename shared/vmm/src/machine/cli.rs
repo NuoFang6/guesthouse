@@ -363,6 +363,11 @@ impl MachineConfig {
                 "--frame-sock" => {
                     cfg.frame_sock = Some(PathBuf::from(next_val("--frame-sock", &mut iter)?));
                 }
+                "--frame-memory" => {
+                    let v = next_val("--frame-memory", &mut iter)?;
+                    let number = v.parse().map_err(|e| format!("invalid --frame-memory '{v}': {e}"))?;
+                    cfg.frame_memory = Some(number);
+                }
                 "--kvm-fd" => {
                     let v = next_val("--kvm-fd", &mut iter)?;
                     cfg.kvm_fd = Some(v.parse::<i32>().map_err(|_| format!("invalid --kvm-fd '{v}'"))?);
@@ -691,6 +696,7 @@ Options:
                                   a pipe's full name
   --frame-sock <path>             Linux ramfb guesthouse-frame-socket listener path; on Windows a pipe's full name,
                                   for the firmware's and the boot's picture
+  --frame-memory <number>         Handle of the memory that viewers read the picture from (Windows, in a sandbox)
   --kvm-fd <fd>                   Pre-opened /dev/kvm file descriptor (>= 3; Linux KVM)
   --ram-fd <fd>                   Pre-opened sealed memfd for guest RAM handover (>= 3; Linux KVM)
   --no-namespaces [0|1]           Skip unprivileged Linux user/net/ipc/uts namespace isolation

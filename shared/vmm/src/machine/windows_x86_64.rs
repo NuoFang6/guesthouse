@@ -28,6 +28,7 @@ use crate::mem::GuestMemory;
 use crate::os::on_console_end;
 use crate::pci::HdaPci;
 use crate::psci::ExitReason;
+use crate::sandbox::jail_wanted;
 use crate::storage::last_saves::LastSaves;
 use crate::traits::IrqChip;
 use crate::virtio::HelperNetCard;
@@ -49,6 +50,13 @@ pub struct Machine;
 impl Machine {
     /// Run until the guest's end. It restarts inside of this.
     pub fn run(cfg: MachineConfig) -> Result<ExitReason, String> {
+        if cfg.frame_sock.is_some() && cfg.frame_memory.is_none() && jail_wanted() {
+            return Err(
+                "--frame-sock needs --frame-memory too: in its sandbox the VMM can't give a viewer a \
+                        graphics card's textures"
+                    .to_string(),
+            );
+        }
         let machine = WindowsMachine::new(&cfg)?;
         let vcpus = machine.vcpus.remote();
         on_console_end(move || vcpus.request_shutdown(ExitReason::Quit))
