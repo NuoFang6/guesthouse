@@ -242,8 +242,7 @@ impl WhpVcpu {
         // SAFETY: every bit pattern is a valid number.
         let is_write = unsafe { access.AccessInfo.AsUINT32 } & 1 != 0;
         let number = |value| WHV_REGISTER_VALUE { Reg64: value };
-        // The low four bits are the length of the instruction.
-        let next = number(context.Rip + u64::from(context._bitfield & 0xf));
+        let next = number(after(context));
         let (msr, amd) = (access.MsrNumber, host_is_amd());
         if is_write && msr::ignores_write(msr, amd) {
             return self.partition.set_registers(self.index, &[WHvX64RegisterRip], &[next]);
@@ -257,6 +256,12 @@ impl WhpVcpu {
         // Windows refuses this fault without an error code, and leaves it out itself in real mode.
         raise(&self.partition, self.index, GENERAL_PROTECTION, true)
     }
+}
+
+/// Where the guest goes on after the instruction it left at. Behind the last address comes the first.
+pub(super) fn after(context: &WHV_VP_EXIT_CONTEXT) -> u64 {
+    // The low four bits are the length of the instruction.
+    context.Rip.wrapping_add(u64::from(context._bitfield & 0xf))
 }
 
 /// Give a processor that has left the guest a fault at the instruction it left at.

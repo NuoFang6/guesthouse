@@ -20,7 +20,13 @@ fn supported_versions_and_invalid_hypercalls() {
             assert_eq!(g.post_on(4, &contact(version, sint)), HV_STATUS_INVALID_PARAMETER);
         }
     }
-    assert_eq!(g.hypercall(0x5e, 0), HV_STATUS_INVALID_HYPERCALL_CODE);
+    // With a repeat count, too, which no call that we know takes.
+    for more in [0, 1 << 32] {
+        assert_eq!(g.hypercall(more | 0x5e, 0), HV_STATUS_INVALID_HYPERCALL_CODE);
+    }
+    for code in [0x5c, 0x5d] {
+        assert_eq!(g.hypercall(1 << 32 | code, POST), HV_STATUS_INVALID_HYPERCALL_INPUT);
+    }
     assert_eq!(g.hypercall(0x1005c, POST), HV_STATUS_INVALID_HYPERCALL_INPUT);
     assert_eq!(g.hypercall(0x5c, POST + 3), HV_STATUS_INVALID_ALIGNMENT);
     assert_eq!(g.hypercall(0x5d, SIGNAL + 4), HV_STATUS_INVALID_ALIGNMENT);

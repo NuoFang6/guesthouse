@@ -15,7 +15,7 @@ use windows_sys::core::HRESULT;
 
 use super::api::{Aligned, check};
 use super::partition::WhpPartition;
-use super::vcpu::raise;
+use super::vcpu::{after, raise};
 use crate::devices::vmbus::{
     HV_EVENT_FLAGS_BYTE_COUNT, HV_MESSAGE_SIZE, HV_MESSAGE_TYPE_NONE, HV_STATUS_INVALID_HYPERCALL_CODE,
     HV_SYNIC_MAX_MSG_PAYLOAD, HV_SYNIC_SINT_COUNT, HV_X64_MSR_EOM, HypercallInfo, SynicBackend,
@@ -57,7 +57,8 @@ fn delivered(call: &str, result: HRESULT) -> Result<(), VmmError> {
     const ERROR_HV_INVALID_SYNIC_STATE: HRESULT = 0xc035_0018_u32 as HRESULT;
     const ERROR_HV_OBJECT_IN_USE: HRESULT = 0xc035_0019_u32 as HRESULT;
     match result {
-        // The guest hasn't set up this SINT, or turned it off.
+        // The guest hasn't set up this SINT, or turned it off, or masked it. The message is lost in each case,
+        // while KVM leaves one for a masked SINT in its place, where the guest may still look for it.
         ERROR_HV_INVALID_SYNIC_STATE => Err(VmmError::NoDevice),
         // The last message is still in its place.
         ERROR_HV_OBJECT_IN_USE => Err(VmmError::Busy),
@@ -248,8 +249,11 @@ pub(super) fn answer(
     let number = |value| WHV_REGISTER_VALUE { Reg64: value };
     // SAFETY: every bit pattern of both is a valid number.
     let (state, code) = unsafe { (context.ExecutionState.AsUINT16, context.Cs.Anonymous.Attributes) };
-    // Windows hands on a program's call as well, and only the guest's system may make one.
-    if state & (CPL | PROTECTED) != PROTECTED {
+    // SAFETY: every bit pattern is a valid number.
+    let enabled = unsafe { partition.registers(vp, &[WHvX64RegisterHypercall])?[0].Reg64 } & 1 != 0;
+    // Windows hands on calls that are none as well: only the guest's system may make one, not its programs, and
+    // only after it has turned them on.
+    if state & (CPL | PROTECTED) != PROTECTED || !enabled {
         const INVALID_OPCODE: u32 = 6;
         return raise(partition, vp, INVALID_OPCODE, false);
     }
@@ -265,8 +269,7 @@ pub(super) fn answer(
         Some(vmbus) => vmbus.on_hypercall(info),
         None => u64::from(HV_STATUS_INVALID_HYPERCALL_CODE),
     };
-    // The low four bits are the length of the instruction.
-    let next = number(context.Rip + u64::from(context._bitfield & 0xf));
+    let next = number(after(context));
     if longmode {
         partition.set_registers(vp, &[WHvX64RegisterRax, WHvX64RegisterRip], &[number(result), next])
     } else {

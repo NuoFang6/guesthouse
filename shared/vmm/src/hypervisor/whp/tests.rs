@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Hypervisor::*;
 
 use super::irq::decode_msi;
+use super::vcpu::after;
 use super::*;
 use crate::arch::x86_64::layout::X86_IOAPIC_BASE;
 use crate::error::VmmError;
@@ -450,6 +451,12 @@ fn a_process_has_one_vm_at_a_time() {
     assert!(matches!(WhpPartition::new(1), Err(VmmError::Unsupported(_))));
     drop(first);
     WhpPartition::new(1).unwrap();
+}
+
+#[test]
+fn the_first_address_comes_after_the_last() {
+    let next = |rip| after(&WHV_VP_EXIT_CONTEXT { Rip: rip, _bitfield: 0xf3, ..Default::default() });
+    assert_eq!([0x1000, u64::MAX - 2, u64::MAX].map(next), [0x1003, 0, 2]);
 }
 
 #[test]

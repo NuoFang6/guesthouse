@@ -304,10 +304,11 @@ impl VmbusBridge {
 
     pub(super) fn hypercall(&self, call: HypercallInfo) -> Result<(), u16> {
         let fast = call.input & FAST != 0;
-        if call.input >> 17 != 0 {
-            return Err(HV_STATUS_INVALID_HYPERCALL_INPUT);
-        }
         match call.input as u16 {
+            // Only for the calls there are. Any other is unknown, whatever else its input says.
+            HVCALL_POST_MESSAGE | HVCALL_SIGNAL_EVENT if call.input >> 17 != 0 => {
+                Err(HV_STATUS_INVALID_HYPERCALL_INPUT)
+            }
             HVCALL_POST_MESSAGE => {
                 if fast {
                     return Err(HV_STATUS_INVALID_HYPERCALL_INPUT);

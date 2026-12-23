@@ -258,8 +258,8 @@ pub struct WhpVcpuManager {
 }
 
 impl WhpVcpuManager {
-    /// Make every processor of the partition. They wait for [`Self::start`]. Without a `vmbus` the guest's
-    /// messages for one are answered as on a PC that knows of none.
+    /// Make every processor of the partition. They wait for [`Self::start`]. Without a `vmbus` the guest isn't
+    /// told that it may post messages, and a call that does so all the same is one that nobody knows.
     pub fn new(
         partition: Arc<WhpPartition>,
         irq: Arc<WhpIrqChip>,

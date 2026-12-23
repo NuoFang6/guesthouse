@@ -67,17 +67,20 @@ fn a_reset_from_outside_closes_the_channels() {
             assert!(machine.vcpus.status().exit_reason.is_none());
             std::thread::sleep(Duration::from_millis(5));
         }
-        let before = signal();
+        while signal() != 0 {
+            assert!(machine.vcpus.status().exit_reason.is_none(), "it never opened its channel");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         // The next guest waits, so that it isn't the one who closes them.
         machine.vcpus.stop().unwrap();
         machine.vcpus.request_reset(WhpResetCause::Host);
         let deadline = Instant::now() + Duration::from_secs(10);
-        while signal() == before && Instant::now() < deadline {
+        while signal() == 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
         let after = signal();
         machine.vcpus.cont().unwrap();
-        assert_eq!((before, after), (0, HV_STATUS_INVALID_CONNECTION_ID.into()));
+        assert_eq!(after, u64::from(HV_STATUS_INVALID_CONNECTION_ID));
     });
 }
 
@@ -105,6 +108,10 @@ fn linux_finds_our_vmbus_and_sets_its_clock_after_a_pause() {
         assert_eq!(log.matches(driver).count(), programs.len(), "{driver}\n{log}");
     }
     let offsets = offsets(&disk);
-    let (first, last) = (offsets[0], offsets[CLOCKS - 1]);
-    assert!((last - first - paused).abs() < 0.25, "after a pause of {paused} s: {offsets:?}\n{log}");
+    // The pause is the longest step. A shorter one may come first: until it hears from us, Linux has the time
+    // from a clock that knows only whole seconds.
+    let step = |at: &usize| offsets[at + 1] - offsets[*at];
+    let before = (0..CLOCKS - 1).max_by(|a, b| step(a).total_cmp(&step(b))).unwrap();
+    let step = offsets[CLOCKS - 1] - offsets[before];
+    assert!((step - paused).abs() < 0.25, "after a pause of {paused} s: {offsets:?}\n{log}");
 }
