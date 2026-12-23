@@ -236,12 +236,22 @@ static void APIENTRY q_execute12(D3D12DDI_HCOMMANDQUEUE hq, UINT count,
 		UMD12_COMMAND_LIST *cls[64];
 	} stack;
 	void *heap = NULL;
-	BOOL views;
+	BOOL views, presents = FALSE;
 	UINT i, j;
 	UINT64 mark_v;
 
 	if (!q || !q->inner || !count || !lists)
 		return;
+	for (i = 0; i < count; i++) {
+		UMD12_COMMAND_LIST *cl = lists[i].pDrvPrivate;
+
+		if (cl && cl->has_present) {
+			presents = TRUE;
+			break;
+		}
+	}
+	if (!presents)
+		umd_frame_cap_turn(&q->frame_cap);
 	for (i = 0; i < count; i++) {
 		UMD12_COMMAND_LIST *cl = lists[i].pDrvPrivate;
 

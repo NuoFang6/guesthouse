@@ -139,13 +139,11 @@ static void sleep_for(struct umd_frame_cap *cap, ULONGLONG ticks)
 	Sleep((DWORD)(ticks * 1000 / ticks_a_second));
 }
 
-void umd_frame_cap_wait(struct umd_frame_cap *cap, UINT flip_interval)
+static void wait_locked(struct umd_frame_cap *cap, UINT flip_interval, UINT catchup_shift)
 {
 	LONGLONG now, period, due;
 	UINT fps;
 
-	if (!cap)
-		return;
 	InitOnceExecuteOnce(&setting_once, read_setting, NULL, NULL);
 	if (!setting)
 		return;
@@ -162,13 +160,57 @@ void umd_frame_cap_wait(struct umd_frame_cap *cap, UINT flip_interval)
 		sleep_for(cap, (ULONGLONG)(due - now));
 		now = now_ticks();
 	}
-	cap->next = (!due || now - due >= period) ? now + period : due + period;
+	// D3D12 only makes up for the timer's own lateness (period >> 3), not a slow frame; D3D11 keeps period.
+	cap->next = (!due || now - due >= (period >> catchup_shift)) ? now + period : due + period;
+}
+
+void umd_frame_cap_wait(struct umd_frame_cap *cap, UINT flip_interval)
+{
+	if (!cap)
+		return;
+	AcquireSRWLockExclusive(&cap->lock);
+	wait_locked(cap, flip_interval, 0);
+	ReleaseSRWLockExclusive(&cap->lock);
+}
+
+void umd_frame_cap_turn(struct umd_frame_cap *cap)
+{
+	if (!cap)
+		return;
+	AcquireSRWLockExclusive(&cap->lock);
+	if (cap->owed) {
+		UINT interval = cap->interval;
+
+		cap->owed = 0;
+		wait_locked(cap, interval, 3);
+	}
+	ReleaseSRWLockExclusive(&cap->lock);
+}
+
+void umd_frame_cap_owe(struct umd_frame_cap *cap, UINT flip_interval)
+{
+	if (!cap)
+		return;
+	AcquireSRWLockExclusive(&cap->lock);
+	if (cap->owed) {
+		UINT prev = cap->interval;
+
+		cap->owed = 0;
+		wait_locked(cap, prev, 3);	// two presents with no submit between
+	}
+	cap->interval = flip_interval;
+	cap->owed = 1;
+	ReleaseSRWLockExclusive(&cap->lock);
 }
 
 void umd_frame_cap_end(struct umd_frame_cap *cap)
 {
-	if (cap && cap->timer) {
+	if (!cap)
+		return;
+	AcquireSRWLockExclusive(&cap->lock);
+	if (cap->timer) {
 		CloseHandle(cap->timer);
 		cap->timer = NULL;
 	}
+	ReleaseSRWLockExclusive(&cap->lock);
 }

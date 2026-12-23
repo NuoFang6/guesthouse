@@ -203,9 +203,9 @@ void APIENTRY umd12_cl_present(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HCOMMANDQUEUE
 	if (args) {
 		umd_monitor_shown(KOSM_FEED_API_D3D12, src ? (UINT)src->desc.Width : 0, src ? src->desc.Height : 0,
 				  args->FlipInterval);
-		// The runtime presents after this returns, so here the cap
-		// holds the frame before it is shown (umd_framecap.c).
-		umd_frame_cap_wait(q ? &q->frame_cap : NULL, args->FlipInterval);
+		// Let the runtime present this frame now and wait before the
+		// next frame's first non-present submit (umd_framecap.c).
+		umd_frame_cap_owe(q ? &q->frame_cap : NULL, args->FlipInterval);
 	}
 }
 
