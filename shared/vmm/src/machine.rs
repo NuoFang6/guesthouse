@@ -260,6 +260,8 @@ pub struct MachineConfig {
     pub ipa_bits: Option<u32>,
     pub code_path: PathBuf,
     pub vars_path: PathBuf,
+    /// Instead of `vars_path`, on Windows: this process keeps the variables, and the guest can only ask for them.
+    pub uefi_vars: Option<PathBuf>,
     pub disks: Vec<DiskSpec>,
     pub cdrom: Option<PathBuf>,
     pub answer_disc: Option<PathBuf>,
@@ -404,6 +406,7 @@ impl Default for MachineConfig {
             ipa_bits: None,
             code_path: PathBuf::new(),
             vars_path: PathBuf::new(),
+            uefi_vars: None,
             disks: Vec::new(),
             cdrom: None,
             answer_disc: None,

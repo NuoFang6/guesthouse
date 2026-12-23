@@ -601,3 +601,21 @@ fn nvfwd_virgl_and_fw_cfg_cli_parsing_and_validation() {
     expect_err(&["--fw-cfg-string", "etc/foo=bar"], "opt/");
     expect_err(&["--fw-cfg-string", "opt/=bar"], "opt/");
 }
+
+#[test]
+fn the_variables_are_either_in_a_flash_or_outside_of_the_guest() {
+    let parse = |args: &[&str]| match MachineConfig::parse_args(args.iter().copied()) {
+        Ok(CliParseOutcome::Run(cfg)) => Ok(cfg.uefi_vars),
+        Ok(_) => panic!("expected Run"),
+        Err(error) => Err(error),
+    };
+    let outside = ["--uefi-vars", "/vm/vars.fd"];
+    let alone = parse(&[&["--code", "/fw/code.fd"], &outside[..]].concat());
+    if cfg!(all(windows, target_arch = "x86_64")) {
+        assert_eq!(alone, Ok(Some("/vm/vars.fd".into())));
+    } else {
+        assert!(alone.is_err());
+    }
+    parse(&[&["--code", "/fw/code.fd", "--vars", "/vm/other.fd"], &outside[..]].concat()).unwrap_err();
+    parse(&[&["--kernel", "/boot/vmlinuz"], &outside[..]].concat()).unwrap_err();
+}

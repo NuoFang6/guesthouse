@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
+use guesthouse_firmware_store::keys::{Signed, append, are_good};
+use guesthouse_firmware_store::{Guid, SECURITY_DATABASE};
+
+use super::*;
+
+const CONTENT: &[u8] = b"what is signed";
+
+/// Made by `vectors.ps1` beside it.
+fn vector(name: &str) -> Vec<u8> {
+    let mut lines = include_str!("vectors.txt").lines().filter_map(|line| line.split_once(' '));
+    let (_, hex) = lines.find(|(other, _)| *other == name).unwrap();
+    hex.as_bytes()
+        .chunks(2)
+        .map(|two| u8::from_str_radix(std::str::from_utf8(two).unwrap(), 16).unwrap())
+        .collect()
+}
+
+fn by_key(name: &str, issued: bool) -> bool {
+    is_signed_by(&vector(name), CONTENT, &vector("key"), issued)
+}
+
+#[test]
+fn a_signature_by_the_key_or_one_it_signed_counts() {
+    for name in ["by_key", "by_key_sha384"] {
+        assert!(by_key(name, false), "{name}");
+        assert!(by_key(name, true), "{name}");
+    }
+    for name in ["by_between", "by_last"] {
+        assert!(by_key(name, true), "{name}");
+        assert!(!by_key(name, false), "{name}");
+    }
+}
+
+#[test]
+fn no_other_signature_counts() {
+    for name in ["by_key_sha1", "by_two", "by_last_alone", "by_beyond", "by_false_key", "by_false_last"] {
+        assert!(!by_key(name, false), "{name}");
+        assert!(!by_key(name, true), "{name}");
+    }
+}
+
+#[test]
+fn a_changed_signature_or_content_does_not_count() {
+    let (key, good) = (vector("key"), vector("by_last"));
+    assert!(!is_signed_by(&good, b"what is signeD", &key, true));
+    assert!(!is_signed_by(&good, b"", &key, true));
+    assert!(!is_signed_by(&good, CONTENT, &[], true));
+    assert!(!is_signed_by(&[], CONTENT, &key, true));
+    // The signature itself is at the end.
+    for from_end in [1, 100, 256] {
+        let mut bad = good.clone();
+        let at = bad.len() - from_end;
+        bad[at] ^= 1;
+        assert!(!is_signed_by(&bad, CONTENT, &key, true), "{from_end}");
+    }
+    for end in (0..good.len()).step_by(37) {
+        assert!(!is_signed_by(&good[..end], CONTENT, &key, true), "{end}");
+    }
+}
+
+/// The certificates in a signature that may sign others.
+fn issuers(signature: &[u8]) -> Vec<Vec<u8>> {
+    let element = |at: usize| match signature[at..] {
+        // Windows also takes the part inside of it that is signed, which begins with a version.
+        [0x30, 0x82, high, low, 0x30, ..] => {
+            signature.get(at..at + 4 + usize::from(u16::from_be_bytes([high, low])))
+        }
+        _ => None,
+    };
+    let mut found = Vec::new();
+    for der in (0..signature.len()).filter_map(element) {
+        if Certificate::read(der).is_some_and(|certificate| certificate.may_sign_others()) {
+            found.push(der.to_vec());
+        }
+    }
+    found
+}
+
+/// Windows has the changes it sends to the firmware on every PC, signed by Microsoft.
+#[test]
+fn the_changes_windows_sends_are_signed_by_microsoft_s_key() {
+    let folder = std::path::Path::new(r"C:\Windows\System32\SecureBootUpdates");
+    let mut seen = 0;
+    for (file, name) in [
+        ("dbxupdate.bin", "dbx"),
+        ("DBUpdateOROM2023.bin", "db"),
+        ("DBXUpdateSVN.bin", "dbx"),
+        ("DBUpdate1P2023.bin", "db"),
+        ("DBUpdate3P2023.bin", "db"),
+    ] {
+        let Ok(bytes) = std::fs::read(folder.join(file)) else { continue };
+        let change = Signed::read(&bytes).unwrap();
+        let name: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        // To be added, and with the four attributes such variables have.
+        let attributes = 0x67u32.to_le_bytes();
+        let vendor: Guid = SECURITY_DATABASE;
+        let content = [&name, &vendor[..], &attributes, &change.time.0, change.value].concat();
+        let keys = issuers(change.signature);
+        assert_eq!(keys.len(), 1, "{file}");
+        assert!(is_signed_by(change.signature, &content, &keys[0], true), "{file}");
+        assert!(!is_signed_by(change.signature, &content, &keys[0], false), "{file}");
+        assert!(!is_signed_by(change.signature, &content, &vector("key"), true), "{file}");
+        assert!(!is_signed_by(change.signature, &content[1..], &keys[0], true), "{file}");
+        assert!(are_good(change.value, false), "{file}");
+        assert_eq!(append(change.value, change.value).unwrap(), change.value, "{file}");
+        seen += 1;
+    }
+    if seen == 0 {
+        eprintln!("skipped: {} has none of the files", folder.display());
+    }
+}

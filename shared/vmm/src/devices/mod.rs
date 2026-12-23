@@ -13,6 +13,8 @@ pub mod pl011;
 pub mod pl031;
 pub mod ramfb;
 pub mod tpm_crb;
+#[cfg(windows)]
+pub mod uefi_vars;
 pub mod vmbus;
 
 pub use acpi_ged::{ACPI_GED_EVT_PWRBTN, AcpiGed};

@@ -18,6 +18,7 @@ use super::q35::{
 use super::{MachineConfig, SmmMode, validate_or_create_run_dir};
 use crate::arch::x86_64::layout::{X86_HIGH_RAM_BASE, X86_LOW_RAM_BASE, X86_LOW_RAM_MAX};
 use crate::arch::x86_64::{CpuidEntry, X86PFlash, igvm_parameter_areas};
+use crate::devices::uefi_vars::UefiVars;
 use crate::error::VmmError;
 use crate::hypervisor::whp::{
     WhpClock, WhpIrqChip, WhpPartition, WhpPit, WhpResetCause, WhpStage2Mapper, WhpVcpuManager,
@@ -118,6 +119,7 @@ fn payload(
         let linux = DirectLinuxBoot::open(kernel, cfg.initrd.as_deref(), cmdline, acpi)?;
         return Ok((X86Boot::direct(linux, mem)?, None));
     }
+    // Empty with `uefi_vars`: then the guest has no flash it could write.
     let flash = load_ovmf_flash(&cfg.code_path, &cfg.vars_path, false)?;
     let code = flash.code_flash.backing_arc();
     let parameter_areas = igvm_parameter_areas((*code).as_ref());
@@ -171,8 +173,12 @@ impl WindowsMachine {
         let (off, again) = (Arc::clone(&remote), Arc::clone(&remote));
         let plan = Q35Plan::new(cfg, &mem, false, ovmf_gpa_limit(&address_leaves()))?;
         let vmbus = Vmbus::new(&plan.acpi, &partition, &mem, &remote)?;
-        let builder =
+        let mut builder =
             Q35Builder::new(cfg, Arc::clone(&mem), Arc::clone(&irq) as Arc<dyn IrqChip>, plan, None)?;
+        if let Some(path) = &cfg.uefi_vars {
+            let vars = UefiVars::open(path, Arc::clone(&mem)).map_err(|e| format!("--uefi-vars {e}"))?;
+            builder.uefi_vars = Some(Arc::new(vars));
+        }
         let sound = sound::add_card(cfg, &mem, &builder)?;
         let net_card = net_card::add(cfg, &builder.plan.slots, &builder.pci_bus, &mem, |bdf| {
             builder.pci_irqs.for_device(bdf)

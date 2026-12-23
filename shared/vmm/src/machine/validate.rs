@@ -75,6 +75,14 @@ impl MachineConfig {
                 return Err("--vars <vars.fd> is required".to_string());
             }
         }
+        if self.uefi_vars.is_some() {
+            if !cfg!(windows) {
+                return Err("--uefi-vars is there on Windows hosts only".to_string());
+            }
+            if self.kernel.is_some() || !self.vars_path.as_os_str().is_empty() {
+                return Err("--uefi-vars takes the place of --vars and needs --code".to_string());
+            }
+        }
         if let Some(ref spec) = self.cpu_pin
             && spec.trim().is_empty()
         {

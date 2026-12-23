@@ -82,6 +82,9 @@ impl MachineConfig {
                 }
                 "--code" => cfg.code_path = PathBuf::from(next_val("--code", &mut iter)?),
                 "--vars" => cfg.vars_path = PathBuf::from(next_val("--vars", &mut iter)?),
+                "--uefi-vars" => {
+                    cfg.uefi_vars = Some(PathBuf::from(next_val("--uefi-vars", &mut iter)?));
+                }
                 "--disk" => {
                     cfg.disks.push(DiskSpec::from_path(PathBuf::from(next_val("--disk", &mut iter)?)))
                 }
@@ -578,6 +581,8 @@ Options:
   --ipa-bits <36|40>              Guest IPA width override, macOS only (default: host max up to 40)
   --code <path>                   Read-only UEFI code flash image (edk2-aarch64-code.fd)
   --vars <path>                   Persistent UEFI NVRAM flash image (vars.fd)
+  --uefi-vars <path>              Such a file kept outside of the guest, for firmware built with QEMU_PV_VARS
+                                  (Windows hosts only, instead of --vars)
   --disk <path>                   Raw disk image, or on Windows a .vhdx (repeatable; first is primary boot disk)
   --disk-spec <json>              Structured disk JSON: {\"path\",\"read_only\",\"controller\",\"serial\",\"cow\",\"flush\"} (repeatable);
                                   \"cow\" and \"flush\" are not there on macOS, and {\"fd\",\"kind\":\"block\"|\"nbd\"} for \"path\",
