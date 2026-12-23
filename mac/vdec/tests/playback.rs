@@ -24,6 +24,10 @@ const FLUSH: u32 = 3;
 const CLOSE: u32 = 4;
 const DRAIN: u32 = 5;
 const DISPLAY_ORDER: u32 = 1;
+const RESET: u32 = 4;
+
+/// A frame with its pixels: time, width, height, NV12.
+type Picture = (i64, u32, u32, Vec<u8>);
 
 impl Decoder {
     fn start(name: &str) -> Self {
@@ -31,26 +35,41 @@ impl Decoder {
     }
 
     fn with_stderr(name: &str, stderr: Stdio) -> Self {
+        Self::launch(name, stderr, |_| {}).0
+    }
+
+    /// One that answers a DECODE once its frame is decoded, or before (whatever this test's own
+    /// environment says).
+    fn with_mode(name: &str, synchronous: bool) -> Self {
+        Self::launch(name, Stdio::piped(), |command| Self::mode(command, synchronous)).0
+    }
+
+    fn mode(command: &mut Command, synchronous: bool) {
+        command.env("GUESTHOUSE_VDEC_SYNC", if synchronous { "1" } else { "0" });
+    }
+
+    /// The listener is for a decoder that is to connect again, for which its file has to be kept.
+    fn launch(name: &str, stderr: Stdio, set: impl FnOnce(&mut Command)) -> (Self, Listener) {
         let path = std::env::temp_dir().join(format!("vdec-{name}-{}.sock", std::process::id()));
-        let listener = UnixListener::bind(&path).unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_guesthouse-vdec"))
-            .arg("--socket")
-            .arg(&path)
-            .stderr(stderr)
-            .spawn()
-            .unwrap();
-        let mut poll = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-        // SAFETY: listener owns the descriptor for the whole call.
-        let ready = unsafe { libc::poll(&raw mut poll, 1, 5000) };
-        std::fs::remove_file(path).unwrap();
-        if ready != 1 {
+        let listener = Listener(UnixListener::bind(&path).unwrap(), path);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_guesthouse-vdec"));
+        command.arg("--socket").arg(&listener.1).stderr(stderr);
+        set(&mut command);
+        let mut child = command.spawn().unwrap();
+        let Some(stream) = listener.accept() else {
             let _ = child.kill();
             let _ = child.wait();
             panic!("decoder did not connect");
-        }
-        let (stream, _) = listener.accept().unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        Self(child, stream)
+        };
+        (Self(child, stream), listener)
+    }
+
+    /// Ends the decoder and returns what it wrote to its log.
+    fn log(mut self) -> String {
+        self.0.kill().unwrap();
+        let mut log = String::new();
+        self.0.stderr.take().unwrap().read_to_string(&mut log).unwrap();
+        log
     }
 
     fn send(&mut self, cmd: u32, session: u32, pts: i64, extra: u32, au: &[u8]) {
@@ -99,6 +118,10 @@ impl Decoder {
     }
 
     fn frames(&mut self, session: u32) -> Vec<(i64, u32, u32)> {
+        self.pictures(session).into_iter().map(|(pts, w, h, _)| (pts, w, h)).collect()
+    }
+
+    fn pictures(&mut self, session: u32) -> Vec<Picture> {
         let mut out = vec![];
         loop {
             let h = self.reply();
@@ -112,13 +135,34 @@ impl Decoder {
             assert_eq!(h[3], h[6] * h[7] * 3 / 2);
             let mut nv12 = vec![0; h[3] as usize];
             self.1.read_exact(&mut nv12).unwrap();
-            out.push((pts, h[6], h[7]));
+            out.push((pts, h[6], h[7], nv12));
         }
     }
 
     fn command(&mut self, session: u32, cmd: u32) -> Vec<(i64, u32, u32)> {
         self.send(cmd, session, 0, 0, &[]);
         self.frames(session)
+    }
+}
+
+struct Listener(UnixListener, std::path::PathBuf);
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.1);
+    }
+}
+
+impl Listener {
+    fn accept(&self) -> Option<UnixStream> {
+        let mut poll = libc::pollfd { fd: self.0.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: the listener owns the descriptor for the whole call.
+        if unsafe { libc::poll(&raw mut poll, 1, 5000) } != 1 {
+            return None;
+        }
+        let (stream, _) = self.0.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        Some(stream)
     }
 }
 
@@ -405,6 +449,551 @@ fn consecutive_h264_picture_numbers_do_not_wait_for_the_level_limit() {
         assert_eq!(decoder.frames(id), [(pts, 128, 96)]);
     }
     assert!(decoder.command(id, DRAIN).is_empty());
+}
+
+/// Codec, clip and where its access units begin: an IDR and four frames of 128x96, an IDR of 192x128.
+const CLIPS: [(u32, &[u8], [usize; 6]); 2] =
+    [(1, H264, [0, 166, 227, 267, 312, 343]), (2, HEVC, [0, 200, 254, 298, 335, 372])];
+/// When the first five are shown.
+const SHOWN: [i64; 5] = [0, 4, 2, 1, 3];
+
+/// The five frames of 128x96 as DECODEs, the first one shown at `start`. No answer is waited for.
+fn send_group(decoder: &mut Decoder, id: u32, clip: &[u8], at: &[usize; 6], start: i64) {
+    for (pair, shown) in at.windows(2).zip(SHOWN) {
+        decoder.send(DECODE, id, start + shown, 1, &clip[pair[0]..pair[1]]);
+    }
+}
+
+/// Everything that comes back for `groups` groups, a change of size, and `groups` more.
+fn play(decoder: &mut Decoder, codec: u32, clip: &[u8], at: &[usize; 6], groups: i64) -> Vec<Picture> {
+    let id = decoder.open(codec);
+    let mut out = vec![];
+    for start in [0, groups * 5 + 1] {
+        for group in 0..groups {
+            send_group(decoder, id, clip, at, start + group * 5);
+            for _ in SHOWN {
+                out.extend(decoder.pictures(id));
+            }
+        }
+        if start == 0 {
+            decoder.send(DECODE, id, groups * 5, 1, &clip[at[5]..]);
+            out.extend(decoder.pictures(id));
+        }
+    }
+    decoder.send(DRAIN, id, 0, 0, &[]);
+    out.extend(decoder.pictures(id));
+    assert!(decoder.command(id, CLOSE).is_empty());
+    out
+}
+
+#[test]
+fn asynchronous_decode_gives_the_frames_of_synchronous_decode_in_the_same_order() {
+    const GROUPS: i64 = 12;
+    for (codec, clip, at) in &CLIPS {
+        let mut asynchronous = Decoder::with_mode(&format!("async-{codec}"), false);
+        let mut synchronous = Decoder::with_mode(&format!("sync-{codec}"), true);
+        let expected = play(&mut synchronous, *codec, clip, at, GROUPS);
+        let actual = play(&mut asynchronous, *codec, clip, at, GROUPS);
+        for pictures in [&expected, &actual] {
+            let times: Vec<_> = pictures.iter().map(|p| p.0).collect();
+            assert_eq!(times, (0..=GROUPS * 10).collect::<Vec<_>>(), "codec {codec}");
+        }
+        for (a, e) in actual.iter().zip(&expected) {
+            assert_eq!((a.1, a.2), (e.1, e.2), "codec {codec}, frame {}", a.0);
+            assert!(a.3 == e.3, "codec {codec}, frame {}: other pixels", a.0);
+        }
+        // The square moves, so equal pixels are not the pixels of one frame throughout.
+        assert!(expected[0].3 != expected[1].3 && expected[1].3 != expected[2].3);
+        assert!(asynchronous.log().contains(", asynchronous)"));
+        assert!(!synchronous.log().contains(", asynchronous)"));
+    }
+}
+
+#[test]
+fn a_flush_drops_the_frames_that_are_still_being_decoded() {
+    for (codec, clip, at) in &CLIPS {
+        let mut synchronous = Decoder::with_mode(&format!("flush-sync-{codec}"), true);
+        let expected = play(&mut synchronous, *codec, clip, at, 1);
+        let mut decoder = Decoder::with_mode(&format!("flush-{codec}"), false);
+        let id = decoder.open(*codec);
+        for round in 0..20 {
+            // The FLUSH is there before the first answer is read, a different depth each time.
+            let units = 2 + round % 4;
+            for (pair, shown) in at.windows(2).zip(SHOWN).take(units) {
+                decoder.send(DECODE, id, 1000 + shown, 1, &clip[pair[0]..pair[1]]);
+            }
+            decoder.send(FLUSH, id, 0, 0, &[]);
+            send_group(&mut decoder, id, clip, at, 0);
+            decoder.send(DRAIN, id, 0, 0, &[]);
+            for _ in 0..units {
+                assert!(decoder.frames(id).iter().all(|f| f.0 >= 1000), "round {round}");
+            }
+            assert!(decoder.frames(id).is_empty(), "round {round}: a FLUSH has no frames");
+            let mut out = decoder.pictures(id);
+            assert_eq!(out.iter().map(|p| p.0).collect::<Vec<_>>(), [0], "the first frame does not wait");
+            for _ in 0..5 {
+                out.extend(decoder.pictures(id));
+            }
+            assert_eq!(out.len(), 5, "round {round}");
+            assert!(out[..] == expected[..5], "codec {codec}, round {round}");
+        }
+        assert!(decoder.command(id, CLOSE).is_empty());
+    }
+}
+
+#[test]
+fn a_session_can_end_while_its_frames_are_being_decoded() {
+    for (codec, clip, at) in &CLIPS {
+        let (mut decoder, listener) = Decoder::launch(&format!("end-{codec}"), Stdio::inherit(), |command| {
+            Decoder::mode(command, false);
+        });
+        let play_one = |decoder: &mut Decoder, id: u32| {
+            send_group(decoder, id, clip, at, 0);
+            decoder.send(DRAIN, id, 0, 0, &[]);
+            let times: Vec<_> = (0..6).flat_map(|_| decoder.frames(id)).map(|f| f.0).collect();
+            assert_eq!(times, [0, 1, 2, 3, 4]);
+        };
+        // CLOSE, more often than there are sessions, next to one that goes on.
+        let other = decoder.open(*codec);
+        for _ in 0..20 {
+            let id = decoder.open(*codec);
+            send_group(&mut decoder, id, clip, at, 1000);
+            decoder.send(CLOSE, id, 0, 0, &[]);
+            for _ in SHOWN {
+                assert!(decoder.frames(id).iter().all(|f| f.0 >= 1000));
+            }
+            assert!(decoder.frames(id).is_empty());
+            play_one(&mut decoder, other);
+        }
+        // The next owner's OPEN ends the session of one that went away.
+        send_group(&mut decoder, other, clip, at, 1000);
+        decoder.send(OPEN, DISPLAY_ORDER | RESET, 7, *codec, &[]);
+        for _ in SHOWN {
+            decoder.frames(other);
+        }
+        let h = decoder.reply();
+        assert_eq!((h[1], h[4], h[8]), (0x81, 7, DISPLAY_ORDER | RESET));
+        play_one(&mut decoder, h[2]);
+        // The connection ends, and the same process connects again.
+        for _ in 0..5 {
+            let id = decoder.open(*codec);
+            send_group(&mut decoder, id, clip, at, 1000);
+            decoder.1.shutdown(std::net::Shutdown::Both).unwrap();
+            decoder.1 = listener.accept().expect("it connects again");
+            assert!(decoder.0.try_wait().unwrap().is_none());
+            let fresh = decoder.open(*codec);
+            play_one(&mut decoder, fresh);
+        }
+    }
+}
+
+/// One DECODE's or DRAIN's answer: ERR.extra (0 for DONE) and the frames before it.
+fn answer(decoder: &mut Decoder, id: u32) -> (u32, Vec<Picture>) {
+    let mut out = vec![];
+    loop {
+        let h = decoder.reply();
+        assert_eq!(h[2], id);
+        if h[1] != 0x82 {
+            assert_eq!((h[1] == 0x84, h[3]), (h[8] != 0, 0), "{h:?}");
+            return (h[8], out);
+        }
+        let mut nv12 = vec![0; h[3] as usize];
+        decoder.1.read_exact(&mut nv12).unwrap();
+        out.push((i64::from(h[4]) | (i64::from(h[5]) << 32), h[6], h[7], nv12));
+    }
+}
+
+/// The clip's second access unit with everything behind the slice's NAL header overwritten.
+fn corrupt(clip: &[u8], at: &[usize; 6], codec: u32) -> Vec<u8> {
+    let mut unit = clip[at[1]..at[2]].to_vec();
+    let start = unit.windows(3).rposition(|w| w == [0, 0, 1]).unwrap() + 3;
+    unit[start + codec as usize..].fill(0xff);
+    unit
+}
+
+#[test]
+fn a_corrupt_unit_fails_neither_the_idr_after_it_nor_a_drain() {
+    for (codec, clip, at) in &CLIPS {
+        let bad = corrupt(clip, at, *codec);
+        let idr = &clip[..at[1]];
+        let mut synchronous = Decoder::with_mode(&format!("bad-sync-{codec}"), true);
+        let id = synchronous.open(*codec);
+        synchronous.send(DECODE, id, 0, 1, idr);
+        let (end, good) = answer(&mut synchronous, id);
+        assert_eq!((end, good.len()), (0, 1));
+        synchronous.send(DECODE, id, 1, 1, &bad);
+        assert_eq!(answer(&mut synchronous, id), (3, vec![]), "codec {codec}: VideoToolbox refuses the unit");
+
+        let mut decoder = Decoder::with_mode(&format!("bad-{codec}"), false);
+        let id = decoder.open(*codec);
+        for round in 0..20 {
+            let what = format!("codec {codec}, round {round}");
+            // All of it is there before the first answer is read.
+            decoder.send(DECODE, id, 0, 1, idr);
+            decoder.send(DECODE, id, 1, 1, &bad);
+            decoder.send(DECODE, id, 10, 1, idr);
+            decoder.send(DRAIN, id, 0, 0, &[]);
+            decoder.send(DECODE, id, 20, 1, idr);
+            decoder.send(DECODE, id, 21, 1, &bad);
+            decoder.send(DRAIN, id, 0, 0, &[]);
+            let answers: Vec<_> = (0..7).map(|_| answer(&mut decoder, id)).collect();
+            for n in [0, 2, 3, 4, 6] {
+                assert_eq!(answers[n].0, 0, "{what}: answer {n} is a DONE");
+            }
+            // The unit's own answer says it only if VideoToolbox was that fast.
+            assert!([1, 5].iter().all(|n| matches!(answers[*n].0, 0 | 3)), "{what}");
+            let frames: Vec<_> = answers.into_iter().flat_map(|a| a.1).collect();
+            assert_eq!(frames.iter().map(|f| f.0).collect::<Vec<_>>(), [0, 10, 20], "{what}");
+            assert!(frames.iter().all(|f| f.3 == good[0].3), "{what}: other pixels");
+        }
+        assert!(decoder.command(id, CLOSE).is_empty());
+        assert!(decoder.log().contains(", asynchronous)"));
+    }
+}
+
+#[test]
+fn frames_with_the_same_time_keep_their_order_in_asynchronous_decode() {
+    for (codec, clip, at) in &CLIPS {
+        let play = |synchronous: bool| {
+            let mut decoder = Decoder::with_mode(&format!("same-{codec}-{synchronous}"), synchronous);
+            let id = decoder.open(*codec);
+            let mut out = vec![];
+            for times in [[0, 2, 1, 0, 1], [0, 0, 0, 0, 0], [0, 1, 1, 1, 1]].repeat(8) {
+                for (pair, pts) in at.windows(2).zip(times) {
+                    decoder.send(DECODE, id, pts, 1, &clip[pair[0]..pair[1]]);
+                }
+                decoder.send(DRAIN, id, 0, 0, &[]);
+                let group: Vec<_> = (0..6).flat_map(|_| decoder.pictures(id)).collect();
+                assert_eq!(group.len(), 5);
+                assert!(group.is_sorted_by_key(|p| p.0));
+                out.extend(group);
+            }
+            out
+        };
+        assert!(play(false) == play(true), "codec {codec}");
+    }
+}
+
+/// The decoder itself between a guest that has sent everything at once, a VideoToolbox that ends
+/// the units as it is told, and a pvg-host that takes surfaces or does not. One thread, so every run
+/// is the same. A picture's width is the number of its unit.
+const HARNESS: &str = r#"
+#import <CoreMedia/CoreMedia.h>
+#import <VideoToolbox/VideoToolbox.h>
+#include <mach/mach.h>
+#include <servers/bootstrap.h>
+#include "vdec_mach_proto.h"
+
+static OSStatus fake_create(CFAllocatorRef, CMVideoFormatDescriptionRef, CFDictionaryRef, CFDictionaryRef,
+			    const VTDecompressionOutputCallbackRecord *, VTDecompressionSessionRef *);
+static OSStatus fake_decode(VTDecompressionSessionRef, CMSampleBufferRef, VTDecodeFrameFlags, void *,
+			    VTDecodeInfoFlags *);
+static OSStatus fake_wait(VTDecompressionSessionRef);
+static kern_return_t fake_look_up(mach_port_t, const char *, mach_port_t *);
+static mach_msg_return_t fake_msg(mach_msg_header_t *, mach_msg_option_t, mach_msg_size_t, mach_msg_size_t,
+				  mach_port_name_t, mach_msg_timeout_t, mach_port_name_t);
+#define VTDecompressionSessionCreate fake_create
+#define VTDecompressionSessionDecodeFrame fake_decode
+#define VTDecompressionSessionWaitForAsynchronousFrames fake_wait
+#define bootstrap_look_up fake_look_up
+#define mach_msg fake_msg
+#define main guesthouse_vdec_main
+#include "guesthouse_vdec.m"
+#undef main
+#undef VTDecompressionSessionCreate
+
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s: line %d: %s\n", g_name, __LINE__, #x); exit(1); } } while (0)
+static const char *g_name;
+
+/* VideoToolbox: four units go in, then all four end, the last one first and the first one last. */
+enum how { FINE, BAD, REFUSED, DROPPED, LOST };
+struct unit { void *ref; CMTime pts; int n; };
+static VTDecompressionOutputCallbackRecord g_cb;
+static struct unit g_inside[MAX_ASYNC_INFLIGHT];
+static int g_ninside, g_taken;
+static enum how g_how[128];
+static int64_t g_pts[128];
+
+static void end_unit(struct unit u) {
+	CVPixelBufferRef pb = NULL;
+	if (g_how[u.n] == LOST) return;
+	if (g_how[u.n] == FINE) {
+		NSDictionary *attrs = @{ (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{} };
+		CHECK(CVPixelBufferCreate(NULL, 64 + 2 * (size_t)u.n, 64, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+					  (__bridge CFDictionaryRef)attrs, &pb) == kCVReturnSuccess);
+	}
+	g_cb.decompressionOutputCallback(g_cb.decompressionOutputRefCon, u.ref, pb ? noErr : kVTVideoDecoderBadDataErr,
+					 kVTDecodeInfo_Asynchronous, pb, u.pts, kCMTimeInvalid);
+	CVPixelBufferRelease(pb);
+}
+
+static OSStatus fake_create(CFAllocatorRef a, CMVideoFormatDescriptionRef f, CFDictionaryRef spec, CFDictionaryRef attrs,
+			    const VTDecompressionOutputCallbackRecord *cb, VTDecompressionSessionRef *out) {
+	g_cb = *cb;
+	return VTDecompressionSessionCreate(a, f, spec, attrs, cb, out);
+}
+
+static OSStatus fake_decode(VTDecompressionSessionRef dec, CMSampleBufferRef sb, VTDecodeFrameFlags flags, void *ref,
+			    VTDecodeInfoFlags *info) {
+	(void)dec;
+	const int n = g_taken++;
+	CHECK(n < 128 && flags == kVTDecodeFrame_EnableAsynchronousDecompression);
+	const CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb);
+	g_pts[n] = pts.value;
+	if (g_how[n] == REFUSED) return kVTVideoDecoderBadDataErr;
+	if (g_how[n] == DROPPED) {
+		*info = kVTDecodeInfo_FrameDropped;
+		return noErr;
+	}
+	*info = kVTDecodeInfo_Asynchronous;
+	CHECK(g_ninside < MAX_ASYNC_INFLIGHT);
+	g_inside[g_ninside++] = (struct unit){ ref, pts, n };
+	if (g_ninside == 4) {
+		g_ninside = 0;
+		const int order[4] = { 3, 1, 2, 0 };
+		for (int i = 0; i < 4; i++) end_unit(g_inside[order[i]]);
+	}
+	return noErr;
+}
+
+static OSStatus fake_wait(VTDecompressionSessionRef dec) {
+	(void)dec;
+	while (g_ninside > 0) end_unit(g_inside[--g_ninside]);
+	return noErr;
+}
+
+/* pvg-host: its table is full until the first surface is given back, if g_full says so. */
+static bool g_full;
+static uint32_t g_handles;
+
+static kern_return_t fake_look_up(mach_port_t bp, const char *name, mach_port_t *port) {
+	(void)bp;
+	(void)name;
+	return mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, port);
+}
+
+static mach_msg_return_t fake_msg(mach_msg_header_t *h, mach_msg_option_t option, mach_msg_size_t out, mach_msg_size_t in,
+				  mach_port_name_t reply, mach_msg_timeout_t ms, mach_port_name_t notify) {
+	(void)option; (void)out; (void)in; (void)reply; (void)ms; (void)notify;
+	const mach_msg_id_t id = h->msgh_id;
+	if (id == VDEC_MACH_MSG_IMPORT)
+		mach_port_deallocate(mach_task_self(), ((vdec_mach_import_msg *)h)->surface.name);
+	if (id == VDEC_MACH_MSG_RELEASE) g_full = false;
+	h->msgh_id = id | 0x8000;
+	if (id == VDEC_MACH_MSG_HELLO) {
+		h->msgh_size = sizeof(vdec_mach_hello_ack_msg);
+		((vdec_mach_hello_ack_msg *)h)->status = VDEC_MACH_STATUS_OK;
+	} else if (id == VDEC_MACH_MSG_IMPORT) {
+		vdec_mach_import_ack_msg *ack = (vdec_mach_import_ack_msg *)h;
+		memset(&ack->version, 0, sizeof(*ack) - sizeof(*h));
+		h->msgh_size = sizeof(*ack);
+		ack->status = g_full ? VDEC_MACH_STATUS_FULL : VDEC_MACH_STATUS_OK;
+		ack->surface_handle = g_full ? 0 : VDEC_MACH_SURFACE_OWN | ++g_handles;
+	}
+	return MACH_MSG_SUCCESS;
+}
+
+/* The guest. */
+static uint8_t g_clip[227];
+static int g_guest, g_host;
+struct answer { uint32_t err; int first, frames; };
+static struct answer g_answer[128];
+static int g_nanswer, g_nframe;
+static struct { int64_t pts; int n; } g_frame[128];
+
+static void start(const char *name) {
+	g_name = name;
+	int fd[2], size = 1 << 20;
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
+	for (int i = 0; i < 2; i++) {
+		CHECK(setsockopt(fd[i], SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)) == 0);
+		CHECK(setsockopt(fd[i], SOL_SOCKET, SO_RCVBUF, &size, sizeof(size)) == 0);
+	}
+	g_guest = fd[0];
+	g_host = fd[1];
+	memset(g_how, 0, sizeof(g_how));
+	g_ninside = g_taken = g_nanswer = g_nframe = 0;
+	const struct vdec_msg_hdr open = { .magic = VDEC_MAGIC, .cmd = VDEC_CMD_OPEN, .extra = VDEC_CODEC_H264,
+					   .session_id = VDEC_OPEN_DISPLAY_ORDER | VDEC_OPEN_IOSURFACE };
+	CHECK(write(g_guest, &open, sizeof(open)) == sizeof(open));
+}
+
+static void ask(uint32_t cmd, int64_t pts, const uint8_t *unit, uint32_t len) {
+	const struct vdec_msg_hdr h = { .magic = VDEC_MAGIC, .cmd = cmd, .session_id = 1, .payload_len = len,
+					.pts_lo = (uint32_t)pts, .pts_hi = (uint32_t)((uint64_t)pts >> 32),
+					.extra = cmd == VDEC_CMD_FREE_SURFACE };
+	CHECK(write(g_guest, &h, sizeof(h)) == sizeof(h) && write(g_guest, unit, len) == (ssize_t)len);
+}
+static void idr(int64_t pts) { ask(VDEC_CMD_DECODE, pts, g_clip, 166); }
+static void other(int64_t pts) { ask(VDEC_CMD_DECODE, pts, g_clip + 166, 61); }
+static void just(uint32_t cmd) { ask(cmd, 0, g_clip, 0); }
+
+static void run(int answers) {
+	shutdown(g_guest, SHUT_WR);
+	handle_client(g_host);
+	close(g_host);
+	struct vdec_msg_hdr h;
+	CHECK(read(g_guest, &h, sizeof(h)) == sizeof(h) && h.cmd == VDEC_RSP_OK);
+	CHECK(h.extra == (VDEC_FEAT_DISPLAY_ORDER | VDEC_FEAT_IOSURFACE));
+	for (int first = 0; read(g_guest, &h, sizeof(h)) == sizeof(h);) {
+		if (h.cmd == VDEC_RSP_SURFACE) {
+			struct vdec_surface_meta meta;
+			CHECK(read(g_guest, &meta, sizeof(meta)) == sizeof(meta));
+			g_frame[g_nframe].pts = (int64_t)meta.pts;
+			g_frame[g_nframe++].n = ((int)meta.width - 64) / 2;
+			continue;
+		}
+		CHECK(h.cmd == VDEC_RSP_DONE || h.cmd == VDEC_RSP_ERR);
+		g_answer[g_nanswer++] = (struct answer){ h.cmd == VDEC_RSP_ERR ? h.extra : 0, first, g_nframe - first };
+		first = g_nframe;
+	}
+	close(g_guest);
+	CHECK(g_nanswer == answers);
+	CHECK(g_held_bytes == 0 && g_area == 0);
+}
+
+/* The frames that came, by the numbers of their units. */
+static void came(const int *n, int count) {
+	CHECK(g_nframe == count);
+	for (int i = 0; i < count; i++) {
+		if (g_frame[i].n != n[i]) fprintf(stderr, "frame %d is unit %d, not %d\n", i, g_frame[i].n, n[i]);
+		CHECK(g_frame[i].n == n[i] && g_frame[i].pts == g_pts[n[i]]);
+	}
+}
+#define CAME(...) came((const int[]){ __VA_ARGS__ }, sizeof((const int[]){ __VA_ARGS__ }) / sizeof(int))
+
+static void units_that_end_out_of_order(void) {
+	start("out of order");
+	idr(0);
+	other(4); other(2); other(1); other(3);
+	just(VDEC_CMD_DRAIN);
+	idr(10);
+	other(12); other(12); other(12); other(12);
+	just(VDEC_CMD_DRAIN);
+	other(12); other(11); other(12); other(11);
+	just(VDEC_CMD_FLUSH); /* nothing of the last four, but for what had left before */
+	other(7); other(7); other(7); other(7);
+	just(VDEC_CMD_DRAIN);
+	run(22);
+	for (int i = 0; i < g_nanswer; i++) CHECK(g_answer[i].err == 0);
+	const int flushed = g_answer[15].first + g_answer[15].frames - g_answer[12].first;
+	CHECK(g_answer[16].frames == 0 && flushed == g_nframe - 14);
+	memmove(&g_frame[10], &g_frame[10 + flushed], sizeof(g_frame[0]) * 4);
+	g_nframe -= flushed;
+	CAME(0, 3, 2, 4, 1, 5, 6, 7, 8, 9, 14, 15, 16, 17);
+}
+
+static void units_without_a_picture(void) {
+	start("without a picture");
+	g_how[1] = BAD; g_how[3] = REFUSED; g_how[4] = DROPPED; g_how[6] = LOST; g_how[8] = BAD;
+	idr(0);
+	for (int i = 1; i <= 7; i++) other(i);
+	just(VDEC_CMD_DRAIN);
+	other(8);  /* bad, and nobody knows before unit 11 went in */
+	idr(9);
+	other(10);
+	other(11);
+	just(VDEC_CMD_DRAIN);
+	run(14);
+	CAME(0, 2, 5, 7, 9, 10, 11);
+	/* Units 3 and 4 say it themselves, unit 1 is known with unit 6, and unit 6 is forgotten by the
+	 * DRAIN, unit 8 by the IDR behind it. */
+	for (int i = 0; i < g_nanswer; i++) CHECK(g_answer[i].err == (i == 3 || i == 4 || i == 6 ? 3u : 0u));
+}
+
+static void a_host_without_room(void) {
+	/* The bad unit ends in the same DECODE that first has more frames than it may keep. */
+	enum { UNITS = 40, WRONG = 14, FIRST = 16 };
+	start("no room");
+	g_full = true;
+	g_how[WRONG] = BAD;
+	idr(0);
+	for (int i = 1; i < UNITS; i++) other(i);
+	just(VDEC_CMD_FREE_SURFACE);
+	other(100);
+	just(VDEC_CMD_DRAIN);
+	run(UNITS + 3);
+	/* No frame, no word of the bad unit, and in the end no unit is taken any more. */
+	const int taken = g_taken - 1;
+	CHECK(g_pts[taken] == 100 && taken == MAX_ASYNC_PICTURES + 1);
+	for (int i = 0; i < taken; i++) CHECK(g_pts[i] == i);
+	for (int i = 0; i < UNITS; i++) {
+		CHECK(g_answer[i].frames == 0 && (g_answer[i].err == 0 || g_answer[i].err == VDEC_ERR_BACKPRESSURE));
+		CHECK((i < taken && i != FIRST) || g_answer[i].err == VDEC_ERR_BACKPRESSURE);
+	}
+	/* There is room: every picture there was, the bad unit's error, then nothing is left of either. */
+	CHECK(g_answer[UNITS].err == 0 && g_answer[UNITS + 1].err == 3 && g_answer[UNITS + 2].err == 0);
+	CHECK(g_nframe == taken);
+	for (int i = 0; i < g_nframe; i++) CHECK(g_frame[i].n == (i < WRONG ? i : i + 1));
+}
+
+#ifdef VDEC_TIMING
+static void more_units_than_timing_slots(void) {
+	g_name = "timing";
+	struct vdec_session *s = calloc(1, sizeof(*s));
+	s->timing = calloc(VDEC_TIMING_MAX, sizeof(*s->timing));
+	struct vdec_timing *last = &s->timing[VDEC_TIMING_MAX - 1];
+	s->display_order = true;
+	s->ntiming = VDEC_TIMING_MAX;
+	last->written = 7;
+	timing_written(s);
+	CHECK(last->written == 7);
+	for (int async = 0; async < 2; async++) {
+		s->async_mode = async;
+		last->written = 9; /* as frame_emit_iosurface() leaves it */
+		timing_move(s, VDEC_TIMING_MAX, 7);
+		CHECK(last->written == 7);
+	}
+	timing_move(s, 5, 7);
+	CHECK(last->written == 7 && s->timing[5].written > 7);
+	s->ntiming--;
+	timing_written(s);
+	CHECK(s->timing[VDEC_TIMING_MAX - 2].written > 7 && last->written == 7);
+	free(s->timing);
+	free(s);
+}
+#endif
+
+int main(int argc, char **argv) {
+	g_name = "clip";
+	FILE *f = argc == 2 ? fopen(argv[1], "rb") : NULL;
+	CHECK(f && fread(g_clip, 1, sizeof(g_clip), f) == sizeof(g_clip));
+	fclose(f);
+	g_vdec_service = "none";
+	units_that_end_out_of_order();
+	units_without_a_picture();
+	a_host_without_room();
+#ifdef VDEC_TIMING
+	more_units_than_timing_slots();
+#endif
+	return 0;
+}
+"#;
+
+#[test]
+fn units_keep_their_order_and_their_place_however_videotoolbox_ends_them() {
+    let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir =
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("harness-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("harness.m");
+    std::fs::write(&source, HARNESS).unwrap();
+    // As it is shipped, and the measurement build.
+    for (name, define) in [("shipped", "-UVDEC_TIMING"), ("timing", "-DVDEC_TIMING")] {
+        let program = dir.join(name);
+        let mut clang = Command::new("xcrun");
+        clang.args(["clang", "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]);
+        clang.args(["-Wall", "-Wextra", "-Werror", "-fobjc-arc", define, "-lcompression", "-I"]).arg(here);
+        for framework in
+            ["Foundation", "CoreFoundation", "CoreMedia", "CoreVideo", "IOSurface", "VideoToolbox"]
+        {
+            clang.args(["-framework", framework]);
+        }
+        assert!(clang.arg(&source).arg("-o").arg(&program).status().unwrap().success());
+        let run = Command::new(&program).arg(here.join("tests/resize.h264")).output().unwrap();
+        assert!(run.status.success(), "{name}: {}", String::from_utf8_lossy(&run.stderr));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

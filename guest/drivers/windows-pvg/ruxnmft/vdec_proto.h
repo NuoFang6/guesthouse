@@ -94,7 +94,8 @@ enum vdec_cmd {
 /* FRAME: rows without gaps, luma then interleaved chroma of half as many rows (rounded up). A chroma
  * row of an odd width is one sample longer than a luma row.
  * ERR.extra: 1 OPEN without a free session or with an unknown codec, 2 unknown session, 3 the
- * access unit was not decoded, 4 unknown command, 5 picture beyond VDEC_MAX_SIDE or budget,
+ * access unit was not decoded (in display order it may be an earlier one, but none from before the
+ * last IDR or BLA, and a DRAIN does not say it), 4 unknown command, 5 picture beyond VDEC_MAX_SIDE or budget,
  * 6 host surface table full (back-pressure: guest must release surfaces via FREE_SURFACE). */
 #define VDEC_ERR_TOO_LARGE 5u
 #define VDEC_ERR_BACKPRESSURE 6u

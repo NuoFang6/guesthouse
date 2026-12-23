@@ -12,6 +12,7 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <poll.h>
+#include <pthread.h>
 #include <servers/bootstrap.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -83,6 +84,17 @@ struct vdec_transport {
  * of 3840x2160. A decoder keeps up to 17 pictures of its size, so without this sixteen sessions
  * with the largest parameter sets would ask the Mac for more memory than it has. */
 #define MAX_PICTURE_AREA ((uint64_t)2 * 8192 * 4320)
+/* H.264 and HEVC in display order decode while the guest already sends the next access unit. At most
+ * this many of a session's units are inside VideoToolbox at once. */
+#define MAX_ASYNC_INFLIGHT 4
+/* Units of a session that may be inside VideoToolbox or wait between its thread and the main one. A
+ * place is kept for each before it goes in, so what VideoToolbox hands out always has one. */
+#define MAX_ASYNC_READY 16
+/* Those and the pictures in held[] together. A session that has as many because the host takes no
+ * more surfaces takes no further unit. */
+#define MAX_ASYNC_PICTURES (MAX_HELD + MAX_ASYNC_INFLIGHT)
+/* A unit whose picture stays away this long is waited for with VideoToolbox's own barrier. */
+#define ASYNC_WAIT_MS 1000
 /* Lines the process may write to its log: this many at once, then one more every LOG_LINE_SECONDS.
  * A guest makes every one of them, as often as it likes (it ends the connection with one bad
  * header, and the decoder connects again), and the log is a file that nothing shortens. */
@@ -96,6 +108,31 @@ struct vdec_held {
 	size_t bytes;
 	uint32_t w, h;
 	int64_t pts;  /* the guest's sample time, which may be negative */
+#ifdef VDEC_TIMING
+	size_t slot;
+#endif
+};
+
+/* A unit inside VideoToolbox. */
+struct vdec_async_unit {
+	uint64_t seq;  /* 0: free */
+#ifdef VDEC_TIMING
+	size_t slot;
+#endif
+};
+
+/* What became of a unit, from VideoToolbox's thread to the main one. They come in any order, and
+ * every unit that got a number leaves one, so that the main thread can take them by number. */
+struct vdec_async_out {
+	uint64_t seq;
+	CVPixelBufferRef pb;   /* +1 retained; NULL: the unit gave no picture */
+	int64_t pts;
+	uint32_t w, h;
+	bool idr;              /* its access unit is an IDR or BLA */
+#ifdef VDEC_TIMING
+	size_t slot;
+	uint64_t callback;
+#endif
 };
 
 /* A zero-copy frame currently exported to pvg-host, kept for optional
@@ -128,6 +165,7 @@ struct vdec_session {
 	struct vdec_transport *io;
 	int send_err;
 	int dec_err; /* VideoToolbox had no picture for the unit */
+	uint64_t err_seq; /* asynchronous: the newest unit dec_err is about */
 	bool unseen; /* the frame being decoded is not its unit's last: its picture is dropped */
 	/* Presentation order, stable for equal times. Nominal durations can
 	 * overlap or repeat, so they cannot prove that a later B picture
@@ -152,15 +190,36 @@ struct vdec_session {
 	bool cur_idr;          /* the access unit being decoded is an IDR or BLA */
 	uint32_t logged_reorder; /* the depth last written to the log, UINT32_MAX before the first */
 	uint32_t late;
+	/* Asynchronous decode. async_mode and async_newest belong to the main thread, and the mode
+	 * does not change while the session is open. VideoToolbox's thread touches nothing of a
+	 * session but what stands below async_mu, and that only with async_mu held. */
+	bool async_mode;
+	bool async_sync_init;
+	int64_t async_newest;  /* the latest presentation time among the frames that wait */
+	uint64_t last_idr_seq; /* the newest IDR or BLA; main thread only, as the next one */
+	uint64_t async_next_consume_seq; /* the unit whose turn it is to leave ready[] */
+	pthread_mutex_t async_mu;
+	pthread_cond_t async_cv;
+	struct vdec_async_unit async_unit[MAX_ASYNC_INFLIGHT];
+	uint64_t async_seq;
+	size_t async_inflight;
+	struct vdec_async_out ready[MAX_ASYNC_READY]; /* as they came */
+	size_t nready;
+	bool async_flushing;   /* pictures that still come are dropped */
+	uint64_t async_dec_err; /* the newest unit without a picture; 0: none */
 #ifdef VDEC_TIMING
 	struct vdec_timing *timing;
 	size_t ntiming;
+	size_t hold_slot;      /* the timing slot of the frame that goes to held[] next */
 #endif
 };
 
 /* One connection at a time: both are reset when a client connects. */
 static size_t g_held_bytes;
 static uint64_t g_area;
+
+/* GUESTHOUSE_VDEC_SYNC=1: every unit is decoded before its DECODE is answered. */
+static bool g_vdec_sync;
 
 /* Zero-copy Mach channel to guesthouse-pvg-host (NULL unless --vdec-service is set). */
 static void on_sig(int sig) {
@@ -717,6 +776,7 @@ static void handle_client(int fd) {
 					slot->ten_bit = true;
 			}
 			slot->logged_reorder = UINT32_MAX;
+			async_open(slot);
 			if (payload && hdr.payload_len > 0 && codec_has_parameter_sets(slot->codec)) {
 				parse_and_decode(slot, payload, hdr.payload_len, 0, false);
 				ensure_decoder(slot);
@@ -741,6 +801,7 @@ static void handle_client(int fd) {
 				bool ok = payload && hdr.payload_len > 0
 					  ? decode_unit(s, payload, hdr.payload_len, pts)
 					  : true;
+				async_report(s);
 				if (!ok || s->send_err) {
 					uint32_t code = s->backpressure ? VDEC_ERR_BACKPRESSURE
 							: (!ok && s->too_large ? VDEC_ERR_TOO_LARGE : 3);
@@ -751,8 +812,9 @@ static void handle_client(int fd) {
 			} else if (hdr.cmd == VDEC_CMD_DRAIN && s->display_order) {
 				s->send_err = 0;
 				s->backpressure = false;
-				if (s->dec) VTDecompressionSessionWaitForAsynchronousFrames(s->dec);
+				async_wait_and_drain(s);
 				held_emit(s, 0);
+				async_forgive(s);
 				s->any_out = false; /* what comes next may start anywhere (a seek) */
 				s->late = 0;
 				s->order.consecutive = false;
@@ -763,7 +825,7 @@ static void handle_client(int fd) {
 					send_hdr(&io, VDEC_RSP_DONE, s->id, 0, 0, 0, 0, 0);
 			} else if (hdr.cmd == VDEC_CMD_FLUSH) {
 				/* A seek: frames still held are dropped, as an MFT drops its output. */
-				if (s->dec) VTDecompressionSessionWaitForAsynchronousFrames(s->dec);
+				async_drop(s);
 				held_drop(s);
 				s->order.consecutive = false;
 				send_hdr(&io, VDEC_RSP_DONE, s->id, 0, 0, 0, 0, 0);
@@ -830,6 +892,8 @@ int main(int argc, char **argv) {
 		fprintf(stderr, "usage: %s --socket /path/to/vdec.sock\n", argv[0]);
 		return 2;
 	}
+	const char *sync = getenv("GUESTHOUSE_VDEC_SYNC");
+	g_vdec_sync = sync && strcmp(sync, "1") == 0;
 	signal(SIGPIPE, SIG_IGN);
 	signal(SIGINT, on_sig);
 	signal(SIGTERM, on_sig);
