@@ -14,11 +14,12 @@
 //!   job's last handle closes, so it can't outlive the program that started it.
 //!
 //! Its standard input, output and error are the handles the parent gives, and nothing else is
-//! inherited. That's how the guest's bytes get in and the checked text gets out.
+//! inherited, the parent's environment included. That's how the guest's bytes get in and the checked
+//! text gets out.
 //!
 //! A program that runs a guest gets a little more, see [`machine`].
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
@@ -44,10 +45,10 @@ use windows_sys::Win32::System::JobObjects::{
     JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_SUSPENDED, CreateProcessAsUserW, CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, GetProcessId,
-    GetProcessMitigationPolicy, INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    OpenProcessToken, PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
+    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, CreateProcessW, DETACHED_PROCESS,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess,
+    GetProcessId, GetProcessMitigationPolicy, INFINITE, InitializeProcThreadAttributeList,
+    LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken, PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
     PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
     PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
     PROCESS_INFORMATION, ProcessChildProcessPolicy, ProcessDynamicCodePolicy, ProcessSystemCallDisablePolicy,
@@ -56,6 +57,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 mod access;
+mod environment;
 pub mod from_inside;
 mod machine;
 mod unjailed;
@@ -113,6 +115,7 @@ pub struct Jail {
     runs: Runs,
     /// The files that it is let at, each with what it may do there.
     files: Vec<(PathBuf, u32)>,
+    variables: Vec<(OsString, OsString)>,
 }
 
 /// What the program in the jail is there for, and so how it is started.
@@ -149,6 +152,7 @@ impl Jail {
             memory_limit: DEFAULT_MEMORY_LIMIT,
             runs: Runs::Reader,
             files: Vec::new(),
+            variables: Vec::new(),
         }
     }
 
@@ -205,6 +209,13 @@ impl Jail {
             Runs::Reader => Container::open(&self.profile),
             Runs::Machine => Container::derive(&self.profile),
         }
+    }
+
+    /// Puts the variable `name` in the program's environment, which has next to nothing of its starter's in it.
+    /// Whoever gets into the program can read it.
+    pub fn variable(mut self, name: &str, value: impl Into<OsString>) -> Self {
+        self.variables.push((name.into(), value.into()));
+        self
     }
 
     /// Starts `program` with `arguments` in the jail.
@@ -275,17 +286,20 @@ impl Jail {
 
         let application = wide(program.as_os_str())?;
         let mut command_line = wide(&command_line(program.as_os_str(), arguments))?;
+        let environment = environment::block(&self.variables, self.runs == Runs::Reader)?;
         // SAFETY: an all-zero PROCESS_INFORMATION is valid for the call to fill.
         let mut started: PROCESS_INFORMATION = unsafe { zeroed() };
         // Suspended, so it's in its job before it runs a single instruction of its own. No console:
         // its standard handles are all it talks through.
-        let flags = EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS | CREATE_SUSPENDED;
-        // SAFETY: both strings end in a zero and outlive the call, the command line is writable as
-        // the call needs, the startup information and its attribute list are filled above, and the token,
+        let flags =
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS | CREATE_SUSPENDED;
+        // SAFETY: both strings and the environment end as they should and outlive the call, the command
+        // line is writable as the call needs, the startup information and its attribute list are filled above, and the token,
         // where there is one, is open.
         check(unsafe {
             let (application, line) = (application.as_ptr(), command_line.as_mut_ptr());
             let startup = &raw const startup.StartupInfo;
+            let environment = environment.as_ptr().cast();
             match &token {
                 None => CreateProcessW(
                     application,
@@ -294,7 +308,7 @@ impl Jail {
                     null(),
                     1,
                     flags,
-                    null(),
+                    environment,
                     null(),
                     startup,
                     &mut started,
@@ -307,7 +321,7 @@ impl Jail {
                     null(),
                     1,
                     flags,
-                    null(),
+                    environment,
                     null(),
                     startup,
                     &mut started,
@@ -657,13 +671,12 @@ mod tests {
     #[test]
     fn a_zero_ends_no_name_and_no_command_line_early() {
         let program = std::env::current_exe().unwrap();
-        let handles = || {
-            let nowhere = std::fs::File::options().write(true).open("NUL").unwrap();
-            Handles { stdout: Some(nowhere.into()), ..Handles::default() }
-        };
+        let nowhere = std::fs::File::options().write(true).open("NUL").unwrap();
+        let handles = Handles { stdout: Some(nowhere.into()), ..Handles::default() };
         let refused = [
-            Jail::new("guesthouse.jail-test\0.other").spawn(&program, &[], handles()),
-            Jail::for_machine(1, 1 << 20).spawn(&program, &[OsStr::new("--list\0")], handles()),
+            // Not by a start, which would make a profile of the name if this ever let it through.
+            Container::derive("guesthouse.jail-test\0.other").map(drop),
+            Jail::for_machine(1, 1 << 20).spawn(&program, &[OsStr::new("--list\0")], handles).map(drop),
         ];
         for result in refused {
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);

@@ -33,6 +33,9 @@ const MEMORY: usize = 256 << 20;
 /// More than a jail has when nothing is said of its memory.
 const MUCH: usize = 128 << 20;
 const PIPE: &str = "control";
+/// Variables in the environment of who starts the machine, and in the machine's own.
+const SECRET: &str = "GH_JAIL_TEST_SECRET";
+const GIVEN: &str = "GH_JAIL_TEST_GIVEN";
 /// Windows' hypervisor, for a program.
 const HYPERVISOR: &str = r"\\.\VidExo";
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -124,7 +127,10 @@ pub fn main() {
         stdout: Some(output.try_clone().unwrap().into()),
         stderr: Some(output.into()),
     };
-    let jailed = jail.spawn(&program, &arguments, handles).unwrap();
+    // As a token might be there when somebody starts it.
+    // SAFETY: no other thread is there to read the environment meanwhile.
+    unsafe { std::env::set_var(SECRET, "secret") };
+    let jailed = jail.variable(GIVEN, "given").spawn(&program, &arguments, handles).unwrap();
     assert_ne!(jailed.id(), 0);
     let heard = thread::spawn(move || {
         let mut heard = String::new();
@@ -220,6 +226,10 @@ pub fn inside(arguments: &[String]) {
     let got = applied();
     assert!(got.whole(), "Windows says the jail is all there: {got:?}");
     assert_eq!(privileges(), 1, "all that is left is to pass through folders");
+    let environment: Vec<_> = std::env::vars().filter(|(name, _)| !name.starts_with("RUST_")).collect();
+    let names: Vec<_> = environment.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, [GIVEN, "SystemRoot"], "nothing of its starter's");
+    assert_eq!(environment[0].1, "given");
 
     let worked: Vec<_> = attempts(folder, arguments[2].parse().unwrap(), arguments[3].parse().unwrap())
         .into_iter()

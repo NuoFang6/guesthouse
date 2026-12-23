@@ -65,6 +65,12 @@ fn passes_in_a_child(case: &str, folder: &Path, start: Start) -> String {
             for file in std::fs::read_dir(folder).unwrap() {
                 jail = jail.changes(&file.unwrap().path());
             }
+            // Where the test's kernel is. Nothing else of this process's environment gets there.
+            for name in ["ProgramFiles", "GUESTHOUSE_TEST_KERNEL"] {
+                if let Some(value) = std::env::var_os(name) {
+                    jail = jail.variable(name, value);
+                }
+            }
             let arguments = arguments.each_ref().map(OsStr::new);
             let handles = Handles { stdin: None, stdout: Some(out.into()), stderr: Some(err.into()) };
             let child = jail.spawn(&program, &arguments, handles).unwrap();
