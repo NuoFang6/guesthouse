@@ -8,21 +8,27 @@ use std::time::{Duration, Instant};
 
 use guesthouse_frames_core::wire::Mode;
 
+use windows::Win32::Graphics::Dxgi::DXGI_SHARED_RESOURCE_WRITE;
+
 use self::viewer::{Card, LIMIT, OtherProcess, Seen, Viewer};
-use super::super::gpu::adapters;
+use super::super::cards::{Card as _, Progress};
+use super::super::gpu::Gpu;
+use super::super::view::View;
 use super::super::{RamFb, RamFbPublisher};
 use super::*;
 use crate::devices::fw_cfg::FwCfg;
 use crate::os::pipe_tests::{Client, new_name};
 
+pub(crate) mod stand_in;
+pub(crate) mod trouble;
 pub(crate) mod viewer;
 
 const RAM: usize = 64 << 20;
 
 /// A guest's RAM and framebuffer, with nobody but the test to draw.
-struct Guest {
+struct Guest<C: Cards = Direct3D> {
     mem: Arc<GuestMemory>,
-    sink: Arc<FramePipeRamFbSink>,
+    sink: Arc<FramePipeRamFbSink<C>>,
     name: std::ffi::OsString,
     publisher: RamFbPublisher,
     ramfb: Arc<RamFb>,
@@ -30,9 +36,15 @@ struct Guest {
 
 impl Guest {
     fn new() -> Self {
+        Self::with_cards(Direct3D)
+    }
+}
+
+impl<C: Cards> Guest<C> {
+    fn with_cards(cards: C) -> Self {
         let name = new_name();
         let mem = Arc::new(GuestMemory::new_shm(0, RAM).unwrap());
-        let sink = Arc::new(FramePipeRamFbSink::bind(&name).unwrap());
+        let sink = Arc::new(FramePipeRamFbSink::with_cards(&name, cards).unwrap());
         let ramfb =
             RamFb::install(&FwCfg::new(1, Arc::clone(&mem)), Arc::clone(&mem), Arc::clone(&sink) as _);
         let publisher = ramfb.start_publisher(120);
@@ -51,6 +63,25 @@ impl Guest {
 
     fn frames(&self) -> u64 {
         self.sink.sink().frames
+    }
+
+    /// Whether the viewer has all that there is to see, and nothing more is sent.
+    fn is_settled(&self) -> bool {
+        let sink = self.sink.sink();
+        sink.viewer.as_ref().is_some_and(|viewer| viewer.settled && viewer.is_up_to_date())
+    }
+
+    /// Have the viewer show pictures until that is so.
+    fn settle(&self, viewer: &mut Viewer) {
+        wait_until("it doesn't settle", || {
+            let _ = viewer.show_within(Duration::from_millis(10));
+            self.is_settled()
+        });
+    }
+
+    /// How often something was complained of to the viewer that is there.
+    fn complaints(&self) -> usize {
+        self.sink.sink().complaints.said.len()
     }
 }
 
@@ -89,8 +120,15 @@ fn a_viewer_in_another_process_sees_what_the_guest_draws_and_gets_none_of_its_ra
     let mut viewer = OtherProcess::start(&guest.name);
     assert_eq!(viewer.ask("show"), first.text());
     assert_eq!(viewer.ask("memory"), "false");
+    // Its handles don't let it draw on the textures, unless it asks Windows for more than it was given.
+    let rights: Vec<u32> = serde_json::from_str(&viewer.ask("rights")).unwrap();
+    assert_eq!(rights.len(), RING_SLOTS);
+    assert!(rights.iter().all(|rights| rights & DXGI_SHARED_RESOURCE_WRITE.0 == 0), "{rights:x?}");
 
-    // Nothing is sent of a picture that stays as it is, and all else is, down to a single pixel.
+    // Nothing is sent of a picture that stays as it is, and all else is, down to a single pixel. It comes a
+    // second time once it stays.
+    assert_eq!(viewer.last_for(Duration::from_millis(200)), first.text());
+    wait_until("it doesn't settle", || guest.is_settled());
     let sent = guest.frames();
     thread::sleep(Duration::from_millis(200));
     assert_eq!(guest.frames(), sent);
@@ -99,7 +137,7 @@ fn a_viewer_in_another_process_sees_what_the_guest_draws_and_gets_none_of_its_ra
     other.pixels[y * 801 + x] ^= 1;
     let last = ODD.addr + y as u64 * 3300 + x as u64 * 4;
     guest.mem.write_bytes(last, &other.pixels[y * 801 + x].to_le_bytes()).unwrap();
-    assert_eq!(viewer.ask("show"), other.text());
+    viewer.wait_for(&other);
     for seed in 2..12 {
         viewer.wait_for(&guest.draw(&ODD, seed));
     }
@@ -121,14 +159,18 @@ fn a_viewer_that_hangs_holds_nothing_up_and_the_next_one_takes_its_place() {
     // It says what it takes, and then neither reads nor gives anything back.
     let mut hung = Viewer::connect(&guest.name);
     wait_until("no picture for it", || guest.frames() > 0);
-    for seed in 0..50 {
-        let cfg = mode(0x100_0000, 640 + seed * 4, 480, 4096);
-        guest.draw(&cfg, seed);
-        let started = Instant::now();
-        guest.set_mode(&cfg);
-        assert!(started.elapsed() < Duration::from_secs(1), "the guest had to wait");
-        thread::sleep(Duration::from_millis(5));
-    }
+    // The guest doesn't wait for it. On a busy PC it may wait for its turn, but not for good.
+    thread::scope(|scope| {
+        let changes = scope.spawn(|| {
+            for seed in 0..50 {
+                let cfg = mode(0x100_0000, 640 + seed * 4, 480, 4096);
+                guest.draw(&cfg, seed);
+                guest.set_mode(&cfg);
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        wait_until("the guest has to wait", || changes.is_finished());
+    });
     assert!(guest.sink.sink().rings <= 2, "each ring is memory in the viewer's process");
     assert!(guest.frames() <= 2 * RING_SLOTS as u64);
 
@@ -141,14 +183,13 @@ fn a_viewer_that_hangs_holds_nothing_up_and_the_next_one_takes_its_place() {
     // That one crashes. Its place is free again, and nothing is kept for it.
     drop(next);
     wait_until("it still counts", || guest.sink.sink().viewer.is_none());
-    assert!(guest.sink.sink().gpu.is_none());
+    assert!(guest.sink.sink().studio.is_empty());
     guest.draw(&ODD, 61);
     let mut last = Viewer::connect(&guest.name);
     let drawn = guest.draw(&ODD, 62);
     while last.show() != drawn {}
-    let started = Instant::now();
-    guest.publisher.stop();
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(guest.publisher.stop_within(Some(LIMIT)));
+    assert!(guest.sink.sink().studio.is_empty());
 }
 
 #[test]
@@ -160,12 +201,13 @@ fn a_paused_guest_is_shown_to_a_viewer_that_comes_then() {
     let mut viewer = Viewer::connect(&guest.name);
     assert!(viewer.show() == drawn);
     // And nothing more until it goes on.
+    guest.settle(&mut viewer);
     let sent = guest.frames();
     let drawn = guest.draw(&ODD, 8);
     thread::sleep(Duration::from_millis(100));
     assert_eq!(guest.frames(), sent);
     guest.ramfb.set_paused(false);
-    assert!(viewer.show() == drawn);
+    while viewer.show() != drawn {}
 }
 
 #[test]
@@ -182,7 +224,7 @@ fn what_a_viewer_says_besides_is_passed_over_and_nonsense_ends_it() {
     // One that doesn't know the guest's format stays, and is shown the next one that it knows.
     let green = Format { fourcc: DRM_FORMAT_ABGR8888, modifier: LINEAR };
     let mut picky = Viewer::with_formats(&guest.name, &[green]);
-    wait_until("it is served", || guest.sink.sink().viewer.as_ref().is_some_and(|v| v.refused.is_some()));
+    wait_until("it is served", || guest.complaints() == 1);
     let cfg = RamFbConfig { fourcc: DRM_FORMAT_XBGR8888, ..ODD };
     guest.set_mode(&cfg);
     assert!(picky.show() == guest.draw(&ODD, 1));
@@ -196,25 +238,44 @@ fn what_a_viewer_says_besides_is_passed_over_and_nonsense_ends_it() {
     Viewer::connect(&guest.name).show();
 }
 
-/// The one here with a program in the place of a card is among them.
+/// Each that can do it, that is. Windows' own program in the place of a card can.
 #[test]
 fn every_card_copies_the_same() {
     let mem = GuestMemory::new_shm(0, RAM).unwrap();
     let modes = [ODD, mode(0, 1, 1, 4), mode(RAM as u64 - 4096 * 768, 1024, 768, 4096)];
-    for (card, _) in adapters().unwrap() {
-        let mut gpu = Gpu::on(&card).unwrap();
-        let viewer = Card::on(&card);
+    let cards = Direct3D.list().unwrap();
+    let last = cards.len() - 1;
+    for (index, (name, adapter)) in cards.iter().enumerate() {
+        let mut gpu = match Direct3D.open(adapter) {
+            Err(e) if index < last => {
+                println!("not tried: {name} can't do it: {e}");
+                continue;
+            }
+            gpu => gpu.unwrap(),
+        };
+        let viewer = Card::on(adapter);
         for cfg in &modes {
             for fourcc in [DRM_FORMAT_XRGB8888, DRM_FORMAT_ABGR8888] {
                 let cfg = RamFbConfig { fourcc, ..*cfg };
                 // SAFETY: the RAM is alive, and a multiple of 64 KiB long, and the picture in it.
-                let picture = unsafe { gpu.picture(mem.as_raw_object(), cfg.addr as usize, &cfg) }.unwrap();
+                let view = unsafe { View::new(mem.as_raw_object(), cfg.addr as usize, &cfg) }.unwrap();
+                // SAFETY: the view is there until after it.
+                let picture = match unsafe { gpu.picture(&view) } {
+                    Err(e) if index < last => {
+                        println!("not tried: {name} can't read the PC's memory: {e}");
+                        continue;
+                    }
+                    picture => picture.unwrap(),
+                };
                 let texture = gpu.texture(cfg.width, cfg.height, fourcc).unwrap();
-                let opened = viewer.open(texture.handle() as u64);
+                let opened = viewer.open(Gpu::handle(&texture) as u64);
                 static SEED: AtomicU32 = AtomicU32::new(100);
                 let drawn = draw(&mem, &cfg, SEED.fetch_add(1, Ordering::Relaxed));
-                gpu.copy(&picture, &texture).unwrap();
-                assert!(viewer.look(&opened) == drawn, "{cfg:?}");
+                // SAFETY: it is the only copy, and is over before anything goes.
+                unsafe { gpu.copy(&view, &picture, &texture) }.unwrap();
+                wait_until("it doesn't end", || gpu.progress() != Progress::UnderWay);
+                assert_eq!(gpu.progress(), Progress::Over);
+                assert!(viewer.look(&opened) == drawn, "{name}: {cfg:?}");
             }
         }
     }

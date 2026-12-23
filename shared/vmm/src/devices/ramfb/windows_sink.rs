@@ -2,40 +2,53 @@
 //! `--frame-sock` on Windows, where it is a named pipe: the guest's picture for a viewer of the same user, in
 //! the packets of `guesthouse_frames_core::wire` that a Linux guest's screen sends to the same viewer.
 //!
-//! A viewer gets a ring of textures of its own, put in its process as handles that only read. It gets nothing
-//! of the guest's RAM. The graphics card fills one of them for each picture that differs from the last, see
-//! [`super::gpu`].
+//! A viewer gets a ring of textures of its own, put in its process as handles. It gets nothing of the guest's
+//! RAM. The graphics card fills one of them for each picture that differs from the last, see [`super::gpu`].
 //!
-//! Nothing here waits for a viewer. One that is slow gets the newest picture once it gives a texture back, and
-//! one that hangs has at most two rings and a few hundred bytes waiting for it. A new viewer takes the place
-//! of the old one, as on Linux.
+//! Nothing here waits for a viewer or for the card. A viewer that is slow gets the newest picture once it gives
+//! a texture back, and one that hangs has at most two rings and one packet waiting for it. A new viewer takes
+//! the place of the old one, as on Linux.
+//!
+//! The protocol has no word for which card the textures are on, and a viewer needs none: one that can't open
+//! them looks for the card that can.
 
-use std::collections::VecDeque;
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::io::{self, ErrorKind};
+use std::io;
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
-use guesthouse_frames_core::wire::{Handles, Packet, Reassembly};
-use guesthouse_frames_core::{Colour, Descriptor, Format, Frame, Hello, Message, Release, Ring};
+use guesthouse_frames_core::wire::Packet;
+use guesthouse_frames_core::{Colour, Descriptor, Format, Frame, Message};
 
-use super::gpu::{Gpu, Picture, Texture};
+use self::painter::{Begun, End, Studio, Wanted};
+use self::viewer::Viewer;
+use super::cards::Cards;
+use super::gpu::Direct3D;
 use super::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888, RamFbConfig,
     RamFbFrameSink,
 };
 use crate::mem::GuestMemory;
-use crate::os::{ClientProcess, PipeEnd, RawObject, serve_pipe};
+use crate::os::{PipeEnd, RawObject, serve_unbuffered_pipe};
+
+mod painter;
+mod viewer;
 
 /// The one with a viewer, and one for the next to come to.
 const PLACES: usize = 2;
 /// One on the viewer's screen, one on its way there, and one to fill.
 const RING_SLOTS: usize = 3;
-/// How much is read of a viewer that says too much, before others get their turn.
-const MOST_READS: usize = 16;
 /// The rows of a picture lie one after the other.
 const LINEAR: u64 = 0;
-/// `DXGI_SHARED_RESOURCE_READ`
-const ONLY_READ: u32 = 0x8000_0000;
+/// A guest may change its mode as often as it likes. At 8K a ring takes 380 MiB of the card's memory, so there
+/// is a new one only this often, and what is shown is the mode that the guest has by then.
+const RINGS_APART: Duration = Duration::from_millis(250);
+/// The same for a picture at another address, which is mapped anew.
+const MAPPINGS_APART: Duration = Duration::from_millis(30);
+
+/// Width, height and format.
+type Shape = (u32, u32, u32);
 
 /// The format to call the guest's by, of those a viewer takes. A viewer reads the textures by what they are,
 /// so this only tells whether the fourth byte means anything.
@@ -49,293 +62,281 @@ fn format_for(viewer: &[Format], guest: u32) -> Option<u32> {
     [guest, twin].into_iter().find(|&fourcc| viewer.contains(&Format { fourcc, modifier: LINEAR }))
 }
 
-struct Slots {
-    generation: u32,
-    textures: Vec<Texture>,
-    /// Which of them the viewer has.
-    out: [bool; RING_SLOTS],
-    /// Width, height and format.
-    shape: (u32, u32, u32),
+/// What goes wrong here, for the log. A guest can bring most of it about in a loop.
+struct Complaints {
+    /// To this viewer.
+    said: BTreeSet<String>,
+    /// How many more there may be. It grows by one a minute.
+    left: u32,
+    grown: Instant,
 }
 
-struct Viewer {
-    place: usize,
-    process: ClientProcess,
-    incoming: Reassembly,
-    unsent: VecDeque<u8>,
-    /// What it takes, once it has said so.
-    formats: Option<Vec<Format>>,
-    ring: Option<Slots>,
-    /// The ring before this one, and how many of its textures the viewer still has.
-    last_ring: Option<(u32, usize)>,
-    /// The picture it has, by where that is and what it hashes to.
-    has: Option<(RamFbConfig, u64)>,
-    /// The guest's format that it doesn't take, once that was said.
-    refused: Option<u32>,
-}
+impl Complaints {
+    const MOST: u32 = 16;
+    const EVERY: Duration = Duration::from_secs(60);
 
-impl Viewer {
-    fn say(&mut self, packet: &Packet) {
-        self.unsent.extend(packet.encode());
+    fn new() -> Self {
+        Self { said: BTreeSet::new(), left: Self::MOST, grown: Instant::now() }
     }
 
-    fn flush(&mut self, end: &mut PipeEnd) -> io::Result<()> {
-        while !self.unsent.is_empty() {
-            match end.write(self.unsent.as_slices().0) {
-                Ok(sent) => drop(self.unsent.drain(..sent)),
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(e) => return Err(e),
-            }
+    /// Once for each viewer, and not at all if there was too much already.
+    fn say(&mut self, what: String) {
+        while self.grown.elapsed() >= Self::EVERY {
+            self.grown = if self.left < Self::MOST { self.grown + Self::EVERY } else { Instant::now() };
+            self.left = (self.left + 1).min(Self::MOST);
         }
-        Ok(())
-    }
-
-    /// An error is a viewer to let go of.
-    fn hear(&mut self, end: &mut PipeEnd) -> io::Result<()> {
-        let mut buf = [0; 4096];
-        for _ in 0..MOST_READS {
-            match end.read(&mut buf) {
-                Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
-                Ok(len) => self.incoming.feed(&buf[..len]),
-                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
-                Err(e) => return Err(e),
-            }
-            while let Some(packet) = self.incoming.take().map_err(io::Error::other)? {
-                self.take(packet)?;
-            }
+        if self.left > 0 && !self.said.contains(&what) {
+            self.left -= 1;
+            eprintln!("guesthouse-vmm: --frame-sock: {what}");
+            self.said.insert(what);
         }
-        Ok(())
-    }
-
-    fn take(&mut self, packet: Packet) -> io::Result<()> {
-        match (packet, self.formats.is_some()) {
-            (Packet::Message(Message::Hello(Hello { formats, .. })), false) => self.formats = Some(formats),
-            (Packet::Message(Message::Release(release)), true) => self.gets_back(release),
-            // There is no cursor and nothing to wait for. The size is the guest's own choice here, and keys
-            // go to `--input-sock`. A viewer that serves Linux guests too says all of it anyway.
-            (Packet::Message(Message::CursorWanted | Message::SyncWanted), true)
-            | (Packet::Mode(_) | Packet::Input(_) | Packet::Clipboard(_), true) => {}
-            _ => return Err(io::Error::other("a packet that no viewer sends, or not then")),
-        }
-        Ok(())
-    }
-
-    fn gets_back(&mut self, Release { generation, slot }: Release) {
-        if let Some(ring) = self.ring.as_mut().filter(|ring| ring.generation == generation) {
-            if let Some(out) = ring.out.get_mut(slot as usize) {
-                *out = false;
-            }
-        } else if let Some((_, out)) = self.last_ring.as_mut().filter(|(old, _)| *old == generation) {
-            *out = out.saturating_sub(1);
-        }
-    }
-
-    /// Whether a picture could be sent to it now. If not, it says something before one can.
-    fn takes_a_picture(&self) -> bool {
-        self.formats.is_some()
-            && self.unsent.is_empty()
-            && self.ring.as_ref().is_none_or(|ring| ring.out.contains(&false))
-    }
-
-    /// Make the ring for pictures of this shape, and put it in the viewer's process.
-    fn new_ring(&mut self, gpu: &Gpu, generation: u32, shape: (u32, u32, u32)) -> io::Result<()> {
-        let (width, height, fourcc) = shape;
-        let textures = (0..RING_SLOTS).map(|_| gpu.texture(width, height, fourcc));
-        let textures = textures.collect::<io::Result<Vec<_>>>()?;
-        let handles = textures.iter().map(|texture| self.process.give(texture.handle(), ONLY_READ));
-        let handles = handles.collect::<io::Result<_>>()?;
-        self.last_ring =
-            self.ring.take().map(|ring| (ring.generation, ring.out.iter().filter(|&&out| out).count()));
-        let size = u64::from(width) * 4 * u64::from(height);
-        self.say(&Packet::Message(Message::Ring(Ring { generation, slots: RING_SLOTS as u32, size })));
-        self.say(&Packet::Handles(Handles { generation, handles }));
-        self.ring = Some(Slots { generation, textures, out: [false; RING_SLOTS], shape });
-        Ok(())
     }
 }
 
-struct Sink {
-    ends: Vec<PipeEnd>,
+struct Sink<C: Cards> {
+    /// None in a place that is lost. The others keep theirs.
+    ends: Vec<Option<PipeEnd>>,
     viewer: Option<Viewer>,
-    /// There from a viewer's first picture until it goes, so a machine that nobody looks at needs no card.
-    gpu: Option<Gpu>,
-    picture: Option<Picture>,
+    /// It has a card from a viewer's first picture until it goes, so a machine that nobody looks at needs none.
+    studio: Studio<C>,
+    complaints: Complaints,
     rings: u32,
     frames: u64,
+    last_ring: Option<Instant>,
+    last_mapping: Option<Instant>,
 }
 
-impl Sink {
+impl<C: Cards> Sink<C> {
     fn let_in(&mut self) {
         for place in 0..self.ends.len() {
-            if self.viewer.as_ref().is_some_and(|viewer| viewer.place == place)
-                || !matches!(self.ends[place].accept(), Ok(true))
-            {
-                continue;
+            let taken = self.viewer.as_ref().is_some_and(|viewer| viewer.place == place);
+            let Some(end) = self.ends[place].as_mut().filter(|_| !taken) else { continue };
+            match end.accept() {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    self.lose(place, &e);
+                    continue;
+                }
             }
-            match self.ends[place].client_process() {
+            match end.client_process() {
                 Ok(process) => {
                     self.send_away();
-                    self.viewer = Some(Viewer {
-                        place,
-                        process,
-                        incoming: Reassembly::default(),
-                        unsent: VecDeque::new(),
-                        formats: None,
-                        ring: None,
-                        last_ring: None,
-                        has: None,
-                        refused: None,
-                    });
+                    self.complaints.said.clear();
+                    (self.last_ring, self.last_mapping) = (None, None);
+                    self.viewer = Some(Viewer::new(place, process));
                 }
                 Err(e) => {
-                    eprintln!("guesthouse-vmm: --frame-sock: a viewer can't be given pictures: {e}");
+                    self.complaints.say(format!("a viewer can't be given pictures: {e}"));
                     self.free(place);
                 }
             }
         }
     }
 
-    /// Have a place wait for the next viewer.
-    fn free(&mut self, place: usize) {
-        if let Err(e) = self.ends[place].disconnect() {
-            eprintln!("guesthouse-vmm: --frame-sock takes fewer viewers from here on: {e}");
-            self.ends.remove(place);
-            if let Some(viewer) = self.viewer.as_mut().filter(|viewer| viewer.place > place) {
-                viewer.place -= 1;
-            }
+    /// Have a place wait for the next viewer. Says whether the last one had read all that was written.
+    fn free(&mut self, place: usize) -> bool {
+        let Some(end) = &mut self.ends[place] else { return false };
+        let all_read = end.hang_up();
+        if let Err(e) = end.listen() {
+            self.lose(place, &e);
         }
+        all_read
+    }
+
+    fn lose(&mut self, place: usize, why: &io::Error) {
+        self.complaints.say(format!("there is room for fewer viewers from here on: {why}"));
+        self.ends[place] = None;
     }
 
     fn send_away(&mut self) {
-        (self.picture, self.gpu) = (None, None);
+        self.studio.clear();
         if let Some(gone) = self.viewer.take() {
-            self.free(gone.place);
+            let all_read = self.free(gone.place);
+            gone.has_gone(all_read);
         }
     }
 
-    /// Whether the viewer was sent a picture that it didn't have. An error is a viewer to let go of.
-    fn publish(&mut self, mem: &GuestMemory, cfg: &RamFbConfig) -> io::Result<bool> {
-        let Some(viewer) = self.viewer.as_mut().filter(|viewer| viewer.takes_a_picture()) else {
-            return Ok(false);
-        };
-        let Some(fourcc) = format_for(viewer.formats.as_deref().unwrap_or_default(), cfg.fourcc) else {
-            if viewer.refused.replace(cfg.fourcc) != Some(cfg.fourcc) {
-                let name = String::from_utf8_lossy(&cfg.fourcc.to_le_bytes()).into_owned();
-                eprintln!("guesthouse-vmm: --frame-sock: the viewer can't show the guest's format, {name}");
-            }
-            return Ok(false);
-        };
-        if self.gpu.is_none() {
-            self.gpu = Some(Gpu::new()?);
+    /// Whether a picture could be sent to the viewer now, or is on its way. If not, it says something first.
+    fn is_waited_for(&self) -> bool {
+        self.studio.is_copying()
+            || self
+                .viewer
+                .as_ref()
+                .is_some_and(|viewer| viewer.formats.is_some() && viewer.is_up_to_date() && viewer.has_room())
+    }
+
+    /// Have the guest's picture copied for the viewer, if it doesn't have that yet. Says whether that was begun.
+    fn begin(&mut self, mem: &GuestMemory, cfg: &RamFbConfig) -> bool {
+        let Self { viewer: Some(viewer), studio, complaints, .. } = self else { return false };
+        let Some(formats) = viewer.formats.as_ref().filter(|_| viewer.is_up_to_date()) else { return false };
+        if studio.is_copying() {
+            return false;
         }
-        let gpu = self.gpu.as_mut().expect("made above");
-        if self.picture.as_ref().is_none_or(|picture| picture.cfg != *cfg) {
-            let length = cfg.stride as usize * cfg.height as usize;
-            let offset = mem.checked_offset(cfg.addr, length);
-            let offset = offset.ok_or_else(|| io::Error::other("the picture isn't in guest RAM"))?;
-            // SAFETY: guest RAM's own section, a whole number of MiB long, and the picture was just found to
-            // be in it.
-            self.picture = Some(unsafe { gpu.picture(mem.as_raw_object(), offset, cfg) }?);
+        let Some(fourcc) = format_for(formats, cfg.fourcc) else {
+            let name = String::from_utf8_lossy(&cfg.fourcc.to_le_bytes()).into_owned();
+            complaints.say(format!("the viewer can't show the guest's format, {name}"));
+            return false;
+        };
+        if !cfg.addr.is_multiple_of(4) {
+            complaints.say("the guest's picture starts in the middle of a pixel".to_string());
+            return false;
         }
-        let picture = self.picture.as_ref().expect("made above");
 
         let shape = (cfg.width, cfg.height, fourcc);
-        let new_ring = viewer.ring.as_ref().is_none_or(|ring| ring.shape != shape);
-        // A guest that changes its mode all the time would fill a viewer that hangs with textures.
-        if new_ring && viewer.last_ring.is_some_and(|(_, out)| out > 0) {
-            return Ok(false);
+        let ring = studio.ring_for(shape).filter(|&ring| viewer.knows_ring(ring));
+        let slot = match ring {
+            Some(ring) => viewer.free_slot(ring),
+            None => viewer.may_get_a_ring().then_some(0),
+        };
+        let Some(slot) = slot else { return false };
+        let now = Instant::now();
+        let too_soon = |last: Option<Instant>, apart| last.is_some_and(|last| now - last < apart);
+        if ring.is_none() && too_soon(self.last_ring, RINGS_APART)
+            || !studio.sees(cfg) && too_soon(self.last_mapping, MAPPINGS_APART)
+        {
+            return false;
         }
-        let hash = picture.hash();
-        if viewer.has == Some((*cfg, hash)) {
-            return Ok(false);
+        if !studio.sees(cfg) {
+            self.last_mapping = Some(now);
         }
-        if new_ring {
+        let new_ring = ring.is_none().then(|| {
+            self.last_ring = Some(now);
             self.rings = self.rings.wrapping_add(1);
-            viewer.new_ring(gpu, self.rings, shape)?;
+            self.rings
+        });
+
+        let wanted = Wanted { mem, cfg: *cfg, shape, new_ring };
+        let Some(hash) = studio.prepare(&wanted, viewer.card.as_deref(), complaints) else { return false };
+        // One that is the same is copied once more. The guest may have been drawing during the last copy, and be
+        // back at what it had before that by now.
+        let again = viewer.has == Some((*cfg, hash));
+        if again && viewer.settled && new_ring.is_none() {
+            return false;
         }
-        let ring = viewer.ring.as_mut().expect("made above");
-        let slot = ring.out.iter().position(|&out| !out).expect("looked for above, or a new ring");
-        if let Err(e) = gpu.copy(picture, &ring.textures[slot]) {
-            let ring = viewer.ring.take();
-            std::mem::forget(ring);
-            if let Some(gpu) = self.gpu.take() {
-                gpu.abandon(self.picture.take());
-            }
-            return Err(e);
+        studio.begin(Begun { slot, new_ring, cfg: *cfg, shape, hash, again }, complaints)
+    }
+
+    /// Tell the viewer of the copy that is over. An error is a viewer to let go of.
+    fn send(&mut self, Begun { slot, new_ring, cfg, shape, hash, again }: Begun) -> io::Result<()> {
+        let (Some(viewer), Some((card, textures))) = (&mut self.viewer, self.studio.ring()) else {
+            return Ok(());
+        };
+        if let Some(generation) = new_ring {
+            viewer.give_ring(generation, shape, &textures)?;
+            viewer.card = Some(card.to_string());
         }
-        ring.out[slot] = true;
         self.frames += 1;
+        let (width, height, fourcc) = shape;
         let descriptor = Descriptor {
-            width: cfg.width,
-            height: cfg.height,
-            stride: cfg.width * 4,
+            width,
+            height,
+            stride: width * 4,
             offset: 0,
             format: Format { fourcc, modifier: LINEAR },
             colour: Colour::SRGB,
         };
-        let (generation, slot) = (ring.generation, slot as u32);
-        let frame = Frame { generation, slot, sequence: self.frames, descriptor };
+        let generation = self.studio.ring_for(shape).unwrap_or_default();
+        let frame = Frame { generation, slot: slot as u32, sequence: self.frames, descriptor };
         viewer.say(&Packet::Message(Message::Frame(frame)));
-        viewer.has = Some((*cfg, hash));
-        viewer.flush(&mut self.ends[viewer.place])?;
-        Ok(true)
+        viewer.has_taken(slot);
+        viewer.has = Some((cfg, hash));
+        viewer.settled = again;
+        Ok(())
+    }
+
+    fn go_on(&mut self) {
+        match self.studio.progress(&mut self.complaints) {
+            Some(End::Over(copy)) => {
+                if let Err(e) = self.send(copy) {
+                    self.complaints.say(format!("the viewer is sent away: {e}"));
+                    self.send_away();
+                }
+            }
+            Some(End::Lost) => {
+                if let Some(viewer) = &mut self.viewer {
+                    (viewer.has, viewer.settled) = (None, false);
+                }
+            }
+            None => {}
+        }
     }
 }
 
 /// The pipe, with its name taken.
-pub struct FramePipeRamFbSink(Mutex<Sink>);
+pub struct FramePipeRamFbSink<C: Cards = Direct3D>(Mutex<Sink<C>>);
 
 impl FramePipeRamFbSink {
     /// Take `name`, the full name of a pipe, `\\.\pipe\...`.
     pub fn bind(name: &OsStr) -> io::Result<Self> {
-        let ends = serve_pipe(name, PLACES)?;
-        Ok(Self(Mutex::new(Sink { ends, viewer: None, gpu: None, picture: None, rings: 0, frames: 0 })))
+        Self::with_cards(name, Direct3D)
+    }
+}
+
+impl<C: Cards> FramePipeRamFbSink<C> {
+    fn with_cards(name: &OsStr, cards: C) -> io::Result<Self> {
+        // Unbuffered, to know which handles a viewer has read of when it goes.
+        let ends = serve_unbuffered_pipe(name, PLACES)?.into_iter().map(Some).collect();
+        Ok(Self(Mutex::new(Sink {
+            ends,
+            viewer: None,
+            studio: Studio::new(cards),
+            complaints: Complaints::new(),
+            rings: 0,
+            frames: 0,
+            last_ring: None,
+            last_mapping: None,
+        })))
     }
 
-    fn sink(&self) -> MutexGuard<'_, Sink> {
+    fn sink(&self) -> MutexGuard<'_, Sink<C>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
-impl RamFbFrameSink for FramePipeRamFbSink {
+impl<C: Cards> RamFbFrameSink for FramePipeRamFbSink<C> {
     /// Never asked for, as [`Self::publish_in_place`] always answers.
     fn publish_frame(&self, _width: u32, _height: u32, _stride: u32, _fourcc: u32, _pixels: &[u8]) {}
 
     fn publish_in_place(&self, mem: &GuestMemory, cfg: &RamFbConfig) -> Option<bool> {
-        let mut sink = self.sink();
-        Some(sink.publish(mem, cfg).unwrap_or_else(|e| {
-            eprintln!("guesthouse-vmm: --frame-sock: the viewer is sent away: {e}");
-            sink.send_away();
-            false
-        }))
+        Some(self.sink().begin(mem, cfg))
     }
 
     fn poll_interests(&self) -> Vec<(RawObject, bool)> {
         let sink = self.sink();
-        let mut events: Vec<_> = sink.ends.iter().map(|end| (end.input_event(), false)).collect();
-        if let Some(viewer) = sink.viewer.as_ref().filter(|viewer| !viewer.unsent.is_empty()) {
-            events.push((sink.ends[viewer.place].output_event(), true));
+        let mut events: Vec<_> = sink.ends.iter().flatten().map(|end| (end.input_event(), false)).collect();
+        events.extend(sink.studio.events().map(|event| (event, false)));
+        if let Some(viewer) = sink.viewer.as_ref().filter(|viewer| !viewer.is_up_to_date()) {
+            events.extend(sink.ends[viewer.place].iter().map(|end| (end.output_event(), true)));
         }
         events
     }
 
     fn has_viewers(&self) -> bool {
-        self.sink().viewer.as_ref().is_some_and(Viewer::takes_a_picture)
+        self.sink().is_waited_for()
     }
 
     fn lacks_a_picture(&self) -> bool {
-        self.sink().viewer.as_ref().is_some_and(|viewer| viewer.has.is_none())
+        self.sink().viewer.as_ref().is_some_and(|viewer| !viewer.settled)
     }
 
     fn service(&self) {
         let mut sink = self.sink();
+        sink.go_on();
         sink.let_in();
         let Sink { ends, viewer: Some(viewer), .. } = &mut *sink else { return };
-        let end = &mut ends[viewer.place];
+        let Some(end) = &mut ends[viewer.place] else { return };
         // One that goes says so by its end of the pipe, which is no error to speak of.
         if viewer.hear(end).and_then(|()| viewer.flush(end)).is_err() {
             sink.send_away();
         }
+    }
+
+    /// Here, as this thread is the only one that a graphics driver may hold up.
+    fn close(&self) {
+        let mut sink = self.sink();
+        sink.send_away();
+        sink.studio.wait();
     }
 }
 

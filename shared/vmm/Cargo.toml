@@ -94,7 +94,7 @@ tempfile = "3"
 # Has Windows itself make and read disks for the tests.
 [target.'cfg(windows)'.dev-dependencies.windows-sys]
 version = "0.61"
-features = ["Win32_Storage_Vhd"]
+features = ["Wdk_Foundation", "Win32_Storage_Vhd"]
 
 # The viewer in the tests opens the pictures as the real one does.
 [target.'cfg(windows)'.dev-dependencies.windows]

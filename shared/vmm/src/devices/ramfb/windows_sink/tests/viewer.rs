@@ -19,8 +19,11 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::IDXGIAdapter1;
 use windows::Win32::System::Memory::{FILE_MAP_READ, MapViewOfFile};
 use windows::core::Interface;
+use windows_sys::Wdk::Foundation::{NtQueryObject, ObjectBasicInformation};
+use windows_sys::Win32::Foundation::GetHandleInformation;
 use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 
+use super::super::super::gpu::Direct3D;
 use super::*;
 use crate::os::pipe_tests::Client;
 
@@ -87,14 +90,23 @@ impl Card {
     /// The first of those with the most memory, as the real viewer and the VMM both choose. Windows may name
     /// one card twice, and the two can't open each other's textures.
     fn largest() -> Self {
-        let cards = super::super::super::gpu::adapters().unwrap();
-        let most = cards.iter().map(|(_, memory)| *memory).max();
-        Self::on(&cards.iter().find(|(_, memory)| Some(*memory) == most).unwrap().0)
+        Self::on(&Direct3D.list().unwrap()[0].1)
+    }
+
+    /// The first other one that can open this, by its name, as the real viewer finds it.
+    fn opening(handle: u64) -> Self {
+        let cards = Direct3D.list().unwrap();
+        let others = cards.iter().filter(|(name, _)| *name != cards[0].0);
+        others.map(|(_, card)| Self::on(card)).find(|card| card.try_open(handle).is_ok()).unwrap()
+    }
+
+    fn try_open(&self, handle: u64) -> windows::core::Result<ID3D11Texture2D> {
+        // SAFETY: Windows checks the handle.
+        unsafe { self.0.OpenSharedResource1(HANDLE(handle as _)) }
     }
 
     pub(crate) fn open(&self, handle: u64) -> ID3D11Texture2D {
-        // SAFETY: Windows checks the handle.
-        unsafe { self.0.OpenSharedResource1(HANDLE(handle as _)) }.unwrap()
+        self.try_open(handle).unwrap()
     }
 
     pub(crate) fn look(&self, texture: &ID3D11Texture2D) -> Seen {
@@ -130,7 +142,8 @@ pub(crate) struct Viewer {
     pipe: File,
     incoming: Reassembly,
     pub(crate) view: GuestView,
-    card: Card,
+    /// Once there is something to open.
+    card: Option<Card>,
     pub(crate) handles: Vec<u64>,
     textures: Vec<ID3D11Texture2D>,
     /// On its screen, so to say.
@@ -150,7 +163,7 @@ impl Viewer {
             pipe: Client::connect(name).pipe,
             incoming: Reassembly::default(),
             view: GuestView::new(formats.to_vec(), 60_000, None),
-            card: Card::largest(),
+            card: None,
             handles: Vec::new(),
             textures: Vec::new(),
             current: None,
@@ -198,7 +211,13 @@ impl Viewer {
             };
             match self.view.take(packet).unwrap() {
                 Change::Buffers { handles, .. } => {
-                    self.textures = handles.iter().map(|&handle| self.card.open(handle)).collect();
+                    let mut card = self.card.take().unwrap_or_else(Card::largest);
+                    // It changes its card only while it holds nothing of the last one.
+                    if self.current.is_none() && card.try_open(handles[0]).is_err() {
+                        card = Card::opening(handles[0]);
+                    }
+                    self.textures = handles.iter().map(|&handle| card.open(handle)).collect();
+                    self.card = Some(card);
                     self.handles = handles;
                     if let Some(old) = self.current.take() {
                         self.view.shown(old);
@@ -214,7 +233,7 @@ impl Viewer {
     /// Show the next picture in the place of this one.
     pub(crate) fn show_within(&mut self, limit: Duration) -> Result<&Seen, &'static str> {
         let frame = self.wait(limit)?;
-        let seen = self.card.look(&self.textures[frame.slot as usize]);
+        let seen = self.card.as_ref().unwrap().look(&self.textures[frame.slot as usize]);
         assert_eq!((seen.width, seen.height), (frame.descriptor.width, frame.descriptor.height));
         if let Some(old) = self.current.replace(frame) {
             self.view.shown(old);
@@ -225,6 +244,23 @@ impl Viewer {
 
     pub(crate) fn show(&mut self) -> Seen {
         self.show_within(LIMIT).unwrap().clone()
+    }
+
+    /// The rights that its handles have.
+    fn rights(&self) -> Vec<u32> {
+        let rights = self.handles.iter().map(|&handle| {
+            // `PUBLIC_OBJECT_BASIC_INFORMATION`, which has the rights granted in its second word.
+            let mut info = [0u32; 14];
+            let size = size_of_val(&info) as u32;
+            // SAFETY: `info` is what this class of information is written to, and Windows checks the handle.
+            let rc = unsafe {
+                let to = (&raw mut info).cast();
+                NtQueryObject(handle as _, ObjectBasicInformation, to, size, null_mut())
+            };
+            assert!(rc >= 0, "{rc:#x}");
+            info[1]
+        });
+        rights.collect()
     }
 
     /// Whether any of what it was given can be mapped, as RAM can.
@@ -263,7 +299,23 @@ fn a_viewer_in_a_process_of_its_own() {
                 std::fs::write(path, viewer.seen.as_ref().unwrap().bitmap()).unwrap();
                 println!("> kept");
             }
+            ("empty", _) => {
+                let seen = viewer.seen.as_ref();
+                println!(
+                    "> {}",
+                    seen.is_none_or(|seen| seen.pixels.iter().all(|pixel| *pixel == seen.pixels[0]))
+                );
+            }
             ("memory", _) => println!("> {}", viewer.has_memory()),
+            ("rights", _) => println!("> {:?}", viewer.rights()),
+            // Whether a handle by this number is open.
+            ("open", handle) => {
+                let mut flags = 0;
+                // SAFETY: a place for the answer, and Windows checks the handle.
+                let ok =
+                    unsafe { GetHandleInformation(handle.parse::<usize>().unwrap() as _, &raw mut flags) };
+                println!("> {}", ok != 0);
+            }
             other => panic!("{other:?}"),
         }
     }
@@ -311,6 +363,19 @@ impl OtherProcess {
     /// The picture that stays for `rest`.
     pub(crate) fn last_for(&mut self, rest: Duration) -> String {
         self.ask(&format!("rest {}", rest.as_millis()))
+    }
+
+    /// The picture other than `before` that stays for `rest`, however long the guest takes to draw it. An empty
+    /// screen is none, as it may be that for long before something is drawn there.
+    pub(crate) fn next_for(&mut self, before: &str, rest: Duration) -> String {
+        let started = Instant::now();
+        loop {
+            let seen = self.last_for(rest);
+            if seen != before && self.ask("empty") == "false" {
+                return seen;
+            }
+            assert!(started.elapsed() < LIMIT, "nothing but {before}");
+        }
     }
 
     /// Have it show pictures until this one comes. Others are what the guest had drawn of it so far.

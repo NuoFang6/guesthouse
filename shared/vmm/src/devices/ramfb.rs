@@ -175,6 +175,9 @@ pub trait RamFbFrameSink: Send + Sync {
     /// viewers, enforce peer credentials, process `Hello`/`Release`/disconnects, and push any
     /// cached frame to newly ready viewers).
     fn service(&self) {}
+
+    /// The publisher ends. Called on its thread, for what must not hold up any other.
+    fn close(&self) {}
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -465,6 +468,7 @@ impl RamFb {
                         Err(_) => break,
                     }
                 }
+                ramfb.sink.close();
             })
             .expect("spawn ramfb-publisher thread");
 
@@ -513,14 +517,28 @@ impl RamFbPublisher {
 
     /// Stop the publisher thread immediately and wait for it to exit.
     pub fn stop(&mut self) {
+        self.stop_within(None);
+    }
+
+    /// The same, but if there is a `limit` wait no longer than that. Says whether the thread has ended. One that
+    /// hasn't is left to itself.
+    pub fn stop_within(&mut self, limit: Option<Duration>) -> bool {
         self.stop_flag.store(true, Ordering::Release);
         {
             // Serialize with the worker's wait-predicate check to prevent lost wakeups.
             let _guard = self.ramfb.state.lock().unwrap_or_else(|e| e.into_inner());
             self.wake_pipe.force_wake();
         }
+        let mut ended = true;
         if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+            let started = Instant::now();
+            while limit.is_some_and(|limit| started.elapsed() < limit) && !handle.is_finished() {
+                thread::sleep(Duration::from_millis(1));
+            }
+            ended = limit.is_none() || handle.is_finished();
+            if ended {
+                let _ = handle.join();
+            }
         }
         {
             let mut st = self.ramfb.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -528,6 +546,7 @@ impl RamFbPublisher {
                 st.wake_pipe = None;
             }
         }
+        ended
     }
 }
 
@@ -544,7 +563,11 @@ mod linux_sink;
 pub use linux_sink::FrameSocketRamFbSink;
 
 #[cfg(windows)]
+mod cards;
+#[cfg(windows)]
 mod gpu;
+#[cfg(windows)]
+mod view;
 #[cfg(windows)]
 pub(crate) mod windows_sink;
 #[cfg(windows)]
