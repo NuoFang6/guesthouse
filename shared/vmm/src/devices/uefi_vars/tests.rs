@@ -322,6 +322,95 @@ fn the_platform_key_s_holder_can_take_it_out_and_the_next_one_put_theirs_in() {
     assert_eq!(vars.set(GLOBAL, "KEK", KEYS, &sign(4)), Err(VIOLATION));
 }
 
+/// The setup screen would take what it finds in the `Default` ones as keys, when it is asked to reset those.
+#[test]
+fn the_specification_s_own_names_are_as_it_has_them() {
+    const PASSING: u32 = BOOT_SERVICE | RUNTIME;
+    let only_read = [
+        ["PKDefault", "KEKDefault", "dbDefault", "dbxDefault", "dbtDefault", "dbrDefault"],
+        ["SecureBoot", "SetupMode", "AuditMode", "DeployedMode", "SignatureSupport", "VendorKeys"],
+    ];
+    let mut store = Store::open(with_keys().0.lock().unwrap().clone()).unwrap();
+    for name in only_read.concat() {
+        let (name, time, data) = (name.into(), Time::default(), key(7));
+        store.add(&Variable { vendor: GLOBAL, name, attributes: KEPT, time, data }).unwrap();
+    }
+    let mut vars = service(&Bytes(Arc::new(Mutex::new(store.into_file()))));
+    // What the firmware itself writes while it starts.
+    vars.set(GLOBAL, "OsIndicationsSupported", PASSING, &[1; 8]).unwrap();
+    for phase in [Phase::Firmware, Phase::Programs, Phase::System] {
+        vars.reach(phase);
+        for name in only_read.concat() {
+            for (attributes, data) in [(KEPT, &key(7)[..]), (PASSING, &[1]), (0, &[])] {
+                assert_eq!(vars.set(GLOBAL, name, attributes, data), Err(WRITE_PROTECTED), "{name}");
+            }
+            assert_ne!(value(&vars, GLOBAL, name), Ok(key(7)), "{name}");
+        }
+    }
+
+    for phase in [Phase::Programs, Phase::System] {
+        // A name, its attributes, a size it can have and others it can't.
+        let mut allowed = vec![
+            ("BootOrder", KEPT, 6, vec![1, 5]),
+            ("Boot00AF", KEPT, 40, vec![5]),
+            ("Key0000", KEPT, 14, vec![8, 11, 26]),
+            ("BootNext", KEPT, 2, vec![1, 4]),
+            ("Timeout", KEPT, 2, vec![1, 4]),
+            ("HwErrRecSupport", KEPT, 2, vec![1, 4]),
+            ("OsIndications", KEPT, 8, vec![4, 9]),
+            ("Lang", KEPT, 4, vec![]),
+            ("PlatformLang", KEPT, 6, vec![]),
+            ("ConIn", KEPT, 30, vec![3]),
+            ("ConOut", KEPT, 30, vec![3]),
+            ("ErrOut", KEPT, 30, vec![3]),
+        ];
+        if phase == Phase::Programs {
+            allowed.extend([
+                ("BootCurrent", PASSING, 2, vec![1, 4]),
+                ("BootOptionSupport", PASSING, 4, vec![2]),
+                ("PlatformRecovery0000", PASSING, 40, vec![5]),
+                ("LangCodes", PASSING, 7, vec![]),
+                ("PlatformLangCodes", PASSING, 7, vec![]),
+                ("ConInDev", PASSING, 30, vec![3]),
+                ("ConOutDev", PASSING, 30, vec![3]),
+                ("ErrOutDev", PASSING, 30, vec![3]),
+            ]);
+        }
+        let mut vars = service(&with_keys());
+        vars.reach(phase);
+        for (name, attributes, size, wrong) in allowed {
+            for size in wrong {
+                assert_eq!(vars.set(GLOBAL, name, attributes, &vec![0; size]), Err(INVALID), "{name} {size}");
+            }
+            for other in [KEPT, PASSING, BOOT_SERVICE, SWITCH] {
+                let done = vars.set(GLOBAL, name, other, &vec![0; size]);
+                assert_eq!(done.is_ok(), other == attributes, "{name} {other:x}");
+                if done.is_ok() {
+                    vars.set(GLOBAL, name, other, &[]).unwrap();
+                }
+            }
+        }
+        for (vendor, name) in [
+            (GLOBAL, "Mine"),
+            (GLOBAL, "Boot"),
+            (GLOBAL, "Boot00af"),
+            (GLOBAL, "Boot00000"),
+            (GLOBAL, "bootorder"),
+            (GLOBAL, "\u{e9}\u{e9}"),
+            (GLOBAL, "db"),
+            (SECURITY_DATABASE, "PK"),
+            (SECURITY_DATABASE, "DB"),
+        ] {
+            assert_eq!(vars.set(vendor, name, KEPT, &[0; 40]), Err(INVALID), "{name}");
+            assert_eq!(vars.set(vendor, name, 0, &[]), Err(NOT_FOUND), "{name}");
+        }
+        for data in [&[1; 8][..], &[]] {
+            let done = vars.set(GLOBAL, "OsIndicationsSupported", PASSING, data);
+            assert_eq!(done, Err(WRITE_PROTECTED));
+        }
+    }
+}
+
 /// Even the firmware can't, unless the host has allowed it: a hole in it would be one for the keys as well.
 #[test]
 fn nobody_changes_keys_without_a_signature_until_the_host_unlocks_them() {

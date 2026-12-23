@@ -24,6 +24,7 @@ use crate::storage::open_claimed;
 use crate::traits::MmioDevice;
 
 mod messages;
+mod names;
 mod policy;
 mod service;
 #[cfg(test)]

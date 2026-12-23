@@ -14,6 +14,7 @@ use guesthouse_firmware_store::{
     Time, Variable, guid,
 };
 
+use super::names;
 use super::policy::Policies;
 use crate::machine::SecureBoot;
 
@@ -54,8 +55,6 @@ const ENABLE: &str = "SecureBootEnable";
 const CUSTOM_VENDOR: Guid =
     guid(0xc076_ec0c, 0x7028, 0x4399, [0xa0, 0x72, 0x71, 0xee, 0x5c, 0x44, 0x8b, 0x9f]);
 const CUSTOM: &str = "CustomMode";
-/// What the firmware reports, and nobody writes.
-const REPORTED: [&str; 4] = ["SecureBoot", "SetupMode", "SignatureSupport", "VendorKeys"];
 /// `EFI_CERT_SHA256_GUID`, `EFI_CERT_RSA2048_GUID`, `EFI_CERT_X509_GUID` and `EFI_CERT_X509_SHA256_GUID`.
 const SIGNATURE_KINDS: [Guid; 4] = [
     guid(0xc1c4_1626, 0x504c, 0x4092, [0xac, 0xa9, 0x41, 0xf9, 0x36, 0x93, 0x43, 0x28]),
@@ -112,6 +111,11 @@ fn signer_of(vendor: &Guid, name: &str) -> Option<Signer> {
     }
 }
 
+/// Whether it is one of the setup screen's two.
+fn is_switch(vendor: &Guid, name: &str) -> bool {
+    matches!((vendor, name), (&ENABLE_VENDOR, ENABLE) | (&CUSTOM_VENDOR, CUSTOM))
+}
+
 fn same(variable: &Variable, vendor: &Guid, name: &str) -> bool {
     variable.vendor == *vendor && variable.name == name
 }
@@ -124,11 +128,11 @@ impl<M: Medium> Service<M> {
         host: SecureBoot,
     ) -> Result<Self, String> {
         store.recover(&mut medium).map_err(|e| format!("repair the variables: {e}"))?;
-        // A file that another hypervisor has used can hold these, and what is kept would count more than what the
-        // host says.
-        for (vendor, name) in [(ENABLE_VENDOR, ENABLE), (CUSTOM_VENDOR, CUSTOM)] {
-            if store.variables()?.iter().any(|variable| same(variable, &vendor, name)) {
-                store.delete(vendor, name, &mut medium).map_err(|e| format!("delete {name}: {e}"))?;
+        // A file that another hypervisor has used can hold some of these, and what is kept would count more than
+        // what the host says.
+        for Variable { vendor, name, .. } in store.variables()? {
+            if is_switch(&vendor, &name) || names::is_only_read(&vendor, &name) {
+                store.delete(vendor, &name, &mut medium).map_err(|e| format!("delete {name}: {e}"))?;
             }
         }
         let kept = store.variables()?;
@@ -269,18 +273,24 @@ impl<M: Medium> Service<M> {
             return Err(INVALID);
         }
         let (attributes, appends) = (Self::valid(asked & !APPEND)?, asked & APPEND != 0);
-        if vendor == GLOBAL && REPORTED.contains(&name) {
+        if names::is_only_read(&vendor, name) {
             return Err(WRITE_PROTECTED);
         }
         // Who can write these can turn Secure Boot off. EDK2 lets every program do it that runs before the system.
         // Here not even the firmware can, as nobody knows for sure that it is the firmware who asks.
-        if matches!((&vendor, name), (&ENABLE_VENDOR, ENABLE) | (&CUSTOM_VENDOR, CUSTOM)) {
+        if is_switch(&vendor, name) {
             return self.set_switch(vendor, name, asked, data);
         }
         // So can a program that the firmware starts on its own before the system. No system needs one.
         let early = vendor == GLOBAL && (name.starts_with("Driver") || name.starts_with("SysPrep"));
-        if early && self.phase != Phase::Firmware {
-            return Err(WRITE_PROTECTED);
+        let deletes = attributes & (BOOT_SERVICE | RUNTIME) == 0 || (data.is_empty() && !appends);
+        if self.phase != Phase::Firmware {
+            if early || (vendor, name) == (GLOBAL, "OsIndicationsSupported") {
+                return Err(WRITE_PROTECTED);
+            }
+            if !deletes {
+                names::allow(&vendor, name, attributes, data)?;
+            }
         }
         self.policies.allow(&vendor, name, asked, data.len(), |vendor, name| {
             self.find(vendor, name).map(|variable| variable.data.as_slice())
@@ -299,7 +309,7 @@ impl<M: Medium> Service<M> {
             // A variable that belongs to whoever signed it first. No system has been seen to need one.
             return Err(UNSUPPORTED);
         }
-        if attributes & (BOOT_SERVICE | RUNTIME) == 0 || (data.is_empty() && !appends) {
+        if deletes {
             return if there.is_some() { self.remove(&vendor, name) } else { Err(NOT_FOUND) };
         }
         if there.is_some_and(|old| old.attributes != attributes) {
