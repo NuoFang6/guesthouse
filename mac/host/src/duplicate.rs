@@ -10,7 +10,9 @@ use crate::create::{self, CODE_FILE, DISK_FILE, VARS_FILE};
 use crate::snapshots::refuse_unless_stopped;
 use crate::store::{self, MACHINE_FILE};
 use crate::throwaway::DELETE_WHEN_STOPPED;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 const DROP_KEYS: &[&str] = &[
@@ -85,6 +87,8 @@ fn populate_copy(
     if source_tpm.is_dir() {
         crate::security::copy_tpm_state(&source_tpm, &dest.join(crate::security::TPM_DIR))?;
     }
+    let source_screen_mode = Path::new(&source.folder).join(store::SCREEN_MODE_FILE);
+    copy_regular_file_if_present(&source_screen_mode, &dest.join(store::SCREEN_MODE_FILE))?;
     let raw = store::read_settings(&Path::new(&source.folder).join(MACHINE_FILE))
         .map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
     let mut settings: serde_json::Value =
@@ -139,6 +143,24 @@ fn populate_copy(
     }
 
     create::write_settings(dest, &settings).map_err(|e| format!("Cannot write {MACHINE_FILE}: {e}"))
+}
+
+fn copy_regular_file_if_present(src: &Path, dst: &Path) -> Result<(), String> {
+    let mut file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(src) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("Cannot open {} for the duplicate: {e}", src.display())),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Cannot inspect {} for the duplicate: {e}", src.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file.", src.display()));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| format!("Cannot read {} for the duplicate: {e}", src.display()))?;
+    fs::write(dst, bytes).map_err(|e| format!("Cannot copy {} for the duplicate: {e}", dst.display()))
 }
 
 #[cfg(test)]
@@ -212,6 +234,10 @@ mod tests {
         assert!(!copy.delete_when_stopped);
         assert!(!machines.join(&copy_id).join("Snapshots").exists());
         assert!(!machines.join(&copy_id).join("share.key").exists());
+        assert_eq!(
+            fs::read_to_string(machines.join(&copy_id).join(store::SCREEN_MODE_FILE)).unwrap(),
+            "1920x1080@60\n"
+        );
         let raw_copy: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(machines.join(&copy_id).join(MACHINE_FILE)).unwrap())
                 .unwrap();
@@ -253,5 +279,65 @@ mod tests {
         )
         .unwrap();
         assert!(duplicate(&machines, "win", "Windows 11", false).unwrap_err().contains("already exists"));
+    }
+
+    #[test]
+    fn duplicate_succeeds_without_screen_mode() {
+        let root = scratch();
+        let machines = root.0.join("Machines");
+        let src = machines.join("win");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join(DISK_FILE), b"disk").unwrap();
+        fs::write(src.join(CODE_FILE), b"code").unwrap();
+        fs::write(src.join(VARS_FILE), b"vars").unwrap();
+        fs::write(
+            src.join(MACHINE_FILE),
+            serde_json::json!({
+                "name": "Windows 11",
+                "kind": "windows",
+                "cores": 4,
+                "memory_mb": 6144,
+                "disk": DISK_FILE,
+                "firmware_code": CODE_FILE,
+                "firmware_vars": VARS_FILE
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let copy_id = duplicate(&machines, "win", "No Screen Mode", false).unwrap();
+        assert!(!machines.join(&copy_id).join(store::SCREEN_MODE_FILE).exists());
+    }
+
+    #[test]
+    fn duplicate_refuses_symlink_screen_mode() {
+        let root = scratch();
+        let machines = root.0.join("Machines");
+        let src = machines.join("win");
+        let secret = root.0.join("secret");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(&secret, b"unrelated").unwrap();
+        fs::write(src.join(DISK_FILE), b"disk").unwrap();
+        fs::write(src.join(CODE_FILE), b"code").unwrap();
+        fs::write(src.join(VARS_FILE), b"vars").unwrap();
+        std::os::unix::fs::symlink(&secret, src.join(store::SCREEN_MODE_FILE)).unwrap();
+        fs::write(
+            src.join(MACHINE_FILE),
+            serde_json::json!({
+                "name": "Windows 11",
+                "kind": "windows",
+                "cores": 4,
+                "memory_mb": 6144,
+                "disk": DISK_FILE,
+                "firmware_code": CODE_FILE,
+                "firmware_vars": VARS_FILE
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let err = duplicate(&machines, "win", "Symlink Copy", false).unwrap_err();
+        assert!(err.contains("Cannot open"), "unexpected error: {err}");
+        assert!(!machines.join("symlink-copy").exists());
     }
 }
