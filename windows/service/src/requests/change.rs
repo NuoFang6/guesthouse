@@ -24,11 +24,21 @@ impl<W: Work> Service<W> {
         if let Some(reason) = shares_refusal(&wanted.shares) {
             return Answer::Refused { reason };
         }
-        let (before, shared_before, mode_before) = {
+        let (before, shared_before, mode_before, backend_before) = {
             let entries = self.machines.lock();
             let settings = &entries[&name].settings;
-            (settings.card.clone(), settings.shares.clone(), settings.network_mode.clone())
+            let (card, shares) = (settings.card.clone(), settings.shares.clone());
+            (card, shares, settings.network_mode.clone(), settings.vmm_backend)
         };
+        // Asked only when it's turned on, so a machine that has it on a PC that can't run it any more
+        // still takes other changes.
+        if wanted.vmm_backend == VmmBackend::Native && backend_before != VmmBackend::Native {
+            let native = self.work.native_vmm();
+            if !native.available {
+                let unsaid = || "Guesthouse's own VMM can't run on this PC.".into();
+                return Answer::Refused { reason: native.reason.unwrap_or_else(unsaid) };
+            }
+        }
         // A mode is checked only when it changes, as a card is: an adapter that's gone since needn't
         // stop a change of memory.
         if wanted.network_mode != mode_before
@@ -114,6 +124,7 @@ impl<W: Work> Service<W> {
                 network_mode: wanted.network_mode,
                 forwards: wanted.forwards,
                 nested_virtualization: wanted.nested_virtualization,
+                vmm_backend: wanted.vmm_backend,
                 ..entry.settings.clone()
             };
             if changed == entry.settings {
@@ -157,6 +168,9 @@ impl<W: Work> Service<W> {
         }
         if saved.nested_virtualization {
             words.push_str(", nested virtualization");
+        }
+        if saved.vmm_backend == VmmBackend::Native {
+            words.push_str(", Guesthouse's own VMM in place of Hyper-V");
         }
         if saved.shares.is_empty() {
             words.push_str(", and no shared folder.");

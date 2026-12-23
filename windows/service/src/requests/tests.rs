@@ -36,6 +36,8 @@ struct Pretend {
     profiles: Vec<String>,
     /// Each drive machine readied to be set up (or have the setup taken out).
     drive_setups: Mutex<Vec<(guesthouse_control::DriveSource, bool)>>,
+    /// Whether this PC has Guesthouse's own VMM. It hasn't, unless a test says.
+    native_vmm: NativeVmm,
 }
 
 /// The user who asks, in these tests, but where one says otherwise.
@@ -145,6 +147,10 @@ impl LineWriter for Port {
 }
 
 impl Work for Pretend {
+    fn native_vmm(&self) -> NativeVmm {
+        self.native_vmm.clone()
+    }
+
     /// One drive like the owner's: an EFI and a Linux partition, and Windows' own mounted at X:.
     fn drives(&self) -> Vec<guesthouse_control::HostDrive> {
         let partition = |number: u32, kind: &str, mounted: &[&str]| guesthouse_control::HostPartition {
@@ -652,6 +658,7 @@ fn settings_change_while_off_are_kept_and_reach_the_next_boot() {
         network_mode: NetworkMode::Shared,
         forwards: Vec::new(),
         nested_virtualization: false,
+        vmm_backend: VmmBackend::HyperV,
     };
     assert_eq!(change(service, wanted.clone()), [Answer::Ok]);
     let machine = &status(service)[0];
@@ -683,6 +690,7 @@ fn hardware(memory_mb: u64, card: Card) -> MachineSettings {
         network_mode: NetworkMode::Shared,
         forwards: Vec::new(),
         nested_virtualization: false,
+        vmm_backend: VmmBackend::HyperV,
     }
 }
 
@@ -898,6 +906,7 @@ mod fetch;
 mod hyper_v;
 mod image;
 mod mcp;
+mod native_vmm;
 mod nested;
 mod network;
 mod owners;

@@ -17,6 +17,9 @@ pub struct HardwareDraftVm {
     pub show_tpm: bool,
     pub tpm: bool,
     pub nested_virtualization: bool,
+    /// Whether the machine can be put on Guesthouse's own VMM here, or is on it already.
+    pub show_native: bool,
+    pub native: bool,
     pub dirty: bool,
     pub saving: bool,
     pub can_edit: bool,

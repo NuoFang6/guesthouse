@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use guesthouse_control::client::{self, Unreached};
 use guesthouse_control::updates::Latest;
 use guesthouse_control::{
-    Answer, Bridging, CardInfo, Event, Machine, MachineSettings, NewMachine, Request, ShareInfo,
+    Answer, Bridging, CardInfo, Event, Machine, MachineSettings, NativeVmm, NewMachine, Request, ShareInfo,
 };
 
 use crate::app::Message;
@@ -42,6 +42,8 @@ pub struct Status {
     pub machines: Vec<Machine>,
     pub cards: Vec<CardInfo>,
     pub bridging: Bridging,
+    /// Whether this PC can run a machine on Guesthouse's own VMM.
+    pub native_vmm: NativeVmm,
 }
 
 /// How things stand, or the words for why that isn't known.
@@ -126,8 +128,8 @@ impl Window {
 /// Asks how things stand.
 pub fn status() -> Seen {
     match client::ask(&Request::Status) {
-        Ok(Answer::Status { version, machines, cards, bridging, .. }) => {
-            Ok(Status { version, machines, cards, bridging })
+        Ok(Answer::Status { version, machines, cards, bridging, native_vmm, .. }) => {
+            Ok(Status { version, machines, cards, bridging, native_vmm })
         }
         Ok(Answer::Refused { reason }) => Err(reason),
         Ok(_) => Err(Unreached::Garbled.words().to_owned()),

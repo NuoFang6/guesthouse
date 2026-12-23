@@ -1,5 +1,5 @@
 use super::*;
-use guesthouse_control::{Card, NetworkMode, System};
+use guesthouse_control::{Card, NetworkMode, System, VmmBackend};
 
 const NOW: u64 = 1_795_000_000;
 const SHA: &str = "abababababababababababababababababababababababababababababababab";
@@ -416,6 +416,7 @@ fn machine(name: &str, state: State) -> Machine {
         network_mode: NetworkMode::Shared,
         forwards: Vec::new(),
         nested_virtualization: false,
+        vmm_backend: VmmBackend::HyperV,
         ssh_port: None,
         size_gb: Some(128),
         folder: std::path::PathBuf::new(),

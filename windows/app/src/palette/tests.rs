@@ -1,7 +1,7 @@
 //! Exactly which entries the palette offers in each state, and in what order a query finds them.
 
 use super::*;
-use guesthouse_control::{Card, NetworkMode};
+use guesthouse_control::{Card, NetworkMode, VmmBackend};
 use std::path::PathBuf;
 
 fn machine(name: &str, system: System, state: State) -> Machine {
@@ -22,6 +22,7 @@ fn machine(name: &str, system: System, state: State) -> Machine {
         network_mode: NetworkMode::Shared,
         forwards: Vec::new(),
         nested_virtualization: false,
+        vmm_backend: VmmBackend::HyperV,
         ssh_port: None,
         size_gb: None,
         folder: PathBuf::new(),

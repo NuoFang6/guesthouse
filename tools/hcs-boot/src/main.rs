@@ -158,8 +158,9 @@ impl Options {
             memory_mb: self.memory_mb,
             processors: self.processors,
             tpm: self.tpm,
-            // Nesting is a setting of the app's, through the service.
+            // Nesting and Guesthouse's own VMM are settings of the app's, through the service.
             nested_virtualization: false,
+            vmm_backend: Default::default(),
             network: self.network,
             jail: self.jail,
             gpu: self.gpu_choice(),

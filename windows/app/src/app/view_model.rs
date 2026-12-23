@@ -1,6 +1,8 @@
 //! Maps live backend [`Main`] state into pure [`guesthouse_ui::AppModel`] snapshots.
 
-use guesthouse_control::{Card, HyperV, Machine, NetworkMode, SnapshotInfo, State, Support, System};
+use guesthouse_control::{
+    Card, HyperV, Machine, NetworkMode, SnapshotInfo, State, Support, System, VmmBackend,
+};
 use guesthouse_ui::{
     AppModel, ConsoleVm, CredentialsVm, GuestKind, HardwareDraftVm, MachineIcon, MachineStatus, MachineVm,
     NetworkDraftVm, OverviewBannerVm, PortForwardVm, RemoteDeviceVm, ServiceView, SharedFolderVm, SharingVm,
@@ -374,6 +376,8 @@ fn hardware_vm(main: &Main, m: &Machine) -> HardwareDraftVm {
         gpu_modes.push(c.name.clone());
     }
     gpu_modes.push("None".to_owned());
+    let native = draft.map_or(m.vmm_backend, |d| d.vmm_backend) == VmmBackend::Native;
+    let can_be_native = main.status().is_some_and(|status| status.native_vmm.available);
 
     HardwareDraftVm {
         memory_gb: mem_gb,
@@ -390,6 +394,9 @@ fn hardware_vm(main: &Main, m: &Machine) -> HardwareDraftVm {
         show_tpm: m.system == System::Windows,
         tpm: draft.map_or(m.tpm, |d| d.tpm),
         nested_virtualization: draft.map_or(m.nested_virtualization, |d| d.nested_virtualization),
+        // One that is on it can always be taken off it.
+        show_native: can_be_native || native || m.vmm_backend == VmmBackend::Native,
+        native,
         dirty: draft.is_some_and(|d| d.changed(m)),
         saving: draft.is_some_and(|d| d.saving),
         can_edit,

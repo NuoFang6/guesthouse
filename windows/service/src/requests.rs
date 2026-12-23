@@ -8,8 +8,9 @@ use crate::store::{Settings, Store, empty, usable_name};
 use disk_tree::{copy_tree, remove_disks, tree};
 use guesthouse_control::report::pieces;
 use guesthouse_control::{
-    Answer, Bridging, Card, CardInfo, DEFAULT_USER, Distro, Event, HyperV, MachineSettings, NetworkMode,
-    NewMachine, Request, Share, State, forwards_refusal, shares_refusal, user_problem, valid_edition,
+    Answer, Bridging, Card, CardInfo, DEFAULT_USER, Distro, Event, HyperV, MachineSettings, NativeVmm,
+    NetworkMode, NewMachine, Request, Share, State, VmmBackend, forwards_refusal, shares_refusal,
+    user_problem, valid_edition,
 };
 use guesthouse_host_windows::events::Sink;
 use guesthouse_host_windows::guest_ctl::GuestCtl;
@@ -61,7 +62,11 @@ pub trait Work: Send + Sync + 'static {
     ) -> Result<(), String>;
     /// The cards that can be shared with a guest.
     fn cards(&self) -> Vec<CardInfo>;
-    /// Stops at once the machine HCS knows by `id`, if there is one.
+    /// Whether machines can be given Guesthouse's own VMM here.
+    fn native_vmm(&self) -> NativeVmm {
+        NativeVmm::default()
+    }
+    /// Stops at once the machine known by `id`, if there is one, whatever runs it.
     fn end(&self, id: &str);
     /// The owner of the file or folder at `path`, as a SID.
     fn files_owner(&self, path: &Path) -> Option<String>;
@@ -507,6 +512,7 @@ impl<W: Work> Service<W> {
             nvapi_wrapper: entry_settings.nvapi_wrapper,
             tpm: entry_settings.tpm,
             nested_virtualization: entry_settings.nested_virtualization,
+            vmm_backend: entry_settings.vmm_backend,
             network: entry_settings.network,
             shares,
             bridge: match &entry_settings.network_mode {

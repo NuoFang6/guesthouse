@@ -1,6 +1,7 @@
 //! What making and running a machine are given. The command line fills these from its options, and
 //! the service from what an app window asks for.
 
+use guesthouse_control::VmmBackend;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -70,6 +71,13 @@ pub struct BootSettings {
     /// `ExposeVirtualizationExtensions`.
     #[serde(default)]
     pub nested_virtualization: bool,
+    /// What runs it.
+    #[serde(
+        default,
+        deserialize_with = "VmmBackend::or_hyper_v",
+        skip_serializing_if = "VmmBackend::is_default"
+    )]
+    pub vmm_backend: VmmBackend,
     pub network: bool,
     /// Whether the guest's serial port is read in the jail, as it always should be.
     pub jail: bool,
@@ -141,6 +149,7 @@ impl BootSettings {
             processors: 4,
             tpm: true,
             nested_virtualization: false,
+            vmm_backend: VmmBackend::HyperV,
             network: true,
             jail: true,
             gpu: GpuChoice::Default,
