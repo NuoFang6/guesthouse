@@ -70,6 +70,9 @@ jobs:
         with:
           shared-key: windows-2025-clippy
       - run: cargo clippy --locked -p guesthouse-hcs -p guesthouse-host-windows -p guesthouse-service -p guesthouse-app-windows -p guesthouse-screen-windows -p guesthouse-vmm -p guesthouse-kosm-bus-host --all-targets -- -D warnings
+      # The pipe between the VMM and the sound helper, and the helper with a made-up speaker and microphone.
+      # What needs a real one is ignored.
+      - run: cargo test --locked -p guesthouse-kosm-bus-host
 
   tests:
     name: tests
