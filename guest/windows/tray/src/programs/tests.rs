@@ -34,9 +34,34 @@ fn software_and_kept_copies_are_flagged_and_nothing_else() {
     assert_eq!(software.label.text, "Software rendering");
     assert!(software.setting);
     assert_eq!(verdict(&program(&["NVIDIA GeForce RTX 5090"], true)).label.text, "Window copy kept");
+    let mixed = verdict(&program(&["AMD Radeon 780M", "Microsoft Basic Render Driver"], false));
+    assert_eq!(
+        (mixed.label.text.as_str(), mixed.label.tone, mixed.setting),
+        ("On the card", Tone::Good, false)
+    );
+    let mixed_copy = verdict(&program(&["AMD Radeon 780M", "Microsoft Basic Render Driver"], true));
+    assert_eq!(
+        (mixed_copy.label.text.as_str(), mixed_copy.label.tone, mixed_copy.setting),
+        ("Window copy kept", Tone::Warning, true)
+    );
     let fine = verdict(&program(&["NVIDIA GeForce RTX 5090"], false));
     assert_eq!((fine.label.text.as_str(), fine.label.tone, fine.why), ("On the card", Tone::Good, None));
     assert_eq!(verdict(&program(&[], false)).label.tone, Tone::Off);
+}
+
+#[test]
+fn normalize_adapters_drops_basic_render_beside_a_real_gpu() {
+    let mixed =
+        vec!["Microsoft Basic Render Driver".into(), "AMD Radeon 780M".into(), "AMD Radeon 780M".into()];
+    assert_eq!(normalize_adapters(mixed), vec!["AMD Radeon 780M"]);
+    assert_eq!(
+        normalize_adapters(vec![
+            "Microsoft Basic Render Driver".into(),
+            "Microsoft Basic Render Driver".into(),
+        ]),
+        vec!["Microsoft Basic Render Driver"]
+    );
+    assert_eq!(normalize_adapters(Vec::new()), Vec::<String>::new());
 }
 
 #[test]
