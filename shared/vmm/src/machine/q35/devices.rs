@@ -5,24 +5,24 @@ use super::*;
 
 /// KVM_IRQ_LINE gives userspace a single source per GSI. Remember each PCI
 /// function driving that line so acknowledging one ISR cannot clear a peer.
-pub(super) struct Q35PciIrqs {
-    pub(super) inner: Arc<dyn IrqChip>,
-    pub(super) asserted: [Mutex<Vec<PciBdf>>; 4],
+pub(crate) struct Q35PciIrqs {
+    pub(crate) inner: Arc<dyn IrqChip>,
+    pub(crate) asserted: [Mutex<Vec<PciBdf>>; 4],
 }
 
 impl Q35PciIrqs {
-    pub(super) fn new(inner: Arc<dyn IrqChip>) -> Self {
+    pub(crate) fn new(inner: Arc<dyn IrqChip>) -> Self {
         Self { inner, asserted: Default::default() }
     }
 
-    pub(super) fn for_device(self: &Arc<Self>, bdf: PciBdf) -> Arc<dyn IrqChip> {
+    pub(crate) fn for_device(self: &Arc<Self>, bdf: PciBdf) -> Arc<dyn IrqChip> {
         Arc::new(Q35PciIrq { bus: Arc::clone(self), bdf })
     }
 }
 
 struct Q35PciIrq {
-    pub(super) bus: Arc<Q35PciIrqs>,
-    pub(super) bdf: PciBdf,
+    pub(crate) bus: Arc<Q35PciIrqs>,
+    pub(crate) bdf: PciBdf,
 }
 
 impl IrqChip for Q35PciIrq {
@@ -58,23 +58,23 @@ impl IrqChip for Q35PciIrq {
         self.bus.inner.send_msi_message(msg)
     }
 
-    fn register_irqfd(&self, fd: std::os::fd::RawFd, gsi: u32) -> Result<(), VmmError> {
+    fn register_irqfd(&self, fd: RawObject, gsi: u32) -> Result<(), VmmError> {
         self.bus.inner.register_irqfd(fd, gsi)
     }
 
-    fn unregister_irqfd(&self, fd: std::os::fd::RawFd, gsi: u32) -> Result<(), VmmError> {
+    fn unregister_irqfd(&self, fd: RawObject, gsi: u32) -> Result<(), VmmError> {
         self.bus.inner.unregister_irqfd(fd, gsi)
     }
 }
 
 /// Optional QEMU-compatible `isa-debugcon` PIO port (`0x402`, enabled via
 /// `GUESTHOUSE_VMM_OVMF_DEBUG=1`) for capturing OVMF firmware debug logs.
-pub(super) struct OvmfDebugCon {
-    pub(super) buf: Mutex<Vec<u8>>,
+pub(crate) struct OvmfDebugCon {
+    pub(crate) buf: Mutex<Vec<u8>>,
 }
 
 impl OvmfDebugCon {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { buf: Mutex::new(Vec::with_capacity(256)) }
     }
 }
@@ -107,7 +107,7 @@ impl PioDevice for OvmfDebugCon {
 }
 
 /// OVMF warm reset only needs the 8042 command port and an empty input buffer.
-pub(super) struct I8042Reset(pub(super) Arc<dyn Fn() + Send + Sync>);
+pub(crate) struct I8042Reset(pub(super) Arc<dyn Fn() + Send + Sync>);
 
 impl PioDevice for I8042Reset {
     // No keyboard is behind it, which the firmware sees by the two error bits and otherwise waits seconds
@@ -124,18 +124,5 @@ impl PioDevice for I8042Reset {
 
     fn name(&self) -> &'static str {
         "i8042-reset"
-    }
-}
-
-/// Deferred [`SmiInjector`] forwarding SW-SMI triggers to [`KvmVmCoordinator`] once
-/// [`KvmVcpuManager::spawn_held`] constructs it.
-pub(super) struct LateSmiInjector(pub(super) Arc<OnceLock<Weak<KvmVmCoordinator>>>);
-
-impl SmiInjector for LateSmiInjector {
-    fn inject_smi(&self, target: SmiTarget) -> Result<(), VmmError> {
-        match self.0.get().and_then(Weak::upgrade) {
-            Some(coord) => coord.inject_smi(target),
-            None => Ok(()),
-        }
     }
 }

@@ -3,67 +3,44 @@
 //! OVMF UEFI & direct Linux bzImage boot, single-threaded pre-jail resource binding, Landlock +
 //! strict seccomp-BPF confinement, and deterministic teardown.
 
-use crate::acpi as acpi_fw;
-use crate::arch::x86_64::layout::{
-    GSI_PCIE_INTA, GSI_PCIE_INTD, PORT_CMOS_BASE, PORT_COM1_BASE, PORT_FW_CFG_BASE, PORT_I8042_COMMAND,
-    PORT_PCI_CFG_BASE, PORT_PIT_BASE, PORT_PM_BASE, PORT_SPEAKER, X86_ACPI_GED_BASE, X86_ACPI_GED_SIZE,
-    X86_HIGH_RAM_BASE, X86_LAPIC_BASE, X86_LOW_RAM_BASE, X86_LOW_RAM_MAX, X86_PCIE_ECAM_BASE,
-    X86_PCIE_ECAM_SIZE, X86_PCIE_MMIO32_BASE, X86_PCIE_MMIO32_SIZE, X86_TPM_CRB_BASE, X86_TPM_CRB_SIZE,
-    X86_TPM_PPI_BASE, X86_TPM_PPI_SIZE, ovmf_flash_layout, x86_pcie_mmio64_window,
-};
+use crate::arch::x86_64::layout::{GSI_PCIE_INTA, X86_HIGH_RAM_BASE, X86_LOW_RAM_BASE, X86_LOW_RAM_MAX};
 use crate::arch::x86_64::{
-    ApmSmiPort, CmosRtc, Com1Serial, CpuidEntry, FwCfgPio, HypervConfig, Ich9LpcBridge, Ich9PmDevice,
-    PORT_APM_CTRL, PciLegacyConfigPio, PitSpeakerPort, Q35HostBridge, SmiInjector, SmiTarget, SmmCoordinator,
-    SmmMemoryController, TPM_PPI_CONFIG_FILE, TpmPpi, X86AcpiConfig, X86PFlash, X86VmbusAcpiConfig,
-    build_fw_cfg_e820, build_x86_acpi_tables, cpuid_from_kvm, igvm_parameter_areas, tpm_ppi_config,
-    x86_acpi_ged,
+    HypervConfig, SmiInjector, SmiTarget, SmmCoordinator, SmmMemoryController, X86PFlash, cpuid_from_kvm,
+    igvm_parameter_areas,
 };
 use crate::control::ControlServer;
 use crate::control::qmp_input::BoundInputSocket;
-use crate::devices::fw_cfg::{
-    ofw_pci_nvme_path, ofw_pci_sata_path, ofw_pci_usb_storage_path, ofw_pci_virtio_blk_path,
-};
 use crate::devices::gpupv::{
-    GPUPV_VGPU_INSTANCE_GUID, GPUPV_VMBUS_WINDOW_BASE, GpupvChannelConfig, GpupvChannelDevice,
-    GpupvIomemWindow,
+    GPUPV_VGPU_INSTANCE_GUID, GpupvChannelConfig, GpupvChannelDevice, GpupvIomemWindow,
 };
-use crate::devices::ramfb::{FrameSocketRamFbSink, RamFb, RamFbFrameSink};
+use crate::devices::ramfb::{FrameSocketRamFbSink, RamFbFrameSink};
 use crate::devices::vmbus::{
-    HvTimeSync, NoopSynicBackend, SynicBackend, VMBUS_DEFAULT_IRQ, VmbusBridge, VmbusDevice,
-    VmbusExitHandler, VmbusGuid,
+    HvTimeSync, NoopSynicBackend, SynicBackend, VmbusBridge, VmbusDevice, VmbusExitHandler, VmbusGuid,
 };
-use crate::devices::{AcpiGed, BuiltinTpm2Backend, FwCfg, SwtpmBackend, TpmBackend, TpmCrb};
 use crate::error::VmmError;
 use crate::hypervisor::kvm::reset::{KvmChipState, ResetCause, query_reset_msrs};
 use crate::hypervisor::kvm::{
     CpuAffinity, KvmSynicBackend, KvmVcpuConfig, KvmVcpuInit, KvmVcpuManager, KvmVm, KvmVmConfig,
     KvmVmCoordinator,
 };
-use crate::layout::{INTID_PCIE_INTA, INTID_PCIE_INTD, host_page_size};
 use crate::machine::input::MachineInputRouter;
 use crate::machine::linux_control_target::{LinuxControlTarget, LinuxSignalWatcher, last_saves};
-use crate::machine::{
-    BootOrder, DiskController, MachineConfig, PciSlotPlan, net_cards, resolve_smm_enabled,
-    validate_or_create_run_dir,
-};
+use crate::machine::q35::boot::{DirectLinuxBoot, X86Boot};
+use crate::machine::q35::reset::log_exit;
+use crate::machine::q35::{Q35Board, Q35Builder, Q35Host, Q35Plan, build_x86_acpi_config, ovmf_gpa_limit};
+use crate::machine::{MachineConfig, net_cards, resolve_smm_enabled, validate_or_create_run_dir};
 use crate::mem::GuestMemory;
-use crate::mmio::MmioRouter;
 use crate::pci::{
-    AhciConfig, AhciPci, GPUPV_RENDER_DEFAULT_DEVICE_ID, GPUPV_RENDER_DEFAULT_HOSTCAPS,
-    GPUPV_RENDER_DEFAULT_LUID, GPUPV_RENDER_DEFAULT_VENDOR_ID, GPUPV_RENDER_DEFAULT_VERSION,
-    GpupvRenderConfig, GpupvRenderPci, HdaConfig, HdaPci, KosmBusPci, KosmBusPciConfig, NvfwdProxyConfig,
-    NvfwdProxyPci, NvmePci, NvmePciConfig, PciBdf, PciBus, PciDummyFunc0, SoundLink, XhciConfig, XhciPci,
-    parse_kosm_bus_services,
+    GPUPV_RENDER_DEFAULT_DEVICE_ID, GPUPV_RENDER_DEFAULT_HOSTCAPS, GPUPV_RENDER_DEFAULT_LUID,
+    GPUPV_RENDER_DEFAULT_VENDOR_ID, GPUPV_RENDER_DEFAULT_VERSION, GpupvRenderConfig, GpupvRenderPci,
+    HdaConfig, HdaPci, KosmBusPci, KosmBusPciConfig, NvfwdProxyConfig, NvfwdProxyPci, PciBdf, PciDummyFunc0,
+    SoundLink, parse_kosm_bus_services,
 };
-use crate::pio::{PioDevice, PioRouter};
 use crate::psci::ExitReason;
 use crate::sandbox::{HelperIsolation, NamespaceIsolation, SandboxReport, SandboxStatus};
-use crate::smbios::{self, SmbiosConfig};
-use crate::storage::open_machine_disk;
-use crate::traits::{IoeventRegistry, IrqChip, MsiMessage, Stage2Mapper, VmClock, VmControlTarget};
+use crate::traits::{IoeventRegistry, IrqChip, Stage2Mapper, VmClock, VmControlTarget};
 use crate::virtio::{
-    HelperNetCard, RamSwapBackend, VirtioBalloonDevice, VirtioBlkDevice, VirtioGpuConfig, VirtioGpuDevice,
-    VirtioPciDevice, VirtioRngDevice, VirtioSerialDevice, serial,
+    HelperNetCard, VirtioGpuConfig, VirtioGpuDevice, VirtioPciDevice, VirtioSerialDevice, serial,
 };
 use guesthouse_kosm_bus_proto::{
     KOSM_DROP_SPACE_WAKE_FILE, KOSM_INPUT_SHM_FILE, KOSM_INPUT_WAKE_FILE, KOSM_STREAM_AGENT_SOCK,
@@ -76,8 +53,8 @@ use kosm_bus_host::{
 };
 use kvm_bindings::{KVM_MAX_CPUID_ENTRIES, KVM_PIT_SPEAKER_DUMMY};
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{Read, Write};
-use std::ops::Range;
+use std::io::Write;
+use std::ops::Deref;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -86,20 +63,11 @@ use std::time::Duration;
 
 mod assemble;
 mod boot;
-mod devices;
-mod flash;
-mod high_mmio;
 mod reset;
 
-pub(crate) use assemble::{assemble_q35_platform, build_x86_acpi_config};
-use boot::{DirectLinuxBoot, X86Boot, X86KvmVcpuInit};
-use devices::{I8042Reset, LateSmiInjector, OvmfDebugCon, Q35PciIrqs};
-pub(crate) use flash::load_ovmf_flash;
-use flash::read_fw_cfg_file;
-pub(crate) use high_mmio::resolve_q35_high_mmio_layout;
-#[cfg(test)]
-pub(crate) use high_mmio::resolve_vmbus_mmio_window;
-use high_mmio::{install_ovmf_mmio64, ovmf_gpa_limit};
+pub(crate) use super::q35::load_ovmf_flash;
+pub(crate) use assemble::assemble_q35_platform;
+use boot::X86KvmVcpuInit;
 use reset::WarmReset;
 
 /// 1-page KVM real-mode identity map address (safely above LAPIC `0xfee0_1000` and below the
@@ -108,17 +76,6 @@ pub(crate) const X86_KVM_IDENTITY_MAP_ADDR: u64 = 0xfeef_b000;
 
 /// 3-page KVM Intel VMX TSS address (`0xfeef_c000..0xfeef_f000`).
 pub(crate) const X86_KVM_TSS_ADDR: u64 = 0xfeef_c000;
-
-/// Maximum combined OVMF flash size (`OVMF_CODE.fd` + optional `OVMF_VARS.fd`, 16 MiB).
-const MAX_OVMF_FLASH_BYTES: u64 = 16 * 1024 * 1024;
-
-/// Maximum payload size accepted by `--fw-cfg-file <opt/...=path>` (1 MiB).
-const MAX_FW_CFG_FILE_BYTES: usize = 1024 * 1024;
-
-const OVMF_MMIO64_MB: &str = "opt/ovmf/X-PciMmio64Mb";
-
-/// PCI device slot mask reserving `00:1f.0` for the Q35 ICH9 LPC bridge.
-const Q35_RESERVED_PCI_SLOTS: u32 = 1u32 << 31;
 
 /// Quiescent `ramfb` frame polling frequency while guest framebuffer is active and unpaused.
 const RAMFB_REFRESH_HZ: u32 = 30;
@@ -163,30 +120,11 @@ impl Q35HypervPlatformDeps {
     }
 }
 
-/// Complete host-independent Q35 platform device graph (usable both by live [`Machine::run`] and
-/// by unit tests running without `/dev/kvm`).
+/// The machine of a Linux host: the board every host has, and the devices only this one adds. Usable both by
+/// live [`Machine::run`] and by unit tests running without `/dev/kvm`.
 pub(crate) struct AssembledQ35Platform {
-    pub(crate) pci_bus: Arc<PciBus>,
-    pub(crate) mmio: Arc<MmioRouter>,
-    pub(crate) pio: Arc<PioRouter>,
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fw_cfg: Arc<FwCfg>,
-    pub(crate) ramfb: Option<Arc<RamFb>>,
-    pub(crate) com1: Arc<Com1Serial>,
-    pub(crate) acpi_ged: Arc<AcpiGed>,
-    pub(crate) ich9_pm: Arc<Ich9PmDevice>,
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) smm: Option<Arc<SmmCoordinator>>,
-    pub(crate) tpm_crb: Option<Arc<TpmCrb>>,
-    pub(crate) tpm_ppi: Option<Arc<TpmPpi>>,
-    pub(crate) nvme_primary: Option<Arc<NvmePci>>,
-    pub(crate) nvme_extras: Vec<Arc<NvmePci>>,
-    pub(crate) blk_devices: Vec<Arc<VirtioBlkDevice>>,
-    /// Each SATA disk's controller.
-    pub(crate) sata_disks: Vec<Arc<AhciPci>>,
-    pub(crate) xhci: Option<Arc<XhciPci>>,
+    pub(crate) board: Q35Board,
     pub(crate) sound: Option<Arc<HdaPci>>,
-    pub(crate) ahci: Option<Arc<AhciPci>>,
     pub(crate) kosm_bus: Option<Arc<KosmBusPci>>,
     pub(crate) net_cards: Vec<Arc<HelperNetCard>>,
     pub(crate) link_bus: Option<Arc<KosmBusPci>>,
@@ -200,14 +138,15 @@ pub(crate) struct AssembledQ35Platform {
     pub(crate) nvfwd: Option<Arc<NvfwdProxyPci>>,
     pub(crate) virtio_gpu: Option<Arc<VirtioGpuDevice>>,
     pub(crate) virtio_serial: Option<Arc<VirtioSerialDevice>>,
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) acpi_cfg: X86AcpiConfig,
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) mmio64_window: (u64, u64),
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) gpupv_arena_bounds: Option<Range<u64>>,
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) slot_plan: PciSlotPlan,
+}
+
+/// Its devices are in two places only because of who else has them.
+impl Deref for AssembledQ35Platform {
+    type Target = Q35Board;
+
+    fn deref(&self) -> &Q35Board {
+        &self.board
+    }
 }
 
 impl AssembledQ35Platform {
@@ -360,6 +299,19 @@ fn namespaces_disabled_reason(
         Some("strict sandbox deferred")
     } else {
         None
+    }
+}
+
+/// Deferred [`SmiInjector`] forwarding SW-SMI triggers to [`KvmVmCoordinator`] once
+/// [`KvmVcpuManager::spawn_held`] constructs it.
+struct LateSmiInjector(Arc<OnceLock<Weak<KvmVmCoordinator>>>);
+
+impl SmiInjector for LateSmiInjector {
+    fn inject_smi(&self, target: SmiTarget) -> Result<(), VmmError> {
+        match self.0.get().and_then(Weak::upgrade) {
+            Some(coord) => coord.inject_smi(target),
+            None => Ok(()),
+        }
     }
 }
 
@@ -855,7 +807,7 @@ impl Machine {
                     input.guest_reset();
                 }
             });
-        reset::log_exit(&exit_reason);
+        log_exit(&exit_reason);
 
         // 13. Deterministic teardown order. Nothing here may wait for a disk that `last_saves` still waits for.
         last_saves.vcpus_have_ended();

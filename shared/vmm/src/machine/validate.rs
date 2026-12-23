@@ -43,7 +43,7 @@ impl MachineConfig {
             let label = self.ipa_bits.unwrap_or(crate::layout::IPA_BITS);
             return Err(format!("--memory-mb {} exceeds {label}-bit IPA RAM ceiling", self.memory_mb));
         }
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
         {
             if self.kernel.is_none() && self.code_path.as_os_str().is_empty() {
                 return Err("either --kernel <bzImage> or --code <OVMF_CODE.fd> is required".to_string());
@@ -63,7 +63,10 @@ impl MachineConfig {
                 );
             }
         }
-        #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+        #[cfg(not(any(
+            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+            all(windows, target_arch = "x86_64")
+        )))]
         {
             if self.code_path.as_os_str().is_empty() {
                 return Err("--code <edk2-aarch64-code.fd> is required".to_string());

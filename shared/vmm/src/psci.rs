@@ -81,7 +81,7 @@ impl ExitReason {
         }
     }
 
-    /// The line a VM on Linux ends with, in the words of `log_exit` in `machine/linux_x86_64/reset.rs`.
+    /// The line a VM on Linux or Windows ends with, in the words of `log_exit` in `machine/q35/reset.rs`.
     /// `linux/app-core/src/stopped.rs` reads it: without the one for a power off the app takes a guest
     /// that shut itself down for a VM that failed.
     pub fn last_line(&self) -> String {

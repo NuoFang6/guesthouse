@@ -576,7 +576,8 @@ Options:
   --vars <path>                   Persistent UEFI NVRAM flash image (vars.fd)
   --disk <path>                   Raw disk image (repeatable; first is primary boot disk)
   --disk-spec <json>              Structured disk JSON: {\"path\",\"read_only\",\"controller\",\"serial\",\"cow\",\"flush\"} (repeatable);
-                                  \"cow\", \"flush\" and, for a host drive left open, {\"fd\",\"kind\":\"block\"|\"nbd\"} for \"path\" are Linux only
+                                  \"cow\" and \"flush\" are not there on macOS, and {\"fd\",\"kind\":\"block\"|\"nbd\"} for \"path\",
+                                  for a host drive left open, is Linux only
   --cdrom <path>                  Attach USB 3.0 CD-ROM ISO on xHCI port 5 (or AHCI with --xhci 0)
   --answer-disc <path>            Attach secondary answer ISO on xHCI port 6 (or AHCI with --xhci 0)
   --usb-stick <path>              Attach removable RW USB 3.0 stick image on xHCI port 9
@@ -600,7 +601,7 @@ Options:
   --fw-cfg-file <opt/...=path>    Register fw_cfg file loaded pre-jail with O_NOFOLLOW, <= 1 MiB (repeatable)
   --fw-cfg-string <opt/...=val>   Register fw_cfg string entry under opt/ (repeatable)
   --tso <0|1>                     Enable Apple Silicon ACTLR_EL1.EnTSO (default: 1)
-  --balloon <0|1>                 Attach virtio-balloon-pci at 00:05.0 (default: 1)
+  --balloon <0|1>                 Attach virtio-balloon-pci at 00:05.0 (default: 1, not there on Windows)
   --tpm-socket <path>             Attach TPM 2.0 CRB backed by external swtpm Unix control socket
   --tpm-builtin <0|1>             Attach TPM 2.0 CRB backed by built-in in-process emulator (default: 0)
   --pvg-slot <slot>               Profil B PCI slot 1..=31 or hex (default: 0x10 Linux, 0x06 Windows)
@@ -639,7 +640,7 @@ Options:
   --require-sandbox <0|1>         Fail startup if strict OS sandbox cannot be entered (default: 0)
   --cpu-pin <spec>                Pin vCPUs to host CPUs, e.g. 0-3 or 2,3,6,7 (Linux KVM)
   --halt-poll-ns <ns>             Per-VM KVM halt-poll cap in nanoseconds (0 disables; Linux KVM)
-  --disk-cow <mode>               Throwaway disk CoW mode, Linux only: off | auto | reflink | overlay (default: off).
+  --disk-cow <mode>               Throwaway disk CoW mode, not on macOS: off | auto | reflink | overlay (default: off).
                                   Writes go to a nameless file beside the image, or to a disk spec's \"scratch_fd\"
   --input-sock <path>             Linux: the window's keyboard and pointer, in QMP (0600, peer euid)
   --frame-sock <path>             Linux ramfb guesthouse-frame-socket listener path

@@ -11,7 +11,8 @@ use std::path::Path;
 use super::device::{ControlResult, SetupPacket, TransferResult, UsbDevice};
 use super::regs::SPEED_SUPER;
 use super::storage::{CBW_SIG, build_csw, handle_bot_control};
-use crate::os::{FileExt, open_nofollow};
+use crate::os::FileExt;
+use crate::storage::open_own;
 
 const SECTOR_SIZE: u64 = 512;
 const MAX_BOT_TRANSFER_BYTES: usize = 4 * 1024 * 1024;
@@ -75,7 +76,7 @@ impl Drop for UsbMassStorageStick {
 impl UsbMassStorageStick {
     /// Open a regular read-write disk image without following symlinks.
     pub(super) fn open(path: &Path) -> io::Result<Self> {
-        let file = open_nofollow(OpenOptions::new().read(true).write(true), path)?;
+        let file = open_own(OpenOptions::new().read(true).write(true), path)?;
         let meta = file.metadata()?;
         if !meta.is_file() {
             return Err(io::Error::new(

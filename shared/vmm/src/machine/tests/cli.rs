@@ -69,7 +69,7 @@ fn cli_parser_handles_all_required_flags_and_defaults() {
     assert_eq!(cfg.mtu, 32768);
     assert_eq!(cfg.fw_cfg.len(), 2);
     assert!(cfg.tso);
-    assert!(cfg.balloon);
+    assert_eq!(cfg.balloon, !cfg!(windows));
     assert_eq!(cfg.kosm_bus.as_deref(), Some("input+stream"));
     assert_eq!(cfg.resolved_vmm_sock(), Some(PathBuf::from("/tmp/test-run/vmm.sock")));
     assert_eq!(cfg.resolved_pid_file(), Some(PathBuf::from("/tmp/test-run/vmm.pid")));
@@ -223,7 +223,7 @@ fn cli_parser_default_mtu_and_pvg_hostmem_follow_active_services() {
     assert!(!virtio_net_cfg.kosm_net_active());
     assert_eq!(virtio_net_cfg.mtu, 1500);
     assert_eq!(virtio_net_cfg.pvg_hostmem_mb, 0);
-    assert!(virtio_net_cfg.balloon);
+    assert_eq!(virtio_net_cfg.balloon, !cfg!(windows));
 
     // With Kosm-Net + --pvg-socket (no explicit --mtu or --pvg-hostmem-mb):
     // default MTU is 32768 and default pvg_hostmem_mb is 512.

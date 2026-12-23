@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! What a machine on a Linux host saves when it ends: its disks, its firmware's variables, and its TPM.
+//! What a machine on a Linux or Windows host saves when it ends: its disks, its firmware's variables, and its TPM.
 
 use std::io;
 use std::sync::Arc;

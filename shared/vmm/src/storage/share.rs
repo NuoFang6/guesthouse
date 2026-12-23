@@ -17,9 +17,9 @@ use crate::os::open_nofollow;
 const LAST_USER_LEAVES: Duration = Duration::from_secs(2);
 const LOOK_AGAIN: Duration = Duration::from_millis(50);
 
-/// Opens the image at `path` as `options` say, with nobody else to write to it or to remove it until it is
+/// Opens the image or other file at `path` as `options` say, with nobody else to write to it or to remove it until it is
 /// closed. Others may read it, but another VM doesn't start on one that is written to.
-pub(super) fn open_claimed(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
+pub(crate) fn open_claimed(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
     open_within(options, path, LAST_USER_LEAVES)
 }
 
@@ -34,7 +34,7 @@ fn open_within(options: &mut OpenOptions, path: &Path, patience: Duration) -> io
         if Instant::now() >= end {
             return Err(io::Error::new(
                 io::ErrorKind::ResourceBusy,
-                "the disk image is in use: another VM or program has it open. Stop that one first",
+                "the file is in use: another VM or program has it open. Stop that one first",
             ));
         }
         std::thread::sleep(LOOK_AGAIN);

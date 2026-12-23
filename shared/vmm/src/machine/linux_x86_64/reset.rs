@@ -5,22 +5,16 @@
 //! process, and firmware reboots a new machine on its first start. So a reset keeps the VM, its
 //! threads and every descriptor, and works from inside the jail without opening anything.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::AssembledQ35Platform;
-use super::boot::X86Boot;
 use crate::error::VmmError;
-use crate::hypervisor::kvm::reset::{KvmChipState, ResetCause};
+use crate::hypervisor::kvm::reset::KvmChipState;
 use crate::hypervisor::kvm::{KvmVcpuManager, KvmVm};
+use crate::machine::q35::boot::X86Boot;
+use crate::machine::q35::reset::{QUIET_TIMEOUT, RESET_PHASE_TIMEOUT, log_reset};
 use crate::mem::GuestMemory;
 use crate::psci::ExitReason;
-
-/// Longer than any device handler may keep a vCPU busy (`swtpm` alone gets 5 s per command).
-const RESET_PHASE_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long all devices and the GPU daemon together get to let go of guest RAM.
-const QUIET_TIMEOUT: Duration = Duration::from_secs(10);
-/// A guest can reset in a loop. After this many lines only every power of two is logged.
-const LOGGED_RESETS: u64 = 32;
 
 impl AssembledQ35Platform {
     /// Return every device to power-on state. Requires all vCPUs parked. Every interrupt line is
@@ -33,22 +27,7 @@ impl AssembledQ35Platform {
         if let Some(vmbus) = &self.vmbus {
             vmbus.reset();
         }
-        // Unmaps all BARs with their memory slots and ioeventfds, then resets each function.
-        // NVMe and virtio wait for their I/O there, the AHCI doesn't. The host bridge reopens SMRAM, wiping what was closed.
-        self.pci_bus.reset_all();
-        if let Some(smm) = &self.smm
-            && !smm.is_power_on_layout()
-        {
-            return Err(VmmError::hypervisor("SMRAM could not be reopened"));
-        }
-        if let Some(ramfb) = &self.ramfb {
-            ramfb.reset();
-        }
-        // Port devices: fw_cfg, COM1, RTC, PM and SMI registers, PCI address latch, port B.
-        self.pio.reset_all();
-        // Fixed MMIO devices: TPM, GED, and the variable flash, which is also written back.
-        self.mmio.reset_all();
-        Ok(())
+        self.board.reset_devices()
     }
 
     /// After [`Self::reset`], wait until nothing the last guest started can still reach guest RAM:
@@ -57,28 +36,11 @@ impl AssembledQ35Platform {
     /// Passed-through USB devices need no wait, as they transfer into buffers of ours.
     pub(super) fn wait_quiet(&self, cancelled: impl Fn() -> bool) -> Result<(), VmmError> {
         let deadline = Instant::now() + QUIET_TIMEOUT;
-        self.pci_bus.wait_quiet(QUIET_TIMEOUT).map_err(VmmError::hypervisor)?;
+        self.board.wait_devices_quiet()?;
         for channel in [&self.gpupv_global, &self.gpupv_vgpu].into_iter().flatten() {
             channel.wait_at_rest(deadline, &cancelled).map_err(VmmError::hypervisor)?;
         }
         Ok(())
-    }
-
-    /// Clear guest RAM if the OS asked for that through the TPM's memory clear interface. Call
-    /// after [`Self::wait_quiet`] and before anything is loaded into RAM.
-    ///
-    /// This is guest RAM only. Not cleared are the card's memory, which the GPU daemon or worker has
-    /// given back to the host's driver by now, and the shared memory of the Kosm bus, which belongs
-    /// to its hubs on the host and which the next guest finds in the BARs as the last one left it.
-    pub(super) fn clear_memory_if_requested(&self, mem: &GuestMemory) {
-        if self.tpm_ppi.as_ref().is_some_and(|ppi| ppi.memory_clear_requested()) {
-            let started = Instant::now();
-            let mib = mem.zero_all() >> 20;
-            eprintln!(
-                "guesthouse-vmm: cleared {mib} MiB of guest RAM in {} ms, as the guest asked",
-                started.elapsed().as_millis()
-            );
-        }
     }
 }
 
@@ -127,24 +89,6 @@ impl WarmReset<'_> {
         }
         vcpus.wait()
     }
-}
-
-fn log_reset(count: u64, cause: &ResetCause, took: Duration) {
-    if count <= LOGGED_RESETS || count.is_power_of_two() {
-        eprintln!("guesthouse-vmm: VM restarted in place, #{count} after {} ms ({cause})", took.as_millis());
-    }
-}
-
-/// One line on why the process ends. The exit status alone cannot tell a guest that powered off
-/// from a `quit`.
-pub(super) fn log_exit(reason: &ExitReason) {
-    let why = match reason {
-        ExitReason::PowerOff => "guest power off",
-        ExitReason::Reset => "guest reset, to be started again",
-        ExitReason::Quit => "quit requested",
-        ExitReason::Fatal(msg) => msg,
-    };
-    eprintln!("guesthouse-vmm: VM stopped ({why})");
 }
 
 #[cfg(test)]

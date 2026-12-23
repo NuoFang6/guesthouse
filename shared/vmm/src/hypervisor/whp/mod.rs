@@ -8,7 +8,7 @@
 //! - [`WhpVcpuManager`]: all of them, started, paused, reset and ended together
 //! - [`WhpClock`] (`VmClock`): the guest's time, which stands still in a pause
 //!
-//! No machine is assembled on it yet.
+//! The machine on it is `machine::windows_x86_64`.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -25,11 +25,9 @@ mod vcpu;
 mod vcpus;
 
 #[cfg(test)]
-mod linux_test;
-#[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
-pub use boot::enter_linux;
+pub use boot::{enter_firmware, enter_linux};
 pub use clock::WhpClock;
 pub use irq::WhpIrqChip;
 pub use memory::WhpStage2Mapper;

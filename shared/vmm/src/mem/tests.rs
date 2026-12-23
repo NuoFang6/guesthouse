@@ -27,6 +27,18 @@ fn atomic_guest_copies_and_zero_preserve_unaligned_edges() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn zero_all_clears_both_spans() {
+    let mem = GuestMemory::new_split(0, 32 << 20, 1 << 32, 64 << 20).unwrap();
+    let ends = [0, (32 << 20) - 8, 1 << 32, (1 << 32) + (32 << 20) - 8];
+    for gpa in ends {
+        mem.write_u64_le(gpa, u64::MAX).unwrap();
+    }
+    assert_eq!(mem.zero_all(), 64 << 20);
+    assert_eq!(ends.map(|gpa| mem.read_u64_le(gpa)), [Some(0); 4]);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn zero_all_clears_both_spans_without_allocating_untouched_or_ballooned_pages() {
@@ -54,7 +66,7 @@ fn zero_all_clears_both_spans_without_allocating_untouched_or_ballooned_pages() 
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn zero_all_waits_for_a_transfer_in_flight() {
     let mem = Arc::new(GuestMemory::new_shm(0, host_page_size()).unwrap());

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! `guesthouse-vmm` native VMM executable entry point (Apple Silicon HVF on macOS, KVM on Linux).
+//! `guesthouse-vmm` native VMM executable entry point (Apple Silicon HVF on macOS, KVM on Linux, the
+//! Hypervisor Platform on Windows).
 
 use std::process::ExitCode;
 
@@ -80,7 +81,8 @@ fn main() -> ExitCode {
             #[cfg(any(
                 all(target_os = "macos", target_arch = "aarch64"),
                 all(target_os = "linux", target_arch = "x86_64"),
-                all(target_os = "linux", target_arch = "aarch64")
+                all(target_os = "linux", target_arch = "aarch64"),
+                all(windows, target_arch = "x86_64")
             ))]
             {
                 exit_code_for_outcome(guesthouse_vmm::Machine::run(*cfg))
@@ -92,7 +94,11 @@ fn main() -> ExitCode {
                     "Linux KVM machine execution is only supported on x86_64 and aarch64".into(),
                 ))
             }
-            #[cfg(not(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "linux")))]
+            #[cfg(not(any(
+                all(target_os = "macos", target_arch = "aarch64"),
+                target_os = "linux",
+                all(windows, target_arch = "x86_64")
+            )))]
             {
                 let _ = cfg;
                 exit_code_for_outcome(Err("unsupported host platform/architecture for guesthouse-vmm".into()))
