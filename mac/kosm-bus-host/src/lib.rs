@@ -22,6 +22,8 @@ pub mod net;
 mod os_fd;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod os_poll;
+#[cfg(windows)]
+pub mod packet_pipe;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod shm;
 #[cfg(any(target_os = "macos", target_os = "linux"))]

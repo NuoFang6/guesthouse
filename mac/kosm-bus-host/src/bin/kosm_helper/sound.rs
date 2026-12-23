@@ -5,7 +5,8 @@
 //! A packet of the VMM's is a word for its kind and then, for [`PLAY`], samples: 16 bits, stereo, 48 kHz.
 //! A packet to the VMM is samples alone.
 
-use super::pipewire::{Line, Lines, RATE};
+use super::pace::RATE;
+use super::pipewire::{Line, Lines};
 use std::io;
 use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};

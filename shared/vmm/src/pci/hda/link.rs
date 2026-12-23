@@ -2,12 +2,22 @@
 //! The sound card's way out: packets to `guesthouse-kosm-helper sound-helper`, which has the host's sound.
 //! The VMM connects before its jail and never waits for the other end.
 
+#[cfg(windows)]
+#[path = "link_windows.rs"]
+mod windows;
+
 use super::SoundEnd;
 use super::codec::Format;
+#[cfg(windows)]
+use kosm_bus_host::packet_pipe::PacketPipe;
 use std::collections::VecDeque;
+#[cfg(unix)]
 use std::io;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -23,6 +33,9 @@ const ASK_EVERY: Duration = Duration::from_millis(100);
 const MOST_HEARD: usize = 19_200;
 /// And 10 ms, which are waited for before the guest hears it, as it comes in parts of that length.
 const SPARE_HEARD: usize = 1920;
+/// How many packets are read at once, with the card locked, however many a helper of ill will sends. Ours has
+/// no more on the way: Linux' socket holds about 50 of its parts, and Windows' pipe 34.
+const MOST_PACKETS: usize = 128;
 
 #[derive(Default)]
 struct Microphone {
@@ -31,11 +44,47 @@ struct Microphone {
     is_flowing: bool,
 }
 
+impl Microphone {
+    /// Takes what has arrived and keeps the newest of it. `receive` puts the next packet into the buffer and
+    /// returns its size, or 0 if there is none.
+    fn take(&mut self, mut receive: impl FnMut(&mut [u8]) -> usize) {
+        let mut packet = [0; LONGEST_PACKET];
+        for _ in 0..MOST_PACKETS {
+            let size = receive(&mut packet);
+            if size == 0 {
+                break;
+            }
+            self.heard.extend(&packet[..size - size % 4]);
+        }
+        let late = self.heard.len().saturating_sub(MOST_HEARD);
+        let late = late.next_multiple_of(4).min(self.heard.len());
+        self.heard.drain(..late);
+    }
+}
+
+#[cfg(unix)]
+type Socket = OwnedFd;
+#[cfg(windows)]
+type Socket = PacketPipe;
+
 pub struct SoundLink {
-    socket: OwnedFd,
+    socket: Socket,
     microphone: Mutex<Microphone>,
 }
 
+impl SoundLink {
+    fn over(socket: Socket) -> Self {
+        Self { socket, microphone: Mutex::default() }
+    }
+
+    /// Leaves out what was heard so far, also what is still on its way.
+    fn forget(&self, microphone: &mut Microphone) {
+        microphone.take(|packet| self.receive(packet));
+        *microphone = Microphone::default();
+    }
+}
+
+#[cfg(unix)]
 impl SoundLink {
     pub fn connect(path: &Path) -> io::Result<Self> {
         // SAFETY: an address of zeroes is a valid one of no family, and it is filled in below.
@@ -62,10 +111,6 @@ impl SoundLink {
             }
             Ok(Self::over(socket))
         }
-    }
-
-    fn over(socket: OwnedFd) -> Self {
-        Self { socket, microphone: Mutex::default() }
     }
 
     /// What the helper has no room for is lost, as the guest's clock goes on.
@@ -108,6 +153,10 @@ impl SoundEnd for SoundLink {
         self.send(&packet[..HEADER + size]);
     }
 
+    fn begin_recording(&self) {
+        self.forget(&mut self.microphone.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
     fn record(&self, format: Format, samples: &mut [u8]) {
         let mut microphone = self.microphone.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
@@ -115,22 +164,12 @@ impl SoundEnd for SoundLink {
         if microphone.asked.is_none_or(is_due) {
             // After a while without recording, what is left is of then.
             if microphone.asked.is_none_or(|asked| now.saturating_duration_since(asked) > 5 * ASK_EVERY) {
-                microphone.heard.clear();
+                self.forget(&mut microphone);
             }
             microphone.asked = Some(now);
             self.send(&[RECORD, 0, 0, 0]);
         }
-        let mut packet = [0; LONGEST_PACKET];
-        loop {
-            let size = self.receive(&mut packet);
-            if size == 0 {
-                break;
-            }
-            microphone.heard.extend(&packet[..size - size % 4]);
-        }
-        let late = microphone.heard.len().saturating_sub(MOST_HEARD);
-        let late = late.next_multiple_of(4).min(microphone.heard.len());
-        microphone.heard.drain(..late);
+        microphone.take(|packet| self.receive(packet));
         let is_mono = format.channels == 1;
         let wanted = if is_mono { samples.len() * 2 } else { samples.len() };
         let least = if microphone.is_flowing { wanted } else { wanted + SPARE_HEARD };
@@ -154,7 +193,11 @@ mod tests {
     const MONO: Format = Format { channels: 1 };
     const STEREO: Format = Format { channels: 2 };
 
+    #[cfg(windows)]
+    use super::windows::pair;
+
     /// A link, and the helper's end of it.
+    #[cfg(unix)]
     fn pair() -> (SoundLink, SoundLink) {
         let mut ends = [0; 2];
         let kind = if cfg!(target_os = "macos") { libc::SOCK_DGRAM } else { libc::SOCK_SEQPACKET };
@@ -234,6 +277,44 @@ mod tests {
         let asked: Vec<_> =
             std::iter::repeat_with(|| next(&helper)).take_while(|got| !got.is_empty()).collect();
         assert_eq!(asked, vec![vec![RECORD, 0, 0, 0]; 3]);
+    }
+
+    #[test]
+    fn a_helper_that_sends_without_end_is_not_read_without_end() {
+        let (mut microphone, mut sent) = (Microphone::default(), 0);
+        microphone.take(|packet| {
+            sent += 1;
+            assert!(sent <= 1000, "it goes on and on");
+            packet.fill(1);
+            packet.len()
+        });
+        assert_eq!((sent, microphone.heard.len()), (MOST_PACKETS, MOST_HEARD));
+    }
+
+    #[test]
+    fn a_new_recording_has_nothing_from_before_it() {
+        let (link, helper) = pair();
+        let mut samples = [0; 960];
+        let mut hears = |old: u8, new: u8, begins: bool| {
+            for _ in 0..10 {
+                helper.send(&[old; 1920]);
+            }
+            if begins {
+                link.begin_recording();
+            }
+            samples.fill(0);
+            link.record(STEREO, &mut samples);
+            for _ in 0..2 {
+                helper.send(&[new; 1920]);
+            }
+            link.record(STEREO, &mut samples);
+            samples
+        };
+        // The very first, also where nobody says that it begins.
+        assert_eq!(hears(9, 1, false), [1; 960]);
+        // The guest, or the next one, starts again before the helper has closed the microphone.
+        assert_eq!(hears(9, 2, true), [2; 960]);
+        assert_eq!(hears(3, 3, false), [3; 960], "and this one just goes on");
     }
 
     #[test]

@@ -23,10 +23,12 @@ use crate::hypervisor::whp::{
     WhpVcpuRemote, enter_firmware, enter_linux,
 };
 use crate::mem::GuestMemory;
+use crate::pci::HdaPci;
 use crate::psci::ExitReason;
 use crate::storage::last_saves::LastSaves;
 use crate::traits::IrqChip;
 
+mod sound;
 #[cfg(test)]
 mod tests;
 
@@ -65,7 +67,6 @@ fn refuse_what_is_missing(cfg: &MachineConfig) -> Result<(), String> {
         ("--serial-sock", cfg.serial_sock.is_some()),
         ("--input-sock", cfg.input_sock.is_some()),
         ("--frame-sock", cfg.frame_sock.is_some()),
-        ("--sound-sock", cfg.sound_sock.is_some()),
         ("--camera-sock", cfg.camera_sock.is_some()),
         ("--usb-helper-sock", cfg.usb_helper_sock.is_some()),
         ("--tpm-socket", cfg.tpm_socket.is_some()),
@@ -129,6 +130,8 @@ struct WindowsMachine {
     vcpus: WhpVcpuManager,
     _pit: WhpPit,
     board: Q35Board,
+    #[cfg_attr(not(test), allow(dead_code))]
+    sound: Option<Arc<HdaPci>>,
     boot: Arc<X86Boot>,
     last_saves: Arc<LastSaves>,
     _mapper: WhpStage2Mapper,
@@ -162,6 +165,7 @@ impl WindowsMachine {
         let plan = Q35Plan::new(cfg, &mem, false, ovmf_gpa_limit(&address_leaves()))?;
         let builder =
             Q35Builder::new(cfg, Arc::clone(&mem), Arc::clone(&irq) as Arc<dyn IrqChip>, plan, None)?;
+        let sound = sound::add_card(cfg, &mem, &builder)?;
         let board = builder.finish(Q35Host {
             vm_clock: Arc::new(WhpClock::new(Arc::clone(&partition))),
             on_poweroff: Arc::new(move || {
@@ -208,7 +212,7 @@ impl WindowsMachine {
             board.tpm_crb.as_ref(),
         )?;
         vcpus.limit_the_end(Arc::clone(&last_saves));
-        Ok(Self { vcpus, _pit: pit, board, boot, last_saves, _mapper: mapper, mem })
+        Ok(Self { vcpus, _pit: pit, board, sound, boot, last_saves, _mapper: mapper, mem })
     }
 
     fn reset_devices(&self) -> Result<(), VmmError> {

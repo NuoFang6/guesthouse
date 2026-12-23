@@ -11,6 +11,7 @@
 //!   seccomp on Linux), and serves audio + host-gated microphone ingest over `SCM_RIGHTS`.
 //! - `sound-helper` (Linux): connects to the user's PipeWire, enters the same seccomp filter, and plays and
 //!   records for the VMM's sound card.
+//!   On Windows it does the same on a named pipe, through WASAPI.
 //! - `net-helper`: pre-binds `net-sup.sock` (+ hostfwds or TAP/bridge FD), enters strict OS
 //!   confinement (`plans::net_helper` on macOS; Landlock + `kosm_net_helper` seccomp on Linux),
 //!   and runs `smoltcp` NAT or raw L2 bridged packet relay over `SCM_RIGHTS`.
@@ -19,10 +20,24 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn main() {
-    eprintln!("guesthouse-kosm-helper is only supported on macOS and Linux");
+    eprintln!("guesthouse-kosm-helper is only supported on macOS, Linux and Windows");
     std::process::exit(1);
+}
+
+#[cfg(windows)]
+fn main() {
+    const USAGE: &str = r"Usage: guesthouse-kosm-helper sound-helper --sock \\.\pipe\<name> [--name <machine>] [--capture <0|1>] [--container <SID>]";
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let result = match args.split_first() {
+        Some((mode, args)) if mode == "sound-helper" => sound_windows::run(args),
+        _ => Err(USAGE.to_owned()),
+    };
+    if let Err(error) = result {
+        eprintln!("guesthouse-kosm-helper: {error}");
+        std::process::exit(1);
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -49,10 +64,14 @@ mod swtpm;
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(any(target_os = "linux", windows))]
+mod pace;
 #[cfg(target_os = "linux")]
 mod pipewire;
 #[cfg(target_os = "linux")]
 mod sound;
+#[cfg(windows)]
+mod sound_windows;
 
 #[cfg(target_os = "macos")]
 mod macos {
