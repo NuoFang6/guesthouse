@@ -56,6 +56,7 @@ static VAStatus surface_take(struct kosm_va_driver *d, struct kosm_va_context *c
 		s->has_host_frame = true;
 		s->host_session_id = session;
 		s->host_surface_handle = meta->surface_handle;
+		s->host_order = ++d->host_pictures;
 		return VA_STATUS_SUCCESS;
 	}
 	if (ok) {
@@ -75,7 +76,8 @@ static VAStatus surface_take(struct kosm_va_driver *d, struct kosm_va_context *c
 /* Sends one access unit and takes its picture. The host answers in decoding
  * order, one picture an access unit. */
 static VAStatus host_decode(struct kosm_va_driver *d, struct kosm_va_context *c, struct kosm_va_surface *s,
-			    const struct bs_writer *au) {
+			    const struct bs_writer *au, uint32_t *error) {
+	*error = 0;
 	if (!kosm_vdec_send_hdr(d->vdec_fd, VDEC_CMD_DECODE, c->host_session, (uint32_t)au->len, c->next_pts++,
 				0, 0, 0) ||
 	    !kosm_vdec_write_all(d->vdec_fd, au->buf, au->len)) {
@@ -110,6 +112,7 @@ static VAStatus host_decode(struct kosm_va_driver *d, struct kosm_va_context *c,
 		for (uint32_t i = 0; i + (take ? 1u : 0u) < pictures; i++)
 			vdec_host_surface_free(d, c->host_session, meta[i].surface_handle);
 		if (take) return surface_take(d, c, s, &meta[pictures - 1]);
+		if (rsp.cmd == VDEC_RSP_ERR) *error = rsp.extra;
 		if (rsp.cmd == VDEC_RSP_ERR || !stored)
 			KOSM_VDEC_SAY("no picture for %zu bytes: answer %#x, reason %u", au->len, rsp.cmd, rsp.extra);
 		return rsp.cmd == VDEC_RSP_DONE && stored ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_DECODING_ERROR;
@@ -148,6 +151,9 @@ static bool picture_put_slice(struct bs_writer *au, struct kosm_va_context *c, c
 				       fix.pps_id);
 	au_put_set(au, &c->sent_sps, &sps);
 	au_put_set(au, &c->sent_pps, &pps);
+	/* H.264's references slide: only an IDR or a picture that is none may
+	 * come twice. HEVC names its references in every picture. */
+	c->repeatable = !h264 || (nal[0] & 0x1f) == 5 || !(nal[0] & 0x60);
 	if (!fix.rewrite) {
 		static const uint8_t start_code[4] = { 0, 0, 0, 1 };
 		bs_put_raw_bytes(au, start_code, sizeof(start_code));
@@ -224,6 +230,7 @@ static VAStatus kosm_BeginPicture(VADriverContextP ctx, VAContextID context, VAS
 	c->num_slices = 0;
 	c->early_data = VA_INVALID_ID;
 	c->bad_picture = false;
+	c->repeatable = false;
 	pthread_mutex_unlock(&d->lock);
 	return VA_STATUS_SUCCESS;
 }
@@ -373,7 +380,19 @@ static VAStatus kosm_EndPicture(VADriverContextP ctx, VAContextID context) {
 		} else if (!picture_build(d, c, &au)) {
 			KOSM_VDEC_SAY("a slice could not be put together");
 		} else {
-			st = host_decode(d, c, s, &au);
+			uint32_t error;
+			/* Only for a picture that goes out: one that does not takes
+			 * nobody's place. */
+			while (vdec_host_drop_oldest(d, KOSM_VDEC_HOST_KEEP)) {}
+			st = host_decode(d, c, s, &au, &error);
+			/* No place left all the same: if the picture may come twice,
+			 * make one, and once more. */
+			if (error == VDEC_ERR_BACKPRESSURE && c->repeatable && vdec_host_drop_oldest(d, 0))
+				st = host_decode(d, c, s, &au, &error);
+			/* The other sessions are gone too, and a new host numbers from
+			 * the start: one of their numbers would name another's session.
+			 * All of them go, and the next picture opens anew. */
+			if (error == KOSM_VDEC_ERR_UNKNOWN_SESSION) vdec_close_fd(d);
 		}
 		/* What was put together and did not go out was not sent. */
 		if (st != VA_STATUS_SUCCESS) {

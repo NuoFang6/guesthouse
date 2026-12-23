@@ -264,6 +264,8 @@ int main(int argc, char **argv) {
 
 	uint32_t held_handles[32];
 	unsigned nheld = 0;
+	/* FREE_SURFACE sent in the middle of an answer: its DONE comes after it. */
+	unsigned frees_unread = 0;
 	uint64_t *rtts = calloc(aus.count, sizeof(uint64_t));
 	uint64_t tx_bytes = 0, rx_meta_bytes = 0, rx_yuv_bytes = 0;
 	uint64_t frames_out = 0, crc_checked = 0;
@@ -308,7 +310,15 @@ int main(int argc, char **argv) {
 				if (verify_crc && (frames_out % verify_crc == 1 || verify_crc == 1)) {
 					/* Save handle for sampled CRC verification after DONE. */
 				}
-				held_handles[nheld++] = meta.surface_handle;
+				if (nheld < sizeof(held_handles) / sizeof(held_handles[0])) {
+					held_handles[nheld++] = meta.surface_handle;
+				} else {
+					/* A DRAIN gives all the host held: no room, back at once. */
+					if (!kosm_vdec_send_hdr(fd, VDEC_CMD_FREE_SURFACE, sid, 0, 0, 0, 0,
+								meta.surface_handle))
+						return 1;
+					frees_unread++;
+				}
 			} else if (rsp.cmd == VDEC_RSP_FRAME || rsp.cmd == VDEC_RSP_LZ4) {
 				uint8_t *tmp = malloc(rsp.payload_len ? rsp.payload_len : 1);
 				if (!tmp || (rsp.payload_len && !kosm_vdec_read_all(fd, tmp, rsp.payload_len))) {
@@ -330,6 +340,20 @@ int main(int argc, char **argv) {
 		}
 
 		if (i < aus.count) rtts[i] = now_ns() - t0;
+
+		for (; frees_unread > 0; frees_unread--) {
+			if (!kosm_vdec_read_all(fd, &rsp, sizeof(rsp))) {
+				fprintf(stderr, "kosm_vdec_cli: no FREE_SURFACE answer at AU %zu\n", i);
+				return 1;
+			}
+			if (rsp.magic != VDEC_MAGIC || rsp.session_id != sid || rsp.cmd != VDEC_RSP_DONE ||
+			    rsp.payload_len != 0) {
+				fprintf(stderr,
+					"kosm_vdec_cli: bad FREE_SURFACE answer (cmd=%#x session=%u len=%u extra=%u) at AU %zu\n",
+					rsp.cmd, rsp.session_id, rsp.payload_len, rsp.extra, i);
+				return 1;
+			}
+		}
 
 		/* Optional sampled CRC via VDEC_CMD_READ_SURFACE + bounded FREE_SURFACE recycling. */
 		while (nheld > (i == aus.count ? 0u : hold_max)) {
