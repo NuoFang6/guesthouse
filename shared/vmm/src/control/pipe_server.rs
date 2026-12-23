@@ -26,6 +26,10 @@ mod tests;
 
 const WAKE: u64 = u64::MAX;
 
+/// What the last operation gets to end in, once the server does. It may be at a file on a network share that is
+/// gone, and nobody waits for its answer any more.
+const LAST_OP: Duration = Duration::from_secs(2);
+
 /// The pipe has its name, and clients may come. They are served once the machine is there.
 pub struct BoundControlServer(Vec<PipeEnd>);
 
@@ -53,13 +57,13 @@ impl BoundControlServer {
                 answered.wake();
             })?;
         // From here on dropping it ends the worker, whose other end the closure below takes along.
-        let mut server =
-            ControlServer { stop: Arc::clone(&stop), wake: Arc::clone(&wake), threads: vec![op_thread] };
+        let (theirs, wakes) = (Arc::clone(&stop), Arc::clone(&wake));
+        let mut server = ControlServer { stop: theirs, wake: wakes, server: None, ops: Some(op_thread) };
         let serve = move || {
             let vm = InputTarget::new(target.as_ref());
             Server { places, poller, wake, stop, vm, op_tx, replies, idle_timeout }.run();
         };
-        server.threads.insert(0, thread::Builder::new().name("vmm-control".into()).spawn(serve)?);
+        server.server = Some(thread::Builder::new().name("vmm-control".into()).spawn(serve)?);
         Ok(server)
     }
 }
@@ -68,7 +72,8 @@ impl BoundControlServer {
 pub struct ControlServer {
     stop: Arc<AtomicBool>,
     wake: Arc<WakePipe>,
-    threads: Vec<JoinHandle<()>>,
+    server: Option<JoinHandle<()>>,
+    ops: Option<JoinHandle<()>>,
 }
 
 impl ControlServer {
@@ -80,9 +85,20 @@ impl ControlServer {
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.wake.force_wake();
-        for thread in self.threads.drain(..) {
-            let _ = thread.join();
+        if let Some(server) = self.server.take() {
+            let _ = server.join();
         }
+        let Some(ops) = self.ops.take() else { return };
+        let asked = Instant::now();
+        while !ops.is_finished() {
+            if asked.elapsed() >= LAST_OP {
+                // All that it uses is its own share of, so it may go on until the process ends.
+                eprintln!("guesthouse-vmm: a request on the control pipe has not ended, and is left behind");
+                return;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        let _ = ops.join();
     }
 }
 

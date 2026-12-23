@@ -2,6 +2,7 @@
 //! How other programs of the user reach a running machine: the control pipe, the serial console's pipe and
 //! the PID file.
 
+use std::fs::OpenOptions;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -17,7 +18,7 @@ use crate::devices::AcpiGed;
 use crate::machine::disks::pause::flush_disks;
 use crate::machine::input::MachineInputRouter;
 use crate::machine::{DiskController, MachineConfig};
-use crate::os::{PipeEnd, serve_pipe};
+use crate::os::{OwnedObject, PipeEnd, open_nofollow, serve_pipe};
 use crate::pci::{AhciPci, HdaPci, NvmePci, XhciPci};
 use crate::psci::ExitReason;
 use crate::storage::patience::PAUSE_PATIENCE;
@@ -232,11 +233,15 @@ impl VmControlTarget for WindowsControlTarget {
     }
 
     fn change_disc(&self, path: Option<&str>, force: bool) -> Result<(), String> {
-        let path = path.map(Path::new);
-        match self.usb_disc() {
-            Some(xhci) => xhci.change_disc(path, force).map_err(|e| e.to_string()),
-            None => self.sata_disc()?.change_disc(0, path, force),
-        }
+        let Some(xhci) = self.usb_disc() else {
+            return self.sata_disc()?.change_disc(0, path.map(Path::new), force);
+        };
+        let Some(path) = path else { return xhci.change_disc(None, force).map_err(|e| e.to_string()) };
+        // As the other one does, not under the controller's lock. On a network share that is gone this takes for
+        // good, and the guest and the machine's end would wait for that lock.
+        let disc = open_nofollow(OpenOptions::new().read(true), Path::new(path));
+        let disc = OwnedObject::from(disc.map_err(|e| format!("open '{path}': {e}"))?);
+        xhci.change_disc_fd(disc, force).map_err(|e| e.to_string())
     }
 
     fn eject_disc(&self) -> Result<(), String> {
