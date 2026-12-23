@@ -57,6 +57,8 @@ features = [
     # A job that ends Guesthouse's own VMM with the service, and whether this PC can run it.
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
+    # The memory with a guest's pictures, which Guesthouse's own VMM shares with a viewer.
+    "Win32_System_Memory",
     # GetNamedPipeServerProcessId, and the test's own pipe server.
     "Win32_System_Pipes",
     "Win32_System_Ioctl",

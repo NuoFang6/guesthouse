@@ -21,6 +21,7 @@
 //! - `worker`: the account a machine's worker process runs as. It builds everywhere.
 //! - `neighbours`: which network card answers at an address. How a card is written builds everywhere.
 //! - `host`: whether this process is elevated, which HCS needs, and Ctrl+C.
+//! - `handles`: what this process has open, put into another one, and memory that two share.
 //! - `job`: processes that end when this one does.
 //! - `process`: a program started in such a job, with no handle of this process that isn't meant for it.
 //! - `whp`: whether this PC can run Guesthouse's own VMM, which has no use for HCS.
@@ -55,6 +56,8 @@ mod error;
 pub mod gpu;
 #[cfg(windows)]
 pub mod guest_volume;
+#[cfg(windows)]
+pub mod handles;
 #[cfg(windows)]
 pub mod host;
 #[cfg(windows)]
