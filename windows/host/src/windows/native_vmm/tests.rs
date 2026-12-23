@@ -5,10 +5,12 @@ use super::*;
 use crate::events::{Event, Kept};
 use crate::settings::GpuChoice;
 use guesthouse_control::VmmBackend;
+use guesthouse_hcs::named_pipe;
 use std::fs;
 use std::sync::mpsc::RecvTimeoutError;
 
 mod guest;
+mod sound;
 mod stops;
 
 /// A folder of the test's own, gone with it.

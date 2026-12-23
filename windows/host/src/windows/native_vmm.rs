@@ -19,7 +19,8 @@ use guesthouse_hcs::job::Job;
 use guesthouse_hcs::native_control::NativeControl;
 use guesthouse_hcs::network::mac_from;
 use guesthouse_hcs::process::Process;
-use guesthouse_hcs::{host, named_pipe, serial, whp};
+use guesthouse_hcs::{host, serial, whp};
+use sound::SoundHelper;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -33,6 +34,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod sound;
 #[cfg(test)]
 mod tests;
 
@@ -50,9 +52,6 @@ const POLL: Duration = Duration::from_millis(200);
 const PIPE_PATIENCE: Duration = Duration::from_secs(20);
 /// How long it may take to end by itself when it's to stop at once.
 const QUIT_PATIENCE: Duration = Duration::from_secs(5);
-/// How long the sound helper may take to be there for the VMM, which looks for it once.
-const SOUND_PATIENCE: Duration = Duration::from_secs(5);
-const SOUND_POLL: Duration = Duration::from_millis(10);
 /// How long the last it said may take to be read once it has ended.
 const WORDS_PATIENCE: Duration = Duration::from_secs(2);
 /// How long to wait before it's started again for a guest that restarts.
@@ -460,49 +459,6 @@ fn stop_at_once(child: &Process, vmm: &Vmm, control: &dyn VmmControl) -> Result<
         }
     }
     vmm.end()
-}
-
-/// What plays the sound of one VMM, and ends with it.
-struct SoundHelper(Process);
-
-impl SoundHelper {
-    fn start(
-        program: &Path,
-        name: &str,
-        pipes: &Pipes,
-        vmm: &Vmm,
-        sink: &Arc<dyn Sink>,
-    ) -> Result<Self, String> {
-        let (process, errors) = start_in(vmm, program, &pipes.sound_helper_line(name))?;
-        let helper = Self(process);
-        let sink = Arc::clone(sink);
-        thread::spawn(move || each_line(errors, |line| sink.note(line)));
-        helper.wait_for_place(&pipes.sound).map_err(|error| format!("{} {error}", program.display()))?;
-        Ok(helper)
-    }
-
-    /// Waits until it serves `pipe`.
-    fn wait_for_place(&self, pipe: &str) -> Result<(), String> {
-        let started = Instant::now();
-        while !named_pipe::has_place(pipe) {
-            if let Some(code) = self.0.try_wait().map_err(|error| error.to_string())? {
-                return Err(format!("ended ({})", ExitStatus::from_raw(code)));
-            }
-            if started.elapsed() > SOUND_PATIENCE {
-                return Err("wasn't ready in time".into());
-            }
-            thread::sleep(SOUND_POLL);
-        }
-        Ok(())
-    }
-}
-
-impl Drop for SoundHelper {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        // What is ended is gone soon, and its job ends it with the machine if not.
-        let _ = self.0.ended_within(SOUND_PATIENCE);
-    }
 }
 
 /// Notes each line the VMM says. The last one comes back at its end, as why it failed if it did.
