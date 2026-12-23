@@ -247,10 +247,13 @@ fn a_link_ends_while_the_vmm_says_nothing_and_a_pipe_of_another_process_is_let_g
     let (sender, over) = channel();
     thread::spawn(move || {
         drop(link);
+        // A thread that went on would hold its pipe, and the VMM would go on serving it.
+        for mut end in ends {
+            let _ = end.read_to_end(&mut Vec::new());
+        }
         sender.send(()).unwrap();
     });
     over.recv_timeout(LIMIT).expect("the link's threads go on");
-    drop(ends);
 
     let frames = Served::new();
     let other = OwnVmm { process: 4, frames: frames.name.clone(), ..vmm };
