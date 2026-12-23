@@ -217,3 +217,126 @@ impl Stream {
         entry.interrupts
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::RAM_BASE;
+    use std::sync::Mutex;
+
+    const LIST: u64 = RAM_BASE + 0x3000;
+    const SAMPLES: u64 = RAM_BASE + 0x1_0000;
+    /// 10 ms at 48 kHz stereo 16-bit.
+    const PART: u32 = 1920;
+
+    #[derive(Default)]
+    struct Capture(Mutex<Vec<u8>>);
+
+    impl SoundEnd for Capture {
+        fn play(&self, _: Format, samples: &[u8]) {
+            self.0.lock().unwrap().extend_from_slice(samples);
+        }
+
+        fn record(&self, _: Format, _: &mut [u8]) {}
+    }
+
+    fn make_stream(lengths: &[(u32, bool)]) -> (Stream, GuestMemory, Capture) {
+        let mem = GuestMemory::new(4 << 20).unwrap();
+        let mut ring_bytes = 0u32;
+        let mut sample_addr = SAMPLES;
+        for (index, &(length, interrupts)) in lengths.iter().enumerate() {
+            let entry = LIST + (index as u64) * ENTRY_BYTES;
+            mem.write_u64_le(entry, sample_addr).unwrap();
+            let flags = u64::from(interrupts) << 32;
+            mem.write_u64_le(entry + 8, u64::from(length) | flags).unwrap();
+            let fill = vec![(index + 1) as u8; length as usize];
+            mem.write_bytes(sample_addr, &fill).unwrap();
+            sample_addr += u64::from(length);
+            ring_bytes += length;
+        }
+        let mut stream = Stream::default();
+        stream.write(0x18, LIST as u32, u32::MAX);
+        stream.write(0x1c, (LIST >> 32) as u32, u32::MAX);
+        stream.write(0x08, ring_bytes, u32::MAX);
+        stream.write(0x0c, (lengths.len() - 1) as u32, u32::MAX);
+        stream.write(0x10, 0x0011 << 16, 0xffff_0000);
+        stream.write(0x00, RUN | INTERRUPT_ON_COMPLETION, CONTROL_BITS);
+        (stream, mem, Capture::default())
+    }
+
+    #[test]
+    fn a_late_stream_stops_at_the_part_it_reports_and_resets_its_clock() {
+        let (mut stream, mem, capture) = make_stream(&[(PART, true), (PART, true)]);
+        let t0 = Instant::now();
+        assert_eq!(stream.step(t0, &mem, true, Some(&capture)), Some(LONGEST_STEP));
+        assert!(capture.0.lock().unwrap().is_empty());
+
+        // 15 ms = 2880 bytes; after entry 0 (1920), 960 bytes remain (> 1920 / 4 = 480).
+        assert_eq!(
+            stream.step(t0 + Duration::from_millis(15), &mem, true, Some(&capture)),
+            Some(LONGEST_STEP)
+        );
+        {
+            let played = capture.0.lock().unwrap();
+            assert_eq!(played.len(), PART as usize);
+            assert!(played.iter().all(|&b| b == 1));
+        }
+        assert_eq!(stream.position(), PART);
+        assert!(stream.interrupts());
+
+        // 5 ms after the reset plays 960 bytes from entry 1, not 1920.
+        assert_eq!(
+            stream.step(t0 + Duration::from_millis(20), &mem, true, Some(&capture)),
+            Some(LONGEST_STEP)
+        );
+        let played = capture.0.lock().unwrap();
+        assert_eq!(played.len(), PART as usize + 960);
+        assert!(played[PART as usize..].iter().all(|&b| b == 2));
+        assert_eq!(stream.position(), PART + 960);
+    }
+
+    #[test]
+    fn a_small_delay_within_tolerance_continues_into_the_next_part() {
+        let (mut stream, mem, capture) = make_stream(&[(PART, true), (PART, true)]);
+        let t0 = Instant::now();
+        stream.step(t0, &mem, true, Some(&capture));
+
+        // 11 ms = 2112 bytes; after entry 0 (1920), 192 bytes remain (<= 1920 / 4 = 480).
+        stream.step(t0 + Duration::from_millis(11), &mem, true, Some(&capture));
+        let played = capture.0.lock().unwrap();
+        assert_eq!(played.len(), PART as usize + 192);
+        assert!(played[..PART as usize].iter().all(|&b| b == 1));
+        assert!(played[PART as usize..].iter().all(|&b| b == 2));
+        assert_eq!(stream.position(), PART + 192);
+        assert!(stream.interrupts());
+    }
+
+    #[test]
+    fn a_non_interrupting_part_does_not_stop_on_a_delay() {
+        let (mut stream, mem, capture) = make_stream(&[(PART, false), (PART, true)]);
+        let t0 = Instant::now();
+        stream.step(t0, &mem, true, Some(&capture));
+
+        stream.step(t0 + Duration::from_millis(15), &mem, true, Some(&capture));
+        let played = capture.0.lock().unwrap();
+        assert_eq!(played.len(), 2880);
+        assert!(played[..PART as usize].iter().all(|&b| b == 1));
+        assert!(played[PART as usize..].iter().all(|&b| b == 2));
+        assert_eq!(stream.position(), 2880);
+        assert!(!stream.interrupts());
+    }
+
+    #[test]
+    fn wait_times_round_up_and_stay_within_bounds() {
+        let t0 = Instant::now();
+
+        let (mut short, mem, capture) = make_stream(&[(4, true)]);
+        assert_eq!(short.step(t0, &mem, true, Some(&capture)), Some(SHORTEST_STEP));
+
+        let (mut exact, mem, capture) = make_stream(&[(400, true)]);
+        assert_eq!(exact.step(t0, &mem, true, Some(&capture)), Some(Duration::from_nanos(2_083_334)));
+
+        let (mut long, mem, capture) = make_stream(&[(PART, true)]);
+        assert_eq!(long.step(t0, &mem, true, Some(&capture)), Some(LONGEST_STEP));
+    }
+}
