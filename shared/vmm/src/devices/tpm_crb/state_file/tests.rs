@@ -297,6 +297,20 @@ fn a_state_that_does_not_fit_changes_nothing() {
     assert!(found(&disk) == vec![7; MAX_STATE]);
 }
 
+#[test]
+fn a_guest_that_saves_all_the_time_is_slowed_down() {
+    let disk = Disk::new(&state(0));
+    let (mut file, _) = over(&disk).unwrap();
+    let start = Instant::now();
+    file.save(&state(1)).unwrap();
+    assert!(start.elapsed().as_millis() < 200);
+    file.pace.use_up();
+    let start = Instant::now();
+    file.save(&state(2)).unwrap();
+    file.save(&state(3)).unwrap();
+    assert!(start.elapsed().as_millis() >= 400, "{:?}", start.elapsed());
+}
+
 #[cfg(windows)]
 #[test]
 fn two_machines_never_have_one_file() {

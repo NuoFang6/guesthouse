@@ -16,9 +16,14 @@
 //! What the file can't show is that all of it is old. If somebody puts back a copy from last week, the TPM is
 //! again what it was last week, with the passwords and counters of then.
 
+mod pace;
+
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
+use std::time::Instant;
+
+use self::pace::Pace;
 
 use super::crypto::Sha256;
 use crate::os::{FileExt, sync_file_full};
@@ -74,6 +79,7 @@ pub(super) struct StateFile {
     /// The place that has the last state that was flushed, and that state's number.
     last: usize,
     number: u64,
+    pub(super) pace: Pace,
 }
 
 /// The state a file was opened with.
@@ -231,13 +237,15 @@ impl StateFile {
         if number > LAST_NUMBER {
             return Err(refuse("the number of its last state makes no sense"));
         }
-        Ok((Self { storage, head, last, number }, Found { state, is_last }))
+        Ok((Self { storage, head, last, number, pace: Pace::new(Instant::now()) }, Found { state, is_last }))
     }
 
-    /// Puts `state` on the disk. The one before it stays there until this has worked and is called again.
+    /// Puts `state` on the disk. The one before it stays there until this has worked and is called again. It
+    /// takes its time if it is called too often, see [`Pace`].
     pub(super) fn save(&mut self, state: &[u8]) -> io::Result<()> {
         let (place, number) = (1 - self.last, self.number + 1);
         let bytes = fill(&self.head, place, number, state)?;
+        std::thread::sleep(self.pace.next(Instant::now()));
         self.storage.write(&bytes, offset(place))?;
         self.storage.flush()?;
         (self.last, self.number) = (place, number);
