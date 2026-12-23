@@ -54,7 +54,12 @@ pub(super) fn set(context: &Context, machine: &Machine, word: &str, out: &mut dy
         return Err(Failure(format!("{} was not switched. The log has more.", machine.name)));
     }
     writeln!(out, "{} runs on {} from its next start.", machine.name, name_of(to))?;
-    let Some(old) = old_disk(context, &after) else { return Ok(()) };
+    say_kept(&after, context, out)
+}
+
+/// What the machine keeps from before a switch, if it does.
+pub(super) fn say_kept(machine: &Machine, context: &Context, out: &mut dyn Write) -> Result<()> {
+    let Some(old) = old_disk(context, machine) else { return Ok(()) };
     writeln!(out, "Its disk from before stays: {}.", listed(&old.kept))?;
     Ok(writeln!(
         out,

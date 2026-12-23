@@ -82,6 +82,7 @@ pub mod machine_save;
 pub mod machine_use;
 pub mod macos_part;
 pub mod macos_setup;
+pub mod made_for_native;
 pub mod monitor;
 pub mod native_limits;
 mod native_screendump;

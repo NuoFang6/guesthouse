@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::machine::load;
+use crate::made_for_native::is_made_for_native;
 use crate::monitor::stand_in::RecordingMonitor;
 use crate::processes::stand_in::fake_process;
 use crate::remote_access::read_access;
@@ -633,6 +634,58 @@ fn only_windows_is_made_lean_and_the_machine_keeps_the_choice() {
     assert!(!usual.folder(&context).join(crate::lean::LEAN_FILE).exists());
 }
 
+/// Its setup needs QEMU, and so does the first start after it.
+#[test]
+fn windows_for_the_native_backend_is_made_on_qemu_and_keeps_the_choice() {
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+    context.install_room = Some(0);
+    fs::create_dir_all(crate::settings::driver_folder(&context)).unwrap();
+    let extras = Extras { backend: Some(VmmBackend::Native), ..Extras::default() };
+    let new = NewMachine {
+        kind: Kind::Windows,
+        windows_disc: true,
+        cores: 2,
+        ram_gib: 4,
+        disk_gib: 64,
+        ..plain(&scratch, "Win", None)
+    };
+    let refused = create_with(&context, &new, &extras).unwrap_err().0;
+    assert!(refused.contains("guesthouse-vmm was not found"), "{refused}");
+    assert!(sorted_names(&context.paths.machines).is_empty(), "a refusal makes nothing");
+    crate::testing::with_native_backend(&scratch, &context);
+    let made = create_with(&context, &new, &extras).unwrap();
+    assert_eq!(load(&context, "win").unwrap(), made);
+    assert!(is_made_for_native(&context, &made) && made.disk.ends_with("/disk.qcow2"));
+    assert_eq!(made.vmm_backend, VmmBackend::Qemu);
+    crate::native_limits::check_install(&context, &made).unwrap();
+    let new = NewMachine { name: "Usual".into(), ..new };
+    let usual = create_with(&context, &new, &Extras::default()).unwrap();
+    assert!(!is_made_for_native(&context, &usual));
+    assert_eq!(sorted_names(&usual.folder(&context)).len() + 1, sorted_names(&made.folder(&context)).len());
+}
+
+#[test]
+fn ubuntu_is_not_made_on_the_native_backend() {
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+    context.pci_devices = scratch.path("pci");
+    crate::testing::with_native_backend(&scratch, &context);
+    scratch.write("firmware/code.fd", "firmware");
+    let extras = Extras { backend: Some(VmmBackend::Native), ..Extras::default() };
+    let new = |name: &str| NewMachine { kind: Kind::Linux, ..plain(&scratch, name, None) };
+    let expected = crate::native_limits::NO_UBUNTU.to_owned();
+    assert_eq!(crate::native_limits::new_ubuntu_problem(&context), Some(expected.clone()));
+    assert_eq!(create_with(&context, &new("Before"), &extras).unwrap_err().0, expected);
+    let card = "0000:01:00.0";
+    crate::setup::cards::stand_in::fake_pci(&scratch, card, 0x2B85, "0x10de", "0x030000");
+    crate::linux::card::stand_in::fake_listed_card(&scratch, card, 0, 128);
+    assert_eq!(create_with(&context, &new("After"), &extras).unwrap_err().0, expected);
+    assert_eq!(crate::native_limits::new_ubuntu_problem(&context), Some(expected));
+    assert!(sorted_names(&context.paths.machines).is_empty(), "a refusal makes nothing");
+    create_with(&context, &new("After"), &Extras::default()).unwrap();
+}
+
 /// What the native backend takes: a raw disk that is all holes, and raw firmware settings whatever the
 /// distribution's are.
 #[test]
@@ -645,10 +698,6 @@ fn a_machine_for_the_native_backend_has_a_raw_disk_and_raw_firmware_settings() {
     assert!(refused.contains("guesthouse-vmm was not found"), "{refused}");
     assert!(sorted_names(&context.paths.machines).is_empty(), "a refusal makes nothing");
     crate::testing::with_native_backend(&scratch, &context);
-    let windows = NewMachine { kind: Kind::Windows, ..new.clone() };
-    let refused = create_with(&context, &windows, &extras).unwrap_err().0;
-    assert!(refused.starts_with("Windows can't be installed on the native backend"), "{refused}");
-    assert!(sorted_names(&context.paths.machines).is_empty(), "a refusal makes nothing");
     let ubuntu = NewMachine { kind: Kind::Linux, windows_disc: false, ..new.clone() };
     let refused = create_with(&context, &ubuntu, &extras).unwrap_err().0;
     assert_eq!(refused, crate::native_limits::NO_UBUNTU);

@@ -5,9 +5,13 @@
 use crate::context::Context;
 use crate::disk_image::format::DiskFormat;
 use crate::failure::{Failure, Result};
+use crate::linux::amd::default_linux_gpu;
+use crate::linux::card::forwarded_card;
 use crate::machine::{Kind, Machine};
 use crate::native_vmm::resolve_native_firmware_path;
-use crate::vmm_backend::{VMM_BACKEND_ENV, find_native_vmm_binaries, runs_native};
+use crate::vmm_backend::{
+    NativeVmmBinaries, VMM_BACKEND_ENV, VmmBackend, find_native_vmm_binaries, runs_native,
+};
 use std::path::Path;
 
 pub const NO_SNAPSHOTS: &str = "This disk can't hold snapshots, as it is not a file.";
@@ -15,7 +19,11 @@ pub const NO_GROWING: &str = "This disk can't be made larger here, as it is not 
 const NOT_THIS_KIND: &str = "The native backend runs no macOS or Android machines.";
 pub(crate) const NO_UBUNTU: &str = "The native backend doesn't run Ubuntu machines yet.";
 const NO_NEW_WINDOWS: &str = "Windows can't be installed on the native backend, as its setup has no driver \
-    for a network card there. Make the machine on the QEMU backend, start it there once, and switch it then.";
+    for a network card there, and GUESTHOUSE_VMM_BACKEND keeps the install from running on QEMU. Make and \
+    install it without that, with --backend native.";
+const NO_NVIDIA_LINUX: &str = "The native backend can't give a Linux machine an NVIDIA card yet.";
+const NO_AMD_LINUX: &str = "The native backend can't give a Linux machine its GPU in this build of Guesthouse: \
+    guesthouse-virgl-worker was not found.";
 const NOT_FROM_DRIVE: &str = "The native backend starts a machine from its disk image only, and not from a \
     drive of this PC. guesthouse-vm set NAME system-drive none has it start from its image.";
 const NO_PROGRAM: &str =
@@ -37,10 +45,42 @@ pub fn check_growing(machine: &Machine, disk: &str) -> Result<()> {
     if is_no_file(machine, disk) { Err(Failure::new(NO_GROWING)) } else { Ok(()) }
 }
 
-/// Whether a new machine of this kind can be made for the native backend. Windows can't: its setup brings a
-/// driver for none of the backend's network cards, and a machine without its network never finishes one.
+/// Whether a new machine of this kind can be made for the native backend. Windows' setup brings a driver for
+/// none of the backend's network cards, and a machine without its network never finishes one. So its install
+/// runs on QEMU, which it can't where the environment sends every start to the native backend.
 pub(crate) fn check_new(kind: Kind) -> Result<()> {
-    if kind == Kind::Windows { Err(Failure::new(NO_NEW_WINDOWS)) } else { Ok(()) }
+    let only_native = VmmBackend::from_env() == Some(VmmBackend::Native);
+    if kind == Kind::Windows && only_native { Err(Failure::new(NO_NEW_WINDOWS)) } else { Ok(()) }
+}
+
+/// Why a Linux machine would not start there with the GPU it is to have. Its start fails then, and does not
+/// go on without one, so this is asked before the machine is made or moved.
+fn linux_gpu_problem(
+    context: &Context,
+    machine: &Machine,
+    native: &NativeVmmBinaries,
+) -> Option<&'static str> {
+    let wants_gpu = machine.own_linux_gpu() || (machine.kind == Kind::Linux && machine.gpu_preview);
+    if !wants_gpu {
+        return None;
+    }
+    if !machine.amd_gpu.is_empty() {
+        return native.virgl_worker.is_none().then_some(NO_AMD_LINUX);
+    }
+    // Without a card it starts, and has no GPU.
+    (native.nvfwd_worker.is_none() && forwarded_card(context).is_some()).then_some(NO_NVIDIA_LINUX)
+}
+
+/// Why Ubuntu can't be made for the native backend on this PC, if it can't.
+pub fn new_ubuntu_problem(context: &Context) -> Option<String> {
+    let ubuntu = Machine {
+        kind: Kind::Linux,
+        gpu_preview: true,
+        amd_gpu: default_linux_gpu(context),
+        tpm: false,
+        ..Machine::new("", "", "", "")
+    };
+    check_native(context, &ubuntu).err().map(|refused| refused.0)
 }
 
 /// Refuses a machine set to start from a drive of this PC, whose image must not start in its place.
@@ -57,8 +97,9 @@ pub fn check_native(context: &Context, machine: &Machine) -> Result<()> {
         return Err(Failure::new(NO_UBUNTU));
     }
     check_start_disk(machine)?;
-    if find_native_vmm_binaries(&context.paths).is_none() {
-        return Err(Failure::new(NO_PROGRAM));
+    let native = find_native_vmm_binaries(&context.paths).ok_or_else(|| Failure::new(NO_PROGRAM))?;
+    if let Some(problem) = linux_gpu_problem(context, machine, &native) {
+        return Err(Failure::new(problem));
     }
     let firmware = &context.paths.firmware;
     let code = if machine.tpm { &firmware.code_secure } else { &firmware.code };

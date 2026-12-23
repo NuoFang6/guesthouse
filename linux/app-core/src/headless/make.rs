@@ -2,6 +2,7 @@
 //! the machine's Delete do.
 
 use super::args::NewOptions;
+use super::backend::say_kept;
 use super::change::on_or_off;
 use super::recipes;
 use super::{follow_up, run_task};
@@ -20,6 +21,7 @@ use crate::library::{
 };
 use crate::machine::{Kind, MIN_RAM_GIB, Machine, load};
 use crate::macos_setup::{MACOS_SIZES, MACOS_TITLE, NewMac, create_macos, how_it_installs};
+use crate::made_for_native::is_made_for_native;
 use crate::remote_access::{Access, Service};
 use crate::render_cards::render_card;
 use crate::setup::amd_driver::{read_amd_installer, unpack_amd};
@@ -419,6 +421,9 @@ pub(super) fn new_machine(
     if machine.vmm_backend == VmmBackend::Native {
         writeln!(out, "It runs on the native backend, with a raw disk.")?;
     }
+    if is_made_for_native(context, &machine) {
+        writeln!(out, "Windows installs on QEMU, and goes to the native backend at the end by itself.")?;
+    }
     if windows {
         writeln!(out, "{}", access_text(&new.access))?;
     }
@@ -469,7 +474,8 @@ pub(super) fn install(context: &Context, machine: &Machine, wait: bool, out: &mu
     if machine.macos() {
         return Ok(writeln!(out, "{name} has started Apple's installer. The rest is done in its window.")?);
     }
-    Ok(writeln!(out, "{name} is installed.")?)
+    writeln!(out, "{name} is installed.")?;
+    say_kept(&load(context, &machine.id)?, context, out)
 }
 
 pub(super) fn remove(context: &Context, machine: &Machine, yes: bool, out: &mut dyn Write) -> Result<()> {

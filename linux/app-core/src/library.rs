@@ -306,7 +306,7 @@ pub struct Extras {
     /// Folders Defender's real-time scanning leaves out, which the user turned on. Windows only.
     pub scan_exclusions: Vec<String>,
     /// What runs it. None is QEMU, unless `GUESTHOUSE_VMM_BACKEND` says that this program's machines are
-    /// the native backend's.
+    /// the native backend's. Windows is installed on QEMU whatever this says, and moves at the install's end.
     pub backend: Option<VmmBackend>,
 }
 
@@ -355,10 +355,11 @@ pub fn create_with(context: &Context, new: &NewMachine, extras: &Extras) -> Resu
         windows_server: extras.windows_server.clone(),
         ..planned(context, new)
     };
-    let machine = if extras.is_native() { on_native(machine) } else { machine };
-    if machine.vmm_backend == VmmBackend::Native {
+    if extras.is_native() {
         crate::native_limits::check_native(context, &machine)?;
     }
+    let native_now = extras.is_native() && new.kind != Kind::Windows;
+    let machine = if native_now { on_native(machine) } else { machine };
     let folder = context.paths.machines.join(&machine.id);
     if let Some(problem) = create_problems(context, new, &machine)?.into_iter().next() {
         return Err(Failure(problem));
@@ -388,8 +389,8 @@ fn make_disk_folder(machine: &Machine) -> Result<()> {
     })
 }
 
-/// The password, the choices of Remote Desktop, SSH and lean Windows, the recipe if there is one, and
-/// the disk.
+/// The password, the choices of Remote Desktop, SSH, lean Windows and the native backend, the recipe if
+/// there is one, and the disk.
 fn make_files(context: &Context, new: &NewMachine, machine: &Machine, extras: &Extras) -> Result<()> {
     if installs_itself(machine) && !new.password.is_empty() {
         store_password(&machine.password_file(context), &new.password)?;
@@ -397,6 +398,9 @@ fn make_files(context: &Context, new: &NewMachine, machine: &Machine, extras: &E
     if machine.kind == Kind::Windows {
         write_access(context, machine, &new.access)?;
         crate::lean::write_lean(context, machine, extras.lean)?;
+        if extras.is_native() {
+            crate::made_for_native::keep(context, machine)?;
+        }
         crate::scan_exclusions::write_exclusions(context, machine, &extras.scan_exclusions)?;
     }
     if let Some(chosen) = &extras.recipe {

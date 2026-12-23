@@ -30,9 +30,10 @@ use crate::firmware::{settings_as_raw, settings_format};
 use crate::host::GIB;
 use crate::log::write_log;
 use crate::machine::{Kind, Machine, load};
+use crate::made_for_native::is_made_for_native;
 use crate::native_limits::{check_native, disk_ending};
 use crate::native_vmm::{card_problem, share::share_problem};
-use crate::old_disk::{self, NONE_KEPT, Setup, sync_machine_files};
+use crate::old_disk::{self, NONE_KEPT, OldDisk, Setup, sync_machine_files};
 use crate::own_files::{self, KnownFile, Unfinished};
 use crate::tasks::{State, status};
 use crate::vmm_backend::VmmBackend;
@@ -63,7 +64,11 @@ pub(crate) fn check_off(context: &Context, machine: &Machine) -> Result<()> {
         return Err(Failure::new(SHUT_DOWN_FIRST));
     }
     if machine.installing {
-        return Err(Failure::new("It has not finished installing. Switch it once it has."));
+        return Err(Failure::new(if is_made_for_native(context, machine) {
+            "It goes to the native backend by itself once it is installed."
+        } else {
+            "It has not finished installing. Switch it once it has."
+        }));
     }
     Ok(())
 }
@@ -194,9 +199,14 @@ pub(crate) fn check_to_native(context: &Context, machine: &Machine) -> Result<Op
 
 /// Has the machine run on `to` from its next start.
 pub fn switch(task: &mut Task, to: VmmBackend) -> Result<()> {
+    check_off(task.context, &task.machine)?;
+    switch_when_off(task, to)
+}
+
+/// [`switch`] for a task that has shut the machine down itself, and is what [`check_off`] would find busy.
+pub(crate) fn switch_when_off(task: &mut Task, to: VmmBackend) -> Result<()> {
     let (context, machine) = (task.context, task.machine.clone());
     let mut next = wanted(&machine, to)?;
-    check_off(context, &machine)?;
     if to == VmmBackend::Native
         && let Some(without) = check_to_native(context, &machine)?
     {
@@ -367,6 +377,12 @@ pub fn put_back(task: &mut Task, to: &str) -> Result<()> {
     let old = old_disk::old_disk(context, &machine).filter(|old| old.kept.disk == to);
     let old = old.ok_or_else(|| Failure::new(NONE_KEPT))?;
     check_off(context, &machine)?;
+    go_back(task, &old)
+}
+
+/// [`put_back`] to `old`, for a machine that is off.
+pub(crate) fn go_back(task: &mut Task, old: &OldDisk) -> Result<()> {
+    let (context, machine, to) = (task.context, task.machine.clone(), &old.kept.disk);
     if old.kept.backend == VmmBackend::Native {
         check_native(context, &machine)?;
     }

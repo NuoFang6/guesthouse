@@ -30,6 +30,7 @@ guesthouse-vm new NAME --iso PATH [--kind windows|ubuntu|plain] [--disk GIB] [--
                        [--remote-desktop on|off] [--ssh on|off]
                        [--set-up-for RECIPE [--yes]] [--lean on|off]
                        [--skip-scanning on|off] [--windows-server-index INDEX]
+                       [--backend native|qemu]
 guesthouse-vm new NAME --kind macos [--disk GIB] [--cores N] [--ram GIB]
 guesthouse-vm new NAME --kind android [--iso IMAGE] [--play on|off] [--disk GIB] [--cores N] [--ram GIB]
 guesthouse-vm install NAME [--no-wait]
