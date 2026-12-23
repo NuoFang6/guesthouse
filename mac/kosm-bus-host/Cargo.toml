@@ -42,5 +42,9 @@ windows = { version = "0.101", features = [
     "Win32_System_Variant",
 ] }
 
+# A container for the tests to be in.
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.101", features = ["Win32_Security_Isolation"] }
+
 [lints]
 workspace = true
