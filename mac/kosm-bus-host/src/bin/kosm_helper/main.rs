@@ -50,6 +50,8 @@ mod swtpm;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
+mod pace;
+#[cfg(target_os = "linux")]
 mod pipewire;
 #[cfg(target_os = "linux")]
 mod sound;
