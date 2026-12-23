@@ -294,14 +294,68 @@ void kosm_pool_free(RUXNWDDM_KOSM *kosm, INT slab_idx, ULONG first_page,
 
 // ---------- Reaper and Vector 2 DPC ----------
 
+static void retry_pending_closes(RUXNWDDM_KOSM *kosm)
+{
+	LIST_ENTRY batch, retry, ready;
+	PLIST_ENTRY link, next;
+	KIRQL irql;
+
+	InitializeListHead(&batch);
+	InitializeListHead(&retry);
+	InitializeListHead(&ready);
+
+	KeAcquireSpinLock(&kosm->reap_lock, &irql);
+	while (!IsListEmpty(&kosm->pending_closes)) {
+		link = RemoveHeadList(&kosm->pending_closes);
+		InsertTailList(&batch, link);
+	}
+	KeReleaseSpinLock(&kosm->reap_lock, irql);
+
+	for (link = batch.Flink; link != &batch; link = next) {
+		RUXNWDDM_KOSM_CTX *c = CONTAINING_RECORD(link, RUXNWDDM_KOSM_CTX, close_link);
+		struct kosm_k_ctx_close rec;
+
+		next = link->Flink;
+		RemoveEntryList(link);
+		InitializeListHead(link);
+		if (kosm_helper_departed(kosm)) {
+			InsertTailList(&ready, &c->reap_link);
+			continue;
+		}
+		RtlZeroMemory(&rec, sizeof(rec));
+		rec.hdr = KOSM_HDR(KOSM_OP_K_CTX_CLOSE, KOSM_WORDS(rec), c->index);
+		rec.open_serial = c->open_serial;
+		if (NT_SUCCESS(kosm_kring_try_put(kosm, &rec, sizeof(rec))) ||
+		    kosm_helper_departed(kosm))
+			InsertTailList(&ready, &c->reap_link);
+		else
+			InsertTailList(&retry, &c->close_link);
+	}
+
+	if (!IsListEmpty(&ready) || !IsListEmpty(&retry)) {
+		KeAcquireSpinLock(&kosm->reap_lock, &irql);
+		while (!IsListEmpty(&ready)) {
+			link = RemoveHeadList(&ready);
+			InsertTailList(&kosm->reap_ctxs, link);
+		}
+		while (!IsListEmpty(&retry)) {
+			link = RemoveHeadList(&retry);
+			InsertTailList(&kosm->pending_closes, link);
+		}
+		KeReleaseSpinLock(&kosm->reap_lock, irql);
+	}
+}
+
 static void reap_run(RUXNWDDM_KOSM *kosm)
 {
-	BOOLEAN gone = kosm_helper_departed(kosm);
+	BOOLEAN gone;
 	LIST_ENTRY done_regions, done_ctxs;
 	PLIST_ENTRY link, next;
 	BOOLEAN left;
 	KIRQL irql;
 
+	retry_pending_closes(kosm);
+	gone = kosm_helper_departed(kosm);
 	InitializeListHead(&done_regions);
 	InitializeListHead(&done_ctxs);
 
@@ -330,7 +384,8 @@ static void reap_run(RUXNWDDM_KOSM *kosm)
 			InsertTailList(&done_ctxs, link);
 		}
 	}
-	left = !IsListEmpty(&kosm->reap_regions) || !IsListEmpty(&kosm->reap_ctxs);
+	left = !IsListEmpty(&kosm->reap_regions) || !IsListEmpty(&kosm->reap_ctxs) ||
+		!IsListEmpty(&kosm->pending_closes);
 	KeReleaseSpinLock(&kosm->reap_lock, irql);
 
 	while (!IsListEmpty(&done_regions)) {
@@ -402,6 +457,16 @@ void kosm_reap_add_ctx(RUXNWDDM_KOSM *kosm, RUXNWDDM_KOSM_CTX *ctx)
 	queue_reap(kosm, FALSE);
 }
 
+void kosm_reap_add_pending_close(RUXNWDDM_KOSM *kosm, RUXNWDDM_KOSM_CTX *ctx)
+{
+	KIRQL irql;
+
+	KeAcquireSpinLock(&kosm->reap_lock, &irql);
+	InsertTailList(&kosm->pending_closes, &ctx->close_link);
+	KeReleaseSpinLock(&kosm->reap_lock, irql);
+	queue_reap(kosm, FALSE);
+}
+
 void kosm_irq(RUXNWDDM_KOSM *kosm)
 {
 	if (kosm)
@@ -437,7 +502,8 @@ void kosm_dpc(RUXNWDDM_KOSM *kosm)
 	}
 
 	KeAcquireSpinLock(&kosm->reap_lock, &irql);
-	reap_nonempty = !IsListEmpty(&kosm->reap_regions) || !IsListEmpty(&kosm->reap_ctxs);
+	reap_nonempty = !IsListEmpty(&kosm->reap_regions) || !IsListEmpty(&kosm->reap_ctxs) ||
+		!IsListEmpty(&kosm->pending_closes);
 	KeReleaseSpinLock(&kosm->reap_lock, irql);
 	if (reap_nonempty || kosm->dying_count)
 		queue_reap(kosm, TRUE);
@@ -523,6 +589,7 @@ NTSTATUS kosm_start(RUXNWDDM_ADAPTER *a)
 	ruxnwddm_lock_init(&kosm->pool_lock);
 	InitializeListHead(&kosm->reap_regions);
 	InitializeListHead(&kosm->reap_ctxs);
+	InitializeListHead(&kosm->pending_closes);
 	KeInitializeEvent(&kosm->reap_idle, NotificationEvent, TRUE);
 	KeInitializeTimer(&kosm->reap_timer);
 	KeInitializeDpc(&kosm->reap_dpc, reap_timer_dpc, kosm);
