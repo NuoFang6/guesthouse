@@ -11,14 +11,14 @@ use std::time::{Duration, Instant};
 use super::*;
 use crate::arch::x86_64::layout::{PORT_COM1_BASE, PORT_PM_BASE};
 use crate::hypervisor::whp::tests::one_at_a_time;
-use crate::machine::{DiskController, DiskCowMode, DiskSpec, HypervMode};
+use crate::machine::{DiskController, DiskCowMode, DiskSpec, HypervMode, NetGuestFwd};
 
 mod control;
 mod timer;
 mod vmbus;
 
-const DISK: usize = 16 << 20;
-const GREETING: &str = "guesthouse: the first program runs\n";
+pub(super) const DISK: usize = 16 << 20;
+pub(super) const GREETING: &str = "guesthouse: the first program runs\n";
 
 fn kernel() -> Option<PathBuf> {
     let path = std::env::var_os("GUESTHOUSE_TEST_KERNEL").map(PathBuf::from).or_else(|| {
@@ -29,7 +29,7 @@ fn kernel() -> Option<PathBuf> {
 
 /// A static program for the guest: a list of system calls, and the texts they name.
 #[derive(Default)]
-struct Program {
+pub(super) struct Program {
     code: Vec<u8>,
     texts: Vec<u8>,
 }
@@ -39,11 +39,13 @@ impl Program {
     const HEADERS: u64 = 64 + 56;
     /// Where the texts begin in the file.
     const TEXTS: u64 = 0x1000;
+    /// Memory that the program can use, empty at its start.
+    pub(super) const ROOM: u64 = Self::BASE + 0x10_0000;
+    pub(super) const ROOM_SIZE: u64 = DISK as u64;
 
     /// The address of a text, ended by a zero.
-    fn text(&mut self, text: &str) -> u64 {
-        let at = Self::BASE + Self::TEXTS + self.texts.len() as u64;
-        self.texts.extend_from_slice(text.as_bytes());
+    pub(super) fn text(&mut self, text: &str) -> u64 {
+        let at = self.bytes(text.as_bytes());
         self.texts.push(0);
         at
     }
@@ -56,7 +58,14 @@ impl Program {
         at
     }
 
-    fn call(&mut self, number: u32, arguments: &[u64]) {
+    /// The address of some bytes that the program may also change.
+    pub(super) fn bytes(&mut self, bytes: &[u8]) -> u64 {
+        let at = Self::BASE + Self::TEXTS + self.texts.len() as u64;
+        self.texts.extend_from_slice(bytes);
+        at
+    }
+
+    pub(super) fn call(&mut self, number: u32, arguments: &[u64]) {
         // mov into rdi, rsi, rdx, r10 and r8
         const INTO: [[u8; 2]; 5] = [[0x48, 0xbf], [0x48, 0xbe], [0x48, 0xba], [0x49, 0xba], [0x49, 0xb8]];
         for (into, argument) in INTO.iter().zip(arguments) {
@@ -75,7 +84,7 @@ impl Program {
         self.code.extend_from_slice(&(to as i32 - from as i32).to_le_bytes());
     }
 
-    fn elf(self) -> Vec<u8> {
+    pub(super) fn elf(self) -> Vec<u8> {
         let size = Self::TEXTS + self.texts.len() as u64;
         let mut elf = b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0".to_vec();
         elf.extend([2u16, 62].iter().flat_map(|n| n.to_le_bytes())); // A program, for x86-64.
@@ -83,8 +92,10 @@ impl Program {
         elf.extend([Self::BASE + Self::HEADERS, 64, 0].iter().flat_map(|n| n.to_le_bytes()));
         elf.extend(0u32.to_le_bytes());
         elf.extend([64u16, 56, 1, 0, 0, 0].iter().flat_map(|n| n.to_le_bytes()));
-        elf.extend([1u32, 7].iter().flat_map(|n| n.to_le_bytes())); // Loaded, with every right.
-        elf.extend([0, Self::BASE, Self::BASE, size, size, 0x1000].iter().flat_map(|n| n.to_le_bytes()));
+        // Loaded, readable, writable and executable, with room after what is in the file.
+        elf.extend([1u32, 7].iter().flat_map(|n| n.to_le_bytes()));
+        let whole = Self::ROOM - Self::BASE + Self::ROOM_SIZE;
+        elf.extend([0, Self::BASE, Self::BASE, size, whole, 0x1000].iter().flat_map(|n| n.to_le_bytes()));
         elf.extend(self.code);
         assert!(elf.len() as u64 <= Self::TEXTS);
         elf.resize(Self::TEXTS as usize, 0);
@@ -93,8 +104,8 @@ impl Program {
     }
 }
 
-const POWER_OFF: u64 = 0x4321_fedc;
-const RESTART: u64 = 0x0123_4567;
+pub(super) const POWER_OFF: u64 = 0x4321_fedc;
+pub(super) const RESTART: u64 = 0x0123_4567;
 
 /// Copies `part` of the virtio disk to the NVMe disk, writes [`GREETING`] and turns the machine off or restarts
 /// it.
@@ -127,7 +138,7 @@ fn copy_and(part: Range<usize>, then: u64) -> Vec<u8> {
 }
 
 /// Every eight bytes of it differ.
-fn disk_contents() -> Vec<u8> {
+pub(super) fn disk_contents() -> Vec<u8> {
     (0..DISK as u64 / 8).flat_map(|n| (n + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes()).collect()
 }
 
@@ -162,9 +173,9 @@ fn end_after(machine: &WindowsMachine, limit: Duration) {
 }
 
 /// Boot the kernel once for each of `programs`: all but the last have to restart the machine, and the last
-/// one has to turn it off. `append` goes on the kernel's command line. `meanwhile` runs while the first does, and gets the file with the console. Returns
-/// what the guest wrote to its console and how long it took from its start to its end, or `None` where there
-/// is nothing to boot or to run it.
+/// one has to turn it off. `append` goes on the kernel's command line. `meanwhile` runs while the first does,
+/// and gets the file with the console. Returns what the guest wrote to its console and how long it took from its
+/// start to its end, or `None` where there is nothing to boot or to run it.
 fn run(
     hyperv: HypervMode,
     append: &str,
@@ -172,15 +183,43 @@ fn run(
     meanwhile: impl FnOnce(&WindowsMachine, &Path),
 ) -> Option<(String, Duration)> {
     let (log, took, copy) = boot(hyperv, append, programs, meanwhile)?;
+    check_copy(&copy, &log);
+    Some((log, took))
+}
+
+fn check_copy(copy: &[u8], log: &str) {
     // Not `assert_eq`, which would print both disks.
     assert!(copy == disk_contents(), "the copy differs\n{log}");
-    Some((log, took))
 }
 
 /// As [`run`], for programs that put something else on the second disk. Returns that as well.
 fn boot(
     hyperv: HypervMode,
     append: &str,
+    programs: &[Vec<u8>],
+    meanwhile: impl FnOnce(&WindowsMachine, &Path),
+) -> Option<(String, Duration, Vec<u8>)> {
+    let change = |cfg: &mut MachineConfig| {
+        cfg.no_net = true;
+        cfg.hyperv = hyperv;
+        cfg.append.as_mut().unwrap().push_str(&format!(" {append}"));
+    };
+    boot_changed(change, programs, meanwhile)
+}
+
+/// [`run`] with a machine that `change` can give more than two disks.
+pub(super) fn run_with(
+    change: impl FnOnce(&mut MachineConfig),
+    programs: &[Vec<u8>],
+    meanwhile: impl FnOnce(&WindowsMachine, &Path),
+) -> Option<(String, Duration)> {
+    let (log, took, copy) = boot_changed(change, programs, meanwhile)?;
+    check_copy(&copy, &log);
+    Some((log, took))
+}
+
+fn boot_changed(
+    change: impl FnOnce(&mut MachineConfig),
     programs: &[Vec<u8>],
     meanwhile: impl FnOnce(&WindowsMachine, &Path),
 ) -> Option<(String, Duration, Vec<u8>)> {
@@ -195,12 +234,12 @@ fn boot(
     // One after the other. The machine reads it again at each restart.
     let all: Vec<_> = programs.iter().map(|program| initrd(program.clone())).collect();
     std::fs::write(file("initrd"), &all[0]).unwrap();
-    let cfg = MachineConfig {
+    let mut cfg = MachineConfig {
         cpus: 2,
         memory_mb: 512,
         kernel: Some(kernel),
         initrd: Some(file("initrd")),
-        append: Some(format!("console=ttyS0 earlyprintk=serial,ttyS0 panic=-1 {append}")),
+        append: Some("console=ttyS0 earlyprintk=serial,ttyS0 panic=-1".into()),
         disks: vec![
             disk(&from, &disk_contents(), DiskController::Virtio),
             disk(&to, &vec![0; DISK], DiskController::Nvme),
@@ -208,9 +247,9 @@ fn boot(
         disk_cow: DiskCowMode::Off,
         console_log: Some(console.clone()),
         tpm_builtin: true,
-        hyperv,
         ..MachineConfig::default()
     };
+    change(&mut cfg);
     let machine = WindowsMachine::new(&cfg).unwrap();
     end_after(&machine, Duration::from_secs(90));
     if let Some(next) = all.get(1) {
@@ -330,6 +369,7 @@ fn firmware_starts_from_its_flash_and_finds_its_variable_after_a_reset() {
     let cfg = MachineConfig {
         cpus: 1,
         memory_mb: 64,
+        no_net: true,
         code_path: file("code.fd"),
         vars_path: file("vars.fd"),
         console_log: Some(file("console.log")),
@@ -365,10 +405,12 @@ fn what_windows_lacks_is_refused_by_its_name() {
         cpu_pin: Some("0-3".into()),
         balloon: true,
         disk_nocache: true,
+        net_guestfwds: vec![NetGuestFwd { guest_ipv4: 0, guest_port: 80, unix_path: "share.sock".into() }],
         ..plain
     };
     let refused = Machine::run(asked).unwrap_err();
-    for name in ["--gpupv", "--usb-helper-sock", "--cpu-pin", "--balloon", "--disk-nocache"] {
+    for name in ["--gpupv", "--usb-helper-sock", "--cpu-pin", "--balloon", "--disk-nocache", "--net-guestfwd"]
+    {
         assert!(refused.contains(name), "{refused}");
     }
 }

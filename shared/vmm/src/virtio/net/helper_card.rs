@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! The virtio network card (`1af4:1041`) of a Linux host, for guests that have no Kosm driver.
+//! The virtio network card (`1af4:1041`) of a Linux or Windows host, for guests that have no Kosm driver.
 //!
 //! Its frames go to the net helper and nowhere else, over the same rings Kosm-Net uses. The helper has the
 //! NAT, the bridge, the forwards and every rule about what a guest may reach, so this card has none of its
@@ -8,9 +8,8 @@
 //! One thread serves both queues, and a vCPU only ever wakes it. A reset waits for that thread to let go of
 //! guest memory, which takes no longer than one frame, and never for the helper.
 
-use std::fs::File;
-use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::io;
+#[cfg(target_os = "linux")]
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -20,11 +19,18 @@ use kosm_bus_host::net::{FramePush, NetHelperFrameBridge};
 
 use super::{PCI_CLASS_NET_ETHERNET, VIRTIO_ID_NET, VIRTIO_NET_F_MAC, VIRTIO_NET_F_MTU, VIRTIO_NET_F_STATUS};
 use super::{VIRTIO_NET_HDR_LEN, VIRTIO_NET_S_LINK_UP, read_tx_chain};
-use crate::devices::vmbus::synic::new_eventfd;
 use crate::mem::GuestMemory;
 use crate::virtio::VIRTIO_COMMON_FEATURES;
 use crate::virtio::pci::{VirtioActivateContext, VirtioDevice, VirtioInterrupt};
 use crate::virtio::queue::{Descriptor, Virtqueue};
+
+#[cfg_attr(target_os = "linux", path = "helper_card/unix.rs")]
+#[cfg_attr(windows, path = "helper_card/windows.rs")]
+mod wake;
+
+#[cfg(windows)]
+pub use wake::NET_HELPER;
+use wake::Wake;
 
 const RX_QUEUE: u16 = 0;
 const TX_QUEUE: u16 = 1;
@@ -57,7 +63,7 @@ struct State {
 
 struct Shared {
     bridge: NetHelperFrameBridge,
-    wake: File,
+    wake: Wake,
     state: Mutex<State>,
     let_go: Condvar,
     /// The thread is to let go of the queues it has.
@@ -77,6 +83,7 @@ pub struct HelperNetCard {
 impl HelperNetCard {
     /// Connects to the net helper listening on `helper_socket`. No thread runs before [`Self::start_worker`],
     /// so the process can still confine itself after this.
+    #[cfg(target_os = "linux")]
     pub fn connect(
         run_dir: &Path,
         helper_socket: &Path,
@@ -91,9 +98,13 @@ impl HelperNetCard {
             u32::from(mtu),
             host_loopback,
         )?;
+        Self::over(bridge, mac, mtu)
+    }
+
+    fn over(bridge: NetHelperFrameBridge, mac: [u8; 6], mtu: u16) -> io::Result<Self> {
         let shared = Shared {
+            wake: Wake::new(&bridge)?,
             bridge,
-            wake: new_eventfd()?,
             state: Mutex::default(),
             let_go: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -184,8 +195,7 @@ impl Shared {
     }
 
     fn kick(&self) {
-        // It can only fail with the count full, and then the thread is already due.
-        let _ = (&self.wake).write(&1u64.to_ne_bytes());
+        self.wake.kick();
     }
 
     /// Takes the queues from the thread, which has let go of guest memory when this returns.
@@ -217,7 +227,7 @@ impl Shared {
             };
             // Nothing of the traffic before a reset may reach the driver after it. The helper can take its
             // time over this, so nobody waits for it: a driver that has gone by then is not served.
-            self.bridge.reset();
+            wake::reset(&self.bridge, || self.state().resets == driver.resets);
             let mut state = self.state();
             if state.resets != driver.resets {
                 continue;
@@ -231,16 +241,7 @@ impl Shared {
     /// Sleeps until a vCPU or the helper wants something. `true` when the helper has just gone.
     fn wait(&self) -> bool {
         let connected = !self.helper_gone.load(Ordering::Acquire);
-        // poll(2) passes over a negative descriptor.
-        let helper = self.bridge.wake_fd().filter(|_| connected).unwrap_or(-1);
-        let entry = |fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-        let mut fds = [entry(self.wake.as_raw_fd()), entry(helper)];
-        // SAFETY: `fds` is an array of two initialized entries, whose descriptors outlive the call.
-        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
-        if fds[0].revents != 0 {
-            let _ = (&self.wake).read(&mut [0u8; 8]);
-        }
-        if fds[1].revents == 0 || self.bridge.take_wakes() {
+        if !self.wake.wait(connected.then_some(&self.bridge)) || self.bridge.take_wakes() {
             return false;
         }
         self.helper_gone.store(true, Ordering::Release);
@@ -405,5 +406,11 @@ fn write_frame(mem: &GuestMemory, descs: &[Descriptor], frame: &[u8]) -> Option<
 }
 
 #[cfg(test)]
+#[path = "helper_card/test_guest.rs"]
+mod test_guest;
+#[cfg(all(test, target_os = "linux"))]
 #[path = "helper_card_tests.rs"]
+mod tests;
+#[cfg(all(test, windows))]
+#[path = "helper_card/windows_tests.rs"]
 mod tests;

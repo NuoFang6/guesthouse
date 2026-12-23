@@ -23,6 +23,10 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
+#[cfg(windows)]
+use windows_sys::Win32::System::Memory::{
+    FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile,
+};
 
 pub(super) struct TempDir(PathBuf);
 
@@ -35,8 +39,12 @@ impl TempDir {
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).expect("create temp dir");
+        // Nothing is ever put there on Windows, where a section has no file.
+        #[cfg(unix)]
+        {
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).expect("create temp dir");
+        }
         Self(p)
     }
 
@@ -45,6 +53,7 @@ impl TempDir {
     }
 }
 
+#[cfg(unix)]
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -54,6 +63,7 @@ impl Drop for TempDir {
 /// Guest-side SHM view simulating the Linux `kosm_net.ko` ring consumer/producer.
 struct GuestShm {
     ptr: *mut u8,
+    #[cfg(unix)]
     len: usize,
     num_queues: usize,
     tx_arena_head: [u32; 4],
@@ -62,15 +72,28 @@ struct GuestShm {
 impl GuestShm {
     fn map(fd: RawFd) -> Self {
         let len = KOSM_BUS_BAR4_NET_SIZE as usize;
+        #[cfg(unix)]
         // SAFETY: mapping our anonymous net SHM fd for test verification.
         let ptr = unsafe {
             libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0)
         };
+        #[cfg(unix)]
         assert_ne!(ptr, libc::MAP_FAILED);
+        #[cfg(windows)]
+        // SAFETY: Windows picks the address, and checks the section and its size.
+        let ptr = unsafe { MapViewOfFile(fd.handle(), FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, len) }.Value;
+        #[cfg(windows)]
+        assert!(!ptr.is_null());
         let hdr = unsafe { &*ptr.cast::<KosmNetHeader>() };
         assert_eq!(hdr.magic.load(Ordering::Acquire), KOSM_NET_MAGIC);
         let nq = usize::from(hdr.num_queues.load(Ordering::Acquire));
-        Self { ptr: ptr.cast(), len, num_queues: nq, tx_arena_head: [0; 4] }
+        Self {
+            ptr: ptr.cast(),
+            #[cfg(unix)]
+            len,
+            num_queues: nq,
+            tx_arena_head: [0; 4],
+        }
     }
 
     fn hdr(&self) -> &KosmNetHeader {
@@ -192,7 +215,14 @@ impl GuestShm {
 
 impl Drop for GuestShm {
     fn drop(&mut self) {
-        unsafe { libc::munmap(self.ptr.cast(), self.len) };
+        #[cfg(unix)]
+        unsafe {
+            libc::munmap(self.ptr.cast(), self.len)
+        };
+        #[cfg(windows)]
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.ptr.cast() })
+        };
     }
 }
 

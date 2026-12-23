@@ -34,6 +34,8 @@ const VPN_PEER_6: Ipv6Addr = Ipv6Addr::new(0xfd09, 0, 0, 0, 0, 0, 0, 2);
 const INTERNET: Ipv4Addr = Ipv4Addr::new(9, 9, 9, 9);
 const INTERNET_6: Ipv6Addr = Ipv6Addr::new(0x2620, 0xfe, 0, 0, 0, 0, 0, 0xfe);
 const NAME_SERVER: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 3);
+/// The flags of the helper's own answer to a question that it can ask nobody.
+const NOBODY_TO_ASK: [u8; 2] = [0x81, 0x82];
 const PATIENCE: Duration = Duration::from_secs(5);
 /// How long something that must not happen is waited for.
 const QUIET: Duration = Duration::from_millis(400);
@@ -291,7 +293,7 @@ impl Guest {
     /// Tries every way out, and gives what came back from any.
     fn try_everything(&mut self, to: Ipv4Addr) -> Vec<Vec<u8>> {
         let udp = self.ask_udp(to, 7777, b"out", QUIET);
-        let name = self.ask_name(QUIET);
+        let name = self.ask_name(QUIET).filter(|answer| answer[2..4] != NOBODY_TO_ASK);
         let (handle, tcp) = self.open_tcp(to, QUIET);
         self.sockets.remove(handle);
         [udp, name, tcp].into_iter().flatten().collect()
@@ -505,6 +507,8 @@ fn a_restricted_guest_reaches_nothing_and_is_reached_by_the_forwards() {
     for to in [VPN_PEER, INTERNET, Ipv4Addr::new(10, 0, 2, 2), Ipv4Addr::LOCALHOST] {
         assert!(guest.try_everything(to).is_empty(), "{to}");
     }
+    let refusal = guest.ask_name(PATIENCE).expect("a guest that can ask nobody is told so");
+    assert_eq!(refusal[2..4], NOBODY_TO_ASK);
     assert_eq!((networks.seen("vpn1"), networks.seen("wan1")), (0, 0));
 
     // The host's forwards arrive, and their answers go back.

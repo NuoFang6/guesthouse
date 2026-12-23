@@ -50,8 +50,13 @@ mod tests {
         std::fs::write(&code, [0xf4; 4096]).unwrap();
         std::fs::write(&vars, [0xff; 4096]).unwrap();
         let name = PathBuf::from(format!(r"\\.\pipe\guesthouse-test-machine-{}", std::process::id()));
-        let silent =
-            MachineConfig { memory_mb: 64, code_path: code, vars_path: vars, ..MachineConfig::default() };
+        let silent = MachineConfig {
+            memory_mb: 64,
+            no_net: true,
+            code_path: code,
+            vars_path: vars,
+            ..MachineConfig::default()
+        };
         assert!(WindowsMachine::new(&silent).unwrap().sound.is_none());
 
         let cfg = MachineConfig { sound_sock: Some(name.clone()), sound_microphone: true, ..silent };

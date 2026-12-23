@@ -5,14 +5,29 @@
 
 #[cfg(target_os = "linux")]
 mod address_watch;
+#[cfg(windows)]
+#[path = "address_watch/windows.rs"]
+mod address_watch;
 pub mod bridge;
+#[cfg(unix)]
 mod bridged;
 mod dhcp_dns;
 pub mod egress;
 mod gso;
+#[cfg(unix)]
 pub mod helper;
+#[cfg(windows)]
+#[path = "helper/windows.rs"]
+pub mod helper;
+#[cfg(unix)]
 mod helper_client;
+#[cfg(windows)]
+#[path = "helper_client/windows.rs"]
+mod helper_client;
+#[cfg(unix)]
 mod helper_proto;
+#[cfg(unix)]
+mod mapped;
 mod nat;
 mod reach;
 mod ring;
@@ -20,24 +35,34 @@ mod ring;
 pub mod tap;
 #[cfg(target_os = "macos")]
 mod vmnet;
+#[cfg(unix)]
 pub use bridged::BridgedBackend;
 #[cfg(target_os = "linux")]
 pub use tap::TapBridgedBackend;
 
 pub use bridge::{FramePush, NetHelperFrameBridge};
+#[cfg(windows)]
+pub use helper::{NetHelperProgram, NetHelperSetup, run_net_helper};
 pub use reach::{OnlyThrough, OutboundInterface, Reach};
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod helper_test_support;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod helper_tests;
 #[cfg(test)]
 mod tests;
 
-use crate::net::helper_client::{NetHelperClient, prepare_irq_loop};
+use crate::fd::RawFd;
+#[cfg(unix)]
+use crate::fd::{AsRawFd, OwnedFd};
+use crate::net::helper_client::NetHelperClient;
+#[cfg(unix)]
+use crate::net::helper_client::prepare_irq_loop;
 use crate::net::nat::{NetEngine, NetStats};
 use crate::net::ring::{NetRingSet, init_net_ring};
-use crate::shm::{Doorbell, PipePair, ShmRegion, kick_doorbell_fd};
+#[cfg(unix)]
+use crate::shm::kick_doorbell_fd;
+use crate::shm::{Doorbell, PipePair, ShmRegion};
 use crate::worker::ServiceWorker;
 use crate::{HostCallbacks, NetConfig};
 use guesthouse_kosm_bus_proto::{
@@ -52,7 +77,6 @@ use guesthouse_kosm_bus_proto::{
 };
 use smoltcp::wire::EthernetAddress;
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -61,6 +85,7 @@ use std::thread;
 
 enum NetDoorbells {
     Local(Arc<[Option<Doorbell>; KOSM_NET_MAX_DOORBELL_QUEUES as usize]>),
+    #[cfg(unix)]
     Remote([Option<OwnedFd>; KOSM_NET_MAX_DOORBELL_QUEUES as usize]),
 }
 
@@ -69,6 +94,7 @@ impl NetDoorbells {
     fn write_fd(&self, queue_id: u32) -> Option<RawFd> {
         match self {
             Self::Local(dbs) => dbs.get(queue_id as usize).and_then(|s| s.as_ref()).map(Doorbell::write_fd),
+            #[cfg(unix)]
             Self::Remote(dbs) => dbs.get(queue_id as usize).and_then(|s| s.as_ref()).map(AsRawFd::as_raw_fd),
         }
     }
@@ -81,6 +107,7 @@ impl NetDoorbells {
                     p.kick();
                 }
             }
+            #[cfg(unix)]
             Self::Remote(dbs) => {
                 if let Some(Some(fd)) = dbs.get(queue_id as usize) {
                     kick_doorbell_fd(fd.as_raw_fd());
@@ -178,7 +205,7 @@ pub struct NetService {
 
 impl NetService {
     pub fn start(run_dir: &Path, cfg: &NetConfig, callbacks: Arc<HostCallbacks>) -> io::Result<Self> {
-        let service = Self::prepare(run_dir, cfg, None, callbacks)?;
+        let service = Self::prepare_local(run_dir, cfg, callbacks, |_| {})?;
         service.start_workers()?;
         Ok(service)
     }
@@ -186,6 +213,7 @@ impl NetService {
     /// Starts Kosm-Net backed by an out-of-process [`helper::NetHelperServer`] listening on
     /// `helper_socket`. Performs zero `smoltcp` initialization, zero host TCP/UDP sockets,
     /// and zero `/etc/resolv.conf` reads inside the caller process.
+    #[cfg(unix)]
     pub fn start_with_helper(
         run_dir: &Path,
         cfg: &NetConfig,
@@ -197,6 +225,7 @@ impl NetService {
         Ok(service)
     }
 
+    #[cfg(unix)]
     pub(crate) fn prepare(
         run_dir: &Path,
         cfg: &NetConfig,
@@ -430,4 +459,10 @@ impl Drop for NetService {
         self.shm.net_header().magic.store(0, Ordering::Release);
         self.helper_client.take();
     }
+}
+
+/// A connection to a port of `127.0.0.1` that is still being made, for the poller's tests.
+#[cfg(all(test, windows))]
+pub(crate) fn test_tcp_client(port: u16) -> io::Result<crate::fd::OwnedFd> {
+    nat::test_tcp_client(port)
 }

@@ -31,6 +31,7 @@ fn linux_copies_a_vhdx_to_one_that_is_made_on_a_snapshot() {
     };
     let cfg = MachineConfig {
         cpus: 2,
+        no_net: true,
         memory_mb: 512,
         kernel: Some(kernel),
         initrd: Some(file("initrd")),

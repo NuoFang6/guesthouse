@@ -41,7 +41,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-fn build_dns_query(tx_id: u16, labels: &[&[u8]], with_edns0: bool) -> Vec<u8> {
+pub(super) fn build_dns_query(tx_id: u16, labels: &[&[u8]], with_edns0: bool) -> Vec<u8> {
     let mut pkt = Vec::with_capacity(64);
     pkt.extend_from_slice(&tx_id.to_be_bytes());
     pkt.extend_from_slice(&0x0100u16.to_be_bytes()); // RD=1, QR=0, OPCODE=0

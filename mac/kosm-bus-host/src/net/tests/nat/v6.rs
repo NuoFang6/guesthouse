@@ -142,3 +142,25 @@ fn ipv6_connections_work_again_after_a_reset() {
     assert_eq!(guest.ask(port, b"again"), b"again");
     served.join().unwrap();
 }
+
+/// Each turn of the engine is one wake of this PC's processor.
+#[test]
+fn an_open_connection_that_is_quiet_wakes_nobody() {
+    let (port, served) = echo_server(5, 1);
+    let mut guest = Guest::start("v6_quiet");
+    let handle = guest.connect(port);
+    guest.run("the connection opens", |s| s.get_mut::<tcp::Socket>(handle).may_send());
+    thread::sleep(Duration::from_millis(500));
+    let before = guest.svc.smol_poll_count();
+    thread::sleep(Duration::from_secs(1));
+    let turns = guest.svc.smol_poll_count() - before;
+    assert!(turns <= 5, "{turns} turns in a second");
+    // It was open all the time.
+    guest.sockets.get_mut::<tcp::Socket>(handle).send_slice(b"hello").unwrap();
+    guest.run("the answer comes", |s| s.get_mut::<tcp::Socket>(handle).recv_queue() == 5);
+    guest.sockets.get_mut::<tcp::Socket>(handle).close();
+    guest.run("both ends are closed", |s| {
+        matches!(s.get_mut::<tcp::Socket>(handle).state(), TcpState::Closed | TcpState::TimeWait)
+    });
+    served.join().unwrap();
+}

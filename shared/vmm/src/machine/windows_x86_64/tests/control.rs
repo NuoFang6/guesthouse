@@ -69,6 +69,7 @@ fn linux_is_paused_reset_and_ended_by_another_program() {
     let _speaker = PacketPipe::serve(Path::new(&sound_sock)).unwrap();
     let cfg = MachineConfig {
         run_dir: file("run"),
+        no_net: true,
         cpus: 2,
         memory_mb: 512,
         kernel: Some(kernel),

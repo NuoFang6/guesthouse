@@ -2,47 +2,36 @@
 //! The card between a guest's driver on its PCI registers and a real net helper, whose network is one
 //! socket of the test's.
 
+use std::io::{Read, Write};
+use std::ops::Deref;
 use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use kosm_bus_host::{BoundNetHelper, NetConfig, NetHelperConfig};
 
+use super::test_guest::*;
 use super::*;
 use crate::gic::FakeIrqSink;
-use crate::layout::{PCIE_MMIO64_BASE, RAM_BASE, host_page_size};
-use crate::pci::bus::{PCI_COMMAND_MEMORY, PciBdf, PciBus};
-use crate::pci::ecam::PciEcamDevice;
-use crate::traits::MmioDevice;
+use crate::layout::{RAM_BASE, host_page_size};
+use crate::pci::bus::PciBdf;
 use crate::virtio::pci::VirtioPciDevice;
-use crate::virtio::queue::{VRING_DESC_F_INDIRECT, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
-
-const MAC: [u8; 6] = [0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc];
-const RAM: usize = 1 << 20;
-const RAM_END: u64 = RAM_BASE + RAM as u64;
-const SIZE: u16 = 8;
-const RINGS: [u64; 2] = [RAM_BASE, RAM_BASE + 0x4000];
-const AVAIL: u64 = 0x1000;
-const USED: u64 = 0x2000;
-const BUFFERS: u64 = RAM_BASE + 0x1_0000;
-const BUFFER: u64 = 0x1000;
-const PATIENCE: Duration = Duration::from_secs(5);
-
-const STATUS: u64 = 0x14;
-const CONFIG: u64 = 0x3000;
-const READY_FOR_FEATURES: u64 = 3;
-const FEATURES_OK: u64 = 11;
-const DRIVER_OK: u64 = 15;
+use crate::virtio::queue::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
 
 struct Rig {
     lan: UnixDatagram,
     stop: kosm_bus_host::NetHelperStopHandle,
     helper: Option<JoinHandle<()>>,
-    card: Arc<HelperNetCard>,
-    mem: Arc<GuestMemory>,
-    registers: Arc<dyn MmioDevice>,
-    bar: u64,
+    guest: Guest,
     _folder: tempfile::TempDir,
+}
+
+impl Deref for Rig {
+    type Target = Guest;
+
+    fn deref(&self) -> &Guest {
+        &self.guest
+    }
 }
 
 impl Rig {
@@ -56,22 +45,8 @@ impl Rig {
         let helper = BoundNetHelper::bind_with_tap(config, tap.into()).unwrap();
         let stop = helper.stop_handle();
         let helper = Some(thread::spawn(move || helper.run().unwrap()));
-        let card = Arc::new(HelperNetCard::connect(folder.path(), &socket, MAC, 1500, false).unwrap());
-        card.start_worker().unwrap();
-
-        let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, RAM.next_multiple_of(host_page_size())).unwrap());
-        let bdf = PciBdf::new(0, 1, 0);
-        let device = VirtioPciDevice::new(bdf, card.clone(), mem.clone(), Arc::new(FakeIrqSink::new()));
-        let bus = Arc::new(PciBus::new());
-        bus.add_device(Arc::new(device)).unwrap();
-        bus.ecam_device().write(PciEcamDevice::encode_offset(bdf, 0x04), 2, u64::from(PCI_COMMAND_MEMORY));
-        let bar = bus.mapped_bar_ipa(bdf, 4).unwrap() - PCIE_MMIO64_BASE;
-        let registers = bus.mmio64_device();
-        Self { lan, stop, helper, card, mem, registers, bar, _folder: folder }
-    }
-
-    fn write(&self, at: u64, size: usize, value: u64) {
-        self.registers.write(self.bar + at, size, value);
+        let card = HelperNetCard::connect(folder.path(), &socket, MAC, 1500, false).unwrap();
+        Self { lan, stop, helper, guest: Guest::new(card), _folder: folder }
     }
 
     /// [`Self::driver_up`], and the card serves it: what reaches the helper before that isn't this driver's.
@@ -82,86 +57,10 @@ impl Rig {
         self.wait_used(TX_QUEUE, 1);
     }
 
-    /// Resets the card and brings a driver up on empty rings.
-    fn driver_up(&self) {
-        self.write(STATUS, 1, 0);
-        for ring in RINGS {
-            self.mem.write_bytes(ring, &[0; 0x3000]).unwrap();
-        }
-        self.write(STATUS, 1, READY_FOR_FEATURES);
-        self.write(0x08, 4, 1);
-        self.write(0x0c, 4, 1);
-        self.write(STATUS, 1, FEATURES_OK);
-        for (queue, ring) in (0..).zip(RINGS) {
-            self.write(0x16, 2, queue);
-            self.write(0x18, 2, u64::from(SIZE));
-            for (register, at) in [(0x20, ring), (0x28, ring + AVAIL), (0x30, ring + USED)] {
-                self.write(register, 8, at);
-            }
-            self.write(0x1c, 2, 1);
-        }
-        self.write(STATUS, 1, DRIVER_OK);
-    }
-
-    fn describe(&self, table: u64, at: u16, (addr, len, flags, next): (u64, u32, u16, u16)) {
-        let mut raw = [0u8; 16];
-        raw[0..8].copy_from_slice(&addr.to_le_bytes());
-        raw[8..12].copy_from_slice(&len.to_le_bytes());
-        raw[12..14].copy_from_slice(&flags.to_le_bytes());
-        raw[14..16].copy_from_slice(&next.to_le_bytes());
-        self.mem.write_bytes(table + 16 * u64::from(at), &raw).unwrap();
-    }
-
-    /// Makes the chain at `head` the ring's entry number `count`, and says so.
-    fn offer(&self, queue: u16, count: u16, head: u16) {
-        let ring = RINGS[usize::from(queue)] + AVAIL;
-        let slot = u64::from((count - 1) % SIZE);
-        self.mem.write_bytes(ring + 4 + 2 * slot, &head.to_le_bytes()).unwrap();
-        self.offer_index(queue, count);
-    }
-
-    fn offer_index(&self, queue: u16, index: u16) {
-        let ring = RINGS[usize::from(queue)] + AVAIL;
-        self.mem.write_bytes(ring + 2, &index.to_le_bytes()).unwrap();
-        self.write(0x1000 + 4 * u64::from(queue), 2, u64::from(queue));
-    }
-
-    /// Sends `frame` as the ring's entry number `count`.
-    fn send(&self, count: u16, frame: &[u8]) {
-        let mut buffer = vec![0u8; VIRTIO_NET_HDR_LEN];
-        buffer.extend_from_slice(frame);
-        self.mem.write_bytes(BUFFERS, &buffer).unwrap();
-        self.describe(RINGS[1], 0, (BUFFERS, buffer.len() as u32, 0, 0));
-        self.offer(TX_QUEUE, count, 0);
-    }
-
-    fn used(&self, queue: u16) -> u16 {
-        let mut index = [0u8; 2];
-        self.mem.read_bytes(RINGS[usize::from(queue)] + USED + 2, &mut index).unwrap();
-        u16::from_le_bytes(index)
-    }
-
-    fn wait_used(&self, queue: u16, count: u16) {
-        let end = Instant::now() + PATIENCE;
-        while self.used(queue) != count {
-            assert!(Instant::now() < end, "queue {queue} is at {} and not {count}", self.used(queue));
-            thread::sleep(Duration::from_millis(1));
-        }
-    }
-
-    fn used_len(&self, queue: u16, count: u16) -> u32 {
-        let slot = u64::from((count - 1) % SIZE);
-        self.mem.read_u32_le(RINGS[usize::from(queue)] + USED + 4 + 8 * slot + 4).unwrap()
-    }
-
     fn lan_hears(&self, frame: &[u8]) {
         let mut buffer = [0u8; 2048];
         let len = self.lan.recv(&mut buffer).unwrap();
         assert_eq!(&buffer[..len], frame);
-    }
-
-    fn link(&self) -> u64 {
-        self.registers.read(self.bar + CONFIG + 6, 2)
     }
 }
 
@@ -288,40 +187,13 @@ fn a_chain_with_a_bad_buffer_is_answered_and_sends_nothing() {
 fn a_broken_ring_stops_its_queue_until_the_card_is_reset() {
     let rig = Rig::new();
     let table = BUFFERS + 0x8000;
-    type Breaks = fn(&Rig, u64);
-    let ways: [(&str, Breaks); 7] = [
-        ("a head outside the table", |rig, _| rig.offer(TX_QUEUE, 1, SIZE)),
-        ("more entries than the ring has", |rig, _| rig.offer_index(TX_QUEUE, SIZE + 1)),
-        ("a chain that never ends", |rig, _| {
-            rig.describe(RINGS[1], 0, (BUFFERS, 64, VRING_DESC_F_NEXT, 0));
-            rig.offer(TX_QUEUE, 1, 0);
-        }),
-        ("a next outside the table", |rig, _| {
-            rig.describe(RINGS[1], 0, (BUFFERS, 64, VRING_DESC_F_NEXT, u16::MAX));
-            rig.offer(TX_QUEUE, 1, 0);
-        }),
-        ("an indirect table that never ends", |rig, table| {
-            rig.describe(table, 0, (BUFFERS, 0, VRING_DESC_F_NEXT, 0));
-            rig.describe(RINGS[1], 0, (table, !15, VRING_DESC_F_INDIRECT, 0));
-            rig.offer(TX_QUEUE, 1, 0);
-        }),
-        ("an indirect table outside memory", |rig, _| {
-            rig.describe(RINGS[1], 0, (RAM_END, 32, VRING_DESC_F_INDIRECT, 0));
-            rig.offer(TX_QUEUE, 1, 0);
-        }),
-        ("an indirect table in an indirect table", |rig, table| {
-            rig.describe(table, 0, (table, 16, VRING_DESC_F_INDIRECT, 0));
-            rig.describe(RINGS[1], 0, (table, 16, VRING_DESC_F_INDIRECT, 0));
-            rig.offer(TX_QUEUE, 1, 0);
-        }),
-    ];
-    for (what, break_it) in ways {
+    for (what, break_it) in WAYS_TO_BREAK_A_RING {
         rig.driver_up();
         break_it(&rig, table);
         thread::sleep(Duration::from_millis(10));
-        let asleep = thread_time(&rig);
+        let asleep = rig.thread_time();
         thread::sleep(Duration::from_millis(100));
-        assert!(thread_time(&rig) - asleep < 5, "{what}: the card's thread spins");
+        assert!(rig.thread_time() - asleep < 5, "{what}: the card's thread spins");
         assert_eq!(rig.used(TX_QUEUE), 0, "{what}");
 
         // Receiving goes on beside it, and a reset puts all of it right.
@@ -371,9 +243,9 @@ fn a_helper_that_goes_takes_the_link_down_and_the_guest_can_still_reset() {
     rig.driver_up();
     rig.send(1, &[1; 60]);
     rig.wait_used(TX_QUEUE, 1);
-    let before = thread_time(&rig);
+    let before = rig.thread_time();
     thread::sleep(Duration::from_millis(100));
-    assert!(thread_time(&rig) - before < 5, "the card's thread spins on the helper's end");
+    assert!(rig.thread_time() - before < 5, "the card's thread spins on the helper's end");
 }
 
 /// A vCPU that resets the card, or sends by it, doesn't wait for a helper that says nothing.
@@ -411,18 +283,4 @@ fn a_silent_helper_holds_up_no_vcpu() {
         }
     }
     assert!(begin.elapsed() < Duration::from_millis(500), "{:?}", begin.elapsed());
-}
-
-/// Clock ticks the card's thread has run, as the kernel counts them.
-fn thread_time(rig: &Rig) -> u64 {
-    let thread = rig.card.thread.lock().unwrap();
-    let id = std::os::unix::thread::JoinHandleExt::as_pthread_t(thread.as_ref().unwrap());
-    let mut clock = 0;
-    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: the thread runs for as long as its handle is held here, and both outputs are the test's own.
-    unsafe {
-        assert_eq!(libc::pthread_getcpuclockid(id, &mut clock), 0);
-        assert_eq!(libc::clock_gettime(clock, &mut time), 0);
-    }
-    time.tv_sec as u64 * 1000 + time.tv_nsec as u64 / 1_000_000
 }

@@ -6,122 +6,24 @@ use crate::HostCallbacks;
 #[cfg(test)]
 pub(crate) use crate::net::gso::{GsoError, MAX_GSO_SEGMENTS, MIN_GSO_MSS};
 pub(crate) use crate::net::gso::{MAX_BATCH_SEGMENTS, segment_gso_frame, validate_gso_segment_count};
+#[cfg(unix)]
+pub(crate) use crate::net::mapped::MappedNetShm;
 use crate::shm::ShmRegion;
+/// A section is mapped the same way by whoever has its handle.
+#[cfg(windows)]
+pub(crate) use crate::shm::ShmRegion as MappedNetShm;
 use guesthouse_kosm_bus_proto::{
-    KOSM_BUS_MSIX_NET_RX_BASE, KOSM_BUS_MSIX_NET_TX_BASE, KOSM_BUS_PAGE_SIZE, KOSM_BUS_RING_F_GUEST_TO_HOST,
+    KOSM_BUS_MSIX_NET_RX_BASE, KOSM_BUS_MSIX_NET_TX_BASE, KOSM_BUS_RING_F_GUEST_TO_HOST,
     KOSM_BUS_RING_F_HOST_TO_GUEST, KOSM_BUS_RING_F_IRQ_COALESCE, KOSM_BUS_RING_MAGIC, KOSM_BUS_RING_VERSION,
     KOSM_BUS_SVC_NET, KOSM_IRQ_ALWAYS, KOSM_NET_ARENA_ALIGN, KOSM_NET_ARENAS_BASE_OFF,
-    KOSM_NET_DESC_F_DATA_VALID, KOSM_NET_DESC_F_WRAPPED, KOSM_NET_HDR_OFF, KOSM_NET_MAX_MTU,
-    KOSM_NET_MIN_FRAME_LEN, KOSM_NET_RING_CTRL_OFF, KOSM_NET_RING_DESC_OFF, KOSM_NET_RING_ENTRIES,
-    KOSM_NET_RING_REGION_SIZE, KosmNetDesc, KosmNetHeader, KosmNetRingCtrl, KosmRingHdr, RingGeometry,
-    dekker_clear_sleeping, dekker_mark_sleeping, dekker_try_wake, doorbell_offset, irq_try_fire,
-    net_rx_queue, net_rx_ring_offset, net_tx_queue, net_tx_ring_offset,
+    KOSM_NET_DESC_F_DATA_VALID, KOSM_NET_DESC_F_WRAPPED, KOSM_NET_MAX_MTU, KOSM_NET_MIN_FRAME_LEN,
+    KOSM_NET_RING_CTRL_OFF, KOSM_NET_RING_DESC_OFF, KOSM_NET_RING_ENTRIES, KOSM_NET_RING_REGION_SIZE,
+    KosmNetDesc, KosmNetRingCtrl, KosmRingHdr, RingGeometry, dekker_clear_sleeping, dekker_mark_sleeping,
+    dekker_try_wake, doorbell_offset, irq_try_fire, net_rx_queue, net_rx_ring_offset, net_tx_queue,
+    net_tx_ring_offset,
 };
-use std::io;
-use std::mem::{align_of, size_of};
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-
-/// Read-write `MAP_SHARED` view of a received anonymous POSIX SHM FD (`PROX_FDTYPE_PSHM`)
-/// used by the out-of-process `NetHelperServer` without modifying `crate::shm::ShmRegion`.
-pub(crate) struct MappedNetShm {
-    _fd: OwnedFd,
-    base: NonNull<u8>,
-    size: usize,
-}
-
-// SAFETY: `MappedNetShm` owns its mapping and FD; concurrent guest/helper access to mapped
-// headers and ring descriptors uses atomic operations or SPSC-synchronized raw pointers.
-unsafe impl Send for MappedNetShm {}
-unsafe impl Sync for MappedNetShm {}
-
-impl MappedNetShm {
-    /// Maps an already-validated `PROX_FDTYPE_PSHM` descriptor of exact size `expected_size`
-    /// read-write without calling `ftruncate`.
-    pub(crate) fn map_fd(fd: OwnedFd, expected_size: usize) -> io::Result<Self> {
-        let page = KOSM_BUS_PAGE_SIZE as usize;
-        if expected_size == 0 || !expected_size.is_multiple_of(page) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "mapped net SHM size must be non-zero and 16 KiB aligned",
-            ));
-        }
-        // SAFETY: `fd` is a validated `PROX_FDTYPE_PSHM` descriptor of size `expected_size`;
-        // the `MAP_SHARED` mapping is unmapped in `Drop`.
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                expected_size,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd.as_raw_fd(),
-                0,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        let base = NonNull::new(ptr.cast::<u8>()).ok_or_else(|| {
-            // SAFETY: `ptr` was returned by `mmap`.
-            unsafe { libc::munmap(ptr, expected_size) };
-            io::Error::other("mmap returned null")
-        })?;
-        Ok(Self { _fd: fd, base, size: expected_size })
-    }
-
-    #[inline]
-    pub(crate) fn ptr_at(&self, offset: usize, len: usize) -> Option<*mut u8> {
-        let end = offset.checked_add(len)?;
-        if end > self.size {
-            return None;
-        }
-        // SAFETY: `offset <= end <= self.size` within the mapped SHM region.
-        Some(unsafe { self.base.as_ptr().add(offset) })
-    }
-
-    #[inline]
-    pub(crate) fn ring_hdr_at(&self, offset: usize) -> &KosmRingHdr {
-        assert!(offset.is_multiple_of(align_of::<KosmRingHdr>()));
-        let ptr =
-            self.ptr_at(offset, size_of::<KosmRingHdr>()).expect("KosmRingHdr offset out of SHM bounds");
-        // SAFETY: `self.base` is page-aligned (16 KiB), `offset` is 8-byte aligned,
-        // the region stays mapped for `&self`, and all runtime fields are atomics.
-        unsafe { &*ptr.cast::<KosmRingHdr>() }
-    }
-
-    #[inline]
-    pub(crate) fn net_ring_ctrl_at(&self, offset: usize) -> &KosmNetRingCtrl {
-        assert!(offset.is_multiple_of(align_of::<KosmNetRingCtrl>()));
-        let ptr = self
-            .ptr_at(offset, size_of::<KosmNetRingCtrl>())
-            .expect("KosmNetRingCtrl offset out of SHM bounds");
-        // SAFETY: `self.base` is page-aligned, `offset` is 8-byte aligned, stays mapped for
-        // `&self`, and all runtime fields are atomics.
-        unsafe { &*ptr.cast::<KosmNetRingCtrl>() }
-    }
-
-    #[inline]
-    #[allow(dead_code)]
-    pub(crate) fn net_header(&self) -> &KosmNetHeader {
-        let ptr = self
-            .ptr_at(KOSM_NET_HDR_OFF as usize, size_of::<KosmNetHeader>())
-            .expect("SHM region smaller than KosmNetHeader");
-        // SAFETY: `self.base` is page-aligned (16 KiB >= 4 B), stays mapped for `&self`,
-        // and all runtime fields are atomics.
-        unsafe { &*ptr.cast::<KosmNetHeader>() }
-    }
-}
-
-impl Drop for MappedNetShm {
-    fn drop(&mut self) {
-        // SAFETY: `self.base` and `self.size` were returned by `mmap`.
-        unsafe {
-            libc::munmap(self.base.as_ptr().cast(), self.size);
-        }
-    }
-}
 
 /// Zero-copy SHM backing view shared by `NetTxRings` and `NetRxRings` for both in-process
 /// (`ShmRegion`) and out-of-process helper (`MappedNetShm`) modes.
@@ -680,6 +582,20 @@ impl NetRxRings {
         let ctrl = self.shm.net_ring_ctrl_at(qs.ctrl_off);
         let arena_tail = ctrl.arena_tail.load(Ordering::Acquire);
         alloc_arena_slot(qs.arena_head, arena_tail, qs.arena_size, aligned).is_some()
+    }
+
+    /// Whether some RX queue has room for a frame of this length. If none has, the guest rings after it
+    /// took something out.
+    pub(crate) fn can_push_rx_or_asks(&self, frame_len: usize) -> bool {
+        let any = || (0..self.rx.len()).any(|q| self.can_push_rx(q, frame_len));
+        if any() {
+            return true;
+        }
+        for q in 0..self.rx.len() {
+            dekker_mark_sleeping(&self.rx_hdr(q).prod_sleeping);
+        }
+        // It may have done so just before it was asked.
+        any()
     }
 
     /// Enqueues one Ethernet frame into RX queue `q` with `KOSM_NET_DESC_F_DATA_VALID` set.
