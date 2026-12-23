@@ -69,7 +69,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: windows-2025-clippy
-      - run: cargo clippy --locked -p guesthouse-hcs -p guesthouse-host-windows -p guesthouse-service -p guesthouse-app-windows -p guesthouse-screen-windows -p guesthouse-vmm --all-targets -- -D warnings
+      - run: cargo clippy --locked -p guesthouse-hcs -p guesthouse-host-windows -p guesthouse-service -p guesthouse-app-windows -p guesthouse-screen-windows -p guesthouse-vmm -p guesthouse-kosm-bus-host --all-targets -- -D warnings
 
   tests:
     name: tests

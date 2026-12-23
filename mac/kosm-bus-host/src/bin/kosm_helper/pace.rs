@@ -82,6 +82,12 @@ impl Ring {
         self.read.store(from.wrapping_add(count), Ordering::Release);
     }
 
+    /// Whether something may have been left out at its end.
+    #[cfg(windows)]
+    pub(super) fn is_full(&self) -> bool {
+        self.waiting() == RING_FRAMES
+    }
+
     pub(super) fn skip(&self, frames: usize) {
         let frames = frames.min(self.waiting());
         self.read.fetch_add(frames, Ordering::AcqRel);
