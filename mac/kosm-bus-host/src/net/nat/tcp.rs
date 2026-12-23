@@ -9,7 +9,7 @@ use super::sockets::{
     PeerUid, TcpTarget, accept_tcp, configure_tcp_stream_fd, connect_result, end_sending, open_tcp_client,
     own_uid, recv_some, send_some, verify_peer_uid,
 };
-use super::tags::{TAG_TCP_CONN, make_tag};
+use super::tags::{TAG_HOSTFWD_TCP, TAG_TCP_CONN, make_tag};
 use crate::fd::{AsRawFd, OwnedFd};
 use crate::net::dhcp_dns::{GUEST_IPV4, GW_IPV4};
 use smoltcp::iface::{PollIngressSingleResult, SocketHandle, SocketSet};
@@ -113,19 +113,40 @@ impl NetEngine {
         }
     }
 
-    fn has_tcp_capacity(&mut self, per_dir_buf: usize) -> bool {
-        let needs = per_dir_buf * 2;
-        if self.tcp_conns.len() < self.budget.max_tcp
+    fn has_tcp_slot(&self, per_dir_buf: usize) -> bool {
+        self.tcp_conns.len() < self.budget.max_tcp
             && self.total_nat_sockets() < self.budget.total_sockets
-            && self.tcp_buf_bytes.saturating_add(needs) <= MAX_TOTAL_TCP_BUF_BYTES
-        {
+            && self.tcp_buf_bytes.saturating_add(per_dir_buf * 2) <= MAX_TOTAL_TCP_BUF_BYTES
+    }
+
+    fn has_tcp_capacity(&mut self, per_dir_buf: usize) -> bool {
+        if self.has_tcp_slot(per_dir_buf) {
             return true;
         }
         self.reap_closed_tcp();
         self.reap_expired_dgrams();
-        self.tcp_conns.len() < self.budget.max_tcp
-            && self.total_nat_sockets() < self.budget.total_sockets
-            && self.tcp_buf_bytes.saturating_add(needs) <= MAX_TOTAL_TCP_BUF_BYTES
+        self.has_tcp_slot(per_dir_buf)
+    }
+
+    /// Leaves new connections to the forwards in their listeners' backlogs. Nothing can be done for them
+    /// while the guest holds every slot, and a listener that stays ready would end each sleep at once.
+    fn pause_forwards(&mut self) {
+        for (idx, listener) in self.hostfwd_tcp.iter().enumerate() {
+            self.kq.disable_read(listener.fd.as_raw_fd(), make_tag(TAG_HOSTFWD_TCP, idx));
+        }
+        self.forwards_paused = true;
+    }
+
+    /// Looks at the listeners again once there is a slot. Slots only come back in a turn of the loop, which
+    /// asks for this before it sleeps.
+    pub(super) fn resume_forwards(&mut self) {
+        if !self.forwards_paused || !self.has_tcp_slot(self.tcp_buffer_size()) {
+            return;
+        }
+        for (idx, listener) in self.hostfwd_tcp.iter().enumerate() {
+            let _ = self.kq.add_read(listener.fd.as_raw_fd(), make_tag(TAG_HOSTFWD_TCP, idx));
+        }
+        self.forwards_paused = false;
     }
 
     /// Marks TCP connection `id` for O(1) pumping on this loop turn (deduplicated via flag).
@@ -380,6 +401,7 @@ impl NetEngine {
         loop {
             let buf_sz = self.tcp_buffer_size();
             if !self.has_tcp_capacity(buf_sz) {
+                self.pause_forwards();
                 break;
             }
             let host_fd = match accept_tcp(listen_fd) {

@@ -18,6 +18,8 @@ mod sockets;
 mod tags;
 mod tcp;
 #[cfg(test)]
+mod tests_forwards;
+#[cfg(test)]
 mod tests_v6;
 mod udp_icmp;
 
@@ -224,6 +226,8 @@ pub(crate) struct NetEngine {
 
     hostfwd_tcp: Vec<HostFwdTcpListener>,
     hostfwd_udp: Vec<HostFwdUdpSocket>,
+    /// The TCP forwards wait for a slot, see `pause_forwards`.
+    forwards_paused: bool,
     hostfwd_bound_ports: Vec<(u16, bool)>,
 
     tcp_conns: HashMap<usize, TcpConn>,
@@ -381,6 +385,7 @@ impl NetEngine {
             sockets: SocketSet::new(Vec::new()),
             hostfwd_tcp,
             hostfwd_udp,
+            forwards_paused: false,
             hostfwd_bound_ports,
             tcp_conns: HashMap::new(),
             tcp_tuples: HashMap::new(),
@@ -582,6 +587,8 @@ impl NetEngine {
             if self.tx_rings.as_ref().expect("tx_rings present").prepare_sleep_check_tx() {
                 continue;
             }
+
+            self.resume_forwards();
 
             // 9. Compute the poll timeout (None = 0 idle wakeups/s when idle!).
             let timeout = self.compute_wait_timeout();
