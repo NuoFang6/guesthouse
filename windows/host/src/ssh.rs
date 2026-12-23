@@ -44,6 +44,9 @@ pub fn port_free(port: u16) -> bool {
     TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
 }
 
+/// Why a forward isn't made that was set on the machine's own SSH port, before that was refused.
+pub const HAS_THE_PORT: &str = "its own SSH is on that port. Give the forward another one.";
+
 /// The ports to try for a machine, lowest first.
 pub fn ports() -> impl Iterator<Item = u16> {
     PORTS.0..=PORTS.1

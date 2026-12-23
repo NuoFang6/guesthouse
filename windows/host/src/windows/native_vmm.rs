@@ -6,15 +6,16 @@
 //! The command line, and what is refused before anything starts, is `crate::native_vmm`'s.
 
 use super::boot::end_earlier;
-use crate::events::{Sink, State};
+use crate::events::{Event, Sink, State};
 use crate::guest_ctl::GuestCtl;
 use crate::machine::Guest;
 use crate::native_vmm::{Launch, PIPES, Pipes, Start, command_line};
 use crate::printable::{LINE_LIMIT, printable};
 use crate::record::Record;
 use crate::settings::BootSettings;
+use crate::ssh::{HAS_THE_PORT, port_free};
 use console::{Following, empty, read_guest};
-use guesthouse_control::NativeVmm;
+use guesthouse_control::{Forward, NativeVmm};
 use guesthouse_hcs::control::VmmControl;
 use guesthouse_hcs::job::Job;
 use guesthouse_hcs::native_control::NativeControl;
@@ -189,8 +190,8 @@ pub fn boot(
     let ran = ready(settings, running).and_then(|ready| {
         // One left on Hyper-V would still have the disk open.
         end_earlier(&settings.name, sink.as_ref());
-        if let Some(said) = &ready.ssh {
-            sink.note(said);
+        for event in &ready.told {
+            sink.event(event.clone());
         }
         run(&ready, &sink, &stop, &ctl, running)
     });
@@ -211,8 +212,8 @@ struct Ready {
     /// How long the VMM's control pipe may take to answer once it has started.
     patience: Duration,
     restart_pause: Duration,
-    /// How its SSH is reached, in words.
-    ssh: Option<String>,
+    /// How the guest is reached from this PC, said once nothing keeps the machine from starting.
+    told: Vec<Event>,
     /// Whether what the guest writes is read in the jail.
     jail: bool,
 }
@@ -232,7 +233,8 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
         has_few_rights: host::has_few_rights(),
         console_log: settings.disk.with_extension("console.log"),
     };
-    let line = command_line(settings, &record, &launch)?;
+    let (forwards, of_forwards) = forwards_to_make(settings, &record);
+    let line = command_line(&BootSettings { forwards, ..settings.clone() }, &record, &launch)?;
     parts.has_vmm()?;
     if is_new_to_the_network {
         record.save(&settings.disk)?;
@@ -245,6 +247,7 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
                 .into()
         }
     });
+    let told = ssh.map(Event::Note).into_iter().chain(of_forwards).collect();
     Ok(Ready {
         name: settings.name.clone(),
         program: parts.vmm,
@@ -253,9 +256,39 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
         console_log: launch.console_log,
         patience: PIPE_PATIENCE,
         restart_pause: RESTART_PAUSE,
-        ssh,
+        told,
         jail: settings.jail,
     })
+}
+
+/// The forwards that the VMM can make, and what there is to say of each. It listens for this PC alone, so
+/// nothing of Windows is changed for them. It doesn't start with a port that is taken, so those are left out.
+fn forwards_to_make(settings: &BootSettings, record: &Record) -> (Vec<Forward>, Vec<Event>) {
+    if !settings.network {
+        return Default::default();
+    }
+    let ssh = settings.ssh_port.filter(|_| record.guest == Guest::Linux);
+    let (mut made, mut told) = (Vec::new(), Vec::new());
+    for forward in &settings.forwards {
+        let Forward { host_port: here, guest_port: there } = forward;
+        let why_not = if ssh == Some(*here) {
+            Some(HAS_THE_PORT)
+        } else {
+            (!port_free(*here)).then_some("another program is using it.")
+        };
+        told.push(match why_not {
+            Some(why) => {
+                Event::Problem(format!("Port {here} of this PC isn't forwarded to the guest: {why}"))
+            }
+            None => {
+                made.push(*forward);
+                Event::Note(format!(
+                    "Port {here} of this PC leads to port {there} of the guest, for this PC alone."
+                ))
+            }
+        });
+    }
+    (made, told)
 }
 
 fn run(

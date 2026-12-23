@@ -41,7 +41,7 @@ impl Folder {
             // It has no pipe to answer on.
             patience: Duration::ZERO,
             restart_pause: Duration::from_millis(10),
-            ssh: None,
+            told: Vec::new(),
             jail: false,
         }
     }
@@ -238,8 +238,12 @@ fn a_machine_the_vmm_cannot_run_is_refused_before_anything_starts() {
     let disk = folder.path("win.vhdx");
     fs::write(&disk, b"vhdxfile").unwrap();
     Record { installed: true, ..Record::default() }.save(&disk).unwrap();
-    let settings =
-        BootSettings { vmm_backend: VmmBackend::Native, ..BootSettings::new("guesthouse-test", disk) };
+    let settings = BootSettings {
+        vmm_backend: VmmBackend::Native,
+        // Nothing is said of it, as it's never made.
+        forwards: vec![guesthouse_control::Forward { host_port: 1, guest_port: 80 }],
+        ..BootSettings::new("guesthouse-test", disk)
+    };
     let (watched, stop) = (Watched::default(), Arc::new(AtomicBool::new(false)));
     let sink: Arc<dyn Sink> = Arc::<Kept>::clone(&watched.kept);
     let refused = boot(&settings, sink, stop, GuestCtl::new(), &watched.running).unwrap_err();
@@ -247,6 +251,52 @@ fn a_machine_the_vmm_cannot_run_is_refused_before_anything_starts() {
     let states = [Event::State(State::Starting), Event::State(State::Off)];
     assert_eq!(*watched.kept.0.lock().unwrap(), states);
     assert!(!folder.path("win.console.log").exists());
+}
+
+/// The VMM listens on them itself, and doesn't start with a port that it can't have.
+#[test]
+fn a_forward_that_cannot_be_made_is_left_out() {
+    if !host::has_few_rights() {
+        eprintln!("skipped: no machine is run with the administrator's rights that this process has");
+        return;
+    }
+    let folder = Folder::new("forwards");
+    let disk = folder.path("linux.vhdx");
+    fs::write(&disk, b"vhdxfile").unwrap();
+    let linux = Record { guest: Guest::Linux, installed: true, ..Record::default() };
+    linux.save(&disk).unwrap();
+    let listen = || std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = |listener: &std::net::TcpListener| listener.local_addr().unwrap().port();
+    let (one, two, taken) = (listen(), listen(), listen());
+    let (free, ssh, busy) = (port(&one), port(&two), port(&taken));
+    drop((one, two));
+    let forward = |host_port, guest_port| guesthouse_control::Forward { host_port, guest_port };
+    let settings = BootSettings {
+        vmm_backend: VmmBackend::Native,
+        gpu: GpuChoice::None,
+        network: true,
+        ssh_port: Some(ssh),
+        forwards: vec![forward(free, 80), forward(busy, 81), forward(ssh, 82)],
+        ..BootSettings::new("guesthouse-test", disk)
+    };
+    let start =
+        Start::Kernel { kernel: folder.path("kernel"), initrd: folder.path("initrd"), append: "".into() };
+    let vmm = PathBuf::from(std::env::var_os("ComSpec").unwrap());
+    let running = Running::with(Parts { vmm, sound_helper: None, start: Some(start) });
+    let ready = ready(&settings, &running).unwrap();
+    let line = ready.line.iter().map(|word| word.to_str().unwrap());
+    let made: Vec<_> = line.filter(|word| word.starts_with("tcp:")).collect();
+    assert_eq!(made, [format!("tcp:{ssh}:22"), format!("tcp:{free}:80")]);
+    let [Event::Note(way), Event::Note(leads), Event::Problem(is_busy), Event::Problem(is_ssh)] =
+        &ready.told[..]
+    else {
+        panic!("{:?}", ready.told)
+    };
+    assert!(way.contains("SSH to it"), "{way}");
+    assert!(leads.contains(&format!("Port {free} of this PC leads to port 80 of the guest")), "{leads}");
+    assert!(is_busy.contains(&format!("Port {busy} ")) && is_busy.contains("another program"), "{is_busy}");
+    assert!(is_ssh.contains(&format!("Port {ssh} ")) && is_ssh.contains("its own SSH"), "{is_ssh}");
+    drop(taken);
 }
 
 #[test]

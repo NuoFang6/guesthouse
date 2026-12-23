@@ -63,22 +63,22 @@ fn a_pc_that_cannot_run_the_vmm_does_not_have_it_turned_on() {
 
 #[test]
 fn its_vmm_makes_its_forwards_and_windows_is_told_of_none() {
-    let setup = setup("native-forwards", Pretend { busy_ports: Mutex::new(vec![8081]), ..has_it() });
+    let setup = setup("native-forwards", has_it());
     let service = &setup.service;
     ask(service, Request::Create { machine: new_machine(&setup, "win") });
     let web = Forward { host_port: 8080, guest_port: 80 };
     let forwards = vec![web, Forward { host_port: 8081, guest_port: 81 }];
+    let both = forwards.clone();
     let on_native = MachineSettings { forwards: forwards.clone(), ..native() };
     assert_eq!(change(service, on_native.clone()), [Answer::Ok]);
     start_and_run(service, "win");
     // Long enough for Windows to have been asked, as the guest has said its address by now.
     thread::sleep(Duration::from_millis(400));
     assert_eq!(net(service).calls, [""; 0]);
-    let [problem] = &problems(service, "win")[..] else { panic!("{:?}", problems(service, "win")) };
-    assert!(problem.contains("Port 8081"), "{problem}");
-    let told =
-        |said: &str| log(service, "win").iter().any(|e| matches!(e, Event::Note(n) if n.contains(said)));
-    assert!(told("Port 8080 of this PC leads to port 80 of the guest, for this PC alone"));
+    // The start says which of them it makes, once it has made sure that nothing else stops it.
+    assert_eq!(problems(service, "win"), [""; 0]);
+    let told = |event: &Event| matches!(event, Event::Note(said) if said.contains("leads to"));
+    assert!(!log(service, "win").iter().any(told));
     stop(service, "win");
 
     // It makes none where there is no network, or where the guest has an address of its own on one.
@@ -92,8 +92,5 @@ fn its_vmm_makes_its_forwards_and_windows_is_told_of_none() {
     wait_net(service, |net| net.proxies.len() == 2);
     stop(service, "win");
     let booted = service.work.booted.lock().unwrap();
-    assert_eq!(
-        booted.iter().map(|boot| boot.forwards.clone()).collect::<Vec<_>>(),
-        [vec![web], vec![], vec![]]
-    );
+    assert_eq!(booted.iter().map(|boot| boot.forwards.clone()).collect::<Vec<_>>(), [both, vec![], vec![]]);
 }

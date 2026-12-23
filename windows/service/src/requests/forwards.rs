@@ -8,6 +8,7 @@ use super::{Service, Work};
 use crate::store::Settings;
 use guesthouse_control::{Event, Forward, NetworkMode, VmmBackend};
 use guesthouse_host_windows::network::{Protocol, parse_rule_name, rule_name, usable_guest_address};
+use guesthouse_host_windows::ssh::HAS_THE_PORT;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -15,8 +16,6 @@ use std::time::Duration;
 
 /// How often a running machine is looked at for an address to forward to, and for having stopped.
 const POLL: Duration = Duration::from_millis(100);
-/// Why a forward from before this was refused isn't made.
-const ON_ITS_SSH_PORT: &str = "its own SSH is on that port. Give the forward another one.";
 
 /// Where a machine's forwards were pointed, and which of them were made.
 struct Made {
@@ -26,37 +25,16 @@ struct Made {
     ports: Vec<u16>,
 }
 
-impl<W: Work> Service<W> {
-    /// The forwards that Guesthouse's own VMM is to make itself as it starts `name`. It listens for this PC
-    /// alone, so nothing of Windows is changed for them. It doesn't start with a port that is taken, so
-    /// those are left out.
-    pub(super) fn forwards_of_its_vmm(&self, name: &str, settings: &Settings) -> Vec<Forward> {
-        if settings.vmm_backend != VmmBackend::Native
-            || !settings.network
-            || settings.network_mode != NetworkMode::Shared
-        {
-            return Vec::new();
-        }
-        let is_free = |forward: &&Forward| {
-            let (here, there) = (forward.host_port, forward.guest_port);
-            let free = self.work.port_free(here);
-            self.machines.tell(
-                name,
-                if free {
-                    Event::Note(format!(
-                        "Port {here} of this PC leads to port {there} of the guest, for this PC alone."
-                    ))
-                } else {
-                    Event::Problem(format!(
-                        "Port {here} of this PC isn't forwarded to the guest: another program is using it."
-                    ))
-                },
-            );
-            free
-        };
-        settings.forwards.iter().filter(is_free).copied().collect()
-    }
+/// The forwards that Guesthouse's own VMM is to make itself for a machine with these `settings`. Its start
+/// says which of them it makes.
+pub(super) fn forwards_of_its_vmm(settings: &Settings) -> Vec<Forward> {
+    let makes_them = settings.vmm_backend == VmmBackend::Native
+        && settings.network
+        && settings.network_mode == NetworkMode::Shared;
+    if makes_them { settings.forwards.clone() } else { Vec::new() }
+}
 
+impl<W: Work> Service<W> {
     /// Keeps `name`'s forwards as its settings and its guest's address say, until `over` is set, and
     /// takes them away then. It runs on a thread of its own for as long as the machine does, so a
     /// slow `netsh` holds up nothing.
@@ -157,7 +135,7 @@ impl<W: Work> Service<W> {
                 );
             };
             if ssh == Some(port) {
-                why_not(ON_ITS_SSH_PORT.into());
+                why_not(HAS_THE_PORT.into());
                 continue;
             }
             if present.iter().any(|proxy| proxy.listen_port == port) {

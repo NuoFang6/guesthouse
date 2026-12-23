@@ -515,7 +515,7 @@ impl<W: Work> Service<W> {
             vmm_backend: entry_settings.vmm_backend,
             network: entry_settings.network,
             shares,
-            forwards: self.forwards_of_its_vmm(&name, &entry_settings),
+            forwards: forwards::forwards_of_its_vmm(&entry_settings),
             bridge: match &entry_settings.network_mode {
                 NetworkMode::Shared => None,
                 NetworkMode::Bridged { adapter } => Some(adapter.clone()),
