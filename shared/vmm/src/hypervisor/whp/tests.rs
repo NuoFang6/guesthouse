@@ -422,6 +422,37 @@ fn a_message_interrupt_wakes_a_halted_guest() {
     assert_eq!(guest.ports.seen()[1], (1, 1, 0x99));
 }
 
+/// Windows as a guest reads this register to wait, as soon as Hyper-V's leaves have it.
+#[test]
+fn a_guest_idles_by_hyper_vs_register_until_an_interrupt() {
+    #[rustfmt::skip]
+    let code = [
+        0x66, 0xc7, 0x06, 0xf0, 0x00, 0xff, 0x01, 0x00, 0x00, // mov dword [0xf0], 0x1ff  local APIC on
+        0xfa,                                                 // cli
+        0xe6, 0x10,                                           // out 0x10, al
+        0x66, 0xb9, 0xf0, 0x00, 0x00, 0x40,                   // mov ecx, 0x400000f0
+        0x0f, 0x32,                                           // rdmsr
+        0xe6, 0x12,                                           // out 0x12, al
+        0xfb,                                                 // sti
+        0xf4,                                                 // hlt
+        0xeb, 0xfd,                                           // jmp back to hlt
+    ];
+    let ports = |guest: &Guest| guest.ports.seen().iter().map(|write| write.0).collect::<Vec<_>>();
+    let Some(mut guest) = guest(&code, 0xfee0_0000) else { return };
+    guest.mem.write_bytes(0x1100, &[0xe6, 0x11, 0xcf]).unwrap(); // out 0x11, al; iret
+    guest.mem.write_u32_le(0x40 * 4, 0x1100).unwrap();
+    guest.mem.write_bytes(0x1200, &[0xe6, 0x13, 0xf4]).unwrap(); // out 0x13, al; hlt
+    guest.mem.write_u32_le(13 * 4, 0x1200).unwrap();
+    guest.run_until_port_writes(1);
+    guest.port_writes_after_a_moment();
+    assert_eq!(ports(&guest), [0], "it waits, and has no fault");
+
+    // Interrupts are off, and one ends the wait all the same. It is taken once they are on.
+    guest.irq.send_msi_message(MsiMessage::new(0, 0xfee0_0000, 0x40)).unwrap();
+    guest.run_until_port_writes(3);
+    assert_eq!(ports(&guest), [0, 2, 1]);
+}
+
 #[test]
 fn a_line_interrupts_until_it_is_down() {
     #[rustfmt::skip]
