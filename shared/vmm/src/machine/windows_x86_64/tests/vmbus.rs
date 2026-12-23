@@ -47,8 +47,8 @@ fn offsets(disk: &[u8]) -> Vec<f64> {
     (0..CLOCKS).map(|n| seconds(n * 32) - seconds(n * 32 + 16)).collect()
 }
 
-fn greetings(console: &Path) -> usize {
-    String::from_utf8_lossy(&std::fs::read(console).unwrap()).matches(GREETING.trim_end()).count()
+fn greetings(console: &File) -> usize {
+    String::from_utf8_lossy(&all_of(console)).matches(GREETING.trim_end()).count()
 }
 
 /// As on a PC with another Windows. Only a machine with a VMBus needs what is missing there.

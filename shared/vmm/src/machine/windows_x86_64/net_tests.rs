@@ -2,16 +2,16 @@
 //! The network of a real Linux guest: its first program asks for an address, takes the one it is given, and
 //! moves a disk's contents to and from this test on `127.0.0.1` and `::1`. Nothing leaves this PC.
 
+use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use kosm_bus_host::NetHostFwd;
 
 use super::WindowsMachine;
-use super::tests::{DISK, GREETING, POWER_OFF, Program, RESTART, disk_contents, run_with};
+use super::tests::{DISK, GREETING, POWER_OFF, Program, RESTART, all_of, disk_contents, run_with};
 use crate::machine::MachineConfig;
 
 const PATIENCE: Duration = Duration::from_secs(80);
@@ -225,10 +225,10 @@ impl Guest {
 }
 
 /// Waits until the guest has said `text` as many times as `count`.
-fn hear(machine: &WindowsMachine, console: &Path, text: &str, count: usize) {
+fn hear(machine: &WindowsMachine, console: &File, text: &str, count: usize) {
     let end = Instant::now() + PATIENCE;
     loop {
-        let log = std::fs::read(console).unwrap_or_default();
+        let log = all_of(console);
         let log = String::from_utf8_lossy(&log);
         if log.matches(text.trim_end()).count() >= count {
             return;

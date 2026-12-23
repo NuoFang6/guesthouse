@@ -4,6 +4,8 @@
 
 mod vhdx;
 
+use std::fs::File;
+use std::io::{Read, Seek};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -25,6 +27,8 @@ mod vmbus;
 
 pub(super) const DISK: usize = 16 << 20;
 pub(super) const GREETING: &str = "guesthouse: the first program runs\n";
+/// All that a machine with a kernel has in its folder.
+const FILES: [&str; 4] = ["console.log", "from.img", "initrd", "to.img"];
 
 fn kernel() -> Option<PathBuf> {
     let path = std::env::var_os("GUESTHOUSE_TEST_KERNEL").map(PathBuf::from).or_else(|| {
@@ -210,7 +214,7 @@ fn run(
     hyperv: HypervMode,
     append: &str,
     programs: &[Vec<u8>],
-    meanwhile: impl FnOnce(&WindowsMachine, &Path),
+    meanwhile: impl FnOnce(&WindowsMachine, &File),
 ) -> Option<(String, Duration)> {
     let (log, took, copy) = boot(hyperv, append, programs, meanwhile)?;
     check_copy(&copy, &log);
@@ -227,7 +231,7 @@ fn boot(
     hyperv: HypervMode,
     append: &str,
     programs: &[Vec<u8>],
-    meanwhile: impl FnOnce(&WindowsMachine, &Path),
+    meanwhile: impl FnOnce(&WindowsMachine, &File),
 ) -> Option<(String, Duration, Vec<u8>)> {
     boot_changed(plain(hyperv, append), programs, meanwhile)
 }
@@ -245,7 +249,7 @@ fn plain(hyperv: HypervMode, append: &str) -> impl FnOnce(&mut MachineConfig) {
 pub(super) fn run_with(
     change: impl FnOnce(&mut MachineConfig),
     programs: &[Vec<u8>],
-    meanwhile: impl FnOnce(&WindowsMachine, &Path),
+    meanwhile: impl FnOnce(&WindowsMachine, &File),
 ) -> Option<(String, Duration)> {
     let (log, took, copy) = boot_changed(change, programs, meanwhile)?;
     check_copy(&copy, &log);
@@ -255,7 +259,7 @@ pub(super) fn run_with(
 fn boot_changed(
     change: impl FnOnce(&mut MachineConfig),
     programs: &[Vec<u8>],
-    meanwhile: impl FnOnce(&WindowsMachine, &Path),
+    meanwhile: impl FnOnce(&WindowsMachine, &File),
 ) -> Option<(String, Duration, Vec<u8>)> {
     let mut ended = None;
     in_a_folder(|place| ended = boot_in(place, change, programs, meanwhile));
@@ -267,7 +271,7 @@ fn boot_in(
     place: Place,
     change: impl FnOnce(&mut MachineConfig),
     programs: &[Vec<u8>],
-    meanwhile: impl FnOnce(&WindowsMachine, &Path),
+    meanwhile: impl FnOnce(&WindowsMachine, &File),
 ) -> Option<(String, Duration, Vec<u8>)> {
     let kernel = kernel().filter(|_| can_run())?;
     let file = |name: &str| place.folder.join(name);
@@ -296,6 +300,7 @@ fn boot_in(
     if let Some(next) = all.get(1) {
         std::fs::write(file("initrd"), next).unwrap();
     }
+    let [console, to] = [console, to].map(|path| File::open(path).unwrap());
     if place.confined {
         confine();
     }
@@ -309,15 +314,24 @@ fn boot_in(
     });
     // The files belong to it until it is gone.
     drop(machine);
-    let log = String::from_utf8_lossy(&std::fs::read(&console).unwrap()).into_owned();
-    if let Some(keep) = std::env::var_os("GUESTHOUSE_TEST_CONSOLE") {
+    let log = String::from_utf8_lossy(&all_of(&console)).into_owned();
+    if let Some(keep) = std::env::var_os("GUESTHOUSE_TEST_CONSOLE").filter(|_| !place.confined) {
         std::fs::write(keep, &log).unwrap();
     }
     assert_eq!(end, ExitReason::PowerOff, "{log}");
     assert_eq!(log.matches(GREETING.trim_end()).count(), programs.len(), "{log}");
     assert_eq!(log.matches("Brought up 1 node, 2 CPUs").count(), programs.len(), "{log}");
     assert!(!log.contains("I/O error"), "{log}");
-    Some((log, took, std::fs::read(&to).unwrap()))
+    Some((log, took, all_of(&to)))
+}
+
+/// What is in a file that was opened before the process confined itself. In a container it can't find its way
+/// to one again after that.
+pub(super) fn all_of(mut file: &File) -> Vec<u8> {
+    let mut all = Vec::new();
+    file.rewind().unwrap();
+    file.read_to_end(&mut all).unwrap();
+    all
 }
 
 fn confine() {
@@ -352,7 +366,12 @@ fn copies_and_restarts(place: Place, hyperv: HypervMode) {
 
 #[test]
 fn linux_writes_to_a_throwaway_disk() {
-    on_each_machine(copies_to_nowhere);
+    on_each_machine(|place, hyperv| {
+        if can_run() {
+            copies_to_nowhere(place, hyperv);
+            leaves_nothing_more_in(place.folder);
+        }
+    });
 }
 
 fn copies_to_nowhere(place: Place, hyperv: HypervMode) {
@@ -365,10 +384,14 @@ fn copies_to_nowhere(place: Place, hyperv: HypervMode) {
     };
     // What the guest wrote is gone with the machine.
     assert!(left == vec![0; DISK], "the disk differs\n{log}");
-    let left = std::fs::read_dir(place.folder).unwrap().map(|entry| entry.unwrap().file_name());
+}
+
+/// `FILES` is all there is once a machine with a throwaway disk is gone.
+fn leaves_nothing_more_in(folder: &Path) {
+    let left = std::fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().file_name());
     let mut left: Vec<_> = left.collect();
     left.sort();
-    assert_eq!(left, ["console.log", "from.img", "initrd", "to.img"]);
+    assert_eq!(left, FILES);
 }
 
 #[test]
@@ -384,7 +407,7 @@ fn pauses_go_unnoticed(place: Place, hyperv: HypervMode, append: &str) {
     let Some((log, took, copy)) = boot_in(place, change, &program, |machine, console| {
         let cpus = &machine.vcpus;
         // Its clock starts when it has unpacked itself.
-        while std::fs::read(console).unwrap().is_empty() && cpus.status().exit_reason.is_none() {
+        while console.metadata().unwrap().len() == 0 && cpus.status().exit_reason.is_none() {
             std::thread::sleep(Duration::from_millis(5));
         }
         for _ in 0..PAUSES {
@@ -458,12 +481,13 @@ fn run_firmware(place: Place) -> (ExitReason, Vec<u8>) {
     };
     let machine = WindowsMachine::new(&cfg).unwrap();
     end_after(&machine, Duration::from_secs(10));
+    let console = File::open(file("console.log")).unwrap();
     if place.confined {
         confine();
     }
     let end = machine.run();
     drop(machine);
-    (end, std::fs::read(file("console.log")).unwrap())
+    (end, all_of(&console))
 }
 
 /// `run` is to run the firmware from the folder it is given.
