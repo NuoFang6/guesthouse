@@ -6,15 +6,18 @@ use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::windows::io::IntoRawHandle;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use kosm_bus_host::NetHostFwd;
 use kosm_bus_host::net::{NetHelperSetup, StartedNetHelper, start_net_helper};
 
-use super::WindowsMachine;
 use super::tests::{DISK, GREETING, POWER_OFF, Program, RESTART, all_of, disk_contents, run_with};
-use crate::machine::MachineConfig;
+use super::{WindowsMachine, net_card};
+use crate::hypervisor::whp::WhpResetCause;
+use crate::machine::{HypervMode, MachineConfig, NetCard};
 use crate::virtio::HelperNetCard;
 
 const PATIENCE: Duration = Duration::from_secs(80);
@@ -284,8 +287,12 @@ fn mbit(bytes: usize, time: Duration) -> f64 {
     bytes as f64 * 8.0 / time.as_secs_f64() / 1e6
 }
 
-fn forward_and(host_loopback: bool) -> impl FnOnce(&mut MachineConfig) {
+fn forward_and(card: NetCard, host_loopback: bool) -> impl FnOnce(&mut MachineConfig) {
     move |cfg| {
+        cfg.net_card = card;
+        if card == NetCard::HyperV {
+            cfg.hyperv = HypervMode::On;
+        }
         cfg.hostfwds = vec![NetHostFwd { host_port: 0, guest_port: PORT, udp: false }];
         cfg.net_host_loopback = host_loopback;
     }
@@ -313,6 +320,16 @@ pub(super) fn there_and_back(stream: &TcpStream, data: &[u8]) -> (Duration, Dura
 
 #[test]
 fn linux_gets_an_address_and_moves_a_disk_both_ways_through_a_pause_and_a_restart() {
+    a_disk_goes_both_ways(NetCard::Virtio);
+}
+
+/// With the driver that the kernel has for Hyper-V's card, on our VMBus.
+#[test]
+fn linux_does_the_same_with_hyper_v_s_card() {
+    a_disk_goes_both_ways(NetCard::HyperV);
+}
+
+fn a_disk_goes_both_ways(card: NetCard) {
     let data = disk_contents();
     let (server, port) = listener((Ipv4Addr::LOCALHOST, 0).into());
     let (server_v6, port_v6) = listener((Ipv6Addr::LOCALHOST, 0).into());
@@ -331,7 +348,11 @@ fn linux_gets_an_address_and_moves_a_disk_both_ways_through_a_pause_and_a_restar
         second.hang_up();
     }
 
-    run_with(forward_and(true), &[first.end(RESTART), second.end(POWER_OFF)], |machine, console| {
+    let mut left = None;
+    run_with(forward_and(card, true), &[first.end(RESTART), second.end(POWER_OFF)], |machine, console| {
+        if let Some(net_card::NetCard::HyperV(card)) = &machine.net_card {
+            left = Some(Arc::downgrade(card));
+        }
         let mut stream = accept(&server);
         let mut got = vec![0u8; DISK];
         stream.read_exact(&mut got[..1]).unwrap();
@@ -342,7 +363,7 @@ fn linux_gets_an_address_and_moves_a_disk_both_ways_through_a_pause_and_a_restar
         assert!(got == data, "the disk came changed");
         stream.write_all(&got).unwrap();
         drop(stream);
-        eprintln!("guest to a server on 127.0.0.1: {:.0} Mbit/s", mbit(DISK, took));
+        eprintln!("{card:?}, guest to a server on 127.0.0.1: {:.0} Mbit/s", mbit(DISK, took));
 
         let mut over_v6 = Vec::new();
         accept(&server_v6).read_to_end(&mut over_v6).unwrap();
@@ -362,10 +383,62 @@ fn linux_gets_an_address_and_moves_a_disk_both_ways_through_a_pause_and_a_restar
         let whole = connect(forwarded_port(machine));
         let (there, back) = there_and_back(&whole, &data);
         let (there, back) = (mbit(DISK, there), mbit(DISK, back));
-        eprintln!("through a forwarded port: {there:.0} Mbit/s to the guest, {back:.0} Mbit/s back");
+        eprintln!(
+            "{card:?}, through a forwarded port: {there:.0} Mbit/s to the guest, {back:.0} Mbit/s back"
+        );
         whole.shutdown(Shutdown::Write).unwrap();
 
         pause_midway(machine, &connect(forwarded_port(machine)), &data);
+    });
+    assert!(left.is_none_or(|card| card.upgrade().is_none()), "the card is still there without its machine");
+}
+
+/// The host resets the machine while frames come in, and the guest had no chance to close anything. None of them
+/// may be written into the RAM of the next guest.
+#[test]
+fn a_reset_in_the_middle_of_the_traffic_leaves_the_next_guest_alone() {
+    for card in [NetCard::Virtio, NetCard::HyperV] {
+        reset_midway(card);
+    }
+}
+
+fn reset_midway(card: NetCard) {
+    // Many times what arrives before the reset.
+    const READS: usize = 40;
+    let data = disk_contents();
+    let mut first = Guest::new();
+    first.say(GREETING);
+    first.listen();
+    first.0.call(ACCEPT, &[FIRST, 0, 0]);
+    for _ in 0..READS {
+        first.0.call(RECVFROM, &[SECOND, Program::ROOM, DISK as u64, WAIT_FOR_ALL, 0]);
+    }
+    let mut second = Guest::new();
+    second.0.call(SENDFILE, &[TO, FROM, 0, DISK as u64]);
+    second.0.call(FSYNC, &[TO]);
+    second.listen();
+    second.answer(DISK);
+    second.hang_up();
+    run_with(forward_and(card, false), &[first.0.elf(), second.end(POWER_OFF)], |machine, console| {
+        hear(machine, console, LISTENS, 1);
+        let stream = connect(forwarded_port(machine));
+        let sent = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                while (&stream).write_all(&data).is_ok() {
+                    sent.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            let end = Instant::now() + PATIENCE;
+            while sent.load(Ordering::Relaxed) < 4 {
+                assert!(Instant::now() < end, "the guest takes nothing");
+                thread::sleep(Duration::from_millis(1));
+            }
+            machine.vcpus.request_reset(WhpResetCause::Host);
+        });
+        assert!(sent.into_inner() < READS, "the guest was through before the reset");
+        hear(machine, console, LISTENS, 2);
+        there_and_back(&connect(forwarded_port(machine)), &data);
     });
 }
 
@@ -395,16 +468,20 @@ fn pause_midway(machine: &WindowsMachine, stream: &TcpStream, data: &[u8]) {
 /// The gateway's address stands for this PC, whose own services are none of the guest's business.
 #[test]
 fn a_guest_does_not_reach_the_host_s_loopback_unless_that_is_allowed() {
-    only_forwards_work(forward_and(false));
+    for card in [NetCard::Virtio, NetCard::HyperV] {
+        only_forwards_work(forward_and(card, false));
+    }
 }
 
 /// What `--net-host-loopback` allows is closed again.
 #[test]
 fn a_guest_that_is_restricted_reaches_nothing_and_answers_forwards() {
-    only_forwards_work(|cfg| {
-        forward_and(true)(cfg);
-        cfg.net_restrict = true;
-    });
+    for card in [NetCard::Virtio, NetCard::HyperV] {
+        only_forwards_work(|cfg| {
+            forward_and(card, true)(cfg);
+            cfg.net_restrict = true;
+        });
+    }
 }
 
 /// As the service has it, whose VMM runs in a container and can't start a helper. This test has both ends.

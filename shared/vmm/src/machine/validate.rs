@@ -301,6 +301,14 @@ impl MachineConfig {
                 return Err(format!("--net-helper-handles conflicts with {option}"));
             }
         }
+        if self.net_card == NetCard::HyperV {
+            if !cfg!(windows) {
+                return Err("--net-card hyperv is only there on Windows yet".to_string());
+            }
+            if !self.hyperv_enabled() {
+                return Err("--net-card hyperv is on Hyper-V's VMBus, and needs --hyperv on".to_string());
+            }
+        }
         if self.no_net && self.kosm_net_active() {
             return Err("--no-net 1 conflicts with --kosm-bus containing 'net'".to_string());
         }

@@ -4,12 +4,19 @@
 
 use std::ffi::OsStr;
 use std::io::{self, Read, Seek};
+use std::os::windows::io::OwnedHandle;
 use std::process::{Command, Stdio};
+
+use kosm_bus_host::NetHostFwd;
+use kosm_bus_host::net::{NetHelperSetup, StartedNetHelper, start_net_helper};
 
 use super::*;
 use crate::devices::BuiltinTpm2Backend;
 use crate::hypervisor::whp::tests::load_the_window_system;
+use crate::machine::NetCard;
+use crate::machine::windows_x86_64::net_tests::{Guest, LISTENS, PART, PORT, connect, there_and_back};
 use crate::storage::{BlockFlushMode, open_raw_backend};
+use crate::virtio::HelperNetCard;
 use guesthouse_jail::windows::{Handles, Jail};
 
 mod whole;
@@ -19,6 +26,8 @@ const CHILD: &str = "machine::windows_x86_64::tests::confined::child";
 /// and has none by them.
 const CASE: &str = "confined-case=";
 const FOLDER: &str = "confined-folder=";
+/// The case with a network, before the handles of its net helper.
+const NETWORK: &str = "network on a VMBus, ";
 /// How long one may take, with a guest that hangs for as long as it is let.
 const LIMIT: Duration = Duration::from_secs(120);
 /// For what the program has beside the guest's memory.
@@ -53,6 +62,11 @@ fn for_child(case: &str, folder: &Path) -> [String; 6] {
 
 /// Runs this program's own `child` test for one case, and returns what it said.
 fn passes_in_a_child(case: &str, folder: &Path, start: Start) -> String {
+    passes_with(Vec::new(), case, folder, start)
+}
+
+/// The same for a child in a container that gets `more` handles, whose numbers are in its case.
+fn passes_with(more: Vec<OwnedHandle>, case: &str, folder: &Path, start: Start) -> String {
     let program = std::env::current_exe().unwrap();
     let arguments = for_child(case, folder);
     let mut said = tempfile::tempfile().unwrap();
@@ -88,7 +102,7 @@ fn passes_in_a_child(case: &str, folder: &Path, start: Start) -> String {
             }
             let arguments = arguments.each_ref().map(OsStr::new);
             let handles = Handles { stdin: None, stdout: Some(out.into()), stderr: Some(err.into()) };
-            let child = jail.spawn(&program, &arguments, handles).unwrap();
+            let child = jail.spawn_with(&program, &arguments, handles, more).unwrap();
             loop {
                 if let Some(code) = child.try_wait().unwrap() {
                     break Some(code as i32);
@@ -145,7 +159,7 @@ fn child() {
             let refused = run_whole(&folder).unwrap_err();
             assert!(refused.contains("it can still call the window system"), "{refused}");
         }
-        case => panic!("{case}"),
+        case => has_hyper_v_s_network_card(place, case.strip_prefix(NETWORK).expect(case)),
     }
     is_confined(&folder);
 }
@@ -208,6 +222,57 @@ fn a_confined_machine_does_not_notice_a_pause() {
 #[test]
 fn a_confined_machine_writes_to_a_throwaway_disk() {
     boots_in_a_child("throwaway", &[Start::Plain]);
+}
+
+fn has_hyper_v_s_network_card(place: Place, helper: &str) {
+    let mut guest = Guest::new();
+    guest.copy_the_disk();
+    guest.listen();
+    guest.answer(PART);
+    guest.hang_up();
+    let change = |cfg: &mut MachineConfig| {
+        cfg.hyperv = HypervMode::On;
+        cfg.net_card = NetCard::HyperV;
+        cfg.net_helper_handles = Some(helper.to_owned());
+    };
+    let (log, _, copy) = boot_in(place, change, &[guest.end(POWER_OFF)], |_, _| ()).unwrap();
+    check_copy(&copy, &log);
+}
+
+/// As with virtio's card, a VMM in a container is given the net helper. It has no network itself there, so it's
+/// this test that talks to its guest.
+#[test]
+fn a_confined_guest_has_hyper_v_s_network_card_over_a_helper_that_its_vmm_was_given() {
+    if !can_run() {
+        return;
+    }
+    let (_turn, folder) = (one_at_a_time(), tempfile::tempdir().unwrap());
+    for name in FILES {
+        std::fs::write(folder.path().join(name), "").unwrap();
+    }
+    let MachineConfig { mac, mtu, .. } = MachineConfig::default();
+    let host_fwds = vec![NetHostFwd { host_port: 0, guest_port: PORT, udp: false }];
+    let setup = NetHelperSetup { mac, mtu: mtu.into(), host_loopback: false, host_only: false, host_fwds };
+    let program = HelperNetCard::this_program().unwrap();
+    let StartedNetHelper { helper, ports, for_vmm } = start_net_helper(&program, &setup, machine()).unwrap();
+    let (handles, numbers) = for_vmm.into_parts();
+    let (case, console) =
+        (format!("{NETWORK}{numbers}"), File::open(folder.path().join("console.log")).unwrap());
+    std::thread::scope(|scope| {
+        let vmm = scope.spawn(|| passes_with(handles, &case, folder.path(), Start::Contained));
+        while !String::from_utf8_lossy(&all_of(&console)).contains(LISTENS.trim_end()) {
+            assert!(!vmm.is_finished(), "the guest never listened");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        there_and_back(&connect(ports[0].0), &disk_contents()[..PART]);
+        vmm.join().unwrap();
+    });
+    leaves_nothing_more_in(folder.path());
+    let gone = (0..500).any(|_| {
+        std::thread::sleep(Duration::from_millis(10));
+        helper.try_wait().unwrap().is_some()
+    });
+    assert!(gone, "the helper stays without its machine");
 }
 
 const MIB: usize = 1 << 20;

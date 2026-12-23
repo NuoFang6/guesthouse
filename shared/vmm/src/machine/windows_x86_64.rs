@@ -31,7 +31,6 @@ use crate::psci::ExitReason;
 use crate::sandbox::{SandboxReport, jail_wanted};
 use crate::storage::last_saves::LastSaves;
 use crate::traits::IrqChip;
-use crate::virtio::HelperNetCard;
 
 mod control;
 mod net_card;
@@ -42,6 +41,7 @@ mod sound;
 mod tests;
 mod vmbus;
 
+use net_card::NetCard;
 use vmbus::Vmbus;
 
 /// Assembled and runnable native Windows `x86_64` virtual machine.
@@ -162,7 +162,8 @@ struct WindowsMachine {
     sound: Option<Arc<HdaPci>>,
     boot: Arc<X86Boot>,
     last_saves: Arc<LastSaves>,
-    net_card: Option<Arc<HelperNetCard>>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    net_card: Option<NetCard>,
     _mapper: WhpStage2Mapper,
     mem: Arc<GuestMemory>,
 }
@@ -202,9 +203,9 @@ impl WindowsMachine {
             builder.uefi_vars = Some(Arc::new(vars));
         }
         let sound = sound::add_card(cfg, &mem, &builder)?;
-        let net_card = net_card::add(cfg, &builder.plan.slots, &builder.pci_bus, &mem, |bdf| {
-            builder.pci_irqs.for_device(bdf)
-        })?;
+        let irq_of = |bdf| builder.pci_irqs.for_device(bdf);
+        let net_card =
+            net_card::add(cfg, &builder.plan.slots, &builder.pci_bus, &mem, irq_of, vmbus.as_ref())?;
         let board = builder.finish(Q35Host {
             vm_clock: Arc::new(WhpClock::new(Arc::clone(&partition))),
             on_poweroff: Arc::new(move || {
