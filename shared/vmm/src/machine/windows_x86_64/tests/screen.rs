@@ -2,17 +2,22 @@
 //! A running guest's screen in another process, and that process's keyboard in the guest.
 
 use std::arch::global_asm;
+use std::io::Write;
 
 use serde_json::{Value, json};
 
 use super::*;
+use crate::devices::ramfb::windows_sink::tests::trouble::hanging_publisher;
 use crate::devices::ramfb::windows_sink::tests::viewer::{LIMIT, OtherProcess, Seen, Viewer};
+use crate::os::end_if_thread_was_left_behind;
 use crate::os::pipe_tests::{Client, new_name};
 use crate::pci::xhci::tests::HidDriver;
 
 const WIDTH: u32 = 128;
 const HEIGHT: u32 = 100;
 const STEP: u32 = 0x0001_0305;
+/// Where the firmware below draws.
+const PICTURE: u64 = 0x2_0000;
 
 // A firmware that sets up a picture as OVMF does: it finds `etc/ramfb` in the directory of fw_cfg and has that
 // read a description. It fills the picture with a number that grows by `STEP`
@@ -197,10 +202,22 @@ impl Drop for Ends {
     }
 }
 
+/// Say why a test did nothing. Not by `eprintln`, which nobody sees of a test that passes.
+fn skip(why: &str) {
+    let _ = std::io::stderr().write_all(format!("skipped: {why}\n").as_bytes());
+}
+
+fn has_hypervisor() -> bool {
+    let there = WhpPartition::available();
+    if let Err(e) = &there {
+        skip(&format!("this PC has no hypervisor for us: {e}"));
+    }
+    there.is_ok()
+}
+
 #[test]
 fn a_guest_is_seen_and_typed_at_by_other_programs_through_a_pause_and_a_restart() {
-    if WhpPartition::available().is_err() {
-        eprintln!("skipped: no hypervisor");
+    if !has_hypervisor() {
         return;
     }
     let _turn = one_at_a_time();
@@ -236,7 +253,15 @@ fn a_guest_is_seen_and_typed_at_by_other_programs_through_a_pause_and_a_restart(
         ask(&control, "stop");
         let mut viewer = OtherProcess::start(&frames);
         assert_eq!(viewer.ask("show"), picture_after(b'a').text());
+        assert_eq!(viewer.last_for(Duration::from_millis(500)), picture_after(b'a').text());
+        // Nobody looks at the picture of a paused guest any more. So if it changes, which only this test can
+        // bring about, nothing is seen of that until the guest goes on.
+        let mut changed = picture_after(b'a');
+        changed.pixels[0] ^= 0xff;
+        machine.mem.write_bytes(PICTURE, &changed.pixels[0].to_le_bytes()).unwrap();
+        assert_eq!(viewer.last_for(Duration::from_millis(500)), picture_after(b'a').text());
         ask(&control, "cont");
+        viewer.wait_for(&changed);
         press(&mut keys, "b");
         viewer.wait_for(&picture_after(b'b'));
 
@@ -257,10 +282,67 @@ fn a_guest_is_seen_and_typed_at_by_other_programs_through_a_pause_and_a_restart(
     assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
 }
 
+const HANGING: &str = "GUESTHOUSE_TEST_HANGING_DRIVER";
+const SAVED: &str = "all is saved";
+/// Another status than that of a test that fails.
+const STATUS: u8 = 75;
+
+/// Not a test of its own: the process that the next one starts, which can't end by itself any more.
+#[test]
+fn a_machine_whose_graphics_driver_hangs() {
+    if std::env::var_os(HANGING).is_none() {
+        return;
+    }
+    std::thread::spawn(|| {
+        std::thread::sleep(2 * LIMIT);
+        std::process::exit(3);
+    });
+    let folder = tempfile::tempdir().unwrap();
+    let file = |name: &str| folder.path().join(name);
+    std::fs::write(file("code.fd"), drawing_firmware()).unwrap();
+    std::fs::write(file("vars.fd"), [0xff; 4096]).unwrap();
+    let cfg = MachineConfig {
+        cpus: 1,
+        no_net: true,
+        memory_mb: 64,
+        code_path: file("code.fd"),
+        vars_path: file("vars.fd"),
+        ..MachineConfig::default()
+    };
+    let mut machine = WindowsMachine::new(&cfg).unwrap();
+    machine.doors.publisher = Some(hanging_publisher());
+    // A disk that takes longer than anybody waits for the driver.
+    let save = || {
+        std::thread::sleep(Duration::from_secs(6));
+        eprintln!("{SAVED}");
+        true
+    };
+    machine.last_saves = LastSaves::new(vec![("a slow disk".to_string(), Box::new(save))]).unwrap();
+    drop(machine);
+    end_if_thread_was_left_behind(STATUS);
+    unreachable!("nothing was left behind");
+}
+
+#[test]
+fn a_machine_ends_with_its_disks_saved_although_the_graphics_driver_hangs() {
+    if !has_hypervisor() {
+        return;
+    }
+    let _turn = one_at_a_time();
+    let test = concat!(module_path!(), "::a_machine_whose_graphics_driver_hangs");
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test.split_once("::").unwrap().1, "--nocapture"])
+        .env(HANGING, "1")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&child.stderr);
+    assert_eq!(child.status.code(), Some(STATUS.into()), "{said}");
+    assert!(said.contains(SAVED) && said.contains("the graphics driver doesn't answer"), "{said}");
+}
+
 /// A machine whose processors stand still, with the test as the guest's driver of what is at a USB port.
 fn with_usb_port(port: u8, test: impl FnOnce(&mut Client, &mut HidDriver)) {
-    if WhpPartition::available().is_err() {
-        eprintln!("skipped: no hypervisor");
+    if !has_hypervisor() {
         return;
     }
     let _turn = one_at_a_time();
@@ -319,14 +401,20 @@ fn the_pointer_and_the_wheel_from_the_pipe_are_what_the_usb_tablet_reports() {
 /// folder too, what was seen is kept there.
 #[test]
 fn ovmf_shows_its_menu_and_takes_the_arrow_keys() {
-    let (Ok(()), Some(ovmf)) = (WhpPartition::available(), std::env::var_os("GUESTHOUSE_TEST_OVMF")) else {
-        eprintln!("skipped: no hypervisor, or no firmware named");
+    if !has_hypervisor() {
         return;
+    }
+    let Some(ovmf) = std::env::var_os("GUESTHOUSE_TEST_OVMF") else {
+        return skip("GUESTHOUSE_TEST_OVMF is not set, which names a folder with a firmware");
     };
+    for file in ["OVMF_CODE.fd", "OVMF_VARS.fd"].map(|name| Path::new(&ovmf).join(name)) {
+        assert!(file.is_file(), "GUESTHOUSE_TEST_OVMF names a folder without {}", file.display());
+    }
     let _turn = one_at_a_time();
     let folder = tempfile::tempdir().unwrap();
     let vars = folder.path().join("vars.fd");
     std::fs::copy(Path::new(&ovmf).join("OVMF_VARS.fd"), &vars).unwrap();
+    let console = folder.path().join("console.log");
     let [frames, input] = [new_name(), new_name()];
     let cfg = MachineConfig {
         cpus: 1,
@@ -334,6 +422,7 @@ fn ovmf_shows_its_menu_and_takes_the_arrow_keys() {
         memory_mb: 512,
         code_path: Path::new(&ovmf).join("OVMF_CODE.fd"),
         vars_path: vars,
+        console_log: Some(console.clone()),
         // With a USB keyboard on it, as the apps ask for.
         xhci: Some(true),
         frame_sock: Some(frames.clone().into()),
@@ -353,25 +442,27 @@ fn ovmf_shows_its_menu_and_takes_the_arrow_keys() {
                 viewer.ask(&format!("keep {}", path.display()));
             }
         };
-        // It finds nothing to start, and asks for a key.
-        let asks = viewer.last_for(Duration::from_secs(8));
+        // It finds nothing to start, and asks for a key, on the serial console too.
+        let started = Instant::now();
+        while !String::from_utf8_lossy(&std::fs::read(&console).unwrap()).contains("Press any key") {
+            assert!(started.elapsed() < Duration::from_secs(90), "the firmware doesn't ask");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let asks = viewer.last_for(Duration::from_secs(1));
         keep(&mut viewer, "asks.bmp");
         press(&mut keys, "ret");
-        let menu = viewer.last_for(Duration::from_secs(3));
+        let menu = viewer.next_for(&asks, Duration::from_secs(3));
         keep(&mut viewer, "menu.bmp");
-        assert_ne!(menu, asks);
         // Not over the serial console, which OVMF listens to as well.
         assert!(machine.board.xhci.as_ref().unwrap().has_keyboard_ready());
         press(&mut keys, "ret");
-        let setup = viewer.last_for(Duration::from_secs(3));
+        let setup = viewer.next_for(&menu, Duration::from_secs(3));
         keep(&mut viewer, "setup.bmp");
-        assert_ne!(setup, menu);
         press(&mut keys, "down");
-        let down = viewer.last_for(Duration::from_secs(2));
+        let down = viewer.next_for(&setup, Duration::from_secs(2));
         keep(&mut viewer, "down.bmp");
-        assert_ne!(down, setup);
         press(&mut keys, "up");
-        assert_eq!(viewer.last_for(Duration::from_secs(2)), setup, "one key is one step");
+        assert_eq!(viewer.next_for(&down, Duration::from_secs(2)), setup, "one key is one step");
         drop(ends);
         guest.join().unwrap();
     });
