@@ -659,10 +659,11 @@ impl NetEngine {
 
         // smoltcp TCP timers (retransmit, keepalive, close, etc.)
         let now = self.smol_now();
+        // What it would send now has to wait for a guest that takes nothing, a paused one for example, and
+        // that guest rings when it does.
+        let frame_len = self.mtu as usize + ETH_HLEN;
         if let Some(d) = self.iface.poll_delay(now, &self.sockets)
-            // What it would send now has to wait for a guest that takes nothing, a paused one for example,
-            // and that guest rings when it does.
-            && (d != SmolDuration::ZERO || self.dev.tx_sink.has_space_or_asks_for_it(self.mtu as usize + ETH_HLEN))
+            && (d != SmolDuration::ZERO || self.dev.tx_sink.has_space_or_asks_for_it(frame_len))
         {
             let std_d = Duration::from_micros(d.total_micros());
             timeout = Some(timeout.map_or(std_d, |cur| cur.min(std_d)));
