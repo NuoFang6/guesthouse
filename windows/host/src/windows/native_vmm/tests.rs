@@ -3,8 +3,6 @@
 
 use super::*;
 use crate::events::{Event, Kept};
-use crate::machine::Guest;
-use crate::native_vmm::Start;
 use crate::settings::GpuChoice;
 use guesthouse_control::VmmBackend;
 use std::fs;
@@ -28,11 +26,22 @@ impl Folder {
 
     /// A stand-in for the VMM that does what `script` says.
     fn stand_in(&self, script: &str) -> Ready {
+        let pipes = Pipes::new(PIPES, "guesthouse-test", &serial::pipe_tag().unwrap());
         Ready {
             name: "guesthouse-test".into(),
             program: PathBuf::from(std::env::var_os("ComSpec").unwrap()),
+            sound_helper: None,
             line: vec!["/d".into(), "/c".into(), script.into()],
-            launch: Launch { start: None, console_log: self.path("console.log"), control_pipe: None },
+            launch: Launch {
+                start: None,
+                has_few_rights: true,
+                console_log: self.path("console.log"),
+                pipes: pipes.clone(),
+            },
+            pipes,
+            // It has no pipe to answer on.
+            patience: Duration::ZERO,
+            ssh: None,
             jail: false,
         }
     }
@@ -62,8 +71,12 @@ impl Watched {
     }
 
     fn wait_for(&self, event: &Event) {
+        self.wait_until(|said| said == event);
+    }
+
+    fn wait_until(&self, is_it: impl Fn(&Event) -> bool) {
         let started = Instant::now();
-        while !self.said(event) {
+        while !self.kept.0.lock().unwrap().iter().any(&is_it) {
             assert!(started.elapsed() < Duration::from_secs(20), "{:?}", self.kept.0.lock().unwrap());
             thread::sleep(Duration::from_millis(10));
         }
@@ -109,20 +122,61 @@ fn what_the_guest_writes_is_followed_and_an_earlier_runs_is_not() {
     assert!(!watched.said(&Event::Guest("from before".into())));
 }
 
+/// The script of a stand-in that writes what it was started with where the guest's words go.
+fn says_its_words(folder: &Folder) -> String {
+    format!("echo started>>{} with", folder.path("console.log").display())
+}
+
+#[test]
+fn a_machine_whose_sound_helper_does_not_come_runs_without_sound_and_says_so() {
+    let folder = Folder::new("silent");
+    let watched = Watched::default();
+    // This one ends at once, as it has nothing to read.
+    let not_it = PathBuf::from(std::env::var_os("ComSpec").unwrap());
+    for helper in [folder.path("no.exe"), not_it] {
+        let ready = Ready { sound_helper: Some(helper), ..folder.stand_in(&says_its_words(&folder)) };
+        watched.run(&ready).unwrap();
+    }
+    let said = watched.kept.0.lock().unwrap();
+    let count = |is_it: &dyn Fn(&Event) -> bool| said.iter().filter(|event| is_it(event)).count();
+    let no_sound = |event: &Event| matches!(event, Event::Problem(said) if said.contains("no sound"));
+    let started = |event: &Event| matches!(event, Event::Guest(said) if said.trim() == "started with");
+    assert_eq!((count(&no_sound), count(&started)), (2, 2), "{said:?}");
+}
+
+#[test]
+fn the_vmm_is_led_to_the_real_sound_helper_which_goes_with_it() {
+    let Some(helper) = built(SOUND_HELPER) else {
+        eprintln!("skipped: it needs guesthouse-kosm-helper built");
+        return;
+    };
+    let folder = Folder::new("sound");
+    let watched = Watched::default();
+    let ready = Ready { sound_helper: Some(helper), ..folder.stand_in(&says_its_words(&folder)) };
+    watched.run(&ready).unwrap();
+    let pipe = &ready.pipes.sound;
+    watched.wait_for(&Event::Guest(format!("started with --sound-sock {pipe}")));
+    assert!(!named_pipe::has_place(pipe), "the helper is still there");
+}
+
 #[test]
 fn a_running_machine_is_stopped_when_asked_twice_and_ended_at_once() {
     let folder = Folder::new("stops");
     let watched = Watched::default();
     let started = Instant::now();
     thread::scope(|scope| {
-        let ran = scope.spawn(|| watched.run(&folder.stand_in(WAITS)));
+        let ready = folder.stand_in(WAITS);
+        let (pipes, watched) = (ready.pipes.clone(), &watched);
+        let ran = scope.spawn(move || watched.run(&ready));
         watched.wait_for(&Event::State(State::Running));
+        assert_eq!(watched.running.reach("guesthouse-test").unwrap().pipes, pipes);
+        assert_eq!(watched.running.reach("guesthouse-other"), None);
         watched.stop.store(true, Ordering::SeqCst);
         watched.wait_for(&Event::State(State::Stopping));
         // This one has no pipe to be asked on, which is told, and it goes on.
-        watched.wait_for(&Event::Problem(
-            "The guest couldn't be asked to shut down: this VMM has no control pipe".into(),
-        ));
+        watched.wait_until(|event| {
+            matches!(event, Event::Problem(said) if said.starts_with("The guest couldn't be asked to shut down"))
+        });
         assert!(!ran.is_finished());
         watched.stop.store(true, Ordering::SeqCst);
         assert_eq!(ran.join().unwrap(), Ok(()));
@@ -165,13 +219,15 @@ fn a_pc_without_the_program_does_not_have_the_vmm() {
     assert!(native.reason.unwrap().contains("isn't installed"));
 }
 
-/// Where `cargo build -p guesthouse-vmm` put it, a folder above this test's own, or the one
-/// `GUESTHOUSE_TEST_VMM` names.
-fn real_vmm() -> Option<PathBuf> {
-    let given = std::env::var_os("GUESTHOUSE_TEST_VMM").map(PathBuf::from);
+/// Where `cargo build` put a program of ours: a folder above this test's own.
+fn built(program: &str) -> Option<PathBuf> {
     let test = std::env::current_exe().unwrap();
-    let built = || test.ancestors().map(|folder| folder.join(VMM)).find(|program| program.is_file());
-    given.or_else(built)
+    test.ancestors().map(|folder| folder.join(program)).find(|program| program.is_file())
+}
+
+/// The VMM that was built, or the one `GUESTHOUSE_TEST_VMM` names.
+fn real_vmm() -> Option<PathBuf> {
+    std::env::var_os("GUESTHOUSE_TEST_VMM").map(PathBuf::from).or_else(|| built(VMM))
 }
 
 /// The kernel that comes with WSL, or the one `GUESTHOUSE_TEST_KERNEL` names.
@@ -182,9 +238,11 @@ fn kernel() -> Option<PathBuf> {
 }
 
 /// The real VMM with a Linux guest that has a raw disk and runs `program`. Nothing where this PC has not
-/// all it takes.
-fn real(folder: &Folder, program: Vec<u8>, control_pipe: Option<String>) -> Option<Ready> {
-    let (Some(vmm), Some(kernel), Ok(())) = (real_vmm(), kernel(), whp::available()) else {
+/// all it takes, or this process more rights than a machine may run with.
+fn real(folder: &Folder, program: Vec<u8>) -> Option<Ready> {
+    let (Some(vmm), Some(kernel), Ok(()), false) =
+        (real_vmm(), kernel(), whp::available(), host::is_elevated())
+    else {
         eprintln!("skipped: it needs guesthouse-vmm built, a kernel, and the Windows Hypervisor Platform");
         return None;
     };
@@ -200,14 +258,10 @@ fn real(folder: &Folder, program: Vec<u8>, control_pipe: Option<String>) -> Opti
         vmm_backend: VmmBackend::Native,
         ..BootSettings::new("guesthouse-test-real", disk)
     };
-    let launch = Launch {
-        start: Some(Start::Kernel { kernel, initrd, append: "console=ttyS0 panic=-1".into() }),
-        console_log: folder.path("console.log"),
-        control_pipe,
-    };
+    let start = Some(Start::Kernel { kernel, initrd, append: "console=ttyS0 panic=-1".into() });
     let record = Record { guest: Guest::Linux, installed: true, ..Record::default() };
-    let line = command_line(&settings, &record, &launch).unwrap();
-    Some(Ready { name: settings.name, program: vmm, line, launch, jail: settings.jail })
+    record.save(&settings.disk).unwrap();
+    Some(ready(&settings, &Running::with(Parts { vmm, sound_helper: None, start })).unwrap())
 }
 
 /// Runs it with `meanwhile` beside it, and ends it if it takes too long.
@@ -238,7 +292,7 @@ fn run_for_a_while(watched: &Watched, ready: &Ready, meanwhile: impl FnOnce()) {
 #[test]
 fn the_real_vmm_runs_a_guest_on_a_raw_disk_to_its_end() {
     let folder = Folder::new("real");
-    let Some(ready) = real(&folder, guest::reads_and_writes(), None) else { return };
+    let Some(ready) = real(&folder, guest::reads_and_writes()) else { return };
     let watched = Watched::default();
     run_for_a_while(&watched, &ready, || ());
     assert!(watched.said(&Event::Guest(guest::ON_THE_DISK.trim_end().into())));
@@ -248,11 +302,9 @@ fn the_real_vmm_runs_a_guest_on_a_raw_disk_to_its_end() {
 
 /// A guest that never ends by itself and doesn't mind the power button.
 #[test]
-#[ignore = "needs a guesthouse-vmm that takes --vmm-sock on Windows"]
 fn the_real_vmm_is_asked_on_its_pipe() {
     let folder = Folder::new("asked");
-    let pipe = format!(r"\\.\pipe\guesthouse-test-vmm-{}", serial::pipe_tag().unwrap());
-    let Some(ready) = real(&folder, guest::waits(), Some(pipe)) else { return };
+    let Some(ready) = real(&folder, guest::waits()) else { return };
     let watched = Watched::default();
     run_for_a_while(&watched, &ready, || {
         watched.wait_for(&Event::State(State::Running));

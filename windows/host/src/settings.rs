@@ -1,7 +1,7 @@
 //! What making and running a machine are given. The command line fills these from its options, and
 //! the service from what an app window asks for.
 
-use guesthouse_control::VmmBackend;
+use guesthouse_control::{Forward, VmmBackend};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -105,6 +105,10 @@ pub struct BootSettings {
     /// while it runs. None has no such port.
     #[serde(default)]
     pub ssh_port: Option<u16>,
+    /// The ports of this PC that Guesthouse's own VMM listens on for the guest. For a machine on Hyper-V
+    /// the service makes them itself, once the guest has an address.
+    #[serde(default)]
+    pub forwards: Vec<Forward>,
     /// This PC's own addresses, which a Windows guest lets reach its Remote Desktop and its screen's
     /// port, and no other. With None the guest knows none, and those rules let nobody in.
     #[serde(default)]
@@ -160,6 +164,7 @@ impl BootSettings {
             shares: Vec::new(),
             bridge: None,
             ssh_port: None,
+            forwards: Vec::new(),
             host_addresses: None,
             drive: None,
         }

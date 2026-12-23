@@ -9,17 +9,18 @@ use crate::record::{Record, files_disk};
 use crate::settings::{BootSettings, GpuChoice};
 use serde_json::json;
 use std::ffi::OsString;
-use std::fs::File;
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[cfg(test)]
 mod tests;
 
 /// The most processors the VMM has for a guest.
 const MOST_PROCESSORS: u32 = 64;
-/// How a VHDX begins ([MS-VHDX] 2.2.1).
-const VHDX: &[u8] = b"vhdxfile";
+/// Whether a guest finds Hyper-V's own devices. They stay off for every guest, as what Windows gives a VMM
+/// for them can leave a process that nobody can end. This is the one place that says so.
+const HYPER_V: &str = "off";
+/// Where a Linux guest's sshd listens on its network.
+const SSH: u16 = 22;
 
 /// What a guest starts from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,14 +31,53 @@ pub enum Start {
     Kernel { kernel: PathBuf, initrd: PathBuf, append: String },
 }
 
+/// Where pipes are, for a VMM and those who open its pipes.
+pub const PIPES: &str = r"\\.\pipe\";
+
+/// The pipes of a running machine, by their full names. The VMM serves them all but the sound's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pipes {
+    /// Where it's asked how it does, and told what to do.
+    pub control: String,
+    /// The guest's picture, for the viewer.
+    pub frames: String,
+    /// The viewer's keyboard and pointer.
+    pub input: String,
+    /// Where the sound helper waits for the VMM.
+    pub sound: String,
+}
+
+impl Pipes {
+    /// Those of the machine called `name`, below `place`. With a new `tag` for each start, nobody can have
+    /// taken them. All their names are made here, as a VMM in a container makes them in a place that others
+    /// know by another name.
+    pub fn new(place: &str, name: &str, tag: &str) -> Self {
+        let pipe = |what| format!("{place}{name}-{what}-{tag}");
+        Self { control: pipe("vmm"), frames: pipe("frames"), input: pipe("input"), sound: pipe("sound") }
+    }
+
+    /// What the VMM's command line has besides once the sound helper is there. A machine runs without
+    /// sound if it isn't.
+    pub fn sound_words(&self) -> [&str; 2] {
+        ["--sound-sock", &self.sound]
+    }
+
+    /// The sound helper's command line. It gets no microphone, as nobody was asked for one.
+    pub fn sound_helper_line<'a>(&'a self, name: &'a str) -> [&'a str; 5] {
+        ["sound-helper", "--sock", &self.sound, "--name", name]
+    }
+}
+
 /// What the VMM is told beside a machine's settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
     pub start: Option<Start>,
+    /// Whether it gets no more rights than a user has.
+    pub has_few_rights: bool,
     /// Where the VMM keeps what the guest writes on its serial port.
     pub console_log: PathBuf,
-    /// The full name of the pipe the VMM is asked on while it runs, if it is to have one.
-    pub control_pipe: Option<String>,
+    /// As the VMM knows them.
+    pub pipes: Pipes,
 }
 
 /// The VMM's command line for the machine `settings` and `record` describe, or everything that keeps the
@@ -47,16 +87,10 @@ pub fn command_line(
     record: &Record,
     launch: &Launch,
 ) -> Result<Vec<OsString>, String> {
-    // A machine from this PC's partitions has no disk of its own.
-    let disks = if settings.drive.is_some() { Vec::new() } else { disks(settings) };
-    let mut missing = missing(settings, record);
-    missing.extend(vhdx_refusal(&disks)?);
+    let missing = missing(settings, record, launch);
     let start = match &launch.start {
         Some(start) if missing.is_empty() => start,
-        start => {
-            if start.is_none() {
-                missing.push("there is no firmware for it to start from".into());
-            }
+        _ => {
             return Err(format!(
                 "Guesthouse's own VMM can't run this machine yet: {}. Turn off Native Backend on its Hardware \
                  page, and Hyper-V runs it as before.",
@@ -69,6 +103,7 @@ pub fn command_line(
     push("--guest", if record.guest == Guest::Windows { "windows" } else { "linux" }.into());
     push("--cpus", settings.processors.to_string().into());
     push("--memory-mb", settings.memory_mb.to_string().into());
+    push("--hyperv", HYPER_V.into());
     match start {
         Start::Firmware { code, vars } => {
             push("--code", code.into());
@@ -80,34 +115,52 @@ pub fn command_line(
             push("--append", append.into());
         }
     }
-    for (disk, read_only) in &disks {
+    // A disk that is made on a snapshot says itself where that is.
+    for (disk, read_only) in disks(settings) {
         let path = disk.to_str().ok_or_else(|| format!("{} isn't written in Unicode.", disk.display()))?;
         push("--disk-spec", json!({"path": path, "read_only": read_only}).to_string().into());
     }
-    push("--no-net", "1".into());
-    push("--console-log", (&launch.console_log).into());
-    if let Some(pipe) = &launch.control_pipe {
-        push("--vmm-sock", pipe.into());
+    if settings.network {
+        if let Some(address) = &record.mac {
+            push("--mac", address.replace('-', ":").into());
+        }
+        for (here, there) in forwards(settings, record) {
+            push("--hostfwd", format!("tcp:{here}:{there}").into());
+        }
+    } else {
+        push("--no-net", "1".into());
     }
+    // With a keyboard and a tablet on USB, which the viewer's go to.
+    push("--xhci", "1".into());
+    push("--frame-sock", (&launch.pipes.frames).into());
+    push("--input-sock", (&launch.pipes.input).into());
+    push("--vmm-sock", (&launch.pipes.control).into());
+    push("--console-log", (&launch.console_log).into());
     Ok(line)
 }
 
-/// What the machine is given that the VMM has nothing for on Windows, but its disk. Each goes from here
-/// once the VMM has it.
-fn missing(settings: &BootSettings, record: &Record) -> Vec<String> {
-    let windows = record.guest == Guest::Windows;
+/// What keeps the VMM from running the machine on Windows. Each goes from here once the VMM has it.
+fn missing(settings: &BootSettings, record: &Record, launch: &Launch) -> Vec<String> {
     let too_many = format!("it has more than {MOST_PROCESSORS} processors");
     [
         (settings.drive.is_some(), "it starts from this PC's own partitions"),
         (!record.installed, "it isn't set up yet, which only Hyper-V can do"),
-        (windows || record.desktop.is_some(), "its screen can't be shown"),
         (settings.gpu != GpuChoice::None, "it has a graphics card"),
-        (settings.network, "it has a network"),
+        (settings.bridge.is_some(), "it's bridged onto a network of this PC's"),
         (!settings.shares.is_empty(), "it shares folders of this PC's"),
         // A Linux guest has none on Hyper-V either, whatever its settings say.
-        (windows && settings.tpm, "it has a TPM and Secure Boot"),
+        (
+            record.guest == Guest::Windows && settings.tpm,
+            "it has a TPM, which would forget the keys that Windows keeps in it",
+        ),
         (settings.nested_virtualization, "it may run virtual machines of its own"),
         (settings.processors > MOST_PROCESSORS, &too_many),
+        (launch.start.is_none(), "the firmware that starts a machine, with Secure Boot, isn't there"),
+        (
+            !launch.has_few_rights,
+            "it would run with all the rights that Guesthouse's service has on this PC, which a program that \
+             breaks out of the guest would have then",
+        ),
     ]
     .into_iter()
     .filter(|(there, _)| *there)
@@ -123,22 +176,10 @@ fn disks(settings: &BootSettings) -> Vec<(PathBuf, bool)> {
     [(settings.disk.clone(), false)].into_iter().chain(files.map(|files| (files, true))).collect()
 }
 
-/// The one check that keeps a VHDX from the VMM, which only reads raw images for now. Every machine the
-/// app makes has one, so this goes once the VMM reads them: the command line has their paths already.
-fn vhdx_refusal(disks: &[(PathBuf, bool)]) -> Result<Option<String>, String> {
-    for (disk, _) in disks {
-        if is_vhdx(disk)? {
-            return Ok(Some("its disk is a VHDX".into()));
-        }
-    }
-    Ok(None)
-}
-
-#[allow(clippy::disallowed_methods)] // the host's own file: only its first bytes are read
-fn is_vhdx(disk: &Path) -> Result<bool, String> {
-    let mut start = Vec::new();
-    File::open(disk)
-        .and_then(|file| file.take(VHDX.len() as u64).read_to_end(&mut start))
-        .map_err(|error| format!("{}: {error}", disk.display()))?;
-    Ok(start == VHDX)
+/// The ports of this PC that lead to one of the guest's. The VMM listens on them itself, on the loopback
+/// alone. A Linux guest's SSH is one of them, as there is no Hyper-V socket to reach it on.
+fn forwards(settings: &BootSettings, record: &Record) -> Vec<(u16, u16)> {
+    let ssh = settings.ssh_port.filter(|_| record.guest == Guest::Linux).map(|port| (port, SSH));
+    let others = settings.forwards.iter().map(|forward| (forward.host_port, forward.guest_port));
+    ssh.into_iter().chain(others).collect()
 }
