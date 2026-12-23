@@ -32,6 +32,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use viewer::Machine;
 
 /// How much of the service's log and the installer's a report takes: their ends.
 const LOG_TAIL: u64 = 512 * 1024;
@@ -197,7 +198,7 @@ impl Work for HostWork {
     }
 
     fn open_viewer(&self, id: &str, name: &str, linux: bool, card: Option<&str>) -> Result<(), String> {
-        let opened = viewer::open(id, name, linux, card);
+        let opened = viewer::open(Machine { id, name, linux, own_vmm: self.native.reach(id).as_ref() }, card);
         log(&format!(
             "{name}'s viewer: {}",
             opened.as_ref().map_or_else(|error| error.as_str(), |()| "started")
@@ -212,7 +213,8 @@ impl Work for HostWork {
         linux: bool,
         card: Option<&str>,
     ) -> Result<String, String> {
-        let opened = mcp_screen::open(id, name, linux, card);
+        let opened =
+            mcp_screen::open(Machine { id, name, linux, own_vmm: self.native.reach(id).as_ref() }, card);
         log(&format!(
             "{name}'s mcp screen: {}",
             opened.as_ref().map_or_else(|error| error.as_str(), String::as_str)
@@ -221,7 +223,7 @@ impl Work for HostWork {
     }
 
     fn capture_preview(&self, id: &str, name: &str, linux: bool, card: Option<&str>) -> Result<(), String> {
-        viewer::capture_preview(id, name, linux, card)
+        viewer::capture_preview(Machine { id, name, linux, own_vmm: self.native.reach(id).as_ref() }, card)
     }
 
     fn end(&self, id: &str) {

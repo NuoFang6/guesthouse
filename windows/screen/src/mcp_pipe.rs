@@ -477,6 +477,10 @@ fn drain_packets(state: &mut PumpState) {
                     state.device = other;
                     state.pictures = handles.iter().map(|h| state.device.open(*h).ok()).collect();
                 }
+                if let Some(link) = &state.link {
+                    let opened = handles.iter().zip(&state.pictures).filter(|(_, picture)| picture.is_some());
+                    link.close_opened(opened.map(|(&handle, _)| handle));
+                }
             }
             Ok(Change::MakeSlots(wanted)) => {
                 if let Some(prev) = state.current.take() {

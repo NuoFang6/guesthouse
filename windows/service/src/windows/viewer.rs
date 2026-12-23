@@ -9,6 +9,9 @@
 //! has signed in. So the viewer opens with
 //! what answered, says it's waiting, and the service keeps trying the rest and hands each socket
 //! over as it answers, until the viewer closes or [`KEEP_TRYING`] has passed.
+//!
+//! A machine on Guesthouse's own VMM has no such sockets. Its viewer is told the VMM's pipes and opens them.
+//! The VMM shows the picture to the last viewer that came, so nothing takes it from a window that is open.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -20,9 +23,10 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use guesthouse_frames_core::wire::{GUEST_PORT, SESSION_PORT};
-use guesthouse_hcs::hvsock::handoff::Handoff;
+use guesthouse_hcs::hvsock::handoff::{Handoff, OwnVmm};
 use guesthouse_hcs::hvsock::{HvStream, parse_guid};
 use guesthouse_hcs::system::ComputeSystem;
+use guesthouse_host_windows::windows::native_vmm::Reach;
 
 use super::session::{self, Viewer};
 
@@ -68,7 +72,7 @@ fn record_live_viewer(name: &str, pid: u32) {
     }
 }
 
-fn has_live_viewer(name: &str) -> bool {
+pub(super) fn has_live_viewer(name: &str) -> bool {
     let mut guard = LIVE_VIEWERS.lock().unwrap();
     let Some(map) = guard.as_mut() else {
         return false;
@@ -80,19 +84,31 @@ fn has_live_viewer(name: &str) -> bool {
     !list.is_empty()
 }
 
-/// Shows the running machine HCS knows by `id` in a viewer of its own, titled `name`, even when the
-/// guest's screen hasn't answered yet, which it gets once it does. Only a Windows guest (not
-/// `linux`) has a session helper.
-pub fn open(id: &str, name: &str, linux: bool, card: Option<&str>) -> Result<(), String> {
+/// A running machine, as its viewer needs it.
+#[derive(Clone, Copy)]
+pub struct Machine<'a> {
+    /// What HCS knows it by.
+    pub id: &'a str,
+    pub name: &'a str,
+    /// Only a Windows guest has a session helper.
+    pub linux: bool,
+    /// Where it's reached when it isn't one of HCS's.
+    pub own_vmm: Option<&'a Reach>,
+}
+
+/// Shows `machine` in a viewer of its own, titled by its name, even when the guest's screen hasn't answered
+/// yet, which it gets once it does.
+pub fn open(machine: Machine, card: Option<&str>) -> Result<(), String> {
     let mut args = Vec::new();
     push_card_arg(&mut args, card);
-    let pid = open_with_args(id, name, linux, &args)?;
-    record_live_viewer(name, pid);
+    let pid = open_with_args(machine, &args)?;
+    record_live_viewer(machine.name, pid);
     Ok(())
 }
 
-/// Saves a one-shot preview JPEG for `name` when no live viewer window is open for it.
-pub fn capture_preview(id: &str, name: &str, linux: bool, card: Option<&str>) -> Result<(), String> {
+/// Saves a one-shot preview JPEG of `machine` when no live viewer window is open for it.
+pub fn capture_preview(machine: Machine, card: Option<&str>) -> Result<(), String> {
+    let name = machine.name;
     if has_live_viewer(name) {
         return Ok(());
     }
@@ -106,7 +122,7 @@ pub fn capture_preview(id: &str, name: &str, linux: bool, card: Option<&str>) ->
     }
     let mut args = vec!["--snapshot"];
     push_card_arg(&mut args, card);
-    open_with_args(id, name, linux, &args)?;
+    open_with_args(machine, &args)?;
     Ok(())
 }
 
@@ -117,7 +133,18 @@ pub(super) fn push_card_arg<'a>(args: &mut Vec<&'a str>, card: Option<&'a str>) 
     }
 }
 
-pub(super) fn open_with_args(id: &str, name: &str, linux: bool, args: &[&str]) -> Result<u32, String> {
+pub(super) fn open_with_args(machine: Machine, args: &[&str]) -> Result<u32, String> {
+    let program = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.join(VIEWER)))
+        .filter(|program| program.is_file())
+        .ok_or_else(|| format!("Guesthouse's viewer ({VIEWER}) isn't beside the service."))?;
+    let Machine { id, name, linux, own_vmm } = machine;
+    if let Some(reach) = own_vmm {
+        // Nothing more will come, so its input closes as this returns.
+        let record = own_handoff(name, reach).record();
+        return session::start_viewer(&program, args, move |_| Ok(record)).map(|viewer| viewer.pid);
+    }
     let machine = ComputeSystem::open(id).ok_or_else(|| format!("{name} isn't running."))?;
     let properties =
         machine.properties().map_err(|error| format!("{name}'s runtime ID can't be read: {error}"))?;
@@ -125,11 +152,6 @@ pub(super) fn open_with_args(id: &str, name: &str, linux: bool, args: &[&str]) -
         .ok_or_else(|| format!("HCS gave {name} the runtime ID {:?}.", properties.runtime_id))?;
     let screen = HvStream::connect(vm, GUEST_PORT, SCREEN_PATIENCE).ok();
     let helper = HvStream::connect(vm, SESSION_PORT, HELPER_PATIENCE).ok();
-    let program = std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.join(VIEWER)))
-        .filter(|program| program.is_file())
-        .ok_or_else(|| format!("Guesthouse's viewer ({VIEWER}) isn't beside the service."))?;
     let first = (screen.clone(), helper.clone());
     let name_owned = name.to_owned();
     let viewer = session::start_viewer(&program, args, move |pid| {
@@ -140,6 +162,13 @@ pub(super) fn open_with_args(id: &str, name: &str, linux: bool, args: &[&str]) -
     let wants_helper = !linux;
     std::thread::spawn(move || keep_trying(&viewer, vm, &name, screen, helper, wants_helper));
     Ok(pid)
+}
+
+/// The record for the viewer of the machine `name` that Guesthouse's own VMM runs.
+pub fn own_handoff(name: &str, reach: &Reach) -> Handoff {
+    let (frames, input) = (reach.pipes.frames.clone(), reach.pipes.input.clone());
+    let own_vmm = Some(OwnVmm { process: reach.process, frames, input });
+    Handoff { vm: 0, name: name.to_owned(), screen: None, helper: None, own_vmm }
 }
 
 /// The record for the viewer of process `pid`, with the sockets given shared with it.
@@ -157,6 +186,7 @@ fn handoff(
         name: name.to_owned(),
         screen: screen.map(shared).transpose()?,
         helper: helper.map(shared).transpose()?,
+        own_vmm: None,
     })
 }
 

@@ -4,7 +4,8 @@
 //! the service connects the guest's sockets and hands them over on standard input
 //! (`guesthouse_hcs::hvsock::handoff`), those not up yet as they answer. For a Linux guest it
 //! registers as the VM's display process, which its token allows, so the guest's buffers arrive in
-//! it. It logs to
+//! it. For a machine on Guesthouse's own VMM it's handed the names of the VMM's pipes, which it opens
+//! itself. It logs to
 //! `%LOCALAPPDATA%\Guesthouse\viewer-NAME.log`.
 
 // No console: the guest's window is the only one.
@@ -14,7 +15,7 @@
 fn main() -> std::process::ExitCode {
     use guesthouse_hcs::hvsock::handoff::Handoff;
     use guesthouse_screen_windows::handed::{self, Later};
-    use guesthouse_screen_windows::{mcp_pipe, vail, viewer};
+    use guesthouse_screen_windows::{link::Link, mcp_pipe, vail, viewer};
     use std::io::Write;
     use windows::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -34,7 +35,8 @@ fn main() -> std::process::ExitCode {
     let safe: String =
         handoff.name.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect();
     let snapshot_only = has_arg("--snapshot");
-    let linux = has_arg("--linux");
+    // The own VMM takes everything itself, as a Linux guest does.
+    let linux = has_arg("--linux") || handoff.own_vmm.is_some();
     let mcp_pipe = arg_value("--mcp-pipe");
     let card = arg_value("--card");
     let log_name = if mcp_pipe.is_some() {
@@ -59,15 +61,20 @@ fn main() -> std::process::ExitCode {
     };
     // SAFETY: sets this process's own DPI handling before any window is made.
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-    // A Linux guest's buffers arrive in the registered process; a Windows guest needs none.
-    report(&format!(
-        "register: {:?}",
-        vail::register(handoff.vm).map_err(|status| format!("{status:#010x}"))
-    ));
-    let screen = match handoff.screen.as_deref().map(handed::link).transpose() {
+    let screen = if let Some(vmm) = &handoff.own_vmm {
+        Link::open_vmm(vmm, snapshot_only).map(Some)
+    } else {
+        // A Linux guest's buffers arrive in the registered process; a Windows guest needs none.
+        report(&format!(
+            "register: {:?}",
+            vail::register(handoff.vm).map_err(|status| format!("{status:#010x}"))
+        ));
+        handoff.screen.as_deref().map(handed::link).transpose()
+    };
+    let screen = match screen {
         Ok(screen) => screen,
         Err(error) => {
-            report(&format!("ended: the screen's socket: {error}"));
+            report(&format!("ended: the screen: {error}"));
             return std::process::ExitCode::FAILURE;
         }
     };
