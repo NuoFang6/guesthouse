@@ -6,12 +6,13 @@ use std::path::{Path, PathBuf};
 
 use std::sync::Arc;
 
+use guesthouse_tpm::state::disk::{Disk, Fault};
+use guesthouse_tpm::state::{Kind, StateFile};
+
 use super::crypto::{hmac_sha256_parts, kdfa_sha256, sha256};
 use super::kept::{CLOCK_STEP, Keeper, Kept, Leave};
 use super::nv::{self, NvIndex};
 use super::proto::*;
-use super::state_file::disk::{Disk, Fault};
-use super::state_file::{Kind, MAX_STATE, StateFile};
 use super::storage::push_tpm2b;
 use super::tests_builtin::build_linux_null_primary_public_template;
 use super::{BuiltinTpm2Backend, TpmBackend, TpmCrb};
@@ -795,7 +796,7 @@ fn a_full_tpm_says_so_and_still_fits_into_its_file() {
     }
     shutdown(&tpm, TPM_SU_STATE);
     let length = folder.on_disk().encode().len();
-    assert!(length <= MAX_STATE, "{length}");
+    assert!(length <= Kind::Builtin.most(), "{length}");
 }
 
 #[test]

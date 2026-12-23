@@ -18,6 +18,7 @@ path = "src/main.rs"
 guesthouse-jail = { path = "../jail" }
 guesthouse-kosm-bus-host = { path = "../../mac/kosm-bus-host" }
 guesthouse-kosm-bus-proto = { path = "../kosm-bus-proto" }
+guesthouse-tpm = { path = "../tpm" }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -54,7 +55,6 @@ features = [
     "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_Security",
-    "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
@@ -66,7 +66,6 @@ features = [
     "Win32_System_Performance",
     "Win32_System_Pipes",
     "Win32_System_SystemInformation",
-    "Win32_System_SystemServices",
     "Win32_System_Threading",
 ]
 
@@ -89,6 +88,7 @@ smoltcp = { version = "0.14", default-features = false, features = [
 ] }
 
 [dev-dependencies]
+guesthouse-tpm = { path = "../tpm", features = ["test-disk"] }
 tempfile = "3"
 
 # Has Windows itself make and read disks for the tests.

@@ -3050,6 +3050,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "guesthouse-tpm"
+version = "0.24.0"
+dependencies = [
+ "guesthouse-jail",
+ "sha2",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "guesthouse-transport"
 version = "0.24.0"
 
@@ -3123,6 +3133,7 @@ dependencies = [
  "guesthouse-kosm-bus-host",
  "guesthouse-kosm-bus-proto",
  "guesthouse-nbd-server",
+ "guesthouse-tpm",
  "guesthouse-transport",
  "io-uring",
  "kvm-bindings",

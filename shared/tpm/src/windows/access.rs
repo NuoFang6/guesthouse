@@ -5,10 +5,12 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, Prefix};
 use std::ptr::null_mut;
 
+use guesthouse_jail::windows::close_to_containers;
 use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -21,17 +23,15 @@ use windows_sys::Win32::Security::{
     TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-    FILE_READ_EA, READ_CONTROL, SYNCHRONIZE,
+    CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_EA, FILE_TYPE_DISK, GetFileType,
+    READ_CONTROL, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::SystemServices::{
     ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE, ACCESS_DENIED_ACE_TYPE,
     ACCESS_DENIED_CALLBACK_ACE_TYPE,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-use crate::os::file::on_a_disk;
-use guesthouse_jail::windows::close_to_containers;
 
 const SYSTEM: &str = "S-1-5-18";
 const ADMINISTRATORS: &str = "S-1-5-32-544";
@@ -95,6 +95,21 @@ fn create_for(path: &Path, list: &str) -> io::Result<File> {
     }
     // SAFETY: opened just now, and nobody else has it.
     on_a_disk(unsafe { File::from_raw_handle(handle.cast()) })
+}
+
+/// `file`, if it is one on a disk with all its data in it.
+pub fn on_a_disk(file: File) -> io::Result<File> {
+    // SAFETY: a live handle. Devices such as `CON` and pipes are files by name only.
+    if unsafe { GetFileType(file.as_raw_handle().cast()) } != FILE_TYPE_DISK {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file on a disk"));
+    }
+    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a link, or a file Windows keeps in another form, can't be used here",
+        ));
+    }
+    Ok(file)
 }
 
 /// `path` for Windows, which only takes a long one in this form.

@@ -1,0 +1,37 @@
+[package]
+name = "guesthouse-tpm"
+description = "What a machine's TPM and those who start it share: the file with the TPM's state, what goes through the pipes to a TPM in a process of its own, and on Windows how that process is started."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file.workspace = true
+
+[features]
+# A disk for tests that fails when it's told to.
+test-disk = []
+
+[dependencies]
+sha2 = "0.11"
+
+# The line that a jailed VMM leaves in the list of who may open the file.
+[target.'cfg(windows)'.dependencies]
+guesthouse-jail = { path = "../jail" }
+
+# Who may open the file with the state, and handles for the TPM's process.
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.61"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+]
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

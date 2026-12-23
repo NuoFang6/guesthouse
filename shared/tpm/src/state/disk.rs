@@ -6,15 +6,16 @@
 
 use std::collections::BTreeSet;
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use super::{Kind, LENGTH, Storage, write_new};
+use super::{Kind, Storage, write_new};
 
 const SECTOR: usize = 512;
 
 /// How it fails from now on.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(in crate::devices::tpm_crb) enum Fault {
+pub enum Fault {
     /// A write gets this many sectors far, into the cache.
     Write(usize),
     /// All that was written stays where it is.
@@ -35,10 +36,10 @@ struct Inner {
 
 /// Clones are the same disk.
 #[derive(Clone)]
-pub(in crate::devices::tpm_crb) struct Disk(Arc<Mutex<Inner>>);
+pub struct Disk(Arc<Mutex<Inner>>);
 
 impl Disk {
-    pub(in crate::devices::tpm_crb) fn of(bytes: Vec<u8>) -> Self {
+    pub fn of(bytes: Vec<u8>) -> Self {
         Self::with(bytes.clone(), bytes, BTreeSet::new())
     }
 
@@ -46,22 +47,26 @@ impl Disk {
         Self(Arc::new(Mutex::new(Inner { cache, disk, forgotten, fault: None })))
     }
 
-    pub(in crate::devices::tpm_crb) fn empty() -> Self {
-        Self::of(vec![0; LENGTH as usize])
+    pub fn empty(kind: Kind) -> Self {
+        Self::of(vec![0; kind.length() as usize])
     }
 
-    pub(in crate::devices::tpm_crb) fn new(state: &[u8]) -> Self {
-        let disk = Self::empty();
-        write_new(&disk, Kind::Builtin, state).unwrap();
+    /// With the file of a new TPM on it, which is called something else each time.
+    pub fn new(kind: Kind, state: &[u8]) -> Self {
+        static MADE: AtomicU64 = AtomicU64::new(1);
+        let mut id = [0; 16];
+        id[..8].copy_from_slice(&MADE.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+        let disk = Self::empty(kind);
+        write_new(&disk, kind, &id, state).unwrap();
         disk
     }
 
-    pub(in crate::devices::tpm_crb) fn fail(&self, fault: impl Into<Option<Fault>>) {
+    pub fn fail(&self, fault: impl Into<Option<Fault>>) {
         self.0.lock().unwrap().fault = fault.into();
     }
 
     /// What a process reads there.
-    pub(in crate::devices::tpm_crb) fn cached(&self) -> Vec<u8> {
+    pub fn cached(&self) -> Vec<u8> {
         self.0.lock().unwrap().cache.clone()
     }
 
@@ -71,7 +76,7 @@ impl Disk {
 
     /// Windows writes some sectors of its cache to the disk by itself: those whose bit is set, counted among
     /// the ones that aren't there yet.
-    pub(in crate::devices::tpm_crb) fn trickle(&self, which: u32) {
+    pub fn trickle(&self, which: u32) {
         let sectors = self.not_flushed();
         let inner = &mut *self.0.lock().unwrap();
         for (n, at) in sectors.into_iter().enumerate().filter(|(n, _)| which & 1 << n != 0) {
@@ -81,7 +86,7 @@ impl Disk {
     }
 
     /// Every disk that can be found after the power has failed now.
-    pub(in crate::devices::tpm_crb) fn power_cuts(&self) -> impl Iterator<Item = Disk> {
+    pub fn power_cuts(&self) -> impl Iterator<Item = Disk> + use<> {
         let sectors = self.not_flushed();
         assert!(sectors.len() < 16, "{} sectors", sectors.len());
         let inner = self.0.lock().unwrap();
