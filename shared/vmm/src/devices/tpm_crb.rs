@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! TCG PC Client Platform TPM Profile (PTP) 2.0 Command Response Buffer (CRB) MMIO device
-//! (`MSFT0101` at `0x090A_0000`, 4 KiB) with both an external `swtpm` Unix-socket backend
-//! and a self-contained in-process TPM 2.0 backend.
+//! (`MSFT0101` at `0x090A_0000`, 4 KiB) with three backends: an external `swtpm` on a Unix socket, a small
+//! TPM 2.0 in this process, and on Windows the full one in a process of its own.
 
 mod builtin;
 mod crypto;
 mod kept;
 mod nv;
 mod p256;
+#[cfg(windows)]
+mod process;
 mod proto;
 mod sessions;
 mod state_file;
@@ -15,11 +17,15 @@ mod storage;
 #[cfg(unix)]
 mod swtpm;
 
-use std::sync::{Arc, Mutex};
+use std::io;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 pub use builtin::BuiltinTpm2Backend;
 #[cfg(all(test, windows, target_arch = "x86_64"))]
 pub(crate) use crypto::sha256;
+#[cfg(windows)]
+pub use process::TpmProcess;
 #[cfg(unix)]
 pub use swtpm::SwtpmBackend;
 
@@ -104,10 +110,20 @@ const CRB_CTRL_START_INVOKE: u32 = 1 << 0;
 // Public Backend Trait
 // ---------------------------------------------------------------------------
 
+/// Takes the raw response to a command.
+pub type Answer = Box<dyn FnOnce(Vec<u8>) + Send>;
+
 /// Pluggable TPM 2.0 execution backend used by [`TpmCrb`].
 pub trait TpmBackend: Send + Sync {
     /// Execute one raw TPM 2.0 command buffer and return the raw TPM 2.0 response buffer.
     fn execute(&self, cmd: &[u8]) -> Vec<u8>;
+    /// The same, with the response for `answer`. A backend that can take long returns before that and calls it from
+    /// another thread: this is a guest's processor, and its driver asks until the response is there.
+    fn execute_then(&self, cmd: &[u8], answer: Answer) {
+        answer(self.execute(cmd));
+    }
+    /// The guest doesn't want the response to the command that runs any more. It gets one all the same.
+    fn cancel(&self) {}
     /// Notify backend of active CRB locality (`0..=4`).
     fn set_locality(&self, _locality: u8) {}
     /// Gracefully shut down the backend (e.g. `CMD_SHUTDOWN` on `swtpm`).
@@ -141,11 +157,14 @@ struct CrbState {
     ctrl_int_enable: u32,
     ctrl_int_sts: u32,
     data_buffer: Box<[u8; TPM_CRB_DATA_BUFFER_SIZE]>,
+    /// The command that was started last. A response to any other comes too late.
+    command: u64,
 }
 
 impl CrbState {
-    fn new() -> Self {
+    fn new(command: u64) -> Self {
         Self {
+            command,
             loc_assigned: false,
             active_locality: 0,
             loc_granted: false,
@@ -180,6 +199,23 @@ impl CrbState {
         val
     }
 
+    fn take_response(&mut self, command: u64, mut rsp: Vec<u8>) {
+        if self.command != command {
+            return; // The machine was reset after that one.
+        }
+        if rsp.len() > TPM_CRB_DATA_BUFFER_SIZE {
+            rsp = proto::tpm2_simple_response(proto::TPM_RC_SIZE);
+        }
+        self.data_buffer[..rsp.len()].copy_from_slice(&rsp);
+        self.data_buffer[rsp.len()..].fill(0);
+        if rsp.len() < proto::TPM2_HEADER_SIZE {
+            self.ctrl_sts |= CRB_CTRL_STS_TPM_STS;
+        } else {
+            self.ctrl_sts &= !CRB_CTRL_STS_TPM_STS;
+        }
+        self.ctrl_start = 0;
+    }
+
     fn read_reg32(&self, aligned_offset: u64, data_buffer_ipa: u64) -> u32 {
         match aligned_offset {
             REG_LOC_STATE => self.loc_state_reg(),
@@ -209,14 +245,24 @@ impl CrbState {
 enum DeferredAction {
     None,
     SetLocality(u8),
-    ExecuteCommand(Vec<u8>),
+    ExecuteCommand(u64, Vec<u8>),
+    Cancel,
 }
 
 /// TCG PC Client Platform TPM Profile (PTP) CRB MMIO device (`MSFT0101`).
 pub struct TpmCrb {
     backend: Arc<dyn TpmBackend>,
     data_buffer_ipa: u64,
-    state: Mutex<CrbState>,
+    state: Arc<Mutex<CrbState>>,
+}
+
+fn locked(state: &Mutex<CrbState>) -> MutexGuard<'_, CrbState> {
+    state.lock().unwrap()
+}
+
+/// Make the file at `path` for a new full TPM ([`TpmProcess`]). One that is there already is left alone.
+pub fn make_full_tpm_state(path: &Path) -> io::Result<()> {
+    state_file::create(path, guesthouse_tpm::state::Kind::Full, b"")
 }
 
 impl TpmCrb {
@@ -231,7 +277,7 @@ impl TpmCrb {
     pub fn new_at(backend: Arc<dyn TpmBackend>, base_gpa: u64) -> Self {
         let data_buffer_ipa =
             base_gpa.checked_add(REG_DATA_BUFFER).expect("TPM CRB base_gpa + REG_DATA_BUFFER overflow");
-        Self { backend, data_buffer_ipa, state: Mutex::new(CrbState::new()) }
+        Self { backend, data_buffer_ipa, state: Arc::new(Mutex::new(CrbState::new(0))) }
     }
 
     /// Gracefully shut down the attached TPM backend, and say whether everything the guest changed is saved.
@@ -240,7 +286,7 @@ impl TpmCrb {
         self.backend.saved()
     }
 
-    /// Short name of the active TPM backend (`"swtpm"` or `"builtin-tpm2"`).
+    /// Short name of the active TPM backend (`"swtpm"`, `"builtin-tpm2"` or `"TPM"`).
     pub fn backend_name(&self) -> &'static str {
         self.backend.backend_name()
     }
@@ -277,7 +323,11 @@ impl TpmCrb {
                 _ => {}
             },
             REG_CTRL_CANCEL => {
+                let asked = val & !st.ctrl_cancel & 1 != 0;
                 st.ctrl_cancel = val & 1;
+                if asked && st.ctrl_start & CRB_CTRL_START_INVOKE != 0 {
+                    return DeferredAction::Cancel;
+                }
             }
             REG_CTRL_START => {
                 if (val & CRB_CTRL_START_INVOKE) != 0 && (st.ctrl_start & CRB_CTRL_START_INVOKE) == 0 {
@@ -289,7 +339,8 @@ impl TpmCrb {
                     ]);
                     let cmd_len = (raw_len as usize).clamp(proto::TPM2_HEADER_SIZE, TPM_CRB_DATA_BUFFER_SIZE);
                     st.ctrl_start = CRB_CTRL_START_INVOKE;
-                    return DeferredAction::ExecuteCommand(st.data_buffer[..cmd_len].to_vec());
+                    st.command += 1;
+                    return DeferredAction::ExecuteCommand(st.command, st.data_buffer[..cmd_len].to_vec());
                 }
             }
             REG_CTRL_INT_ENABLE => {
@@ -310,21 +361,11 @@ impl TpmCrb {
             DeferredAction::SetLocality(loc) => {
                 self.backend.set_locality(loc);
             }
-            DeferredAction::ExecuteCommand(cmd) => {
-                let mut rsp = self.backend.execute(&cmd);
-                if rsp.len() > TPM_CRB_DATA_BUFFER_SIZE {
-                    rsp = proto::tpm2_simple_response(proto::TPM_RC_SIZE);
-                }
-                let mut st = self.state.lock().unwrap();
-                let copy_len = rsp.len().min(TPM_CRB_DATA_BUFFER_SIZE);
-                st.data_buffer[..copy_len].copy_from_slice(&rsp[..copy_len]);
-                st.data_buffer[copy_len..].fill(0);
-                if rsp.len() < proto::TPM2_HEADER_SIZE {
-                    st.ctrl_sts |= CRB_CTRL_STS_TPM_STS;
-                } else {
-                    st.ctrl_sts &= !CRB_CTRL_STS_TPM_STS;
-                }
-                st.ctrl_start = 0;
+            DeferredAction::Cancel => self.backend.cancel(),
+            DeferredAction::ExecuteCommand(number, cmd) => {
+                let state = Arc::clone(&self.state);
+                self.backend
+                    .execute_then(&cmd, Box::new(move |rsp| locked(&state).take_response(number, rsp)));
             }
         }
     }
@@ -406,9 +447,11 @@ impl MmioDevice for TpmCrb {
         }
     }
 
-    // Commands run synchronously on the vCPU that starts them, so none is in flight here.
+    // A command may still run in a backend that answers later. With a new number its response comes to nobody.
     fn reset(&self) {
-        *self.state.lock().unwrap() = CrbState::new();
+        let mut state = locked(&self.state);
+        *state = CrbState::new(state.command + 1);
+        drop(state);
         if let Err(err) = self.backend.reset() {
             // The backend answers TPM_RC_FAILURE from now on. The guest can boot without it.
             eprintln!("guesthouse-vmm: {} reset failed: {err}", self.backend.backend_name());

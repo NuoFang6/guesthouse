@@ -26,6 +26,8 @@ use crate::arch::x86_64::{
 };
 #[cfg(unix)]
 use crate::devices::SwtpmBackend;
+#[cfg(windows)]
+use crate::devices::TpmProcess;
 use crate::devices::fw_cfg::{
     ofw_pci_nvme_path, ofw_pci_sata_path, ofw_pci_usb_storage_path, ofw_pci_virtio_blk_path,
 };

@@ -141,7 +141,7 @@ pub(crate) struct Q35Board {
     pub(crate) slot_plan: PciSlotPlan,
 }
 
-/// The TPM's other end: `swtpm` on a socket, or the one that is built in.
+/// The TPM's other end: `swtpm` on a socket, the full one in a process of its own, or the one that is built in.
 fn tpm_backend(cfg: &MachineConfig) -> Result<Option<Arc<dyn TpmBackend>>, String> {
     #[cfg(unix)]
     if let Some(ref sock) = cfg.tpm_socket {
@@ -150,17 +150,33 @@ fn tpm_backend(cfg: &MachineConfig) -> Result<Option<Arc<dyn TpmBackend>>, Strin
         return Ok(Some(Arc::new(backend)));
     }
     if let Some(path) = &cfg.tpm_state {
-        let backend = BuiltinTpm2Backend::open(path).map_err(|e| {
+        let refused = |e: std::io::Error, new: &str| {
             let path = path.display();
             let instead = match e.kind() {
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData => {
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData => format!(
                     ". No new TPM takes its place, as the keys in the old one would be lost. A new machine's \
-                     state is made with --new-tpm-state"
-                }
-                _ => "",
+                     state is made with {new}"
+                ),
+                _ => String::new(),
             };
             format!("the TPM's state in {path} can't be used: {e}{instead}")
-        })?;
+        };
+        #[cfg(windows)]
+        if let Some(program) = &cfg.tpm_program {
+            // Its files are out of reach there too, and a TPM's state isn't what is wrong.
+            if guesthouse_jail::windows::applied().contained() {
+                return Err("--tpm-program: in a container the VMM can start no other program".to_string());
+            }
+            if !program.is_file() {
+                return Err(format!("--tpm-program {}: there is no such file", program.display()));
+            }
+            let backend = TpmProcess::start(program, path).map_err(|e| match e.kind() {
+                std::io::ErrorKind::Other => format!("the TPM can't be started: {e}"),
+                _ => refused(e, "--new-full-tpm-state"),
+            })?;
+            return Ok(Some(Arc::new(backend)));
+        }
+        let backend = BuiltinTpm2Backend::open(path).map_err(|e| refused(e, "--new-tpm-state"))?;
         return Ok(Some(Arc::new(backend)));
     }
     if cfg.tpm_builtin {

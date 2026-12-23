@@ -23,8 +23,10 @@ pub enum CliParseOutcome {
     ProbeKvm {
         json: bool,
     },
-    /// Make the state of a new TPM in this file.
+    /// Make the state of a new built-in TPM in this file.
     NewTpmState(PathBuf),
+    /// The same for a full one.
+    NewFullTpmState(PathBuf),
     Run(Box<MachineConfig>),
 }
 
@@ -223,11 +225,18 @@ impl MachineConfig {
                     let v = next_val("--tpm-builtin", &mut iter)?;
                     tpm_builtin_opt = Some(parse_bool_flag("--tpm-builtin", &v)?);
                 }
+                "--tpm-program" => {
+                    cfg.tpm_program = Some(PathBuf::from(next_val("--tpm-program", &mut iter)?));
+                }
                 "--tpm-state" => {
                     cfg.tpm_state = Some(PathBuf::from(next_val("--tpm-state", &mut iter)?));
                 }
                 "--new-tpm-state" => {
                     return Ok(CliParseOutcome::NewTpmState(next_val("--new-tpm-state", &mut iter)?.into()));
+                }
+                "--new-full-tpm-state" => {
+                    let path = next_val("--new-full-tpm-state", &mut iter)?;
+                    return Ok(CliParseOutcome::NewFullTpmState(path.into()));
                 }
                 "--pvg-slot" => {
                     let v = next_val("--pvg-slot", &mut iter)?;
@@ -646,12 +655,17 @@ Options:
   --balloon <0|1>                 Attach virtio-balloon-pci at 00:05.0 (default: 1, not there on Windows)
   --tpm-socket <path>             Attach TPM 2.0 CRB backed by external swtpm Unix control socket
   --tpm-builtin <0|1>             Attach TPM 2.0 CRB backed by built-in in-process emulator (default: 0)
-  --tpm-state <path>              Keep the built-in TPM's state in this file from one start to the next
+  --tpm-program <path>            Attach the full TPM 2.0, which Windows guests need: guesthouse-tpm.exe, started
+                                  for this machine in a jail of its own (Windows hosts only). It needs
+                                  --tpm-state, with a file that --new-full-tpm-state made, and doesn't go with
+                                  --require-sandbox 1 yet
+  --tpm-state <path>              Keep the TPM's state in this file from one start to the next
                                   (Windows hosts only; the file has to be there, see --new-tpm-state). It is
                                   refused if other accounts may open it. An old copy put back in its place
                                   isn't noticed: the TPM is then again what it was
-  --new-tpm-state <path>          Make that file for a new TPM and exit. One that is there is left alone.
-                                  Only the system, administrators and its owner may open it
+  --new-tpm-state <path>          Make that file for a new built-in TPM and exit. One that is there is left
+                                  alone. Only the system, administrators and its owner may open it
+  --new-full-tpm-state <path>     The same for --tpm-program. Neither TPM can read the other's file
   --pvg-slot <slot>               Profil B PCI slot 1..=31 or hex (default: 0x10 Linux, 0x06 Windows)
   --pvg-socket <path>             Attach pvg-fwd at 00:<pvg-slot>.0 connected to host.sock
   --pvg-rom <path>                PCI Option ROM (kosmfb.rom) for pvg-fwd

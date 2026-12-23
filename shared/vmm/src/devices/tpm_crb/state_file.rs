@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The file with a TPM's state, by its path. What is in it is [`guesthouse_tpm::state`]'s.
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
 
@@ -23,12 +23,17 @@ pub(super) fn create(path: &Path, kind: Kind, state: &[u8]) -> io::Result<()> {
     written
 }
 
-/// Opens the file and returns the last state in it. Nobody else can write to it until it is closed.
-pub(super) fn open(path: &Path, kind: Kind) -> io::Result<(StateFile, Found)> {
+/// Opens the file, which nobody else can write to until it is closed.
+pub(super) fn open_alone(path: &Path) -> io::Result<File> {
     let file = open_own(OpenOptions::new().read(true).write(true), path)?;
     #[cfg(windows)]
     crate::os::keep_for_us(&file, path)?;
-    let (file, found) = StateFile::open(file, kind)?;
+    Ok(file)
+}
+
+/// Opens the file as [`open_alone`] does, and returns the last state in it.
+pub(super) fn open(path: &Path, kind: Kind) -> io::Result<(StateFile, Found)> {
+    let (file, found) = StateFile::open(open_alone(path)?, kind)?;
     if let Some(doubt) = found.doubt() {
         eprintln!("guesthouse-vmm: {doubt}");
     }

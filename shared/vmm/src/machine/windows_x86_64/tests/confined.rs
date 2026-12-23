@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 use kosm_bus_host::NetHostFwd;
 use kosm_bus_host::net::{NetHelperSetup, StartedNetHelper, start_net_helper};
 
+use super::tpm::Tpm;
 use super::*;
 use crate::devices::BuiltinTpm2Backend;
 use crate::hypervisor::whp::tests::load_the_window_system;
@@ -138,7 +139,27 @@ fn child() {
         "throwaway" => copies_to_nowhere(place, HypervMode::Off),
         "trim" => trims(&folder),
         "tpm" => {
-            let (end, log) = tpm::run_in(place, kernel().unwrap(), true);
+            let (end, log) = tpm::run_in(place, kernel().unwrap(), true, Tpm(None));
+            assert_eq!(end, ExitReason::PowerOff, "{log}");
+            println!("left and found {:?}.", tpm::left_and_found(&log));
+        }
+        "full tpm" if applied().contained() => {
+            let refused = WindowsMachine::new(&MachineConfig {
+                cpus: 1,
+                memory_mb: 64,
+                kernel: kernel(),
+                no_net: true,
+                tpm_program: Some("guesthouse-tpm.exe".into()),
+                tpm_state: Some(folder.join("tpm.state")),
+                ..MachineConfig::default()
+            });
+            let refused = refused.err().expect("a TPM was started from in a container");
+            assert!(refused.contains("in a container the VMM can start no other program"), "{refused}");
+            confine();
+        }
+        "full tpm" => {
+            let program = tpm::full_tpm().unwrap();
+            let (end, log) = tpm::run_in(place, kernel().unwrap(), true, Tpm(Some(&program)));
             assert_eq!(end, ExitReason::PowerOff, "{log}");
             println!("left and found {:?}.", tpm::left_and_found(&log));
         }
@@ -324,7 +345,25 @@ fn a_machine_keeps_its_tpm_in_a_container_out_of_it_and_in_another() {
         assert!(said.contains(&expected), "start {n}, {start:?}: {said}");
     }
     // The first restarts once on the way.
-    assert_eq!(tpm::starts(folder.path()), (ways.len() as u32 + 2, true));
+    assert_eq!(tpm::starts(folder.path(), Tpm(None)), (ways.len() as u32 + 2, true));
+}
+
+/// Its process is there before the VMM confines itself. In a container the VMM can't start one, and says so.
+#[test]
+fn a_confined_machine_has_the_full_tpm_that_was_started_before() {
+    let (true, Some(program)) = (can_run(), tpm::full_tpm()) else { return };
+    let (_turn, folder) = (one_at_a_time(), tempfile::tempdir().unwrap());
+    let state = folder.path().join("tpm.state");
+    Tpm(Some(&program)).make_state(&state);
+    for name in ["console.log", "initrd"] {
+        std::fs::write(folder.path().join(name), "").unwrap();
+    }
+    for first in [true, false] {
+        let said = passes_in_a_child("full tpm", folder.path(), Start::Plain);
+        let expected = format!("left and found ({}, 1).", usize::from(first));
+        assert!(said.contains(&expected), "{said}");
+    }
+    passes_in_a_child("full tpm", folder.path(), Start::Contained);
 }
 
 fn firmware_in_a_child(start: Start) {

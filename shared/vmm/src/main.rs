@@ -18,6 +18,16 @@ fn install_abort_panic_hook() {
 /// On x86_64 KVM the guest restarts inside the process, and only a failure to do so ends here.
 const EXIT_RESTART: u8 = 75;
 
+fn new_tpm_state(path: &std::path::Path, made: std::io::Result<()>) -> ExitCode {
+    match made {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("guesthouse-vmm: no TPM state was made in {}: {err}", path.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn exit_code_for_outcome(res: Result<guesthouse_vmm::ExitReason, String>) -> ExitCode {
     use guesthouse_vmm::ExitReason;
     let status = match res {
@@ -86,13 +96,12 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        CliParseOutcome::NewTpmState(path) => match guesthouse_vmm::BuiltinTpm2Backend::make_state(&path) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("guesthouse-vmm: no TPM state was made in {}: {err}", path.display());
-                ExitCode::FAILURE
-            }
-        },
+        CliParseOutcome::NewTpmState(path) => {
+            new_tpm_state(&path, guesthouse_vmm::BuiltinTpm2Backend::make_state(&path))
+        }
+        CliParseOutcome::NewFullTpmState(path) => {
+            new_tpm_state(&path, guesthouse_vmm::make_full_tpm_state(&path))
+        }
         CliParseOutcome::Run(cfg) => {
             #[cfg(any(
                 all(target_os = "macos", target_arch = "aarch64"),

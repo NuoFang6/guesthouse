@@ -5,7 +5,7 @@
 use std::process::{Command, Stdio};
 
 use super::*;
-use crate::devices::{BuiltinTpm2Backend, TpmBackend};
+use crate::devices::{BuiltinTpm2Backend, TpmBackend, TpmProcess, make_full_tpm_state};
 
 const LEFT: &[u8; 16] = b"kept by the TPM!";
 const STORED: &str = "guest: stored\n";
@@ -14,6 +14,33 @@ const REFUSED: &str = "guest: the TPM refused\n";
 const LONG: Duration = Duration::from_secs(240);
 /// Set for the process that is there to be killed, to the folder with its files.
 const TO_BE_KILLED: &str = "GUESTHOUSE_TEST_TPM_KILL";
+
+/// The TPM that a guest gets: the one that is built in, or the full one if this is its program.
+#[derive(Clone, Copy)]
+pub(super) struct Tpm<'a>(pub(super) Option<&'a Path>);
+
+impl Tpm<'_> {
+    pub(super) fn make_state(self, path: &Path) {
+        if self.0.is_some() { make_full_tpm_state(path) } else { BuiltinTpm2Backend::make_state(path) }
+            .unwrap();
+    }
+
+    fn open(self, path: &Path) -> std::io::Result<Box<dyn TpmBackend>> {
+        Ok(match self.0 {
+            Some(program) => Box::new(TpmProcess::start(program, path)?),
+            None => Box::new(BuiltinTpm2Backend::open(path)?),
+        })
+    }
+}
+
+/// See `devices/tpm_crb/process/tests.rs`.
+pub(super) fn full_tpm() -> Option<PathBuf> {
+    let program = std::env::var_os("GUESTHOUSE_TEST_TPM_PROGRAM").map(PathBuf::from);
+    if program.is_none() {
+        eprintln!("skipped: GUESTHOUSE_TEST_TPM_PROGRAM isn't set");
+    }
+    program
+}
 
 /// A command with an empty password for the first of its `handles`.
 fn command(code: u32, handles: &[u32], params: &[u8]) -> Vec<u8> {
@@ -103,7 +130,12 @@ fn keeper(then_restart: bool) -> Vec<u8> {
 }
 
 /// Runs the guest to its end with many short pauses, and returns that end with what it wrote.
-pub(super) fn run_in(place: Place, kernel: PathBuf, then_restart: bool) -> (ExitReason, String) {
+pub(super) fn run_in(
+    place: Place,
+    kernel: PathBuf,
+    then_restart: bool,
+    tpm: Tpm<'_>,
+) -> (ExitReason, String) {
     let folder = place.folder;
     let console = folder.join("console.log");
     std::fs::write(folder.join("initrd"), initrd(keeper(then_restart))).unwrap();
@@ -114,7 +146,8 @@ pub(super) fn run_in(place: Place, kernel: PathBuf, then_restart: bool) -> (Exit
         initrd: Some(folder.join("initrd")),
         append: Some("console=ttyS0 earlyprintk=serial,ttyS0 panic=-1".into()),
         console_log: Some(console.clone()),
-        tpm_builtin: true,
+        tpm_builtin: tpm.0.is_none(),
+        tpm_program: tpm.0.map(Path::to_owned),
         tpm_state: Some(folder.join("tpm.state")),
         // In a container it could start no helper for one.
         no_net: true,
@@ -143,8 +176,8 @@ pub(super) fn run_in(place: Place, kernel: PathBuf, then_restart: bool) -> (Exit
 }
 
 /// How often the TPM was started, this time included, and whether the last to use it took its leave.
-pub(super) fn starts(folder: &Path) -> (u32, bool) {
-    let tpm = BuiltinTpm2Backend::open(&folder.join("tpm.state")).unwrap();
+pub(super) fn starts(folder: &Path, tpm: Tpm<'_>) -> (u32, bool) {
+    let tpm = tpm.open(&folder.join("tpm.state")).unwrap();
     tpm.execute(&[0x80, 1, 0, 0, 0, 12, 0, 0, 1, 0x44, 0, 0]);
     let clock = tpm.execute(&[0x80, 1, 0, 0, 0, 10, 0, 0, 1, 0x81]);
     (u32::from_be_bytes(clock[26..30].try_into().unwrap()), clock[34] == 1)
@@ -163,37 +196,64 @@ fn open_in(folder: &Path) -> Place<'_> {
 
 #[test]
 fn linux_finds_what_it_left_in_the_tpm_after_a_restart_and_in_another_vm() {
+    finds_what_it_left(Tpm(None));
+}
+
+#[test]
+fn linux_finds_what_it_left_in_the_full_tpm_too() {
+    if let Some(program) = full_tpm() {
+        finds_what_it_left(Tpm(Some(&program)));
+    }
+}
+
+fn finds_what_it_left(tpm: Tpm<'_>) {
     let (Ok(()), Some(kernel)) = (WhpPartition::available(), kernel()) else {
         eprintln!("skipped: no hypervisor, or no kernel to boot");
         return;
     };
     let _turn = one_at_a_time();
     let folder = tempfile::tempdir().unwrap();
-    BuiltinTpm2Backend::make_state(&folder.path().join("tpm.state")).unwrap();
-    let (end, log) = run_in(open_in(folder.path()), kernel.clone(), true);
+    tpm.make_state(&folder.path().join("tpm.state"));
+    let (end, log) = run_in(open_in(folder.path()), kernel.clone(), true, tpm);
     assert_eq!(end, ExitReason::PowerOff, "{log}");
     assert_eq!(left_and_found(&log), (1, 1), "{log}");
-    let (end, log) = run_in(open_in(folder.path()), kernel, true);
+    let (end, log) = run_in(open_in(folder.path()), kernel, true, tpm);
     assert_eq!(end, ExitReason::PowerOff, "{log}");
     assert_eq!(left_and_found(&log), (0, 1), "{log}");
-    // Linux itself told the TPM each time that it goes.
-    assert_eq!(starts(folder.path()), (4, true));
+    // Linux itself told the TPM each time that it goes. The full TPM begins to count at 0.
+    let another = tempfile::tempdir().unwrap();
+    tpm.make_state(&another.path().join("tpm.state"));
+    let (first, _) = starts(another.path(), tpm);
+    assert_eq!((first, starts(another.path(), tpm).0), (u32::from(tpm.0.is_none()), first + 1));
+    assert_eq!(starts(folder.path(), tpm), (first + 3, true));
 }
 
 #[test]
 fn a_killed_vmm_takes_nothing_from_the_tpm_that_the_guest_was_told_is_there() {
+    keeps_what_the_guest_was_told(Tpm(None));
+}
+
+#[test]
+fn a_killed_vmm_takes_nothing_from_the_full_tpm_either() {
+    if let Some(program) = full_tpm() {
+        keeps_what_the_guest_was_told(Tpm(Some(&program)));
+    }
+}
+
+/// The VMM is a process of its own here, which runs the same test up to its first question.
+fn keeps_what_the_guest_was_told(tpm: Tpm<'_>) {
     let (Ok(()), Some(kernel)) = (WhpPartition::available(), kernel()) else {
         eprintln!("skipped: no hypervisor, or no kernel to boot");
         return;
     };
     if let Some(folder) = std::env::var_os(TO_BE_KILLED) {
-        run_in(open_in(Path::new(&folder)), kernel, false);
+        run_in(open_in(Path::new(&folder)), kernel, false, tpm);
         return;
     }
     let _turn = one_at_a_time();
     let folder = tempfile::tempdir().unwrap();
     let state = folder.path().join("tpm.state");
-    BuiltinTpm2Backend::make_state(&state).unwrap();
+    tpm.make_state(&state);
     let name = std::thread::current().name().unwrap().to_owned();
     let mut vmm = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", &name])
@@ -211,14 +271,14 @@ fn a_killed_vmm_takes_nothing_from_the_tpm_that_the_guest_was_told_is_there() {
         std::thread::sleep(Duration::from_millis(10));
     }
     // It has the file, and no other VM gets it.
-    let taken = BuiltinTpm2Backend::open(&state).err().map(|error| error.kind());
+    let taken = tpm.open(&state).err().map(|error| error.kind());
     vmm.kill().unwrap();
     vmm.wait().unwrap();
     let before = log();
     assert!(before.contains(STORED.trim_end()), "{before}");
     assert_eq!(taken, Some(std::io::ErrorKind::ResourceBusy));
 
-    let (end, log) = run_in(open_in(folder.path()), kernel, false);
+    let (end, log) = run_in(open_in(folder.path()), kernel, false, tpm);
     assert_eq!(end, ExitReason::PowerOff, "{log}");
     assert_eq!(left_and_found(&log), (0, 1), "{log}");
 }

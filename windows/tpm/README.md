@@ -4,6 +4,8 @@
 
 It is a lot of C that reads what a guest wrote. So each machine's TPM is a process of its own, in a jail that lets it open no file, start no program and use no network (`shared/jail`). Whoever starts it hands it two pipes, a third one for what the user should know, and the open file with its state (`shared/tpm/src/windows/start.rs`). The Rust code here is what the C code stands on: time, random numbers, the state and the little of OpenSSL that its arithmetic needs around it.
 
+`guesthouse-vmm` starts it with `--tpm-program guesthouse-tpm.exe --tpm-state FILE`, and `guesthouse-vmm --new-full-tpm-state FILE` makes that file for a new machine. The built-in TPM's file is another one, and neither reads the other's. A command that takes longer than a minute ends the process, and the guest then has no TPM until it's started anew. A VMM that runs in a container can start nothing, so it can't have this TPM yet: whoever starts the VMM there has to start the TPM too, which nothing does so far. Tests that run the VMM with this program need its path in `GUESTHOUSE_TEST_TPM_PROGRAM`.
+
 ## Building it
 
 None of the C code is in this repository. `build.ps1` takes it from a checkout of [EDK2](https://github.com/tianocore/edk2) that you have, which brings both as submodules, at the commit that `windows/edk2.ps1` names. It changes nothing in that checkout or on the PC, and downloads nothing. It needs git and Visual Studio 2022's compiler, at the version it names.
@@ -56,7 +58,7 @@ One file for each machine, with everything the TPM remembers (`shared/tpm/src/st
 
 The seeds that all its keys come from are made at the first start, from Windows' own random numbers. No two machines have the same, and nobody else knows them.
 
-A TPM in a PC has a certificate from its maker for one of those keys, the endorsement key. This one has none: nobody would trust one from us, and one that says it is from a real maker would be a lie. Its maker is `GHST`, which isn't in TCG's list. As far as we know (from memory, and not tried yet) Windows 11 installs and runs without that certificate, with BitLocker, Windows Hello and the keys that programs keep in the TPM. What doesn't work is proving to somebody else that the PC has a real TPM: attestation of the device, for example at a company that sets PCs up by it, and some games' protection against cheating.
+A TPM in a PC has a certificate from its maker for one of those keys, the endorsement key. This one has none: nobody would trust one from us, and one that says it is from a real maker would be a lie. Its maker is `GHST`, which isn't in TCG's list. Windows 11 (26H2, build 26300) installs and runs without that certificate: it calls the TPM ready, finds its PCRs as the firmware's log says, and a program's key made in the TPM signs. At each start it notes an error 1040 of TPM-WMI, as the certificate is the one thing that it misses for attestation. BitLocker with a key in the TPM and Windows Hello haven't been tried yet. While it was installed, Windows wrote that BitLocker can't go by Secure Boot here, as an entry is missing in the firmware's log (`CurrentPolicy`, event 813), and why hasn't been looked into. What doesn't work is proving to somebody else that the PC has a real TPM: attestation of the device, for example at a company that sets PCs up by it, and some games' protection against cheating.
 
 It answers that it was designed to comply with FIPS 140-2 (`TPM_PT_MODES`), as TCG's code does with the switch that has it follow those rules. Nobody has certified it.
 

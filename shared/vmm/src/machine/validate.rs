@@ -277,8 +277,26 @@ impl MachineConfig {
                 "--net-restrict is only taken on Windows, elsewhere the net helper has it".to_string()
             );
         }
-        if self.tpm_state.is_some() && !self.tpm_builtin {
-            return Err("--tpm-state is for the built-in TPM and needs --tpm-builtin 1".to_string());
+        if self.tpm_program.is_some() {
+            if self.tpm_builtin || self.tpm_socket.is_some() {
+                return Err("--tpm-program is a TPM of its own, and goes with neither --tpm-builtin 1 nor \
+                     --tpm-socket"
+                    .to_string());
+            }
+            if self.tpm_state.is_none() {
+                return Err(
+                    "--tpm-program needs --tpm-state. Its file is made with --new-full-tpm-state".to_string()
+                );
+            }
+            if self.require_sandbox {
+                return Err(
+                    "--tpm-program doesn't go with --require-sandbox 1 yet: that takes a container, \
+                     and in one the VMM can start no other program"
+                        .to_string(),
+                );
+            }
+        } else if self.tpm_state.is_some() && !self.tpm_builtin {
+            return Err("--tpm-state needs --tpm-builtin 1 or --tpm-program".to_string());
         }
         if self.tpm_state.is_some() && !cfg!(windows) {
             return Err("--tpm-state is only there on Windows: nothing keeps a second VM off the file \
