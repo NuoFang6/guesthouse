@@ -20,6 +20,7 @@
 //! A program that runs a guest gets a little more, see [`machine`], and one that helps it a little less, see
 //! [`helper`].
 
+use access::Line;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::mem::{size_of, zeroed};
@@ -120,8 +121,17 @@ pub struct Jail {
     memory_limit: usize,
     runs: Runs,
     /// The files that it is let at, each with what it may do there.
-    files: Vec<(PathBuf, u32)>,
+    files: Vec<LetAt>,
     variables: Vec<(OsString, OsString)>,
+}
+
+/// One that a jail's program is let at.
+#[derive(Debug, Clone)]
+struct LetAt {
+    path: PathBuf,
+    access: u32,
+    /// Whether no other jail's program is let at it from then on.
+    alone: bool,
 }
 
 /// What the program in the jail is there for, and so how it is started.
@@ -155,6 +165,12 @@ pub struct Jailed {
     _job: OwnedHandle,
 }
 
+/// Takes away what any single container may do with the file `path`, for a program that has it to itself and runs
+/// in none. The lines of those that it was let to before say so for as long as the file is there.
+pub fn close_to_containers(path: &Path) -> io::Result<()> {
+    access::set(path, Line::OfNone).map_err(|error| about(path, &error))
+}
+
 impl Jail {
     /// `profile` names the AppContainer, which Windows keeps for the user between runs. It should
     /// be the same for every start of the same program, and different for different programs.
@@ -179,17 +195,23 @@ impl Jail {
     /// link isn't followed, and a file that has another name by a hard link is refused. So is one on a network
     /// share, which the program couldn't open.
     pub fn reads(self, path: &Path) -> Self {
-        self.may(path, FILE_GENERIC_READ)
+        self.may(path, FILE_GENERIC_READ, false)
     }
 
     /// Lets the program read and change the file `path`, but not delete it. As with [`Jail::reads`], this is
     /// all it may do there from then on.
     pub fn changes(self, path: &Path) -> Self {
-        self.may(path, FILE_GENERIC_READ | FILE_GENERIC_WRITE)
+        self.may(path, FILE_GENERIC_READ | FILE_GENERIC_WRITE, false)
     }
 
-    fn may(mut self, path: &Path, access: u32) -> Self {
-        self.files.push((path.to_owned(), access));
+    /// The same for a file that is this program's alone: no other single container is let at it any more, such as
+    /// that of the same machine under an ID that it had before.
+    pub fn changes_alone(self, path: &Path) -> Self {
+        self.may(path, FILE_GENERIC_READ | FILE_GENERIC_WRITE, true)
+    }
+
+    fn may(mut self, path: &Path, access: u32, alone: bool) -> Self {
+        self.files.push(LetAt { path: path.to_owned(), access, alone });
         self
     }
 
@@ -209,12 +231,14 @@ impl Jail {
     /// the file is there, so this is to be called for a disk that is taken out of its machine, and for each
     /// file that a machine shared with others once it is deleted. A program that has it open keeps it open.
     pub fn take_back(&self, path: &Path) -> io::Result<()> {
-        access::set(path, &self.container()?, None).map_err(|error| about(path, &error))
+        access::set(path, Line::Of(self.container()?.bytes(), None)).map_err(|error| about(path, &error))
     }
 
     fn let_at_files(&self, container: &Container) -> io::Result<()> {
-        self.files.iter().try_for_each(|(path, access)| {
-            access::set(path, container, Some(*access)).map_err(|error| about(path, &error))
+        let sid = container.bytes();
+        self.files.iter().try_for_each(|&LetAt { ref path, access, alone }| {
+            let line = if alone { Line::OnlyOf(sid, access) } else { Line::Of(sid, Some(access)) };
+            access::set(path, line).map_err(|error| about(path, &error))
         })
     }
 

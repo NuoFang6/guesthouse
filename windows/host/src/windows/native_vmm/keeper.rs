@@ -63,7 +63,8 @@ impl Keeper {
                 for (file, how) in files {
                     jail = match how {
                         Use::Reads => jail.reads(file),
-                        Use::Changes => jail.changes(file),
+                        // Its own alone. Under an ID that it lost, it would still be let at it.
+                        Use::Changes => jail.changes_alone(file),
                     };
                 }
                 Ok(Keeper::Jail { jail, machine })

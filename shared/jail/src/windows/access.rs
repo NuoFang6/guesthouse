@@ -67,10 +67,47 @@ const BEFORE_SID: usize = 8;
 /// A list is at most 64 KiB long, and little comes before it.
 const LONGEST: usize = (64 << 10) + 64;
 
-/// Lets `container` do just `access` with the file `path` from now on, or nothing at all. What it has open
-/// stays open.
-pub(super) fn set(path: &Path, container: &Container, access: Option<u32>) -> io::Result<()> {
+/// What becomes of the containers' lines in a list. Each container goes by its SID.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Line<'a> {
+    /// This one has just this access, or none, and the others stay.
+    Of(&'a [u8], Option<u32>),
+    /// This one has just this access, and no other container has any.
+    OnlyOf(&'a [u8], u32),
+    /// No container has any.
+    OfNone,
+}
+
+impl Line<'_> {
+    /// The SID and the access of the line that is to be there.
+    fn wanted(&self) -> Option<(&[u8], u32)> {
+        match self {
+            Self::Of(container, access) => Some((container, (*access)?)),
+            Self::OnlyOf(container, access) => Some((container, *access)),
+            Self::OfNone => None,
+        }
+    }
+
+    /// Whether an entry for `sid` makes way for that.
+    fn replaces(&self, sid: &[u8]) -> bool {
+        match self {
+            Self::Of(container, _) => sid == *container,
+            Self::OnlyOf(container, _) => sid == *container || is_one_container(sid),
+            Self::OfNone => is_one_container(sid),
+        }
+    }
+}
+
+/// Whether `sid` is a single container's, and not that of all of them: eight numbers, the first a 2, from the
+/// authority 15.
+fn is_one_container(sid: &[u8]) -> bool {
+    sid.len() == 8 + 8 * 4 && sid.starts_with(&[1, 8, 0, 0, 0, 0, 0, 15, 2, 0, 0, 0])
+}
+
+/// Lets a container do with the file `path` what `line` says from now on. What it has open stays open.
+pub(super) fn set(path: &Path, line: Line) -> io::Result<()> {
     let file = open(path)?;
+    let access = line.wanted();
     if access.is_some() && names(&file)? > 1 {
         return Err(io::Error::other("it is another file too, by a hard link, and so isn't shared"));
     }
@@ -79,14 +116,14 @@ pub(super) fn set(path: &Path, container: &Container, access: Option<u32>) -> io
         let why = "it is on a network share, where Windows lets no container without a network";
         return access.map_or(Ok(()), |_| Err(io::Error::new(ErrorKind::Unsupported, why)));
     }
-    set_line(&file, container.bytes(), access, keeps_lists(&file)?)
+    set_line(&file, line, keeps_lists(&file)?)
 }
 
 /// The same for a program of ours, wherever the links on the way to it lead. Windows starts it by them too,
 /// and a program just built has a second name.
 pub(super) fn set_for_program(path: &Path, container: &Container, access: u32) -> io::Result<()> {
     let file = OpenOptions::new().access_mode(READ_CONTROL | WRITE_DAC).open(path)?;
-    set_line(&file, container.bytes(), Some(access), keeps_lists(&file)?)
+    set_line(&file, Line::Of(container.bytes(), Some(access)), keeps_lists(&file)?)
 }
 
 /// Opens the file `path` to change its list, by the thread's own rights and in one go. It is refused if any
@@ -202,46 +239,48 @@ fn keeps_lists(file: &File) -> io::Result<bool> {
 }
 
 /// Where the volume keeps no lists, there is nothing to set, and nobody is kept out either.
-fn set_line(file: &File, sid: &[u8], access: Option<u32>, keeps_lists: bool) -> io::Result<()> {
+fn set_line(file: &File, line: Line, keeps_lists: bool) -> io::Result<()> {
     if !keeps_lists {
         return Ok(());
     }
     // All that a machine's second start does, so that it waits for nobody and needs no turn.
-    if change(file, sid, access)?.is_none() {
+    if change(file, line)?.is_none() {
         return Ok(());
     }
     let _turn = Turn::wait()?;
     for _ in 0..TRIES {
         // Nothing to change is what Windows says of a list that was written, too.
-        let Some((wanted, control)) = change(file, sid, access)? else { return Ok(()) };
+        let Some((wanted, control)) = change(file, line)? else { return Ok(()) };
         write(file, &wanted, control)?;
     }
     Err(io::Error::other("its access list isn't what was written to it"))
 }
 
 /// The list that is to be written, with how it goes with its folder's, unless the file has it already.
-fn change(file: &File, sid: &[u8], access: Option<u32>) -> io::Result<Option<(Vec<u8>, u16)>> {
+fn change(file: &File, line: Line) -> io::Result<Option<(Vec<u8>, u16)>> {
     let Some((list, control)) = read(file)? else {
         // Everybody may open it, but for programs in a container. A list with only that in it would keep out
         // everybody else.
-        return match access {
+        return match line.wanted() {
             None => Ok(None),
             Some(_) => Err(io::Error::other("it has no access list to let a container in by")),
         };
     };
-    let wanted = with_line(&list, sid, access)?;
+    let wanted = with_line(&list, line)?;
     Ok((wanted != list).then_some((wanted, control)))
 }
 
-/// `list` with one entry for `sid`, that allows `access`, or with none.
-fn with_line(list: &[u8], sid: &[u8], access: Option<u32>) -> io::Result<Vec<u8>> {
+/// `list` with the one entry that `line` wants, if any, and without those that it replaces.
+fn with_line(list: &[u8], line: Line) -> io::Result<Vec<u8>> {
     let mut entries =
         entries(list).ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "its access list is broken"))?;
     let inherited = |entry: &[u8]| entry[1] & INHERITED != 0;
     entries.retain(|entry| {
-        inherited(entry) || !matches!(entry[0], ALLOWED | DENIED) || entry.get(BEFORE_SID..) != Some(sid)
+        inherited(entry)
+            || !matches!(entry[0], ALLOWED | DENIED)
+            || !entry.get(BEFORE_SID..).is_some_and(|sid| line.replaces(sid))
     });
-    let line = access.map(|access| {
+    let line = line.wanted().map(|(sid, access)| {
         let size = (BEFORE_SID + sid.len()) as u16;
         [&[ALLOWED, 0], &size.to_le_bytes()[..], &access.to_le_bytes(), sid].concat()
     });
