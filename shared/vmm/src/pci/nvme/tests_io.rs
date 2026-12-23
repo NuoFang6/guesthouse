@@ -509,3 +509,53 @@ fn a_drive_with_4096_byte_sectors_is_addressed_in_them() {
     assert!(bytes[3 * 4096..4 * 4096].iter().all(|byte| *byte == 0xa5));
     assert!(bytes[4 * 4096..].iter().all(|byte| *byte == 0));
 }
+
+#[test]
+fn mdts_8_advertised_and_1mib_prp_roundtrip() {
+    let mut h = NvmeTestHarness::new(4);
+    h.enable_controller(0); // 4 KiB pages
+    h.enable_msix(&[(0, MSI_INTID_BASE), (1, MSI_INTID_BASE + 1)]);
+
+    let (_, st) = h.submit_admin(ADM_IDENTIFY, 0, IDENT_BUF_GPA, 0, u32::from(CNS_IDENTIFY_CTRL), 0, 0, 0);
+    assert_eq!(st, NVME_SUCCESS);
+    let mut mdts = [0u8; 1];
+    h.mem.read_bytes(IDENT_BUF_GPA + 77, &mut mdts).unwrap();
+    assert_eq!(mdts[0], 8);
+
+    let (_, st) = h.submit_admin(ADM_CREATE_IO_CQ, 0, IO_CQ1_GPA, 0, 1 | (63 << 16), 0x3 | (1 << 16), 0, 0);
+    assert_eq!(st, NVME_SUCCESS);
+    let (_, st) = h.submit_admin(ADM_CREATE_IO_SQ, 0, IO_SQ1_GPA, 0, 1 | (63 << 16), 0x1 | (1 << 16), 0, 0);
+    assert_eq!(st, NVME_SUCCESS);
+
+    let len_1m = 1024 * 1024usize;
+    let pages = len_1m / 4096; // 256 pages -> 255 PRP list entries (fits in 1 list page of 512 slots)
+    let pat: Vec<u8> = (0..len_1m).map(|i| ((i.wrapping_mul(73) ^ (i >> 9) ^ 0x3c) & 0xff) as u8).collect();
+    h.mem.write_bytes(WR_DATA_BASE, &pat).unwrap();
+    for i in 1..pages as u64 {
+        h.mem.write_u64_le(PRP_LIST1_GPA + (i - 1) * 8, WR_DATA_BASE + i * 4096).unwrap();
+    }
+
+    let nlb = (len_1m / 512) as u32 - 1;
+    let mut sq1_tail = 0u16;
+    let mut cq1_head = 0u16;
+    let mut cq1_phase = 1u16;
+    h.write_sqe(IO_SQ1_GPA, sq1_tail, IO_WRITE, 301, 1, WR_DATA_BASE, PRP_LIST1_GPA, 0, 0, nlb, 0);
+    sq1_tail = (sq1_tail + 1) % 64;
+    h.reg_write(REG_DOORBELL_BASE + 8, 4, u64::from(sq1_tail));
+    assert_eq!(h.reap_cqe(IO_CQ1_GPA, 1, &mut cq1_head, &mut cq1_phase, 64), (301, 0, NVME_SUCCESS));
+
+    for i in 1..pages as u64 {
+        h.mem.write_u64_le(PRP_LIST2_GPA + (i - 1) * 8, RD_DATA_BASE + i * 4096).unwrap();
+    }
+    h.write_sqe(IO_SQ1_GPA, sq1_tail, IO_READ, 302, 1, RD_DATA_BASE, PRP_LIST2_GPA, 0, 0, nlb, 0);
+    sq1_tail = (sq1_tail + 1) % 64;
+    h.reg_write(REG_DOORBELL_BASE + 8, 4, u64::from(sq1_tail));
+    assert_eq!(h.reap_cqe(IO_CQ1_GPA, 1, &mut cq1_head, &mut cq1_phase, 64), (302, 0, NVME_SUCCESS));
+
+    let mut got = vec![0u8; len_1m];
+    h.mem.read_bytes(RD_DATA_BASE, &mut got).unwrap();
+    assert_eq!(got, pat);
+    assert_eq!(h.nvme.core.stats.wr_gt64k.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(h.nvme.core.stats.rd_gt64k.load(std::sync::atomic::Ordering::Relaxed), 1);
+    h.nvme.shutdown();
+}

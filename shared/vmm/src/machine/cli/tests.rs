@@ -432,7 +432,10 @@ fn hyperv_vmbus_gpupv_and_ram_fd_cli_parsing_and_validation() {
     expect_err(&["--vmbus-mmio-base", "0x1001"], "aligned");
     expect_err(&["--vmbus-mmio-size", "0"], "--vmbus-mmio-size");
     expect_err(&["--vmbus-mmio-size", "4095"], "aligned");
-    expect_err(&["--vmbus-mmio-base", "0xfffffffffffff000", "--vmbus-mmio-size", "0x2000"], "overflows");
+    let page = (crate::layout::host_page_size() as u64).max(4096);
+    let base = (u64::MAX - (page - 1)).to_string();
+    let size = (2 * page).to_string();
+    expect_err(&["--vmbus-mmio-base", &base, "--vmbus-mmio-size", &size], "overflows");
 }
 
 #[test]

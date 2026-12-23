@@ -157,11 +157,34 @@ mod tests {
     /// A link, and the helper's end of it.
     fn pair() -> (SoundLink, SoundLink) {
         let mut ends = [0; 2];
+        let kind = if cfg!(target_os = "macos") { libc::SOCK_DGRAM } else { libc::SOCK_SEQPACKET };
         // SAFETY: the call writes two descriptors into `ends`, and each is owned from here on.
         let [link, helper] = unsafe {
-            assert_eq!(libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, ends.as_mut_ptr()), 0);
+            assert_eq!(
+                libc::socketpair(libc::AF_UNIX, kind, 0, ends.as_mut_ptr()),
+                0,
+                "{}",
+                io::Error::last_os_error()
+            );
             ends.map(|end| OwnedFd::from_raw_fd(end))
         };
+        #[cfg(target_os = "macos")]
+        for fd in [&link, &helper] {
+            let bytes: libc::c_int = 128 * 1024;
+            for option in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+                // SAFETY: both descriptors and the option value are valid.
+                let rc = unsafe {
+                    libc::setsockopt(
+                        fd.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        option,
+                        (&raw const bytes).cast(),
+                        std::mem::size_of_val(&bytes) as libc::socklen_t,
+                    )
+                };
+                assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+            }
+        }
         (SoundLink::over(link), SoundLink::over(helper))
     }
 

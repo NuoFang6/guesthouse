@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! NVMe 1.4 PCIe constants, register offsets, opcodes, status codes, and controller state types.
 
-use std::sync::atomic::{Ordering, fence};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 use crate::mem::GuestMemory;
 use crate::virtio::blk::BlockBackend;
+use crate::virtio::blk::backend::CacheLinePadded as CachePadded;
 
 // ---------------------------------------------------------------------------
 // PCI Identity, BAR Layout, and Capability Offsets
@@ -65,7 +66,7 @@ pub(super) const NVME_SPEC_VER_1_4: u32 = 0x0001_0400;
 pub(super) const NVME_MQES: u16 = 255; // 256 entries max per I/O queue (0-based)
 pub(super) const NVME_MPSMIN: u32 = 0; // 4 KiB
 pub(super) const NVME_MPSMAX: u32 = 4; // 64 KiB
-pub(super) const NVME_MDTS: u8 = 7; // 2^7 * 4 KiB = 512 KiB max recommended transfer
+pub(super) const NVME_MDTS: u8 = 8; // 2^8 * 4 KiB = 1 MiB max recommended transfer
 pub(super) const NVME_SECTOR_SIZE: u64 = 512;
 
 /// Bytes in one LBA of the namespace. Images and whole host drives have 512; a disk made around some of a
@@ -288,6 +289,274 @@ pub(super) struct AdminSqState {
     pub(super) tail: u16,
 }
 
+pub(super) struct NvmeStats {
+    /// Read on every hot path: on a line of its own, away from the counters written there.
+    enabled: CachePadded<bool>,
+    pub(super) fid07_req_nsq: AtomicU32,
+    pub(super) fid07_req_ncq: AtomicU32,
+    pub(super) fid07_granted_nsq: AtomicU32,
+    pub(super) fid07_granted_ncq: AtomicU32,
+    pub(super) created_sq: AtomicU32,
+    pub(super) created_cq: AtomicU32,
+    pub(super) msix_irqs: CachePadded<AtomicU64>,
+    pub(super) intx_irqs: AtomicU64,
+    pub(super) inline_dispatches: CachePadded<AtomicU64>,
+    pub(super) pool_dispatches: CachePadded<AtomicU64>,
+    pub(super) inflight_ops: CachePadded<AtomicU64>,
+    pub(super) peak_inflight_ops: CachePadded<AtomicU64>,
+    pub(super) fua_writes: AtomicU64,
+    pub(super) flush_cmds: AtomicU64,
+    pub(super) rd_le4k: CachePadded<AtomicU64>,
+    pub(super) rd_5k_64k: CachePadded<AtomicU64>,
+    pub(super) rd_gt64k: AtomicU64,
+    pub(super) wr_le4k: CachePadded<AtomicU64>,
+    pub(super) wr_5k_64k: AtomicU64,
+    pub(super) wr_gt64k: CachePadded<AtomicU64>,
+    /// CQ depth after a completion posted inline; pool completions are not sampled.
+    pub(super) unreaped_cq: CachePadded<[AtomicU64; 4]>,
+    /// One sample per dispatch round, not per command: a pool batch also takes what arrives meanwhile.
+    pub(super) sq_avail: CachePadded<[AtomicU64; 4]>,
+}
+
+impl NvmeStats {
+    #[cfg(not(test))]
+    pub(super) fn from_env() -> Self {
+        Self::with_enabled(std::env::var("GUESTHOUSE_NVME_STATS").ok().as_deref() == Some("1"))
+    }
+
+    #[cfg(test)]
+    pub(super) fn new() -> Self {
+        Self::with_enabled(true)
+    }
+
+    #[cfg(test)]
+    pub(super) fn disabled() -> Self {
+        Self::with_enabled(false)
+    }
+
+    fn with_enabled(enabled: bool) -> Self {
+        Self {
+            enabled: CachePadded::new(enabled),
+            fid07_req_nsq: AtomicU32::new(0),
+            fid07_req_ncq: AtomicU32::new(0),
+            fid07_granted_nsq: AtomicU32::new(0),
+            fid07_granted_ncq: AtomicU32::new(0),
+            created_sq: AtomicU32::new(0),
+            created_cq: AtomicU32::new(0),
+            msix_irqs: CachePadded::new(AtomicU64::new(0)),
+            intx_irqs: AtomicU64::new(0),
+            inline_dispatches: CachePadded::new(AtomicU64::new(0)),
+            pool_dispatches: CachePadded::new(AtomicU64::new(0)),
+            inflight_ops: CachePadded::new(AtomicU64::new(0)),
+            peak_inflight_ops: CachePadded::new(AtomicU64::new(0)),
+            fua_writes: AtomicU64::new(0),
+            flush_cmds: AtomicU64::new(0),
+            rd_le4k: CachePadded::new(AtomicU64::new(0)),
+            rd_5k_64k: CachePadded::new(AtomicU64::new(0)),
+            rd_gt64k: AtomicU64::new(0),
+            wr_le4k: CachePadded::new(AtomicU64::new(0)),
+            wr_5k_64k: AtomicU64::new(0),
+            wr_gt64k: CachePadded::new(AtomicU64::new(0)),
+            unreaped_cq: CachePadded::new([const { AtomicU64::new(0) }; 4]),
+            sq_avail: CachePadded::new([const { AtomicU64::new(0) }; 4]),
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_enabled(&self) -> bool {
+        *self.enabled
+    }
+
+    pub(super) fn record_queue_counts(&self, req_nsq: u32, req_ncq: u32, nsq: u16, ncq: u16) {
+        if !*self.enabled {
+            return;
+        }
+        self.fid07_req_nsq.store(req_nsq, Ordering::Relaxed);
+        self.fid07_req_ncq.store(req_ncq, Ordering::Relaxed);
+        self.fid07_granted_nsq.store(u32::from(nsq), Ordering::Relaxed);
+        self.fid07_granted_ncq.store(u32::from(ncq), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn record_created_sq(&self) {
+        if !*self.enabled {
+            return;
+        }
+        self.created_sq.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn record_created_cq(&self) {
+        if !*self.enabled {
+            return;
+        }
+        self.created_cq.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn depth_bucket(depth: u16) -> usize {
+        match depth {
+            0..=1 => 0, // A polling guest can already have reaped the just-posted CQE.
+            2..=3 => 1,
+            4..=7 => 2,
+            _ => 3,
+        }
+    }
+
+    #[inline]
+    pub(super) fn record_unreaped(&self, used: u16) {
+        if !*self.enabled {
+            return;
+        }
+        self.unreaped_cq[Self::depth_bucket(used)].fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn record_sq_avail(&self, avail: u16) {
+        if !*self.enabled {
+            return;
+        }
+        self.sq_avail[Self::depth_bucket(avail)].fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn record_inline_dispatch(&self) {
+        if !*self.enabled {
+            return;
+        }
+        self.inline_dispatches.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn record_pool_dispatch(&self) {
+        if !*self.enabled {
+            return;
+        }
+        self.pool_dispatches.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn record_msix_irq(&self) {
+        if !*self.enabled {
+            return;
+        }
+        self.msix_irqs.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn record_intx_irq(&self) {
+        if !*self.enabled {
+            return;
+        }
+        self.intx_irqs.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn enter_op(&self) {
+        if !*self.enabled {
+            return;
+        }
+        let cur = self.inflight_ops.fetch_add(1, Ordering::Relaxed) + 1;
+        if cur > self.peak_inflight_ops.load(Ordering::Relaxed) {
+            self.peak_inflight_ops.fetch_max(cur, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(super) fn leave_op(&self) {
+        if !*self.enabled {
+            return;
+        }
+        self.inflight_ops.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn record_read(&self, bytes: u64) {
+        if !*self.enabled {
+            return;
+        }
+        let bucket: &AtomicU64 = if bytes <= 4096 {
+            &self.rd_le4k
+        } else if bytes <= 65536 {
+            &self.rd_5k_64k
+        } else {
+            &self.rd_gt64k
+        };
+        bucket.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn record_write(&self, bytes: u64, fua: bool) {
+        if !*self.enabled {
+            return;
+        }
+        if fua {
+            self.fua_writes.fetch_add(1, Ordering::Relaxed);
+        }
+        let bucket: &AtomicU64 = if bytes <= 4096 {
+            &self.wr_le4k
+        } else if bytes <= 65536 {
+            &self.wr_5k_64k
+        } else {
+            &self.wr_gt64k
+        };
+        bucket.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn record_flush(&self) {
+        if !*self.enabled {
+            return;
+        }
+        self.flush_cmds.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn has_activity(&self) -> bool {
+        self.created_sq.load(Ordering::Relaxed) > 0
+            || self.created_cq.load(Ordering::Relaxed) > 0
+            || self.inline_dispatches.load(Ordering::Relaxed) > 0
+            || self.pool_dispatches.load(Ordering::Relaxed) > 0
+            || self.fid07_granted_nsq.load(Ordering::Relaxed) > 0
+            || self.fid07_granted_ncq.load(Ordering::Relaxed) > 0
+    }
+
+    pub(super) fn summary(&self, serial: &str) -> String {
+        format!(
+            "nvme[{serial}]: fid07 req={}/{} granted={}/{} queues sq={} cq={} irq msix={} intx={} \
+             dispatch inline={} pool={} peak_inflight={} flush={} fua={} \
+             rd_sz[<=4k/5-64k/>64k]={}/{}/{} wr_sz[<=4k/5-64k/>64k]={}/{}/{} \
+             inline_unreaped[1/2-3/4-7/8+]={}/{}/{}/{} sq_avail[1/2-3/4-7/8+]={}/{}/{}/{}",
+            self.fid07_req_nsq.load(Ordering::Relaxed),
+            self.fid07_req_ncq.load(Ordering::Relaxed),
+            self.fid07_granted_nsq.load(Ordering::Relaxed),
+            self.fid07_granted_ncq.load(Ordering::Relaxed),
+            self.created_sq.load(Ordering::Relaxed),
+            self.created_cq.load(Ordering::Relaxed),
+            self.msix_irqs.load(Ordering::Relaxed),
+            self.intx_irqs.load(Ordering::Relaxed),
+            self.inline_dispatches.load(Ordering::Relaxed),
+            self.pool_dispatches.load(Ordering::Relaxed),
+            self.peak_inflight_ops.load(Ordering::Relaxed),
+            self.flush_cmds.load(Ordering::Relaxed),
+            self.fua_writes.load(Ordering::Relaxed),
+            self.rd_le4k.load(Ordering::Relaxed),
+            self.rd_5k_64k.load(Ordering::Relaxed),
+            self.rd_gt64k.load(Ordering::Relaxed),
+            self.wr_le4k.load(Ordering::Relaxed),
+            self.wr_5k_64k.load(Ordering::Relaxed),
+            self.wr_gt64k.load(Ordering::Relaxed),
+            self.unreaped_cq[0].load(Ordering::Relaxed),
+            self.unreaped_cq[1].load(Ordering::Relaxed),
+            self.unreaped_cq[2].load(Ordering::Relaxed),
+            self.unreaped_cq[3].load(Ordering::Relaxed),
+            self.sq_avail[0].load(Ordering::Relaxed),
+            self.sq_avail[1].load(Ordering::Relaxed),
+            self.sq_avail[2].load(Ordering::Relaxed),
+            self.sq_avail[3].load(Ordering::Relaxed),
+        )
+    }
+}
+
 pub(super) struct CtrlState {
     pub(super) cc: u32,
     pub(super) csts: u32,
@@ -295,6 +564,8 @@ pub(super) struct CtrlState {
     pub(super) asq: u64,
     pub(super) acq: u64,
     pub(super) page_size: u64,
+    pub(super) negotiated_nsq: u16,
+    pub(super) negotiated_ncq: u16,
     pub(super) admin_sq: Option<AdminSqState>,
     pub(super) qs_created: bool,
     pub(super) outstanding_aers: Vec<u16>,
@@ -302,7 +573,7 @@ pub(super) struct CtrlState {
 }
 
 impl CtrlState {
-    pub(super) fn new(vwc_present: bool) -> Self {
+    pub(super) fn new(vwc_present: bool, max_io_queues: u16) -> Self {
         Self {
             cc: 0,
             csts: 0,
@@ -310,6 +581,8 @@ impl CtrlState {
             asq: 0,
             acq: 0,
             page_size: 4096,
+            negotiated_nsq: max_io_queues,
+            negotiated_ncq: max_io_queues,
             admin_sq: None,
             qs_created: false,
             outstanding_aers: Vec::new(),

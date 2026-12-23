@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use super::regs::NVME_MAX_QUEUES_SLOTS;
+use super::regs::{NVME_MAX_QUEUES_SLOTS, NvmeStats};
 use crate::mem::GuestMemory;
 use crate::pci::bus::SnapshotCell;
 use crate::pci::msix::MsixState;
@@ -94,6 +94,7 @@ struct IntxState {
 pub(super) struct IrqCoordinator {
     msix: Arc<MsixState>,
     pub(super) irq_sink: Arc<dyn IrqSink>,
+    stats: Arc<NvmeStats>,
     intx_intid: u32,
     intx_disabled: AtomicBool,
     intms: AtomicU32,
@@ -102,16 +103,29 @@ pub(super) struct IrqCoordinator {
 }
 
 impl IrqCoordinator {
-    pub(super) fn new(msix: Arc<MsixState>, irq_sink: Arc<dyn IrqSink>, intx_intid: u32) -> Self {
+    pub(super) fn new(
+        msix: Arc<MsixState>,
+        irq_sink: Arc<dyn IrqSink>,
+        intx_intid: u32,
+        stats: Arc<NvmeStats>,
+    ) -> Self {
         Self {
             msix,
             irq_sink,
+            stats,
             intx_intid,
             intx_disabled: AtomicBool::new(false),
             intms: AtomicU32::new(0),
             pending_hint: AtomicU32::new(0),
             intx_lock: Mutex::new(IntxState { cq_pending_mask: 0, asserted: false }),
         }
+    }
+
+    // Pool jobs already carry the IRQ coordinator, so they can borrow the shared
+    // counters without cloning another Arc for every command.
+    #[inline]
+    pub(super) fn stats(&self) -> &NvmeStats {
+        &self.stats
     }
 
     #[inline]
@@ -166,7 +180,9 @@ impl IrqCoordinator {
     #[inline]
     fn try_raise_msix(&self, vector: u16) -> bool {
         if self.msix.is_enabled() {
-            self.msix.raise(vector, self.irq_sink.as_ref());
+            if self.msix.raise(vector, self.irq_sink.as_ref()) {
+                self.stats.record_msix_irq();
+            }
             true
         } else {
             false
@@ -207,6 +223,9 @@ impl IrqCoordinator {
             && st.cq_pending_mask != 0;
         if want != st.asserted {
             st.asserted = want;
+            if want {
+                self.stats.record_intx_irq();
+            }
             let _ = self.irq_sink.set_spi(self.intx_intid, want);
         }
     }
@@ -532,7 +551,7 @@ impl CompletionQueue {
         wake: &SqWake,
     ) -> PostCqeOutcome {
         let max_cap = self.size.saturating_sub(1);
-        let nearly_full = {
+        let used = {
             let mut st = self.inner.lock().unwrap();
             loop {
                 let head = self.head.load(Ordering::Acquire);
@@ -571,9 +590,10 @@ impl CompletionQueue {
                 st.phase ^= 1;
             }
             let head = self.head.load(Ordering::Acquire);
-            let used = if st.tail >= head { st.tail - head } else { self.size - head + st.tail };
-            usize::from(used) * 2 >= usize::from(self.size)
+            if st.tail >= head { st.tail - head } else { self.size - head + st.tail }
         };
+        irq.stats().record_unreaped(used);
+        let nearly_full = usize::from(used) * 2 >= usize::from(self.size);
         self.record_cqe_and_maybe_notify(irq, nearly_full, false);
         PostCqeOutcome::Posted { nearly_full }
     }
@@ -744,10 +764,18 @@ pub(super) struct AdminWorkerSlot {
     pub(super) handle: Option<JoinHandle<()>>,
 }
 
+/// `GUESTHOUSE_NVME_POLL_US` as nanoseconds: 0 (no polling) when unset or not a number, at most 200 µs.
+pub(super) fn parse_poll_us(val: Option<&str>) -> u64 {
+    val.and_then(|value| value.parse::<u64>().ok()).unwrap_or(0).min(200) * 1_000
+}
+
 /// Quiescent per-I/O-SQ wakeup controller (zero idle wakeups/s).
 pub(super) struct SqWake {
     pub(super) tail: AtomicU16,
     sleeping: AtomicBool,
+    poll_ns: u64,
+    /// Only the SQ worker updates this countdown, once per attempt to sleep.
+    pub(super) poll_skip: AtomicU32,
     /// Up to where the worker had taken commands when it fell asleep.
     slept_at: AtomicU16,
     /// The worker waits for room in the completion queue. Changed with that queue's lock held.
@@ -759,8 +787,17 @@ pub(super) struct SqWake {
 
 impl SqWake {
     pub(super) fn new() -> Self {
+        static POLL_NS: OnceLock<u64> = OnceLock::new();
+        Self::with_poll_ns(
+            *POLL_NS.get_or_init(|| parse_poll_us(std::env::var("GUESTHOUSE_NVME_POLL_US").ok().as_deref())),
+        )
+    }
+
+    pub(super) fn with_poll_ns(poll_ns: u64) -> Self {
         Self {
             tail: AtomicU16::new(0),
+            poll_ns,
+            poll_skip: AtomicU32::new(0),
             sleeping: AtomicBool::new(false),
             slept_at: AtomicU16::new(0),
             starved: AtomicBool::new(false),
@@ -798,6 +835,36 @@ impl SqWake {
             && self.slept_at.load(Ordering::Relaxed) == self.tail.load(Ordering::Acquire)
     }
 
+    #[inline]
+    pub(super) fn poll_tail(&self, head: u16) -> Option<u16> {
+        if self.poll_ns == 0 {
+            return None;
+        }
+        let skip = self.poll_skip.load(Ordering::Relaxed);
+        if skip != 0 {
+            self.poll_skip.store(skip - 1, Ordering::Relaxed);
+            return None;
+        }
+
+        let start = Instant::now();
+        loop {
+            for _ in 0..64 {
+                if self.is_stopped() {
+                    return None;
+                }
+                let tail = self.tail.load(Ordering::Acquire);
+                if tail != head {
+                    return Some(tail);
+                }
+                std::hint::spin_loop();
+            }
+            if start.elapsed().as_nanos() >= u128::from(self.poll_ns) {
+                self.poll_skip.store(16, Ordering::Relaxed);
+                return None;
+            }
+        }
+    }
+
     pub(super) fn wait_for_work(&self, head: u16) -> Option<u16> {
         if self.stop.load(Ordering::Acquire) {
             return None;
@@ -805,6 +872,11 @@ impl SqWake {
         let t = self.tail.load(Ordering::Acquire);
         if t != head {
             return Some(t);
+        }
+        // Poll before advertising sleep. On a miss the existing fenced recheck
+        // still catches any doorbell arriving between the poll and the wait.
+        if let Some(tail) = self.poll_tail(head) {
+            return Some(tail);
         }
         let mut g = self.mu.lock().unwrap();
         loop {

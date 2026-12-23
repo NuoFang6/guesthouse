@@ -55,6 +55,10 @@ pub(super) struct NvmeTestHarness {
 
 impl NvmeTestHarness {
     pub(super) fn new(max_io_queues: u16) -> Self {
+        Self::with_stats(max_io_queues, NvmeStats::new())
+    }
+
+    pub(super) fn with_stats(max_io_queues: u16, stats: NvmeStats) -> Self {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let disk_path = dir.path().join("nvme-test.raw");
         let file = std::fs::File::create(&disk_path).unwrap();
@@ -71,27 +75,29 @@ impl NvmeTestHarness {
             )
             .unwrap(),
         );
-        Self::with_backend_and_dir(max_io_queues, backend, Some(dir))
+        Self::with_backend_and_dir(max_io_queues, backend, Some(dir), stats)
     }
 
     pub(super) fn with_backend(max_io_queues: u16, backend: Arc<dyn BlockBackend>) -> Self {
-        Self::with_backend_and_dir(max_io_queues, backend, None)
+        Self::with_backend_and_dir(max_io_queues, backend, None, NvmeStats::new())
     }
 
     fn with_backend_and_dir(
         max_io_queues: u16,
         backend: Arc<dyn BlockBackend>,
         dir: Option<tempfile::TempDir>,
+        stats: NvmeStats,
     ) -> Self {
         let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, MEM_SIZE).unwrap());
         let irq = Arc::new(FakeIrqSink::new());
         let bdf = PciBdf::new(0, 3, 0);
         let intx_intid = INTID_PCIE_INTA + (u32::from(bdf.dev) % 4);
-        let nvme = Arc::new(NvmePci::new(
+        let nvme = Arc::new(NvmePci::with_stats(
             NvmePciConfig { bdf, serial: "GH-TEST-001".to_string(), max_io_queues, intx_intid },
             backend,
             Arc::clone(&mem),
             Arc::clone(&irq) as Arc<dyn IrqSink>,
+            stats,
         ));
 
         let bus = Arc::new(PciBus::new());
@@ -846,4 +852,61 @@ fn no_two_disks_have_the_same_subsystem_and_the_first_keeps_its_name() {
     let names = ["win0", "extra1", "extra2", "gh-a", "gh-b"].map(super::admin::subsystem_nqn);
     let expected = ["nvme-0", "extra1", "extra2", "gh-a", "gh-b"];
     assert_eq!(names, expected.map(|name| format!("nqn.2026-12.com.guesthouse:{name}")));
+}
+
+#[test]
+fn fid_number_of_queues_clamps_independently_and_resets() {
+    let mut h = NvmeTestHarness::new(4);
+    h.enable_controller(0);
+
+    // Asymmetric below-max request: 3 SQs (0-based 2), 2 CQs (0-based 1).
+    let (dw0, st) =
+        h.submit_admin(ADM_SET_FEATURES, 0, 0, 0, u32::from(FID_NUMBER_OF_QUEUES), (1 << 16) | 2, 0, 0);
+    assert_eq!(st, NVME_SUCCESS);
+    assert_eq!(dw0, (1 << 16) | 2);
+
+    // Current value matches negotiated counts; default (sel=1) reports controller max (4 -> 3).
+    let (dw0, st) = h.submit_admin(ADM_GET_FEATURES, 0, 0, 0, u32::from(FID_NUMBER_OF_QUEUES), 0, 0, 0);
+    assert_eq!((dw0, st), ((1 << 16) | 2, NVME_SUCCESS));
+    let (dw0, st) =
+        h.submit_admin(ADM_GET_FEATURES, 0, 0, 0, u32::from(FID_NUMBER_OF_QUEUES) | (1 << 8), 0, 0, 0);
+    assert_eq!((dw0, st), ((3 << 16) | 3, NVME_SUCCESS));
+
+    assert_eq!(h.nvme.core.stats.fid07_req_nsq.load(Ordering::Relaxed), 3);
+    assert_eq!(h.nvme.core.stats.fid07_req_ncq.load(Ordering::Relaxed), 2);
+    assert_eq!(h.nvme.core.stats.fid07_granted_nsq.load(Ordering::Relaxed), 3);
+    assert_eq!(h.nvme.core.stats.fid07_granted_ncq.load(Ordering::Relaxed), 2);
+
+    // Enforce negotiated CQ limit (2 granted on a 4-queue controller).
+    let (_, st) = h.submit_admin(ADM_CREATE_IO_CQ, 0, IO_CQ1_GPA, 0, 1 | (7 << 16), 0x3 | (1 << 16), 0, 0);
+    assert_eq!(st, NVME_SUCCESS);
+    let (_, st) = h.submit_admin(ADM_CREATE_IO_CQ, 0, IO_CQ2_GPA, 0, 2 | (7 << 16), 0x3 | (1 << 16), 0, 0);
+    assert_eq!(st, NVME_SUCCESS);
+    let (_, st) =
+        h.submit_admin(ADM_CREATE_IO_CQ, 0, IO_CQ2_GPA + 0x1000, 0, 3 | (7 << 16), 0x3 | (1 << 16), 0, 0);
+    assert_eq!(st, NVME_INVALID_QID | NVME_DNR);
+
+    // Enforce negotiated SQ limit (3 granted on a 4-queue controller) and reuse after delete.
+    let (_, st) = h.submit_admin(ADM_CREATE_IO_SQ, 0, IO_SQ1_GPA, 0, 1 | (7 << 16), 0x1 | (1 << 16), 0, 0);
+    assert_eq!(st, NVME_SUCCESS);
+    let (_, st) = h.submit_admin(ADM_CREATE_IO_SQ, 0, IO_SQ2_GPA, 0, 2 | (7 << 16), 0x1 | (1 << 16), 0, 0);
+    assert_eq!(st, NVME_SUCCESS);
+    let (_, st) =
+        h.submit_admin(ADM_CREATE_IO_SQ, 0, IO_SQ2_GPA + 0x1000, 0, 3 | (7 << 16), 0x1 | (1 << 16), 0, 0);
+    assert_eq!(st, NVME_SUCCESS);
+    let (_, st) =
+        h.submit_admin(ADM_CREATE_IO_SQ, 0, IO_SQ2_GPA + 0x2000, 0, 4 | (7 << 16), 0x1 | (1 << 16), 0, 0);
+    assert_eq!(st, NVME_INVALID_QID | NVME_DNR);
+    let (_, st) = h.submit_admin(ADM_DELETE_IO_SQ, 0, 0, 0, 1, 0, 0, 0);
+    assert_eq!(st, NVME_SUCCESS);
+    let (_, st) =
+        h.submit_admin(ADM_CREATE_IO_SQ, 0, IO_SQ2_GPA + 0x2000, 0, 4 | (7 << 16), 0x1 | (1 << 16), 0, 0);
+    assert_eq!(st, NVME_SUCCESS);
+
+    // Controller reset restores default max queues.
+    h.reg_write(REG_CC, 4, 0);
+    h.enable_controller(0);
+    let (dw0, st) = h.submit_admin(ADM_GET_FEATURES, 0, 0, 0, u32::from(FID_NUMBER_OF_QUEUES), 0, 0, 0);
+    assert_eq!((dw0, st), ((3 << 16) | 3, NVME_SUCCESS));
+    h.nvme.shutdown();
 }

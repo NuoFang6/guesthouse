@@ -91,6 +91,7 @@ struct NvmeCore {
     msix: Arc<MsixState>,
     irq: Arc<IrqCoordinator>,
     counters: Arc<IoCounters>,
+    stats: Arc<NvmeStats>,
     vwc_enabled: Arc<AtomicBool>,
     coalescing: Arc<CoalescingConfig>,
     io_pool: Arc<BoundedIoPool<NvmeIoJob, IoScratch>>,
@@ -124,12 +125,28 @@ impl NvmePci {
         mem: Arc<GuestMemory>,
         irq_sink: Arc<dyn IrqSink>,
     ) -> Self {
+        #[cfg(test)]
+        let stats = NvmeStats::new();
+        #[cfg(not(test))]
+        let stats = NvmeStats::from_env();
+        Self::with_stats(cfg, backend, mem, irq_sink, stats)
+    }
+
+    fn with_stats(
+        cfg: NvmePciConfig,
+        backend: Arc<dyn BlockBackend>,
+        mem: Arc<GuestMemory>,
+        irq_sink: Arc<dyn IrqSink>,
+        stats: NvmeStats,
+    ) -> Self {
         let max_io_queues = cfg.max_io_queues.clamp(1, NVME_MAX_IO_QUEUES_HARD);
         let msix = Arc::new(
             MsixState::new(MSIX_VECTORS, 2, BAR2_MSIX_TABLE_OFF, 2, BAR2_MSIX_PBA_OFF)
                 .with_devid(cfg.bdf.requester_id()),
         );
-        let irq = Arc::new(IrqCoordinator::new(Arc::clone(&msix), irq_sink, cfg.intx_intid));
+        let stats = Arc::new(stats);
+        let irq =
+            Arc::new(IrqCoordinator::new(Arc::clone(&msix), irq_sink, cfg.intx_intid, Arc::clone(&stats)));
         let bars = [
             BarDef { index: 0, size: BAR0_SIZE, kind: BarKind::Mem64 { prefetchable: false } },
             BarDef { index: 2, size: BAR2_SIZE, kind: BarKind::Mem64 { prefetchable: false } },
@@ -156,6 +173,7 @@ impl NvmePci {
             msix,
             irq,
             counters: Arc::new(IoCounters::new()),
+            stats,
             vwc_enabled: Arc::new(AtomicBool::new(vwc_present)),
             coalescing: Arc::new(CoalescingConfig::new()),
             io_pool,
@@ -164,7 +182,7 @@ impl NvmePci {
             admin_sq_pending: AtomicBool::new(false),
             admin_wake: Arc::new(AdminWake::new()),
             admin_worker: Mutex::new(AdminWorkerSlot { closing: false, handle: None }),
-            ctrl: Mutex::new(CtrlState::new(vwc_present)),
+            ctrl: Mutex::new(CtrlState::new(vwc_present, max_io_queues)),
             doorbells: RwLock::new(doorbells),
             doorbell_snap: SnapshotCell::new(initial_snap),
         });
@@ -199,6 +217,9 @@ impl NvmePci {
     pub fn shutdown(&self) -> bool {
         let _life = self.core.lifecycle();
         self.core.end_queues(false);
+        if self.core.stats.is_enabled() && self.core.stats.has_activity() {
+            eprintln!("{}", self.core.stats.summary(&self.core.serial));
+        }
         last_flush(self.core.backend.as_ref())
     }
 
@@ -601,6 +622,8 @@ impl NvmeCore {
             let mut st = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
             st.admin_sq = None;
             st.qs_created = false;
+            st.negotiated_nsq = self.max_io_queues;
+            st.negotiated_ncq = self.max_io_queues;
             st.outstanding_aers.clear();
             st.features = NvmeFeatures::with_vwc(vwc_present);
             if clear_admin_regs {
@@ -893,5 +916,7 @@ mod tests;
 mod tests_io;
 #[cfg(test)]
 mod tests_perf;
+#[cfg(test)]
+mod tests_poll;
 #[cfg(test)]
 mod tests_waits;
