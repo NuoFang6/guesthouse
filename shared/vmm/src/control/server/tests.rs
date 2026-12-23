@@ -6,6 +6,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc;
 
 use super::*;
+use crate::control::{MAX_INPUT_EVENTS_PER_RPC, dispatch_rpc, input};
 use crate::traits::{
     AccelStats, BlockStats, DiscError, VcpuAccelStats, VcpuExitCounts, VmStatus, VmmInputEvent,
 };

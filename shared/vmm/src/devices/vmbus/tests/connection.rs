@@ -127,7 +127,7 @@ fn eom_retries_busy_slot_in_fifo_order_and_bounds_outstanding_replies() {
 pub(crate) fn check_resampled_offers(
     mem: Arc<GuestMemory>,
     synic: Arc<dyn SynicBackend>,
-    irqfd: RawFd,
+    irqfd: RawObject,
     mut consume: impl FnMut(bool) -> Vec<u8>,
 ) {
     use crate::os::{EventPoller, PollEvent};

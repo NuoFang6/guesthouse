@@ -573,7 +573,7 @@ fn perf_10_12_contiguous_slice_coalescing_and_cache_line_padding() {
             (base.add(20480), 4096), // merges -> 8192 bytes
         ]
     };
-    let mut iovs = [libc::iovec { iov_base: core::ptr::null_mut(), iov_len: 0 }; 64];
+    let mut iovs = [crate::os::IoVec { iov_base: core::ptr::null_mut(), iov_len: 0 }; 64];
     let n = coalesce_to_stack_iovs(&raw_slices, |p| p, &mut iovs).expect("fits in stack iovs");
     assert_eq!(n, 2);
     assert_eq!(iovs[0].iov_base as usize, base as usize);
@@ -583,7 +583,7 @@ fn perf_10_12_contiguous_slice_coalescing_and_cache_line_padding() {
 
     // 3. Verify `FileBlockBackend::readv`/`writev` round-trip with both coalesced contiguous
     //    slices and >64 non-contiguous disjoint slices (heap fallback).
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let img = dir.path().join("coal.raw");
     File::create(&img).unwrap().set_len(256 * 1024).unwrap();
     let file_be = FileBlockBackend::open(&img, "coal0".into(), BlockFlushMode::None, false, false).unwrap();

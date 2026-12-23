@@ -3,21 +3,26 @@
 //! `<run_dir>/console.log` capture, interactive `<run_dir>/serial.sock` Unix stream
 //! server, and host-to-guest RX injection.
 
+#[cfg(unix)]
 mod socket;
 #[cfg(test)]
 mod tests;
 
 use std::collections::VecDeque;
-use std::fs::{File, OpenOptions, Permissions};
-use std::io::{self, ErrorKind, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs::OpenOptions;
+#[cfg(unix)]
+use std::io::ErrorKind;
+use std::io::{self, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+#[cfg(unix)]
+pub use socket::Pl011SerialSocket;
+#[cfg(unix)]
 use socket::SerialTxHub;
-pub use socket::{MAX_CLIENT_TX_BUF, MAX_SERIAL_CLIENTS, Pl011SerialSocket};
 
 use crate::layout::INTID_PL011;
+use crate::os::{keep_private, make_private, open_nofollow};
 use crate::traits::{IrqSink, MmioDevice};
 
 // Register offsets (PL011 TRM Table 3-1).
@@ -55,6 +60,10 @@ const PL011_IDS: [u8; 8] = [0x11, 0x10, 0x14, 0x00, 0x0d, 0xf0, 0x05, 0xb1];
 const RX_FIFO_CAP: usize = 1024;
 /// Flush TX buffer automatically once it reaches this byte count (or on `\n`).
 const TX_FLUSH_THRESHOLD: usize = 256;
+/// Maximum concurrent connected serial console clients.
+pub const MAX_SERIAL_CLIENTS: usize = 4;
+/// Maximum buffered outgoing TX bytes per client (and in the staging queue) before dropping oldest bytes.
+pub const MAX_CLIENT_TX_BUF: usize = 64 * 1024;
 /// Default upper cap on `<run_dir>/console.log` growth (16 MiB) preventing host disk exhaustion.
 pub const DEFAULT_CONSOLE_LOG_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -62,6 +71,7 @@ struct Pl011Inner {
     rx_fifo: VecDeque<u8>,
     tx_buf: Vec<u8>,
     log_sink: Option<Box<dyn Write + Send>>,
+    #[cfg(unix)]
     tx_hub: Option<Arc<SerialTxHub>>,
     bytes_written: u64,
     max_log_bytes: u64,
@@ -85,6 +95,7 @@ impl Pl011Inner {
             rx_fifo: VecDeque::with_capacity(64),
             tx_buf: Vec::with_capacity(TX_FLUSH_THRESHOLD),
             log_sink,
+            #[cfg(unix)]
             tx_hub: None,
             bytes_written: 0,
             max_log_bytes,
@@ -173,13 +184,14 @@ impl Pl011 {
     ) -> io::Result<Self> {
         let sink: Option<Box<dyn Write + Send>> = match console_log {
             Some(path) => {
-                let file: File = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .mode(0o600)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                    .open(path)?;
-                file.set_permissions(Permissions::from_mode(0o600))?;
+                let file = open_nofollow(make_private(OpenOptions::new().create(true).append(true)), path)?;
+                if !file.metadata()?.is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "console log must be a regular file",
+                    ));
+                }
+                keep_private(&file)?;
                 max_log_bytes = max_log_bytes.saturating_sub(file.metadata()?.len());
                 Some(Box::new(file))
             }
@@ -204,14 +216,17 @@ impl Pl011 {
 
     /// Attach a quiescent interactive Unix stream socket server (`<run_dir>/serial.sock`)
     /// providing non-blocking bidirectional console I/O independent of `console_log`.
+    #[cfg(unix)]
     pub fn attach_socket(self: &Arc<Self>, socket_path: &Path) -> io::Result<Pl011SerialSocket> {
         socket::attach_serial_socket(self, socket_path)
     }
 
+    #[cfg(unix)]
     fn has_tx_hub(&self) -> bool {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).tx_hub.is_some()
     }
 
+    #[cfg(unix)]
     fn install_tx_hub(&self, hub: Arc<SerialTxHub>) -> io::Result<()> {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.tx_hub.is_some() {
@@ -224,6 +239,7 @@ impl Pl011 {
         Ok(())
     }
 
+    #[cfg(unix)]
     fn detach_tx_hub(&self, hub: &Arc<SerialTxHub>) {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.tx_hub.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, hub)) {
@@ -480,6 +496,7 @@ impl MmioDevice for Pl011 {
                         st.flush_tx();
                     }
                 }
+                #[cfg(unix)]
                 if let Some(ref hub) = st.tx_hub {
                     hub.push_tx_byte(byte);
                 }

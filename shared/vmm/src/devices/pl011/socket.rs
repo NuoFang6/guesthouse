@@ -18,16 +18,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use super::Pl011;
+use super::{MAX_CLIENT_TX_BUF, MAX_SERIAL_CLIENTS, Pl011};
 use crate::os::{
     EventPoller, PollEvent, create_nonblocking_pipe, disable_sigpipe, drain_raw_fd, get_random_bytes,
     verify_peer_euid, wake_raw_fd,
 };
 
-/// Maximum concurrent connected serial console clients.
-pub const MAX_SERIAL_CLIENTS: usize = 4;
-/// Maximum buffered outgoing TX bytes per client (and in the staging queue) before dropping oldest bytes.
-pub const MAX_CLIENT_TX_BUF: usize = 64 * 1024;
 /// Maximum bytes read from a client socket per poller iteration.
 const CLIENT_READ_CHUNK: usize = 1024;
 
@@ -495,3 +491,6 @@ fn flush_client_tx(poller: &EventPoller, fd: RawFd, clients: &mut BTreeMap<RawFd
     }
     remove
 }
+
+#[cfg(test)]
+mod tests;

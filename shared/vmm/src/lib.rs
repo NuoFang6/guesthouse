@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Native Rust virtual machine monitor (`guesthouse-vmm`: Apple `Hypervisor.framework` on macOS,
-//! Linux KVM on Linux).
-
-#![cfg(unix)]
+//! Linux KVM on Linux). On Windows its devices build and are tested, and it runs no guest yet.
+// What only a machine uses.
+#![cfg_attr(windows, allow(dead_code))]
 
 pub mod acpi;
 pub mod arch;
@@ -31,10 +31,12 @@ pub mod vcpu;
 pub mod virtio;
 
 pub use acpi::{AcpiBlobs, AcpiConfig, AcpiGicMsiMode, Arm64HypervAcpiConfig};
+#[cfg(unix)]
 pub use control::ControlServer;
+#[cfg(unix)]
+pub use devices::SwtpmBackend;
 pub use devices::{
-    ACPI_GED_EVT_PWRBTN, AcpiGed, BuiltinTpm2Backend, FwCfg, Ged, Pl011, Pl031, SwtpmBackend, TpmBackend,
-    TpmCrb,
+    ACPI_GED_EVT_PWRBTN, AcpiGed, BuiltinTpm2Backend, FwCfg, Ged, Pl011, Pl031, TpmBackend, TpmCrb,
 };
 pub use dtb::{DtbConfig, FdtBuilder, build_guest_dtb};
 pub use error::VmmError;
@@ -59,10 +61,11 @@ pub use mem::HvfStage2Mapper;
 pub use mem::{FakeStage2Mapper, GuestMemory, GuestPhysReader, GuestRamSpan};
 pub use mmio::{MmioRegion, MmioRouter, MmioRouterBuilder, MmioRouterError};
 pub use pci::{
-    BarDef, BarKind, KosmBusPci, KosmBusPciConfig, MsixState, NvmePci, NvmePciConfig, PciBdf, PciBus,
-    PciDevice, PciDummyFunc0, PciHostBridge, PvgFwdConfig, PvgFwdPci, parse_kosm_bus_services,
-    parse_service_mask,
+    BarDef, BarKind, KosmBusPci, MsixState, NvmePci, NvmePciConfig, PciBdf, PciBus, PciDevice, PciDummyFunc0,
+    PciHostBridge, parse_kosm_bus_services, parse_service_mask,
 };
+#[cfg(unix)]
+pub use pci::{KosmBusPciConfig, PvgFwdConfig, PvgFwdPci};
 pub use pio::{PioDevice, PioRegion, PioRouter, PioRouterBuilder, PioRouterError};
 pub use psci::{ExitReason, PsciAction, PsciCoordinator, VcpuPowerState};
 pub use smbios::{SmbiosBlobs, SmbiosConfig};

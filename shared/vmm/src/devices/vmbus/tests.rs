@@ -7,9 +7,9 @@ mod guest_buffers;
 
 use super::proto::{le16, le32, le64};
 use super::*;
+use crate::os::RawObject;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) use connection::check_resampled_offers;
-use std::os::fd::RawFd;
 #[cfg(target_os = "linux")]
 use std::{fs::File, io::Write, os::fd::AsRawFd};
 
@@ -29,7 +29,7 @@ struct Synic {
     slot_busy: AtomicBool,
     single_slot: AtomicBool,
     eventfd_supported: AtomicBool,
-    eventfd: Mutex<Option<(u32, RawFd)>>,
+    eventfd: Mutex<Option<(u32, RawObject)>>,
     #[cfg(target_os = "linux")]
     message_irq: Option<(File, File)>,
 }
@@ -55,7 +55,7 @@ impl SynicBackend for Synic {
     }
 
     #[cfg(target_os = "linux")]
-    fn eom_resample_fds(&self) -> Vec<(u32, RawFd)> {
+    fn eom_resample_fds(&self) -> Vec<(u32, RawObject)> {
         self.message_irq.iter().map(|(_, resample)| (1, resample.as_raw_fd())).collect()
     }
 
@@ -65,7 +65,7 @@ impl SynicBackend for Synic {
         Ok(())
     }
 
-    fn register_eventfd(&self, id: u32, fd: RawFd) -> Result<(), VmmError> {
+    fn register_eventfd(&self, id: u32, fd: RawObject) -> Result<(), VmmError> {
         if !self.eventfd_supported.load(Ordering::Acquire) {
             return Err(VmmError::unsupported("no eventfd"));
         }
@@ -73,7 +73,7 @@ impl SynicBackend for Synic {
         Ok(())
     }
 
-    fn unregister_eventfd(&self, id: u32, fd: RawFd) -> Result<(), VmmError> {
+    fn unregister_eventfd(&self, id: u32, fd: RawObject) -> Result<(), VmmError> {
         assert_eq!(self.eventfd.lock().unwrap().take(), Some((id, fd)));
         Ok(())
     }
@@ -533,7 +533,7 @@ fn slow_inlined_signal_event_dispatches_without_dereferencing_the_connection_id(
     assert_eq!(*g.device.notifications.lock().unwrap(), 1);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn eventfd_worker_drains_counter_reopens_and_joins() {
     use std::time::Duration;
@@ -546,9 +546,14 @@ fn eventfd_worker_drains_counter_reopens_and_joins() {
     for i in 1..=2 {
         let (id, fd) = g.synic.eventfd.lock().unwrap().unwrap();
         assert_eq!(id, 1);
-        let count = 9u64.to_ne_bytes();
-        // SAFETY: fd is borrowed while the binding remains open and count has eight bytes.
-        assert_eq!(unsafe { libc::write(fd, count.as_ptr().cast(), 8) }, 8);
+        #[cfg(target_os = "linux")]
+        {
+            let count = 9u64.to_ne_bytes();
+            // SAFETY: fd is borrowed while the binding remains open and count has eight bytes.
+            assert_eq!(unsafe { libc::write(fd, count.as_ptr().cast(), 8) }, 8);
+        }
+        #[cfg(windows)]
+        crate::os::signal_event(fd).unwrap();
         let (n, _) = g
             .device
             .notified

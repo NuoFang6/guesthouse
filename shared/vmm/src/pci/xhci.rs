@@ -26,10 +26,12 @@ mod usb_stick;
 
 use crate::layout::INTID_PCIE_INTA;
 use crate::mem::GuestMemory;
+use crate::os::OwnedObject;
 use crate::pci::ahci::media::CdromMedia;
 use crate::pci::bus::{BarDef, BarKind, PCI_COMMAND_INTX_DISABLE, PciBdf, PciDevice};
 use crate::pci::msix::{MSIX_CAP_SIZE, MsixState};
 use crate::traits::{DiscError, IrqSink, VmmInputEvent};
+#[cfg(unix)]
 pub use camera::CameraSocketServer;
 use camera::UsbUvcCamera;
 use device::UsbDevice;
@@ -41,7 +43,7 @@ use passthrough::{PassthroughWorker, UsbPassthroughDevice};
 use regs::*;
 use ring_exec::{complete_transfer_td, process_command, wake_ep};
 use std::io;
-use std::os::fd::OwnedFd;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -679,7 +681,7 @@ impl XhciPci {
         cd.change_disc(path, force)
     }
 
-    pub fn change_disc_fd(&self, fd: OwnedFd, force: bool) -> Result<(), DiscError> {
+    pub fn change_disc_fd(&self, fd: OwnedObject, force: bool) -> Result<(), DiscError> {
         let mut st = self.core.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(ref mut cd) = st.cdrom else {
             return Err(DiscError::Unsupported("disc drive is not attached".to_string()));

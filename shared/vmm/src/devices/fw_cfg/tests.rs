@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 
-use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::Write;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::symlink;
 
 use super::*;
 use crate::layout::{RAM_BASE, host_page_size};
+use crate::os::test_link;
 
 fn dma_exec(fw: &FwCfg, mem: &GuestMemory, desc_gpa: u64, ctrl: u32, len: u32, addr: u64) -> u32 {
     let mut req = [0u8; 16];
@@ -411,23 +409,25 @@ fn direct_boot_validates_caps_regular_files_symlinks_fifo_and_cmdline() {
 
     // Symlink kernel or initrd rejected via O_NOFOLLOW.
     let sym_kernel = dir.path().join("kernel.lnk");
-    symlink(&valid_kernel, &sym_kernel).unwrap();
-    assert!(fw.set_direct_boot(&sym_kernel, None, None).is_err());
-    assert!(fw.set_direct_boot(&valid_kernel, Some(&sym_kernel), None).is_err());
+    if test_link(&valid_kernel, &sym_kernel) {
+        assert!(fw.set_direct_boot(&sym_kernel, None, None).is_err());
+        assert!(fw.set_direct_boot(&valid_kernel, Some(&sym_kernel), None).is_err());
+    }
 
     // Directory rejected as non-regular file.
-    assert_eq!(fw.set_direct_boot(dir.path(), None, None).unwrap_err().kind(), ErrorKind::InvalidInput);
-    assert_eq!(
-        fw.set_direct_boot(&valid_kernel, Some(dir.path()), None).unwrap_err().kind(),
-        ErrorKind::InvalidInput
-    );
+    let not_a_file = if cfg!(windows) { ErrorKind::PermissionDenied } else { ErrorKind::InvalidInput };
+    assert_eq!(fw.set_direct_boot(dir.path(), None, None).unwrap_err().kind(), not_a_file);
+    assert_eq!(fw.set_direct_boot(&valid_kernel, Some(dir.path()), None).unwrap_err().kind(), not_a_file);
 
     // FIFO rejected immediately without blocking.
-    let fifo_path = dir.path().join("boot.fifo");
-    let fifo_cstr = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
-    // SAFETY: valid NUL-terminated path for `mkfifo`.
-    assert_eq!(unsafe { libc::mkfifo(fifo_cstr.as_ptr(), 0o600) }, 0);
-    assert_eq!(fw.set_direct_boot(&fifo_path, None, None).unwrap_err().kind(), ErrorKind::InvalidInput);
+    #[cfg(unix)]
+    {
+        let fifo_path = dir.path().join("boot.fifo");
+        let fifo_cstr = std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: valid NUL-terminated path for `mkfifo`.
+        assert_eq!(unsafe { libc::mkfifo(fifo_cstr.as_ptr(), 0o600) }, 0);
+        assert_eq!(fw.set_direct_boot(&fifo_path, None, None).unwrap_err().kind(), ErrorKind::InvalidInput);
+    }
 
     // Embedded NUL in cmdline rejected.
     assert_eq!(

@@ -36,7 +36,9 @@ pub use pflash::{X86PFlash, X86PFlashBacking};
 pub use pit::{I8254Pit, PitSpeakerPort};
 pub use pm::{FwCfgPio, Ich9PmDevice, PciLegacyConfigPio, ResetControlPort, x86_acpi_ged};
 pub use q35::{Ich9LpcBridge, Q35HostBridge};
-pub use serial::{Com1Serial, Com1SerialSocket};
+pub use serial::Com1Serial;
+#[cfg(unix)]
+pub use serial::Com1SerialSocket;
 pub use smm::{
     ApmSmiPort, NoopSmiInjector, NoopSmmMemoryController, PORT_APM_CTRL, PORT_APM_STS, SMI_FEATURE_BROADCAST,
     SmiInjector, SmiTarget, SmmCoordinator, SmmMemoryController, SmmMemoryLayout, X86_SMRAM_ASEG_BASE,

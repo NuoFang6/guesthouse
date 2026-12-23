@@ -354,6 +354,9 @@ impl Drop for SwtpmBackend {
 }
 
 #[cfg(test)]
+mod protocol_tests;
+
+#[cfg(test)]
 mod tests {
     use super::super::proto::{TPM_RC_SUCCESS, TPM_ST_NO_SESSIONS, TPM2_CC_STARTUP};
     use super::*;

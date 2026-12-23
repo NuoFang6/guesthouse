@@ -216,7 +216,8 @@ impl GuestMemory {
     /// Discard only full host pages contained in `[gpa, gpa + len)`.
     ///
     /// Returns `Some(discarded_bytes)` on valid bounds, or `None` if `[gpa, gpa + len)` lies
-    /// outside guest RAM or overlaps closed SMRAM.
+    /// outside guest RAM or overlaps closed SMRAM. Windows takes no pages back, so there it is what was
+    /// asked for and no memory is freed.
     pub fn discard_range(&self, gpa: u64, len: usize) -> Option<usize> {
         let _dma_guard = self.begin_dma();
         let off = self.checked_offset(gpa, len)?;
@@ -235,7 +236,7 @@ impl GuestMemory {
 
         // SAFETY: the range covers whole pages in this shared mapping at `aligned_start`.
         unsafe {
-            crate::os::discard_guest_ram(host_start, aligned_len, self.as_raw_fd(), aligned_start as u64);
+            crate::os::discard_guest_ram(host_start, aligned_len, self.as_raw_object(), aligned_start as u64);
         }
 
         Some(aligned_len)

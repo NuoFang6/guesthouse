@@ -46,12 +46,7 @@ impl Pl031State {
 /// Windows reads its hardware clock as local time, so its RTC has to start there; with UTC the
 /// guest's clock is off by the time zone until something on the network corrects it.
 pub fn local_time_offset_secs() -> i64 {
-    let now = Pl031::host_unix_secs() as libc::time_t;
-    // SAFETY: `tm` is plain data that localtime_r fills, and both pointers live across the call.
-    unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&now, &mut tm).is_null() { 0 } else { tm.tm_gmtoff as i64 }
-    }
+    crate::os::local_time_offset_secs()
 }
 
 /// ARM PrimeCell PL031 RTC device backed by host `SystemTime`.

@@ -78,11 +78,7 @@ impl BuiltinTpm2State {
     }
 
     pub(super) fn fill_random(&mut self, dst: &mut [u8]) -> Result<(), u32> {
-        fill_random_with(dst, |chunk| {
-            // `getentropy` accepts up to 256 bytes per call on macOS/POSIX.
-            // SAFETY: `chunk.as_mut_ptr()` is valid for writes of `chunk.len()` bytes.
-            unsafe { libc::getentropy(chunk.as_mut_ptr().cast(), chunk.len()) }
-        })
+        fill_random_with(dst, |chunk| if crate::os::get_random_bytes(chunk).is_ok() { 0 } else { -1 })
     }
 
     pub(super) fn hierarchy_seed(&self, hierarchy: u32) -> Result<&[u8; 32], u32> {

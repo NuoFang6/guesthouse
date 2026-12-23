@@ -526,7 +526,55 @@ fn bot_failed_data_in_emits_zlp_before_csw() {
 }
 
 #[test]
-fn uvc_camera_hotplugs_negotiates_probe_and_streams_yuy2_bulk_frame() {
+fn uvc_camera_negotiates_probe_and_frames_yuy2_in_bulk() {
+    use super::camera::{CAMERA_FRAME_BYTES, UsbUvcCamera};
+    use super::device::{ControlResult, SetupPacket, TransferResult, UsbDevice};
+
+    let mut cam = UsbUvcCamera::new();
+    let dev_res = cam.handle_control(SetupPacket::from_bytes([0x80, 0x06, 0x00, 0x01, 0, 0, 18, 0]), &[]);
+    assert!(matches!(dev_res, ControlResult::DataIn(ref b) if b.len() == 18 && b[8] == 0xf4 && b[9] == 0x46));
+    let cfg_res = cam.handle_control(SetupPacket::from_bytes([0x80, 0x06, 0x00, 0x02, 0, 0, 0xff, 0]), &[]);
+    assert!(matches!(cfg_res, ControlResult::DataIn(ref b) if b.len() == 159));
+    let probe = cam.handle_control(SetupPacket::from_bytes([0xa1, 0x81, 0x00, 0x01, 0x01, 0x00, 26, 0]), &[]);
+    let probe_bytes = match probe {
+        ControlResult::DataIn(b) => b,
+        other => panic!("unexpected probe reply: {other:?}"),
+    };
+    assert_eq!(probe_bytes.len(), 26);
+    assert_eq!(u32::from_le_bytes(probe_bytes[18..22].try_into().unwrap()), CAMERA_FRAME_BYTES as u32);
+    assert_eq!(
+        cam.handle_control(
+            SetupPacket::from_bytes([0x21, 0x01, 0x00, 0x02, 0x01, 0x00, 26, 0]),
+            &probe_bytes
+        ),
+        ControlResult::Ack
+    );
+    assert_eq!(cam.handle_transfer(0x81, &[], 512), TransferResult::Nak);
+
+    let mut frame = vec![0x5au8; CAMERA_FRAME_BYTES];
+    frame[0] = 0x11;
+    frame[CAMERA_FRAME_BYTES - 1] = 0x99;
+    cam.push_frame(frame);
+    let mut collected = Vec::with_capacity(CAMERA_FRAME_BYTES);
+    let mut saw_eof = false;
+    while !saw_eof {
+        match cam.handle_transfer(0x81, &[], 4096) {
+            TransferResult::Complete(chunk) => {
+                assert_eq!(chunk[0], 2);
+                saw_eof = (chunk[1] & 0x02) != 0;
+                collected.extend_from_slice(&chunk[2..]);
+            }
+            other => panic!("expected frame chunk, got {other:?}"),
+        }
+    }
+    assert_eq!(collected.len(), CAMERA_FRAME_BYTES);
+    assert_eq!(collected[0], 0x11);
+    assert_eq!(collected[CAMERA_FRAME_BYTES - 1], 0x99);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_viewer_on_the_camera_socket_plugs_the_camera_in_and_out() {
     use super::camera::{CAMERA_FRAME_BYTES, CameraSocketServer};
     use std::io::Write as _;
     use std::os::unix::net::UnixStream;
@@ -577,55 +625,6 @@ fn uvc_camera_hotplugs_negotiates_probe_and_streams_yuy2_bulk_frame() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_ne!(xhci.bar_read(0, p3_off, 4) as u32 & PORTSC_CCS, 0);
-
-    // Direct unit check on UVC control descriptors, probe/commit, and bulk frame framing.
-    {
-        use super::device::{ControlResult, SetupPacket, TransferResult, UsbDevice};
-        let mut cam = super::camera::UsbUvcCamera::new();
-        let dev_res = cam.handle_control(SetupPacket::from_bytes([0x80, 0x06, 0x00, 0x01, 0, 0, 18, 0]), &[]);
-        assert!(
-            matches!(dev_res, ControlResult::DataIn(ref b) if b.len() == 18 && b[8] == 0xf4 && b[9] == 0x46)
-        );
-        let cfg_res =
-            cam.handle_control(SetupPacket::from_bytes([0x80, 0x06, 0x00, 0x02, 0, 0, 0xff, 0]), &[]);
-        assert!(matches!(cfg_res, ControlResult::DataIn(ref b) if b.len() == 159));
-        let probe =
-            cam.handle_control(SetupPacket::from_bytes([0xa1, 0x81, 0x00, 0x01, 0x01, 0x00, 26, 0]), &[]);
-        let probe_bytes = match probe {
-            ControlResult::DataIn(b) => b,
-            other => panic!("unexpected probe reply: {other:?}"),
-        };
-        assert_eq!(probe_bytes.len(), 26);
-        assert_eq!(u32::from_le_bytes(probe_bytes[18..22].try_into().unwrap()), CAMERA_FRAME_BYTES as u32);
-        assert_eq!(
-            cam.handle_control(
-                SetupPacket::from_bytes([0x21, 0x01, 0x00, 0x02, 0x01, 0x00, 26, 0]),
-                &probe_bytes
-            ),
-            ControlResult::Ack
-        );
-        assert_eq!(cam.handle_transfer(0x81, &[], 512), TransferResult::Nak);
-
-        let mut frame = vec![0x5au8; CAMERA_FRAME_BYTES];
-        frame[0] = 0x11;
-        frame[CAMERA_FRAME_BYTES - 1] = 0x99;
-        cam.push_frame(frame);
-        let mut collected = Vec::with_capacity(CAMERA_FRAME_BYTES);
-        let mut saw_eof = false;
-        while !saw_eof {
-            match cam.handle_transfer(0x81, &[], 4096) {
-                TransferResult::Complete(chunk) => {
-                    assert_eq!(chunk[0], 2);
-                    saw_eof = (chunk[1] & 0x02) != 0;
-                    collected.extend_from_slice(&chunk[2..]);
-                }
-                other => panic!("expected frame chunk, got {other:?}"),
-            }
-        }
-        assert_eq!(collected.len(), CAMERA_FRAME_BYTES);
-        assert_eq!(collected[0], 0x11);
-        assert_eq!(collected[CAMERA_FRAME_BYTES - 1], 0x99);
-    }
 
     // Stream one full frame over camera.sock, verify disconnect detaches Port 3 cleanly.
     let frame = vec![0x33u8; CAMERA_FRAME_BYTES];

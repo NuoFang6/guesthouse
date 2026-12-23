@@ -8,12 +8,15 @@ pub mod bus;
 pub mod ecam;
 pub mod gpupv;
 pub mod hda;
+#[cfg_attr(windows, path = "kosm_bus_windows.rs")]
 pub mod kosm_bus;
+mod kosm_services;
 pub mod msi;
 pub mod msix;
 #[cfg(target_os = "linux")]
 pub mod nvfwd;
 pub mod nvme;
+#[cfg(unix)]
 pub mod pvg_fwd;
 pub mod xhci;
 
@@ -27,14 +30,22 @@ pub use gpupv::{
     GPUPV_RENDER_DEFAULT_DEVICE_ID, GPUPV_RENDER_DEFAULT_HOSTCAPS, GPUPV_RENDER_DEFAULT_LUID,
     GPUPV_RENDER_DEFAULT_VENDOR_ID, GPUPV_RENDER_DEFAULT_VERSION, GpupvRenderConfig, GpupvRenderPci,
 };
-pub use hda::{HdaConfig, HdaPci, SoundEnd, SoundLink};
-pub use kosm_bus::{KosmBusPci, KosmBusPciConfig, parse_kosm_bus_services, parse_service_mask};
+#[cfg(unix)]
+pub use hda::SoundLink;
+pub use hda::{HdaConfig, HdaPci, SoundEnd};
+pub use kosm_bus::KosmBusPci;
+#[cfg(unix)]
+pub use kosm_bus::KosmBusPciConfig;
+pub use kosm_services::{parse_kosm_bus_services, parse_service_mask};
 pub use msix::MsixState;
 #[cfg(target_os = "linux")]
 pub use nvfwd::{NvfwdProxyConfig, NvfwdProxyPci};
 pub use nvme::{NvmePci, NvmePciConfig};
+#[cfg(unix)]
 pub use pvg_fwd::{PvgFwdConfig, PvgFwdPci};
-pub use xhci::{CameraSocketServer, XhciConfig, XhciPci};
+#[cfg(unix)]
+pub use xhci::CameraSocketServer;
+pub use xhci::{XhciConfig, XhciPci};
 
 /// Read `size` (`1`, `2`, `4`, or `8`) little-endian bytes from `buf` at `offset`, zero-padded on OOB.
 #[inline]

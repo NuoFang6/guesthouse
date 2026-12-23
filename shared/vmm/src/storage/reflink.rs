@@ -4,13 +4,15 @@
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, RandomState};
 use std::io;
-use std::os::fd::AsRawFd;
+
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
 use super::{BlockBackend, BlockFlushMode, CowOverlayBackend, open_image, raw_backend};
 use crate::machine::DiskCowMode;
+use crate::os::{AsRawObject, make_private, open_nofollow};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ThrowawayImageMode {
@@ -35,14 +37,16 @@ pub fn create_unlinked_delta(dir: &Path) -> io::Result<File> {
     }
     let nonce = RandomState::new().hash_one(std::process::id());
     let path = dir.join(format!(".guesthouse-{nonce:016x}"));
-    let delta = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&path)?;
+    let mut options = OpenOptions::new();
+    make_private(options.read(true).write(true).create_new(true));
+    let delta = open_nofollow(&mut options, &path)?;
+    #[cfg(windows)]
+    let sparse = crate::os::set_sparse(&delta);
+    // Removed while it is open, it lasts until the last handle is closed.
     fs::remove_file(path)?;
+    // One that isn't would take as much room as the whole disk.
+    #[cfg(windows)]
+    sparse?;
     Ok(delta)
 }
 
@@ -86,7 +90,10 @@ fn throwaway_on(
     let base = open_image(base_path, true)?;
     let scratch = scratch()?;
     let copied = match scratch.metadata()?.len() {
-        0 => mode != DiskCowMode::Overlay && crate::os::reflink_file(base.as_raw_fd(), scratch.as_raw_fd())?,
+        0 => {
+            mode != DiskCowMode::Overlay
+                && crate::os::reflink_file(base.as_raw_object(), scratch.as_raw_object())?
+        }
         // An overlay is longer, by its map.
         begun => keep && begun == base.metadata()?.len(),
     };
@@ -103,7 +110,7 @@ fn throwaway_on(
     }
 
     let (base, _) = raw_backend(base, None, serial, flush_mode, nocache, true)?;
-    crate::os::configure_disk_nocache(scratch.as_raw_fd(), nocache);
+    crate::os::configure_disk_nocache(scratch.as_raw_object(), nocache);
     let overlay = if keep { CowOverlayBackend::kept } else { CowOverlayBackend::new };
     let backend = overlay(base, scratch, flush_mode)?;
     Ok((Arc::new(backend), ThrowawayImageMode::CowOverlay))

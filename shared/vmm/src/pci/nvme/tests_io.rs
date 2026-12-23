@@ -324,7 +324,7 @@ fn page_size_16k_mps2_and_error_handling_bounds_prp_and_readonly() {
     h.nvme.shutdown();
 
     // 2) Read-only backend exposes NSATTR bit 0 and rejects writes with NVME_WRITE_TO_RO.
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let ro_path = dir.path().join("ro.raw");
     std::fs::File::create(&ro_path).unwrap().set_len(64 * 1024).unwrap();
     let ro_backend = Arc::new(
@@ -468,7 +468,7 @@ impl BlockBackend for LargeSectors {
 
 #[test]
 fn a_drive_with_4096_byte_sectors_is_addressed_in_them() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("4k.raw");
     std::fs::File::create(&path).unwrap().set_len(DISK_SIZE).unwrap();
     let file = FileBlockBackend::open(&path, "4K-1".to_string(), BlockFlushMode::None, false, false).unwrap();

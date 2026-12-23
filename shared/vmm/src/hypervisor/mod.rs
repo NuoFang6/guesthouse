@@ -11,11 +11,11 @@ pub mod hvf;
 #[cfg(target_os = "linux")]
 pub mod kvm;
 
-use std::os::fd::RawFd;
 use std::sync::Mutex;
 
 use crate::error::VmmError;
 use crate::layout::GICM_DOORBELL_IPA;
+use crate::os::RawObject;
 
 /// Full PCIe Message Signaled Interrupt routing tuple `(devid, address, data)`.
 ///
@@ -76,12 +76,12 @@ pub trait IrqChip: Send + Sync {
 
     /// Bind a kernel `eventfd` (`fd`) to inject GSI `gsi` directly from out-of-process workers
     /// without exiting to the VMM main loop (KVM `KVM_IRQFD`).
-    fn register_irqfd(&self, _fd: RawFd, _gsi: u32) -> Result<(), VmmError> {
+    fn register_irqfd(&self, _fd: RawObject, _gsi: u32) -> Result<(), VmmError> {
         Err(VmmError::unsupported("irqfd is not supported by this interrupt controller"))
     }
 
     /// Unbind a previously registered kernel `irqfd`.
-    fn unregister_irqfd(&self, _fd: RawFd, _gsi: u32) -> Result<(), VmmError> {
+    fn unregister_irqfd(&self, _fd: RawObject, _gsi: u32) -> Result<(), VmmError> {
         Err(VmmError::unsupported("irqfd is not supported by this interrupt controller"))
     }
 }
@@ -145,7 +145,7 @@ pub trait IoeventRegistry: Send + Sync {
     /// matching `datamatch`.
     fn register_ioevent(
         &self,
-        fd: RawFd,
+        fd: RawObject,
         addr: IoeventAddr,
         datamatch: IoeventDataMatch,
     ) -> Result<(), VmmError>;
@@ -153,7 +153,7 @@ pub trait IoeventRegistry: Send + Sync {
     /// Unregister a previously registered `ioeventfd`.
     fn unregister_ioevent(
         &self,
-        fd: RawFd,
+        fd: RawObject,
         addr: IoeventAddr,
         datamatch: IoeventDataMatch,
     ) -> Result<(), VmmError>;
@@ -166,7 +166,7 @@ pub struct NoopIoeventRegistry;
 impl IoeventRegistry for NoopIoeventRegistry {
     fn register_ioevent(
         &self,
-        _fd: RawFd,
+        _fd: RawObject,
         _addr: IoeventAddr,
         _datamatch: IoeventDataMatch,
     ) -> Result<(), VmmError> {
@@ -175,7 +175,7 @@ impl IoeventRegistry for NoopIoeventRegistry {
 
     fn unregister_ioevent(
         &self,
-        _fd: RawFd,
+        _fd: RawObject,
         _addr: IoeventAddr,
         _datamatch: IoeventDataMatch,
     ) -> Result<(), VmmError> {
@@ -186,7 +186,7 @@ impl IoeventRegistry for NoopIoeventRegistry {
 /// Recorded `ioeventfd` registration used in unit tests.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct FakeIoeventEntry {
-    pub fd: RawFd,
+    pub fd: RawObject,
     pub addr: IoeventAddr,
     pub datamatch: IoeventDataMatch,
 }
@@ -210,7 +210,7 @@ impl FakeIoeventRegistry {
 impl IoeventRegistry for FakeIoeventRegistry {
     fn register_ioevent(
         &self,
-        fd: RawFd,
+        fd: RawObject,
         addr: IoeventAddr,
         datamatch: IoeventDataMatch,
     ) -> Result<(), VmmError> {
@@ -225,7 +225,7 @@ impl IoeventRegistry for FakeIoeventRegistry {
 
     fn unregister_ioevent(
         &self,
-        fd: RawFd,
+        fd: RawObject,
         addr: IoeventAddr,
         datamatch: IoeventDataMatch,
     ) -> Result<(), VmmError> {

@@ -6,13 +6,16 @@ use crate::error::VmmError;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use crate::hypervisor::hvf::HvfStage2Mapper;
 use crate::layout::{IPA_LIMIT, RAM_BASE, host_page_size};
-use crate::os::SUPERPAGE_ALIGN;
+use crate::os::{AsRawObject, OwnedObject, RawObject};
 use crate::traits::Stage2Mapper;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use guesthouse_hvf_sys::{MemoryFlags, Vm};
+#[cfg(unix)]
 use std::ffi::CString;
 use std::io;
+#[cfg(unix)]
 use std::os::fd::{BorrowedFd, FromRawFd, OwnedFd, RawFd};
+#[cfg(unix)]
 use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -25,6 +28,7 @@ pub(crate) use access::{volatile_copy_from_guest, volatile_copy_to_guest, volati
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod resident;
 
+#[cfg(unix)]
 const SHM_CREATE_RETRIES: usize = 8;
 
 /// Hugetlbfs rounds mmap lengths up to a huge page, which could replace pages
@@ -40,77 +44,6 @@ pub(crate) fn validate_memfd_page_size(fd: RawFd) -> io::Result<()> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "hugetlbfs memfd is unsupported"));
     }
     Ok(())
-}
-
-/// Map `size` bytes of `raw_fd` with `MAP_SHARED`, aligning the host virtual address to
-/// [`SUPERPAGE_ALIGN`] (2 MiB) whenever `size >= 2 MiB` via an atomic `PROT_NONE` reservation
-/// + `MAP_FIXED` overlay + trim `munmap`, falling back cleanly to regular `mmap(NULL)`.
-///
-/// # Safety
-/// `raw_fd` must be a valid open file descriptor sized to at least `size` bytes, and `size`
-/// must be a non-zero multiple of `host_page_size()`.
-unsafe fn mmap_shared_aligned(raw_fd: RawFd, size: usize) -> *mut libc::c_void {
-    if size >= SUPERPAGE_ALIGN
-        && let Some(reserve_len) = size.checked_add(SUPERPAGE_ALIGN)
-    {
-        // SAFETY: anonymous `PROT_NONE` reservation of `size + 2 MiB` VA space.
-        let reserve = unsafe {
-            libc::mmap(
-                core::ptr::null_mut(),
-                reserve_len,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
-                0,
-            )
-        };
-        if reserve != libc::MAP_FAILED {
-            let base = reserve as usize;
-            let aligned = (base + SUPERPAGE_ALIGN - 1) & !(SUPERPAGE_ALIGN - 1);
-            let lead = aligned - base;
-            let trail_start = aligned + size;
-            let trail = (base + reserve_len) - trail_start;
-
-            // SAFETY: `[aligned, aligned + size)` lies strictly inside our `PROT_NONE`
-            // reservation; `MAP_FIXED` atomically replaces only that subrange.
-            let mapped = unsafe {
-                libc::mmap(
-                    aligned as *mut libc::c_void,
-                    size,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_SHARED | libc::MAP_FIXED,
-                    raw_fd,
-                    0,
-                )
-            };
-            // SAFETY: Only the page-aligned prefix and suffix are unconditionally
-            // ours. A failed MAP_FIXED may already have removed the middle VMA
-            // and another thread may have claimed its address.
-            unsafe {
-                if lead > 0 {
-                    libc::munmap(reserve, lead);
-                }
-                if trail > 0 {
-                    libc::munmap(trail_start as *mut libc::c_void, trail);
-                }
-            }
-            if mapped != libc::MAP_FAILED {
-                return mapped;
-            }
-        }
-    }
-
-    // SAFETY: fallback regular `MAP_SHARED` mapping when `< 2 MiB` or reservation fails.
-    unsafe {
-        libc::mmap(
-            core::ptr::null_mut(),
-            size,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED,
-            raw_fd,
-            0,
-        )
-    }
 }
 
 /// Read-only guest physical memory view used by instruction fetch and Stage-1 page-table walks.
@@ -136,10 +69,10 @@ pub struct GuestRamSpan {
 /// Shared guest RAM region mapped at `base_ipa` (typically [`RAM_BASE`] = `0x4000_0000` on ARM64,
 /// or `0x0000_0000` with an optional split above the 32-bit PCI MMIO hole on x86_64).
 ///
-/// The backing [`OwnedFd`] is retained for `SCM_RIGHTS` sharing with peer host processes
-/// (such as `pvg-host` or `guesthouse-daemon`).
+/// The backing [`OwnedObject`] is retained for sharing with peer host processes (such as `pvg-host` or
+/// `guesthouse-daemon`), which is done with `SCM_RIGHTS` on Unix.
 pub struct GuestMemory {
-    fd: OwnedFd,
+    backing: OwnedObject,
     ptr: NonNull<u8>,
     size: usize,
     base_ipa: u64,
@@ -231,6 +164,7 @@ impl GuestMemory {
     ///
     /// Validates regular-file length (`>= total_size`) and, on Linux, requires `F_SEAL_SHRINK |
     /// F_SEAL_GROW | F_SEAL_SEAL` so no peer can shrink or mutate the backing size under KVM.
+    #[cfg(unix)]
     pub fn from_sealed_memfd_split(
         low_base: u64,
         low_limit: usize,
@@ -293,6 +227,7 @@ impl GuestMemory {
     }
 
     /// Allocate `size` bytes of host-page aligned guest RAM backed by an unlinked file in `run_dir`.
+    #[cfg(unix)]
     pub fn new_in_dir(run_dir: &Path, base_ipa: u64, size: usize) -> io::Result<Self> {
         validate_ram_layout(base_ipa, size)?;
 
@@ -339,28 +274,19 @@ impl GuestMemory {
     }
 
     fn from_fd_sized(
-        fd: OwnedFd,
+        backing: OwnedObject,
         base_ipa: u64,
         size: usize,
         low_size: usize,
         high_base: u64,
     ) -> io::Result<Self> {
-        let raw_fd = std::os::fd::AsRawFd::as_raw_fd(&fd);
-        // SAFETY: `raw_fd` is backed by `size` bytes; `MAP_SHARED` preserves shared visibility
-        // across `SCM_RIGHTS` peers, with 2 MiB VA alignment for regions >= 2 MiB.
-        let mapped = unsafe { mmap_shared_aligned(raw_fd, size) };
-        if mapped == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        let ptr = NonNull::new(mapped.cast::<u8>())
-            .ok_or_else(|| io::Error::other("mmap returned null pointer"))?;
+        // SAFETY: `backing` has at least `size` bytes, and `size` is a number of whole pages.
+        let ptr = unsafe { crate::os::map_guest_ram(backing.as_raw_object(), size) }?;
         if !(ptr.as_ptr() as usize).is_multiple_of(host_page_size()) {
-            // SAFETY: unmap misaligned mapping before returning error.
-            unsafe {
-                libc::munmap(ptr.as_ptr().cast(), size);
-            }
+            // SAFETY: the mapping made above, which nothing uses yet.
+            unsafe { crate::os::unmap_guest_ram(ptr, size) };
             return Err(io::Error::other(format!(
-                "mmap pointer {:p} is not aligned to {} bytes",
+                "guest RAM pointer {:p} is not aligned to {} bytes",
                 ptr.as_ptr(),
                 host_page_size()
             )));
@@ -369,7 +295,7 @@ impl GuestMemory {
         // SAFETY: the freshly mapped region is valid for exactly `size` bytes.
         unsafe { crate::os::advise_guest_ram(ptr.as_ptr(), size) };
         Ok(Self {
-            fd,
+            backing,
             ptr,
             size,
             base_ipa,
@@ -450,13 +376,20 @@ impl GuestMemory {
     }
 
     /// Borrowed backing SHM file descriptor for `SCM_RIGHTS` sharing.
+    #[cfg(unix)]
     pub fn fd(&self) -> BorrowedFd<'_> {
-        std::os::fd::AsFd::as_fd(&self.fd)
+        std::os::fd::AsFd::as_fd(&self.backing)
     }
 
     /// Raw backing SHM file descriptor for `SCM_RIGHTS` sharing.
+    #[cfg(unix)]
     pub fn as_raw_fd(&self) -> RawFd {
-        std::os::fd::AsRawFd::as_raw_fd(&self.fd)
+        std::os::fd::AsRawFd::as_raw_fd(&self.backing)
+    }
+
+    /// The shared memory object behind guest RAM.
+    pub fn as_raw_object(&self) -> RawObject {
+        self.backing.as_raw_object()
     }
 
     /// Map this RAM region into the active Hypervisor.framework VM at [`Self::base_ipa`].
@@ -614,10 +547,8 @@ impl GuestPhysReader for GuestMemory {
 
 impl Drop for GuestMemory {
     fn drop(&mut self) {
-        // SAFETY: `self.ptr` and `self.size` originated from `libc::mmap` in `from_fd_sized`.
-        unsafe {
-            libc::munmap(self.ptr.as_ptr().cast(), self.size);
-        }
+        // SAFETY: the whole mapping made in `from_fd_sized`.
+        unsafe { crate::os::unmap_guest_ram(self.ptr, self.size) };
     }
 }
 

@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 
 use std::fs;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, symlink};
+
 use std::path::PathBuf;
 use std::sync::Barrier;
 use std::thread;
 
 use super::*;
 use crate::machine::DiskCowMode;
+use crate::os::AsRawObject;
+use crate::os::test_link;
 
 const K: usize = COW_CLUSTER_SIZE;
 
@@ -22,7 +23,8 @@ fn disk(data: &[u8]) -> (tempfile::TempDir, PathBuf) {
 fn overlay(path: &Path) -> CowOverlayBackend {
     let base = FileBlockBackend::open(path, "base".into(), BlockFlushMode::None, false, true).unwrap();
     let delta = create_unlinked_delta(path.parent().unwrap()).unwrap();
-    assert_eq!(delta.metadata().unwrap().nlink(), 0);
+    #[cfg(unix)]
+    assert_eq!(std::os::unix::fs::MetadataExt::nlink(&delta.metadata().unwrap()), 0);
     CowOverlayBackend::new(Arc::new(base), delta, BlockFlushMode::Barrier).unwrap()
 }
 
@@ -161,9 +163,9 @@ fn raw_read_only_and_invalid_images() {
     backend.flush().unwrap();
     assert_eq!(fs::read(&path).unwrap(), [0x5a; 4096]);
     let link = dir.path().join("link");
-    symlink(&path, &link).unwrap();
-    assert!(open(&link).is_err());
+    assert!(!test_link(&path, &link) || open(&link).is_err());
     assert!(open(dir.path()).is_err());
+    drop(backend);
     fs::write(&path, []).unwrap();
     assert!(matches!(open(&path), Err(e) if e.kind() == io::ErrorKind::InvalidData));
 }
@@ -239,6 +241,8 @@ fn uring_unsubmitted_submit_failure_retires_ring_and_falls_back_immediately() {
     assert_eq!(b_discard.live_rings(), 0);
 }
 
+// Windows lets nobody make an image shorter that is in use.
+#[cfg(unix)]
 #[test]
 fn raw_short_read_then_eof() {
     let (_dir, path) = disk(&[0x6a; 512]);
@@ -609,8 +613,8 @@ fn throwaway_backend_is_private_and_never_leaves_a_scratch_path() {
     let (dir, path) = disk(&original);
     let work_dir = tempfile::tempdir_in(dir.path()).unwrap();
     let scratch = || create_unlinked_delta(work_dir.path());
-    let probe =
-        crate::os::reflink_file(File::open(&path).unwrap().as_raw_fd(), scratch().unwrap().as_raw_fd());
+    let (from, to) = (File::open(&path).unwrap(), scratch().unwrap());
+    let probe = crate::os::reflink_file(from.as_raw_object(), to.as_raw_object());
     let shares_blocks = probe.unwrap();
 
     let open =
@@ -634,8 +638,9 @@ fn throwaway_backend_is_private_and_never_leaves_a_scratch_path() {
     }
     assert_eq!(open(DiskCowMode::Reflink).is_ok(), shares_blocks, "never an overlay in its place");
     let link = dir.path().join("link.raw");
-    symlink(&path, &link).unwrap();
-    assert!(open_raw_backend(&link, "link".into(), BlockFlushMode::None, false, false).is_err());
+    if test_link(&path, &link) {
+        assert!(open_raw_backend(&link, "link".into(), BlockFlushMode::None, false, false).is_err());
+    }
     fs::write(&path, []).unwrap();
     assert!(open(DiskCowMode::Auto).is_err());
     assert_eq!(fs::read_dir(work_dir.path()).unwrap().count(), 0);

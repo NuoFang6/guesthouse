@@ -159,7 +159,7 @@ fn bar4_relocation_retries_only_slices_that_failed_to_unmap() {
         KosmBusPciConfig {
             bdf: PciBdf::new(0, 0x10, 1),
             run_dir: dir.path().to_path_buf(),
-            service_mask: KOSM_BUS_HOST_SVC_INPUT,
+            service_mask: kosm_bus_host::KOSM_BUS_HOST_SVC_INPUT,
             fs: None,
             net: None,
             audio: None,

@@ -13,6 +13,7 @@
 mod config;
 mod control;
 mod guest;
+#[cfg_attr(windows, path = "serial/socket_windows.rs")]
 mod socket;
 // Only a Linux host has the device. The poller of macOS says nothing of a client that hangs up unless it is
 // watched for reading or writing, which the tests rely on.

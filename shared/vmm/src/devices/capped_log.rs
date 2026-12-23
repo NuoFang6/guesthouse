@@ -6,10 +6,11 @@
 //! keeps its start, says that something was left out, and goes on with the newest. That is also how the
 //! launcher keeps QEMU's.
 
-use std::fs::{File, OpenOptions, Permissions};
-use std::io::{self, ErrorKind, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs::{File, OpenOptions};
+use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
 use std::path::Path;
+
+use crate::os::{keep_private, make_private, open_nofollow};
 
 /// Said where the middle was left out, in the words the launcher uses too.
 const LEFT_OUT: &[u8] =
@@ -25,18 +26,20 @@ pub struct CappedLog {
 impl CappedLog {
     /// Starts the log at `path` anew, as what is there is from an earlier run and maybe another guest's.
     pub fn start(path: &Path, most: u64) -> io::Result<Self> {
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(path)?;
-        // Opening a FIFO must not wait for a reader. Only truncate a
-        // verified regular file, for which O_NONBLOCK has no effect.
+        let mut options = OpenOptions::new();
+        make_private(options.create(true));
+        // A file that Windows opens to append to can't be made shorter.
+        if cfg!(windows) {
+            options.write(true).truncate(false)
+        } else {
+            options.append(true)
+        };
+        let file = open_nofollow(&mut options, path)?;
+        // Only truncate a verified regular file.
         if !file.metadata()?.is_file() {
             return Err(io::Error::new(ErrorKind::InvalidInput, "console log must be a regular file"));
         }
-        file.set_permissions(Permissions::from_mode(0o600))?;
+        keep_private(&file)?;
         file.set_len(0)?;
         Ok(Self { file, size: 0, most })
     }
@@ -45,6 +48,7 @@ impl CappedLog {
         let start = self.most / 2;
         self.file.set_len(start.min(self.size))?;
         self.size = start.min(self.size);
+        self.file.seek(SeekFrom::Start(self.size))?;
         if self.size + LEFT_OUT.len() as u64 <= self.most {
             self.file.write_all(LEFT_OUT)?;
             self.size += LEFT_OUT.len() as u64;

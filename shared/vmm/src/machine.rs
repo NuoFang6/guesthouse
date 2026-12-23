@@ -24,6 +24,7 @@ mod linux_control_target;
 mod linux_x86_64;
 #[cfg(target_os = "linux")]
 mod net_cards;
+mod run_dir;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod runtime;
 mod slots;
@@ -46,15 +47,13 @@ use kosm_bus_host::{KOSM_BUS_HOST_SVC_FS, KOSM_BUS_HOST_SVC_NET, NetGuestFwd, Ne
 pub use linux_aarch64::Machine;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use linux_x86_64::Machine;
+pub use run_dir::validate_or_create_run_dir;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use runtime::Machine;
 pub(crate) use slots::PciSlotPlan;
 #[cfg(test)]
 pub(crate) use slots::extra_disk_bdf;
-use std::fs::{self, DirBuilder, Permissions};
-use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[cfg(target_os = "linux")]
 pub const DEFAULT_VMBUS_MMIO_BASE: u64 = crate::devices::gpupv::GPUPV_VMBUS_WINDOW_BASE;
@@ -604,60 +603,4 @@ impl MachineConfig {
             None
         }
     }
-}
-
-/// Validate an existing `run_dir` (refusing symlinks, foreign owners, or group/other access)
-/// or create it with owner-only `0700` permissions.
-pub fn validate_or_create_run_dir(run_dir: &Path) -> Result<(), String> {
-    if run_dir.as_os_str().is_empty() {
-        return Ok(());
-    }
-    let meta = match fs::symlink_metadata(run_dir) {
-        Ok(m) => m,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(run_dir)
-                .map_err(|e| format!("create run_dir {}: {e}", run_dir.display()))?;
-            fs::set_permissions(run_dir, Permissions::from_mode(0o700))
-                .map_err(|e| format!("chmod 0700 run_dir {}: {e}", run_dir.display()))?;
-            fs::symlink_metadata(run_dir).map_err(|e| format!("stat run_dir {}: {e}", run_dir.display()))?
-        }
-        Err(err) => return Err(format!("stat run_dir {}: {err}", run_dir.display())),
-    };
-
-    if meta.file_type().is_symlink() {
-        return Err(format!("run_dir {} must not be a symlink", run_dir.display()));
-    }
-    if !meta.is_dir() {
-        return Err(format!("run_dir {} is not a directory", run_dir.display()));
-    }
-
-    // SAFETY: `geteuid` has no preconditions and never fails.
-    let expected_uid = unsafe { libc::geteuid() };
-    if meta.uid() != expected_uid {
-        return Err(format!(
-            "run_dir {} is owned by uid {}, expected {expected_uid}",
-            run_dir.display(),
-            meta.uid()
-        ));
-    }
-
-    let perms = meta.mode() & 0o777;
-    if (perms & 0o077) != 0 {
-        return Err(format!(
-            "run_dir {} has insecure permissions {:04o} (group/other access forbidden; expected 0700)",
-            run_dir.display(),
-            perms
-        ));
-    }
-    if (perms & 0o700) != 0o700 {
-        return Err(format!(
-            "run_dir {} has insufficient owner permissions {:04o} (expected 0700)",
-            run_dir.display(),
-            perms
-        ));
-    }
-    Ok(())
 }

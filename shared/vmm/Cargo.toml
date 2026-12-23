@@ -1,6 +1,6 @@
 [package]
 name = "guesthouse-vmm"
-description = "Native Rust virtual machine monitor (Apple Hypervisor.framework on macOS, KVM on Linux)."
+description = "Native Rust virtual machine monitor (Apple Hypervisor.framework on macOS, KVM on Linux; builds on Windows)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,13 +14,15 @@ name = "guesthouse_vmm"
 name = "guesthouse-vmm"
 path = "src/main.rs"
 
-[target.'cfg(unix)'.dependencies]
-guesthouse-jail = { path = "../jail" }
+[dependencies]
 guesthouse-kosm-bus-host = { path = "../../mac/kosm-bus-host" }
 guesthouse-kosm-bus-proto = { path = "../kosm-bus-proto" }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+guesthouse-jail = { path = "../jail" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 guesthouse-frame-socket = { path = "../../linux/frame-socket" }
@@ -31,6 +33,22 @@ guesthouse-transport = { path = "../../linux/transport" }
 io-uring = "0.7"
 kvm-bindings = { version = "0.14", features = ["fam-wrappers"] }
 kvm-ioctls = "0.25"
+
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.61"
+features = [
+    "Wdk_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Memory",
+    "Win32_System_Performance",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 guesthouse-hvf-sys = { path = "../../mac/hvf-sys" }
@@ -50,7 +68,7 @@ smoltcp = { version = "0.14", default-features = false, features = [
     "socket-raw",
 ] }
 
-[target.'cfg(unix)'.dev-dependencies]
+[dev-dependencies]
 tempfile = "3"
 
 [lints]
