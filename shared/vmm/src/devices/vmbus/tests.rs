@@ -461,8 +461,9 @@ fn full_ring_pending_send_recovery_mask_and_padding() {
 #[test]
 fn a_signal_that_is_not_delivered_breaks_no_ring_and_is_made_up_for() {
     type Moves = fn(&VmbusChannelHandle) -> Result<bool, VmmError>;
-    let packets: [Moves; 2] = [
+    let packets: [Moves; 3] = [
         |channel| channel.send_inband(b"x", 1, false),
+        |channel| channel.send_transfer_pages(1, 7, &[BufferRange { offset: 0, len: 8 }], b"x"),
         |channel| channel.try_recv_packet().map(|packet| packet.is_some()),
     ];
     for moves in packets {
