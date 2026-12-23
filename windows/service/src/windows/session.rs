@@ -10,13 +10,12 @@
 //! - Started suspended, given what it needs on its standard input once its process ID is known,
 //!   then let run. Its input stays open for more ([`Viewer::give`]) until the service lets go.
 
+use guesthouse_hcs::process::Given;
 use std::ffi::c_void;
+use std::os::windows::io::BorrowedHandle;
 use std::path::Path;
 
-use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, HLOCAL, LUID, LocalFree, NTSTATUS, SetHandleInformation,
-    WAIT_OBJECT_0,
-};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LUID, LocalFree, NTSTATUS, WAIT_OBJECT_0};
 use windows::Win32::Security::Authentication::Identity::{
     LSA_STRING, LsaDeregisterLogonProcess, LsaFreeReturnBuffer, LsaLogonUser, LsaLookupAuthenticationPackage,
     LsaRegisterLogonProcess, MSV1_0_S4U_LOGON, MsV1_0S4ULogon, SECURITY_LOGON_TYPE,
@@ -24,17 +23,18 @@ use windows::Win32::Security::Authentication::Identity::{
 use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows::Win32::Security::{
     AllocateLocallyUniqueId, CreateRestrictedToken, GetLengthSid, GetTokenInformation, LUA_TOKEN,
-    LookupAccountSidW, PSID, QUOTA_LIMITS, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SID_NAME_USE,
-    SetTokenInformation, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_SOURCE,
-    TOKEN_USER, TokenIntegrityLevel, TokenLogonSid, TokenSessionId, TokenUser,
+    LookupAccountSidW, PSID, QUOTA_LIMITS, SID_AND_ATTRIBUTES, SID_NAME_USE, SetTokenInformation,
+    TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_SOURCE, TOKEN_USER,
+    TokenIntegrityLevel, TokenLogonSid, TokenSessionId, TokenUser,
 };
 use windows::Win32::Storage::FileSystem::WriteFile;
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
 use windows::Win32::System::Threading::{
-    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, PROCESS_INFORMATION, ResumeThread,
-    STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, EXTENDED_STARTUPINFO_PRESENT,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 use windows::core::{HSTRING, PCWSTR, PSTR, PWSTR, w};
 
@@ -275,24 +275,29 @@ pub fn start_viewer(
 ) -> Result<Viewer, String> {
     let (session, user_token) = session_user()?;
     let token = viewer_token(user_token.0, session)?;
-    // SAFETY: a pipe whose read end only the child inherits; the child started suspended, given its
+    start(Some(token.0), user_token.0, program, arguments, input)
+}
+
+/// Starts `program` with `token`, or as this process is without one, and with the environment of `user`.
+fn start(
+    token: Option<HANDLE>,
+    user: HANDLE,
+    program: &Path,
+    arguments: &[&str],
+    input: impl FnOnce(u32) -> Result<Vec<u8>, String>,
+) -> Result<Viewer, String> {
+    // SAFETY: a pipe whose read end the child alone gets; the child started suspended, given its
     // input, then let run, or ended if that fails; every handle closed.
     unsafe {
-        let attributes = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: std::ptr::null_mut(),
-            bInheritHandle: true.into(),
-        };
         let (mut read, mut write) = (HANDLE::default(), HANDLE::default());
-        CreatePipe(&mut read, &mut write, Some(&attributes), 0)
-            .map_err(|error| format!("a pipe: {error}"))?;
+        CreatePipe(&mut read, &mut write, None, 0).map_err(|error| format!("a pipe: {error}"))?;
         let (read, write) = (Owned(read), Owned(write));
-        SetHandleInformation(write.0, HANDLE_FLAG_INHERIT.0, Default::default())
-            .map_err(|error| error.to_string())?;
+        // Not what else is there for programs that start now, as a VMM is given its own.
+        let input_end = BorrowedHandle::borrow_raw(read.0.0);
+        let mut given = Given::new(&[input_end], None).map_err(|error| error.to_string())?;
 
         let mut environment = std::ptr::null_mut();
-        CreateEnvironmentBlock(&mut environment, Some(user_token.0), false)
-            .map_err(|error| error.to_string())?;
+        CreateEnvironmentBlock(&mut environment, Some(user), false).map_err(|error| error.to_string())?;
         let quoted = |part: &str| if part.contains(' ') { format!("\"{part}\"") } else { part.to_owned() };
         let mut line = quoted(&program.to_string_lossy());
         for argument in arguments {
@@ -301,30 +306,34 @@ pub fn start_viewer(
         }
         let mut command: Vec<u16> = line.encode_utf16().chain(std::iter::once(0)).collect();
         let desktop = w!("winsta0\\default");
-        let startup = STARTUPINFOW {
-            cb: size_of::<STARTUPINFOW>() as u32,
-            lpDesktop: PWSTR(desktop.as_ptr().cast_mut()),
-            dwFlags: STARTF_USESTDHANDLES,
-            hStdInput: read.0,
-            ..Default::default()
+        let startup = STARTUPINFOEXW {
+            StartupInfo: STARTUPINFOW {
+                cb: size_of::<STARTUPINFOEXW>() as u32,
+                lpDesktop: PWSTR(desktop.as_ptr().cast_mut()),
+                dwFlags: STARTF_USESTDHANDLES,
+                hStdInput: read.0,
+                ..Default::default()
+            },
+            lpAttributeList: LPPROC_THREAD_ATTRIBUTE_LIST(given.as_ptr()),
         };
         let mut information = PROCESS_INFORMATION::default();
         let started = CreateProcessAsUserW(
-            Some(token.0),
+            token,
             &HSTRING::from(program.as_os_str()),
             Some(PWSTR(command.as_mut_ptr())),
             None,
             None,
             true,
-            CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
+            CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
             Some(environment),
             PCWSTR::null(),
-            &startup,
+            &raw const startup.StartupInfo,
             &mut information,
         );
         let _ = DestroyEnvironmentBlock(environment);
         started.map_err(|error| format!("starting {}: {error}", program.display()))?;
         let (process, thread) = (Owned(information.hProcess), Owned(information.hThread));
+        drop(given);
         drop(read);
         let given = input(information.dwProcessId).and_then(|bytes| write_all(&write, &bytes));
         if let Err(error) = given {
@@ -333,5 +342,69 @@ pub fn start_viewer(
         }
         ResumeThread(thread.0);
         Ok(Viewer { pid: information.dwProcessId, process, input: write })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{PipeReader, PipeWriter, Read, pipe};
+    use std::os::windows::io::AsRawHandle;
+    use std::path::PathBuf;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+    use windows::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    use windows::Win32::Security::TOKEN_QUERY;
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    const LIMIT: Duration = Duration::from_secs(60);
+
+    /// Where `cargo build` put the viewer: a folder above this test's own.
+    fn viewer() -> Option<PathBuf> {
+        let test = std::env::current_exe().unwrap();
+        test.ancestors().map(|folder| folder.join("guesthouse-viewer.exe")).find(|program| program.is_file())
+    }
+
+    /// A pipe whose end to write to is there for another program that is starting.
+    fn for_another() -> (PipeReader, PipeWriter) {
+        let (read, write) = pipe().unwrap();
+        // SAFETY: our own pipe.
+        unsafe {
+            SetHandleInformation(HANDLE(write.as_raw_handle()), HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT)
+        }
+        .unwrap();
+        (read, write)
+    }
+
+    #[test]
+    fn a_viewer_gets_its_input_and_nothing_that_is_there_for_another_program() {
+        let Some(viewer) = viewer() else {
+            eprintln!("skipped: guesthouse-viewer isn't built");
+            return;
+        };
+        let mut own = HANDLE::default();
+        // SAFETY: the pseudo-handle for this process needs no closing, and `own` is a place for the token's.
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut own) }.unwrap();
+        let own = Owned(own);
+        let (mut read, write) = for_another();
+        // Too little for it to do anything but wait for the rest.
+        let started = start(None, own.0, &viewer, &["--snapshot"], |_| Ok(vec![1])).unwrap();
+        drop(write);
+        let (send, ended) = channel();
+        std::thread::spawn(move || send.send(read.read_to_end(&mut Vec::new()).map_err(|e| e.to_string())));
+        let ended = ended.recv_timeout(Duration::from_secs(5));
+        let waits = !started.ended_within(Duration::ZERO);
+        // Its input ends, and it with that.
+        let Viewer { process, input, .. } = started;
+        drop(input);
+        // SAFETY: waits on the process handle this owns.
+        let gone = unsafe { WaitForSingleObject(process.0, LIMIT.as_millis() as u32) } == WAIT_OBJECT_0;
+        if !gone {
+            // SAFETY: as above, with every right to it.
+            let _ = unsafe { TerminateProcess(process.0, 1) };
+        }
+        assert!(waits, "it didn't get its input");
+        assert!(gone, "it still has its input");
+        assert_eq!(ended, Ok(Ok(0)), "it holds what is another's");
     }
 }
