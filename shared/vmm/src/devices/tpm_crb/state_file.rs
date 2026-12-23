@@ -196,7 +196,7 @@ impl StateFile {
     pub(super) fn open(path: &Path, kind: Kind) -> io::Result<(Self, Found)> {
         let file = open_own(OpenOptions::new().read(true).write(true), path)?;
         #[cfg(windows)]
-        crate::os::only_for_us(&file)?;
+        crate::os::keep_for_us(&file, path)?;
         let about = file.metadata()?;
         if !about.is_file() || about.len() != LENGTH {
             return Err(refuse(format!(

@@ -52,7 +52,7 @@ mod signature;
 #[cfg(test)]
 mod tests;
 
-pub use access::{create_secret, only_for_us};
+pub use access::{create_secret, keep_for_us};
 pub use client::ClientProcess;
 pub use console::on_console_end;
 pub use inherited::{frame_memory, net_helper_handles};

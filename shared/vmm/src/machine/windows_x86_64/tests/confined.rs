@@ -7,6 +7,7 @@ use std::io::{self, Read, Seek};
 use std::process::{Command, Stdio};
 
 use super::*;
+use crate::devices::BuiltinTpm2Backend;
 use crate::hypervisor::whp::tests::load_the_window_system;
 use crate::storage::{BlockFlushMode, open_raw_backend};
 use guesthouse_jail::windows::{Handles, Jail};
@@ -29,6 +30,8 @@ enum Start {
     Plain,
     /// In a container that is let at the files in the folder.
     Contained,
+    /// The same after the machine lost its ID, and so in another container.
+    UnderAnotherId,
 }
 
 /// A machine of this run alone, whose container shares nothing with that of another run.
@@ -70,10 +73,12 @@ fn passes_in_a_child(case: &str, folder: &Path, start: Start) -> String {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
-        Start::Contained => {
-            let mut jail = Jail::for_machine(machine(), MEMORY);
+        Start::Contained | Start::UnderAnotherId => {
+            // Windows gives no process an odd number, so that no other run has this one.
+            let id = machine() + u128::from(start == Start::UnderAnotherId);
+            let mut jail = Jail::for_machine(id, MEMORY);
             for file in std::fs::read_dir(folder).unwrap() {
-                jail = jail.changes(&file.unwrap().path());
+                jail = jail.changes_alone(&file.unwrap().path());
             }
             // Where the test's kernel is. Nothing else of this process's environment gets there.
             for name in ["ProgramFiles", "GUESTHOUSE_TEST_KERNEL"] {
@@ -100,7 +105,7 @@ fn passes_in_a_child(case: &str, folder: &Path, start: Start) -> String {
     said.read_to_end(&mut text).unwrap();
     let text = String::from_utf8_lossy(&text).into_owned();
     assert_eq!(ended, Some(0), "{case}, {start:?}, said:\n{text}");
-    let container = if start == Start::Contained { "container=yes" } else { "container=no" };
+    let container = if start == Start::Plain { "container=no" } else { "container=yes" };
     assert!(text.contains(container), "{case}, {start:?}, said:\n{text}");
     text
 }
@@ -118,6 +123,11 @@ fn child() {
         "pause on a VMBus" => pauses_go_unnoticed(place, HypervMode::On, ""),
         "throwaway" => copies_to_nowhere(place, HypervMode::Off),
         "trim" => trims(&folder),
+        "tpm" => {
+            let (end, log) = tpm::run_in(place, kernel().unwrap(), true);
+            assert_eq!(end, ExitReason::PowerOff, "{log}");
+            println!("left and found {:?}.", tpm::left_and_found(&log));
+        }
         "firmware" => {
             let (end, wrote) = run_firmware(place);
             assert_eq!(end, ExitReason::PowerOff);
@@ -227,6 +237,29 @@ fn a_confined_guest_can_trim_its_disk() {
             assert!(left[at * MIB..][..MIB].iter().all(|&found| found == byte), "{start:?}, MiB {at}");
         }
     }
+}
+
+/// The container's line stays in the TPM's file when the machine ends. It keeps no later start out, wherever
+/// that runs, and lets no container at the file that the machine isn't in any more.
+#[test]
+fn a_machine_keeps_its_tpm_in_a_container_out_of_it_and_in_another() {
+    if !can_run() {
+        return;
+    }
+    let (_turn, folder) = (one_at_a_time(), tempfile::tempdir().unwrap());
+    let state = folder.path().join("tpm.state");
+    BuiltinTpm2Backend::make_state(&state).unwrap();
+    for name in ["console.log", "initrd"] {
+        std::fs::write(folder.path().join(name), "").unwrap();
+    }
+    let ways = [Start::Contained, Start::Plain, Start::Contained, Start::UnderAnotherId, Start::Plain];
+    for (n, &start) in ways.iter().enumerate() {
+        let said = passes_in_a_child("tpm", folder.path(), start);
+        let expected = format!("left and found ({}, 1).", usize::from(n == 0));
+        assert!(said.contains(&expected), "start {n}, {start:?}: {said}");
+    }
+    // The first restarts once on the way.
+    assert_eq!(tpm::starts(folder.path()), (ways.len() as u32 + 2, true));
 }
 
 fn firmware_in_a_child(start: Start) {
