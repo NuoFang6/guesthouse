@@ -73,6 +73,10 @@ jobs:
       # The pipe between the VMM and the sound helper, and the helper with a made-up speaker and microphone.
       # What needs a real one is ignored.
       - run: cargo test --locked -p guesthouse-kosm-bus-host
+      # The firmware's variables: the file, the device that guards them, and signatures by Windows' own cryptography.
+      # What starts a machine needs a hypervisor and a built firmware, and isn't here.
+      - run: cargo test --locked -p guesthouse-firmware-store
+      - run: cargo test --locked -p guesthouse-vmm --lib -- uefi_vars windows::signature the_variables_are_either
 
   tests:
     name: tests

@@ -19,11 +19,11 @@ const ENABLE: Guid = guid(0xf0a3_0bc7, 0xaf08, 0x4556, [0x99, 0xc4, 0x00, 0x10, 
 
 fn built(name: &str) -> Option<PathBuf> {
     if WhpPartition::available().is_err() {
-        eprintln!("skipped: no hypervisor");
+        skipped("no hypervisor");
         return None;
     }
     let Some(folder) = std::env::var_os("GUESTHOUSE_TEST_FIRMWARE") else {
-        eprintln!("skipped: GUESTHOUSE_TEST_FIRMWARE doesn't name a built firmware");
+        skipped("GUESTHOUSE_TEST_FIRMWARE doesn't name a built firmware");
         return None;
     };
     let file = Path::new(&folder).join(name);
@@ -499,7 +499,7 @@ fn write_a_variable(value: &str, there: bool) -> Vec<u8> {
 fn linux_starts_with_secure_boot_and_changes_only_its_own_variables() {
     let (Some(code), Some(vars)) = (built("OVMF_CODE.fd"), built("OVMF_VARS.secboot.fd")) else { return };
     let Some(kernel) = kernel() else {
-        eprintln!("skipped: no kernel to boot");
+        skipped("no kernel to boot");
         return;
     };
     let kernel = std::fs::read(kernel).unwrap();

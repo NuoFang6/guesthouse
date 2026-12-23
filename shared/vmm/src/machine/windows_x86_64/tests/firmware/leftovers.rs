@@ -188,7 +188,7 @@ fn the_firmware_starts_as_ever_after_a_system_that_spoiled_all_it_reads() {
 #[test]
 fn a_reset_clears_the_firmware_s_ram_and_leaves_the_rest() {
     if WhpPartition::available().is_err() {
-        eprintln!("skipped: no hypervisor");
+        skipped("no hypervisor");
         return;
     }
     let _turn = one_at_a_time();
