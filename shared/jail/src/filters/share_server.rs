@@ -60,7 +60,9 @@ const CHANGES: &[c_long] = &[
 /// The rest can have the kernel signal another process, or hold up whoever opens a file.
 const DESCRIPTOR_COMMANDS: [c_int; 5] = [F_GETFD, F_SETFD, F_GETFL, F_SETFL, F_DUPFD_CLOEXEC];
 
-const WAITS: &[c_long] = &[SYS_clock_gettime, SYS_clock_nanosleep, SYS_nanosleep, SYS_restart_syscall];
+/// It polls the process it serves the folder beside, for its end.
+const WAITS: &[c_long] =
+    &[SYS_clock_gettime, SYS_clock_nanosleep, SYS_nanosleep, SYS_restart_syscall, SYS_ppoll];
 
 const THREADS: &[c_long] = &[
     SYS_futex,
@@ -134,6 +136,8 @@ mod tests {
                 SYS_execveat,
                 SYS_ioctl,
                 SYS_kill,
+                SYS_pidfd_open,
+                SYS_pidfd_send_signal,
                 SYS_ptrace,
                 SYS_memfd_create,
                 SYS_io_uring_setup,

@@ -3,6 +3,7 @@
 #![cfg(target_os = "linux")]
 
 use guesthouse_app_core::testing::Scratch;
+use guesthouse_jail::{Grant, Plan, Support};
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -79,11 +80,52 @@ fn the_folder_is_served_until_the_program_beside_it_ends() {
 
     shared.program.kill().unwrap();
     shared.program.wait().unwrap();
+    wait_for_the_server_to_end(&shared.socket);
+}
+
+fn wait_for_the_server_to_end(socket: &Path) {
     let end = Instant::now() + PATIENCE;
-    while UnixStream::connect(&shared.socket).is_ok() {
+    while UnixStream::connect(socket).is_ok() {
         assert!(Instant::now() < end, "the server outlived the program");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// The net helper puts itself in a jail that lets it signal nothing outside, and the kernel holds the
+/// signal of a parent's death to that too.
+#[test]
+fn the_server_ends_with_a_program_whose_jail_lets_it_signal_nobody() {
+    if Support::probe().refusal().is_some() {
+        eprintln!("no jail on this kernel");
+        return;
+    }
+    let folder = Scratch::new();
+    folder.write("shared/notes.txt", "for the guest");
+    let socket = folder.path("share.sock");
+    let mut plan = Plan::default();
+    plan.grant(Grant::Run, "/usr");
+    for libraries in ["/lib", "/lib64", "/bin", "/etc"].iter().filter(|path| Path::new(path).exists()) {
+        plan.grant(Grant::Run, libraries);
+    }
+    let mut program = Command::new(env!("CARGO_BIN_EXE_guesthouse-share"))
+        .arg("--socket")
+        .arg(&socket)
+        .args(["--", env!("CARGO_BIN_EXE_guesthouse-jail")])
+        .args(plan.words())
+        .args(["--", "/usr/bin/cat"])
+        .env("SHARE", folder.path("shared"))
+        .env("SHARE_KEY", KEY)
+        .env("SHARE_ACCESS", "read-only")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    program.stdin.as_mut().unwrap().write_all(b"up").unwrap();
+    program.stdout.as_mut().unwrap().read_exact(&mut [0; 2]).expect("the program runs in its jail");
+    assert!(get(&socket, &format!("/{KEY}/notes.txt")).ends_with("for the guest"));
+    program.kill().unwrap();
+    program.wait().unwrap();
+    wait_for_the_server_to_end(&socket);
 }
 
 #[test]
