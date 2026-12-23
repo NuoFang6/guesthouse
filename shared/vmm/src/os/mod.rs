@@ -26,6 +26,8 @@ mod file;
 pub(crate) use file::test_link;
 mod pages;
 
+#[cfg(unix)]
+pub use file::create_secret;
 pub use file::{
     FileAccess, FileExt, IoVec, file_access, keep_private, make_private, open_nofollow, read_vectored_at,
     write_vectored_at,
@@ -41,10 +43,10 @@ pub(crate) use windows::pipe_tests;
 #[cfg(windows)]
 pub use windows::{
     ClientProcess, PipeEnd, WakePipe, advise_anon_reclaim, advise_anon_reuse, advise_guest_ram,
-    configure_disk_nocache, discard_guest_ram, end_if_thread_was_left_behind, is_signed_by,
+    configure_disk_nocache, create_secret, discard_guest_ram, end_if_thread_was_left_behind, is_signed_by,
     leave_thread_behind, local_time_offset_secs, map_guest_ram, new_notify_event, on_console_end,
-    reflink_file, security, serve_pipe, serve_unbuffered_pipe, set_sparse, signal_event, take_event,
-    unmap_guest_ram,
+    only_for_us, reflink_file, security, serve_pipe, serve_unbuffered_pipe, set_sparse, signal_event,
+    take_event, unmap_guest_ram,
 };
 
 use std::fs::File;

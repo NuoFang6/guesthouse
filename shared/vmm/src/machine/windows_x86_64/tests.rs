@@ -18,6 +18,7 @@ mod firmware;
 mod screen;
 mod small_reads;
 mod timer;
+mod tpm;
 mod vmbus;
 
 pub(super) const DISK: usize = 16 << 20;

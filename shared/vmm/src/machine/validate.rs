@@ -269,6 +269,14 @@ impl MachineConfig {
                 "--net-restrict is only taken on Windows, elsewhere the net helper has it".to_string()
             );
         }
+        if self.tpm_state.is_some() && !self.tpm_builtin {
+            return Err("--tpm-state is for the built-in TPM and needs --tpm-builtin 1".to_string());
+        }
+        if self.tpm_state.is_some() && !cfg!(windows) {
+            return Err("--tpm-state is only there on Windows: nothing keeps a second VM off the file \
+                 elsewhere"
+                .to_string());
+        }
         if self.no_net && self.kosm_net_active() {
             return Err("--no-net 1 conflicts with --kosm-bus containing 'net'".to_string());
         }

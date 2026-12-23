@@ -839,6 +839,27 @@ fn cli_parser_parses_usb_stick_and_activates_xhci() {
 }
 
 #[test]
+fn a_tpm_state_goes_with_the_built_in_tpm_and_is_made_by_a_command_of_its_own() {
+    // Every host's VMM takes these two, and the Mac's asks for them first.
+    let firmware = ["--code", "/fw/code.fd", "--vars", "/vm/vars.fd"];
+    let parse = |args: &[&str]| MachineConfig::parse_args([&firmware, args].concat());
+    let with = ["--tpm-builtin", "1", "--tpm-state", "tpm.state"];
+    if cfg!(windows) {
+        let Ok(CliParseOutcome::Run(cfg)) = parse(&with) else { panic!("refused") };
+        assert_eq!(cfg.tpm_state, Some(PathBuf::from("tpm.state")));
+    } else {
+        assert!(parse(&with).unwrap_err().contains("only there on Windows"));
+    }
+    for without in [&["--tpm-state", "tpm.state"][..], &["--tpm-builtin", "0", "--tpm-state", "tpm.state"]] {
+        assert!(parse(without).unwrap_err().contains("needs --tpm-builtin 1"));
+    }
+    let Ok(CliParseOutcome::Run(cfg)) = parse(&["--tpm-builtin", "1"]) else { panic!("refused") };
+    assert_eq!(cfg.tpm_state, None);
+    let made = MachineConfig::parse_args(["--new-tpm-state", "tpm.state"]).unwrap();
+    assert!(matches!(made, CliParseOutcome::NewTpmState(path) if path == Path::new("tpm.state")));
+}
+
+#[test]
 fn cli_parser_validates_ipa_bits_override_and_ram_ceiling() {
     let base = ["--code", "/fw/code.fd", "--vars", "/fw/vars.fd"];
     let CliParseOutcome::Run(c36) =

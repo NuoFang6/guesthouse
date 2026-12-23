@@ -149,6 +149,20 @@ fn tpm_backend(cfg: &MachineConfig) -> Result<Option<Arc<dyn TpmBackend>>, Strin
             .map_err(|e| format!("connect --tpm-socket {}: {e}", sock.display()))?;
         return Ok(Some(Arc::new(backend)));
     }
+    if let Some(path) = &cfg.tpm_state {
+        let backend = BuiltinTpm2Backend::open(path).map_err(|e| {
+            let path = path.display();
+            let instead = match e.kind() {
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData => {
+                    ". No new TPM takes its place, as the keys in the old one would be lost. A new machine's \
+                     state is made with --new-tpm-state"
+                }
+                _ => "",
+            };
+            format!("the TPM's state in {path} can't be used: {e}{instead}")
+        })?;
+        return Ok(Some(Arc::new(backend)));
+    }
     if cfg.tpm_builtin {
         let backend = BuiltinTpm2Backend::try_new().map_err(|e| format!("init builtin TPM2: {e}"))?;
         return Ok(Some(Arc::new(backend)));

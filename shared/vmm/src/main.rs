@@ -86,6 +86,13 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        CliParseOutcome::NewTpmState(path) => match guesthouse_vmm::BuiltinTpm2Backend::make_state(&path) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("guesthouse-vmm: no TPM state was made in {}: {err}", path.display());
+                ExitCode::FAILURE
+            }
+        },
         CliParseOutcome::Run(cfg) => {
             #[cfg(any(
                 all(target_os = "macos", target_arch = "aarch64"),

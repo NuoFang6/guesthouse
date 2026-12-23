@@ -161,7 +161,7 @@ fn p256_matches_nist_generator_2g_and_rfc5903_ecdh_vectors() {
     assert!(p256_point_from_be_bytes(&exp_gix, &bad_y).is_none());
 }
 
-fn build_linux_null_primary_public_template() -> Vec<u8> {
+pub(super) fn build_linux_null_primary_public_template() -> Vec<u8> {
     // Exact Linux `drivers/char/tpm/tpm2-sessions.c` `tpm2_create_primary` ECC NIST P-256 template:
     // type=ECC, nameAlg=SHA256, attrs=FIXEDTPM|FIXEDPARENT|SENSITIVEDATAORIGIN|USERWITHAUTH|DECRYPT|RESTRICTED
     // (0x0003_0072), authPolicy=empty, sym=AES-128-CFB, scheme=NULL, curve=NIST_P256, kdf=NULL, unique=(0,0).
