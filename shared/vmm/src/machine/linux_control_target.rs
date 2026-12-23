@@ -75,6 +75,7 @@ pub(crate) fn last_saves(
         platform.nvme_primary.iter().chain(&platform.nvme_extras),
         &platform.blk_devices,
         &platform.sata_disks,
+        platform.xhci.as_ref().and_then(|x| x.stick.as_ref()),
         nvram.cloned().map(|nvram| move || nvram.flush()),
         platform.tpm_crb.as_ref(),
     )
@@ -113,9 +114,10 @@ impl VmControlTarget for LinuxControlTarget {
         if let Some(sound) = &self.sound {
             sound.set_paused(true);
         }
-        // 2. Flush all block devices (NVMe + virtio-blk) and optional OVMF NVRAM.
+        // 2. Flush all block devices and optional OVMF NVRAM.
         let nvme = self.nvme_primary.iter().chain(&self.nvme_extras);
-        let mut errors = flush_disks(PAUSE_PATIENCE, nvme, &self.blk_devices, &self.sata_disks);
+        let stick = self.xhci.as_ref().and_then(|x| x.stick.as_ref());
+        let mut errors = flush_disks(PAUSE_PATIENCE, nvme, &self.blk_devices, &self.sata_disks, stick);
         if let Some(nvram) = &self.pflash1
             && let Err(err) = nvram.flush()
         {
@@ -579,6 +581,11 @@ mod tests {
 
         let nvme =
             || Arc::new(NvmePci::new(Default::default(), Arc::new(FailingDisk), mem.clone(), irq.clone()));
+        let image = tempfile::NamedTempFile::new().unwrap();
+        image.as_file().set_len(4096).unwrap();
+        let cfg = crate::pci::XhciConfig { usb_stick: Some(image.path().into()), ..Default::default() };
+        let xhci = Arc::new(XhciPci::new(cfg, mem.clone(), irq.clone()).unwrap());
+        xhci.stick.as_ref().unwrap().fail_sync();
         let target = LinuxControlTarget {
             coord: Arc::clone(&coord),
             acpi_ged: Arc::clone(&acpi_ged),
@@ -590,7 +597,7 @@ mod tests {
             blk_devices: vec![Arc::new(VirtioBlkDevice::new(Arc::new(FailingDisk), 1))],
             sata_disks: Vec::new(),
             ahci: None,
-            xhci: None,
+            xhci: Some(xhci),
             sound: None,
             usb_helper: None,
             kosm_bus: None,
@@ -639,6 +646,7 @@ mod tests {
 
         // 3. Every device flush runs. Even on error the clock and ramfb stay paused.
         let err = target.stop().unwrap_err();
+        assert!(err.contains("flush USB stick failed"), "{err}");
         for disk in ["NVMe 0", "NVMe 1", "virtio-blk 0"] {
             assert!(err.contains(&format!("flush {disk} failed: injected I/O error")), "{err}");
         }
