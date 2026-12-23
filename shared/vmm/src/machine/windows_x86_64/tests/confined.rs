@@ -117,6 +117,7 @@ fn child() {
         "whole" => {
             let refused = run_whole(&folder).unwrap_err();
             assert!(refused.contains("it can still read what the user can"), "{refused}");
+            assert!(refused.ends_with("started in a container of its own"), "{refused}");
         }
         "without a part" => {
             load_the_window_system();

@@ -43,7 +43,9 @@ pub fn enter(require_sandbox: bool) -> Result<SandboxStatus, String> {
     let contained = applied().contained();
     let failed = give_up(&Part::ALL);
     eprintln!("{}", log_line(&failed, contained));
-    enforce_require_sandbox(require_sandbox, status(&failed, contained))
+    enforce_require_sandbox(require_sandbox, status(&failed, contained)).map_err(|refused| {
+        if contained { refused } else { format!("{refused}. It has to be started in a container of its own") }
+    })
 }
 
 /// [`enter`] by the name it has on the other hosts, for a caller that has no file to remove at the end.
@@ -93,6 +95,8 @@ mod tests {
         let contained = log_line(&[], true);
         let start = "guesthouse-vmm: sandbox=applied container=yes cannot=[start programs, make code, ";
         assert!(contained.starts_with(start) && !contained.contains("the user"), "{contained}");
+        let words = Part::ALL.map(Part::name).into_iter().chain(STILL_CAN).chain(STILL_CAN_CONTAINED);
+        assert!(words.into_iter().all(|words| !words.contains(',')), "one of them reads as two");
     }
 
     #[test]

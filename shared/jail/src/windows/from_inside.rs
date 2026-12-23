@@ -86,7 +86,7 @@ impl Part {
         Part::Changes,
     ];
 
-    /// What the process can't do without it, for a log.
+    /// What the process can't do without it, for a log that has them in one line with commas between them.
     pub fn name(self) -> &'static str {
         match self {
             Part::Programs => "start programs",
@@ -96,8 +96,8 @@ impl Part {
             Part::WindowSystem => "call the window system",
             Part::BadHandles => "use bad handles",
             Part::Privileges => "use privileges",
-            Part::OtherComputers => "connect to other computers itself",
-            Part::Changes => "open files, the registry or other processes to change them",
+            Part::OtherComputers => "connect to other computers by itself",
+            Part::Changes => "change what it has not opened",
         }
     }
 
