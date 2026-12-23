@@ -12,6 +12,7 @@ use crate::hypervisor::whp::tests::one_at_a_time;
 use crate::machine::{DiskController, DiskCowMode, DiskSpec, HypervMode};
 
 mod timer;
+mod vmbus;
 
 const DISK: usize = 16 << 20;
 const GREETING: &str = "guesthouse: the first program runs\n";
@@ -44,6 +45,14 @@ impl Program {
         at
     }
 
+    /// The address of some numbers, for the program to read or to write over.
+    fn space(&mut self, numbers: &[u64]) -> u64 {
+        self.texts.resize(self.texts.len().next_multiple_of(8), 0);
+        let at = Self::BASE + Self::TEXTS + self.texts.len() as u64;
+        self.texts.extend(numbers.iter().flat_map(|number| number.to_le_bytes()));
+        at
+    }
+
     fn call(&mut self, number: u32, arguments: &[u64]) {
         // mov into rdi, rsi, rdx, r10 and r8
         const INTO: [[u8; 2]; 5] = [[0x48, 0xbf], [0x48, 0xbe], [0x48, 0xba], [0x49, 0xba], [0x49, 0xb8]];
@@ -64,7 +73,7 @@ impl Program {
         elf.extend([Self::BASE + Self::HEADERS, 64, 0].iter().flat_map(|n| n.to_le_bytes()));
         elf.extend(0u32.to_le_bytes());
         elf.extend([64u16, 56, 1, 0, 0, 0].iter().flat_map(|n| n.to_le_bytes()));
-        elf.extend([1u32, 5].iter().flat_map(|n| n.to_le_bytes())); // Loaded, readable and executable.
+        elf.extend([1u32, 7].iter().flat_map(|n| n.to_le_bytes())); // Loaded, with every right.
         elf.extend([0, Self::BASE, Self::BASE, size, size, 0x1000].iter().flat_map(|n| n.to_le_bytes()));
         elf.extend(self.code);
         assert!(elf.len() as u64 <= Self::TEXTS);
@@ -143,19 +152,28 @@ fn end_after(machine: &WindowsMachine, limit: Duration) {
 }
 
 /// Boot the kernel once for each of `programs`: all but the last have to restart the machine, and the last
-/// one has to turn it off. `meanwhile` runs while the first does, and gets the file with the console. Returns
+/// one has to turn it off. `append` goes on the kernel's command line. `meanwhile` runs while the first does, and gets the file with the console. Returns
 /// what the guest wrote to its console and how long it took from its start to its end, or `None` where there
 /// is nothing to boot or to run it.
-fn run(programs: &[Vec<u8>], meanwhile: impl FnOnce(&WindowsMachine, &Path)) -> Option<(String, Duration)> {
-    run_with("", programs, meanwhile)
-}
-
-/// [`run`] with something more on the kernel's command line.
-fn run_with(
+fn run(
+    hyperv: HypervMode,
     append: &str,
     programs: &[Vec<u8>],
     meanwhile: impl FnOnce(&WindowsMachine, &Path),
 ) -> Option<(String, Duration)> {
+    let (log, took, copy) = boot(hyperv, append, programs, meanwhile)?;
+    // Not `assert_eq`, which would print both disks.
+    assert!(copy == disk_contents(), "the copy differs\n{log}");
+    Some((log, took))
+}
+
+/// As [`run`], for programs that put something else on the second disk. Returns that as well.
+fn boot(
+    hyperv: HypervMode,
+    append: &str,
+    programs: &[Vec<u8>],
+    meanwhile: impl FnOnce(&WindowsMachine, &Path),
+) -> Option<(String, Duration, Vec<u8>)> {
     let (Ok(()), Some(kernel)) = (WhpPartition::available(), kernel()) else {
         eprintln!("skipped: no hypervisor, or no kernel to boot");
         return None;
@@ -180,6 +198,7 @@ fn run_with(
         disk_cow: DiskCowMode::Off,
         console_log: Some(console.clone()),
         tpm_builtin: true,
+        hyperv,
         ..MachineConfig::default()
     };
     let machine = WindowsMachine::new(&cfg).unwrap();
@@ -204,26 +223,28 @@ fn run_with(
     assert_eq!(end, ExitReason::PowerOff, "{log}");
     assert_eq!(log.matches(GREETING.trim_end()).count(), programs.len(), "{log}");
     assert_eq!(log.matches("Brought up 1 node, 2 CPUs").count(), programs.len(), "{log}");
-    // Not `assert_eq`, which would print both disks.
-    assert!(std::fs::read(&to).unwrap() == disk_contents(), "the copy differs\n{log}");
-    Some((log, took))
+    Some((log, took, std::fs::read(&to).unwrap()))
 }
 
 #[test]
 fn linux_copies_half_a_disk_restarts_and_copies_the_rest() {
-    run(&[copy_and(0..DISK / 2, RESTART), copy_and(DISK / 2..DISK, POWER_OFF)], |_, _| ());
+    for hyperv in [HypervMode::Off, HypervMode::On] {
+        run(hyperv, "", &[copy_and(0..DISK / 2, RESTART), copy_and(DISK / 2..DISK, POWER_OFF)], |_, _| ());
+    }
 }
 
 #[test]
 fn linux_does_not_notice_a_pause() {
-    boot_and_pause("");
+    for hyperv in [HypervMode::Off, HypervMode::On] {
+        pauses_go_unnoticed(hyperv, "");
+    }
 }
 
-fn boot_and_pause(append: &str) {
+fn pauses_go_unnoticed(hyperv: HypervMode, append: &str) {
     const PAUSE: Duration = Duration::from_millis(400);
     const PAUSES: u32 = 5;
     let mut paused = Duration::ZERO;
-    let Some((log, took)) = run_with(append, &[copy_and(0..DISK, POWER_OFF)], |machine, console| {
+    let Some((log, took)) = run(hyperv, append, &[copy_and(0..DISK, POWER_OFF)], |machine, console| {
         let cpus = &machine.vcpus;
         // Its clock starts when it has unpacked itself.
         while std::fs::read(console).unwrap().is_empty() && cpus.status().exit_reason.is_none() {
@@ -324,17 +345,20 @@ fn firmware_starts_from_its_flash_and_finds_its_variable_after_a_reset() {
 fn what_windows_lacks_is_refused_by_its_name() {
     let plain = MachineConfig { kernel: Some("vmlinuz".into()), ..MachineConfig::default() };
     refuse_what_is_missing(&plain).unwrap();
+    // What a Windows guest gets without a word about it.
+    let hyperv = MachineConfig { hyperv: HypervMode::On, ..plain.clone() };
+    refuse_what_is_missing(&hyperv).unwrap();
     let asked = MachineConfig {
-        hyperv: HypervMode::On,
+        gpupv_global_sock: Some("global.sock".into()),
+        gpupv_vgpu_sock: Some("vgpu.sock".into()),
         vmm_sock: Some("vmm.sock".into()),
         cpu_pin: Some("0-3".into()),
         balloon: true,
         disk_nocache: true,
-        gpupv_global_sock: Some("gpu.sock".into()),
         ..plain
     };
     let refused = Machine::run(asked).unwrap_err();
-    for name in ["--hyperv", "--vmm-sock", "--cpu-pin", "--balloon", "--disk-nocache", "--gpupv"] {
+    for name in ["--gpupv", "--vmm-sock", "--cpu-pin", "--balloon", "--disk-nocache"] {
         assert!(refused.contains(name), "{refused}");
     }
 }

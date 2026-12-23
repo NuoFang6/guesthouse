@@ -31,6 +31,9 @@ use crate::traits::IrqChip;
 mod sound;
 #[cfg(test)]
 mod tests;
+mod vmbus;
+
+use vmbus::Vmbus;
 
 /// Assembled and runnable native Windows `x86_64` virtual machine.
 pub struct Machine;
@@ -54,7 +57,6 @@ impl Machine {
 fn refuse_what_is_missing(cfg: &MachineConfig) -> Result<(), String> {
     let missing = [
         ("--require-sandbox", cfg.require_sandbox),
-        ("--hyperv (a Windows guest needs --hyperv off for now)", cfg.hyperv_enabled()),
         ("--gpupv-* options", cfg.has_any_gpupv_option()),
         ("--smm on", cfg.smm == SmmMode::On),
         ("--balloon 1", cfg.balloon),
@@ -129,6 +131,7 @@ struct WindowsMachine {
     // Before all they run on.
     vcpus: WhpVcpuManager,
     _pit: WhpPit,
+    vmbus: Option<Vmbus>,
     board: Q35Board,
     #[cfg_attr(not(test), allow(dead_code))]
     sound: Option<Arc<HdaPci>>,
@@ -163,6 +166,7 @@ impl WindowsMachine {
         let remote = Arc::new(OnceLock::<WhpVcpuRemote>::new());
         let (off, again) = (Arc::clone(&remote), Arc::clone(&remote));
         let plan = Q35Plan::new(cfg, &mem, false, ovmf_gpa_limit(&address_leaves()))?;
+        let vmbus = Vmbus::new(&plan.acpi, &partition, &mem, &remote)?;
         let builder =
             Q35Builder::new(cfg, Arc::clone(&mem), Arc::clone(&irq) as Arc<dyn IrqChip>, plan, None)?;
         let sound = sound::add_card(cfg, &mem, &builder)?;
@@ -193,6 +197,7 @@ impl WindowsMachine {
             Arc::clone(&mem),
             Arc::clone(&board.pio),
             Arc::clone(&board.mmio),
+            vmbus.as_ref().map(Vmbus::handler),
             // The other processors wait until one of the guest's starts them.
             Box::new(move |index, partition| match (&*start, index) {
                 (X86Boot::Direct { info, .. }, 0) => {
@@ -204,6 +209,9 @@ impl WindowsMachine {
         )
         .map_err(|e| format!("make the processors: {e}"))?;
         let _ = remote.set(vcpus.remote());
+        if let Some(vmbus) = &vmbus {
+            vmbus.start(&vcpus)?;
+        }
         let last_saves = last_saves(
             board.nvme_primary.iter().chain(&board.nvme_extras),
             &board.blk_devices,
@@ -212,10 +220,14 @@ impl WindowsMachine {
             board.tpm_crb.as_ref(),
         )?;
         vcpus.limit_the_end(Arc::clone(&last_saves));
-        Ok(Self { vcpus, _pit: pit, board, sound, boot, last_saves, _mapper: mapper, mem })
+        Ok(Self { vcpus, _pit: pit, vmbus, board, sound, boot, last_saves, _mapper: mapper, mem })
     }
 
     fn reset_devices(&self) -> Result<(), VmmError> {
+        // First, as its rings are in the guest's RAM.
+        if let Some(vmbus) = &self.vmbus {
+            vmbus.reset();
+        }
         self.board.reset_devices()?;
         self.board.wait_devices_quiet()?;
         self.board.clear_memory_if_requested(&self.mem);

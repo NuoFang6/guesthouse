@@ -20,7 +20,13 @@ fn supported_versions_and_invalid_hypercalls() {
             assert_eq!(g.post_on(4, &contact(version, sint)), HV_STATUS_INVALID_PARAMETER);
         }
     }
-    assert_eq!(g.hypercall(0x5e, 0), HV_STATUS_INVALID_HYPERCALL_CODE);
+    // With a repeat count, too, which no call that we know takes.
+    for more in [0, 1 << 32] {
+        assert_eq!(g.hypercall(more | 0x5e, 0), HV_STATUS_INVALID_HYPERCALL_CODE);
+    }
+    for code in [0x5c, 0x5d] {
+        assert_eq!(g.hypercall(1 << 32 | code, POST), HV_STATUS_INVALID_HYPERCALL_INPUT);
+    }
     assert_eq!(g.hypercall(0x1005c, POST), HV_STATUS_INVALID_HYPERCALL_INPUT);
     assert_eq!(g.hypercall(0x5c, POST + 3), HV_STATUS_INVALID_ALIGNMENT);
     assert_eq!(g.hypercall(0x5d, SIGNAL + 4), HV_STATUS_INVALID_ALIGNMENT);
@@ -231,6 +237,27 @@ fn signal_fallback_rescind_release_reset_and_unload() {
     g.bridge.shutdown();
     g.bridge.shutdown();
     assert!(g.bridge.bus.lock().unwrap().worker.is_none());
+}
+
+/// The guest's call tells it what became of its own message. That we have no place for the reply is another
+/// matter, and none of what waited for that comes later.
+#[test]
+fn a_message_that_was_carried_out_is_no_error_where_its_reply_is_lost() {
+    let g = Guest::new();
+    g.connect(VMBUS_VERSION_WIN10_V5_3);
+    g.establish();
+    g.synic.sint_off.store(true, Ordering::Release);
+    assert_eq!(g.post_on(1, &message(3, &[])), HV_STATUS_SUCCESS);
+    assert_eq!(g.post_on(1, &open(3, 0)), HV_STATUS_SUCCESS);
+    assert!(g.device.handle.lock().unwrap().as_ref().unwrap().is_open());
+    assert_eq!(g.post_on(1, &message(99, &[])), HV_STATUS_INVALID_PARAMETER, "there is no such message");
+    g.synic.sint_off.store(false, Ordering::Release);
+    g.eom();
+    g.no_replies();
+    g.post(&message(7, &[1]));
+    g.post(&open(3, 0));
+    assert_eq!(g.reply(6), message(6, &[1, 99, 0]));
+    g.no_replies();
 }
 
 /// The guest of the next boot knows nothing of the last one. It negotiates again, on another

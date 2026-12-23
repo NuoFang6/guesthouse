@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Hypervisor::*;
 
 use super::irq::decode_msi;
+use super::vcpu::after;
 use super::*;
 use crate::arch::x86_64::layout::X86_IOAPIC_BASE;
 use crate::error::VmmError;
@@ -16,9 +17,9 @@ use crate::mmio::{MmioRouter, MmioRouterBuilder};
 use crate::pio::{PioDevice, PioRouterBuilder};
 use crate::traits::MmioDevice;
 
-const RAM: usize = 64 * 1024;
+const RAM: usize = 256 * 1024;
 pub(super) const CODE: u64 = 0x1000;
-const DEVICE: u64 = 0x1_0000;
+pub(super) const DEVICE: u64 = 0x8_0000;
 
 /// Records what the guest writes, and reads as fixed values.
 #[derive(Default)]
@@ -75,6 +76,14 @@ pub(super) struct Vm {
     pub(super) partition: Arc<WhpPartition>,
     /// Last, so the VM is gone before the next test's turn.
     _turn: MutexGuard<'static, ()>,
+}
+
+impl Vm {
+    /// What another thread may drop, and the turn, which it may not. Keep that until the rest is gone.
+    pub(super) fn without_turn(self) -> (impl Send + 'static, MutexGuard<'static, ()>) {
+        let Self { mapper, irq, mem, ports, device, mmio, partition, _turn: turn } = self;
+        ((mapper, irq, mem, ports, device, mmio, partition), turn)
+    }
 }
 
 struct Guest {
@@ -450,6 +459,21 @@ fn a_process_has_one_vm_at_a_time() {
     assert!(matches!(WhpPartition::new(1), Err(VmmError::Unsupported(_))));
     drop(first);
     WhpPartition::new(1).unwrap();
+}
+
+#[test]
+fn the_first_address_comes_after_the_last() {
+    let mut context = WHV_VP_EXIT_CONTEXT { _bitfield: 0xf3, ..Default::default() };
+    let next = |context, rip| after(&WHV_VP_EXIT_CONTEXT { Rip: rip, ..context });
+    // Also of 32-bit code that a system in long mode runs.
+    for (state, code) in [(0, 0), (0, 1 << 13), (1 << 4, 0)] {
+        context.ExecutionState.AsUINT16 = state;
+        context.Cs.Anonymous.Attributes = code;
+        assert_eq!([0x1000, 0xffff_fffd, 0xffff_ffff].map(|rip| next(context, rip)), [0x1003, 0, 2]);
+    }
+    context.Cs.Anonymous.Attributes = 1 << 13;
+    let rips = [0x1000, 0xffff_ffff, u64::MAX - 2, u64::MAX];
+    assert_eq!(rips.map(|rip| next(context, rip)), [0x1003, 0x1_0000_0002, 0, 2]);
 }
 
 #[test]

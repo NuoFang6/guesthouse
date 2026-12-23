@@ -484,7 +484,7 @@ impl VmbusBridge {
     // Keep only a weak bus reference on the worker so the bridge can always
     // shut it down and join it when the last owner drops the bridge.
     fn retry_pending(bus: &Mutex<Bus>, synic: &dyn SynicBackend) {
-        let _ = bus.lock().unwrap().drain(synic);
+        bus.lock().unwrap().drain(synic);
     }
 
     /// Close every channel and forget the guest's contact, keeping devices, worker and offers.
@@ -536,7 +536,7 @@ impl VmbusExitHandler for VmbusBridge {
         let mut bus = self.bus.lock().unwrap();
         bus.observe_vp(update.vcpu_idx);
         if update.msr == HV_X64_MSR_EOM {
-            let _ = bus.drain(self.synic.as_ref());
+            bus.drain(self.synic.as_ref());
         }
     }
 

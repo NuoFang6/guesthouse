@@ -60,6 +60,7 @@ fn manager(vm: &Vm, hook: impl Fn(u16) + Send + Sync + 'static) -> WhpVcpuManage
         Arc::clone(&vm.mem),
         Arc::new(pio.build().unwrap()),
         Arc::clone(&vm.mmio),
+        None,
         // The others wait for the first to start them.
         Box::new(|index, partition| if index == 0 { start_in_real_mode(partition, 0, APIC) } else { Ok(()) }),
     )
@@ -362,9 +363,13 @@ fn a_paused_vm_is_reset_and_stays_paused() {
     let Some(vm) = two(&code, &SPIN) else { return };
     let cpus = Arc::new(manager(&vm, |_| {}));
     let resets = Resets::of(&cpus);
+    let remote = cpus.remote();
+    assert!(!remote.is_paused());
     cpus.start();
     wait_until("it runs", || writes(&vm, 0) > 0);
+    assert!(!remote.is_paused());
     cpus.stop().unwrap();
+    assert!(remote.is_paused());
     let seen = vm.ports.seen().len();
     cpus.request_reset(WhpResetCause::Host);
     assert_eq!(resets.next(), WhpResetCause::Host);
@@ -373,7 +378,9 @@ fn a_paused_vm_is_reset_and_stays_paused() {
     assert_eq!(cpus.clock().guest_time_ns(), time, "its new time stands still too");
     assert_eq!(vm.ports.seen().len(), seen);
     assert_eq!(writes(&vm, 2), 1);
+    assert!(remote.is_paused());
     cpus.cont().unwrap();
+    assert!(!remote.is_paused());
     wait_until("it starts over", || writes(&vm, 2) == 2);
 }
 

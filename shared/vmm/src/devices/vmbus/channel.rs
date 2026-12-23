@@ -181,6 +181,19 @@ impl Binding {
         }
     }
 
+    /// The guest has signaled this channel by a call that came to us.
+    pub fn signal(&self) {
+        // KVM sets the event without us. The Windows hypervisor leaves it to us, and as with KVM the worker does
+        // the rest, not the guest's processor. Setting it again changes nothing until the worker has taken it.
+        #[cfg(windows)]
+        if let Some(event) = &self.event
+            && crate::os::signal_event(event.as_raw_object()).is_ok()
+        {
+            return;
+        }
+        self.notify();
+    }
+
     fn unbind(&self, worker: Option<&Worker>) {
         if let Some(event) = &self.event {
             let fd = event.as_raw_object();
