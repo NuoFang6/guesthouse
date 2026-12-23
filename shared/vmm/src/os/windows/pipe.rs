@@ -44,6 +44,9 @@ const CHUNK: usize = 4096;
 
 /// Everything for `user` and nothing for anybody else. The second part keeps out what runs as the user with
 /// less trust, such as a browser's sandbox, which could otherwise read.
+///
+/// It asks for the trust every ordinary program has (`ME`), also when this one runs elevated. The user's
+/// programs that aren't can then still reach the machine, so to elevate the VMM doesn't guard it from them.
 fn access_text(user: &str) -> String {
     format!("O:{user}D:P(A;;FA;;;{user})S:(ML;;NWNR;;;ME)")
 }

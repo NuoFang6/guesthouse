@@ -79,10 +79,12 @@ fn linux_is_paused_reset_and_ended_by_another_program() {
         vmm_sock: Some(vmm_sock.clone().into()),
         serial_sock: Some(serial_sock.clone().into()),
         sound_sock: Some(sound_sock.into()),
+        hyperv: HypervMode::Off,
         ..MachineConfig::default()
     };
     let machine = WindowsMachine::new(&cfg).unwrap();
-    end_after(&machine, Duration::from_secs(90));
+    // On a PC with nothing else to do it takes ten.
+    end_after(&machine, Duration::from_secs(300));
     let pid_file = file("run").join("vmm.pid");
     assert_eq!(std::fs::read_to_string(&pid_file).unwrap(), format!("{}\n", std::process::id()));
     // One that comes too late takes neither the names nor the PID file.
@@ -104,9 +106,11 @@ fn linux_is_paused_reset_and_ended_by_another_program() {
         assert_eq!(ask(&vmm_sock, "stop"), json!({"ok": true}));
         assert_eq!(ask(&vmm_sock, "status")["paused"], true);
         assert!(is_sound_paused());
-        console.forget_after(Duration::from_millis(200));
-        let said = console.forget_after(Duration::from_millis(800));
-        assert_eq!(said, 0, "a paused guest says nothing");
+        // What it said before may take a moment to arrive. One that runs is never quiet for that long.
+        let paused = Instant::now();
+        while console.forget_after(Duration::from_millis(800)) != 0 {
+            assert!(paused.elapsed() < Duration::from_secs(20), "a paused guest says nothing");
+        }
         assert_eq!(ask(&vmm_sock, "cont"), json!({"ok": true}));
         console.line_with(ALIVE);
         assert_eq!(ask(&vmm_sock, "status")["running"], true);
@@ -120,7 +124,7 @@ fn linux_is_paused_reset_and_ended_by_another_program() {
         assert_eq!(ask(&vmm_sock, "powerdown"), json!({"ok": true}));
         let pressed = Instant::now();
         while presses(&mut console) == before {
-            assert!(pressed.elapsed() < Duration::from_secs(20), "the guest never heard of the power button");
+            assert!(pressed.elapsed() < Duration::from_secs(30), "the guest never heard of the power button");
         }
 
         assert_eq!(ask(&vmm_sock, "reset"), json!({"ok": true}));

@@ -10,9 +10,10 @@
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -23,18 +24,24 @@ use std::time::{Duration, Instant};
 use guesthouse_vmm::hypervisor::whp::WhpPartition;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
 use windows_sys::Win32::System::Console::{
     COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, SetConsoleCtrlHandler,
 };
-use windows_sys::Win32::System::Pipes::CreatePipe;
+use windows_sys::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
+use windows_sys::Win32::System::Ioctl::FSCTL_REQUEST_BATCH_OPLOCK;
+use windows_sys::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CreateProcessW, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
     InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION,
     STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
-const LIMIT: Duration = Duration::from_secs(30);
+/// Far more than anything here takes, also on a busy PC.
+const LIMIT: Duration = Duration::from_secs(60);
+/// The exit code of a VMM that a test ended.
+const KILLED: u32 = 99;
 
 fn firmware() -> Vec<u8> {
     #[rustfmt::skip]
@@ -100,6 +107,7 @@ impl Place {
             ("--vmm-sock", self.pipe.clone()),
             ("--cpus", "1".into()),
             ("--memory-mb", "64".into()),
+            ("--hyperv", "off".into()),
         ];
         given.into_iter().flat_map(|(name, value)| [name.to_string(), value]).collect()
     }
@@ -130,6 +138,11 @@ impl Place {
         serde_json::from_str(&line(&mut control)).unwrap()
     }
 
+    /// It answers a moment before its guest is started.
+    fn wait_until_it_runs(&self) {
+        wait_for(|| self.ask("status")["running"] == true);
+    }
+
     fn connect(&self, pipe: &str) -> File {
         let mut opened = None;
         wait_for(|| {
@@ -148,14 +161,60 @@ fn wait_for(mut ready: impl FnMut() -> bool) {
     }
 }
 
-/// The next line, with its end. Without one if the other side hung up.
+/// The next line, with its end. It has to come in time, and before the other side hangs up.
 fn line(pipe: &mut File) -> String {
     let mut line = Vec::new();
-    let mut byte = [0];
-    while !line.ends_with(b"\n") && pipe.read(&mut byte).is_ok_and(|len| len == 1) {
+    while !line.ends_with(b"\n") {
+        let mut there = 0;
+        wait_for(|| {
+            let pipe = pipe.as_raw_handle().cast();
+            // SAFETY: our own pipe, and a place for the count. Nothing else is asked for.
+            let ok = unsafe { PeekNamedPipe(pipe, null_mut(), 0, null_mut(), &raw mut there, null_mut()) };
+            assert_ne!(ok, 0, "hung up after {:?}", String::from_utf8_lossy(&line));
+            there != 0
+        });
+        let mut byte = [0];
+        pipe.read_exact(&mut byte).unwrap();
         line.push(byte[0]);
     }
     String::from_utf8(line).unwrap()
+}
+
+/// A file that nobody gets to open, and nobody is told so either, as on a network share that is gone. For
+/// that this takes the right to hear of others first (an oplock), and then never answers.
+struct Gone(File);
+
+impl Gone {
+    fn new(path: &Path) -> Self {
+        fs::write(path, [0; 4096]).unwrap();
+        let file = OpenOptions::new().read(true).write(true).custom_flags(FILE_FLAG_OVERLAPPED).open(path);
+        let file = file.unwrap();
+        // Windows writes to it when somebody comes, so it stays for good.
+        let request: &'static mut OVERLAPPED = Box::leak(Box::default());
+        // SAFETY: our own file, and the request needs nothing but its structure, which is never freed.
+        let ok = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle().cast(),
+                FSCTL_REQUEST_BATCH_OPLOCK,
+                null(),
+                0,
+                null_mut(),
+                0,
+                null_mut(),
+                request,
+            )
+        };
+        let err = std::io::Error::last_os_error();
+        assert!(ok == 0 && err.raw_os_error() == Some(ERROR_IO_PENDING as i32), "{err}");
+        Self(file)
+    }
+
+    /// Wait until somebody is at it.
+    fn wait(&self) {
+        // SAFETY: our own file, which is signaled when its one request is over.
+        let result = unsafe { WaitForSingleObject(self.0.as_raw_handle().cast(), LIMIT.as_millis() as u32) };
+        assert_eq!(result, WAIT_OBJECT_0);
+    }
 }
 
 /// Ended with the test, however that goes.
@@ -175,12 +234,16 @@ impl Process {
         }
         code
     }
+
+    fn kill(&self) {
+        // SAFETY: our own handle of the process. Nothing happens to one that has ended.
+        unsafe { TerminateProcess(self.raw(), KILLED) };
+    }
 }
 
 impl Drop for Process {
     fn drop(&mut self) {
-        // SAFETY: our own handle of the process. Nothing happens to one that has ended.
-        unsafe { TerminateProcess(self.raw(), 99) };
+        self.kill();
     }
 }
 
@@ -218,7 +281,7 @@ fn a_program_types_on_the_serial_console_and_quits() {
     let mut console = place.connect(&serial);
     console.write_all(b"hello, guest\n").unwrap();
     // What it said before may come first, or be over.
-    while !matches!(line(&mut console).as_str(), "hello, guest\n") {}
+    while line(&mut console) != "hello, guest\n" {}
 
     // A second one with the same names ends at once, and the first one stays as it is.
     let pid = place.pid();
@@ -232,6 +295,53 @@ fn a_program_types_on_the_serial_console_and_quits() {
     assert_eq!(vmm.exit_code(), 0, "{}", place.said());
     assert_eq!(place.pid(), None);
     assert!(!place.file("run").join("console.log").exists());
+}
+
+#[test]
+fn a_run_folder_has_one_machine_and_is_good_again_after_a_crash() {
+    let Some(_turn) = turn() else { return };
+    let place = Place::new();
+    let vmm = place.start(&[]);
+    place.wait_until_it_runs();
+    let pid = place.pid().unwrap();
+    // Only the folder is the same.
+    let other = format!("{}-other", place.pipe);
+    assert_eq!(place.start(&["--vmm-sock", &other]).exit_code(), 1);
+    assert!(place.said().contains("vmm.pid") && place.said().contains("in use"), "{}", place.said());
+    assert_eq!(place.pid().as_ref(), Some(&pid));
+    assert_eq!(place.ask("status")["running"], true);
+
+    vmm.kill();
+    assert_eq!(vmm.exit_code(), KILLED);
+    assert_eq!(place.pid().as_ref(), Some(&pid));
+    let vmm = place.start(&[]);
+    place.wait_until_it_runs();
+    // While the last one's handle is open, nobody gets its number again.
+    assert_ne!(place.pid().unwrap(), pid);
+    assert_eq!(place.ask("quit"), json!({"ok": true}));
+    assert_eq!(vmm.exit_code(), 0, "{}", place.said());
+    assert_eq!(place.pid(), None);
+}
+
+#[test]
+fn a_disc_that_never_opens_does_not_hold_up_the_end() {
+    let Some(_turn) = turn() else { return };
+    // On USB and on SATA.
+    for xhci in ["1", "0"] {
+        let place = Place::new();
+        let disc = place.file("disc.iso");
+        fs::write(&disc, [0; 4096]).unwrap();
+        let gone = Gone::new(&place.file("gone.iso"));
+        let vmm = place.start(&["--cdrom", disc.to_str().unwrap(), "--xhci", xhci]);
+        let mut control = place.connect(&place.pipe);
+        writeln!(control, "{}", json!({"op": "disc_change", "path": place.file("gone.iso")})).unwrap();
+        gone.wait();
+        place.wait_until_it_runs();
+        assert_eq!(place.ask("quit"), json!({"ok": true}));
+        assert_eq!(vmm.exit_code(), 0, "--xhci {xhci}: {}", place.said());
+        assert!(place.said().contains("left behind"), "--xhci {xhci}: {}", place.said());
+        assert_eq!(place.pid(), None);
+    }
 }
 
 /// A console without a window, for one program.

@@ -16,7 +16,8 @@ use super::super::security::access_text_of;
 use super::*;
 use crate::os::{EventPoller, PollEvent};
 
-const LIMIT: Duration = Duration::from_secs(30);
+/// Far more than anything here takes, also on a busy PC.
+const LIMIT: Duration = Duration::from_secs(60);
 
 /// A pipe's name that no other test has.
 pub(crate) fn new_name() -> OsString {

@@ -454,7 +454,7 @@ impl HdaPci {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(crate) fn is_paused(&self) -> bool {
         self.shared.lock().is_paused
     }
