@@ -1,4 +1,4 @@
-//! The only program of a Linux guest, for tests that need one.
+//! The only program of a Linux guest, for tests that need one. The service's tests build theirs with it too.
 
 /// The line the disk starts with.
 pub const ON_THE_DISK: &str = "guesthouse: this was on the disk\n";
@@ -16,9 +16,11 @@ pub fn disk() -> Vec<u8> {
 const BASE: u64 = 0x40_0000;
 const DATA: u64 = 0x1000;
 const HEADERS: u64 = 64 + 56;
+/// Where a program finds its data.
+pub const DATA_AT: u64 = BASE + DATA;
 
-/// Linux' system calls for x86-64 one after the other, whatever each returns, with `data` to name.
-fn program(calls: &[(u32, &[u64])], data: &[u8]) -> Vec<u8> {
+/// The code of Linux' system calls for x86-64 one after the other, whatever each returns.
+pub fn calls(calls: &[(u32, &[u64])]) -> Vec<u8> {
     // mov into rdi, rsi, rdx, r10 and r8
     const INTO: [[u8; 2]; 5] = [[0x48, 0xbf], [0x48, 0xbe], [0x48, 0xba], [0x49, 0xba], [0x49, 0xb8]];
     let mut code = Vec::new();
@@ -31,6 +33,11 @@ fn program(calls: &[(u32, &[u64])], data: &[u8]) -> Vec<u8> {
         code.extend(number.to_le_bytes());
         code.extend([0x0f, 0x05]); // syscall
     }
+    code
+}
+
+/// A program that starts with `code`, and has `data` at [`DATA_AT`].
+pub fn program(code: &[u8], data: &[u8]) -> Vec<u8> {
     let size = DATA + data.len() as u64;
     let mut elf = b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0".to_vec();
     let words =
@@ -58,7 +65,7 @@ pub fn reads_and_writes() -> Vec<u8> {
     const DISK: u64 = 3;
     let mut data = Vec::new();
     let mut name = |text: &str| {
-        let at = BASE + DATA + data.len() as u64;
+        let at = DATA_AT + data.len() as u64;
         data.extend(text.as_bytes());
         data.push(0);
         at
@@ -66,19 +73,17 @@ pub fn reads_and_writes() -> Vec<u8> {
     let (devices, folder, disk) = (name("devtmpfs"), name("/dev"), name("/dev/vda"));
     // As long as what is read into it.
     let (room, written) = (name(&" ".repeat(ON_THE_DISK.len())), name(WRITTEN));
-    program(
-        &[
-            (mount, &[devices, folder, devices, 0, 0]),
-            (open, &[disk, 2]),
-            (read, &[DISK, room, ON_THE_DISK.len() as u64]),
-            (write, &[CONSOLE, room, ON_THE_DISK.len() as u64]),
-            (seek, &[DISK, WRITES_AT as u64, 0]),
-            (write, &[DISK, written, WRITTEN.len() as u64]),
-            (sync, &[DISK]),
-            (reboot, &[0xfee1_dead, 672_274_793, POWER_OFF]),
-        ],
-        &data,
-    )
+    let code = calls(&[
+        (mount, &[devices, folder, devices, 0, 0]),
+        (open, &[disk, 2]),
+        (read, &[DISK, room, ON_THE_DISK.len() as u64]),
+        (write, &[CONSOLE, room, ON_THE_DISK.len() as u64]),
+        (seek, &[DISK, WRITES_AT as u64, 0]),
+        (write, &[DISK, written, WRITTEN.len() as u64]),
+        (sync, &[DISK]),
+        (reboot, &[0xfee1_dead, 672_274_793, POWER_OFF]),
+    ]);
+    program(&code, &data)
 }
 
 /// What [`waits`] says.
@@ -87,7 +92,7 @@ pub const WAITING: &str = "guesthouse: waiting\n";
 /// Says so, and does nothing for ever.
 pub fn waits() -> Vec<u8> {
     let [write, pause] = [1, 34];
-    program(&[(write, &[1, BASE + DATA, WAITING.len() as u64]), (pause, &[])], WAITING.as_bytes())
+    program(&calls(&[(write, &[1, DATA_AT, WAITING.len() as u64]), (pause, &[])]), WAITING.as_bytes())
 }
 
 /// A `cpio` archive, as Linux unpacks into its first file system, with the program in it as `/init`.

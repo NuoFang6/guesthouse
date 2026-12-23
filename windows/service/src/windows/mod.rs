@@ -11,7 +11,7 @@ mod pipe;
 mod scm;
 mod security;
 mod session;
-mod viewer;
+pub(crate) mod viewer;
 
 use crate::report_parts::{tail_file, without_refusals};
 use crate::requests::{Opened, Service, ViewSettings, Work, open_relay};

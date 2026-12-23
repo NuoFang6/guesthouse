@@ -38,7 +38,12 @@ struct Pretend {
     drive_setups: Mutex<Vec<(guesthouse_control::DriveSource, bool)>>,
     /// Whether this PC has Guesthouse's own VMM. It hasn't, unless a test says.
     native_vmm: NativeVmm,
+    /// Runs its machines for real, where a test says how.
+    boots: Option<Box<Boots>>,
 }
+
+type Boots =
+    dyn Fn(&BootSettings, Arc<dyn Sink>, Arc<AtomicBool>, GuestCtl) -> Result<(), String> + Send + Sync;
 
 /// The user who asks, in these tests, but where one says otherwise.
 const USER: &str = "S-1-5-21-1-2-3-1001";
@@ -227,6 +232,9 @@ impl Work for Pretend {
         ctl: GuestCtl,
     ) -> Result<(), String> {
         self.booted.lock().unwrap().push(settings.clone());
+        if let Some(boots) = &self.boots {
+            return boots(settings, sink, stop, ctl);
+        }
         sink.console(&format!(r"\\.\pipe\{}-{}-console", settings.name, self.booted.lock().unwrap().len()));
         sink.state(State::Running);
         ctl.attach(Arc::new(Port { remoteman: Arc::clone(&self.remoteman), ctl: ctl.clone() }), true);
@@ -907,6 +915,8 @@ mod hyper_v;
 mod image;
 mod mcp;
 mod native_vmm;
+#[cfg(windows)]
+mod native_vmm_live;
 mod nested;
 mod network;
 mod owners;
