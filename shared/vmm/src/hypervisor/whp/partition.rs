@@ -16,6 +16,8 @@ use crate::error::VmmError;
 const X64_MSR_EXIT: u64 = 1 << 1;
 /// Those that Windows carries out itself never get here.
 const HYPERCALL_EXIT: u64 = 1 << 5;
+/// The guest's signals to a connection Windows doesn't know, which are all of them. They come as hypercalls.
+const UNKNOWN_SYNIC_CONNECTION: u64 = 1 << 10;
 /// In `WHV_X64_MSR_EXIT_BITMAP`.
 const UNHANDLED_MSRS: u64 = 1;
 
@@ -121,7 +123,10 @@ impl WhpPartition {
             &WHvX64LocalApicEmulationModeX2Apic,
         )?;
         // Registers and hypercalls that Windows doesn't know come to us, see `msr` and `synic`.
-        partition.set_property(WHvPartitionPropertyCodeExtendedVmExits, &(X64_MSR_EXIT | HYPERCALL_EXIT))?;
+        partition.set_property(
+            WHvPartitionPropertyCodeExtendedVmExits,
+            &(X64_MSR_EXIT | HYPERCALL_EXIT | UNKNOWN_SYNIC_CONNECTION),
+        )?;
         partition.set_property(WHvPartitionPropertyCodeX64MsrExitBitmap, &UNHANDLED_MSRS)?;
         partition.set_property(
             WHvPartitionPropertyCodeSyntheticProcessorFeaturesBanks,

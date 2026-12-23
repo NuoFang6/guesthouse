@@ -94,6 +94,17 @@ struct Device {
     fail_open: AtomicBool,
 }
 
+impl Device {
+    /// The worker gets to a signal a little after it.
+    #[cfg(any(target_os = "linux", windows))]
+    fn wait_for_notifications(&self, count: usize) {
+        let soon = std::time::Duration::from_secs(2);
+        let notifications = self.notifications.lock().unwrap();
+        let (now, _) = self.notified.wait_timeout_while(notifications, soon, |n| *n < count).unwrap();
+        assert_eq!(*now, count);
+    }
+}
+
 impl VmbusDevice for Device {
     fn name(&self) -> &'static str {
         "test"
@@ -533,11 +544,28 @@ fn slow_inlined_signal_event_dispatches_without_dereferencing_the_connection_id(
     assert_eq!(*g.device.notifications.lock().unwrap(), 1);
 }
 
+/// The Windows hypervisor leaves it to us to set the event. However often that is, the worker sees it once.
+#[cfg(windows)]
+#[test]
+fn a_signal_that_comes_to_us_is_left_to_the_worker() {
+    let g = Guest::new();
+    g.synic.eventfd_supported.store(true, Ordering::Release);
+    let _channel = g.opened(0x50003);
+    let (_, event) = g.synic.eventfd.lock().unwrap().unwrap();
+    for _ in 0..1000 {
+        assert_eq!(g.hypercall(0x1005d, 1), HV_STATUS_SUCCESS);
+    }
+    assert_eq!(*g.device.notifications.lock().unwrap(), 0);
+    assert!(crate::os::take_event(event) && !crate::os::take_event(event));
+    g.bridge.start_workers().unwrap();
+    assert_eq!(g.hypercall(0x1005d, 1), HV_STATUS_SUCCESS);
+    g.device.wait_for_notifications(1);
+    g.bridge.shutdown();
+}
+
 #[cfg(any(target_os = "linux", windows))]
 #[test]
 fn eventfd_worker_drains_counter_reopens_and_joins() {
-    use std::time::Duration;
-
     let g = Guest::new();
     g.synic.eventfd_supported.store(true, Ordering::Release);
     let first = g.opened(0x50003);
@@ -554,13 +582,7 @@ fn eventfd_worker_drains_counter_reopens_and_joins() {
         }
         #[cfg(windows)]
         crate::os::signal_event(fd).unwrap();
-        let (n, _) = g
-            .device
-            .notified
-            .wait_timeout_while(g.device.notifications.lock().unwrap(), Duration::from_secs(2), |n| *n < i)
-            .unwrap();
-        assert_eq!(*n, i);
-        drop(n);
+        g.device.wait_for_notifications(i);
         if i == 1 {
             g.post(&message(7, &[1]));
             assert!(!first.is_open());
@@ -575,7 +597,7 @@ fn eventfd_worker_drains_counter_reopens_and_joins() {
         }
     }
     assert_eq!(g.hypercall(0x1005d, 1), 0);
-    assert_eq!(*g.device.notifications.lock().unwrap(), 3);
+    g.device.wait_for_notifications(3);
     g.bridge.shutdown();
     assert!(g.synic.eventfd.lock().unwrap().is_none());
     assert_eq!(Arc::strong_count(&g.bridge.bus), 1);

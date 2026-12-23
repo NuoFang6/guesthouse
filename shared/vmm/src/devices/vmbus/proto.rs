@@ -342,7 +342,7 @@ impl VmbusBridge {
                     self.bus.lock().unwrap().binding(input as u32).ok_or(HV_STATUS_INVALID_CONNECTION_ID)?;
                 // KVM normally consumes registered events in-kernel. Any
                 // signal exiting to userspace still needs to reach the device.
-                binding.notify();
+                binding.signal();
                 Ok(())
             }
             _ => Err(HV_STATUS_INVALID_HYPERCALL_CODE),

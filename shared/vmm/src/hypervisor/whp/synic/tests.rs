@@ -2,6 +2,7 @@
 //! A small 64-bit guest that sets its SynIC up as the TLFS describes, and talks to a bus that only takes notes.
 
 use std::collections::VecDeque;
+use std::os::windows::io::OwnedHandle;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -10,11 +11,12 @@ use super::super::tests::{CODE, Vm, vm};
 use super::super::{WhpResetCause, WhpVcpuManager};
 use super::*;
 use crate::devices::vmbus::{
-    HV_MESSAGE_TYPE_VMBUS, HV_STATUS_INVALID_CONNECTION_ID, HVCALL_POST_MESSAGE, HVCALL_SIGNAL_EVENT,
-    VMBUS_MESSAGE_SINT,
+    HV_MESSAGE_TYPE_VMBUS, HV_STATUS_INVALID_ALIGNMENT, HV_STATUS_INVALID_CONNECTION_ID,
+    HV_STATUS_INVALID_HYPERCALL_INPUT, HV_STATUS_INVALID_PARAMETER, HVCALL_POST_MESSAGE, HVCALL_SIGNAL_EVENT,
+    VMBUS_MESSAGE_SINT, VmbusBridge,
 };
 use crate::mem::GuestMemory;
-use crate::os::{AsRawObject, new_notify_event, take_event};
+use crate::os::{AsRawObject, new_notify_event, signal_event, take_event};
 use crate::pio::{PioDevice, PioRouterBuilder};
 
 // The guest's memory, a page for each.
@@ -32,6 +34,10 @@ const TASK: u64 = 0xe000;
 const IDLE: u64 = 0xf000;
 
 const CONNECTION: u32 = 7;
+const POST: u64 = HVCALL_POST_MESSAGE as u64;
+/// With its parameter in a register, and with that in memory.
+const FAST_SIGNAL: u64 = 1 << 16 | SLOW_SIGNAL;
+const SLOW_SIGNAL: u64 = HVCALL_SIGNAL_EVENT as u64;
 const VECTOR: u64 = 0x41;
 /// What the guest writes to its ports, four bytes wide: the first number of a message, that it made room for
 /// another, the flags of its events, and the result of a hypercall.
@@ -67,6 +73,24 @@ impl Code {
         self.raw(&[0xff, 0xd0]).raw(&[0xe7, 0x10 + RESULT as u8]) // call rax; out RESULT, eax
     }
 
+    /// The same in 32-bit mode, where it has its numbers in halves and in other registers. This has to be code
+    /// that starts at [`CODE`].
+    fn hypercall_32(&mut self, input: u64, params: [u64; 2]) -> &mut Self {
+        // mov into edx, eax, ebx, ecx, edi and esi
+        for (into, value) in [0xba, 0xb8, 0xbb, 0xb9, 0xbf, 0xbe].into_iter().zip([
+            input >> 32,
+            input,
+            params[0] >> 32,
+            params[0],
+            params[1] >> 32,
+            params[1],
+        ]) {
+            self.raw(&[into]).raw(&(value as u32).to_le_bytes());
+        }
+        let page = HYPERCALLS as i32 - (CODE as i32 + self.0.len() as i32 + 5);
+        self.raw(&[0xe8]).raw(&page.to_le_bytes()).raw(&[0xe7, 0x10 + RESULT as u8]) // call; out RESULT, eax
+    }
+
     fn point_rsi_at(&mut self, address: u64) -> &mut Self {
         self.raw(&[0x48, 0xc7, 0xc6]).raw(&(address as u32).to_le_bytes())
     }
@@ -86,8 +110,7 @@ fn both_ways(vp: u32) -> Vec<u8> {
     code.write_msr(0x4000_0083, MESSAGES | 1).write_msr(0x4000_0082, EVENTS | 1);
     code.write_msr(0x4000_0090 + u32::from(VMBUS_MESSAGE_SINT), VECTOR).write_msr(0x4000_0080, 1);
     let again = code.0.len();
-    code.hypercall(u64::from(HVCALL_POST_MESSAGE), INPUT);
-    code.hypercall(1 << 16 | u64::from(HVCALL_SIGNAL_EVENT), CONNECTION.into());
+    code.hypercall(POST, INPUT).hypercall(FAST_SIGNAL, CONNECTION.into());
     code.raw(&[0xfb, 0xf4, 0xfa]); // sti; hlt; cli
     let back = again as i32 - (code.0.len() as i32 + 5);
     code.raw(&[0xe9]).raw(&back.to_le_bytes());
@@ -200,6 +223,8 @@ struct Bus {
     synic: Arc<WhpSynic>,
     /// The only processor that has anything to do with it.
     vp: u32,
+    /// Set by the guest's signals. Nobody takes it unless a test does.
+    event: OwnedHandle,
     calls: Mutex<Vec<HypercallInfo>>,
     queue: Mutex<VecDeque<u32>>,
     /// How often there was no room.
@@ -235,6 +260,9 @@ impl VmbusExitHandler for Bus {
 
     fn on_hypercall(&self, call: HypercallInfo) -> u64 {
         lock(&self.calls).push(call);
+        if call.input as u16 == HVCALL_SIGNAL_EVENT {
+            signal_event(self.event.as_raw_object()).unwrap();
+        }
         ANSWER
     }
 }
@@ -253,12 +281,28 @@ fn guest(code: &[u8]) -> Option<Guest> {
 
 /// A guest that runs `code` on processor `vp`. Those before it do nothing.
 fn guest_in(long: bool, vp: u32, code: &[u8]) -> Option<Guest> {
+    guest_on(long, vp, code, |_, bus| Some(bus as Arc<dyn VmbusExitHandler>))
+}
+
+/// As [`guest_in`], with another VMBus or none.
+fn guest_on(
+    long: bool,
+    vp: u32,
+    code: &[u8],
+    vmbus: impl FnOnce(&Vm, Arc<Bus>) -> Option<Arc<dyn VmbusExitHandler>>,
+) -> Option<Guest> {
     let vm = vm(vp + 1, code)?;
     write_tables(&vm.mem);
     vm.mem.write_bytes(IDLE, &[0xf4, 0xeb, 0xfd]).unwrap(); // hlt; jmp back to it
     let synic = Arc::new(WhpSynic::new(Arc::clone(&vm.partition)));
-    let bus = Bus { synic, vp, calls: Mutex::default(), queue: Mutex::default(), full: AtomicU64::new(0) };
-    let bus = Arc::new(bus);
+    let bus = Arc::new(Bus {
+        synic,
+        vp,
+        event: new_notify_event().unwrap(),
+        calls: Mutex::default(),
+        queue: Mutex::default(),
+        full: AtomicU64::new(0),
+    });
     let mut pio = PioRouterBuilder::new();
     pio.register(0x10, 16, Arc::clone(&vm.ports) as Arc<dyn PioDevice>);
     let cpus = WhpVcpuManager::new(
@@ -267,7 +311,7 @@ fn guest_in(long: bool, vp: u32, code: &[u8]) -> Option<Guest> {
         Arc::clone(&vm.mem),
         Arc::new(pio.build().unwrap()),
         Arc::clone(&vm.mmio),
-        Some(Arc::clone(&bus) as Arc<dyn VmbusExitHandler>),
+        vmbus(&vm, Arc::clone(&bus)),
         Box::new(move |index, partition| {
             start_in(long, partition, index, if index == vp { CODE } else { IDLE })
         }),
@@ -282,7 +326,11 @@ impl Guest {
     }
 
     fn wait_until(&self, what: &str, done: impl Fn() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        self.wait_at_most(Duration::from_secs(10), what, done);
+    }
+
+    fn wait_at_most(&self, limit: Duration, what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + limit;
         while !done() {
             assert_eq!(self.cpus.status().exit_reason, None, "{what}");
             assert!(Instant::now() < deadline, "{what}, the guest wrote {:x?}", self.vm.ports.seen());
@@ -303,8 +351,6 @@ fn go_both_ways(vp: u32) {
     let (bus, cpus) = (&guest.bus, &guest.cpus);
     guest.vm.mem.write_bytes(HANDLER, &handler()).unwrap();
     set_gate(&guest.vm.mem, VECTOR, HANDLER);
-    let event = new_notify_event().unwrap();
-    bus.synic.register_eventfd(CONNECTION, event.as_raw_object()).unwrap();
     let signal = |flag| bus.synic.signal_event_flag(vp, VMBUS_MESSAGE_SINT, flag);
     let watched = || {
         let names = [WHvX64RegisterDeliverabilityNotifications];
@@ -319,17 +365,16 @@ fn go_both_ways(vp: u32) {
     for start in 1..=2 {
         // The guest's.
         guest.wait_until("the guest posts and signals", || guest.wrote(RESULT).len() >= 2 * start);
-        assert_eq!(guest.wrote(RESULT)[..2], [ANSWER, 0]);
-        let first = lock(&bus.calls)[0];
-        let expected = HypercallInfo {
-            vcpu_idx: vp,
-            input: HVCALL_POST_MESSAGE.into(),
-            params: [INPUT, first.params[1]],
-            longmode: true,
-            signal_event_inlined: false,
-        };
-        assert_eq!(first, expected);
-        guest.wait_until("its signal sets the event", || take_event(event.as_raw_object()));
+        assert_eq!(guest.wrote(RESULT)[..2], [ANSWER, ANSWER]);
+        let first = lock(&bus.calls)[..2].to_vec();
+        for (call, (input, param)) in first.iter().zip([(POST, INPUT), (FAST_SIGNAL, CONNECTION.into())]) {
+            let params = [param, call.params[1]];
+            let signal_event_inlined = false;
+            assert_eq!(
+                *call,
+                HypercallInfo { vcpu_idx: vp, input, params, longmode: true, signal_event_inlined }
+            );
+        }
         // Ours, more at once than there is room for.
         let calls = lock(&bus.calls).len();
         bus.send(sent..sent + 200);
@@ -349,12 +394,12 @@ fn go_both_ways(vp: u32) {
         signal(17 + start as u16).unwrap();
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(guest.vm.ports.seen().len(), before, "nothing runs in a pause");
-        take_event(event.as_raw_object()); // From before. A signal may take a while to get here.
+        let calls = lock(&bus.calls).len();
         cpus.cont().unwrap();
         guest.wait_until("they arrive after the pause", || {
             guest.wrote(MESSAGE).len() == sent as usize && flags() & 1 << (17 + start) != 0
         });
-        guest.wait_until("and so does the guest's signal", || take_event(event.as_raw_object()));
+        guest.wait_until("and so do the guest's", || lock(&bus.calls).len() >= calls + 2);
         if start == 2 {
             break;
         }
@@ -375,7 +420,6 @@ fn go_both_ways(vp: u32) {
         assert_eq!(watched(), (0, 0));
         assert_eq!(signal(3), Err(VmmError::NoDevice), "the reset turned it off");
         assert_eq!(bus.synic.post_message(vp, VMBUS_MESSAGE_SINT, 1, b"early"), Err(VmmError::NoDevice));
-        take_event(event.as_raw_object());
         lock(&bus.calls).clear();
         let results = guest.wrote(RESULT).len();
         cpus.cont().unwrap();
@@ -388,23 +432,9 @@ fn go_both_ways(vp: u32) {
 }
 
 #[test]
-fn a_signal_goes_only_to_a_connection_that_is_there() {
-    let mut code = Code::default();
-    code.set_hypercalls_up();
-    // With its number in a register, and the next one's in memory.
-    code.hypercall(1 << 16 | u64::from(HVCALL_SIGNAL_EVENT), CONNECTION.into());
-    code.hypercall(HVCALL_SIGNAL_EVENT.into(), INPUT).raw(&[0xeb, 0xfe]);
-    let Some(guest) = guest(&code.0) else { return };
+fn we_send_only_to_where_a_guest_can_be() {
+    let Some(guest) = guest(&[0xeb, 0xfe]) else { return };
     let synic = &guest.bus.synic;
-    let (event, other) = (new_notify_event().unwrap(), new_notify_event().unwrap());
-    synic.register_eventfd(CONNECTION, event.as_raw_object()).unwrap();
-    assert_eq!(synic.register_eventfd(CONNECTION, other.as_raw_object()), Err(VmmError::Exists));
-    assert!(matches!(
-        synic.unregister_eventfd(CONNECTION, other.as_raw_object()),
-        Err(VmmError::BadArgument(_))
-    ));
-    synic.unregister_eventfd(CONNECTION, event.as_raw_object()).unwrap();
-    synic.register_eventfd(CONNECTION + 1, event.as_raw_object()).unwrap();
     for (vp, sint) in [(1, VMBUS_MESSAGE_SINT), (0, 16)] {
         assert!(matches!(synic.signal_event_flag(vp, sint, 0), Err(VmmError::BadArgument(_))));
         assert!(matches!(synic.post_message(vp, sint, 1, &[]), Err(VmmError::BadArgument(_))));
@@ -412,44 +442,116 @@ fn a_signal_goes_only_to_a_connection_that_is_there() {
     assert!(matches!(synic.signal_event_flag(0, 2, 2048), Err(VmmError::BadArgument(_))));
     assert!(matches!(synic.post_message(0, 2, 1, &[0; 241]), Err(VmmError::BadArgument(_))));
     assert_eq!(synic.signal_event_flag(0, 2, 2047), Err(VmmError::NoDevice), "the guest has set nothing up");
-    guest.vm.mem.write_u32_le(INPUT, CONNECTION + 1).unwrap();
-    synic.register_eventfd(CONNECTION + 2, other.as_raw_object()).unwrap();
-    guest.cpus.start();
-    guest.wait_until("the guest has its answers", || guest.wrote(RESULT).len() == 2);
-    assert_eq!(guest.wrote(RESULT), [u64::from(HV_STATUS_INVALID_CONNECTION_ID), 0]);
-    guest.wait_until("its signal sets the event", || take_event(event.as_raw_object()));
-    assert!(!take_event(other.as_raw_object()));
-    assert!(lock(&guest.bus.calls).is_empty(), "Windows sees to these by itself");
 }
 
-/// It has its numbers in halves, and in other registers.
+/// In a register and in memory, from a 64-bit guest and from one with its numbers in halves.
 #[test]
-fn a_32_bit_guest_posts_as_well() {
-    let input = 0x1234_5678 << 32 | u64::from(HVCALL_POST_MESSAGE);
-    let params = [0x1111_2222_3333_4444, 0x5555_6666_7777_0000 | INPUT];
-    let mut code = Code::default();
-    code.set_hypercalls_up();
-    // mov into edx, eax, ebx, ecx, edi and esi
-    for (into, value) in [0xba, 0xb8, 0xbb, 0xb9, 0xbf, 0xbe].into_iter().zip([
-        input >> 32,
-        input,
-        params[0] >> 32,
-        params[0],
-        params[1] >> 32,
-        params[1],
-    ]) {
-        code.raw(&[into]).raw(&(value as u32).to_le_bytes());
+fn a_guest_calls_in_every_form() {
+    // Signals only as Windows lets them through: it looks at their reserved bits and at the address itself.
+    let calls = [
+        (0x1234_5678 << 32 | POST, 0x1111_2222_3333_4444),
+        (FAST_SIGNAL, 17 << 32 | u64::from(CONNECTION)),
+        (SLOW_SIGNAL, INPUT),
+    ];
+    let second = 0x5555_6666_7777_8888;
+    for long in [true, false] {
+        let mut code = Code::default();
+        code.set_hypercalls_up();
+        for (input, first) in calls {
+            if long {
+                code.hypercall(input, first)
+            } else {
+                code.hypercall_32(input, [first, second])
+            };
+        }
+        // The upper half of the last answer, which a 32-bit guest has in edx.
+        code.raw(&[0x89, 0xd0, 0xe7, 0x10 + ROOM as u8, 0xeb, 0xfe]); // mov eax, edx; out ROOM, eax; jmp to itself
+        let Some(guest) = guest_in(long, 0, &code.0) else { return };
+        guest.cpus.start();
+        guest.wait_until("the guest is through", || !guest.wrote(ROOM).is_empty());
+        assert_eq!(guest.wrote(RESULT), [ANSWER; 3]);
+        assert!(long || guest.wrote(ROOM) == [0]);
+        for (call, (input, first)) in lock(&guest.bus.calls).iter().zip(calls) {
+            // The 64-bit guest has put nothing into the register for the second.
+            let params = [first, if long { call.params[1] } else { second }];
+            let signal_event_inlined = false;
+            assert_eq!(
+                *call,
+                HypercallInfo { vcpu_idx: 0, input, params, longmode: long, signal_event_inlined }
+            );
+        }
+        assert_eq!(lock(&guest.bus.calls).len(), calls.len());
     }
-    let page = HYPERCALLS as i32 - (CODE as i32 + code.0.len() as i32 + 5);
-    code.raw(&[0xe8]).raw(&page.to_le_bytes()); // call
-    code.raw(&[0xe7, 0x10 + RESULT as u8]); // out RESULT, eax
-    code.raw(&[0x89, 0xd0, 0xe7, 0x10 + RESULT as u8, 0xeb, 0xfe]); // mov eax, edx; out RESULT, eax; jmp to itself
-    let Some(guest) = guest_in(false, 0, &code.0) else { return };
-    guest.cpus.start();
-    guest.wait_until("the guest has its answer", || guest.wrote(RESULT).len() == 2);
-    assert_eq!(guest.wrote(RESULT), [ANSWER, 0]);
-    let expected = HypercallInfo { vcpu_idx: 0, input, params, longmode: false, signal_event_inlined: false };
-    assert_eq!(*lock(&guest.bus.calls), [expected]);
+}
+
+/// The statuses are those of the TLFS, with a VMBus that has no open channel, and the first two also without one.
+#[test]
+fn a_signal_to_nobody_or_in_a_wrong_form_is_refused() {
+    let no_flag = 2048 << 32 | u64::from(CONNECTION);
+    let calls = [
+        (FAST_SIGNAL, CONNECTION.into(), HV_STATUS_INVALID_CONNECTION_ID),
+        (SLOW_SIGNAL, INPUT, HV_STATUS_INVALID_CONNECTION_ID),
+        (FAST_SIGNAL, no_flag, HV_STATUS_INVALID_PARAMETER),
+        (SLOW_SIGNAL, INPUT + 8, HV_STATUS_INVALID_PARAMETER),
+        (SLOW_SIGNAL, INPUT + 4, HV_STATUS_INVALID_ALIGNMENT),
+        (1 << 32 | FAST_SIGNAL, CONNECTION.into(), HV_STATUS_INVALID_HYPERCALL_INPUT),
+    ];
+    for (long, vmbus) in [(true, true), (false, true), (true, false), (false, false)] {
+        let calls = &calls[..if vmbus { calls.len() } else { 2 }];
+        let mut code = Code::default();
+        code.set_hypercalls_up();
+        for &(input, param, _) in calls {
+            if long {
+                code.hypercall(input, param)
+            } else {
+                code.hypercall_32(input, [param, 0])
+            };
+        }
+        code.raw(&[0xeb, 0xfe]);
+        let bridge = |vm: &Vm, bus: Arc<Bus>| {
+            let synic = Arc::clone(&bus.synic) as Arc<dyn SynicBackend>;
+            let bridge = VmbusBridge::new(Arc::clone(&vm.mem), synic, 5, 0, 0).unwrap();
+            vmbus.then_some(bridge as Arc<dyn VmbusExitHandler>)
+        };
+        let Some(guest) = guest_on(long, 0, &code.0, bridge) else { return };
+        guest.vm.mem.write_bytes(INPUT, &u64::from(CONNECTION).to_le_bytes()).unwrap();
+        guest.vm.mem.write_bytes(INPUT + 8, &no_flag.to_le_bytes()).unwrap();
+        guest.cpus.start();
+        guest.wait_until("the guest has its answers", || guest.wrote(RESULT).len() == calls.len());
+        let expected: Vec<_> = calls.iter().map(|call| u64::from(call.2)).collect();
+        assert_eq!(guest.wrote(RESULT), expected, "64-bit: {long}, VMBus: {vmbus}");
+    }
+}
+
+/// Nothing of a signal may be left over for later. See the head of [`super`] for what happened with that.
+#[test]
+fn a_storm_of_signals_that_nobody_takes_ends_like_one() {
+    for count in [1_000, 100_000] {
+        let mut code = Code::default();
+        code.set_hypercalls_up().raw(&[0xbd]).raw(&u32::to_le_bytes(count)); // mov ebp
+        let again = code.0.len() as i32;
+        code.load(FAST_SIGNAL, CONNECTION.into());
+        code.raw(&[0x48, 0xb8]).raw(&HYPERCALLS.to_le_bytes()).raw(&[0xff, 0xd0]); // mov rax; call rax
+        code.raw(&[0xff, 0xcd, 0x0f, 0x85]); // dec ebp; jnz
+        let back = again - (code.0.len() as i32 + 4);
+        code.raw(&back.to_le_bytes()).raw(&[0xe7, 0x10 + RESULT as u8, 0xeb, 0xfe]); // out RESULT, eax; jmp to itself
+        let Some(guest) = guest(&code.0) else { return };
+        let started = Instant::now();
+        guest.cpus.start();
+        // Each takes some 50 us, and more on a busy PC.
+        guest.wait_at_most(Duration::from_secs(120), "the guest is through", || {
+            !guest.wrote(RESULT).is_empty()
+        });
+        let took = started.elapsed();
+        assert_eq!(lock(&guest.bus.calls).len(), count as usize);
+        let event = guest.bus.event.as_raw_object();
+        assert!(take_event(event) && !take_event(event), "it is set once");
+        let ending = Instant::now();
+        drop(guest);
+        let ended = ending.elapsed();
+        println!("{count} signals took {took:?}, the end after them {ended:?}");
+        assert!(ended < Duration::from_secs(5), "after {count} signals the end took {ended:?}");
+    }
 }
 
 /// The instruction alone is no call. A guest has to turn them on, as it does to get the page.
@@ -457,12 +559,12 @@ fn a_32_bit_guest_posts_as_well() {
 fn there_are_no_hypercalls_before_the_guest_turns_them_on() {
     // vmmcall or vmcall
     let instruction = [0x0f, 0x01, if host_is_amd() { 0xd9 } else { 0xc1 }];
-    for on in [false, true] {
+    for (on, call) in [(false, POST), (false, FAST_SIGNAL), (true, POST), (true, FAST_SIGNAL)] {
         let mut code = Code::default();
         if on {
             code.set_hypercalls_up();
         }
-        code.load(HVCALL_POST_MESSAGE.into(), INPUT).raw(&instruction);
+        code.load(call, INPUT).raw(&instruction);
         code.raw(&[0xe7, 0x10 + RESULT as u8, 0xeb, 0xfe]); // out RESULT, eax; jmp to itself
         let Some(guest) = guest(&code.0) else { return };
         catch_invalid_opcodes(&guest.vm.mem);
@@ -476,15 +578,21 @@ fn there_are_no_hypercalls_before_the_guest_turns_them_on() {
 /// Only the system in the guest may speak for it, not every program that runs there.
 #[test]
 fn a_program_in_the_guest_makes_no_hypercalls() {
+    for call in [POST, FAST_SIGNAL] {
+        only_the_system_makes(call);
+    }
+}
+
+fn only_the_system_makes(call: u64) {
     let mut code = Code::default();
     code.set_hypercalls_up();
     // The same call from the system, to see that it is a good one.
-    code.hypercall(u64::from(HVCALL_POST_MESSAGE), INPUT);
+    code.hypercall(call, INPUT);
     code.raw(&[0x6a, 0x2b, 0x68]).raw(&(STACK_END as u32 - 0x400).to_le_bytes()); // push ss; push rsp
     code.raw(&[0x6a, 0x02, 0x6a, 0x23, 0x68]).raw(&(PROGRAM as u32).to_le_bytes()); // push flags, cs and rip
     code.raw(&[0x48, 0xcf]); // iretq
     let mut program = Code::default();
-    program.hypercall(u64::from(HVCALL_POST_MESSAGE), INPUT).raw(&[0xeb, 0xfe]);
+    program.hypercall(call, INPUT).raw(&[0xeb, 0xfe]);
     let Some(guest) = guest(&code.0) else { return };
     guest.vm.mem.write_bytes(PROGRAM, &program.0).unwrap();
     catch_invalid_opcodes(&guest.vm.mem);

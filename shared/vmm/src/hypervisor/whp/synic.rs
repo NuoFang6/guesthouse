@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Hyper-V's synthetic interrupt controller (SynIC), which carries a VMBus.
 //!
-//! The hypervisor has all of it: the registers, the pages with the messages and events, which only the guest
-//! sees, the page it makes hypercalls through, and the events it signals to us. So nothing here can disagree
-//! with it about their state, nor has to put it back at a reset. What it leaves to us is one hypercall, the
-//! guest's HvPostMessage. It hands that on with all others it doesn't know, see [`answer`].
+//! The hypervisor has nearly all of it: the registers, the pages with the messages and events, which only the
+//! guest sees, and the page it makes hypercalls through. So nothing here can disagree with it about their
+//! state, nor has to put it back at a reset. What it leaves to us are the guest's HvPostMessage and
+//! HvSignalEvent. It hands those on with all others it doesn't know, see [`answer`].
+//!
+//! It could set an event object of ours at each signal, through a notification port. Never use one: after a
+//! guest had signaled a thousand times with nobody taking the event, WHvDeleteNotificationPort didn't return,
+//! and the process could not be ended any more. As a hypercall, a signal is over before the processor that
+//! made it goes on, so there is never more than one for each.
 
-use std::collections::HashMap;
-use std::ffi::c_void;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows_sys::Win32::System::Hypervisor::*;
@@ -17,9 +20,9 @@ use super::api::{Aligned, check};
 use super::partition::WhpPartition;
 use super::vcpu::{after, raise};
 use crate::devices::vmbus::{
-    HV_EVENT_FLAGS_BYTE_COUNT, HV_MESSAGE_SIZE, HV_MESSAGE_TYPE_NONE, HV_STATUS_INVALID_HYPERCALL_CODE,
-    HV_SYNIC_MAX_MSG_PAYLOAD, HV_SYNIC_SINT_COUNT, HV_X64_MSR_EOM, HypercallInfo, SynicBackend,
-    SynicMsrUpdate, VmbusExitHandler,
+    HV_EVENT_FLAGS_BYTE_COUNT, HV_MESSAGE_SIZE, HV_MESSAGE_TYPE_NONE, HV_STATUS_INVALID_CONNECTION_ID,
+    HV_STATUS_INVALID_HYPERCALL_CODE, HV_SYNIC_MAX_MSG_PAYLOAD, HV_SYNIC_SINT_COUNT, HV_X64_MSR_EOM,
+    HVCALL_SIGNAL_EVENT, HypercallInfo, SynicBackend, SynicMsrUpdate, VmbusExitHandler,
 };
 use crate::error::VmmError;
 use crate::os::RawObject;
@@ -30,22 +33,12 @@ mod tests;
 /// Where `WHvX64RegisterDeliverabilityNotifications` has its 16 bits for the SINTs.
 const SINTS_SHIFT: u32 = 48;
 
-/// A connection whose signals from the guest set an event object of ours.
-struct Port {
-    event: RawObject,
-    handle: *mut c_void,
-}
-
-// SAFETY: the handle is a name that only Windows gives a meaning, and may be used on any thread.
-unsafe impl Send for Port {}
-
-/// Sends messages and events to a guest, and connects its signals to event objects.
+/// Sends messages and events to a guest.
 pub struct WhpSynic {
     partition: Arc<WhpPartition>,
     /// For each processor the SINTs that had no room for a message. Always what its register says, so that
     /// one more doesn't take the place of the others.
     full: Vec<Mutex<u16>>,
-    ports: Mutex<HashMap<u32, Port>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -69,7 +62,7 @@ fn delivered(call: &str, result: HRESULT) -> Result<(), VmmError> {
 impl WhpSynic {
     pub fn new(partition: Arc<WhpPartition>) -> Self {
         let full = (0..partition.num_vcpus()).map(|_| Mutex::default()).collect();
-        Self { partition, full, ports: Mutex::default() }
+        Self { partition, full }
     }
 
     fn check_target(&self, vp: u32, sint: u8) -> Result<(), VmmError> {
@@ -144,42 +137,12 @@ impl SynicBackend for WhpSynic {
         delivered("WHvSignalVirtualProcessorSynicEvent", result)
     }
 
-    fn register_eventfd(&self, conn_id: u32, event: RawObject) -> Result<(), VmmError> {
-        let mut ports = lock(&self.ports);
-        if ports.contains_key(&conn_id) {
-            return Err(VmmError::Exists);
-        }
-        let parameters = Aligned(WHV_NOTIFICATION_PORT_PARAMETERS {
-            NotificationPortType: WHvNotificationPortTypeEvent,
-            Reserved: 0,
-            Anonymous: WHV_NOTIFICATION_PORT_PARAMETERS_0 {
-                Event: WHV_NOTIFICATION_PORT_PARAMETERS_0_0 { ConnectionId: conn_id },
-            },
-        });
-        let mut handle = std::ptr::null_mut();
-        // SAFETY: the partition is live, `parameters` is complete and `handle` a valid place. Windows checks
-        // the event, and keeps a reference of its own to it.
-        let result = unsafe {
-            (self.partition.api.WHvCreateNotificationPort)(
-                self.partition.handle,
-                &parameters.0,
-                event as _,
-                &mut handle,
-            )
-        };
-        check("WHvCreateNotificationPort", result)?;
-        ports.insert(conn_id, Port { event, handle });
+    /// There is nothing to connect: the VMBus gets the guest's signals as hypercalls, and sets the event itself.
+    fn register_eventfd(&self, _conn_id: u32, _event: RawObject) -> Result<(), VmmError> {
         Ok(())
     }
 
-    fn unregister_eventfd(&self, conn_id: u32, event: RawObject) -> Result<(), VmmError> {
-        let mut ports = lock(&self.ports);
-        // One that was opened again since is not the caller's any more.
-        let Some(port) = ports.get(&conn_id).filter(|port| port.event == event) else {
-            return Err(VmmError::bad_argument("no such event for a connection"));
-        };
-        self.delete(port)?;
-        ports.remove(&conn_id);
+    fn unregister_eventfd(&self, _conn_id: u32, _event: RawObject) -> Result<(), VmmError> {
         Ok(())
     }
 
@@ -202,23 +165,6 @@ impl SynicBackend for WhpSynic {
             if let Err(err) = self.watch(vp as u32, 0) {
                 eprintln!("guesthouse-vmm: forget the messages of processor {vp}: {err}");
             }
-        }
-    }
-}
-
-impl WhpSynic {
-    fn delete(&self, port: &Port) -> Result<(), VmmError> {
-        // SAFETY: the partition is live, and the port one of its own that is deleted once.
-        let result =
-            unsafe { (self.partition.api.WHvDeleteNotificationPort)(self.partition.handle, port.handle) };
-        check("WHvDeleteNotificationPort", result)
-    }
-}
-
-impl Drop for WhpSynic {
-    fn drop(&mut self) {
-        for port in lock(&self.ports).values() {
-            let _ = self.delete(port);
         }
     }
 }
@@ -267,6 +213,8 @@ pub(super) fn answer(
     let info = HypercallInfo { vcpu_idx: vp, input, params, longmode, signal_event_inlined: false };
     let result = match vmbus {
         Some(vmbus) => vmbus.on_hypercall(info),
+        // The guest is told that it may signal, though not that there is anything to signal to.
+        None if input as u16 == HVCALL_SIGNAL_EVENT => u64::from(HV_STATUS_INVALID_CONNECTION_ID),
         None => u64::from(HV_STATUS_INVALID_HYPERCALL_CODE),
     };
     let next = number(after(context));
