@@ -14,6 +14,7 @@ use crate::hypervisor::whp::tests::one_at_a_time;
 use crate::machine::{DiskController, DiskCowMode, DiskSpec, HypervMode, NetGuestFwd};
 
 mod control;
+mod firmware;
 mod screen;
 mod timer;
 mod vmbus;
