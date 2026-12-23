@@ -260,7 +260,7 @@ pub(super) fn new_smoltcp_tcp_socket(buf_size: usize) -> tcp::Socket<'static> {
     sock.set_nagle_enabled(false);
     sock.set_ack_delay(None);
     sock.set_timeout(Some(SmolDuration::from_secs(120)));
-    sock.set_keep_alive(Some(SmolDuration::from_secs(120)));
+    sock.set_keep_alive(Some(SmolDuration::from_secs(30)));
     sock
 }
 

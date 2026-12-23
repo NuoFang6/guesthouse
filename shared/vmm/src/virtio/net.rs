@@ -43,7 +43,7 @@ use std::{
 };
 
 #[cfg(target_os = "macos")]
-use kosm_bus_host::net::{NetHelperFrameBridge, egress};
+use kosm_bus_host::net::{FramePush, NetHelperFrameBridge, egress};
 #[cfg(target_os = "macos")]
 pub use kosm_bus_host::{NetGuestFwd, NetHostFwd};
 #[cfg(target_os = "macos")]
@@ -570,24 +570,37 @@ fn net_bridge_worker_main(
     let buf_cap = (usize::from(mtu) + 64).min(MAX_FRAME_LEN);
     let mut tx_frame = Vec::with_capacity(buf_cap);
     let mut rx_frame = Vec::with_capacity(buf_cap);
+    let mut held_tx: Option<u16> = None;
     let mut has_pending_rx = false;
 
     while !stop.load(Ordering::Acquire) {
         wake.drain();
 
         // 1. Drain guest VirtIO TX chains -> out-of-process net-helper queue 0 TX SHM ring.
+        //    When the helper ring is full, retain the frame and leave the descriptor pending
+        //    so the guest slows down instead of silently dropping packets.
         let old_tx_used = tx_q.next_used;
         let mut tx_count = 0usize;
         while tx_count < TX_BATCH_LIMIT && !stop.load(Ordering::Acquire) {
-            let Some(chain) = tx_q.pop_avail(&mem) else {
-                break;
+            let head = match held_tx.take() {
+                Some(head) => head,
+                None => {
+                    let Some(chain) = tx_q.pop_avail(&mem) else {
+                        break;
+                    };
+                    if read_tx_chain(&mem, &chain.descs, &mut tx_frame).is_none() {
+                        tx_frame.clear();
+                    }
+                    chain.head
+                }
             };
-            if let Some(len) = read_tx_chain(&mem, &chain.descs, &mut tx_frame)
-                && len > VIRTIO_NET_HDR_LEN
+            if tx_frame.len() > VIRTIO_NET_HDR_LEN
+                && bridge.push_frame(&tx_frame[VIRTIO_NET_HDR_LEN..]) == FramePush::Full
             {
-                let _ = bridge.send_frame(&tx_frame[VIRTIO_NET_HDR_LEN..len]);
+                held_tx = Some(head);
+                break;
             }
-            tx_q.push_used_no_notify(&mem, chain.head, 0);
+            tx_q.push_used_no_notify(&mem, head, 0);
             tx_count += 1;
         }
         if tx_count > 0 && tx_q.should_notify_since(&mem, old_tx_used) {
@@ -625,14 +638,25 @@ fn net_bridge_worker_main(
             break;
         }
 
-        // 3. Re-arm coalesced helper RX IRQs + VirtIO EVENT_IDX and verify no late TX/RX arrived
-        //    before blocking (Dekker protocol: 0 lost wakeups, 0 idle wakeups/s).
+        // 3. Re-arm coalesced helper RX/TX-drain IRQs + VirtIO EVENT_IDX and recheck any
+        //    held TX frame before blocking (Dekker protocol: 0 lost wakeups, 0 idle wakeups/s).
         bridge.arm_rx_irq();
         tx_q.arm_notification(&mem);
         rx_q.arm_notification(&mem);
+        if let Some(head) = held_tx
+            && bridge.push_frame(&tx_frame[VIRTIO_NET_HDR_LEN..]) != FramePush::Full
+        {
+            held_tx = None;
+            let retry_old_used = tx_q.next_used;
+            tx_q.push_used_no_notify(&mem, head, 0);
+            if tx_q.should_notify_since(&mem, retry_old_used) {
+                interrupt.notify_queue(1);
+            }
+            continue;
+        }
         if tx_count >= TX_BATCH_LIMIT
             || rx_count >= RX_BATCH_LIMIT
-            || tx_q.has_avail(&mem)
+            || (held_tx.is_none() && tx_q.has_avail(&mem))
             || ((has_pending_rx || bridge.has_rx_frames()) && rx_q.has_avail(&mem))
         {
             continue;

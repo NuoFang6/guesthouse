@@ -457,4 +457,47 @@ mod tests {
         fill();
         assert!(bridge.has_rx_frames());
     }
+
+    #[test]
+    fn retrying_held_tx_after_arm_rearms_prod_sleeping_after_partial_drain() {
+        let dir = TempDir::new("tx-partial-drain");
+        let socket_path = dir.path().join("net.sock");
+        let net = NetConfig { num_queues: 1, ..NetConfig::default() };
+        let mac = net.mac;
+        let config = NetHelperConfig { socket_path: socket_path.clone(), net, bridge_interface: None };
+        let _helper = NetHelperServer::start(config).unwrap();
+        let bridge =
+            NetHelperFrameBridge::connect(dir.path(), &socket_path, mac, 1500, false, Arc::new(|| ()))
+                .unwrap();
+
+        let tx_ring = bridge.shm.ring_hdr_at(bridge.tx_ring_off);
+        let tx_ctrl = bridge.shm.net_ring_ctrl_at(bridge.tx_ctrl_off);
+        // Simulate a full TX descriptor ring owned by the consumer so push_frame returns Full.
+        tx_ring.head.store(u64::from(KOSM_NET_RING_ENTRIES), Ordering::Release);
+        tx_ring.tail.store(0, Ordering::Release);
+        let large = vec![0x42u8; 1514];
+
+        // First attempt marks prod_sleeping and parks IRQ armed.
+        bridge.arm_rx_irq();
+        assert_eq!(bridge.push_frame(&large), FramePush::Full);
+        assert_eq!(tx_ring.prod_sleeping.load(Ordering::Acquire), 1);
+
+        // Simulate a partial drain that clears prod_sleeping and fires the IRQ, but still
+        // leaves no room (arena still full).
+        let _ = guesthouse_kosm_bus_proto::dekker_try_wake(&tx_ring.prod_sleeping);
+        let _ = guesthouse_kosm_bus_proto::irq_try_fire(&tx_ring.irq_state);
+        assert_eq!(tx_ring.prod_sleeping.load(Ordering::Acquire), 0);
+
+        // Re-arming and retrying push_frame (matching virtio-net worker step 3) must restore
+        // prod_sleeping=1 so the subsequent full drain wakes the producer instead of stalling.
+        bridge.arm_rx_irq();
+        assert_eq!(bridge.push_frame(&large), FramePush::Full);
+        assert_eq!(tx_ring.prod_sleeping.load(Ordering::Acquire), 1);
+
+        // Now complete the drain: tail advances and dekker_try_wake + irq_try_fire must both succeed.
+        tx_ring.tail.store(u64::from(KOSM_NET_RING_ENTRIES), Ordering::Release);
+        tx_ctrl.arena_tail.store(0, Ordering::Release);
+        assert!(guesthouse_kosm_bus_proto::dekker_try_wake(&tx_ring.prod_sleeping));
+        assert!(guesthouse_kosm_bus_proto::irq_try_fire(&tx_ring.irq_state));
+    }
 }

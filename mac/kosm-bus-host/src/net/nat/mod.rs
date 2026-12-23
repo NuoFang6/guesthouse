@@ -641,7 +641,10 @@ impl NetEngine {
         // Schedule timeout for pending/half-open TCP connections so they are reaped promptly.
         let now_std = Instant::now();
         for conn in self.tcp_conns.values() {
-            if conn.needs_half_open_timer(&self.sockets) {
+            if let Some(ref p) = conn.pending_syn {
+                let rem = p.deadline.saturating_duration_since(now_std);
+                timeout = Some(timeout.map_or(rem, |cur| cur.min(rem)));
+            } else if conn.needs_half_open_timer(&self.sockets) {
                 let rem = TCP_HALF_OPEN_TIMEOUT.saturating_sub(now_std.duration_since(conn.last_activity));
                 timeout = Some(timeout.map_or(rem, |cur| cur.min(rem)));
             }
