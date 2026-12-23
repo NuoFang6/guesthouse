@@ -125,18 +125,28 @@ impl NvmePci {
         mem: Arc<GuestMemory>,
         irq_sink: Arc<dyn IrqSink>,
     ) -> Self {
+        #[cfg(test)]
+        let stats = NvmeStats::new();
+        #[cfg(not(test))]
+        let stats = NvmeStats::from_env();
+        Self::with_stats(cfg, backend, mem, irq_sink, stats)
+    }
+
+    fn with_stats(
+        cfg: NvmePciConfig,
+        backend: Arc<dyn BlockBackend>,
+        mem: Arc<GuestMemory>,
+        irq_sink: Arc<dyn IrqSink>,
+        stats: NvmeStats,
+    ) -> Self {
         let max_io_queues = cfg.max_io_queues.clamp(1, NVME_MAX_IO_QUEUES_HARD);
         let msix = Arc::new(
             MsixState::new(MSIX_VECTORS, 2, BAR2_MSIX_TABLE_OFF, 2, BAR2_MSIX_PBA_OFF)
                 .with_devid(cfg.bdf.requester_id()),
         );
-        let stats = Arc::new(NvmeStats::new());
-        let irq = Arc::new(IrqCoordinator::new(
-            Arc::clone(&msix),
-            irq_sink,
-            cfg.intx_intid,
-            Arc::clone(&stats),
-        ));
+        let stats = Arc::new(stats);
+        let irq =
+            Arc::new(IrqCoordinator::new(Arc::clone(&msix), irq_sink, cfg.intx_intid, Arc::clone(&stats)));
         let bars = [
             BarDef { index: 0, size: BAR0_SIZE, kind: BarKind::Mem64 { prefetchable: false } },
             BarDef { index: 2, size: BAR2_SIZE, kind: BarKind::Mem64 { prefetchable: false } },
@@ -207,7 +217,7 @@ impl NvmePci {
     pub fn shutdown(&self) -> bool {
         let _life = self.core.lifecycle();
         self.core.end_queues(false);
-        if self.core.stats.has_activity() {
+        if self.core.stats.is_enabled() && self.core.stats.has_activity() {
             eprintln!("{}", self.core.stats.summary(&self.core.serial));
         }
         last_flush(self.core.backend.as_ref())

@@ -226,7 +226,7 @@ impl NvmeCore {
             db.publish_snapshot(&self.doorbell_snap);
         }
         self.ctrl.lock().unwrap().qs_created = true;
-        self.stats.created_cq.fetch_add(1, Ordering::Relaxed);
+        self.stats.record_created_cq();
         NVME_SUCCESS
     }
 
@@ -308,7 +308,6 @@ impl NvmeCore {
         let worker_mem = Arc::clone(&self.mem);
         let worker_irq = Arc::clone(&self.irq);
         let worker_counters = Arc::clone(&self.counters);
-        let worker_stats = Arc::clone(&self.stats);
         let worker_vwc = Arc::clone(&self.vwc_enabled);
         let worker_pool = Arc::clone(&self.io_pool);
         let thread_name = format!("nvme-{}-sq{sqid}", self.serial);
@@ -325,7 +324,6 @@ impl NvmeCore {
                 worker_mem,
                 worker_irq,
                 worker_counters,
-                worker_stats,
                 worker_vwc,
                 worker_pool,
             );
@@ -340,7 +338,7 @@ impl NvmeCore {
             db.io_sqs[sq_idx] = Some(IoSqEntry { size: entries, cq, wake, worker: Some(handle) });
             db.publish_snapshot(&self.doorbell_snap);
         }
-        self.stats.created_sq.fetch_add(1, Ordering::Relaxed);
+        self.stats.record_created_sq();
         NVME_SUCCESS
     }
 
@@ -438,10 +436,7 @@ impl NvmeCore {
                     let ncq = req_ncq.min(u32::from(self.max_io_queues)) as u16;
                     st.negotiated_nsq = nsq;
                     st.negotiated_ncq = ncq;
-                    self.stats.fid07_req_nsq.store(req_nsq, Ordering::Relaxed);
-                    self.stats.fid07_req_ncq.store(req_ncq, Ordering::Relaxed);
-                    self.stats.fid07_granted_nsq.store(u32::from(nsq), Ordering::Relaxed);
-                    self.stats.fid07_granted_ncq.store(u32::from(ncq), Ordering::Relaxed);
+                    self.stats.record_queue_counts(req_nsq, req_ncq, nsq, ncq);
                     ((u32::from(ncq - 1) << 16) | u32::from(nsq - 1), NVME_SUCCESS)
                 }
                 FID_INTERRUPT_COALESCING => {

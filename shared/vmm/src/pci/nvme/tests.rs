@@ -55,6 +55,10 @@ pub(super) struct NvmeTestHarness {
 
 impl NvmeTestHarness {
     pub(super) fn new(max_io_queues: u16) -> Self {
+        Self::with_stats(max_io_queues, NvmeStats::new())
+    }
+
+    pub(super) fn with_stats(max_io_queues: u16, stats: NvmeStats) -> Self {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let disk_path = dir.path().join("nvme-test.raw");
         let file = std::fs::File::create(&disk_path).unwrap();
@@ -71,27 +75,29 @@ impl NvmeTestHarness {
             )
             .unwrap(),
         );
-        Self::with_backend_and_dir(max_io_queues, backend, Some(dir))
+        Self::with_backend_and_dir(max_io_queues, backend, Some(dir), stats)
     }
 
     pub(super) fn with_backend(max_io_queues: u16, backend: Arc<dyn BlockBackend>) -> Self {
-        Self::with_backend_and_dir(max_io_queues, backend, None)
+        Self::with_backend_and_dir(max_io_queues, backend, None, NvmeStats::new())
     }
 
     fn with_backend_and_dir(
         max_io_queues: u16,
         backend: Arc<dyn BlockBackend>,
         dir: Option<tempfile::TempDir>,
+        stats: NvmeStats,
     ) -> Self {
         let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, MEM_SIZE).unwrap());
         let irq = Arc::new(FakeIrqSink::new());
         let bdf = PciBdf::new(0, 3, 0);
         let intx_intid = INTID_PCIE_INTA + (u32::from(bdf.dev) % 4);
-        let nvme = Arc::new(NvmePci::new(
+        let nvme = Arc::new(NvmePci::with_stats(
             NvmePciConfig { bdf, serial: "GH-TEST-001".to_string(), max_io_queues, intx_intid },
             backend,
             Arc::clone(&mem),
             Arc::clone(&irq) as Arc<dyn IrqSink>,
+            stats,
         ));
 
         let bus = Arc::new(PciBus::new());

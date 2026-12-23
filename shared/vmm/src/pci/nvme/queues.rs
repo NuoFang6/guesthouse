@@ -121,6 +121,13 @@ impl IrqCoordinator {
         }
     }
 
+    // Pool jobs already carry the IRQ coordinator, so they can borrow the shared
+    // counters without cloning another Arc for every command.
+    #[inline]
+    pub(super) fn stats(&self) -> &NvmeStats {
+        &self.stats
+    }
+
     #[inline]
     pub(super) fn intms(&self) -> u32 {
         self.intms.load(Ordering::Acquire)
@@ -174,7 +181,7 @@ impl IrqCoordinator {
     fn try_raise_msix(&self, vector: u16) -> bool {
         if self.msix.is_enabled() {
             if self.msix.raise(vector, self.irq_sink.as_ref()) {
-                self.stats.msix_irqs.fetch_add(1, Ordering::Relaxed);
+                self.stats.record_msix_irq();
             }
             true
         } else {
@@ -217,7 +224,7 @@ impl IrqCoordinator {
         if want != st.asserted {
             st.asserted = want;
             if want {
-                self.stats.intx_irqs.fetch_add(1, Ordering::Relaxed);
+                self.stats.record_intx_irq();
             }
             let _ = self.irq_sink.set_spi(self.intx_intid, want);
         }

@@ -403,7 +403,6 @@ pub(super) struct NvmeIoJob {
     mem: Arc<GuestMemory>,
     irq: Arc<IrqCoordinator>,
     counters: Arc<IoCounters>,
-    stats: Arc<NvmeStats>,
     vwc_enabled: Arc<AtomicBool>,
 }
 
@@ -425,10 +424,10 @@ fn execute_nvme_pool_job(job: NvmeIoJob, mut ctx: PoolJobContext, scratch: &mut 
         mem,
         irq,
         counters,
-        stats,
         vwc_enabled,
     } = job;
 
+    let stats = irq.stats();
     let vwc = vwc_enabled.load(Ordering::Acquire);
     stats.enter_op();
     let (dw0, status, rd_add, wr_add) = execute_io_cmd_inner(
@@ -439,7 +438,7 @@ fn execute_nvme_pool_job(job: NvmeIoJob, mut ctx: PoolJobContext, scratch: &mut 
         vwc,
         scratch,
         Some(&mut ctx),
-        Some(stats.as_ref()),
+        Some(stats),
     );
     stats.leave_op();
     counters.add_rd(rd_add);
@@ -490,10 +489,10 @@ pub(super) fn io_sq_worker(
     mem: Arc<GuestMemory>,
     irq: Arc<IrqCoordinator>,
     counters: Arc<IoCounters>,
-    stats: Arc<NvmeStats>,
     vwc_enabled: Arc<AtomicBool>,
     io_pool: Arc<BoundedIoPool<NvmeIoJob, IoScratch>>,
 ) {
+    let stats = irq.stats();
     let mut head = 0u16;
     let sq_head_atomic = Arc::new(AtomicU16::new(0));
     let sq_inflight = Arc::new(QueueInflight::new());
@@ -523,7 +522,7 @@ pub(super) fn io_sq_worker(
                 head = next_head;
                 sq_head_atomic.store(head, Ordering::Release);
                 let vwc = vwc_enabled.load(Ordering::Acquire);
-                stats.inline_dispatches.fetch_add(1, Ordering::Relaxed);
+                stats.record_inline_dispatch();
                 stats.enter_op();
                 let (dw0, status, rd_add, wr_add) = execute_io_cmd_inner(
                     &first_cmd,
@@ -533,7 +532,7 @@ pub(super) fn io_sq_worker(
                     vwc,
                     &mut scratch,
                     None,
-                    Some(stats.as_ref()),
+                    Some(stats),
                 );
                 stats.leave_op();
                 counters.add_rd(rd_add);
@@ -605,12 +604,11 @@ pub(super) fn io_sq_worker(
                     mem: Arc::clone(&mem),
                     irq: Arc::clone(&irq),
                     counters: Arc::clone(&counters),
-                    stats: Arc::clone(&stats),
                     vwc_enabled: Arc::clone(&vwc_enabled),
                 };
                 match io_pool.submit(job, kind, Arc::clone(&sq_inflight), &wake.stop) {
                     SubmitOutcome::Accepted => {
-                        stats.pool_dispatches.fetch_add(1, Ordering::Relaxed);
+                        stats.record_pool_dispatch();
                         dispatched += 1;
                     }
                     SubmitOutcome::Stopped(stopped_job) => {

@@ -44,6 +44,92 @@ pub(super) fn create_io_q1(h: &mut NvmeTestHarness, entries: u16) {
     assert_eq!(st, NVME_SUCCESS);
 }
 
+#[test]
+fn disabling_nvme_stats_preserves_io_and_leaves_counters_zero() {
+    for (stats, enabled) in [(NvmeStats::disabled(), false), (NvmeStats::new(), true)] {
+        let mut h = NvmeTestHarness::with_stats(1, stats);
+        h.enable_controller(0);
+        // Negotiate one queue pair on INTx, then use MSI-X for queue creation and I/O.
+        assert_eq!(
+            h.submit_admin(ADM_SET_FEATURES, 0, 0, 0, u32::from(FID_NUMBER_OF_QUEUES), 0, 0, 0),
+            (0, NVME_SUCCESS)
+        );
+        h.enable_msix(&[(0, MSI_INTID_BASE), (1, MSI_INTID_BASE + 1)]);
+        create_io_q1(&mut h, 16);
+
+        let (mut tail, mut head, mut phase) = (0, 0, 1);
+        let mut submit = |opcode, prp1, prp2, dw12| {
+            let cid = tail + 1;
+            h.write_sqe(IO_SQ1_GPA, tail, opcode, cid, 1, prp1, prp2, 0, 0, dw12, 0);
+            tail += 1;
+            h.reg_write(REG_DOORBELL_BASE + 8, 4, u64::from(tail));
+            assert_eq!(h.reap_cqe(IO_CQ1_GPA, 1, &mut head, &mut phase, 16), (cid, 0, NVME_SUCCESS));
+        };
+
+        // The first write runs inline. FUA and FLUSH always go through the pool.
+        let mut total = 0;
+        for pages in [1u64, 2, 32] {
+            let len = pages * 4096;
+            total += len;
+            let data = vec![pages as u8; len as usize];
+            h.mem.write_bytes(WR_DATA_BASE, &data).unwrap();
+            let nlb = (len / 512 - 1) as u32;
+            for (opcode, base) in [(IO_WRITE, WR_DATA_BASE), (IO_READ, RD_DATA_BASE)] {
+                let prp2 = match pages {
+                    1 => 0,
+                    2 => base + 4096,
+                    _ => {
+                        for i in 1..pages {
+                            h.mem.write_u64_le(PRP_LIST1_GPA + (i - 1) * 8, base + i * 4096).unwrap();
+                        }
+                        PRP_LIST1_GPA
+                    }
+                };
+                let fua = if opcode == IO_WRITE && pages == 32 { 1 << 30 } else { 0 };
+                submit(opcode, base, prp2, nlb | fua);
+            }
+            let mut got = vec![0; data.len()];
+            h.mem.read_bytes(RD_DATA_BASE, &mut got).unwrap();
+            assert_eq!(got, data);
+        }
+        submit(IO_FLUSH, 0, 0, 0);
+        assert!(h.nvme.shutdown()); // Join workers before inspecting dispatch and IRQ counts.
+        assert_eq!((h.nvme.rd_bytes(), h.nvme.wr_bytes()), (total, total));
+
+        let s = &h.nvme.core.stats;
+        assert_eq!(s.is_enabled(), enabled);
+        assert_eq!(s.has_activity(), enabled);
+        assert_eq!(s.inflight_ops.load(Ordering::Relaxed), 0);
+        for counter in [
+            &s.created_sq,
+            &s.created_cq,
+            &s.fid07_req_nsq,
+            &s.fid07_req_ncq,
+            &s.fid07_granted_nsq,
+            &s.fid07_granted_ncq,
+        ] {
+            assert_eq!(counter.load(Ordering::Relaxed), u32::from(enabled));
+        }
+        for counter in [
+            &s.fua_writes,
+            &s.flush_cmds,
+            &s.rd_le4k,
+            &s.rd_5k_64k,
+            &s.rd_gt64k,
+            &s.wr_le4k,
+            &s.wr_5k_64k,
+            &s.wr_gt64k,
+        ] {
+            assert_eq!(counter.load(Ordering::Relaxed), u64::from(enabled));
+        }
+        for counter in
+            [&s.intx_irqs, &s.msix_irqs, &s.inline_dispatches, &s.pool_dispatches, &s.peak_inflight_ops]
+        {
+            assert_eq!(counter.load(Ordering::Relaxed) > 0, enabled);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 1. PERF-01: True Parallel Single-SQ Execution + QD=1 Zero-Hop Fast Path
 // ---------------------------------------------------------------------------

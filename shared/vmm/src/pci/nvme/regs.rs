@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 use crate::mem::GuestMemory;
 use crate::virtio::blk::BlockBackend;
+use crate::virtio::blk::backend::CacheLinePadded as CachePadded;
 
 // ---------------------------------------------------------------------------
 // PCI Identity, BAR Layout, and Capability Offsets
@@ -289,56 +290,139 @@ pub(super) struct AdminSqState {
 }
 
 pub(super) struct NvmeStats {
+    enabled: bool,
     pub(super) fid07_req_nsq: AtomicU32,
     pub(super) fid07_req_ncq: AtomicU32,
     pub(super) fid07_granted_nsq: AtomicU32,
     pub(super) fid07_granted_ncq: AtomicU32,
     pub(super) created_sq: AtomicU32,
     pub(super) created_cq: AtomicU32,
-    pub(super) msix_irqs: AtomicU64,
+    pub(super) msix_irqs: CachePadded<AtomicU64>,
     pub(super) intx_irqs: AtomicU64,
-    pub(super) inline_dispatches: AtomicU64,
-    pub(super) pool_dispatches: AtomicU64,
-    pub(super) inflight_ops: AtomicU64,
-    pub(super) peak_inflight_ops: AtomicU64,
+    pub(super) inline_dispatches: CachePadded<AtomicU64>,
+    pub(super) pool_dispatches: CachePadded<AtomicU64>,
+    pub(super) inflight_ops: CachePadded<AtomicU64>,
+    pub(super) peak_inflight_ops: CachePadded<AtomicU64>,
     pub(super) fua_writes: AtomicU64,
     pub(super) flush_cmds: AtomicU64,
-    pub(super) rd_le4k: AtomicU64,
+    pub(super) rd_le4k: CachePadded<AtomicU64>,
     pub(super) rd_5k_64k: AtomicU64,
     pub(super) rd_gt64k: AtomicU64,
     pub(super) wr_le4k: AtomicU64,
     pub(super) wr_5k_64k: AtomicU64,
-    pub(super) wr_gt64k: AtomicU64,
+    pub(super) wr_gt64k: CachePadded<AtomicU64>,
 }
 
 impl NvmeStats {
+    #[cfg(not(test))]
+    pub(super) fn from_env() -> Self {
+        Self::with_enabled(std::env::var("GUESTHOUSE_NVME_STATS").ok().as_deref() == Some("1"))
+    }
+
+    #[cfg(test)]
     pub(super) fn new() -> Self {
+        Self::with_enabled(true)
+    }
+
+    #[cfg(test)]
+    pub(super) fn disabled() -> Self {
+        Self::with_enabled(false)
+    }
+
+    fn with_enabled(enabled: bool) -> Self {
         Self {
+            enabled,
             fid07_req_nsq: AtomicU32::new(0),
             fid07_req_ncq: AtomicU32::new(0),
             fid07_granted_nsq: AtomicU32::new(0),
             fid07_granted_ncq: AtomicU32::new(0),
             created_sq: AtomicU32::new(0),
             created_cq: AtomicU32::new(0),
-            msix_irqs: AtomicU64::new(0),
+            msix_irqs: CachePadded::new(AtomicU64::new(0)),
             intx_irqs: AtomicU64::new(0),
-            inline_dispatches: AtomicU64::new(0),
-            pool_dispatches: AtomicU64::new(0),
-            inflight_ops: AtomicU64::new(0),
-            peak_inflight_ops: AtomicU64::new(0),
+            inline_dispatches: CachePadded::new(AtomicU64::new(0)),
+            pool_dispatches: CachePadded::new(AtomicU64::new(0)),
+            inflight_ops: CachePadded::new(AtomicU64::new(0)),
+            peak_inflight_ops: CachePadded::new(AtomicU64::new(0)),
             fua_writes: AtomicU64::new(0),
             flush_cmds: AtomicU64::new(0),
-            rd_le4k: AtomicU64::new(0),
+            rd_le4k: CachePadded::new(AtomicU64::new(0)),
             rd_5k_64k: AtomicU64::new(0),
             rd_gt64k: AtomicU64::new(0),
             wr_le4k: AtomicU64::new(0),
             wr_5k_64k: AtomicU64::new(0),
-            wr_gt64k: AtomicU64::new(0),
+            wr_gt64k: CachePadded::new(AtomicU64::new(0)),
         }
     }
 
     #[inline]
+    pub(super) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub(super) fn record_queue_counts(&self, req_nsq: u32, req_ncq: u32, nsq: u16, ncq: u16) {
+        if !self.enabled {
+            return;
+        }
+        self.fid07_req_nsq.store(req_nsq, Ordering::Relaxed);
+        self.fid07_req_ncq.store(req_ncq, Ordering::Relaxed);
+        self.fid07_granted_nsq.store(u32::from(nsq), Ordering::Relaxed);
+        self.fid07_granted_ncq.store(u32::from(ncq), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn record_created_sq(&self) {
+        if !self.enabled {
+            return;
+        }
+        self.created_sq.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn record_created_cq(&self) {
+        if !self.enabled {
+            return;
+        }
+        self.created_cq.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn record_inline_dispatch(&self) {
+        if !self.enabled {
+            return;
+        }
+        self.inline_dispatches.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn record_pool_dispatch(&self) {
+        if !self.enabled {
+            return;
+        }
+        self.pool_dispatches.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn record_msix_irq(&self) {
+        if !self.enabled {
+            return;
+        }
+        self.msix_irqs.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn record_intx_irq(&self) {
+        if !self.enabled {
+            return;
+        }
+        self.intx_irqs.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
     pub(super) fn enter_op(&self) {
+        if !self.enabled {
+            return;
+        }
         let cur = self.inflight_ops.fetch_add(1, Ordering::Relaxed) + 1;
         if cur > self.peak_inflight_ops.load(Ordering::Relaxed) {
             self.peak_inflight_ops.fetch_max(cur, Ordering::Relaxed);
@@ -347,12 +431,18 @@ impl NvmeStats {
 
     #[inline]
     pub(super) fn leave_op(&self) {
+        if !self.enabled {
+            return;
+        }
         self.inflight_ops.fetch_sub(1, Ordering::Relaxed);
     }
 
     #[inline]
     pub(super) fn record_read(&self, bytes: u64) {
-        let bucket = if bytes <= 4096 {
+        if !self.enabled {
+            return;
+        }
+        let bucket: &AtomicU64 = if bytes <= 4096 {
             &self.rd_le4k
         } else if bytes <= 65536 {
             &self.rd_5k_64k
@@ -364,10 +454,13 @@ impl NvmeStats {
 
     #[inline]
     pub(super) fn record_write(&self, bytes: u64, fua: bool) {
+        if !self.enabled {
+            return;
+        }
         if fua {
             self.fua_writes.fetch_add(1, Ordering::Relaxed);
         }
-        let bucket = if bytes <= 4096 {
+        let bucket: &AtomicU64 = if bytes <= 4096 {
             &self.wr_le4k
         } else if bytes <= 65536 {
             &self.wr_5k_64k
@@ -379,6 +472,9 @@ impl NvmeStats {
 
     #[inline]
     pub(super) fn record_flush(&self) {
+        if !self.enabled {
+            return;
+        }
         self.flush_cmds.fetch_add(1, Ordering::Relaxed);
     }
 
