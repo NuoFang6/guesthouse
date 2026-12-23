@@ -311,6 +311,29 @@ or unsupported guest reading stays `null`. Never infer guest usage from host ava
 boot size. If Guesthouse cannot identify the running machine or read the host counts, it refuses
 the request. The plugin receives no agent credentials, command output or attached resources.
 
+### Live RAM and external plugins
+
+On Linux, **Set RAM automatically** chooses the starting size of a Windows GPU-PV
+machine. In a regular build that size stays fixed until shutdown. Only a
+[Live RAM test build](headless.md#windows-live-memory-preview) can adjust it while
+Windows runs. Installing a plugin cannot enable that controller.
+
+An external plugin can follow changes with `memory-status`. The v1 API has no request
+to resize RAM. A manifest that asks for `memory-request` or `memory-start` is rejected.
+
+To check a reader, use a disposable Windows image and the same workload in both builds.
+Start the machine directly with automatic RAM on. Record readings at startup, under
+load and after the workload exits.
+
+- Compare `host.boot_bytes` with `ram-this-run` in `guesthouse-vm show NAME` after converting
+  GiB to bytes. Both should stay fixed for the run.
+- In the test build, record `ram-current` when available. This is the driver's acknowledged
+  grant in MiB. Compare a fresh `guest.total_bytes` with Windows' `TotalVisibleMemorySize`
+  in KiB multiplied by 1024. Check `guest.age_ms` and treat a missing sample as unknown.
+- To measure how much RAM Linux recovered, track the allocated blocks of QEMU's RAM
+  file separately. The grant and the guest's visible total can both differ from the
+  memory Linux backs.
+
 ## Read-only USB groups
 
 On Linux a plugin with a program can declare up to eight profiles. Each has a unique
