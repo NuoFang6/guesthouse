@@ -5,6 +5,7 @@
 mod crash;
 mod damage;
 pub(super) mod fake;
+mod faults;
 mod maker;
 pub(crate) mod windows;
 

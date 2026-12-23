@@ -65,20 +65,48 @@ pub(super) fn run(
     Run { start, events: file.events(), steps, contents }
 }
 
-/// What is on the disk if the power goes after `count` of `events`: all up to the last sync, and of what
-/// follows each sector if `keep` says so, which is told its number in its write. `start` is taken along up to that sync, for the next cut.
-pub(super) fn cut(
-    start: &mut (usize, Image),
-    events: &[Event],
-    count: usize,
-    mut keep: impl FnMut(usize) -> bool,
-) -> Image {
-    let safe = events[..count].iter().rposition(|event| matches!(event, Event::Sync)).unwrap_or(0);
-    if start.0 < safe {
-        start.1 = put(start.1.clone(), &events[start.0..safe], |_| true);
-        start.0 = safe;
+/// The drive a file is on, and what of the file has reached it.
+pub(super) struct Drive<'a> {
+    events: &'a [Event],
+    /// Up to here it is known.
+    done: usize,
+    image: Image,
+    /// Which writes a sync that failed has lost.
+    lost: Random,
+}
+
+impl<'a> Drive<'a> {
+    pub(super) fn new(start: Image, events: &'a [Event]) -> Self {
+        Self { events, done: 0, image: start, lost: Random(events.len() as u64) }
     }
-    put(start.1.clone(), &events[start.0..count], &mut keep)
+
+    /// What is there if the power goes after `count` events, no fewer than the last time: all up to the last
+    /// sync, and of what follows each sector if `keep` says so, which is told its number in its write.
+    pub(super) fn cut(&mut self, count: usize, keep: impl FnMut(usize) -> bool) -> Image {
+        let events = self.events;
+        let safe = events[..count].iter().rposition(|event| matches!(event, Event::Sync)).unwrap_or(0);
+        for index in self.done..=safe {
+            let image = std::mem::take(&mut self.image);
+            self.image = match &events.get(index) {
+                Some(Event::Sync) => put(image, &events[self.done..index], |_| true),
+                Some(Event::Lost) => {
+                    let mut there = false;
+                    put(image, &events[self.done..index], |part| {
+                        if part == 0 {
+                            there = self.lost.below(3) == 0;
+                        }
+                        there
+                    })
+                }
+                _ => {
+                    self.image = image;
+                    continue;
+                }
+            };
+            self.done = index + 1;
+        }
+        put(self.image.clone(), &events[self.done.min(count)..count], keep)
+    }
 }
 
 fn put(mut image: Image, events: &[Event], mut keep: impl FnMut(usize) -> bool) -> Image {
@@ -132,12 +160,12 @@ impl Run {
     /// Cuts the power after every event, and once more while the file is put right.
     fn cut_everywhere(&self, below: Option<&Arc<VhdxBackend>>, from: usize) {
         let mut random = Random(self.events.len() as u64);
-        let mut start = (0, self.start.clone());
+        let mut drive = Drive::new(self.start.clone(), &self.events);
         for count in from..=self.events.len() {
             for way in 0..4 {
                 let mut whole = false;
                 let what = format!("cut after {count} of {}, way {way}", self.events.len());
-                let image = cut(&mut start, &self.events, count, |part| match way {
+                let image = drive.cut(count, |part| match way {
                     0 => true,
                     1 => false,
                     2 => random.below(3) != 0,
@@ -167,7 +195,7 @@ impl Run {
                     continue;
                 }
                 let count = random.below(events.len() + 1);
-                let again = cut(&mut (0, image), &events, count, |_| random.below(2) == 0);
+                let again = Drive::new(image, &events).cut(count, |_| random.below(2) == 0);
                 let file = Arc::new(Fake::new(again));
                 let disk = open(&file, below).unwrap_or_else(|e| panic!("{what}, and again: {e}"));
                 assert_same(&read(&disk, 0, found.len()), &found, &what);

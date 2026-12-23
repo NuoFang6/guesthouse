@@ -11,6 +11,10 @@
 //! 3. The changed pages of the table are written to the log, and that is put on the disk.
 //! 4. They are written to the table itself. If this is cut short, the log has it done again.
 //!
+//! Each entry of the log stands alone, so what the one before it changed must be on the disk by then. A flush that
+//! failed leaves that open, and the system may say so only once. So nothing is written after it, by anybody, until
+//! the file is opened again and what is in its log is done again.
+//!
 //! A sector bitmap is only ever read. The first write to a block that is partly in the disk below brings all of
 //! it here.
 
@@ -28,14 +32,14 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use self::bits::{Guid, MIB, damaged, unknown};
 use self::header::{Headers, News};
 use self::layout::{Locator, Piece, Regions, Shape, read_metadata};
 use self::medium::{Medium, Memory, View};
 use self::table::{Block, Space, State, Table};
-use super::{BlockBackend, BlockFlushMode, CowOverlayBackend, Flushed, check_range, checked_len, share};
+use super::{BlockBackend, BlockFlushMode, CowOverlayBackend, check_range, checked_len, share};
 use crate::machine::DiskCowMode;
 use crate::mem::volatile_zero_guest;
 
@@ -72,17 +76,6 @@ struct Tables {
     changed: usize,
     /// Places that are free once it does.
     freed: Vec<u64>,
-    /// A write of the tables or a flush has failed. What is in the file holds together, and stays as it is.
-    failed: bool,
-}
-
-impl Tables {
-    fn usable(&self) -> io::Result<()> {
-        if self.failed {
-            return Err(io::Error::other("an earlier write to the VHDX file failed, so it is left as it is"));
-        }
-        Ok(())
-    }
 }
 
 /// What a request does to a part of a block.
@@ -112,9 +105,12 @@ pub(super) struct VhdxBackend {
     flush_mode: BlockFlushMode,
     read_only: bool,
     tables: RwLock<Tables>,
+    /// Why a flush or a write of the tables has failed. What is in the file holds together, and stays as it is.
+    failed: OnceLock<String>,
     /// Counts what was written, so that a flush with nothing to do does nothing.
     written: AtomicU64,
-    flushed: Mutex<Flushed>,
+    /// How much of that is on the disk.
+    flushed: Mutex<u64>,
 }
 
 /// With `--disk-flush none` the guest's own flushes do nothing. The tables must hold together all the same.
@@ -224,7 +220,6 @@ impl VhdxBackend {
             begun: false,
             changed: 0,
             freed: Vec::new(),
-            failed: false,
         };
         Ok(Self {
             shape,
@@ -234,8 +229,9 @@ impl VhdxBackend {
             flush_mode: options.flush_mode,
             read_only: options.read_only,
             tables: RwLock::new(tables),
+            failed: OnceLock::new(),
             written: AtomicU64::new(0),
-            flushed: Mutex::new(Flushed::default()),
+            flushed: Mutex::new(0),
         })
     }
 
@@ -243,9 +239,25 @@ impl VhdxBackend {
         self.tables.read().unwrap().headers.data_guid()
     }
 
-    /// Puts what is written on the disk.
+    /// Nothing is written once something has failed for good.
+    fn usable(&self) -> io::Result<()> {
+        match self.failed.get() {
+            Some(why) => Err(io::Error::other(format!(
+                "the VHDX file is left as it is until it is opened again, as writing to it failed: {why}"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// The first failure is the one that is told of.
+    fn fail(&self, why: &io::Error) {
+        let _ = self.failed.set(why.to_string());
+    }
+
+    /// Puts what is written on the disk. The caller holds the tables, to read them at least, so that nobody has
+    /// changed them on the disk between a failure and the note of it.
     fn sync(&self) -> io::Result<()> {
-        self.view.medium.sync(for_tables(self.flush_mode))
+        self.view.medium.sync(for_tables(self.flush_mode)).inspect_err(|why| self.fail(why))
     }
 
     /// Reads from the disk below, which may be smaller than this one.
@@ -357,7 +369,7 @@ impl VhdxBackend {
     fn change(&self, piece: Piece, change: &Change<'_>) -> io::Result<()> {
         {
             let tables = self.tables.read().unwrap();
-            tables.usable()?;
+            self.usable()?;
             match self.plan(tables.table.block(piece.block), piece, change) {
                 Plan::Nothing => return Ok(()),
                 Plan::InPlace(at) if tables.begun => {
@@ -370,7 +382,7 @@ impl VhdxBackend {
         }
         let mut tables = self.tables.write().unwrap();
         let tables = &mut *tables;
-        tables.usable()?;
+        self.usable()?;
         self.begin(tables)?;
         // Another request may have come first, so this is looked at again.
         let block = tables.table.block(piece.block);
@@ -402,14 +414,9 @@ impl VhdxBackend {
             return Ok(());
         }
         let news = News { file: Some(Guid::random()?), data: Some(Guid::random()?), log: None };
-        let done = tables.headers.update(&self.view.medium, news, || self.sync());
-        tables.begun = done.is_ok();
-        if done.is_err() {
-            tables.failed = true;
-            // The next flush says so, too.
-            self.written.fetch_add(1, Ordering::Release);
-        }
-        done
+        tables.headers.update(&self.view.medium, news, || self.sync()).inspect_err(|why| self.fail(why))?;
+        tables.begun = true;
+        Ok(())
     }
 
     /// Gives a block all its contents, `change` among them, in a place of its own.
@@ -473,10 +480,8 @@ impl VhdxBackend {
 
     /// Has the file's table say what ours says.
     fn commit(&self, tables: &mut Tables) -> io::Result<()> {
-        let done = self.try_commit(tables);
         // The last entry of the log may be all that holds the table together. So no other follows it.
-        tables.failed |= done.is_err();
-        done
+        self.try_commit(tables).inspect_err(|why| self.fail(why))
     }
 
     fn try_commit(&self, tables: &mut Tables) -> io::Result<()> {
@@ -508,21 +513,22 @@ impl VhdxBackend {
     }
 
     fn flush_now(&self) -> io::Result<()> {
-        {
-            let tables = self.tables.read().unwrap();
-            tables.usable()?;
-            if !tables.table.is_changed() {
-                drop(tables);
-                let done = self.sync();
-                if done.is_err() {
-                    self.tables.write().unwrap().failed = true;
+        loop {
+            {
+                // Reads and writes in place go on meanwhile, but nobody changes the tables.
+                let tables = self.tables.read().unwrap();
+                self.usable()?;
+                if !tables.table.is_changed() {
+                    return self.sync();
                 }
-                return done;
             }
+            let mut tables = self.tables.write().unwrap();
+            self.usable()?;
+            if tables.table.is_changed() {
+                return self.commit(&mut tables);
+            }
+            // Somebody else has written it meanwhile, but perhaps not flushed all that was there before this call.
         }
-        let mut tables = self.tables.write().unwrap();
-        tables.usable()?;
-        if tables.table.is_changed() { self.commit(&mut tables) } else { self.sync() }
     }
 
     fn check_writable(&self) -> io::Result<()> {
@@ -536,7 +542,7 @@ impl VhdxBackend {
     fn close(&self) -> io::Result<()> {
         // Somebody who panicked with the tables in hand may have left them half changed.
         let Ok(mut tables) = self.tables.write() else { return Ok(()) };
-        if tables.failed || !tables.begun {
+        if self.usable().is_err() || !tables.begun {
             return Ok(());
         }
         self.commit(&mut tables)?;
@@ -609,20 +615,19 @@ impl BlockBackend for VhdxBackend {
     }
 
     fn flush(&self) -> io::Result<()> {
+        // The guest and the end of the machine take what was written for saved if one flush after it succeeds.
+        self.usable()?;
         if self.read_only || self.flush_mode == BlockFlushMode::None {
             return Ok(());
         }
         let wanted = self.written.load(Ordering::Acquire);
         let mut flushed = self.flushed.lock().unwrap();
-        if flushed.until < wanted {
+        if *flushed < wanted {
             let until = self.written.load(Ordering::Acquire);
-            if let Err(e) = self.flush_now() {
-                flushed.lost = true;
-                return Err(e);
-            }
-            flushed.until = until;
+            self.flush_now()?;
+            *flushed = until;
         }
-        flushed.said()
+        self.usable()
     }
 
     fn discard(&self, offset: u64, len: u64) -> io::Result<()> {

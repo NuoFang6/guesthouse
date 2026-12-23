@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Files that are broken, or made up to do harm. Each is refused with its reason and left as it is.
 
-use super::crash::{cut, run};
+use super::crash::{Drive, run};
 use super::maker::{LOG, METADATA, TABLE, VALUES, seal};
 use super::*;
 
@@ -201,7 +201,7 @@ fn with_a_log() -> (Vec<u8>, usize) {
         _ => None,
     };
     let last = run.events.iter().rposition(|event| entry(event).is_some()).unwrap();
-    let file = cut(&mut (0, run.start), &run.events, last + 2, |_| true).bytes();
+    let file = Drive::new(run.start, &run.events).cut(last + 2, |_| true).bytes();
     (file, entry(&run.events[last]).unwrap())
 }
 

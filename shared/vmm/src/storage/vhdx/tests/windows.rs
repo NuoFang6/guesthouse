@@ -21,7 +21,7 @@ use windows_sys::Win32::Storage::Vhd::{
     VIRTUAL_STORAGE_TYPE_DEVICE_VHD, VIRTUAL_STORAGE_TYPE_DEVICE_VHDX, VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT,
 };
 
-use super::crash::{cut, run};
+use super::crash::{Drive, run};
 use super::*;
 use crate::machine::{DiskSpec, MachineConfig};
 use crate::storage::open_machine_disk;
@@ -341,10 +341,10 @@ fn windows_goes_on_after_a_power_cut_as_we_do() {
     let maker = Maker::dynamic(3 * M, M, 512);
     let run = run(Image::of(&maker.build()), vec![0; maker.disk], None, 6, 45);
     let mut random = Random(6);
-    let mut start = (0, run.start.clone());
+    let mut drive = Drive::new(run.start.clone(), &run.events);
     let mut replayed = 0;
     for count in (0..run.events.len()).step_by(run.events.len() / 40) {
-        let image = cut(&mut start, &run.events, count, |_| random.below(3) != 0);
+        let image = drive.cut(count, |_| random.below(3) != 0);
         let file = Arc::new(Fake::new(image.clone()));
         let disk = open_with(&file, None, options(BlockFlushMode::Full, true)).unwrap();
         let found = read(&disk, 0, maker.disk);
@@ -390,8 +390,8 @@ fn a_throwaway_run_only_reads_the_file() {
     let run = run(Image::of(&maker.build()), vec![0; maker.disk], None, 8, 30);
     // One that is closed, and one with something left in its log.
     let count = run.events.iter().rposition(super::touches_table).unwrap();
-    let left = cut(&mut (0, run.start.clone()), &run.events, count, |_| true).bytes();
-    let closed = cut(&mut (0, run.start.clone()), &run.events, run.events.len(), |_| true).bytes();
+    let left = Drive::new(run.start.clone(), &run.events).cut(count, |_| true).bytes();
+    let closed = Drive::new(run.start.clone(), &run.events).cut(run.events.len(), |_| true).bytes();
     let path: PathBuf = dir.path().join("disk.VHDX");
     for file in [closed, left] {
         fs::write(&path, &file).unwrap();

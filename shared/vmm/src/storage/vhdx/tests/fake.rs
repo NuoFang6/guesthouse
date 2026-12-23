@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! A file in memory that remembers each write, so that a test can cut the power after any of them.
+//! A file in memory that remembers each write, so that a test can cut the power after any of them, or have one
+//! of them fail.
 
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use super::super::bits::{PAGE, Page};
 
@@ -12,6 +14,17 @@ pub(super) enum Event {
     Write(u64, Vec<u8>),
     Length(u64),
     /// Everything before it is on the disk.
+    Sync,
+    /// A sync that failed. What it was for is on the disk or lost, and no later one changes that.
+    Lost,
+    /// Something the test wants to know the time of.
+    Mark,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    Write,
+    Length,
     Sync,
 }
 
@@ -74,6 +87,10 @@ struct State {
     events: Vec<Event>,
     /// How many more writes, lengths and syncs succeed.
     left: Option<usize>,
+    /// How many more of this kind succeed until one fails, and how long that takes to say so.
+    once: Option<(Kind, usize, Duration)>,
+    /// What had happened when it did.
+    failed: Option<usize>,
 }
 
 #[derive(Default)]
@@ -101,8 +118,56 @@ impl Fake {
         self.0.lock().unwrap().left = Some(count);
     }
 
-    fn event(&self, event: Event) -> io::Result<()> {
+    /// After `count` more of its kind, one write, length or sync fails. All works again after it.
+    pub(super) fn fail_once(&self, kind: Kind, count: usize, slowly: Duration) {
+        self.0.lock().unwrap().once = Some((kind, count, slowly));
+    }
+
+    /// How many events there were when it failed.
+    pub(super) fn failed(&self) -> Option<usize> {
+        self.0.lock().unwrap().failed
+    }
+
+    /// The time, as the number of an event.
+    pub(super) fn mark(&self) -> usize {
         let mut state = self.0.lock().unwrap();
+        state.events.push(Event::Mark);
+        state.events.len() - 1
+    }
+
+    fn event(&self, mut event: Event) -> io::Result<()> {
+        let mut state = self.0.lock().unwrap();
+        let kind = match event {
+            Event::Write(..) => Kind::Write,
+            Event::Length(_) => Kind::Length,
+            _ => Kind::Sync,
+        };
+        let mut fails = None;
+        if let Some((what, left, slowly)) = &mut state.once
+            && *what == kind
+        {
+            match left.checked_sub(1) {
+                Some(less) => *left = less,
+                None => fails = Some(*slowly),
+            }
+        }
+        if let Some(slowly) = fails {
+            state.once = None;
+            state.failed = Some(state.events.len());
+            match &mut event {
+                // It got half of the way.
+                Event::Write(at, data) => {
+                    data.truncate(data.len() / 1024 * 512);
+                    state.image.write(*at, data);
+                    state.events.push(event);
+                }
+                Event::Sync => state.events.push(Event::Lost),
+                _ => {}
+            }
+            drop(state);
+            std::thread::sleep(slowly);
+            return Err(io::Error::other("the drive was gone for a moment"));
+        }
         if let Some(left) = &mut state.left {
             *left = left.checked_sub(1).ok_or(io::ErrorKind::StorageFull)?;
         }
@@ -116,7 +181,7 @@ impl Fake {
                 assert!(*len > state.image.len, "the file only grows");
                 state.image.len = *len;
             }
-            Event::Sync => {}
+            _ => {}
         }
         state.events.push(event);
         Ok(())
