@@ -150,7 +150,7 @@ fn locator(linkage: Guid, paths: &[(&'static str, String)]) -> Vec<u8> {
     let mut pairs = vec![("parent_linkage", linkage.to_string())];
     pairs.extend(paths.iter().cloned());
     let mut item = Guid::new(0xb04aefb7_d19e_4a81_b789_25b8e9445913).0.to_vec();
-    item.extend([0, 0, pairs.len() as u8, 0]);
+    item.extend([[0; 2], (pairs.len() as u16).to_le_bytes()].concat());
     let mut texts = Vec::new();
     let start = 20 + pairs.len() * 12;
     for (key, value) in &pairs {

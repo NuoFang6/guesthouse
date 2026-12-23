@@ -318,6 +318,34 @@ fn a_log_makes_the_file_no_longer_than_it_must_be() {
     assert!(written.sum::<usize>() < 64 << 10);
 }
 
+/// Each text of the locator may be anywhere in it, so a small file could name the same ones over and over.
+#[test]
+fn a_locator_has_no_more_texts_than_somebody_needs() {
+    let below = Maker::dynamic(M, M, 512);
+    let below_file = Arc::new(Fake::new(Image::of(&below.build())));
+    let below = Arc::new(open_with(&below_file, None, options(BlockFlushMode::None, true)).unwrap());
+    let opened = |texts: usize, long: usize, same: bool| {
+        let mut maker = Maker::dynamic(M, M, 512);
+        let mut pairs = vec![("relative_path", "below.vhdx".to_string()); 1];
+        pairs.resize(texts - 1, ("x", "y".into()));
+        pairs[1].1 = "y".repeat(long / 2);
+        maker.parent = Some((below.data_guid(), pairs));
+        let mut file = maker.build();
+        // Behind the five values before it, which are 40 bytes long.
+        let entries = METADATA + VALUES + 40 + 20;
+        for index in if same { 3..texts } else { 0..0 } {
+            file.copy_within(entries + 24..entries + 36, entries + index * 12);
+        }
+        open(&Arc::new(Fake::new(Image::of(&file))), Some(&below)).map(drop)
+    };
+    opened(256, 2, false).unwrap();
+    let error = opened(257, 2, false).unwrap_err().to_string();
+    assert!(error.contains("which disk it is made on"), "{error}");
+    opened(18, 65_000, true).unwrap();
+    opened(19, 65_000, true).unwrap_err();
+    opened(256, 65_000, true).unwrap_err();
+}
+
 /// A disk may say that it is large. Only what is in its table takes memory.
 #[test]
 fn the_largest_disk_takes_little_memory_while_it_is_empty() {

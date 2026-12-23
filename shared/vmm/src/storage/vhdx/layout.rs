@@ -148,6 +148,9 @@ pub(super) struct Locator {
     pub(super) paths: Vec<String>,
 }
 
+/// How many names with their texts say where the other disk is. Windows writes five of them.
+const MOST_TEXTS: usize = 256;
+
 impl Locator {
     fn parse(item: &[u8]) -> io::Result<Self> {
         let broken = || damaged("it doesn't say which disk it is made on");
@@ -163,9 +166,14 @@ impl Locator {
             let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|unit| le16(unit, 0)).collect();
             String::from_utf16(&units).ok()
         };
+        let count = usize::from(le16(item, 18));
+        // Many of them can name the same bytes of the file, so a small file could take a lot of memory.
+        let mut left = LONGEST_ITEM as usize;
         let mut values = BTreeMap::new();
-        for index in 0..usize::from(le16(item, 18)) {
+        for index in 0..count {
             let entry = item.get(20 + index * 12..32 + index * 12).ok_or_else(broken)?;
+            let size = usize::from(le16(entry, 8)) + usize::from(le16(entry, 10));
+            left = left.checked_sub(size).filter(|_| count <= MOST_TEXTS).ok_or_else(broken)?;
             let key = text(le32(entry, 0), le16(entry, 8)).ok_or_else(broken)?;
             let value = text(le32(entry, 4), le16(entry, 10)).ok_or_else(broken)?;
             values.insert(key, value);
