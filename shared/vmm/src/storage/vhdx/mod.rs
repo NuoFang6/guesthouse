@@ -619,7 +619,8 @@ impl BlockBackend for VhdxBackend {
     }
 
     fn flush(&self) -> io::Result<()> {
-        // The guest and the end of the machine take what was written for saved if one flush after it succeeds.
+        // Once something is lost no flush may succeed, or the guest and the end of the machine would take all that
+        // was written before it for saved. Without flushes this is how the end of the machine hears of it.
         self.usable()?;
         if self.read_only || self.flush_mode == BlockFlushMode::None {
             return Ok(());
@@ -631,7 +632,7 @@ impl BlockBackend for VhdxBackend {
             self.flush_now()?;
             *flushed = until;
         }
-        self.usable()
+        Ok(())
     }
 
     fn discard(&self, offset: u64, len: u64) -> io::Result<()> {

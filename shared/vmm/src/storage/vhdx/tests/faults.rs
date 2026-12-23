@@ -316,6 +316,35 @@ fn a_process_that_dies_without_flushes_leaves_all_that_was_written() {
     }
 }
 
+/// The first write changes the headers and the table, and any of that can fail. Each flush says so from then on,
+/// also where a flush does nothing else.
+#[test]
+fn each_flush_says_that_the_tables_could_not_be_written() {
+    for mode in [BlockFlushMode::None, BlockFlushMode::Barrier, BlockFlushMode::Full] {
+        for count in 0..2 {
+            let file = Arc::new(Fake::new(Image::of(&Maker::dynamic(DISK, M, SECTOR).build())));
+            let disk = open_with(&file, None, options(mode, false)).unwrap();
+            disk.flush().unwrap();
+            // The headers are written one after the other.
+            file.fail_once(Kind::Sync, count, Duration::ZERO);
+            write(&disk, 0, &[1; SECTOR]).unwrap_err();
+            let events = file.event_count();
+            for _ in 0..3 {
+                let error = disk.flush().unwrap_err().to_string();
+                assert!(
+                    error.contains("until it is opened again") && error.contains("gone for a moment"),
+                    "{error}"
+                );
+                write(&disk, M, &[1; SECTOR]).unwrap_err();
+                disk.discard(0, M as u64).unwrap_err();
+            }
+            assert_same(&read(&disk, 0, SECTOR), &[0; SECTOR], "it is still read");
+            drop(disk);
+            assert_eq!(file.event_count(), events, "and left as it is");
+        }
+    }
+}
+
 /// A full drive, for one. The request fails, and the next one finds all as it was.
 #[test]
 fn a_block_that_could_not_be_written_leaves_its_place_to_the_next() {
