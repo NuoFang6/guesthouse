@@ -55,21 +55,13 @@ pub(crate) fn existing_sibling_vmm_socket(socket: &Path) -> Option<PathBuf> {
     own_socket::is_there(&sibling).then_some(sibling)
 }
 
-/// Reads `<run>/native-forwards.json` (sibling to `vmm.sock`) without following symlinks and
-/// formats a QEMU `info usernet` compatible table parseable by `guest_end::forwarded_port()`.
-fn read_native_usernet_table(vmm_sock: &Path) -> Result<String, RpcError> {
-    let mut table = format!(
-        "{:<18} {:>2} {:>15} {:>5} {:>15} {:>5} RecvQ SendQ\n",
-        "Protocol[State]", "FD", "Source Address", "Port", "Dest. Address", "Port"
-    );
-    let Some(parent) = vmm_sock.parent() else {
-        return Ok(table);
-    };
-    let path = parent.join(NATIVE_FORWARDS_FILE);
+/// Reads `<run>/native-forwards.json` without following symlinks. `None` if there is none, as with QEMU.
+pub(crate) fn read_native_forwards(run: &Path) -> Result<Option<NativeForwardsNote>, RpcError> {
+    let path = run.join(NATIVE_FORWARDS_FILE);
     let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
     let file = match OpenOptions::new().read(true).custom_flags(flags.bits() as i32).open(&path) {
         Ok(file) => file,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(table),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => {
             return Err(RpcError::Refused(format!("could not read {}: {err}", path.display())));
         }
@@ -86,8 +78,20 @@ fn read_native_usernet_table(vmm_sock: &Path) -> Result<String, RpcError> {
     if buf.len() > MAX_LINE_BYTES {
         return Err(RpcError::Refused(format!("{} exceeds {MAX_LINE_BYTES} bytes", path.display())));
     }
-    let note: NativeForwardsNote = serde_json::from_slice(&buf)
-        .map_err(|err| RpcError::Refused(format!("invalid {}: {err}", path.display())))?;
+    serde_json::from_slice(&buf)
+        .map(Some)
+        .map_err(|err| RpcError::Refused(format!("invalid {}: {err}", path.display())))
+}
+
+/// Formats the forwards beside `vmm.sock` as a QEMU `info usernet` compatible table parseable by
+/// `guest_end::forwarded_port()`.
+fn read_native_usernet_table(vmm_sock: &Path) -> Result<String, RpcError> {
+    let mut table = format!(
+        "{:<18} {:>2} {:>15} {:>5} {:>15} {:>5} RecvQ SendQ\n",
+        "Protocol[State]", "FD", "Source Address", "Port", "Dest. Address", "Port"
+    );
+    let note = vmm_sock.parent().map(read_native_forwards).transpose()?.flatten();
+    let Some(note) = note else { return Ok(table) };
     for (idx, fwd) in note.forwards.iter().enumerate() {
         if fwd.host_port == 0 || fwd.guest_port == 0 {
             continue;

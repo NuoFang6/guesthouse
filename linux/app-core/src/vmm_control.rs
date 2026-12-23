@@ -32,7 +32,7 @@ mod tests;
 
 pub(crate) use qmp::{
     InputSessions, ask_qmp, ask_qmp_handing, ask_qmp_with_listener, existing_sibling_vmm_socket,
-    is_vmm_socket,
+    is_vmm_socket, read_native_forwards,
 };
 
 /// Native `guesthouse-vmm` JSON-RPC control socket filename inside a slot's run folder.
