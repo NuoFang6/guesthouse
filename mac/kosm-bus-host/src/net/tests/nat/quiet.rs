@@ -58,11 +58,25 @@ fn a_guest_that_stands_still_costs_nothing_and_loses_nothing() {
         assert!(started.elapsed() < Duration::from_secs(60), "{got} bytes came");
         if stood_still < 3 && got > (stood_still + 1) * 4 * 1024 * 1024 {
             stood_still += 1;
+            // It answers what it got before it stops, or the NAT waits for that, and not for room.
+            let stopped = Instant::now();
+            while let Some(frame) = dev.tx_queue.front() {
+                if shm.send_tx(&svc, 0, frame, 0, 0) {
+                    dev.tx_queue.pop_front();
+                } else {
+                    assert!(stopped.elapsed() < Duration::from_secs(20), "the NAT takes nothing");
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            let ring = shm.ring_hdr(shm.hdr().rx_ring_off[0].load(Ordering::Relaxed));
+            let waiting = || ring.head.load(Ordering::Acquire) - ring.tail.load(Ordering::Acquire);
+            // On a busy PC neither the NAT nor the senders may get to run for a while.
+            while waiting() < u64::from(KOSM_NET_RING_ENTRIES) {
+                assert!(stopped.elapsed() < Duration::from_secs(20), "{} frames in the ring", waiting());
+                thread::sleep(Duration::from_millis(5));
+            }
             // Until everything on the way has come.
             thread::sleep(Duration::from_millis(500));
-            let ring = shm.ring_hdr(shm.hdr().rx_ring_off[0].load(Ordering::Relaxed));
-            let waiting = ring.head.load(Ordering::Acquire) - ring.tail.load(Ordering::Acquire);
-            assert_eq!(waiting, u64::from(KOSM_NET_RING_ENTRIES), "the ring is full");
             let before = svc.smol_poll_count();
             thread::sleep(Duration::from_millis(300));
             let turns = svc.smol_poll_count() - before;
