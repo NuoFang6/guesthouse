@@ -288,7 +288,7 @@ impl Drop for WindowsMachine {
         self.vcpus.request_shutdown(ExitReason::Quit);
         self.vcpus.wait();
         self.last_saves.vcpus_have_ended();
-        self.doors = Doors::default();
+        self.doors.close();
         // Nothing before this may wait for a disk.
         self.last_saves.wait();
         self.board.pci_bus.reset_all();

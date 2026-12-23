@@ -5,6 +5,7 @@
 use std::fs::OpenOptions;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -20,7 +21,7 @@ use crate::devices::ramfb::{FramePipeRamFbSink, RamFb, RamFbFrameSink, RamFbPubl
 use crate::machine::disks::pause::flush_disks;
 use crate::machine::input::MachineInputRouter;
 use crate::machine::{DiskController, MachineConfig};
-use crate::os::{OwnedObject, PipeEnd, open_nofollow, serve_pipe};
+use crate::os::{OwnedObject, PipeEnd, leave_thread_behind, open_nofollow, serve_pipe};
 use crate::pci::{AhciPci, HdaPci, NvmePci, XhciPci};
 use crate::psci::ExitReason;
 use crate::storage::patience::PAUSE_PATIENCE;
@@ -31,6 +32,9 @@ mod pid_file;
 
 /// As on Linux. A viewer gets fewer when fewer differ.
 const PICTURES_PER_SECOND: u32 = 30;
+/// How long the end of the machine waits for the thread that has the pictures copied. It gives a slow card two
+/// seconds itself, and only a graphics driver that never returns takes it longer.
+const PUBLISHER_PATIENCE: Duration = Duration::from_secs(4);
 
 /// The names that the machine is known by, taken before it is made. A second one that is given the same
 /// names fails here, and leaves the first one's PID file alone.
@@ -74,24 +78,19 @@ impl Names {
         let publisher = target.ramfb.as_ref().map(|ramfb| ramfb.start_publisher(PICTURES_PER_SECOND));
         let input = self.input.map(|input| input.start(target));
         let input = input.transpose().map_err(|e| format!("serve --input-sock: {e}"))?;
-        Ok(Doors {
-            _pid_file: self.pid_file,
-            _control: control,
-            _serial: serial,
-            input,
-            _publisher: publisher,
-        })
+        Ok(Doors { _pid_file: self.pid_file, _control: control, _serial: serial, input, publisher })
     }
 }
 
-/// Dropping it takes the PID file away and closes the pipes, in the order of [`Names`].
+/// Dropping it takes the PID file away and closes the pipes, in the order of [`Names`], and waits for the graphics
+/// driver for as long as that takes. [`Self::close`] doesn't.
 #[derive(Default)]
 pub(super) struct Doors {
     _pid_file: Option<PidFile>,
     _control: Option<ControlServer>,
     _serial: Option<Com1SerialPipe>,
     input: Option<InputPipe>,
-    _publisher: Option<RamFbPublisher>,
+    pub(super) publisher: Option<RamFbPublisher>,
 }
 
 impl Doors {
@@ -99,6 +98,19 @@ impl Doors {
     pub(super) fn guest_reset(&self) {
         if let Some(input) = &self.input {
             input.guest_reset();
+        }
+    }
+
+    /// The end of the machine. Nothing that comes after this uses a graphics card.
+    pub(super) fn close(&mut self) {
+        let Self { _pid_file: pid_file, _control: control, _serial: serial, input, publisher } =
+            std::mem::take(self);
+        drop((pid_file, control, serial, input));
+        if let Some(mut publisher) = publisher
+            && !publisher.stop_within(Some(PUBLISHER_PATIENCE))
+        {
+            eprintln!("guesthouse-vmm: the graphics driver doesn't answer, so the machine ends without it");
+            leave_thread_behind();
         }
     }
 }

@@ -20,21 +20,24 @@ const EXIT_RESTART: u8 = 75;
 
 fn exit_code_for_outcome(res: Result<guesthouse_vmm::ExitReason, String>) -> ExitCode {
     use guesthouse_vmm::ExitReason;
-    match res {
-        Ok(ExitReason::PowerOff | ExitReason::Quit) => ExitCode::SUCCESS,
+    let status = match res {
+        Ok(ExitReason::PowerOff | ExitReason::Quit) => 0,
         Ok(ExitReason::Reset) => {
             eprintln!("guesthouse-vmm: the guest restarts");
-            ExitCode::from(EXIT_RESTART)
+            EXIT_RESTART
         }
         Ok(ExitReason::Fatal(msg)) => {
             eprintln!("guesthouse-vmm: fatal VM exit: {msg}");
-            ExitCode::FAILURE
+            1
         }
         Err(err) => {
             eprintln!("guesthouse-vmm: {err}");
-            ExitCode::FAILURE
+            1
         }
-    }
+    };
+    #[cfg(windows)]
+    guesthouse_vmm::os::end_if_thread_was_left_behind(status);
+    ExitCode::from(status)
 }
 
 fn main() -> ExitCode {

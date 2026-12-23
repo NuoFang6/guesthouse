@@ -42,6 +42,7 @@ use super::{PollEvent, RawObject, SUPERPAGE_ALIGN};
 
 mod client;
 mod console;
+mod left_behind;
 mod pipe;
 pub mod security;
 #[cfg(test)]
@@ -49,6 +50,7 @@ mod tests;
 
 pub use client::ClientProcess;
 pub use console::on_console_end;
+pub use left_behind::{end_if_thread_was_left_behind, leave_thread_behind};
 #[cfg(test)]
 pub(crate) use pipe::tests as pipe_tests;
 pub use pipe::{PipeEnd, serve_pipe, serve_unbuffered_pipe};
