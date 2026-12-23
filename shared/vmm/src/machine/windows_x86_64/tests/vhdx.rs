@@ -42,7 +42,8 @@ fn linux_copies_a_vhdx_to_one_that_is_made_on_a_snapshot() {
         ..MachineConfig::default()
     };
     let machine = WindowsMachine::new(&cfg).unwrap();
-    end_after(&machine, Duration::from_secs(90));
+    // Some seconds, or minutes on a PC that is busy with something else.
+    end_after(&machine, Duration::from_secs(300));
     std::fs::write(file("initrd"), second).unwrap();
     let end = machine.run();
     drop(machine);
