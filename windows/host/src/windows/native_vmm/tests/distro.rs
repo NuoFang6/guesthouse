@@ -130,7 +130,8 @@ impl Trial {
         let ran = thread::scope(|scope| {
             let ran = scope.spawn(|| {
                 let sink = Arc::<Told>::clone(&self.told);
-                let ran = boot(&self.settings(), sink, Arc::clone(&stop), GuestCtl::new(), &self.running);
+                let (settings, stop) = (self.settings(), Arc::clone(&stop));
+                let ran = boot(&settings, &HeldShares::default(), sink, stop, GuestCtl::new(), &self.running);
                 if let Err(error) = &ran {
                     self.told.say(error);
                 }

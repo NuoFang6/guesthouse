@@ -122,7 +122,7 @@ fn a_machine_with_a_desktop_says_how_it_is_drawn() {
     let running = Running::with(parts(&folder));
     let settings = new_machine(&folder, Guest::Linux);
     let says_so = || {
-        let told = ready(&settings, &running).unwrap().told;
+        let told = ready(&settings, &HeldShares::default(), &running).unwrap().told;
         // The firmware has run, so the machine keeps what it was given.
         fs::write(variables(&settings.disk), "written").unwrap();
         told.contains(&Event::Note(PLAIN_DESKTOP.into()))
