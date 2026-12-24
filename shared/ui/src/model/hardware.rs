@@ -1,5 +1,7 @@
 //! A machine's memory, processors, card and firmware switches.
 
+use super::UiAction;
+
 /// Editable compute, memory, firmware, and GPU configuration for a machine.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HardwareDraftVm {
@@ -24,6 +26,8 @@ pub struct HardwareDraftVm {
     pub native_refused: Option<String>,
     /// Whether its switch can be pressed.
     pub can_change_native: bool,
+    /// What Guesthouse's own VMM waits for in Windows, if that can be done something about here.
+    pub platform: Option<PlatformVm>,
     pub dirty: bool,
     pub saving: bool,
     pub can_edit: bool,
@@ -33,11 +37,25 @@ pub struct HardwareDraftVm {
 impl HardwareDraftVm {
     /// What is said beside the switch for Guesthouse's own VMM.
     pub fn about_native(&self) -> String {
-        match &self.native_refused {
-            Some(why) => format!("{NATIVE_TEXT} It can't be used now. {why}"),
-            None => NATIVE_TEXT.to_owned(),
-        }
+        about_native(self.native_refused.as_deref())
     }
+}
+
+/// The same, where the switch can't be turned on for the reason in `refused`.
+pub(crate) fn about_native(refused: Option<&str>) -> String {
+    match refused {
+        Some(why) => format!("{NATIVE_TEXT} It can't be used now. {why}"),
+        None => NATIVE_TEXT.to_owned(),
+    }
+}
+
+/// Windows Hypervisor Platform while it isn't on: what to say of it, and its button.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlatformVm {
+    pub about: String,
+    pub button: String,
+    pub can_press: bool,
+    pub action: UiAction,
 }
 
 const NATIVE_TEXT: &str = "Guesthouse's own VMM runs the machine in place of Hyper-V. It's new, and starting a \

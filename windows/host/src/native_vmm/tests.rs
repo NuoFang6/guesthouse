@@ -331,6 +331,24 @@ fn what_the_vmm_has_nothing_for_is_refused_by_name() {
     }
 }
 
+/// Whoever chooses the settings is told what the start would refuse them for, and of nothing that isn't theirs.
+#[test]
+fn what_its_settings_lack_the_vmm_for_is_known_before_a_start() {
+    let folder = Folder::new("chosen");
+    let disk = folder.0.join("not-there-yet.vhdx");
+    let plain = plain(disk);
+    for guest in [Guest::Linux, Guest::Windows] {
+        assert_eq!(lacks_for(&plain, guest, true), [""; 0], "{guest:?}");
+    }
+    let share = Share { folder: folder.0.clone(), read_only: true, slot: 0 };
+    let much = BootSettings { gpu: GpuChoice::Default, shares: vec![share], ..plain.clone() };
+    assert_eq!(
+        lacks_for(&much, Guest::Linux, true),
+        ["it has a graphics card", "it shares folders of this PC's"]
+    );
+    assert!(lacks_for(&plain, Guest::Windows, false)[0].contains("Windows is too old"));
+}
+
 /// It would start with an empty TPM or without what its firmware knew. What it's told is what it has, once.
 #[test]
 fn a_machine_that_another_vmm_has_is_refused() {

@@ -135,6 +135,9 @@ pub(super) fn build(main: &Main) -> NewMachineVm {
         (Vec::new(), None, None, None)
     };
 
+    let own_vmm = main.status().map(|status| status.native_vmm.clone()).unwrap_or_default();
+    let native_refused = own_vmm.reason.filter(|_| !own_vmm.available);
+
     NewMachineVm {
         open: main.page == Page::New,
         name: f.name.clone(),
@@ -156,6 +159,10 @@ pub(super) fn build(main: &Main) -> NewMachineVm {
         cards,
         card_index,
         tpm: f.tpm,
+        show_native: !drive_mode && (own_vmm.available || native_refused.is_some() || f.native),
+        native: f.native,
+        native_refused,
+        can_change_native: !main.busy() && (own_vmm.available || f.native),
         network: f.network,
         share_folder: f.share_folder.clone(),
         share_read_only: f.share_read_only,

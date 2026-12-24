@@ -56,21 +56,32 @@ impl Main {
         self.bridging().map(|bridging| bridging.hyper_v.clone()).unwrap_or_default()
     }
 
-    pub(super) fn turn_on_hyper_v(&mut self) {
-        if self.hyper_v_asking {
+    /// Where Windows' feature that Guesthouse's own VMM runs on stands.
+    pub fn platform(&self) -> HyperV {
+        self.status().map(|status| status.native_vmm.platform.clone()).unwrap_or_default()
+    }
+
+    /// Has the service turn `feature` on. It does one at a time, and so does the app.
+    pub(super) fn turn_on(&mut self, feature: Feature) {
+        if self.feature_asking.is_some() {
             return;
         }
         if !self.live {
             if let Ok(status) = &mut self.seen {
-                status.bridging.hyper_v = HyperV::RestartPending;
-                status.bridging.reason = Some(crate::hyper_v::RESTART_LINE.to_owned());
+                match feature {
+                    Feature::HyperV => {
+                        status.bridging.hyper_v = HyperV::RestartPending;
+                        status.bridging.reason = Some(crate::hyper_v::RESTART_LINE.to_owned());
+                    }
+                    Feature::HypervisorPlatform => status.native_vmm.platform = HyperV::RestartPending,
+                }
             }
-            let (words, bad) = crate::hyper_v::ended_words(None);
+            let (words, bad) = crate::hyper_v::ended_words(feature, None);
             self.tell(words, bad);
             return;
         }
-        self.hyper_v_asking = true;
-        bridge::enable_hyper_v(self.window.clone());
+        self.feature_asking = Some(feature);
+        bridge::enable(feature, self.window.clone());
     }
 
     pub(super) fn make_mine(&mut self) {

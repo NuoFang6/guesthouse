@@ -22,6 +22,7 @@ use guesthouse_control::{
 };
 
 use crate::app::Message;
+use crate::hyper_v::Feature;
 use crate::pace::{Batch, Changes};
 use crate::remote_view::{self, Ask};
 use crate::update::{DownloadError, Updater};
@@ -312,14 +313,14 @@ pub fn create(machine: NewMachine, window: Window) {
     }
 }
 
-/// Asks the service to turn Windows' Hyper-V feature on, on a thread of its own as it takes
+/// Asks the service to turn a feature of Windows on, on a thread of its own as it takes
 /// minutes, sending the window how far it has got and then how it ended: `None` when it worked.
-pub fn enable_hyper_v(window: Window) {
+pub fn enable(feature: Feature, window: Window) {
     let failed = window.clone();
-    let spawned = thread::Builder::new().name("hyper-v".into()).spawn(move || {
+    let spawned = thread::Builder::new().name("windows-feature".into()).spawn(move || {
         let mut ended = None;
-        let streamed = client::stream(&Request::EnableHyperV, |answer| match answer {
-            Answer::Event { .. } => window.tell(Message::HyperVNote),
+        let streamed = client::stream(&feature.request(), |answer| match answer {
+            Answer::Event { .. } => window.tell(Message::FeatureNote),
             Answer::Done { reason } => {
                 ended = Some(reason);
                 false
@@ -334,13 +335,14 @@ pub fn enable_hyper_v(window: Window) {
             (Some(reason), _) => reason,
             (None, Err(unreached)) => Some(unreached.words().to_owned()),
             (None, Ok(())) => {
-                Some("The service stopped before it said how turning on Hyper-V ended.".to_owned())
+                Some(format!("The service stopped before it said how turning on {} ended.", feature.name()))
             }
         };
-        let _ = window.tell(Message::HyperVDone(ended));
+        let _ = window.tell(Message::FeatureDone(feature, ended));
     });
     if let Err(error) = spawned {
-        let _ = failed.tell(Message::HyperVDone(Some(format!("The app couldn't ask the service: {error}"))));
+        let why = format!("The app couldn't ask the service: {error}");
+        let _ = failed.tell(Message::FeatureDone(feature, Some(why)));
     }
 }
 

@@ -13,6 +13,7 @@ use super::drive_setup::DriveMessage;
 use super::{Choice, FolderFor, Layout};
 use crate::bridge::{Ended, Job, Seen};
 use crate::console;
+use crate::hyper_v::Feature;
 use crate::palette;
 use crate::remote_view::Ask;
 use crate::report::Prepared;
@@ -140,10 +141,10 @@ pub enum Message {
     LaterUpdate,
     ReleaseNotes(String),
     Licenses,
-    TurnOnHyperV,
-    HyperVAnswered(bool),
-    HyperVNote,
-    HyperVDone(Option<String>),
+    TurnOnFeature(Feature),
+    FeatureAnswered(bool),
+    FeatureNote,
+    FeatureDone(Feature, Option<String>),
     MakeMine,
     MadeMine(String, Result<(), String>),
     RestartWindows,

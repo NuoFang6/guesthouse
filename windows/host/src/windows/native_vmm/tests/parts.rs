@@ -1,6 +1,7 @@
 //! Which parts it has, and the switch that keeps the app's machines from starting on it.
 
 use super::*;
+use crate::hyper_v::WindowsFeature;
 
 /// Every file that the installer puts beside the service for it.
 const ALL: [&str; 6] = [
@@ -15,7 +16,8 @@ const ALL: [&str; 6] = [
 /// See [`MAY_START`]. Whoever turns it on turns this around.
 #[test]
 fn the_app_starts_no_machine_on_it_yet() {
-    assert_eq!(available(), NativeVmm::default());
+    // DISM isn't asked either.
+    assert_eq!(available(&KeptFeature::new(WindowsFeature::HypervisorPlatform)), NativeVmm::default());
     let folder = Folder::new("off");
     // One that has nothing against it.
     let disk = folder.path("m.vhdx");
@@ -62,23 +64,27 @@ fn a_part_that_is_not_there_is_named() {
 
 /// What the app is told of a PC once [`MAY_START`] is on.
 #[test]
-fn a_pc_is_said_to_run_it_only_with_every_part_and_windows_own() {
+fn a_pc_is_said_to_run_it_only_with_every_part_and_windows_feature() {
     let folder = Folder::new("can-run");
-    let said = |parts| can_run_with(Ok(parts));
     let parts = Parts::in_folder(&folder.0);
-    let refused = said(parts.clone());
-    assert_eq!(refused, NativeVmm { available: false, reason: parts.are_there().err() });
+    // Turning the feature on wouldn't help, so nothing is said of it.
+    let not_asked = || panic!("a part is missing");
+    let refused = can_run_with(Ok(parts.clone()), not_asked);
+    let expected = NativeVmm { reason: parts.are_there().err(), ..NativeVmm::default() };
+    assert_eq!(refused, expected);
     assert!(refused.reason.unwrap().contains(VMM));
 
     fs::create_dir_all(folder.path(FIRMWARE)).unwrap();
     for part in ALL {
         fs::write(folder.path(part), part).unwrap();
     }
-    // The rest is Windows', which may have it off on this PC.
-    let platform = whp::available().err();
-    assert_eq!(said(parts), NativeVmm { available: platform.is_none(), reason: platform });
+    let said = |platform: HyperV| can_run_with(Ok(parts.clone()), || platform);
+    assert_eq!(said(HyperV::On), NativeVmm { available: true, reason: None, platform: HyperV::On });
+    let off = said(HyperV::Off);
+    assert_eq!((off.available, off.platform), (false, HyperV::Off));
+    assert!(off.reason.unwrap().contains("Windows Hypervisor Platform"));
 
     let unknown = "Guesthouse's own folder isn't known.".to_owned();
-    let without = NativeVmm { available: false, reason: Some(unknown.clone()) };
-    assert_eq!(can_run_with(Err(unknown)), without);
+    let without = NativeVmm { reason: Some(unknown.clone()), ..NativeVmm::default() };
+    assert_eq!(can_run_with(Err(unknown), not_asked), without);
 }

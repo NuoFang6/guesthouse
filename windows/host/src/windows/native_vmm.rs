@@ -7,12 +7,14 @@
 //! and what is refused before anything starts, are `crate::native_vmm`'s.
 
 use super::boot::{end_earlier, keep_set_up, says_set_up};
+use super::hyper_v::KeptFeature;
 use super::linux::refresh_disk;
 use super::refresh_windows_report;
 use crate::events::{Event, Sink, State};
 use crate::firmware_state::{Held, held};
 use crate::guest::hosts_file;
 use crate::guest_ctl::GuestCtl;
+use crate::hyper_v::{platform_from, platform_refusal};
 use crate::identity::MachineId;
 use crate::machine::Guest;
 use crate::native_vmm::{
@@ -23,7 +25,7 @@ use crate::record::{Record, files_disk};
 use crate::settings::BootSettings;
 use crate::ssh::{HAS_THE_PORT, port_free};
 use console::{Following, empty, read_guest};
-use guesthouse_control::{Forward, NativeVmm};
+use guesthouse_control::{Forward, HyperV, NativeVmm};
 use guesthouse_hcs::control::VmmControl;
 use guesthouse_hcs::job::Job;
 use guesthouse_hcs::native_control::NativeControl;
@@ -97,17 +99,22 @@ const NOT_YET: &str = "Guesthouse's own VMM isn't ready to run machines yet. Tur
 
 /// Whether this PC can run a machine on it: all of its parts are here, and Windows has what it runs on. There is no
 /// reason while it's switched off for every PC, as nobody could do anything about that.
-pub fn available() -> NativeVmm {
+pub fn available(platform: &KeptFeature) -> NativeVmm {
     if !MAY_START {
         return NativeVmm::default();
     }
-    can_run_with(Parts::installed())
+    can_run_with(Parts::installed(), || platform_from(whp::available(), || platform.reading()))
 }
 
-/// Whether this PC can run a machine with these parts, or the first thing that it lacks for that.
-fn can_run_with(parts: Result<Parts, String>) -> NativeVmm {
-    let reason = parts.and_then(|parts| parts.are_there()).and_then(|()| whp::available()).err();
-    NativeVmm { available: reason.is_none(), reason }
+/// Whether this PC can run a machine with these parts, or the first thing that it lacks for that. `platform` is where
+/// Windows' feature stands, which is only asked with every part there.
+fn can_run_with(parts: Result<Parts, String>, platform: impl FnOnce() -> HyperV) -> NativeVmm {
+    if let Err(reason) = parts.and_then(|parts| parts.are_there()) {
+        return NativeVmm { available: false, reason: Some(reason), platform: HyperV::Unsaid };
+    }
+    let platform = platform();
+    let reason = platform_refusal(&platform);
+    NativeVmm { available: reason.is_none(), reason, platform }
 }
 
 /// What machines are run with.

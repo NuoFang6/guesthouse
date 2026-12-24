@@ -24,8 +24,12 @@ fn requests_are_tagged_by_what_they_ask() {
         desktop: Some(Desktop::Plasma),
         drive: None,
         distro: None,
+        vmm_backend: VmmBackend::HyperV,
     };
+    let own = NewMachine { vmm_backend: VmmBackend::Native, ..new.clone() };
+    assert_eq!(serde_json::to_value(own).unwrap()["vmm_backend"], json!("native"));
     let value = serde_json::to_value(Request::Create { machine: new }).unwrap();
+    assert_eq!(value["machine"].get("vmm_backend"), None, "an older service is sent what it knows");
     assert_eq!(value["machine"]["card"], json!({"card": "named", "name": "NVIDIA GeForce RTX 5090"}));
     assert_eq!(value["machine"]["desktop"], json!("plasma"));
     // An older app sends no desktop: a server.
@@ -34,6 +38,7 @@ fn requests_are_tagged_by_what_they_ask() {
     .unwrap();
     assert_eq!(older.desktop, None);
     assert_eq!(older.distro, None);
+    assert_eq!(older.vmm_backend, VmmBackend::HyperV);
     // A fetched distribution: no image, the distribution named.
     let fetched: NewMachine = serde_json::from_value(json!({"name": "a", "memory_mb": 8192, "processors": 4,
         "size_gb": 64, "card": {"card": "default"}, "distro": "arch", "desktop": "sway"}))
@@ -299,6 +304,10 @@ fn hyper_v_is_said_as_a_case_each_and_one_this_app_doesnt_know_reads_as_unsaid()
         assert_eq!(serde_json::from_value::<Bridging>(bridging).unwrap().hyper_v, hyper_v);
     }
     assert_eq!(serde_json::to_value(Request::EnableHyperV).unwrap(), json!({"ask": "enable_hyper_v"}));
+    assert_eq!(
+        serde_json::to_value(Request::EnableHypervisorPlatform).unwrap(),
+        json!({"ask": "enable_hypervisor_platform"})
+    );
     // Before this, and a case from a newer service: the rest still reads.
     let before: Bridging = serde_json::from_value(json!({"available": false, "reason": "Off."})).unwrap();
     assert_eq!((before.hyper_v, before.reason.as_deref()), (HyperV::Unsaid, Some("Off.")));

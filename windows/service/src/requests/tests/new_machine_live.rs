@@ -141,7 +141,7 @@ fn a_new_machine_is_set_up_and_started_from_its_own_disk_on_the_own_vmm() {
         native_vmm::boot(&settings, sink, stop, ctl, &running)
     });
     let work = Pretend {
-        native_vmm: NativeVmm { available: true, reason: None },
+        native_vmm: platform_stands(HyperV::On).into(),
         linux_installer: Some(files.join("image.iso")),
         boots: Some(boots),
         ..Pretend::default()

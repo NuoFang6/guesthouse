@@ -12,6 +12,7 @@ use guesthouse_ui::{
 use super::app_modals_vm::{dialog_vm, palette_vm, report_vm, settings_vm, update_news};
 use super::ui_actions::tab_for_section;
 use super::{ConsoleState, Kind, Main, now_ms};
+use crate::hyper_v::Feature;
 use crate::palette;
 use crate::remote_view::{PairingShown, pairing_left, proposed, waiting_left};
 
@@ -236,7 +237,12 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         network_detail: format!("{} · {forwards}", m.address.as_deref().unwrap_or("No IP yet")),
         overview_banners: shut_down_note(m).into_iter().collect(),
         needs_restart_banner: m.problem.clone().or_else(|| {
-            matches!(main.hyper_v(), HyperV::RestartPending).then(|| crate::hyper_v::RESTART_LINE.to_owned())
+            let line = match (main.hyper_v(), main.platform()) {
+                (HyperV::RestartPending, _) => crate::hyper_v::RESTART_LINE,
+                (_, HyperV::RestartPending) => crate::hyper_v::PLATFORM_RESTART_LINE,
+                _ => return None,
+            };
+            Some(line.to_owned())
         }),
         install_step: if m.state == State::Installing { m.working.clone() } else { None },
         install_detail: None,
@@ -403,6 +409,10 @@ fn hardware_vm(main: &Main, m: &Machine) -> HardwareDraftVm {
         // One whose switch was only just turned off is on it until that's saved, so it can be turned on again.
         can_change_native: can_edit && (native || is_on_it || native_refused.is_none()),
         native_refused,
+        platform: crate::hyper_v::platform_shown(
+            &main.platform(),
+            main.feature_asking == Some(Feature::HypervisorPlatform),
+        ),
         dirty: draft.is_some_and(|d| d.changed(m)),
         saving: draft.is_some_and(|d| d.saving),
         can_edit,
@@ -460,7 +470,8 @@ fn network_vm(main: &Main, m: &Machine) -> NetworkDraftVm {
         hyper_v_needed: matches!(main.hyper_v(), HyperV::Off),
         restart_pending: matches!(main.hyper_v(), HyperV::RestartPending),
         hyper_v_note: main.bridging().and_then(|b| b.reason.clone()),
-        hyper_v_busy: main.hyper_v_asking || matches!(main.hyper_v(), HyperV::TurningOn { .. }),
+        hyper_v_busy: main.feature_asking == Some(Feature::HyperV)
+            || matches!(main.hyper_v(), HyperV::TurningOn { .. }),
         forwards_problem: draft
             .and_then(|d| (!d.forwards.is_empty()).then(|| d.forwards_problem()).flatten()),
         dirty: draft.is_some_and(|d| d.changed(m)),

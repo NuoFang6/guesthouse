@@ -19,6 +19,7 @@ use guesthouse_ui::{AccentColor, BackdropMode, CustomThemeColors, ThemeFlavor};
 
 use crate::bridge::{self, Job, Looking, Seen, Watch, Window};
 use crate::console::Console;
+use crate::hyper_v::Feature;
 use crate::log::Log;
 use crate::palette;
 use crate::preferences::{Preferences, WhenOut};
@@ -182,7 +183,8 @@ enum About {
     Drive(String),
     /// Making the machine.
     Making(String),
-    HyperV,
+    /// Turning on a feature of Windows.
+    Feature(Feature),
     Job(std::mem::Discriminant<Job>, String),
 }
 
@@ -275,8 +277,10 @@ pub struct Main {
     pub pending_fwd_guest: String,
     pub pending_fwd_proto: String,
     pub bridge_ask: bool,
-    pub hyper_v_ask: bool,
-    pub hyper_v_asking: bool,
+    /// The feature of Windows that the person is asked about before it's turned on.
+    pub feature_ask: Option<Feature>,
+    /// The one that the service was asked to turn on, until it has answered.
+    pub feature_asking: Option<Feature>,
     pub assigning: Option<String>,
     watch_waits_for_owner: bool,
     pub restart_ask: bool,
@@ -347,8 +351,8 @@ impl Main {
             drive_ask: None,
             drive_confirm: None,
             bridge_ask: false,
-            hyper_v_ask: false,
-            hyper_v_asking: false,
+            feature_ask: None,
+            feature_asking: None,
             assigning: None,
             watch_waits_for_owner: false,
             restart_ask: false,

@@ -1,13 +1,14 @@
-//! `dism.exe` from System32, for Windows' Hyper-V feature. What it's run with and how what it says is
-//! read are [`crate::hyper_v`]'s.
+//! `dism.exe` from System32, for the features of Windows that are turned on here. What it's run with and how what it
+//! says is read are [`crate::hyper_v`]'s.
 
-use crate::hyper_v::{Dism, Ran};
+use crate::hyper_v::{self, Dism, Enabled, Kept, Ran, Read as FeatureRead, Reading, WindowsFeature};
+use guesthouse_hcs::host;
 use guesthouse_hcs::process::start_apart;
 use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,53 @@ const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 
 fn system_root() -> PathBuf {
     std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+}
+
+/// One of the features, with the last read of it, which is made beside a status and never in it, as DISM takes seconds.
+pub struct KeptFeature {
+    which: WindowsFeature,
+    kept: Arc<Mutex<Kept>>,
+}
+
+impl KeptFeature {
+    pub fn new(which: WindowsFeature) -> Self {
+        Self { which, kept: Arc::default() }
+    }
+
+    /// The last read, if there is one yet. One that's due is begun, on a thread of its own.
+    fn read(&self) -> Option<FeatureRead> {
+        let (read, begin) = self.kept.lock().unwrap_or_else(PoisonError::into_inner).take(Instant::now());
+        if begin {
+            let (kept, which) = (Arc::clone(&self.kept), self.which);
+            thread::spawn(move || {
+                let read = hyper_v::read(&System32Dism, which);
+                kept.lock().unwrap_or_else(PoisonError::into_inner).put(Instant::now(), read);
+            });
+        }
+        read
+    }
+
+    /// What is known of it on this PC while it doesn't work.
+    pub fn reading(&self) -> Reading {
+        Reading {
+            service: false,
+            feature: self.read(),
+            hypervisor: host::hypervisor_present(),
+            firmware: Some(host::virtualization_in_firmware()),
+        }
+    }
+
+    /// Turns it on, as [`hyper_v::enable`] does.
+    pub fn enable(&self, progress: &mut dyn FnMut(u8)) -> Enabled {
+        self.kept.lock().unwrap_or_else(PoisonError::into_inner).turning = true;
+        let enabled = hyper_v::enable(&System32Dism, self.which, progress);
+        // What it is now, for the next status.
+        let read = hyper_v::read(&System32Dism, self.which);
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.put(Instant::now(), read);
+        kept.turning = false;
+        enabled
+    }
 }
 
 /// `%SystemRoot%\System32\dism.exe`, run by its full path, with its arguments as they are and no
@@ -82,7 +130,7 @@ impl Dism for System32Dism {
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(format!(
-                        "DISM didn't say how Hyper-V stands in {} s, so it was stopped.",
+                        "DISM didn't say how the feature stands in {} s, so it was stopped.",
                         READ_LIMIT.as_secs()
                     ));
                 }

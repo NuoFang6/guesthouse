@@ -5,6 +5,7 @@ mod drives;
 mod native;
 mod news;
 mod pages;
+mod platform;
 mod stopping;
 mod window;
 
@@ -167,9 +168,9 @@ fn a_machine_is_put_on_the_native_backend_and_back_by_its_switch() {
     // Where only this PC hasn't what it takes, the switch is there and says what that is.
     let refused = |main: &Main| view_model::build(main).machines[0].hardware.native_refused.clone();
     let why = Some("there is no OVMF_CODE.fd".to_owned());
-    main.seen.as_mut().unwrap().native_vmm = NativeVmm { available: false, reason: why.clone() };
+    main.seen.as_mut().unwrap().native_vmm = NativeVmm { reason: why.clone(), ..NativeVmm::default() };
     assert_eq!((shown(&main), refused(&main)), ((true, false, false), why));
-    main.seen.as_mut().unwrap().native_vmm = NativeVmm { available: true, reason: None };
+    main.seen.as_mut().unwrap().native_vmm = NativeVmm { available: true, ..NativeVmm::default() };
     assert_eq!((shown(&main), refused(&main)), ((true, false, false), None));
 
     main.handle_ui_action(UiAction::HardwareToggleNative);
@@ -480,8 +481,8 @@ fn test_main(machines: Vec<Machine>) -> Main {
         pending_fwd_guest: String::new(),
         pending_fwd_proto: "tcp".to_owned(),
         bridge_ask: false,
-        hyper_v_ask: false,
-        hyper_v_asking: false,
+        feature_ask: None,
+        feature_asking: None,
         assigning: None,
         watch_waits_for_owner: false,
         restart_ask: false,

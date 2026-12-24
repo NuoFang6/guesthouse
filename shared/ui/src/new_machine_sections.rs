@@ -7,7 +7,7 @@ use crate::areas::new_machine_view::parts::{
 };
 use crate::areas::rows::section_line;
 use crate::components::{Section, notice_banner, section, setting_block};
-use crate::model::{DriveOptionVm, NewMachineVm, UiAction};
+use crate::model::{DriveOptionVm, NewMachineVm, UiAction, about_native};
 use crate::new_machine_modal::{browse, choice, field};
 use crate::text_input::TextFieldId;
 use gpui::{
@@ -77,7 +77,7 @@ fn number(
     number_row(number, cx)
 }
 
-/// Memory, processors, the disk, the graphics card and the TPM.
+/// Memory, processors, the disk, the graphics card, the TPM and what runs it.
 pub(crate) fn hardware(nm: &NewMachineVm, cx: &PageCx) -> Section {
     let memory = ("nm-mem", "Memory", "RAM for this machine.");
     let cpus = ("nm-cpu", "Processors", "Virtual CPU cores.");
@@ -95,6 +95,12 @@ pub(crate) fn hardware(nm: &NewMachineVm, cx: &PageCx) -> Section {
         let words = ("TPM 2.0", "A virtual Trusted Platform Module, for Windows 11.");
         rows =
             rows.child(switch_row("nm-tpm", words, (nm.tpm, !nm.creating), UiAction::ToggleNewTpm, None, cx));
+    }
+    if nm.show_native {
+        let about = about_native(nm.native_refused.as_deref());
+        let words = ("Native Backend (Experimental)", about.as_str());
+        let state = (nm.native, nm.can_change_native);
+        rows = rows.child(switch_row("nm-native", words, state, UiAction::ToggleNewNative, None, cx));
     }
     rows
 }

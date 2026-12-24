@@ -1,0 +1,144 @@
+//! Turning on Windows Hypervisor Platform from the Hardware page, and New Machine's switch for Guesthouse's own VMM:
+//! each state with its words, and nothing of either where the service runs no machine on it.
+
+use super::window::after;
+use super::*;
+use crate::hyper_v::PLATFORM_RESTART_LINE;
+use guesthouse_ui::{AppModel, NewMachineVm, PlatformVm, UiAction};
+
+fn off() -> NativeVmm {
+    stands(HyperV::Off)
+}
+
+/// What the service says where the feature stands so.
+fn stands(platform: HyperV) -> NativeVmm {
+    let reason = (platform != HyperV::On).then(|| "It waits for Windows.".to_owned());
+    NativeVmm { available: reason.is_none(), reason, platform }
+}
+
+fn app(native_vmm: NativeVmm) -> Main {
+    let mut main = test_main(vec![machine()]);
+    main.seen.as_mut().unwrap().native_vmm = native_vmm;
+    main
+}
+
+fn platform(model: &AppModel) -> Option<PlatformVm> {
+    model.machines[0].hardware.platform.clone()
+}
+
+fn row(main: &Main) -> Option<PlatformVm> {
+    platform(&view_model::build(main))
+}
+
+#[test]
+fn the_page_says_where_the_feature_stands_and_what_can_be_done() {
+    let failed = |log: Option<&str>| HyperV::Failed { reason: "No room.".into(), log: log.map(String::from) };
+    let enable = UiAction::EnableHypervisorPlatform;
+    for (platform, about, button, can_press, action) in [
+        (HyperV::Off, "which is off", "Turn On…", true, enable.clone()),
+        (failed(None), "It couldn't be turned on. No room.", "Try Again…", true, enable.clone()),
+        (failed(Some("dism.log")), "No room. DISM's log is dism.log.", "Try Again…", true, enable.clone()),
+        (HyperV::TurningOn { percent: None }, "Being turned on. No", "Turning On…", false, enable.clone()),
+        (HyperV::TurningOn { percent: Some(40) }, "turned on, 40% done. No", "Turning On…", false, enable),
+        (HyperV::RestartPending, "restart to finish", "Restart Windows…", true, UiAction::RestartWindows),
+    ] {
+        let row = row(&app(stands(platform.clone()))).unwrap_or_else(|| panic!("{platform:?}"));
+        assert!(row.about.contains(about), "{platform:?}: {}", row.about);
+        assert_eq!((row.button.as_str(), row.can_press, row.action), (button, can_press, action));
+    }
+    // There's nothing to press where it's on or that wouldn't help. The switch says why.
+    let unknown = HyperV::Unknown { reason: "?".into() };
+    for platform in [HyperV::On, HyperV::NotInEdition, HyperV::NoVirtualization, unknown, HyperV::Unsaid] {
+        assert_eq!(row(&app(stands(platform.clone()))), None, "{platform:?}");
+    }
+}
+
+#[test]
+fn it_is_turned_on_once_the_person_says_so_and_then_waits_for_the_restart() {
+    let mut main = app(off());
+    let asked = after(&mut main, [UiAction::EnableHypervisorPlatform]).dialog.unwrap();
+    assert_eq!(asked.title, "Turn on Windows Hypervisor Platform?");
+    assert!(asked.body.contains("requires a restart"), "{}", asked.body);
+    let kept = after(&mut main, [UiAction::CancelDialog]);
+    assert!(kept.dialog.is_none());
+    assert_eq!(platform(&kept).unwrap().button, "Turn On…");
+
+    // The preview's way, which asks no service: it works at once.
+    let done = after(&mut main, [UiAction::EnableHypervisorPlatform, UiAction::ConfirmDialog]);
+    assert_eq!(platform(&done).unwrap().button, "Restart Windows…");
+    assert_eq!(done.machines[0].needs_restart_banner.as_deref(), Some(PLATFORM_RESTART_LINE));
+    assert_eq!(main.hyper_v(), HyperV::Unsaid, "that's another one");
+    let restart = after(&mut main, [UiAction::RestartWindows]).dialog.unwrap();
+    assert_eq!(restart.title, "Restart Windows now?");
+}
+
+#[test]
+fn while_it_is_asked_for_the_button_waits_and_how_it_ended_is_said() {
+    let mut main = app(off());
+    main.feature_asking = Some(Feature::HypervisorPlatform);
+    assert!(!row(&main).unwrap().can_press);
+    let said = "win is running or being worked on.";
+    main.update(Message::FeatureDone(Feature::HypervisorPlatform, Some(said.into())));
+    let model = view_model::build(&main);
+    let toast = model.toast.clone().unwrap();
+    assert!(toast.message.contains("Windows Hypervisor Platform wasn't turned on. win is running"));
+    assert!(platform(&model).unwrap().can_press);
+    // Hyper-V, turned on meanwhile, is not what that was about.
+    main.update(Message::FeatureDone(Feature::HyperV, None));
+    main.feature_asking = Some(Feature::HyperV);
+    assert!(row(&main).unwrap().can_press);
+}
+
+fn new_machine(main: &mut Main, choice: Choice) -> NewMachineVm {
+    main.page = Page::New;
+    main.form.choose::<&str>(choice, &[]);
+    view_model::build(main).new_machine
+}
+
+fn native_switch(vm: &NewMachineVm) -> Option<(bool, bool)> {
+    vm.show_native.then_some((vm.native, vm.can_change_native))
+}
+
+#[test]
+fn a_new_machine_is_made_for_the_vmm_that_is_chosen() {
+    let mut main = app(stands(HyperV::On));
+    let ubuntu = Choice::Distro(guesthouse_control::Distro::Ubuntu);
+    assert_eq!(native_switch(&new_machine(&mut main, ubuntu)), Some((false, true)));
+    assert_eq!(main.form.machine().unwrap().vmm_backend, VmmBackend::HyperV);
+    let on = after(&mut main, [UiAction::ToggleNewNative]).new_machine;
+    assert_eq!((native_switch(&on), on.native_refused), (Some((true, true)), None));
+    assert_eq!(main.form.machine().unwrap().vmm_backend, VmmBackend::Native);
+
+    // This PC's own partitions are Hyper-V's to start, whatever was chosen before.
+    assert_eq!(native_switch(&new_machine(&mut main, Choice::Drive)), None);
+    main.form.partitions = vec![1];
+    main.form.drive = Some(1);
+    assert_eq!(main.form.machine().unwrap().vmm_backend, VmmBackend::HyperV);
+}
+
+#[test]
+fn new_machine_says_why_the_vmm_cannot_be_chosen() {
+    let ubuntu = Choice::Distro(guesthouse_control::Distro::Ubuntu);
+    let mut main = app(off());
+    let vm = new_machine(&mut main, ubuntu);
+    assert_eq!((native_switch(&vm), vm.native_refused), (Some((false, false)), off().reason));
+    after(&mut main, [UiAction::ToggleNewNative]);
+    assert!(!main.form.native);
+    // Chosen before the PC stopped being able to: it can be turned off, and stays off.
+    main.form.native = true;
+    assert_eq!(native_switch(&new_machine(&mut main, ubuntu)), Some((true, true)));
+    assert_eq!(
+        native_switch(&after(&mut main, [UiAction::ToggleNewNative]).new_machine),
+        Some((false, false))
+    );
+}
+
+#[test]
+fn nothing_of_either_shows_where_the_service_has_it_off_for_every_pc() {
+    let mut main = app(NativeVmm::default());
+    assert_eq!(row(&main), None);
+    let vm = new_machine(&mut main, Choice::Distro(guesthouse_control::Distro::Ubuntu));
+    assert_eq!((native_switch(&vm), vm.native_refused), (None, None));
+    after(&mut main, [UiAction::ToggleNewNative]);
+    assert_eq!(main.form.machine().unwrap().vmm_backend, VmmBackend::HyperV);
+}

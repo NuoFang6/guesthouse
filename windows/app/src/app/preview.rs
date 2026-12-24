@@ -47,6 +47,7 @@ use guesthouse_ui::ThemeFlavor;
 
 use super::{Account, Form, Kind, Line, Main, Making, Page, Ready, ReportStage, Section};
 use crate::bridge::Status;
+use crate::hyper_v::Feature;
 use crate::log::Log;
 use crate::preferences::WhenOut;
 use crate::remote_view::{Ask, Viewing};
@@ -308,7 +309,7 @@ fn hyper_v(main: &mut Main, state: &str) {
         return;
     }
     main.section = Section::Network;
-    main.hyper_v_ask = state == "net-ask";
+    main.feature_ask = (state == "net-ask").then_some(Feature::HyperV);
     main.restart_ask = state == "net-restart-ask";
 }
 
@@ -649,7 +650,7 @@ fn status() -> Status {
             ],
             hyper_v: HyperV::On,
         },
-        native_vmm: NativeVmm { available: true, reason: None },
+        native_vmm: NativeVmm { available: true, reason: None, platform: HyperV::On },
     }
 }
 

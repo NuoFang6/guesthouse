@@ -412,20 +412,20 @@ impl Main {
                     self.tell(words, true);
                 }
             }
-            Message::TurnOnHyperV => self.hyper_v_ask = true,
-            Message::HyperVAnswered(confirmed) => {
-                if std::mem::take(&mut self.hyper_v_ask) && confirmed {
-                    self.turn_on_hyper_v();
+            Message::TurnOnFeature(feature) => self.feature_ask = Some(feature),
+            Message::FeatureAnswered(confirmed) => {
+                if let Some(feature) = self.feature_ask.take().filter(|_| confirmed) {
+                    self.turn_on(feature);
                 }
             }
-            Message::HyperVNote => {}
-            Message::HyperVDone(reason) => {
-                self.hyper_v_asking = false;
-                let (words, bad) = crate::hyper_v::ended_words(reason.as_deref());
+            Message::FeatureNote => {}
+            Message::FeatureDone(feature, reason) => {
+                self.feature_asking = None;
+                let (words, bad) = crate::hyper_v::ended_words(feature, reason.as_deref());
                 if bad {
-                    self.tell_failed(About::HyperV, words);
+                    self.tell_failed(About::Feature(feature), words);
                 } else {
-                    self.went_well(&About::HyperV);
+                    self.went_well(&About::Feature(feature));
                     self.tell(words, false);
                 }
             }

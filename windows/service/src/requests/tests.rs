@@ -1,6 +1,7 @@
 use super::*;
 use guesthouse_control::{Machine, SnapshotInfo, System};
 use guesthouse_host_windows::guest_ctl::LineWriter;
+use guesthouse_host_windows::hyper_v::platform_refusal;
 use guesthouse_remote_view_core::ctl_wire::{answer_lines, read_request};
 use std::sync::mpsc::{Sender, channel};
 
@@ -41,7 +42,7 @@ struct Pretend {
     /// Run once while a drive's system is looked at, for what comes in between.
     during_check: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Whether this PC has Guesthouse's own VMM. It hasn't, unless a test says.
-    native_vmm: NativeVmm,
+    native_vmm: Mutex<NativeVmm>,
     /// Runs its machines for real, where a test says how.
     boots: Option<Box<Boots>>,
 }
@@ -157,7 +158,16 @@ impl LineWriter for Port {
 
 impl Work for Pretend {
     fn native_vmm(&self) -> NativeVmm {
-        self.native_vmm.clone()
+        self.native_vmm.lock().unwrap().clone()
+    }
+
+    /// As the network's double does it for Hyper-V, with the same ends.
+    fn enable_platform(&self, progress: &mut dyn FnMut(u8)) -> Enabled {
+        let enabled = self.net.turn_on("enable_platform", progress);
+        if enabled == Enabled::Done {
+            *self.native_vmm.lock().unwrap() = platform_stands(HyperV::RestartPending);
+        }
+        enabled
     }
 
     fn drives(&self) -> Vec<guesthouse_control::HostDrive> {
@@ -497,7 +507,14 @@ fn new_machine(setup: &Setup, name: &str) -> NewMachine {
         desktop: None,
         drive: None,
         distro: None,
+        vmm_backend: VmmBackend::HyperV,
     }
+}
+
+/// What the service says of its own VMM where Windows' feature for it stands so.
+fn platform_stands(platform: HyperV) -> NativeVmm {
+    let reason = platform_refusal(&platform);
+    NativeVmm { available: reason.is_none(), reason, platform }
 }
 
 fn status(service: &Arc<Service<Pretend>>) -> Vec<Machine> {
@@ -941,6 +958,7 @@ mod nested;
 mod network;
 #[cfg(windows)]
 mod new_machine_live;
+mod own_vmm;
 mod owners;
 mod pairing;
 mod places;

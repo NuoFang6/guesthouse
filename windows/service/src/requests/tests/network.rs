@@ -128,18 +128,23 @@ impl Network for FakeNet {
     /// Says 30% and waits while it's held, then 100%, and ends as `enable` says. Once on, Windows
     /// says it waits for a restart, as DISM's would.
     fn enable_hyper_v(&self, progress: &mut dyn FnMut(u8)) -> Enabled {
-        self.state.lock().unwrap().calls.push("enable_hyper_v".into());
+        let enabled = self.turn_on("enable_hyper_v", progress);
+        if enabled == Enabled::Done {
+            self.state.lock().unwrap().bridging = bridging_from(HyperV::RestartPending, Ok(Vec::new()));
+        }
+        enabled
+    }
+}
+
+impl FakeNet {
+    pub(super) fn turn_on(&self, call: &str, progress: &mut dyn FnMut(u8)) -> Enabled {
+        self.state.lock().unwrap().calls.push(call.into());
         progress(30);
         while self.state.lock().unwrap().enable_held {
             thread::sleep(Duration::from_millis(5));
         }
         progress(100);
-        let mut state = self.state.lock().unwrap();
-        let enabled = state.enable.clone().unwrap_or(Enabled::Done);
-        if enabled == Enabled::Done {
-            state.bridging = bridging_from(HyperV::RestartPending, Ok(Vec::new()));
-        }
-        enabled
+        self.state.lock().unwrap().enable.clone().unwrap_or(Enabled::Done)
     }
 }
 

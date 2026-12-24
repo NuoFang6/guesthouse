@@ -23,7 +23,9 @@ use guesthouse_hcs::host;
 use guesthouse_hcs::system::ComputeSystem;
 use guesthouse_host_windows::events::Sink;
 use guesthouse_host_windows::guest_ctl::GuestCtl;
+use guesthouse_host_windows::hyper_v::{Enabled, WindowsFeature};
 use guesthouse_host_windows::settings::{BootSettings, PrepareSettings};
+use guesthouse_host_windows::windows::hyper_v::KeptFeature;
 use guesthouse_host_windows::windows::network as host_network;
 use guesthouse_host_windows::windows::{self as host_work, boot, drive_setup, native_vmm, prepare};
 use std::fs::OpenOptions;
@@ -42,11 +44,22 @@ const LOG_TAIL: u64 = 512 * 1024;
 const GRACE: Duration = Duration::from_secs(60);
 
 /// The work itself, as `guesthouse-hcs-boot` does it.
-#[derive(Default)]
 pub struct HostWork {
     network: host_network::RealNetwork,
     /// The machines on Guesthouse's own VMM.
     native: native_vmm::Running,
+    /// Windows' feature that it runs on.
+    platform: KeptFeature,
+}
+
+impl Default for HostWork {
+    fn default() -> Self {
+        Self {
+            network: Default::default(),
+            native: Default::default(),
+            platform: KeptFeature::new(WindowsFeature::HypervisorPlatform),
+        }
+    }
 }
 
 impl Work for HostWork {
@@ -100,7 +113,15 @@ impl Work for HostWork {
     }
 
     fn native_vmm(&self) -> NativeVmm {
-        native_vmm::available()
+        native_vmm::available(&self.platform)
+    }
+
+    fn enable_platform(&self, progress: &mut dyn FnMut(u8)) -> Enabled {
+        self.platform.enable(progress)
+    }
+
+    fn has_hyper_vs_devices(&self) -> bool {
+        guesthouse_hcs::whp::has_hyper_vs_devices()
     }
 
     fn cards(&self) -> Vec<CardInfo> {

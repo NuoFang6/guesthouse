@@ -10,17 +10,17 @@ use std::sync::mpsc::Receiver;
 const PLAIN: &str = "Guesthouse's own VMM runs the machine in place of Hyper-V. It's new, and starting a machine says \
                      what it lacks. Choose before the machine's first start, as it stays with the one that ran it \
                      first.";
-const NO_FEATURE: &str = "Windows' feature \"Windows Hypervisor Platform\" is off, which Guesthouse's own VMM needs. \
-                          Turn it on under \"Turn Windows features on or off\", which Start finds, and restart this PC.";
+const NO_FEATURE: &str =
+    "Guesthouse's own VMM needs Windows' feature \"Windows Hypervisor Platform\", which is off.";
 const LOCKED: &str = "Turn off the machine to edit hardware.";
 
 /// What the service can say of this PC.
 fn can() -> NativeVmm {
-    NativeVmm { available: true, reason: None }
+    NativeVmm { available: true, reason: None, platform: HyperV::On }
 }
 
 fn lacks(what: &str) -> NativeVmm {
-    NativeVmm { available: false, reason: Some(what.to_owned()) }
+    NativeVmm { reason: Some(what.to_owned()), ..NativeVmm::default() }
 }
 
 /// It's switched off in the service, for every PC.

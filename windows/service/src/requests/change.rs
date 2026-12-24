@@ -1,6 +1,7 @@
 //! Changing a stopped machine's settings: kept to the service's rules, its shares checked as the
 //! user asking, and given to it from its next start.
 
+use super::own_vmm::not_ready;
 use super::*;
 use guesthouse_host_windows::firmware_state::{refusal_on_hyper_v, refusal_on_the_own};
 
@@ -35,14 +36,16 @@ impl<W: Work> Service<W> {
         // Asked only when it's turned on, so a machine that has it on a PC that can't run it any more
         // still takes other changes.
         if wanted.vmm_backend == VmmBackend::Native && backend_before != VmmBackend::Native {
-            let native = self.work.native_vmm();
+            let native = self.native_vmm();
             if !native.available {
-                let unsaid = || "Guesthouse's own VMM isn't ready to run machines yet.".into();
-                return Answer::Refused { reason: native.reason.unwrap_or_else(unsaid) };
+                return Answer::Refused { reason: not_ready(native) };
             }
             if let Err(reason) = refusal_on_the_own(&self.machines.store.disk(&name)) {
                 return Answer::Refused { reason };
             }
+        }
+        if let Err(reason) = self.changed_on_the_own_vmm(&name, &wanted) {
+            return Answer::Refused { reason };
         }
         // A mode is checked only when it changes, as a card is: an adapter that's gone since needn't
         // stop a change of memory.

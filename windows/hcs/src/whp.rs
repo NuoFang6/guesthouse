@@ -13,8 +13,8 @@ use windows_sys::core::{HRESULT, s, w};
 
 type GetCapability = unsafe extern "system" fn(WHV_CAPABILITY_CODE, *mut c_void, u32, *mut u32) -> HRESULT;
 
-const OFF: &str = "Windows' feature \"Windows Hypervisor Platform\" is off, which Guesthouse's own VMM needs. Turn it on \
-                   under \"Turn Windows features on or off\", which Start finds, and restart this PC.";
+const OFF: &str = "Windows' library for running machines, WinHvPlatform.dll, isn't there. It comes with the feature \
+                   \"Windows Hypervisor Platform\", which Guesthouse's own VMM needs.";
 /// What Hyper-V's own devices need to be handed on, in `WHV_EXTENDED_VM_EXITS`: `HypercallExit` and
 /// `UnknownSynicConnection`. The VMM refuses to give a guest these devices without either.
 const FOR_HYPER_VS_DEVICES: u64 = 1 << 5 | 1 << 10;

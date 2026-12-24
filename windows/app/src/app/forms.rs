@@ -67,6 +67,8 @@ pub struct Form {
     /// The guest's administrator. Empty is the service's default.
     pub user: String,
     pub tpm: bool,
+    /// Whether Guesthouse's own VMM runs it, in place of Hyper-V. One that starts from a drive is always on Hyper-V.
+    pub native: bool,
     pub network: bool,
     /// The folder to share, as typed or picked. Empty shares none.
     pub share_folder: String,
@@ -98,6 +100,7 @@ impl Default for Form {
             desktop: 0,
             user: String::new(),
             tpm: true,
+            native: false,
             network: true,
             share_folder: String::new(),
             share_read_only: false,
@@ -210,6 +213,7 @@ impl Form {
                 Choice::Distro(distro) => Some(distro),
                 _ => None,
             },
+            vmm_backend: if self.native { VmmBackend::Native } else { VmmBackend::HyperV },
         })
     }
 
@@ -271,6 +275,7 @@ impl Form {
             desktop: None,
             drive: Some(self.chosen_source(drive)),
             distro: None,
+            vmm_backend: VmmBackend::HyperV,
         })
     }
 

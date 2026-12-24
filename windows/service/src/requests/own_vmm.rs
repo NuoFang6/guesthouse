@@ -1,0 +1,96 @@
+//! Which machines may be put on Guesthouse's own VMM. What a machine's settings have that the VMM has nothing for is
+//! refused where it's chosen, and not only by the machine's next start.
+
+use super::*;
+use guesthouse_host_windows::native_vmm::lacks_for;
+
+/// Why Guesthouse's own VMM runs no machine here, in the service's words or its own.
+pub(super) fn not_ready(native: NativeVmm) -> String {
+    native.reason.unwrap_or_else(|| "Guesthouse's own VMM isn't ready to run machines yet.".into())
+}
+
+/// What a start would give the machine of what the VMM may have nothing for.
+fn as_started(settings: &Settings, remote_view: bool) -> BootSettings {
+    let shares = settings.shares.iter().enumerate().map(|(slot, share)| host_settings::Share {
+        folder: share.folder.clone(),
+        read_only: share.read_only,
+        slot,
+    });
+    BootSettings {
+        processors: settings.processors,
+        gpu: gpu_choice(&settings.card),
+        tpm: settings.tpm,
+        nested_virtualization: settings.nested_virtualization,
+        shares: shares.collect(),
+        remote_view,
+        bridge: match &settings.network_mode {
+            NetworkMode::Shared => None,
+            NetworkMode::Bridged { adapter } => Some(adapter.clone()),
+        },
+        drive: settings.drive.clone(),
+        ..BootSettings::new("", PathBuf::new())
+    }
+}
+
+fn refused_for(lacks: &[String]) -> Result<(), String> {
+    if lacks.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "Guesthouse's own VMM can't run this machine yet: {}. Change that, or have Hyper-V run it.",
+        lacks.join("; ")
+    ))
+}
+
+impl<W: Work> Service<W> {
+    /// Why a new machine can't be made for the own VMM, if it's for that one and can't.
+    pub(super) fn new_on_the_own_vmm(&self, machine: &NewMachine) -> Result<(), String> {
+        if machine.vmm_backend != VmmBackend::Native {
+            return Ok(());
+        }
+        let native = self.native_vmm();
+        if !native.available {
+            return Err(not_ready(native));
+        }
+        let settings = Settings {
+            shares: machine.shares.clone(),
+            drive: machine.drive.clone(),
+            ..Settings::basic(machine.memory_mb, machine.processors, machine.card.clone())
+        };
+        // Which system an image holds is only known once it's read, so what Windows alone needs is said later.
+        refused_for(&lacks_for(&as_started(&settings, false), Guest::Linux, true))
+    }
+
+    /// Why machine `name` can't have what is `wanted` on the own VMM, if it's for that one and can't. One that is on it
+    /// already may keep what it has, as its other settings can change all the same and its start says the rest.
+    pub(super) fn changed_on_the_own_vmm(&self, name: &str, wanted: &MachineSettings) -> Result<(), String> {
+        if wanted.vmm_backend != VmmBackend::Native {
+            return Ok(());
+        }
+        // One that was deleted meanwhile is answered for further on.
+        let Some((before, remote_view)) = self
+            .machines
+            .lock()
+            .get(name)
+            .map(|entry| (entry.settings.clone(), entry.remote_view.allow_remote_view))
+        else {
+            return Ok(());
+        };
+        let guest = Record::load(&self.machines.store.disk(name)).unwrap_or_default().guest;
+        let lacks = |settings: &Settings| {
+            lacks_for(&as_started(settings, remote_view), guest, self.work.has_hyper_vs_devices())
+        };
+        let had = if before.vmm_backend == VmmBackend::Native { lacks(&before) } else { Vec::new() };
+        let after = Settings {
+            processors: wanted.processors,
+            card: wanted.card.clone(),
+            tpm: wanted.tpm,
+            nested_virtualization: wanted.nested_virtualization,
+            shares: wanted.shares.clone(),
+            network_mode: wanted.network_mode.clone(),
+            ..before
+        };
+        let new: Vec<String> = lacks(&after).into_iter().filter(|lack| !had.contains(lack)).collect();
+        refused_for(&new)
+    }
+}

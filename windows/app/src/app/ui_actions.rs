@@ -173,7 +173,8 @@ impl Main {
                 }
             }
             UiAction::SaveNetwork => self.save_settings(),
-            UiAction::EnableHyperV => self.hyper_v_ask = true,
+            UiAction::EnableHyperV => self.feature_ask = Some(Feature::HyperV),
+            UiAction::EnableHypervisorPlatform => self.feature_ask = Some(Feature::HypervisorPlatform),
             UiAction::RestartWindows => self.restart_ask = true,
             UiAction::StorageDeltaDisk(delta_gb) => self.delta_storage_disk(delta_gb),
             UiAction::GrowDisk => self.grow(),
@@ -246,6 +247,11 @@ impl Main {
                 }
             }
             UiAction::ToggleNewTpm => self.form.tpm = !self.form.tpm,
+            // It can always be turned off, and on only where the PC can run it.
+            UiAction::ToggleNewNative => {
+                let can = self.status().is_some_and(|status| status.native_vmm.available);
+                self.form.native = !self.form.native && can;
+            }
             UiAction::ToggleNewNetwork => self.form.network = !self.form.network,
             UiAction::ToggleNewShareReadOnly => {
                 self.form.share_read_only = !self.form.share_read_only;
@@ -334,8 +340,8 @@ impl Main {
             self.update(Message::SnapshotAnswered(confirmed));
         } else if self.bridge_ask {
             self.update(Message::BridgeAnswered(confirmed));
-        } else if self.hyper_v_ask {
-            self.update(Message::HyperVAnswered(confirmed));
+        } else if self.feature_ask.is_some() {
+            self.update(Message::FeatureAnswered(confirmed));
         } else if self.restart_ask {
             self.update(Message::RestartAnswered(confirmed));
         } else if self.install_ask {

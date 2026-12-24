@@ -2,6 +2,7 @@
 //! shape `dism.exe /English` prints: reading the feature needs an administrator, and this was never
 //! run against a real PC's DISM, so none of it is captured.
 
+use super::WindowsFeature::HypervisorPlatform;
 use super::*;
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -71,13 +72,16 @@ fn hresult(code: u32) -> i32 {
 
 #[test]
 fn the_feature_is_read_and_turned_on_with_these_exact_arguments() {
-    assert_eq!(info_args(), ["/English", "/Online", "/Get-FeatureInfo", "/FeatureName:Microsoft-Hyper-V"]);
     assert_eq!(
-        enable_args(),
+        info_args(WindowsFeature::HyperV),
+        ["/English", "/Online", "/Get-FeatureInfo", "/FeatureName:Microsoft-Hyper-V"]
+    );
+    assert_eq!(
+        enable_args(WindowsFeature::HyperV),
         ["/English", "/Online", "/Enable-Feature", "/FeatureName:Microsoft-Hyper-V", "/All", "/NoRestart"]
     );
     // Nothing in them is anything a shell or DISM would read as more than one word.
-    for word in info_args().iter().chain(&enable_args()) {
+    for word in info_args(WindowsFeature::HyperV).iter().chain(&enable_args(WindowsFeature::HyperV)) {
         assert!(word.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | ':' | '-')), "{word}");
     }
 }
@@ -110,21 +114,24 @@ fn progress_is_the_last_percentage_printed() {
 
 #[test]
 fn each_exit_code_is_said_in_words_and_an_unknown_one_with_what_dism_said() {
-    assert!(exit_words(hresult(0x800F_081F), "").contains("couldn't find the files"));
-    assert!(exit_words(hresult(0x800F_0906), "").contains("couldn't download"));
-    assert!(exit_words(hresult(0x800F_0922), "").contains("0x800F0922"));
-    assert!(exit_words(hresult(0x8007_0005), "").contains("refused"));
-    assert!(exit_words(hresult(0x8007_0070), "").contains("room"));
-    assert!(exit_words(hresult(0x8007_0422), "").contains("turned off"));
-    assert!(exit_words(740, "").contains("administrator"));
-    assert!(exit_words(87, "").contains("options"));
-    assert!(exit_words(hresult(UNKNOWN_FEATURE), UNKNOWN).contains("doesn't have Hyper-V"));
+    assert!(exit_words(WindowsFeature::HyperV, hresult(0x800F_081F), "").contains("couldn't find the files"));
+    assert!(exit_words(WindowsFeature::HyperV, hresult(0x800F_0906), "").contains("couldn't download"));
+    assert!(exit_words(WindowsFeature::HyperV, hresult(0x800F_0922), "").contains("0x800F0922"));
+    assert!(exit_words(WindowsFeature::HyperV, hresult(0x8007_0005), "").contains("refused"));
+    assert!(exit_words(WindowsFeature::HyperV, hresult(0x8007_0070), "").contains("room"));
+    assert!(exit_words(WindowsFeature::HyperV, hresult(0x8007_0422), "").contains("turned off"));
+    assert!(exit_words(WindowsFeature::HyperV, 740, "").contains("administrator"));
+    assert!(exit_words(WindowsFeature::HyperV, 87, "").contains("options"));
+    assert!(
+        exit_words(WindowsFeature::HyperV, hresult(UNKNOWN_FEATURE), UNKNOWN)
+            .contains("doesn't have Hyper-V")
+    );
     let other = "\r\nError: 0x800f0950\r\n\r\nSomething Windows says.\r\n";
     assert_eq!(
-        exit_words(hresult(0x800F_0950), other),
+        exit_words(WindowsFeature::HyperV, hresult(0x800F_0950), other),
         "DISM ended with error 0x800F0950: Something Windows says."
     );
-    assert_eq!(exit_words(2, "nothing useful"), "DISM ended with error 0x00000002.");
+    assert_eq!(exit_words(WindowsFeature::HyperV, 2, "nothing useful"), "DISM ended with error 0x00000002.");
 }
 
 #[test]
@@ -171,12 +178,14 @@ fn a_read_tells_the_feature_from_an_edition_without_it_and_a_failure() {
         Ok((0, "The operation completed successfully.".to_owned())),
         Err("dism.exe couldn't start"),
     ]);
-    assert_eq!(read(&fake), Read::Feature(Feature::Disabled));
-    assert_eq!(read(&fake), Read::NotInEdition);
-    assert!(matches!(read(&fake), Read::Failed(why) if why.contains("administrator")));
-    assert!(matches!(read(&fake), Read::Failed(why) if why.contains("didn't say")));
-    assert_eq!(read(&fake), Read::Failed("dism.exe couldn't start".into()));
-    assert!(fake.asked().iter().all(|args| *args == info_args()), "only ever read");
+    assert_eq!(read(&fake, WindowsFeature::HyperV), Read::Feature(Feature::Disabled));
+    assert_eq!(read(&fake, WindowsFeature::HyperV), Read::NotInEdition);
+    assert!(
+        matches!(read(&fake, WindowsFeature::HyperV), Read::Failed(why) if why.contains("administrator"))
+    );
+    assert!(matches!(read(&fake, WindowsFeature::HyperV), Read::Failed(why) if why.contains("didn't say")));
+    assert_eq!(read(&fake, WindowsFeature::HyperV), Read::Failed("dism.exe couldn't start".into()));
+    assert!(fake.asked().iter().all(|args| *args == info_args(WindowsFeature::HyperV)), "only ever read");
 }
 
 #[test]
@@ -187,37 +196,52 @@ fn turning_it_on_reads_runs_and_reads_again_and_passes_the_progress_on() {
         Ok((0, info("Enable Pending"))),
     ]);
     let mut seen = Vec::new();
-    assert_eq!(enable(&fake, &mut |percent| seen.push(percent)), Enabled::Done);
+    assert_eq!(enable(&fake, WindowsFeature::HyperV, &mut |percent| seen.push(percent)), Enabled::Done);
     assert_eq!(seen, [4, 25, 100]);
-    assert_eq!(fake.asked(), [info_args(), enable_args(), info_args()]);
+    assert_eq!(
+        fake.asked(),
+        [
+            info_args(WindowsFeature::HyperV),
+            enable_args(WindowsFeature::HyperV),
+            info_args(WindowsFeature::HyperV)
+        ]
+    );
     // A plain 0 is as good as 3010, and a payload that was removed is turned on as well.
     let fake = Fake::new(vec![
         Ok((0, info("Disabled with Payload Removed"))),
         Ok((0, ENABLING.to_owned())),
         Ok((0, info("Enabled"))),
     ]);
-    assert_eq!(enable(&fake, &mut |_| {}), Enabled::Done);
+    assert_eq!(enable(&fake, WindowsFeature::HyperV, &mut |_| {}), Enabled::Done);
 }
 
 #[test]
 fn turning_it_on_twice_runs_nothing_the_second_time() {
     for state in ["Enabled", "Enable Pending"] {
         let fake = Fake::new(vec![Ok((0, info(state)))]);
-        assert_eq!(enable(&fake, &mut |_| panic!("no progress")), Enabled::Already, "{state}");
-        assert_eq!(fake.asked(), [info_args()], "only read");
+        assert_eq!(
+            enable(&fake, WindowsFeature::HyperV, &mut |_| panic!("no progress")),
+            Enabled::Already,
+            "{state}"
+        );
+        assert_eq!(fake.asked(), [info_args(WindowsFeature::HyperV)], "only read");
     }
 }
 
 #[test]
 fn an_edition_without_it_runs_nothing() {
     let fake = Fake::new(vec![Ok((hresult(UNKNOWN_FEATURE), UNKNOWN.to_owned()))]);
-    assert_eq!(enable(&fake, &mut |_| {}), Enabled::NotInEdition);
-    assert_eq!(fake.asked(), [info_args()]);
+    assert_eq!(enable(&fake, WindowsFeature::HyperV, &mut |_| {}), Enabled::NotInEdition);
+    assert_eq!(fake.asked(), [info_args(WindowsFeature::HyperV)]);
 }
 
 #[test]
 fn every_way_it_fails_says_why_with_the_log() {
-    let failed = |answers: Vec<Result<(i32, String), &str>>| match enable(&Fake::new(answers), &mut |_| {}) {
+    let failed = |answers: Vec<Result<(i32, String), &str>>| match enable(
+        &Fake::new(answers),
+        WindowsFeature::HyperV,
+        &mut |_| {},
+    ) {
         Enabled::Failed { reason, log } => {
             assert_eq!(log, r"C:\WINDOWS\Logs\DISM\dism.log");
             reason
@@ -256,7 +280,9 @@ fn the_log_is_where_dism_says_it_is() {
     let elsewhere =
         "Error: 5\r\n\r\nAccess is denied.\r\n\r\nThe DISM log file can be found at D:\\Logs\\dism.log\r\n";
     let fake = Fake::new(vec![Ok((0, info("Disabled"))), Ok((5, elsewhere.to_owned()))]);
-    assert!(matches!(enable(&fake, &mut |_| {}), Enabled::Failed { log, .. } if log == r"D:\Logs\dism.log"));
+    assert!(
+        matches!(enable(&fake, WindowsFeature::HyperV, &mut |_| {}), Enabled::Failed { log, .. } if log == r"D:\Logs\dism.log")
+    );
 }
 
 #[test]
@@ -275,4 +301,54 @@ fn a_read_is_kept_begun_once_when_due_and_never_while_it_is_turned_on() {
     assert_eq!(kept.take(later), (Some(Read::Feature(Feature::EnablePending)), false), "DISM is busy");
     kept.turning = false;
     assert!(kept.take(later).1);
+}
+
+/// The same way for the one that Guesthouse's own VMM runs on, by its own name.
+#[test]
+fn the_hypervisor_platform_is_turned_on_as_hyper_v_is() {
+    let read = ["/English", "/Online", "/Get-FeatureInfo", "/FeatureName:HypervisorPlatform"];
+    let turned_on =
+        ["/English", "/Online", "/Enable-Feature", "/FeatureName:HypervisorPlatform", "/All", "/NoRestart"];
+    let fake = Fake::new(vec![
+        Ok((0, info("Disabled"))),
+        Ok((RESTART_NEEDED, ENABLING.to_owned())),
+        Ok((0, info("Enable Pending"))),
+    ]);
+    assert_eq!(enable(&fake, HypervisorPlatform, &mut |_| {}), Enabled::Done);
+    assert_eq!(
+        fake.asked(),
+        [
+            read.map(String::from).to_vec(),
+            turned_on.map(String::from).to_vec(),
+            read.map(String::from).to_vec()
+        ]
+    );
+    let words = exit_words(HypervisorPlatform, hresult(0x800F_081F), "");
+    assert!(words.contains("the files Windows Hypervisor Platform needs"), "{words}");
+}
+
+#[test]
+fn the_hypervisor_platform_is_on_when_windows_library_for_it_says_so() {
+    assert_eq!(platform_from(Ok(()), || panic!("DISM isn't asked then")), HyperV::On);
+    let standing = |feature, hypervisor, firmware| {
+        let reading = Reading { service: false, feature, hypervisor, firmware };
+        platform_from(Err("Windows' hypervisor isn't running.".into()), || reading)
+    };
+    let feature = |feature| Some(Read::Feature(feature));
+    for (platform, words) in [
+        (standing(feature(Feature::Disabled), Some(true), Some(true)), "which is off."),
+        (standing(feature(Feature::EnablePending), Some(true), None), "Windows has to restart"),
+        (standing(feature(Feature::Disabled), Some(false), Some(false)), "off in its firmware"),
+        (standing(Some(Read::NotInEdition), None, None), "this edition"),
+        // On, and it doesn't work: what Windows' library said.
+        (standing(feature(Feature::Enabled), None, None), "hypervisor isn't running"),
+        (standing(None, None, None), "still being read"),
+        (HyperV::TurningOn { percent: Some(3) }, "being turned on"),
+        (HyperV::Failed { reason: "No room.".into(), log: None }, "couldn't be turned on: No room."),
+        (HyperV::Unsaid, "isn't ready"),
+    ] {
+        let said = platform_refusal(&platform).unwrap();
+        assert!(said.contains(words), "{platform:?}: {said}");
+    }
+    assert_eq!(platform_refusal(&HyperV::On), None);
 }
