@@ -84,6 +84,7 @@ fn every_request_is_answered_while_its_machine_comes_and_goes() {
         Request::Stop { name: name() },
         Request::End { name: name() },
         Request::Screen { name: name() },
+        Request::RemoteDesktop { name: name() },
         Request::View { name: name() },
         Request::McpScreen { name: name() },
         Request::RemoteView { name: name() },

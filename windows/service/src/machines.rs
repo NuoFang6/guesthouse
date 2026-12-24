@@ -6,7 +6,7 @@
 
 use crate::store::{Settings, Store};
 use guesthouse_control::report::clock;
-use guesthouse_control::{Event, State, address_in};
+use guesthouse_control::{Event, Forward, State, address_in};
 use guesthouse_host_windows::events::Sink;
 use guesthouse_host_windows::guest_ctl::GuestCtl;
 use guesthouse_remote_view_core::share::ShareState;
@@ -40,6 +40,8 @@ pub struct Entry {
     /// The address the guest has reported since this run began, which its forwards lead to. The
     /// settings keep the last run's, which may not be this run's.
     pub run_address: Option<String>,
+    /// The forwards that Guesthouse's own VMM has open now. The settings have those that were asked for.
+    pub run_forwards: Vec<Forward>,
     /// The pipe this run's console is served on, once the machine runs. Its name is new each boot.
     pub console_pipe: Option<String>,
     /// Whether other devices may view it while it runs, and its port for that, as kept in its own
@@ -72,6 +74,7 @@ impl Entry {
             asked_to_stop: false,
             busy: None,
             run_address: None,
+            run_forwards: Vec::new(),
             console_pipe: None,
             remote_view: Switch::default(),
             ctl: None,
@@ -247,6 +250,12 @@ impl Sink for Told {
     fn console(&self, pipe: &str) {
         if let Some(entry) = self.machines.lock().get_mut(&self.name) {
             entry.console_pipe = Some(pipe.to_owned());
+        }
+    }
+
+    fn forwards(&self, made: &[Forward]) {
+        if let Some(entry) = self.machines.lock().get_mut(&self.name) {
+            entry.run_forwards = made.to_vec();
         }
     }
 }

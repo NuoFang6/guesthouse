@@ -140,6 +140,21 @@ pub(super) struct Offer {
     pub device: Arc<dyn VmbusDevice>,
     pub offered: bool,
     pub open: Option<Arc<Binding>>,
+    /// Taken back by us, which only a socket's is. The guest still has to say that it has let go of it.
+    pub rescinded: bool,
+    /// When it was last offered, for a socket that the guest never opens.
+    pub since: Option<Instant>,
+}
+
+impl Offer {
+    pub fn new(device: Arc<dyn VmbusDevice>) -> Self {
+        Self { device, offered: false, open: None, rescinded: false, since: None }
+    }
+
+    /// Whether this is a socket that the guest has, whatever it does with it.
+    pub fn is_connected(&self) -> bool {
+        self.device.is_socket() && self.offered && !self.rescinded
+    }
 }
 
 pub(super) struct Binding {
@@ -212,6 +227,11 @@ impl Binding {
             return Err(e);
         }
         Ok(binding)
+    }
+
+    /// Whether `handle` is of this opening of the channel, and of no earlier one.
+    pub fn is_of(&self, handle: &VmbusChannelHandle) -> bool {
+        std::ptr::addr_eq(Arc::as_ptr(&self.channel), Arc::as_ptr(&handle.0))
     }
 
     pub fn set_vp(&self, vp: u32) {

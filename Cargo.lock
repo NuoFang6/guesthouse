@@ -2572,6 +2572,16 @@ name = "guesthouse-firmware-store"
 version = "0.24.0"
 
 [[package]]
+name = "guesthouse-folders"
+version = "0.24.0"
+dependencies = [
+ "guesthouse-jail",
+ "guesthouse-p9",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "guesthouse-frame-socket"
 version = "0.24.0"
 dependencies = [
@@ -2701,12 +2711,16 @@ dependencies = [
  "guesthouse-answers-core",
  "guesthouse-control",
  "guesthouse-drive-layout",
+ "guesthouse-firmware-store",
+ "guesthouse-folders",
  "guesthouse-frames-core",
  "guesthouse-guest-names-core",
  "guesthouse-hcs",
  "guesthouse-iscsi-target",
  "guesthouse-jail",
  "guesthouse-kosm-bus-host",
+ "guesthouse-nbd-server",
+ "guesthouse-relay",
  "guesthouse-remote-view-core",
  "guesthouse-serial-words-core",
  "guesthouse-snapshot-core",
@@ -2820,6 +2834,9 @@ version = "0.24.0"
 [[package]]
 name = "guesthouse-nbd-server"
 version = "0.24.0"
+dependencies = [
+ "guesthouse-drive-layout",
+]
 
 [[package]]
 name = "guesthouse-nvapi-shim"
@@ -3138,7 +3155,9 @@ version = "0.24.0"
 name = "guesthouse-vmm"
 version = "0.24.0"
 dependencies = [
+ "guesthouse-drive-layout",
  "guesthouse-firmware-store",
+ "guesthouse-folders",
  "guesthouse-frame-socket",
  "guesthouse-frames-core",
  "guesthouse-gpu-worker-proto",

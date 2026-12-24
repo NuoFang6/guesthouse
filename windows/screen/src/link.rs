@@ -28,6 +28,9 @@ const PLACE_PATIENCE: Duration = Duration::from_secs(3);
 /// How long the VMM may leave a few bytes unread. A window that waited longer would hang with it.
 const WRITE_PATIENCE: Duration = Duration::from_secs(2);
 
+/// How long after one try a pipe for the input is tried again.
+const BETWEEN_TRIES: Duration = Duration::from_secs(1);
+
 /// An event both threads hold, closed when the last lets go.
 pub(crate) struct Event(pub(crate) HANDLE);
 
@@ -53,10 +56,24 @@ struct VmmPipes {
     reader: Option<JoinHandle<()>>,
     /// Not there for a viewer that only looks.
     input: Option<VmmInput>,
+    /// Where another pipe for the input is found, if this program may open it.
+    again: Option<Again>,
     /// Where the pictures are, if they aren't textures.
     memory: Option<FrameMemory>,
     /// The size of the last picture, which the pointer's place is in.
     picture: Cell<Option<(u32, u32)>>,
+}
+
+struct Again {
+    process: u32,
+    pipe: String,
+    tried: Instant,
+}
+
+/// What the service put into this process for nothing but this program, and says so once.
+fn own(handle: u64) -> OwnedHandle {
+    // SAFETY: nothing else in here has it, as it's in the service's record alone.
+    unsafe { OwnedHandle::from_raw_handle(handle as _) }
 }
 
 pub struct Link {
@@ -90,13 +107,15 @@ impl Link {
     /// container puts the pictures into the process that opened them, so it's the viewer that calls this. One that
     /// `only_looks` leaves the input to another.
     pub fn open_vmm(vmm: OwnVmm, only_looks: bool) -> Result<Self, String> {
-        let (frames, input, memory) = match vmm {
+        let (frames, input, memory, again) = match vmm {
             OwnVmm::Open { frames, input, memory } => {
-                // SAFETY: the service put these three into this process for nothing but this, and says so once.
-                let own = |handle: u64| unsafe { OwnedHandle::from_raw_handle(handle as _) };
                 let port = |pipe| SerialPort::from_opened(own(pipe));
                 let (frames, input) = (port(frames), input.map(port));
-                (frames, input.filter(|_| !only_looks), Some(FrameMemory::map(&own(memory))?))
+                (frames, input.filter(|_| !only_looks), Some(FrameMemory::map(&own(memory))?), None)
+            }
+            OwnVmm::Input(input) => {
+                drop(own(input));
+                return Err("the service gave the VMM's keyboard without its screen".into());
             }
             OwnVmm::Named { process, frames, input } => {
                 let end = Instant::now() + PLACE_PATIENCE;
@@ -105,16 +124,46 @@ impl Link {
                         .map_err(|error| format!("the VMM's pipe for the {what}: {error}"))
                 };
                 let frames = open(&frames, "picture")?;
-                let input = (!only_looks).then(|| open(&input, "keyboard and the pointer")).transpose()?;
-                (frames, input, None)
+                let port = (!only_looks).then(|| open(&input, "keyboard and the pointer")).transpose()?;
+                (frames, port, None, Some(Again { process, pipe: input, tried: Instant::now() }))
             }
         };
         let frames = Arc::new(frames);
         let input = input.map(VmmInput::start).transpose().map_err(|error| error.to_string())?;
         let port = Arc::clone(&frames);
         let (packets, arrived, reader) = read_packets(move |bytes| port.read(bytes))?;
-        let pipes = VmmPipes { frames, reader: Some(reader), input, memory, picture: Cell::new(None) };
+        let picture = Cell::new(None);
+        let pipes = VmmPipes { frames, reader: Some(reader), input, again, memory, picture };
         Ok(Self { stream: Stream::Vmm(pipes), packets, arrived })
+    }
+
+    /// Goes on with another pipe for the input that the service opened, as the VMM let go of the one before.
+    /// Says whether it's in use.
+    pub(crate) fn take_input(&mut self, vmm: OwnVmm) -> bool {
+        // Any other is what the link was made of.
+        let OwnVmm::Input(input) = vmm else { return false };
+        let port = SerialPort::from_opened(own(input));
+        let Stream::Vmm(pipes) = &mut self.stream else { return false };
+        // One that only looks has none.
+        if pipes.input.is_some() {
+            pipes.input = VmmInput::start(port).ok().or(pipes.input.take());
+        }
+        pipes.input.as_ref().is_some_and(|input| !input.is_gone())
+    }
+
+    /// The same where this program opens it by itself, tried now and then without waiting.
+    pub(crate) fn mend_input(&mut self) -> bool {
+        let Stream::Vmm(VmmPipes { input: Some(input), again: Some(again), .. }) = &mut self.stream else {
+            return false;
+        };
+        if !input.is_gone() || again.tried.elapsed() < BETWEEN_TRIES {
+            return false;
+        }
+        again.tried = Instant::now();
+        let port = SerialPort::open(&again.pipe, &[Server::Process(again.process)]);
+        let Some(new) = port.ok().and_then(|port| VmmInput::start(port).ok()) else { return false };
+        *input = new;
+        true
     }
 
     /// Where the VMM puts the pictures, if that's no texture. A ring's handles are places in there then, and no
@@ -123,6 +172,14 @@ impl Link {
         match &self.stream {
             Stream::Guest(_) => None,
             Stream::Vmm(pipes) => pipes.memory.as_ref(),
+        }
+    }
+
+    /// The own VMM's keyboard and pointer, for what a guest's session has no word for.
+    pub(crate) fn vmm_input(&self) -> Option<&VmmInput> {
+        match &self.stream {
+            Stream::Guest(_) => None,
+            Stream::Vmm(pipes) => pipes.input.as_ref(),
         }
     }
 

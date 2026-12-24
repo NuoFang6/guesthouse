@@ -3,6 +3,7 @@
 use crate::clients::{self, Table};
 use crate::sockets;
 use crate::stats::{ClientInfo, Counters, Stats};
+use crate::upstream::Through;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
@@ -35,6 +36,8 @@ pub struct Config {
     pub listen: SocketAddr,
     /// The guest's port the datagrams go to: a loopback port, or an address of the guest's own.
     pub upstream: SocketAddr,
+    /// How to get there where a socket can't, in place of one. `upstream` is only a name then.
+    pub through: Option<Through>,
     /// A device that has sent nothing for this long is dropped, and gets a new socket if it comes back.
     pub idle_timeout: Duration,
     /// The most devices at once. A datagram from one more is dropped.
@@ -60,6 +63,7 @@ impl Config {
         Self {
             listen,
             upstream,
+            through: None,
             idle_timeout: DEFAULT_IDLE,
             max_clients: DEFAULT_MAX_CLIENTS,
             max_per_address: DEFAULT_MAX_PER_ADDRESS,
@@ -163,8 +167,8 @@ fn carry_in(shared: &Arc<Shared>) {
         };
         let Some(client) = clients::for_peer(shared, from) else { continue };
         client.heard(shared.started.elapsed());
-        match client.upstream.send_to(&buffer[..length], shared.config.upstream) {
-            Ok(_) => {
+        match client.upstream.send(&shared.config, &buffer[..length]) {
+            Ok(()) => {
                 client.up();
                 shared.stats.up(length);
             }

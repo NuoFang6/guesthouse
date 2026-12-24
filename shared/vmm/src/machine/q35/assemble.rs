@@ -537,6 +537,14 @@ impl<'a> Q35Builder<'a> {
             Com1Serial::new_unstarted(Arc::clone(&irq), console_path.as_deref())
                 .map_err(|e| format!("open console log: {e}"))?,
         );
+        if let Some(text) = &cfg.console_log_leave_out {
+            com1.leave_out_of_log(text);
+        }
+        #[cfg(windows)]
+        if let Some(vars) = &self.uefi_vars {
+            let com1 = Arc::clone(&com1);
+            vars.when_a_system_starts(move || com1.system_has_started());
+        }
         // The RTC keeps UTC for Windows as well, like QEMU's `-rtc base=utc` in the launcher. The answer
         // file for Linux hosts (`guest/windows/autounattend.xml`) sets `RealTimeIsUniversal`, so local
         // time, which Windows expects by default, would put these guests off by the time zone.

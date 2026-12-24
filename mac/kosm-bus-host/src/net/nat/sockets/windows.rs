@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! The NAT's sockets on Windows. None of this needs elevation, and what listens does so on `127.0.0.1`
-//! only, which the firewall doesn't ask about.
+//! The NAT's sockets on Windows. None of this needs elevation. What listens does so on `127.0.0.1`, which the
+//! firewall doesn't ask about, but for the forwards that whoever starts the helper opens to other devices.
 
 use crate::fd::{AsRawFd, OwnedFd, RawFd};
 use crate::net::reach::OutboundInterface;
@@ -236,9 +236,9 @@ fn take_the_first_refusal(fd: RawFd) -> io::Result<()> {
 
 /// Binds to `127.0.0.1` for this program alone. Without that option another program could take the port too,
 /// and with it what is meant for the guest.
-fn bind_to_loopback(fd: RawFd, port: u16) -> io::Result<u16> {
+fn bind_alone(fd: RawFd, address: Ipv4Addr, port: u16) -> io::Result<u16> {
     set_option(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1)?;
-    let (address, len) = winsock_address(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port));
+    let (address, len) = winsock_address(SocketAddr::new(address.into(), port));
     // SAFETY: `address` is readable for `len` bytes.
     counted(unsafe { bind(raw(fd), (&raw const address).cast(), len) })?;
     let mut bound = address;
@@ -249,8 +249,12 @@ fn bind_to_loopback(fd: RawFd, port: u16) -> io::Result<u16> {
 }
 
 pub(super) fn open_tcp_listener(host_port: u16) -> io::Result<(OwnedFd, u16)> {
+    open_tcp_listener_at(Ipv4Addr::LOCALHOST, host_port)
+}
+
+pub(super) fn open_tcp_listener_at(address: Ipv4Addr, host_port: u16) -> io::Result<(OwnedFd, u16)> {
     let fd = open(AF_INET, SOCK_STREAM, IPPROTO_TCP)?;
-    let port = bind_to_loopback(fd.as_raw_fd(), host_port)?;
+    let port = bind_alone(fd.as_raw_fd(), address, host_port)?;
     // SAFETY: no memory is passed.
     counted(unsafe { listen(raw(fd.as_raw_fd()), 128) })?;
     Ok((fd, port))
@@ -259,7 +263,7 @@ pub(super) fn open_tcp_listener(host_port: u16) -> io::Result<(OwnedFd, u16)> {
 pub(super) fn open_udp_bound(host_port: u16) -> io::Result<(OwnedFd, u16)> {
     let fd = open(AF_INET, SOCK_DGRAM, IPPROTO_UDP)?;
     ignore_unreachable_peers(fd.as_raw_fd())?;
-    let port = bind_to_loopback(fd.as_raw_fd(), host_port)?;
+    let port = bind_alone(fd.as_raw_fd(), Ipv4Addr::LOCALHOST, host_port)?;
     Ok((fd, port))
 }
 

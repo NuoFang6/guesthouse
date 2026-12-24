@@ -2,6 +2,7 @@
 //! service. Nothing of it may stay behind, or the machine wouldn't start again.
 
 use super::*;
+use crate::ssh::port_free;
 use std::io::Write;
 use std::net::{Ipv4Addr, TcpListener};
 use std::process::{Command, Stdio};
@@ -40,6 +41,7 @@ fn pipes_of(watched: &Watched, port: u16) -> Pipes {
     watched.wait_for(&Event::Guest(guest::WAITING.trim_end().into()));
     let pipes = watched.running.reach(NAME).unwrap().pipes;
     assert!(!port_free(port), "nothing forwards its port");
+    assert_eq!(watched.running.ports_for_others(NAME), [port]);
     assert!([&pipes.control, &pipes.sound].into_iter().all(|pipe| is_there(pipe)), "{pipes:?}");
     pipes
 }
@@ -50,10 +52,10 @@ fn is_there(pipe: &str) -> bool {
     fs::read_dir(PIPES).unwrap().any(|there| there.unwrap().file_name() == pipe)
 }
 
-/// Waits until the VMM, the network, the sound helper and the TPM have gone, by what each of them has.
+/// Waits until the VMM, the network, the sound and the TPM have gone, by what each of them has.
 fn wait_until_all_is_gone(folder: &Folder, control: &str, sound: &str, port: u16) {
     until("the VMM goes on", || !is_there(control));
-    until("the sound helper goes on", || !is_there(sound));
+    until("the sound goes on", || !is_there(sound));
     until("the network goes on", || port_free(port));
     until("the TPM goes on", || tpm::is_free(folder));
 }

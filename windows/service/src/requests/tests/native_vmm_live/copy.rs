@@ -7,12 +7,12 @@ fn a_copy_runs_beside_the_original_on_the_own_vmm_with_an_address_ports_and_a_di
     let Some(parts) = vmm_and_kernel() else { return };
     let (setup, running) = on_the_own_vmm("native-copy", parts);
     let service = &setup.service;
-    let copys = format!("{}-copy", *NAME);
-    let names = [NAME.as_str(), copys.as_str()];
+    let (name, copys) = (own_name("copy"), own_name("copy") + "-copy");
+    let names = [name.as_str(), copys.as_str()];
     let [name, copys] = names;
-    let (disk, [ssh, web]) = made(&setup);
+    let (disk, [ssh, web]) = made(&setup, name);
     let _ends = names.map(|name| Ends(Arc::clone(&running), vm_id(name)));
-    let open = |name: &str| Viewer::open(&running.reach(&vm_id(name)).unwrap());
+    let open = |name: &str| Viewer::open(name, &running.reach(&vm_id(name)).unwrap());
 
     // The original has red on its disk, below a snapshot.
     start_and_run(service, name);

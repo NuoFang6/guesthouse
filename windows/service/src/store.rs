@@ -80,6 +80,9 @@ pub struct Settings {
     /// Whether the guest may run virtual machines of its own. A machine from before this has it off.
     #[serde(default)]
     pub nested_virtualization: bool,
+    /// Whether the guest has this PC's camera. A machine without it says nothing of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub camera: bool,
     /// What runs it. A machine on Hyper-V says nothing of it, as every machine did before.
     #[serde(
         default,
@@ -127,6 +130,7 @@ impl Settings {
             network_mode: NetworkMode::Shared,
             forwards: Vec::new(),
             nested_virtualization: false,
+            camera: false,
             vmm_backend: VmmBackend::HyperV,
             ssh_port: None,
             size_gb: None,

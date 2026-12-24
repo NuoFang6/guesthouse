@@ -55,6 +55,7 @@ fn requests_are_tagged_by_what_they_ask() {
         network_mode: NetworkMode::Shared,
         forwards: Vec::new(),
         nested_virtualization: false,
+        camera: false,
         vmm_backend: VmmBackend::HyperV,
     };
     assert_eq!(
@@ -208,6 +209,7 @@ fn a_change_carries_the_settings_and_an_older_status_reads_with_defaults() {
         network_mode: NetworkMode::Shared,
         forwards: Vec::new(),
         nested_virtualization: true,
+        camera: false,
         vmm_backend: VmmBackend::HyperV,
     };
     let value = serde_json::to_value(Request::Change { name: "win".into(), settings }).unwrap();
@@ -219,6 +221,7 @@ fn a_change_carries_the_settings_and_an_older_status_reads_with_defaults() {
     let machine: Machine = serde_json::from_value(older).unwrap();
     assert_eq!((machine.chosen_card, machine.nvapi_wrapper), (Card::Default, true));
     assert!(!machine.nested_virtualization, "a service from before nesting says none, which is off");
+    assert!(!machine.camera, "nobody's camera is on without having been turned on");
     assert_eq!(machine.ssh_port, None, "and one from before the SSH port says none");
 }
 
@@ -484,6 +487,18 @@ fn a_drive_check_is_asked_for_by_its_partitions_and_answered_in_a_line() {
     };
     assert_eq!(nothing.line(), "Nothing known: Guesthouse doesn't know whether it can set it up");
     assert_eq!(nothing.badge(), "Not known");
+}
+
+#[test]
+fn pause_and_continue_are_asked_by_the_machines_name() {
+    for (request, ask) in [
+        (Request::Pause { name: "win".into() }, "pause"),
+        (Request::Continue { name: "win".into() }, "continue"),
+    ] {
+        let sent = serde_json::to_value(&request).unwrap();
+        assert_eq!(sent, json!({"ask": ask, "name": "win"}));
+        assert_eq!(serde_json::from_value::<Request>(sent).unwrap(), request);
+    }
 }
 
 #[test]
