@@ -1,7 +1,7 @@
 //! A drive machine's system checked and set up: administrators only, never while it runs, the
 //! changes listed before they're made, and the setup readied only for a system that can take it.
 
-use super::drive::{ask_admin, from_drive, refused, source};
+use super::drive::{ask_admin, from_drive, refused, renumbered, source};
 use super::*;
 use guesthouse_control::{DriveSource, Support};
 use guesthouse_host_windows::drive_setup::check::{EspTree, Found, Fs, FsFacts, PartFacts, classify};
@@ -87,4 +87,31 @@ fn a_machine_with_a_disk_of_its_own_or_one_running_isnt_set_up() {
     let asked = ask_admin(&setup.service, true, Request::DriveCheck { source: source(&[2]) });
     assert!(refused(&asked).contains("running from those partitions"), "{asked:?}");
     assert!(setup.service.work.drive_setups.lock().unwrap().is_empty());
+}
+
+/// What was read is one drive's, so nothing is readied from it for another.
+#[test]
+fn a_drive_confirmed_while_the_setup_reads_the_one_before_stops_the_setup() {
+    let setup = setup("drive-setup-between", Pretend::default());
+    ask_admin(&setup.service, true, from_drive(&setup, "arch", &[1, 2]));
+    let service = Arc::clone(&setup.service);
+    let other = renumbered().iter().find(|drive| drive.number == 1).unwrap().source(&[1, 2]).unwrap();
+    let confirmed = Request::ConfirmDrive { name: "arch".into(), source: other };
+    let again = confirmed.clone();
+    *setup.service.work.during_check.lock().unwrap() = Some(Box::new(move || {
+        *service.work.drives_now.lock().unwrap() = Some(renumbered());
+        assert_eq!(ask_admin(&service, true, confirmed), [Answer::Done { reason: None }]);
+    }));
+    let ready =
+        || ask_admin(&setup.service, true, Request::DriveSetup { name: "arch".into(), remove: false });
+    let said = refused(&ready()).to_owned();
+    assert!(said.starts_with("arch's drive was changed meanwhile."), "{said}");
+    assert!(setup.service.work.drive_setups.lock().unwrap().is_empty());
+    // The machine isn't left busy, and the same drive confirmed once more meanwhile is no other one.
+    let service = Arc::clone(&setup.service);
+    *setup.service.work.during_check.lock().unwrap() = Some(Box::new(move || {
+        assert_eq!(ask_admin(&service, true, again), [Answer::Done { reason: None }]);
+    }));
+    assert_eq!(ready(), [Answer::Done { reason: None }]);
+    assert_eq!(setup.service.work.drive_setups.lock().unwrap().len(), 1);
 }

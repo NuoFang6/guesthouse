@@ -18,7 +18,7 @@ impl Opened for Fake {
 /// Opens what `now` says each time in turn, and keeps which access it was opened with.
 fn opened(now: [Says; 2]) -> (Result<Fake>, Vec<u32>) {
     let asked = RefCell::new(Vec::new());
-    let partition = open_expected(&chosen(), |access| {
+    let partition = open_expected(&chosen(), GENERIC_READ | GENERIC_WRITE, |access| {
         asked.borrow_mut().push(access);
         Ok(Fake(now[asked.borrow().len() - 1].clone()))
     });
@@ -57,19 +57,47 @@ fn the_hosts_own_partitions_say_through_their_own_handle_what_their_drive_says()
     for drive in &drives {
         assert_ne!(drive.guid, [0; 16], "drive {}", drive.number);
         for partition in &drive.partitions {
-            let path =
-                format!(r"\\?\GLOBALROOT\Device\Harddisk{}\Partition{}", drive.number, partition.number);
             // Not every one can be opened by everybody, or has a volume.
-            let Ok(handle) = open(&path, 0, 0) else { continue };
-            // SAFETY: the handle was just opened, is valid, and is owned by the file from here on.
-            let file = unsafe { File::from_raw_handle(handle as _) };
-            let expected = Says {
-                serial: drive.serial.clone(),
-                guid: partition.guid,
-                offset: partition.offset,
-                length: partition.length,
-            };
+            let Ok(file) = open_file(&partition_path(drive, partition), 0, 0) else { continue };
+            let expected = Says::of(drive, partition);
             assert_eq!(file.says().unwrap(), expected, "partition {} of {}", partition.number, drive.number);
         }
+    }
+}
+
+#[test]
+fn a_partition_is_opened_to_read_with_no_right_to_write_it() {
+    let asked = RefCell::new(Vec::new());
+    let open = |access| {
+        asked.borrow_mut().push(access);
+        Ok(Fake(chosen()))
+    };
+    open_expected(&chosen(), GENERIC_READ, open).unwrap();
+    assert_eq!(asked.into_inner(), [0, GENERIC_READ]);
+}
+
+/// The volume Windows runs from can be listed by everybody, so its files stand in for a chosen one's.
+#[test]
+fn a_volumes_files_are_only_opened_for_the_partition_that_was_read() {
+    let system = std::path::Path::new(r"C:\");
+    let of_system = |drive: &Drive, partition: &DrivePartition| {
+        crate::disk::partition_mount_points(drive.number, partition.number).iter().any(|at| at == system)
+    };
+    let drives = (0..32).filter_map(|number| drive(number).ok());
+    let found = drives.flat_map(|drive| {
+        drive.partitions.clone().into_iter().map(move |partition| (drive.clone(), partition))
+    });
+    // A PC whose system's drive has no GPT has none to look at.
+    let Some((drive, partition)) = found.into_iter().find(|(drive, partition)| of_system(drive, partition))
+    else {
+        return;
+    };
+    assert!(volume(&drive, &partition).unwrap().read_dir("").unwrap().len() > 1);
+    let other = Drive { serial: "another".into(), ..drive.clone() };
+    let moved = DrivePartition { offset: partition.offset + 512, ..partition.clone() };
+    let anew = DrivePartition { guid: [8; 16], ..partition.clone() };
+    for (drive, partition) in [(&other, &partition), (&drive, &moved), (&drive, &anew)] {
+        let said = volume(drive, partition).err().unwrap().to_string();
+        assert!(said.contains("isn't the one that was chosen"), "{said}");
     }
 }

@@ -18,7 +18,7 @@ use guesthouse_hcs::disk::{self, VirtualDisk};
 use guesthouse_hcs::drivers::copy_folder;
 use guesthouse_hcs::gpu::Card;
 use guesthouse_hcs::guest_volume::{Entry, GuestVolume};
-use guesthouse_hcs::partitions::{self, Locked};
+use guesthouse_hcs::partitions::{self, Drive, DrivePartition, Locked};
 use std::path::{Path, PathBuf};
 
 pub use partition_disk::Choice;
@@ -33,16 +33,16 @@ const SETUP_DISK_GB: u64 = 8;
 
 /// What is on the partitions `choice` names, and whether Guesthouse can set it up. Reads only.
 pub fn check(choice: &Choice) -> Result<Found, String> {
-    let (choice, drive) = &partition_disk::here(choice)?;
+    let (choice, drive) = partition_disk::here(choice)?;
+    look(&choice, &drive)
+}
+
+/// The same for a choice that was just found on `drive`.
+fn look(choice: &Choice, drive: &Drive) -> Result<Found, String> {
     let mut parts = Vec::new();
     for number in &choice.partitions {
-        let part = drive
-            .partitions
-            .iter()
-            .find(|part| part.number == *number)
-            .ok_or_else(|| format!("Drive {} has no partition {number}.", choice.drive))?;
-        let head =
-            partitions::read_head(choice.drive, *number, HEAD_BYTES).map_err(|error| error.to_string())?;
+        let part = partition(drive, *number)?;
+        let head = partitions::read_head(drive, part, HEAD_BYTES).map_err(|error| error.to_string())?;
         parts.push(PartFacts {
             number: *number,
             kind: partition_disk::kind(&part.type_guid).to_owned(),
@@ -52,22 +52,20 @@ pub fn check(choice: &Choice) -> Result<Found, String> {
     }
     let esp = parts.iter().find(|part| part.kind == "EFI system").map(|part| part.number);
     let tree = match esp {
-        Some(number) => Some(with_esp(choice.drive, number, |volume| Ok(read_esp(volume)))?),
+        Some(number) => Some(read_esp(&esp_volume(drive, number)?)),
         None => None,
     };
     Ok(check::classify(tree.as_ref(), &parts))
 }
 
-/// Runs `work` on the EFI partition's volume, reached by its own path: nothing is given a letter.
-fn with_esp<T>(
-    drive: u32,
-    number: u32,
-    work: impl FnOnce(&GuestVolume) -> Result<T, String>,
-) -> Result<T, String> {
-    let root = disk::partition_volume(drive, number)
-        .ok_or_else(|| format!("Windows has no volume for partition {number} of drive {drive}."))?;
-    let volume = GuestVolume::open(&root).map_err(|error| format!("{}: {error}", root.display()))?;
-    work(&volume)
+fn partition(drive: &Drive, number: u32) -> Result<&DrivePartition, String> {
+    let found = drive.partitions.iter().find(|part| part.number == number);
+    found.ok_or_else(|| format!("Drive {} has no partition {number}.", drive.number))
+}
+
+/// The EFI partition's files, reached by its volume's own path: nothing is given a letter.
+fn esp_volume(drive: &Drive, number: u32) -> Result<GuestVolume, String> {
+    partitions::volume(drive, partition(drive, number)?).map_err(|error| error.to_string())
 }
 
 /// Every path on the EFI partition to `ESP_DEPTH`, with the text of its settings files and what its
@@ -130,8 +128,8 @@ pub fn arm(
     card: Option<&Card>,
     sink: &dyn Sink,
 ) -> Result<(), String> {
-    let choice = &partition_disk::here(choice)?.0;
-    let found = check(choice)?;
+    let (choice, drive) = &partition_disk::here(choice)?;
+    let found = look(choice, drive)?;
     let (Some(esp), Some(boot)) = (found.esp, found.boot.as_ref()) else {
         return Err(found.check.line());
     };
@@ -143,9 +141,9 @@ pub fn arm(
     };
     let files = setup_disk(disk);
     let kept = kept_manifest(disk);
-    let made = with_esp(choice.drive, esp, |esp_volume| {
+    let made = esp_volume(drive, esp).and_then(|volume| {
         let setup =
-            SetupDisk { boot, esp: esp_volume, serial, family: &found.check.family, remove, kept: &kept };
+            SetupDisk { boot, esp: &volume, serial, family: &found.check.family, remove, kept: &kept };
         make_setup_disk(&files, &setup, card, sink)
     });
     if let Err(error) = made {

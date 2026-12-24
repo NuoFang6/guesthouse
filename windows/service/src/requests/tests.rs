@@ -38,6 +38,8 @@ struct Pretend {
     drive_setups: Mutex<Vec<(guesthouse_control::DriveSource, bool)>>,
     /// The PC's drives, if they aren't `drive::two_drives`.
     drives_now: Mutex<Option<Vec<guesthouse_control::HostDrive>>>,
+    /// Run once while a drive's system is looked at, for what comes in between.
+    during_check: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Whether this PC has Guesthouse's own VMM. It hasn't, unless a test says.
     native_vmm: NativeVmm,
     /// Runs its machines for real, where a test says how.
@@ -166,6 +168,10 @@ impl Work for Pretend {
         &self,
         source: &guesthouse_control::DriveSource,
     ) -> Result<guesthouse_host_windows::drive_setup::check::Found, String> {
+        let between = self.during_check.lock().unwrap().take();
+        if let Some(between) = between {
+            between();
+        }
         Ok(drive_setup::owners_arch(source))
     }
 

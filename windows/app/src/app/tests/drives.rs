@@ -130,3 +130,15 @@ fn a_drive_that_isnt_the_machines_is_said_to_be_another() {
     grown.partitions[1].size += 1 << 30;
     assert!(ask(vec![grown]).starts_with("Samsung SSD 990 PRO 2TB (2.0 TB), drive 1 now:"));
 }
+
+#[test]
+fn of_two_drives_that_say_the_same_none_can_be_confirmed() {
+    let (mut main, _asked) = main_with(arch_drive().source(&[1, 2]).unwrap());
+    after(&mut main, [UiAction::ConfirmDrive]);
+    let said = listed(&mut main, Ok(vec![arch_drive(), HostDrive { number: 4, ..arch_drive() }]));
+    assert!(
+        said.body.contains("Drives 1 and 4 both say that they are Samsung SSD 990 PRO 2TB"),
+        "{}",
+        said.body
+    );
+}

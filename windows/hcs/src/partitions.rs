@@ -3,7 +3,9 @@
 //! locked for as long as it's held, so nothing else on the host can use it meanwhile. Only these
 //! handles are ever written through, so the drive's other partitions can't be touched from here.
 
+use crate::disk::partition_volume;
 use crate::error::{Error, Result};
+use crate::guest_volume::GuestVolume;
 use crate::host_drive::{Descriptor, property};
 use crate::text::{from_wide, wide};
 use std::fs::File;
@@ -213,14 +215,13 @@ fn physical_sector(handle: HANDLE) -> Option<u32> {
     (asked != 0 && descriptor.BytesPerPhysicalSector != 0).then_some(descriptor.BytesPerPhysicalSector)
 }
 
-/// The first `bytes` of partition `partition` of drive `drive`, read through the system's cache
-/// and without locking it or writing anything: enough for a file system's signature. A partition
-/// another holds locked (a machine running from it) can't be read.
-pub fn read_head(drive: u32, partition: u32, bytes: usize) -> Result<Vec<u8>> {
-    let path = format!(r"\\?\GLOBALROOT\Device\Harddisk{drive}\Partition{partition}");
-    let handle = open(&path, GENERIC_READ, 0)?;
-    // SAFETY: the handle was just opened, is valid, and is owned by the file from here on.
-    let file = unsafe { File::from_raw_handle(handle as _) };
+/// The first `bytes` of `partition` of `drive`, both as [`drive`] read them, through the system's
+/// cache and without locking it or writing anything: enough for a file system's signature. A
+/// partition another holds locked (a machine running from it) can't be read.
+pub fn read_head(drive: &Drive, partition: &DrivePartition, bytes: usize) -> Result<Vec<u8>> {
+    let path = partition_path(drive, partition);
+    let file =
+        open_expected(&Says::of(drive, partition), GENERIC_READ, |access| open_file(&path, access, 0))?;
     let mut head = vec![0u8; bytes];
     let mut done = 0;
     while done < head.len() {
@@ -234,6 +235,32 @@ pub fn read_head(drive: u32, partition: u32, bytes: usize) -> Result<Vec<u8>> {
     Ok(head)
 }
 
+/// The files of `partition` of `drive`, both as [`drive`] read them, through its volume, which needs
+/// no drive letter.
+pub fn volume(drive: &Drive, partition: &DrivePartition) -> Result<GuestVolume> {
+    let root = partition_volume(drive.number, partition.number).ok_or_else(|| {
+        let (partition, drive) = (partition.number, drive.number);
+        Error::new(format!("Windows has no volume for partition {partition} of drive {drive}"), -1, None)
+    })?;
+    let volume =
+        GuestVolume::open(&root).map_err(|error| Error::io(format!("Opening {}", root.display()), error))?;
+    // The volume's name stays with its partition, and is asked once its files are open. Without its
+    // last backslash it's the volume itself, not the folder at its root.
+    let name = root.to_string_lossy();
+    fitting(open_file(name.trim_end_matches('\\'), 0, 0)?, &Says::of(drive, partition))?;
+    Ok(volume)
+}
+
+fn partition_path(drive: &Drive, partition: &DrivePartition) -> String {
+    format!(r"\\?\GLOBALROOT\Device\Harddisk{}\Partition{}", drive.number, partition.number)
+}
+
+fn open_file(path: &str, access: u32, flags: u32) -> Result<File> {
+    let handle = open(path, access, flags)?;
+    // SAFETY: the handle was just opened, is valid, and is owned by the file from here on.
+    Ok(unsafe { File::from_raw_handle(handle as _) })
+}
+
 /// What an open partition says that it is, whatever numbers its path had.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Says {
@@ -242,6 +269,18 @@ struct Says {
     guid: [u8; 16],
     offset: u64,
     length: u64,
+}
+
+impl Says {
+    /// What `partition` of `drive` has to say.
+    fn of(drive: &Drive, partition: &DrivePartition) -> Says {
+        Says {
+            serial: drive.serial.clone(),
+            guid: partition.guid,
+            offset: partition.offset,
+            length: partition.length,
+        }
+    }
 }
 
 /// An open partition, or a stand-in for one.
@@ -269,23 +308,24 @@ impl Opened for File {
     }
 }
 
-/// The partition that `open` opens with the access it's given, if it's the `expected` one. It's opened
-/// with none first, and to be written only once that one fits; then it's asked again, as its numbers
-/// could be another's by then.
-fn open_expected<P: Opened>(expected: &Says, open: impl Fn(u32) -> Result<P>) -> Result<P> {
-    let opened = |access| {
-        let partition = open(access)?;
-        if partition.says()? != *expected {
-            return Err(Error::new(
-                "The partition isn't the one that was chosen any more, so nothing is done with it",
-                -1,
-                None,
-            ));
-        }
-        Ok(partition)
-    };
-    opened(0)?;
-    opened(GENERIC_READ | GENERIC_WRITE)
+/// `partition`, if it says that it's the `expected` one.
+fn fitting<P: Opened>(partition: P, expected: &Says) -> Result<P> {
+    if partition.says()? != *expected {
+        return Err(Error::new(
+            "The partition isn't the one that was chosen any more, so nothing is done with it",
+            -1,
+            None,
+        ));
+    }
+    Ok(partition)
+}
+
+/// The partition that `open` opens with `access`, if it's the `expected` one. It's opened with no
+/// access first, and with this one only once that one fits; then it's asked again, as its numbers could
+/// be another's by then.
+fn open_expected<P: Opened>(expected: &Says, access: u32, open: impl Fn(u32) -> Result<P>) -> Result<P> {
+    fitting(open(0)?, expected)?;
+    fitting(open(access)?, expected)
 }
 
 /// A partition opened to be read and written past the system's cache, and locked: no one else on
@@ -299,19 +339,11 @@ impl Locked {
     /// Opens and locks `partition` of `drive`, both as [`drive`] read them. Fails if another is there
     /// now, or if anything on the host has it open, as it does a mounted volume in use.
     pub fn open(drive: &Drive, partition: &DrivePartition) -> Result<Locked> {
-        let (serial, drive) = (&drive.serial, drive.number);
-        let path = format!(r"\\?\GLOBALROOT\Device\Harddisk{drive}\Partition{}", partition.number);
-        let expected = Says {
-            serial: serial.clone(),
-            guid: partition.guid,
-            offset: partition.offset,
-            length: partition.length,
-        };
-        let file = open_expected(&expected, |access| {
-            let handle = open(&path, access, FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH)?;
-            // SAFETY: the handle was just opened, is valid, and is owned by the file from here on.
-            Ok(unsafe { File::from_raw_handle(handle as _) })
+        let path = partition_path(drive, partition);
+        let file = open_expected(&Says::of(drive, partition), GENERIC_READ | GENERIC_WRITE, |access| {
+            open_file(&path, access, FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH)
         })?;
+        let drive = drive.number;
         let control = |code: u32, doing: String| -> Result<()> {
             let mut written = 0;
             // SAFETY: both codes take and give nothing.

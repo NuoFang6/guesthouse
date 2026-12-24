@@ -183,21 +183,13 @@ impl DriveSource {
                 now(numbered)
             ));
         };
-        let mut fitting = drives.iter().filter_map(|drive| {
-            known.numbers_on(drive, &self.partitions).ok().map(|numbers| (drive.number, numbers))
-        });
-        match (fitting.next(), fitting.next()) {
-            (Some((drive, partitions)), None) => {
-                return Ok(DriveSource { drive, partitions, identity: self.identity.clone() });
-            }
-            (Some((one, _)), Some((other, _))) => {
-                return Err(format!(
-                    "Drives {one} and {other} both say that they are {}, so it isn't certain which one it \
-                     starts from. Take one of them out.",
-                    known.words()
-                ));
-            }
-            (None, _) => {}
+        if let Some(alike) = self.alike(drives) {
+            return Err(alike);
+        }
+        let fitting =
+            |drive: &HostDrive| Some((drive.number, known.numbers_on(drive, &self.partitions).ok()?));
+        if let Some((drive, partitions)) = drives.iter().find_map(fitting) {
+            return Ok(DriveSource { drive, partitions, identity: self.identity.clone() });
         }
         let nearest = drives.iter().find(|drive| known.same_drive(drive)).or(numbered);
         let why = nearest.and_then(|drive| known.numbers_on(drive, &self.partitions).err());
@@ -208,6 +200,19 @@ impl DriveSource {
             known.words(),
             now(nearest),
             why.map(|why| format!(": {}", why.join(", "))).unwrap_or_default()
+        ))
+    }
+
+    /// What to say if two of this PC's `drives` fit alike, as one and its copy do: then no one can tell
+    /// which of them is meant.
+    pub fn alike(&self, drives: &[HostDrive]) -> Option<String> {
+        let known = self.identity.as_ref()?;
+        let mut fitting = drives.iter().filter(|drive| known.numbers_on(drive, &self.partitions).is_ok());
+        let (one, other) = (fitting.next()?.number, fitting.next()?.number);
+        Some(format!(
+            "Drives {one} and {other} both say that they are {}, with the same serial number and partitions, \
+             so it isn't certain which one is meant. Take one of them out.",
+            known.words()
         ))
     }
 

@@ -56,9 +56,11 @@ impl<W: Work> Service<W> {
         source: &DriveSource,
         drives: &[HostDrive],
     ) -> Result<DriveSource, String> {
-        let here = source
-            .here(drives)
-            .map_err(|_| "That drive isn't there any more as it was shown. Choose it again.".to_owned());
+        let here = source.here(drives).map_err(|_| {
+            source.alike(drives).unwrap_or_else(|| {
+                "That drive isn't there any more as it was shown. Choose it again.".to_owned()
+            })
+        });
         match self.source_refusal(name, here.as_ref().unwrap_or(source), drives) {
             // What a drive that isn't told apart would be refused for anyway says more.
             Some(reason) if here.is_ok() || source.identity.is_none() || source.partitions.is_empty() => {
