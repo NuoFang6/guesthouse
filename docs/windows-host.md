@@ -497,7 +497,9 @@ manage-bde -protectors -enable C:
 
 `windows/host/try-distro.sh` sets a distribution up as New Machine does and then starts it from its own disk, without the installed service, without administrator rights and with no window. The machine is made, started and stopped by the service's own code. Only its files disk is packed by the test, as attaching a disk takes an administrator, and the serial port is read outside the relay's jail. The installer is one that was downloaded by hand, and the script checks its signature first as the service does.
 
-Debian 13 and Arch Linux went through it, with 2 GB of memory and 2 processors: set up with no questions, off by themselves, started by their own boot entry, reached by SSH through the port forward, with packages from their own servers, restarted from inside, and shut down by the power button. The small program in `new_machine_live.rs` still does this without a download.
+Ubuntu 26.04, Fedora 45, Debian 13 and Arch Linux went through it, with 2 GB of memory and 2 processors: set up with no questions, off by themselves, started from their own disks, reached by SSH through the port forward, with packages from their own servers, a key typed at the text console seen on the screen, restarted from inside, and shut down by the power button. Ubuntu, Fedora and Debian start by an entry of their own in the firmware's variables, and Arch by the disk's default loader. The small program in `new_machine_live.rs` still does this without a download.
+
+The test looks at the screen in the memory that the VMM shares with a viewer, so it opens no graphics card, and leaves `screen.png` and `typed.png` in the trial's folder.
 
 A Linux guest finds no Hyper-V bus there, so its script at each start (`gpu.sh`) builds no `dxgkrnl` and offers no SSH over a Hyper-V socket.
 
