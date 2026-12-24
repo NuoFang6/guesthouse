@@ -18,6 +18,7 @@ mod guest;
 mod keeper;
 mod kept;
 mod needs;
+mod partitions;
 mod parts;
 mod sound;
 mod stops;
@@ -49,6 +50,7 @@ impl Folder {
             sound_helper: None,
             network: None,
             tpm: None,
+            partitions: None,
             line: vec!["/d".into(), "/c".into(), batch.into()],
             console_log: self.path("console.log"),
             // It has no pipe to answer on.

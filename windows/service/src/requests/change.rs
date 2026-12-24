@@ -25,12 +25,14 @@ impl<W: Work> Service<W> {
         if let Some(reason) = shares_refusal(&wanted.shares) {
             return Answer::Refused { reason };
         }
-        let (before, shared_before, mode_before, backend_before) = {
+        let (before, shared_before, mode_before, backend_before, starts_from_a_drive) = {
             let entries = self.machines.lock();
             let Some(entry) = entries.get(&name) else { return no_machine(asked) };
             let settings = &entry.settings;
             let (card, shares) = (settings.card.clone(), settings.shares.clone());
-            (card, shares, settings.network_mode.clone(), settings.vmm_backend)
+            // Either VMM runs one that does, whichever ran it before.
+            let starts_from_a_drive = settings.drive.is_some();
+            (card, shares, settings.network_mode.clone(), settings.vmm_backend, starts_from_a_drive)
         };
         // Asked only when it's turned on, so a machine that has it on a PC that can't run it any more
         // still takes other changes.
@@ -40,7 +42,8 @@ impl<W: Work> Service<W> {
                 let unsaid = || "Guesthouse's own VMM isn't ready to run machines yet.".into();
                 return Answer::Refused { reason: native.reason.unwrap_or_else(unsaid) };
             }
-            if let Err(reason) = refusal_on_the_own(&self.machines.store.disk(&name)) {
+            if !starts_from_a_drive && let Err(reason) = refusal_on_the_own(&self.machines.store.disk(&name))
+            {
                 return Answer::Refused { reason };
             }
         }
@@ -212,6 +215,7 @@ impl<W: Work> Service<W> {
         // now, and not only then.
         if saved.vmm_backend == VmmBackend::HyperV
             && backend_before == VmmBackend::Native
+            && !starts_from_a_drive
             && let Err(reason) = refusal_on_hyper_v(&self.machines.store.disk(&name))
         {
             self.machines.tell(&name, Event::Problem(reason));

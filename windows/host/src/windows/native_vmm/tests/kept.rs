@@ -9,7 +9,7 @@ use guesthouse_tpm::windows::open_alone;
 use std::process::Command;
 
 /// Parts that are named as the installer's are and do nothing, but for a VMM that is there.
-fn parts(folder: &Folder) -> Parts {
+pub(super) fn parts(folder: &Folder) -> Parts {
     let vmm = PathBuf::from(std::env::var_os("ComSpec").unwrap());
     let firmware = folder.path("installed").join(FIRMWARE);
     fs::create_dir_all(&firmware).unwrap();

@@ -2707,6 +2707,7 @@ dependencies = [
  "guesthouse-iscsi-target",
  "guesthouse-jail",
  "guesthouse-kosm-bus-host",
+ "guesthouse-nbd-server",
  "guesthouse-remote-view-core",
  "guesthouse-serial-words-core",
  "guesthouse-snapshot-core",
