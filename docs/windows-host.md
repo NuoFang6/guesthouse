@@ -493,6 +493,14 @@ manage-bde -protectors -disable C:
 manage-bde -protectors -enable C:
 ```
 
+### A real distribution on it
+
+`windows/host/try-distro.sh` sets a distribution up as New Machine does and then starts it from its own disk, without the installed service, without administrator rights and with no window. The machine is made, started and stopped by the service's own code. Only its files disk is packed by the test, as attaching a disk takes an administrator, and the serial port is read outside the relay's jail. The installer is one that was downloaded by hand, and the script checks its signature first as the service does.
+
+Debian 13 and Arch Linux went through it, with 2 GB of memory and 2 processors: set up with no questions, off by themselves, started by their own boot entry, reached by SSH through the port forward, with packages from their own servers, restarted from inside, and shut down by the power button. The small program in `new_machine_live.rs` still does this without a download.
+
+A Linux guest finds no Hyper-V bus there, so its script at each start (`gpu.sh`) builds no `dxgkrnl` and offers no SSH over a Hyper-V socket.
+
 ### What it has there
 
 This is as far as tests with a small Linux guest go. In `windows/service/src/requests/tests/`, `native_vmm_live.rs` has one with a screen and a network, `pausing_live.rs` one that is paused, `native_vmm_view.rs` one that other devices view, `new_machine_live.rs` sets a new machine up from the firmware and starts it from its own disk, and `native_vmm_live_disks.rs` has a guest check what is on its disk after snapshots, growing, moving and a VMM that was killed. They need `guesthouse-vmm` built and WSL's kernel, `new_machine_live.rs` also a built firmware, in `GUESTHOUSE_TEST_FIRMWARE`, and one of the last a small drive to fill, in `GUESTHOUSE_TEST_SMALL_DRIVE`.
@@ -565,7 +573,7 @@ What isn't done:
 - A USB device of this PC's can't be passed on to a guest. Windows lets a program at a device only through the driver that the device has, so most of them would need another driver first.
 - A VMM that the service starts as the system hasn't been tried, only one that a user's own process starts. Neither have the shared folders' two processes, one of which such a service starts for another user.
 - No Windows machine as the app makes it has been started on it. The Windows that has run there was installed from its own disc, by a script outside the app, whose answer file also says that the clock keeps UTC. With that its time was right from the start. Whether Windows starts from a disk that the service put it on, with the new variables, hasn't been seen.
-- A real distribution's installer hasn't been run on it, only a small program that does what one does: it adds an entry to the firmware's variables, says that it's done and turns the machine off.
+- A desktop in a Linux guest hasn't been seen on it, and the machine's log says so at each start. `ghkms` and the presenter need Hyper-V, so `desktop.sh` leaves them and Guesthouse's Mesa out there. The desktop is then meant to be on the framebuffer that the firmware leaves, by the kernel's simple driver, with the release's own Mesa and the processor drawing it.
 - The firmware and the TPM are built by hand. CI has none of the tools and sources for them, so a release built there has neither until one build of both is published and pinned, which hasn't happened yet: see [RELEASING.md](../RELEASING.md#guesthouses-own-vmm).
 
 ### Pause
