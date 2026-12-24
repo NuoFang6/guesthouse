@@ -16,10 +16,8 @@ fn main() {}
 
 #[cfg(windows)]
 mod windows {
-    use guesthouse_jail::windows::{Handles, Jail, Jailed};
     use guesthouse_tpm::state::{Kind, write_new};
     use guesthouse_tpm::windows::{Started, create_secret, start};
-    use std::ffi::OsStr;
     use std::fs::{self, File};
     use std::io::{self, Read, Write};
     use std::os::windows::fs::OpenOptionsExt;
@@ -39,35 +37,37 @@ mod windows {
         PROCESS_QUERY_LIMITED_INFORMATION,
     ];
 
-    /// Tries to open the process whose number it reads with each of [`RIGHTS`], and says Windows' answers. Then it
-    /// stays until its input is closed.
+    /// Tries to open each process whose number it reads with each of [`RIGHTS`], and says Windows' answers. It stays
+    /// until its input is closed.
     pub fn inside() {
         let mut other = [0; 4];
-        if io::stdin().read_exact(&mut other).is_err() {
-            return;
+        while io::stdin().read_exact(&mut other).is_ok() {
+            try_to_open(u32::from_le_bytes(other));
         }
+    }
+
+    fn try_to_open(process: u32) {
         for right in RIGHTS {
             // SAFETY: the call takes no pointers.
-            let process = unsafe { OpenProcess(right, 0, u32::from_le_bytes(other)) };
-            let error = if process.is_null() {
+            let opened = unsafe { OpenProcess(right, 0, process) };
+            let error = if opened.is_null() {
                 io::Error::last_os_error().raw_os_error().unwrap()
             } else {
                 // SAFETY: it was opened just now, and nothing else has it.
-                unsafe { CloseHandle(process) };
+                unsafe { CloseHandle(opened) };
                 0
             };
             io::stdout().write_all(&error.to_le_bytes()).unwrap();
         }
         io::stdout().flush().unwrap();
-        let _ = io::stdin().read(&mut other);
     }
 
-    /// What Windows says to the program behind these pipes when it tries to open `other`.
-    fn answers(mut requests: impl Write, mut replies: impl Read, other: &Jailed) -> [u32; RIGHTS.len()] {
-        requests.write_all(&other.id().to_le_bytes()).unwrap();
+    /// What Windows says to `from` when it tries to open `to`.
+    fn answers(from: &Started, to: &Started) -> [u32; RIGHTS.len()] {
+        (&from.requests).write_all(&to.process.id().to_le_bytes()).unwrap();
         RIGHTS.map(|_| {
             let mut answer = [0; 4];
-            replies.read_exact(&mut answer).unwrap();
+            (&from.replies).read_exact(&mut answer).unwrap();
             u32::from_le_bytes(answer)
         })
     }
@@ -82,33 +82,20 @@ mod windows {
         };
         let (one, copy) = (start_with("one"), start_with("copy"));
         for (from, to) in [(&one, &copy), (&copy, &one)] {
-            let Started { requests, replies, .. } = from;
-            assert_eq!(answers(requests, replies, &to.process), [ERROR_ACCESS_DENIED; RIGHTS.len()]);
+            assert_eq!(answers(from, to), [ERROR_ACCESS_DENIED; RIGHTS.len()]);
+            // Its own process it may open, so the question is the right one. One of the rights is enough to say so.
+            let its_own = answers(from, from);
+            let read = RIGHTS.iter().position(|right| *right == PROCESS_VM_READ).unwrap();
+            assert_eq!(its_own[read], 0, "{its_own:?}");
         }
+        // The jail keeps them apart in one container too, which is no reason to put them in one.
         assert_ne!(one.process.container().unwrap(), copy.process.container().unwrap());
         println!("two TPMs with one id are apart ... ok");
-
-        // In one container Windows lets them, so the question is the right one. An ordinary account's processes give all
-        // of these rights there, and an administrator's give fewer. Both let the other read their memory, and so the
-        // TPM's keys.
-        let (ours, theirs) = (in_one_container(&us), in_one_container(&us));
-        let answers = answers(&ours.1, &ours.2, &theirs.0);
-        let read = RIGHTS.iter().position(|right| *right == PROCESS_VM_READ).unwrap();
-        assert_eq!(answers[read], 0, "{answers:?}");
-        println!("in one container they are not ... ok");
 
         let other = folder.path().join("something else");
         fs::write(&other, [0; 99]).unwrap();
         let refused = start(Path::new("none"), File::open(&other).unwrap()).unwrap_err();
         assert!(refused.to_string().contains("isn't the state of a TPM"), "{refused}");
         println!("a file that is no state starts nothing ... ok");
-    }
-
-    fn in_one_container(program: &Path) -> (Jailed, io::PipeWriter, io::PipeReader) {
-        let (stdin, requests) = io::pipe().unwrap();
-        let (replies, stdout) = io::pipe().unwrap();
-        let handles = Handles { stdin: Some(stdin.into()), stdout: Some(stdout.into()), stderr: None };
-        let jail = Jail::for_helper("tpm", 7);
-        (jail.spawn(program, &[OsStr::new("0")], handles).unwrap(), requests, replies)
     }
 }
