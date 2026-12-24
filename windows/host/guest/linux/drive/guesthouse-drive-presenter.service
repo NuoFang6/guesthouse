@@ -1,8 +1,9 @@
 # Guesthouse: the desktop on ghkms to the Windows host's viewer, the host's keyboard and pointer
-# back; only when this system runs as a Hyper-V guest. Put in by drive-setup.sh.
+# back; only when guest mode is on, which has made the file asked for here. Put in by drive-setup.sh.
 [Unit]
 Description=Guesthouse presenter (the desktop to the Windows host's viewer)
 ConditionVirtualization=microsoft
+ConditionPathExists=/etc/environment.d/90-guesthouse.conf
 After=guesthouse-guest-mode.service
 Requires=guesthouse-guest-mode.service
 

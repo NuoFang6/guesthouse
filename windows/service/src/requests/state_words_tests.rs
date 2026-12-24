@@ -13,6 +13,7 @@ fn each_state_in_the_services_words() {
         (State::Stopping, "stopping"),
         (State::StoppingStalled, "still stopping"),
         (State::Failed, "failed"),
+        (State::Paused, "paused"),
     ] {
         assert_eq!(words(state), said);
     }

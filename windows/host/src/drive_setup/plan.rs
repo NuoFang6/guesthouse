@@ -71,6 +71,10 @@ impl Change {
 
 pub const MANIFEST_HEADER: &str = "# guesthouse drive manifest 1";
 
+/// The manifest's line (`drive-manifest.sh`) for a guest mode that stays off on Guesthouse's own VMM while that has
+/// no GPU-PV. An older one is on there, and draws the desktop where nobody sees it.
+pub const KNOWS_THE_OWN_VMM: &str = "# its guest mode knows Guesthouse's own VMM";
+
 /// The manifest's changes, in the order they were made. A manifest of another version, or a line
 /// it doesn't know, is refused, as its undo wouldn't be what this says.
 pub fn parse_manifest(text: &str) -> Result<Vec<Change>, String> {

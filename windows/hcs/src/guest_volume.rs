@@ -19,7 +19,7 @@
 use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -206,7 +206,21 @@ impl GuestVolume {
 
     /// The file at `relative`, up to `most` bytes of it.
     pub fn read(&self, relative: impl AsRef<Path>, most: u64) -> io::Result<Vec<u8>> {
-        let relative = relative.as_ref();
+        let mut bytes = Vec::new();
+        self.open_to_read(relative.as_ref())?.take(most).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// Its last `most` bytes at most, and how many come before those.
+    pub fn read_last(&self, relative: impl AsRef<Path>, most: u64) -> io::Result<(Vec<u8>, u64)> {
+        let (mut file, mut bytes) = (self.open_to_read(relative.as_ref())?, Vec::new());
+        let before = file.metadata()?.len().saturating_sub(most);
+        file.seek(SeekFrom::Start(before))?;
+        file.take(most).read_to_end(&mut bytes)?;
+        Ok((bytes, before))
+    }
+
+    fn open_to_read(&self, relative: &Path) -> io::Result<File> {
         let (folder, name) = split(relative)?;
         let at = self.walk(&folder, false)?;
         let handle = open_at(
@@ -220,9 +234,7 @@ impl GuestVolume {
         if look(&handle)?.link {
             return Err(link_refused(&self.shown(relative)));
         }
-        let mut bytes = Vec::new();
-        File::from(handle).take(most).read_to_end(&mut bytes)?;
-        Ok(bytes)
+        Ok(File::from(handle))
     }
 
     /// The names in the folder at `relative`, with what each is.

@@ -223,7 +223,7 @@ pub fn own_handoff(
     pid: u32,
     only_looks: bool,
 ) -> Result<(Handoff, Option<SerialPort>), String> {
-    let Reach { pipes, process, memory } = reach;
+    let Reach { pipes, process, memory, .. } = reach;
     let mut kept = None;
     let own_vmm = match memory {
         // Its VMM puts the pictures into the process that opened the pipe.

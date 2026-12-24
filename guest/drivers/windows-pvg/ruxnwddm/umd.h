@@ -81,6 +81,13 @@ typedef struct umd_device {
 	struct umd_view *bound_dsv;
 	struct umd_blt *blt;		// the copier of blt presents (umd_blt.c)
 	struct umd_async *async;	// GPU-timeline present completion (umd_async.c)
+	volatile LONG64 decoder_profiles;	// expiry (ms) and low 16 bits of codec/depth mask
+	void *decoders;			// umd_decoder.c: pictures may still be on their way
+	BOOL settling;			// one of them goes into its texture
+	BOOL decoder_drawn;		// a decoder's texture has a view to write to: any use waits for all
+	// Decoded slices in the first pixel and compute shader slots. A draw waits for these alone.
+	struct umd_view *bound_decoded[2][16];
+	UINT bound_decoded_mask[2];
 	void *video;			// video processor shader/state cache (umd_video.c)
 	struct umd_shader *vs;		// bound vertex shader and element layout
 	struct umd_layout *layout;
@@ -108,7 +115,7 @@ enum umd_blt_goes {
 // allocation. CPU-visible bytes for Map live in memory of our own.
 typedef struct umd_resource {
 	D3D10DDIRESOURCE_TYPE type;
-	UINT bind, misc, usage, cpu_access;
+	UINT bind, misc, usage, cpu_access, decoder_type;
 	UINT width, height, format;
 	SIZE_T bytes;
 	void *cpu;				// for Map
@@ -119,14 +126,15 @@ typedef struct umd_resource {
 
 	// The drawing way: the inner resource, its shape, and its views.
 	struct ID3D11Resource *inner;
-	struct ID3D11Resource *inner_uv;	// UV plane (R8G8) for planar NV12
-	struct umd_nv12_readback *readback;	// lazy staging planes for NV12 downloads
+	struct ID3D11Resource *inner_uv;	// UV plane (R8G8/R16G16) for planar NV12/P010
+	struct umd_nv12_readback *readback;	// lazy staging planes for NV12/P010 downloads
 	struct ID3D11Resource *display;	// BGRA8 surface copy for non-BGRA primaries
 	UINT mip_levels, array_size, depth, samples;
 	ULONG64 surface_token;		// displayed surface (ruxnwddm_umd.h)
 	ULONG64 inner_token;		// inner surface token when display != NULL
 	enum umd_blt_goes blt_goes;	// of the surface, so it rotates with it
 	ULONG blt_count;		// blt presents of the surface
+	LONGLONG frame_turn;		// umd_framecap.c; DXGI presents one buffer of a chain and rotates what is behind it
 	BOOL rotated;			// one of a chain whose identities DXGI rotates
 	BOOL opened;			// another process made it (OpenResource)
 	struct umd_view *views;
@@ -185,6 +193,8 @@ void umd_fill_stubs(void *table, SIZE_T bytes, ULONG first);
 void umd_fill_dxgi_stubs(void *table, SIZE_T bytes);
 
 // umd_video.c
+UINT umd_decoder_profiles(UMD_DEVICE *dev, BOOL refresh);
+void umd_decoder_fill(D3D11_1DDI_VIDEODEVICEFUNCS *f, D3DWDDM2_0DDI_VIDEODEVICEFUNCS *f20);
 void umd_video_init(D3D10DDIARG_CREATEDEVICE *args);
 void umd_video_destroy(UMD_DEVICE *dev);
 

@@ -71,6 +71,7 @@ impl Agent {
                 again: guest,
                 restart: true,
                 began: None,
+                for_apps: false,
             };
             let (qemu, rmhost, pvg_host) =
                 (again.qemu.as_deref(), again.rmhost.as_deref(), again.pvg_host.as_deref());
@@ -94,6 +95,11 @@ impl Agent {
         vmm::control_for_socket(&self.control_socket(id))
             .reset()
             .map_err(|error| format!("Could not reset the machine: {error}"))?;
+        if let Some(slot) = lock(&self.shared.slots).get_mut(id) {
+            slot.for_apps = false;
+            slot.rest.clear();
+        }
+        crate::rest::remove_note(&crate::store::run_folder(&self.shared.config.machines, id));
         eprintln!("guesthouse-agent: {id}: reset");
         Ok(())
     }

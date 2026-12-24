@@ -22,6 +22,8 @@ pub struct HardwareDraftVm {
     pub native: bool,
     /// Why the machine can't be put on it on this PC now. One that is on it can still be taken off.
     pub native_refused: Option<String>,
+    /// Whether the guest has this PC's camera, for which there is a switch only on Guesthouse's own VMM.
+    pub camera: bool,
     pub dirty: bool,
     pub saving: bool,
     pub can_edit: bool,

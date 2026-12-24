@@ -8,6 +8,7 @@ use super::prepare::{BYTES_PER_GB, attach_new, diskpart, file_disk_number, write
 use super::{partition_disk, volumes};
 use crate::drive_setup::check::{self, EspTree, Found, HEAD_BYTES, PartFacts};
 use crate::drive_setup::entry::Boot;
+use crate::drive_setup::files::keep_manifest;
 pub use crate::drive_setup::files::{kept_manifest, setup_disk};
 use crate::drive_setup::setup_disk::{self, Content};
 use crate::drive_setup::{BOOTSTRAP_SCRIPT, SCRIPTS, SETUP_LABEL, grub_image, plan};
@@ -183,15 +184,16 @@ pub fn finish(disk: &Path, sink: &dyn Sink) -> Result<(), String> {
         volume.read(name, 4 << 20).ok().map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
     };
     let result = read("result").unwrap_or_else(|| "it didn't run, or didn't say how it went".into());
-    if let Some(manifest) = read("manifest") {
-        match plan::parse_manifest(&manifest) {
+    let manifest = read("manifest");
+    if let Some(manifest) = &manifest {
+        match plan::parse_manifest(manifest) {
             Ok(changes) => {
                 sink.note(format!("The system's list of Guesthouse's changes has {} lines.", changes.len()))
             }
             Err(error) => sink.problem(error),
         }
-        std::fs::write(kept_manifest(disk), manifest).map_err(|error| error.to_string())?;
     }
+    keep_manifest(disk, manifest.as_deref(), result.trim() == "ok")?;
     if let Some(log) = read("drive-setup.log") {
         let _ = std::fs::write(disk.with_file_name("drive-setup.log"), log);
     }

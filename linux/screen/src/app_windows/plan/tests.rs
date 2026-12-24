@@ -189,7 +189,7 @@ fn frames_are_left_out_from_a_new_scale_until_its_layout() {
     let screen = Size { w: 2880, h: 1140 };
     let mut between = BetweenModes::default();
     assert!(!between.holds(screen, screen, at(0)));
-    between.scale_asked(Some(7), at(100));
+    between.scale_asked(10, Some(7), at(100));
     assert!(!between.is_still());
     between.layout_is(Some(7));
     assert!(between.holds(screen, screen, at(200)), "the cells are still those of the old scale");
@@ -198,14 +198,22 @@ fn frames_are_left_out_from_a_new_scale_until_its_layout() {
     assert!(between.holds(screen, screen, at(2000)), "its layout has come, and the pictures settle");
     assert!(!between.holds(screen, screen, at(2150)));
     assert!(between.is_still());
-    between.scale_asked(Some(8), at(3000));
+    between.scale_asked(11, Some(8), at(3000));
     assert!(between.holds(screen, screen, at(6900)));
     assert!(!between.holds(screen, screen, at(7000)), "a layout that never comes is not waited for longer");
     assert!(!between.holds(screen, screen, at(7100)));
-    between.scale_asked(Some(8), at(8000));
-    between.scale_refused();
+    between.scale_asked(12, Some(8), at(8000));
+    // A refusal for an unrelated request (such as a superseded focus or resize) keeps the scale guard.
+    between.scale_refused(11);
+    between.scale_refused(13);
     assert!(between.holds(screen, screen, at(8010)));
-    assert!(!between.holds(screen, screen, at(8200)), "a scale Windows did not take ends it too");
+    assert!(
+        between.holds(screen, screen, at(8200)),
+        "unrelated refusal must not let frames proceed with old crops after MODE_SETTLE"
+    );
+    between.scale_refused(12);
+    assert!(between.holds(screen, screen, at(8210)));
+    assert!(!between.holds(screen, screen, at(8400)), "a scale Windows did not take ends it too");
 }
 
 #[test]
@@ -215,7 +223,7 @@ fn a_frame_of_the_layout_before_keeps_its_cut_for_that_time_and_no_longer() {
     let (old, new) = (Size { w: 4480, h: 1140 }, Size { w: 5440, h: 1152 });
     let mut between = BetweenModes::default();
     assert!(!between.leaves_out(at(0)));
-    between.scale_asked(Some(7), at(100));
+    between.scale_asked(20, Some(7), at(100));
     assert!(between.leaves_out(at(100)));
     between.layout_is(Some(8));
     between.screen_changed(at(900));

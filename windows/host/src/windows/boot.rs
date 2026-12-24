@@ -4,6 +4,7 @@
 //! when its last handle closes, or until its time is up.
 
 use super::reader::{GRACE, read_to_the_end};
+use super::silence::Silence;
 use super::{
     absolute, chosen_card, hold_when_released, linux, machine, need_elevation, print_guest_report,
     refresh_windows_disk,
@@ -56,7 +57,10 @@ const UNREADABLE_REPEAT: u32 = 60;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(180);
 /// Ubuntu's installer speaks on the serial port soon after it starts, but only when the files
 /// disk's own menu started it. An install boot this quiet for this long started something else.
-const INSTALL_SILENCE: Duration = Duration::from_secs(300);
+pub(super) const INSTALL_SILENCE: Duration = Duration::from_secs(300);
+/// Why the machine is off then.
+pub(super) const NEVER_SPOKE: &str = "The installer has said nothing on the serial port, which it does only when the files disk's menu starts it, \
+     so the firmware or GRUB started something else. Stopping it.";
 /// How long the line asking the guest to shut down may wait for the port, behind a line being
 /// written, before the guest is asked through HCS instead.
 const SHUTDOWN_WRITE: Duration = Duration::from_secs(2);
@@ -427,7 +431,7 @@ fn bridged_network(adapter: &str, sink: &dyn Sink) -> Result<GUID, String> {
 }
 
 /// The serial port's writing end, as `ctl` writes to it.
-struct Writing(Arc<SerialPort>);
+pub(super) struct Writing(pub(super) Arc<SerialPort>);
 
 impl LineWriter for Writing {
     fn write_line(&self, line: &[u8]) -> std::io::Result<()> {
@@ -441,7 +445,7 @@ fn ask_on_port(ctl: &GuestCtl) -> bool {
 }
 
 /// The serial port read as a stream.
-struct Reading(Arc<SerialPort>);
+pub(super) struct Reading(pub(super) Arc<SerialPort>);
 
 impl Read for Reading {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
@@ -462,6 +466,7 @@ fn wait(
     sink: &Arc<dyn Sink>,
 ) -> Result<bool, String> {
     let started = Instant::now();
+    let mut silent = Silence::from(started);
     let mut asked = false;
     // The shutdown was asked for the card, and nobody has asked for a stop since.
     let mut again = false;
@@ -480,12 +485,9 @@ fn wait(
         }
         if let Some((quiet, heard)) = &silence
             && !heard.load(Ordering::SeqCst)
-            && started.elapsed() >= *quiet
+            && silent.lasts(Instant::now()) >= *quiet
         {
-            sink.note(
-                "The installer has said nothing on the serial port, which it does only when the files \
-                 disk's menu starts it, so the firmware or GRUB started something else. Stopping it.",
-            );
+            sink.problem(NEVER_SPOKE);
             if let Err(error) = running.terminate() {
                 sink.problem(format!("{error}"));
             }

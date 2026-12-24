@@ -192,6 +192,7 @@ impl Main {
                 machine.network_mode = settings.network_mode;
                 machine.forwards = settings.forwards;
                 machine.nested_virtualization = settings.nested_virtualization;
+                machine.camera = settings.camera;
                 machine.vmm_backend = settings.vmm_backend;
             }
             self.follow_draft();
@@ -437,7 +438,7 @@ impl Main {
             self.forget_stop(name);
         }
         let about = About::Job(std::mem::discriminant(&job), job.machine().to_owned());
-        if matches!(answer, Ok(Answer::Ok | Answer::Account { .. })) {
+        if matches!(answer, Ok(Answer::Ok | Answer::Account { .. } | Answer::RemoteDesktop { .. })) {
             self.went_well(&about);
         }
         match (job, answer) {
@@ -449,6 +450,11 @@ impl Main {
             (Job::Account(machine), Ok(Answer::Account { user, password })) => {
                 if self.selected.as_deref() == Some(machine.as_str()) {
                     self.account = Some(Account { machine, user, password });
+                }
+            }
+            (Job::RemoteDesktop(_), Ok(Answer::RemoteDesktop { address, port })) => {
+                if let Err(words) = crate::system::remote_desktop(&address, port) {
+                    self.tell(words, true);
                 }
             }
             (Job::Delete(name), Ok(Answer::Ok)) => {
@@ -631,10 +637,7 @@ impl Main {
     }
 
     pub(super) fn remote_desktop(&mut self) {
-        let Some(address) = self.machine().and_then(address).filter(|_| self.live) else { return };
-        if let Err(words) = crate::system::remote_desktop(&address.to_string()) {
-            self.tell(words, true);
-        }
+        self.ask(Job::RemoteDesktop);
         if self.account.is_none() {
             self.ask(Job::Account);
         }

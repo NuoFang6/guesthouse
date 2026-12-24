@@ -67,7 +67,7 @@ impl<W: Work> Service<W> {
         }
         let record = Record::load(&self.machines.store.disk(&name)).unwrap_or_default();
         let linux = record.guest == Guest::Linux;
-        if !linux && !record.installed {
+        if !linux && !record.installed && !self.is_on_own_vmm(&name) {
             return Answer::Refused {
                 reason: format!("{name} is still setting Windows up; its screen isn't ready yet."),
             };
@@ -90,7 +90,7 @@ impl<W: Work> Service<W> {
         }
         let record = Record::load(&self.machines.store.disk(&name)).unwrap_or_default();
         let linux = record.guest == Guest::Linux;
-        if !linux && !record.installed {
+        if !linux && !record.installed && !self.is_on_own_vmm(&name) {
             return Answer::Refused {
                 reason: format!("{name} is still setting Windows up; its screen isn't ready yet."),
             };

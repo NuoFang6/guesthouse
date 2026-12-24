@@ -135,7 +135,8 @@ fn linux_has_disks_a_network_a_screen_and_sound_in_a_container() {
     let host_fwds = vec![NetHostFwd { host_port: 0, guest_port: PORT, udp: false }];
     let setup = NetHelperSetup { mac, mtu: mtu.into(), host_loopback: false, host_only: false, host_fwds };
     let program = HelperNetCard::this_program().unwrap();
-    let StartedNetHelper { helper, ports, for_vmm } = start_net_helper(&program, &setup, machine()).unwrap();
+    let StartedNetHelper { helper, ports, for_vmm, .. } =
+        start_net_helper(&program, &setup, machine()).unwrap();
     let (mut handles, network) = for_vmm.into_parts();
     let sound = format!(r"\\.\pipe\guesthouse-test-whole-{}", std::process::id());
     let speaker = PacketPipe::serve_for(sound.as_ref(), Some(&jail.sid().unwrap().parse().unwrap())).unwrap();
@@ -173,8 +174,7 @@ fn linux_has_disks_a_network_a_screen_and_sound_in_a_container() {
     let line = json!({"options": options.concat(), "theirs": theirs});
     std::fs::write(file(LINE), line.to_string()).unwrap();
 
-    let said = tempfile::tempfile().unwrap();
-    let [out, err] = [said.try_clone().unwrap(), said.try_clone().unwrap()];
+    let (said, [out, err]) = for_its_words();
     let standard = Handles { stdin: None, stdout: Some(out.into()), stderr: Some(err.into()) };
     let (program, arguments) = (std::env::current_exe().unwrap(), for_child("whole stack", folder.path()));
     let vmm = jail.spawn_with(&program, &arguments.each_ref().map(OsStr::new), standard, handles).unwrap();

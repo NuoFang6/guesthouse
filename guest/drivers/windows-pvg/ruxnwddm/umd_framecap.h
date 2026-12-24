@@ -18,8 +18,9 @@ struct umd_frame_cap {
 	UINT interval;	// that present's flip interval
 };
 
-// flip_interval is the present's DXGI_DDI_FLIP_INTERVAL_TYPE.
-void umd_frame_cap_wait(struct umd_frame_cap *cap, UINT flip_interval);
+// flip_interval is the present's DXGI_DDI_FLIP_INTERVAL_TYPE, turn the swap
+// chain's next turn (NULL: the device's own).
+void umd_frame_cap_wait(struct umd_frame_cap *cap, LONGLONG *turn, UINT flip_interval);
 void umd_frame_cap_owe(struct umd_frame_cap *cap, UINT flip_interval);
 void umd_frame_cap_turn(struct umd_frame_cap *cap);
 void umd_frame_cap_end(struct umd_frame_cap *cap);
