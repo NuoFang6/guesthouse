@@ -7,6 +7,7 @@ use crate::hypervisor::kvm::{KvmVcpuConfig, KvmVcpuManager, KvmVm, KvmVmConfig};
 use crate::hypervisor::{IoeventRegistry, IrqChip, Stage2Mapper};
 use crate::mmio::MmioRouter;
 use crate::pio::{PioDevice, PioRouter};
+use crate::skipped::{not_for_this_pc, skipped};
 use crate::traits::MmioDevice;
 
 struct CaptureSerial {
@@ -88,15 +89,15 @@ fn live_kvm_hyperv_cpuid_synic_routes_and_eventfd() {
     use kvm_bindings::{KVM_MAX_CPUID_ENTRIES, Msrs, kvm_msr_entry};
 
     if !Path::new("/dev/kvm").exists() {
-        return;
+        return skipped("no /dev/kvm");
     }
     let vm = match KvmVm::new(KvmVmConfig { create_pit2: false, ..Default::default() }) {
-        Err(VmmError::Denied | VmmError::NoDevice) => return,
+        Err(VmmError::Denied | VmmError::NoDevice) => return skipped("/dev/kvm can't be used"),
         other => other.unwrap(),
     };
     let caps = vm.probe_hyperv_caps();
     if !caps.hyperv || !(caps.synic || caps.synic2) {
-        return;
+        return not_for_this_pc("its KVM has no Hyper-V");
     }
     let mem = Arc::new(GuestMemory::new_shm(0, 4 << 20).unwrap());
     let mapper = vm.stage2_mapper();
@@ -147,11 +148,11 @@ fn live_kvm_hyperv_cpuid_synic_routes_and_eventfd() {
 #[test]
 fn live_kvm_smm_maps_both_address_spaces_injects_smi_and_reads_vcpu_events() {
     if !Path::new("/dev/kvm").exists() {
-        return;
+        return skipped("no /dev/kvm");
     }
     let vm = KvmVm::new(KvmVmConfig { create_pit2: false, ..Default::default() }).unwrap();
     if !vm.caps().supports_full_smm() {
-        return;
+        return not_for_this_pc("its KVM has no full SMM");
     }
     const LOW: usize = 4 << 20;
     let mem = Arc::new(GuestMemory::new_shm(0, LOW).unwrap());
@@ -186,7 +187,7 @@ fn live_kvm_smm_maps_both_address_spaces_injects_smi_and_reads_vcpu_events() {
 #[test]
 fn live_kvm_vm_caps_irqfd_ioeventfd_clock_and_borrowed_fd_adoption() {
     if !Path::new("/dev/kvm").exists() {
-        return;
+        return skipped("no /dev/kvm");
     }
 
     // Adopt a pre-opened `/dev/kvm` OwnedFd (jail startup path).
@@ -250,7 +251,7 @@ fn live_kvm_pause_holds_the_tsc_of_all_vcpus_and_keeps_the_masterclock() {
     use crate::hypervisor::kvm::tsc::{KvmClockOps, TscOffsetOps, VcpuTscFd};
 
     if !Path::new("/dev/kvm").exists() {
-        return;
+        return skipped("no /dev/kvm");
     }
     let vm = KvmVm::new(KvmVmConfig::default()).expect("KvmVm::new");
     let clock = vm.vm_clock();
@@ -259,12 +260,12 @@ fn live_kvm_pause_holds_the_tsc_of_all_vcpus_and_keeps_the_masterclock() {
         clock.register_vcpu(vcpu).expect("register_vcpu");
     }
     let Some(fds) = vcpus.iter().map(|v| VcpuTscFd::new(v).unwrap()).collect::<Option<Vec<_>>>() else {
-        return; // Linux before 5.16.
+        return not_for_this_pc("Linux before 5.16");
     };
     // KVM pairs its clock with the TSC only after the first guest entry or KVM_SET_CLOCK.
     vm.vm_fd().write_clock(1_000_000_000).unwrap();
     if vm.vm_fd().read_clock().unwrap().host_tsc.is_none() {
-        return; // The host keeps time by something else.
+        return not_for_this_pc("the host doesn't keep time by the TSC");
     }
 
     let khz = u64::from(vcpus[0].get_tsc_khz().unwrap());
@@ -293,7 +294,7 @@ fn live_kvm_pause_holds_the_tsc_of_all_vcpus_and_keeps_the_masterclock() {
 #[test]
 fn live_kvm_runs_16bit_guest_out_3f8_hlt_and_stop_cont_barrier() {
     if !Path::new("/dev/kvm").exists() {
-        return;
+        return skipped("no /dev/kvm");
     }
 
     let vm = KvmVm::new(KvmVmConfig {

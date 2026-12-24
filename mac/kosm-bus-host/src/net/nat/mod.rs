@@ -28,6 +28,8 @@ mod tcp;
 mod tests_forwards;
 #[cfg(test)]
 mod tests_many;
+#[cfg(all(test, windows))]
+mod tests_sleep;
 #[cfg(test)]
 mod tests_v6;
 mod udp_icmp;
@@ -714,10 +716,10 @@ impl NetEngine {
         }
 
         // Schedule timeout for pending/half-open TCP connections so they are reaped promptly.
-        let now_std = Instant::now();
+        let now_awake = ConnectionInstant::now();
         for conn in self.tcp_conns.values() {
             if let Some(ref p) = conn.pending_syn {
-                let rem = p.deadline.saturating_duration_since(now_std);
+                let rem = p.deadline.saturating_duration_since(now_awake);
                 timeout = Some(timeout.map_or(rem, |cur| cur.min(rem)));
             } else if conn.needs_half_open_timer(&self.sockets) {
                 let rem = TCP_HALF_OPEN_TIMEOUT.saturating_sub(conn.last_activity.elapsed());
@@ -728,15 +730,15 @@ impl NetEngine {
         // Only schedule periodic timeout if transient UDP/DNS/ICMP NAT entries exist.
         for entry in self.dns_pending.values() {
             let patience = if entry.to_pass_on.is_some() { DNS_PATIENCE } else { DNS_IDLE_TIMEOUT };
-            let rem = patience.saturating_sub(now_std.duration_since(entry.created));
+            let rem = patience.saturating_sub(now_awake.duration_since(entry.created));
             timeout = Some(timeout.map_or(rem, |cur| cur.min(rem)));
         }
         for entry in self.udp_by_id.values() {
-            let rem = UDP_IDLE_TIMEOUT.saturating_sub(now_std.duration_since(entry.last_used));
+            let rem = UDP_IDLE_TIMEOUT.saturating_sub(now_awake.duration_since(entry.last_used));
             timeout = Some(timeout.map_or(rem, |cur| cur.min(rem)));
         }
         for entry in self.icmp_by_id.values() {
-            let rem = ICMP_IDLE_TIMEOUT.saturating_sub(now_std.duration_since(entry.last_used));
+            let rem = ICMP_IDLE_TIMEOUT.saturating_sub(now_awake.duration_since(entry.last_used));
             timeout = Some(timeout.map_or(rem, |cur| cur.min(rem)));
         }
 

@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The guest's pings of other machines, over the ICMP sockets the kernel gives any user.
 
-use super::NetEngine;
 use super::sockets::{open_icmp_v4_dgram, recvfrom_addr, sendto_addr};
 use super::tags::{TAG_ICMP_PING, make_tag};
+use super::{ConnectionInstant, NetEngine};
 use crate::fd::{AsRawFd, OwnedFd};
 use crate::net::dhcp_dns::{GW_MAC, build_ipv4_icmp_frame};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::Ordering;
-use std::time::Instant;
 
 pub(super) struct IcmpPingEntry {
     pub(super) id: usize,
@@ -16,7 +15,7 @@ pub(super) struct IcmpPingEntry {
     pub(super) guest_ip: Ipv4Addr,
     pub(super) target_ip: Ipv4Addr,
     pub(super) orig_ident: u16,
-    pub(super) last_used: Instant,
+    pub(super) last_used: ConnectionInstant,
 }
 
 impl NetEngine {
@@ -29,7 +28,7 @@ impl NetEngine {
 
         let fd = if let Some(&id) = self.icmp_by_key.get(&key) {
             if let Some(entry) = self.icmp_by_id.get_mut(&id) {
-                entry.last_used = Instant::now();
+                entry.last_used = ConnectionInstant::now();
                 entry.fd.as_raw_fd()
             } else {
                 return;
@@ -70,7 +69,7 @@ impl NetEngine {
                     guest_ip: src_ip,
                     target_ip: dst_ip,
                     orig_ident,
-                    last_used: Instant::now(),
+                    last_used: ConnectionInstant::now(),
                 },
             );
             raw
@@ -83,7 +82,7 @@ impl NetEngine {
 
     pub(super) fn read_icmp_ping(&mut self, id: usize) {
         let Some((fd, guest_ip, target_ip, orig_ident)) = self.icmp_by_id.get_mut(&id).map(|e| {
-            e.last_used = Instant::now();
+            e.last_used = ConnectionInstant::now();
             (e.fd.as_raw_fd(), e.guest_ip, e.target_ip, e.orig_ident)
         }) else {
             return;

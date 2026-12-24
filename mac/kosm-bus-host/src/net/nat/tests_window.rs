@@ -399,6 +399,21 @@ fn a_guest_is_heard_while_the_program_on_the_host_reads_nothing() {
     }
 }
 
+/// The other side of a sleep that counts as nothing: a guest or a program that is really gone is still found out.
+#[cfg(windows)]
+#[test]
+fn a_guest_that_is_silent_while_the_pc_is_awake_loses_its_connection() {
+    for v6 in [false, true] {
+        let mut nat = Connection::new(v6).nat;
+        for (seconds, left) in [(60, 1), (120, 0)] {
+            crate::net::nat::awake::go_on(Duration::from_secs(seconds));
+            nat.answers();
+            nat.engine.reap_closed_tcp();
+            assert_eq!(nat.engine.tcp_conns.len(), left, "after {seconds} s more (IPv6: {v6})");
+        }
+    }
+}
+
 #[test]
 fn acks_without_end_cost_nothing_and_keep_no_connection_alive() {
     let mut connection = Connection::new(false);
@@ -439,38 +454,6 @@ fn acks_without_end_cost_nothing_and_keep_no_connection_alive() {
     }
 }
 
-/// Two minutes of silence end a connection, unless the guest can't say anything.
-#[cfg(windows)]
-#[test]
-fn a_held_guest_keeps_its_connections_and_a_silent_one_does_not() {
-    for (v6, held) in [(false, true), (true, true), (false, false)] {
-        let connection = Connection::new(v6);
-        let (mut nat, port) = (connection.nat, connection.port);
-        nat.hold(held);
-        let before = nat.engine.smol_now();
-        awake::go_on(Duration::from_secs(3 * 3600));
-        nat.answers();
-        if held {
-            assert_eq!(nat.engine.smol_now(), before, "its time went on");
-            assert_eq!(nat.engine.compute_wait_timeout(), None);
-            // One more has no place, and doesn't take the place of the one that is there.
-            let places = std::mem::replace(&mut nat.engine.budget.max_tcp, 1);
-            nat.tcp_pkt(GW_IPV6_ULA, port, 45_000, 100, SYN);
-            assert!(nat.engine.tcp_tuples.keys().map(|tuple| tuple.guest_port).eq([GUEST_PORT]));
-            nat.engine.budget.max_tcp = places;
-        }
-        nat.hold(false);
-        nat.answers();
-        nat.engine.reap_closed_tcp();
-        assert_eq!(nat.engine.tcp_conns.len(), usize::from(held));
-        // From then on its silence counts again.
-        awake::go_on(Duration::from_secs(600));
-        nat.answers();
-        nat.engine.reap_closed_tcp();
-        assert!(nat.engine.tcp_conns.is_empty());
-    }
-}
-
 /// The guest is slow, so there is always something that waits for room, here of others.
 #[test]
 fn a_connection_that_has_ended_waits_for_its_last_answer_only_while_nobody_needs_its_place() {
@@ -505,5 +488,37 @@ fn a_connection_that_has_ended_waits_for_its_last_answer_only_while_nobody_needs
             assert_eq!(connection.nat.engine.tcp_conns.len(), 1, "the new one has no place");
         }
         assert!(!connection.nat.engine.tcp_conns.contains_key(&ended), "it is kept");
+    }
+}
+
+/// Two minutes of silence end a connection, unless the guest can't say anything.
+#[cfg(windows)]
+#[test]
+fn a_held_guest_keeps_its_connections_and_a_silent_one_does_not() {
+    for (v6, held) in [(false, true), (true, true), (false, false)] {
+        let connection = Connection::new(v6);
+        let (mut nat, port) = (connection.nat, connection.port);
+        nat.hold(held);
+        let before = nat.engine.smol_now();
+        awake::go_on(Duration::from_secs(3 * 3600));
+        nat.answers();
+        if held {
+            assert_eq!(nat.engine.smol_now(), before, "its time went on");
+            assert_eq!(nat.engine.compute_wait_timeout(), None);
+            // One more has no place, and doesn't take the place of the one that is there.
+            let places = std::mem::replace(&mut nat.engine.budget.max_tcp, 1);
+            nat.tcp_pkt(GW_IPV6_ULA, port, 45_000, 100, SYN);
+            assert!(nat.engine.tcp_tuples.keys().map(|tuple| tuple.guest_port).eq([GUEST_PORT]));
+            nat.engine.budget.max_tcp = places;
+        }
+        nat.hold(false);
+        nat.answers();
+        nat.engine.reap_closed_tcp();
+        assert_eq!(nat.engine.tcp_conns.len(), usize::from(held));
+        // From then on its silence counts again.
+        awake::go_on(Duration::from_secs(600));
+        nat.answers();
+        nat.engine.reap_closed_tcp();
+        assert!(nat.engine.tcp_conns.is_empty());
     }
 }

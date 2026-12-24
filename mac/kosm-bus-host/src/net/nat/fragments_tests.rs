@@ -8,6 +8,7 @@ use crate::net::dhcp_dns::{
 };
 use smoltcp::wire::EthernetAddress;
 use std::net::UdpSocket;
+use std::time::Instant;
 
 const MTU: usize = 1500;
 
@@ -116,7 +117,7 @@ fn a_guest_that_never_sends_the_rest_takes_little_memory() {
     });
     assert_eq!(most, MOST_PIECES);
 
-    if let Some(long_ago) = Instant::now().checked_sub(PATIENCE) {
+    if let Some(long_ago) = ConnectionInstant::now().checked_sub(PATIENCE) {
         fragments.0.iter_mut().for_each(|waiting| waiting.since = long_ago);
         assert!(fragments.take(&[]).is_none());
         assert!(fragments.0.is_empty());
