@@ -33,7 +33,7 @@ pub(in crate::snapshots) fn may_be_cut_off() {
 }
 
 /// Does `work` until `changes` files have been changed and one more. It's `None` if the power was cut then.
-fn cut_after<T>(changes: u32, work: impl FnOnce() -> T) -> Option<T> {
+pub(crate) fn cut_after<T>(changes: u32, work: impl FnOnce() -> T) -> Option<T> {
     LEFT.set(Some(changes));
     let done = catch_unwind(AssertUnwindSafe(work));
     LEFT.set(None);

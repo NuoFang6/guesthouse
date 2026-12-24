@@ -18,6 +18,8 @@ use crate::pio::{PioDevice, PioRouterBuilder};
 use crate::skipped::{not_for_this_pc, skipped};
 use crate::traits::MmioDevice;
 
+mod nested;
+
 const RAM: usize = 256 * 1024;
 pub(super) const CODE: u64 = 0x1000;
 pub(super) const DEVICE: u64 = 0x8_0000;
@@ -141,13 +143,27 @@ pub(super) fn start_in_real_mode(
 
 /// `None` on a PC that can't run one.
 pub(super) fn vm(num_vcpus: u32, code: &[u8]) -> Option<Vm> {
+    vm_with(num_vcpus, code, RAM)
+}
+
+/// As [`vm`], with another size of RAM. More than [`DEVICE`] hides that.
+pub(super) fn vm_with(num_vcpus: u32, code: &[u8], ram: usize) -> Option<Vm> {
+    vm_made_by(WhpPartition::new, num_vcpus, code, ram)
+}
+
+fn vm_made_by(
+    make: impl FnOnce(u32) -> Result<WhpPartition, VmmError>,
+    num_vcpus: u32,
+    code: &[u8],
+    ram: usize,
+) -> Option<Vm> {
     if let Err(err) = WhpPartition::available() {
         skipped(&err.to_string());
         return None;
     }
     let turn = one_at_a_time();
-    let partition = Arc::new(WhpPartition::new(num_vcpus).unwrap());
-    let mem = Arc::new(GuestMemory::new_shm(0, RAM).unwrap());
+    let partition = Arc::new(make(num_vcpus).unwrap());
+    let mem = Arc::new(GuestMemory::new_shm(0, ram).unwrap());
     mem.write_bytes(CODE, code).unwrap();
     let mapper = WhpStage2Mapper::new(Arc::clone(&partition));
     mapper.map_guest_memory(&mem).unwrap();

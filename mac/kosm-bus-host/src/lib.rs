@@ -16,6 +16,8 @@ pub(crate) mod fd {
     pub(crate) use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 }
 #[cfg(windows)]
+pub mod camera;
+#[cfg(windows)]
 pub mod fd;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod fs;
@@ -39,6 +41,8 @@ mod shm;
 #[cfg(windows)]
 #[path = "shm/windows.rs"]
 mod shm;
+#[cfg(windows)]
+pub mod sound_player;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod stream;
 #[cfg(any(target_os = "macos", target_os = "linux"))]

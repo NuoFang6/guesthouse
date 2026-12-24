@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Virtual USB 2.0 High-Speed UVC 1.0 camera (`VID=0x46f4`, `PID=0x4743`) attached to xHCI
-//! Port 3 and fed by raw `640x480` YUY2 frames (`614_400` bytes) over `<run_dir>/camera.sock`.
+//! Port 3 and fed by raw `640x480` YUY2 frames (`614_400` bytes) over `<run_dir>/camera.sock`, or on Windows
+//! from a helper that has the PC's camera only while the guest waits for pictures.
 //!
 //! Uses a Bulk IN streaming endpoint (`EP 0x81`, `wMaxPacketSize = 512`) so idle guests cause
 //! zero polling wakeups and never require an isochronous microframe timer.
 
+#[cfg(windows)]
+mod link;
 #[cfg(unix)]
 mod socket;
 
+#[cfg(windows)]
+pub use link::CameraLink;
 #[cfg(unix)]
 pub use socket::CameraSocketServer;
 
@@ -16,6 +21,8 @@ use super::device::{
     SetupPacket, TransferResult, UsbDevice, handle_common_standard_control, string_descriptor,
 };
 use super::regs::SPEED_HIGH;
+#[cfg(windows)]
+use std::thread::Thread;
 
 pub(super) const CAMERA_WIDTH: u16 = 640;
 pub(super) const CAMERA_HEIGHT: u16 = 480;
@@ -23,6 +30,10 @@ pub(super) const CAMERA_FRAME_BYTES: usize = (CAMERA_WIDTH as usize) * (CAMERA_H
 const FRAME_INTERVAL_100NS: u32 = 1_000_000; // 10 fps in 100 ns UVC units
 const FRAME_BIT_RATE: u32 = (CAMERA_FRAME_BYTES as u32) * 8 * 10;
 const BULK_MAX_PACKET: u16 = 512;
+/// What the camera says is the most in one payload, header and all. Linux makes a transfer of each, and has at most 32
+/// packets in one. With one packet in each, a picture is more than a thousand transfers, and there is about one
+/// picture a second.
+const PAYLOAD_BYTES: usize = 32 * BULK_MAX_PACKET as usize;
 const PROBE_LEN: usize = 26; // UVC 1.0 uncompressed probe/commit struct
 
 // UVC class-specific descriptors & requests.
@@ -260,7 +271,7 @@ fn build_probe_reply() -> Vec<u8> {
     reply[3] = 1; // bFrameIndex
     reply[4..8].copy_from_slice(&FRAME_INTERVAL_100NS.to_le_bytes());
     reply[18..22].copy_from_slice(&(CAMERA_FRAME_BYTES as u32).to_le_bytes());
-    reply[22..26].copy_from_slice(&(BULK_MAX_PACKET as u32).to_le_bytes());
+    reply[22..26].copy_from_slice(&(PAYLOAD_BYTES as u32).to_le_bytes());
     reply
 }
 
@@ -273,6 +284,12 @@ pub(super) struct UsbUvcCamera {
     sent: usize,
     streaming: bool,
     fid: u8,
+    /// Who brings the pictures, to be woken when the guest waits for one.
+    #[cfg(windows)]
+    brings: Option<Thread>,
+    /// Whether the guest took some of a picture since somebody asked.
+    #[cfg(windows)]
+    took: bool,
 }
 
 impl UsbUvcCamera {
@@ -285,7 +302,29 @@ impl UsbUvcCamera {
             sent: 0,
             streaming: false,
             fid: 0,
+            #[cfg(windows)]
+            brings: None,
+            #[cfg(windows)]
+            took: false,
         }
+    }
+
+    /// Whether the guest took some of a picture since this was asked last.
+    #[cfg(windows)]
+    pub(super) fn took_some(&mut self) -> bool {
+        std::mem::take(&mut self.took)
+    }
+
+    /// Names the thread that brings the pictures. It outlasts resets of the guest.
+    #[cfg(windows)]
+    pub(super) fn wakes(&mut self, thread: Option<Thread>) {
+        self.brings = thread;
+    }
+
+    /// Whether the guest has set it up, without which it means no camera.
+    #[cfg(windows)]
+    pub(super) fn is_configured(&self) -> bool {
+        self.config_value != 0
     }
 
     /// Replace the pending complete YUY2 frame without interrupting an in-flight frame.
@@ -387,6 +426,10 @@ impl UsbDevice for UsbUvcCamera {
         }
         if !self.streaming {
             let Some(frame) = self.latest.take() else {
+                #[cfg(windows)]
+                if let Some(thread) = &self.brings {
+                    thread.unpark();
+                }
                 return TransferResult::Nak;
             };
             self.sending = frame;
@@ -407,6 +450,10 @@ impl UsbDevice for UsbUvcCamera {
         out.push(flags);
         out.extend_from_slice(&self.sending[self.sent..self.sent + n]);
         self.sent += n;
+        #[cfg(windows)]
+        {
+            self.took = true;
+        }
         TransferResult::Complete(out)
     }
 }

@@ -7,14 +7,14 @@
 //! Where there is no Direct3D the ring is in memory instead, see [`super::memory`].
 //!
 //! Nothing here waits for a viewer or for the card. A viewer that is slow gets the newest picture once it gives
-//! a texture back, and one that hangs has at most two rings and one packet waiting for it. A new viewer takes
-//! the place of the old one, as on Linux.
+//! a texture back, and one that hangs has at most two rings and one packet waiting for it. This is for one
+//! viewer; where it has a second end of the pipe, a new viewer takes the place of the old one, as on Linux.
+//! [`seats`] has one of these for each viewer.
 //!
 //! The protocol has no word for which card the textures are on, and a viewer needs none: one that can't open
 //! them looks for the card that can.
 
 use std::collections::BTreeSet;
-use std::ffi::OsStr;
 use std::io;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -26,19 +26,19 @@ use self::painter::{Begun, End, Studio, Wanted};
 use self::viewer::Viewer;
 use super::cards::Cards;
 use super::gpu::Direct3D;
-use super::memory::{FrameMemory, Processor};
 use super::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888, RamFbConfig,
     RamFbFrameSink,
 };
 use crate::mem::GuestMemory;
-use crate::os::{PipeEnd, RawObject, serve_unbuffered_pipe};
+use crate::os::{PipeEnd, RawObject};
 
 mod painter;
+mod seats;
 mod viewer;
 
-/// The one with a viewer, and one for the next to come to.
-const PLACES: usize = 2;
+pub use seats::FramePipeSeats;
+
 /// One on the viewer's screen, one on its way there, and one to fill.
 const RING_SLOTS: usize = 3;
 /// The rows of a picture lie one after the other.
@@ -269,26 +269,17 @@ impl<C: Cards> Sink<C> {
 /// The pipe, with its name taken.
 pub struct FramePipeRamFbSink<C: Cards = Direct3D>(Mutex<Sink<C>>);
 
-impl FramePipeRamFbSink {
-    /// Take `name`, the full name of a pipe, `\\.\pipe\...`.
-    pub fn bind(name: &OsStr) -> io::Result<Self> {
-        Self::with_cards(name, Direct3D)
-    }
-}
-
-impl FramePipeRamFbSink<Processor> {
-    /// The same for a VMM that has no Direct3D, with its pictures in `memory`.
-    pub fn bind_in_memory(name: &OsStr, memory: FrameMemory) -> io::Result<Self> {
-        Self::with_cards(name, Processor::new(memory)?)
-    }
-}
-
 impl<C: Cards> FramePipeRamFbSink<C> {
-    fn with_cards(name: &OsStr, cards: C) -> io::Result<Self> {
-        // Unbuffered, to know which handles a viewer has read of when it goes.
-        let ends = serve_unbuffered_pipe(name, PLACES)?.into_iter().map(Some).collect();
-        Ok(Self(Mutex::new(Sink {
-            ends,
+    /// With an end for a viewer, and one for the next to come to.
+    #[cfg(test)]
+    fn with_cards(name: &std::ffi::OsStr, cards: C) -> io::Result<Self> {
+        Ok(Self::on(crate::os::serve_unbuffered_pipe(name, 2)?, cards))
+    }
+
+    /// The ends are unbuffered, to know which handles a viewer has read of when it goes.
+    fn on(ends: Vec<PipeEnd>, cards: C) -> Self {
+        Self(Mutex::new(Sink {
+            ends: ends.into_iter().map(Some).collect(),
             viewer: None,
             studio: Studio::new(cards),
             complaints: Complaints::new(),
@@ -296,7 +287,7 @@ impl<C: Cards> FramePipeRamFbSink<C> {
             frames: 0,
             last_ring: None,
             last_mapping: None,
-        })))
+        }))
     }
 
     fn sink(&self) -> MutexGuard<'_, Sink<C>> {

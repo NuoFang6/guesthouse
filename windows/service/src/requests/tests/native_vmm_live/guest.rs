@@ -6,8 +6,6 @@ use std::net::Ipv4Addr;
 
 pub const WIDTH: u32 = 800;
 pub const HEIGHT: u32 = 600;
-/// What of the picture the console draws on: whole lines of 16.
-pub const DRAWN: u32 = HEIGHT / 16 * 16;
 /// Memory that Linux leaves alone, for the picture. The kernel is far below it, and its files are above.
 const PICTURE: u32 = 0x1000_0000;
 const COMMAND_LINE: &str = "console=ttyS0 panic=-1 quiet nokaslr memmap=16M$0x10000000";
@@ -26,12 +24,12 @@ pub const PORT: u16 = 22;
 const COLOUR: &[u8] = b"\x1b[?25l\x1b[44m\x1b[2J\x1b[H";
 const NUMBER_AT: u64 = 9;
 
-fn jump(opcode: &[u8], distance: i64) -> Vec<u8> {
+pub fn jump(opcode: &[u8], distance: i64) -> Vec<u8> {
     [opcode, &i32::try_from(distance).unwrap().to_le_bytes()].concat()
 }
 
 /// `code` again and again.
-fn forever(mut code: Vec<u8>) -> Vec<u8> {
+pub fn forever(mut code: Vec<u8>) -> Vec<u8> {
     const JUMP: usize = 5;
     let back = -((code.len() + JUMP) as i64);
     code.extend(jump(&[0xe9], back));

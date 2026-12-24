@@ -12,7 +12,8 @@
 //! A machine on Guesthouse's own VMM has no such sockets, but two pipes, for the picture and for the input. A
 //! VMM in its container lets no program of the user's at them, and puts the pictures in memory. So the service
 //! opens both, and puts them and that memory into the viewer's process. Last come their numbers there (each a
-//! u64, 0 for none).
+//! u64, 0 for none). A VMM that lets go of the viewer's pipe for the input gets another connection, and a record
+//! with that number alone.
 //!
 //! A VMM without a container puts each picture's handle into the process that opened the pipe, so its viewer
 //! opens them itself. For that one the VMM's process (a u32, 0 for none) and the names of the two pipes (each a
@@ -40,6 +41,8 @@ pub enum OwnVmm {
     },
     /// By the names of its pipes. One that another process than this serves is let go.
     Named { process: u32, frames: String, input: String },
+    /// Another pipe for the input, in the place of the one that a viewer has had, as a handle too.
+    Input(u64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +74,7 @@ impl Handoff {
             Some(OwnVmm::Open { frames, input, memory }) => {
                 ((0, "", ""), [*frames, input.unwrap_or(0), *memory])
             }
+            Some(OwnVmm::Input(input)) => ((0, "", ""), [0, *input, 0]),
         };
         bytes.extend(named.0.to_le_bytes());
         push_text(&mut bytes, named.1);
@@ -137,6 +141,7 @@ impl Handoff {
         let own_vmm = match handles {
             _ if process != 0 => Some(named),
             [0, 0, 0] => None,
+            [0, input, 0] => Some(OwnVmm::Input(input)),
             [frames, input, memory] if frames != 0 && memory != 0 => {
                 Some(OwnVmm::Open { frames, input: Some(input).filter(|input| *input != 0), memory })
             }
@@ -176,7 +181,7 @@ mod tests {
         let named = OwnVmm::Named { process: 7, frames: r"\\.\pipe\f".into(), input: r"\\.\pipe\i".into() };
         let open = OwnVmm::Open { frames: 0x1a4, input: Some(0x1a8), memory: u64::MAX };
         let only_looks = OwnVmm::Open { frames: 0x1a4, input: None, memory: 0x1a8 };
-        for vmm in [named, open, only_looks] {
+        for vmm in [named, open, only_looks, OwnVmm::Input(0x1a8)] {
             let own = Handoff { screen: None, helper: None, own_vmm: Some(vmm), ..handoff.clone() };
             assert_eq!(Handoff::decode(&own.encode()), Ok(own));
         }

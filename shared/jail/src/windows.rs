@@ -21,7 +21,7 @@
 //! text gets out.
 //!
 //! A program that runs a guest gets a little more, see [`machine`], and one that helps it a little less, see
-//! [`helper`].
+//! [`helper`]. The one that plays its sound runs as whoever hears it, see [`sound`].
 
 use access::Line;
 use std::ffi::{OsStr, OsString};
@@ -32,6 +32,7 @@ use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle,
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::slice;
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{
@@ -46,7 +47,7 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE};
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
     JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation, SetInformationJobObject,
@@ -72,12 +73,14 @@ mod machine;
 mod named;
 mod network;
 mod own_access;
+mod sound;
 mod unjailed;
 
 pub use applied::{Applied, applied};
 pub use handed_down::{HandedDown, start_apart};
 pub use named::{name_handles, take_named};
 use own_access::OwnAccess;
+pub use sound::ToPlay;
 pub use unjailed::start_unjailed;
 
 /// Process mitigations, by the bits Windows' SDK gives them in the first word of
@@ -132,6 +135,8 @@ pub struct Jail {
     /// The files that it is let at, each with what it may do there.
     files: Vec<LetAt>,
     variables: Vec<(OsString, OsString)>,
+    /// Whom the program runs as, if that isn't this process's own user.
+    user: Option<Arc<OwnedHandle>>,
 }
 
 /// One that a jail's program is let at.
@@ -156,6 +161,8 @@ enum Runs {
     NetworkWithThisPc,
     /// To do one thing for a machine, see [`helper`].
     Helper,
+    /// To play a machine's sound, see [`sound`].
+    Sound,
 }
 
 /// The standard handles a jailed program gets. Each is moved in and closed in the parent once the
@@ -167,11 +174,21 @@ pub struct Handles {
     pub stderr: Option<OwnedHandle>,
 }
 
-/// A program running in a jail. Dropping it closes the job, which stops the program.
+/// A program running in a jail. Dropping it stops the program: that closes its job, or ends it where it isn't in one
+/// from here.
 #[derive(Debug)]
 pub struct Jailed {
     process: OwnedHandle,
-    _job: OwnedHandle,
+    job: Option<OwnedHandle>,
+}
+
+impl Drop for Jailed {
+    fn drop(&mut self) {
+        if self.job.is_none() {
+            // One that has ended already refuses it.
+            let _ = self.kill();
+        }
+    }
 }
 
 /// Takes away what any single container may do with the file `path`, for a program that has it to itself and runs
@@ -190,6 +207,7 @@ impl Jail {
             runs: Runs::Reader,
             files: Vec::new(),
             variables: Vec::new(),
+            user: None,
         }
     }
 
@@ -255,7 +273,7 @@ impl Jail {
     fn container(&self) -> io::Result<Container> {
         match self.runs {
             Runs::Reader => Container::open(&self.profile),
-            Runs::Machine | Runs::Helper | Runs::Network | Runs::NetworkWithThisPc => {
+            Runs::Machine | Runs::Helper | Runs::Sound | Runs::Network | Runs::NetworkWithThisPc => {
                 Container::derive(&self.profile)
             }
         }
@@ -284,7 +302,7 @@ impl Jail {
     ) -> io::Result<Jailed> {
         let container = self.container()?;
         self.let_at_files(&container)?;
-        let own_access = OwnAccess::new()?;
+        let own_access = self.own_access()?;
         // The program of a machine is one for all of them, installed where Windows lets every container run
         // it. A line for each in its access list would only make that longer.
         let token = match self.runs {
@@ -297,8 +315,14 @@ impl Jail {
             Runs::Network => Some(machine::token(&container, &network::CAPABILITIES, &own_access)?),
             Runs::NetworkWithThisPc => Some(network::token_with_this_pc()?),
             Runs::Helper => Some(machine::token(&container, &[], &own_access)?),
+            Runs::Sound => Some(self.sounds_token(&container, &sound::CAPABILITIES, &own_access)?),
         };
-        let job = job(self.memory_limit)?;
+        // Windows has the processes of a job in the job's own session. One that is started into another session puts
+        // itself in a job there (`from_inside::limit_itself`).
+        let job = match self.runs {
+            Runs::Sound => None,
+            _ => Some(job(self.memory_limit, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?),
+        };
 
         let standard = [&handles.stdin, &handles.stdout, &handles.stderr];
         let handed = HandedDown::new(standard.into_iter().flatten().chain(&more).map(AsHandle::as_handle))?;
@@ -310,7 +334,11 @@ impl Jail {
             CapabilityCount: 1,
             Reserved: 0,
         };
-        let mitigations: u64 = mitigation::ALL;
+        let mitigations: u64 = match self.runs {
+            // Windows' libraries for sound don't load without them.
+            Runs::Sound => mitigation::ALL & !mitigation::NO_WIN32K_CALLS,
+            _ => mitigation::ALL,
+        };
         let child_policy: u32 = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
         let packages_policy: u32 = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
         let attributes = AttributeList::new(ATTRIBUTES)?;
@@ -347,6 +375,11 @@ impl Jail {
         startup.StartupInfo.hStdOutput = raw(&handles.stdout);
         startup.StartupInfo.hStdError = raw(&handles.stderr);
         startup.lpAttributeList = attributes.list;
+        // Another user's is in another session, which this process has no desktop of.
+        let mut desktop = wide(OsStr::new(sound::DESKTOP))?;
+        if self.user.is_some() {
+            startup.StartupInfo.lpDesktop = desktop.as_mut_ptr();
+        }
 
         let application = wide(program.as_os_str())?;
         let mut command_line = wide(&command_line(program.as_os_str(), arguments))?;
@@ -398,21 +431,24 @@ impl Jail {
         let (process, thread) = unsafe {
             (OwnedHandle::from_raw_handle(started.hProcess), OwnedHandle::from_raw_handle(started.hThread))
         };
-        // SAFETY: both handles are open.
-        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) } == 0 {
-            let error = io::Error::last_os_error();
-            // SAFETY: the process is ours and never ran.
-            unsafe { TerminateProcess(process.as_raw_handle(), 1) };
-            return Err(error);
+        if let Some(job) = &job {
+            // SAFETY: both handles are open.
+            if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) } == 0 {
+                let error = io::Error::last_os_error();
+                // SAFETY: the process is ours and never ran.
+                unsafe { TerminateProcess(process.as_raw_handle(), 1) };
+                return Err(error);
+            }
         }
-        // Should this fail, or the next, the job's last handle closes and ends it.
-        own_access.set_for_what_it_makes(&process)?;
+        // Should anything fail from here on, this ends it.
+        let jailed = Jailed { process, job };
+        own_access.set_for_what_it_makes(&jailed.process)?;
         // SAFETY: the thread is open, and suspended once, by CREATE_SUSPENDED.
         if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
             return Err(io::Error::last_os_error());
         }
         drop((handles, more));
-        Ok(Jailed { process, _job: job })
+        Ok(jailed)
     }
 }
 
@@ -553,9 +589,9 @@ impl Drop for Container {
     }
 }
 
-/// A job that stops its process when its last handle closes, lets it start nothing, and keeps it
-/// from the desktop: no clipboard, no other windows, no display settings.
-fn job(memory_limit: usize) -> io::Result<OwnedHandle> {
+/// A job that lets its process start nothing, and keeps it from the desktop: no clipboard, no other windows, no
+/// display settings. With `KILL_ON_JOB_CLOSE` as `more` it stops its process when its last handle closes.
+fn job(memory_limit: usize, more: JOB_OBJECT_LIMIT) -> io::Result<OwnedHandle> {
     // SAFETY: no security attributes and no name.
     let handle = unsafe { CreateJobObjectW(null(), null()) };
     if handle.is_null() {
@@ -565,7 +601,7 @@ fn job(memory_limit: usize) -> io::Result<OwnedHandle> {
     let job = unsafe { OwnedHandle::from_raw_handle(handle) };
     // SAFETY: an all-zero limit block is valid, and the fields used are set below.
     let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    limits.BasicLimitInformation.LimitFlags = more
         | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
         | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
         | JOB_OBJECT_LIMIT_PROCESS_MEMORY;

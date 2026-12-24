@@ -106,6 +106,34 @@ fn a_guest_with_many_connections_leaves_nothing_behind() {
     assert!(grown < 300, "{grown} handles more than before");
 }
 
+#[cfg(windows)]
+#[test]
+fn a_held_guest_does_not_lose_what_it_talks_to_without_a_connection() {
+    let long = Duration::from_secs(200);
+    let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let to = silent.local_addr().unwrap();
+    for held in [true, false] {
+        let mut nat = Nat::new(true);
+        nat.engine.apply_test_overrides(Vec::new(), Some(vec![to]));
+        let mac = nat.engine.guest_mac;
+        for (address, port) in [(GW_IPV4, to.port()), (DNS_IPV4, 53)] {
+            let frame =
+                build_ipv4_udp_frame(mac, GW_MAC, GUEST_IPV4, address, 20_000, port, 1, QUERY).unwrap();
+            nat.engine.process_guest_frame(&frame);
+        }
+        let left = |nat: &Nat| (nat.engine.udp_by_id.len(), nat.engine.dns_pending.len());
+        assert_eq!(left(&nat), (1, 1));
+        nat.hold(held);
+        awake::go_on(long);
+        if held {
+            nat.engine.reap_expired_dgrams();
+        }
+        nat.hold(false);
+        nat.engine.reap_expired_dgrams();
+        assert_eq!(left(&nat), if held { (1, 1) } else { (0, 0) });
+    }
+}
+
 #[test]
 fn stopping_does_not_have_to_wait_for_the_guest_to_stop_sending() {
     use crate::net::tests::{TempDir, prepare_test_engine};

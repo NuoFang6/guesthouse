@@ -126,9 +126,19 @@ pub(super) fn token(
     capabilities: &[&str],
     own_access: &OwnAccess,
 ) -> io::Result<OwnedHandle> {
-    let create_app_container_token = look_up(c"CreateAppContainerToken")?;
     let own = own_token(TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY)?;
-    let less = less_of(&own, NOT_ITS_GROUP)?;
+    token_of(&own, container, capabilities, own_access)
+}
+
+/// The same of any user's token.
+pub(super) fn token_of(
+    user: &OwnedHandle,
+    container: &Container,
+    capabilities: &[&str],
+    own_access: &OwnAccess,
+) -> io::Result<OwnedHandle> {
+    let create_app_container_token = look_up(c"CreateAppContainerToken")?;
+    let less = less_of(user, NOT_ITS_GROUP)?;
     let named = capabilities.iter().map(|name| Capability::named(name)).collect::<io::Result<Vec<_>>>()?;
     let mut capabilities: Vec<_> = named
         .iter()

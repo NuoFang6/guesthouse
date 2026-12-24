@@ -476,6 +476,11 @@ impl WhpVcpuManager {
         ended.unwrap_or_else(|| ExitReason::Fatal("the processors' threads ended without a reason".into()))
     }
 
+    #[cfg(test)]
+    pub(crate) fn partition(&self) -> &WhpPartition {
+        &self.shared.partition
+    }
+
     pub fn status(&self) -> VmStatus {
         let state = self.shared.lock();
         VmStatus {

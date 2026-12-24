@@ -10,23 +10,27 @@
 //! off` or `drop` to the guest, which would cut Guesthouse's own window too.
 //!
 //! The relay takes whatever address the guest says it has, on the shared network or bridged onto
-//! this PC's, so one address and one port reach the machine either way.
+//! this PC's, so one address and one port reach the machine either way. A guest on Guesthouse's own
+//! VMM has none that this PC reaches: the relay goes through the program that is the guest's network,
+//! by a way that only the service has. It stays while the guest restarts in place. Where that
+//! takes a new VMM there is a new one, and the relay is opened again with it.
 //!
 //! What remoteman's host says is read through the guest's serial port, only when the app asks, and
 //! goes to the app and nowhere else: never into the machine's events, a report, or the service's
 //! log, as it names a person's devices and the codes they pair with.
 
-use super::{Service, Work, no_machine, no_machine_words};
+use super::{Service, Work, no_machine, no_machine_words, vm_id};
 use crate::machines::{ViewStanding, write_switch};
 use crate::store::{Held, Settings};
 use guesthouse_control::Event as MachineEvent;
 use guesthouse_control::{Answer, NetworkMode, VmmBackend};
 use guesthouse_host_windows::guest_ctl::GuestCtl;
 use guesthouse_host_windows::machine::Guest;
+use guesthouse_host_windows::native_vmm::GUEST;
 use guesthouse_host_windows::network::{Protocol, parse_view_rule_name, view_rule_name};
 use guesthouse_host_windows::record::Record;
 use guesthouse_host_windows::screen::{self, state_beside};
-use guesthouse_relay::{Lan, LanSettings, ShareState as RelayState};
+use guesthouse_relay::{Lan, LanSettings, ShareState as RelayState, Through};
 use guesthouse_remote_view_core::announce::{Announcement, Announcer};
 use guesthouse_remote_view_core::pairing::{Event, Millis};
 use guesthouse_remote_view_core::policy::Policy;
@@ -60,6 +64,8 @@ pub struct ViewSettings {
     pub port: u16,
     /// remoteman's host in the guest.
     pub upstream: SocketAddrV4,
+    /// How to get there, for a guest that has no address on this PC.
+    pub through: Option<Through>,
     /// The guest's host's fingerprint, to announce by, once known.
     pub fingerprint: Option<String>,
 }
@@ -98,10 +104,20 @@ pub struct Opened {
 /// Opens `view` as the shared relay does it: listening on its port on every network of this PC,
 /// passing each device on to the guest, and announced by `announcer` while it listens.
 pub fn open_relay(view: &ViewSettings, announcer: Box<dyn Announcer + Send>) -> Result<Opened, String> {
+    open_relay_at(Ipv4Addr::UNSPECIFIED, view, announcer)
+}
+
+/// The same on one address of this PC.
+pub(super) fn open_relay_at(
+    address: Ipv4Addr,
+    view: &ViewSettings,
+    announcer: Box<dyn Announcer + Send>,
+) -> Result<Opened, String> {
     let settings = LanSettings {
-        listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), view.port)),
+        listen: Some(SocketAddr::new(IpAddr::V4(address), view.port)),
         name: Some(view.machine.clone()),
         fingerprint: view.fingerprint.clone(),
+        through: view.through.clone(),
         ..LanSettings::new(view.machine.clone(), SocketAddr::V4(view.upstream))
     };
     let lan = Lan::with_announcer(&settings, announcer);
@@ -121,10 +137,11 @@ struct Made {
     standing: ViewStanding,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Wanted {
     port: u16,
     guest: Ipv4Addr,
+    through: Option<Through>,
 }
 
 fn standing(state: ShareState, reason: Option<String>) -> ViewStanding {
@@ -144,13 +161,6 @@ fn refusal(name: &str, record: &Record, settings: &Settings) -> Option<String> {
     if !record.installed {
         return Some(format!(
             "{name} isn't set up yet. Its first start sets it up; turn this on once it has."
-        ));
-    }
-    // Its guest has an address in a network of its own, which this PC's relay doesn't reach.
-    if settings.vmm_backend == VmmBackend::Native {
-        return Some(format!(
-            "{name} runs on Guesthouse's own VMM, where other devices can't view it yet. Turn off Native Backend \
-             on its Hardware page first."
         ));
     }
     (!settings.network).then(|| {
@@ -405,17 +415,17 @@ impl<W: Work> Service<W> {
             let finished = over.load(Ordering::SeqCst);
             let wanted =
                 if finished { Err(standing(ShareState::Off, None)) } else { self.wanted_view(name, &record) };
-            if made.as_ref().map(|made| made.wanted) != wanted.as_ref().ok().copied() {
+            if made.as_ref().map(|made| &made.wanted) != wanted.as_ref().ok() {
                 if let Some(made) = made.take() {
                     self.close_view(name, made);
                 }
-                if let Ok(wanted) = wanted {
+                if let Ok(wanted) = &wanted {
                     // The fingerprint the guest said last, which a first start after setting up
                     // may have said only now.
                     let disk = self.machines.store.disk(name);
                     let fingerprint =
                         Record::load(&disk).ok().and_then(|now| now.screen).or(record.screen.clone());
-                    made = Some(self.open_view(name, wanted, fingerprint));
+                    made = Some(self.open_view(name, wanted.clone(), fingerprint));
                 }
             }
             let now = match (&wanted, &made) {
@@ -462,6 +472,20 @@ impl<W: Work> Service<W> {
             return Err(standing(ShareState::Starting, None));
         }
         let said = said.ok_or_else(|| standing(ShareState::Starting, None))?;
+        if settings.vmm_backend == VmmBackend::Native {
+            // Nobody else has an address in the guest's own network, so there is no card to look for.
+            if said.parse() != Ok(GUEST) {
+                let why = format!(
+                    "Other devices aren't passed on to it: the guest gave its network card the address {said}, \
+                     and Guesthouse's own VMM reaches it only at {GUEST}, which it gets with DHCP."
+                );
+                return Err(standing(ShareState::Failed, Some(why)));
+            }
+            // There is none for a moment while a guest that restarts gets a new VMM.
+            let through = self.work.way_to_view(&vm_id(name));
+            let through = Some(through.ok_or_else(|| standing(ShareState::Starting, None))?);
+            return Ok(Wanted { port, guest: GUEST, through });
+        }
         let guest = self.guest_address(name, &said).map_err(|reason| {
             standing(ShareState::Failed, Some(format!("Other devices aren't passed on to it: {reason}.")))
         })?;
@@ -473,7 +497,7 @@ impl<W: Work> Service<W> {
         {
             return Err(standing(ShareState::Failed, Some(moved(from))));
         }
-        Ok(Wanted { port, guest })
+        Ok(Wanted { port, guest, through: None })
     }
 
     /// Makes the firewall rule, then the relay. A failure is said once, and kept, so nothing is
@@ -487,7 +511,8 @@ impl<W: Work> Service<W> {
                     "Other devices can't view it at this PC's port {port}: {reason}"
                 )),
             );
-            Made { wanted, rule: None, relay: None, standing: standing(ShareState::Failed, Some(reason)) }
+            let standing = standing(ShareState::Failed, Some(reason));
+            Made { wanted: wanted.clone(), rule: None, relay: None, standing }
         };
         let rule = view_rule_name(name, port);
         {
@@ -500,6 +525,7 @@ impl<W: Work> Service<W> {
             machine: name.to_owned(),
             port,
             upstream: SocketAddrV4::new(wanted.guest, screen::PORT),
+            through: wanted.through.clone(),
             fingerprint,
         };
         match self.work.open_view(&view) {

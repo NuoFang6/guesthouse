@@ -88,8 +88,10 @@ const LOGON: &str = "logon.txt";
 /// Who may use that folder: the guest's SYSTEM and its administrators. Whoever owns a file in it
 /// may only read its permissions.
 const GUEST_FOLDER_GRANTS: [Grant; 3] = [("SY", "FA"), ("BA", "FA"), ("OW", "RC")];
-/// The most of a guest's report that is read back.
-const MOST_REPORT_BYTES: u64 = 16 * 1024 * 1024;
+/// The most of a guest's report that is read back, from its end, and the most lines of that. The machine isn't off
+/// until each is told.
+const MOST_REPORT_BYTES: u64 = 256 * 1024;
+const MOST_REPORT_LINES: usize = 500;
 
 /// Lets a stopped machine's disk grow to `size_gb`. The guest's own last partition is grown into
 /// the room at its next start: `report.ps1` does it in Windows, and `gpu.sh` in Ubuntu.
@@ -304,7 +306,6 @@ fn refresh_windows_disk(
     hosts: Option<&str>,
     sink: &dyn Sink,
 ) -> Result<(), String> {
-    let setup = screen_setup();
     // Attached at every boot, even with nothing else to give, as the share's file may have to go.
     let (_attached, windows) = open_windows(disk)?;
     let windows = windows.ok_or_else(|| format!("{} has no volume with Windows on it.", disk.display()))?;
@@ -324,17 +325,28 @@ fn refresh_windows_disk(
     }
     give_share(&windows, shares, sink)?;
     display::give(&windows, sink)?;
-    match setup {
-        Some(setup) => give_screen(disk, &windows, &setup, card, sink),
+    give_remoteman(disk, &windows, card, sink)
+}
+
+/// Gives the guest remoteman's host if there's an installer of it here, and keeps what an earlier start gave otherwise.
+fn give_remoteman(
+    disk: &Path,
+    windows: &GuestVolume,
+    card: Option<&Card>,
+    sink: &dyn Sink,
+) -> Result<(), String> {
+    match screen_setup() {
+        Some(setup) => give_screen(disk, windows, &setup, card, sink),
         None => {
-            keep_trust(disk, &windows, sink);
+            keep_trust(disk, windows, sink);
             Ok(())
         }
     }
 }
 
 /// What Guesthouse's own VMM gives a Windows guest at each start. It refuses a machine with a card or shared folders,
-/// and shows the screen itself, so the guest needs nothing for those.
+/// and shows the screen in the app itself, so the guest needs nothing for those. Other devices view it through
+/// remoteman, which it has as on Hyper-V.
 fn refresh_windows_report(disk: &Path, hosts: Option<&str>, sink: &dyn Sink) -> Result<(), String> {
     // As on Hyper-V, the VMM that had it may only just have ended.
     hold_when_released(disk)?;
@@ -343,7 +355,8 @@ fn refresh_windows_report(disk: &Path, hosts: Option<&str>, sink: &dyn Sink) -> 
         remove_leftovers(windows, sink);
         clock::tell(disk, windows, true)?;
     }
-    give_report_if_it_can(windows.as_ref(), hosts, sink)
+    give_report_if_it_can(windows.as_ref(), hosts, sink)?;
+    windows.map_or(Ok(()), |windows| give_remoteman(disk, &windows, None, sink))
 }
 
 /// Removes what a cut-off write left on the guest's disk, before the guest starts. What can't be removed keeps no
@@ -601,23 +614,46 @@ fn print_guest_report(disk: &Path, sink: &dyn Sink) {
             Err(error) => return sink.problem(format!("The guest's report couldn't be read: {error}")),
         }
     };
-    let report = volumes(&attached)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|volume| GuestVolume::open(&volume.root).ok())
-        .find(|volume| volume.is_file(crate::guest::REPORT_FILE));
-    match report.map(|volume| volume.read(crate::guest::REPORT_FILE, MOST_REPORT_BYTES)) {
-        Some(Ok(bytes)) => {
-            sink.note("The guest's report, from its disk:");
-            for line in bytes.split(|&byte| byte == b'\n') {
-                sink.event(Event::Report(crate::printable::printable(line)));
+    let all = volumes(&attached).unwrap_or_default();
+    let opened: Vec<_> = all.iter().filter_map(|volume| GuestVolume::open(&volume.root).ok()).collect();
+    let is_whole = !all.is_empty() && opened.len() == all.len();
+    let report = opened.iter().find(|volume| volume.is_file(crate::guest::REPORT_FILE));
+    match report.map(|volume| volume.read_last(crate::guest::REPORT_FILE, MOST_REPORT_BYTES)) {
+        Some(Ok((bytes, before))) => {
+            let (lines, left_out) = last_lines(&bytes, before > 0);
+            sink.note(match (left_out, before) {
+                (0, 0) => "The guest's report, from its disk:".to_owned(),
+                _ => format!(
+                    "The end of the guest's report, from its disk. {left_out} lines and the {before} bytes before \
+                     them are left out:"
+                ),
+            });
+            for line in lines {
+                sink.event(Event::Report(line));
             }
         }
         Some(Err(error)) => sink.problem(format!("The guest's report couldn't be read: {error}")),
+        None if !is_whole => sink.note(
+            "The guest's report couldn't be looked for, as not all of its disk could be opened. BitLocker in the \
+             guest keeps it closed, for one.",
+        ),
         None => sink.note(
             "The guest wrote no report on its disk, so it never got as far as its first sign-in screen.",
         ),
     }
+}
+
+/// The last lines of what was read of a report, without the empty ones, and how many come before them. The
+/// first is only the end of one if the reading `began_within` the file.
+fn last_lines(report: &[u8], began_within: bool) -> (Vec<String>, usize) {
+    let whole = match report.iter().position(|&byte| byte == b'\n') {
+        Some(end) if began_within => &report[end + 1..],
+        _ => report,
+    };
+    let mut lines = whole.rsplit(|&byte| byte == b'\n').filter(|line| !line.trim_ascii().is_empty());
+    let mut last: Vec<_> = lines.by_ref().take(MOST_REPORT_LINES).map(crate::printable::printable).collect();
+    last.reverse();
+    (last, lines.count())
 }
 
 /// A program of Windows' own, by its full path, so nothing else on PATH can stand in for it.
@@ -640,6 +676,19 @@ mod tests {
         let root = base.join("volume");
         std::fs::create_dir_all(&root).unwrap();
         (base.join("machine.vhdx"), root.join(screen::GUEST_FOLDER), root)
+    }
+
+    #[test]
+    fn a_long_report_is_shown_by_its_last_lines() {
+        let last = |text: &str, began_within| last_lines(text.as_bytes(), began_within);
+        assert_eq!(last("one\r\n\r\n \ntwo", false).0.len(), 2);
+        assert_eq!(last("one\ntwo\n", false), (vec!["one".to_owned(), "two".to_owned()], 0));
+        assert_eq!(last("ne\ntwo\n", true), (vec!["two".to_owned()], 0), "half a line says little");
+        assert_eq!(last(&"\n".repeat(100_000), false), (vec![], 0));
+        let many: String = (0..MOST_REPORT_LINES + 7).map(|n| format!("line {n}\n")).collect();
+        let (shown, left_out) = last(&many, false);
+        assert_eq!((shown.len(), left_out), (MOST_REPORT_LINES, 7));
+        assert_eq!((shown[0].as_str(), shown.last().unwrap().as_str()), ("line 7", "line 506"));
     }
 
     #[test]

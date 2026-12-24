@@ -36,9 +36,15 @@ fn access_text(user: &str, capability: &str) -> String {
     format!("O:{user}D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GA;;;{capability})")
 }
 
-/// The user that this process runs as.
-fn own_user() -> io::Result<String> {
-    let found = token_information(&own_token(TOKEN_QUERY)?, TokenUser)?;
+/// The same for a program that runs as another user than its starter. Windows lets a service name nobody but itself
+/// as the owner, so that user has an entry instead.
+fn access_text_for(user: &str, capability: &str) -> String {
+    format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{user})(A;;GA;;;{capability})")
+}
+
+/// The user of the token.
+fn user_of(token: &OwnedHandle) -> io::Result<String> {
+    let found = token_information(token, TokenUser)?;
     // SAFETY: Windows filled the buffer with this structure, and the SID that it leads to is behind it there.
     machine::text(unsafe { (*found.as_ptr().cast::<TOKEN_USER>()).User.Sid })
 }
@@ -51,6 +57,15 @@ pub struct OwnAccess {
 
 impl OwnAccess {
     pub fn new() -> io::Result<Self> {
+        Self::with(&own_token(TOKEN_QUERY)?, access_text)
+    }
+
+    /// The same for a program that runs as the user of `token`.
+    pub fn for_user(token: &OwnedHandle) -> io::Result<Self> {
+        Self::with(token, access_text_for)
+    }
+
+    fn with(user: &OwnedHandle, access_text: fn(&str, &str) -> String) -> io::Result<Self> {
         let mut number = LUID::default();
         // SAFETY: `number` is a place for the answer, which Windows gives once until this PC restarts.
         check(unsafe { AllocateLocallyUniqueId(&mut number) })?;
@@ -60,7 +75,7 @@ impl OwnAccess {
         let text = wide(OsStr::new(&capability))?;
         // SAFETY: the text ends in a zero, and `own` has a place for the SID.
         check(unsafe { ConvertStringSidToSidW(text.as_ptr(), &mut own.capability) })?;
-        let list = wide(OsStr::new(&access_text(&own_user()?, &capability)))?;
+        let list = wide(OsStr::new(&access_text(&user_of(user)?, &capability)))?;
         // SAFETY: the text ends in a zero, `own` has a place for the descriptor, and its size isn't asked for.
         check(unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -133,7 +148,7 @@ mod tests {
     fn what_an_elevated_program_starts_gets_at_what_is_its_own() {
         let own = own_token(TOKEN_QUERY | TOKEN_DUPLICATE).unwrap();
         let token = machine::less_of(&own, WinBuiltinAdministratorsSid).unwrap();
-        let user = own_user().unwrap();
+        let user = user_of(&own).unwrap();
         // The check wants a group too, and access in numbers.
         let list = access_text(&user, "S-1-15-3-1024-1-2-0-0-0-0-0-0");
         let list = list.replace("D:P", "G:SYD:P").replace("GA", "1");
