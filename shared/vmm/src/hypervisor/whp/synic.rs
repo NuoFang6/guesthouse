@@ -55,7 +55,7 @@ fn delivered(call: &str, result: HRESULT) -> Result<(), VmmError> {
     const ERROR_HV_INVALID_SYNIC_STATE: HRESULT = 0xc035_0018_u32 as HRESULT;
     const ERROR_HV_OBJECT_IN_USE: HRESULT = 0xc035_0019_u32 as HRESULT;
     match result {
-        // The guest hasn't set up this SINT, or turned it off, or masked it. The message is lost in each case,
+        // The guest hasn't set up this SINT, or turned it off, or masked it. Windows drops the message in each case,
         // while KVM leaves one for a masked SINT in its place, where the guest may still look for it.
         ERROR_HV_INVALID_SYNIC_STATE => Err(VmmError::NoDevice),
         // The last message is still in its place.

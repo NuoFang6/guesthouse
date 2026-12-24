@@ -6,6 +6,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use crate::os::{AsRawObject, EventPoller, OwnedObject, PollEvent, RawObject, WakePipe, take_event};
 
@@ -24,6 +25,7 @@ struct Channel {
     rings: Mutex<Option<Rings>>,
     /// The guest hasn't heard of what is in its ring. Only used with the rings locked.
     owes_signal: AtomicBool,
+    late: Arc<Late>,
     buffers: Ready,
 }
 
@@ -34,11 +36,24 @@ impl Channel {
 
     /// Signals if that is due after a look at the rings. The guest can have the interrupt masked for a moment,
     /// which says nothing about the rings, where everything is as it should be by now. As the next packet isn't
-    /// the first in the ring and needs no signal of its own, the one that was lost is made up for with it.
+    /// the first in the ring and needs no signal of its own, the one that was lost is made up for with it, or by
+    /// the worker if that is sooner. The guest may wait for this very packet, and then there is no next one.
     fn tell(&self, due: bool) {
         if due || self.owes_signal.load(Ordering::Relaxed) {
-            self.owes_signal.store(self.signal().is_err(), Ordering::Relaxed);
+            let owes = self.signal().is_err();
+            if owes && !self.owes_signal.load(Ordering::Relaxed) {
+                self.late.ask();
+            }
+            self.owes_signal.store(owes, Ordering::Relaxed);
         }
+    }
+
+    /// Give a signal that the guest didn't take again. Says whether it's still owed.
+    fn signal_again(&self) -> bool {
+        let guard = self.rings.lock().unwrap();
+        let owes = guard.is_some() && self.owes_signal.load(Ordering::Relaxed) && self.signal().is_err();
+        self.owes_signal.store(owes, Ordering::Relaxed);
+        owes
     }
 }
 
@@ -142,6 +157,7 @@ pub(super) struct OpenRequest<'a> {
     pub gpadl: u32,
     pub vp: u32,
     pub buffers: Ready,
+    pub late: Arc<Late>,
     pub user_data: &'a [u8; 120],
 }
 
@@ -179,6 +195,7 @@ impl Binding {
             synic,
             rings: Mutex::new(Some(rings)),
             owes_signal: AtomicBool::new(false),
+            late: request.late,
             buffers: request.buffers,
         });
         let binding =
@@ -206,6 +223,10 @@ impl Binding {
         if self.channel.is_open() {
             self.device.on_notify(&VmbusChannelHandle::from_transport(self.channel.clone()));
         }
+    }
+
+    pub fn signal_again(&self) -> bool {
+        self.channel.signal_again()
     }
 
     /// The guest has signaled this channel by a call that came to us.
@@ -249,6 +270,55 @@ impl Binding {
 // Token zero wakes the worker. Channel relids occupy only the low 32 bits.
 const EOM_TAG: u64 = 1 << 63;
 
+/// Asks the worker to give the guest again what it didn't take.
+#[derive(Default)]
+pub(super) struct Late(Mutex<(bool, Option<Arc<Dispatch>>)>);
+
+impl Late {
+    pub fn ask(&self) {
+        let mut late = self.0.lock().unwrap();
+        late.0 = true;
+        if let Some(worker) = &late.1 {
+            worker.wake.wake();
+        }
+    }
+
+    fn asked(&self) -> bool {
+        std::mem::take(&mut self.0.lock().unwrap().0)
+    }
+}
+
+/// When the worker tries that. A guest has its interrupt masked for a moment as a rule, but one that has turned it
+/// off for good is asked once a second at most.
+#[derive(Default)]
+struct Retry(Option<(Instant, Duration)>);
+
+impl Retry {
+    const SOON: Duration = Duration::from_millis(1);
+    const SELDOM: Duration = Duration::from_secs(1);
+
+    /// There is something new. It doesn't put off what is due before.
+    fn soon(&mut self, now: Instant) {
+        let soon = now + Self::SOON;
+        self.0 = Some((self.0.map_or(soon, |(at, _)| at.min(soon)), Self::SOON));
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        self.0.is_some_and(|(at, _)| at <= now)
+    }
+
+    fn tried(&mut self, now: Instant, owes: bool) {
+        self.0 = self.0.filter(|_| owes).map(|(_, delay)| {
+            let delay = (delay * 2).min(Self::SELDOM);
+            (now + delay, delay)
+        });
+    }
+
+    fn left(&self, now: Instant) -> Option<Duration> {
+        self.0.map(|(at, _)| at.saturating_duration_since(now))
+    }
+}
+
 struct Dispatch {
     poller: EventPoller,
     wake: WakePipe,
@@ -261,7 +331,12 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub fn start(bus: Weak<Mutex<Bus>>, synic: Arc<dyn SynicBackend>, offers: &[Offer]) -> io::Result<Self> {
+    pub fn start(
+        bus: Weak<Mutex<Bus>>,
+        synic: Arc<dyn SynicBackend>,
+        offers: &[Offer],
+        late: Arc<Late>,
+    ) -> io::Result<Self> {
         let dispatch = Arc::new(Dispatch {
             poller: EventPoller::new()?,
             wake: WakePipe::new()?,
@@ -275,10 +350,11 @@ impl Worker {
         for binding in offers.iter().filter_map(|offer| offer.open.as_ref()) {
             dispatch.register(binding)?;
         }
+        late.0.lock().unwrap().1 = Some(dispatch.clone());
         let runner = dispatch.clone();
         let thread = thread::Builder::new()
             .name("vmbus-evfd".into())
-            .spawn(move || runner.run(bus, synic.as_ref()))?;
+            .spawn(move || runner.run(bus, synic.as_ref(), &late))?;
         Ok(Self { dispatch, thread })
     }
 
@@ -303,10 +379,20 @@ impl Dispatch {
         Ok(())
     }
 
-    fn run(&self, bus: Weak<Mutex<Bus>>, synic: &dyn SynicBackend) {
+    fn run(&self, bus: Weak<Mutex<Bus>>, synic: &dyn SynicBackend, late: &Late) {
         let mut events = [PollEvent::default(); 32];
+        let mut retry = Retry::default();
         while !self.stop.load(Ordering::Acquire) {
-            let count = match self.poller.wait(&mut events, None) {
+            if late.asked() {
+                retry.soon(Instant::now());
+            }
+            if retry.is_due(Instant::now()) {
+                let Some(bus) = bus.upgrade() else { return };
+                let owes = VmbusBridge::give_again(&bus, synic);
+                retry.tried(Instant::now(), owes);
+            }
+            // Without an end while the guest is owed nothing.
+            let count = match self.poller.wait(&mut events, retry.left(Instant::now())) {
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
@@ -321,7 +407,7 @@ impl Dispatch {
                     // The worker holds the backend owning this event. Taking it once
                     // consumes all coalesced EOMs.
                     if take_event((event.token & !EOM_TAG) as RawObject) {
-                        VmbusBridge::retry_pending(&bus, synic);
+                        VmbusBridge::retry_pending(&bus, synic, late);
                     }
                     continue;
                 }
