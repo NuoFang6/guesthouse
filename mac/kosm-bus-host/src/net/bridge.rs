@@ -501,14 +501,11 @@ mod tests {
     #[test]
     fn retrying_held_tx_after_arm_rearms_prod_sleeping_after_partial_drain() {
         let dir = TempDir::new("tx-partial-drain");
-        let socket_path = dir.path().join("net.sock");
-        let net = NetConfig { num_queues: 1, ..NetConfig::default() };
-        let mac = net.mac;
-        let config = NetHelperConfig { socket_path: socket_path.clone(), net, bridge_interface: None };
-        let _helper = NetHelperServer::start(config).unwrap();
-        let bridge =
-            NetHelperFrameBridge::connect(dir.path(), &socket_path, mac, 1500, false, Arc::new(|| ()))
-                .unwrap();
+        let init = init_net_shm(dir.path(), &NetConfig { num_queues: 1, ..NetConfig::default() }).unwrap();
+        let (_tx_rd, tx_wr) = crate::shm::doorbell_fds().unwrap();
+        let (_rx_rd, rx_wr) = crate::shm::doorbell_fds().unwrap();
+        // A helper would drain the ring as well, whenever it looks at it.
+        let bridge = NetHelperFrameBridge::over(init, NetHelperClient::of_nobody(), tx_wr, rx_wr).unwrap();
 
         let tx_ring = bridge.shm.ring_hdr_at(bridge.tx_ring_off);
         let tx_ctrl = bridge.shm.net_ring_ctrl_at(bridge.tx_ctrl_off);

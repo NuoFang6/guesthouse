@@ -146,6 +146,12 @@ impl NetHelperClient {
         }
     }
 
+    /// One without a helper, for a test that has the rings to itself.
+    #[cfg(test)]
+    pub(super) fn of_nobody() -> Self {
+        Self { sock: None, next_seq: 1, disconnected: true }
+    }
+
     #[cfg(test)]
     pub(super) fn is_disconnected(&self) -> bool {
         self.disconnected
