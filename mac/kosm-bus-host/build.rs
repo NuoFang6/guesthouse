@@ -5,6 +5,17 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        // Loaded only when they're used, as not every Windows has them. The camera's helper looks for them first.
+        for library in ["mf.dll", "mfplat.dll", "mfreadwrite.dll"] {
+            println!("cargo:rustc-link-arg-bin=guesthouse-camera-helper=/DELAYLOAD:{library}");
+        }
+        println!("cargo:rustc-link-arg-bin=guesthouse-camera-helper=delayimp.lib");
+        // Its tests don't use all three, which the linker would warn of.
+        println!("cargo:rustc-link-arg-bin=guesthouse-camera-helper=/IGNORE:4199");
+    }
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rustc-link-lib=framework=CoreServices");
         println!("cargo:rustc-link-lib=framework=CoreFoundation");

@@ -30,6 +30,8 @@ pub struct HardwareDraftVm {
     pub can_change_native: bool,
     /// What Guesthouse's own VMM waits for in Windows, if that can be done something about here.
     pub platform: Option<PlatformVm>,
+    /// Whether the guest has this PC's camera, for which there is a switch only on Guesthouse's own VMM.
+    pub camera: bool,
     pub dirty: bool,
     pub saving: bool,
     pub can_edit: bool,

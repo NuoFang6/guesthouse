@@ -18,7 +18,6 @@ pub struct NetworkDraftVm {
     pub forwards: Vec<PortForwardVm>,
     pub new_host_port: String,
     pub new_guest_port: String,
-    pub new_protocol: String,
     pub hyper_v_needed: bool,
     pub restart_pending: bool,
     pub hyper_v_note: Option<String>,

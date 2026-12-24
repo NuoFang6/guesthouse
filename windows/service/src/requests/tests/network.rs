@@ -20,6 +20,8 @@ pub(super) struct NetState {
     pub hide_rules: bool,
     pub bridging: Bridging,
     pub calls: Vec<String>,
+    /// The ports that the firewall makes no rule for.
+    pub refuse_rule: Vec<u16>,
     /// UDP ports another program listens on.
     pub busy_udp: Vec<u16>,
     /// The ports a remote view's relay listens on now.
@@ -91,6 +93,9 @@ impl Network for FakeNet {
             Protocol::Tcp => format!("add_rule {name} {port}"),
             Protocol::Udp => format!("add_rule {name} {port} udp"),
         });
+        if state.refuse_rule.contains(&port) {
+            return Err("netsh said no".into());
+        }
         state.rules.push(name.to_owned());
         Ok(())
     }
@@ -267,6 +272,120 @@ fn forwards_follow_the_guests_address_when_it_changes() {
     assert_eq!(net(service).rules, ["Guesthouse win 8080"], "one rule, as one forward");
     stop(service, "win");
     assert!(net(service).proxies.is_empty());
+}
+
+#[test]
+fn remote_desktop_opens_at_the_address_of_the_machines_own_card() {
+    let device = Ipv4Addr::new(10, 0, 0, 5);
+    // It says no address of its own accord, so what this test says is the last one.
+    let silent = AtomicBool::new(true);
+    let net = FakeNet::with(|net| net.elsewhere = vec![device]);
+    let setup = setup("desktop", Pretend { net, silent, ..Pretend::default() });
+    let service = &setup.service;
+    ask(service, Request::Create { machine: new_machine(&setup, "win") });
+    let desktop = || ask(service, Request::RemoteDesktop { name: "win".into() }).remove(0);
+    let refused = |answer| match answer {
+        Answer::Refused { reason } => reason,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(refused(desktop()), "win isn't running.");
+
+    start_and_run(service, "win");
+    assert_eq!(refused(desktop()), "win hasn't said its address yet.");
+    service.machines().tell("win", Event::Report("address: 172.29.1.9".into()));
+    assert_eq!(desktop(), Answer::RemoteDesktop { address: "172.29.1.9".into(), port: DESKTOP_PORT });
+    service.machines().tell("win", Event::Report(format!("address: {device}")));
+    assert!(refused(desktop()).contains("not the machine's"));
+    stop(service, "win");
+    assert_eq!(refused(desktop()), "win isn't running.");
+}
+
+#[test]
+fn the_status_has_the_address_where_the_machines_own_card_answers() {
+    let device = Ipv4Addr::new(10, 0, 0, 5);
+    let silent = AtomicBool::new(true);
+    let net = FakeNet::with(|net| net.elsewhere = vec![device]);
+    let setup = setup("checked-address", Pretend { net, silent, ..Pretend::default() });
+    let service = &setup.service;
+    ask(service, Request::Create { machine: new_machine(&setup, "win") });
+    let checked = || status(service)[0].checked_address.clone();
+    let becomes = |wanted: Option<&str>| {
+        let started = std::time::Instant::now();
+        while checked().as_deref() != wanted {
+            assert!(started.elapsed() < Duration::from_secs(60), "{:?} and not {wanted:?}", checked());
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    start_and_run(service, "win");
+    assert_eq!(checked(), None, "the guest hasn't said one");
+    // It has no forwards, and is looked at all the same.
+    service.machines().tell("win", Event::Report("address: 172.29.1.9".into()));
+    becomes(Some("172.29.1.9"));
+    service.machines().tell("win", Event::Report(format!("address: {device}")));
+    assert_eq!(checked(), None, "at once, as this one wasn't found to be the machine's");
+    // Longer than it takes to look.
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(checked(), None);
+    assert_eq!(status(service)[0].address, Some(device.to_string()), "what the guest says is still told");
+    service.machines().tell("win", Event::Report("address: 172.29.1.9".into()));
+    becomes(Some("172.29.1.9"));
+    stop(service, "win");
+    assert_eq!(checked(), None, "it's off");
+}
+
+#[test]
+fn remote_desktop_looks_at_the_address_each_time_it_is_asked_for() {
+    let silent = AtomicBool::new(true);
+    let setup = setup("desktop-again", Pretend { silent, ..Pretend::default() });
+    let service = &setup.service;
+    ask(service, Request::Create { machine: new_machine(&setup, "win") });
+    start_and_run(service, "win");
+    let guest = Ipv4Addr::new(172, 29, 1, 9);
+    service.machines().tell("win", Event::Report(format!("address: {guest}")));
+    let desktop = || ask(service, Request::RemoteDesktop { name: "win".into() }).remove(0);
+    let there = Answer::RemoteDesktop { address: guest.to_string(), port: DESKTOP_PORT };
+    assert_eq!(desktop(), there);
+    net(service).elsewhere.push(guest);
+    assert!(matches!(desktop(), Answer::Refused { reason } if reason.contains("not the machine's")));
+    net(service).elsewhere.clear();
+    assert_eq!(desktop(), there, "at once, and not after a while");
+    stop(service, "win");
+}
+
+#[test]
+fn the_guests_address_is_looked_at_again_at_each_start() {
+    let setup = setup("forwards-again", Pretend::default());
+    let service = &setup.service;
+    let refused_so_far = || {
+        problems(service, "win").iter().filter(|told| told.starts_with("No port forwards are made")).count()
+    };
+    let begin = || {
+        ask(service, Request::Create { machine: new_machine(&setup, "win") });
+        change(service, with_forwards(&[forward(8080, 80)]));
+    };
+    for is_made_again in [false, true] {
+        net(service).elsewhere.clear();
+        begin();
+        start_and_run(service, "win");
+        wait_net(service, |net| net.proxies.len() == 1);
+        stop(service, "win");
+        if is_made_again {
+            assert_eq!(ask(service, Request::Delete { name: "win".into() }), [Answer::Ok]);
+            begin();
+        }
+        net(service).elsewhere.push(Ipv4Addr::new(172, 29, 1, 2));
+        start_and_run(service, "win");
+        for _ in 0..400 {
+            if refused_so_far() > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(refused_so_far(), 1, "made again: {is_made_again}");
+        assert!(net(service).proxies.is_empty());
+        stop(service, "win");
+        assert_eq!(ask(service, Request::Delete { name: "win".into() }), [Answer::Ok]);
+    }
 }
 
 #[test]

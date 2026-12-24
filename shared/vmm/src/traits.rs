@@ -6,6 +6,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -187,6 +188,17 @@ pub trait VmControlTarget: Send + Sync {
 
     /// What the VM's sockets send its input through, one after the other. A VM with one socket needs none.
     fn input_order(&self) -> Option<Arc<InputOrder>> {
+        None
+    }
+
+    /// How long ago a key was last pressed through any of the VM's sockets, where that is kept.
+    fn last_key(&self) -> Option<Duration> {
+        None
+    }
+
+    /// Whether the guest's system has written to the serial port, not counting its firmware and what that starts first.
+    /// `None` if the VMM can't tell the two apart.
+    fn system_said(&self) -> Option<bool> {
         None
     }
 

@@ -38,10 +38,11 @@ impl<W: Work> Service<W> {
             | Request::Snapshot { .. }
             | Request::Revert { .. }
             | Request::DeleteSnapshot { .. }
-            | Request::Move { .. } => Some(Answer::Refused {
+            | Request::Move { .. }
+            | Request::Duplicate { .. } => Some(Answer::Refused {
                 reason: format!(
                     "{name} starts from this PC's own partitions and has no disk of its own, so it has no \
-                     snapshots, nothing to grow and nothing to move."
+                     snapshots, nothing to grow and nothing to move or copy."
                 ),
             }),
             _ => None,

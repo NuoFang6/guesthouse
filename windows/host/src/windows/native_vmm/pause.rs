@@ -40,6 +40,11 @@ impl Hold {
         *self.lock() = Stand::default();
     }
 
+    /// Whether the guest is paused, or is being paused or continued, and so can't say anything.
+    pub(super) fn is_silent(&self) -> bool {
+        matches!(self.lock().guest, Guest::Paused | Guest::Changes)
+    }
+
     /// The VMM answers, so its guest runs.
     pub(super) fn is_up(&self, sink: &dyn Sink) {
         let mut stand = self.lock();

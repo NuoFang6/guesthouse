@@ -12,7 +12,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use guesthouse_firmware_store::Store;
 use guesthouse_firmware_store::change::Medium;
@@ -30,7 +30,7 @@ mod service;
 #[cfg(test)]
 mod tests;
 
-use service::{Check, Service};
+use service::{Check, Phase, Service};
 
 pub const UEFI_VARS_SIZE: u64 = 0x1000;
 /// The `fw_cfg` file OVMF finds the device in, as `HardwareInfoLib.h` in EDK2 describes it.
@@ -89,6 +89,8 @@ struct State<M> {
 pub struct UefiVars<M = VarsFile> {
     mem: Arc<GuestMemory>,
     state: Mutex<State<M>>,
+    /// Called when a system takes over from the firmware.
+    at_system: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl UefiVars {
@@ -124,7 +126,16 @@ impl<M: Medium> UefiVars<M> {
         host: SecureBoot,
     ) -> Result<Self, String> {
         let service = Service::new(store, medium, check, host)?;
-        Ok(Self { mem, state: Mutex::new(State { service, status: DONE, size: 0, address: 0 }) })
+        Ok(Self {
+            mem,
+            state: Mutex::new(State { service, status: DONE, size: 0, address: 0 }),
+            at_system: OnceLock::new(),
+        })
+    }
+
+    /// `call` is for the moment when a system takes over from the firmware. Only the first one given counts.
+    pub fn when_a_system_starts(&self, call: impl Fn() + Send + Sync + 'static) {
+        let _ = self.at_system.set(Box::new(call));
     }
 
     fn state(&self) -> MutexGuard<'_, State<M>> {
@@ -146,8 +157,15 @@ impl<M: Medium> UefiVars<M> {
             return FAILED;
         }
         message[..messages::HEADER].copy_from_slice(&header);
+        let before = state.service.phase();
         if !messages::answer(&mut state.service, &mut message) {
             return NOT_SUPPORTED;
+        }
+        if before != Phase::System
+            && state.service.phase() == Phase::System
+            && let Some(call) = self.at_system.get()
+        {
+            call();
         }
         self.mem.write_bytes(state.address, &message).map_or(FAILED, |()| DONE)
     }

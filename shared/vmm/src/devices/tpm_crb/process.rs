@@ -10,8 +10,9 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use guesthouse_basics::awake::Patience;
 use guesthouse_tpm::log::pass_on;
 use guesthouse_tpm::windows::{Jailed, Started, TpmHandles, TpmsProcess};
 use guesthouse_tpm::wire::{FAILURE, Reply, Request};
@@ -81,10 +82,13 @@ struct Running {
     answer: Answer,
 }
 
-/// A command that the process hasn't answered.
-struct Owed {
-    number: u32,
-    since: Instant,
+/// What the process has to do in its time.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Awaited {
+    Ready,
+    /// The answer to the command with this number.
+    Answer(u32),
+    End,
 }
 
 #[derive(Default)]
@@ -92,15 +96,16 @@ struct State {
     ready: bool,
     /// Why nothing more comes from the process.
     gone: Option<&'static str>,
-    /// Since when it is to end.
-    ending: Option<Instant>,
+    /// Whether it is to end.
+    ending: bool,
     /// To the thread that writes them. Without it that closes the pipe, and the process ends.
     requests: Option<mpsc::SyncSender<Request>>,
     /// The command whose answer the guest waits for.
     running: Option<Running>,
-    /// The oldest first. A reset takes the command from the guest and not from here: the process answers that one too,
-    /// and a guest that is reset again and again can't keep one that hangs.
-    owed: VecDeque<Owed>,
+    /// The numbers of the commands that the process hasn't answered, the oldest first. A reset takes the command from
+    /// the guest and not from here: the process answers that one too, and a guest that is reset again and again can't
+    /// keep one that hangs.
+    owed: VecDeque<u32>,
     /// The number of the last command.
     last: u32,
     /// The TPM couldn't put its state on the disk.
@@ -112,7 +117,6 @@ struct State {
 struct Desk {
     state: Mutex<State>,
     changed: Condvar,
-    started: Instant,
     limits: Limits,
 }
 
@@ -124,6 +128,18 @@ impl State {
             matches!(requests.try_send(request), Err(mpsc::TrySendError::Full(_)))
         };
         !self.requests.as_ref().is_some_and(full)
+    }
+
+    fn awaited(&self) -> Option<Awaited> {
+        if self.gone.is_some() {
+            None
+        } else if self.ending {
+            Some(Awaited::End)
+        } else if !self.ready {
+            Some(Awaited::Ready)
+        } else {
+            self.owed.front().copied().map(Awaited::Answer)
+        }
     }
 }
 
@@ -145,7 +161,7 @@ impl Desk {
         state.gone = Some(why);
         state.requests = None;
         let running = state.running.take();
-        let while_it_was_needed = state.ready && state.ending.is_none();
+        let while_it_was_needed = state.ready && !state.ending;
         drop(state);
         self.changed.notify_all();
         if while_it_was_needed {
@@ -171,7 +187,7 @@ impl Desk {
                     let mut state = self.state();
                     // It answers each command once, in their order. One that a guest has taken over could otherwise
                     // keep this thread busy with answers to nothing.
-                    if state.owed.pop_front().is_none_or(|owed| owed.number != number) {
+                    if state.owed.pop_front() != Some(number) {
                         return NONSENSE;
                     }
                     state.unsaved = !saved;
@@ -190,28 +206,27 @@ impl Desk {
         }
     }
 
-    /// Ends the process if it takes too long.
+    /// Ends the process if it takes too long. A sleep of the PC takes none of its time.
     fn watch(&self, program: &dyn Program) {
         let mut state = self.state();
         while state.gone.is_none() {
-            let (since, limit, why) = if let Some(since) = state.ending {
-                (since, self.limits.end, "didn't end by itself")
-            } else if !state.ready {
-                (self.started, self.limits.start, "wasn't ready in time")
-            } else if let Some(owed) = state.owed.front() {
-                (owed.since, self.limits.command, "took too long with a command")
-            } else {
+            let Some(awaited) = state.awaited() else {
                 state = self.wait(state);
                 continue;
             };
-            let left = limit.saturating_sub(since.elapsed());
-            if left.is_zero() {
+            let (limit, why) = match awaited {
+                Awaited::Ready => (self.limits.start, "wasn't ready in time"),
+                Awaited::Answer(_) => (self.limits.command, "took too long with a command"),
+                Awaited::End => (self.limits.end, "didn't end by itself"),
+            };
+            let still = |state: &State| state.awaited() == Some(awaited);
+            state = Patience::new(limit).wait_on(&self.changed, state, still);
+            if still(&state) {
                 drop(state);
                 program.kill();
                 // Not left to the one who reads: something else may still have the pipe's other end.
                 return self.give_up(why);
             }
-            state = self.changed.wait_timeout(state, left).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
         }
     }
 }
@@ -246,7 +261,7 @@ impl TpmProcess {
     ) -> io::Result<Self> {
         let (sender, to_write) = mpsc::sync_channel::<Request>(UNREAD);
         let state = Mutex::new(State { requests: Some(sender), ..State::default() });
-        let desk = Arc::new(Desk { state, changed: Condvar::new(), started: Instant::now(), limits });
+        let desk = Arc::new(Desk { state, changed: Condvar::new(), limits });
         // From here on dropping it ends the process.
         let tpm = Self { desk: Arc::clone(&desk), program: Arc::clone(&program), locality: AtomicU8::new(0) };
 
@@ -277,7 +292,7 @@ impl TpmProcess {
             let desk = Arc::clone(&desk);
             move || {
                 let why = desk.read(replies);
-                if desk.state().ending.is_none() {
+                if !desk.state().ending {
                     program.kill();
                 }
                 desk.give_up(why);
@@ -323,7 +338,7 @@ impl TpmBackend for TpmProcess {
             let asked = state.ask(Request::Command { number, locality, command: cmd.to_vec() });
             state.last = number;
             state.running = Some(Running { number, cancelled: false, answer });
-            state.owed.push_back(Owed { number, since: Instant::now() });
+            state.owed.push_back(number);
             drop(state);
             self.desk.changed.notify_all();
             if !asked {
@@ -359,19 +374,22 @@ impl TpmBackend for TpmProcess {
     fn shutdown(&self) {
         let mut state = self.desk.state();
         state.requests = None;
-        state.ending.get_or_insert_with(Instant::now);
+        state.ending = true;
         self.desk.changed.notify_all();
         while state.gone.is_none() {
             state = self.desk.wait(state);
         }
         drop(state);
         for limit in [self.desk.limits.end, Duration::from_secs(1)] {
-            let since = Instant::now();
-            while since.elapsed() < limit {
-                if self.program.has_ended() {
-                    return;
+            let ended = Patience::new(limit).wait_for(|_| {
+                let ended = self.program.has_ended();
+                if !ended {
+                    std::thread::sleep(Duration::from_millis(5));
                 }
-                std::thread::sleep(Duration::from_millis(5));
+                ended.then_some(())
+            });
+            if ended.is_some() {
+                return;
             }
             self.program.kill();
         }

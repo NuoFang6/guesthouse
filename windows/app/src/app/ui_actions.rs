@@ -150,14 +150,12 @@ impl Main {
             UiAction::HardwareToggleNested => {
                 self.edit(|d| d.nested_virtualization = !d.nested_virtualization)
             }
+            UiAction::HardwareToggleCamera => self.edit(|d| d.camera = !d.camera),
             UiAction::HardwareToggleNative => self.edit(Draft::change_vmm),
             UiAction::UndoMachineSettings => self.update(Message::UndoSettings),
             UiAction::SaveHardware => self.save_settings(),
             UiAction::ToggleNetworkEnabled => self.edit(|d| d.network = !d.network),
             UiAction::SelectNetworkMode(mode_id) => self.select_network_mode(&mode_id),
-            UiAction::CycleForwardProtocol => {
-                self.pending_fwd_proto = if self.pending_fwd_proto == "tcp" { "udp" } else { "tcp" }.into();
-            }
             UiAction::AddPortForward => self.add_port_forward(),
             UiAction::RemovePortForward(idx_str) => {
                 if let Ok(idx) = idx_str.parse::<usize>() {
@@ -176,6 +174,7 @@ impl Main {
             UiAction::GrowDisk => self.grow(),
             UiAction::MoveDisks => self.browse_folder(FolderFor::Move),
             UiAction::MoveDisksDefault => self.update(Message::MoveDefault),
+            UiAction::DuplicateMachine => self.ask(Job::Duplicate),
             UiAction::AddSharedFolder => {
                 let mut target_idx = None;
                 self.edit(|d| {

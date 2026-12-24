@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use guesthouse_control::client::Unreached;
-use guesthouse_control::{Answer, Bridging, Card, CardInfo, Event, HyperV, Machine, NetworkMode, State};
+use guesthouse_control::{
+    Answer, Bridging, Card, CardInfo, Event, HyperV, Machine, NetworkMode, State, VmmBackend,
+};
 
 use super::*;
 use crate::bridge::{self, Ended, Job, Seen};
@@ -211,6 +213,7 @@ impl Main {
                 machine.network_mode = settings.network_mode;
                 machine.forwards = settings.forwards;
                 machine.nested_virtualization = settings.nested_virtualization;
+                machine.camera = settings.camera;
                 machine.vmm_backend = settings.vmm_backend;
             }
             self.follow_draft();
@@ -385,7 +388,8 @@ impl Main {
             && self.page == Page::Machine
             && self.section == Section::Overview
             && palette::can_open_screen(&machine, address(&machine).is_some())
-            && !preview_cache::live_viewer_window_open(&machine.name)
+            && (machine.vmm_backend == VmmBackend::Native
+                || !preview_cache::live_viewer_window_open(&machine.name))
             && self.previews.needs_capture(&machine.name, Duration::from_secs(12))
         {
             self.previews.mark_asked(&machine.name);
@@ -455,7 +459,7 @@ impl Main {
             self.forget_stop(name);
         }
         let about = About::Job(std::mem::discriminant(&job), job.machine().to_owned());
-        if matches!(answer, Ok(Answer::Ok | Answer::Account { .. })) {
+        if matches!(answer, Ok(Answer::Ok | Answer::Account { .. } | Answer::RemoteDesktop { .. })) {
             self.went_well(&about);
         }
         match (job, answer) {
@@ -467,6 +471,11 @@ impl Main {
             (Job::Account(machine), Ok(Answer::Account { user, password })) => {
                 if self.selected.as_deref() == Some(machine.as_str()) {
                     self.account = Some(Account { machine, user, password });
+                }
+            }
+            (Job::RemoteDesktop(_), Ok(Answer::RemoteDesktop { address, port })) => {
+                if let Err(words) = crate::system::remote_desktop(&address, port) {
+                    self.tell(words, true);
                 }
             }
             (Job::Delete(name), Ok(Answer::Ok)) => {
@@ -493,6 +502,12 @@ impl Main {
                     folder.display().to_string()
                 };
                 self.tell(format!("Moving {name}'s disks to {to}. Its log says how it goes."), false);
+            }
+            (Job::Duplicate(name), Ok(Answer::Ok)) => {
+                self.tell(
+                    format!("Duplicating {name}. Its log says what the copy is called and how it goes."),
+                    false,
+                );
             }
             (Job::Grow(name, size_gb), Ok(Answer::Ok)) => {
                 if let Ok(status) = &mut self.seen
@@ -649,10 +664,7 @@ impl Main {
     }
 
     pub(super) fn remote_desktop(&mut self) {
-        let Some(address) = self.machine().and_then(address).filter(|_| self.live) else { return };
-        if let Err(words) = crate::system::remote_desktop(&address.to_string()) {
-            self.tell(words, true);
-        }
+        self.ask(Job::RemoteDesktop);
         if self.account.is_none() {
             self.ask(Job::Account);
         }

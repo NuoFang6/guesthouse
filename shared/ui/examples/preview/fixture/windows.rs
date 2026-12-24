@@ -106,7 +106,6 @@ pub fn network() -> NetworkDraftVm {
         } else {
             vec![forward("0", "8080", "80"), forward("1", "2222", "22")]
         },
-        new_protocol: "tcp".to_owned(),
         new_host_port: if asked("staged") { "33890".to_owned() } else { String::new() },
         new_guest_port: if asked("staged") { "3389".to_owned() } else { String::new() },
         hyper_v_needed: asked("hyper-v"),
@@ -154,6 +153,7 @@ pub fn storage() -> StorageVm {
         disk_folder: r"C:\ProgramData\Guesthouse\Machines\Windows 11".to_owned(),
         disk_problem: refused.then(|| "The disk couldn't be moved: drive E: has 12 GB free.".to_owned()),
         can_move: !locked && !refused,
+        can_duplicate: !locked && !refused,
         dirty: asked("staged") || refused,
         ..StorageVm::default()
     }

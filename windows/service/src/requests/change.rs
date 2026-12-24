@@ -183,6 +183,7 @@ impl<W: Work> Service<W> {
                 network_mode: wanted.network_mode,
                 forwards: wanted.forwards,
                 nested_virtualization: wanted.nested_virtualization,
+                camera: wanted.camera,
                 vmm_backend: wanted.vmm_backend,
                 ..entry.settings.clone()
             };
@@ -231,6 +232,9 @@ impl<W: Work> Service<W> {
         }
         if saved.vmm_backend == VmmBackend::Native {
             words.push_str(", Guesthouse's own VMM in place of Hyper-V");
+            if saved.camera {
+                words.push_str(", this PC's camera while a program in it films");
+            }
         }
         if saved.shares.is_empty() {
             words.push_str(", and no shared folder.");

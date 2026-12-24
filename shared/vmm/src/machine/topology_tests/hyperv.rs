@@ -127,6 +127,7 @@ fn q35_windows11_hyperv_vmbus_and_gpupv_render_topology() {
             irq: VMBUS_DEFAULT_IRQ,
             mmio_base: GPUPV_VMBUS_WINDOW_BASE,
             mmio_size: GPUPV_VMBUS_WINDOW_SIZE,
+            mmio32: false,
         }
     );
     let (mmio64_base, mmio64_size) = platform.mmio64_window;

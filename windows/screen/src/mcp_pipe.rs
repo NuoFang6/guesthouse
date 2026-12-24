@@ -60,6 +60,8 @@ const DEFAULT_WIDTH: u32 = 1280;
 const DEFAULT_HEIGHT: u32 = 800;
 const DEFAULT_REFRESH_MHZ: u32 = 60_000;
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the own VMM may take to answer for what is typed.
+const INPUT_PATIENCE: Duration = Duration::from_secs(2);
 const SLOT_KEY_RETRIES: u32 = 50;
 const SLOT_KEY_RETRY_WAIT: Duration = Duration::from_millis(1);
 
@@ -456,6 +458,9 @@ fn drain_later(state: &mut PumpState) {
             state.link_closed = false;
             state.view = new_guest_view(state.asked);
         }
+        if let (Some(vmm), Some(link)) = (record.own_vmm, &mut state.link) {
+            link.take_input(vmm);
+        }
         if let Some(shared) = record.helper.filter(|_| state.helper.is_none())
             && let Ok(session) = handed::link(&shared)
         {
@@ -647,6 +652,12 @@ fn current_dimensions(state: &PumpState) -> (u32, u32) {
 }
 
 fn send_input(state: &mut PumpState, ask: InputAsk) -> Result<usize, RpcError> {
+    if let Some(link) = &mut state.link {
+        link.mend_input();
+    }
+    if let Some(input) = state.link.as_ref().and_then(Link::vmm_input) {
+        input.ready(INPUT_PATIENCE).map_err(RpcError::transport)?;
+    }
     let (w, h) = current_dimensions(state);
     let steps = to_evdev(&ask.actions, ask.coord_space, w, h).map_err(RpcError::invalid)?;
     let count = ask.actions.len();
@@ -660,6 +671,10 @@ fn send_input(state: &mut PumpState, ask: InputAsk) -> Result<usize, RpcError> {
         }
     }
     flush_outgoing(state).map_err(RpcError::transport)?;
+    // The own VMM may have given the input to a window. A guest's session doesn't say.
+    if let Some(input) = state.link.as_ref().and_then(Link::vmm_input) {
+        input.taken(INPUT_PATIENCE).map_err(RpcError::transport)?;
+    }
     Ok(count)
 }
 

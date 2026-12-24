@@ -289,6 +289,7 @@ impl<C: Cards> Studio<C> {
 
     /// The viewer that all of this was for has gone.
     pub(super) fn clear(&mut self) {
+        self.cards.start_over();
         if let Some(mut painter) = self.painter.take()
             && painter.is_busy()
         {

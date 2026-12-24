@@ -6,6 +6,7 @@
 use super::hyper_v::KeptFeature;
 use crate::hyper_v::{self, WindowsFeature};
 use crate::network::{self as portable, Netsh, Network, Protocol, Proxy, Run};
+use guesthouse_basics::awake::Patience;
 use guesthouse_control::{Bridging, HyperV};
 use guesthouse_hcs::adapters;
 use guesthouse_hcs::process::start_apart;
@@ -16,7 +17,7 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Run with no window, as the service has none to show it in.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -66,20 +67,23 @@ impl Run for System32Netsh {
         };
         let out = drain(child.stdout.take().map(|stream| Box::new(stream) as Box<dyn Read + Send>));
         let err = drain(child.stderr.take().map(|stream| Box::new(stream) as Box<dyn Read + Send>));
-        let until = Instant::now() + NETSH_LIMIT;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() < until => thread::sleep(POLL),
-                Ok(None) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!(
-                        "netsh {doing} didn't answer in {} s, so it was stopped.",
-                        NETSH_LIMIT.as_secs()
-                    ));
-                }
-                Err(error) => return Err(format!("netsh {doing} couldn't be waited for: {error}")),
+        let ended = Patience::new(NETSH_LIMIT).wait_for(|_| {
+            let ended = child.try_wait().transpose();
+            if ended.is_none() {
+                thread::sleep(POLL);
+            }
+            ended
+        });
+        let status = match ended {
+            Some(Ok(status)) => status,
+            Some(Err(error)) => return Err(format!("netsh {doing} couldn't be waited for: {error}")),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "netsh {doing} didn't answer in {} s, so it was stopped.",
+                    NETSH_LIMIT.as_secs()
+                ));
             }
         };
         let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());

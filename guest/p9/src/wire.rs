@@ -79,6 +79,11 @@ impl Encoder {
         self
     }
 
+    /// What is in it so far, for one that was started without a message's header.
+    pub fn written(&self) -> &[u8] {
+        &self.buf
+    }
+
     /// Writes the size in front and gives the message.
     pub fn finish(mut self) -> Result<Vec<u8>> {
         let len = u32::try_from(self.buf.len()).map_err(|_| Error::Malformed("a message is too long"))?;
