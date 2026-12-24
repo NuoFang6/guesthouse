@@ -18,7 +18,7 @@ use smoltcp::wire::{IpAddress, IpEndpoint};
 use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// 1 MiB RX + 1 MiB TX per active TCP socket for the first 16 connections
 /// (unlocks 6-10+ Gbit/s single-stream throughput over BAR 4 SHM).
@@ -49,7 +49,7 @@ pub(super) const TCP_FORGOTTEN_TIMEOUT: Duration = Duration::from_secs(2 * 3600 
 pub(super) struct PendingSyn {
     pub(super) frame: Box<[u8]>,
     pub(super) isn: u32,
-    pub(super) deadline: Instant,
+    pub(super) deadline: ConnectionInstant,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -373,7 +373,7 @@ impl NetEngine {
             }
         }
 
-        let now = Instant::now();
+        let now = ConnectionInstant::now();
         let pending_syn = if connecting {
             let timeout = if matches!(tuple.remote_ip, IpAddr::V6(_)) {
                 TCP_CONNECT_TIMEOUT_V6
@@ -779,7 +779,7 @@ impl NetEngine {
         if self.tcp_conns.is_empty() {
             return;
         }
-        let now = Instant::now();
+        let now = ConnectionInstant::now();
         let mut to_remove = std::mem::take(&mut self.reap_tcp_scratch);
         to_remove.clear();
         for (&id, conn) in &self.tcp_conns {
