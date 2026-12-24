@@ -204,7 +204,7 @@ pub use remote_view::{Opened, Unannounced, ViewSettings, open_relay};
 /// still there, so it's never another program's.
 pub use guesthouse_control::vm_id;
 #[cfg(windows)]
-pub(crate) use stop_all::UNMAKE_WAIT;
+pub(crate) use stop_all::{GRACE, UNMAKE_WAIT};
 
 /// What a machine's place is given beyond the files being moved to it, in bytes, to be free.
 const SPARE: u64 = 64 << 20;

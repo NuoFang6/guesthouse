@@ -2,18 +2,28 @@
 
 use super::*;
 
-/// How long a machine that's been ended has to take its port forwards away.
-pub(crate) const UNMAKE_WAIT: Duration = Duration::from_secs(15);
+// The whole plan of the service's stop. As this PC shuts down, Windows waits 90 seconds for the service, which
+// `windows/installer/setup.ps1` asks it for, so all of it has to fit in there. A test adds it up.
+
+/// How long the guests have to shut down, before the machines that are left are ended.
+#[cfg(any(windows, test))]
+pub(crate) const GRACE: Duration = Duration::from_secs(60);
+/// How far into that the guests that are left are asked not to wait for their programs any more.
+pub(crate) const HURRY_AFTER: Duration = Duration::from_secs(40);
+/// How long the machines that are ended have after it: for their VMMs' last writes, and to take away what they had
+/// on this PC, as their port forwards.
+pub(crate) const UNMAKE_WAIT: Duration = Duration::from_secs(25);
 
 impl<W: Work> Service<W> {
-    /// Asks every running machine's guest to shut down and waits up to `grace` for them. Two thirds into that, those
-    /// that are left are asked not to wait for their programs any more: what isn't saved is lost then, but their disks
-    /// are left as they should be. The rest are stopped at once.
+    /// Asks every running machine's guest to shut down and waits up to `grace` for them. After [`HURRY_AFTER`], or two
+    /// thirds of a shorter `grace`, those that are left are asked not to wait for their programs any more: what isn't
+    /// saved is lost then, but their disks are left as they should be. The rest are stopped at once.
     pub fn stop_all(&self, grace: Duration) {
+        let hurry_after = HURRY_AFTER.min(grace / 3 * 2);
         let started = Instant::now();
         let mut hurried = false;
         while self.ask_all_to_stop() && started.elapsed() < grace {
-            if !hurried && started.elapsed() >= grace / 3 * 2 {
+            if !hurried && started.elapsed() >= hurry_after {
                 hurried = true;
                 for name in self.still_on() {
                     self.work.hurry(&vm_id(&name));

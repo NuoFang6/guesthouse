@@ -4,8 +4,8 @@
 //! guest needs more than the few seconds of the last one.
 
 use super::security::wide;
-use super::{GRACE, log, start};
-use crate::requests::UNMAKE_WAIT;
+use super::{log, start};
+use crate::requests::{GRACE, UNMAKE_WAIT};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::process::ExitCode;

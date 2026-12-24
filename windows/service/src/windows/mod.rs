@@ -15,7 +15,7 @@ mod shown;
 pub(crate) mod viewer;
 
 use crate::report_parts::{tail_file, without_refusals};
-use crate::requests::{Opened, Service, ViewSettings, Work, open_relay};
+use crate::requests::{GRACE, Opened, Service, ViewSettings, Work, open_relay};
 use crate::store::Store;
 use guesthouse_control::{CardInfo, NativeVmm, PIPE, VmmBackend};
 use guesthouse_hcs::gpu;
@@ -37,11 +37,6 @@ use viewer::Machine;
 
 /// How much of the service's log and the installer's a report takes: their ends.
 const LOG_TAIL: u64 = 512 * 1024;
-
-/// How long running guests have to shut down when the service stops, before they're stopped. As this PC shuts down,
-/// Windows waits 90 seconds for the service, which the installer asks it for (`windows/installer/setup.ps1`). The
-/// last of them are for taking away what the machines had on this PC.
-const GRACE: Duration = Duration::from_secs(70);
 
 /// The work itself, as `guesthouse-hcs-boot` does it.
 #[derive(Default)]

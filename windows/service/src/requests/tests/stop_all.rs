@@ -173,3 +173,22 @@ fn a_machine_that_cannot_be_ended_does_not_keep_the_others_from_being_ended() {
     stopping.join().unwrap();
     setup.service.work.ends_hang.store(false, Ordering::SeqCst);
 }
+
+/// Windows ends the service once the time it was asked to wait is over, whatever its machines do then.
+#[test]
+fn the_whole_stop_fits_in_the_time_that_windows_waits() {
+    use crate::requests::stop_all::{GRACE, HURRY_AFTER, UNMAKE_WAIT};
+    let setup = include_str!("../../../../installer/setup.ps1");
+    let number = |name: &str| -> u64 {
+        let line = setup.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(" = "));
+        line.expect("the installer sets it").trim().parse().unwrap()
+    };
+    let whole = GRACE + UNMAKE_WAIT;
+    assert_eq!(whole, Duration::from_secs(85));
+    // The service looks at its machines a few times a second, and says that it has stopped.
+    let spare = Duration::from_secs(5);
+    assert!(whole + spare <= Duration::from_millis(number("$preshutdownMs")));
+    assert!(whole + spare <= Duration::from_secs(number("$stopWaitSeconds")));
+    // A guest that is asked by force needs a while to shut down.
+    assert_eq!(GRACE - HURRY_AFTER, Duration::from_secs(20));
+}
