@@ -4,6 +4,7 @@ use super::*;
 use std::fs::File;
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 struct Socket(TcpStream);
 
@@ -33,18 +34,30 @@ impl GuestSocket for Socket {
     }
 }
 
-struct Loopback(SocketAddr);
+/// Nobody answers there until the helper is up.
+struct Loopback {
+    at: SocketAddr,
+    is_up: Arc<AtomicBool>,
+}
 
 impl Dial for Loopback {
     fn dial(&self) -> io::Result<Box<dyn GuestSocket>> {
-        Ok(Box::new(Socket(TcpStream::connect(self.0)?)))
+        if !self.is_up.load(Ordering::SeqCst) {
+            return Err(io::ErrorKind::ConnectionRefused.into());
+        }
+        Ok(Box::new(Socket(TcpStream::connect(self.at)?)))
     }
 }
 
 /// The viewer's ends, and where the helper listens.
 fn started() -> (File, File, TcpListener) {
+    started_with(Arc::new(AtomicBool::new(true)))
+}
+
+fn started_with(is_up: Arc<AtomicBool>) -> (File, File, TcpListener) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let given = start(Loopback(listener.local_addr().unwrap()), std::process::id()).unwrap();
+    let helper = Loopback { at: listener.local_addr().unwrap(), is_up };
+    let given = start(helper, std::process::id()).unwrap();
     // SAFETY: both were put into this process for this alone.
     let [says, texts] = given.map(|handle| unsafe { OwnedHandle::from_raw_handle(handle as _) });
     (says.into(), texts.into(), listener)
@@ -68,9 +81,11 @@ fn takes(helper: &mut TcpStream, bytes: &[u8]) {
 
 #[test]
 fn texts_get_to_the_helper_also_when_it_comes_again() {
-    let (mut says, mut texts, listener) = started();
+    let is_up = Arc::new(AtomicBool::new(false));
+    let (mut says, mut texts, listener) = started_with(Arc::clone(&is_up));
     texts.write_all(&text("too early")).unwrap();
     assert_eq!(hears(&mut says), Some(HelperSays::NotPassed));
+    is_up.store(true, Ordering::SeqCst);
     let long = "é".repeat(100_000);
     for _ in 0..2 {
         let (mut helper, _) = listener.accept().unwrap();
