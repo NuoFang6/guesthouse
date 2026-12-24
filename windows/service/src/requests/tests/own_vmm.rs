@@ -185,12 +185,18 @@ fn a_new_machine_with_a_folder_is_not_made_for_it_on_a_windows_too_old_to_share_
     fs::create_dir_all(&folder).unwrap();
     let without =
         NewMachine { vmm_backend: VmmBackend::Native, card: Some(Card::None), ..new_machine(&setup, "own") };
-    let with = NewMachine { shares: vec![Share { folder, read_only: true }], ..without.clone() };
+    let shares = vec![Share { folder, read_only: true }];
+    let with = NewMachine { shares: shares.clone(), ..without.clone() };
     let refused = ask(service, Request::Create { machine: with });
     assert!(refused_with(&refused).contains("which its shared folders need"), "{refused:?}");
     assert_eq!(status(service).len(), 0);
     let made = ask(service, Request::Create { machine: without });
     assert_eq!(made.last(), Some(&Answer::Done { reason: None }));
+    // Nor does it get one later.
+    let settings = MachineSettings { vmm_backend: VmmBackend::Native, shares, ..hardware(8192, Card::None) };
+    let refused = ask(service, Request::Change { name: "own".into(), settings });
+    assert!(refused_with(&refused).contains("which its shared folders need"), "{refused:?}");
+    assert!(status(service)[0].shares.is_empty());
 }
 
 /// Its system is on the partitions already, so either VMM starts it. Only Hyper-V sets it up.
