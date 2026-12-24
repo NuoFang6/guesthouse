@@ -119,6 +119,8 @@ fn files_are_written_read_copied_and_listed_inside_the_volume() {
     volume.write(r"Guesthouse\screen\encoder.txt", "nvenc").unwrap();
     assert_eq!(fs::read_to_string(scratch.volume.join(r"Guesthouse\screen\encoder.txt")).unwrap(), "nvenc");
     assert_eq!(volume.read(r"Guesthouse\screen\encoder.txt", 2).unwrap(), b"nv", "read no more than asked");
+    assert_eq!(volume.read_last(r"Guesthouse\screen\encoder.txt", 2).unwrap(), (b"nc".to_vec(), 3));
+    assert_eq!(volume.read_last(r"Guesthouse\screen\encoder.txt", 100).unwrap(), (b"nvenc".to_vec(), 0));
 
     let source = scratch.host.join("setup.exe");
     fs::write(&source, vec![7u8; 5000]).unwrap();
