@@ -49,6 +49,7 @@ use std::time::{Duration, Instant};
 
 mod console;
 mod keeper;
+pub mod move_over;
 mod sound;
 mod state;
 #[cfg(test)]

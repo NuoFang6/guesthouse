@@ -20,6 +20,7 @@ pub mod guest_ctl;
 pub mod hyper_v;
 pub mod identity;
 pub mod machine;
+pub mod moving_over;
 pub mod native_vmm;
 pub mod network;
 pub mod printable;

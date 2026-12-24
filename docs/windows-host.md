@@ -440,6 +440,39 @@ Hyper-V keeps the firmware's variables and the TPM's state in one file, `NAME.vm
 
 That goes by the files beside the disk and by the machine's record, and not by the switch. So it also holds for a machine whose files were copied or renamed, and for one that went back to a snapshot from before its first start: what the snapshot doesn't have stays as it is. A disk that was copied without its record is taken for one that has run. The own VMM refuses it, and Hyper-V starts it with an empty TPM, as it always has.
 
+### Moving a machine from Hyper-V to the own VMM
+
+This is written and not offered yet: neither the app nor the service asks for it. `windows/host/src/moving_over.rs` does it, for a machine that is off and set up:
+
+1. Whatever keeps the machine from being moved is said, before anything is changed.
+2. The machine gets a snapshot, "Before moving to Guesthouse's own VMM", with its disk, its record and Hyper-V's file as they are.
+3. It gets the variables that a new machine begins with. Nothing is read from `NAME.vmgs`, which stays where it is. The new variables don't say what to start, so the firmware starts `\EFI\BOOT\BOOTX64.EFI` from the machine's disk. Guesthouse's installers for Debian and Arch put a boot loader there, and Debian's makes the machine's own boot entry again at that first start. Arch has none, moved or not. Whether Ubuntu's and Fedora's do hasn't been looked at.
+4. Its record says that it was moved, and from then on it's the own VMM's. If the move is cut off before that, it's still Hyper-V's.
+
+A Linux machine is only moved once its user says that it's ready: that the drivers below are in its initramfs, and that its boot loader is there. Its disk isn't looked at. One that doesn't start on the own VMM is as it was after going back. It doesn't start its installer again either: what starts that is taken off the files disk at the first start after the guest was set up.
+
+Going back is one step, which goes back to that snapshot. **What the machine wrote after the move is gone then**, so files made since have to be copied out first. Once its user says that the machine works, the snapshot and `NAME.vmgs` are deleted, and there's no way back any more. Until then both stay.
+
+Tried with copies of a Debian 13 and an Arch machine that Guesthouse's installers had set up on the own VMM, each with a made-up `NAME.vmgs`: moved, started twice, and moved back. A guest that was really set up on Hyper-V hasn't been moved yet, so its drivers and its network's settings haven't been tried.
+
+What is different for the guest on the own VMM:
+
+| | Linux | Windows |
+| --- | --- | --- |
+| Disk | A virtio disk, for which `virtio_pci` and `virtio_blk` have to be in the initramfs. One made with only the drivers for the machine it was made on, as Arch's and Fedora's usually are, may not have them. | An NVMe disk. A Windows installed on Hyper-V doesn't start its driver for that as it boots, so it has to be turned on in the guest just before the move. |
+| Network | A virtio card with the same address, behind NAT, so the guest's IP address changes. A setting that goes by the card's driver or name, as `hv_netvsc` or `eth0`, no longer fits. | Hyper-V's card, as before, behind NAT. |
+| Clock | The same, in UTC. | The own VMM's clock is in UTC and Hyper-V's is in local time, so the time can be wrong by the time zone until Windows has set it. |
+| Graphics, shared folders, bridged network, viewing from other devices, virtual machines in it | The own VMM hasn't got them. A machine with any of them isn't moved. | The same. |
+| Identity | The firmware tells another machine ID. | The same, so Windows may have to be activated again. |
+| TPM | None on either. | A new and empty one. The PIN and the other ways of Windows Hello have to be set up again, and passkeys, certificates and other keys that were kept in the TPM are lost. Sign in with the password, so know it before. |
+
+A Windows machine is refused for now, whatever is on it. The variables, the empty TPM and the check for BitLocker are there. What turns the disk's driver on isn't.
+
+**With BitLocker** the key to the disk is in the TPM that the machine has on Hyper-V, and the new one doesn't have it. Guesthouse never takes keys out of a `.vmgs`, so such a machine is refused. There are two ways, and both begin in the guest while it's still on Hyper-V:
+
+- Turn BitLocker off (`manage-bde -off C:`), wait until `manage-bde -status C:` says that the disk is fully decrypted, and move the machine then. It can be turned on again afterwards. This is the only one that Guesthouse will take.
+- Keep it on and type the recovery key at the first start on the own VMM. `manage-bde -protectors -get C:` shows the key to an administrator. **Without the key outside of the guest, nothing on the disk can be read there**, and only going back to Hyper-V helps. This would need a question that the user answers with the key at hand, so it isn't offered.
+
 ### BitLocker in a Windows guest
 
 Windows 11 can turn BitLocker on by itself, in a guest too, and then keeps the key to its disk in the machine's TPM. With the full TPM it starts without asking for the recovery key after a restart, after the machine was off, and after its VMM was killed. That was tried with an installed Windows 11 Pro, which a test started as the service would.

@@ -946,6 +946,8 @@ mod fetch;
 mod hyper_v;
 mod image;
 mod mcp;
+#[cfg(windows)]
+mod move_live;
 mod native_vmm;
 #[cfg(windows)]
 mod native_vmm_live;

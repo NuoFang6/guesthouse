@@ -4,7 +4,7 @@
 //! the firmware's variables in one file there and the TPM's state in another, and Hyper-V reads neither. So a
 //! machine belongs to the VMM that ran it first. The other would start it with new ones, and then the firmware
 //! wouldn't know what it starts and Windows would find a TPM without its keys. It's refused there instead, and
-//! new ones are only made for a machine that never ran.
+//! new ones are only made for a machine that never ran, and for one that its user moves (`moving_over`).
 
 use crate::machine::Guest;
 use crate::native_vmm::tpm_state;
@@ -51,12 +51,14 @@ fn there(file: PathBuf) -> Result<bool, String> {
 
 /// Who has what the machine with this disk keeps. `record` is as it was before this start.
 pub fn held(disk: &Path, record: &Record) -> Result<Held, String> {
-    Ok(if there(of_hyper_v(disk))? {
+    let has_moved = record.moved.is_some();
+    // Hyper-V's file stays where it is after a move, and doesn't count then.
+    Ok(if !has_moved && there(of_hyper_v(disk))? {
         Held::HyperV
     } else if there(variables(disk))? {
         Held::Own
-    } else if record.identity.is_some() {
-        // It got that when the own VMM first ran it.
+    } else if has_moved || record.identity.is_some() {
+        // It got an identity when the own VMM first ran it.
         Held::Lost
     } else if record.installed || !there(Record::path(disk))? {
         Held::Unknown

@@ -230,8 +230,8 @@ pub fn needs(settings: &BootSettings, record: &Record, launch: &Launch) -> Resul
             push("--code", (&firmware.code).into());
             push("--uefi-vars", (&variables).into());
             push("--secure-boot", if has_secure_boot(record.guest) { "1" } else { "0" }.into());
-            // The first disk and no other. The files disk of a Linux guest that is set up still has what starts
-            // its installer, which would empty the machine's own.
+            // The first disk before any other. If that doesn't start, the firmware still looks for a loader on the
+            // rest, so what starts a Linux guest's installer is taken off its files disk once the guest is set up.
             push("--boot-order", "hd,cd".into());
             lets_at(&variables, Use::Changes);
         }
@@ -303,7 +303,7 @@ fn address(written: &str) -> Option<[u8; 6]> {
 }
 
 /// What keeps the VMM from running the machine on Windows. Each goes from here once the VMM has it.
-fn missing(settings: &BootSettings, record: &Record, launch: &Launch) -> Vec<String> {
+pub(crate) fn missing(settings: &BootSettings, record: &Record, launch: &Launch) -> Vec<String> {
     let too_many = format!("it has more than {MOST_PROCESSORS} processors");
     let has_firmware = matches!(launch.start, Some(Start::Firmware(_)));
     [
