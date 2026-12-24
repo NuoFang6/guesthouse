@@ -99,7 +99,7 @@ fn a_machine_on_this_pcs_own_partitions_is_not_told_to_choose_before_its_first_s
     let drive = Some(guesthouse_control::DriveSource::numbered(1, &[1, 2]));
     for native_vmm in [can(), lacks(NO_FEATURE)] {
         let about = page(&app(Machine { drive: drive.clone(), ..machine() }, native_vmm)).about_native();
-        assert!(about.contains("so either can run it, whichever ran it first."), "{about}");
+        assert!(about.contains("so it doesn't stay with the one that ran it first."), "{about}");
         assert!(!about.contains("first start"), "{about}");
     }
 }
