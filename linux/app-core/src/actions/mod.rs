@@ -218,7 +218,7 @@ impl<'a> Task<'a> {
         let _ = write_task(self.context, None, &self.record(std::process::id(), text));
     }
 
-    fn finish(&self) {
+    pub(crate) fn finish(&self) {
         let _ = write_task(self.context, None, &self.record(0, ""));
     }
 
@@ -888,7 +888,7 @@ pub fn run_task(
                     action: action.to_owned(),
                     machine: machine_id.to_owned(),
                     pid: 0,
-                    started: 0,
+                    started: None,
                     step: String::new(),
                     error: error.0.clone(),
                 };

@@ -64,9 +64,9 @@ pub struct TaskRecord {
     /// Zero once it has finished, so a pid left here means it was killed and couldn't say so.
     #[serde(default)]
     pub pid: u32,
-    /// When that process started, as the system counts it. Zero if it isn't known.
-    #[serde(default)]
-    pub started: u64,
+    /// When that process started, as the system counts it, if it's known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<u64>,
     #[serde(default)]
     pub step: String,
     #[serde(default)]
@@ -129,14 +129,14 @@ pub fn write_task(context: &Context, slot: Option<Slot>, record: &TaskRecord) ->
 }
 
 /// When the process with this pid started, for a task's record.
-pub(crate) fn start_of(context: &Context, pid: u32) -> u64 {
-    Seen::now(context, pid).map_or(0, |seen| seen.started)
+pub(crate) fn start_of(context: &Context, pid: u32) -> Option<u64> {
+    Seen::now(context, pid).map(|seen| seen.started)
 }
 
 /// Whether the task in this record is running. `spawn` returns while the kernel is still loading the
 /// task, and until that's done its name isn't there to find. So the process is known by when it started.
 pub fn task_alive(context: &Context, record: &TaskRecord) -> bool {
-    if record.started != 0 {
+    if record.started.is_some() {
         return start_of(context, record.pid) == record.started;
     }
     // A task of an older version doesn't say when it started, and has only its name.
@@ -154,7 +154,7 @@ pub fn still_working(context: &Context, pid: u32) -> bool {
 /// Whether a task's process has really gone. `task_alive` can't say it of a record without a start time,
 /// as the task's name may only not be there yet.
 fn task_ended(context: &Context, record: &TaskRecord) -> bool {
-    if record.started != 0 {
+    if record.started.is_some() {
         return !task_alive(context, record);
     }
     process_stat::has_ended(process_stat::read(context, record.pid).as_deref())
@@ -518,7 +518,7 @@ mod tests {
             action: "start".into(),
             machine: machine.into(),
             pid,
-            started: 0,
+            started: None,
             step: "x".into(),
             error: error.into(),
         }
@@ -708,7 +708,7 @@ mod tests {
     fn a_task_is_known_by_when_it_started() {
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
-        let task = TaskRecord { started: 500, ..record("sample", 79, "") };
+        let task = TaskRecord { started: Some(500), ..record("sample", 79, "") };
         write_task(&context, None, &task).unwrap();
         fake_process(&context, 79, &[""], &[], "");
         stand_in::write_stat(&context, 79, 'R', 500);
