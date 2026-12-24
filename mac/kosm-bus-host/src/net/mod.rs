@@ -9,13 +9,14 @@ mod address_watch;
 #[path = "address_watch/windows.rs"]
 mod address_watch;
 pub mod bridge;
-#[cfg(unix)]
 mod bridged;
 #[cfg(windows)]
 mod datagrams;
 mod dhcp_dns;
 pub mod egress;
 mod gso;
+#[cfg(windows)]
+mod guard;
 #[cfg(unix)]
 pub mod helper;
 #[cfg(windows)]
@@ -33,6 +34,8 @@ mod mapped;
 mod nat;
 mod reach;
 mod ring;
+#[cfg(windows)]
+mod switch_port;
 #[cfg(target_os = "linux")]
 pub mod tap;
 #[cfg(target_os = "macos")]
@@ -48,7 +51,12 @@ pub use datagrams::{GuestDatagrams, GuestFlow};
 #[cfg(windows)]
 pub use helper::{NetHelperProgram, NetHelperSetup, run_net_helper};
 #[cfg(windows)]
-pub use helper_client::{NetHelperHandles, StartedNetHelper, start_net_helper};
+pub use helper_client::{
+    ForOthers, NetHelperHandles, StartedNetHelper, start_bridged_helper, start_net_helper,
+    start_net_helper_for_others,
+};
+#[cfg(windows)]
+pub use nat::given::can_listen;
 pub use reach::{OnlyThrough, OutboundInterface, Reach};
 
 #[cfg(all(test, unix))]

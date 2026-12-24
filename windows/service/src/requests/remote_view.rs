@@ -184,6 +184,10 @@ pub(super) fn policy(disk: &Path) -> Policy {
     fs::read(certificate).map_or_else(|_| Policy::linux(), |der| Policy::windows(&screen::fingerprint(&der)))
 }
 
+/// What a copy's view waits for.
+const COPYS_FIRST_START: &str =
+    "It's a copy, and it opens once remoteman is set up anew in its guest, as it starts.";
+
 impl<W: Work> Service<W> {
     /// Turns the machine's remote view on or off, opens or closes pairing, and answers where it
     /// stands.
@@ -462,6 +466,10 @@ impl<W: Work> Service<W> {
         };
         if let Some(reason) = refusal(name, record, &settings) {
             return Err(standing(ShareState::Failed, Some(reason)));
+        }
+        // Not before a copy's guest has a list of devices of its own.
+        if !told && record.copy.is_some() {
+            return Err(standing(ShareState::Starting, Some(COPYS_FIRST_START.into())));
         }
         // Not before the guest has been told again of the devices removed from it.
         if !told && !revoked::removed(&self.machines.store.folder(name)).is_empty() {

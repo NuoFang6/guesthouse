@@ -232,6 +232,9 @@ impl NetEngine {
     }
 
     pub(super) fn reap_expired_dgrams(&mut self) {
+        if self.held.is_some() {
+            return;
+        }
         #[cfg(windows)]
         if let Some(carried) = &mut self.carried {
             carried.forget_idle();

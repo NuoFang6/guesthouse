@@ -27,6 +27,26 @@ if [ -f /usr/lib/guesthouse/guesthouse-shutdown.service ]; then
     systemctl is-active -q guesthouse-shutdown.service || systemctl start guesthouse-shutdown.service 2>&1 | say_each shutdown
 fi
 
+files=/run/guesthouse/files
+mkdir -p "$files"
+# FAT keeps no modes, so every file shows as readable and runnable, and none as writable.
+if ! mountpoint -q "$files"; then
+    mount -o ro,uid=0,gid=0,fmask=0222,dmask=0222 LABEL=CIDATA "$files" || say "files disk: not found"
+fi
+
+# The disk of a machine that is a copy has the original's SSH host keys and machine id. The host
+# gives it a number for that, by which it makes its own, once (new-identity.sh), and restarts, as the
+# machine id is read at boot. It's before the network is waited for, which goes by that id too.
+if [ -f "$files/guesthouse/copy" ] && [ -f "$here/new-identity.sh" ]; then
+    log=/run/guesthouse/identity.log
+    if [ "$(sh "$here/new-identity.sh" "$files/guesthouse/copy" 2> "$log")" = renewed ]; then
+        say "identity: this copy has new SSH host keys and a new machine id, and restarts"
+        systemctl reboot
+        exit 0
+    fi
+    say_each identity < "$log"
+fi
+
 # Copy and paste with the host's viewer, on a machine with a desktop whose VMM has a port for it. The
 # files disk's own files are put in place at each start, so an older guest gets them too, and before
 # anyone signs in, as the display manager waits for this script.
@@ -75,12 +95,7 @@ networkctl --no-legend list 2>&1 | say_each networkctl
 journalctl -b -u systemd-networkd --no-pager -n 15 2>&1 | say_each networkd
 resolvectl dns 2>&1 | say_each dns
 
-files=/run/guesthouse/files
-mkdir -p "$files" /usr/lib/wsl
-# FAT keeps no modes, so every file shows as readable and runnable, and none as writable.
-if ! mountpoint -q "$files"; then
-    mount -o ro,uid=0,gid=0,fmask=0222,dmask=0222 LABEL=CIDATA "$files" || say "files disk: not found"
-fi
+mkdir -p /usr/lib/wsl
 if [ -d "$files/wsl" ] && ! mountpoint -q /usr/lib/wsl; then
     mount --bind "$files/wsl" /usr/lib/wsl
 fi

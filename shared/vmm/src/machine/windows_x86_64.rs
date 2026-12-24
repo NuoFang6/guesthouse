@@ -25,8 +25,8 @@ use crate::hypervisor::whp::{
     WhpVcpuRemote, enter_firmware, enter_linux,
 };
 use crate::mem::GuestMemory;
-use crate::os::on_console_end;
-use crate::pci::HdaPci;
+use crate::os::{call_handles, on_console_end, share_handles};
+use crate::pci::{CameraLink, HdaPci};
 use crate::psci::ExitReason;
 use crate::sandbox::{SandboxReport, jail_wanted};
 use crate::storage::last_saves::LastSaves;
@@ -41,6 +41,7 @@ mod net_tests;
 mod sound;
 #[cfg(test)]
 mod tests;
+mod video;
 mod vmbus;
 
 use net_card::NetCard;
@@ -85,12 +86,12 @@ fn refuse_what_is_missing(cfg: &MachineConfig) -> Result<(), String> {
     let missing = [
         ("--gpupv-* options", cfg.has_any_gpupv_option()),
         ("--smm on", cfg.smm == SmmMode::On),
-        ("--balloon 1", cfg.balloon),
+        // A graphics card uses guest RAM without a word to the VMM.
+        ("--balloon 1 together with --gpupv-* options", cfg.balloon && cfg.has_any_gpupv_option()),
         ("--disk-nocache 1", cfg.disk_nocache),
         ("--ipa-bits", cfg.ipa_bits.is_some()),
         ("--cpu-pin", cfg.cpu_pin.is_some()),
         ("--halt-poll-ns", cfg.halt_poll_ns.is_some()),
-        ("--camera-sock", cfg.camera_sock.is_some()),
         ("--usb-helper-sock", cfg.usb_helper_sock.is_some()),
         ("--tpm-socket", cfg.tpm_socket.is_some()),
         ("--net-helper-sock", cfg.net_helper_sock.is_some()),
@@ -162,12 +163,14 @@ struct WindowsMachine {
     board: Q35Board,
     #[cfg_attr(not(test), allow(dead_code))]
     sound: Option<Arc<HdaPci>>,
+    /// The way to the PC's camera, if the machine was given one (`--camera-sock`).
+    camera: Option<Arc<CameraLink>>,
     boot: Arc<X86Boot>,
     last_saves: Arc<LastSaves>,
     #[cfg_attr(not(test), allow(dead_code))]
     net_card: Option<NetCard>,
     serial_ports: Option<Arc<VirtioSerialDevice>>,
-    _mapper: WhpStage2Mapper,
+    _mapper: Arc<WhpStage2Mapper>,
     mem: Arc<GuestMemory>,
 }
 
@@ -179,13 +182,14 @@ impl WindowsMachine {
         validate_or_create_run_dir(&cfg.run_dir)?;
         let names = Names::take(cfg)?;
 
-        let partition = WhpPartition::new(cfg.cpus).map_err(|e| format!("make a VM: {e}"))?;
+        let make = if cfg.nested { WhpPartition::new_nested } else { WhpPartition::new };
+        let partition = make(cfg.cpus).map_err(|e| format!("make a VM: {e}"))?;
         let partition = Arc::new(partition);
         let size =
             usize::try_from(cfg.memory_mb << 20).map_err(|_| "RAM size overflows usize".to_string())?;
         let mem = GuestMemory::new_split(X86_LOW_RAM_BASE, X86_LOW_RAM_MAX as usize, X86_HIGH_RAM_BASE, size);
         let mem = Arc::new(mem.map_err(|e| format!("guest RAM ({} MiB): {e}", cfg.memory_mb))?);
-        let mapper = WhpStage2Mapper::new(Arc::clone(&partition));
+        let mapper = Arc::new(WhpStage2Mapper::new(Arc::clone(&partition)));
         mapper.map_guest_memory(&mem).map_err(|e| format!("map guest memory: {e}"))?;
         let (boot, ovmf_vars) = payload(cfg, &mem, &mapper)?;
         let boot = Arc::new(boot);
@@ -214,6 +218,16 @@ impl WindowsMachine {
                 let device = VirtioPciDevice::new(bdf, device, Arc::clone(&mem), irq_of(bdf));
                 builder.pci_bus.add_device(Arc::new(device))
             })?;
+        if let (Some(port), Some(option)) = (cfg.share_port, &cfg.share_handles) {
+            let vmbus = vmbus.as_ref().ok_or("--share-port needs --hyperv on")?;
+            let ends = share_handles(option).map_err(|e| format!("--share-handles: {e}"))?;
+            vmbus.add_sockets(port, ends).map_err(|e| format!("put the shared folders on the VMBus: {e}"))?;
+        }
+        if let (Some(port), Some(option)) = (cfg.call_port, &cfg.call_handles) {
+            let vmbus = vmbus.as_ref().ok_or("--call-port needs --hyperv on")?;
+            let ends = call_handles(option).map_err(|e| format!("--call-handles: {e}"))?;
+            vmbus.add_calls(port, ends).map_err(|e| format!("put the calls on the VMBus: {e}"))?;
+        }
         let board = builder.finish(Q35Host {
             vm_clock: Arc::new(WhpClock::new(Arc::clone(&partition))),
             on_poweroff: Arc::new(move || {
@@ -232,6 +246,7 @@ impl WindowsMachine {
             pit: Some(pit.ports()),
             io_apic: Some(irq.io_apic()),
         })?;
+        video::add(cfg, &mem, &mapper, vmbus.as_ref(), board.ramfb.as_ref())?;
         board.com1.start_threads().map_err(|e| format!("start the threads of COM1: {e}"))?;
         if let Some(card) = &net_card {
             card.start_worker().map_err(|e| format!("start the network card: {e}"))?;
@@ -272,7 +287,17 @@ impl WindowsMachine {
         )?;
         vcpus.limit_the_end(Arc::clone(&last_saves));
         let vcpus = Arc::new(vcpus);
-        let target = WindowsControlTarget::new(cfg, &vcpus, &board, nvram, sound.clone());
+        let camera = match (&cfg.camera_sock, &board.xhci) {
+            (Some(path), Some(xhci)) => {
+                let link = CameraLink::connect(path, Arc::clone(xhci));
+                Some(Arc::new(link.map_err(|e| format!("connect --camera-sock: {e}"))?))
+            }
+            _ => None,
+        };
+        let shutdown = vmbus.as_ref().map(Vmbus::shutdown_service);
+        let mut target =
+            WindowsControlTarget::new(cfg, &vcpus, &board, nvram, sound.clone(), camera.clone(), shutdown);
+        target.net_card = net_card.clone();
         let sandbox = Arc::clone(&target.sandbox);
         let doors = names.serve(target)?;
         Ok(Self {
@@ -283,6 +308,7 @@ impl WindowsMachine {
             vmbus,
             board,
             sound,
+            camera,
             boot,
             last_saves,
             net_card,
@@ -352,6 +378,9 @@ impl Drop for WindowsMachine {
     fn drop(&mut self) {
         self.vcpus.request_shutdown(ExitReason::Quit);
         self.vcpus.wait();
+        if let Some(camera) = &self.camera {
+            camera.shutdown();
+        }
         self.last_saves.vcpus_have_ended();
         self.doors.close();
         if let Some(ports) = &self.serial_ports {

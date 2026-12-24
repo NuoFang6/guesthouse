@@ -30,6 +30,7 @@ impl NetHelperFrameBridge {
             wake: wake.as_raw_fd(),
             tx_doorbell: tx_doorbell.as_raw_fd(),
             rx_doorbell: rx_doorbell.as_raw_fd(),
+            switch_port: None,
             // The one with the guest has nobody to pass on.
             datagrams: None,
         };

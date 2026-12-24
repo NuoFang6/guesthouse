@@ -26,12 +26,16 @@ use windows::core::w;
 
 use super::{TOLD, frame, set_window_cursor};
 use crate::bar::Hit;
+use crate::window_input::{Raw, ctrl_alt_del};
 
 const CLIENT: u8 = 1;
 const EDGES: u8 = 2;
 
 /// A pointer message, for the bar. `Some` when the bar took it and the guest doesn't get it.
 pub(super) fn handle(window: HWND, message: u32, lparam: LPARAM) -> Option<LRESULT> {
+    if TOLD.with(|told| told.captured.get()) {
+        return None;
+    }
     let client = || ((lparam.0 & 0xffff) as i16 as i32, ((lparam.0 >> 16) & 0xffff) as i16 as i32);
     match message {
         WM_MOUSEMOVE => {
@@ -228,7 +232,7 @@ fn act(window: HWND, hit: Hit) {
             Hit::Close => {
                 let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
-            // Capture is the Linux screen's button; this bar's set (WINDOWS_BUTTONS) has none.
+            // Capture is the Linux screen's button; this bar has it in its menu.
             Hit::Guest | Hit::Drag | Hit::Capture | Hit::Edge(_) => {}
         }
     }
@@ -239,13 +243,17 @@ fn act(window: HWND, hit: Hit) {
 fn more(window: HWND) {
     const KEEP: usize = 1;
     const FULLSCREEN: usize = 2;
-    const CLIPBOARD: usize = 3;
+    const CAPTURE: usize = 3;
+    const CTRL_ALT_DEL: usize = 4;
+    const CLIPBOARD: usize = 5;
     let (kept, clipboard, button) = TOLD.with(|told| {
         let layout = told.layout.borrow();
         let button = layout.buttons.iter().find(|(hit, _)| *hit == Hit::More).map(|(_, rect)| *rect);
         (told.kept.get(), told.clipboard.get(), button)
     });
     let Some(button) = button else { return };
+    // The menu gets the keys from here on, also the end of those that are held.
+    TOLD.with(|told| told.input.borrow_mut().push(Raw::FocusLost));
     // SAFETY: a menu this makes, shows and destroys, on this thread's window.
     let chosen = unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
@@ -261,6 +269,10 @@ fn more(window: HWND) {
             w!("Fullscreen\tCtrl+Alt+Enter")
         };
         let _ = AppendMenuW(menu, MF_STRING, FULLSCREEN, fullscreen);
+        if TOLD.with(|told| told.own_vmm.get()) {
+            let _ = AppendMenuW(menu, MF_STRING, CAPTURE, w!("Capture the Mouse\tCtrl+Alt+M"));
+            let _ = AppendMenuW(menu, MF_STRING, CTRL_ALT_DEL, w!("Send Ctrl+Alt+Del"));
+        }
         let mut at = POINT { x: button.left as i32, y: button.bottom as i32 + 4 };
         let _ = ClientToScreen(window, &mut at);
         TOLD.with(|told| told.menu_open.set(true));
@@ -288,6 +300,9 @@ fn more(window: HWND) {
             told.bar_changed.set(true);
         }),
         FULLSCREEN => frame::toggle_fullscreen(window),
+        CAPTURE => TOLD.with(|told| told.capture_asked.set(true)),
+        // Windows keeps the keys themselves for this PC.
+        CTRL_ALT_DEL => TOLD.with(|told| told.input.borrow_mut().extend(ctrl_alt_del())),
         CLIPBOARD => TOLD.with(|told| {
             told.clipboard.set(clipboard.map(|shares| !shares));
             told.clipboard_changed.set(true);

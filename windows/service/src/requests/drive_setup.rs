@@ -143,7 +143,9 @@ impl<W: Work> Service<W> {
         let card = self.machines.lock()[&name].settings.card.clone();
         let disk = self.machines.store.disk(&name);
         let sink = self.machines.sink(&name);
-        let armed = self.work.drive_setup(&source, &disk, remove, &gpu_choice(&card), sink.as_ref());
+        // A removal puts no driver in, and the PC may no longer have the machine's card.
+        let card = if remove { GpuChoice::None } else { gpu_choice(&card) };
+        let armed = self.work.drive_setup(&source, &disk, remove, &card, sink.as_ref());
         if let Some(entry) = self.machines.lock().get_mut(&name) {
             entry.busy = None;
         }

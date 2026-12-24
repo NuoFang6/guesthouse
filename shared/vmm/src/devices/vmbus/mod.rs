@@ -3,10 +3,15 @@
 
 mod channel;
 mod gpadl;
+#[cfg(windows)]
+pub mod hvsock;
+pub mod hvvideo;
 #[cfg(any(target_os = "linux", windows))]
 pub mod netvsp;
 mod proto;
 mod ring;
+pub mod shutdown;
+mod sockets;
 pub mod synic;
 #[cfg(test)]
 mod tests;
@@ -30,6 +35,7 @@ pub use proto::{
     VMBUS_VERSION_WIN8_1, VMBUS_VERSION_WIN10, VMBUS_VERSION_WIN10_V4_1, VMBUS_VERSION_WIN10_V5,
     VMBUS_VERSION_WIN10_V5_1, VMBUS_VERSION_WIN10_V5_2, VMBUS_VERSION_WIN10_V5_3,
 };
+pub use shutdown::{HV_SHUTDOWN_CLASS_GUID, HV_SHUTDOWN_INSTANCE_GUID, HvShutdown, ShutdownAnswer};
 pub use synic::{
     HV_EVENT_FLAGS_BYTE_COUNT, HV_MESSAGE_SIZE, HV_MESSAGE_TYPE_NONE, HV_MESSAGE_TYPE_VMBUS,
     HV_STATUS_ACCESS_DENIED, HV_STATUS_INSUFFICIENT_BUFFERS, HV_STATUS_INVALID_ALIGNMENT,
@@ -310,6 +316,15 @@ pub trait VmbusDevice: Send + Sync {
     fn on_reset(&self) {
         self.on_close();
     }
+    /// Whether this is the host's end of a Hyper-V socket, for one connection at a time. The guest isn't offered it
+    /// before it asks for a connection to the service that is its class.
+    fn is_socket(&self) -> bool {
+        false
+    }
+    /// Whether a socket can take a connection that the guest asks for now.
+    fn is_ready(&self) -> bool {
+        true
+    }
 }
 
 /// In-memory [`VmbusChannelTransport`] test helper for unit-testing [`VmbusDevice`] backends
@@ -469,6 +484,7 @@ impl Bus {
         self.pending.clear();
         for offer in &mut self.offers {
             offer.offered = false;
+            offer.rescinded = false;
             if let Some(binding) = offer.open.take() {
                 binding.close(self.worker.as_ref(), reset);
             } else if reset {
@@ -512,7 +528,7 @@ impl VmbusBridge {
         if bus.offers.len() >= MAX_PENDING - 1 {
             return Err(VmmError::NoResources);
         }
-        bus.offers.push(Offer { device, offered: false, open: None });
+        bus.offers.push(Offer::new(device));
         Ok(bus.offers.len() as u32)
     }
 

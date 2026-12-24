@@ -4,10 +4,14 @@
 use super::*;
 use crate::net::dhcp_dns::GW_MAC;
 use crate::net::egress::discover_upstream_dns;
-use crate::net::{NetHelperHandles, StartedNetHelper, start_net_helper};
+use crate::net::switch_port::stand_in::stand_in;
+use crate::net::{
+    ForOthers, NetHelperHandles, StartedNetHelper, can_listen, start_bridged_helper, start_net_helper,
+    start_net_helper_for_others,
+};
 use guesthouse_jail::windows::{Handles, Jail, Jailed};
 use std::ffi::{OsStr, OsString};
-use std::os::windows::io::IntoRawHandle;
+use std::os::windows::io::{AsHandle, IntoRawHandle};
 
 const MACHINE: u128 = u128::from_be_bytes(*b"gh_net_test_helm");
 /// Where the VMM's side finds its option.
@@ -100,6 +104,82 @@ fn a_helper_in_a_container_serves_who_takes_it_over_and_brings_its_forwards() {
     assert!(helper.try_wait().unwrap().is_none());
     drop(bridge);
     assert!(ends_by_itself(&helper), "the helper stays without its VMM");
+}
+
+/// `127.0.0.2` stands for the addresses that others reach this PC by, as Windows asks the user about its firewall
+/// for a test that listens on one of those.
+#[test]
+fn only_the_forwards_for_others_are_listened_for_where_others_come_from() {
+    let for_others = Ipv4Addr::new(127, 0, 0, 2);
+    // Below those that Windows picks for the other tests' sockets, of which one could have the same number.
+    let first = 20_000 + (std::process::id() % 10_000) as u16;
+    let is_free = |port: &u16| can_listen(for_others, *port) && UdpSocket::bind(("127.0.0.1", *port)).is_ok();
+    let mut free = (first..).filter(is_free);
+    let (open, closed) = (free.next().unwrap(), free.next().unwrap());
+    let host_fwds = vec![forward(closed, 22, false), forward(open, 80, false), forward(open, 53, true)];
+    let setup = NetHelperSetup { host_fwds, ..setup() };
+    assert!(can_listen(for_others, open));
+    let others = ForOthers { at: for_others, ports: vec![open] };
+    let started = start_net_helper_for_others(&program("helper"), &setup, &others, MACHINE + 8).unwrap();
+    assert_eq!(started.ports, [(closed, false), (open, false), (open, true)]);
+    let bridge = adopted(started.for_vmm);
+    ask_for_an_address(&bridge);
+
+    assert!(!can_listen(for_others, open), "the port has two owners");
+    let _client = TcpStream::connect((for_others, open)).unwrap();
+    next_frame(&bridge, |frame| to_port(frame, 6, 80));
+    assert!(TcpStream::connect((for_others, closed)).is_err(), "SSH is open to others");
+    let _client = TcpStream::connect((Ipv4Addr::LOCALHOST, closed)).unwrap();
+    next_frame(&bridge, |frame| to_port(frame, 6, 22));
+    assert!(
+        can_listen(for_others, 0) && UdpSocket::bind((for_others, open)).is_ok(),
+        "UDP is for this PC alone"
+    );
+}
+
+/// A frame of a computer on the network to the guest, or to everybody.
+fn from_the_network(to: [u8; 6], says: &[u8]) -> Vec<u8> {
+    let rest = [&[0u8; 32][..], says].concat();
+    [&to[..], &[2, 0, 0, 0, 0, 9], &[0x08, 0x00], &rest].concat()
+}
+
+/// The guest's own card's address is all that it can speak as, and all else about its frames is its own.
+#[test]
+fn a_bridged_guest_is_on_the_network_itself_and_speaks_as_its_own_card() {
+    let (port, network) = stand_in();
+    let started = start_bridged_helper(&program("helper"), MAC, 1500, port.as_handle(), MACHINE + 7).unwrap();
+    assert!(started.ports.is_empty() && started.helper.container().unwrap().is_some());
+    let bridge = adopted(started.for_vmm);
+
+    let of_the_guest =
+        |from: [u8; 6], says: &[u8]| [&[0xff; 6][..], &from, &[0x08, 0x00], &[0u8; 46], says].concat();
+    for round in 0..3u8 {
+        let mine = of_the_guest(MAC, &[round; 100]);
+        assert_eq!(bridge.push_frame(&of_the_guest([2, 0, 0, 0, 0, 1], b"as another")), FramePush::Sent);
+        assert_eq!(bridge.push_frame(&mine), FramePush::Sent);
+        assert_eq!(network.next(|_| true), mine);
+
+        let (for_it, for_all) = (from_the_network(MAC, &[round; 1400]), from_the_network([0xff; 6], b"all"));
+        let for_another = from_the_network([2, 0, 0, 0, 0, 1], b"another");
+        network.send(&[&for_another, &for_it, &for_all]);
+        assert_eq!(next_frame(&bridge, |_| true), for_it);
+        assert_eq!(next_frame(&bridge, |_| true), for_all);
+        assert!(bridge.reset(|| true));
+    }
+    assert!(started.helper.try_wait().unwrap().is_none());
+    drop(bridge);
+    assert!(ends_by_itself(&started.helper), "the helper stays without its VMM");
+}
+
+/// The VMM takes the link away then, as it does when a helper crashes.
+#[test]
+fn a_helper_ends_when_the_switch_takes_its_port_away() {
+    let (port, network) = stand_in();
+    let started = start_bridged_helper(&program("helper"), MAC, 1500, port.as_handle(), MACHINE + 6).unwrap();
+    let bridge = adopted(started.for_vmm);
+    drop(network);
+    assert!(ends_by_itself(&started.helper), "the helper stays without a network");
+    assert!(!bridge.take_wakes());
 }
 
 /// Windows keeps every container from what listens on this PC, so this helper has none.

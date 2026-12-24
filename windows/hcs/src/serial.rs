@@ -37,7 +37,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+use windows_sys::Win32::System::Pipes::{GetNamedPipeServerProcessId, PeekNamedPipe};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentThread, OpenProcess, OpenProcessToken, OpenThreadToken,
     PROCESS_QUERY_LIMITED_INFORMATION, SetThreadToken, WaitForSingleObject,
@@ -208,6 +208,15 @@ impl SerialPort {
     /// A pipe that somebody this program trusts opened as [`SerialPort::open`] does, and gave it.
     pub fn from_opened(pipe: OwnedHandle) -> SerialPort {
         SerialPort { pipe: pipe.into() }
+    }
+
+    /// Whether the other end has gone, or has let go of this one. Nothing is read, and nothing waited for.
+    pub fn has_ended(&self) -> bool {
+        // SAFETY: the pipe is open, and nothing is asked for but whether it can be read.
+        let there = unsafe {
+            PeekNamedPipe(self.pipe.as_raw_handle(), null_mut(), 0, null_mut(), null_mut(), null_mut())
+        };
+        there == 0
     }
 
     /// Ends each read and write that waits now on another thread, as an error there. One that starts right

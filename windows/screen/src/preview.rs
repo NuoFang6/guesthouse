@@ -23,7 +23,8 @@ pub fn write_atomic(base_folder: &Path, name: &str, jpeg_bytes: &[u8]) -> std::i
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = dest.with_extension("jpg.tmp");
+    // A window and a snapshot of the same machine may both be at it.
+    let tmp = dest.with_extension(format!("jpg.{}.tmp", std::process::id()));
     std::fs::write(&tmp, jpeg_bytes)?;
     if std::fs::rename(&tmp, &dest).is_err() {
         let _ = std::fs::remove_file(&dest);

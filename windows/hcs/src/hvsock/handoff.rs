@@ -13,7 +13,8 @@
 //! VMM in its container lets no program of the user's at them, and puts the pictures in memory. So the service
 //! opens both, and puts them and that memory into the viewer's process, and for a window the pipe that text is
 //! copied and pasted by. Last come their numbers there (each a u64, 0 for none), and the machine's own ID
-//! (16 bytes, 0 for none), by which the viewer keeps what the person set for this one machine.
+//! (16 bytes, 0 for none), by which the viewer keeps what the person set for this one machine. A VMM that lets go
+//! of the viewer's pipe for the input gets another connection, and a record with that number alone.
 //!
 //! A VMM without a container puts each picture's handle into the process that opened the pipe, so its viewer
 //! opens them itself. For that one the VMM's process (a u32, 0 for none) and the names of the two pipes (each a
@@ -45,6 +46,8 @@ pub enum OwnVmm {
     },
     /// By the names of its pipes. One that another process than this serves is let go.
     Named { process: u32, frames: String, input: String },
+    /// Another pipe for the input, in the place of the one that a viewer has had, as a handle too.
+    Input(u64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +81,7 @@ impl Handoff {
             Some(OwnVmm::Open { frames, input, memory, clipboard, machine }) => {
                 ((0, "", ""), [*frames, input.unwrap_or(0), *memory, clipboard.unwrap_or(0)], *machine)
             }
+            Some(OwnVmm::Input(input)) => ((0, "", ""), [0, *input, 0, 0], None),
         };
         bytes.extend(named.0.to_le_bytes());
         push_text(&mut bytes, named.1);
@@ -148,6 +152,7 @@ impl Handoff {
         let own_vmm = match handles {
             _ if process != 0 => Some(named),
             [0, 0, 0, 0] => None,
+            [0, input, 0, 0] => Some(OwnVmm::Input(input)),
             [frames, input, memory, clipboard] if frames != 0 && memory != 0 => {
                 let (input, clipboard) = (if_any(input), if_any(clipboard));
                 Some(OwnVmm::Open { frames, input, memory, clipboard, machine })
@@ -194,7 +199,8 @@ mod tests {
             machine,
         };
         let window = open(Some(2), Some(4), Some(u128::MAX - 1));
-        for vmm in [named, open(Some(0x1a8), None, Some(7)), window, open(None, None, None)] {
+        let looks = open(None, None, None);
+        for vmm in [named, open(Some(0x1a8), None, Some(7)), window, looks, OwnVmm::Input(0x1a8)] {
             let own = Handoff { screen: None, helper: None, own_vmm: Some(vmm), ..handoff.clone() };
             assert_eq!(Handoff::decode(&own.encode()), Ok(own));
         }

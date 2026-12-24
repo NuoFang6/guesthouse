@@ -3,6 +3,8 @@
 
 use super::*;
 use crate::net::dhcp_dns::{GUEST_IPV4, GW_IPV4, GW_IPV6_ULA, GW_MAC};
+#[cfg(windows)]
+use crate::net::nat::awake;
 use crate::net::nat::tests_v6::{GUEST_V6, Nat};
 use smoltcp::socket::tcp::{Socket, State};
 use std::io::{ErrorKind, Read, Write};
@@ -575,5 +577,37 @@ fn a_connection_that_has_ended_waits_for_its_last_answer_only_while_nobody_needs
             assert_eq!(connection.nat.engine.tcp_conns.len(), 1, "the new one has no place");
         }
         assert!(!connection.nat.engine.tcp_conns.contains_key(&ended), "it is kept");
+    }
+}
+
+/// Two minutes of silence end a connection, unless the guest can't say anything.
+#[cfg(windows)]
+#[test]
+fn a_held_guest_keeps_its_connections_and_a_silent_one_does_not() {
+    for (v6, held) in [(false, true), (true, true), (false, false)] {
+        let connection = Connection::new(v6);
+        let (mut nat, port) = (connection.nat, connection.port);
+        nat.hold(held);
+        let before = nat.engine.smol_now();
+        awake::go_on(Duration::from_secs(3 * 3600));
+        nat.answers();
+        if held {
+            assert_eq!(nat.engine.smol_now(), before, "its time went on");
+            assert_eq!(nat.engine.compute_wait_timeout(), None);
+            // One more has no place, and doesn't take the place of the one that is there.
+            let places = std::mem::replace(&mut nat.engine.budget.max_tcp, 1);
+            nat.tcp_pkt(GW_IPV6_ULA, port, 45_000, 100, SYN);
+            assert!(nat.engine.tcp_tuples.keys().map(|tuple| tuple.guest_port).eq([GUEST_PORT]));
+            nat.engine.budget.max_tcp = places;
+        }
+        nat.hold(false);
+        nat.answers();
+        nat.engine.reap_closed_tcp();
+        assert_eq!(nat.engine.tcp_conns.len(), usize::from(held));
+        // From then on its silence counts again.
+        awake::go_on(Duration::from_secs(600));
+        nat.answers();
+        nat.engine.reap_closed_tcp();
+        assert!(nat.engine.tcp_conns.is_empty());
     }
 }

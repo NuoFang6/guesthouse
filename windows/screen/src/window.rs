@@ -5,6 +5,7 @@
 //! window's buttons.
 
 mod bar_input;
+pub(crate) mod capture;
 mod frame;
 mod keys;
 
@@ -16,11 +17,12 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromRect, ScreenToClient, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::Ime::ImmDisableIME;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect,
     GetWindowRect, IDC_ARROW, IsIconic, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage,
     RegisterClassExW, SIZE_MAXIMIZED, SIZE_MINIMIZED, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, ShowWindow,
-    TranslateMessage, WINDOW_EX_STYLE, WM_DESTROY, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_PAINT, WM_QUIT,
+    WINDOW_EX_STYLE, WM_DESTROY, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_INPUT, WM_MOVE, WM_PAINT, WM_QUIT,
     WM_SIZE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -65,6 +67,16 @@ pub(crate) struct Told {
     pub(crate) hover: Cell<Option<Hit>>,
     /// The window has the keyboard.
     pub(crate) focused: Cell<bool>,
+    /// The guest is on Guesthouse's own VMM, which takes Ctrl+Alt+Del and may have a mouse to capture.
+    pub(crate) own_vmm: Cell<bool>,
+    /// The pointer is captured ([`capture`]).
+    pub(crate) captured: Cell<bool>,
+    /// The person chose that in the menu, for the loop to do.
+    pub(crate) capture_asked: Cell<bool>,
+    /// It was asked for, and this guest has no mouse for it.
+    pub(crate) no_mouse: Cell<bool>,
+    /// The bar was called to say how to let go of the pointer, and goes then.
+    pub(crate) bar_told_until: Cell<Option<std::time::Instant>>,
     /// The bar looks different now: shown, hidden, hovered, or its setting changed.
     pub(crate) bar_changed: Cell<bool>,
     /// The person changed the setting, for the loop to save.
@@ -145,6 +157,11 @@ pub(crate) fn set_window_cursor() {
     let (cursor, hidden, on_bar, has_picture) = TOLD.with(|told| {
         (told.cursor.get(), told.cursor_hidden.get(), told.on_bar.get(), told.has_picture.get())
     });
+    if TOLD.with(|told| told.captured.get()) {
+        // SAFETY: shows none.
+        unsafe { SetCursor(None) };
+        return;
+    }
     // SAFETY: a cursor this thread made, or the system's arrow.
     unsafe {
         match over(cursor, hidden, on_bar, has_picture) {
@@ -155,7 +172,8 @@ pub(crate) fn set_window_cursor() {
     }
 }
 
-/// Handles the thread's waiting messages. False once the window has gone.
+/// Handles the thread's waiting messages. False once the window has gone. No key is made into a character: the
+/// guest's own layout does that, with its dead keys, and a character with Alt would open the window's menu.
 pub(crate) fn pump() -> bool {
     let mut message = MSG::default();
     // SAFETY: the thread's own message queue.
@@ -164,7 +182,6 @@ pub(crate) fn pump() -> bool {
             if message.message == WM_QUIT {
                 return false;
             }
-            let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
     }
@@ -178,7 +195,14 @@ pub(crate) fn client_size(window: HWND) -> (u32, u32) {
     ((client.right - client.left).max(0) as u32, (client.bottom - client.top).max(0) as u32)
 }
 
+/// This PC's input method would take the keys and write beside the picture. The guest has its own.
+fn without_input_method() {
+    // SAFETY: a setting of this thread's, before its first window.
+    let _ = unsafe { ImmDisableIME(0) };
+}
+
 pub(crate) fn make_window(title: &str, width: u32, height: u32) -> windows::core::Result<HWND> {
+    without_input_method();
     let class = w!("GuesthouseGuestScreen");
     // SAFETY: registers the class (again is harmless) and makes a window on this thread.
     unsafe {
@@ -282,6 +306,7 @@ pub(crate) fn work_area_for(saved: SavedWindow) -> RectPx {
 }
 
 pub(crate) fn make_window_placed(title: &str, placed: SavedWindow) -> windows::core::Result<HWND> {
+    without_input_method();
     let class = w!("GuesthouseGuestScreen");
     // SAFETY: registers the class (again is harmless) and creates a placed window on this thread.
     unsafe {
@@ -376,12 +401,29 @@ pub(crate) extern "system" fn procedure(
             set_window_cursor();
             LRESULT(1)
         }
+        WM_INPUT => {
+            capture::moved(lparam);
+            // SAFETY: Windows frees what the message brought in there.
+            unsafe { DefWindowProcW(window, message, wparam, lparam) }
+        }
         WM_KILLFOCUS | WM_SETFOCUS => {
+            if message == WM_KILLFOCUS {
+                // Here and not in the loop, which may be busy: the pointer is this PC's at once.
+                capture::end(window);
+            } else {
+                keys::forget();
+            }
             // The bar's hint says where the keys go.
             TOLD.with(|told| {
                 told.focused.set(message == WM_SETFOCUS);
+                told.no_mouse.set(false);
                 told.bar_changed.set(true);
             });
+            LRESULT(0)
+        }
+        // Without a change of size too, as when a monitor goes.
+        WM_MOVE => {
+            capture::follow(window);
             LRESULT(0)
         }
         WM_SIZE => {
@@ -419,6 +461,7 @@ pub(crate) extern "system" fn procedure(
             LRESULT(0)
         }
         WM_DESTROY => {
+            capture::end(window);
             // SAFETY: ends this thread's loop.
             unsafe { PostQuitMessage(0) };
             LRESULT(0)

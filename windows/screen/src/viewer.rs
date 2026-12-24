@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use guesthouse_frames_core::guest_view::{Change, GuestView};
 use guesthouse_frames_core::wire::{Mode, Packet, SESSION_PORT};
 use guesthouse_frames_core::{Format, Frame};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::UI::WindowsAndMessaging::{MsgWaitForMultipleObjects, QS_ALLINPUT};
 
@@ -26,11 +27,12 @@ use crate::handed::{self, Later};
 use crate::link::Link;
 use crate::measure::Measure;
 use crate::pill::Content;
+use crate::vmm_input::VmmInput;
 use crate::window::{
-    TOLD, active_work_area, client_size, is_fullscreen, is_maximized, is_minimized, make_window,
+    TOLD, active_work_area, capture, client_size, is_fullscreen, is_maximized, is_minimized, make_window,
     make_window_placed, pump, scale, show_cursor, toggle_fullscreen, window_rect, work_area_for,
 };
-use crate::window_input::{Raw, Translate, letter};
+use crate::window_input::{Raw, Translate, letter, m_key};
 use crate::window_state::{self, SavedWindow};
 
 /// How long the bar says that a text has come from the guest.
@@ -207,6 +209,14 @@ pub fn run(
             let until = at.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000);
             timeout = timeout.min(until.min(u128::from(u32::MAX - 1)) as u32);
         }
+        // The bar that says how to let go of the captured pointer.
+        if let Some(until) = TOLD.with(|told| told.bar_told_until.get()) {
+            timeout = timeout.min(until.saturating_duration_since(Instant::now()).as_millis() as u32 + 1);
+        }
+        // What the last turn changed about the bar is still to be drawn.
+        if TOLD.with(|told| told.bar_changed.get()) {
+            timeout = 0;
+        }
         let mut events = vec![draw.passed];
         events.extend(link.as_ref().map(Link::arrived));
         events.extend(later.as_ref().map(Later::arrived));
@@ -237,6 +247,7 @@ pub fn run(
         if TOLD.with(|told| told.resized.take()) {
             draw.fit().map_err(|error| format!("resizing the swap chain: {error}"))?;
             redraw = true;
+            capture::follow(window);
         }
         if let Some(shares) = TOLD.with(|told| told.clipboard.get().filter(|_| told.clipboard_changed.take()))
         {
@@ -285,6 +296,11 @@ pub fn run(
             redraw = true;
         }
         TOLD.with(|told| {
+            if told.bar_told_until.get().is_some_and(|until| until <= Instant::now()) {
+                told.bar_told_until.set(None);
+                told.bar.borrow_mut().dismiss();
+                told.bar_changed.set(true);
+            }
             let situation = told.situation();
             if told.bar.borrow_mut().tick(situation, Instant::now()) {
                 told.bar_changed.set(true);
@@ -312,6 +328,7 @@ pub fn run(
                 asked = mode;
             }
         }
+        let mut input_is_new = false;
         // Sockets that answered since the viewer opened: the guest's screen starts a new view (what
         // was said to no one is said again); a helper takes the keyboard, the pointer and the size.
         for record in later.as_ref().map(Later::take).unwrap_or_default() {
@@ -331,6 +348,9 @@ pub fn run(
                     }
                     Err(error) => report(&format!("the guest's screen's socket: {error}")),
                 }
+            }
+            if let Some(vmm) = record.own_vmm {
+                input_is_new |= link.as_mut().is_some_and(|link| link.take_input(vmm));
             }
             if let Some(shared) = record.helper.filter(|_| helper.is_none()) {
                 match handed::link(&shared) {
@@ -587,6 +607,21 @@ pub fn run(
             draw.wake_at(*value).map_err(|error| format!("the fence: {error}"))?;
         }
         let place = picture_size.map(|size| draw.place(size));
+        input_is_new |= link.as_mut().is_some_and(Link::mend_input);
+        if input_is_new {
+            report("the VMM takes the keyboard and the pointer on another pipe");
+            // It starts with the tablet there.
+            capture::end(window);
+        }
+        capture::check(window);
+        let own_vmm = link.as_ref().and_then(Link::vmm_input);
+        TOLD.with(|told| told.own_vmm.set(own_vmm.is_some()));
+        // It has the input before this turn's keys go out, and leaves it only after them.
+        let focused = TOLD.with(|told| told.focused.get());
+        if let Some(input) = own_vmm.filter(|_| focused) {
+            input.typed_in(true);
+        }
+        let own_vmm = own_vmm.is_some();
         let raws = TOLD.with(|told| told.input.take());
         // A move that another follows straight after is passed over: a fast mouse gives the window
         // a move for each of its reports, and only where the pointer is now matters to the guest.
@@ -597,6 +632,19 @@ pub fn run(
             }
             if translate.is_fullscreen_key(raw) {
                 toggle_fullscreen(window);
+                continue;
+            }
+            if own_vmm && translate.is_capture_key(raw, m_key()) {
+                send(&mut view, &mut link, &mut helper, report)?;
+                toggle_capture(window, &link);
+                continue;
+            }
+            if let Raw::Moved(x, y) = raw {
+                // After what came before it.
+                send(&mut view, &mut link, &mut helper, report)?;
+                if let Some(input) = link.as_ref().and_then(Link::vmm_input) {
+                    input.moved(x, y);
+                }
                 continue;
             }
             if let (Some(clipboard), Raw::Key { code, down: true }) = (&mut clipboard, raw)
@@ -614,6 +662,18 @@ pub fn run(
             }
         }
         send(&mut view, &mut link, &mut helper, report)?;
+        if TOLD.with(|told| told.capture_asked.take()) {
+            toggle_capture(window, &link);
+        }
+        if let Some(input) = link.as_ref().and_then(Link::vmm_input) {
+            // It ends in the window's procedure too.
+            if !TOLD.with(|told| told.captured.get()) {
+                input.capture(false);
+            }
+            if !focused {
+                input.typed_in(false);
+            }
+        }
         if counted.1.elapsed() >= Duration::from_secs(5) {
             let rate = counted.0 as f64 / counted.1.elapsed().as_secs_f64();
             report(&format!("{rate:.1} frames a second"));
@@ -650,9 +710,26 @@ fn send(
     Ok(())
 }
 
+/// Captures the pointer, or lets go of it.
+fn toggle_capture(window: HWND, link: &Option<Link>) {
+    if TOLD.with(|told| told.captured.get()) {
+        capture::end(window);
+        return;
+    }
+    let has_mouse = |input: &VmmInput| input.capture(true);
+    if !link.as_ref().and_then(Link::vmm_input).is_some_and(has_mouse) || !capture::begin(window) {
+        TOLD.with(|told| {
+            told.no_mouse.set(true);
+            told.bar_changed.set(true);
+        });
+    }
+}
+
 /// What the bar's hint says: where the keys go.
 fn hint() -> &'static str {
     TOLD.with(|told| match (told.has_picture.get(), told.focused.get()) {
+        _ if told.captured.get() => "Mouse captured, Ctrl+Alt+M lets go of it",
+        _ if told.no_mouse.get() => "The mouse can't be captured now",
         (false, _) => "Waiting for the screen",
         (true, true) => "Keys go to the guest until you switch away",
         (true, false) => "Click the screen to send it keys",

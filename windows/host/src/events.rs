@@ -2,6 +2,7 @@
 //! sink, so the same work can print to a terminal for `guesthouse-hcs-boot` or be sent to every app
 //! window watching that machine for the service.
 
+use guesthouse_control::Forward;
 pub use guesthouse_control::{Event, State};
 use std::sync::Mutex;
 
@@ -13,6 +14,9 @@ pub trait Sink: Send + Sync {
     /// The pipe this boot's console is served on, once the machine runs: its name is new each boot,
     /// so whoever opens the console learns it here. A sink that offers no console lets it pass.
     fn console(&self, _pipe: &str) {}
+
+    /// The ports of this PC that lead to the guest from now on, on Guesthouse's own VMM. None once it has ended.
+    fn forwards(&self, _made: &[Forward]) {}
 }
 
 impl dyn Sink + '_ {

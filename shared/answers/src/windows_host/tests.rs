@@ -6,10 +6,34 @@ use super::*;
 
 #[test]
 fn the_answer_file_makes_the_named_administrator() {
-    let file = answer_file("guest", "p&ss<word>");
+    let file = answer_file("guest", "p&ss<word>", DEFAULT_LANGUAGE);
     assert!(file.contains("<Name>guest</Name>"));
     assert!(file.contains("<Value>p&amp;ss&lt;word&gt;</Value>"));
     assert!(file.contains("<Group>Administrators</Group>"));
+}
+
+#[test]
+fn the_answer_file_names_the_images_language_alone() {
+    let file = answer_file("guest", "p", "de-DE");
+    for setting in ["InputLocale", "SystemLocale", "UILanguage", "UserLocale"] {
+        assert!(file.contains(&format!("<{setting}>de-DE</{setting}>")), "{setting}");
+    }
+    assert!(!file.contains(DEFAULT_LANGUAGE));
+}
+
+#[test]
+fn a_guest_starts_with_a_keyboard_that_can_type_its_password() {
+    for (language, keyboards) in [
+        ("ru-RU", "en-US;ru-RU"),
+        ("sr-Cyrl-RS", "en-US;sr-Cyrl-RS"),
+        ("sr-Latn-RS", "sr-Latn-RS"),
+        ("fr-FR", "fr-FR"),
+    ] {
+        let file = answer_file("guest", "p", language);
+        assert!(file.contains(&format!(
+            "<InputLocale>{keyboards}</InputLocale><SystemLocale>{language}</SystemLocale>"
+        )));
+    }
 }
 
 #[test]

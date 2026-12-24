@@ -15,7 +15,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Bounded wait for an in-flight async ATAPI read to finish before `swap_port_media` returns
 /// a busy error rather than wedging the control path or clean shutdown.
@@ -26,6 +26,8 @@ pub use media::CdromMedia;
 use port::{AhciPort, drain_port_slots};
 use regs::*;
 use worker::{AhciShared, AhciWorker, AsyncJob, HbaState, execute_async_job};
+
+use guesthouse_basics::awake::Patience;
 
 use crate::layout::INTID_PCIE_INTA;
 use crate::mem::GuestMemory;
@@ -356,14 +358,10 @@ impl AhciPci {
     /// flushes it. What waits behind an error is for the guest to give again. A controller with no disk has
     /// nothing to do. The end of the machine ends the wait, as [`Self::shutdown_disk`] flushes the disk then.
     pub fn sync_disk(&self, patience: Duration) -> io::Result<()> {
-        let asked = Instant::now();
-        let left = || patience.saturating_sub(asked.elapsed());
+        let mut patience = Patience::new(patience);
         let st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        let (st, _) = self
-            .shared
-            .io_idle_cv
-            .wait_timeout_while(st, left(), |st| st.ports[0].disk_is_busy() && !self.is_ending())
-            .unwrap_or_else(|e| e.into_inner());
+        let busy = |st: &HbaState| st.ports[0].disk_is_busy() && !self.is_ending();
+        let st = patience.wait_on(&self.shared.io_idle_cv, st, busy);
         if self.is_ending() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "the machine ends"));
         }
@@ -374,7 +372,7 @@ impl AhciPci {
         let backend = disk.backend();
         drop(st);
         // A reset takes commands back without waiting for the one under way.
-        self.wait_running(left(), || self.is_ending())
+        self.wait_running(patience, || self.is_ending())
             .map_err(|e| io::Error::new(io::ErrorKind::TimedOut, e))?;
         backend.flush()
     }
@@ -383,13 +381,10 @@ impl AhciPci {
         self.shared.ending.load(Ordering::Acquire)
     }
 
-    fn wait_running(&self, timeout: Duration, given_up: impl Fn() -> bool) -> Result<(), String> {
+    fn wait_running(&self, mut patience: Patience, given_up: impl Fn() -> bool) -> Result<(), String> {
         let running = self.shared.running.lock().unwrap_or_else(|e| e.into_inner());
-        let (running, _) = self
-            .shared
-            .running_cv
-            .wait_timeout_while(running, timeout, |running| *running != 0 && !given_up())
-            .unwrap_or_else(|e| e.into_inner());
+        let is_running = |running: &_| *running != 0 && !given_up();
+        let running = patience.wait_on(&self.shared.running_cv, running, is_running);
         if *running == 0 { Ok(()) } else { Err("a disc read has not ended".into()) }
     }
 
@@ -753,7 +748,7 @@ impl PciDevice for AhciPci {
     /// resets its HBA from a vCPU and the disc can be slow. That I/O reaches guest memory no more, but a
     /// write of it can still land on the disk.
     fn wait_quiet(&self, timeout: Duration) -> Result<(), String> {
-        self.wait_running(timeout, || false).map_err(|err| {
+        self.wait_running(Patience::new(timeout), || false).map_err(|err| {
             let st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             let disk = st.ports[0].disk.as_ref().map(disk::AtaDisk::backend);
             disk.map_or(err, |disk| format!("a request of the disk {} has not ended", disk.serial()))

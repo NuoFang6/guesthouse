@@ -57,7 +57,10 @@ const UNREADABLE_REPEAT: u32 = 60;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(180);
 /// Ubuntu's installer speaks on the serial port soon after it starts, but only when the files
 /// disk's own menu started it. An install boot this quiet for this long started something else.
-const INSTALL_SILENCE: Duration = Duration::from_secs(300);
+pub(super) const INSTALL_SILENCE: Duration = Duration::from_secs(300);
+/// Why the machine is off then.
+pub(super) const NEVER_SPOKE: &str = "The installer has said nothing on the serial port, which it does only when the files disk's menu starts it, \
+     so the firmware or GRUB started something else. Stopping it.";
 /// How long the line asking the guest to shut down may wait for the port, behind a line being
 /// written, before the guest is asked through HCS instead.
 const SHUTDOWN_WRITE: Duration = Duration::from_secs(2);
@@ -216,7 +219,7 @@ fn run(
                 &files_disk(&disk),
                 card.as_ref(),
                 &shares,
-                record.installed,
+                &record,
                 hosts.as_deref(),
                 sink.as_ref(),
             )?;
@@ -406,7 +409,7 @@ pub(super) fn plug_in(
 /// The network bridged onto the physical adapter `adapter`, made if HCN doesn't have it: one per
 /// adapter, which HCN keeps until the host restarts. A boot that can't have it fails, as a machine
 /// meant for the host's network that's put on another one is worse than one that doesn't start.
-fn bridged_network(adapter: &str, sink: &dyn Sink) -> Result<GUID, String> {
+pub(super) fn bridged_network(adapter: &str, sink: &dyn Sink) -> Result<GUID, String> {
     let id = GUID::from_u128(bridged_network_id(adapter));
     let wanted = Network::transparent(&bridged_network_name(adapter), adapter);
     sink.note(format!("Bridging the machine onto {adapter}, so it takes an address from the router."));
@@ -484,10 +487,7 @@ fn wait(
             && !heard.load(Ordering::SeqCst)
             && silent.lasts(Instant::now()) >= *quiet
         {
-            sink.note(
-                "The installer has said nothing on the serial port, which it does only when the files \
-                 disk's menu starts it, so the firmware or GRUB started something else. Stopping it.",
-            );
+            sink.problem(NEVER_SPOKE);
             if let Err(error) = running.terminate() {
                 sink.problem(format!("{error}"));
             }

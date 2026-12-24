@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Shared Ethernet bridge for Darwin vmnet and Linux TAP.
+//! Shared Ethernet bridge for Darwin vmnet, Linux TAP and a port of Hyper-V's switch.
 //! Bypasses `smoltcp` NAT entirely and relays raw Ethernet frames directly between
 //! the BAR 4 SHM packet rings (`NetTxRings` / `NetRxRings`) and the physical LAN
 //! interface. GSO/TSO super-frames are segmented in software and L3/L4 checksums
@@ -14,6 +14,7 @@ use super::ring::{
     MAX_ACCEPT_FRAME_LEN, MAX_BATCH_SEGMENTS, NetRingSet, NetRxRings, NetTxRings, RX_BATCH_LIMIT,
     TxDrainAction, segment_gso_frame, validate_gso_segment_count,
 };
+use crate::fd::RawFd;
 use crate::os_poll::Poller;
 use crate::shm::{Doorbell, PipePair};
 use guesthouse_kosm_bus_proto::{
@@ -22,7 +23,7 @@ use guesthouse_kosm_bus_proto::{
 };
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::os::fd::RawFd;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -48,6 +49,10 @@ pub trait BridgedBackend: Send + 'static {
     fn write_packet(&mut self, frame: &[u8]) -> io::Result<()>;
     fn max_packet_size(&self) -> usize;
     fn mtu(&self) -> u32;
+    /// Whether nothing will come from it any more, which ends the engine.
+    fn gone(&self) -> bool {
+        false
+    }
 }
 
 /// Computes RFC 1071 TCP checksum over an IPv4 pseudo-header and TCP segment.
@@ -218,16 +223,18 @@ pub(crate) fn complete_l3_l4_checksums(frame: &mut [u8]) {
     }
 }
 
-/// Raw L2 bridged packet pump connecting BAR 4 SHM rings to a [`BridgedBackend`].
 /// Tells the helper's loop that the engine's thread has ended, also by a panic.
+#[cfg(unix)]
 pub(super) struct ExitKick(pub(super) Arc<PipePair>);
 
+#[cfg(unix)]
 impl Drop for ExitKick {
     fn drop(&mut self) {
         self.0.kick();
     }
 }
 
+/// Raw L2 bridged packet pump connecting BAR 4 SHM rings to a [`BridgedBackend`].
 pub(crate) struct BridgedNetEngine {
     kq: Poller,
     stop_pipe: Arc<PipePair>,
@@ -299,6 +306,7 @@ impl BridgedNetEngine {
         })
     }
 
+    #[cfg(unix)]
     pub(crate) fn into_backend(self) -> Box<dyn BridgedBackend> {
         self.backend
     }
@@ -322,6 +330,9 @@ impl BridgedNetEngine {
             }
             let rx_truncated = self.drain_host_rx_batch();
             self.rx_rings.flush_rx_irqs();
+            if self.backend.gone() {
+                break;
+            }
 
             if self.stop_flag.load(Ordering::Acquire) {
                 break;
@@ -442,7 +453,7 @@ impl BridgedNetEngine {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::NetConfig;

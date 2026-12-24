@@ -3,15 +3,22 @@
 //! Each machine's VMM is in a jail of its own, which lets it at the machine's files and at nothing else of the
 //! user's. It can connect to nothing in there, so the guest's network is another program in another jail.
 //! It can start nothing either, so a Windows guest's TPM is started beside it, in a jail of its own.
+//! What serves the folders that the machine shares is started there too, and what opens them for that, with the rights
+//! of the user who shares them.
 //! Direct3D doesn't start in there, so the VMM puts the guest's picture in memory that it shares with the viewers.
 //! Neither can it open what it's given by name, so it inherits all of this.
 
 use super::Vmm;
+use super::bridge::{Plugged, Switch};
+use super::calls::Calls;
+use super::shares::Shares;
 #[cfg(test)]
 use super::start_in;
+use crate::events::Sink;
 use crate::identity::MachineId;
 use crate::native_vmm::{GuestNetwork, PIPES_INSIDE, Pipes, Use};
 use crate::screen;
+use guesthouse_folders::windows::start::Programs;
 use guesthouse_frames_core::memory;
 use guesthouse_hcs::handles::{Rights, copy, shared_memory};
 #[cfg(test)]
@@ -21,14 +28,16 @@ use guesthouse_relay::{Through, Way};
 use guesthouse_tpm::windows::{BesideVmm, Started, open_alone};
 use kosm_bus_host::NetHostFwd;
 use kosm_bus_host::net::{
-    GuestDatagrams, GuestFlow, NetHelperProgram, NetHelperSetup, StartedNetHelper, start_net_helper,
+    ForOthers, GuestDatagrams, GuestFlow, NetHelperProgram, NetHelperSetup, StartedNetHelper,
+    start_bridged_helper, start_net_helper_for_others,
 };
 use std::ffi::OsStr;
 use std::io::{self, PipeReader};
 use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// The most that the VMM may take for itself. The guest's memory and its pictures aren't part of that.
 const MEMORY: usize = 1 << 30;
@@ -36,6 +45,8 @@ const MEMORY: usize = 1 << 30;
 pub(super) const NET_HELPER: &str = "net-helper";
 /// The longest frame that the guest's card takes, as the VMM has it by itself.
 pub(super) const MTU: u32 = 1500;
+/// How long the program with a bridged machine's card may take to go once it was ended.
+const PATIENCE: Duration = Duration::from_secs(10);
 
 pub(super) enum Keeper {
     /// The machine's own.
@@ -50,11 +61,12 @@ impl Keeper {
         Keeper::Jail { jail: Jail::for_machine(machine.0, MEMORY), machine: machine.0 }
     }
 
-    pub(super) fn machine(&self) -> Option<MachineId> {
+    /// The machine's ID, which the containers of all that is started for it are named after.
+    pub(super) fn machine(&self) -> MachineId {
         match self {
-            Keeper::Jail { machine, .. } => Some(MachineId(*machine)),
+            Keeper::Jail { machine, .. } => MachineId(*machine),
             #[cfg(test)]
-            Keeper::Nothing => None,
+            Keeper::Nothing => MachineId(0),
         }
     }
 
@@ -113,15 +125,32 @@ impl Keeper {
         }
     }
 
-    /// Starts what the VMM needs beside it. `program` is the VMM's, and `tpm` the full TPM's with its state.
+    /// Starts what the VMM needs beside it. `program` is the VMM's, and `tpm` the full TPM's with its state. What the
+    /// folders' server has to say goes to `sink`.
     pub(super) fn beside(
         &self,
         program: &Path,
-        network: Option<&GuestNetwork>,
+        (network, switch): (Option<&GuestNetwork>, Option<&dyn Switch>),
         tpm: Option<(&Path, &Path)>,
+        shares: Option<&Shares>,
+        calls: Option<&Calls>,
+        sink: &Arc<dyn Sink>,
     ) -> Result<Beside, String> {
         match self {
-            Keeper::Jail { machine, .. } => Beside::start(program, network, tpm, *machine),
+            Keeper::Jail { machine, .. } => {
+                let mut beside = Beside::start(program, network, switch, tpm, *machine, sink)?;
+                if let Some(shares) = shares {
+                    beside.share(shares, *machine, sink)?;
+                }
+                if let Some(calls) = calls {
+                    let (handles, words) = calls
+                        .start()
+                        .map_err(|error| format!("The way to the guest's SSH wasn't made: {error}"))?;
+                    beside.handles.extend(handles);
+                    beside.words.extend(words);
+                }
+                Ok(beside)
+            }
             #[cfg(test)]
             Keeper::Nothing => Ok(Beside::default()),
         }
@@ -189,7 +218,11 @@ impl Child {
 /// one that was taken over needn't end by itself.
 #[derive(Default)]
 pub(super) struct Beside {
-    network: Option<Jailed>,
+    pub(super) network: Option<Jailed>,
+    /// A bridged machine's card, which that program has the frames of, and who hears of it if the program keeps it.
+    plugged: Option<(Box<dyn Plugged>, Arc<dyn Sink>)>,
+    /// What serves the machine's shared folders. A guest that took it over loses them with this too.
+    folders: Option<Programs>,
     /// The way to remoteman in the guest, for this program alone.
     pub(super) view: Option<Through>,
     /// Where the VMM puts the guest's pictures, for each viewer to read.
@@ -203,11 +236,18 @@ pub(super) struct Beside {
 }
 
 impl Beside {
-    fn start(
+    /// Whether the guest had a network that has ended.
+    pub(super) fn network_is_gone(&self) -> bool {
+        self.network.as_ref().is_some_and(|helper| !matches!(helper.try_wait(), Ok(None)))
+    }
+
+    pub(super) fn start(
         program: &Path,
         network: Option<&GuestNetwork>,
+        switch: Option<&dyn Switch>,
         tpm: Option<(&Path, &Path)>,
         machine: u128,
+        sink: &Arc<dyn Sink>,
     ) -> Result<Self, String> {
         let mut beside = Self::default();
         if let Some((program, state)) = tpm {
@@ -222,10 +262,21 @@ impl Beside {
             beside.words.extend(["--tpm-handles".to_owned(), option]);
         }
         if let Some(network) = network {
-            let started = start_network(program, network, machine)
-                .map_err(|error| format!("The guest's network didn't start: {error}"))?;
+            let program = NetHelperProgram { path: program.to_owned(), arguments: vec![NET_HELPER.into()] };
+            let started = match &network.bridge {
+                None => start_network(&program, network, machine),
+                Some(adapter) => {
+                    let switch = switch.ok_or("This PC has no switch to bridge the machine with.")?;
+                    let plugged = switch.plug(adapter, MachineId(machine), network.mac, sink.as_ref())?;
+                    let started = start_bridged_helper(&program, network.mac, MTU, plugged.card(), machine);
+                    beside.plugged = Some((plugged, Arc::clone(sink)));
+                    started
+                }
+            };
+            let started = started.map_err(|error| format!("The guest's network didn't start: {error}"))?;
             beside.network = Some(started.helper);
-            beside.view = Some(to_remoteman(started.datagrams));
+            // A bridged guest has an address of its own on the network.
+            beside.view = network.bridge.is_none().then(|| to_remoteman(started.datagrams));
             let (handles, option) = started.for_vmm.into_parts();
             beside.handles.extend(handles);
             beside.words.extend(["--net-helper-handles".to_owned(), option]);
@@ -237,6 +288,16 @@ impl Beside {
         beside.handles.push(its_own);
         beside.memory = Some(Arc::new(memory));
         Ok(beside)
+    }
+
+    fn share(&mut self, shares: &Shares, machine: u128, sink: &Arc<dyn Sink>) -> Result<(), String> {
+        let (programs, handles, words) = shares
+            .start(machine, sink)
+            .map_err(|error| format!("The machine's shared folders didn't start: {error}"))?;
+        self.folders = Some(programs);
+        self.handles.extend(handles);
+        self.words.extend(words);
+        Ok(())
     }
 }
 
@@ -257,9 +318,36 @@ fn to_remoteman(guest: GuestDatagrams) -> Through {
     Through::new(move || Ok(Box::new(Device(guest.open(screen::PORT)?))))
 }
 
+impl Drop for Beside {
+    /// The card is known by the machine's name for as long as somebody has it, so the program with its frames has
+    /// to be gone before the next start plugs one in. Windows lets it go only once the switch's driver is through
+    /// with what it was asked for, and the machine's stop doesn't wait for that for ever.
+    fn drop(&mut self) {
+        let (Some(network), Some((_, sink))) = (&self.network, &self.plugged) else { return };
+        // It fails for one that has just ended by itself.
+        let _ = network.kill();
+        let since = Instant::now();
+        while matches!(network.try_wait(), Ok(None)) {
+            if since.elapsed() > PATIENCE {
+                sink.problem(format!(
+                    "The program with the machine's network card (process {}) was ended, and is still there after {} \
+                     seconds. The machine's next start can fail until it has gone.",
+                    network.id(),
+                    PATIENCE.as_secs()
+                ));
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
 /// The guest gets to other computers and not to this PC, whose own services it could reach otherwise.
-fn start_network(program: &Path, network: &GuestNetwork, machine: u128) -> io::Result<StartedNetHelper> {
-    let program = NetHelperProgram { path: program.to_owned(), arguments: vec![NET_HELPER.into()] };
+fn start_network(
+    program: &NetHelperProgram,
+    network: &GuestNetwork,
+    machine: u128,
+) -> io::Result<StartedNetHelper> {
     let forwards = network.forwards.iter();
     let setup = NetHelperSetup {
         mac: network.mac,
@@ -270,5 +358,6 @@ fn start_network(program: &Path, network: &GuestNetwork, machine: u128) -> io::R
             .map(|&(host_port, guest_port)| NetHostFwd { host_port, guest_port, udp: false })
             .collect(),
     };
-    start_net_helper(&program, &setup, machine)
+    let for_others = ForOthers { at: network.listens_at, ports: network.for_others.clone() };
+    start_net_helper_for_others(program, &setup, &for_others, machine)
 }

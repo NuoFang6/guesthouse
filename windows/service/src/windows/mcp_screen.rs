@@ -11,11 +11,11 @@ pub(super) const MCP_PIPE: &str = "--mcp-pipe";
 
 /// Generates a unique per-session pipe name and starts `guesthouse-viewer.exe --mcp-pipe <PIPE>`.
 pub fn open(machine: Machine, card: Option<&str>) -> Result<String, String> {
-    let (name, alone) = (machine.name, machine.own_vmm.is_some());
+    let (name, own_vmm) = (machine.name, machine.own_vmm.is_some());
     // On Hyper-V each has the screen for itself.
-    let begun = alone.then(|| SHOWN.begin(name, By::Mcp, true)).transpose().map_err(|_| {
+    let begun = own_vmm.then(|| SHOWN.begin(name, By::Mcp, true)).transpose().map_err(|_| {
         format!(
-            "{name}'s screen is open already, and Guesthouse's own VMM shows it in one place at a time. Close \
+            "Another MCP client has {name}'s screen, and Guesthouse's own VMM shows it to one at a time. Close \
              that first."
         )
     })?;

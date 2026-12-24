@@ -147,6 +147,10 @@ impl GuestMemory {
             if size != 0 && gpa < base + size && end > base {
                 return None;
             }
+            #[cfg(windows)]
+            if self.give_back.is_closed(gpa, end) {
+                return None;
+            }
         }
         if let Some(off_u64) = gpa.checked_sub(self.base_ipa)
             && let Ok(off) = usize::try_from(off_u64)
@@ -252,8 +256,8 @@ impl GuestMemory {
     /// Discard only full host pages contained in `[gpa, gpa + len)`.
     ///
     /// Returns `Some(discarded_bytes)` on valid bounds, or `None` if `[gpa, gpa + len)` lies
-    /// outside guest RAM or overlaps closed SMRAM. Windows takes no pages back, so there it is what was
-    /// asked for and no memory is freed.
+    /// outside guest RAM or overlaps closed SMRAM. For Windows see `give_back`.
+    #[cfg(unix)]
     pub fn discard_range(&self, gpa: u64, len: usize) -> Option<usize> {
         let _dma_guard = self.begin_dma();
         let off = self.checked_offset(gpa, len)?;
@@ -276,6 +280,17 @@ impl GuestMemory {
         }
 
         Some(aligned_len)
+    }
+
+    /// As [`Self::discard_range`], which takes too little time here to be stopped.
+    #[cfg(unix)]
+    pub(crate) fn discard_range_until(
+        &self,
+        gpa: u64,
+        len: usize,
+        _stopped: impl Fn() -> bool,
+    ) -> Option<usize> {
+        self.discard_range(gpa, len)
     }
 
     /// Overwrite all guest RAM with zeros and return how many bytes that took. Waits for the

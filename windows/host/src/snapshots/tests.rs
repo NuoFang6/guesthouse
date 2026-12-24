@@ -14,13 +14,13 @@ mod names;
 #[cfg(windows)]
 mod watched;
 mod went_back;
-pub(super) mod whole_life;
+pub(crate) mod whole_life;
 
 /// Disks as files of JSON: a disk's own writes, and its parent by path with the parent's generation
 /// when it was made. A merge changes the parent's generation, so a disk made on it before no longer
 /// reads, as a real one wouldn't. A disk whose parent is gone doesn't read either.
 #[derive(Default)]
-struct Fake {
+pub(crate) struct Fake {
     fail_next: Cell<bool>,
     /// How many more times another program has the disks open.
     in_use: Cell<u32>,
@@ -32,7 +32,7 @@ fn read_file(path: &Path) -> Result<serde_json::Value, String> {
 }
 
 /// What a disk reads as: its parents' writes, then its own.
-fn read(path: &Path) -> Result<Vec<String>, String> {
+pub(crate) fn read(path: &Path) -> Result<Vec<String>, String> {
     let disk = read_file(path)?;
     let mut data = match disk["parent"].as_str() {
         Some(parent) => {
@@ -55,7 +55,7 @@ fn another_identity() -> Value {
     json!(NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
-fn write(path: &Path, what: &str) {
+pub(crate) fn write(path: &Path, what: &str) {
     let mut disk = read_file(path).unwrap();
     disk["data"].as_array_mut().unwrap().push(json!(what));
     disk["gen"] = another_identity();
@@ -163,7 +163,7 @@ impl Disks for Fake {
 }
 
 /// Copies a folder and everything in it, as moving a machine does.
-fn copy_all(from: &Path, to: &Path) {
+pub(crate) fn copy_all(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
@@ -176,9 +176,9 @@ fn copy_all(from: &Path, to: &Path) {
     }
 }
 
-struct Machine {
-    root: PathBuf,
-    disk: PathBuf,
+pub(crate) struct Machine {
+    pub(crate) root: PathBuf,
+    pub(crate) disk: PathBuf,
 }
 
 impl Drop for Machine {
@@ -187,7 +187,7 @@ impl Drop for Machine {
     }
 }
 
-fn machine(test: &str) -> Machine {
+pub(crate) fn machine(test: &str) -> Machine {
     let root = std::env::temp_dir().join(format!("gh-snapshots-{test}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
@@ -476,6 +476,38 @@ fn a_copied_machines_disks_are_told_where_their_parents_are_and_read_without_the
     assert_eq!(Record::load(&new_disk).unwrap().installer, Some(new_root.join("installer.iso")));
     assert_eq!(Record::load(&new_disk).unwrap().id(&new_disk), Some(MachineId(7)), "it's the same machine");
     let _ = fs::remove_dir_all(&new_root);
+}
+
+#[test]
+fn a_copy_that_is_a_machine_of_its_own_has_its_own_id_wherever_the_original_had_one() {
+    let m = machine("make-own");
+    let fake = Fake::default();
+    let record = Record { installed: true, mac: Some("00-15-5D-00-00-01".into()), ..Record::default() };
+    record.save(&m.disk).unwrap();
+    identify(&m.disk, || Ok(MachineId(7))).unwrap();
+    let first = take(&m.disk, "one", 1, &fake).unwrap();
+    let new_root = m.root.with_file_name(format!("{}-own", m.root.file_name().unwrap().to_string_lossy()));
+    let _ = fs::remove_dir_all(&new_root);
+    copy_all(&m.root, &new_root);
+    let new_disk = new_root.join("win.vhdx");
+
+    let own = Own::from_random(&[9; crate::copied::RANDOM]);
+    make_own(&m.disk, &new_disk, &own, &fake).unwrap();
+    for disk in [new_disk.clone(), snapshot_disk(&new_disk, first)] {
+        let record = Record::load(&disk).unwrap();
+        assert_eq!(record.id(&new_disk), Some(MachineId(u128::from_le_bytes([9; 16]))));
+        assert_eq!(record.mac.as_deref(), Some("00-15-5D-09-09-09"));
+    }
+    for disk in [m.disk.clone(), snapshot_disk(&m.disk, first)] {
+        assert_eq!(
+            Record::load(&disk).unwrap().id(&m.disk),
+            Some(MachineId(7)),
+            "the original keeps its own"
+        );
+    }
+    for root in [&m.root, &new_root] {
+        let _ = fs::remove_dir_all(root);
+    }
 }
 
 #[test]

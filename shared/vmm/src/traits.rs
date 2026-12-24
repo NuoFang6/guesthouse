@@ -6,6 +6,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -165,6 +166,12 @@ pub trait VmControlTarget: Send + Sync {
     /// Request a graceful guest powerdown (e.g. via GED power button IRQ).
     fn powerdown(&self) -> Result<(), String>;
 
+    /// The same, and the guest is to end the programs that don't want to go, with what isn't saved in them. A
+    /// guest that can't be told that is only asked once more.
+    fn powerdown_by_force(&self) -> Result<(), String> {
+        self.powerdown()
+    }
+
     /// Request a guest reset.
     fn reset(&self) -> Result<(), String>;
 
@@ -181,6 +188,17 @@ pub trait VmControlTarget: Send + Sync {
 
     /// What the VM's sockets send its input through, one after the other. A VM with one socket needs none.
     fn input_order(&self) -> Option<Arc<InputOrder>> {
+        None
+    }
+
+    /// How long ago a key was last pressed through any of the VM's sockets, where that is kept.
+    fn last_key(&self) -> Option<Duration> {
+        None
+    }
+
+    /// Whether the guest's system has written to the serial port, not counting its firmware and what that starts first.
+    /// `None` if the VMM can't tell the two apart.
+    fn system_said(&self) -> Option<bool> {
         None
     }
 

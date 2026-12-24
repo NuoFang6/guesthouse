@@ -21,7 +21,10 @@ use windows_sys::Win32::System::Threading::{
 };
 
 mod for_vmm;
-pub use for_vmm::{NetHelperHandles, StartedNetHelper, start_net_helper};
+pub use for_vmm::{
+    ForOthers, NetHelperHandles, StartedNetHelper, start_bridged_helper, start_net_helper,
+    start_net_helper_for_others,
+};
 
 /// A busy PC takes its time to start a program.
 const START_PATIENCE: Duration = Duration::from_secs(30);
@@ -36,6 +39,8 @@ pub(super) struct Shared {
     pub(super) wake: RawFd,
     pub(super) tx_doorbell: RawFd,
     pub(super) rx_doorbell: RawFd,
+    /// The guest's card on a virtual switch, for one that is bridged onto a network.
+    pub(super) switch_port: Option<RawFd>,
     /// The helper's ends of the pipes for datagrams, if it is to have any: the one it reads, and the other.
     pub(super) datagrams: Option<[RawFd; 2]>,
 }
@@ -135,6 +140,10 @@ fn introduce(
         tx_doorbell: give(shared.tx_doorbell, LISTEN)?,
         rx_doorbell: give(shared.rx_doorbell, LISTEN)?,
         reset: give(reset.as_raw_fd(), LISTEN)?,
+        switch_port: shared
+            .switch_port
+            .map(|port| give(port, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZATION_SYNCHRONIZE))
+            .transpose()?,
         for_guest,
         from_guest,
     };

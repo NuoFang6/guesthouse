@@ -30,15 +30,27 @@ pub fn disc_ui_language(lang_ini: &[u8]) -> Option<String> {
     None
 }
 
-/// `en-us` as `en-US`: the language in small letters, the region in capitals. `None` for anything
-/// that is not two or three letters, a dash and a region of two letters.
-fn language_name(name: &str) -> Option<String> {
-    let (language, region) = name.split_once('-')?;
+/// `en-us` as `en-US` and `sr-latn-rs` as `sr-Latn-RS`: the language in small letters, the region in capitals.
+/// `None` for anything that is not two or three letters, a script of four if there is one, and a region of two.
+pub fn language_name(name: &str) -> Option<String> {
+    let (language, rest) = name.split_once('-')?;
+    let (script, region) =
+        rest.split_once('-').map_or((None, rest), |(script, region)| (Some(script), region));
     let letters = |part: &str, sizes: &[usize]| {
         sizes.contains(&part.len()) && part.chars().all(|c| c.is_ascii_alphabetic())
     };
-    (letters(language, &[2, 3]) && letters(region, &[2]))
-        .then(|| format!("{}-{}", language.to_ascii_lowercase(), region.to_ascii_uppercase()))
+    if !letters(language, &[2, 3])
+        || !letters(region, &[2])
+        || !script.is_none_or(|script| letters(script, &[4]))
+    {
+        return None;
+    }
+    let script = script.map(|script| {
+        let (first, rest) = script.split_at(1);
+        format!("-{}{}", first.to_ascii_uppercase(), rest.to_ascii_lowercase())
+    });
+    let (language, script) = (language.to_ascii_lowercase(), script.unwrap_or_default());
+    Some(format!("{language}{script}-{}", region.to_ascii_uppercase()))
 }
 
 #[cfg(test)]
@@ -61,6 +73,15 @@ mod tests {
             utf16.extend_from_slice(&unit.to_le_bytes());
         }
         assert_eq!(disc_ui_language(&utf16).as_deref(), Some("ja-JP"));
+    }
+
+    #[test]
+    fn a_language_may_have_a_script() {
+        assert_eq!(language_name("sr-latn-rs").as_deref(), Some("sr-Latn-RS"));
+        assert_eq!(language_name("SR-CYRL-RS").as_deref(), Some("sr-Cyrl-RS"));
+        for not_one in ["sr-Latn", "sr-Lat-RS", "sr-La<n-RS", "sr-Latn-RS-x", "sr--RS", "en", ""] {
+            assert_eq!(language_name(not_one), None, "{not_one}");
+        }
     }
 
     #[test]
