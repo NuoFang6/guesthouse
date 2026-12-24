@@ -99,6 +99,10 @@ impl Work for HostWork {
         boot::boot_with(settings, sink, stop, ctl)
     }
 
+    fn random(&self, bytes: &mut [u8]) {
+        host::random_bytes(bytes);
+    }
+
     fn native_vmm(&self) -> NativeVmm {
         native_vmm::available()
     }

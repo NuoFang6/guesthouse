@@ -74,6 +74,7 @@ fn every_request_naming(name: &str, settings: MachineSettings) -> Vec<Request> {
         Request::Watch { name: name.clone() },
         Request::Change { name: name.clone(), settings },
         Request::Move { name: name.clone(), folder: PathBuf::from(r"C:\elsewhere") },
+        Request::Duplicate { name: name.clone(), copy: None, folder: None },
         Request::ReportFiles { machine: Some(name.clone()) },
         Request::Share { name: name.clone(), on: Some(true), pairing: None, pairing_seconds: None },
         Request::RemoteView { name: name.clone() },

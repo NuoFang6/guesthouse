@@ -89,6 +89,7 @@ pub fn named(request: &Request) -> Option<&str> {
         | Request::Watch { name }
         | Request::Change { name, .. }
         | Request::Move { name, .. }
+        | Request::Duplicate { name, .. }
         | Request::Share { name, .. }
         | Request::RemoteView { name }
         | Request::PairClose { name }

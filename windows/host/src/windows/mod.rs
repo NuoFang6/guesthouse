@@ -492,7 +492,7 @@ fn give_screen(
     guest.create_dir_all(folder).map_err(|error| error.to_string())?;
     let state = screen::state_beside(disk);
     let viewer = screen::viewer_identity(&state)?;
-    give_trust(guest, &viewer)?;
+    give_trust(disk, guest, &viewer)?;
     write("encoder.txt", card.map_or("auto", |card| screen::encoder_for(&card.instance_id)))?;
     write("screen.ps1", screen::SCRIPT)?;
     let account = disk.with_extension("account.txt");
@@ -513,8 +513,19 @@ fn give_screen(
 /// Writes whom the guest trusts in its screen folder: the viewer's line, which decides whether
 /// remoteman's installer runs again, and the list it's given when it does, the viewer and every
 /// device the guest has paired, read off its disk now (see `trust`).
-fn give_trust(guest: &GuestVolume, viewer: &str) -> Result<(), String> {
-    let current = guest.read(trust::GUEST_TRUST_FILE, trust::MOST_LIST_BYTES + 1).ok().map(trust::list_from);
+///
+/// A copy's guest has the original's list until the installer has run with the copy's own viewer, which
+/// puts the list it's given in its place. So while that viewer isn't on it, it's given the viewer alone,
+/// and other devices pair with the copy anew. A snapshot from before that brings the original's list
+/// back, and the same is done again.
+fn give_trust(disk: &Path, guest: &GuestVolume, viewer: &str) -> Result<(), String> {
+    let is_copy = Record::load(disk)?.copy.is_some();
+    let is_its_own = |list: &String| trust::devices(list).iter().any(|(device, _)| device == viewer);
+    let current = guest
+        .read(trust::GUEST_TRUST_FILE, trust::MOST_LIST_BYTES + 1)
+        .ok()
+        .map(trust::list_from)
+        .filter(|list| !is_copy || is_its_own(list));
     let given = trust::given_from(viewer, current.as_deref())?;
     for (name, text) in [("viewer.txt", &given.viewer), ("trusted", &given.trusted)] {
         let path = Path::new(screen::GUEST_FOLDER).join(name);
@@ -536,7 +547,7 @@ fn keep_trust(disk: &Path, guest: &GuestVolume, sink: &dyn Sink) {
         .write(&script, screen::SCRIPT)
         .map_err(|error| error.to_string())
         .and_then(|()| screen::viewer_identity(&screen::state_beside(disk)))
-        .and_then(|viewer| give_trust(guest, &viewer));
+        .and_then(|viewer| give_trust(disk, guest, &viewer));
     if let Err(error) = kept {
         sink.problem(format!(
             "The guest's screen script or list of devices to trust wasn't written: {error}"
@@ -649,12 +660,36 @@ mod tests {
         std::fs::create_dir_all(live.parent().unwrap()).unwrap();
         std::fs::write(&live, format!("{viewer} Guesthouse\r\n{PAIRED} Kitchen tablet\r\n")).unwrap();
         std::fs::create_dir_all(&folder).unwrap();
-        give_trust(&GuestVolume::open(&root).unwrap(), &viewer).unwrap();
+        give_trust(&disk, &GuestVolume::open(&root).unwrap(), &viewer).unwrap();
         assert_eq!(std::fs::read_to_string(folder.join("viewer.txt")).unwrap(), screen::trust_list(&viewer));
         assert_eq!(
             std::fs::read_to_string(folder.join("trusted")).unwrap(),
             format!("{viewer} Guesthouse\n{PAIRED} Kitchen tablet\n")
         );
+        let _ = std::fs::remove_dir_all(disk.parent().unwrap());
+    }
+
+    #[test]
+    fn a_copys_guest_is_given_its_viewer_alone_until_it_has_a_list_of_its_own() {
+        let (disk, folder, root) = scratch("copy");
+        let copy = Some(crate::identity::MachineId(3));
+        Record { installed: true, copy, ..Record::default() }.save(&disk).unwrap();
+        let viewer = screen::viewer_identity(&screen::state_beside(&disk)).unwrap();
+        let live = root.join(trust::GUEST_TRUST_FILE);
+        std::fs::create_dir_all(live.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        let guest = GuestVolume::open(&root).unwrap();
+        let given = |list: &str| {
+            std::fs::write(&live, list).unwrap();
+            give_trust(&disk, &guest, &viewer).unwrap();
+            std::fs::read_to_string(folder.join("trusted")).unwrap()
+        };
+        let originals = "b".repeat(64);
+        let alone = screen::trust_list(&viewer);
+        assert_eq!(given(&format!("{originals} Guesthouse\n{PAIRED} Kitchen tablet\n")), alone);
+        let own = format!("{viewer} Guesthouse\n{PAIRED} Kitchen tablet\n");
+        assert_eq!(given(&own), own, "paired with the copy since");
+        drop(guest);
         let _ = std::fs::remove_dir_all(disk.parent().unwrap());
     }
 

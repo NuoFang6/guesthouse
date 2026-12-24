@@ -10,7 +10,7 @@ use super::{linux_boot, volumes};
 use crate::events::Sink;
 use crate::guest::fedora;
 use crate::guest::linux::{
-    ACCOUNT, Distro, FILES, HOSTS, LABEL, USER_DATA, WSL_DRIVERS, WSL_LIB, account, unix_text,
+    ACCOUNT, COPY, Distro, FILES, HOSTS, LABEL, USER_DATA, WSL_DRIVERS, WSL_LIB, account, unix_text,
 };
 use crate::machine::{Desktop, Guest};
 use crate::record::{Record, files_disk};
@@ -233,12 +233,12 @@ fn desktop_files(
 /// Brings the host's GPU files on the files disk up to date with the host's, while no machine has
 /// the disk open. Only the disk prepare made is touched: one FAT32 volume labelled CIDATA. The
 /// guest has the disk read-only, so its installer can't take its account and answer file off it
-/// once it has installed, and they're taken off here, at the first start after `installed`.
+/// once it has installed, and they're taken off here, at the first start once `record` says so.
 pub fn refresh_disk(
     files: &Path,
     card: Option<&Card>,
     shares: &[Share],
-    installed: bool,
+    record: &Record,
     hosts: Option<&str>,
     sink: &dyn Sink,
 ) -> Result<(), String> {
@@ -264,7 +264,7 @@ pub fn refresh_disk(
             made.label
         ));
     }
-    if installed {
+    if record.installed {
         for path in [ACCOUNT, USER_DATA, fedora::KICKSTART] {
             match guest.remove_file(path) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.to_string()),
@@ -283,6 +283,12 @@ pub fn refresh_disk(
         Some(text) => write(&guest, HOSTS, text)?,
         None => {
             let _ = guest.remove_file(HOSTS);
+        }
+    }
+    match &record.copy {
+        Some(number) => write(&guest, COPY, &format!("{number}\n"))?,
+        None => {
+            let _ = guest.remove_file(COPY);
         }
     }
     refresh(&guest, card, shares, sink)

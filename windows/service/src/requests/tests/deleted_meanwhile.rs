@@ -94,6 +94,8 @@ fn every_request_is_answered_while_its_machine_comes_and_goes() {
         Request::Grow { name: name(), size_gb: 128 },
         // Into the folder its disks are in, which is refused once the machine has been looked at.
         Request::Move { name: name(), folder: PathBuf::new() },
+        // By a name that none can have, refused after the same look.
+        Request::Duplicate { name: name(), copy: Some(String::new()), folder: None },
         // The first takes its files with it, and the others are refused for that.
         Request::Delete { name: name() },
     ];

@@ -8,7 +8,8 @@ use guesthouse_host_windows::record::Record;
 use serde::{Deserialize, Serialize};
 use std::fs;
 
-const MCP_FILE: &str = "mcp.json";
+/// In the machine's own folder, where it stays wherever its disks go.
+pub(crate) const MCP_FILE: &str = "mcp.json";
 
 #[derive(Default, Serialize, Deserialize)]
 struct McpSwitch {

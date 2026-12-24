@@ -3,7 +3,7 @@
 
 #![allow(clippy::disallowed_methods)] // the host's own files, not a guest's disk
 
-use crate::identity::Identity;
+use crate::identity::{Identity, MachineId};
 use crate::machine::Guest;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -32,6 +32,11 @@ pub struct Record {
     /// version reads the record without it, and loses it when it writes the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<Identity>,
+    /// For a copy of a machine, a number of its own. By that a Linux guest knows that its SSH host keys
+    /// and its machine id are the original's, and makes itself new ones, once (`new-identity.sh`). A
+    /// Windows guest's list of paired devices is begun anew by it (`give_trust`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<MachineId>,
 }
 
 impl Record {
@@ -106,6 +111,7 @@ mod tests {
             screen: Some("ab".repeat(32)),
             desktop: Some(crate::machine::Desktop::Plasma),
             identity: None,
+            copy: Some(MachineId(3)),
         };
         record.save(&disk).unwrap();
         assert_eq!(Record::load(&disk).unwrap(), record);

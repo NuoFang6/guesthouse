@@ -479,6 +479,38 @@ fn a_copied_machines_disks_are_told_where_their_parents_are_and_read_without_the
 }
 
 #[test]
+fn a_copy_that_is_a_machine_of_its_own_has_its_own_id_wherever_the_original_had_one() {
+    let m = machine("make-own");
+    let fake = Fake::default();
+    let record = Record { installed: true, mac: Some("00-15-5D-00-00-01".into()), ..Record::default() };
+    record.save(&m.disk).unwrap();
+    identify(&m.disk, || Ok(MachineId(7))).unwrap();
+    let first = take(&m.disk, "one", 1, &fake).unwrap();
+    let new_root = m.root.with_file_name(format!("{}-own", m.root.file_name().unwrap().to_string_lossy()));
+    let _ = fs::remove_dir_all(&new_root);
+    copy_all(&m.root, &new_root);
+    let new_disk = new_root.join("win.vhdx");
+
+    let own = Own::from_random(&[9; crate::copied::RANDOM]);
+    make_own(&m.disk, &new_disk, &own, &fake).unwrap();
+    for disk in [new_disk.clone(), snapshot_disk(&new_disk, first)] {
+        let record = Record::load(&disk).unwrap();
+        assert_eq!(record.id(&new_disk), Some(MachineId(u128::from_le_bytes([9; 16]))));
+        assert_eq!(record.mac.as_deref(), Some("00-15-5D-09-09-09"));
+    }
+    for disk in [m.disk.clone(), snapshot_disk(&m.disk, first)] {
+        assert_eq!(
+            Record::load(&disk).unwrap().id(&m.disk),
+            Some(MachineId(7)),
+            "the original keeps its own"
+        );
+    }
+    for root in [&m.root, &new_root] {
+        let _ = fs::remove_dir_all(root);
+    }
+}
+
+#[test]
 fn a_disk_still_reading_the_old_copy_fails_the_relocation() {
     struct Stubborn(Fake);
     impl Disks for Stubborn {

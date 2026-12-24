@@ -122,6 +122,7 @@ pub fn storage() -> StorageVm {
         disk_folder: r"C:\ProgramData\Guesthouse\Machines\Windows 11".to_owned(),
         disk_problem: refused.then(|| "The disk couldn't be moved: drive E: has 12 GB free.".to_owned()),
         can_move: !locked && !refused,
+        can_duplicate: !locked && !refused,
         dirty: asked("staged") || refused,
         ..StorageVm::default()
     }

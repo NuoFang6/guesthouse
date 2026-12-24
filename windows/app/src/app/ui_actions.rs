@@ -179,6 +179,7 @@ impl Main {
             UiAction::GrowDisk => self.grow(),
             UiAction::MoveDisks => self.browse_folder(FolderFor::Move),
             UiAction::MoveDisksDefault => self.update(Message::MoveDefault),
+            UiAction::DuplicateMachine => self.ask(Job::Duplicate),
             UiAction::AddSharedFolder => {
                 let mut target_idx = None;
                 self.edit(|d| {

@@ -108,6 +108,8 @@ pub trait Work: Send + Sync + 'static {
     fn private_folder(&self, folder: &Path) -> Result<(), String> {
         fs::create_dir(folder).map_err(|error| format!("{}: {error}", folder.display()))
     }
+    /// Fills `bytes` at random, for what tells one machine from another.
+    fn random(&self, bytes: &mut [u8]);
     /// How many bytes are free on the drive `folder` is on.
     fn free_space(&self, folder: &Path) -> Result<u64, String>;
     /// Shows the running machine HCS knows by `id` in Guesthouse's own viewer, in the user's session.
@@ -217,6 +219,8 @@ pub struct Service<W: Work> {
     bridging: Mutex<Option<(Instant, Bridging)>>,
     /// How turning Hyper-V on stands, while it's done and after it failed.
     turning: Mutex<hyper_v::Turning>,
+    /// Whether a machine's disks are being copied: see `moving::Copying`.
+    copying: Arc<AtomicBool>,
     /// Port forwards are made and taken away one machine at a time, as `netsh` is.
     forwarding: Mutex<()>,
     /// Whether the forwards and remote views' rules a stopped service left behind have been looked
@@ -236,6 +240,9 @@ impl<W: Work> Service<W> {
     /// The service, with the machines in `store`. Any of them still running from before the service
     /// last stopped is stopped, as nothing is watching it now.
     pub fn new(store: Store, work: W) -> Arc<Self> {
+        for said in store.clear_copies() {
+            work.log(&said);
+        }
         let machines = Machines::new(store);
         let names: Vec<String> = machines.lock().keys().cloned().collect();
         for name in names {
@@ -274,6 +281,7 @@ impl<W: Work> Service<W> {
             machines,
             work: Arc::new(work),
             making: Mutex::new(None),
+            copying: Arc::default(),
             cards: Mutex::new(None),
             bridging: Mutex::new(None),
             turning: Mutex::default(),
@@ -331,6 +339,7 @@ impl<W: Work> Service<W> {
             Request::Change { name, settings } => self.change(&name, settings, connection),
             Request::Grow { name, size_gb } => self.grow(&name, size_gb),
             Request::Move { name, folder } => self.move_machine(&name, folder, connection),
+            Request::Duplicate { name, copy, folder } => self.duplicate(&name, copy, folder, connection),
             Request::Snapshot { name, label } => self.take_snapshot(&name, label),
             Request::Revert { name, id } => self.revert(&name, id),
             Request::DeleteSnapshot { name, id } => self.delete_snapshot(&name, id),
@@ -967,6 +976,7 @@ mod create;
 mod disk_tree;
 mod drive;
 mod drive_setup;
+mod duplicate;
 mod forwards;
 mod guest_address;
 mod hyper_v;

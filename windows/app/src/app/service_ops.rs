@@ -473,6 +473,12 @@ impl Main {
                 };
                 self.tell(format!("Moving {name}'s disks to {to}. Its log says how it goes."), false);
             }
+            (Job::Duplicate(name), Ok(Answer::Ok)) => {
+                self.tell(
+                    format!("Duplicating {name}. Its log says what the copy is called and how it goes."),
+                    false,
+                );
+            }
             (Job::Grow(name, size_gb), Ok(Answer::Ok)) => {
                 if let Ok(status) = &mut self.seen
                     && let Some(machine) = status.machines.iter_mut().find(|machine| machine.name == name)

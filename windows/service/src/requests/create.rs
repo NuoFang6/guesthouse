@@ -14,16 +14,22 @@ impl<W: Work> Service<W> {
             .then(|| format!("A machine has 1 to {most} processors, as many as this PC has."))
     }
 
-    /// Why `machine` can't be made, if it can't.
-    pub(super) fn refusal(&self, machine: &NewMachine, connection: &mut dyn Connection) -> Option<String> {
-        if !usable_name(&machine.name) {
+    /// Why a new machine can't be called `name`, if it can't.
+    pub(super) fn name_refusal(&self, name: &str) -> Option<String> {
+        if !usable_name(name) {
             return Some(
                 "A machine's name is up to 40 letters, digits, - and _, and not one Windows keeps for a device."
                     .into(),
             );
         }
-        if self.machines.find(&machine.name).is_some() || self.machines.store.folder(&machine.name).exists() {
-            return Some(format!("There is a machine called {} already.", machine.name));
+        (self.machines.find(name).is_some() || self.machines.store.folder(name).exists())
+            .then(|| format!("There is a machine called {name} already."))
+    }
+
+    /// Why `machine` can't be made, if it can't.
+    pub(super) fn refusal(&self, machine: &NewMachine, connection: &mut dyn Connection) -> Option<String> {
+        if let Some(reason) = self.name_refusal(&machine.name) {
+            return Some(reason);
         }
         if let Some(reason) = Self::size_refusal(machine.memory_mb, machine.processors) {
             return Some(reason);
@@ -229,6 +235,13 @@ impl<W: Work> Service<W> {
         let held = connection.may_place(folder)?;
         if !folder.is_dir() {
             return Err(format!("{} isn't a folder.", folder.display()));
+        }
+        // A machine's folder goes with all that's in it when the machine is moved or deleted.
+        if self.machines.store.given_places().iter().any(|place| inside(folder, place)) {
+            return Err(format!(
+                "{} is a machine's own folder, or in it. Choose a folder outside of it.",
+                folder.display()
+            ));
         }
         // The folder as Windows has it, with its slashes the right way and its dots resolved.
         let place = std::path::absolute(folder).unwrap_or_else(|_| folder.to_owned()).join(name);

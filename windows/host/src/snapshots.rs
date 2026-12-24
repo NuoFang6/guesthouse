@@ -28,6 +28,7 @@
 
 #![allow(clippy::disallowed_methods)] // the host's own files, not a guest's disk
 
+use crate::copied::Own;
 use crate::firmware_state::{of_hyper_v, variables};
 use crate::identity::same_path;
 use crate::native_vmm::tpm_state;
@@ -233,6 +234,26 @@ pub fn links(disk: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
 /// read as the new until the old one is deleted. Told by a wrong index, one would read as another disk, so the
 /// old ones are asked first. Nothing else may be using either.
 pub fn relocate(old: &Path, new: &Path, disks: &dyn Disks) -> Result<(), String> {
+    // Those of its snapshots have the machine's id too.
+    put_right(old, new, disks, &|record| record.has_moved(old, new))
+}
+
+/// The same for a copy that is a machine of its own beside the one at `old`, which goes on as it is. Each of its
+/// records, its snapshots' too, says what is the copy's `own`.
+pub fn make_own(old: &Path, new: &Path, own: &Own, disks: &dyn Disks) -> Result<(), String> {
+    put_right(old, new, disks, &|record| {
+        own.give(record, new);
+        true
+    })
+}
+
+/// `change` is done to each record, and says whether that changed it.
+fn put_right(
+    old: &Path,
+    new: &Path,
+    disks: &dyn Disks,
+    change: &dyn Fn(&mut Record) -> bool,
+) -> Result<(), String> {
     for (child, parent) in links(old)? {
         if !disks.knows(&child, &parent)? {
             return Err(format!(
@@ -249,8 +270,7 @@ pub fn relocate(old: &Path, new: &Path, disks: &dyn Disks) -> Result<(), String>
     disk_files.extend(index.snapshots.iter().map(|entry| snapshot_disk(new, entry.id)));
     for file in disk_files.iter().filter(|file| Record::path(file).exists()) {
         let mut record = Record::load(file)?;
-        // Those of its snapshots have the machine's id too.
-        let mut changed = record.has_moved(old, new);
+        let mut changed = change(&mut record);
         if let Some(installer) = &record.installer
             && let Ok(inside) = installer.strip_prefix(old_folder)
         {

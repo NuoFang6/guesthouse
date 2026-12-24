@@ -700,6 +700,7 @@ mod tests {
             Vec::new()
         }
         fn end(&self, _: &str) {}
+        fn random(&self, _: &mut [u8]) {}
         fn files_owner(&self, _: &Path) -> Option<String> {
             None
         }

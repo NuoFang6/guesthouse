@@ -603,6 +603,11 @@ fn storage_vm(main: &Main, m: &Machine) -> StorageVm {
         disk_folder,
         disk_problem: m.problem.clone(),
         can_move: can_edit && m.working.is_none() && m.problem.is_none(),
+        can_duplicate: can_edit
+            && m.working.is_none()
+            && m.problem.is_none()
+            && m.set_up
+            && m.drive.is_none(),
         drive_summary,
         drive_check_badge,
         drive_check_line,

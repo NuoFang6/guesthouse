@@ -98,6 +98,7 @@ pub enum UiAction {
     GrowDisk,
     MoveDisks,
     MoveDisksDefault,
+    DuplicateMachine,
     AddSharedFolder,
     BrowseShareRow(usize),
     ToggleShareReadOnly(usize),

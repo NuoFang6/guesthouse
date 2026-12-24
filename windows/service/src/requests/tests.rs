@@ -329,6 +329,12 @@ impl Work for Pretend {
         Ok(Opened { relay: Box::new(Relay { net: Arc::clone(&self.net.state), port: view.port }), unlisted })
     }
 
+    /// Never the same twice.
+    fn random(&self, bytes: &mut [u8]) {
+        static NEXT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+        bytes.fill(NEXT.fetch_add(1, Ordering::SeqCst));
+    }
+
     fn free_space(&self, _: &Path) -> Result<u64, String> {
         Ok(self.free_space.unwrap_or(u64::MAX))
     }
@@ -370,7 +376,11 @@ struct FileDisks {
     fail_set_parent: AtomicBool,
     /// The copies that nobody else may read, by name.
     secrets: Mutex<Vec<String>>,
+    /// Run as a TPM's state is copied, for what comes in between, such as a drive that is full.
+    during_copy: Mutex<Option<Box<DuringCopy>>>,
 }
+
+type DuringCopy = dyn FnOnce() -> Result<(), String> + Send;
 
 impl Disks for FileDisks {
     fn differencing(&self, child: &Path, parent: &Path) -> Result<(), String> {
@@ -424,6 +434,8 @@ impl Disks for FileDisks {
     }
 
     fn copy_secret(&self, from: &Path, to: &Path) -> Result<(), String> {
+        let between = self.during_copy.lock().unwrap().take();
+        between.map_or(Ok(()), |between| between())?;
         self.secrets.lock().unwrap().push(to.file_name().unwrap().to_string_lossy().into_owned());
         fs::copy(from, to).map(drop).map_err(|error| error.to_string())
     }
@@ -942,6 +954,7 @@ mod create;
 mod deleted_meanwhile;
 mod drive;
 mod drive_setup;
+mod duplicate;
 mod fetch;
 mod hyper_v;
 mod image;

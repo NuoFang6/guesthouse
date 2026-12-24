@@ -115,6 +115,18 @@ pub enum Request {
     /// `Machine::working` says it's going on, and `Watch` has its progress and how it ended. The
     /// machine stays where it was until the copy has been checked.
     Move { name: String, folder: PathBuf },
+    /// Makes the machine `copy` out of a stopped one: its disks with their snapshots, its firmware's settings, its
+    /// TPM's state and its settings, with a network card, forwards and an SSH port of its own. `folder` is as
+    /// `Create`'s, but if none is given the copy goes beside the original. It's begun as `Move` is, and told of
+    /// in the original's events. The copy is a machine once all of it is made and checked, and not before.
+    /// Without `copy` it's called `NAME-copy`, or `NAME-copy-2` and on, whichever is free.
+    Duplicate {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        copy: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<PathBuf>,
+    },
     /// The files a bug report is made from that only the service can read: its own log, facts about
     /// this PC and, for `machine` if one is named, that machine's record and events. Each comes as
     /// `ReportPart` lines, or `ReportMissing` if it couldn't be read, then `Done`. The service only

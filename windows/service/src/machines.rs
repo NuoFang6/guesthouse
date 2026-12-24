@@ -55,7 +55,7 @@ pub struct Entry {
     /// it trusted then and how many of them are Guesthouse's own viewer, so a change is told once.
     pub view_answered: Option<Option<(usize, usize)>>,
     /// Whether this run's guest has been told again to stop trusting each device removed from it,
-    /// which its view waits for.
+    /// and has a list of its own if it's a copy's, which its view waits for.
     pub removed_told: bool,
     /// Whether local MCP clients (`ruxn-mcp`) may inspect and control this machine.
     pub allow_mcp: bool,
@@ -83,6 +83,12 @@ impl Entry {
             history: VecDeque::new(),
             watchers: Vec::new(),
         }
+    }
+
+    /// Forgets the events so far, for a test that waits for the same one again.
+    #[cfg(test)]
+    pub fn clear_history(&mut self) {
+        self.history.clear();
     }
 
     /// Whether nothing is being done with the machine, so it may be started or deleted.

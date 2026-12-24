@@ -319,7 +319,7 @@ fn refresh(settings: &BootSettings, sink: &dyn Sink) -> Result<(), String> {
     let hosts = hosts.as_deref();
     match record.guest {
         Guest::Windows => refresh_windows_report(&settings.disk, hosts, sink),
-        Guest::Linux => refresh_disk(&files_disk(&settings.disk), None, &[], record.installed, hosts, sink),
+        Guest::Linux => refresh_disk(&files_disk(&settings.disk), None, &[], &record, hosts, sink),
     }
 }
 

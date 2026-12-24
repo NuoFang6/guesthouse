@@ -215,7 +215,7 @@ fn run(
                 &files_disk(&disk),
                 card.as_ref(),
                 &shares,
-                record.installed,
+                &record,
                 hosts.as_deref(),
                 sink.as_ref(),
             )?;

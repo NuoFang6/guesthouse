@@ -504,6 +504,31 @@ Move copies, checks, switches, and only then deletes:
 6. `location.json` is replaced, and the new place becomes the machine's. Only then is the old copy deleted, emptied while it's held and its folder removed after. If that fails, the disks are already moved, and the machine's log says the old copy is left.
 7. Any failure before that deletes the copy and leaves the machine as it was.
 
+## Duplicate
+
+Duplicate, on a machine's Storage page, makes a second machine out of a stopped one that has been set up (`windows/service/src/requests/duplicate.rs`). The service calls it `NAME-copy`, or `NAME-copy-2` and on, whichever is free, and it goes beside the original: into the same folder as the original's, or the service's own. A request can give another name and folder, which are checked as for a new machine. The drive needs room for every file with 10 GiB to spare, as the copy stays there. One machine is copied at a time, whether to move it or to duplicate it. The files are copied and checked as by Move, with the original marked busy, and its log says how it goes.
+
+A copy is no machine before it's whole. Its own folder and the one its disks go to each have a file `copying` with the same random word in it from the start, and `machine.json`, without which nothing lists it, is written last, once all else is on the disk. If the copying fails, all of the copy is deleted, `copying` last. If the service was cut off, it deletes the rest when it next starts, or, for a copy on a drive that is off, at the first start with the drive back. A folder without the copy's word isn't touched, and the service's log says so.
+
+What the copy has of the original's:
+
+- Its disks with all snapshots, as the machine's disk is made on them, and its settings: memory, processors, card, shared folders and what runs it. Each shared folder is checked at every start, as always, as the user who starts it.
+- The account and password in its guest.
+- The firmware's variables and the TPM's state, those of its snapshots too. With a new TPM, a Windows with BitLocker would ask for its recovery key, and a PIN for signing in would be lost. With the copied one Windows should start as the original does. If BitLocker asks all the same, it wants the original's recovery key, and the copy's log says so. Both TPMs hold the same keys from then on, so to a company or a service that knows a PC by its TPM the two are one PC. To have it otherwise, turn BitLocker off in the copy, or give it a recovery key of its own there.
+
+What is its own:
+
+- Its name, the names of its files, and its owner, who is the user that asked.
+- Its network card's address and the number its files are let at by, in its record and in those of its snapshots.
+- Its port forwards. They lead to the same ports of the guest, each from the next port of this PC that's free and no other machine's. The log says which. A Linux guest's SSH port is chosen as for a new machine.
+- The key of Guesthouse's viewer, and the devices that are paired with it. A Windows copy's first start makes the key, and sets remoteman up anew in the guest with that viewer alone on its list. Until the guest's list has it, other devices can't view the copy. Each of them pairs with it anew, and again after going back to a snapshot from before the copy was made. remoteman's own fingerprint in the guest stays the original's.
+- Its log, and what is off for a new machine: remote view and MCP clients.
+- A Linux guest's SSH host keys and machine id. The host puts a number on the guest's files disk, and as the copy first starts, `windows/host/guest/linux/new-identity.sh` makes both, has dhcpcd make the number anew that it asks for an address by, and the guest restarts once. It keeps the number, so it's done once, and again after going back to a snapshot from before. The guest's network may have asked for an address by the original's machine id before that, so start a copy for the first time while the original is off. Its host name stays, as every Linux guest of Guesthouse's has the same.
+
+A Windows guest keeps its computer name, and its own ID with it. Rename the copy in Windows' settings if both are to run at once on one network. Guesthouse doesn't do it, as the disk may be locked and Windows only takes a new name from inside. A machine that starts from this PC's own partitions has no disk to copy and can't be duplicated.
+
+On Guesthouse's own VMM a Debian and its copy have run beside each other, and small Linux guests with a snapshot and with a TPM. A Windows machine's copy, and any copy on Hyper-V, haven't been tried yet.
+
 ## Snapshots
 
 A stopped machine that has been set up can have up to 32 snapshots, taken, gone back to and deleted from its page. They're a chain of disks, in `snapshots\` in the machine's folder (`windows/host/src/snapshots.rs`). Taking one moves the machine's disk there, to stay as it is from then on, and gives the machine a new disk made on it, which holds only what's written after. Going back to one gives the machine a new disk made on that one. The firmware's state, with the TPM's, and the record beside the disk go into each snapshot as copies and come back with it, whichever VMM the state is of. A Linux guest's files disk isn't in them, as every boot writes it afresh.
