@@ -9,6 +9,7 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{E_FAIL, E_INVALIDARG, S_OK};
 use windows_sys::Win32::System::Hypervisor::*;
@@ -17,6 +18,7 @@ use windows_sys::core::HRESULT;
 use super::api::{Aligned, check};
 use super::cpuid::host_is_amd;
 use super::irq::WhpIrqChip;
+use super::memory::Access;
 use super::msr;
 use super::partition::WhpPartition;
 use super::synic;
@@ -25,6 +27,11 @@ use crate::error::VmmError;
 use crate::mem::GuestMemory;
 use crate::mmio::MmioRouter;
 use crate::pio::PioRouter;
+
+/// How often a processor asks for a piece of RAM that Windows refuses, in case the PC is short of memory only for
+/// now. That takes 10 seconds or a little more.
+const TRIES: u32 = 1000;
+const BETWEEN_TRIES: Duration = Duration::from_millis(10);
 
 /// Why [`WhpVcpu::run`] came back.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +75,10 @@ pub struct WhpVcpu {
     pio: Arc<PioRouter>,
     mmio: Arc<MmioRouter>,
     vmbus: Option<Arc<dyn VmbusExitHandler>>,
+    /// Whether a guest in the guest may reach a device, see [`Self::is_in_an_inner_guest`].
+    pub(super) serves_inner_guests: bool,
+    /// How often Windows refused it RAM since it last got some.
+    refused: u32,
     /// A device's panic, which can't unwind through the emulator. [`Self::run`] goes on with it.
     panicked: Cell<Option<Box<dyn Any + Send>>>,
 }
@@ -108,7 +119,19 @@ impl WhpVcpu {
             unsafe { (partition.api.WHvEmulatorDestroyEmulator)(emulator) };
             return Err(err);
         }
-        Ok(Self { partition, index, emulator, irq, mem, pio, mmio, vmbus: None, panicked: Cell::new(None) })
+        Ok(Self {
+            partition,
+            index,
+            emulator,
+            irq,
+            mem,
+            pio,
+            mmio,
+            vmbus: None,
+            serves_inner_guests: host_is_amd(),
+            refused: 0,
+            panicked: Cell::new(None),
+        })
     }
 
     /// Hand the guest's messages for a VMBus to this one.
@@ -120,8 +143,8 @@ impl WhpVcpu {
         WhpVcpuCanceller { partition: Arc::clone(&self.partition), index: self.index }
     }
 
-    /// Run the guest until it needs something from us, and see to that.
-    pub fn run(&mut self) -> WhpExit {
+    /// Have the guest go on until it leaves, whatever for.
+    fn enter(&mut self) -> Result<WHV_RUN_VP_EXIT_CONTEXT, VmmError> {
         let mut exit = Aligned(WHV_RUN_VP_EXIT_CONTEXT::default());
         // SAFETY: `exit` has the size said and the alignment Windows gives it, and `&mut self` makes this the only thread to run it.
         let result = unsafe {
@@ -132,14 +155,58 @@ impl WhpVcpu {
                 size_of::<WHV_RUN_VP_EXIT_CONTEXT>() as u32,
             )
         };
-        if let Err(err) = check("WHvRunVirtualProcessor", result) {
-            return WhpExit::Fatal(format!("processor {}: {err}", self.index));
-        }
-        let Aligned(exit) = exit;
+        check("WHvRunVirtualProcessor", result).map(|()| exit.0)
+    }
+
+    /// Run the guest until it needs something from us, and see to that. If that is a piece of its RAM, it goes on at
+    /// once. A cancel meanwhile isn't lost, it ends the next run.
+    pub fn run(&mut self) -> WhpExit {
+        let exit = loop {
+            let given = self.partition.mappings.given();
+            let exit = match self.enter() {
+                Ok(exit) => exit,
+                Err(err) => return WhpExit::Fatal(format!("processor {}: {err}", self.index)),
+            };
+            if exit.ExitReason != WHvRunVpExitReasonMemoryAccess {
+                break exit;
+            }
+            // SAFETY: this exit reason goes with the memory member.
+            let gpa = unsafe { exit.Anonymous.MemoryAccess.Gpa };
+            // Before all else, as a hypercall may have its parameters where the guest hasn't been yet.
+            match self.partition.mappings.access(&self.partition, gpa, given) {
+                Access::Again => self.refused = 0,
+                Access::Failed(err) => {
+                    self.refused += 1;
+                    if self.refused >= TRIES {
+                        let what = format!("processor {} can't have its RAM at 0x{gpa:x}: {err}", self.index);
+                        return WhpExit::Fatal(what);
+                    }
+                    // The same instruction asks again, unless the VM is to pause or end by then.
+                    std::thread::sleep(BETWEEN_TRIES);
+                    return WhpExit::Handled;
+                }
+                Access::ToDo => break exit,
+            }
+        };
         let handled = |result: Result<(), VmmError>| match result {
             Ok(()) => WhpExit::Handled,
             Err(err) => WhpExit::Fatal(format!("processor {}: {err}", self.index)),
         };
+        let for_a_device =
+            [WHvRunVpExitReasonX64IoPortAccess, WHvRunVpExitReasonMemoryAccess].contains(&exit.ExitReason);
+        if for_a_device && !self.serves_inner_guests && self.partition.is_nested() {
+            match self.is_in_an_inner_guest() {
+                Ok(false) => {}
+                Ok(true) => {
+                    return WhpExit::Fatal(format!(
+                        "processor {}: a virtual machine in the guest uses a device of the guest's, which works on \
+                         AMD processors only, RIP=0x{:x}",
+                        self.index, exit.VpContext.Rip
+                    ));
+                }
+                Err(err) => return handled(Err(err)),
+            }
+        }
         let context = std::ptr::from_ref::<Self>(self).cast::<c_void>();
         let api = self.partition.api;
         let mut status = WHV_EMULATOR_STATUS { AsUINT32: 0 };
@@ -234,6 +301,18 @@ impl WhpVcpu {
         WhpExit::Handled
     }
 
+    /// Whether the processor is in a guest that this guest runs.
+    ///
+    /// Ports and a device's memory are there for one on AMD, where the tests see that it works. Intel's wasn't tried.
+    fn is_in_an_inner_guest(&self) -> Result<bool, VmmError> {
+        /// `WHvX64RegisterNestedGuestState`, which the bindings don't have, and NestedGuestMode in it.
+        const NESTED_GUEST_STATE: WHV_REGISTER_NAME = 0x5050;
+        const NESTED_GUEST_MODE: u64 = 1 << 1;
+        let [state] = self.partition.registers(self.index, &[NESTED_GUEST_STATE])?;
+        // SAFETY: every bit pattern is a valid number.
+        Ok(unsafe { state.Reg64 } & NESTED_GUEST_MODE != 0)
+    }
+
     /// Finish a RDMSR or WRMSR that Windows passed on, or answer it with a general protection fault.
     fn access_msr(
         &self,
@@ -246,10 +325,19 @@ impl WhpVcpu {
         let number = |value| WHV_REGISTER_VALUE { Reg64: value };
         let next = number(after(context));
         let (msr, amd) = (access.MsrNumber, host_is_amd());
-        if is_write && msr::ignores_write(msr, amd) {
+        let written = access.Rdx << 32 | access.Rax & 0xffff_ffff;
+        let is_crash = is_write.then(|| self.partition.crash.write(msr, written)).flatten();
+        if let Some(Some(crash)) = &is_crash {
+            let system = self.partition.registers(self.index, &[WHvRegisterGuestOsId]);
+            // SAFETY: every bit pattern is a valid number.
+            let system = system.map_or(0, |[value]| unsafe { value.Reg64 });
+            eprintln!("guesthouse-vmm: {}", crash.of(system));
+        }
+        if is_crash.is_some() || is_write && msr::ignores_write(msr, amd) {
             return self.partition.set_registers(self.index, &[WHvX64RegisterRip], &[next]);
         }
-        if let (false, Some(value)) = (is_write, msr::read(msr, amd)) {
+        let value = self.partition.crash.read(msr).or_else(|| msr::read(msr, amd));
+        if let (false, Some(value)) = (is_write, value) {
             let names = [WHvX64RegisterRax, WHvX64RegisterRdx, WHvX64RegisterRip];
             let values = [number(value & 0xffff_ffff), number(value >> 32), next];
             return self.partition.set_registers(self.index, &names, &values);
@@ -421,7 +509,17 @@ unsafe extern "system" fn on_translate(
     unsafe {
         let vcpu = vcpu(context);
         let p = &vcpu.partition;
-        let result = (p.api.WHvTranslateGva)(p.handle, vcpu.index, gva, flags, &mut translated, gpa);
+        let mut translate =
+            || (p.api.WHvTranslateGva)(p.handle, vcpu.index, gva, flags, &mut translated, gpa);
+        let mut result = translate();
+        // It fails where page tables are in RAM that the guest doesn't have yet, and doesn't say where that is.
+        // Another processor may have been given that by now, so this tries again in any case.
+        if result < 0 {
+            if let Err(err) = p.mappings.give_all(p) {
+                eprintln!("guesthouse-vmm: a guest can't have the rest of its RAM: {err}");
+            }
+            result = translate();
+        }
         *code = translated.ResultCode;
         result
     }

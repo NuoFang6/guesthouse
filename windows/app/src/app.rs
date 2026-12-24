@@ -13,12 +13,14 @@ use guesthouse_control::report::{ProblemKind, issue_link};
 #[allow(unused_imports)]
 use guesthouse_control::{
     Answer, Bridging, Card, CardInfo, Event, HyperV, Machine, NetworkMode, ShareInfo, State, System,
+    VmmBackend,
 };
 use guesthouse_remote_view_core::share::ShareState;
 use guesthouse_ui::{AccentColor, BackdropMode, CustomThemeColors, ThemeFlavor};
 
 use crate::bridge::{self, Job, Looking, Seen, Watch, Window};
 use crate::console::Console;
+use crate::hyper_v::Feature;
 use crate::log::Log;
 use crate::palette;
 use crate::preferences::{Preferences, WhenOut};
@@ -36,6 +38,7 @@ mod lines;
 mod message;
 mod new_machine_vm;
 mod pages;
+mod pausing;
 mod plan;
 #[cfg(feature = "preview")]
 mod preview;
@@ -182,7 +185,8 @@ enum About {
     Drive(String),
     /// Making the machine.
     Making(String),
-    HyperV,
+    /// Turning on a feature of Windows.
+    Feature(Feature),
     Job(std::mem::Discriminant<Job>, String),
 }
 
@@ -273,10 +277,11 @@ pub struct Main {
     pub draft: Option<Draft>,
     pub pending_fwd_host: String,
     pub pending_fwd_guest: String,
-    pub pending_fwd_proto: String,
     pub bridge_ask: bool,
-    pub hyper_v_ask: bool,
-    pub hyper_v_asking: bool,
+    /// The feature of Windows that the person is asked about before it's turned on.
+    pub feature_ask: Option<Feature>,
+    /// The one that the service was asked to turn on, until it has answered.
+    pub feature_asking: Option<Feature>,
     pub assigning: Option<String>,
     watch_waits_for_owner: bool,
     pub restart_ask: bool,
@@ -347,8 +352,8 @@ impl Main {
             drive_ask: None,
             drive_confirm: None,
             bridge_ask: false,
-            hyper_v_ask: false,
-            hyper_v_asking: false,
+            feature_ask: None,
+            feature_asking: None,
             assigning: None,
             watch_waits_for_owner: false,
             restart_ask: false,
@@ -375,7 +380,6 @@ impl Main {
             draft: None,
             pending_fwd_host: String::new(),
             pending_fwd_guest: String::new(),
-            pending_fwd_proto: "tcp".to_owned(),
             making: None,
             pending_open: None,
             console: None,
@@ -420,15 +424,15 @@ pub fn address(machine: &Machine) -> Option<IpAddr> {
 }
 
 /// How to reach a Linux machine by SSH, each with a short title, to leave the command room: from this PC
-/// with no network needed, and at the machine's own address. The smallest window still cuts the command,
-/// and shows the whole of it under the pointer.
+/// with no network needed, and at the machine's own address where the service found it. The smallest
+/// window still cuts the command, and shows the whole of it under the pointer.
 #[allow(dead_code)]
 pub fn ssh_lines(machine: &Machine, user: &str) -> Vec<(&'static str, String)> {
     let mut lines = Vec::new();
     if let Some(port) = machine.ssh_port {
         lines.push(("SSH", guesthouse_control::ssh_line(port, user)));
     }
-    if let Some(address) = address(machine) {
+    if let Some(address) = &machine.checked_address {
         lines.push(("SSH by IP", format!("ssh {user}@{address}")));
     }
     lines

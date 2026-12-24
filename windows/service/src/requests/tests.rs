@@ -1,6 +1,10 @@
+use super::remote_view::open_relay_at;
 use super::*;
+use crate::requests::stop_all::Stops;
+use crate::waits::{self, wait_until};
 use guesthouse_control::{Machine, SnapshotInfo, System};
 use guesthouse_host_windows::guest_ctl::LineWriter;
+use guesthouse_host_windows::hyper_v::platform_refusal;
 use guesthouse_remote_view_core::ctl_wire::{answer_lines, read_request};
 use std::sync::mpsc::{Sender, channel};
 
@@ -9,7 +13,11 @@ use std::sync::mpsc::{Sender, channel};
 struct Pretend {
     fail_prepare: bool,
     linux_installer: Option<PathBuf>,
+    has_no_card: bool,
     ended: Mutex<Vec<String>>,
+    hurried: Mutex<Vec<String>>,
+    /// Whether ending a machine takes until this is unset.
+    ends_hang: AtomicBool,
     /// Each viewer asked for: the machine's ID, and whether it's a Linux guest.
     viewers: Mutex<Vec<(String, bool)>>,
     booted: Mutex<Vec<BootSettings>>,
@@ -38,17 +46,32 @@ struct Pretend {
     owners: Vec<(PathBuf, String)>,
     profiles: Vec<String>,
     /// Each drive machine readied to be set up (or have the setup taken out).
-    drive_setups: Mutex<Vec<(guesthouse_control::DriveSource, bool)>>,
+    drive_setups: Mutex<Vec<(guesthouse_control::DriveSource, bool, GpuChoice)>>,
     /// The PC's drives, if they aren't `drive::two_drives`.
     drives_now: Mutex<Option<Vec<guesthouse_control::HostDrive>>>,
     /// Run once while a drive's system is looked at, for what comes in between.
     during_check: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Whether this PC has Guesthouse's own VMM. It hasn't, unless a test says.
-    native_vmm: NativeVmm,
+    native_vmm: Mutex<NativeVmm>,
+    /// A Windows that is too old to give its guests Hyper-V's own devices.
+    old_windows: bool,
+    /// The ports that it forwards now.
+    ports_of_its_vmm: Mutex<Vec<u16>>,
     /// Runs its machines for real, where a test says how.
     boots: Option<Box<Boots>>,
+    /// The way to the guest of a machine on the own VMM, where a test has one.
+    ways: Option<Box<Ways>>,
+    /// Whether a remote view's relay is a real one, for this PC alone.
+    relays: bool,
+    /// Each machine paused, or let go on, by its ID, and why the VMM won't, where a test says.
+    paused: Mutex<Vec<(String, bool)>>,
+    keeps: Mutex<Option<String>>,
+    /// Pauses its machines for real, where a test says how.
+    pauses: Option<Box<Pauses>>,
 }
 
+type Ways = dyn Fn(&str) -> Option<Through> + Send + Sync;
+type Pauses = dyn Fn(&str, bool, &dyn Sink) -> Result<(), String> + Send + Sync;
 type Boots =
     dyn Fn(&BootSettings, Arc<dyn Sink>, Arc<AtomicBool>, GuestCtl) -> Result<(), String> + Send + Sync;
 
@@ -160,7 +183,24 @@ impl LineWriter for Port {
 
 impl Work for Pretend {
     fn native_vmm(&self) -> NativeVmm {
-        self.native_vmm.clone()
+        self.native_vmm.lock().unwrap().clone()
+    }
+
+    /// As the network's double does it for Hyper-V, with the same ends.
+    fn enable_platform(&self, progress: &mut dyn FnMut(u8)) -> Enabled {
+        let enabled = self.net.turn_on("enable_platform", progress);
+        if enabled == Enabled::Done {
+            *self.native_vmm.lock().unwrap() = platform_stands(HyperV::RestartPending);
+        }
+        enabled
+    }
+
+    fn has_hyper_vs_devices(&self) -> bool {
+        !self.old_windows
+    }
+
+    fn ports_of_its_vmm(&self, _: &str) -> Vec<u16> {
+        self.ports_of_its_vmm.lock().unwrap().clone()
     }
 
     fn drives(&self) -> Vec<guesthouse_control::HostDrive> {
@@ -183,10 +223,10 @@ impl Work for Pretend {
         source: &guesthouse_control::DriveSource,
         _: &Path,
         remove: bool,
-        _: &GpuChoice,
+        card: &GpuChoice,
         _: &dyn Sink,
     ) -> Result<(), String> {
-        self.drive_setups.lock().unwrap().push((source.clone(), remove));
+        self.drive_setups.lock().unwrap().push((source.clone(), remove, card.clone()));
         Ok(())
     }
 
@@ -211,15 +251,22 @@ impl Work for Pretend {
     fn boot(
         &self,
         settings: &BootSettings,
+        held: &HeldShares,
         sink: Arc<dyn Sink>,
         stop: Arc<AtomicBool>,
         ctl: GuestCtl,
     ) -> Result<(), String> {
+        // One that isn't held could be another folder by now.
+        assert_eq!(held.folders.len(), settings.shares.len());
         self.booted.lock().unwrap().push(settings.clone());
         if let Some(boots) = &self.boots {
             return boots(settings, sink, stop, ctl);
         }
         sink.console(&format!(r"\\.\pipe\{}-{}-console", settings.name, self.booted.lock().unwrap().len()));
+        // As the own VMM does, whose settings alone have any.
+        let busy = self.net.state.lock().unwrap().busy.clone();
+        let made = settings.forwards.iter().filter(|forward| !busy.contains(&forward.host_port));
+        sink.forwards(&made.copied().collect::<Vec<_>>());
         sink.state(State::Running);
         ctl.attach(Arc::new(Port { remoteman: Arc::clone(&self.remoteman), ctl: ctl.clone() }), true);
         if !self.silent.load(Ordering::SeqCst) {
@@ -228,19 +275,40 @@ impl Work for Pretend {
         while !stop.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(5));
         }
+        sink.forwards(&[]);
         sink.state(State::Off);
         Ok(())
     }
 
     fn cards(&self) -> Vec<CardInfo> {
+        if self.has_no_card {
+            return Vec::new();
+        }
         vec![
             CardInfo { name: "Radeon Graphics".into(), memory_mb: Some(512), default: false },
             CardInfo { name: "NVIDIA GeForce RTX 5090".into(), memory_mb: Some(32 * 1024), default: true },
         ]
     }
 
+    fn hurry(&self, id: &str) {
+        self.hurried.lock().unwrap().push(id.to_owned());
+    }
+
     fn end(&self, id: &str) {
         self.ended.lock().unwrap().push(id.to_owned());
+        while self.ends_hang.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn pause(&self, id: &str, on: bool, sink: &dyn Sink) -> Result<(), String> {
+        self.paused.lock().unwrap().push((id.to_owned(), on));
+        if let Some(pauses) = &self.pauses {
+            return pauses(id, on, sink);
+        }
+        self.keeps.lock().unwrap().clone().map_or(Ok(()), Err)?;
+        sink.state(if on { State::Paused } else { State::Running });
+        Ok(())
     }
 
     fn open_viewer(&self, id: &str, _name: &str, linux: bool, _card: Option<&str>) -> Result<(), String> {
@@ -318,7 +386,11 @@ impl Work for Pretend {
     /// A relay that's only an entry in the double's calls, made as it opens and as it closes.
     fn open_view(&self, view: &ViewSettings) -> Result<Opened, String> {
         let mut state = self.net.state.lock().unwrap();
-        state.calls.push(format!("open_view {} {}", view.port, view.upstream));
+        let through = if view.through.is_some() { " through" } else { "" };
+        state.calls.push(format!("open_view {} {}{through}", view.port, view.upstream));
+        if self.relays {
+            return open_relay_at(std::net::Ipv4Addr::LOCALHOST, view, Box::new(Unannounced));
+        }
         if state.refuse_view {
             return Err("the port is taken".into());
         }
@@ -327,6 +399,16 @@ impl Work for Pretend {
             .name_taken
             .then(|| "The machine isn't announced on the network: the name is taken.".to_owned());
         Ok(Opened { relay: Box::new(Relay { net: Arc::clone(&self.net.state), port: view.port }), unlisted })
+    }
+
+    fn way_to_view(&self, id: &str) -> Option<Through> {
+        self.ways.as_ref().and_then(|ways| ways(id))
+    }
+
+    /// Never the same twice.
+    fn random(&self, bytes: &mut [u8]) {
+        static NEXT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+        bytes.fill(NEXT.fetch_add(1, Ordering::SeqCst));
     }
 
     fn free_space(&self, _: &Path) -> Result<u64, String> {
@@ -345,6 +427,10 @@ impl Work for Pretend {
         _card: Option<&str>,
     ) -> Result<String, String> {
         Ok(format!(r"\\.\pipe\guesthouse-mcp-{id}"))
+    }
+
+    fn capture_preview(&self, _: &str, _: &str, _: bool, _: Option<&str>) -> Result<(), String> {
+        Ok(())
     }
 }
 
@@ -370,7 +456,11 @@ struct FileDisks {
     fail_set_parent: AtomicBool,
     /// The copies that nobody else may read, by name.
     secrets: Mutex<Vec<String>>,
+    /// Run as a TPM's state is copied, for what comes in between, such as a drive that is full.
+    during_copy: Mutex<Option<Box<DuringCopy>>>,
 }
+
+type DuringCopy = dyn FnOnce() -> Result<(), String> + Send;
 
 impl Disks for FileDisks {
     fn differencing(&self, child: &Path, parent: &Path) -> Result<(), String> {
@@ -424,6 +514,8 @@ impl Disks for FileDisks {
     }
 
     fn copy_secret(&self, from: &Path, to: &Path) -> Result<(), String> {
+        let between = self.during_copy.lock().unwrap().take();
+        between.map_or(Ok(()), |between| between())?;
         self.secrets.lock().unwrap().push(to.file_name().unwrap().to_string_lossy().into_owned());
         fs::copy(from, to).map(drop).map_err(|error| error.to_string())
     }
@@ -499,7 +591,7 @@ fn new_machine(setup: &Setup, name: &str) -> NewMachine {
         memory_mb: 8192,
         processors: 1,
         size_gb: 128,
-        card: Card::Default,
+        card: Some(Card::Default),
         edition: String::new(),
         user: String::new(),
         folder: None,
@@ -509,7 +601,14 @@ fn new_machine(setup: &Setup, name: &str) -> NewMachine {
         desktop: None,
         drive: None,
         distro: None,
+        vmm_backend: VmmBackend::HyperV,
     }
+}
+
+/// What the service says of its own VMM where Windows' feature for it stands so.
+fn platform_stands(platform: HyperV) -> NativeVmm {
+    let reason = platform_refusal(&platform);
+    NativeVmm { available: reason.is_none(), reason, platform }
 }
 
 fn status(service: &Arc<Service<Pretend>>) -> Vec<Machine> {
@@ -519,21 +618,13 @@ fn status(service: &Arc<Service<Pretend>>) -> Vec<Machine> {
     }
 }
 
+#[track_caller]
 fn wait_for(service: &Arc<Service<Pretend>>, name: &str, state: State) {
-    let started = std::time::Instant::now();
-    // Far more than it takes even on a busy PC.
-    while started.elapsed() < Duration::from_secs(120) {
-        if service
-            .machines()
-            .lock()
-            .get(name)
-            .is_some_and(|entry| entry.state == state && (state != State::Off || entry.idle()))
-        {
-            return;
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-    panic!("{name} never became {state:?}: {:?}", network::log(service, name));
+    let is_so = || {
+        let machines = service.machines().lock();
+        machines.get(name).is_some_and(|entry| entry.state == state && (state != State::Off || entry.idle()))
+    };
+    wait_until(&format!("{name} being {state:?}"), || network::log(service, name), is_so);
 }
 
 #[test]
@@ -544,135 +635,6 @@ fn an_image_the_user_may_not_read_is_refused() {
     setup.service.answer(Request::Create { machine }, &mut Window { answers, readable: false, gone: false });
     assert!(matches!(received.try_iter().collect::<Vec<_>>().as_slice(), [Answer::Refused { .. }]));
     assert!(!setup.service.machines().store.folder("win").exists());
-}
-
-#[test]
-fn a_machine_starts_stops_and_only_then_is_deleted() {
-    let setup = setup("lifecycle", Pretend::default());
-    let service = &setup.service;
-    ask(service, Request::Create { machine: new_machine(&setup, "win") });
-    assert_eq!(ask(service, Request::Start { name: "win".into() }), [Answer::Ok]);
-    wait_for(service, "win", State::Running);
-    assert!(matches!(
-        ask(service, Request::Start { name: "win".into() }).as_slice(),
-        [Answer::Refused { .. }]
-    ));
-    assert!(matches!(
-        ask(service, Request::Delete { name: "win".into() }).as_slice(),
-        [Answer::Refused { .. }]
-    ));
-    assert_eq!(service.work.booted.lock().unwrap()[0].name, "guesthouse-win");
-    assert_eq!(service.work.booted.lock().unwrap()[0].console_access, ["S-1-5-21-1-2-3-1001"]);
-
-    assert_eq!(ask(service, Request::Stop { name: "win".into() }), [Answer::Ok]);
-    wait_for(service, "win", State::Off);
-    assert_eq!(status(service)[0].address.as_deref(), Some("172.29.1.2"));
-    assert!(matches!(
-        ask(service, Request::Stop { name: "win".into() }).as_slice(),
-        [Answer::Refused { .. }]
-    ));
-    assert_eq!(
-        ask(service, Request::Account { name: "win".into() }),
-        [Answer::Account { user: "guesthouse".into(), password: "secret".into() }]
-    );
-    assert_eq!(ask(service, Request::Delete { name: "win".into() }), [Answer::Ok]);
-    assert!(status(service).is_empty());
-    assert!(!service.machines().store.folder("win").exists());
-}
-
-/// The console's pipe is named afresh by each boot, and listed only while the machine runs.
-#[test]
-fn a_machines_console_is_listed_by_the_name_its_boot_gave_and_only_while_it_runs() {
-    let setup = setup("console", Pretend::default());
-    let service = &setup.service;
-    ask(service, Request::Create { machine: new_machine(&setup, "win") });
-    assert_eq!(status(service)[0].console_pipe, None);
-    for boot in 1..=2 {
-        assert_eq!(ask(service, Request::Start { name: "win".into() }), [Answer::Ok]);
-        wait_for(service, "win", State::Running);
-        let pipe = format!(r"\\.\pipe\guesthouse-win-{boot}-console");
-        assert_eq!(status(service)[0].console_pipe.as_deref(), Some(pipe.as_str()));
-        assert_eq!(ask(service, Request::Stop { name: "win".into() }), [Answer::Ok]);
-        wait_for(service, "win", State::Off);
-        assert_eq!(status(service)[0].console_pipe, None);
-    }
-}
-
-#[test]
-fn a_watcher_gets_what_happened_and_what_happens_until_it_goes() {
-    let setup = setup("watch", Pretend::default());
-    let service = Arc::clone(&setup.service);
-    ask(&service, Request::Create { machine: new_machine(&setup, "win") });
-    let (answers, received) = channel();
-    let watching = Arc::clone(&service);
-    let watcher = thread::spawn(move || {
-        watching.answer(
-            Request::Watch { name: "win".into() },
-            &mut Window { answers, readable: true, gone: false },
-        );
-    });
-    assert_eq!(received.recv().unwrap(), Answer::Event { event: Event::State(State::Installing) });
-    ask(&service, Request::Start { name: "win".into() });
-    let running = Answer::Event { event: Event::State(State::Running) };
-    while received.recv_timeout(Duration::from_secs(2)).unwrap() != running {}
-    // The window closes its end: the watch ends with the next event.
-    drop(received);
-    ask(&service, Request::Stop { name: "win".into() });
-    watcher.join().unwrap();
-}
-
-#[test]
-fn a_linux_guest_is_given_a_copy_of_its_installer() {
-    let root = std::env::temp_dir().join(format!("gh-requests-iso-{}", std::process::id()));
-    fs::create_dir_all(&root).unwrap();
-    let iso = root.join("ubuntu.iso");
-    fs::write(&iso, b"ubuntu").unwrap();
-    let setup = setup("installer", Pretend { linux_installer: Some(iso.clone()), ..Pretend::default() });
-    ask(&setup.service, Request::Create { machine: new_machine(&setup, "ubuntu") });
-    let store = &setup.service.machines().store;
-    let record = Record::load(&store.disk("ubuntu")).unwrap();
-    assert_eq!(record.installer.as_deref(), Some(store.installer("ubuntu").as_path()));
-    assert_eq!(fs::read(store.installer("ubuntu")).unwrap(), b"ubuntu");
-    assert_eq!(status(&setup.service)[0].system, System::Linux);
-
-    // Once it has installed, the copy goes at the next start.
-    Record { installed: true, ..record }.save(&store.disk("ubuntu")).unwrap();
-    ask(&setup.service, Request::Start { name: "ubuntu".into() });
-    assert!(!store.installer("ubuntu").exists());
-    ask(&setup.service, Request::Stop { name: "ubuntu".into() });
-    wait_for(&setup.service, "ubuntu", State::Off);
-    let _ = fs::remove_dir_all(root);
-}
-
-#[test]
-fn machines_left_running_are_ended_when_the_service_starts_and_stops() {
-    let setup = setup("leftover", Pretend::default());
-    ask(&setup.service, Request::Create { machine: new_machine(&setup, "win") });
-    let again = Service::new(setup.service.machines().store.clone(), Pretend::default());
-    assert_eq!(*again.work.ended.lock().unwrap(), ["guesthouse-win"]);
-
-    ask(&again, Request::Start { name: "win".into() });
-    wait_for(&again, "win", State::Running);
-    again.stop_all(Duration::from_secs(2));
-    assert!(again.machines().lock()["win"].idle(), "asked to shut down, it did");
-}
-
-#[test]
-fn a_machine_is_ended_only_while_it_runs_and_has_a_screen_only_once_its_guest_says() {
-    let setup = setup("end", Pretend::default());
-    let service = &setup.service;
-    ask(service, Request::Create { machine: new_machine(&setup, "win") });
-    assert!(matches!(ask(service, Request::End { name: "win".into() }).as_slice(), [Answer::Refused { .. }]));
-    assert!(matches!(
-        ask(service, Request::Screen { name: "win".into() }).as_slice(),
-        [Answer::Refused { .. }]
-    ));
-    ask(service, Request::Start { name: "win".into() });
-    wait_for(service, "win", State::Running);
-    assert_eq!(ask(service, Request::End { name: "win".into() }), [Answer::Ok]);
-    assert_eq!(*service.work.ended.lock().unwrap(), ["guesthouse-win"]);
-    ask(service, Request::Stop { name: "win".into() });
-    wait_for(service, "win", State::Off);
 }
 
 fn change(service: &Arc<Service<Pretend>>, settings: MachineSettings) -> Vec<Answer> {
@@ -697,6 +659,7 @@ fn settings_change_while_off_are_kept_and_reach_the_next_boot() {
         network_mode: NetworkMode::Shared,
         forwards: Vec::new(),
         nested_virtualization: false,
+        camera: false,
         vmm_backend: VmmBackend::HyperV,
     };
     assert_eq!(change(service, wanted.clone()), [Answer::Ok]);
@@ -729,6 +692,7 @@ fn hardware(memory_mb: u64, card: Card) -> MachineSettings {
         network_mode: NetworkMode::Shared,
         forwards: Vec::new(),
         nested_virtualization: false,
+        camera: false,
         vmm_backend: VmmBackend::HyperV,
     }
 }
@@ -821,7 +785,6 @@ fn an_ubuntu_guest_keeps_its_card_but_not_its_size() {
     ask(service, Request::Create { machine: new_machine(&setup, "ubuntu") });
     let change = |hardware| ask(service, Request::Change { name: "ubuntu".into(), settings: hardware });
 
-    assert!(matches!(change(hardware(8192, Card::None)).as_slice(), [Answer::Refused { .. }]));
     assert!(matches!(
         change(hardware(8192, Card::Named("Radeon Graphics".into()))).as_slice(),
         [Answer::Refused { .. }]
@@ -840,7 +803,7 @@ fn a_card_thats_gone_from_the_pc_doesnt_stop_a_change_of_size() {
     let gone = Card::Named("A card taken out".into());
     ask(
         service,
-        Request::Create { machine: NewMachine { card: gone.clone(), ..new_machine(&setup, "win") } },
+        Request::Create { machine: NewMachine { card: Some(gone.clone()), ..new_machine(&setup, "win") } },
     );
     assert_eq!(
         ask(service, Request::Change { name: "win".into(), settings: hardware(16384, gone) }),
@@ -942,21 +905,31 @@ mod create;
 mod deleted_meanwhile;
 mod drive;
 mod drive_setup;
+mod duplicate;
 mod fetch;
 mod hyper_v;
 mod image;
+mod linux_card;
 mod mcp;
+#[cfg(windows)]
+mod move_live;
 mod native_vmm;
 #[cfg(windows)]
 mod native_vmm_live;
 #[cfg(windows)]
 mod native_vmm_live_disks;
+#[cfg(windows)]
+mod native_vmm_view;
 mod nested;
 mod network;
 #[cfg(windows)]
 mod new_machine_live;
+mod own_vmm;
 mod owners;
 mod pairing;
+mod pausing;
+#[cfg(windows)]
+mod pausing_live;
 mod places;
 mod ports;
 use ports::linux_setup;
@@ -964,11 +937,16 @@ mod remote_view;
 mod remote_view_ports;
 mod reports;
 use reports::Report;
+mod running;
 mod shares;
 mod snapshot_labels;
 mod snapshots;
 mod viewer;
+#[cfg(windows)]
+mod window_live;
 use snapshots::{set_up, wait_idle};
 mod start_refusals;
 mod stop_all;
+#[cfg(windows)]
+mod stop_all_live;
 use network::FakeNet;

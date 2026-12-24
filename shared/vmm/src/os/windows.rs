@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED,
-    FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0,
+    DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_NOT_LOCKED,
+    ERROR_NOT_SUPPORTED, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -26,12 +26,14 @@ use windows_sys::Win32::System::Ioctl::{FILE_ZERO_DATA_INFORMATION, FSCTL_SET_SP
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, DiscardVirtualMemory, MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER,
     MEM_EXTENDED_PARAMETER_0, MEM_EXTENDED_PARAMETER_1, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, UnmapViewOfFile, VirtualAlloc2,
-    VirtualFree,
+    MEM_RESERVE_PLACEHOLDER, MEM_RESET, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
+    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, UnmapViewOfFile, VirtualAlloc,
+    VirtualAlloc2, VirtualFree, VirtualUnlock,
 };
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, GetSystemTimeAsFileTime, SYSTEM_INFO};
+use windows_sys::Win32::System::SystemInformation::{
+    GetSystemInfo, GetSystemTimeAsFileTime, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
+};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetCurrentThread, GetThreadTimes, INFINITE, ResetEvent, SetEvent,
     SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
@@ -54,7 +56,7 @@ mod tests;
 pub use client::ClientProcess;
 pub use console::on_console_end;
 pub use guesthouse_tpm::windows::create_secret;
-pub use inherited::{frame_memory, net_helper_handles, tpm_handles};
+pub use inherited::{call_handles, frame_memory, net_helper_handles, pipe_end, share_handles, tpm_handles};
 pub use left_behind::{end_if_thread_was_left_behind, leave_thread_behind};
 #[cfg(test)]
 pub(crate) use pipe::tests as pipe_tests;
@@ -396,6 +398,15 @@ pub unsafe fn map_guest_ram(raw: RawObject, size: usize) -> io::Result<NonNull<u
     })
 }
 
+/// Whether the PC has RAM left for more than what is needed right now: a sixteenth of all, and half a GiB at least.
+pub fn has_ram_to_spare() -> bool {
+    const LEAST: u64 = 512 << 20;
+    let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: a structure of the size said.
+    let known = unsafe { GlobalMemoryStatusEx(&raw mut status) } != 0;
+    known && status.ullAvailPhys > LEAST.max(status.ullTotalPhys / 16)
+}
+
 /// Take back a mapping of [`map_guest_ram`].
 ///
 /// # Safety
@@ -411,11 +422,30 @@ pub unsafe fn unmap_guest_ram(ptr: NonNull<u8>, _size: usize) {
 /// Nothing is asked for here. Other systems use the range.
 pub unsafe fn advise_guest_ram(_ptr: *mut u8, _len: usize) {}
 
-/// Not done yet on Windows: the guest keeps the memory, with what is in it.
+/// Give back what is behind whole pages of a mapping of [`map_guest_ram`]. They can be used again right away. What
+/// they hold then is not defined. Windows goes on counting them as promised to this process.
 ///
 /// # Safety
-/// Nothing is asked for here. Other systems use the range.
-pub unsafe fn discard_guest_ram(_ptr: *mut u8, _len: usize, _raw: RawObject, _offset: u64) {}
+/// `ptr` and `len` must be whole pages of one such mapping. Nobody may count on what is in them.
+pub unsafe fn discard_guest_ram(ptr: *mut u8, len: usize) -> io::Result<()> {
+    // `DiscardVirtualMemory` does it in one call, but that took 4 to 8 ms for 2 MiB, and this half a millisecond.
+    // Until Windows uses a page for something else, the next access may still find in it what was there.
+    // SAFETY: as the caller promised. Neither call changes what is mapped where.
+    unsafe {
+        // What is in the pages needn't be written to the paging file any more.
+        if VirtualAlloc(ptr.cast(), len, MEM_RESET, PAGE_READWRITE).is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // Pages that aren't locked are taken from the process by this, and it says that they weren't.
+        if VirtualUnlock(ptr.cast(), len) == 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(ERROR_NOT_LOCKED as i32) {
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Give back what is behind whole pages of [`super::PrivatePages`]. What they hold after this is not
 /// defined.

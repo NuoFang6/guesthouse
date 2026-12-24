@@ -145,6 +145,17 @@ pub trait TpmBackend: Send + Sync {
 // `TpmCrb`: TCG PTP 2.0 CRB MMIO Device (`0x090A_0000`, 4 KiB)
 // ---------------------------------------------------------------------------
 
+/// What the guest did last while a command ran that it had given up on.
+#[derive(Default)]
+enum Next {
+    #[default]
+    Nothing,
+    /// It began to write its next command.
+    BeingWritten,
+    /// It started that one.
+    Started,
+}
+
 struct CrbState {
     loc_assigned: bool,
     active_locality: u8,
@@ -159,12 +170,14 @@ struct CrbState {
     data_buffer: Box<[u8; TPM_CRB_DATA_BUFFER_SIZE]>,
     /// The command that was started last. A response to any other comes too late.
     command: u64,
+    next: Next,
 }
 
 impl CrbState {
     fn new(command: u64) -> Self {
         Self {
             command,
+            next: Next::Nothing,
             loc_assigned: false,
             active_locality: 0,
             loc_granted: false,
@@ -202,6 +215,15 @@ impl CrbState {
     fn take_response(&mut self, command: u64, mut rsp: Vec<u8>) {
         if self.command != command {
             return; // The machine was reset after that one.
+        }
+        match std::mem::take(&mut self.next) {
+            Next::Nothing => {}
+            Next::BeingWritten => {
+                self.ctrl_start = 0;
+                return;
+            }
+            // The guest would take it for the answer to that one, which never ran. So it is to come again.
+            Next::Started => rsp = proto::tpm2_simple_response(proto::TPM_RC_RETRY),
         }
         if rsp.len() > TPM_CRB_DATA_BUFFER_SIZE {
             rsp = proto::tpm2_simple_response(proto::TPM_RC_SIZE);
@@ -241,6 +263,9 @@ impl CrbState {
         }
     }
 }
+
+/// `TPM2_Startup(TPM_SU_CLEAR)`.
+const STARTUP_CLEAR: [u8; 12] = [0x80, 1, 0, 0, 0, 12, 0, 0, 1, 0x44, 0, 0];
 
 enum DeferredAction {
     None,
@@ -284,6 +309,20 @@ impl TpmCrb {
     pub fn shutdown(&self) -> bool {
         self.backend.shutdown();
         self.backend.saved()
+    }
+
+    /// Starts the TPM as firmware does, for a machine that has none, and returns when it has. The guest must not run
+    /// yet. If this fails, the guest can still try it by itself.
+    pub fn start_up(&self) {
+        let answer = self.backend.execute(&STARTUP_CLEAR);
+        // Only the code, as an answer can be long.
+        let code = answer.get(6..10);
+        if code != Some(&proto::TPM_RC_SUCCESS.to_be_bytes()[..]) {
+            eprintln!(
+                "guesthouse-vmm: {} didn't start: its answer is {code:02x?}",
+                self.backend.backend_name()
+            );
+        }
     }
 
     /// Short name of the active TPM backend (`"swtpm"`, `"builtin-tpm2"` or `"TPM"`).
@@ -330,7 +369,11 @@ impl TpmCrb {
                 }
             }
             REG_CTRL_START => {
-                if (val & CRB_CTRL_START_INVOKE) != 0 && (st.ctrl_start & CRB_CTRL_START_INVOKE) == 0 {
+                if (val & CRB_CTRL_START_INVOKE) != 0 {
+                    if st.ctrl_start & CRB_CTRL_START_INVOKE != 0 {
+                        st.next = Next::Started;
+                        return DeferredAction::None;
+                    }
                     let raw_len = u32::from_be_bytes([
                         st.data_buffer[2],
                         st.data_buffer[3],
@@ -418,6 +461,9 @@ impl MmioDevice for TpmCrb {
         // Fast path for data buffer (`0x080..0x1000`).
         if offset >= REG_DATA_BUFFER {
             let mut st = self.state.lock().unwrap();
+            if st.ctrl_start & CRB_CTRL_START_INVOKE != 0 {
+                st.next = Next::BeingWritten;
+            }
             let start = (offset - REG_DATA_BUFFER) as usize;
             let avail = TPM_CRB_DATA_BUFFER_SIZE.saturating_sub(start).min(n);
             for i in 0..avail {
@@ -453,7 +499,7 @@ impl MmioDevice for TpmCrb {
         *state = CrbState::new(state.command + 1);
         drop(state);
         if let Err(err) = self.backend.reset() {
-            // The backend answers TPM_RC_FAILURE from now on. The guest can boot without it.
+            // The guest can boot without it: its commands fail, at least until the next reset.
             eprintln!("guesthouse-vmm: {} reset failed: {err}", self.backend.backend_name());
         }
     }

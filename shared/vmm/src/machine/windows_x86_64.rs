@@ -25,12 +25,14 @@ use crate::hypervisor::whp::{
     WhpVcpuRemote, enter_firmware, enter_linux,
 };
 use crate::mem::GuestMemory;
-use crate::os::on_console_end;
-use crate::pci::HdaPci;
+use crate::os::{call_handles, on_console_end, share_handles};
+use crate::pci::{CameraLink, HdaPci};
 use crate::psci::ExitReason;
 use crate::sandbox::{SandboxReport, jail_wanted};
 use crate::storage::last_saves::LastSaves;
 use crate::traits::IrqChip;
+use crate::virtio::VirtioPciDevice;
+use crate::virtio::serial::{self, VirtioSerialDevice};
 
 mod control;
 mod net_card;
@@ -39,6 +41,7 @@ mod net_tests;
 mod sound;
 #[cfg(test)]
 mod tests;
+mod video;
 mod vmbus;
 
 use net_card::NetCard;
@@ -83,12 +86,12 @@ fn refuse_what_is_missing(cfg: &MachineConfig) -> Result<(), String> {
     let missing = [
         ("--gpupv-* options", cfg.has_any_gpupv_option()),
         ("--smm on", cfg.smm == SmmMode::On),
-        ("--balloon 1", cfg.balloon),
+        // A graphics card uses guest RAM without a word to the VMM.
+        ("--balloon 1 together with --gpupv-* options", cfg.balloon && cfg.has_any_gpupv_option()),
         ("--disk-nocache 1", cfg.disk_nocache),
         ("--ipa-bits", cfg.ipa_bits.is_some()),
         ("--cpu-pin", cfg.cpu_pin.is_some()),
         ("--halt-poll-ns", cfg.halt_poll_ns.is_some()),
-        ("--camera-sock", cfg.camera_sock.is_some()),
         ("--usb-helper-sock", cfg.usb_helper_sock.is_some()),
         ("--tpm-socket", cfg.tpm_socket.is_some()),
         ("--net-helper-sock", cfg.net_helper_sock.is_some()),
@@ -102,7 +105,6 @@ fn refuse_what_is_missing(cfg: &MachineConfig) -> Result<(), String> {
         ("--pvg-socket", cfg.pvg_socket.is_some()),
         ("--nvfwd-sock", cfg.nvfwd_sock.is_some()),
         ("--virgl-sock", cfg.virgl_sock.is_some()),
-        ("a virtio serial port", cfg.virtio_serial.enabled()),
         ("--kvm-fd", cfg.kvm_fd.is_some()),
         ("--ram-fd", cfg.ram_fd.is_some()),
         ("scratch_fd of --disk-spec", cfg.disks.iter().any(|disk| disk.scratch_fd.is_some())),
@@ -161,11 +163,14 @@ struct WindowsMachine {
     board: Q35Board,
     #[cfg_attr(not(test), allow(dead_code))]
     sound: Option<Arc<HdaPci>>,
+    /// The way to the PC's camera, if the machine was given one (`--camera-sock`).
+    camera: Option<Arc<CameraLink>>,
     boot: Arc<X86Boot>,
     last_saves: Arc<LastSaves>,
     #[cfg_attr(not(test), allow(dead_code))]
     net_card: Option<NetCard>,
-    _mapper: WhpStage2Mapper,
+    serial_ports: Option<Arc<VirtioSerialDevice>>,
+    _mapper: Arc<WhpStage2Mapper>,
     mem: Arc<GuestMemory>,
 }
 
@@ -177,13 +182,14 @@ impl WindowsMachine {
         validate_or_create_run_dir(&cfg.run_dir)?;
         let names = Names::take(cfg)?;
 
-        let partition = WhpPartition::new(cfg.cpus).map_err(|e| format!("make a VM: {e}"))?;
+        let make = if cfg.nested { WhpPartition::new_nested } else { WhpPartition::new };
+        let partition = make(cfg.cpus).map_err(|e| format!("make a VM: {e}"))?;
         let partition = Arc::new(partition);
         let size =
             usize::try_from(cfg.memory_mb << 20).map_err(|_| "RAM size overflows usize".to_string())?;
         let mem = GuestMemory::new_split(X86_LOW_RAM_BASE, X86_LOW_RAM_MAX as usize, X86_HIGH_RAM_BASE, size);
         let mem = Arc::new(mem.map_err(|e| format!("guest RAM ({} MiB): {e}", cfg.memory_mb))?);
-        let mapper = WhpStage2Mapper::new(Arc::clone(&partition));
+        let mapper = Arc::new(WhpStage2Mapper::new(Arc::clone(&partition)));
         mapper.map_guest_memory(&mem).map_err(|e| format!("map guest memory: {e}"))?;
         let (boot, ovmf_vars) = payload(cfg, &mem, &mapper)?;
         let boot = Arc::new(boot);
@@ -207,6 +213,21 @@ impl WindowsMachine {
         let irq_of = |bdf| builder.pci_irqs.for_device(bdf);
         let net_card =
             net_card::add(cfg, &builder.plan.slots, &builder.pci_bus, &mem, irq_of, vmbus.as_ref())?;
+        let serial_ports =
+            serial::attach(&cfg.virtio_serial, builder.plan.slots.virtio_serial_bdf, |bdf, device| {
+                let device = VirtioPciDevice::new(bdf, device, Arc::clone(&mem), irq_of(bdf));
+                builder.pci_bus.add_device(Arc::new(device))
+            })?;
+        if let (Some(port), Some(option)) = (cfg.share_port, &cfg.share_handles) {
+            let vmbus = vmbus.as_ref().ok_or("--share-port needs --hyperv on")?;
+            let ends = share_handles(option).map_err(|e| format!("--share-handles: {e}"))?;
+            vmbus.add_sockets(port, ends).map_err(|e| format!("put the shared folders on the VMBus: {e}"))?;
+        }
+        if let (Some(port), Some(option)) = (cfg.call_port, &cfg.call_handles) {
+            let vmbus = vmbus.as_ref().ok_or("--call-port needs --hyperv on")?;
+            let ends = call_handles(option).map_err(|e| format!("--call-handles: {e}"))?;
+            vmbus.add_calls(port, ends).map_err(|e| format!("put the calls on the VMBus: {e}"))?;
+        }
         let board = builder.finish(Q35Host {
             vm_clock: Arc::new(WhpClock::new(Arc::clone(&partition))),
             on_poweroff: Arc::new(move || {
@@ -225,9 +246,13 @@ impl WindowsMachine {
             pit: Some(pit.ports()),
             io_apic: Some(irq.io_apic()),
         })?;
-        board.com1.start_rx_timer().map_err(|e| format!("start COM1 RX timer: {e}"))?;
+        video::add(cfg, &mem, &mapper, vmbus.as_ref(), board.ramfb.as_ref())?;
+        board.com1.start_threads().map_err(|e| format!("start the threads of COM1: {e}"))?;
         if let Some(card) = &net_card {
             card.start_worker().map_err(|e| format!("start the network card: {e}"))?;
+        }
+        if let Some(ports) = &serial_ports {
+            ports.start_worker().map_err(|e| format!("start the serial ports: {e}"))?;
         }
 
         let start = Arc::clone(&boot);
@@ -256,12 +281,23 @@ impl WindowsMachine {
             board.nvme_primary.iter().chain(&board.nvme_extras),
             &board.blk_devices,
             &board.sata_disks,
+            board.xhci.as_ref().and_then(|x| x.stick.as_ref()),
             nvram.clone().map(|nvram| move || nvram.flush()),
             board.tpm_crb.as_ref(),
         )?;
         vcpus.limit_the_end(Arc::clone(&last_saves));
         let vcpus = Arc::new(vcpus);
-        let target = WindowsControlTarget::new(cfg, &vcpus, &board, nvram, sound.clone());
+        let camera = match (&cfg.camera_sock, &board.xhci) {
+            (Some(path), Some(xhci)) => {
+                let link = CameraLink::connect(path, Arc::clone(xhci));
+                Some(Arc::new(link.map_err(|e| format!("connect --camera-sock: {e}"))?))
+            }
+            _ => None,
+        };
+        let shutdown = vmbus.as_ref().map(Vmbus::shutdown_service);
+        let mut target =
+            WindowsControlTarget::new(cfg, &vcpus, &board, nvram, sound.clone(), camera.clone(), shutdown);
+        target.net_card = net_card.clone();
         let sandbox = Arc::clone(&target.sandbox);
         let doors = names.serve(target)?;
         Ok(Self {
@@ -272,9 +308,11 @@ impl WindowsMachine {
             vmbus,
             board,
             sound,
+            camera,
             boot,
             last_saves,
             net_card,
+            serial_ports,
             _mapper: mapper,
             mem,
         })
@@ -296,11 +334,23 @@ impl WindowsMachine {
                 return Err(VmmError::hypervisor("the firmware's RAM can't be cleared"));
             }
         }
-        self.boot.reload(&self.mem).map_err(|e| VmmError::hypervisor(format!("reload boot payload: {e}")))
+        self.boot.reload(&self.mem).map_err(|e| VmmError::hypervisor(format!("reload boot payload: {e}")))?;
+        self.start_tpm();
+        Ok(())
+    }
+
+    /// Firmware starts the TPM and is patient. Without one Linux does it, and if that takes more than 750 ms it does
+    /// without a TPM until the next restart. It can take longer, as the TPM's state is on the disk before the answer
+    /// comes, and other programs may keep the disk busy.
+    fn start_tpm(&self) {
+        if let (X86Boot::Direct { .. }, Some(tpm)) = (&*self.boot, &self.board.tpm_crb) {
+            tpm.start_up();
+        }
     }
 
     /// Run the guest to its end on this thread, restarting it whenever a reset is due.
     fn run(&self) -> ExitReason {
+        self.start_tpm();
         self.vcpus.start();
         let mut resets = 0;
         while let Some(cause) = self.vcpus.wait_for_reset() {
@@ -328,8 +378,14 @@ impl Drop for WindowsMachine {
     fn drop(&mut self) {
         self.vcpus.request_shutdown(ExitReason::Quit);
         self.vcpus.wait();
+        if let Some(camera) = &self.camera {
+            camera.shutdown();
+        }
         self.last_saves.vcpus_have_ended();
         self.doors.close();
+        if let Some(ports) = &self.serial_ports {
+            ports.shutdown();
+        }
         // Nothing before this may wait for a disk.
         self.last_saves.wait();
         self.board.pci_bus.reset_all();

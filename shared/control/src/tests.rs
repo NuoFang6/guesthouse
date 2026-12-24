@@ -14,7 +14,7 @@ fn requests_are_tagged_by_what_they_ask() {
         memory_mb: 8192,
         processors: 4,
         size_gb: 128,
-        card: Card::Named("NVIDIA GeForce RTX 5090".into()),
+        card: Some(Card::Named("NVIDIA GeForce RTX 5090".into())),
         edition: String::new(),
         user: String::new(),
         folder: None,
@@ -24,8 +24,12 @@ fn requests_are_tagged_by_what_they_ask() {
         desktop: Some(Desktop::Plasma),
         drive: None,
         distro: None,
+        vmm_backend: VmmBackend::HyperV,
     };
+    let own = NewMachine { vmm_backend: VmmBackend::Native, ..new.clone() };
+    assert_eq!(serde_json::to_value(own).unwrap()["vmm_backend"], json!("native"));
     let value = serde_json::to_value(Request::Create { machine: new }).unwrap();
+    assert_eq!(value["machine"].get("vmm_backend"), None, "an older service is sent what it knows");
     assert_eq!(value["machine"]["card"], json!({"card": "named", "name": "NVIDIA GeForce RTX 5090"}));
     assert_eq!(value["machine"]["desktop"], json!("plasma"));
     // An older app sends no desktop: a server.
@@ -34,6 +38,7 @@ fn requests_are_tagged_by_what_they_ask() {
     .unwrap();
     assert_eq!(older.desktop, None);
     assert_eq!(older.distro, None);
+    assert_eq!(older.vmm_backend, VmmBackend::HyperV);
     // A fetched distribution: no image, the distribution named.
     let fetched: NewMachine = serde_json::from_value(json!({"name": "a", "memory_mb": 8192, "processors": 4,
         "size_gb": 64, "card": {"card": "default"}, "distro": "arch", "desktop": "sway"}))
@@ -55,6 +60,7 @@ fn requests_are_tagged_by_what_they_ask() {
         network_mode: NetworkMode::Shared,
         forwards: Vec::new(),
         nested_virtualization: false,
+        camera: false,
         vmm_backend: VmmBackend::HyperV,
     };
     assert_eq!(
@@ -156,6 +162,22 @@ fn a_machines_remote_view_is_listed_and_an_older_service_says_off() {
 }
 
 #[test]
+fn a_card_that_is_left_out_is_the_vmms_default_and_one_that_is_said_stays() {
+    let machine = |more: serde_json::Value| -> NewMachine {
+        let mut whole =
+            json!({"name": "u", "image": "u.iso", "memory_mb": 8192, "processors": 4, "size_gb": 128});
+        whole.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        serde_json::from_value(whole).unwrap()
+    };
+    let left_out = machine(json!({}));
+    assert_eq!((left_out.card.clone(), left_out.given_card()), (None, Card::Default));
+    assert_eq!(serde_json::to_value(&left_out).unwrap().get("card"), None);
+    assert_eq!(machine(json!({"vmm_backend": "native"})).given_card(), Card::None);
+    let said = machine(json!({"vmm_backend": "native", "card": {"card": "default"}}));
+    assert_eq!((said.card.clone(), said.given_card()), (Some(Card::Default), Card::Default));
+}
+
+#[test]
 fn a_machines_place_is_asked_for_and_moved_to_and_an_older_service_says_none() {
     let placed: NewMachine = serde_json::from_value(json!({
         "name": "u", "image": "u.iso", "memory_mb": 8192, "processors": 4, "size_gb": 128,
@@ -168,6 +190,14 @@ fn a_machines_place_is_asked_for_and_moved_to_and_an_older_service_says_none() {
         serde_json::to_value(&moved).unwrap(),
         json!({"ask": "move", "name": "u", "folder": "E:\\vms"})
     );
+    for (copy, text) in [
+        (Some("v".to_owned()), json!({"ask": "duplicate", "name": "u", "copy": "v"})),
+        (None, json!({"ask": "duplicate", "name": "u"})),
+    ] {
+        let copied = Request::Duplicate { name: "u".into(), copy, folder: None };
+        assert_eq!(serde_json::to_value(&copied).unwrap(), text);
+        assert_eq!(serde_json::from_value::<Request>(text).unwrap(), copied);
+    }
     assert_eq!(serde_json::from_value::<Request>(serde_json::to_value(&moved).unwrap()).unwrap(), moved);
     let older: Machine = serde_json::from_value(json!({
         "name": "u", "system": "windows", "state": "off", "set_up": true, "memory_mb": 8192,
@@ -200,6 +230,7 @@ fn a_change_carries_the_settings_and_an_older_status_reads_with_defaults() {
         network_mode: NetworkMode::Shared,
         forwards: Vec::new(),
         nested_virtualization: true,
+        camera: false,
         vmm_backend: VmmBackend::HyperV,
     };
     let value = serde_json::to_value(Request::Change { name: "win".into(), settings }).unwrap();
@@ -211,6 +242,7 @@ fn a_change_carries_the_settings_and_an_older_status_reads_with_defaults() {
     let machine: Machine = serde_json::from_value(older).unwrap();
     assert_eq!((machine.chosen_card, machine.nvapi_wrapper), (Card::Default, true));
     assert!(!machine.nested_virtualization, "a service from before nesting says none, which is off");
+    assert!(!machine.camera, "nobody's camera is on without having been turned on");
     assert_eq!(machine.ssh_port, None, "and one from before the SSH port says none");
 }
 
@@ -299,6 +331,10 @@ fn hyper_v_is_said_as_a_case_each_and_one_this_app_doesnt_know_reads_as_unsaid()
         assert_eq!(serde_json::from_value::<Bridging>(bridging).unwrap().hyper_v, hyper_v);
     }
     assert_eq!(serde_json::to_value(Request::EnableHyperV).unwrap(), json!({"ask": "enable_hyper_v"}));
+    assert_eq!(
+        serde_json::to_value(Request::EnableHypervisorPlatform).unwrap(),
+        json!({"ask": "enable_hypervisor_platform"})
+    );
     // Before this, and a case from a newer service: the rest still reads.
     let before: Bridging = serde_json::from_value(json!({"available": false, "reason": "Off."})).unwrap();
     assert_eq!((before.hyper_v, before.reason.as_deref()), (HyperV::Unsaid, Some("Off.")));
@@ -476,6 +512,18 @@ fn a_drive_check_is_asked_for_by_its_partitions_and_answered_in_a_line() {
     };
     assert_eq!(nothing.line(), "Nothing known: Guesthouse doesn't know whether it can set it up");
     assert_eq!(nothing.badge(), "Not known");
+}
+
+#[test]
+fn pause_and_continue_are_asked_by_the_machines_name() {
+    for (request, ask) in [
+        (Request::Pause { name: "win".into() }, "pause"),
+        (Request::Continue { name: "win".into() }, "continue"),
+    ] {
+        let sent = serde_json::to_value(&request).unwrap();
+        assert_eq!(sent, json!({"ask": ask, "name": "win"}));
+        assert_eq!(serde_json::from_value::<Request>(sent).unwrap(), request);
+    }
 }
 
 #[test]

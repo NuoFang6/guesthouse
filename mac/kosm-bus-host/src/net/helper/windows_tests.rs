@@ -29,6 +29,7 @@ fn the_helper_itself() {
         Some("silent") => std::process::exit(3),
         Some("vmm") => for_vmm::the_vmm_itself(),
         Some("asker") => for_vmm::the_asker_itself(),
+        Some("service") => for_vmm::the_service_itself(),
         // It says that it is ready, and then never does anything.
         Some("idle") => {
             print!("\n{}", answer_of(&Ok(Vec::new())));
@@ -101,7 +102,16 @@ fn ask_for_an_address(bridge: &NetHelperFrameBridge) -> Vec<u8> {
 
 #[test]
 fn a_setup_and_an_answer_arrive_as_they_were_sent() {
-    let handles = SharedHandles { section: 4, wake: 8, tx_doorbell: 12, rx_doorbell: 16, reset: 1 << 40 };
+    let handles = SharedHandles {
+        section: 4,
+        wake: 8,
+        tx_doorbell: 12,
+        rx_doorbell: 16,
+        reset: 1 << 40,
+        switch_port: None,
+        for_guest: 20,
+        from_guest: 24,
+    };
     let setup = NetHelperSetup {
         host_loopback: true,
         host_only: true,
@@ -111,7 +121,11 @@ fn a_setup_and_an_answer_arrive_as_they_were_sent() {
     let mut bytes = Vec::new();
     let sockets = ["00ff".to_owned(), "01".to_owned()];
     write_setup(&mut bytes, &setup, handles, &sockets).unwrap();
-    assert_eq!(read_setup(&mut bytes.as_slice()).unwrap(), (setup, handles, sockets.into()));
+    assert_eq!(read_setup(&mut bytes.as_slice()).unwrap(), (setup.clone(), handles, sockets.into()));
+    let bridged = SharedHandles { switch_port: Some(20), ..handles };
+    let mut with_a_port = Vec::new();
+    write_setup(&mut with_a_port, &setup, bridged, &[]).unwrap();
+    assert_eq!(read_setup(&mut with_a_port.as_slice()).unwrap(), (setup, bridged, Vec::new()));
     assert!(read_setup(&mut &bytes[..bytes.len() - 1]).is_err());
     let read = |text: &str| {
         let bytes = [&(text.len() as u32).to_le_bytes(), text.as_bytes()].concat();

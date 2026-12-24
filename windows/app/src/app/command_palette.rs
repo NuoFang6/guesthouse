@@ -13,7 +13,7 @@ impl Main {
             || self.snapshot_ask.is_some()
             || self.bridge_ask
             || self.install_ask
-            || self.hyper_v_ask
+            || self.feature_ask.is_some()
             || self.restart_ask
             || self.viewing.as_ref().is_some_and(|viewing| viewing.removing.is_some())
     }
@@ -62,6 +62,8 @@ impl Main {
                 Step::Section(section) => Message::Section(Some(section.label().to_owned())),
                 Step::Start => Message::Start,
                 Step::Stop => Message::Stop,
+                Step::Pause => Message::Pause,
+                Step::Continue => Message::Continue,
                 Step::Screen => Message::Screen,
                 Step::AllMachines => {
                     self.leave_for(true);

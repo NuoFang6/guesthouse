@@ -6,19 +6,22 @@ use windows_sys::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG
 use super::shown::By;
 use super::viewer::{Machine, SHOWN, open_with_args, push_card_arg};
 
+/// Has the viewer serve an MCP client on a pipe, and show no window.
+pub(super) const MCP_PIPE: &str = "--mcp-pipe";
+
 /// Generates a unique per-session pipe name and starts `guesthouse-viewer.exe --mcp-pipe <PIPE>`.
 pub fn open(machine: Machine, card: Option<&str>) -> Result<String, String> {
-    let (name, alone) = (machine.name, machine.own_vmm.is_some());
+    let (name, own_vmm) = (machine.name, machine.own_vmm.is_some());
     // On Hyper-V each has the screen for itself.
-    let begun = alone.then(|| SHOWN.begin(name, By::Mcp, true)).transpose().map_err(|_| {
+    let begun = own_vmm.then(|| SHOWN.begin(name, By::Mcp, true)).transpose().map_err(|_| {
         format!(
-            "{name}'s screen is open already, and Guesthouse's own VMM shows it in one place at a time. Close \
+            "Another MCP client has {name}'s screen, and Guesthouse's own VMM shows it to one at a time. Close \
              that first."
         )
     })?;
     let pipe = random_pipe_name()?;
     let mut args: Vec<&str> =
-        if machine.linux { vec!["--mcp-pipe", &pipe, "--linux"] } else { vec!["--mcp-pipe", &pipe] };
+        if machine.linux { vec![MCP_PIPE, &pipe, "--linux"] } else { vec![MCP_PIPE, &pipe] };
     push_card_arg(&mut args, card);
     open_with_args(machine, &args, begun.as_ref())?;
     Ok(pipe)

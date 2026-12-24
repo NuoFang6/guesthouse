@@ -1,5 +1,5 @@
 //! A machine's screen: Guesthouse's own viewer (`View`), and remoteman's for a Windows guest
-//! (`Screen`).
+//! (`Screen`), and where Remote Desktop reaches one.
 
 use super::*;
 
@@ -15,6 +15,12 @@ impl<W: Work> Service<W> {
         }
     }
 
+    /// Whether Guesthouse's own VMM runs it. That one has a network of its own for each guest, and shows the screen
+    /// itself from its start.
+    pub(super) fn is_on_own_vmm(&self, name: &str) -> bool {
+        self.machines.lock().get(name).is_some_and(|entry| entry.settings.vmm_backend == VmmBackend::Native)
+    }
+
     pub(super) fn view(&self, asked: &str) -> Answer {
         let Some(name) = self.machines.find(asked) else { return no_machine(asked) };
         let running = self.machines.lock().get(&name).map(|entry| entry.stop.is_some());
@@ -26,8 +32,8 @@ impl<W: Work> Service<W> {
         // session helper to wait for as well.
         let record = Record::load(&self.machines.store.disk(&name)).unwrap_or_default();
         let linux = record.guest == Guest::Linux;
-        // A Windows guest's first boot has no card, and without it nothing can be shown from it.
-        if !linux && !record.installed {
+        // On Hyper-V a Windows guest's first boot has no card, and without it nothing can be shown from it.
+        if !linux && !record.installed && !self.is_on_own_vmm(&name) {
             return Answer::Refused {
                 reason: format!(
                     "{name} is still setting Windows up, which takes a few minutes. It restarts once that's \
@@ -39,6 +45,50 @@ impl<W: Work> Service<W> {
         match self.work.open_viewer(&vm_id(&name), &name, linux, card.as_deref()) {
             Ok(()) => Answer::Ok,
             Err(reason) => Answer::Refused { reason },
+        }
+    }
+
+    /// Where Remote Desktop reaches the guest, by the address that it said in this run.
+    pub(super) fn remote_desktop(&self, asked: &str) -> Answer {
+        let Some(name) = self.machines.find(asked) else { return no_machine(asked) };
+        let (running, said, settings, made) = match self.machines.lock().get(&name) {
+            Some(entry) => (
+                entry.stop.is_some(),
+                entry.run_address.clone(),
+                entry.settings.clone(),
+                entry.run_forwards.clone(),
+            ),
+            None => return no_machine(asked),
+        };
+        let native = settings.vmm_backend == VmmBackend::Native;
+        if !running {
+            return Answer::Refused { reason: format!("{name} isn't running.") };
+        }
+        if native && !settings.network {
+            return Answer::Refused { reason: format!("{name} has no network, which Remote Desktop needs.") };
+        }
+        let Some(said) = said else {
+            return Answer::Refused { reason: format!("{name} hasn't said its address yet.") };
+        };
+        if native {
+            if let Some(port) = desktop_forward(&made) {
+                return Answer::RemoteDesktop { address: "127.0.0.1".into(), port };
+            }
+            let reason = match desktop_forward(&settings.forwards) {
+                Some(port) => format!(
+                    "This PC's port {port} isn't forwarded to {name} now. Its log says why. Another port can be set on its Network page."
+                ),
+                None => format!(
+                    "{name} needs a port forward to {DESKTOP_PORT} for Remote Desktop, on its Network page."
+                ),
+            };
+            return Answer::Refused { reason };
+        }
+        match self.guest_address_now(&name, &said) {
+            Ok(address) => Answer::RemoteDesktop { address: address.to_string(), port: DESKTOP_PORT },
+            Err(reason) => {
+                Answer::Refused { reason: format!("Remote Desktop can't reach {name}: {reason}.") }
+            }
         }
     }
 
@@ -56,10 +106,26 @@ impl<W: Work> Service<W> {
                 ),
             };
         };
-        let address = self.machines.lock().get(&name).map(|entry| entry.settings.address.clone());
+        let address = self.machines.lock().get(&name).map(|entry| {
+            // What it said last run is no address of this one's.
+            entry.run_address.clone().filter(|_| entry.stop.is_some())
+        });
         let Some(address) = address else { return no_machine(asked) };
         let Some(address) = address else {
             return Answer::Refused { reason: format!("{name} hasn't said its address yet.") };
+        };
+        if self.is_on_own_vmm(&name) {
+            return Answer::Refused {
+                reason: format!(
+                    "{name} runs on Guesthouse's own VMM, where only Guesthouse's viewer reaches its screen."
+                ),
+            };
+        }
+        let address = match self.guest_address_now(&name, &address) {
+            Ok(address) => address.to_string(),
+            Err(reason) => {
+                return Answer::Refused { reason: format!("{name}'s screen can't be reached: {reason}.") };
+            }
         };
         let client = guesthouse_host_windows::screen::state_beside(&disk).join("client");
         let read =

@@ -2,7 +2,8 @@
 
 use std::sync::atomic::Ordering;
 
-use guesthouse_control::{Card, NetworkMode, VmmBackend};
+use guesthouse_control::{Card, NetworkMode};
+use guesthouse_ui::areas::dialogs::{DialogsAction, MacUiAction};
 use guesthouse_ui::{TextFieldId, UiAction};
 
 use super::*;
@@ -149,19 +150,12 @@ impl Main {
             UiAction::HardwareToggleNested => {
                 self.edit(|d| d.nested_virtualization = !d.nested_virtualization)
             }
-            UiAction::HardwareToggleNative => self.edit(|d| {
-                d.vmm_backend = match d.vmm_backend {
-                    VmmBackend::HyperV => VmmBackend::Native,
-                    VmmBackend::Native => VmmBackend::HyperV,
-                }
-            }),
+            UiAction::HardwareToggleCamera => self.edit(|d| d.camera = !d.camera),
+            UiAction::HardwareToggleNative => self.edit(Draft::change_vmm),
             UiAction::UndoMachineSettings => self.update(Message::UndoSettings),
             UiAction::SaveHardware => self.save_settings(),
             UiAction::ToggleNetworkEnabled => self.edit(|d| d.network = !d.network),
             UiAction::SelectNetworkMode(mode_id) => self.select_network_mode(&mode_id),
-            UiAction::CycleForwardProtocol => {
-                self.pending_fwd_proto = if self.pending_fwd_proto == "tcp" { "udp" } else { "tcp" }.into();
-            }
             UiAction::AddPortForward => self.add_port_forward(),
             UiAction::RemovePortForward(idx_str) => {
                 if let Ok(idx) = idx_str.parse::<usize>() {
@@ -173,12 +167,14 @@ impl Main {
                 }
             }
             UiAction::SaveNetwork => self.save_settings(),
-            UiAction::EnableHyperV => self.hyper_v_ask = true,
+            UiAction::EnableHyperV => self.feature_ask = Some(Feature::HyperV),
+            UiAction::EnableHypervisorPlatform => self.feature_ask = Some(Feature::HypervisorPlatform),
             UiAction::RestartWindows => self.restart_ask = true,
             UiAction::StorageDeltaDisk(delta_gb) => self.delta_storage_disk(delta_gb),
             UiAction::GrowDisk => self.grow(),
             UiAction::MoveDisks => self.browse_folder(FolderFor::Move),
             UiAction::MoveDisksDefault => self.update(Message::MoveDefault),
+            UiAction::DuplicateMachine => self.ask(Job::Duplicate),
             UiAction::AddSharedFolder => {
                 let mut target_idx = None;
                 self.edit(|d| {
@@ -242,10 +238,15 @@ impl Main {
             UiAction::SelectNewDesktop(idx) => self.form.choose_desktop(idx),
             UiAction::SelectNewCard(idx) => {
                 if let Some(card) = self.card_choices().get(idx).cloned() {
-                    self.form.card = card;
+                    self.form.card = Some(card);
                 }
             }
             UiAction::ToggleNewTpm => self.form.tpm = !self.form.tpm,
+            // It can always be turned off, and on only where the PC can run it.
+            UiAction::ToggleNewNative => {
+                let can = self.status().is_some_and(|status| status.native_vmm.available);
+                self.form.native = !self.form.native && can;
+            }
             UiAction::ToggleNewNetwork => self.form.network = !self.form.network,
             UiAction::ToggleNewShareReadOnly => {
                 self.form.share_read_only = !self.form.share_read_only;
@@ -297,7 +298,8 @@ impl Main {
             UiAction::PathsChosen { .. } => {}
             UiAction::PathsFailed { .. } => {}
             UiAction::ActivationToken(_) => {}
-            // The areas' actions: this app shows none of the areas.
+            UiAction::Dialogs(DialogsAction::Mac(MacUiAction::Power(name, ask))) => self.power(&name, ask),
+            // The areas' other actions: this app shows none of the areas.
             UiAction::Display(_)
             | UiAction::Storage(_)
             | UiAction::Network(_)
@@ -334,8 +336,8 @@ impl Main {
             self.update(Message::SnapshotAnswered(confirmed));
         } else if self.bridge_ask {
             self.update(Message::BridgeAnswered(confirmed));
-        } else if self.hyper_v_ask {
-            self.update(Message::HyperVAnswered(confirmed));
+        } else if self.feature_ask.is_some() {
+            self.update(Message::FeatureAnswered(confirmed));
         } else if self.restart_ask {
             self.update(Message::RestartAnswered(confirmed));
         } else if self.install_ask {
@@ -397,7 +399,7 @@ impl Main {
                 .find(|c| matches!(c, Card::Named(n) if n == other))
                 .unwrap_or(Card::Default),
         };
-        self.edit(|d| d.card = chosen);
+        self.edit(|d| d.choose_card(chosen));
     }
 
     fn select_network_mode(&mut self, id: &str) {

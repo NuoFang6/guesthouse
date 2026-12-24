@@ -84,8 +84,16 @@ pub enum Request {
     Stop { name: String },
     /// Stops a running machine at once, as pulling its power would, with no shutdown in the guest.
     End { name: String },
+    /// Pauses a running machine: its guest stands still, and stays in memory. Only one on Guesthouse's
+    /// own VMM can be. The answer comes once it's paused. A service from before this answers it with
+    /// `protocol::NOT_A_REQUEST`.
+    Pause { name: String },
+    /// Lets a paused machine go on. `Stop` does so too, as the guest has to hear it.
+    Continue { name: String },
     /// What the remoteman viewer needs to show a Windows guest's screen.
     Screen { name: String },
+    /// Where Remote Desktop reaches a running Windows guest, answered with `RemoteDesktop`.
+    RemoteDesktop { name: String },
     /// Shows a running machine's screen in Guesthouse's own viewer, which the service starts in the
     /// user's session. Refused when the guest has no screen for it (no presenter or display driver).
     View { name: String },
@@ -115,6 +123,18 @@ pub enum Request {
     /// `Machine::working` says it's going on, and `Watch` has its progress and how it ended. The
     /// machine stays where it was until the copy has been checked.
     Move { name: String, folder: PathBuf },
+    /// Makes the machine `copy` out of a stopped one: its disks with their snapshots, its firmware's settings, its
+    /// TPM's state and its settings, with a network card, forwards and an SSH port of its own. `folder` is as
+    /// `Create`'s, but if none is given the copy goes beside the original. It's begun as `Move` is, and told of
+    /// in the original's events. The copy is a machine once all of it is made and checked, and not before.
+    /// Without `copy` it's called `NAME-copy`, or `NAME-copy-2` and on, whichever is free.
+    Duplicate {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        copy: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<PathBuf>,
+    },
     /// The files a bug report is made from that only the service can read: its own log, facts about
     /// this PC and, for `machine` if one is named, that machine's record and events. Each comes as
     /// `ReportPart` lines, or `ReportMissing` if it couldn't be read, then `Done`. The service only
@@ -158,6 +178,9 @@ pub enum Request {
     /// restart. Asked when it's on already, or waiting for a restart, it answers `Done` at once and
     /// changes nothing. A service from before this answers it with `protocol::NOT_A_REQUEST`.
     EnableHyperV,
+    /// Turns on Windows' feature that Guesthouse's own VMM runs on, as [`HYPERVISOR_PLATFORM_FEATURE`] names it. It's
+    /// asked, refused and answered as `EnableHyperV` is, and refused too where the service runs no machine on that VMM.
+    EnableHypervisorPlatform,
     /// Gives `name`, a machine that needs an owner, to `owner`, a user's account as a SID. Only an
     /// administrator asking elevated may, so the app asks it from a helper that Windows asks the
     /// person to allow. `owner` is the app's own user, whoever allows it.
@@ -174,6 +197,9 @@ pub enum Request {
 /// The Windows feature `EnableHyperV` turns on, with its parents, as Microsoft's own instructions
 /// for turning on Hyper-V with DISM name it.
 pub const HYPER_V_FEATURE: &str = "Microsoft-Hyper-V";
+/// The one that `EnableHypervisorPlatform` turns on. Windows' own list calls it Windows Hypervisor Platform, and every
+/// edition has it. Virtual Machine Platform, which the installer turns on, is another.
+pub const HYPERVISOR_PLATFORM_FEATURE: &str = "HypervisorPlatform";
 
 /// What a machine is given at each boot, which can be changed while it's off.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,6 +230,10 @@ pub struct MachineSettings {
     /// which reads as off.
     #[serde(default)]
     pub nested_virtualization: bool,
+    /// Whether the guest has a camera that shows what this PC's sees, which only Guesthouse's own VMM gives it. An
+    /// app from before this sends none, which reads as off.
+    #[serde(default)]
+    pub camera: bool,
     /// What runs it. An app from before there was more than one sends none, which reads as Hyper-V.
     #[serde(
         default,
@@ -226,7 +256,9 @@ pub struct NewMachine {
     pub processors: u32,
     /// The disk's largest size; it only takes what the guest writes.
     pub size_gb: u64,
-    pub card: Card,
+    /// The card that was chosen. Left out, it's [`Card::by_default`]. A service from before that could be needs one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<Card>,
     /// The Windows edition in the image, by name. Empty takes Pro if the image has it, and its
     /// first edition if not. An Ubuntu image has none.
     #[serde(default)]
@@ -257,6 +289,20 @@ pub struct NewMachine {
     /// app sends none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distro: Option<Distro>,
+    /// What runs it. An older app sends none, which reads as Hyper-V.
+    #[serde(
+        default,
+        deserialize_with = "VmmBackend::or_hyper_v",
+        skip_serializing_if = "VmmBackend::is_default"
+    )]
+    pub vmm_backend: VmmBackend,
+}
+
+impl NewMachine {
+    /// The card that it's given: the one chosen, or what a machine on its VMM has by default.
+    pub fn given_card(&self) -> Card {
+        self.card.clone().unwrap_or_else(|| Card::by_default(self.vmm_backend))
+    }
 }
 
 /// A Linux distribution the service fetches, checks against the distribution's signed checksums,
@@ -393,6 +439,15 @@ pub struct AdapterInfo {
     pub wifi: bool,
 }
 
+/// The port that Remote Desktop listens on in a guest.
+pub const DESKTOP_PORT: u16 = 3389;
+
+/// The port of this PC that one of `forwards` leads from to a guest's Remote Desktop. A guest on Guesthouse's own
+/// VMM is reached by that alone, as this PC isn't on its network.
+pub fn desktop_forward(forwards: &[Forward]) -> Option<u16> {
+    forwards.iter().find(|forward| forward.guest_port == DESKTOP_PORT).map(|forward| forward.host_port)
+}
+
 /// The guest's administrator when none is named.
 pub const DEFAULT_USER: &str = "guesthouse";
 
@@ -474,6 +529,17 @@ pub enum Card {
     None,
 }
 
+impl Card {
+    /// What a new machine has if nobody chooses a card: none on Guesthouse's own VMM, which has no card for a machine
+    /// yet, so that what is refused there is only ever a card that somebody chose.
+    pub fn by_default(vmm_backend: VmmBackend) -> Card {
+        match vmm_backend {
+            VmmBackend::HyperV => Card::Default,
+            VmmBackend::Native => Card::None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "answer", rename_all = "snake_case")]
 pub enum Answer {
@@ -541,6 +607,11 @@ pub enum Answer {
         viewer_certificate: String,
         viewer_key: String,
     },
+    /// Where Remote Desktop reaches a guest from this PC.
+    RemoteDesktop {
+        address: String,
+        port: u16,
+    },
     /// Where a machine's viewing from other devices stands, for `Share` and `RemoteView`. The
     /// address a device types in is this PC's on its network with `info.port`; the app finds it
     /// itself with `guesthouse_relay::lan_address`, as the user, since it's the same PC's.
@@ -591,6 +662,9 @@ pub struct Machine {
     /// Whether the guest may run virtual machines of its own, which is off unless turned on.
     #[serde(default)]
     pub nested_virtualization: bool,
+    /// Whether the guest has this PC's camera, which is off unless turned on.
+    #[serde(default)]
+    pub camera: bool,
     /// What runs it. A service from before there was more than one says none, which reads as Hyper-V.
     #[serde(
         default,
@@ -624,6 +698,10 @@ pub struct Machine {
     pub working: Option<String>,
     /// The address the guest last reported, for Remote Desktop or SSH.
     pub address: Option<String>,
+    /// The address where the machine's own network card answers this PC, while it runs. Nothing before the
+    /// service has looked, or from a service from before this.
+    #[serde(default)]
+    pub checked_address: Option<String>,
     /// Whether it may be viewed from other devices while it runs. A service from before this says
     /// nothing, which reads as off.
     #[serde(default)]

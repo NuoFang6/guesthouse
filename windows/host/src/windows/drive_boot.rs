@@ -11,6 +11,7 @@ use crate::events::{Event, Sink, State};
 use crate::machine::{Guest, Machine};
 use crate::record::Record;
 use crate::settings::GpuChoice;
+use guesthouse_hcs::gpu::Card;
 use guesthouse_hcs::host;
 use guesthouse_hcs::hvsock::parse_guid;
 use guesthouse_hcs::network;
@@ -72,10 +73,10 @@ pub fn boot(settings: &DriveBootSettings, sink: Arc<dyn Sink>, stop: Arc<AtomicB
             sink.problem(error.to_string());
         }
     }
-    let card = super::chosen_card(&settings.gpu)?;
-    let note_sink = Arc::clone(&sink);
     #[allow(clippy::disallowed_methods)] // the host's own file beside the machine's record
     let setup_disk = Some(super::drive_setup::setup_disk(&settings.disk)).filter(|path| path.is_file());
+    let card = card_of_start(super::chosen_card(&settings.gpu), setup_disk.is_some())?;
+    let note_sink = Arc::clone(&sink);
     if let Some(path) = &setup_disk {
         super::when_released(|| super::drive_setup::is_on_nothing(path))?;
     }
@@ -189,6 +190,12 @@ pub fn boot(settings: &DriveBootSettings, sink: Arc<dyn Sink>, stop: Arc<AtomicB
     waited
 }
 
+/// The card a start gives the machine. The start that sets the system up, or takes the setup out, does it without a
+/// card too, so it goes on if the machine's one is no longer in the PC.
+fn card_of_start(found: Result<Option<Card>, String>, from_setup_disk: bool) -> Result<Option<Card>, String> {
+    if from_setup_disk { Ok(found.unwrap_or_default()) } else { found }
+}
+
 fn print_serial(pipe: &str, account: String, sink: &dyn Sink, ended: &AtomicBool) {
     let service = services::process(services::HOST_COMPUTE)
         .map(|process| Server::Service { name: services::HOST_COMPUTE.to_owned(), process });
@@ -271,6 +278,25 @@ fn wait(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_setups_start_goes_on_without_a_card_that_is_gone() {
+        let gone = || Err("No card matches the one asked for.".to_owned());
+        assert!(card_of_start(gone(), false).is_err());
+        assert!(card_of_start(gone(), true).unwrap().is_none());
+        let here = Card {
+            name: "A card".into(),
+            instance_id: String::new(),
+            interface_path: String::new(),
+            service: String::new(),
+            driver_folder: None,
+            memory: None,
+        };
+        for from_setup_disk in [false, true] {
+            let given = card_of_start(Ok(Some(here.clone())), from_setup_disk).unwrap();
+            assert_eq!(given.unwrap().name, "A card");
+        }
+    }
 
     #[test]
     fn only_a_machine_with_a_limit_is_stopped_by_the_clock() {

@@ -74,6 +74,13 @@ fn every_line_the_host_writes_is_as_it_was() {
     same("host-lines.txt", &text);
     assert_eq!(SIDE_WORD, "side");
     assert_eq!((PROTOCOL_VERSION, MOST_LINE_BYTES, MOST_APPS_LINE_BYTES), (1, 1 << 20, 16 << 20));
+    let text_req = Request::Text { id: String::new(), text: "é@€".into() };
+    assert_eq!(text_req.kind(), "text");
+    assert!(!text_req.answer_is_long());
+    assert_eq!(text_req.line(9), r#"{"n":9,"t":"text","text":"é@€"}"#);
+    assert_eq!(Request::Wheel { up: -7, left: 2 }.line(3), r#"{"left":2,"n":3,"t":"wheel","up":-7}"#);
+    let targeted_text_req = Request::Text { id: "65814".into(), text: "é@€".into() };
+    assert_eq!(targeted_text_req.line(10), r#"{"id":"65814","n":10,"t":"text","text":"é@€"}"#);
 }
 
 // From the helper to the host.

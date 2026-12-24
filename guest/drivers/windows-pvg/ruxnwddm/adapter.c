@@ -231,6 +231,7 @@ NTSTATUS ruxnwddm_start(RUXNWDDM_ADAPTER *a, DXGK_START_INFO *start_info,
 	*views = RUXNWDDM_SOURCES;
 	*children = RUXNWDDM_CHILDREN;
 	a->started = TRUE;
+	a->video_online = TRUE;
 	KeSetEvent(&a->flip.copy_wake, IO_NO_INCREMENT, FALSE);
 	ruxnwddm_record_ulong(L"StartStatus", 0);
 	return STATUS_SUCCESS;
@@ -248,6 +249,7 @@ fail:
 NTSTATUS ruxnwddm_stop(RUXNWDDM_ADAPTER *a)
 {
 	a->started = FALSE;
+	ruxnwddm_video_stop(a, FALSE);
 	InterlockedExchange(&a->hotplug_connected, 0);
 	ruxnwddm_flip_stop(a);
 	kosm_stop(a);
@@ -290,6 +292,7 @@ NTSTATUS ruxnwddm_set_power(RUXNWDDM_ADAPTER *a, ULONG uid, DEVICE_POWER_STATE s
 		// The flips stop first, then the transport, before the device
 		// sleeps.
 		ruxnwddm_flip_power(a, FALSE);
+		ruxnwddm_video_stop(a, FALSE);
 		ruxnwddm_flip_stop(a);
 		kosm_stop(a);
 		pvg_power_down(a->pvg);
@@ -308,6 +311,7 @@ NTSTATUS ruxnwddm_set_power(RUXNWDDM_ADAPTER *a, ULONG uid, DEVICE_POWER_STATE s
 		}
 		pvg_power_up(a->pvg);
 		ruxnwddm_flip_power(a, TRUE);
+		a->video_online = TRUE;
 		KeSetEvent(&a->flip.copy_wake, IO_NO_INCREMENT, FALSE);
 	}
 	a->adapter_power = state;

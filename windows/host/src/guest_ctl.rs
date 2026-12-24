@@ -1,6 +1,7 @@
 //! remoteman's `ctl` in a running Windows guest, asked over its serial port, as this host has no agent
 //! in the guest: [`GuestCtl`] is the handle another thread asks through, and [`read_lines`] is how
-//! `boot` reads the port, handing the channel's lines to the handle and every other line on.
+//! `boot` reads the port, handing the channel's lines to the handle and every other line on. Where the
+//! other lines are read from a log, which has none of the channel's, [`read_answers`] reads the port.
 //!
 //! The channel's lines carry the names of a person's devices and the codes they pair with, so none
 //! of them reaches the sink, the machine's events or a report: not an answer, not a request echoed
@@ -332,10 +333,9 @@ impl Drop for Asking<'_> {
     }
 }
 
-/// Reads the guest's lines until the stream ends. Each is made printable; the channel's go to
-/// `ctl`, and every other is sent to `sink` as the guest's and handed to `on_line`.
+/// Reads the guest's lines until the stream ends, each made printable.
 #[allow(clippy::disallowed_methods)] // each read is taken to LINE_LIMIT, and a longer line goes on as the next
-pub fn read_lines(source: impl Read, on_line: &mut impl FnMut(&str), sink: &dyn Sink, ctl: &GuestCtl) {
+fn each_line(source: impl Read, mut take: impl FnMut(String)) {
     let mut source = BufReader::new(source);
     let mut line = Vec::new();
     // `take` so a guest that never ends a line can't make this hold more than the limit; the rest of
@@ -344,12 +344,26 @@ pub fn read_lines(source: impl Read, on_line: &mut impl FnMut(&str), sink: &dyn 
     {
         let text = printable(&line);
         line.clear();
-        if ctl.take_line(&text) {
-            continue;
-        }
-        sink.event(Event::Guest(text.clone()));
-        on_line(&text);
+        take(text);
     }
+}
+
+/// Reads the guest's lines until the stream ends. The channel's go to `ctl`, and every other is sent to
+/// `sink` as the guest's and handed to `on_line`.
+pub fn read_lines(source: impl Read, on_line: &mut impl FnMut(&str), sink: &dyn Sink, ctl: &GuestCtl) {
+    each_line(source, |text| {
+        if !ctl.take_line(&text) {
+            sink.event(Event::Guest(text.clone()));
+            on_line(&text);
+        }
+    });
+}
+
+/// Reads the channel's lines alone until the stream ends, and hands them to `ctl`. Every other goes nowhere.
+pub fn read_answers(source: impl Read, ctl: &GuestCtl) {
+    each_line(source, |text| {
+        ctl.take_line(&text);
+    });
 }
 
 #[cfg(test)]

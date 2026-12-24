@@ -28,6 +28,12 @@ mod windows_machine;
 #[cfg(windows)]
 #[path = "kernel/windows_network.rs"]
 mod windows_network;
+#[cfg(windows)]
+#[path = "kernel/windows_no_console.rs"]
+mod windows_no_console;
+#[cfg(windows)]
+#[path = "kernel/windows_sound.rs"]
+mod windows_sound;
 
 fn main() {
     #[cfg(target_os = "linux")]
@@ -48,6 +54,10 @@ fn main() {
             Some("network") => windows_network::main(),
             Some(windows_helper::INSIDE) => windows_helper::inside(&arguments[1..]),
             Some("helper") => windows_helper::main(),
+            Some(windows_no_console::INSIDE) => windows_no_console::inside(),
+            Some("no_console") => windows_no_console::main(),
+            Some(windows_sound::INSIDE) => windows_sound::inside(&arguments[1..]),
+            Some("sound") => windows_sound::main(),
             // The jailed side of the other case.
             Some(_) => windows::main(),
             None => {
@@ -57,6 +67,8 @@ fn main() {
                 windows_machine::main();
                 windows_network::main();
                 windows_helper::main();
+                windows_no_console::main();
+                windows_sound::main();
             }
         }
     }

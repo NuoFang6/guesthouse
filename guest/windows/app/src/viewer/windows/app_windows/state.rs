@@ -1,6 +1,8 @@
 //! The helper's constants, the cell, probe, pending and link types, and its fields.
 
 use super::native::{Hwnd, Rect};
+use crate::viewer::control_queue::ControlQueue;
+use crate::viewer::package_id::IdentityState;
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::net::{Ipv4Addr, Shutdown, TcpStream};
@@ -64,6 +66,7 @@ pub const SETTLE_MS: i64 = 400;
 pub const PENDING_STEP_MS: u32 = 40;
 pub const RESTORE_RETRY_MS: i64 = 60;
 pub const FOCUS_RETRY_MS: i64 = 100;
+pub const FOCUS_SETTLE_MS: i64 = 80;
 pub const MINIMIZE_WAIT_MS: i64 = 1500;
 pub const RESTORE_WAIT_MS: i64 = 3000;
 pub const FOCUS_WAIT_MS: i64 = 800;
@@ -118,7 +121,7 @@ pub struct Cell {
     pub orig_t: i32,
     // creation order, never changes; placement order and tie-break
     pub order: i32,
-    // starts as Order; a focus raises it, so of two overflow cells the one asked for last is on top
+    // starts as Order; a focus raises it, to break ties in the stacking order
     pub stamp: i32,
     pub pid: u32,
     pub exe: String,
@@ -132,14 +135,16 @@ pub struct Cell {
     pub app_pid: u32,
     pub id_tries: i32,
     pub id_settled: bool,
+    pub id_state: IdentityState,
     pub style: i64,
     pub ex_style: i64,
     // direct owner window (0 = none)
     pub owner: Hwnd,
     pub popup: bool,
+    pub full_screen: bool,
     // an unowned tool window taken as a popup: only a window of its own program takes it
     pub stray: bool,
-    // for popups: owner root, else window it sits over (0 = none)
+    // for popups: nearest owner, else the window it sits over (0 = none)
     pub parent: Hwnd,
     // for windows: the nearest owner that is an app window here (a dialog's program window)
     pub owner_cell: Hwnd,
@@ -158,9 +163,6 @@ pub struct Cell {
     // size of the window's picture (what DWM thumbnails)
     pub src_w: i32,
     pub src_h: i32,
-    // size it should have once it is moved (during settle)
-    pub want_w: i32,
-    pub want_h: i32,
     // size of the cell as shown (never more than the source)
     pub cell_w: i32,
     pub cell_h: i32,
@@ -188,8 +190,8 @@ pub struct Cell {
     // when the helper first saw it, and whether it has had a place since
     pub born_at: i64,
     pub ever_placed: bool,
-    // whether the host has heard of it, and the size it is watched at until then (Still)
-    pub told: bool,
+    // Its first layout, and the size it is watched at until then (Still).
+    pub told_at: Option<i64>,
     pub still_w: i32,
     pub still_h: i32,
     pub still_at: i64,
@@ -215,12 +217,12 @@ pub struct Cell {
     pub name_dirty: bool,
     pub loc_dirty: bool,
     pub thumb_dirty: bool,
-    pub thumb_applied: bool,
     pub title_at: i64,
     // what Windows says of the title bar; 0 when it cannot be known
     pub caption_h: i32,
     pub buttons_w: i32,
     pub park_tries: i32,
+    // Earliest time to check a posted move or retry after a refusal.
     pub park_after: i64,
     // A popup's window has an invisible margin around the menu for its shadow, which DWM thumbnails as a dark band.
     // The insets say how much of each side is shadow; the cell and the frame we report are the menu alone.
@@ -248,6 +250,19 @@ pub struct Cell {
     pub squared: bool,
 }
 
+impl Cell {
+    pub fn shown(&self) -> bool {
+        self.active && self.placed && !self.iconic && !self.hidden
+    }
+
+    pub fn picture_size(&self) -> (i32, i32) {
+        (
+            self.cell_w.min(self.src_w - self.in_l - self.in_r),
+            self.cell_h.min(self.src_h - self.in_t - self.in_b),
+        )
+    }
+}
+
 pub struct Probe {
     pub h: Hwnd,
     pub owner: Hwnd,
@@ -256,21 +271,10 @@ pub struct Probe {
     pub style: i64,
     pub ex: i64,
     pub popup: bool,
+    pub full_screen: bool,
     pub stray: bool,
     pub iconic: bool,
     pub frame: Rect,
-}
-
-// A request that waits for Windows to do what it was asked.
-pub struct Pending {
-    pub link: Arc<Link>,
-    pub n: i64,
-    pub kind: &'static str,
-    pub win: Hwnd,
-    pub deadline: i64,
-    pub next_try: i64,
-    pub w: i32,
-    pub h: i32,
 }
 
 /// The cells by window, enumerated in the order .NET's Dictionary enumerates them: in the order they
@@ -498,8 +502,10 @@ pub struct Helper {
     pub my_pid: u32,
     pub exe_names: HashMap<u32, String>,
     pub exe_names_at: i64,
-    pub pending: Vec<Pending>,
+    pub pending: ControlQueue<Arc<Link>>,
     pub session: String,
+    // The TCP host can grow the desktop to fit a new window.
+    pub screen_grows: bool,
     // virtual screen origin and size = overlay
     pub vx: i32,
     pub vy: i32,
@@ -569,8 +575,9 @@ impl Helper {
             my_pid,
             exe_names: HashMap::new(),
             exe_names_at: 0,
-            pending: Vec::new(),
+            pending: ControlQueue::default(),
             session,
+            screen_grows: true,
             vx: 0,
             vy: 0,
             ov_w: 0,

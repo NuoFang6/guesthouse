@@ -24,7 +24,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SA
 use windows::Win32::Graphics::Dxgi::{DXGI_SHARED_RESOURCE_READ, IDXGIResource1};
 use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
 };
 use windows::core::{HSTRING, Interface};
 
@@ -203,6 +203,7 @@ fn the_keyboard_and_the_pointer_go_to_the_input_pipe_and_the_rest_to_the_other()
     let (sender, commands) = channel();
     let serving = thread::spawn(move || answer_all(input.client(), &sender));
     assert_eq!(commands.recv_timeout(LIMIT).unwrap(), json!({"execute": "qmp_capabilities"}));
+    assert_eq!(commands.recv_timeout(LIMIT).unwrap(), json!({"execute": "query-mice"}));
     // Of a picture that is 200 wide and 100 high.
     server.write_all(&picture(0, 200, 100).encode()).unwrap();
     next(&link);
@@ -272,7 +273,15 @@ fn pictures_come_from_memory_over_a_pipe_that_the_service_opened() {
         give(pipe.as_handle(), this, Rights::Same).unwrap()
     };
     let memory = give(painter.for_viewer().as_handle(), this, Rights::Same).unwrap();
-    let vmm = OwnVmm::Open { frames: given(&frames.name), input: Some(given(&input.name)), memory };
+    let (frames_there, input_there) = (given(&frames.name), given(&input.name));
+    let vmm = OwnVmm::Open {
+        frames: frames_there,
+        input: Some(input_there),
+        memory,
+        clipboard: None,
+        machine: None,
+        helper: None,
+    };
     let mut link = Link::open_vmm(vmm, true).unwrap();
     // It only looks, so nothing holds the other pipe.
     assert_eq!(input.client().read(&mut [0]).unwrap_or(0), 0);
@@ -314,10 +323,99 @@ fn pictures_come_from_memory_over_a_pipe_that_the_service_opened() {
     assert!(seen == rows, "another picture");
 }
 
+fn wait_until(mut is_so: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !is_so() {
+        assert!(started.elapsed() < LIMIT, "it never happened");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn press(link: &mut Link) {
+    link.send(vec![Packet::Input(Input::Key { code: 30, down: true })]).unwrap();
+}
+
+/// Answers what the link says first, and has a key come out of the pipe.
+fn type_on(link: &mut Link, mut pipe: &File) {
+    pipe.write_all(b"{\"QMP\": {}}\n").unwrap();
+    let mut from = BufReader::new(pipe);
+    for wanted in ["qmp_capabilities", "query-mice", "input-send-event"] {
+        if wanted == "input-send-event" {
+            link.vmm_input().unwrap().ready(LIMIT).unwrap();
+            press(link);
+        }
+        let line = read_capped_line(&mut from, 1 << 16).unwrap().unwrap();
+        assert!(line.contains(wanted), "{line}");
+        pipe.write_all(b"{\"return\": {}}\n").unwrap();
+    }
+}
+
+#[test]
+fn the_input_goes_on_over_another_pipe_once_the_vmm_has_let_go_of_the_first() {
+    let (frames, first) = (Served::new(), Served::new());
+    let name = first.name.clone();
+    let mut link = Link::open_vmm(vmm(&frames, &name), false).unwrap();
+    let pipe = first.client();
+    type_on(&mut link, &pipe);
+    assert!(!link.mend_input(), "nothing is wrong with it");
+    // SAFETY: the pipe is this test's.
+    unsafe { DisconnectNamedPipe(HANDLE(std::os::windows::io::AsRawHandle::as_raw_handle(&pipe))) }.unwrap();
+    // It notices with the next key.
+    wait_until(|| {
+        press(&mut link);
+        link.vmm_input().unwrap().is_gone()
+    });
+    // By its name, where this program may open it.
+    let again = thread::spawn(move || Served { name, pipe }.client());
+    wait_until(|| link.mend_input());
+    type_on(&mut link, &again.join().unwrap());
+    // And one that the service opened.
+    let third = Served::new();
+    let this = std::process::id();
+    let port = SerialPort::open(&third.name, &[Server::Process(this)]).unwrap();
+    let given = give(port.as_handle(), this, Rights::Same).unwrap();
+    drop(port);
+    assert!(link.take_input(OwnVmm::Input(given)));
+    type_on(&mut link, &third.client());
+    // A record of another kind changes nothing.
+    assert!(!link.take_input(vmm(&frames, "")));
+}
+
 #[test]
 fn a_vmm_that_goes_is_the_end_of_the_link() {
     let frames = Served::new();
     let link = Link::open_vmm(vmm(&frames, ""), true).unwrap();
+    assert!(!link.may_have_a_next());
     drop(frames.client());
     assert_eq!(next(&link), [Err("the guest closed the stream".to_owned())]);
+    assert!(link.may_have_a_next());
+}
+
+/// What the VMM still said comes first, and a word to it meanwhile isn't what ends the window.
+#[test]
+fn a_word_to_a_vmm_that_has_gone_is_no_error_and_its_last_packets_are_there() {
+    let frames = Served::new();
+    let mut link = Link::open_vmm(vmm(&frames, ""), true).unwrap();
+    let mut server = frames.client();
+    server.write_all(&picture(0, 64, 32).encode()).unwrap();
+    let mut packets = next(&link);
+    drop(server);
+    let mut view = GuestView::new(vec![XRGB], 60_000, None);
+    link.send(view.outgoing()).unwrap();
+    while packets.last().is_some_and(Result::is_ok) {
+        packets.extend(next(&link));
+    }
+    assert!(matches!(packets[..], [Ok(Packet::Message(Message::Frame(_))), Err(_)]), "{packets:?}");
+    link.send(view.outgoing()).unwrap();
+}
+
+#[test]
+fn a_vmm_that_says_what_cannot_be_understood_gets_no_next() {
+    let frames = Served::new();
+    let link = Link::open_vmm(vmm(&frames, ""), true).unwrap();
+    let mut server = frames.client();
+    server.write_all(&[0xff; 64]).unwrap();
+    let said = next(&link);
+    assert!(matches!(&said[..], [Err(error)] if error.starts_with("the stream: ")), "{said:?}");
+    assert!(!link.may_have_a_next());
 }

@@ -10,8 +10,11 @@
 //! A guest with Guesthouse Tools (guest/windows-tools) has the driver and the helper, signed, in
 //! `C:\Program Files\Guesthouse`. Where those are the very files the host would give, none are
 //! given, a copy given before goes, and `display.ps1` uses the installed ones.
+//!
+//! Guesthouse's own VMM shows the guest's picture itself. A guest there gets the helper alone, which an MCP client's
+//! text for the clipboard goes to.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use guesthouse_hcs::guest_volume::GuestVolume;
 
@@ -35,6 +38,8 @@ const CATALOG_FILE: &str = "GuesthouseDisplay.cat";
 pub(crate) const GUEST_FOLDER: &str = r"Guesthouse\display";
 const SCRIPT_NAME: &str = "display.ps1";
 const HELPER_NAME: &str = "guesthouse-screen-helper.exe";
+/// Has the script leave the driver alone.
+const NO_DRIVER_NAME: &str = "no-driver.txt";
 /// The driver's files in the guest's folder, where `sign-and-install.ps1` looks for them.
 const PACKAGE: &str = "pkg";
 /// Where Guesthouse Tools installs, from the root of the guest's volume: the helper in it, the
@@ -43,10 +48,47 @@ const INSTALLED: &str = r"Program Files\Guesthouse";
 const INSTALLED_DRIVER: &str = r"Program Files\Guesthouse\idd";
 
 /// Gives the guest what its screen needs, from the folder the program is in.
-#[allow(clippy::disallowed_methods)] // the host's own files, not a guest's disk
 pub(super) fn give(guest: &GuestVolume, sink: &dyn Sink) -> Result<(), String> {
-    let beside = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_path_buf()));
-    give_from(beside.as_deref(), guest, sink)
+    give_from(beside().as_deref(), guest, sink)
+}
+
+/// Gives the guest the helper alone, for Guesthouse's own VMM.
+pub(super) fn give_helper(guest: &GuestVolume, sink: &dyn Sink) -> Result<(), String> {
+    give_helper_from(beside().as_deref(), guest, sink)
+}
+
+#[allow(clippy::disallowed_methods)] // the host's own files, not a guest's disk
+fn beside() -> Option<PathBuf> {
+    std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_path_buf()))
+}
+
+#[allow(clippy::disallowed_methods)] // the host's own files, not a guest's disk
+fn give_helper_from(beside: Option<&Path>, guest: &GuestVolume, sink: &dyn Sink) -> Result<(), String> {
+    let folder = Path::new(GUEST_FOLDER);
+    let said = |error: std::io::Error| error.to_string();
+    guest.create_dir_all(folder).map_err(said)?;
+    guest
+        .write(folder.join(NO_DRIVER_NAME), "Guesthouse's own VMM shows the screen itself.\n")
+        .map_err(said)?;
+    guest.write(folder.join(SCRIPT_NAME), SCRIPT).map_err(said)?;
+    let to = folder.join(HELPER_NAME);
+    let why = match beside.map(|beside| beside.join(HELPER)).filter(|path| path.is_file()) {
+        None => format!("its helper ({HELPER}) isn't beside the service"),
+        Some(from) if installed_is(guest, &from, &Path::new(INSTALLED).join(HELPER_NAME)) => {
+            installed_instead(guest, &[to], "the screen's helper", sink);
+            return Ok(());
+        }
+        Some(from) => match super::copy_if_changed(&from, guest, &to) {
+            Ok(true) => {
+                sink.note(format!("The guest has the screen's helper, from {}.", from.display()));
+                return Ok(());
+            }
+            Ok(false) => return Ok(()),
+            Err(error) => format!("its helper wasn't copied: {error}"),
+        },
+    };
+    sink.problem(format!("An MCP client can't set the guest's clipboard: {why}."));
+    Ok(())
 }
 
 /// As [`give`], from `beside`. A file the host hasn't got is said, and leaves the guest without a
@@ -56,6 +98,7 @@ fn give_from(beside: Option<&Path>, guest: &GuestVolume, sink: &dyn Sink) -> Res
     let folder = Path::new(GUEST_FOLDER);
     let said = |error: std::io::Error| error.to_string();
     guest.create_dir_all(folder.join(PACKAGE)).map_err(said)?;
+    let _ = guest.remove_file(folder.join(NO_DRIVER_NAME));
     guest.write(folder.join(SCRIPT_NAME), SCRIPT).map_err(said)?;
     guest.write(folder.join("sign-and-install.ps1"), INSTALLER).map_err(said)?;
     guest.write(folder.join("vdd_settings.xml"), SETTINGS).map_err(said)?;
@@ -129,7 +172,7 @@ fn installed_is(guest: &GuestVolume, from: &Path, installed: &Path) -> bool {
 
 /// The guest's install has these files as the host would give them: a copy given before goes, so
 /// `display.ps1` takes the installed one.
-fn installed_instead(guest: &GuestVolume, given: &[std::path::PathBuf], what: &str, sink: &dyn Sink) {
+fn installed_instead(guest: &GuestVolume, given: &[PathBuf], what: &str, sink: &dyn Sink) {
     let mut removed = false;
     for file in given.iter().filter(|file| guest.is_file(file)) {
         match guest.remove_file(file) {
@@ -178,6 +221,38 @@ mod tests {
             assert_eq!(std::fs::read_to_string(folder.join(PACKAGE).join(name)).unwrap(), name);
         }
         assert_eq!(problems(&sink), 0);
+        let _ = std::fs::remove_dir_all(program.parent().unwrap());
+    }
+
+    #[test]
+    fn a_guest_of_the_own_vmm_is_given_the_helper_alone() {
+        let (program, volume) = scratch("alone");
+        for name in DRIVER_FILES {
+            std::fs::write(program.join(DRIVER_FOLDER).join(name), name).unwrap();
+        }
+        let (sink, folder) = (Kept::default(), volume.join(GUEST_FOLDER));
+        let guest = GuestVolume::open(&volume).unwrap();
+        // A program folder without it keeps no machine from starting.
+        give_helper_from(Some(&program), &guest, &sink).unwrap();
+        assert_eq!(problems(&sink), 1);
+        std::fs::write(program.join(HELPER), "helper").unwrap();
+        give_helper_from(Some(&program), &guest, &sink).unwrap();
+        assert_eq!(problems(&sink), 1);
+        assert_eq!(std::fs::read_to_string(folder.join(SCRIPT_NAME)).unwrap(), SCRIPT);
+        assert_eq!(std::fs::read_to_string(folder.join(HELPER_NAME)).unwrap(), "helper");
+        assert!(folder.join(NO_DRIVER_NAME).is_file() && !folder.join(PACKAGE).exists());
+        assert!(SCRIPT.contains(NO_DRIVER_NAME));
+        // Hyper-V has the driver again.
+        give_from(Some(&program), &guest, &sink).unwrap();
+        assert!(
+            !folder.join(NO_DRIVER_NAME).exists() && folder.join(PACKAGE).join(DRIVER_FILES[0]).is_file()
+        );
+        // With the one that Guesthouse Tools installed, no other is given.
+        std::fs::create_dir_all(volume.join(INSTALLED)).unwrap();
+        std::fs::write(volume.join(INSTALLED).join(HELPER_NAME), "helper").unwrap();
+        give_helper_from(Some(&program), &guest, &sink).unwrap();
+        assert!(!folder.join(HELPER_NAME).exists());
+        assert_eq!(problems(&sink), 1);
         let _ = std::fs::remove_dir_all(program.parent().unwrap());
     }
 

@@ -8,7 +8,7 @@ It is a lot of C that reads what a guest wrote. So each machine's TPM is a proce
 
 A VMM that runs in a container can start nothing. Whoever starts it there starts the TPM first, and has the VMM inherit the pipes, whose numbers `--tpm-handles` says (`shared/tpm/src/windows/for_vmm.rs`). The VMM then has neither the state's file nor its path. The TPM ends by itself when the VMM is gone, however that went, and whoever started it ends it if it doesn't.
 
-Tests that run the VMM with this program need its path in `GUESTHOUSE_TEST_TPM_PROGRAM`.
+Tests that run the VMM with this program need its path in `GUESTHOUSE_TEST_TPM_PROGRAM`. Without it they say that they are skipped, and with `GUESTHOUSE_TEST_ALL=1` they fail.
 
 ## Building it
 

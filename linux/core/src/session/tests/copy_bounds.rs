@@ -236,6 +236,30 @@ fn a_standard_surface_has_room_for_its_whole_rectangle() {
     assert_eq!(outcome(&mut session, &request), (SUCCESS, 1));
 }
 
+#[test]
+fn an_empty_copy_of_a_very_wide_surface_finds_both_surfaces_mapped() {
+    let mut session = session();
+    let target = surface(&mut session, 0x1_0000, 64, 64, 256);
+    let mut data = shape(0x1_0000, 0x4000_0000, 2, 0x4000_0000);
+    data.resize(32, 0);
+    set_u32(&mut data, 28, 0xEE);
+    let (_, wide) = allocate(&mut session, data);
+    let mut record = b"GPVS".to_vec();
+    record.resize(32, 0);
+    set_u32(&mut record, 8, 64);
+    set_u32(&mut record, 20, 256);
+    let reply = send(&mut session, &create_message(0, &[record]));
+    let (resource, no_rows) = (u32_at(&reply, 4).unwrap(), u32_at(&reply, 0x10).unwrap());
+
+    send(&mut session, &copy(no_rows, target, [0; 4], [0, 0]));
+    let copies = session.backend().copies.len();
+    let request = copy(wide, target, [0; 4], [0, 0]);
+    assert_eq!(outcome(&mut session, &request), (SUCCESS, copies + 1));
+    destroy(&mut session, resource, &[no_rows]);
+    assert_eq!(outcome(&mut session, &request), (SUCCESS, copies + 2));
+    assert_eq!(session.backend().copies_past_their_memory, Vec::<String>::new());
+}
+
 /// Stand-in private data for a tiled surface. Blocks there are 8 rows high, doubled `block` times.
 fn tiled(memory: u64, width: u32, height: u32, pitch: u32, block: u32) -> Vec<u8> {
     let mut data = shape(memory, width, height, pitch);

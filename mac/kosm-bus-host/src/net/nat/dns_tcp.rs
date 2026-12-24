@@ -114,7 +114,7 @@ impl NetEngine {
                 SocketAddr::V4(v4) => TcpTarget::V4(*v4.ip(), v4.port()),
                 SocketAddr::V6(v6) => TcpTarget::V6(v6),
             };
-            match open_tcp_client(target, self.reach.interface()) {
+            match open_tcp_client(target, self.reach.interface(), false) {
                 Ok((host_fd, connecting)) => {
                     let reg = if connecting {
                         self.kq.add_write(host_fd.as_raw_fd(), tag)
@@ -201,7 +201,12 @@ impl NetEngine {
                 let mut tmp = [0u8; 4098];
                 while filter.s2c_in.len() < MAX_DNS_TCP_FRAME_BUF {
                     let want = (MAX_DNS_TCP_FRAME_BUF - filter.s2c_in.len()).min(tmp.len());
-                    match recv_some(fd, &mut tmp[..want]) {
+                    // Even a server that resets the connection may have answered in full.
+                    let read = match recv_some(fd, &mut tmp[..want]) {
+                        Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => Ok(0),
+                        other => other,
+                    };
+                    match read {
                         Ok(0) => {
                             conn.host_eof = true;
                             if conn.read_armed {
@@ -233,7 +238,11 @@ impl NetEngine {
                     self.abort_and_remove_tcp_conn(id);
                     return true;
                 }
+            }
 
+            // A whole answer may still be waiting for room when the server has gone. Each time the
+            // guest takes some, try the input again before letting it see the end.
+            loop {
                 while filter.s2c_in.len() >= 2 {
                     let msg_len = usize::from(u16::from_be_bytes([filter.s2c_in[0], filter.s2c_in[1]]));
                     if !(DNS_HEADER_LEN..=MAX_DNS_MESSAGE_LEN).contains(&msg_len) {
@@ -263,18 +272,17 @@ impl NetEngine {
                     self.abort_and_remove_tcp_conn(id);
                     return true;
                 }
+                if !sock.can_send() || filter.s2c_out.is_empty() {
+                    break;
+                }
+                let (head, _) = filter.s2c_out.as_slices();
+                let sent = sock.send_slice(head).unwrap_or(0);
+                if sent == 0 {
+                    break;
+                }
+                filter.s2c_out.drain(..sent);
+                progress = true;
             }
-        }
-
-        // 6. Flush validated DNS responses back to the guest via smoltcp.
-        while sock.can_send() && !filter.s2c_out.is_empty() {
-            let (head, _) = filter.s2c_out.as_slices();
-            let sent = sock.send_slice(head).unwrap_or(0);
-            if sent == 0 {
-                break;
-            }
-            filter.s2c_out.drain(..sent);
-            progress = true;
         }
 
         if conn.host_eof
@@ -293,3 +301,7 @@ impl NetEngine {
         progress
     }
 }
+
+#[cfg(test)]
+#[path = "dns_tcp_tests.rs"]
+mod tests;

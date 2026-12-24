@@ -3,14 +3,17 @@
 
 use super::*;
 use crate::net::dhcp_dns::{GUEST_IPV4, GW_IPV4, GW_IPV6_ULA, GW_MAC};
+#[cfg(windows)]
+use crate::net::nat::awake;
 use crate::net::nat::tests_v6::{GUEST_V6, Nat};
-use smoltcp::socket::tcp::Socket;
+use smoltcp::socket::tcp::{Socket, State};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+const FIN: u8 = 0x01;
 const SYN: u8 = 0x02;
 const RST: u8 = 0x04;
 const ACK: u8 = 0x10;
@@ -166,6 +169,8 @@ struct Connection {
     end: u32,
     furthest: u32,
     received: Vec<u8>,
+    /// Segments with data from before `got`.
+    again: usize,
 }
 
 impl Connection {
@@ -208,10 +213,17 @@ impl Connection {
             end,
             furthest: end,
             received,
+            again: 0,
         };
         this.ack();
         this.turn();
         this
+    }
+
+    /// Says what it got, and how much room it has.
+    fn say(&mut self, window: u16) {
+        let tcp = Tcp { seq: self.sent, ack: self.got, window, ..PLAIN };
+        self.nat.engine.process_guest_frame(&frame(self.v6, true, self.port, tcp));
     }
 
     fn send(&mut self, seq: u32, data: &[u8]) {
@@ -227,6 +239,13 @@ impl Connection {
     fn data(&self, from: u32, len: u32) -> Vec<u8> {
         let at = from.wrapping_sub(self.first);
         (at..at + len).map(|n| (n % 251) as u8).collect()
+    }
+
+    /// The guest has nothing more to send.
+    fn finish(&mut self) {
+        let tcp = Tcp { seq: self.sent, ack: self.got, flags: ACK | FIN, window: 0x2000, ..PLAIN };
+        self.nat.engine.process_guest_frame(&frame(self.v6, true, self.port, tcp));
+        self.sent = self.sent.wrapping_add(1);
     }
 
     fn send_new(&mut self, len: u32) {
@@ -254,8 +273,9 @@ impl Connection {
             if after(self.end, self.furthest) {
                 self.furthest = self.end;
             }
+            let data = &tcp[usize::from(tcp[12] >> 4) * 4..];
+            self.again += usize::from(!data.is_empty() && after(self.got, number(tcp, 4)));
             if number(tcp, 4) == self.got {
-                let data = &tcp[usize::from(tcp[12] >> 4) * 4..];
                 self.received.extend(data);
                 self.got = self.got.wrapping_add(data.len() as u32);
             }
@@ -284,6 +304,15 @@ impl Connection {
         assert!((1..32).contains(&rest), "{rest} bytes that it was let send once");
         self.send_new(rest);
         self.turn();
+    }
+
+    /// Nothing more fits into the guest's queue, nor behind it.
+    fn fill_queue(&mut self) {
+        let sink = &mut self.nat.engine.dev.tx_sink;
+        while sink.has_space_for(1514) {
+            sink.send_frame(&[0; 1514]);
+        }
+        (0..64).for_each(|_| sink.send_frame(&[0; 1514]));
     }
 
     fn socket(&mut self) -> &mut Socket<'static> {
@@ -334,6 +363,276 @@ fn a_guest_never_has_to_send_anything_again() {
             assert_eq!(connection.socket().send_queue(), 0, "an ACK is dropped (IPv6: {v6})");
         }
         assert!(read == connection.data(connection.first, read.len() as u32), "it came changed");
+    }
+}
+
+#[test]
+fn what_a_guest_threw_away_comes_again_at_once() {
+    const SIZE: usize = 100_000;
+    let data: Vec<u8> = (0..SIZE).map(|n| (n % 241) as u8).collect();
+    for (v6, window) in [(false, 5), (false, 0x2000), (true, 5), (true, 0x2000)] {
+        let what = format!("IPv6: {v6}, window: {window}");
+        let mut connection = Connection::new(v6);
+        for kept in [1000, 0, SIZE - 1] {
+            assert_eq!(connection.program.write(&data).unwrap(), SIZE);
+            let start = connection.got;
+            let late = Instant::now() + Duration::from_secs(30);
+            while connection.received.len() < SIZE {
+                assert!(Instant::now() < late, "{} bytes came ({what})", connection.received.len());
+                connection.turn();
+            }
+            // Its memory is full. It keeps the first bytes only, and shuts its window.
+            connection.received.truncate(kept);
+            connection.got = start.wrapping_add(kept as u32);
+            connection.say(0);
+            for _ in 0..10 {
+                assert_eq!(connection.turn(), 0, "a guest without room is sent something ({what})");
+            }
+            // From the word of new room on, each turn brings the next bytes, without any wait.
+            while connection.received.len() < SIZE {
+                connection.say(window);
+                let before = connection.received.len();
+                connection.turn();
+                assert!(connection.received.len() > before, "nothing comes after {before} bytes ({what})");
+            }
+            assert!(connection.received == data, "it came changed ({what})");
+            connection.ack();
+            connection.turn();
+            assert_eq!(connection.socket().send_queue(), 0, "it isn't done ({what})");
+            assert_eq!(connection.turn(), 0, "something comes for nothing ({what})");
+            connection.received.clear();
+        }
+    }
+}
+
+/// It takes only what comes next, and says nothing of what it throws away behind that.
+#[test]
+fn a_guest_that_stays_short_of_memory_misses_nothing_for_long() {
+    const SIZE: usize = 8 << 20;
+    let data: Vec<u8> = (0..SIZE).map(|n| (n % 241) as u8).collect();
+    for v6 in [false, true] {
+        let mut connection = Connection::new(v6);
+        let (mut written, mut acked, mut rounds, mut most) = (0, 0, 0, 0);
+        let late = Instant::now() + Duration::from_secs(60);
+        for shut_at in [1 << 20, 2 << 20] {
+            // It gets a buffer full, keeps the first bytes, and shuts its window.
+            while connection.received.len() < shut_at {
+                assert!(Instant::now() < late, "{} bytes came (IPv6: {v6})", connection.received.len());
+                written += connection.program.write(&data[written..]).unwrap_or(0);
+                connection.turn();
+                if connection.received.len() < shut_at {
+                    acked = connection.received.len();
+                    connection.ack();
+                }
+            }
+            while connection.turn() > 0 {}
+            let kept = acked + 1000;
+            assert!(kept < connection.received.len());
+            connection.got = connection.got.wrapping_sub((connection.received.len() - kept) as u32);
+            connection.received.truncate(kept);
+            connection.say(0);
+            connection.turn();
+            let end = connection.received.len() + connection.socket().send_queue();
+            connection.ack();
+            while connection.received.len() < end {
+                written += connection.program.write(&data[written..]).unwrap_or(0);
+                let (before, again) = (connection.received.len(), connection.again);
+                connection.turn();
+                assert!(
+                    connection.received.len() > before,
+                    "nothing comes after {before} bytes (IPv6: {v6})"
+                );
+                // A guest would wait with its ACK if a single segment came only once.
+                let is_answered_at_once =
+                    connection.again > again || connection.received.len() - before > 1460;
+                assert!(is_answered_at_once, "it comes once after {before} bytes (IPv6: {v6})");
+                acked = connection.received.len();
+                connection.ack();
+                rounds += 1;
+            }
+        }
+        // Its own window counts again.
+        while connection.received.len() < SIZE {
+            assert!(Instant::now() < late, "{} bytes came (IPv6: {v6})", connection.received.len());
+            written += connection.program.write(&data[written..]).unwrap_or(0);
+            let before = connection.received.len();
+            connection.turn();
+            most = most.max(connection.received.len() - before);
+            connection.ack();
+        }
+        assert!(connection.received == data, "it came changed (IPv6: {v6})");
+        assert!(rounds > 100, "nothing was missing (IPv6: {v6})");
+        assert!(most > 100_000, "{most} bytes at once at most (IPv6: {v6})");
+    }
+}
+
+/// Its queue is full just when it is to get again what it threw away.
+#[test]
+fn what_is_sent_again_waits_for_room_in_the_queue() {
+    // It shuts its window (0), sends an ACK (a), data of its own (d) or its FIN (f), and the NAT has a turn (t).
+    // It throws away what comes, and its queue is full again (x). It has more and more room (1, 2, 3).
+    let kinds = [
+        "0at",
+        "aaaat",
+        "0atttt",
+        "aaaatttt",
+        "0atdt",
+        "aaaatdt",
+        "0atdtdatdt",
+        "aaaadt",
+        "aadaaat",
+        "0datdat",
+        "aaaataaat",
+        "aaaft",
+        "aaaaft",
+        "aaaatft",
+        "0atft",
+        "0axd123t",
+        "0axd123tttt",
+        "0axaaat",
+    ];
+    thread::scope(|scope| {
+        for does in kinds {
+            scope.spawn(move || {
+                for (v6, is_idle) in [(false, false), (true, false), (false, true), (true, true)] {
+                    it_gets_what_it_misses_after(does, v6, is_idle);
+                }
+            });
+        }
+    });
+}
+
+fn it_gets_what_it_misses_after(does: &str, v6: bool, is_idle: bool) {
+    const SIZE: usize = 100_000;
+    let data: Vec<u8> = (0..SIZE).map(|n| (n % 241) as u8).collect();
+    let what = format!("IPv6: {v6}, it does {does}, idle before: {is_idle}");
+    let mut connection = Connection::new(v6);
+    for kept in [0, 1000] {
+        // As an answer to being asked whether it's still there.
+        for _ in 0..if is_idle { 5 } else { 0 } {
+            connection.ack();
+            connection.turn();
+        }
+        assert_eq!(connection.program.write(&data).unwrap(), SIZE);
+        let start = connection.got;
+        let late = Instant::now() + Duration::from_secs(10);
+        while connection.received.len() < SIZE {
+            assert!(Instant::now() < late, "{} bytes came ({what})", connection.received.len());
+            connection.turn();
+        }
+        connection.received.truncate(kept);
+        connection.got = start.wrapping_add(kept as u32);
+        connection.fill_queue();
+        for does in does.chars() {
+            match does {
+                '0' => connection.say(0),
+                'a' => connection.ack(),
+                'd' => connection.send_new(10),
+                'f' => connection.finish(),
+                'x' => {
+                    while !connection.nat.answers().is_empty() {}
+                    connection.fill_queue();
+                }
+                '1'..='9' => connection.say(0x2000 + does as u16),
+                _ => {
+                    let engine = &mut connection.nat.engine;
+                    engine.dev.tx_sink.drain_deferred();
+                    engine.repeat_what_was_refused();
+                    engine.iface.poll(engine.smol_now(), &mut engine.dev, &mut engine.sockets);
+                }
+            }
+        }
+        // From now on it takes what comes.
+        let started = Instant::now();
+        while connection.received.len() < SIZE {
+            let len = connection.received.len();
+            assert!(started.elapsed() < Duration::from_secs(5), "{len} bytes came ({what}, {kept} kept)");
+            if connection.turn() > 0 {
+                connection.ack();
+            } else {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert!(connection.received == data, "it came changed ({what})");
+        connection.ack();
+        connection.turn();
+        assert_eq!(connection.socket().send_queue(), 0, "it isn't done ({what})");
+        connection.received.clear();
+        if does.contains('f') {
+            break;
+        }
+    }
+}
+
+/// It says what it misses without end, and takes nothing.
+#[test]
+fn a_guest_that_takes_nothing_has_no_more_and_more_kept_for_it() {
+    const SIZE: usize = 100_000;
+    for v6 in [false, true] {
+        let mut connection = Connection::new(v6);
+        assert_eq!(connection.program.write(&[7; SIZE]).unwrap(), SIZE);
+        let start = connection.got;
+        while connection.received.len() < SIZE {
+            connection.turn();
+        }
+        connection.got = start;
+        let engine = &mut connection.nat.engine;
+        while engine.dev.tx_sink.has_space_for(1514) {
+            engine.dev.tx_sink.send_frame(&[0; 1514]);
+        }
+        for n in 0..20_000 {
+            connection.say([0, 0x2000, 0x2000, 0x2000, 0x2000, 0x1000][n % 6]);
+            if n % 7 == 0 {
+                let engine = &mut connection.nat.engine;
+                engine.dev.tx_sink.drain_deferred();
+                engine.repeat_what_was_refused();
+                engine.iface.poll(engine.smol_now(), &mut engine.dev, &mut engine.sockets);
+                let sink = &engine.dev.tx_sink;
+                assert!(sink.deferred.len() <= 64 && engine.dev.ingress.is_empty(), "IPv6: {v6}");
+                // Nothing is due at once either, as it has to make room first.
+                assert_ne!(engine.compute_wait_timeout(), Some(Duration::ZERO), "IPv6: {v6}");
+            }
+        }
+    }
+}
+
+/// A program in it reads slowly. It has thrown nothing away.
+#[test]
+fn a_guest_that_was_only_full_gets_nothing_twice() {
+    const STEP: u32 = 1 << 7;
+    const ROOM: u32 = 0x2000 * STEP;
+    let data: Vec<u8> = (0..3 * ROOM).map(|n| (n % 241) as u8).collect();
+    for v6 in [false, true] {
+        let mut connection = Connection::new(v6);
+        let mut written = 0;
+        let mut shut = 0;
+        let mut acked = connection.got;
+        let mut end = acked.wrapping_add(ROOM);
+        // Until it is full, its window ends at the same place, and never before that.
+        let mut say = |connection: &mut Connection, ack: u32| {
+            let steps = end.wrapping_sub(ack).div_ceil(STEP);
+            end = ack.wrapping_add(steps * STEP);
+            let got = std::mem::replace(&mut connection.got, ack);
+            connection.say(steps as u16);
+            connection.got = got;
+            if steps == 0 {
+                end = end.wrapping_add(ROOM);
+                shut += 1;
+            }
+        };
+        let late = Instant::now() + Duration::from_secs(60);
+        while connection.received.len() < data.len() {
+            assert!(Instant::now() < late, "{} bytes came (IPv6: {v6})", connection.received.len());
+            written += connection.program.write(&data[written..]).unwrap_or(0);
+            connection.turn();
+            // With much on the way, it has seen only half of it when it answers.
+            let new = connection.got.wrapping_sub(acked);
+            acked = acked.wrapping_add(if new > 10_000 { new / 2 } else { new });
+            say(&mut connection, acked);
+        }
+        assert!(connection.received == data, "it came changed (IPv6: {v6})");
+        assert!(shut > 1, "it was never full (IPv6: {v6})");
+        assert_eq!(connection.again, 0, "segments that came again (IPv6: {v6})");
     }
 }
 
@@ -396,6 +695,21 @@ fn a_guest_is_heard_while_the_program_on_the_host_reads_nothing() {
     }
 }
 
+/// The other side of a sleep that counts as nothing: a guest or a program that is really gone is still found out.
+#[cfg(windows)]
+#[test]
+fn a_guest_that_is_silent_while_the_pc_is_awake_loses_its_connection() {
+    for v6 in [false, true] {
+        let mut nat = Connection::new(v6).nat;
+        for (seconds, left) in [(60, 1), (120, 0)] {
+            crate::net::nat::awake::go_on(Duration::from_secs(seconds));
+            nat.answers();
+            nat.engine.reap_closed_tcp();
+            assert_eq!(nat.engine.tcp_conns.len(), left, "after {seconds} s more (IPv6: {v6})");
+        }
+    }
+}
+
 #[test]
 fn acks_without_end_cost_nothing_and_keep_no_connection_alive() {
     let mut connection = Connection::new(false);
@@ -433,5 +747,74 @@ fn acks_without_end_cost_nothing_and_keep_no_connection_alive() {
         connection.ack();
         connection.turn();
         thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The guest is slow, so there is always something that waits for room, here of others.
+#[test]
+fn a_connection_that_has_ended_waits_for_its_last_answer_only_while_nobody_needs_its_place() {
+    let other = TcpListener::bind("[::1]:0").unwrap();
+    for forward_waits in [false, true] {
+        let mut connection = Connection::new(false);
+        connection.program = TcpStream::connect(other.local_addr().unwrap()).unwrap();
+        let late = Instant::now() + Duration::from_secs(30);
+        while connection.socket().state() != State::FinWait1 {
+            assert!(Instant::now() < late, "the end of the program never came");
+            connection.turn();
+            thread::sleep(Duration::from_millis(1));
+        }
+        connection.got = connection.got.wrapping_add(1);
+        let fin = Tcp { seq: connection.sent, ack: connection.got, flags: FIN | ACK, ..PLAIN };
+        connection.nat.engine.process_guest_frame(&frame(false, true, connection.port, fin));
+        connection.turn();
+        assert_eq!(connection.socket().state(), State::TimeWait);
+
+        let engine = &mut connection.nat.engine;
+        let ended = *engine.tcp_conns.keys().next().unwrap();
+        engine.dev.tx_sink.kept_back = true;
+        engine.reap_closed_tcp();
+        assert!(engine.tcp_conns.contains_key(&ended), "its last answer may be lost");
+        engine.budget.max_tcp = 1;
+        if forward_waits {
+            engine.forwards_paused = true;
+            engine.reap_closed_tcp();
+        } else {
+            let port = other.local_addr().unwrap().port();
+            connection.nat.tcp_pkt(GW_IPV6_ULA, port, 45_100, 100, SYN);
+            assert_eq!(connection.nat.engine.tcp_conns.len(), 1, "the new one has no place");
+        }
+        assert!(!connection.nat.engine.tcp_conns.contains_key(&ended), "it is kept");
+    }
+}
+
+/// Two minutes of silence end a connection, unless the guest can't say anything.
+#[cfg(windows)]
+#[test]
+fn a_held_guest_keeps_its_connections_and_a_silent_one_does_not() {
+    for (v6, held) in [(false, true), (true, true), (false, false)] {
+        let connection = Connection::new(v6);
+        let (mut nat, port) = (connection.nat, connection.port);
+        nat.hold(held);
+        let before = nat.engine.smol_now();
+        awake::go_on(Duration::from_secs(3 * 3600));
+        nat.answers();
+        if held {
+            assert_eq!(nat.engine.smol_now(), before, "its time went on");
+            assert_eq!(nat.engine.compute_wait_timeout(), None);
+            // One more has no place, and doesn't take the place of the one that is there.
+            let places = std::mem::replace(&mut nat.engine.budget.max_tcp, 1);
+            nat.tcp_pkt(GW_IPV6_ULA, port, 45_000, 100, SYN);
+            assert!(nat.engine.tcp_tuples.keys().map(|tuple| tuple.guest_port).eq([GUEST_PORT]));
+            nat.engine.budget.max_tcp = places;
+        }
+        nat.hold(false);
+        nat.answers();
+        nat.engine.reap_closed_tcp();
+        assert_eq!(nat.engine.tcp_conns.len(), usize::from(held));
+        // From then on its silence counts again.
+        awake::go_on(Duration::from_secs(600));
+        nat.answers();
+        nat.engine.reap_closed_tcp();
+        assert!(nat.engine.tcp_conns.is_empty());
     }
 }

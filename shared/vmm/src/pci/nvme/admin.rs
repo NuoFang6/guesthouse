@@ -418,7 +418,7 @@ impl NvmeCore {
                             need_flush = true;
                         }
                         st.features.vwc = enable;
-                        self.vwc_enabled.store(enable != 0, Ordering::Release);
+                        self.vwc_enabled.store(enable != 0, Ordering::SeqCst);
                         (0, NVME_SUCCESS)
                     }
                 }
@@ -473,8 +473,13 @@ impl NvmeCore {
         };
 
         if need_flush {
-            self.io_pool.wait_pending_writes();
-            let _ = self.backend.flush();
+            self.wait_pending_writes();
+            if self.backend.flush().is_err() {
+                // The old cached writes may still be volatile. Leave disabling the cache retryable.
+                self.ctrl.lock().unwrap().features.vwc = 1;
+                self.vwc_enabled.store(true, Ordering::Release);
+                return (0, NVME_WRITE_FAULT);
+            }
         }
         res
     }

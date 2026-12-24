@@ -27,7 +27,7 @@ pub fn state_of(stat: &str) -> Option<char> {
 /// A process as it was when it was seen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Seen {
-    started: u64,
+    pub started: u64,
     pub pid: u32,
 }
 

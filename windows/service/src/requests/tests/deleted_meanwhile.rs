@@ -75,7 +75,7 @@ fn every_request_is_answered_while_its_machine_comes_and_goes() {
     record.save(&disk).unwrap();
     let settings = service.machines().lock()["win"].settings.clone();
     // A start gets as far as it does while Hyper-V is being turned on, so none runs.
-    service.turning.lock().unwrap().on = Some(None);
+    service.turning.lock().unwrap().on = Some((WindowsFeature::HyperV, None));
 
     let name = || "win".to_owned();
     let share = |on, pairing| Request::Share { name: name(), on, pairing, pairing_seconds: None };
@@ -84,6 +84,7 @@ fn every_request_is_answered_while_its_machine_comes_and_goes() {
         Request::Stop { name: name() },
         Request::End { name: name() },
         Request::Screen { name: name() },
+        Request::RemoteDesktop { name: name() },
         Request::View { name: name() },
         Request::McpScreen { name: name() },
         Request::RemoteView { name: name() },
@@ -94,6 +95,8 @@ fn every_request_is_answered_while_its_machine_comes_and_goes() {
         Request::Grow { name: name(), size_gb: 128 },
         // Into the folder its disks are in, which is refused once the machine has been looked at.
         Request::Move { name: name(), folder: PathBuf::new() },
+        // By a name that none can have, refused after the same look.
+        Request::Duplicate { name: name(), copy: Some(String::new()), folder: None },
         // The first takes its files with it, and the others are refused for that.
         Request::Delete { name: name() },
     ];

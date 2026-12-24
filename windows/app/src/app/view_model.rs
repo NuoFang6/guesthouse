@@ -1,7 +1,8 @@
 //! Maps live backend [`Main`] state into pure [`guesthouse_ui::AppModel`] snapshots.
 
 use guesthouse_control::{
-    Card, HyperV, Machine, NetworkMode, SnapshotInfo, State, Support, System, VmmBackend,
+    Card, DESKTOP_PORT, HyperV, Machine, NetworkMode, SnapshotInfo, State, Support, System, VmmBackend,
+    desktop_forward,
 };
 use guesthouse_ui::{
     AppModel, ConsoleVm, CredentialsVm, GuestKind, HardwareDraftVm, MachineIcon, MachineStatus, MachineVm,
@@ -12,6 +13,7 @@ use guesthouse_ui::{
 use super::app_modals_vm::{dialog_vm, palette_vm, report_vm, settings_vm, update_news};
 use super::ui_actions::tab_for_section;
 use super::{ConsoleState, Kind, Main, now_ms};
+use crate::hyper_v::{Feature, restart_waits_words, waits_words};
 use crate::palette;
 use crate::remote_view::{PairingShown, pairing_left, proposed, waiting_left};
 
@@ -19,7 +21,6 @@ use crate::remote_view::{PairingShown, pairing_left, proposed, waiting_left};
 pub(super) fn state_sort_rank(state: State) -> u8 {
     match state {
         State::Running => 0,
-        // The Windows host never sends a paused machine: see `guesthouse_state_core::common`.
         State::Starting | State::Installing | State::Stopping | State::StoppingStalled | State::Paused => 1,
         State::Off | State::Failed => 2,
     }
@@ -156,11 +157,18 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         if is_selected { main.log.iter().filter(|l| l.kind == Kind::Problem).count() } else { 0 };
 
     let addr = super::address(m);
-    let can_rdp = m.system == System::Windows && addr.is_some() && m.state == State::Running;
+    // Guesthouse's own VMM has a network of its own for each guest, so there only a forward leads to it.
+    let forward = desktop_forward(&m.forwards).filter(|_| m.network);
+    let no_way = m.vmm_backend == VmmBackend::Native && forward.is_none();
+    let can_rdp = m.system == System::Windows && addr.is_some() && m.state == State::Running && !no_way;
     // Short, to leave it room beside the button. The service keeps the last run's address, so
     // one that's off can have an address too, and not be reached.
     let rdp_note = match addr.filter(|_| can_rdp) {
+        Some(_) if m.vmm_backend == VmmBackend::Native => {
+            format!("127.0.0.1:{}, needs Pro", forward.unwrap_or_default())
+        }
         Some(ip) => format!("{ip}, needs Pro"),
+        None if no_way && m.network => format!("Needs a forward to {DESKTOP_PORT}"),
         None => "Once it's on the network".to_owned(),
     };
     let account = main.account.as_ref().filter(|a| a.machine == m.name);
@@ -200,8 +208,9 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         },
     };
 
-    let (preview_image, preview_age) =
-        if m.state == State::Running { main.previews.cached(&m.name) } else { (None, None) };
+    // A paused machine still shows the last there was. No new one is asked for.
+    let has_preview = matches!(m.state, State::Running | State::Paused);
+    let (preview_image, preview_age) = if has_preview { main.previews.cached(&m.name) } else { (None, None) };
 
     MachineVm {
         name: m.name.clone(),
@@ -218,13 +227,15 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         can_start: palette::can_start(m),
         can_stop: palette::can_ask_to_stop(m) || palette::can_force_stop(m),
         stop_label: if palette::can_force_stop(m) { "Force Stop" } else { "Shut Down" }.into(),
+        power_menu: super::pausing::power_menu(m),
         can_screen: palette::can_open_screen(m, addr.is_some()),
         no_screen: m.system == System::Linux && !palette::linux_has_screen(m),
         can_rdp,
         rdp_note,
         ssh_lines,
         credentials,
-        console: Some(console),
+        // It's Hyper-V's. On Guesthouse's own VMM the screen shows the firmware and the setup too.
+        console: (!palette::is_on_own_vmm(m)).then_some(console),
         graphics_summary: gfx_sum,
         graphics_detail: gfx_det,
         specs: crate::specs::of(m),
@@ -236,7 +247,12 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         network_detail: format!("{} · {forwards}", m.address.as_deref().unwrap_or("No IP yet")),
         overview_banners: shut_down_note(m).into_iter().collect(),
         needs_restart_banner: m.problem.clone().or_else(|| {
-            matches!(main.hyper_v(), HyperV::RestartPending).then(|| crate::hyper_v::RESTART_LINE.to_owned())
+            let line = match (main.hyper_v(), main.platform()) {
+                (HyperV::RestartPending, _) => crate::hyper_v::RESTART_LINE,
+                (_, HyperV::RestartPending) => crate::hyper_v::PLATFORM_RESTART_LINE,
+                _ => return None,
+            };
+            Some(line.to_owned())
         }),
         install_step: if m.state == State::Installing { m.working.clone() } else { None },
         install_detail: None,
@@ -357,6 +373,10 @@ fn sharing_vm(main: &Main, m: &Machine) -> SharingVm {
     }
 }
 
+/// Beside the cards of a machine that Native Backend was just turned on for, if its card went to None by itself.
+const NO_CARD_YET: &str = "Changed to None, as Guesthouse's own VMM can't give a machine a card yet. If you turn \
+                           Native Backend off again later, choose Auto here too.";
+
 fn hardware_vm(main: &Main, m: &Machine) -> HardwareDraftVm {
     let draft = main.draft.as_ref().filter(|d| d.machine == m.name);
     let can_edit = m.state == State::Off && !m.needs_owner;
@@ -380,6 +400,7 @@ fn hardware_vm(main: &Main, m: &Machine) -> HardwareDraftVm {
     let own_vmm = main.status().map(|status| &status.native_vmm);
     let can_be_native = own_vmm.is_some_and(|own| own.available);
     let native_refused = own_vmm.filter(|own| !own.available).and_then(|own| own.reason.clone());
+    let is_on_it = m.vmm_backend == VmmBackend::Native;
 
     HardwareDraftVm {
         memory_gb: mem_gb,
@@ -390,19 +411,24 @@ fn hardware_vm(main: &Main, m: &Machine) -> HardwareDraftVm {
         cpus_max: 32,
         gpu_mode,
         gpu_modes,
+        card_note: draft
+            .is_some_and(|d| d.card_goes_with_vmm && d.card != m.chosen_card)
+            .then(|| NO_CARD_YET.to_owned()),
         gpu_name: m.card.clone().unwrap_or_else(|| "Automatic host GPU".into()),
         show_dlss: super::offers_dlss(m.system, card, main.cards()),
         dlss: draft.map_or(m.nvapi_wrapper, |d| d.nvapi_wrapper),
         show_tpm: m.system == System::Windows,
         tpm: draft.map_or(m.tpm, |d| d.tpm),
         nested_virtualization: draft.map_or(m.nested_virtualization, |d| d.nested_virtualization),
+        camera: draft.map_or(m.camera, |d| d.camera),
         // One that is on it can always be taken off it.
-        show_native: can_be_native
-            || native_refused.is_some()
-            || native
-            || m.vmm_backend == VmmBackend::Native,
+        show_native: can_be_native || native_refused.is_some() || native || is_on_it,
         native,
+        // One whose switch was only just turned off is on it until that's saved, so it can be turned on again.
+        can_change_native: can_edit && (native || is_on_it || native_refused.is_none()),
         native_refused,
+        on_own_partitions: m.drive.is_some(),
+        platform: crate::hyper_v::platform_shown(&main.platform(), main.turning_on()),
         dirty: draft.is_some_and(|d| d.changed(m)),
         saving: draft.is_some_and(|d| d.saving),
         can_edit,
@@ -449,6 +475,14 @@ fn network_vm(main: &Main, m: &Machine) -> NetworkDraftVm {
             .collect()
     };
 
+    let waits = main.turning_on() == Some(Feature::HypervisorPlatform);
+    let waits_words = match main.hyper_v() {
+        HyperV::Off => Some(waits_words(Feature::HyperV, Feature::HypervisorPlatform)),
+        HyperV::RestartPending => Some(restart_waits_words(Feature::HyperV, Feature::HypervisorPlatform)),
+        _ => None,
+    };
+    let waits_note = waits_words.filter(|_| waits);
+
     NetworkDraftVm {
         enabled: draft.map_or(m.network, |d| d.network),
         selected_mode,
@@ -456,11 +490,11 @@ fn network_vm(main: &Main, m: &Machine) -> NetworkDraftVm {
         forwards,
         new_host_port: main.pending_fwd_host.clone(),
         new_guest_port: main.pending_fwd_guest.clone(),
-        new_protocol: main.pending_fwd_proto.clone(),
         hyper_v_needed: matches!(main.hyper_v(), HyperV::Off),
         restart_pending: matches!(main.hyper_v(), HyperV::RestartPending),
-        hyper_v_note: main.bridging().and_then(|b| b.reason.clone()),
-        hyper_v_busy: main.hyper_v_asking || matches!(main.hyper_v(), HyperV::TurningOn { .. }),
+        hyper_v_note: waits_note.or_else(|| main.bridging().and_then(|b| b.reason.clone())),
+        hyper_v_busy: main.turning_on() == Some(Feature::HyperV),
+        hyper_v_waits: waits,
         forwards_problem: draft
             .and_then(|d| (!d.forwards.is_empty()).then(|| d.forwards_problem()).flatten()),
         dirty: draft.is_some_and(|d| d.changed(m)),
@@ -603,6 +637,11 @@ fn storage_vm(main: &Main, m: &Machine) -> StorageVm {
         disk_folder,
         disk_problem: m.problem.clone(),
         can_move: can_edit && m.working.is_none() && m.problem.is_none(),
+        can_duplicate: can_edit
+            && m.working.is_none()
+            && m.problem.is_none()
+            && m.set_up
+            && m.drive.is_none(),
         drive_summary,
         drive_check_badge,
         drive_check_line,

@@ -111,6 +111,17 @@ impl<W: Work> Service<W> {
         Answer::DriveSetupPlan { plan }
     }
 
+    /// The card whose driver a setup of `name` puts in. One that was taken away counts if this PC still has it, as the
+    /// machine can have it back with no other setup.
+    fn card_of_setup(&self, name: &str) -> Card {
+        let settings = self.machines.lock()[name].settings.clone();
+        let made_for = settings.made_for_card();
+        let cards = self.cards();
+        let is_here =
+            resolved(made_for, &cards).is_some_and(|card| cards.iter().any(|known| known.name == card));
+        if is_here { made_for.clone() } else { settings.card }
+    }
+
     pub(super) fn drive_setup(&self, asked: &str, remove: bool, asker: &Asker) -> Answer {
         let (name, source, found) = match self.drive_machine(asked, asker) {
             Ok(found) => found,
@@ -140,10 +151,12 @@ impl<W: Work> Service<W> {
             entry.busy = Some(doing.to_owned());
         }
         self.machines.tell(&name, Event::Note(format!("{doing}.")));
-        let card = self.machines.lock()[&name].settings.card.clone();
+        let card = self.card_of_setup(&name);
         let disk = self.machines.store.disk(&name);
         let sink = self.machines.sink(&name);
-        let armed = self.work.drive_setup(&source, &disk, remove, &gpu_choice(&card), sink.as_ref());
+        // A removal puts no driver in, and the PC may no longer have the machine's card.
+        let card = if remove { GpuChoice::None } else { gpu_choice(&card) };
+        let armed = self.work.drive_setup(&source, &disk, remove, &card, sink.as_ref());
         if let Some(entry) = self.machines.lock().get_mut(&name) {
             entry.busy = None;
         }

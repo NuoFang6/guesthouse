@@ -2,6 +2,7 @@
 //! `smoltcp 0.14` device adapter backed by BAR 4 SHM rings and interface/socket builders.
 
 use super::fragments::send_in_pieces;
+use super::thrown::Repeats;
 use super::window::keep_a_step_back;
 use crate::net::dhcp_dns::{ETH_HLEN, GW_IPV4, GW_IPV6_LL, GW_IPV6_ULA, GW_MAC};
 use crate::net::ring::NetRxRings;
@@ -18,6 +19,10 @@ pub(super) const BUF_POOL_CAP: usize = 256;
 
 /// Maximum deferred egress frames when guest RX ring is temporarily full.
 const DEFERRED_EGRESS_CAP: usize = 64;
+/// Leave half the queue for answers to frames the guest sends us.
+const DEFERRED_BATCH: usize = DEFERRED_EGRESS_CAP / 2;
+/// Going through that queue costs a copy. Send eight batches straight to the ring between two of them.
+const DIRECT_FRAMES: usize = 8 * DEFERRED_BATCH;
 
 // ---------------------------------------------------------------------------
 // smoltcp Device Adapter Backed by BAR 4 SHM Rings
@@ -31,6 +36,10 @@ pub(super) struct EgressSink {
     scratch: Vec<u8>,
     pub(super) deferred: VecDeque<Vec<u8>>,
     deferred_pool: Vec<Vec<u8>>,
+    direct_left: usize,
+    /// Whether smoltcp had more to send in its last turn than the guest has room for.
+    pub(super) kept_back: bool,
+    pub(super) repeats: Repeats,
 }
 
 impl EgressSink {
@@ -42,6 +51,9 @@ impl EgressSink {
             scratch: vec![0u8; 65_568],
             deferred: VecDeque::with_capacity(DEFERRED_EGRESS_CAP),
             deferred_pool: Vec::with_capacity(DEFERRED_EGRESS_CAP),
+            direct_left: 0,
+            kept_back: false,
+            repeats: Repeats::default(),
         }
     }
 
@@ -56,6 +68,7 @@ impl EgressSink {
     }
 
     pub(super) fn clear_deferred(&mut self) {
+        self.direct_left = 0;
         while let Some(buf) = self.deferred.pop_front() {
             if self.deferred_pool.len() < DEFERRED_EGRESS_CAP {
                 self.deferred_pool.push(buf);
@@ -185,6 +198,7 @@ impl TxToken for SmolTxToken<'_> {
         }
         let res = f(&mut self.sink.scratch[..len]);
         keep_a_step_back(&mut self.sink.scratch[..len]);
+        let goes_twice = self.sink.repeats.goes_out(&self.sink.scratch[..len]);
         let q = self.sink.rings.select_rx_queue(&self.sink.scratch[..len]);
         if !self.sink.deferred.is_empty() {
             self.sink.drain_deferred();
@@ -199,6 +213,11 @@ impl TxToken for SmolTxToken<'_> {
             buf.clear();
             buf.extend_from_slice(&self.sink.scratch[..len]);
             self.sink.deferred.push_back(buf);
+        }
+        if goes_twice {
+            let frame = std::mem::take(&mut self.sink.scratch);
+            self.sink.send_piece(&frame[..len]);
+            self.sink.scratch = frame;
         }
         res
     }
@@ -224,10 +243,24 @@ impl Device for SmolShmDevice {
     }
 
     fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
-        if !self.tx_sink.has_space_for(self.mtu + ETH_HLEN) {
+        // smoltcp starts at the first socket each time. If the guest makes just one place at a time,
+        // let the later sockets queue their frames behind the first one.
+        let sink = &mut self.tx_sink;
+        if sink.deferred.len() >= DEFERRED_BATCH {
+            sink.direct_left = DIRECT_FRAMES;
+            sink.kept_back = true;
+            sink.repeats.is_one_refused = true;
             return None;
         }
-        Some(SmolTxToken { sink: &mut self.tx_sink })
+        if sink.direct_left > 0 {
+            if !sink.has_space_for(self.mtu + ETH_HLEN) {
+                sink.kept_back = true;
+                sink.repeats.is_one_refused = true;
+                return None;
+            }
+            sink.direct_left -= 1;
+        }
+        Some(SmolTxToken { sink })
     }
 
     fn capabilities(&self) -> DeviceCapabilities {

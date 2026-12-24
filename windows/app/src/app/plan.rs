@@ -3,7 +3,7 @@
 //! What the New machine form says will happen, in plain words, before Create Machine; and how far a
 //! download has got, read from the service's notes while it makes the machine.
 
-use guesthouse_control::{DEFAULT_USER, Desktop, Distro};
+use guesthouse_control::{Card, DEFAULT_USER, Desktop, Distro};
 
 use super::choices::{Choice, release};
 use super::{DESKTOPS, EDITIONS, Form, Kind, Line};
@@ -76,7 +76,11 @@ pub fn plan(form: &Form) -> Vec<String> {
         steps.push(desktop_step(choice, form.desktop()));
     }
     steps.push(
-        "Its first boot sets it up without the card, and it has its card from the next boot on.".to_owned(),
+        match form.given_card() {
+            Card::None => "Its first boot sets it up.",
+            _ => "Its first boot sets it up without the card, and it has its card from the next boot on.",
+        }
+        .to_owned(),
     );
     steps.push(minutes(choice, form.desktop()).to_owned());
     steps

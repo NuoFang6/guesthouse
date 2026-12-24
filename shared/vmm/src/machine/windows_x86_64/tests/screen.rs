@@ -2,7 +2,6 @@
 //! A running guest's screen in another process, and that process's keyboard in the guest.
 
 use std::arch::global_asm;
-use std::io::Write;
 
 use serde_json::{Value, json};
 
@@ -178,13 +177,13 @@ pub(super) fn keyboard(name: &std::ffi::OsStr) -> Client {
     keyboard
 }
 
-fn send(keyboard: &mut Client, events: &[Value]) {
+pub(super) fn send(keyboard: &mut Client, events: &[Value]) {
     let request = json!({"execute": "input-send-event", "arguments": {"events": events}});
     keyboard.say(&format!("{request}\n"));
     assert_eq!(hear(keyboard), json!({"return": {}}));
 }
 
-fn key(name: &str, down: bool) -> Value {
+pub(super) fn key(name: &str, down: bool) -> Value {
     json!({"type": "key", "data": {"key": {"type": "qcode", "data": name}, "down": down}})
 }
 
@@ -194,7 +193,7 @@ pub(super) fn press(keyboard: &mut Client, name: &str) {
 }
 
 /// Ends the guest when a test fails, which would wait for it otherwise.
-struct Ends(WhpVcpuRemote);
+pub(super) struct Ends(pub(super) WhpVcpuRemote);
 
 impl Drop for Ends {
     fn drop(&mut self) {
@@ -202,15 +201,10 @@ impl Drop for Ends {
     }
 }
 
-/// Say why a test did nothing. Not by `eprintln`, which nobody sees of a test that passes.
-fn skip(why: &str) {
-    let _ = std::io::stderr().write_all(format!("skipped: {why}\n").as_bytes());
-}
-
 fn has_hypervisor() -> bool {
     let there = WhpPartition::available();
     if let Err(e) = &there {
-        skip(&format!("this PC has no hypervisor for us: {e}"));
+        skipped(&format!("this PC has no hypervisor for us: {e}"));
     }
     there.is_ok()
 }
@@ -473,7 +467,7 @@ fn ovmf_shows_its_menu_and_takes_the_arrow_keys() {
         return;
     }
     let Some(ovmf) = std::env::var_os("GUESTHOUSE_TEST_OVMF") else {
-        return skip("GUESTHOUSE_TEST_OVMF is not set, which names a folder with a firmware");
+        return skipped("GUESTHOUSE_TEST_OVMF is not set, which names a folder with a firmware");
     };
     for file in ["OVMF_CODE.fd", "OVMF_VARS.fd"].map(|name| Path::new(&ovmf).join(name)) {
         assert!(file.is_file(), "GUESTHOUSE_TEST_OVMF names a folder without {}", file.display());

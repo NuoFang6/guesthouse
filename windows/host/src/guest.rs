@@ -60,12 +60,12 @@ pub const SETUP_COMPLETE_PATH: &str = r"Windows\Setup\Scripts\SetupComplete.cmd"
 /// Windows reads the answer file here on the first start of an image applied with no Setup.
 pub const ANSWER_FILE_PATH: &str = r"Windows\Panther\unattend.xml";
 
-/// An answer file for the oobeSystem pass: English (US), every first-start question skipped, and one
-/// local administrator. The Windows host's, in the shared crate.
-pub use guesthouse_answers_core::windows_host::answer_file;
 /// The Windows host's XML escape, which leaves the apostrophe as it is.
 #[cfg(test)]
 use guesthouse_answers_core::windows_host::escape;
+/// An answer file for the oobeSystem pass, in the image's language: every first-start question skipped, and
+/// one local administrator. The Windows host's, in the shared crate.
+pub use guesthouse_answers_core::windows_host::{DEFAULT_LANGUAGE, answer_file};
 
 #[cfg(test)]
 #[path = "guest_golden.rs"]
@@ -77,7 +77,7 @@ mod tests {
 
     #[test]
     fn the_answer_file_makes_the_named_administrator() {
-        let file = answer_file("guest", "p&ss<word>");
+        let file = answer_file("guest", "p&ss<word>", DEFAULT_LANGUAGE);
         assert!(file.contains("<Name>guest</Name>"));
         assert!(file.contains("<Value>p&amp;ss&lt;word&gt;</Value>"));
         assert!(file.contains("<Group>Administrators</Group>"));
@@ -87,7 +87,7 @@ mod tests {
     /// which go into the file as they are.
     #[test]
     fn a_name_with_capitals_dots_and_spaces_is_written_as_it_is() {
-        let file = answer_file("Ann B.Lee", "p");
+        let file = answer_file("Ann B.Lee", "p", DEFAULT_LANGUAGE);
         assert!(file.contains("<Name>Ann B.Lee</Name>"));
     }
 
@@ -168,6 +168,8 @@ pub mod linux {
     /// [`super::hosts_file`] writes it:
     /// `gpu.sh` reads it at every start with `ssh-from.sh`.
     pub const HOSTS: &str = r"guesthouse\hosts.txt";
+    /// The number of a machine that is a copy, by which `new-identity.sh` knows that it is one.
+    pub const COPY: &str = r"guesthouse\copy";
     /// Ubuntu's installer's answer file, which the host takes off with the account, so the installed
     /// system never takes it for its own.
     pub const USER_DATA: &str = "user-data";
@@ -176,7 +178,7 @@ pub mod linux {
 
     /// Files written to the files disk, by their path on it. The boot menu is in each place
     /// Ubuntu's GRUB may look for it, by the folder it started from or by its own search.
-    pub const FILES: [(&str, &str); 29] = [
+    pub const FILES: [(&str, &str); 33] = [
         (r"EFI\BOOT\grub.cfg", GRUB),
         (r"EFI\ubuntu\grub.cfg", GRUB),
         (r"boot\grub\grub.cfg", GRUB),
@@ -196,6 +198,18 @@ pub mod linux {
         (r"guesthouse\guesthouse-ssh.service", include_str!("../guest/linux/guesthouse-ssh.service")),
         (r"guesthouse\guesthouse-hv_sock.conf", include_str!("../guest/linux/guesthouse-hv_sock.conf")),
         (r"guesthouse\ssh-from.sh", include_str!("../guest/linux/ssh-from.sh")),
+        (r"guesthouse\new-identity.sh", include_str!("../guest/linux/new-identity.sh")),
+        // Copy and paste with the viewer: the helper that every Linux guest of a Linux host has, with a unit
+        // and a rule of its own here.
+        (r"guesthouse\clipboard.py", include_str!("../../../guest/linux/setup/guest/clipboard.py")),
+        (
+            r"guesthouse\guesthouse-clipboard.service",
+            include_str!("../guest/linux/guesthouse-clipboard.service"),
+        ),
+        (
+            r"guesthouse\70-guesthouse-clipboard.rules",
+            include_str!("../guest/linux/70-guesthouse-clipboard.rules"),
+        ),
         (r"guesthouse\dxgkrnl\build.sh", include_str!("../guest/linux/dxgkrnl/build.sh")),
         (r"guesthouse\dxgkrnl\Kbuild", include_str!("../guest/linux/dxgkrnl/Kbuild")),
         (
@@ -575,6 +589,157 @@ mod linux_tests {
         assert!(gpu.contains("sh \"$here/ssh-from.sh\""));
         assert!(gpu.contains("ssh_from=/etc/ssh/sshd_config.d/10-guesthouse-from.conf"));
         assert!(gpu.contains("if said=$(sshd -t 2>&1); then"), "settings sshd won't read are never kept");
+    }
+
+    /// How both scripts ask for Hyper-V. Guesthouse's own VMM can have its bus too, and says its name.
+    const ASKS_FOR_HYPER_V: &str = "if [ -d /sys/bus/vmbus ] && ! grep -qsx Guesthouse /sys/class/dmi/id/sys_vendor; \
+         then on_hyper_v=yes; else on_hyper_v=no; fi\n";
+
+    /// SSH without a network and the shared folders are on Hyper-V's sockets, on Guesthouse's own VMM too. Virtio's
+    /// module, which may have them there, goes first, and stays on Hyper-V.
+    #[test]
+    fn gpu_sh_has_the_sockets_wherever_hyper_vs_bus_is() {
+        let gpu = file("gpu.sh");
+        let place = |text: &str| gpu.find(text).unwrap_or_else(|| panic!("gpu.sh has no {text}"));
+        let sockets = place("\nif [ -d /sys/bus/vmbus ] && [ ! -d /sys/module/hv_sock ]; then\n");
+        let theirs = "    if [ \"$on_hyper_v\" = no ] && [ -d /sys/module/vmw_vsock_virtio_transport ]; then\n        \
+                      modprobe -r vmw_vsock_virtio_transport 2>&1 | say_each sockets\n    fi\n    modprobe hv_sock ";
+        assert!(sockets < place(theirs));
+        let ssh = place("\nif [ -d /sys/bus/vmbus ] && [ -f \"$units/guesthouse-ssh.socket\" ]; then\n");
+        assert!(place(theirs) < ssh && ssh < place("\nif [ -f \"$files/guesthouse/share\" ]; then\n"));
+        assert_eq!(gpu.matches("modprobe hv_sock").count(), 1);
+    }
+
+    /// Guesthouse's own VMM has no GPU-PV: dxgkrnl would never load there, and each start would build it.
+    #[test]
+    fn gpu_sh_takes_what_is_hyper_vs_only_on_hyper_v() {
+        let gpu = file("gpu.sh");
+        let place = |text: &str| gpu.find(text).unwrap_or_else(|| panic!("gpu.sh has no {text}"));
+        let asked = place(ASKS_FOR_HYPER_V);
+        assert!(
+            asked
+                < place("if [ \"$on_hyper_v\" = yes ]; then driver=hv_netvsc; else driver=virtio_net; fi\n")
+        );
+        assert!(gpu.contains("driver: %s\\n      dhcp4: true\\n' \"$driver\" > \"$netplan\"\n"));
+        assert!(gpu.contains("if [ \"$on_hyper_v\" = yes ] && [ -f /etc/guesthouse/desktop ] && ! modprobe"));
+        assert!(gpu.contains("if [ \"$on_hyper_v\" = yes ] && [ -x /usr/lib/wsl/lib/nvidia-smi ]; then\n"));
+        // systemd would say that hv_sock failed if virtio's module came first, so it is not asked for it there.
+        let list = "/etc/modules-load.d/guesthouse-hv_sock.conf";
+        let taken_away = gpu.split_once("if [ \"$on_hyper_v\" = no ]; then\n").unwrap().1;
+        let taken_away = taken_away.split_once("\nelif [ -f ").unwrap().0;
+        assert!(taken_away.ends_with(&format!("rm -f {list}")), "{taken_away}");
+        let install = file("install.sh");
+        let guarded = "if ! grep -qsx Guesthouse /sys/class/dmi/id/sys_vendor; then\n    cp ";
+        assert!(
+            install
+                .split_once(guarded)
+                .unwrap()
+                .1
+                .starts_with("\"$files/guesthouse/guesthouse-hv_sock.conf\"")
+        );
+        assert_eq!(install.matches("guesthouse-hv_sock.conf\" \"$target").count(), 1);
+        let elsewhere = place("\nif [ \"$on_hyper_v\" = no ]; then\n    say ");
+        assert!(elsewhere < place("\nelif ! modprobe dxgkrnl"));
+        assert!(!gpu[..elsewhere].contains("modprobe dxgkrnl"));
+    }
+
+    /// There the desktop is on the kernel's simple display, and what is ghkms's would keep it from that.
+    #[test]
+    fn desktop_sh_puts_ghkms_and_its_mesa_in_only_on_hyper_v() {
+        let desktop = file("desktop.sh");
+        assert!(desktop.contains(ASKS_FOR_HYPER_V));
+        let (mut on_hyper_v, mut elsewhere, mut there) = (String::new(), String::new(), false);
+        for line in desktop.lines().filter(|line| !line.trim_start().starts_with('#')) {
+            match line {
+                "if [ \"$on_hyper_v\" = yes ]; then" => there = true,
+                "fi" => there = false,
+                _ if line.starts_with("elif ") => there = false,
+                _ => {}
+            }
+            let part = if there { &mut on_hyper_v } else { &mut elsewhere };
+            part.push_str(line);
+            part.push('\n');
+        }
+        for what in [
+            "no desktop files at",
+            "etc/ld.so.conf.d/",
+            "vulkan/icd.d",
+            "modules-load.d/ghkms.conf",
+            "mutter-device-ignore",
+            "KWIN_DRM_DEVICES",
+            "WLR_DRM_DEVICES",
+            "enable guesthouse-presenter.service",
+        ] {
+            assert!(on_hyper_v.contains(what) && !elsewhere.contains(what), "{what}");
+        }
+        // Debian's kernel has no display there that a Wayland session could draw on.
+        let on_debian = "if [ \"$on_hyper_v\" = no ] && [ \"$distro\" = debian ]; then\n";
+        let (before, on_debian) = desktop.split_once(on_debian).unwrap();
+        let on_debian = on_debian.split_once("\nfi\n").unwrap().0;
+        assert!(on_debian.contains("    plasma)\n") && on_debian.contains("session=plasmax11\n"));
+        let refused = on_debian.split_once("    sway | hyprland)\n").unwrap().1;
+        assert!(refused.contains("choose GNOME, Plasma or another distribution\"\n        exit 1\n"));
+        assert!(!before.contains("apt-get install"), "it says so before it fetches anything");
+        for what in ["enable --force gdm.service", "AutomaticLogin=$user", "WLR_RENDERER=pixman"] {
+            assert!(elsewhere.contains(what) && !on_hyper_v.contains(what), "{what}");
+        }
+    }
+
+    #[test]
+    fn gpu_sh_gives_a_copys_guest_its_own_identity_before_the_network_and_anything_slow() {
+        let gpu = file("gpu.sh");
+        let at = |text: &str| gpu.find(text).unwrap_or_else(|| panic!("{text}"));
+        let number = format!("\"$files/{}\"", COPY.replace('\\', "/"));
+        let given = at(&format!("sh \"$here/new-identity.sh\" {number}"));
+        assert!(at("LABEL=CIDATA") < given);
+        for later in ["netplan apply", "ip -4 -o address show", "dxgkrnl/build.sh"] {
+            assert!(given < at(later), "{later}");
+        }
+    }
+
+    /// The script itself, on a folder in place of the guest's root. None where there's no `sh` or `ssh-keygen`.
+    #[cfg(unix)]
+    #[test]
+    fn a_copys_guest_makes_itself_keys_and_a_machine_id_once() {
+        let base = std::env::temp_dir().join(format!("gh-copy-{}-{}", std::process::id(), next_number()));
+        let ssh = base.join("root/etc/ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::create_dir_all(base.join("root/var/lib/dhcpcd")).unwrap();
+        let write = |name: &str, text: &str| std::fs::write(base.join(name), text).unwrap();
+        let read = |name: &str| std::fs::read_to_string(base.join(name)).unwrap_or_default();
+        write("root/var/lib/dhcpcd/duid", "the original's\n");
+        write("new-identity.sh", &unix_text(file("new-identity.sh")));
+        write("uuid", "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0\n");
+        write("root/etc/machine-id", "the original's\n");
+        write("root/etc/ssh/ssh_host_ed25519_key", "the original's");
+        write("root/etc/ssh/ssh_host_dsa_key", "of a kind that isn't made any more");
+        let run = |number: &str| {
+            write("number", number);
+            let mut sh = std::process::Command::new("sh");
+            sh.arg(base.join("new-identity.sh")).arg(base.join("number"));
+            sh.env("GUESTHOUSE_GUEST_ROOT", base.join("root"))
+                .env("GUESTHOUSE_UUID_SOURCE", base.join("uuid"));
+            crate::output_of(&mut sh).unwrap()
+        };
+        let has_keygen = crate::output_of(std::process::Command::new("ssh-keygen").arg("-?")).is_ok();
+        if has_keygen {
+            assert!(run("not a number\n").stdout.is_empty());
+            assert_eq!(read("root/etc/machine-id"), "the original's\n");
+
+            let first = run("00000000000000000000000000000009\r\n");
+            assert_eq!(first.stdout, b"renewed\n", "{}", String::from_utf8_lossy(&first.stderr));
+            assert_eq!(read("root/etc/machine-id"), "0f1e2d3c4b5a69788796a5b4c3d2e1f0\n");
+            let key = read("root/etc/ssh/ssh_host_ed25519_key");
+            assert!(key.contains("PRIVATE KEY"), "{key}");
+            assert!(!ssh.join("ssh_host_dsa_key").exists());
+            assert!(!base.join("root/var/lib/dhcpcd/duid").exists());
+
+            assert!(run("00000000000000000000000000000009\n").stdout.is_empty(), "once");
+            assert_eq!(read("root/etc/ssh/ssh_host_ed25519_key"), key);
+            assert_eq!(run("0000000000000000000000000000000a\n").stdout, b"renewed\n", "a copy of the copy");
+            assert_ne!(read("root/etc/ssh/ssh_host_ed25519_key"), key);
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

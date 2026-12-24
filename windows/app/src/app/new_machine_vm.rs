@@ -6,6 +6,14 @@ use guesthouse_ui::{DriveOptionVm, DrivePartitionVm, NewMachineVm, NewSystemOpti
 
 use super::{CHOICES, Choice, DESKTOPS, EDITIONS, Main, Page, downloading, drive_candidate, plan};
 
+/// Beside the cards while none is chosen by itself.
+const NO_CARD_YET: &str = "Changed to None, as Guesthouse's own VMM can't give a machine a card yet. It goes back to \
+                           Auto when Native Backend is turned off.";
+
+/// Beside the cards of a Linux machine that is made without one on a PC that has none, as its files disk is then made
+/// with no room for a driver. Elsewhere it has room for the PC's default card, which can be given to it later.
+const STAYS_WITHOUT: &str = "A Linux machine that is made without a card can't be given one later.";
+
 /// Builds the full-featured New Machine modal view-model snapshot.
 pub(super) fn build(main: &Main) -> NewMachineVm {
     let f = &main.form;
@@ -40,7 +48,12 @@ pub(super) fn build(main: &Main) -> NewMachineVm {
     let desktops: Vec<String> = DESKTOPS.iter().map(|(name, _)| (*name).to_owned()).collect();
 
     let card_choices = main.card_choices();
-    let card_index = card_choices.iter().position(|c| *c == f.card).unwrap_or(0);
+    let given_card = f.given_card();
+    let card_index = card_choices.iter().position(|c| *c == given_card).unwrap_or(0);
+    let changed = (f.card.is_none() && given_card == Card::None).then_some(NO_CARD_YET);
+    let stays = (is_linux && given_card == Card::None && main.cards().is_empty()).then_some(STAYS_WITHOUT);
+    let card_notes: Vec<&str> = changed.into_iter().chain(stays).collect();
+    let card_note = (!card_notes.is_empty()).then(|| card_notes.join(" "));
     let cards: Vec<String> = card_choices
         .into_iter()
         .map(|c| match c {
@@ -135,6 +148,9 @@ pub(super) fn build(main: &Main) -> NewMachineVm {
         (Vec::new(), None, None, None)
     };
 
+    let own_vmm = main.status().map(|status| status.native_vmm.clone()).unwrap_or_default();
+    let native_refused = own_vmm.reason.filter(|_| !own_vmm.available);
+
     NewMachineVm {
         open: main.page == Page::New,
         name: f.name.clone(),
@@ -155,7 +171,12 @@ pub(super) fn build(main: &Main) -> NewMachineVm {
         disk_gb: f.size_gb.unwrap_or(128.0).round() as u32,
         cards,
         card_index,
+        card_note,
         tpm: f.tpm,
+        show_native: !drive_mode && (own_vmm.available || native_refused.is_some() || f.native),
+        native: f.native,
+        native_refused,
+        can_change_native: !main.busy() && (own_vmm.available || f.native),
         network: f.network,
         share_folder: f.share_folder.clone(),
         share_read_only: f.share_read_only,

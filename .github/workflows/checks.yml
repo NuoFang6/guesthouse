@@ -69,7 +69,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: windows-2025-clippy
-      - run: cargo clippy --locked -p guesthouse-hcs -p guesthouse-host-windows -p guesthouse-service -p guesthouse-app-windows -p guesthouse-screen-windows -p guesthouse-vmm -p guesthouse-kosm-bus-host -p guesthouse-firmware-store -p guesthouse-tpm -p guesthouse-tpm-program --all-targets -- -D warnings
+      - run: cargo clippy --locked -p guesthouse-hcs -p guesthouse-host-windows -p guesthouse-service -p guesthouse-app-windows -p guesthouse-screen-windows -p guesthouse-vmm -p guesthouse-kosm-bus-host -p guesthouse-firmware-store -p guesthouse-tpm -p guesthouse-tpm-program -p guesthouse-folders --all-targets -- -D warnings
       # The pipe between the VMM and the sound helper, and the helper with a made-up speaker and microphone.
       # What needs a real one is ignored.
       - run: cargo test --locked -p guesthouse-kosm-bus-host
@@ -79,6 +79,10 @@ jobs:
       - run: cargo test --locked -p guesthouse-vmm --lib -- uefi_vars windows::signature the_variables_are_either
       # A TPM's state file, who may open it, and the process that has it. The TPM itself isn't built here.
       - run: cargo test --locked -p guesthouse-tpm -p guesthouse-tpm-program
+      # How a release gets the firmware and the TPM, on made-up ones: what's wrong has to stop it.
+      - run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\windows\own-vmm-parts.ps1
+      # The folders that a machine shares: every way out of one that a guest could try, and the process that serves them.
+      - run: cargo test --locked -p guesthouse-folders
 
   tests:
     name: tests

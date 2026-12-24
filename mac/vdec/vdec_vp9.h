@@ -17,6 +17,7 @@ struct vp9_format {
 
 struct vp9_frame {
 	bool existing;        /* shows the picture of slot `refs` and decodes nothing */
+	bool show;
 	bool key, whole;      /* whole: needs no other picture (a key frame or an intra-only one) */
 	uint8_t refs;         /* the reference slots it reads, one bit each */
 	uint8_t refresh;      /* the slots its picture goes to */
@@ -57,12 +58,14 @@ static bool vp9_frame_read(const uint8_t *buf, size_t len, struct vp9_frame *f) 
 	if (f->fmt.profile & 1u) return false;
 	if (vp9_u(&r, 1)) {
 		f->existing = true;
+		f->show = true;
 		f->refs = (uint8_t)(1u << vp9_u(&r, 3));
 		return !r.bad;
 	}
 	f->key = !vp9_u(&r, 1);
-	bool show = vp9_u(&r, 1), resilient = vp9_u(&r, 1);
-	bool intra_only = !f->key && !show && vp9_u(&r, 1);
+	f->show = vp9_u(&r, 1);
+	bool resilient = vp9_u(&r, 1);
+	bool intra_only = !f->key && !f->show && vp9_u(&r, 1);
 	if (!f->key && !resilient) vp9_u(&r, 2);
 	f->whole = f->key || intra_only;
 	if (f->whole) {
@@ -105,7 +108,7 @@ static size_t vp9_split(const uint8_t *buf, size_t len, size_t sizes[VP9_MAX_FRA
 		sizes[i] = size;
 		left -= size;
 	}
-	return n;
+	return left ? 0 : n;
 }
 
 /* Whether a unit can be decoded with the pictures in the slots `have`, and which hold one after it.
@@ -115,12 +118,16 @@ static size_t vp9_split(const uint8_t *buf, size_t len, size_t sizes[VP9_MAX_FRA
  * new decoder has no references. Either is refused here, as is every frame that builds on one that
  * was: a program is told of the frame it cannot have, and never shown one made from the wrong
  * pictures. */
-static bool vp9_unit_read(const uint8_t *buf, size_t len, struct vp9_format *fmt, uint8_t *have) {
+static bool vp9_unit_read(const uint8_t *buf, size_t len, struct vp9_format *fmt, uint8_t *have, bool *show) {
 	size_t sizes[VP9_MAX_FRAMES];
 	const size_t n = vp9_split(buf, len, sizes);
 	for (size_t i = 0; i < n; i++) {
 		struct vp9_frame f;
 		if (!vp9_frame_read(buf, sizes[i], &f)) return false;
+		if (show) {
+			if (f.show && i + 1 < n) return false;
+			*show = f.show;
+		}
 		buf += sizes[i];
 		if (f.whole) {
 			const bool same = f.fmt.profile == fmt->profile && f.fmt.bits == fmt->bits &&

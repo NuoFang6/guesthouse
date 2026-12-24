@@ -439,6 +439,22 @@ mod version_2 {
 }
 
 #[test]
+fn a_guest_that_says_when_a_text_is_there_is_like_any_other_to_a_host_that_does_not_ask() {
+    let hello = r#"{"hello":1,"kinds":["text","took"]}"#;
+    let mut texts = Texts::default();
+    assert_eq!(texts.offered("for the guest"), None);
+    assert_eq!(texts.arrived(hello, true), Some(text_line("for the guest")));
+    let mut session = Session::default();
+    assert_eq!(session.arrived(hello, true), Arrival::Answer(vec![]));
+    for answer in [r#"{"took":1}"#, r#"{"refuse":{"id":1,"why":"it can't"}}"#] {
+        assert_eq!(texts.arrived(answer, true), None);
+        assert_eq!(session.arrived(answer, true), Arrival::Answer(vec![]));
+    }
+    assert_eq!(texts.last_text(), Some("for the guest"));
+    assert_eq!(numbered_text_line("a\nb", 7), "{\"id\":7,\"text\":\"a\\nb\"}\n");
+}
+
+#[test]
 fn files_need_both_capabilities_and_consent_and_do_not_replay() {
     use std::sync::Arc;
     let mut session = Session::default();
@@ -576,4 +592,30 @@ fn long_lines_accept_only_bounded_text_without_building_a_control_tree() {
     assert_eq!(s.take_text(), Some(escaped));
     assert_eq!(wire::word(&text_line(&"a".repeat(MOST_CLIPBOARD_TEXT + 1))), Word::Other);
     assert_eq!(wire::word(&format!(r#"{{"text":"{large}","reply":7}}"#)), Word::Text(large));
+}
+
+#[test]
+fn drop_reservation_tracks_settled_folder_refusal_cancel_and_disconnect() {
+    use crate::{Out, Session, wire};
+    let mut s = Session::default();
+    assert_eq!(s.reserve_drop(1), None);
+    s.arrived(&wire::extended_hello(), true);
+    assert_eq!(s.reserve_drop(10), Some(Out::Line(wire::drop_line(10))));
+    s.arrived(r#"{"drop":{"id":10,"folder":"C:\\Users\\test\\TabA"}}"#, true);
+    assert_eq!(s.drop_settled(10), Some(Ok(r"C:\Users\test\TabA".into())));
+    // Cancelling a settled drop frees the guest's reservation.
+    assert_eq!(s.cancel_drop(10), Some(Out::Line(wire::cancel_drop_line(10))));
+    assert_eq!(s.drop_settled(10), None);
+    // An explicit refusal frees the reservation on the guest already, so cancel_drop emits nothing.
+    assert!(s.reserve_drop(11).is_some());
+    s.arrived(r#"{"refuse":{"id":11,"why":"Expected a local Explorer folder"}}"#, true);
+    assert_eq!(s.drop_settled(11), Some(Err("Expected a local Explorer folder".into())));
+    assert_eq!(s.cancel_drop(11), None);
+    // Cancelling an unanswered reservation still sends a cancel line.
+    assert!(s.reserve_drop(12).is_some());
+    assert_eq!(s.cancel_drop(12), Some(Out::Line(wire::cancel_drop_line(12))));
+    // Disconnect fails pending reservations cleanly.
+    assert!(s.reserve_drop(13).is_some());
+    s.hung_up();
+    assert_eq!(s.drop_settled(13), Some(Err("Guest clipboard disconnected".into())));
 }
