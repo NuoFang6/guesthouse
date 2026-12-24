@@ -237,6 +237,20 @@ pub fn apply_vcpu_thread_qos() -> bool {
     imp::apply_vcpu_thread_qos()
 }
 
+/// Query host CPU cache geometry for ACPI `PPTT` table generation.
+#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+#[inline]
+pub(crate) fn host_cache_geometry() -> crate::acpi::AcpiCacheGeometry {
+    #[cfg(target_os = "macos")]
+    {
+        imp::host_cache_geometry()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        crate::acpi::AcpiCacheGeometry::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

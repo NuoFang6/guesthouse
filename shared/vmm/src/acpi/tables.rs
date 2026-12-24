@@ -365,21 +365,44 @@ fn push_pptt_proc(
     off
 }
 
+fn pptt_cache_desc(size: u32, line_size: u16, preferred_ways: u8, attributes: u8) -> PpttCacheDesc {
+    assert!(
+        line_size > 0 && line_size.is_power_of_two(),
+        "PPTT cache line_size {line_size} must be a non-zero power of two"
+    );
+    let line_u32 = u32::from(line_size);
+    assert!(
+        size > 0 && size.is_multiple_of(line_u32),
+        "PPTT cache size {size} must be non-zero and a multiple of line_size {line_size}"
+    );
+    let total_lines = size / line_u32;
+    let candidates = [preferred_ways, 20, 16, 12, 10, 8, 6, 4, 2, 1];
+    let associativity = candidates
+        .into_iter()
+        .find(|&ways| {
+            ways > 0
+                && total_lines.is_multiple_of(u32::from(ways))
+                && (total_lines / u32::from(ways)).is_power_of_two()
+        })
+        .or_else(|| {
+            candidates.into_iter().find(|&ways| ways > 0 && total_lines.is_multiple_of(u32::from(ways)))
+        })
+        .unwrap_or(1);
+    let sets = total_lines / u32::from(associativity);
+    debug_assert_eq!(size, sets * u32::from(associativity) * line_u32);
+    PpttCacheDesc { size, sets, associativity, attributes, line_size }
+}
+
 fn append_pptt(blob: &mut Vec<u8>, linker: &mut BiosLinker, cfg: &AcpiConfig) -> u32 {
     let start = begin_table(blob, b"PPTT", 2);
     let pptt_start = start as usize;
 
-    // Shared 2 MiB L2 unified cache (2048 sets * 16 ways * 64 B line).
-    let l2_desc = PpttCacheDesc {
-        size: 2 * 1024 * 1024,
-        sets: 2048,
-        associativity: 16,
-        attributes: PPTT_CACHE_ATTR_UNIFIED_WB,
-        line_size: 64,
-    };
+    // Shared L2 unified cache derived from host/configured cache geometry.
+    let l2_desc = pptt_cache_desc(cfg.cache.l2_bytes, cfg.cache.line_size, 16, PPTT_CACHE_ATTR_UNIFIED_WB);
     let l2_off = push_pptt_cache(blob, pptt_start, 0, &l2_desc);
 
     // Single Socket / Physical Package node referencing the shared L2 cache.
+    // Keep `PPTT_PROC_IDENTICAL_IMPL` homogeneous for unpinned HVF vCPUs.
     let pkg_off = push_pptt_proc(
         blob,
         pptt_start,
@@ -389,22 +412,9 @@ fn append_pptt(blob: &mut Vec<u8>, linker: &mut BiosLinker, cfg: &AcpiConfig) ->
         &[l2_off],
     );
 
-    // Per-CPU private 64 KiB L1D + 64 KiB L1I caches (256 sets * 4 ways * 64 B line)
-    // and leaf core hierarchy node.
-    let l1d_desc = PpttCacheDesc {
-        size: 64 * 1024,
-        sets: 256,
-        associativity: 4,
-        attributes: PPTT_CACHE_ATTR_DATA_WB,
-        line_size: 64,
-    };
-    let l1i_desc = PpttCacheDesc {
-        size: 64 * 1024,
-        sets: 256,
-        associativity: 4,
-        attributes: PPTT_CACHE_ATTR_INSTR_WB,
-        line_size: 64,
-    };
+    // Per-CPU private L1D + L1I caches and homogeneous leaf core hierarchy nodes.
+    let l1d_desc = pptt_cache_desc(cfg.cache.l1d_bytes, cfg.cache.line_size, 4, PPTT_CACHE_ATTR_DATA_WB);
+    let l1i_desc = pptt_cache_desc(cfg.cache.l1i_bytes, cfg.cache.line_size, 4, PPTT_CACHE_ATTR_INSTR_WB);
     for cpu in 0..cfg.num_cpus {
         let l1d_off = push_pptt_cache(blob, pptt_start, 0, &l1d_desc);
         let l1i_off = push_pptt_cache(blob, pptt_start, 0, &l1i_desc);

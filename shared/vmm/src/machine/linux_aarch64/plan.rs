@@ -72,6 +72,7 @@ pub fn plan_arm64_kvm_platform(
             tpm_enabled: cfg.tpm_enabled(),
             gic_msi: AcpiGicMsiMode::Its { its_id: 0, base_addr: ipa.vgic.its_base },
             ipa_layout: ipa.guest_layout(),
+            cache: crate::os::host_cache_geometry(),
             hyperv: None,
         }),
         dtb: DtbConfig {
