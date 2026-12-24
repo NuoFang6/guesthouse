@@ -240,6 +240,39 @@ fn a_host_drive_is_handed_by_descriptor_and_never_beside_a_path_or_without_a_ser
     assert!(parse(&[whole, whole]).unwrap_err().contains("same file descriptor"));
 }
 
+/// Only as the two ends of its pipes, which are no other option's.
+#[cfg(windows)]
+#[test]
+fn a_host_drive_comes_over_two_pipes() {
+    use crate::machine::{HandedDrive, HandedDriveKind};
+    let parse = |spec: &str| {
+        let args = ["--code", "/fw/code.fd", "--vars", "/vm/vars.fd", "--disk-spec", spec];
+        match MachineConfig::parse_args(args) {
+            Ok(CliParseOutcome::Run(cfg)) => Ok(cfg),
+            Ok(_) => panic!("expected Run"),
+            Err(error) => Err(error),
+        }
+    };
+    let cfg = parse(r#"{"fd":44,"requests_fd":48,"kind":"nbd","controller":"nvme","serial":"gh"}"#).unwrap();
+    let kind = HandedDriveKind::NbdPipes { requests: 48 };
+    assert_eq!(cfg.disks[0].handed, Some(HandedDrive { fd: 44, kind }));
+    assert_eq!(cfg.disks[0].controller, Some(DiskController::Nvme));
+    for (bad, why) in [
+        (r#"{"fd":44,"kind":"nbd","serial":"gh"}"#, "only taken on Linux"),
+        (r#"{"fd":44,"kind":"block","serial":"gh"}"#, "only taken on Linux"),
+        (r#"{"fd":44,"requests_fd":48,"kind":"block","serial":"gh"}"#, "is for nbd"),
+        (r#"{"requests_fd":48,"kind":"nbd","serial":"gh"}"#, "'fd' needs a 'kind'"),
+        (r#"{"path":"/x.raw","requests_fd":48}"#, "'fd' needs a 'kind'"),
+        (r#"{"fd":44,"requests_fd":44,"kind":"nbd","serial":"gh"}"#, "same file descriptor"),
+        (r#"{"fd":44,"requests_fd":0,"kind":"nbd","serial":"gh"}"#, "must be >= 3"),
+        (r#"{"fd":44,"requests_fd":48,"kind":"nbd"}"#, "needs a serial"),
+        (r#"{"path":"/x.raw","fd":44,"requests_fd":48,"kind":"nbd","serial":"gh"}"#, "both a path and an fd"),
+    ] {
+        let error = parse(bad).unwrap_err();
+        assert!(error.contains(why), "{bad}: {error}");
+    }
+}
+
 #[test]
 fn hyperv_vmbus_gpupv_and_ram_fd_cli_parsing_and_validation() {
     use crate::machine::{DEFAULT_VMBUS_MMIO_BASE, DEFAULT_VMBUS_MMIO_SIZE, HypervMode};

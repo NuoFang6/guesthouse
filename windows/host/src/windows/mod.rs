@@ -304,7 +304,6 @@ fn refresh_windows_disk(
     hosts: Option<&str>,
     sink: &dyn Sink,
 ) -> Result<(), String> {
-    let setup = screen_setup();
     // Attached at every boot, even with nothing else to give, as the share's file may have to go.
     let (_attached, windows) = open_windows(disk)?;
     let windows = windows.ok_or_else(|| format!("{} has no volume with Windows on it.", disk.display()))?;
@@ -324,17 +323,28 @@ fn refresh_windows_disk(
     }
     give_share(&windows, shares, sink)?;
     display::give(&windows, sink)?;
-    match setup {
-        Some(setup) => give_screen(disk, &windows, &setup, card, sink),
+    give_remoteman(disk, &windows, card, sink)
+}
+
+/// Gives the guest remoteman's host if there's an installer of it here, and keeps what an earlier start gave otherwise.
+fn give_remoteman(
+    disk: &Path,
+    windows: &GuestVolume,
+    card: Option<&Card>,
+    sink: &dyn Sink,
+) -> Result<(), String> {
+    match screen_setup() {
+        Some(setup) => give_screen(disk, windows, &setup, card, sink),
         None => {
-            keep_trust(disk, &windows, sink);
+            keep_trust(disk, windows, sink);
             Ok(())
         }
     }
 }
 
 /// What Guesthouse's own VMM gives a Windows guest at each start. It refuses a machine with a card or shared folders,
-/// and shows the screen itself, so the guest needs nothing for those.
+/// and shows the screen in the app itself, so the guest needs nothing for those. Other devices view it through
+/// remoteman, which it has as on Hyper-V.
 fn refresh_windows_report(disk: &Path, hosts: Option<&str>, sink: &dyn Sink) -> Result<(), String> {
     // As on Hyper-V, the VMM that had it may only just have ended.
     hold_when_released(disk)?;
@@ -343,7 +353,8 @@ fn refresh_windows_report(disk: &Path, hosts: Option<&str>, sink: &dyn Sink) -> 
         remove_leftovers(windows, sink);
         clock::tell(disk, windows, true)?;
     }
-    give_report_if_it_can(windows.as_ref(), hosts, sink)
+    give_report_if_it_can(windows.as_ref(), hosts, sink)?;
+    windows.map_or(Ok(()), |windows| give_remoteman(disk, &windows, None, sink))
 }
 
 /// Removes what a cut-off write left on the guest's disk, before the guest starts. What can't be removed keeps no

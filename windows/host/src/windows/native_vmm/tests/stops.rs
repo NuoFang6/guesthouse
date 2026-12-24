@@ -1,7 +1,7 @@
 //! What happens to a wish to stop, and to a guest that never stops restarting.
 
+use super::super::stopping::{BY_SERVICE_AFTER, SETS_UP_WITHIN};
 use super::*;
-use std::io::ErrorKind;
 use std::sync::atomic::AtomicUsize;
 
 /// A VMM's control pipe that isn't there until it's said to be.
@@ -159,7 +159,47 @@ fn the_next_stop_ends_a_guest_without_waiting_for_the_second_press() {
     assert_eq!(pressed, 1);
 }
 
-struct EndsVmm<'a>(&'a Vmm);
+/// A VMM that is asked to end at once, and answers so.
+struct Quits(Option<ErrorKind>);
+
+impl VmmControl for Quits {
+    fn is_running(&self) -> std::io::Result<Option<bool>> {
+        Ok(Some(true))
+    }
+
+    fn powerdown(&self) -> std::io::Result<()> {
+        panic!("it's to end at once")
+    }
+
+    fn quit(&self) -> std::io::Result<()> {
+        self.0.map_or(Ok(()), |kind| Err(kind.into()))
+    }
+}
+
+/// Without the answer it may have heard it all the same, as when the PC sleeps before that comes.
+#[test]
+fn a_sleep_of_this_pc_does_not_keep_the_vmm_from_writing_the_last_of_its_disks() {
+    for answer in [None, Some(ErrorKind::TimedOut)] {
+        let running = Running::default();
+        let listed = running.begin("guesthouse-test").unwrap();
+        let cmd = PathBuf::from(std::env::var_os("ComSpec").unwrap());
+        // It takes two seconds to end.
+        let line = ["/d", "/c", "ping -n 3 127.0.0.1 >nul& exit 7"];
+        let (child, _errors) = start_in(&listed.vmm, &cmd, &line).unwrap();
+        let child = Child::Free(child);
+        let looks = std::cell::Cell::new(0);
+        let clock = || {
+            looks.set(looks.get() + 1);
+            // The PC sleeps for an hour after the second look.
+            Instant::now() + if looks.get() > 2 { SECOND * 3600 } else { Duration::ZERO }
+        };
+        stop_at_once(&child, &listed.vmm, &Quits(answer), clock).unwrap();
+        assert!(looks.get() > 2, "it slept");
+        assert_eq!(child.try_wait().unwrap(), Some(7), "it ended by itself, {answer:?}");
+    }
+}
+
+pub(super) struct EndsVmm<'a>(pub(super) &'a Vmm);
 
 impl Drop for EndsVmm<'_> {
     fn drop(&mut self) {
@@ -168,7 +208,7 @@ impl Drop for EndsVmm<'_> {
 }
 
 impl Watched {
-    fn states(&self) -> Vec<State> {
+    pub(super) fn states(&self) -> Vec<State> {
         self.log()
             .into_iter()
             .filter_map(|event| if let Event::State(state) = event { Some(state) } else { None })
@@ -240,4 +280,249 @@ fn only_restarts_right_after_one_another_are_counted() {
         restarts.again_after(quick).unwrap();
     }
     assert!(restarts.again_after(quick).unwrap_err().contains("restarted"));
+}
+
+/// How often a guest was asked, and how often by force.
+#[derive(Default)]
+struct Asked {
+    softly: AtomicUsize,
+    by_force: AtomicUsize,
+}
+
+impl Asked {
+    fn so_far(&self) -> (usize, usize) {
+        (self.softly.load(Ordering::SeqCst), self.by_force.load(Ordering::SeqCst))
+    }
+}
+
+impl VmmControl for Asked {
+    fn is_running(&self) -> std::io::Result<Option<bool>> {
+        Ok(Some(true))
+    }
+
+    fn powerdown(&self) -> std::io::Result<()> {
+        self.softly.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn powerdown_by_force(&self) -> std::io::Result<()> {
+        self.by_force.fetch_add(1, Ordering::SeqCst);
+        Err(ErrorKind::TimedOut.into())
+    }
+}
+
+pub(super) const SECOND: Duration = Duration::from_secs(1);
+
+/// Looks after `stopping` every second, as the VMM's run does more often, from `from` to `to` seconds after `started`.
+pub(super) fn go_on_through(
+    stopping: &mut Stopping,
+    (started, from, to): (Instant, u32, u32),
+    vmm: &Vmm,
+    control: &dyn VmmControl,
+    sink: &dyn Sink,
+) {
+    for after in from..=to {
+        stopping.go_on(started + SECOND * after, vmm, control, sink);
+    }
+}
+
+/// A stop whose second ask comes after 5 seconds, and which is late after 60.
+fn a_stop(watched: &Watched, vmm: &Vmm) -> Stopping {
+    vmm.hold.is_up(&Kept::default());
+    let mut stopping = Stopping::new(SECOND * 5, SECOND * 60);
+    let control = Asked::default();
+    stopping.go_on(Instant::now(), vmm, &control, watched.kept.as_ref());
+    assert_eq!((control.so_far(), watched.log().len()), ((0, 0), 0), "nobody has asked for it");
+    stopping.wish(true, vmm, watched.kept.as_ref());
+    stopping
+}
+
+#[test]
+fn a_guest_that_takes_long_is_asked_twice_and_the_person_is_told_once() {
+    let (watched, vmm, control) = (Watched::default(), Vmm::new().unwrap(), Asked::default());
+    let sink: &dyn Sink = watched.kept.as_ref();
+    let mut stopping = a_stop(&watched, &vmm);
+    let started = Instant::now();
+    let mut from = 0;
+    for (after, asked, states) in [(0, 1, 1), (4, 1, 1), (5, 2, 1), (59, 2, 1), (60, 2, 2), (600, 2, 2)] {
+        go_on_through(&mut stopping, (started, from, after), &vmm, &control, sink);
+        from = after + 1;
+        assert_eq!(control.so_far(), (asked, 0), "after {after} s");
+        assert_eq!(watched.states().len(), states, "after {after} s");
+    }
+    assert_eq!(watched.states(), [State::Stopping, State::StoppingStalled]);
+    let late = |event: &&Event| matches!(event, Event::Note(text) if text.contains("save their work"));
+    assert_eq!(watched.log().iter().filter(late).count(), 1);
+    assert!(!watched.has_a_problem());
+}
+
+#[test]
+fn a_guest_without_time_is_asked_by_force_once() {
+    let (watched, vmm, control) = (Watched::default(), Vmm::new().unwrap(), Asked::default());
+    let sink: &dyn Sink = watched.kept.as_ref();
+    let mut stopping = a_stop(&watched, &vmm);
+    let started = Instant::now();
+    stopping.go_on(started, &vmm, &control, sink);
+    vmm.hurries.store(true, Ordering::SeqCst);
+    for after in [1, 2, 10] {
+        stopping.go_on(started + SECOND * after, &vmm, &control, sink);
+        assert_eq!(control.so_far(), (1, 1), "it isn't asked for less after that");
+    }
+}
+
+#[test]
+fn a_guest_that_hears_its_button_first_is_asked_by_force_in_the_end() {
+    let (watched, vmm, control) = (Watched::default(), Vmm::new().unwrap(), Asked::default());
+    let sink: &dyn Sink = watched.kept.as_ref();
+    vmm.button_first.store(true, Ordering::SeqCst);
+    let mut stopping = a_stop(&watched, &vmm);
+    let started = Instant::now();
+    let its_time = 120;
+    assert_eq!(LATE_AFTER + BY_SERVICE_AFTER, SECOND * its_time);
+    let mut from = 0;
+    for (after, asked) in [
+        (0, (1, 0)),
+        (5, (2, 0)),
+        (60, (2, 0)),
+        (its_time - 1, (2, 0)),
+        (its_time, (2, 1)),
+        (its_time * 5, (2, 1)),
+    ] {
+        go_on_through(&mut stopping, (started, from, after), &vmm, &control, sink);
+        from = after + 1;
+        assert_eq!(control.so_far(), asked, "after {after} s");
+    }
+    for words in ["In another minute", "is still there, so"] {
+        let is_it = |event: &&Event| matches!(event, Event::Note(text) if text.contains(words));
+        assert_eq!(watched.log().iter().filter(is_it).count(), 1, "{words}");
+    }
+    // This PC may still shut down after that.
+    vmm.hurries.store(true, Ordering::SeqCst);
+    stopping.go_on(started + SECOND * its_time * 6, &vmm, &control, sink);
+    assert_eq!(control.so_far(), (2, 2));
+}
+
+/// The guest stands still while this PC sleeps, and Windows' clock goes on.
+#[test]
+fn a_sleep_of_this_pc_takes_no_time_from_the_guest() {
+    let (watched, vmm, control) = (Watched::default(), Vmm::new().unwrap(), Asked::default());
+    let sink: &dyn Sink = watched.kept.as_ref();
+    let said = |words: &str| {
+        let is_it = |event: &Event| matches!(event, Event::Note(text) if text.contains(words));
+        watched.log().iter().any(is_it)
+    };
+    vmm.button_first.store(true, Ordering::SeqCst);
+    let mut stopping = a_stop(&watched, &vmm);
+    let started = Instant::now();
+    go_on_through(&mut stopping, (started, 0, 3), &vmm, &control, sink);
+    // Each sleep takes an hour, and counts as one second.
+    let woken = started + SECOND * 3600;
+    go_on_through(&mut stopping, (woken, 0, 0), &vmm, &control, sink);
+    assert_eq!((control.so_far(), said("still shutting down")), ((1, 0), false), "after 4 s of its own");
+    go_on_through(&mut stopping, (woken, 1, 55), &vmm, &control, sink);
+    assert_eq!((control.so_far(), said("In another minute")), ((2, 0), false), "after 59 s of its own");
+    go_on_through(&mut stopping, (woken, 56, 56), &vmm, &control, sink);
+    assert!(said("In another minute"));
+    let woken = woken + SECOND * 3600;
+    go_on_through(&mut stopping, (woken, 0, 58), &vmm, &control, sink);
+    assert_eq!(control.so_far(), (2, 0), "59 s after it was said");
+    go_on_through(&mut stopping, (woken, 59, 59), &vmm, &control, sink);
+    assert_eq!(control.so_far(), (2, 1), "a minute after it was said");
+}
+
+/// A VMM that refuses what it's asked by force, until it takes it.
+#[derive(Default)]
+struct Refuses {
+    takes: AtomicBool,
+    asked: Asked,
+}
+
+impl VmmControl for Refuses {
+    fn is_running(&self) -> std::io::Result<Option<bool>> {
+        Ok(Some(true))
+    }
+
+    fn powerdown(&self) -> std::io::Result<()> {
+        self.asked.powerdown()
+    }
+
+    fn powerdown_by_force(&self) -> std::io::Result<()> {
+        if !self.takes.load(Ordering::SeqCst) {
+            return Err(ErrorKind::ConnectionRefused.into());
+        }
+        self.asked.by_force.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_wish_to_hurry_is_kept_until_the_vmm_takes_it() {
+    let (watched, vmm, control) = (Watched::default(), Vmm::new().unwrap(), Refuses::default());
+    let sink: &dyn Sink = watched.kept.as_ref();
+    let mut stopping = a_stop(&watched, &vmm);
+    let started = Instant::now();
+    vmm.hurries.store(true, Ordering::SeqCst);
+    for after in [0, 1, 2] {
+        stopping.go_on(started + SECOND * after, &vmm, &control, sink);
+        assert_eq!(control.asked.so_far(), (1, 0), "it's asked as usual meanwhile");
+    }
+    control.takes.store(true, Ordering::SeqCst);
+    for after in [3, 4, 10] {
+        stopping.go_on(started + SECOND * after, &vmm, &control, sink);
+        assert_eq!(control.asked.so_far(), (1, 1));
+    }
+    for words in ["no more time", "to hurry"] {
+        let is_it = |event: &&Event| matches!(event, Event::Note(text) if text.contains(words));
+        assert_eq!(watched.log().iter().filter(is_it).count(), 1, "{words}");
+    }
+}
+
+#[test]
+fn a_windows_that_never_says_that_it_is_set_up_is_asked_in_the_end() {
+    let (watched, vmm, control) = (Watched::default(), Vmm::new().unwrap(), Asked::default());
+    let sink: &dyn Sink = watched.kept.as_ref();
+    vmm.sets_windows_up.store(true, Ordering::SeqCst);
+    let mut stopping = a_stop(&watched, &vmm);
+    let started = Instant::now();
+    let its_time = SETS_UP_WITHIN.as_secs() as u32;
+    go_on_through(&mut stopping, (started, 0, its_time - 1), &vmm, &control, sink);
+    assert_eq!(control.so_far(), (0, 0));
+    go_on_through(&mut stopping, (started, its_time, its_time), &vmm, &control, sink);
+    assert_eq!(control.so_far(), (1, 0));
+}
+
+#[test]
+fn a_windows_that_sets_itself_up_is_asked_once_that_is_done() {
+    let (watched, vmm, control) = (Watched::default(), Vmm::new().unwrap(), Asked::default());
+    let sink: &dyn Sink = watched.kept.as_ref();
+    vmm.sets_windows_up.store(true, Ordering::SeqCst);
+    let mut stopping = a_stop(&watched, &vmm);
+    let started = Instant::now();
+    go_on_through(&mut stopping, (started, 0, 600), &vmm, &control, sink);
+    assert_eq!(control.so_far(), (0, 0));
+    let waits = |event: &&Event| matches!(event, Event::Note(text) if text.contains("being set up"));
+    assert_eq!(watched.log().iter().filter(waits).count(), 1);
+    vmm.sets_windows_up.store(false, Ordering::SeqCst);
+    stopping.go_on(started + SECOND * 601, &vmm, &control, sink);
+    assert_eq!(control.so_far(), (1, 0));
+    assert_eq!(watched.states(), [State::Stopping], "its time starts only then");
+
+    // When this PC shuts down it would be cut off otherwise.
+    vmm.sets_windows_up.store(true, Ordering::SeqCst);
+    vmm.hurries.store(true, Ordering::SeqCst);
+    let mut stopping = a_stop(&Watched::default(), &vmm);
+    stopping.go_on(started, &vmm, &control, sink);
+    assert_eq!(control.so_far(), (1, 1));
+}
+
+#[test]
+fn only_a_machine_that_runs_can_be_hurried() {
+    let running = Running::default();
+    running.hurry("guesthouse-test");
+    let listed = running.begin("guesthouse-test").unwrap();
+    assert!(!listed.vmm.hurries.load(Ordering::SeqCst));
+    running.hurry("guesthouse-other");
+    assert!(!listed.vmm.hurries.load(Ordering::SeqCst));
+    running.hurry("guesthouse-test");
+    assert!(listed.vmm.hurries.load(Ordering::SeqCst));
 }

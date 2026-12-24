@@ -9,7 +9,7 @@ use crate::error::VmmError;
 use crate::mem::GuestMemory;
 use crate::psci::ExitReason;
 
-/// Longer than any device handler may keep a vCPU busy (`swtpm` alone gets 5 s per command).
+/// Longer than any device handler may keep a vCPU busy (`swtpm` alone gets 15 s for some commands).
 pub(crate) const RESET_PHASE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long all devices, and on Linux the GPU daemon, get together to let go of guest RAM.
 pub(crate) const QUIET_TIMEOUT: Duration = Duration::from_secs(10);

@@ -329,6 +329,8 @@ pub struct MachineConfig {
     pub tso: bool,
     pub kosm_bus: Option<String>,
     pub console_log: Option<PathBuf>,
+    /// The console log has no line from where it has this text.
+    pub console_log_leave_out: Option<String>,
     pub serial_sock: Option<PathBuf>,
     /// `virtio-serial-pci` and its named ports, on Linux.
     pub virtio_serial: VirtioSerialConfig,
@@ -491,6 +493,7 @@ impl Default for MachineConfig {
             tso: true,
             kosm_bus: None,
             console_log: None,
+            console_log_leave_out: None,
             serial_sock: None,
             virtio_serial: VirtioSerialConfig::default(),
             vmm_sock: None,
@@ -530,7 +533,7 @@ impl Default for MachineConfig {
             audio_volume: DEFAULT_AUDIO_VOLUME,
             audio_muted: false,
             audio_capture: false,
-            // Windows can't take single pages of a guest's RAM back, so there it would be of no use.
+            // On Windows it doesn't go together with a graphics card, and a Windows guest has no driver for it.
             balloon: !cfg!(windows),
             require_sandbox: false,
             cpu_pin: None,

@@ -78,6 +78,8 @@ pub fn named(request: &Request) -> Option<&str> {
         Request::Start { name }
         | Request::Stop { name }
         | Request::End { name }
+        | Request::Pause { name }
+        | Request::Continue { name }
         | Request::Screen { name }
         | Request::View { name }
         | Request::Delete { name }

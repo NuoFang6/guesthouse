@@ -36,6 +36,7 @@ mod lines;
 mod message;
 mod new_machine_vm;
 mod pages;
+mod pausing;
 mod plan;
 #[cfg(feature = "preview")]
 mod preview;

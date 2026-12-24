@@ -313,7 +313,7 @@ struct kosm_net_header {
 	uint32_t gw_ipv4;                           /* packed BE host-order gateway IPv4 */
 	uint32_t dns_ipv4;                          /* packed BE host-order DNS IPv4 */
 	uint32_t mask_ipv4;                         /* packed BE host-order netmask */
-	uint8_t  reserved[136];
+	uint8_t  reserved[136];                     /* [0] is between a VMM and its net helper; not for drivers */
 };
 
 KOSM_BUS_STATIC_ASSERT(sizeof(struct kosm_net_header) == 256, "kosm_net_header size");

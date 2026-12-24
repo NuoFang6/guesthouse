@@ -56,6 +56,13 @@ impl Nat {
         frame
     }
 
+    /// The VMM says that the guest is held, or goes on.
+    #[cfg(windows)]
+    pub(super) fn hold(&mut self, held: bool) {
+        self.shm.net_header().held().store(u8::from(held), Ordering::Release);
+        self.engine.look_whether_the_guest_is_held();
+    }
+
     /// Lets the NAT send, and gives the frames the guest got since the last time.
     pub(super) fn answers(&mut self) -> Vec<Vec<u8>> {
         // Like NetEngine::run, give the frames left from last time the first turn.
@@ -282,6 +289,7 @@ fn pending_ipv6_syn_defers_syn_ack_handles_dup_rst_and_timeout() {
                 host_eof: false,
                 guest_eof: false,
                 in_ready_queue: false,
+                guest_window: Default::default(),
                 dns_filter: None,
                 last_activity: ConnectionInstant::now(),
             },
@@ -405,6 +413,7 @@ fn a_quiet_connection_goes_only_when_another_one_needs_its_place() {
                 host_eof: false,
                 guest_eof: false,
                 in_ready_queue: false,
+                guest_window: Default::default(),
                 dns_filter: None,
                 last_activity: ConnectionInstant::now(),
             },
