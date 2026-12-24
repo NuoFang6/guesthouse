@@ -197,11 +197,9 @@ pub(super) fn answer(
     const PROTECTED: u16 = 1 << 2;
     // SAFETY: every bit pattern is a valid number.
     let state = unsafe { context.ExecutionState.AsUINT16 };
-    // SAFETY: every bit pattern is a valid number.
-    let enabled = unsafe { partition.registers(vp, &[WHvX64RegisterHypercall])?[0].Reg64 } & 1 != 0;
     // Windows hands on calls that are none as well: only the guest's system may make one, not its programs, and
     // only after it has turned them on.
-    if state & (CPL | PROTECTED) != PROTECTED || !enabled {
+    if state & (CPL | PROTECTED) != PROTECTED || !partition.has_hypercalls(vp)? {
         const INVALID_OPCODE: u32 = 6;
         return raise(partition, vp, INVALID_OPCODE, false);
     }
