@@ -88,7 +88,7 @@ pub fn prepare(settings: &PrepareSettings, sink: &dyn Sink) -> Result<(), String
     });
     let language = language.unwrap_or_else(|| {
         sink.note(format!(
-            "The image names no language, so Windows is set up in {}.",
+            "The image's language isn't known, so Windows is set up in {}.",
             guest::DEFAULT_LANGUAGE
         ));
         guest::DEFAULT_LANGUAGE.to_owned()

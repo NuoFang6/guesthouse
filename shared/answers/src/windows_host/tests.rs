@@ -22,6 +22,21 @@ fn the_answer_file_names_the_images_language_alone() {
 }
 
 #[test]
+fn a_guest_starts_with_a_keyboard_that_can_type_its_password() {
+    for (language, keyboards) in [
+        ("ru-RU", "en-US;ru-RU"),
+        ("sr-Cyrl-RS", "en-US;sr-Cyrl-RS"),
+        ("sr-Latn-RS", "sr-Latn-RS"),
+        ("fr-FR", "fr-FR"),
+    ] {
+        let file = answer_file("guest", "p", language);
+        assert!(file.contains(&format!(
+            "<InputLocale>{keyboards}</InputLocale><SystemLocale>{language}</SystemLocale>"
+        )));
+    }
+}
+
+#[test]
 fn the_escape_leaves_the_apostrophe() {
     assert_eq!(escape("a<b>&\"c'"), "a&lt;b&gt;&amp;&quot;c'");
     assert_eq!(escape("&amp;"), "&amp;amp;");
