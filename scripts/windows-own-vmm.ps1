@@ -5,8 +5,9 @@
 # has that source and its tools:
 #   -Firmware FOLDER     what windows\firmware\build.ps1 left, with -Revocations
 #   -TpmLibrary FOLDER   what windows\tpm\build.ps1 left
-# Nothing here downloads anything: windows-parts.ps1 gets both as one published file. Every file of the two folders is checked against its SHA256SUMS first, and only
-# then is anything built or copied. Both files' callers have Invoke-Native and Get-Sha256.
+# Nothing here downloads anything: windows-parts.ps1 gets both as one published file. Every file of the two folders is
+# checked against its SHA256SUMS first, and only then is anything built or copied. Both files' callers have Invoke-Native
+# and Get-Sha256.
 
 . (Join-Path $PSScriptRoot '..\windows\recipe.ps1')
 
