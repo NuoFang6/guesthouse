@@ -18,6 +18,7 @@ mod api;
 mod boot;
 mod clock;
 mod cpuid;
+mod crash;
 mod ioapic;
 mod irq;
 mod memory;

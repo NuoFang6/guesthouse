@@ -246,10 +246,19 @@ impl WhpVcpu {
         let number = |value| WHV_REGISTER_VALUE { Reg64: value };
         let next = number(after(context));
         let (msr, amd) = (access.MsrNumber, host_is_amd());
-        if is_write && msr::ignores_write(msr, amd) {
+        let written = access.Rdx << 32 | access.Rax & 0xffff_ffff;
+        let is_crash = is_write.then(|| self.partition.crash.write(msr, written)).flatten();
+        if let Some(Some(crash)) = &is_crash {
+            let system = self.partition.registers(self.index, &[WHvRegisterGuestOsId]);
+            // SAFETY: every bit pattern is a valid number.
+            let system = system.map_or(0, |[value]| unsafe { value.Reg64 });
+            eprintln!("guesthouse-vmm: {}", crash.of(system));
+        }
+        if is_crash.is_some() || is_write && msr::ignores_write(msr, amd) {
             return self.partition.set_registers(self.index, &[WHvX64RegisterRip], &[next]);
         }
-        if let (false, Some(value)) = (is_write, msr::read(msr, amd)) {
+        let value = self.partition.crash.read(msr).or_else(|| msr::read(msr, amd));
+        if let (false, Some(value)) = (is_write, value) {
             let names = [WHvX64RegisterRax, WHvX64RegisterRdx, WHvX64RegisterRip];
             let values = [number(value & 0xffff_ffff), number(value >> 32), next];
             return self.partition.set_registers(self.index, &names, &values);

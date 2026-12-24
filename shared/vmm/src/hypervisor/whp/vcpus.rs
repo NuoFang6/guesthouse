@@ -258,6 +258,11 @@ pub struct WhpVcpuManager {
 }
 
 impl WhpVcpuManager {
+    #[cfg(test)]
+    pub(crate) fn crashes_told(&self) -> (u64, [u64; 5]) {
+        self.shared.partition.crash.told()
+    }
+
     /// Make every processor of the partition. They wait for [`Self::start`]. Without a `vmbus` the guest isn't
     /// told that it may post messages, and a call that does so all the same is one that nobody knows.
     pub fn new(

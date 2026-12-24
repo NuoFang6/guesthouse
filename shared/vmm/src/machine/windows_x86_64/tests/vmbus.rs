@@ -165,3 +165,28 @@ fn sets_its_clock_after(go_on: impl FnOnce(&WhpVcpuManager) -> Result<(), VmmErr
     assert!((step - paused).abs() < 0.25, "after a pause of {paused} s: {offsets:?}\n{log}");
     Some(before)
 }
+
+/// Linux panics when its first program ends, and says so to Hyper-V before it starts anew.
+#[test]
+fn a_linux_that_crashes_says_so_once() {
+    const WRITE: u32 = 1;
+    const EXIT: u32 = 60;
+    let mut ends = Program::default();
+    let greeting = ends.text(GREETING);
+    ends.call(WRITE, &[1, greeting, GREETING.len() as u64]);
+    ends.call(EXIT, &[0]);
+    let mut told = (0, [0; 5]);
+    let programs = [ends.elf(), copy_and(0..DISK, POWER_OFF)];
+    let Some((log, _)) = run(HypervMode::On, "", &programs, |machine, console| {
+        while greetings(console) < 2 && machine.vcpus.status().exit_reason.is_none() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        told = machine.vcpus.crashes_told();
+    }) else {
+        return;
+    };
+    let (count, [_, system, instruction, ..]) = told;
+    assert_eq!((count, system >> 48), (1, 0x8100), "{told:x?}\n{log}");
+    assert_ne!(instruction, 0);
+    assert_eq!(log.matches("Attempted to kill init").count(), 1, "{log}");
+}

@@ -9,7 +9,8 @@ use windows_sys::Win32::System::Hypervisor::*;
 use windows_sys::core::BOOL;
 
 use super::api::{Aligned, Api, api, check};
-use super::cpuid::{HYPERV_FEATURES, host_is_amd, may_post_messages, one_socket};
+use super::cpuid::{HYPERV_FEATURES, host_is_amd, may_say_more, one_socket};
+use super::crash::CrashRegisters;
 use super::memory::Mappings;
 use crate::error::VmmError;
 
@@ -66,6 +67,8 @@ pub struct WhpPartition {
     exits: u64,
     /// For each processor, whether hypercalls were seen turned on since the last reset, see [`Self::has_hypercalls`].
     hypercalls: Vec<AtomicBool>,
+    /// Where the guest says that its system has crashed.
+    pub(super) crash: CrashRegisters,
     /// What the guest reaches of this process's memory.
     pub(super) mappings: Mappings,
     /// Told when the guest's time stops and when it goes on. It must not hold a reference to the partition.
@@ -123,6 +126,7 @@ impl WhpPartition {
             num_vcpus,
             exits,
             hypercalls: (0..num_vcpus).map(|_| AtomicBool::new(false)).collect(),
+            crash: CrashRegisters::default(),
             mappings: Mappings::default(),
             time_stopped: OnceLock::new(),
             _only_one: only_one,
@@ -227,6 +231,7 @@ impl WhpPartition {
         // SAFETY: the partition is live.
         check("WHvResetPartition", unsafe { (self.api.WHvResetPartition)(self.handle) })?;
         self.hypercalls.iter().for_each(|seen| seen.store(false, Ordering::Relaxed));
+        self.crash.reset();
         self.tell_time_stopped(false);
         Ok(())
     }
@@ -279,7 +284,7 @@ impl WhpPartition {
     /// With `vmbus` the guest also hears that it may post messages, which we take for it.
     pub(super) fn describe_processors(&self, vmbus: bool) -> Result<(), VmmError> {
         let mut leaves = one_socket(self.num_vcpus, host_is_amd());
-        leaves.extend(vmbus.then(may_post_messages));
+        leaves.push(may_say_more(vmbus));
         self.set_property_list(WHvPartitionPropertyCodeCpuidResultList2, &leaves)
     }
 

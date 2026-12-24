@@ -99,10 +99,17 @@ pub(super) fn one_socket(count: u32, amd: bool) -> Vec<WHV_X64_CPUID_RESULT2> {
     leaves
 }
 
-/// The leaf with what a guest may do, and in it the one hypercall that Windows leaves to us.
-pub(super) fn may_post_messages() -> WHV_X64_CPUID_RESULT2 {
+/// The leaf with what a guest may do, and in it what Windows leaves to us: the registers for a crash, and with a VMBus
+/// the one hypercall.
+pub(super) fn may_say_more(vmbus: bool) -> WHV_X64_CPUID_RESULT2 {
     const POST_MESSAGES: u32 = 1 << 4;
-    Change { ebx: (POST_MESSAGES, POST_MESSAGES), ..Default::default() }.of(0x4000_0003, None, None)
+    const CRASH_REGISTERS: u32 = 1 << 10;
+    let messages = if vmbus { POST_MESSAGES } else { 0 };
+    Change { ebx: (messages, messages), edx: (CRASH_REGISTERS, CRASH_REGISTERS), ..Default::default() }.of(
+        0x4000_0003,
+        None,
+        None,
+    )
 }
 
 /// `leaf` in which processor `vcpu` finds its place among `count`.
@@ -204,8 +211,9 @@ mod tests {
         const SIGNAL_EVENTS: u32 = 1 << 5;
         for (vmbus, expected) in [(false, SIGNAL_EVENTS), (true, POST_MESSAGES | SIGNAL_EVENTS)] {
             vm.partition.describe_processors(vmbus).unwrap();
-            let rights = ask(&vm, vcpu, 0, CPUID, 0x4000_0003, 0)[1];
+            let [_, rights, _, features] = ask(&vm, vcpu, 0, CPUID, 0x4000_0003, 0);
             assert_eq!(rights & (POST_MESSAGES | SIGNAL_EVENTS), expected, "0x{rights:x}");
+            assert_ne!(features & 1 << 10, 0, "the registers for a crash in 0x{features:x}");
         }
         for (msr, what) in [(0x4000_0022, "TSC"), (0x4000_0023, "local APIC")] {
             let [low, _, _, high] = ask(&vm, vcpu, 0, RDMSR, 0, msr);
