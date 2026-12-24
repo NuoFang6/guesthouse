@@ -6,5 +6,8 @@
 runcmd:
   - mkdir -p /run/guesthouse-files
   - mount -o ro LABEL=CIDATA /run/guesthouse-files
+  # The login prompt hangs the port up when it starts, a few seconds into this, and what the install says next
+  # would end it.
+  - systemctl mask --runtime --now serial-getty@ttyS0.service
   - sh /run/guesthouse-files/guesthouse/arch-install.sh /run/guesthouse-files > /dev/ttyS0 2>&1 && echo guesthouse-install-finished > /dev/ttyS0 || echo guesthouse-install-failed > /dev/ttyS0
   - poweroff

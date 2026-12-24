@@ -406,6 +406,7 @@ fn an_ended_runs_folder_and_its_token_go_at_the_next_look_and_never_while_the_ru
         action: "start".into(),
         machine: machine.id.clone(),
         pid: 62,
+        started: None,
         step: String::new(),
         error: String::new(),
     };
