@@ -3,9 +3,10 @@
 
 use crate::areas::PageCx;
 use crate::components::{
-    Section, notice_banner, section, segmented, setting_block, setting_row, stepper, toggle_switch,
+    BtnKind, Section, clickable_btn, notice_banner, section, segmented, setting_block, setting_row, stepper,
+    toggle_switch,
 };
-use crate::model::{HardwareDraftVm, MachineVm, UiAction};
+use crate::model::{HardwareDraftVm, MachineVm, PlatformVm, UiAction};
 use crate::tabs::{page_column, start};
 use gpui::{AnyElement, Div, IntoElement, ParentElement};
 
@@ -88,6 +89,7 @@ fn processor(hw: &HardwareDraftVm, locked: &str, cx: &PageCx) -> Section {
             cx,
         ))
         .children(hw.show_native.then(|| native(hw, cx)))
+        .children(hw.platform.as_ref().map(|platform| platform_row(platform, cx)))
         .children((hw.show_native && hw.native).then(|| {
             switch(
                 "hw-camera",
@@ -105,19 +107,17 @@ fn processor(hw: &HardwareDraftVm, locked: &str, cx: &PageCx) -> Section {
 }
 
 fn native(hw: &HardwareDraftVm, cx: &PageCx) -> Div {
-    let about = match &hw.native_refused {
-        Some(why) => format!("{NATIVE_TEXT} It can't be used now. {why}"),
-        None => NATIVE_TEXT.to_owned(),
-    };
-    let can_change = hw.can_edit && (hw.native || hw.native_refused.is_none());
     let action = cx.on(UiAction::HardwareToggleNative);
-    let control = toggle_switch("hw-native", hw.native, can_change, cx.p, action);
-    setting_row("Native Backend (Experimental)", &about, control.into_any_element(), cx.p)
+    let control = toggle_switch("hw-native", hw.native, hw.can_change_native, cx.p, action);
+    setting_row("Native Backend (Experimental)", &hw.about_native(), control.into_any_element(), cx.p)
 }
 
-const NATIVE_TEXT: &str = "Guesthouse's own VMM runs the machine in place of Hyper-V. It's new, and starting a \
-                           machine says what it lacks. Choose before the machine's first start, as it stays with \
-                           the one that ran it first.";
+fn platform_row(platform: &PlatformVm, cx: &PageCx) -> Div {
+    let action = cx.on(platform.action.clone());
+    let button =
+        clickable_btn("hw-platform", &platform.button, BtnKind::Primary, platform.can_press, cx.p, action);
+    setting_row("Windows Hypervisor Platform", &platform.about, button.into_any_element(), cx.p)
+}
 
 fn graphics(hw: &HardwareDraftVm, cx: &PageCx) -> Section {
     let p = cx.p;
@@ -125,9 +125,10 @@ fn graphics(hw: &HardwareDraftVm, cx: &PageCx) -> Section {
     let modes = segmented("hw-gpu", &hw.gpu_modes, chosen, hw.can_edit, p, |n| {
         cx.on(UiAction::HardwareSelectGpuMode(hw.gpu_modes[n].clone()))
     });
+    let about = hw.card_note.as_deref().unwrap_or(&hw.gpu_name);
     section("Graphics", p)
         // As many choices as this PC has cards, so they go under the words.
-        .child(setting_block("Graphics Acceleration", &hw.gpu_name, start(modes), p))
+        .child(setting_block("Graphics Acceleration", about, start(modes), p))
         .children(hw.show_dlss.then(|| {
             switch(
                 "hw-dlss",

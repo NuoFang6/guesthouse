@@ -98,7 +98,7 @@ impl<W: Work> Service<W> {
             machines,
             cards,
             bridging,
-            native_vmm: self.work.native_vmm(),
+            native_vmm: self.native_vmm(),
         }
     }
 

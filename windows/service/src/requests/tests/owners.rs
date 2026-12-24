@@ -362,3 +362,24 @@ fn a_pcs_one_user_takes_a_waiting_machine_and_with_two_users_it_waits() {
     assert_eq!(listed(&service, SOMEONE_ELSE, false), [("old".to_owned(), true, false)], "one of two users");
     assert_eq!(store.load()[0].1.owner, None);
 }
+
+#[test]
+fn a_feature_that_waits_for_machines_names_only_the_askers() {
+    let setup = setup("owners-feature", Pretend::default());
+    let service = &setup.service;
+    ask(service, Request::Create { machine: new_machine(&setup, "win") });
+    ask(service, Request::Start { name: "win".into() });
+    wait_for(service, "win", State::Running);
+    for (user, administrator, starts) in [
+        (USER, false, "win is running"),
+        (AN_ADMINISTRATOR, true, "win is running"),
+        (SOMEONE_ELSE, false, "Another machine is running"),
+    ] {
+        match ask_as(service, user, administrator, Request::EnableHyperV).as_slice() {
+            [Answer::Refused { reason }] => assert!(reason.starts_with(starts), "{user}: {reason}"),
+            other => panic!("{user}: {other:?}"),
+        }
+    }
+    ask(service, Request::Stop { name: "win".into() });
+    wait_for(service, "win", State::Off);
+}

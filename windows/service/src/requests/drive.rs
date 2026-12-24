@@ -148,10 +148,11 @@ impl<W: Work> Service<W> {
             // The system on the partitions has its own; it boots with no TPM. It's given the card
             // asked for, which it uses only if it has the guest's half of GPU-PV.
             tpm: false,
-            card: machine.card.clone(),
+            card: machine.given_card(),
             owner: Some(connection.asker().user),
             drive: Some(source),
-            ..Settings::basic(machine.memory_mb, machine.processors, machine.card.clone())
+            vmm_backend: machine.vmm_backend,
+            ..Settings::basic(machine.memory_mb, machine.processors, machine.given_card())
         };
         let saved = record.save(&disk).and_then(|()| self.machines.store.save(&name, &settings));
         if let Err(reason) = saved {

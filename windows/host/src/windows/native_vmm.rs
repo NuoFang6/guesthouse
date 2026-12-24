@@ -25,11 +25,13 @@ use crate::record::{Record, files_disk};
 use crate::screen::fingerprint_in;
 use crate::settings::{BootSettings, Share};
 use crate::ssh::HAS_THE_PORT;
+use available::{MAY_START, NOT_YET};
+pub use available::{available, can_bridge};
 pub use bridge::{Plugged, Switch};
 use calls::Calls;
 use camera::Films;
 use console::{Following, empty, lets_ask, read_guest};
-use guesthouse_control::{Forward, NativeVmm};
+use guesthouse_control::Forward;
 use guesthouse_hcs::control::VmmControl;
 #[cfg(test)]
 use guesthouse_hcs::job::Job;
@@ -66,6 +68,7 @@ pub use stopping::LAST_WRITES;
 use stopping::{LATE_AFTER, SaidUnless, Stopping, Unless, stop_at_once};
 use whole::is_whole;
 
+mod available;
 mod bridge;
 mod calls;
 mod camera;
@@ -113,24 +116,6 @@ const WORDS_PATIENCE: Duration = Duration::from_secs(2);
 const RESTART_PAUSE: Duration = Duration::from_secs(1);
 const SETS_UP: &str =
     "This start installs Linux from its installer. The machine turns itself off when it's done.";
-
-/// Whether a machine of the app's may start on Guesthouse's own VMM. **This is the one place that switches it on.**
-///
-/// It's off until the service's checks of a machine's disk are complete. Until then nothing of it shows in the app,
-/// and no machine starts.
-const MAY_START: bool = false;
-const NOT_YET: &str = "Guesthouse's own VMM isn't ready to run machines yet. Turn off Native Backend on the \
-                       machine's Hardware page, and Hyper-V runs it.";
-
-/// Whether this PC can run a machine on it: all of its parts are here, and Windows has what it runs on. There is no
-/// reason while it's switched off for every PC, as nobody could do anything about that.
-pub fn available() -> NativeVmm {
-    if !MAY_START {
-        return NativeVmm::default();
-    }
-    let reason = Parts::installed().and_then(|parts| parts.are_there()).and_then(|()| whp::available()).err();
-    NativeVmm { available: reason.is_none(), reason }
-}
 
 /// What machines are run with.
 #[derive(Debug, Clone)]

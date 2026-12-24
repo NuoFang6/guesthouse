@@ -2,9 +2,11 @@ use super::*;
 use guesthouse_control::{Forward, MachineSettings, NativeVmm, Share, SnapshotInfo, VmmBackend};
 
 mod drives;
+mod native;
 mod news;
 mod pages;
 mod pausing;
+mod platform;
 mod stopping;
 mod window;
 
@@ -180,15 +182,17 @@ fn a_machine_is_put_on_the_native_backend_and_back_by_its_switch() {
     // Where only this PC hasn't what it takes, the switch is there and says what that is.
     let refused = |main: &Main| view_model::build(main).machines[0].hardware.native_refused.clone();
     let why = Some("there is no OVMF_CODE.fd".to_owned());
-    main.seen.as_mut().unwrap().native_vmm = NativeVmm { available: false, reason: why.clone() };
+    main.seen.as_mut().unwrap().native_vmm = NativeVmm { reason: why.clone(), ..NativeVmm::default() };
     assert_eq!((shown(&main), refused(&main)), ((true, false, false), why));
-    main.seen.as_mut().unwrap().native_vmm = NativeVmm { available: true, reason: None };
+    main.seen.as_mut().unwrap().native_vmm = NativeVmm { available: true, ..NativeVmm::default() };
     assert_eq!((shown(&main), refused(&main)), ((true, false, false), None));
 
     main.handle_ui_action(UiAction::HardwareToggleNative);
     assert_eq!(shown(&main), (true, true, true));
     let asked = main.draft.as_ref().unwrap().settings().unwrap();
-    assert_eq!(asked, MachineSettings { vmm_backend: VmmBackend::Native, ..forms::settings_of(&machine()) });
+    // Its card goes with it, as the VMM has none for a machine yet.
+    let was = forms::settings_of(&machine());
+    assert_eq!(asked, MachineSettings { vmm_backend: VmmBackend::Native, card: Card::None, ..was });
     main.handle_ui_action(UiAction::SaveHardware);
     assert_eq!(main.machine().unwrap().vmm_backend, VmmBackend::Native);
 
@@ -261,7 +265,11 @@ fn a_machine_from_a_drive_needs_a_name_and_partitions_of_one_drive() {
     form.choose_partition(1, 1, true);
     let machine = form.machine().unwrap();
     assert_eq!(machine.drive, Some(guesthouse_control::DriveSource::numbered(1, &[1, 2])));
-    assert_eq!(machine.card, form.card, "the card chosen, used if the system has the guest drivers");
+    assert_eq!(
+        machine.card,
+        Some(form.given_card()),
+        "the card chosen, used if the system has the guest drivers"
+    );
     // A partition of another drive starts the choice again.
     form.choose_partition(2, 3, true);
     assert_eq!((form.drive, form.partitions.clone()), (Some(2), vec![3]));
@@ -492,8 +500,8 @@ fn test_main(machines: Vec<Machine>) -> Main {
         pending_fwd_host: String::new(),
         pending_fwd_guest: String::new(),
         bridge_ask: false,
-        hyper_v_ask: false,
-        hyper_v_asking: false,
+        feature_ask: None,
+        feature_asking: None,
         assigning: None,
         watch_waits_for_owner: false,
         restart_ask: false,

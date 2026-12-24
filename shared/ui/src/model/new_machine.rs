@@ -50,7 +50,14 @@ pub struct NewMachineVm {
     pub disk_gb: u32,
     pub cards: Vec<String>,
     pub card_index: usize,
+    /// Why the card changed by itself, if it did, and what being without one means later.
+    pub card_note: Option<String>,
     pub tpm: bool,
+    /// Whether there is a switch for Guesthouse's own VMM, as on a machine's Hardware page.
+    pub show_native: bool,
+    pub native: bool,
+    pub native_refused: Option<String>,
+    pub can_change_native: bool,
     pub network: bool,
     pub share_folder: String,
     pub share_read_only: bool,

@@ -107,6 +107,10 @@ impl<W: Work> Service<W> {
             let _ = connection.send(&Answer::Refused { reason });
             return;
         }
+        if let Err(reason) = self.new_on_the_own_vmm(&machine) {
+            let _ = connection.send(&Answer::Refused { reason });
+            return;
+        }
         if machine.drive.is_some() {
             return self.create_from_drive(machine, connection);
         }
@@ -146,10 +150,11 @@ impl<W: Work> Service<W> {
                 let _ = connection.send(&Answer::Refused { reason });
                 return;
             }
-            if self.turning_on() {
+            if let Some(feature) = self.turning_on() {
+                let name = feature.name();
                 let reason =
-                    "Windows' Hyper-V feature is being turned on. Make the machine once that's done.";
-                let _ = connection.send(&Answer::Refused { reason: reason.into() });
+                    format!("Windows' feature {name} is being turned on. Make the machine once that's done.");
+                let _ = connection.send(&Answer::Refused { reason });
                 return;
             }
             if let Err(reason) = self.machines.store.make(&name) {
@@ -168,7 +173,8 @@ impl<W: Work> Service<W> {
         let settings = Settings {
             memory_mb: machine.memory_mb,
             processors: machine.processors,
-            card: machine.card.clone(),
+            card: machine.given_card(),
+            had_card: None,
             address: None,
             nvapi_wrapper: true,
             tpm: machine.tpm,
@@ -178,7 +184,7 @@ impl<W: Work> Service<W> {
             forwards: Vec::new(),
             nested_virtualization: false,
             camera: false,
-            vmm_backend: VmmBackend::HyperV,
+            vmm_backend: machine.vmm_backend,
             ssh_port: None,
             size_gb: Some(machine.size_gb),
             owner: Some(connection.asker().user),
@@ -284,10 +290,17 @@ impl<W: Work> Service<W> {
             Some(distro) => self.fetch(distro, sink.as_ref()),
             None => Ok(machine.image.clone()),
         };
+        let card = machine.given_card();
+        // One that is made without a card can be given this PC's default one later. It's kept by its name, as the
+        // default can be another by then.
+        let default_card = || self.cards().into_iter().find(|known| known.default);
+        let room_for =
+            if card == Card::None { default_card().map(|known| Card::Named(known.name)) } else { None };
         let prepare = |image: PathBuf| {
             let settings = PrepareSettings {
                 size_gb: machine.size_gb,
-                gpu: gpu_choice(&machine.card),
+                gpu: gpu_choice(&card),
+                room_for: room_for.as_ref().map(gpu_choice),
                 user,
                 edition: machine.edition.trim().to_owned(),
                 desktop: machine.desktop.map(|desktop| match desktop {
@@ -310,7 +323,14 @@ impl<W: Work> Service<W> {
             }
         });
         let made = made.and_then(|()| {
-            let settings = self.machines.lock().get(&name).map(|entry| entry.settings.clone());
+            // Only a Linux guest has a files disk, and which system the image holds is known by now.
+            let is_linux = Record::load(&disk).is_ok_and(|record| record.guest == Guest::Linux);
+            let settings = self.machines.lock().get_mut(&name).map(|entry| {
+                if is_linux {
+                    entry.settings.had_card = room_for.clone();
+                }
+                entry.settings.clone()
+            });
             settings.map_or(Ok(()), |settings| store.save(&name, &settings))
         });
         match &made {

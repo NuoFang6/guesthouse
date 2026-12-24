@@ -201,7 +201,7 @@ fn other_devices_reach_the_guest_while_the_switch_is_on_and_nothing_listens_othe
     let running = Arc::new(Running::with(parts));
     let (boots, ways) = (Arc::clone(&running), Arc::clone(&running));
     let work = Pretend {
-        native_vmm: NativeVmm { available: true, reason: None },
+        native_vmm: platform_stands(HyperV::On).into(),
         boots: Some(Box::new(move |settings, sink, stop, ctl| {
             let settings = BootSettings { jail: false, ..settings.clone() };
             native_vmm::boot(&settings, &HeldShares::default(), sink, stop, ctl, &boots)
@@ -219,7 +219,10 @@ fn other_devices_reach_the_guest_while_the_switch_is_on_and_nothing_listens_othe
     }
 
     let service = &setup.service;
-    ask(service, Request::Create { machine: NewMachine { card: Card::None, ..new_machine(&setup, &NAME) } });
+    ask(
+        service,
+        Request::Create { machine: NewMachine { card: Some(Card::None), ..new_machine(&setup, &NAME) } },
+    );
     let settings =
         MachineSettings { vmm_backend: VmmBackend::Native, tpm: false, ..hardware(2048, Card::None) };
     assert_eq!(ask(service, Request::Change { name: NAME.clone(), settings }), [Answer::Ok]);

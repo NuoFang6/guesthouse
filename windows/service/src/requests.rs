@@ -14,6 +14,7 @@ use guesthouse_control::{
 };
 use guesthouse_host_windows::events::Sink;
 use guesthouse_host_windows::guest_ctl::GuestCtl;
+use guesthouse_host_windows::hyper_v::{Enabled, WindowsFeature};
 use guesthouse_host_windows::machine::Guest;
 use guesthouse_host_windows::native_vmm::HeldShares;
 use guesthouse_host_windows::network::Network;
@@ -67,6 +68,22 @@ pub trait Work: Send + Sync + 'static {
     /// Whether machines can be given Guesthouse's own VMM here.
     fn native_vmm(&self) -> NativeVmm {
         NativeVmm::default()
+    }
+    /// Turns on Windows' feature that it runs on, as [`Network::enable_hyper_v`] does the other one.
+    fn enable_platform(&self, _progress: &mut dyn FnMut(u8)) -> Enabled {
+        Enabled::NotInEdition
+    }
+    /// Whether this version of Windows can give its guests Hyper-V's own devices, which Windows needs there.
+    fn has_hyper_vs_devices(&self) -> bool {
+        true
+    }
+    /// Whether Guesthouse's own VMM can put a machine on a network of this PC's.
+    fn can_bridge(&self) -> bool {
+        false
+    }
+    /// What Windows answers if a guest there can't run virtual machines of its own on this PC.
+    fn no_nesting(&self) -> Option<String> {
+        None
     }
     /// The ports of this PC that Guesthouse's own VMM forwards to the guest of the machine known by `id` now, and that
     /// other devices are to reach.
@@ -389,7 +406,10 @@ impl<W: Work> Service<W> {
                 self.device(&name, |policy| policy.device_allow(&fingerprint, &what, on))
             }
             Request::DeviceRevoke { name, fingerprint } => self.revoke_device(&name, &fingerprint),
-            Request::EnableHyperV => return self.enable_hyper_v(connection),
+            Request::EnableHyperV => return self.enable(WindowsFeature::HyperV, connection),
+            Request::EnableHypervisorPlatform => {
+                return self.enable(WindowsFeature::HypervisorPlatform, connection);
+            }
             Request::Assign { name, owner } => self.assign(&name, &owner, &asker),
             Request::SetAllowMcp { name, on } => self.set_allow_mcp(&name, on),
             Request::McpScreen { name } => self.mcp_screen(&name),
@@ -470,10 +490,11 @@ impl<W: Work> Service<W> {
                 let reason = format!("Guesthouse's service is stopping. Start {name} once it runs again.");
                 return Answer::Refused { reason };
             }
-            if self.turning_on() {
+            if let Some(feature) = self.turning_on() {
                 return Answer::Refused {
                     reason: format!(
-                        "Windows' Hyper-V feature is being turned on. Start {name} once that's done."
+                        "Windows' feature {} is being turned on. Start {name} once that's done.",
+                        feature.name()
                     ),
                 };
             }
@@ -942,6 +963,7 @@ mod guest_address;
 mod hyper_v;
 pub(crate) mod mcp;
 mod moving;
+mod own_vmm;
 mod owners;
 mod pairing;
 mod pausing;

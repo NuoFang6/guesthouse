@@ -4,14 +4,15 @@
 //!
 //! - `staged`: Network and Storage have changes to save too. `refused`: what the service or a page
 //!   says is wrong with them. `locked`: nothing can be changed, as while a machine runs.
-//! - `hyper-v`, `hyper-v-restart`: what bridging waits for.
+//! - `hyper-v`, `hyper-v-restart`: what bridging waits for. `platform`, `platform-turning`, `platform-restart`: what
+//!   Guesthouse's own VMM waits for.
 //! - `pairing`: pairing is open. `pair-code`: a device waits for an answer. `viewed`: a device has the
 //!   screen, and AI tools are let in.
 //! - `bare`: a machine with no forwards, folders, snapshots or devices yet.
 
 use guesthouse_ui::{
-    HardwareDraftVm, NetworkDraftVm, PortForwardVm, RemoteDeviceVm, SharedFolderVm, SharingVm, SnapshotVm,
-    StorageVm,
+    HardwareDraftVm, NetworkDraftVm, PlatformVm, PortForwardVm, RemoteDeviceVm, SharedFolderVm, SharingVm,
+    SnapshotVm, StorageVm, UiAction,
 };
 
 /// Whether the preview is asked for `state`.
@@ -45,10 +46,41 @@ pub fn hardware() -> HardwareDraftVm {
         show_tpm: true,
         tpm: true,
         show_native: true,
+        native_refused: platform().map(|_| {
+            "Guesthouse's own VMM needs Windows' feature \"Windows Hypervisor Platform\", which is off."
+                .to_owned()
+        }),
+        can_change_native: !asked("locked") && platform().is_none(),
+        platform: platform(),
         dirty: asked("refused"),
         can_edit: !asked("locked"),
         apply_hint: hint.map(String::from),
         ..HardwareDraftVm::default()
+    }
+}
+
+fn platform() -> Option<PlatformVm> {
+    let row = |about: &str, button: &str, can_press, action| PlatformVm {
+        about: about.to_owned(),
+        button: button.to_owned(),
+        can_press,
+        action,
+    };
+    let on = UiAction::EnableHypervisorPlatform;
+    if asked("platform") {
+        let about = "Guesthouse's own VMM runs on this feature of Windows, which is off. Turning it on takes a few \
+                     minutes, and then Windows has to restart.";
+        Some(row(about, "Turn On…", true, on))
+    } else if asked("platform-turning") {
+        Some(row(
+            "Being turned on, 40% done. No machine can start until it's done.",
+            "Turning On…",
+            false,
+            on,
+        ))
+    } else {
+        let about = "It's turned on. Windows has to restart to finish.";
+        asked("platform-restart").then(|| row(about, "Restart Windows…", true, UiAction::RestartWindows))
     }
 }
 

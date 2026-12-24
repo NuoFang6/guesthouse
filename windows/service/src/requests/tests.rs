@@ -4,6 +4,7 @@ use crate::requests::stop_all::Stops;
 use crate::waits::{self, wait_until};
 use guesthouse_control::{Machine, SnapshotInfo, System};
 use guesthouse_host_windows::guest_ctl::LineWriter;
+use guesthouse_host_windows::hyper_v::platform_refusal;
 use guesthouse_remote_view_core::ctl_wire::{answer_lines, read_request};
 use std::sync::mpsc::{Sender, channel};
 
@@ -12,6 +13,7 @@ use std::sync::mpsc::{Sender, channel};
 struct Pretend {
     fail_prepare: bool,
     linux_installer: Option<PathBuf>,
+    has_no_card: bool,
     ended: Mutex<Vec<String>>,
     hurried: Mutex<Vec<String>>,
     /// Whether ending a machine takes until this is unset.
@@ -50,7 +52,9 @@ struct Pretend {
     /// Run once while a drive's system is looked at, for what comes in between.
     during_check: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Whether this PC has Guesthouse's own VMM. It hasn't, unless a test says.
-    native_vmm: NativeVmm,
+    native_vmm: Mutex<NativeVmm>,
+    /// A Windows that is too old to give its guests Hyper-V's own devices.
+    old_windows: bool,
     /// The ports that it forwards now.
     ports_of_its_vmm: Mutex<Vec<u16>>,
     /// Runs its machines for real, where a test says how.
@@ -179,7 +183,20 @@ impl LineWriter for Port {
 
 impl Work for Pretend {
     fn native_vmm(&self) -> NativeVmm {
-        self.native_vmm.clone()
+        self.native_vmm.lock().unwrap().clone()
+    }
+
+    /// As the network's double does it for Hyper-V, with the same ends.
+    fn enable_platform(&self, progress: &mut dyn FnMut(u8)) -> Enabled {
+        let enabled = self.net.turn_on("enable_platform", progress);
+        if enabled == Enabled::Done {
+            *self.native_vmm.lock().unwrap() = platform_stands(HyperV::RestartPending);
+        }
+        enabled
+    }
+
+    fn has_hyper_vs_devices(&self) -> bool {
+        !self.old_windows
     }
 
     fn ports_of_its_vmm(&self, _: &str) -> Vec<u16> {
@@ -264,6 +281,9 @@ impl Work for Pretend {
     }
 
     fn cards(&self) -> Vec<CardInfo> {
+        if self.has_no_card {
+            return Vec::new();
+        }
         vec![
             CardInfo { name: "Radeon Graphics".into(), memory_mb: Some(512), default: false },
             CardInfo { name: "NVIDIA GeForce RTX 5090".into(), memory_mb: Some(32 * 1024), default: true },
@@ -571,7 +591,7 @@ fn new_machine(setup: &Setup, name: &str) -> NewMachine {
         memory_mb: 8192,
         processors: 1,
         size_gb: 128,
-        card: Card::Default,
+        card: Some(Card::Default),
         edition: String::new(),
         user: String::new(),
         folder: None,
@@ -581,7 +601,14 @@ fn new_machine(setup: &Setup, name: &str) -> NewMachine {
         desktop: None,
         drive: None,
         distro: None,
+        vmm_backend: VmmBackend::HyperV,
     }
+}
+
+/// What the service says of its own VMM where Windows' feature for it stands so.
+fn platform_stands(platform: HyperV) -> NativeVmm {
+    let reason = platform_refusal(&platform);
+    NativeVmm { available: reason.is_none(), reason, platform }
 }
 
 fn status(service: &Arc<Service<Pretend>>) -> Vec<Machine> {
@@ -758,7 +785,6 @@ fn an_ubuntu_guest_keeps_its_card_but_not_its_size() {
     ask(service, Request::Create { machine: new_machine(&setup, "ubuntu") });
     let change = |hardware| ask(service, Request::Change { name: "ubuntu".into(), settings: hardware });
 
-    assert!(matches!(change(hardware(8192, Card::None)).as_slice(), [Answer::Refused { .. }]));
     assert!(matches!(
         change(hardware(8192, Card::Named("Radeon Graphics".into()))).as_slice(),
         [Answer::Refused { .. }]
@@ -777,7 +803,7 @@ fn a_card_thats_gone_from_the_pc_doesnt_stop_a_change_of_size() {
     let gone = Card::Named("A card taken out".into());
     ask(
         service,
-        Request::Create { machine: NewMachine { card: gone.clone(), ..new_machine(&setup, "win") } },
+        Request::Create { machine: NewMachine { card: Some(gone.clone()), ..new_machine(&setup, "win") } },
     );
     assert_eq!(
         ask(service, Request::Change { name: "win".into(), settings: hardware(16384, gone) }),
@@ -883,6 +909,7 @@ mod duplicate;
 mod fetch;
 mod hyper_v;
 mod image;
+mod linux_card;
 mod mcp;
 #[cfg(windows)]
 mod move_live;
@@ -897,6 +924,7 @@ mod nested;
 mod network;
 #[cfg(windows)]
 mod new_machine_live;
+mod own_vmm;
 mod owners;
 mod pairing;
 mod pausing;

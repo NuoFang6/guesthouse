@@ -75,7 +75,7 @@ fn every_request_is_answered_while_its_machine_comes_and_goes() {
     record.save(&disk).unwrap();
     let settings = service.machines().lock()["win"].settings.clone();
     // A start gets as far as it does while Hyper-V is being turned on, so none runs.
-    service.turning.lock().unwrap().on = Some(None);
+    service.turning.lock().unwrap().on = Some((WindowsFeature::HyperV, None));
 
     let name = || "win".to_owned();
     let share = |on, pairing| Request::Share { name: name(), on, pairing, pairing_seconds: None };

@@ -492,6 +492,31 @@ pub(crate) fn missing(settings: &BootSettings, record: &Record, launch: &Launch)
     .collect()
 }
 
+/// What of a machine's settings the VMM has nothing for, in words for whoever chooses them. The rest of what a start
+/// needs isn't there yet or can change, and is said at the start.
+///
+/// The last three are this PC's, as in [`Launch`].
+pub fn lacks_for(
+    settings: &BootSettings,
+    guest: Guest,
+    can_have_hyper_vs_devices: bool,
+    can_bridge: bool,
+    no_nesting: Option<String>,
+) -> Vec<String> {
+    let nowhere = PathBuf::new;
+    let everything_else = Launch {
+        start: Some(Start::Kernel { kernel: nowhere(), initrd: nowhere(), append: String::new() }),
+        held: Held::Nobody,
+        tpm: Some(Tpm::Full),
+        can_have_hyper_vs_devices,
+        can_bridge,
+        no_nesting,
+        has_few_rights: true,
+        console_log: nowhere(),
+    };
+    missing(settings, &Record { guest, installed: true, ..Record::default() }, &everything_else)
+}
+
 /// The machine's own disk, and a Linux guest's files disk, which it only reads. That one is the first until the
 /// guest is set up, as the machine starts from the first, and what starts the installer is on it. Each installer
 /// takes the largest disk for the machine's own. A machine that starts from a drive's partitions has neither, and gets
