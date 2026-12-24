@@ -176,13 +176,21 @@ static class FileTree
     // Copy only. Rename on collision, including races after the directory listing.
     internal static void Place(byte[] body, string target, ExplorerTarget selection)
     {
+        Place(body, target, selection, null, null);
+    }
+
+    internal static void Place(byte[] body, string target, ExplorerTarget selection,
+        Action beforeVerify, Action afterVerify)
+    {
         string stage;
         string[] paths = Unpack(body, target, out stage);
         try
         {
-            // Explorer may have changed tabs while the files were being staged.
+            if (beforeVerify != null) beforeVerify();
+            // Explorer may have changed tabs or navigated while the files were being staged.
             if (!String.Equals(target, selection.Folder(), StringComparison.OrdinalIgnoreCase))
                 throw new IOException("The drop folder changed");
+            if (afterVerify != null) afterVerify();
             foreach (string path in paths)
             {
                 for (int n = 1; ; n++)
@@ -230,6 +238,7 @@ sealed class ExplorerTarget
 
     readonly IntPtr window, tab;
     readonly bool explorer;
+    string initialFolder, settleError;
 
     ExplorerTarget(IntPtr active)
     {
@@ -243,6 +252,17 @@ sealed class ExplorerTarget
     internal static ExplorerTarget Capture()
     {
         return new ExplorerTarget(Native.GetForegroundWindow());
+    }
+
+    internal string SettledFolder { get { return initialFolder; } }
+    internal string SettleError { get { return settleError; } }
+
+    // Runs on the STA thread when the host announces a drop, before packing begins.
+    internal void Settle()
+    {
+        try { initialFolder = ResolveFolder(); }
+        catch (IOException ex) { settleError = ex.Message; }
+        catch (Exception) { settleError = "Cannot resolve Explorer folder"; }
     }
 
     static IntPtr SelectedTab(IntPtr parent)
@@ -279,8 +299,17 @@ sealed class ExplorerTarget
             throw new IOException("The drop target changed");
     }
 
-    // COM runs on the clipboard STA only after the body passes the checksum.
+    // COM runs on the clipboard STA: first when the drop is announced, then before writing.
     internal string Folder()
+    {
+        if (settleError != null) throw new IOException(settleError);
+        string path = ResolveFolder();
+        if (initialFolder != null && !String.Equals(path, initialFolder, StringComparison.OrdinalIgnoreCase))
+            throw new IOException("The drop folder changed");
+        return path;
+    }
+
+    string ResolveFolder()
     {
         CheckActive();
         if (!explorer) return Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
@@ -304,6 +333,7 @@ sealed class ExplorerTarget
                 target = path;
             }
         }
+        catch (IOException) { throw; }
         catch (Exception ex) { throw new IOException("Cannot resolve Explorer folder", ex); }
         CheckActive();
         if (target == null) throw new IOException("No matching Explorer folder");

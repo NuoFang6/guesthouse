@@ -27,6 +27,10 @@ struct av1_sequence {
 	bool screen;
 };
 
+struct av1_slots {
+	uint8_t have, showable, key; /* one bit per reference slot */
+};
+
 struct av1_obu {
 	uint32_t type;
 	const uint8_t *whole, *payload; /* with its header, and without */
@@ -93,18 +97,30 @@ static bool av1_sequence_read(const uint8_t *buf, size_t len, struct av1_sequenc
 	if (av1_u(&r, 1)) return false; /* no colour */
 	/* A description of the colours, or full range, would have VideoToolbox convert the samples. */
 	if (av1_u(&r, 2)) return false;
+	av1_u(&r, 4); /* chroma position, separate UV delta Q, film grain */
+	if (!av1_u(&r, 1)) return false;
+	while (r.pos < len * 8)
+		if (av1_u(&r, 1)) return false;
 	return !r.bad;
 }
 
-/* The start of a frame's header, as far as its size. Whether it can be decoded with the pictures in
- * the slots `have`, and which hold one after it. */
-static bool av1_frame_read(const uint8_t *buf, size_t len, const struct av1_sequence *s, uint8_t *have) {
-	struct av1_bits r = { .b = buf, .len = len };
-	if (av1_u(&r, 1)) return false; /* shows a slot's picture: a guest has that already */
+/* A shown key frame replaces all references. Showing a hidden key frame does so too. */
+static bool av1_frame_read(const struct av1_obu *f, const struct av1_sequence *s,
+			   struct av1_slots *slots, bool *shown) {
+	struct av1_bits r = { .b = f->payload, .len = f->payload_len };
+	if (av1_u(&r, 1)) {
+		if (!shown || f->type != 3 || r.len != 1 || (r.b[0] & 15u) != 8) return false;
+		const uint8_t slot = (uint8_t)(1u << av1_u(&r, 3));
+		if (!(slots->showable & slot)) return false;
+		if (slots->key & slot) *slots = (struct av1_slots){ .have = 0xff, .key = 0xff };
+		*shown = true;
+		return true;
+	}
 	const uint32_t type = av1_u(&r, 2);
 	const bool intra = type == 0 || type == 2, show = av1_u(&r, 1);
-	const bool all = type == 3 || (type == 0 && show); /* goes to every slot */
-	if (!show) av1_u(&r, 1);
+	const bool all = type == 3 || (type == 0 && show);
+	const bool showable = show ? type != 0 : av1_u(&r, 1);
+	if (shown) *shown = show;
 	const bool resilient = all || av1_u(&r, 1);
 	av1_u(&r, 1);
 	const bool screen = s->screen_choice ? av1_u(&r, 1) : s->screen;
@@ -116,29 +132,52 @@ static bool av1_frame_read(const uint8_t *buf, size_t len, const struct av1_sequ
 	if (type == 2 && refresh == 0xff) return false;
 	if ((!intra || refresh != 0xff) && resilient && s->hint_bits)
 		for (int i = 0; i < 8; i++) av1_u(&r, s->hint_bits);
+	bool from_ref = false;
 	if (!intra) {
-		uint8_t refs = 0;
-		if (s->hint_bits && av1_u(&r, 1)) return false; /* references that are not named */
-		for (int i = 0; i < 7; i++) refs |= (uint8_t)(1u << av1_u(&r, 3));
-		if ((*have & refs) != refs) return false;
-		if (sized && !resilient && av1_u(&r, 7)) return false; /* the size of a reference */
+		if (s->hint_bits && av1_u(&r, 1)) {
+			/* Short signalling chooses the other five by order hint. */
+			if (!shown || slots->have != 0xff) return false;
+			av1_u(&r, 6);
+		} else {
+			uint8_t refs = 0;
+			for (int i = 0; i < 7; i++) refs |= (uint8_t)(1u << av1_u(&r, 3));
+			if ((slots->have & refs) != refs) return false;
+		}
+		if (sized && !resilient)
+			for (int i = 0; i < 7 && !from_ref; i++) from_ref = av1_u(&r, 1);
+		if (from_ref && !shown) return false;
 	}
-	if (sized && (av1_u(&r, s->w_bits) >= s->max_w || av1_u(&r, s->h_bits) >= s->max_h)) return false;
-	if (all && type == 0) *have = 0;
-	*have |= refresh;
+	if (sized && !from_ref && (av1_u(&r, s->w_bits) >= s->max_w || av1_u(&r, s->h_bits) >= s->max_h))
+		return false;
+	slots->have |= refresh;
+	slots->key = (slots->key & ~refresh) | (type == 0 ? refresh : 0);
+	slots->showable = (slots->showable & ~refresh) | (showable ? refresh : 0);
 	return !r.bad;
 }
 
-/* A unit taken apart: a sequence header and the frames after it. 0: not such a unit. */
+/* Keep separate tile groups with their frame header. Never hand VideoToolbox another header as
+ * part of the tiles: each frame has to pass the size and reference checks above. */
 static size_t av1_unit_read(const uint8_t *buf, size_t len, struct av1_obu *sequence,
-			    struct av1_obu frames[AV1_MAX_FRAMES]) {
-	size_t n = 0;
+			    struct av1_obu frames[AV1_MAX_FRAMES], bool temporal) {
+	size_t n = 0, groups = 0;
 	if (!av1_obu_read(buf, len, sequence) || sequence->type != 1 || sequence->whole_len > AV1_MAX_SEQUENCE) return 0;
-	for (size_t at = sequence->whole_len; at < len; at += frames[n - 1].whole_len) {
-		if (n == AV1_MAX_FRAMES || !av1_obu_read(buf + at, len - at, &frames[n]) || frames[n].type != 6) return 0;
-		n++;
+	bool tiles = false;
+	for (size_t at = sequence->whole_len; at < len;) {
+		struct av1_obu obu;
+		if (!av1_obu_read(buf + at, len - at, &obu)) return 0;
+		at += obu.whole_len;
+		if (obu.type == 4 && tiles) {
+			if (++groups > 512) return 0;
+			frames[n - 1].whole_len += obu.whole_len;
+			continue;
+		}
+		if (n == AV1_MAX_FRAMES || (tiles && !groups)) return 0;
+		if (obu.type != 6 && !(temporal && obu.type == 3)) return 0;
+		tiles = obu.type == 3 && !(obu.payload[0] & 0x80);
+		groups = 0;
+		frames[n++] = obu;
 	}
-	return n;
+	return tiles && !groups ? 0 : n;
 }
 
 #endif

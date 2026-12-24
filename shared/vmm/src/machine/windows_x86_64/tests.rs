@@ -51,8 +51,8 @@ pub(super) struct Program {
 impl Program {
     const BASE: u64 = 0x40_0000;
     const HEADERS: u64 = 64 + 56;
-    /// Where the texts begin in the file.
-    const TEXTS: u64 = 0x1000;
+    /// Where the texts begin in the file, with room for the code before them.
+    const TEXTS: u64 = 0x4000;
     /// Memory that the program can use, empty at its start.
     pub(super) const ROOM: u64 = Self::BASE + 0x10_0000;
     pub(super) const ROOM_SIZE: u64 = DISK as u64;

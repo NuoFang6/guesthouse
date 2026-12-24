@@ -174,7 +174,7 @@ impl Helper {
         let meanwhile = if c.in_done { now() < c.pre_until } else { !c.on_site };
         let mut d = Rect::default();
         let mut s = Rect::default();
-        let mut want = c.popup && c.active && c.placed && meanwhile;
+        let mut want = c.popup && c.shown() && meanwhile;
         if want {
             match self.site_cell(h) {
                 None => want = false,
@@ -243,14 +243,7 @@ impl Helper {
     pub fn measure_insets(&mut self, now: i64) {
         for h in self.cells.keys() {
             let c = &self.cells[h];
-            if c.in_done
-                || !c.active
-                || !c.popup
-                || !c.placed
-                || c.thumb == 0
-                || c.thumb_dirty
-                || now < c.in_at
-            {
+            if c.in_done || !c.popup || !c.shown() || c.thumb == 0 || c.thumb_dirty || now < c.in_at {
                 continue;
             }
             let (w, height) = (c.src_w, c.src_h);
@@ -391,79 +384,48 @@ impl Helper {
     }
 
     // ================================================================ Popup parents
-    // Owner chain first: the outermost owner that is an app window here. An owner the user never sees (a toolkit's hidden
-    // window that owns every window of the program) has no cell and would leave the popup with nothing to hang on. Failing
-    // that, the app window the popup lies over the most, windows of the same process before others.
-    pub fn compute_parents(&mut self) {
-        for h in self.cells.keys() {
-            if !self.cells[h].active {
-                continue;
-            }
-            let owner_cell = if self.cells[h].popup { 0 } else { self.owner_cell_of(&self.cells[h]) };
-            {
-                let c = &mut self.cells[h];
-                c.parent = 0;
-                c.has_rel = false;
-                c.owner_cell = owner_cell;
-                if !c.popup {
-                    continue;
-                }
-            }
-            let c = &self.cells[h];
-            let mut root = 0;
-            let mut o = c.owner;
-            let mut depth = 0;
-            while o != 0 && depth < 8 {
-                if self.cells.get(o).is_some_and(|oc| oc.active) {
-                    root = o;
-                }
-                o = get_window(o, GW_OWNER);
-                depth += 1;
-            }
-            let mut parent = 0;
-            if root != 0 {
-                parent = root;
-            } else {
-                let mut best = 0i64;
-                let mut best_h: Hwnd = 0;
-                for b in self.cells.values() {
-                    if b.src == c.src || !b.active || b.popup || b.iconic {
-                        continue;
-                    }
-                    if c.stray && b.pid != c.pid && b.app_pid != c.pid {
-                        continue;
-                    }
-                    let ix = i64::from(c.frame.r.min(b.frame.r)) - i64::from(c.frame.l.max(b.frame.l));
-                    let iy = i64::from(c.frame.b.min(b.frame.b)) - i64::from(c.frame.t.max(b.frame.t));
-                    if ix <= 0 || iy <= 0 {
-                        continue;
-                    }
-                    let score = ix * iy + if b.pid == c.pid { 1i64 << 40 } else { 0 };
-                    if score > best || (score == best && b.z < self.z_of(best_h)) {
-                        best = score;
-                        best_h = b.src;
-                    }
-                }
-                if best_h != 0 {
-                    parent = best_h;
-                }
-            }
-            self.cells[h].parent = parent;
-            if parent != 0 {
-                let pf = match self.cells.get(parent) {
-                    Some(pc) if !pc.iconic => Some(pc.frame),
-                    _ => frame_or_rect(parent),
-                };
-                let Some(pf) = pf else { continue };
-                let c = &mut self.cells[h];
-                c.has_rel = true;
-                c.rel_x = c.frame.l + c.in_l - pf.l;
-                c.rel_y = c.frame.t + c.in_t - pf.t;
-            }
+    // A dialog can move independently of the program that owns it. Attach its
+    // menus to the dialog, or to the nearer menu that opened a submenu.
+    fn popup_parent(&self, c: &Cell) -> Hwnd {
+        let owner = self.owners(c).filter_map(|h| self.cells.get(h)).find(|o| o.active);
+        if let Some(o) = owner
+            && (o.popup || !c.on_site || !o.shown())
+        {
+            return o.src;
         }
+        if c.on_site {
+            return c.site_under;
+        }
+        // Some toolkits own every menu through a hidden window.
+        self.cells
+            .values()
+            .filter(|b| !b.popup && b.shown() && (!c.stray || b.pid == c.pid || b.app_pid == c.pid))
+            .filter_map(|b| {
+                let w = i64::from(c.frame.r.min(b.frame.r)) - i64::from(c.frame.l.max(b.frame.l));
+                let h = i64::from(c.frame.b.min(b.frame.b)) - i64::from(c.frame.t.max(b.frame.t));
+                (w > 0 && h > 0).then(|| ((b.pid == c.pid, w * h, std::cmp::Reverse(b.z)), b.src))
+            })
+            .max_by_key(|&(score, _)| score)
+            .map_or(0, |(_, h)| h)
     }
 
-    fn z_of(&self, h: Hwnd) -> i32 {
-        self.cells.get(h).map_or(i32::MAX, |c| c.z)
+    pub fn compute_parents(&mut self) {
+        for h in self.cells.keys() {
+            let c = &self.cells[h];
+            if !c.active {
+                continue;
+            }
+            let owner = if c.popup || c.full_screen { 0 } else { self.owner_cell_of(c) };
+            let parent = if c.popup { self.popup_parent(c) } else { 0 };
+            let rel = self
+                .cells
+                .get(parent)
+                .map(|p| (c.frame.l + c.in_l - p.frame.l - p.in_l, c.frame.t + c.in_t - p.frame.t - p.in_t));
+            let c = &mut self.cells[h];
+            c.owner_cell = owner;
+            c.parent = parent;
+            c.has_rel = rel.is_some();
+            (c.rel_x, c.rel_y) = rel.unwrap_or_default();
+        }
     }
 }

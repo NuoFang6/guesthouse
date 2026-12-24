@@ -53,6 +53,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use storage::UsbMassStorageCdrom;
 use trb::{ErdpSplit, EventRing, RingCursor, Trb};
+pub(crate) use usb_stick::StickImage;
 use usb_stick::UsbMassStorageStick;
 
 /// Configuration for creating an [`XhciPci`] controller.
@@ -465,6 +466,7 @@ fn choose_pointer(st: &mut XhciState, relative: bool) -> HidChanged {
 /// PCIe xHCI 1.1 controller (`qemu-xhci`).
 pub struct XhciPci {
     core: Arc<XhciCore>,
+    pub(crate) stick: Option<Arc<StickImage>>,
     bdf: PciBdf,
     bars: [BarDef; 1],
     cd_rd_bytes: Arc<AtomicU64>,
@@ -510,6 +512,7 @@ impl XhciPci {
             bdf: cfg.bdf,
             bars,
             cd_rd_bytes,
+            stick: usb_stick.as_ref().map(|stick| Arc::clone(&stick.image)),
             core: Arc::new(XhciCore {
                 mem,
                 irq_sink,

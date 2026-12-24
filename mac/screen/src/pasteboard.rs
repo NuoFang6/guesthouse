@@ -8,7 +8,7 @@ use guesthouse_core::clipboard::{
 use guesthouse_core::guest_files::bundle::{self, Staged};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,6 +16,53 @@ use std::time::{Duration, Instant};
 const REPLACED: &str = "Guest copy replaced the Mac clipboard";
 const REFUSED: &str = "Could not accept guest files. Check names, size and folder depth.";
 const FETCH_PAUSE: Duration = Duration::from_secs(1);
+const DROP_SETTLE_WAIT: Duration = Duration::from_secs(2);
+
+const WATCH_ARMED: u8 = 0;
+const WATCH_DISARMED: u8 = 1;
+const WATCH_CHANGED: u8 = 2;
+
+struct DropTargetWatch {
+    state: AtomicU8,
+}
+
+impl DropTargetWatch {
+    fn armed() -> Self {
+        Self { state: AtomicU8::new(WATCH_ARMED) }
+    }
+
+    fn trip(&self) -> bool {
+        self.state.compare_exchange(WATCH_ARMED, WATCH_CHANGED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    fn disarm(&self) -> bool {
+        self.state.compare_exchange(WATCH_ARMED, WATCH_DISARMED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    fn changed(&self) -> bool {
+        self.state.load(Ordering::Acquire) == WATCH_CHANGED
+    }
+}
+
+struct DropReservation {
+    port: Arc<Clipboard>,
+    transfer: Arc<Transfer>,
+    id: Option<u64>,
+}
+
+impl DropReservation {
+    fn disarm(&mut self) {
+        self.id = None;
+    }
+}
+
+impl Drop for DropReservation {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.port.cancel_drop(id, &self.transfer);
+        }
+    }
+}
 
 enum Received {
     /// Text alone: a rich item whose formatting is not passed on.
@@ -49,6 +96,7 @@ pub struct Bridge {
     pending_drag: Option<(GuestOffer, u64)>,
     notice: Option<&'static str>,
     pending_copy: Option<(i64, Arc<Transfer>)>,
+    drop_settle_wait: Duration,
 }
 
 fn change() -> i64 {
@@ -73,6 +121,7 @@ impl Bridge {
             pending_drag: None,
             notice: None,
             pending_copy: None,
+            drop_settle_wait: DROP_SETTLE_WAIT,
         }
     }
 
@@ -120,11 +169,17 @@ impl Bridge {
         self.port.supports(DROP)
     }
 
-    pub fn prepare(&mut self, paths: Vec<PathBuf>, copy: Option<i64>) -> Result<Job, String> {
+    pub fn prepare(
+        &mut self,
+        paths: Vec<PathBuf>,
+        copy: Option<i64>,
+        to_desktop: bool,
+        same_target: impl Fn() -> bool + Send + 'static,
+    ) -> Result<Job, String> {
         if !self.focused || !policy(&self.settings).sends(if copy.is_some() { FILES } else { DROP }) {
             return Err("File sharing in this direction is off".into());
         }
-        let (kind, transfer) = match copy {
+        let (kind, transfer, reserved_id) = match copy {
             Some(cc) => {
                 let Some((count, transfer)) = self.pending_copy.take() else {
                     return Err("File copy expired".into());
@@ -132,27 +187,88 @@ impl Bridge {
                 if cc != count || cc != change() {
                     return Err("Clipboard changed".into());
                 }
-                (FILES, transfer)
+                (FILES, transfer, None)
             }
-            None => (DROP, self.port.begin_transfer(Arc::default())?),
+            None => {
+                let transfer = self.port.begin_transfer(Arc::default())?;
+                // Settle Windows' target Explorer tab/folder before packing starts. An older helper
+                // knows nothing of it and takes the window in front when the files come.
+                let settles = self.port.settles_drops();
+                let id = settles.then(|| self.port.reserve_drop(&transfer)).transpose()?;
+                (DROP, transfer, id)
+            }
         };
         let port = Arc::clone(&self.port);
+        let settle_wait = self.drop_settle_wait;
         self.cancel();
         self.prepared = Arc::downgrade(&transfer);
-        Ok(Job::new(transfer, move |transfer| {
+        let done = if copy.is_some() {
+            "Copied to Windows clipboard"
+        } else if to_desktop {
+            "Copied to Windows Desktop"
+        } else {
+            "Copied to Windows"
+        };
+        let target_watch = copy.is_none().then(|| Arc::new(DropTargetWatch::armed()));
+        let watch_for_job = target_watch.clone();
+        Ok(Job::new_with_watch(transfer, target_watch, move |transfer| {
+            let mut reservation =
+                DropReservation { port: Arc::clone(&port), transfer: Arc::clone(&transfer), id: reserved_id };
+            let target_changed = || !same_target() || watch_for_job.as_ref().is_some_and(|w| w.changed());
             let cancelled =
                 || transfer.cancelled() || !port.enabled() || copy.is_some_and(|count| change() != count);
+            if target_changed() {
+                return Err("The drop target changed".into());
+            }
             if cancelled() {
                 return Err("File transfer cancelled".into());
             }
-            let data =
-                bundle::pack_cancellable(&paths, || transfer.cancelled()).map_err(|e| e.to_string())?;
+            if let Some(id) = reservation.id {
+                let settled = port.wait_drop(id, &transfer, settle_wait);
+                if target_changed() {
+                    return Err("The drop target changed".into());
+                }
+                if let Some(w) = watch_for_job.as_ref()
+                    && !w.disarm()
+                {
+                    return Err("The drop target changed".into());
+                }
+                settled?;
+            }
+            if target_changed() {
+                return Err("The drop target changed".into());
+            }
             if cancelled() {
                 return Err("File transfer cancelled".into());
             }
-            let id = port.send_transfer(kind, data, transfer.clone())?;
-            transfer.wait(id, false, Duration::from_secs(30))?;
-            Ok(if copy.is_some() { "Copied to Windows clipboard" } else { "Copied to Windows" }.into())
+            let data = bundle::pack_cancellable(&paths, || transfer.cancelled() || target_changed())
+                .map_err(
+                    |e| if target_changed() { "The drop target changed".into() } else { e.to_string() },
+                )?;
+            if target_changed() {
+                return Err("The drop target changed".into());
+            }
+            if cancelled() {
+                return Err("File transfer cancelled".into());
+            }
+            let id = match reservation.id {
+                Some(id) => port.send_transfer_with_id(id, kind, data, transfer.clone()),
+                None => port.send_transfer(kind, data, transfer.clone()),
+            }
+            .map_err(|e| if target_changed() { "The drop target changed".into() } else { e })?;
+            reservation.disarm();
+            let delivered = transfer.wait(id, false, Duration::from_secs(30));
+            if let Some(w) = watch_for_job.as_ref() {
+                w.disarm();
+            }
+            match delivered {
+                Ok(()) => Ok(done.into()),
+                // The watch trips only while the drop can still be stopped.
+                Err(_) if watch_for_job.as_ref().is_some_and(|w| w.changed()) => {
+                    Err("The drop target changed".into())
+                }
+                Err(e) => Err(e),
+            }
         }))
     }
 
@@ -411,6 +527,7 @@ impl Bridge {
 pub struct Job {
     desktop_stop: Option<Arc<AtomicBool>>,
     transfer: Option<Arc<Transfer>>,
+    target_watch: Option<Arc<DropTargetWatch>>,
     run: Box<dyn FnOnce() -> Result<String, String> + Send>,
 }
 
@@ -419,7 +536,20 @@ impl Job {
         transfer: Arc<Transfer>,
         run: impl FnOnce(Arc<Transfer>) -> Result<String, String> + Send + 'static,
     ) -> Self {
-        Self { desktop_stop: None, transfer: Some(transfer.clone()), run: Box::new(move || run(transfer)) }
+        Self::new_with_watch(transfer, None, run)
+    }
+
+    fn new_with_watch(
+        transfer: Arc<Transfer>,
+        target_watch: Option<Arc<DropTargetWatch>>,
+        run: impl FnOnce(Arc<Transfer>) -> Result<String, String> + Send + 'static,
+    ) -> Self {
+        Self {
+            desktop_stop: None,
+            transfer: Some(transfer.clone()),
+            target_watch,
+            run: Box::new(move || run(transfer)),
+        }
     }
 
     pub fn desktop(run: impl FnOnce(&dyn Fn() -> bool) -> Result<String, String> + Send + 'static) -> Self {
@@ -427,6 +557,7 @@ impl Job {
         Self {
             desktop_stop: Some(stop.clone()),
             transfer: None,
+            target_watch: None,
             run: Box::new(move || run(&|| stop.load(Ordering::Acquire))),
         }
     }
@@ -435,6 +566,7 @@ impl Job {
 struct Running {
     desktop_stop: Option<Arc<AtomicBool>>,
     transfer: Option<Arc<Transfer>>,
+    target_watch: Option<Arc<DropTargetWatch>>,
     result: Receiver<Result<String, String>>,
     shown: Option<u64>,
 }
@@ -464,12 +596,41 @@ impl TransferStatus {
         key_window && self.running.is_none()
     }
 
+    #[cfg(test)]
+    pub(crate) fn arm_drop_watch_for_test(&mut self) {
+        let (_tx, rx) = mpsc::channel();
+        self.running = Some(Running {
+            desktop_stop: None,
+            transfer: None,
+            target_watch: Some(Arc::new(DropTargetWatch::armed())),
+            result: rx,
+            shown: None,
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn target_changed_for_test(&self) -> bool {
+        self.running.as_ref().and_then(|r| r.target_watch.as_ref()).is_some_and(|w| w.changed())
+    }
+
     pub fn cancel(&self) {
         if let Some(stop) = self.running.as_ref().and_then(|r| r.desktop_stop.as_ref()) {
             stop.store(true, Ordering::Release);
         }
         if let Some(transfer) = self.running.as_ref().and_then(|r| r.transfer.as_ref()) {
             transfer.cancel();
+        }
+    }
+
+    /// Cancels an active drop whose destination has not yet settled (or, with an older helper,
+    /// has not yet been packed and sent) when user input may switch Explorer tabs or folders.
+    pub fn input_may_change_target(&self) {
+        let Some(running) = self.running.as_ref() else { return };
+        let Some(watch) = running.target_watch.as_ref() else { return };
+        if let Some(transfer) = running.transfer.as_ref() {
+            transfer.cancel_in_time(|| watch.trip());
+        } else {
+            watch.trip();
         }
     }
 
@@ -487,8 +648,13 @@ impl TransferStatus {
         };
         self.note(ui, note);
         self.clear_at = None;
-        self.running =
-            Some(Running { desktop_stop: job.desktop_stop, transfer: job.transfer, result, shown: None });
+        self.running = Some(Running {
+            desktop_stop: job.desktop_stop,
+            transfer: job.transfer,
+            target_watch: job.target_watch,
+            result,
+            shown: None,
+        });
         thread::spawn(move || {
             let _ = send.send((job.run)());
         });
@@ -531,30 +697,6 @@ impl Drop for TransferStatus {
     }
 }
 
-#[cfg(test)]
-#[test]
-fn only_the_focused_idle_viewer_accepts_a_send_command() {
-    let mut status = TransferStatus::default();
-    assert!(!status.can_start(false));
-    assert!(status.can_start(true));
-    let (send, result) = mpsc::channel();
-    status.running = Some(Running { desktop_stop: None, transfer: None, result, shown: None });
-    assert!(!status.can_start(true));
-    assert!(!status.can_start(false));
-    send.send(Ok("Done".into())).unwrap();
-    status.tick(std::ptr::null_mut());
-    assert!(status.can_start(true));
-}
-
-#[cfg(test)]
-#[test]
-fn progress_distinguishes_sending_from_guest_confirmation() {
-    assert_eq!(progress(0, 0), None);
-    assert_eq!(progress(10, 100), None);
-    assert_eq!(progress(1 << 20, 4 << 20).unwrap(), "Sending to guest · 25% of 4.0 MiB · Esc to cancel");
-    assert_eq!(progress(4 << 20, 4 << 20).unwrap(), "Waiting for guest confirmation…");
-}
-
 impl Drop for Bridge {
     fn drop(&mut self) {
         self.cancel();
@@ -562,265 +704,4 @@ impl Drop for Bridge {
 }
 
 #[cfg(test)]
-#[test]
-fn private_pasteboard_round_trip() {
-    assert_eq!(unsafe { gh_screen_test_pasteboard() }, 0);
-}
-
-/// The next line the viewer wrote to its port, without the line end.
-#[cfg(all(test, private_drag_board))]
-fn next_line(reader: &mut impl std::io::BufRead) -> String {
-    guesthouse_basics::capped_line::read_capped_line(reader, 1 << 16).unwrap().expect("a line")
-}
-
-/// The private board is one for the process: the tests that write to it take turns.
-#[cfg(all(test, private_drag_board))]
-static PRIVATE_BOARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-// GH_TEST_FULL_DRAG links a unique pasteboard in place of the Mac's general clipboard.
-#[cfg(all(test, private_drag_board))]
-#[test]
-fn only_the_explicit_command_sends_a_private_board_item() {
-    let _turn = PRIVATE_BOARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    use std::io::{BufReader, Write};
-    use std::os::unix::net::UnixListener;
-    unsafe extern "C" {
-        fn gh_test_set_private_board(concealed: bool);
-    }
-    let tmp = tempfile::tempdir().unwrap();
-    let settings = tmp.path().join("machine.json");
-    std::fs::write(&settings, r#"{"clipboard":true}"#).unwrap();
-    let socket = tmp.path().join("clip");
-    let listener = UnixListener::bind(&socket).unwrap();
-    let mut bridge = Bridge::open(socket.to_str().unwrap(), settings);
-    let (mut peer, _) = listener.accept().unwrap();
-    peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-    let mut lines = BufReader::new(peer.try_clone().unwrap());
-    let hello = b"{\"hello\":2,\"start\":true,\"kinds\":[\"text\",\"image/png\"]}\n";
-    let ui = std::ptr::null_mut();
-    unsafe { gh_test_set_private_board(false) };
-    peer.write_all(hello).unwrap();
-    let greeting = next_line(&mut lines);
-    assert!(greeting.contains("\"hello\":2"));
-    bridge.sync(ui, true);
-    bridge.sync(ui, true);
-    // A restart is a barrier on the port. No sleep or live desktop is needed.
-    peer.write_all(hello).unwrap();
-    assert_eq!(next_line(&mut lines), greeting);
-    unsafe { gh_test_set_private_board(true) };
-    assert!(bridge.send_mac(ui).is_err());
-    unsafe { gh_test_set_private_board(false) };
-    let job = bridge.send_mac(ui).unwrap().unwrap();
-    (job.run)().unwrap();
-    assert_eq!(next_line(&mut lines), r#"{"text":"test copy"}"#);
-    peer.write_all(hello).unwrap();
-    assert_eq!(next_line(&mut lines), greeting);
-    let job = bridge.send_mac(ui).unwrap().unwrap();
-    unsafe { gh_test_set_private_board(true) };
-    assert!((job.run)().is_err());
-    unsafe { gh_test_set_private_board(false) };
-    let job = bridge.send_mac(ui).unwrap().unwrap();
-    job.transfer.as_ref().unwrap().cancel();
-    assert!((job.run)().is_err());
-    peer.write_all(hello).unwrap();
-    assert_eq!(next_line(&mut lines), greeting);
-}
-
-/// What the private board holds as text, for the tests below.
-#[cfg(all(test, private_drag_board))]
-fn private_board_text() -> Option<String> {
-    let (mut kind, mut len) = (-1, 0);
-    let raw = unsafe { gh_screen_read_item(false, false, false, &mut kind, &mut len) };
-    if raw.is_null() || kind != 0 {
-        return None;
-    }
-    let text = String::from_utf8(unsafe { std::slice::from_raw_parts(raw, len) }.to_vec()).ok();
-    unsafe { libc::free(raw.cast()) };
-    text
-}
-
-// The guest may write to the Mac's pasteboard only while its window has the person's focus.
-#[cfg(all(test, private_drag_board))]
-#[test]
-fn a_guest_copy_waits_for_the_viewers_focus_before_it_replaces_the_board() {
-    let _turn = PRIVATE_BOARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    use std::io::{BufReader, Write};
-    use std::os::unix::net::UnixListener;
-    unsafe extern "C" {
-        fn gh_test_set_private_board(concealed: bool);
-    }
-    let tmp = tempfile::tempdir().unwrap();
-    let settings = tmp.path().join("machine.json");
-    std::fs::write(&settings, r#"{"clipboard":true}"#).unwrap();
-    let socket = tmp.path().join("clip");
-    let listener = UnixListener::bind(&socket).unwrap();
-    let mut bridge = Bridge::open(socket.to_str().unwrap(), settings);
-    let (mut peer, _) = listener.accept().unwrap();
-    peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-    let mut lines = BufReader::new(peer.try_clone().unwrap());
-    let ui = std::ptr::null_mut();
-    // The person copied this in another Mac app, and the machine's window is in the background.
-    unsafe { gh_test_set_private_board(false) };
-    let before = change();
-    peer.write_all(b"{\"hello\":2,\"start\":true,\"kinds\":[\"text\",\"image/png\"]}\n").unwrap();
-    assert!(next_line(&mut lines).contains("\"hello\":2"));
-    peer.write_all(b"{\"text\":\"guest one\"}\n{\"text\":\"guest two\"}\n").unwrap();
-    let arrived = |what: &str, mut done: Box<dyn FnMut() -> bool + '_>| {
-        let waited = Instant::now();
-        while !done() {
-            assert!(waited.elapsed() < Duration::from_secs(3), "{what} never arrived");
-            thread::sleep(Duration::from_millis(5));
-        }
-    };
-    arrived("the guest's text", Box::new(|| bridge.port.text_waiting()));
-    for _ in 0..3 {
-        bridge.sync(ui, false);
-    }
-    assert_eq!(change(), before, "an unfocused viewer wrote to the pasteboard");
-    assert_eq!(private_board_text().as_deref(), Some("test copy"));
-    // The person comes back to the machine: its latest copy is taken, once.
-    bridge.sync(ui, true);
-    assert_eq!(private_board_text().as_deref(), Some("guest two"));
-    let after = change();
-    bridge.sync(ui, true);
-    assert_eq!(change(), after);
-    // The same for an offer of bytes: nothing is asked of the guest from the background.
-    unsafe { gh_test_set_private_board(false) };
-    let before = change();
-    peer.write_all(b"{\"offer\":{\"id\":7,\"kind\":\"image/png\"}}\n").unwrap();
-    // Asking for the offer without waiting says whether it arrived, and leaves it untaken.
-    let asked =
-        || bridge.port.fetch(7, Duration::ZERO) == Err(guesthouse_core::clipboard::FetchError::Timeout);
-    arrived("the guest's offer", Box::new(asked));
-    for _ in 0..3 {
-        bridge.sync(ui, false);
-    }
-    assert!(bridge.incoming.is_none(), "an unfocused viewer took the guest's offer");
-    assert_eq!(change(), before);
-    bridge.sync(ui, true);
-    assert!(bridge.incoming.is_some(), "the focused viewer did not take the guest's offer");
-    assert_eq!(private_board_text().as_deref(), Some("test copy"));
-}
-
-// What a Mac program finds on the pasteboard after the guest copied rich text.
-#[cfg(all(test, private_drag_board))]
-#[test]
-fn a_guests_rich_text_reaches_the_board_rewritten_and_as_text_alone_under_the_limit() {
-    use guesthouse_core::clipboard::wire;
-    use std::io::{BufReader, Write};
-    use std::os::unix::net::UnixListener;
-    unsafe extern "C" {
-        fn gh_test_set_private_board(concealed: bool);
-    }
-    let _turn = PRIVATE_BOARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let tmp = tempfile::tempdir().unwrap();
-    let settings = tmp.path().join("machine.json");
-    std::fs::write(&settings, r#"{"clipboard":true}"#).unwrap();
-    let socket = tmp.path().join("clip");
-    let listener = UnixListener::bind(&socket).unwrap();
-    let mut bridge = Bridge::open(socket.to_str().unwrap(), settings.clone());
-    let (mut peer, _) = listener.accept().unwrap();
-    peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-    let mut lines = BufReader::new(peer.try_clone().unwrap());
-    let ui = std::ptr::null_mut();
-    peer.write_all(b"{\"hello\":2,\"start\":true,\"kinds\":[\"text\",\"text/rtf+plain\"]}\n").unwrap();
-    assert!(next_line(&mut lines).contains("text/rtf+plain"));
-    // The board's item as `text NUL rtf`, or its text alone, with the kind the shim names.
-    let board = || {
-        let (mut kind, mut len) = (-1, 0);
-        let raw = unsafe { gh_screen_read_item(true, false, false, &mut kind, &mut len) };
-        if raw.is_null() {
-            return (kind, Vec::new());
-        }
-        let bytes = unsafe { std::slice::from_raw_parts(raw, len) }.to_vec();
-        unsafe { libc::free(raw.cast()) };
-        (kind, bytes)
-    };
-    let mut copy = |bridge: &mut Bridge, id: u64, text: &str| {
-        unsafe { gh_test_set_private_board(false) };
-        let body = format!(
-            "{text}\0{{\\rtf1\\ansi {{\\field{{\\*\\fldinst HYPERLINK \"file:///Users/Shared/x.command\"}}\
-             {{\\fldrslt {text}}}}}{{\\pict\\pngblip 8950}}{{\\object\\objemb{{\\*\\objdata 01}}}}}}"
-        );
-        peer.write_all(format!("{{\"offer\":{{\"id\":{id},\"kind\":\"text/rtf+plain\"}}}}\n").as_bytes())
-            .unwrap();
-        let waited = Instant::now();
-        while bridge.incoming.is_none() {
-            assert!(waited.elapsed() < Duration::from_secs(3), "the offer never arrived");
-            bridge.sync(ui, true);
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(next_line(&mut lines), wire::want_line(id, RICH).trim_end());
-        let sum = wire::sha256(body.as_bytes());
-        peer.write_all(wire::data_line(id, RICH, body.len() as u64, &sum).as_bytes()).unwrap();
-        peer.write_all(body.as_bytes()).unwrap();
-        let waited = Instant::now();
-        while bridge.incoming.is_some() {
-            assert!(waited.elapsed() < Duration::from_secs(3), "the item never arrived");
-            bridge.sync(ui, true);
-            thread::sleep(Duration::from_millis(5));
-        }
-    };
-    copy(&mut bridge, 1, "first");
-    assert_eq!(board(), (2, b"first\0{\\rtf1 \\ansi {first}}".to_vec()));
-    std::fs::write(&settings, r#"{"clipboard":true,"clipboard_plain_text":true}"#).unwrap();
-    copy(&mut bridge, 2, "second");
-    assert_eq!(board(), (0, b"second".to_vec()));
-    // Under the limit the explicit command sends text alone, and no Finder items.
-    assert!(bridge.send_mac(ui).unwrap().is_some());
-}
-
-// What the system's decoder and a Mac program get after the guest copied an image.
-#[cfg(all(test, private_drag_board))]
-#[test]
-fn a_guests_image_reaches_the_board_written_anew_without_what_it_carried() {
-    use guesthouse_core::clipboard::wire;
-    use std::io::{BufReader, Write};
-    use std::os::unix::net::UnixListener;
-    unsafe extern "C" {
-        fn gh_test_set_private_board(concealed: bool);
-    }
-    // One pixel with a text chunk, as a guest may send it.
-    const CARRIED: &[u8] = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\x16\x74\x45\x58\x74\x43\x6f\x6d\x6d\x65\x6e\x74\x00\x66\x72\x6f\x6d\x20\x74\x68\x65\x20\x67\x75\x65\x73\x74\x15\x40\x06\x84\x00\x00\x00\x0d\x49\x44\x41\x54\x78\x9c\x63\x10\x54\x32\xfe\x0f\x00\x02\x14\x01\x66\x04\xe0\xde\x7f\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
-    let _turn = PRIVATE_BOARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let tmp = tempfile::tempdir().unwrap();
-    let settings = tmp.path().join("machine.json");
-    std::fs::write(&settings, r#"{"clipboard":true}"#).unwrap();
-    let socket = tmp.path().join("clip");
-    let listener = UnixListener::bind(&socket).unwrap();
-    let mut bridge = Bridge::open(socket.to_str().unwrap(), settings);
-    let (mut peer, _) = listener.accept().unwrap();
-    peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-    let mut lines = BufReader::new(peer.try_clone().unwrap());
-    let ui = std::ptr::null_mut();
-    unsafe { gh_test_set_private_board(false) };
-    peer.write_all(b"{\"hello\":2,\"start\":true,\"kinds\":[\"text\",\"image/png\"]}\n").unwrap();
-    assert!(next_line(&mut lines).contains("\"hello\":2"));
-    peer.write_all(b"{\"offer\":{\"id\":3,\"kind\":\"image/png\"}}\n").unwrap();
-    let waited = Instant::now();
-    while bridge.incoming.is_none() {
-        assert!(waited.elapsed() < Duration::from_secs(3), "the offer never arrived");
-        bridge.sync(ui, true);
-        thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(next_line(&mut lines), wire::want_line(3, PNG).trim_end());
-    peer.write_all(wire::data_line(3, PNG, CARRIED.len() as u64, &wire::sha256(CARRIED)).as_bytes()).unwrap();
-    peer.write_all(CARRIED).unwrap();
-    let waited = Instant::now();
-    while bridge.incoming.is_some() {
-        assert!(waited.elapsed() < Duration::from_secs(3), "the image never arrived");
-        bridge.sync(ui, true);
-        thread::sleep(Duration::from_millis(5));
-    }
-    let (mut kind, mut len) = (-1, 0);
-    let raw = unsafe { gh_screen_read_item(false, true, false, &mut kind, &mut len) };
-    assert!(!raw.is_null() && kind == 1);
-    let png = unsafe { std::slice::from_raw_parts(raw, len) }.to_vec();
-    unsafe { libc::free(raw.cast()) };
-    assert!(CARRIED.windows(4).any(|chunk| chunk == b"tEXt"));
-    assert!(!png.windows(4).any(|chunk| chunk == b"tEXt") && png != CARRIED);
-    assert_eq!(png_from_guest(&png).as_deref(), png_from_guest(CARRIED).as_deref());
-}
-
-#[cfg(all(test, private_drag_board))]
-mod offers;
+mod tests;

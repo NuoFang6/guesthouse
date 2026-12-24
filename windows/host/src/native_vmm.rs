@@ -82,9 +82,9 @@ fn has_secure_boot(guest: Guest) -> bool {
     guest == Guest::Windows
 }
 
-/// Whether the guest finds Hyper-V's own devices. Windows brings a driver along for the network card among them and
-/// none for virtio's, and one of them keeps its clock right. Linux has all it needs without them, and they stay off.
-fn has_hyper_vs_devices(guest: Guest) -> bool {
+/// Whether the guest can't do without Hyper-V's own devices. Windows brings a driver along for the network card among
+/// them and none for virtio's. Linux only gets the one that keeps its clock right, where this PC can give it that.
+fn needs_hyper_vs_devices(guest: Guest) -> bool {
     guest == Guest::Windows
 }
 
@@ -227,8 +227,8 @@ pub fn needs(settings: &BootSettings, record: &Record, launch: &Launch) -> Resul
     push("--guest", if record.guest == Guest::Windows { "windows" } else { "linux" }.into());
     push("--cpus", settings.processors.to_string().into());
     push("--memory-mb", settings.memory_mb.to_string().into());
-    let hyper_v = has_hyper_vs_devices(record.guest);
-    push("--hyperv", if hyper_v { "on" } else { "off" }.into());
+    // Without it nothing sets the guest's clock after the PC slept, or after a pause.
+    push("--hyperv", if launch.can_have_hyper_vs_devices { "on" } else { "off" }.into());
     // It runs no guest if it finds that anything of its jail is missing.
     push("--require-sandbox", "1".into());
     match start {
@@ -274,7 +274,7 @@ pub fn needs(settings: &BootSettings, record: &Record, launch: &Launch) -> Resul
         let mac = address(written)
             .ok_or_else(|| format!("{written:?} isn't an address that a network card can have."))?;
         push("--mac", written.replace('-', ":").into());
-        if hyper_v {
+        if needs_hyper_vs_devices(record.guest) {
             push("--net-card", "hyperv".into());
         }
         Some(GuestNetwork { mac, forwards: forwards(settings, record) })
@@ -338,7 +338,7 @@ fn missing(settings: &BootSettings, record: &Record, launch: &Launch) -> Vec<Str
             "it has a TPM, which would forget the keys that Windows keeps in it",
         ),
         (
-            has_hyper_vs_devices(record.guest) && !launch.can_have_hyper_vs_devices,
+            needs_hyper_vs_devices(record.guest) && !launch.can_have_hyper_vs_devices,
             "this version of Windows is too old to give it Hyper-V's network card and clock, which Windows needs \
              there",
         ),

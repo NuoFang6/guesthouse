@@ -12,6 +12,7 @@ mod efi;
 
 use super::native_vmm_live::build::{DATA_AT, calls, initrd, program};
 use super::native_vmm_live::needs::{for_every_container, skipped, vmm_and_kernel};
+use super::native_vmm_live::own_name;
 use super::network::{log, problems};
 use super::*;
 use efi::{EfiProgram, PROGRAM, fat, load_option};
@@ -23,11 +24,12 @@ use guesthouse_host_windows::windows::RealDisks;
 use guesthouse_host_windows::windows::native_vmm::{self, Parts, Running};
 use guesthouse_vmm::machine::DiskSpec;
 use guesthouse_vmm::storage::{BlockBackend, open_machine_disk};
+use std::sync::LazyLock;
 use std::time::Instant;
 
 /// How long a start may take, which is far more than it does even on a busy PC.
 const LIMIT: Duration = Duration::from_secs(180);
-const NAME: &str = "linux";
+static NAME: LazyLock<String> = LazyLock::new(|| own_name("setup"));
 /// What the installer adds to what the firmware starts, as real ones do.
 const ENTRY: &str = "Boot0A00";
 const FINISHED: &str = "guesthouse-install-finished";
@@ -120,7 +122,7 @@ struct Ends(Arc<Running>);
 
 impl Drop for Ends {
     fn drop(&mut self) {
-        self.0.end(&vm_id(NAME));
+        self.0.end(&vm_id(&NAME));
     }
 }
 
@@ -159,14 +161,14 @@ fn a_new_machine_is_set_up_and_started_from_its_own_disk_on_the_own_vmm() {
     fs::write(files.join("image.iso"), [0; 4096]).unwrap();
 
     let service = &setup.service;
-    let machine = NewMachine { card: Card::None, ..new_machine(&setup, NAME) };
+    let machine = NewMachine { card: Card::None, ..new_machine(&setup, &NAME) };
     assert_eq!(ask(service, Request::Create { machine }).last(), Some(&Answer::Done { reason: None }));
     let settings = MachineSettings { vmm_backend: VmmBackend::Native, ..hardware(2048, Card::None) };
-    assert_eq!(ask(service, Request::Change { name: NAME.into(), settings }), [Answer::Ok]);
+    assert_eq!(ask(service, Request::Change { name: NAME.clone(), settings }), [Answer::Ok]);
 
     // Its two disks, in place of those that making it only pretended.
     let store = &service.machines().store;
-    let (disk, copy) = (store.disk(NAME), store.installer(NAME));
+    let (disk, copy) = (store.disk(&NAME), store.installer(&NAME));
     let mut own = system(&fs::read(kernel).unwrap());
     make_disk(&disk, &own);
     own.resize(DISK, 0);
@@ -177,18 +179,18 @@ fn a_new_machine_is_set_up_and_started_from_its_own_disk_on_the_own_vmm() {
     assert_eq!(held(&disk, &record()), Ok(Held::Nobody));
 
     let start = || {
-        let before = log(service, NAME).len();
-        assert_eq!(ask(service, Request::Start { name: NAME.into() }), [Answer::Ok]);
+        let before = log(service, &NAME).len();
+        assert_eq!(ask(service, Request::Start { name: NAME.clone() }), [Answer::Ok]);
         let started = Instant::now();
         loop {
             let over = {
                 let machines = service.machines().lock();
-                machines[NAME].state == State::Off && machines[NAME].idle()
+                machines[NAME.as_str()].state == State::Off && machines[NAME.as_str()].idle()
             };
             if over {
-                return log(service, NAME).split_off(before);
+                return log(service, &NAME).split_off(before);
             }
-            assert!(started.elapsed() < LIMIT, "{:?}", log(service, NAME));
+            assert!(started.elapsed() < LIMIT, "{:?}", log(service, &NAME));
             thread::sleep(Duration::from_millis(20));
         }
     };
@@ -201,7 +203,7 @@ fn a_new_machine_is_set_up_and_started_from_its_own_disk_on_the_own_vmm() {
 
     // Set up, by what is on the files disk.
     let first = start();
-    assert_eq!(problems(service, NAME), [""; 0], "{first:?}");
+    assert_eq!(problems(service, &NAME), [""; 0], "{first:?}");
     assert_eq!((guest_said(&first, FINISHED), guest_said(&first, GREETING)), (1, 0), "{first:?}");
     assert_eq!((told(&first, "installs Linux"), told(&first, "The guest is set up")), (1, 1), "{first:?}");
     assert!(record().installed && record().id(&disk).is_some());

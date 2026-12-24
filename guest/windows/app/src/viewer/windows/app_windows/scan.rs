@@ -29,6 +29,19 @@ pub fn is_known_popup_class(cls: &str) -> bool {
     POPUP_CLASS_PARTS.iter().any(|part| cls.contains(&part.to_lowercase()))
 }
 
+pub fn fills_monitor(frame: Rect, w: i32, h: i32) -> bool {
+    frame.l <= 0 && frame.t <= 0 && frame.r >= w && frame.b >= h
+}
+
+// A player can open a separate, owned WS_POPUP for the video.
+pub fn window_role(style: i64, ex: i64, known: bool, owned: bool, fills: bool) -> (bool, bool) {
+    let caption = (style & WS_CAPTION) == WS_CAPTION;
+    let tool = (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0;
+    let full_screen = fills && !caption && !known && !tool;
+    let popup = known || (!caption && !full_screen && (tool || (owned && (style & WS_POPUP) != 0)));
+    (popup, full_screen)
+}
+
 /// The size DWM gives the window's picture, or None.
 pub fn thumbnail_size(thumb: isize) -> Option<(i32, i32)> {
     let mut size = windows_sys::Win32::Foundation::SIZE { cx: 0, cy: 0 };
@@ -46,6 +59,51 @@ pub fn register_thumbnail(overlay: Hwnd, h: Hwnd) -> Option<isize> {
 pub fn unregister_thumbnail(thumb: isize) {
     // SAFETY: a thumbnail this helper registered.
     unsafe { DwmUnregisterThumbnail(thumb) };
+}
+
+impl Cell {
+    // Keep the window's identity and what must be put back at the end.
+    // Neither the spot nor measurements of the old picture carry over.
+    pub fn start_role(&mut self, popup: bool, now: i64, ov_w: i32, ov_h: i32) {
+        let old = std::mem::take(self);
+        *self = Self {
+            src: old.src,
+            thumb: old.thumb,
+            order: old.order,
+            stamp: old.stamp,
+            has_orig: old.has_orig,
+            orig_l: old.orig_l,
+            orig_t: old.orig_t,
+            was_zoomed: old.was_zoomed,
+            maximized: old.maximized,
+            pid: old.pid,
+            exe: old.exe,
+            cls: old.cls,
+            app: old.app,
+            name: old.name,
+            exe_path: old.exe_path,
+            app_pid: old.app_pid,
+            id_tries: old.id_tries,
+            id_settled: old.id_settled,
+            id_state: old.id_state,
+            dormant_at: old.dormant_at,
+            src_w: old.src_w,
+            src_h: old.src_h,
+            cell_w: old.src_w.min(ov_w),
+            cell_h: old.src_h.min(ov_h),
+            frame: old.frame,
+            win: old.win,
+            active: true,
+            born_at: now,
+            told_at: old.told_at.filter(|_| !old.popup && !popup),
+            ever_placed: old.ever_placed && !old.popup && !popup,
+            thumb_dirty: true,
+            popup,
+            in_done: !popup,
+            in_at: now + INSET_FIRST_MS,
+            ..Self::default()
+        };
+    }
 }
 
 impl Helper {
@@ -88,10 +146,6 @@ impl Helper {
         let owner = get_window(h, GW_OWNER);
         let known = is_known_popup_class(&cls);
         let caption = (st & WS_CAPTION) == WS_CAPTION;
-        let toolish = (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0;
-        // A popup is a menu, tip or drop-down: a known class, or a window with no title bar that is a tool window,
-        // never activates, or is an owned WS_POPUP. A heuristic.
-        let popup = known || (!caption && (toolish || (owner != 0 && (st & WS_POPUP) != 0)));
         // An unowned tool window is no app window. One that is a captionless WS_POPUP is a program's own drop-down (Word's
         // dialogs have theirs so): a popup, which only a window of its own program may take (see ComputeParents).
         let stray = (ex & WS_EX_TOOLWINDOW) != 0 && owner == 0 && !known;
@@ -106,7 +160,9 @@ impl Helper {
                 return None;
             }
         }
-        Some(Probe { h, owner, pid, cls, style: st, ex, popup, stray, iconic, frame })
+        let fills = !self.screen_grows && fills_monitor(frame, self.ov_w, self.ov_h);
+        let (popup, full_screen) = window_role(st, ex, known, owner != 0, fills);
+        Some(Probe { h, owner, pid, cls, style: st, ex, popup, full_screen, stray, iconic, frame })
     }
 
     // ================================================================ Scan: which windows have cells
@@ -120,6 +176,10 @@ impl Helper {
         for h in list {
             z += 1;
             let Some(p) = self.probe_window(h) else { continue };
+            if self.cells.get(h).is_some_and(|c| c.pid != p.pid || c.cls != p.cls) {
+                // A reused handle does not own the old styles or original position.
+                self.discard(h);
+            }
             if !self.cells.contains(h) {
                 // a window first seen minimized has no known size yet; it gets its cell when restored
                 if p.iconic {
@@ -132,6 +192,14 @@ impl Helper {
                 // thumbnail could not be registered; stays dormant, tried again next scan
                 continue;
             }
+            let c = &self.cells[h];
+            if !p.iconic && (c.popup != p.popup || c.full_screen != p.full_screen) {
+                self.drop_preview(h);
+                self.unback(h);
+                self.uncure(h);
+                self.unsquare(h);
+                self.begin_picture(&p, now);
+            }
             seen.insert(h);
             {
                 let c = &mut self.cells[h];
@@ -140,7 +208,6 @@ impl Helper {
                 c.style = p.style;
                 c.ex_style = p.ex;
                 c.owner = p.owner;
-                c.popup = p.popup;
                 c.stray = p.stray;
             }
             self.read_state(h, now);
@@ -151,13 +218,9 @@ impl Helper {
                 c.title_at = now;
                 c.name_dirty = false;
             }
-            if !self.cells[h].id_settled {
-                self.identify(h);
-            }
-            if !self.cells[h].popup {
+            self.maybe_identify(h, now);
+            if !self.cells[h].popup && !self.cells[h].full_screen {
                 self.keep_cured(h);
-            }
-            if !self.cells[h].popup {
                 self.unzoom(h);
             }
         }
@@ -198,41 +261,36 @@ impl Helper {
             order: self.order_counter,
             stamp: self.order_counter,
             pid: p.pid,
-            born_at: now,
+            cls: p.cls.clone(),
+            src_w: sw,
+            src_h: sh,
             exe,
             ..Cell::default()
         };
         self.cells.insert(c);
-        self.identify(p.h);
-        let (ov_w, ov_h) = (self.ov_w, self.ov_h);
+        self.begin_picture(p, now);
+        true
+    }
+
+    fn begin_picture(&mut self, p: &Probe, now: i64) {
         let c = &mut self.cells[p.h];
-        c.cls = p.cls.clone();
+        c.start_role(p.popup, now, self.ov_w, self.ov_h);
+        c.full_screen = p.full_screen;
         c.title = text_of(p.h);
         c.title_at = now;
         c.style = p.style;
         c.ex_style = p.ex;
         c.owner = p.owner;
-        c.popup = p.popup;
         c.stray = p.stray;
         c.frame = p.frame;
         c.win = p.frame;
-        c.active = true;
-        c.thumb_dirty = true;
-        c.in_done = !c.popup;
-        c.in_at = now + INSET_FIRST_MS;
-        c.src_w = sw;
-        c.src_h = sh;
-        c.cell_w = sw.min(ov_w);
-        c.cell_h = sh.min(ov_h);
-        let popup = c.popup;
-        if !popup {
+        if !c.popup && !c.full_screen {
             self.read_caption(p.h);
             self.cut_to_monitor(p.h);
             // "when it first appears": before it can be covered
             self.cure(p.h);
+            self.square(p.h);
         }
-        self.square(p.h);
-        true
     }
 
     fn wake(&mut self, h: Hwnd, now: i64) -> bool {
@@ -241,7 +299,6 @@ impl Helper {
         c.thumb = thumb;
         c.active = true;
         c.thumb_dirty = true;
-        c.thumb_applied = false;
         // shown anew, it may have something in it
         if c.clear_wait != 0 {
             c.clear_wait = 0;
@@ -267,19 +324,16 @@ impl Helper {
         }
         c.active = false;
         c.dormant_at = now;
-        c.thumb_applied = false;
     }
 
     pub fn release(&mut self, h: Hwnd) {
-        self.drop_preview(h);
-        self.unback(h);
-        let c = &mut self.cells[h];
-        if c.thumb != 0 {
-            unregister_thumbnail(c.thumb);
-            c.thumb = 0;
-        }
         self.uncure(h);
         self.unsquare(h);
+        self.discard(h);
+    }
+
+    fn discard(&mut self, h: Hwnd) {
+        self.sleep(h, 0);
         self.cells.remove(h);
     }
 
@@ -316,7 +370,7 @@ impl Helper {
                 return;
             }
             // kept a while after a scale of Windows' own
-            if !(c.told && now < sizes_guard_until) {
+            if !(c.told_at.is_some() && now < sizes_guard_until) {
                 c.away_w = 0;
                 c.away_h = 0;
             }
