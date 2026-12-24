@@ -81,6 +81,11 @@ pub(crate) struct Told {
     pub(crate) bar_changed: Cell<bool>,
     /// The person changed the setting, for the loop to save.
     pub(crate) kept_changed: Cell<bool>,
+    /// The machine's setting: text copied on either side is shared. Nothing if there is no way to the guest's
+    /// clipboard.
+    pub(crate) clipboard: Cell<Option<bool>>,
+    /// The person changed it, for the loop to save and to go by.
+    pub(crate) clipboard_changed: Cell<bool>,
     /// The pointer is on the shown bar, so it's the arrow and the guest doesn't get it.
     on_bar: Cell<bool>,
     /// The bar's button pressed and not yet let go of.

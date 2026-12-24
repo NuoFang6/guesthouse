@@ -31,6 +31,8 @@ use crate::psci::ExitReason;
 use crate::sandbox::{SandboxReport, jail_wanted};
 use crate::storage::last_saves::LastSaves;
 use crate::traits::IrqChip;
+use crate::virtio::VirtioPciDevice;
+use crate::virtio::serial::{self, VirtioSerialDevice};
 
 mod control;
 mod net_card;
@@ -103,7 +105,6 @@ fn refuse_what_is_missing(cfg: &MachineConfig) -> Result<(), String> {
         ("--pvg-socket", cfg.pvg_socket.is_some()),
         ("--nvfwd-sock", cfg.nvfwd_sock.is_some()),
         ("--virgl-sock", cfg.virgl_sock.is_some()),
-        ("a virtio serial port", cfg.virtio_serial.enabled()),
         ("--kvm-fd", cfg.kvm_fd.is_some()),
         ("--ram-fd", cfg.ram_fd.is_some()),
         ("scratch_fd of --disk-spec", cfg.disks.iter().any(|disk| disk.scratch_fd.is_some())),
@@ -168,6 +169,7 @@ struct WindowsMachine {
     last_saves: Arc<LastSaves>,
     #[cfg_attr(not(test), allow(dead_code))]
     net_card: Option<NetCard>,
+    serial_ports: Option<Arc<VirtioSerialDevice>>,
     _mapper: Arc<WhpStage2Mapper>,
     mem: Arc<GuestMemory>,
 }
@@ -211,6 +213,11 @@ impl WindowsMachine {
         let irq_of = |bdf| builder.pci_irqs.for_device(bdf);
         let net_card =
             net_card::add(cfg, &builder.plan.slots, &builder.pci_bus, &mem, irq_of, vmbus.as_ref())?;
+        let serial_ports =
+            serial::attach(&cfg.virtio_serial, builder.plan.slots.virtio_serial_bdf, |bdf, device| {
+                let device = VirtioPciDevice::new(bdf, device, Arc::clone(&mem), irq_of(bdf));
+                builder.pci_bus.add_device(Arc::new(device))
+            })?;
         if let (Some(port), Some(option)) = (cfg.share_port, &cfg.share_handles) {
             let vmbus = vmbus.as_ref().ok_or("--share-port needs --hyperv on")?;
             let ends = share_handles(option).map_err(|e| format!("--share-handles: {e}"))?;
@@ -243,6 +250,9 @@ impl WindowsMachine {
         board.com1.start_threads().map_err(|e| format!("start the threads of COM1: {e}"))?;
         if let Some(card) = &net_card {
             card.start_worker().map_err(|e| format!("start the network card: {e}"))?;
+        }
+        if let Some(ports) = &serial_ports {
+            ports.start_worker().map_err(|e| format!("start the serial ports: {e}"))?;
         }
 
         let start = Arc::clone(&boot);
@@ -302,6 +312,7 @@ impl WindowsMachine {
             boot,
             last_saves,
             net_card,
+            serial_ports,
             _mapper: mapper,
             mem,
         })
@@ -372,6 +383,9 @@ impl Drop for WindowsMachine {
         }
         self.last_saves.vcpus_have_ended();
         self.doors.close();
+        if let Some(ports) = &self.serial_ports {
+            ports.shutdown();
+        }
         // Nothing before this may wait for a disk.
         self.last_saves.wait();
         self.board.pci_bus.reset_all();
