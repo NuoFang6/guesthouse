@@ -152,20 +152,25 @@ pub fn load_option(name: &str, disk: &[u8], command_line: &str) -> Vec<u8> {
 /// A FAT16 disk with these files. The folders in their names are made, and names are of eight and three
 /// letters.
 pub fn fat(files: &[(&str, &[u8])]) -> Vec<u8> {
-    const SECTOR: usize = 512;
-    const PER_CLUSTER: usize = 8;
-    const CLUSTER: usize = PER_CLUSTER * SECTOR;
+    fat_in(512, files)
+}
+
+/// The same for a disk with sectors of this size, of 512 to 4096 bytes.
+pub fn fat_in(sector: usize, files: &[(&str, &[u8])]) -> Vec<u8> {
+    const CLUSTER: usize = 4096;
     const CLUSTERS: usize = 12_000;
-    const FAT_SECTORS: usize = (CLUSTERS + 2) * 2 / SECTOR + 1;
-    const ROOT_SECTORS: usize = 32;
-    const DATA: usize = (1 + FAT_SECTORS + ROOT_SECTORS) * SECTOR;
-    let total = DATA / SECTOR + CLUSTERS * PER_CLUSTER;
-    let mut disk = vec![0; total * SECTOR];
+    /// For 512 entries.
+    const ROOT: usize = 512 * 32;
+    let per_cluster = CLUSTER / sector;
+    let fat_sectors = (CLUSTERS + 2) * 2 / sector + 1;
+    let data = (1 + fat_sectors) * sector + ROOT;
+    let total = data / sector + CLUSTERS * per_cluster;
+    let mut disk = vec![0; total * sector];
     disk[..11].copy_from_slice(b"\xeb\x3c\x90MSDOS5.0");
     disk[11..26].copy_from_slice(&[
         0,
-        2,
-        PER_CLUSTER as u8,
+        (sector >> 8) as u8,
+        per_cluster as u8,
         1,
         0,
         1,
@@ -174,7 +179,7 @@ pub fn fat(files: &[(&str, &[u8])]) -> Vec<u8> {
         0,
         0,
         0xf8,
-        FAT_SECTORS as u8,
+        fat_sectors as u8,
         0,
         63,
         0,
@@ -184,7 +189,7 @@ pub fn fat(files: &[(&str, &[u8])]) -> Vec<u8> {
     disk[36..39].copy_from_slice(&[0x80, 0, 0x29]);
     disk[43..62].copy_from_slice(b"GUESTHOUSE FAT16   ");
     disk[510..512].copy_from_slice(&[0x55, 0xaa]);
-    disk[SECTOR..SECTOR + 4].copy_from_slice(&[0xf8, 0xff, 0xff, 0xff]);
+    disk[sector..sector + 4].copy_from_slice(&[0xf8, 0xff, 0xff, 0xff]);
     let mut free = 2;
     // Gives clusters one after the other, and says where they are.
     let mut give = |disk: &mut Vec<u8>, bytes: usize| {
@@ -193,9 +198,9 @@ pub fn fat(files: &[(&str, &[u8])]) -> Vec<u8> {
         assert!(free <= CLUSTERS);
         for cluster in first..free {
             let next = if cluster + 1 == free { 0xffff } else { cluster as u16 + 1 };
-            disk[SECTOR + 2 * cluster..][..2].copy_from_slice(&next.to_le_bytes());
+            disk[sector + 2 * cluster..][..2].copy_from_slice(&next.to_le_bytes());
         }
-        (first, DATA + (first - 2) * CLUSTER)
+        (first, data + (first - 2) * CLUSTER)
     };
     let entry = |name: &str, folder: bool, cluster: usize, size: usize| {
         let (base, extension) = name.split_once('.').filter(|_| !name.starts_with('.')).unwrap_or((name, ""));
@@ -210,7 +215,7 @@ pub fn fat(files: &[(&str, &[u8])]) -> Vec<u8> {
         let at = (folder..).step_by(32).find(|&at| disk[at] == 0).unwrap();
         disk[at..at + 32].copy_from_slice(&entry);
     };
-    let root = (1 + FAT_SECTORS) * SECTOR;
+    let root = (1 + fat_sectors) * sector;
     let mut folders = vec![(String::new(), 0, root)];
     for (path, contents) in files {
         let mut parts: Vec<_> = path.split('/').collect();

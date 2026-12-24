@@ -42,6 +42,32 @@ fn packets_stay_apart_both_ways_and_the_end_is_an_empty_one() {
     assert!(served.send(&[1]).is_err());
 }
 
+/// What a program that only plays a machine's sound is given.
+#[test]
+fn a_reader_in_the_served_ones_place_reads_the_same_packets_and_can_send_none() {
+    let (served, client) = pair("reader");
+    client.send(&[1; 100]).unwrap();
+    client.send(&[2; 5]).unwrap();
+    assert_eq!(served.waiting().unwrap(), 105);
+    let reader = PacketPipe::handed_down(served.for_a_reader().unwrap()).unwrap();
+    let mut packet = [0; 200];
+    assert_eq!(reader.receive(&mut packet, Some(Duration::ZERO)).unwrap(), Some(100));
+    assert_eq!(reader.send(&[3]).unwrap_err().raw_os_error(), Some(ERROR_ACCESS_DENIED.0 as i32));
+    // It goes, and nothing else does with it.
+    drop(reader);
+    assert_eq!(served.waiting().unwrap(), 5);
+    assert!(client.send(&[4]).unwrap() && served.send(&[5]).unwrap());
+
+    // Whatever waits, also what is longer than any packet of ours, is dropped and followed by the next.
+    client.send(&[6; 20_000]).unwrap();
+    served.forget().unwrap();
+    assert_eq!(served.waiting().unwrap(), 0);
+    client.send(&[7]).unwrap();
+    assert_eq!(served.receive(&mut packet, Some(Duration::ZERO)).unwrap(), Some(1));
+    drop(client);
+    assert!(served.waiting().is_err());
+}
+
 #[test]
 fn an_end_that_takes_nothing_holds_nobody_up_and_gets_whole_packets_later() {
     let (served, client) = pair("full");

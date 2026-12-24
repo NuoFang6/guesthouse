@@ -59,7 +59,7 @@ fn pci_slot_plan_never_collides_with_any_pvg_slot_in_1_to_31() {
 #[test]
 fn hyper_v_s_network_card_is_asked_for_by_name_and_needs_hyper_v() {
     let parse = |args: &[&str]| {
-        let base = ["--run-dir", "/tmp/r", "--kernel", "/vmlinuz"];
+        let base = ["--run-dir", "/tmp/r", "--code", "/fw/code.fd", "--vars", "/vm/vars.fd"];
         match MachineConfig::parse_args(base.iter().chain(args).copied()) {
             Ok(CliParseOutcome::Run(cfg)) => Ok(*cfg),
             Ok(_) => panic!("expected Run"),

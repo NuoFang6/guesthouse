@@ -15,7 +15,7 @@ mod shown;
 pub(crate) mod viewer;
 
 use crate::report_parts::{tail_file, without_refusals};
-use crate::requests::{Opened, Service, ViewSettings, Work, open_relay};
+use crate::requests::{GRACE, Opened, Service, Stops, ViewSettings, Work, open_relay};
 use crate::store::Store;
 use guesthouse_control::{CardInfo, NativeVmm, PIPE, VmmBackend};
 use guesthouse_hcs::gpu;
@@ -27,6 +27,7 @@ use guesthouse_host_windows::native_vmm::HeldShares;
 use guesthouse_host_windows::settings::{BootSettings, PrepareSettings};
 use guesthouse_host_windows::windows::network as host_network;
 use guesthouse_host_windows::windows::{self as host_work, boot, drive_setup, native_vmm, prepare};
+use guesthouse_relay::Through;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -38,9 +39,6 @@ use viewer::Machine;
 
 /// How much of the service's log and the installer's a report takes: their ends.
 const LOG_TAIL: u64 = 512 * 1024;
-
-/// How long running guests have to shut down when the service stops, before they're stopped.
-const GRACE: Duration = Duration::from_secs(60);
 
 /// The work itself, as `guesthouse-hcs-boot` does it.
 #[derive(Default)]
@@ -186,6 +184,10 @@ impl Work for HostWork {
         open_relay(view, Box::new(guesthouse_host_windows::announce::DnsSd::new()))
     }
 
+    fn way_to_view(&self, id: &str) -> Option<Through> {
+        self.native.reach(id)?.view
+    }
+
     fn private_folder(&self, folder: &Path) -> Result<(), String> {
         folder::private_folder(folder)
     }
@@ -225,6 +227,14 @@ impl Work for HostWork {
 
     fn capture_preview(&self, id: &str, name: &str, linux: bool, card: Option<&str>) -> Result<(), String> {
         viewer::capture_preview(Machine { id, name, linux, own_vmm: self.native.reach(id).as_ref() }, card)
+    }
+
+    fn hurry(&self, id: &str) {
+        self.native.hurry(id);
+    }
+
+    fn pause(&self, id: &str, on: bool, sink: &dyn Sink) -> Result<(), String> {
+        self.native.pause(id, on, sink)
     }
 
     fn end(&self, id: &str) {
@@ -345,7 +355,7 @@ fn run_here(root: Option<PathBuf>) -> ExitCode {
         "Stopping. Running guests are asked to shut down, and stopped if they haven't in {} s.",
         GRACE.as_secs()
     );
-    service.stop_all(GRACE);
+    service.stop_all(GRACE, Stops::Alone);
     ExitCode::SUCCESS
 }
 

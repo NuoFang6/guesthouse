@@ -7,6 +7,7 @@
 //! input, with the numbers of handles that were put into it, and its first line of output says how it went.
 //! It ends when that input does, so it never outlives the machine.
 
+use super::datagrams;
 use super::nat::{NetEngine, NetEnvironment, NetStats, PreboundHostFwds};
 use super::reach::Reach;
 use super::ring::NetRingSet;
@@ -66,6 +67,9 @@ pub(super) struct SharedHandles {
     pub(super) tx_doorbell: usize,
     pub(super) rx_doorbell: usize,
     pub(super) reset: usize,
+    /// Where datagrams for the guest come from and where its answers go, see [`super::datagrams`], or 0 without.
+    pub(super) for_guest: usize,
+    pub(super) from_guest: usize,
 }
 
 fn invalid(what: impl Into<String>) -> io::Error {
@@ -80,13 +84,14 @@ pub(super) fn write_setup(
     handles: SharedHandles,
     sockets: &[String],
 ) -> io::Result<()> {
-    let SharedHandles { section, wake, tx_doorbell, rx_doorbell, reset } = handles;
+    let SharedHandles { section, wake, tx_doorbell, rx_doorbell, reset, for_guest, from_guest } = handles;
     let mut mac = [0u8; 8];
     mac[2..].copy_from_slice(&setup.mac);
     let mac = u64::from_be_bytes(mac);
     let mut text = format!(
         "mac={mac} mtu={} host_loopback={} host_only={} section={section} wake={wake} \
-         tx_doorbell={tx_doorbell} rx_doorbell={rx_doorbell} reset={reset}",
+         tx_doorbell={tx_doorbell} rx_doorbell={rx_doorbell} reset={reset} \
+         for_guest={for_guest} from_guest={from_guest}",
         setup.mtu,
         u8::from(setup.host_loopback),
         u8::from(setup.host_only),
@@ -118,7 +123,15 @@ fn read_setup(from: &mut impl Read) -> io::Result<(NetHelperSetup, SharedHandles
 
     let mut setup =
         NetHelperSetup { mac: [0; 6], mtu: 0, host_loopback: false, host_only: false, host_fwds: Vec::new() };
-    let mut handles = SharedHandles { section: 0, wake: 0, tx_doorbell: 0, rx_doorbell: 0, reset: 0 };
+    let mut handles = SharedHandles {
+        section: 0,
+        wake: 0,
+        tx_doorbell: 0,
+        rx_doorbell: 0,
+        reset: 0,
+        for_guest: 0,
+        from_guest: 0,
+    };
     let mut sockets = Vec::new();
     for word in text.split_ascii_whitespace() {
         let wrong = || invalid(format!("the net helper doesn't understand {word:?}"));
@@ -148,10 +161,12 @@ fn read_setup(from: &mut impl Read) -> io::Result<(NetHelperSetup, SharedHandles
             "tx_doorbell" => handles.tx_doorbell = handle,
             "rx_doorbell" => handles.rx_doorbell = handle,
             "reset" => handles.reset = handle,
+            "for_guest" => handles.for_guest = handle,
+            "from_guest" => handles.from_guest = handle,
             _ => return Err(wrong()),
         }
     }
-    let SharedHandles { section, wake, tx_doorbell, rx_doorbell, reset } = handles;
+    let SharedHandles { section, wake, tx_doorbell, rx_doorbell, reset, .. } = handles;
     if [section, wake, tx_doorbell, rx_doorbell, reset].contains(&0) {
         return Err(invalid("the net helper got no handles"));
     }
@@ -257,7 +272,7 @@ fn start(setup: &NetHelperSetup, handles: SharedHandles, sockets: &[String]) -> 
     };
     let reset_flag = Arc::new(AtomicBool::new(false));
     let doorbells = Arc::new(doorbells);
-    let engine = NetEngine::prepare_with_prebound(
+    let mut engine = NetEngine::prepare_with_prebound(
         &config,
         setup.mtu,
         EthernetAddress(setup.mac),
@@ -273,6 +288,18 @@ fn start(setup: &NetHelperSetup, handles: SharedHandles, sockets: &[String]) -> 
     )
     .map_err(|(_, err)| err)?
     .engine;
+
+    if handles.for_guest != 0 && handles.from_guest != 0 {
+        let doorbells = Arc::clone(&doorbells);
+        let arrived = move || {
+            if let Some(doorbell) = &doorbells[0] {
+                doorbell.kick();
+            }
+        };
+        let (from, to) = (taken(handles.for_guest), taken(handles.from_guest));
+        let (for_guest, from_guest) = datagrams::in_the_helper(from, to, arrived)?;
+        engine.carry(for_guest, from_guest);
+    }
 
     let reset = taken(handles.reset);
     thread::Builder::new().name("net-resets".to_owned()).spawn(move || {

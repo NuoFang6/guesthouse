@@ -69,7 +69,10 @@ fn every_request_naming(name: &str, settings: MachineSettings) -> Vec<Request> {
         Request::Start { name: name.clone() },
         Request::Stop { name: name.clone() },
         Request::End { name: name.clone() },
+        Request::Pause { name: name.clone() },
+        Request::Continue { name: name.clone() },
         Request::Screen { name: name.clone() },
+        Request::RemoteDesktop { name: name.clone() },
         Request::View { name: name.clone() },
         Request::Grow { name: name.clone(), size_gb: 200 },
         Request::Snapshot { name: name.clone(), label: "x".into() },
@@ -231,6 +234,7 @@ fn a_machine_whose_files_name_no_user_needs_an_owner_and_no_account_takes_it_by_
         address: None,
         remote_view: false,
         remote_port: None,
+        checked_address: None,
         console_pipe: None,
         ..all.clone()
     };

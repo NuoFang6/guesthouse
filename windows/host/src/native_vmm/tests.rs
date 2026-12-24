@@ -57,6 +57,7 @@ fn launch(folder: &Folder) -> Launch {
         held: Held::Own,
         tpm: None,
         can_have_hyper_vs_devices: true,
+        no_nesting: None,
         has_few_rights: true,
         console_log: folder.0.join("console.log"),
     }
@@ -87,7 +88,8 @@ fn a_machine_the_vmm_can_run_is_put_in_its_words() {
             "--require-sandbox", "1", "--kernel", &path("kernel"), "--initrd", &path("initrd"), "--append", "console=ttyS0 panic=-1",
             "--disk-spec", &spec,
         ];
-        let after = ["--xhci", "1", "--console-log", &path("console.log")];
+        let log = path("console.log");
+        let after = ["--xhci", "1", "--console-log", &log, "--console-log-leave-out", "guesthouse: ctl "];
         [&before, network, &after].concat().into_iter().map(OsString::from).collect()
     };
     let without = plain(disk);
@@ -214,7 +216,7 @@ fn the_vmm_reads_from_the_words_what_was_meant() {
         let needs = needs(settings, record, launch).unwrap();
         let words = needs.line.into_iter().map(|word| word.into_string().unwrap());
         let pipes = pipes();
-        let of_pipes = pipes.words().into_iter().chain(pipes.sound_words());
+        let of_pipes = pipes.words().into_iter().chain(pipes.sound_words()).chain(pipes.camera_words());
         // By its keeper, with made up numbers.
         let network = needs.network.iter().flat_map(|_| ["--net-helper-handles", "section=4"]);
         let tpm = needs.tpm.iter().flat_map(|_| ["--tpm-handles", "requests=12"]);
@@ -233,12 +235,15 @@ fn the_vmm_reads_from_the_words_what_was_meant() {
     assert_eq!(config.initrd, Some(folder.0.join("initrd")));
     assert_eq!(config.append.as_deref(), Some("console=ttyS0 panic=-1"));
     assert_eq!(config.console_log, Some(folder.0.join("console.log")));
+    assert_eq!(config.console_log_leave_out.as_deref(), Some(CHANNEL));
     let pipe = |path: Option<PathBuf>| path.unwrap().into_os_string().into_string().unwrap();
     let read_pipes = Pipes {
         control: pipe(config.vmm_sock),
         frames: pipe(config.frame_sock),
         input: pipe(config.input_sock),
+        serial: pipe(config.serial_sock),
         sound: pipe(config.sound_sock),
+        camera: pipe(config.camera_sock),
     };
     assert_eq!(read_pipes, pipes());
     assert_eq!(config.xhci, Some(true));
@@ -253,7 +258,13 @@ fn the_vmm_reads_from_the_words_what_was_meant() {
     assert!(config.hyperv_enabled() && config.net_card == NetCard::Virtio);
     let on_an_old_windows = Launch { can_have_hyper_vs_devices: false, ..launch.clone() };
     assert!(!read(&with, &linux(), &on_an_old_windows).hyperv_enabled());
-    assert!(!config.no_net);
+    assert!(!config.no_net && !config.nested);
+    // The VMM refuses the two together.
+    let nested = BootSettings { nested_virtualization: true, ..with.clone() };
+    let config = read(&nested, &linux(), &launch);
+    assert!(config.nested && !config.hyperv_enabled() && config.net_card == NetCard::Virtio);
+    // So such a guest isn't said to be asked by Hyper-V's shutdown service either.
+    assert!(launch.gives_hyper_vs_devices(&with) && !launch.gives_hyper_vs_devices(&nested));
 
     // With firmware it starts from the first disk. That is the machine's own but for an installer, which has its
     // disc and is on the other, that the guest only reads.
@@ -292,23 +303,62 @@ fn the_vmm_reads_from_the_words_what_was_meant() {
     assert_eq!((config.tpm_handles.as_deref(), config.tpm_state), (Some("requests=12"), None));
 }
 
+/// It has no file for a disk, not even one that is beside its record. The disk comes by handles, at each start.
+#[test]
+fn a_machine_from_a_drive_has_no_disk_among_its_files() {
+    let folder = Folder::new("drive");
+    let disk = folder.0.join("m.vhdx");
+    folder.file("m.files.vhdx", b"vhdxfile");
+    let settings = BootSettings { drive: Some(DriveChoice::numbered(1, &[2])), ..plain(disk) };
+    for held in [Held::Own, Held::Nobody] {
+        let launch = Launch { start: firmware(&folder), held, ..launch(&folder) };
+        let needed = needs(&settings, &linux(), &launch).unwrap();
+        assert!(!needed.line.iter().any(|word| word == "--disk-spec"), "{:?}", needed.line);
+        let files = ["m.vars.fd", "console.log"].map(|name| (folder.0.join(name), Use::Changes));
+        assert_eq!(needed.files, files);
+    }
+
+    // Its system may have been set up on Hyper-V, and by a Guesthouse that knew nothing else.
+    let old = "# guesthouse drive manifest 1\nadd /usr/local/lib/guesthouse/guest-mode.sh\n";
+    let list = "drive-setup-manifest.txt";
+    folder.file(list, old.as_bytes());
+    let refused = refusal(&settings, &linux(), &launch(&folder));
+    assert!(refused.contains("set it up on Hyper-V, or remove Guesthouse from it there, first"), "{refused}");
+    folder.file(list, format!("{old}{}\n", crate::drive_setup::plan::KNOWS_THE_OWN_VMM).as_bytes());
+    assert!(needs(&settings, &linux(), &launch(&folder)).is_ok());
+
+    // What sets up its system starts from another disk of its own, on Hyper-V.
+    folder.file("drive-setup.vhdx", b"vhdxfile");
+    let refused = refusal(&settings, &linux(), &launch(&folder));
+    assert!(
+        refused.contains("only Hyper-V does") && refused.contains("Turn off Native Backend"),
+        "{refused}"
+    );
+    // That is nothing to a machine with a disk of its own.
+    folder.file(list, old.as_bytes());
+    let with_a_disk = plain(folder.file("m.vhdx", b"vhdxfile"));
+    assert!(needs(&with_a_disk, &linux(), &launch(&folder)).is_ok());
+}
+
 #[test]
 fn what_the_vmm_has_nothing_for_is_refused_by_name() {
     let folder = Folder::new("missing");
     let plain = plain(folder.file("m.vhdx", &[0; 512]));
-    let drive = DriveChoice::numbered(1, &[2]);
+    let share = Share { folder: folder.0.clone(), read_only: true, slot: 0 };
     let bridge = Some("Ethernet".into());
     let machine = || plain.clone();
     let without_a_tpm = || BootSettings { tpm: false, ..plain.clone() };
     let windows = || Record { guest: Guest::Windows, ..linux() };
     for (settings, record, said) in [
-        (BootSettings { drive: Some(drive), ..machine() }, linux(), "this PC's own partitions"),
         (machine(), Record { installed: false, ..linux() }, "its installer isn't there"),
         (machine(), windows(), "a TPM"),
         (BootSettings { gpu: GpuChoice::Default, ..machine() }, linux(), "a graphics card"),
         (BootSettings { network: true, bridge, ..machine() }, linux(), "bridged"),
-        (BootSettings { remote_view: true, ..machine() }, linux(), "other devices"),
-        (BootSettings { nested_virtualization: true, ..machine() }, linux(), "virtual machines of its own"),
+        (
+            BootSettings { nested_virtualization: true, ..without_a_tpm() },
+            windows(),
+            "virtual machines of its own, and",
+        ),
         (BootSettings { processors: 65, ..machine() }, linux(), "more than 64 processors"),
     ] {
         let refused = refusal(&settings, &record, &launch(&folder));
@@ -322,9 +372,30 @@ fn what_the_vmm_has_nothing_for_is_refused_by_name() {
     let on_an_old_windows = Launch { can_have_hyper_vs_devices: false, ..launch(&folder) };
     assert!(refusal(&without_a_tpm(), &windows(), &on_an_old_windows).contains("Windows is too old"));
     assert!(needs(&plain, &linux(), &on_an_old_windows).is_ok());
-    let share = Share { folder: folder.0.clone(), read_only: true, slot: 0 };
     let shares = BootSettings { shares: vec![share], ..machine() };
     assert!(refusal(&shares, &linux(), &on_an_old_windows).contains("its shared folders need"));
+    let nested = BootSettings { nested_virtualization: true, ..without_a_tpm() };
+    let without = Launch { no_nesting: Some("it has no NestedVirtSupport (0x0)".into()), ..launch(&folder) };
+    for record in [linux(), windows()] {
+        let refused = refusal(&nested, &record, &without);
+        assert!(
+            refused.contains("doesn't offer on this PC: it has no NestedVirtSupport (0x0)."),
+            "{refused}"
+        );
+        assert!(!refused.contains("; "), "{refused}");
+        assert!(needs(&without_a_tpm(), &record, &without).is_ok());
+    }
+    // It would start without its folders otherwise.
+    let both = BootSettings { nested_virtualization: true, ..shares.clone() };
+    let refused = refusal(&both, &linux(), &launch(&folder));
+    assert!(
+        refused.contains("then it has no Hyper-V sockets, which its shared folders need. Hyper-V"),
+        "{refused}"
+    );
+    assert!(!refused.contains("; "), "{refused}");
+    for one in [shares, BootSettings { nested_virtualization: true, ..machine() }] {
+        assert!(needs(&one, &linux(), &launch(&folder)).is_ok());
+    }
     let nothing = Launch { start: None, ..launch(&folder) };
     assert!(refusal(&plain, &linux(), &nothing).contains("firmware"));
     let without_a_jail = Launch { has_few_rights: false, ..launch(&folder) };
@@ -411,13 +482,16 @@ fn a_machine_as_the_app_makes_it_is_told_everything_that_is_missing() {
 }
 
 #[test]
-fn the_sound_helper_waits_where_the_vmm_looks_and_has_no_microphone() {
+fn the_cameras_pipe_is_no_containers_either() {
+    let pipe = r"\\.\pipe\guesthouse-test-camera-7";
+    assert_eq!(pipes().camera_words(), ["--camera-sock", pipe]);
+    assert_eq!(Pipes::in_a_container(PIPES_INSIDE, "guesthouse-test", "7").camera, pipe);
+}
+
+#[test]
+fn the_sounds_pipe_is_no_containers_and_nothing_is_said_of_a_microphone() {
     let pipes = pipes();
-    let line = |container| pipes.sound_helper_line("guesthouse-test", container);
     let pipe = r"\\.\pipe\guesthouse-test-sound-7";
-    let alone = ["sound-helper", "--sock", pipe, "--name", "guesthouse-test"];
-    assert_eq!(line(None), alone);
-    assert_eq!(line(Some("S-1-15-2-1")), [&alone[..], &["--container", "S-1-15-2-1"]].concat());
     assert_eq!(pipes.sound_words(), ["--sound-sock", pipe]);
     // Which isn't in the container's place.
     let inside = Pipes::in_a_container(PIPES_INSIDE, "guesthouse-test", "7");

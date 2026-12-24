@@ -10,7 +10,7 @@ use std::sync::mpsc::Receiver;
 
 /// The app with the service there, and the jobs it's sent. No machine is a Windows one, whose devices
 /// the app would start asking about.
-fn live(names: &[&str]) -> (Main, Receiver<Job>) {
+pub(super) fn live(names: &[&str]) -> (Main, Receiver<Job>) {
     let machines = names.iter().map(|name| Machine { name: (*name).into(), ..on(State::Running, "a") });
     let mut main = test_main(machines.collect());
     let (jobs, sent) = std::sync::mpsc::channel();
