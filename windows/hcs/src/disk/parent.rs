@@ -171,7 +171,7 @@ fn words_after_log(path: &Path) -> io::Result<Words> {
     Words::read(&View { len: left.len, left: Some(&left), ..view }).map_err(refuse)
 }
 
-/// The disk's log, if it could change what the disk says of itself.
+/// The disk's log, if it could change what the disk says of itself. One that reaches too far is refused in any case.
 fn log_with_words(file: &File) -> io::Result<Option<Log>> {
     let view = View::of(file)?;
     let Some(log) = Log::of(file, view.len)? else { return Ok(None) };
@@ -179,7 +179,7 @@ fn log_with_words(file: &File) -> io::Result<Option<Log>> {
     let words = |change: &Range<u64>| {
         overlap(change, &(0..HEAD_END)) || region.as_ref().map_or(true, |region| overlap(change, region))
     };
-    Ok(log.may_change()?.iter().any(words).then_some(log))
+    Ok(log.may_change(view.len)?.iter().any(words).then_some(log))
 }
 
 fn about(path: &Path, error: &io::Error) -> io::Error {

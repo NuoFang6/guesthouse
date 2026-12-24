@@ -304,6 +304,14 @@ fn a_disk_that_is_on_its_own_names_nothing_and_one_that_is_not_says_so() {
 
 /// Has the disk name a log with one entry, which makes the page at `to` into `page`.
 fn leave_a_log(path: &Path, to: u64, page: &[u8]) {
+    let len = path.metadata().unwrap().len();
+    leave_a_log_for(path, to, page, len);
+}
+
+const ZEROS: u64 = 2 << 30;
+
+/// The same, with a file that is to be `last` bytes long. An empty `page` stands for `ZEROS` bytes of zeros.
+fn leave_a_log_for(path: &Path, to: u64, page: &[u8], last: u64) {
     let file = open(path, true).unwrap();
     let guid = [7; 16];
     let mut place = 0;
@@ -321,14 +329,21 @@ fn leave_a_log(path: &Path, to: u64, page: &[u8]) {
     entry[8..16].copy_from_slice(&[2 * PAGE as u32, at].map(u32::to_le_bytes).concat());
     entry[16..32].copy_from_slice(&[number, 1].map(u64::to_le_bytes).concat());
     entry[32..48].copy_from_slice(&guid);
-    entry[48..64].copy_from_slice(&[len; 2].map(u64::to_le_bytes).concat());
+    entry[48..64].copy_from_slice(&[len, last].map(u64::to_le_bytes).concat());
     entry[64..68].copy_from_slice(b"desc");
-    entry[68..72].copy_from_slice(&page[PAGE - 4..]);
-    entry[72..80].copy_from_slice(&page[..8]);
     entry[80..96].copy_from_slice(&[to, number].map(u64::to_le_bytes).concat());
-    entry[PAGE..].copy_from_slice(page);
-    entry[PAGE..PAGE + 8].copy_from_slice(b"data\0\0\0\0");
-    entry[2 * PAGE - 4..].copy_from_slice(&(number as u32).to_le_bytes());
+    if page.is_empty() {
+        entry.truncate(PAGE);
+        entry[8..12].copy_from_slice(&(PAGE as u32).to_le_bytes());
+        entry[64..68].copy_from_slice(b"zero");
+        entry[72..80].copy_from_slice(&ZEROS.to_le_bytes());
+    } else {
+        entry[68..72].copy_from_slice(&page[PAGE - 4..]);
+        entry[72..80].copy_from_slice(&page[..8]);
+        entry[PAGE..].copy_from_slice(page);
+        entry[PAGE..PAGE + 8].copy_from_slice(b"data\0\0\0\0");
+        entry[2 * PAGE - 4..].copy_from_slice(&(number as u32).to_le_bytes());
+    }
     let sum = checksum(&entry);
     entry[4..8].copy_from_slice(&sum.to_le_bytes());
     write(&file, place + u64::from(at), &entry).unwrap();
@@ -402,6 +417,53 @@ fn a_log_is_only_done_if_it_is_whole_and_changes_what_the_disk_says_of_itself() 
     drop(file);
     let refused = name_parent(&disks.child, &disks.own).unwrap_err().to_string();
     assert!(refused.contains("no change in its log is whole"), "{refused}");
+}
+
+/// None of those that are refused may be opened by Windows here.
+#[test]
+fn a_log_that_reaches_too_far_is_refused_before_windows_sees_it() {
+    let disks = Disks::new();
+    let region = words(&disks.child).region;
+    let page = read(&open(&disks.child, false).unwrap(), region.start, PAGE).unwrap();
+    let whole = std::fs::read(&disks.child).unwrap();
+    let len = whole.len() as u64;
+    const GIB: u64 = 1 << 30;
+    // The one with a change of the words is done here, and the other left to Windows.
+    let (words, data) = (region.start, len);
+    for (to, last, page) in [
+        (words, len + GIB + 1, &page[..]),
+        (data, len + GIB + 1, &page),
+        (words, u64::MAX, &page),
+        (len + GIB, len, &page),
+        (64 << 40, len, &page),
+        (u64::MAX - 1, len, &page),
+        (data, len, &[]),
+        (words, len, &[]),
+    ] {
+        std::fs::write(&disks.child, &whole).unwrap();
+        leave_a_log_for(&disks.child, to, page, last);
+        let before = std::fs::read(&disks.child).unwrap();
+        let what = format!("{to:#x}, {last:#x}, {}", page.len());
+        let asked = [
+            name_parent(&disks.child, &disks.own),
+            names_no_parent(&disks.child),
+            know_again(&disks.child, &disks.own),
+            names(&disks.child, &disks.own).map(drop),
+            knows(&disks.child, &disks.own).map(drop),
+        ];
+        for refused in asked {
+            let refused = refused.expect_err(&what).to_string();
+            assert!(refused.contains("its log wants it far longer than it is"), "{what}: {refused}");
+        }
+        assert!(before == std::fs::read(&disks.child).unwrap(), "{what}: it was written to");
+    }
+    // What a power cut can take is still given back.
+    let lost = 16 * MIB;
+    std::fs::write(&disks.child, &whole).unwrap();
+    leave_a_log_for(&disks.child, words, &page, len + lost);
+    name_parent(&disks.child, &disks.own).unwrap();
+    assert_eq!(disks.child.metadata().unwrap().len(), len + lost);
+    assert!(is(&disks.reads_from(), &disks.own));
 }
 
 /// Whatever is in it, the answer is yes or no.
