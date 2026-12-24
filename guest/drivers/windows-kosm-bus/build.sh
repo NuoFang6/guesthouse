@@ -45,6 +45,12 @@ run_syntax_check() {
 		-I"$src/include" -I"$src/test/wdk_stub" \
 		"$src/test/audio_feed_test.c" -o "$tmp_abi"
 	"$tmp_abi"
+	echo "wake-test: test/stream_wake_test.c"
+	"$cc" -std=c11 -Wall -Wextra -Werror -Wno-unused-function -fshort-wchar -O1 \
+		-ffunction-sections -fdata-sections "$strip" \
+		-I"$src/include" -I"$src/test/wdk_stub" \
+		"$src/test/stream_wake_test.c" -o "$tmp_abi" -lpthread
+	"$tmp_abi"
 	rm -f "$tmp_abi"
 	trap - EXIT INT TERM
 	echo "syntax-check: ALL 5 drivers and C11 ABI test PASSED"

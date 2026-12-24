@@ -273,7 +273,8 @@ impl VmControlTarget for WindowsControlTarget {
         }
         self.pause_picture(true);
         let nvme = self.nvme_primary.iter().chain(&self.nvme_extras);
-        let mut errors = flush_disks(PAUSE_PATIENCE, nvme, &self.blk_devices, &self.sata_disks);
+        let stick = self.xhci.as_ref().and_then(|x| x.stick.as_ref());
+        let mut errors = flush_disks(PAUSE_PATIENCE, nvme, &self.blk_devices, &self.sata_disks, stick);
         if let Some(Err(err)) = self.nvram.as_ref().map(|nvram| nvram.flush()) {
             errors.push(format!("flush OVMF NVRAM failed: {err}"));
         }

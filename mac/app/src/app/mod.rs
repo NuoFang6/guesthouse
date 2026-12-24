@@ -484,6 +484,9 @@ impl App {
 
     pub fn open_screen(&mut self, machine_id: &str) {
         actions::apps::cancel(self, machine_id);
+        if self.entry(machine_id).is_some_and(|e| e.machine.kind == "windows") {
+            actions::apps::notify_state(self, machine_id, guesthouse_core::protocol::AppWindowsState::Screen);
+        }
         self.open_viewer(machine_id, None);
     }
 
@@ -803,6 +806,9 @@ impl App {
                                 self.closing.store(true, Ordering::Relaxed);
                             }
                         }
+                        return;
+                    }
+                    if actions::apps::handle_reply(self, &resp) {
                         return;
                     }
                     actions::storage::reply(self, &resp);

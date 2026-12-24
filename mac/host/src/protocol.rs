@@ -2,8 +2,26 @@
 //! The words the app and the agent speak: one JSON object per line, in both directions, the
 //! same over the Unix socket and over XPC (which carries each line as a string). Version 1.
 
+pub use crate::rest::ContinueFor;
 use crate::state::Status;
 use serde::{Deserialize, Serialize};
+
+/// Osmose viewer or launch state reported to the agent for automatic rest.
+#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AppWindowsState {
+    /// Osmose is connected on the normal desktop with no open windows and no pending launch.
+    Empty,
+    /// Osmose has open windows, a pending launch, or a non-normal desktop.
+    Active,
+    /// A program is being opened now: cancels any pending rest and continues a paused machine
+    /// for apps.
+    Opening,
+    /// Show Screen was opened: the machine stays on.
+    Screen,
+    /// The Osmose viewer ended or left Osmose mode without Show Screen.
+    Closed,
+}
 
 /// The protocol's version. A request that names another is refused.
 pub const VERSION: u32 = 1;
@@ -59,6 +77,10 @@ pub enum Op {
         /// The guesthouse-share helper binary, for Windows shared folders.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         share_program: Option<String>,
+        /// Started only because a program was opened in Osmose: may rest after the last window
+        /// closes. Absent for user starts and older clients.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        for_apps: bool,
     },
     /// Apply this machine's saved close action. A viewer has no global shutdown preference.
     Close {
@@ -74,7 +96,16 @@ pub enum Op {
     Pause { machine: String },
     /// Lets a paused machine go on (QMP `cont`) and sets its guest's clock; its state becomes
     /// `running`. A running one is left so.
-    Continue { machine: String },
+    Continue {
+        machine: String,
+        /// Why the machine is continued, for Osmose's automatic rest. Absent means the user
+        /// continued it themselves.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        for_apps: Option<ContinueFor>,
+    },
+    /// Reports Osmose viewer or launch state for automatic rest. Newer than v1's first agents,
+    /// which answer with unknown variant.
+    AppWindows { machine: String, state: AppWindowsState },
     /// Simulates a power event on an unsigned agent started with `GUESTHOUSE_DEBUG_POWER=1`.
     DebugPower { event: String },
     /// Simulates a macOS memory-pressure notification (`warn` or `critical`) on an unsigned agent
@@ -504,6 +535,7 @@ mod tests {
                 scale: None,
                 refresh_hz: None,
                 share_program: None,
+                for_apps: false,
             }
         );
         let start = parse_request(r#"{"v":1,"op":"start","machine":"win"}"#).unwrap();
@@ -517,6 +549,7 @@ mod tests {
                 scale: None,
                 refresh_hz: None,
                 share_program: None,
+                for_apps: false,
             }
         );
         assert_eq!(
@@ -545,6 +578,7 @@ mod tests {
                 scale: Some(2),
                 refresh_hz: Some(240),
                 share_program: None,
+                for_apps: false,
             },
         };
         let text = serde_json::to_string(&request).unwrap();
@@ -580,6 +614,7 @@ mod tests {
                 scale: None,
                 refresh_hz: None,
                 share_program: None,
+                for_apps: false,
             },
         };
         let text = serde_json::to_string(&request).unwrap();
@@ -612,12 +647,36 @@ mod tests {
             parse_request(r#"{"v":1,"id":1,"op":"pause","machine":"w"}"#).unwrap().op,
             Op::Pause { machine: "w".into() }
         );
-        let request = Request { v: VERSION, id: 2, op: Op::Continue { machine: "w".into() } };
+        let request = Request { v: VERSION, id: 2, op: Op::Continue { machine: "w".into(), for_apps: None } };
         let text = serde_json::to_string(&request).unwrap();
         assert_eq!(text, r#"{"v":1,"id":2,"op":"continue","machine":"w"}"#);
         assert_eq!(parse_request(&text).unwrap(), request);
         let paused = StateChange::line(MachineState::new("w", &Status::Paused));
         assert_eq!(paused, r#"{"v":1,"event":"state","machine":"w","state":"paused","reason":null}"#);
+    }
+
+    #[test]
+    fn app_windows_rest_fields_and_op_are_additive_on_version_one() {
+        let start = parse_request(r#"{"v":1,"id":1,"op":"start","machine":"w","for_apps":true}"#).unwrap();
+        assert!(matches!(start.op, Op::Start { for_apps: true, .. }));
+        let cont =
+            parse_request(r#"{"v":1,"id":2,"op":"continue","machine":"w","for_apps":"open_app"}"#).unwrap();
+        assert_eq!(cont.op, Op::Continue { machine: "w".into(), for_apps: Some(ContinueFor::OpenApp) });
+        let wake = parse_request(r#"{"v":1,"id":3,"op":"continue","machine":"w","for_apps":"wake_window"}"#)
+            .unwrap();
+        assert_eq!(wake.op, Op::Continue { machine: "w".into(), for_apps: Some(ContinueFor::WakeWindow) });
+        for (word, want) in [
+            ("empty", AppWindowsState::Empty),
+            ("active", AppWindowsState::Active),
+            ("opening", AppWindowsState::Opening),
+            ("screen", AppWindowsState::Screen),
+            ("closed", AppWindowsState::Closed),
+        ] {
+            let line = format!(r#"{{"v":1,"id":4,"op":"app_windows","machine":"w","state":"{word}"}}"#);
+            let parsed = parse_request(&line).unwrap();
+            assert_eq!(parsed.op, Op::AppWindows { machine: "w".into(), state: want });
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), line);
+        }
     }
 
     #[test]

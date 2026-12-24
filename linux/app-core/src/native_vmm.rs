@@ -46,7 +46,7 @@ pub(crate) mod serial_ports;
 pub(crate) mod share;
 mod workers;
 
-use bwrap::{apparmor_restricts_unprivileged_userns, find_bwrap};
+pub(crate) use bwrap::NamespaceHost;
 pub(crate) use disks::has_host_drive;
 use disks::{disk_arguments, is_qcow2_extension, resolve_raw_extra_disk, validate_raw_disks};
 use firmware::{build_native_tpm, resolve_fw_cfg_file};
@@ -365,8 +365,15 @@ pub struct NativeVmmLaunchPlan {
     pub tpm_sock: Option<PathBuf>,
     pub gpupv: Option<GpupvLaunchConfig>,
     pub require_sandbox: bool,
+    /// Nothing of the machine is jailed, as its settings allow that and this kernel can't jail it.
+    pub jail_off: bool,
     pub jail_note: String,
 }
+
+/// The first Landlock that keeps a process's signals among its own.
+const SIGNAL_SCOPE_ABI: u32 = 6;
+/// The first Landlock with all that the VMM's own jail and its helpers' need.
+const JAIL_ABI: u32 = 4;
 
 fn linux_gpu_boot(boot: &Boot) -> Option<&UbuntuBoot> {
     match boot {
@@ -376,8 +383,38 @@ fn linux_gpu_boot(boot: &Boot) -> Option<&UbuntuBoot> {
 }
 
 impl NativeVmmLaunchPlan {
-    /// Builds the full launch plan for `plan` and `machine` using discovered `binaries`.
-    pub fn build(plan: &VmPlan, machine: &Machine, binaries: &NativeVmmBinaries) -> Result<Self> {
+    /// The plan on a host that keeps nothing from it.
+    #[cfg(test)]
+    pub(crate) fn build(plan: &VmPlan, machine: &Machine, binaries: &NativeVmmBinaries) -> Result<Self> {
+        Self::build_for_abi(plan, machine, binaries, SIGNAL_SCOPE_ABI)
+    }
+
+    #[cfg(test)]
+    fn build_for_abi(
+        plan: &VmPlan,
+        machine: &Machine,
+        binaries: &NativeVmmBinaries,
+        landlock_abi: u32,
+    ) -> Result<Self> {
+        let namespaces = plan.jail.as_ref().is_none_or(|jail| jail.namespaces);
+        let host = NamespaceHost {
+            direct_namespaces: namespaces,
+            bwrap_namespaces: namespaces,
+            bwrap: None,
+            landlock_abi,
+            seccomp: true,
+        };
+        Self::build_with_namespaces(plan, machine, binaries, &host)
+    }
+
+    /// Builds the full launch plan for `plan` and `machine` using discovered `binaries`, for a host that
+    /// allows what `host` says.
+    pub(crate) fn build_with_namespaces(
+        plan: &VmPlan,
+        machine: &Machine,
+        binaries: &NativeVmmBinaries,
+        host: &NamespaceHost,
+    ) -> Result<Self> {
         // Fail closed up front for guest types and host features not supported on native KVM.
         if matches!(plan.boot, Boot::Macos(_)) {
             return Err(Failure::new(
@@ -431,7 +468,10 @@ impl NativeVmmLaunchPlan {
             )));
         }
         let audio_enabled = machine.sound;
-        let fs_enabled = plan.share.is_some();
+        // The folder is served over WebDAV. Kosm-FS is an extra, whose supervisor needs
+        // Landlock signal scoping for the processes it starts. Never move it into the VMM.
+        let fs_share = plan.share.as_deref().filter(|_| host.landlock_abi >= SIGNAL_SCOPE_ABI);
+        let fs_enabled = fs_share.is_some();
         // Windows enables xHCI + USB passthrough by default; Linux/Plain can opt in when helper exists.
         let usb_enabled = is_windows && binaries.kosm_helper.is_some();
 
@@ -449,6 +489,8 @@ impl NativeVmmLaunchPlan {
             return Err(Failure::new(problem));
         }
 
+        let folder_served = has_helper && plan.share.is_some() && share_problem.is_none();
+
         let mut helpers = Vec::new();
         let mut net_sock: Option<PathBuf> = None;
         let mut link_sock: Option<PathBuf> = None;
@@ -459,7 +501,7 @@ impl NativeVmmLaunchPlan {
         if let Some(helper_bin) = binaries.kosm_helper.as_deref() {
             let mut spec = build_net_helper(helper_bin, run_dir, plan, &guest_reach, card, &forwards);
             if share_problem.is_none() {
-                share::serve_beside(&mut spec, plan, jailed);
+                share::serve_beside(&mut spec, plan);
             }
             if is_bridged {
                 let bridge = build_bridge_helper(helper_bin, run_dir, plan, card);
@@ -475,7 +517,7 @@ impl NativeVmmLaunchPlan {
                 audio_sock = Some(spec.socket.clone());
                 helpers.push(spec);
             }
-            if let Some(share_path) = plan.share.as_deref() {
+            if let Some(share_path) = fs_share {
                 let spec = build_fs_helper(helper_bin, run_dir, share_path, plan.share_read_only);
                 fs_sock = Some(spec.socket.clone());
                 helpers.push(spec);
@@ -492,9 +534,18 @@ impl NativeVmmLaunchPlan {
         let helpers_cover_all = (!net_enabled || net_sock.is_some())
             && (!audio_enabled || audio_sock.is_some())
             && (!fs_enabled || fs_sock.is_some());
-        let require_sandbox = !machine.start_without_jail && helpers_cover_all;
+        // "Start without a jail" is for a kernel that can't jail the machine. On any other it is jailed all
+        // the same, as with QEMU: each program then goes by what the kernel can do. Only the network helper
+        // may go without where there is a shared folder, and the row says so.
+        let jail_off = machine.start_without_jail && (host.landlock_abi < JAIL_ABI || !host.seccomp);
+        let jailed = helpers_cover_all && !jail_off;
+        let require_sandbox = jailed && !machine.start_without_jail;
 
-        let tpm = build_native_tpm(plan, binaries, require_sandbox)?;
+        for helper in &mut helpers {
+            helper.args.extend(["--require-sandbox".to_owned(), bool01(require_sandbox)]);
+        }
+
+        let tpm = build_native_tpm(plan, binaries, jailed, machine.start_without_jail)?;
 
         let control_sock = run_dir.join(VMM_CONTROL_SOCKET);
         let pid_file = run_dir.join(VMM_PID_FILE);
@@ -677,7 +728,7 @@ impl NativeVmmLaunchPlan {
         }
         push("--kosm-bus", kosm_services.join("+"));
 
-        if let Some(share_path) = plan.share.as_deref() {
+        if let Some(share_path) = fs_share {
             if let Some(ref sock) = fs_sock {
                 push("--fs-supervisor-sock", sock.display().to_string());
             } else {
@@ -710,12 +761,14 @@ impl NativeVmmLaunchPlan {
         push("--require-sandbox", bool01(require_sandbox));
 
         let mut env = Vec::new();
-        let jail_note = if require_sandbox {
+        let jail_note = if jailed {
             String::new()
         } else {
-            env.push(("GUESTHOUSE_JAIL".to_owned(), "off".to_owned()));
-            "Not jailed: Start without a jail is enabled for native guesthouse-vmm.".to_owned()
+            "Not jailed: it can't be here, and Start without a jail is on.".to_owned()
         };
+        if jail_off {
+            env.push(("GUESTHOUSE_JAIL".to_owned(), "off".to_owned()));
+        }
 
         // Windows GPU-PV Hyper-V / VMBus / sealed memfd handover flags.
         let mut inherited_fds = Vec::new();
@@ -771,14 +824,26 @@ impl NativeVmmLaunchPlan {
             tpm_sock,
             gpupv,
             require_sandbox,
+            jail_off,
             jail_note,
         };
-        if require_sandbox
-            && plan.jail.as_ref().is_some_and(|j| j.namespaces)
-            && apparmor_restricts_unprivileged_userns()
-            && let Some(bwrap) = find_bwrap()
-        {
-            launch.wrap_in_bwrap(&bwrap, run_dir);
+        if jailed {
+            if host.direct_namespaces {
+                // `guesthouse-vmm` creates its own user/net/ipc/uts namespaces directly.
+            } else if host.bwrap_namespaces
+                && let Some(bwrap) = host.bwrap.as_deref()
+            {
+                // Direct `unshare` is unavailable (e.g. AppArmor userns restriction or sysctl),
+                // so wrap every jailed VMM in `bwrap`, not only guests with QEMU's `plan.jail`.
+                launch.wrap_in_bwrap(bwrap, run_dir);
+            } else {
+                launch.jail_note = crate::jailing::WITHOUT_NAMESPACES.to_owned();
+            }
+            launch.jail_note = crate::jailing::with_what_it_lacks(launch.jail_note, plan, host.landlock_abi);
+            if folder_served && share::costs_the_helper_its_jail(machine, host.landlock_abi) {
+                let so_far = if launch.jail_note.is_empty() { "Jailed." } else { &launch.jail_note };
+                launch.jail_note = format!("{so_far} {}", share::HELPER_UNJAILED);
+            }
         }
         // One pool for all of it, as with QEMU, whose own threads do what the helpers do here. A vCPU with
         // a CPU of its own then moves there itself (`--cpu-pin`).
