@@ -23,11 +23,11 @@ use std::time::Duration;
 const TWO_MINUTES: Duration = Duration::from_secs(120);
 const TEN_MINUTES: Duration = Duration::from_secs(600);
 /// What a stop has after the ten minutes, for a QEMU that is told to end and doesn't.
-const TO_CUT_THE_POWER: Duration = Duration::from_secs(30);
+pub(super) const TO_CUT_THE_POWER: Duration = Duration::from_secs(30);
 
 /// Time that only moves when something sleeps.
 #[derive(Default)]
-struct SleepClock(AtomicU64);
+pub(super) struct SleepClock(AtomicU64);
 
 impl Clock for SleepClock {
     fn now(&self) -> Duration {
@@ -40,9 +40,9 @@ impl Clock for SleepClock {
 }
 
 /// When the power button was pressed, by a clock that only moves when something sleeps.
-struct ButtonTimes {
-    clock: Arc<SleepClock>,
-    pressed: Mutex<Vec<Duration>>,
+pub(super) struct ButtonTimes {
+    pub(super) clock: Arc<SleepClock>,
+    pub(super) pressed: Mutex<Vec<Duration>>,
 }
 
 impl Monitor for ButtonTimes {
@@ -111,7 +111,7 @@ fn the_image_never_starts_in_place_of_the_drive() {
 }
 
 /// A process of this test's as the slot's QEMU, which never ends by itself.
-fn stuck_qemu(context: &Context) -> Child {
+pub(super) fn stuck_qemu(context: &Context) -> Child {
     let qemu = Command::new("sleep").arg("60").spawn().unwrap();
     let socket = format!("unix:{}/qmp.sock,server=on", context.run_folder(None).display());
     let program = context.paths.qemu.display().to_string();
