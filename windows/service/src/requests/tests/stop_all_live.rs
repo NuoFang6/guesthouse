@@ -1,5 +1,6 @@
-//! The service's whole stop with a guest that doesn't go, on the real VMM and by the times that this PC's shutdown
-//! has. It draws nothing: the machine has no card, its guest no screen, and nobody looks. Nothing leaves this PC.
+//! The service's whole stop with a guest that ignores its power button, on the real VMM and by the times that this
+//! PC's shutdown has. It draws nothing: the machine has no card, its guest no screen, and nobody looks. Nothing leaves
+//! this PC.
 
 use super::native_vmm_live::build::{WAITING, initrd, waits};
 use super::native_vmm_live::needs::{for_every_container, vmm_and_kernel};
@@ -10,6 +11,9 @@ use crate::requests::stop_all::{GRACE, HURRY_AFTER, UNMAKE_WAIT};
 use guesthouse_host_windows::native_vmm::Start;
 use guesthouse_host_windows::record::Record;
 use guesthouse_host_windows::windows::native_vmm::{self, Parts, Running};
+
+/// A guest that finds none of Hyper-V's devices can't be asked by the shutdown service.
+const NO_SERVICE: &str = " initcall_blacklist=hv_acpi_init";
 
 /// Ends the machine when the test fails too.
 struct Ends(Arc<Running>, String);
@@ -23,27 +27,42 @@ impl Drop for Ends {
 #[test]
 #[ignore = "it takes a minute, as the service's stop does"]
 fn a_guest_that_does_not_go_is_asked_hurried_and_ended_in_time() {
-    stops("stop-live", false);
+    let Some((ended, whole)) = stops("stop-live", NO_SERVICE, false) else { return };
+    assert!(ended.is_some_and(|ended| is_around(ended, GRACE)), "{ended:?}");
+    assert!(whole < GRACE + UNMAKE_WAIT, "{whole:?}");
 }
 
 #[test]
 #[ignore = "it takes a minute, as the service's stop does"]
 fn a_paused_guest_goes_on_and_is_asked_hurried_and_ended_in_time() {
-    stops("stop-paused-live", true);
+    let Some((ended, whole)) = stops("stop-paused-live", NO_SERVICE, true) else { return };
+    assert!(ended.is_some_and(|ended| is_around(ended, GRACE)), "{ended:?}");
+    assert!(whole < GRACE + UNMAKE_WAIT, "{whole:?}");
 }
 
-fn stops(called: &str, paused: bool) {
-    let Some((vmm, kernel)) = vmm_and_kernel() else { return };
-    let files = std::env::temp_dir().join(format!("gh-requests-{called}-{}", std::process::id()));
+#[test]
+#[ignore = "it takes most of a minute, as the service's stop does"]
+fn a_guest_that_ignores_its_button_goes_when_hyper_vs_service_asks_it() {
+    let Some((ended, whole)) = stops("goes-live", "", false) else { return };
+    assert!(ended.is_none() && is_around(whole, HURRY_AFTER), "{ended:?}, {whole:?}");
+}
+
+fn is_around(at: Duration, plan: Duration) -> bool {
+    at >= plan && at < plan + Duration::from_secs(2)
+}
+
+/// When the service ended the machine, if it had to, and how long all of its stop took.
+fn stops(test: &str, append: &str, paused: bool) -> Option<(Option<Duration>, Duration)> {
+    let (vmm, kernel) = vmm_and_kernel()?;
+    let files = std::env::temp_dir().join(format!("gh-requests-{test}-{}", std::process::id()));
     let start = Start::Kernel {
         kernel: files.join("kernel"),
         initrd: files.join("initrd"),
-        // Without Linux's driver for the VMBus, by whose shutdown service it would go at once.
-        append: "console=ttyS0 panic=-1 quiet initcall_blacklist=hv_acpi_init".into(),
+        append: format!("console=ttyS0 panic=-1 quiet{append}"),
     };
     let parts = Parts { vmm, sound_helper: None, tpm: files.join("none"), start: Some(start) };
     let running = Arc::new(Running::with(parts));
-    let name = &own_name(called);
+    let name = &own_name(test);
     let id = vm_id(name);
     let _ends = Ends(Arc::clone(&running), id.clone());
     let boots: Box<Boots> = {
@@ -64,7 +83,7 @@ fn stops(called: &str, paused: bool) {
         pauses: Some(pauses),
         ..Pretend::default()
     };
-    let setup = setup(called, work);
+    let setup = setup(test, work);
     assert_eq!(setup.root, files);
     fs::copy(kernel, files.join("kernel")).unwrap();
     // It does nothing at the press of its power button.
@@ -122,14 +141,12 @@ fn stops(called: &str, paused: bool) {
     println!("hurried after {hurried:?}, ended after {ended:?}, all of it {whole:?}");
 
     let said = log(service, name);
-    let second = Duration::from_secs(1);
-    let around = |at: Duration, plan: Duration| at >= plan && at < plan + second * 2;
-    assert!(around(hurried.unwrap(), HURRY_AFTER) && around(ended.unwrap(), GRACE), "{said:?}");
-    assert!(whole < GRACE + UNMAKE_WAIT, "{whole:?}: {said:?}");
+    assert!(hurried.is_some_and(|hurried| is_around(hurried, HURRY_AFTER)), "{said:?}");
     assert!(service.machines().lock()[name.as_str()].idle() && running.reach(&id).is_none(), "{said:?}");
     let told = |words: &str| {
         said.iter().filter(|event| matches!(event, Event::Note(text) if text.contains(words))).count()
     };
     assert_eq!((told("Asking the guest to shut down"), told("no more time")), (1, 1), "{said:?}");
     assert_eq!(problems(service, name), [""; 0], "{said:?}");
+    Some((ended, whole))
 }

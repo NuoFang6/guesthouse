@@ -263,6 +263,9 @@ struct Vmm {
     hurries: AtomicBool,
     /// Whether this is the run in which Windows sets itself up, until the guest says that it's done.
     sets_windows_up: AtomicBool,
+    /// Whether the VMM presses the guest's power button at first and has Hyper-V's shutdown service to ask it by
+    /// force, as for Linux.
+    button_first: AtomicBool,
     /// Nothing while no process of it runs.
     reach: Mutex<Option<Reach>>,
     /// Whether its guest is paused.
@@ -278,6 +281,7 @@ impl Vmm {
             ended: AtomicBool::new(false),
             hurries: AtomicBool::new(false),
             sets_windows_up: AtomicBool::new(false),
+            button_first: AtomicBool::new(false),
             reach: Mutex::default(),
             hold: Hold::default(),
         })
@@ -378,6 +382,8 @@ struct Ready {
     /// How long the VMM's control pipe may take to answer once it has started.
     patience: Duration,
     second_press_after: Duration,
+    /// As in [`Vmm`].
+    button_first: bool,
     restart_pause: Duration,
     /// How the guest is reached from this PC, said once nothing keeps the machine from starting.
     told: Vec<Event>,
@@ -459,6 +465,7 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
         console_log: launch.console_log,
         patience: PIPE_PATIENCE,
         second_press_after: SECOND_PRESS_AFTER,
+        button_first: record.guest == Guest::Linux && launch.can_have_hyper_vs_devices,
         restart_pause: RESTART_PAUSE,
         told,
         jail: settings.jail,
@@ -523,6 +530,7 @@ fn run(
     let listed = running.begin(&ready.name)?;
     let (vmm, mut restarts) = (&listed.vmm, Restarts::default());
     vmm.sets_windows_up.store(matches!(ready.to_set_up, Some((_, Guest::Windows))), Ordering::SeqCst);
+    vmm.button_first.store(ready.button_first, Ordering::SeqCst);
     // A stop asked for while no VMM runs has nothing to stop but the next one's start.
     while !vmm.was_ended() && !stop.swap(false, Ordering::SeqCst) {
         let started = Instant::now();

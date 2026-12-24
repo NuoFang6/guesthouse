@@ -1,6 +1,7 @@
 //! Pause and Continue, and what a wish to stop does to a guest that is paused, or is about to be.
 
-use super::stops::EndsVmm;
+use super::super::stopping::{BY_SERVICE_AFTER, Stopping};
+use super::stops::{EndsVmm, SECOND};
 use super::*;
 use guesthouse_hcs::control::Stop;
 use std::io::{Error, ErrorKind};
@@ -223,4 +224,33 @@ fn a_guest_asked_to_shut_down_while_it_is_being_paused_goes_on_and_is_asked() {
         },
     );
     assert_eq!(states, [State::Running, State::Stopping]);
+}
+
+/// One that hears its button first has two minutes for it, and they begin once it can hear it.
+#[test]
+fn the_time_of_a_guest_that_is_asked_begins_when_it_goes_on() {
+    let (watched, vmm, guest) = (Watched::default(), Vmm::new().unwrap(), Guest::default());
+    let sink: &dyn Sink = watched.kept.as_ref();
+    vmm.button_first.store(true, Ordering::SeqCst);
+    vmm.hold.is_up(sink);
+    vmm.hold.pause(&guest, sink).unwrap();
+    guest.keeps_held.store(true, Ordering::SeqCst);
+    let mut stopping = Stopping::new(SECOND * 5, SECOND * 60);
+    stopping.wish(true, &vmm, sink);
+    let started = Instant::now();
+    let mut asked = |after: Duration| {
+        stopping.go_on(started + after, &vmm, &guest, sink);
+        let [pressed, forced, unheard] =
+            [&guest.pressed, &guest.forced, &guest.unheard].map(|count| count.load(Ordering::SeqCst));
+        assert_eq!(unheard, 0);
+        (pressed - forced, forced)
+    };
+    assert_eq!(asked(Duration::ZERO), (0, 0));
+    assert_eq!(asked(BY_SERVICE_AFTER * 2), (0, 0));
+    guest.keeps_held.store(false, Ordering::SeqCst);
+    let goes_on = BY_SERVICE_AFTER * 3;
+    assert_eq!(asked(goes_on), (1, 0));
+    assert_eq!(asked(goes_on + SECOND * 10), (2, 0));
+    assert_eq!(asked(goes_on + BY_SERVICE_AFTER - SECOND), (2, 0));
+    assert_eq!(asked(goes_on + BY_SERVICE_AFTER), (2, 1));
 }
