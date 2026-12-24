@@ -98,7 +98,7 @@ fn a_reset_from_outside_closes_the_channels() {
     let programs = [read_clocks_and(RESTART), copy_and(0..DISK, POWER_OFF)];
     run(HypervMode::On, "", &programs, |machine, console| {
         let bus = machine.vmbus.as_ref().unwrap().handler();
-        // As the guest does it to the time sync, the only device there is.
+        // As the guest does it to the time sync, the first device there is.
         let signal = || {
             let input = 1 << 16 | u64::from(HVCALL_SIGNAL_EVENT);
             bus.on_hypercall(HypercallInfo { input, params: [1, 0], longmode: true, ..Default::default() })
@@ -179,4 +179,49 @@ fn sets_its_clock_after(go_on: impl FnOnce(&WhpVcpuManager) -> Result<(), VmmErr
     // It can't be right before the pause has ended, unless its clock isn't the PC's.
     assert!(right > -0.25, "right {right} s after the pause: {offsets:?}\n{log}");
     Some(took)
+}
+
+/// Writes [`GREETING`] and never ends by itself.
+fn stay() -> Vec<u8> {
+    const WRITE: u32 = 1;
+    const NANOSLEEP: u32 = 35;
+    let mut program = Program::default();
+    let (greeting, second) = (program.text(GREETING), program.space(&[1, 0]));
+    program.call(WRITE, &[1, greeting, GREETING.len() as u64]);
+    let start = program.here();
+    program.call(NANOSLEEP, &[second, 0]);
+    program.jump(start);
+    program.elf()
+}
+
+/// The kernel has the driver in it. There is no program in this guest that could shut it down, so the kernel turns
+/// it off itself. The power button is never pressed.
+fn shuts_down_by_hyper_vs_service(force: bool) {
+    const SERVICE: &str = "hv_utils: Shutdown IC version 3.2";
+    let ran = boot(HypervMode::On, "", &[stay()], |machine, console| {
+        let service = machine.vmbus.as_ref().unwrap().shutdown_service();
+        let is_up = || {
+            let log = String::from_utf8_lossy(&all_of(console)).into_owned();
+            log.contains(SERVICE) && log.contains(GREETING.trim_end())
+        };
+        while !is_up() {
+            assert!(machine.vcpus.status().exit_reason.is_none(), "it ended before it was asked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The kernel says its version a moment before we hear of it. Then the guest is asked as soon as we have.
+        service.ask(force);
+    });
+    if let Some((log, ..)) = ran {
+        assert!(log.contains("Power down") || log.contains("Power off"), "{log}");
+    }
+}
+
+#[test]
+fn linux_shuts_down_when_hyper_vs_service_asks_it() {
+    shuts_down_by_hyper_vs_service(false);
+}
+
+#[test]
+fn linux_shuts_down_by_force_too() {
+    shuts_down_by_hyper_vs_service(true);
 }

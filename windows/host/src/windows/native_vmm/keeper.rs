@@ -50,6 +50,15 @@ impl Keeper {
         Keeper::Jail { jail: Jail::for_machine(machine.0, MEMORY), machine: machine.0 }
     }
 
+    /// The machine's ID, which the containers of all that is started for it are named after.
+    pub(super) fn machine(&self) -> MachineId {
+        match self {
+            Keeper::Jail { machine, .. } => MachineId(*machine),
+            #[cfg(test)]
+            Keeper::Nothing => MachineId(0),
+        }
+    }
+
     /// Whether what it starts gets at no more than it's let at. It's all that says so.
     pub(super) fn is_a_jail(&self) -> bool {
         match self {

@@ -9,6 +9,7 @@ use super::sockets::{
     own_uid, recv_some, send_some, verify_peer_uid,
 };
 use super::tags::{TAG_HOSTFWD_TCP, TAG_TCP_CONN, make_tag};
+use super::thrown::GuestWindow;
 use super::{ConnectionInstant, NetEngine};
 use crate::fd::{AsRawFd, OwnedFd};
 use crate::net::dhcp_dns::{GUEST_IPV4, GW_IPV4};
@@ -74,6 +75,7 @@ pub(super) struct TcpConn {
     pub(super) host_eof: bool,
     pub(super) guest_eof: bool,
     pub(super) in_ready_queue: bool,
+    pub(super) guest_window: GuestWindow,
     pub(super) dns_filter: Option<DnsTcpFilter>,
     /// The guest is as silent as the PC while that sleeps, which doesn't count.
     pub(super) last_activity: ConnectionInstant,
@@ -128,6 +130,10 @@ impl NetEngine {
     fn has_tcp_capacity(&mut self, per_dir_buf: usize) -> bool {
         if self.has_tcp_slot(per_dir_buf) {
             return true;
+        }
+        if self.held.is_some() {
+            // Nothing can be told to be over while the guest can't say anything.
+            return false;
         }
         self.reap_closed_tcp();
         self.reap_expired_dgrams();
@@ -273,6 +279,7 @@ impl NetEngine {
                 host_eof: false,
                 guest_eof: false,
                 in_ready_queue: false,
+                guest_window: GuestWindow::of_syn(tcp_hdr),
                 dns_filter: Some(DnsTcpFilter::new(upstream)),
                 last_activity: ConnectionInstant::now(),
             },
@@ -318,8 +325,7 @@ impl NetEngine {
                     return;
                 }
             } else {
-                self.mark_tcp_ready(id);
-                self.enqueue_tcp_ingress(frame);
+                self.pass_on_segment(id, frame, tcp_hdr);
                 return;
             }
         }
@@ -405,6 +411,7 @@ impl NetEngine {
                 host_eof: false,
                 guest_eof: false,
                 in_ready_queue: false,
+                guest_window: GuestWindow::of_syn(tcp_hdr),
                 dns_filter: None,
                 last_activity: ConnectionInstant::now(),
             },
@@ -490,6 +497,7 @@ impl NetEngine {
                     host_eof: false,
                     guest_eof: false,
                     in_ready_queue: false,
+                    guest_window: GuestWindow::default(),
                     dns_filter: None,
                     last_activity: ConnectionInstant::now(),
                 },
@@ -956,6 +964,7 @@ mod tests {
                 host_eof: false,
                 guest_eof: false,
                 in_ready_queue: false,
+                guest_window: GuestWindow::default(),
                 dns_filter: None,
                 last_activity: ConnectionInstant::now(),
             },

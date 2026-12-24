@@ -84,6 +84,12 @@ pub enum Request {
     Stop { name: String },
     /// Stops a running machine at once, as pulling its power would, with no shutdown in the guest.
     End { name: String },
+    /// Pauses a running machine: its guest stands still, and stays in memory. Only one on Guesthouse's
+    /// own VMM can be. The answer comes once it's paused. A service from before this answers it with
+    /// `protocol::NOT_A_REQUEST`.
+    Pause { name: String },
+    /// Lets a paused machine go on. `Stop` does so too, as the guest has to hear it.
+    Continue { name: String },
     /// What the remoteman viewer needs to show a Windows guest's screen.
     Screen { name: String },
     /// Shows a running machine's screen in Guesthouse's own viewer, which the service starts in the
@@ -204,6 +210,10 @@ pub struct MachineSettings {
     /// which reads as off.
     #[serde(default)]
     pub nested_virtualization: bool,
+    /// Whether the guest has a camera that shows what this PC's sees, which only Guesthouse's own VMM gives it. An
+    /// app from before this sends none, which reads as off.
+    #[serde(default)]
+    pub camera: bool,
     /// What runs it. An app from before there was more than one sends none, which reads as Hyper-V.
     #[serde(
         default,
@@ -591,6 +601,9 @@ pub struct Machine {
     /// Whether the guest may run virtual machines of its own, which is off unless turned on.
     #[serde(default)]
     pub nested_virtualization: bool,
+    /// Whether the guest has this PC's camera, which is off unless turned on.
+    #[serde(default)]
+    pub camera: bool,
     /// What runs it. A service from before there was more than one says none, which reads as Hyper-V.
     #[serde(
         default,

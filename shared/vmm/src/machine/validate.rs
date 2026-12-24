@@ -107,7 +107,12 @@ impl MachineConfig {
             ("--gpupv-iomem-fd", self.gpupv_iomem_fd),
         ];
         let handed_drives = self.disks.iter().filter_map(|disk| disk.handed);
-        inherited_fds.extend(handed_drives.map(|drive| ("--disk-spec fd", Some(drive.fd))));
+        for drive in handed_drives {
+            inherited_fds.push(("--disk-spec fd", Some(drive.fd)));
+            if let HandedDriveKind::NbdPipes { requests } = drive.kind {
+                inherited_fds.push(("--disk-spec requests_fd", Some(requests)));
+            }
+        }
         let scratch_files = self.disks.iter().filter_map(|disk| disk.scratch_fd);
         inherited_fds.extend(scratch_files.map(|fd| ("--disk-spec scratch_fd", Some(fd))));
         for &(flag, fd_opt) in &inherited_fds {
@@ -359,9 +364,13 @@ impl MachineConfig {
             return Err("--no-net 1 conflicts with --kosm-bus containing 'net'".to_string());
         }
         for (idx, disk) in self.disks.iter().enumerate() {
-            if disk.handed.is_some() {
-                if !cfg!(target_os = "linux") {
-                    return Err(format!("disk[{idx}] fd is only taken on Linux"));
+            if let Some(handed) = disk.handed {
+                let over_pipes = matches!(handed.kind, HandedDriveKind::NbdPipes { .. });
+                if over_pipes && !cfg!(windows) {
+                    return Err(format!("disk[{idx}] requests_fd is only taken on Windows"));
+                }
+                if !over_pipes && !cfg!(target_os = "linux") {
+                    return Err(format!("disk[{idx}] fd without a requests_fd is only taken on Linux"));
                 }
                 if !disk.path.as_os_str().is_empty() {
                     return Err(format!("disk[{idx}] has both a path and an fd"));
@@ -428,6 +437,9 @@ impl MachineConfig {
             if path.as_ref().is_some_and(|path| path.as_os_str().is_empty()) {
                 return Err(format!("{flag} path must not be empty"));
             }
+        }
+        if self.camera_sock.is_some() && !self.xhci_active() {
+            return Err("--camera-sock requires xHCI (cannot be combined with --xhci 0)".to_string());
         }
         if self.sound_microphone && self.sound_sock.is_none() {
             return Err("--sound-microphone 1 requires --sound-sock <path>".to_string());

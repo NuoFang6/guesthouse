@@ -189,7 +189,8 @@ fn other_devices_reach_the_guest_while_the_switch_is_on_and_nothing_listens_othe
         initrd: files.join("initrd"),
         append: "console=ttyS0 panic=-1 quiet".into(),
     };
-    let parts = Parts { vmm, sound_helper: None, tpm: files.join("none"), start: Some(start) };
+    let parts =
+        Parts { vmm, sound_helper: None, camera_helper: None, tpm: files.join("none"), start: Some(start) };
     let running = Arc::new(Running::with(parts));
     let (boots, ways) = (Arc::clone(&running), Arc::clone(&running));
     let work = Pretend {

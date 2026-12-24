@@ -632,7 +632,8 @@ Options:
   --disk <path>                   Raw disk image, or on Windows a .vhdx (repeatable; first is primary boot disk)
   --disk-spec <json>              Structured disk JSON: {\"path\",\"read_only\",\"controller\",\"serial\",\"cow\",\"flush\"} (repeatable);
                                   \"cow\" and \"flush\" are not there on macOS, and {\"fd\",\"kind\":\"block\"|\"nbd\"} for \"path\",
-                                  for a host drive left open, is Linux only
+                                  for a host drive left open, is Linux only. On Windows it is
+                                  {\"fd\",\"requests_fd\",\"kind\":\"nbd\"}, two pipes to whoever serves it
   --cdrom <path>                  Attach USB 3.0 CD-ROM ISO on xHCI port 5 (or AHCI with --xhci 0)
   --answer-disc <path>            Attach secondary answer ISO on xHCI port 6 (or AHCI with --xhci 0)
   --usb-stick <path>              Attach removable RW USB 3.0 stick image on xHCI port 9
@@ -658,7 +659,7 @@ Options:
   --fw-cfg-file <opt/...=path>    Register fw_cfg file loaded pre-jail with O_NOFOLLOW, <= 1 MiB (repeatable)
   --fw-cfg-string <opt/...=val>   Register fw_cfg string entry under opt/ (repeatable)
   --tso <0|1>                     Enable Apple Silicon ACTLR_EL1.EnTSO (default: 1)
-  --balloon <0|1>                 Attach virtio-balloon-pci at 00:05.0 (default: 1, not there on Windows)
+  --balloon <0|1>                 Attach virtio-balloon-pci at 00:05.0 (default: 1, on Windows 0)
   --tpm-socket <path>             Attach TPM 2.0 CRB backed by external swtpm Unix control socket
   --tpm-builtin <0|1>             Attach TPM 2.0 CRB backed by built-in in-process emulator (default: 0)
   --tpm-program <path>            Attach the full TPM 2.0, which Windows guests need: guesthouse-tpm.exe, started

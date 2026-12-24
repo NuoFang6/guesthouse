@@ -14,11 +14,13 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
-    GetExitCodeProcess, InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
-    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, CreateProcessW,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
+    InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject,
 };
 
 #[cfg(test)]
@@ -26,6 +28,8 @@ mod tests;
 
 /// A process's exit code when it's ended from here.
 const ENDED: u32 = 1;
+/// Where the programs of the user who is signed in are, in each session.
+const DESKTOP: &str = r"winsta0\default";
 
 /// What a new process gets of this one: the handles listed, and a job to be in. Windows reads the lists as
 /// the process starts, so this is kept until then, and no longer, as no other program starts meanwhile.
@@ -101,9 +105,35 @@ impl Process {
         job: BorrowedHandle,
         errors: OwnedHandle,
     ) -> io::Result<Self> {
+        Self::start_with(None, program, arguments, (&[], Some(job)), errors)
+    }
+
+    /// The same as `user`, a primary token, in that one's session and with their variables, or as this process's own
+    /// user. It gets the handles in `given` too, each with the same number. It gets no job, as
+    /// Microsoft's documents have all of a job's processes in one session, so it has to end by itself when there is no
+    /// more to do.
+    pub fn start_as(
+        user: Option<&OwnedHandle>,
+        program: &Path,
+        arguments: &[impl AsRef<OsStr>],
+        given: &[OwnedHandle],
+        errors: OwnedHandle,
+    ) -> io::Result<Self> {
+        Self::start_with(user, program, arguments, (given, None), errors)
+    }
+
+    fn start_with(
+        user: Option<&OwnedHandle>,
+        program: &Path,
+        arguments: &[impl AsRef<OsStr>],
+        (handles, job): (&[OwnedHandle], Option<BorrowedHandle>),
+        errors: OwnedHandle,
+    ) -> io::Result<Self> {
         #[allow(clippy::disallowed_methods)] // a device, not a file on a disk
         let nothing = OpenOptions::new().read(true).write(true).open("NUL")?;
-        let mut given = Given::new(&[nothing.as_handle(), errors.as_handle()], Some(job))?;
+        let standard = [nothing.as_handle(), errors.as_handle()];
+        let handles: Vec<_> = standard.into_iter().chain(handles.iter().map(AsHandle::as_handle)).collect();
+        let mut given = Given::new(&handles, job)?;
         // SAFETY: an all-zero STARTUPINFOEXW is valid, and what is used of it is set below.
         let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
         startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
@@ -116,24 +146,45 @@ impl Process {
         let mut line = wide(command_line(program.as_os_str(), arguments));
         // SAFETY: an all-zero PROCESS_INFORMATION is valid for the call to fill.
         let mut started: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: both texts end in a zero and outlive the call, the line may be written to, as the call
-        // needs, and the startup information and the lists it leads to are whole.
+        let variables = user.map(Variables::of).transpose()?;
+        let mut desktop = wide(DESKTOP);
+        if user.is_some() {
+            startup.StartupInfo.lpDesktop = desktop.as_mut_ptr();
+        }
+        let flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW;
+        // SAFETY: the texts end in a zero and outlive the call, the line may be written to, as the call needs, the
+        // startup information and the lists it leads to are whole, and the token and its user's variables are held.
         check(unsafe {
-            CreateProcessW(
-                application.as_ptr(),
-                line.as_mut_ptr(),
-                null(),
-                null(),
-                1,
-                EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
-                null(),
-                null(),
-                &raw const startup.StartupInfo,
-                &mut started,
-            )
+            match (user, &variables) {
+                (Some(user), Some(variables)) => CreateProcessAsUserW(
+                    user.as_raw_handle(),
+                    application.as_ptr(),
+                    line.as_mut_ptr(),
+                    null(),
+                    null(),
+                    1,
+                    flags | CREATE_UNICODE_ENVIRONMENT,
+                    variables.0,
+                    null(),
+                    &raw const startup.StartupInfo,
+                    &mut started,
+                ),
+                _ => CreateProcessW(
+                    application.as_ptr(),
+                    line.as_mut_ptr(),
+                    null(),
+                    null(),
+                    1,
+                    flags,
+                    null(),
+                    null(),
+                    &raw const startup.StartupInfo,
+                    &mut started,
+                ),
+            }
         })?;
         drop(given);
-        // SAFETY: CreateProcessW gave us both handles, to own.
+        // SAFETY: Windows gave us both handles, to own.
         let (process, _thread) = unsafe {
             (OwnedHandle::from_raw_handle(started.hProcess), OwnedHandle::from_raw_handle(started.hThread))
         };
@@ -169,6 +220,25 @@ impl Process {
     pub fn kill(&self) -> io::Result<()> {
         // SAFETY: the process is open, with every right to it.
         check(unsafe { TerminateProcess(self.process.as_raw_handle(), ENDED) })
+    }
+}
+
+/// The environment variables of a user, and none of this process's.
+struct Variables(*mut c_void);
+
+impl Variables {
+    fn of(user: &OwnedHandle) -> io::Result<Self> {
+        let mut variables = null_mut();
+        // SAFETY: the token is open, and there is a place for the block, which is given back when this is dropped.
+        check(unsafe { CreateEnvironmentBlock(&mut variables, user.as_raw_handle(), 0) })?;
+        Ok(Self(variables))
+    }
+}
+
+impl Drop for Variables {
+    fn drop(&mut self) {
+        // SAFETY: Windows made the block, and nothing uses it any more.
+        unsafe { DestroyEnvironmentBlock(self.0) };
     }
 }
 

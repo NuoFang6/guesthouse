@@ -532,7 +532,7 @@ fn handle_inflate(
     coalesce_host_pages(newly_full, runs);
     let mut total_discarded = 0usize;
     for &(start, end) in runs.iter() {
-        if let Some(n) = mem.discard_range(start, (end - start) as usize) {
+        if let Some(n) = mem.discard_range_until(start, (end - start) as usize, || wake.is_stopped()) {
             total_discarded += n;
         }
     }
@@ -622,7 +622,7 @@ fn handle_free_page_reporting(
         if wake.is_stopped() {
             break;
         }
-        if let Some(n) = mem.discard_range(start, (end - start) as usize) {
+        if let Some(n) = mem.discard_range_until(start, (end - start) as usize, || wake.is_stopped()) {
             total_discarded += n;
         }
     }

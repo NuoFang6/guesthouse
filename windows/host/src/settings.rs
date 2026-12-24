@@ -73,6 +73,9 @@ pub struct BootSettings {
     /// `ExposeVirtualizationExtensions`.
     #[serde(default)]
     pub nested_virtualization: bool,
+    /// Whether the guest has a camera that shows what this PC's sees. Hyper-V gives it none.
+    #[serde(default)]
+    pub camera: bool,
     /// What runs it.
     #[serde(
         default,
@@ -92,6 +95,10 @@ pub struct BootSettings {
     /// on the machine's console pipe. With nobody, it has none.
     #[serde(default)]
     pub console_access: Vec<String>,
+    /// Whose machine it is, as a SID's text. On Guesthouse's own VMM the service plays its sound to them and to
+    /// nobody else.
+    #[serde(default)]
+    pub owner: Option<String>,
     /// Whether an NVIDIA guest gets Guesthouse's NVAPI wrapper in System32 in place of NVIDIA's NVAPI.
     /// DLSS needs it; some games' anti-cheat refuses it, as it isn't signed. Off, NVIDIA's goes back.
     #[serde(default = "on")]
@@ -148,6 +155,7 @@ impl BootSettings {
             processors: 4,
             tpm: true,
             nested_virtualization: false,
+            camera: false,
             vmm_backend: VmmBackend::HyperV,
             network: true,
             jail: true,
@@ -155,6 +163,7 @@ impl BootSettings {
             for_minutes: None,
             until_report: false,
             console_access: Vec::new(),
+            owner: None,
             nvapi_wrapper: true,
             shares: Vec::new(),
             bridge: None,

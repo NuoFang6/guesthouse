@@ -160,6 +160,7 @@ impl Options {
             tpm: self.tpm,
             // Nesting and Guesthouse's own VMM are settings of the app's, through the service.
             nested_virtualization: false,
+            camera: false,
             vmm_backend: Default::default(),
             network: self.network,
             jail: self.jail,
@@ -169,6 +170,7 @@ impl Options {
             // The console is the service's, for the app; from the command line there's the serial
             // port and the report.
             console_access: Vec::new(),
+            owner: None,
             nvapi_wrapper: self.nvapi_wrapper,
             // Sharing a folder or the screen, forwarding a port, and bridging are the app's, through the service.
             shares: Vec::new(),

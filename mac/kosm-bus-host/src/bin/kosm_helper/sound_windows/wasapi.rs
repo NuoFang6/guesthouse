@@ -118,19 +118,22 @@ impl IMMNotificationClient_Impl for Watcher_Impl {
     }
 }
 
-/// The PC's devices, for as long as Windows is to say which one is the default.
+/// The PC's devices.
 struct Devices {
     all: IMMDeviceEnumerator,
-    watcher: IMMNotificationClient,
+    /// If Windows is to say which one is the default, for as long as this is there.
+    watcher: Option<IMMNotificationClient>,
 }
 
 impl Devices {
-    fn new(flow: EDataFlow, signals: &Arc<Signals>) -> Result<Self> {
-        let watcher: IMMNotificationClient = Watcher { flow, signals: Arc::clone(signals) }.into();
+    fn new(watcher: Option<Watcher>) -> Result<Self> {
+        let watcher: Option<IMMNotificationClient> = watcher.map(Into::into);
         // SAFETY: COM is set up on this thread, and the watcher lives until it is taken out again.
         unsafe {
             let all: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)?;
-            all.RegisterEndpointNotificationCallback(&watcher)?;
+            if let Some(watcher) = &watcher {
+                all.RegisterEndpointNotificationCallback(watcher)?;
+            }
             Ok(Self { all, watcher })
         }
     }
@@ -138,8 +141,10 @@ impl Devices {
 
 impl Drop for Devices {
     fn drop(&mut self) {
-        // SAFETY: it was put in with these two.
-        let _ = unsafe { self.all.UnregisterEndpointNotificationCallback(&self.watcher) };
+        if let Some(watcher) = &self.watcher {
+            // SAFETY: it was put in with these two.
+            let _ = unsafe { self.all.UnregisterEndpointNotificationCallback(watcher) };
+        }
     }
 }
 
@@ -158,20 +163,28 @@ struct Way {
     flow: EDataFlow,
     machine: String,
     signals: Arc<Signals>,
+    /// Whether the signals say when there is another default device.
+    watches: bool,
 }
 
 impl Way {
     fn new(flow: EDataFlow, machine: &str, signals: Arc<Signals>) -> Self {
-        Self { devices: None, _com: Com::new(), flow, machine: machine.to_owned(), signals }
+        Self { devices: None, _com: Com::new(), flow, machine: machine.to_owned(), signals, watches: true }
+    }
+
+    fn devices(&mut self) -> Result<&Devices> {
+        let watcher = || Watcher { flow: self.flow, signals: Arc::clone(&self.signals) };
+        Ok(match &mut self.devices {
+            Some(devices) => devices,
+            none => none.insert(Devices::new(self.watches.then(watcher))?),
+        })
     }
 
     /// The default device, ready to be started.
     fn open(&mut self, buffer: Duration, more_flags: u32) -> Result<IAudioClient> {
+        let (flow, session, ready) = (self.flow, session_of(&self.machine), self.signals.ready.raw());
         // Not before the first use, as the audio service may still be starting.
-        let devices = match &self.devices {
-            Some(devices) => devices,
-            None => self.devices.insert(Devices::new(self.flow, &self.signals)?),
-        };
+        let devices = self.devices()?;
         let format = WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_PCM as u16,
             nChannels: 2,
@@ -187,11 +200,10 @@ impl Way {
             | more_flags;
         // In units of 100 ns.
         let buffer = buffer.as_nanos() as i64 / 100;
-        let session = session_of(&self.machine);
         // SAFETY: the format and the session outlive the calls, and the event outlives the client: the line
         // that has the client has the signals too, and drops the client first.
         unsafe {
-            let device = devices.all.GetDefaultAudioEndpoint(self.flow, eConsole)?;
+            let device = devices.all.GetDefaultAudioEndpoint(flow, eConsole)?;
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
             client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
@@ -201,7 +213,7 @@ impl Way {
                 &raw const format,
                 Some(&raw const session),
             )?;
-            client.SetEventHandle(self.signals.ready.raw())?;
+            client.SetEventHandle(ready)?;
             Ok(client)
         }
     }
@@ -249,6 +261,13 @@ impl Speaker {
             #[cfg(test)]
             is_muted: false,
         }
+    }
+
+    /// Does what comes before a device is opened, for a program that has the right to only for a moment. Without it
+    /// Windows shows it no device, and tells it that there is no default one any more. So it isn't asked to.
+    pub(super) fn prepare(&mut self) -> std::result::Result<(), String> {
+        self.way.watches = false;
+        self.way.devices().map(|_| ()).map_err(|error| format!("Windows' sound: {error}"))
     }
 
     fn try_open(&mut self) -> Result<Playing> {

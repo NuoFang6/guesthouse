@@ -24,10 +24,12 @@ mod confined;
 mod control;
 mod firmware;
 mod first_use;
+mod gives_back;
 mod screen;
 mod small_reads;
 mod timer;
 mod tpm;
+mod usb;
 mod vmbus;
 
 pub(super) const DISK: usize = 16 << 20;
@@ -130,11 +132,20 @@ pub(super) const RESTART: u64 = 0x0123_4567;
 /// Copies `part` of the virtio disk to the NVMe disk, writes [`GREETING`] and turns the machine off or restarts
 /// it.
 fn copy_and(part: Range<usize>, then: u64) -> Vec<u8> {
-    copy_and_sleep(part, Duration::ZERO, then)
+    copy("/dev/nvme0n1", part, Duration::ZERO, then)
+}
+
+/// The same to the same place of `disk`.
+fn copy_to(disk: &str, part: Range<usize>, then: u64) -> Vec<u8> {
+    copy(disk, part, Duration::ZERO, then)
 }
 
 /// As [`copy_and`], with some sleep by the guest's own clock before the end.
 fn copy_and_sleep(part: Range<usize>, sleep: Duration, then: u64) -> Vec<u8> {
+    copy("/dev/nvme0n1", part, sleep, then)
+}
+
+fn copy(disk: &str, part: Range<usize>, sleep: Duration, then: u64) -> Vec<u8> {
     const WRITE: u32 = 1;
     const OPEN: u32 = 2;
     const SEEK: u32 = 8;
@@ -149,7 +160,7 @@ fn copy_and_sleep(part: Range<usize>, sleep: Duration, then: u64) -> Vec<u8> {
     const TO: u64 = 4;
     let mut program = Program::default();
     let (devices, folder) = (program.text("devtmpfs"), program.text("/dev"));
-    let (from, to) = (program.text("/dev/vda"), program.text("/dev/nvme0n1"));
+    let (from, to) = (program.text("/dev/vda"), program.text(disk));
     let greeting = program.text(GREETING);
     program.call(MOUNT, &[devices, folder, devices, 0, 0]);
     program.call(OPEN, &[from, 0]);
@@ -178,8 +189,15 @@ fn disk(path: &Path, contents: &[u8], controller: DiskController) -> DiskSpec {
 
 /// An initial file system with `/init` in it.
 fn initrd(program: Vec<u8>) -> Vec<u8> {
+    initrd_with(program, &[])
+}
+
+/// The same with more files beside it.
+fn initrd_with(program: Vec<u8>, files: &[(String, Vec<u8>)]) -> Vec<u8> {
     let mut archive = Vec::new();
-    for (name, mode, data) in [("init", 0o100_755, program), ("TRAILER!!!", 0, Vec::new())] {
+    let files = files.iter().map(|(name, data)| (name.as_str(), 0o100_644, data.as_slice()));
+    let all = [("init", 0o100_755, program.as_slice())].into_iter().chain(files);
+    for (name, mode, data) in all.chain([("TRAILER!!!", 0, &[][..])]) {
         let fields = [1, mode, 0, 0, 1, 0, data.len(), 0, 0, 0, 0, name.len() + 1, 0];
         archive.extend_from_slice(b"070701");
         archive.extend(fields.iter().flat_map(|field| format!("{field:08x}").into_bytes()));
@@ -570,6 +588,10 @@ fn what_windows_lacks_is_refused_by_its_name() {
     // What a Windows guest gets without a word about it.
     let hyperv = MachineConfig { hyperv: HypervMode::On, ..plain.clone() };
     refuse_what_is_missing(&hyperv).unwrap();
+    let balloon = MachineConfig { balloon: true, ..plain.clone() };
+    refuse_what_is_missing(&balloon).unwrap();
+    let with_a_card = MachineConfig { gpupv_vgpu_sock: Some("vgpu.sock".into()), ..balloon };
+    assert!(refuse_what_is_missing(&with_a_card).unwrap_err().contains("--balloon 1 together"));
     let asked = MachineConfig {
         gpupv_global_sock: Some("global.sock".into()),
         gpupv_vgpu_sock: Some("vgpu.sock".into()),

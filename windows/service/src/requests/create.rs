@@ -171,6 +171,7 @@ impl<W: Work> Service<W> {
             network_mode: NetworkMode::Shared,
             forwards: Vec::new(),
             nested_virtualization: false,
+            camera: false,
             vmm_backend: VmmBackend::HyperV,
             ssh_port: None,
             size_gb: Some(machine.size_gb),

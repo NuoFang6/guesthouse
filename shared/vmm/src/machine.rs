@@ -530,7 +530,7 @@ impl Default for MachineConfig {
             audio_volume: DEFAULT_AUDIO_VOLUME,
             audio_muted: false,
             audio_capture: false,
-            // Windows can't take single pages of a guest's RAM back, so there it would be of no use.
+            // On Windows it doesn't go together with a graphics card, and a Windows guest has no driver for it.
             balloon: !cfg!(windows),
             require_sandbox: false,
             cpu_pin: None,
