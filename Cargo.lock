@@ -2572,6 +2572,16 @@ name = "guesthouse-firmware-store"
 version = "0.24.0"
 
 [[package]]
+name = "guesthouse-folders"
+version = "0.24.0"
+dependencies = [
+ "guesthouse-jail",
+ "guesthouse-p9",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "guesthouse-frame-socket"
 version = "0.24.0"
 dependencies = [

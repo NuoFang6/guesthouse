@@ -21,7 +21,7 @@
 //! text gets out.
 //!
 //! A program that runs a guest gets a little more, see [`machine`], and one that helps it a little less, see
-//! [`helper`].
+//! [`helper`]. One that serves a user's own files is in no container, see [`users_files`].
 
 use access::Line;
 use std::ffi::{OsStr, OsString};
@@ -73,12 +73,14 @@ mod named;
 mod network;
 mod own_access;
 mod unjailed;
+mod users_files;
 
 pub use applied::{Applied, applied};
 pub use handed_down::{HandedDown, start_apart};
 pub use named::{name_handles, take_named};
 use own_access::OwnAccess;
 pub use unjailed::start_unjailed;
+pub use users_files::User;
 
 /// Process mitigations, by the bits Windows' SDK gives them in the first word of
 /// `PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY`. Each policy has four bits, and 1 in them is "always on".
@@ -156,6 +158,8 @@ enum Runs {
     NetworkWithThisPc,
     /// To do one thing for a machine, see [`helper`].
     Helper,
+    /// To serve a user's own files, see [`users_files`].
+    UsersFiles,
 }
 
 /// The standard handles a jailed program gets. Each is moved in and closed in the parent once the
@@ -255,7 +259,7 @@ impl Jail {
     fn container(&self) -> io::Result<Container> {
         match self.runs {
             Runs::Reader => Container::open(&self.profile),
-            Runs::Machine | Runs::Helper | Runs::Network | Runs::NetworkWithThisPc => {
+            Runs::Machine | Runs::Helper | Runs::Network | Runs::NetworkWithThisPc | Runs::UsersFiles => {
                 Container::derive(&self.profile)
             }
         }
@@ -282,6 +286,18 @@ impl Jail {
         handles: Handles,
         more: Vec<OwnedHandle>,
     ) -> io::Result<Jailed> {
+        self.start(None, program, arguments, handles, more)
+    }
+
+    /// `user` is the token that the program runs with, for a jail that is a user's.
+    fn start(
+        &self,
+        user: Option<OwnedHandle>,
+        program: &Path,
+        arguments: &[&OsStr],
+        handles: Handles,
+        more: Vec<OwnedHandle>,
+    ) -> io::Result<Jailed> {
         let container = self.container()?;
         self.let_at_files(&container)?;
         let own_access = OwnAccess::new()?;
@@ -297,6 +313,10 @@ impl Jail {
             Runs::Network => Some(machine::token(&container, &network::CAPABILITIES, &own_access)?),
             Runs::NetworkWithThisPc => Some(network::token_with_this_pc()?),
             Runs::Helper => Some(machine::token(&container, &[], &own_access)?),
+            Runs::UsersFiles => {
+                let nobody = || io::Error::new(io::ErrorKind::InvalidInput, "this jail is for a user");
+                Some(user.ok_or_else(nobody)?)
+            }
         };
         let job = job(self.memory_limit)?;
 
@@ -405,8 +425,11 @@ impl Jail {
             unsafe { TerminateProcess(process.as_raw_handle(), 1) };
             return Err(error);
         }
-        // Should this fail, or the next, the job's last handle closes and ends it.
-        own_access.set_for_what_it_makes(&process)?;
+        // Should this fail, or the next, the job's last handle closes and ends it. What a user's program makes are
+        // the user's files, which get Windows' own list where their folder has none for them.
+        if self.runs != Runs::UsersFiles {
+            own_access.set_for_what_it_makes(&process)?;
+        }
         // SAFETY: the thread is open, and suspended once, by CREATE_SUSPENDED.
         if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
             return Err(io::Error::last_os_error());

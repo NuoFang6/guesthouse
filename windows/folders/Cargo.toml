@@ -1,0 +1,39 @@
+[package]
+name = "guesthouse-folders"
+description = "Serves folders of a Windows PC to a guest of Guesthouse's own VMM, from a process of its own that has the rights of the user who shares them."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file.workspace = true
+
+[lib]
+name = "guesthouse_folders"
+
+[[bin]]
+name = "guesthouse-folders"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+guesthouse-jail = { path = "../../shared/jail" }
+# The messages, which the guests' side writes with the same code.
+guesthouse-p9 = { path = "../../guest/p9" }
+
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.61"
+features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+]
+
+[target.'cfg(windows)'.dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
