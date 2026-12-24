@@ -89,8 +89,13 @@ impl Program {
         self.code.extend_from_slice(&[0x0f, 0x05]); // syscall
     }
 
+    /// The place in the code of the call that comes next.
+    pub(super) fn here(&self) -> usize {
+        self.code.len()
+    }
+
     /// Go on at `to`, a place in the code.
-    fn jump(&mut self, to: usize) {
+    pub(super) fn jump(&mut self, to: usize) {
         let from = self.code.len() + 5;
         self.code.push(0xe9);
         self.code.extend_from_slice(&(to as i32 - from as i32).to_le_bytes());
