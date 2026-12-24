@@ -15,6 +15,12 @@ impl<W: Work> Service<W> {
         }
     }
 
+    /// Whether Guesthouse's own VMM runs it. That one has a network of its own for each guest, and shows the screen
+    /// itself from its start.
+    pub(super) fn is_on_own_vmm(&self, name: &str) -> bool {
+        self.machines.lock().get(name).is_some_and(|entry| entry.settings.vmm_backend == VmmBackend::Native)
+    }
+
     pub(super) fn view(&self, asked: &str) -> Answer {
         let Some(name) = self.machines.find(asked) else { return no_machine(asked) };
         let running = self.machines.lock().get(&name).map(|entry| entry.stop.is_some());
@@ -45,15 +51,39 @@ impl<W: Work> Service<W> {
     /// Where Remote Desktop reaches the guest, by the address that it said in this run.
     pub(super) fn remote_desktop(&self, asked: &str) -> Answer {
         let Some(name) = self.machines.find(asked) else { return no_machine(asked) };
-        let said =
-            self.machines.lock().get(&name).map(|entry| (entry.stop.is_some(), entry.run_address.clone()));
-        let Some((running, said)) = said else { return no_machine(asked) };
+        let (running, said, settings, made) = match self.machines.lock().get(&name) {
+            Some(entry) => (
+                entry.stop.is_some(),
+                entry.run_address.clone(),
+                entry.settings.clone(),
+                entry.run_forwards.clone(),
+            ),
+            None => return no_machine(asked),
+        };
+        let native = settings.vmm_backend == VmmBackend::Native;
         if !running {
             return Answer::Refused { reason: format!("{name} isn't running.") };
+        }
+        if native && !settings.network {
+            return Answer::Refused { reason: format!("{name} has no network, which Remote Desktop needs.") };
         }
         let Some(said) = said else {
             return Answer::Refused { reason: format!("{name} hasn't said its address yet.") };
         };
+        if native {
+            if let Some(port) = desktop_forward(&made) {
+                return Answer::RemoteDesktop { address: "127.0.0.1".into(), port };
+            }
+            let reason = match desktop_forward(&settings.forwards) {
+                Some(port) => format!(
+                    "This PC's port {port} isn't forwarded to {name} now. Its log says why. Another port can be set on its Network page."
+                ),
+                None => format!(
+                    "{name} needs a port forward to {DESKTOP_PORT} for Remote Desktop, on its Network page."
+                ),
+            };
+            return Answer::Refused { reason };
+        }
         match self.guest_address(&name, &said) {
             Ok(address) => Answer::RemoteDesktop { address: address.to_string(), port: DESKTOP_PORT },
             Err(reason) => {
@@ -81,6 +111,13 @@ impl<W: Work> Service<W> {
         let Some(address) = address else {
             return Answer::Refused { reason: format!("{name} hasn't said its address yet.") };
         };
+        if self.is_on_own_vmm(&name) {
+            return Answer::Refused {
+                reason: format!(
+                    "{name} runs on Guesthouse's own VMM, where only Guesthouse's viewer reaches its screen."
+                ),
+            };
+        }
         let address = match self.guest_address(&name, &address) {
             Ok(address) => address.to_string(),
             Err(reason) => {

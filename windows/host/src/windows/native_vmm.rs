@@ -531,6 +531,14 @@ impl Restarts {
     }
 }
 
+impl Ready {
+    /// The ports of this PC that lead to the guest.
+    fn forwards(&self) -> Vec<Forward> {
+        let made = self.network.iter().flat_map(|network| &network.forwards);
+        made.map(|&(host_port, guest_port)| Forward { host_port, guest_port }).collect()
+    }
+}
+
 /// One process of the VMM, from its start to its end. True if the guest restarts in another one.
 fn once(
     ready: &Ready,
@@ -553,6 +561,8 @@ fn once(
     let tpm = ready.tpm.as_ref().map(|(program, state)| (program.as_path(), state.as_path()));
     let mut beside = ready.keeper.beside(&ready.program, ready.network.as_ref(), tpm)?;
     let (child, errors) = start(ready, &its_pipes, vmm, sound.is_some(), &mut beside)?;
+    // Its network has had these ports since before the VMM started.
+    sink.forwards(&ready.forwards());
     let words = words(errors, sink);
     let control = NativeControl::new(&pipes.control, child.id());
     *vmm.reach() = Some(Reach { pipes, process: child.id(), memory: beside.memory.clone() });
@@ -573,8 +583,13 @@ fn once(
             read_guest(console, jail, &mut on_line, sink.as_ref(), &ctl)
         })
     };
-    let waits = (ready.patience, ready.second_press_after);
+    let waits = Waits {
+        patience: ready.patience,
+        second_press_after: ready.second_press_after,
+        network_is_gone: &|| beside.network_is_gone(),
+    };
     let watched = watch(&child, vmm, &control, sink.as_ref(), stop, waits);
+    sink.forwards(&[]);
     *vmm.reach() = None;
     if watched.is_err() {
         // Not left to run with nobody watching it.
@@ -634,6 +649,15 @@ fn start_in(vmm: &Vmm, program: &Path, line: &[impl AsRef<OsStr>]) -> Result<(Pr
     Ok((process, errors))
 }
 
+/// What is waited for beside the VMM's end, and for how long.
+struct Waits<'a> {
+    /// See [`Ready`] for these two.
+    patience: Duration,
+    second_press_after: Duration,
+    /// The guest goes on without its network if that ends first, and no port leads to it then.
+    network_is_gone: &'a dyn Fn() -> bool,
+}
+
 /// Waits for the VMM's end, and stops it when that's asked for. How it ended, and whether it was asked.
 fn watch(
     child: &Child,
@@ -641,8 +665,10 @@ fn watch(
     control: &dyn VmmControl,
     sink: &dyn Sink,
     stop: &AtomicBool,
-    (patience, second_press_after): (Duration, Duration),
+    waits: Waits<'_>,
 ) -> Result<(u32, bool), String> {
+    let Waits { patience, second_press_after, network_is_gone } = waits;
+    let mut has_network = true;
     let started = Instant::now();
     // `asked` is what is wanted of the guest, and `pressed` when the VMM took the first press of its power button.
     let (mut up, mut asked, mut failed) = (false, false, false);
@@ -650,6 +676,11 @@ fn watch(
     loop {
         if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
             return Ok((status, asked));
+        }
+        // Said by the VMM, if it wasn't the VMM that let go of it as it ends.
+        if has_network && network_is_gone() {
+            has_network = false;
+            sink.forwards(&[]);
         }
         if !up {
             up = match control.is_running() {

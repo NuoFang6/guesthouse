@@ -9,8 +9,8 @@ use disk_tree::{copy_tree, remove_disks, tree};
 use guesthouse_control::report::pieces;
 use guesthouse_control::{
     Answer, Bridging, Card, CardInfo, DEFAULT_USER, DESKTOP_PORT, Distro, Event, HyperV, MachineSettings,
-    NativeVmm, NetworkMode, NewMachine, Request, Share, State, VmmBackend, forwards_refusal, shares_refusal,
-    user_problem, valid_edition,
+    NativeVmm, NetworkMode, NewMachine, Request, Share, State, VmmBackend, desktop_forward, forwards_refusal,
+    shares_refusal, user_problem, valid_edition,
 };
 use guesthouse_host_windows::events::Sink;
 use guesthouse_host_windows::guest_ctl::GuestCtl;
@@ -482,6 +482,7 @@ impl<W: Work> Service<W> {
             entry.state = State::Starting;
             // What the guest said last run isn't where its forwards lead until it says it again.
             entry.run_address = None;
+            entry.run_forwards.clear();
             entry.console_pipe = None;
         }
         let store = &self.machines.store;

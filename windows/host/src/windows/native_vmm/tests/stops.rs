@@ -1,6 +1,7 @@
 //! What happens to a wish to stop, and to a guest that never stops restarting.
 
 use super::*;
+use crate::native_vmm::GuestNetwork;
 use std::io::ErrorKind;
 use std::sync::atomic::AtomicUsize;
 
@@ -29,6 +30,11 @@ impl VmmControl for Late {
     }
 }
 
+/// For a guest that keeps its network.
+fn waits<'a>(patience: Duration, second_press_after: Duration) -> Waits<'a> {
+    Waits { patience, second_press_after, network_is_gone: &|| false }
+}
+
 #[test]
 fn a_stop_asked_for_while_the_vmm_starts_is_kept_until_the_vmm_takes_it() {
     let (watched, control) = (Watched::default(), Late::default());
@@ -40,7 +46,7 @@ fn a_stop_asked_for_while_the_vmm_starts_is_kept_until_the_vmm_takes_it() {
     thread::scope(|scope| {
         let sink: &dyn Sink = watched.kept.as_ref();
         let vmm = &listed.vmm;
-        let ran = scope.spawn(|| watch(&child, vmm, &control, sink, &watched.stop, (LIMIT * 2, LIMIT)));
+        let ran = scope.spawn(|| watch(&child, vmm, &control, sink, &watched.stop, waits(LIMIT * 2, LIMIT)));
         // Ended here too when one of these fails.
         let _ended = EndsVmm(vmm);
         until("the wish isn't noticed", || !watched.stop.load(Ordering::SeqCst));
@@ -106,8 +112,8 @@ fn stop_of(
     watched.stop.store(true, Ordering::SeqCst);
     thread::scope(|scope| {
         let sink: &dyn Sink = watched.kept.as_ref();
-        let ran =
-            scope.spawn(|| watch(&child, vmm, &button, sink, &watched.stop, (LIMIT, second_press_after)));
+        let ran = scope
+            .spawn(|| watch(&child, vmm, &button, sink, &watched.stop, waits(LIMIT, second_press_after)));
         // Ended here too when one of these fails.
         let _ended = EndsVmm(vmm);
         meanwhile(&button, &watched.stop);
@@ -215,6 +221,76 @@ fn a_stop_asked_for_between_two_starts_of_the_vmm_is_not_lost() {
     assert_eq!(ran, Ok(()));
     assert!(watched.said(&Event::Note("The machine stopped.".into())));
     assert!(!watched.has_a_problem());
+}
+
+/// A VMM that runs.
+struct Up;
+
+impl VmmControl for Up {
+    fn is_running(&self) -> std::io::Result<Option<bool>> {
+        Ok(Some(true))
+    }
+
+    fn powerdown(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Keeps what is said of the ports that lead to the guest.
+#[derive(Default)]
+struct Ports(Mutex<Vec<Vec<Forward>>>);
+
+impl Sink for Ports {
+    fn event(&self, _event: Event) {}
+
+    fn forwards(&self, made: &[Forward]) {
+        self.0.lock().unwrap().push(made.to_vec());
+    }
+}
+
+#[test]
+fn a_forward_is_told_for_as_long_as_the_vmm_that_has_it_runs() {
+    let folder = Folder::new("ports");
+    let mark = folder.path("mark").display().to_string();
+    let script = format!("if exist {mark} (exit 0) else (echo x>{mark}& exit {RESTARTS})");
+    let told = |program: Option<PathBuf>| {
+        let stand_in = folder.stand_in(&script);
+        let network = GuestNetwork { mac: [2, 0, 0, 0, 0, 1], forwards: vec![(13389, 3389)] };
+        let program = program.unwrap_or_else(|| stand_in.program.clone());
+        let ready = Ready { network: Some(network), program, ..stand_in };
+        let ports = Arc::new(Ports::default());
+        let sink: Arc<dyn Sink> = Arc::<Ports>::clone(&ports);
+        let ran = run(&ready, &sink, &AtomicBool::new(false), &GuestCtl::new(), &Running::default());
+        let told = ports.0.lock().unwrap().clone();
+        (ran.is_ok(), told)
+    };
+    assert_eq!(told(Some(folder.path("no.exe"))), (false, vec![]));
+    let one = vec![Forward { host_port: 13389, guest_port: 3389 }];
+    assert_eq!(told(None), (true, vec![one.clone(), vec![], one, vec![]]), "none while it restarts");
+}
+
+#[test]
+fn no_forward_is_left_once_the_network_has_ended_before_the_vmm() {
+    let watched = Watched::default();
+    let listed = watched.running.begin("guesthouse-test").unwrap();
+    let cmd = PathBuf::from(std::env::var_os("ComSpec").unwrap());
+    let (child, _errors) = start_in(&listed.vmm, &cmd, &["/d", "/c", WAITS]).unwrap();
+    let (child, vmm, ports) = (Child::Free(child), &listed.vmm, Ports::default());
+    let gone = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let ran = scope.spawn(|| {
+            let waits = Waits { network_is_gone: &|| gone.load(Ordering::SeqCst), ..waits(LIMIT, LIMIT) };
+            watch(&child, vmm, &Up, &ports, &watched.stop, waits)
+        });
+        let _ended = EndsVmm(vmm);
+        thread::sleep(POLL * 3);
+        assert!(ports.0.lock().unwrap().is_empty(), "it is there");
+        gone.store(true, Ordering::SeqCst);
+        until("the ports are still told", || !ports.0.lock().unwrap().is_empty());
+        thread::sleep(POLL * 3);
+        assert_eq!(*ports.0.lock().unwrap(), [vec![]], "told once");
+        assert!(!ran.is_finished(), "the guest goes on");
+    });
 }
 
 #[test]

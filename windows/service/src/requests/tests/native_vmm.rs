@@ -147,6 +147,38 @@ fn its_vmm_makes_its_forwards_and_windows_is_told_of_none() {
     assert_eq!(booted.iter().map(|boot| boot.forwards.clone()).collect::<Vec<_>>(), [both, vec![], vec![]]);
 }
 
+#[test]
+fn remote_desktop_goes_by_a_forward_on_the_own_vmm() {
+    let net = FakeNet::with(|net| net.busy = vec![13390]);
+    let setup = setup("native-desktop", Pretend { net, ..has_it() });
+    let service = &setup.service;
+    ask(service, Request::Create { machine: new_machine(&setup, "win") });
+    let desktop_of = |settings: MachineSettings| {
+        assert_eq!(change(service, settings), [Answer::Ok]);
+        start_and_run(service, "win");
+        service.machines().tell("win", Event::Report("address: 10.0.2.15".into()));
+        let answer = ask(service, Request::RemoteDesktop { name: "win".into() });
+        stop(service, "win");
+        answer
+    };
+    let desktop = |forwards: Vec<Forward>| desktop_of(MachineSettings { forwards, ..native() });
+    let web = Forward { host_port: 8080, guest_port: 80 };
+    let without = desktop(vec![web]);
+    let without = refused_with(&without);
+    assert!(without.contains("needs a port forward to 3389"), "{without}");
+    let to_it = |host_port| Forward { host_port, guest_port: 3389 };
+    let there = [Answer::RemoteDesktop { address: "127.0.0.1".into(), port: 13389 }];
+    assert_eq!(desktop(vec![web, to_it(13389)]), there);
+    // Only by one that the VMM has, which left out the port that something else is using.
+    let left_out = desktop(vec![to_it(13390)]);
+    let left_out = refused_with(&left_out);
+    assert!(left_out.starts_with("This PC's port 13390 isn't forwarded to win now."), "{left_out}");
+    assert_eq!(desktop(vec![to_it(13390), to_it(13389)]), there);
+    let no_network = MachineSettings { network: false, forwards: vec![to_it(13389)], ..native() };
+    let no_network = desktop_of(no_network);
+    assert!(refused_with(&no_network).contains("has no network"), "{no_network:?}");
+}
+
 /// What passes other devices on to a guest looks for it on Hyper-V's network, where this one isn't.
 #[test]
 fn other_devices_do_not_view_a_machine_on_the_own_vmm() {

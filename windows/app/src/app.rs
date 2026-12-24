@@ -13,6 +13,7 @@ use guesthouse_control::report::{ProblemKind, issue_link};
 #[allow(unused_imports)]
 use guesthouse_control::{
     Answer, Bridging, Card, CardInfo, Event, HyperV, Machine, NetworkMode, ShareInfo, State, System,
+    VmmBackend,
 };
 use guesthouse_remote_view_core::share::ShareState;
 use guesthouse_ui::{AccentColor, BackdropMode, CustomThemeColors, ThemeFlavor};
@@ -420,15 +421,15 @@ pub fn address(machine: &Machine) -> Option<IpAddr> {
 }
 
 /// How to reach a Linux machine by SSH, each with a short title, to leave the command room: from this PC
-/// with no network needed, and at the machine's own address. The smallest window still cuts the command,
-/// and shows the whole of it under the pointer.
+/// with no network needed, and at the machine's own address if this PC is on its network. The smallest
+/// window still cuts the command, and shows the whole of it under the pointer.
 #[allow(dead_code)]
 pub fn ssh_lines(machine: &Machine, user: &str) -> Vec<(&'static str, String)> {
     let mut lines = Vec::new();
     if let Some(port) = machine.ssh_port {
         lines.push(("SSH", guesthouse_control::ssh_line(port, user)));
     }
-    if let Some(address) = address(machine) {
+    if let Some(address) = address(machine).filter(|_| machine.vmm_backend != VmmBackend::Native) {
         lines.push(("SSH by IP", format!("ssh {user}@{address}")));
     }
     lines

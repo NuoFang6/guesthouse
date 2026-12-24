@@ -398,6 +398,12 @@ pub struct AdapterInfo {
 /// The port that Remote Desktop listens on in a guest.
 pub const DESKTOP_PORT: u16 = 3389;
 
+/// The port of this PC that one of `forwards` leads from to a guest's Remote Desktop. A guest on Guesthouse's own
+/// VMM is reached by that alone, as this PC isn't on its network.
+pub fn desktop_forward(forwards: &[Forward]) -> Option<u16> {
+    forwards.iter().find(|forward| forward.guest_port == DESKTOP_PORT).map(|forward| forward.host_port)
+}
+
 /// The guest's administrator when none is named.
 pub const DEFAULT_USER: &str = "guesthouse";
 

@@ -407,6 +407,32 @@ fn a_machines_own_button_is_about_that_machine() {
 }
 
 #[test]
+fn a_guest_on_the_own_vmm_is_reached_by_its_forwards_alone() {
+    let on_it = Machine {
+        state: State::Running,
+        vmm_backend: VmmBackend::Native,
+        address: Some("10.0.2.15".to_owned()),
+        ..machine()
+    };
+    let shown = |machine| {
+        let shown = view_model::build(&test_main(vec![machine])).machines.remove(0);
+        (shown.can_rdp, shown.rdp_note)
+    };
+    assert_eq!(shown(on_it.clone()), (false, "Needs a forward to 3389".to_owned()));
+    let forwards = vec![Forward { host_port: 13389, guest_port: 3389 }];
+    let with = Machine { forwards, ..on_it.clone() };
+    assert_eq!(shown(with.clone()), (true, "127.0.0.1:13389, needs Pro".to_owned()));
+    // With no network there are no forwards either.
+    let waits = (false, "Once it's on the network".to_owned());
+    assert_eq!(shown(Machine { network: false, address: None, ..with }), waits);
+
+    let linux = Machine { system: System::Linux, ssh_port: Some(2222), ..on_it };
+    let ways = |machine: &Machine| ssh_lines(machine, "me").iter().map(|(way, _)| *way).collect::<Vec<_>>();
+    assert_eq!(ways(&linux), ["SSH"]);
+    assert_eq!(ways(&Machine { vmm_backend: VmmBackend::HyperV, ..linux }), ["SSH", "SSH by IP"]);
+}
+
+#[test]
 fn remote_desktop_is_asked_of_the_service_which_knows_where_it_is() {
     let mut main = test_main(vec![machine()]);
     let (jobs, asked) = std::sync::mpsc::channel();

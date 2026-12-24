@@ -188,6 +188,11 @@ pub(super) struct Beside {
 }
 
 impl Beside {
+    /// Whether the guest had a network that has ended.
+    pub(super) fn network_is_gone(&self) -> bool {
+        self.network.as_ref().is_some_and(|helper| !matches!(helper.try_wait(), Ok(None)))
+    }
+
     fn start(
         program: &Path,
         network: Option<&GuestNetwork>,

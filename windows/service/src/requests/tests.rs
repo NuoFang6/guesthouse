@@ -220,6 +220,10 @@ impl Work for Pretend {
             return boots(settings, sink, stop, ctl);
         }
         sink.console(&format!(r"\\.\pipe\{}-{}-console", settings.name, self.booted.lock().unwrap().len()));
+        // As the own VMM does, whose settings alone have any.
+        let busy = self.net.state.lock().unwrap().busy.clone();
+        let made = settings.forwards.iter().filter(|forward| !busy.contains(&forward.host_port));
+        sink.forwards(&made.copied().collect::<Vec<_>>());
         sink.state(State::Running);
         ctl.attach(Arc::new(Port { remoteman: Arc::clone(&self.remoteman), ctl: ctl.clone() }), true);
         if !self.silent.load(Ordering::SeqCst) {
@@ -228,6 +232,7 @@ impl Work for Pretend {
         while !stop.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(5));
         }
+        sink.forwards(&[]);
         sink.state(State::Off);
         Ok(())
     }

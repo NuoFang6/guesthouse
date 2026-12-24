@@ -1,7 +1,8 @@
 //! Maps live backend [`Main`] state into pure [`guesthouse_ui::AppModel`] snapshots.
 
 use guesthouse_control::{
-    Card, HyperV, Machine, NetworkMode, SnapshotInfo, State, Support, System, VmmBackend,
+    Card, DESKTOP_PORT, HyperV, Machine, NetworkMode, SnapshotInfo, State, Support, System, VmmBackend,
+    desktop_forward,
 };
 use guesthouse_ui::{
     AppModel, ConsoleVm, CredentialsVm, GuestKind, HardwareDraftVm, MachineIcon, MachineStatus, MachineVm,
@@ -156,11 +157,18 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         if is_selected { main.log.iter().filter(|l| l.kind == Kind::Problem).count() } else { 0 };
 
     let addr = super::address(m);
-    let can_rdp = m.system == System::Windows && addr.is_some() && m.state == State::Running;
+    // Guesthouse's own VMM has a network of its own for each guest, so there only a forward leads to it.
+    let forward = desktop_forward(&m.forwards).filter(|_| m.network);
+    let no_way = m.vmm_backend == VmmBackend::Native && forward.is_none();
+    let can_rdp = m.system == System::Windows && addr.is_some() && m.state == State::Running && !no_way;
     // Short, to leave it room beside the button. The service keeps the last run's address, so
     // one that's off can have an address too, and not be reached.
     let rdp_note = match addr.filter(|_| can_rdp) {
+        Some(_) if m.vmm_backend == VmmBackend::Native => {
+            format!("127.0.0.1:{}, needs Pro", forward.unwrap_or_default())
+        }
         Some(ip) => format!("{ip}, needs Pro"),
+        None if no_way && m.network => format!("Needs a forward to {DESKTOP_PORT}"),
         None => "Once it's on the network".to_owned(),
     };
     let account = main.account.as_ref().filter(|a| a.machine == m.name);
