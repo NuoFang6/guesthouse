@@ -165,6 +165,8 @@ impl<W: Work> Service<W> {
         old_disk: &Path,
         sink: &dyn Sink,
     ) -> Result<(), String> {
+        // The copies are told what they're made on by the list of snapshots, so that has to be right.
+        snapshots::repair(old_disk, self.work.disks())?;
         let before = tree(source)?;
         let total: u64 = before.values().sum();
         sink.note(format!("Copying {} files, {}, to {}.", before.len(), size_words(total), target.display()));

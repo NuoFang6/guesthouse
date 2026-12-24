@@ -4,12 +4,17 @@ use crate::identity::tests::identify;
 use serde_json::json;
 use std::cell::Cell;
 
+mod cut_off;
+mod went_back;
+
 /// Disks as files of JSON: a disk's own writes, and its parent by path with the parent's generation
 /// when it was made. A merge changes the parent's generation, so a disk made on it before no longer
 /// reads, as a real one wouldn't. A disk whose parent is gone doesn't read either.
 #[derive(Default)]
 struct Fake {
     fail_next: Cell<bool>,
+    /// How many more times another program has the disks open.
+    in_use: Cell<u32>,
 }
 
 fn read_file(path: &Path) -> Result<serde_json::Value, String> {
@@ -41,6 +46,14 @@ fn write(path: &Path, what: &str) {
     fs::write(path, disk.to_string()).unwrap();
 }
 
+impl Fake {
+    fn not_in_use(&self) -> Result<(), String> {
+        let Some(left) = self.in_use.get().checked_sub(1) else { return Ok(()) };
+        self.in_use.set(left);
+        Err("another program has it open".into())
+    }
+}
+
 impl Disks for Fake {
     fn differencing(&self, child: &Path, parent: &Path) -> Result<(), String> {
         if self.fail_next.replace(false) {
@@ -66,13 +79,25 @@ impl Disks for Fake {
         fs::write(&parent, parent_disk.to_string()).map_err(|error| error.to_string())
     }
 
+    fn knows_its_parent(&self, child: &Path) -> Result<bool, String> {
+        self.not_in_use()?;
+        let disk = read_file(child)?;
+        let parent = disk["parent"].as_str().ok_or("it has no parent")?;
+        Ok(read_file(Path::new(parent))?["gen"] == disk["parent_gen"])
+    }
+
     fn set_parent(&self, child: &Path, parent: &Path) -> Result<(), String> {
+        if self.fail_next.replace(false) {
+            return Err("the disk couldn't be told".into());
+        }
         let mut disk = read_file(child)?;
         disk["parent"] = json!(parent.to_str().unwrap());
+        disk["parent_gen"] = read_file(parent)?["gen"].clone();
         fs::write(child, disk.to_string()).map_err(|error| error.to_string())
     }
 
     fn parent_of(&self, child: &Path) -> Result<PathBuf, String> {
+        self.not_in_use()?;
         let disk = read_file(child)?;
         disk["parent"].as_str().map(PathBuf::from).ok_or_else(|| "it has no parent".into())
     }
@@ -218,7 +243,7 @@ fn a_take_cut_short_after_the_disk_moved_is_undone() {
     save(&m.disk, &index).unwrap();
     fs::copy(state_file(&m.disk), state_file(&snapshot_disk(&m.disk, 1))).unwrap();
     fs::rename(&m.disk, snapshot_disk(&m.disk, 1)).unwrap();
-    repair(&m.disk).unwrap();
+    repair(&m.disk, &Fake::default()).unwrap();
     assert_eq!(read(&m.disk).unwrap(), ["installed"]);
     assert!(!state_file(&snapshot_disk(&m.disk, 1)).exists());
     assert!(list(&m.disk).unwrap().is_empty());
@@ -236,7 +261,7 @@ fn a_collapse_cut_short_before_the_index_was_written_is_finished() {
     save(&m.disk, &index).unwrap();
     fake.merge_into_parent(&m.disk).unwrap();
     fs::rename(snapshot_disk(&m.disk, id), &m.disk).unwrap();
-    repair(&m.disk).unwrap();
+    repair(&m.disk, &fake).unwrap();
     assert!(!made_on_another(&m.disk).unwrap());
     assert_eq!(read(&m.disk).unwrap(), ["installed", "b"]);
 }
@@ -369,6 +394,9 @@ fn a_disk_still_reading_the_old_copy_fails_the_relocation() {
         }
         fn merge_into_parent(&self, child: &Path) -> Result<(), String> {
             self.0.merge_into_parent(child)
+        }
+        fn knows_its_parent(&self, child: &Path) -> Result<bool, String> {
+            self.0.knows_its_parent(child)
         }
         fn set_parent(&self, _: &Path, _: &Path) -> Result<(), String> {
             Ok(())

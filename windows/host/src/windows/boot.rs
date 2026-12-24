@@ -129,7 +129,7 @@ fn run(
     need_elevation()?;
     let disk = absolute(&settings.disk)?;
     // A snapshot cut short by a crash is finished or undone first, so the disk is there to boot.
-    crate::snapshots::repair(&disk)?;
+    crate::snapshots::repair(&disk, &super::RealDisks)?;
     if !disk.is_file() {
         return Err(format!("There is no disk at {}. prepare makes one.", disk.display()));
     }

@@ -120,6 +120,14 @@ impl crate::snapshots::Disks for RealDisks {
         opened.merge_into_parent().map_err(|error| error.to_string())
     }
 
+    fn knows_its_parent(&self, child: &Path) -> Result<bool, String> {
+        match VirtualDisk::open(child, Kind::Vhdx) {
+            Ok(_) => Ok(true),
+            Err(error) if error.parent_is_another() => Ok(false),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
     fn set_parent(&self, child: &Path, parent: &Path) -> Result<(), String> {
         let opened = VirtualDisk::open_alone(child).map_err(|error| error.to_string())?;
         opened.set_parent(parent).map_err(|error| error.to_string())
