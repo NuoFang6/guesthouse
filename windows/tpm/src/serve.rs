@@ -41,8 +41,8 @@ struct Waiting {
     running: Option<u32>,
     /// The command nobody wants any more.
     cancelled: Option<u32>,
-    /// Nothing more will come.
-    over: bool,
+    /// Nothing more will come, and the process ends with this code.
+    over: Option<i32>,
 }
 
 struct Desk {
@@ -56,7 +56,7 @@ enum Work {
     Lost(u32),
     Reset,
     Command(Command),
-    Nothing,
+    Over(i32),
 }
 
 impl Desk {
@@ -99,8 +99,8 @@ impl Desk {
     fn next(&self) -> Work {
         let mut waiting = self.waiting();
         loop {
-            if waiting.over {
-                return Work::Nothing;
+            if let Some(code) = waiting.over {
+                return Work::Over(code);
             }
             if let Some(number) = waiting.lost.pop_front() {
                 return Work::Lost(number);
@@ -124,9 +124,9 @@ impl Desk {
     }
 
     /// No more work. Returns when the command that runs is through, or has had its time.
-    fn close(&self) {
+    fn close(&self, code: i32) {
         let mut waiting = self.waiting();
-        waiting.over = true;
+        waiting.over = Some(code);
         self.cancel.store(true, Ordering::Release);
         self.changed.notify_all();
         let running = |waiting: &mut Waiting| waiting.running.is_some();
@@ -135,19 +135,20 @@ impl Desk {
 }
 
 /// Says that the TPM is ready, and then serves it until the requests end. Then `end` gets the process's exit code,
-/// and has to end it: a command that never comes back may still be running.
+/// and has to end it: a command that never comes back may still be running. If this returns first, it's with the same
+/// code.
 pub fn serve(
     mut tpm: impl Tpm,
     cancel: &'static AtomicBool,
     requests: impl Read + Send + 'static,
     mut replies: impl Write,
     end: impl FnOnce(i32) + Send + 'static,
-) -> io::Result<()> {
+) -> io::Result<i32> {
     let desk = Arc::new(Desk { waiting: Mutex::default(), changed: Condvar::new(), cancel });
     let reader = Arc::clone(&desk);
     std::thread::Builder::new().name("requests".into()).spawn(move || {
         let code = read(&reader, requests);
-        reader.close();
+        reader.close(code);
         end(code);
     })?;
     Reply::Ready.write(&mut replies)?;
@@ -163,7 +164,7 @@ pub fn serve(
                 desk.done();
                 Reply::Answer { number, saved, answer }.write(&mut replies)?;
             }
-            Work::Nothing => return Ok(()),
+            Work::Over(code) => return Ok(code),
         }
     }
 }

@@ -4,13 +4,14 @@
 use std::fs::File;
 use std::io;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
+use std::process::ExitCode;
 
 use guesthouse_tpm::state::{Kind, StateFile};
 
 use crate::engine::{self, Engine};
 use crate::serve;
 
-pub fn run() -> io::Result<()> {
+pub fn run() -> io::Result<ExitCode> {
     // Before anything of a guest's is read, its state included.
     let jail = guesthouse_jail::windows::applied();
     if !jail.whole() {
@@ -24,7 +25,10 @@ pub fn run() -> io::Result<()> {
         eprintln!("guesthouse-tpm: {doubt}");
     }
     let engine = Engine::start(file, found)?;
-    serve::serve(engine, engine::cancel(), io::stdin(), io::stdout().lock(), |code| std::process::exit(code))
+    let code = serve::serve(engine, engine::cancel(), io::stdin(), io::stdout().lock(), |code| {
+        std::process::exit(code)
+    })?;
+    Ok(if code == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
 /// The file that whoever started this had open for it, by the number of its handle.

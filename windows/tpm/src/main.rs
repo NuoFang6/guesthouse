@@ -25,10 +25,10 @@ fn main() -> ExitCode {
     #[cfg(all(windows, tpm_built))]
     let ended = run::run();
     #[cfg(not(all(windows, tpm_built)))]
-    let ended: Result<(), &str> =
+    let ended: Result<ExitCode, &str> =
         Err("this was built without the TPM itself. windows/tpm/README.md says how to build it");
     match ended {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
             eprintln!("guesthouse-tpm: {error}");
             ExitCode::FAILURE
