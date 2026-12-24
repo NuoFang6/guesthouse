@@ -76,10 +76,13 @@ impl MachineConfig {
             }
         }
         if self.nested {
-            if !cfg!(windows) {
-                return Err("--nested is there on Windows hosts only".to_string());
+            if !cfg!(any(
+                all(windows, target_arch = "x86_64"),
+                all(target_os = "macos", target_arch = "aarch64")
+            )) {
+                return Err("--nested is supported on Windows x86_64 and macOS ARM64 hosts only".to_string());
             }
-            if self.hyperv_enabled() {
+            if cfg!(all(windows, target_arch = "x86_64")) && self.hyperv_enabled() {
                 return Err(
                     "--nested 1 and --hyperv on can't be had together, as Windows then keeps the guest's \
                             messages to the VMBus to itself"

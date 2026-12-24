@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Apple Silicon `Hypervisor.framework` backend (`cfg(all(target_os = "macos", target_arch = "aarch64"))`).
 
+mod el2;
 pub(crate) mod exit;
 mod gic;
 mod run;

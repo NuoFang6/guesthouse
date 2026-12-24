@@ -13,7 +13,7 @@ use crate::mmio::MmioRouter;
 use crate::psci::{ExitReason, PsciCoordinator};
 use crate::traits::{AccelStats, VcpuExitCounts, VmStatus};
 use crate::vcpu::{
-    GuestPhysMap, RESET_CPSR_EL1H, RESET_SCTLR_EL1, StartGate, VcpuRunConfig, VmSyncState,
+    GuestPhysMap, RESET_CPSR_EL1H, RESET_CPSR_EL2H, RESET_SCTLR_EL1, StartGate, VcpuRunConfig, VmSyncState,
     apply_vcpu_thread_qos, current_thread_cpu_ns, host_counter_ticks, join_vcpu_handles,
     should_wait_and_reset_for_cpu_on,
 };
@@ -23,6 +23,8 @@ use crate::vcpu::{
 pub(super) struct VcpuLocalShadow {
     pub(super) oslsr_el1: u64,
     pub(super) tso_enabled: bool,
+    pub(super) el2: bool,
+    pub(super) mpidr: u64,
     pub(super) has_wfi_time: bool,
     pub(super) has_tlbi: bool,
     pub(super) exits: VcpuExitCounts,
@@ -431,10 +433,14 @@ fn init_hvf_vcpu(
     // Set MPIDR_EL1 affinity (Aff0 = vcpu_idx) preserving framework RES1 bits.
     let base_mpidr = vcpu.sys_reg(sys::HV_SYS_REG_MPIDR_EL1).unwrap_or(0x8000_0000);
     let target_mpidr = (base_mpidr & !crate::psci::MPIDR_AFFINITY_MASK) | u64::from(vcpu_idx);
-    if vcpu.set_sys_reg(sys::HV_SYS_REG_MPIDR_EL1, target_mpidr).is_err() {
-        vcpu.set_sys_reg(sys::HV_SYS_REG_MPIDR_EL1, u64::from(vcpu_idx))
+    let effective_mpidr = if vcpu.set_sys_reg(sys::HV_SYS_REG_MPIDR_EL1, target_mpidr).is_ok() {
+        target_mpidr
+    } else {
+        let fallback = u64::from(vcpu_idx);
+        vcpu.set_sys_reg(sys::HV_SYS_REG_MPIDR_EL1, fallback)
             .map_err(|e| format!("set MPIDR_EL1({vcpu_idx}): {e}"))?;
-    }
+        fallback
+    };
 
     // Advertise ID_AA64DFR0_EL1.PMUVer = 1 (bits [11:8]): with Apple's in-kernel GICv3,
     // macOS HVF enables native cycles-counter (`PMCCNTR_EL0`) emulation required by
@@ -457,9 +463,15 @@ fn init_hvf_vcpu(
         let _ = vcpu.set_sys_reg(sys::HV_SYS_REG_ID_AA64MMFR0_EL1, clamped);
     }
 
+    if cfg.el2 {
+        super::el2::sanitize_el2_feature_regs(&mut vcpu);
+    }
+
     let mut shadow = VcpuLocalShadow {
         oslsr_el1: 0,
         tso_enabled: false,
+        el2: cfg.el2,
+        mpidr: effective_mpidr,
         has_wfi_time: sys::has_wfi_time_symbol(),
         has_tlbi: sys::has_invalidate_tlb_symbol(),
         exits: VcpuExitCounts::default(),
@@ -488,7 +500,8 @@ fn reset_vcpu_for_entry(
         vcpu.set_reg(reg, 0).map_err(|e| format!("clear X{reg}: {e}"))?;
     }
     vcpu.set_reg(sys::HV_REG_PC, entry_pc).map_err(|e| format!("set PC: {e}"))?;
-    vcpu.set_reg(sys::HV_REG_CPSR, RESET_CPSR_EL1H).map_err(|e| format!("set CPSR: {e}"))?;
+    let reset_cpsr = if shadow.el2 { RESET_CPSR_EL2H } else { RESET_CPSR_EL1H };
+    vcpu.set_reg(sys::HV_REG_CPSR, reset_cpsr).map_err(|e| format!("set CPSR: {e}"))?;
     vcpu.set_reg(sys::HV_REG_FPCR, 0).map_err(|e| format!("set FPCR: {e}"))?;
     vcpu.set_reg(sys::HV_REG_FPSR, 0).map_err(|e| format!("set FPSR: {e}"))?;
     for q in 0..32u32 {
@@ -526,6 +539,10 @@ fn reset_vcpu_for_entry(
     let _ = vcpu.set_sys_reg(sys::HV_SYS_REG_CNTV_CVAL_EL0, 0);
     let _ = vcpu.set_sys_reg(sys::HV_SYS_REG_CNTP_CTL_EL0, 0);
     let _ = vcpu.set_sys_reg(sys::HV_SYS_REG_CNTP_CVAL_EL0, 0);
+
+    if shadow.el2 {
+        super::el2::reset_el2_sys_regs(vcpu, shadow.mpidr)?;
+    }
 
     // With Apple's in-kernel GICv3 (`hv_gic`), the framework owns vTimer masking and injects
     // PPI 27 directly; never call `hv_vcpu_set_vtimer_mask(false)` (matching QEMU `hvf.c`).

@@ -73,6 +73,7 @@ pub fn plan_arm64_kvm_platform(
             gic_msi: AcpiGicMsiMode::Its { its_id: 0, base_addr: ipa.vgic.its_base },
             ipa_layout: ipa.guest_layout(),
             hyperv: None,
+            el2: false,
         }),
         dtb: DtbConfig {
             num_vcpus: cfg.cpus,
@@ -80,6 +81,7 @@ pub fn plan_arm64_kvm_platform(
             bootargs: cfg.append.clone(),
             kaslr_seed: None,
             ipa_layout: ipa.guest_layout(),
+            el2: false,
         },
         firmware,
         cpu_affinity,

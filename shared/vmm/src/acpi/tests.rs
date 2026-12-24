@@ -14,10 +14,11 @@ use crate::acpi::loader::{
 use crate::devices::FwCfg;
 use crate::devices::fw_cfg::FW_CFG_FILE_DIR;
 use crate::layout::{
-    ACPI_GED_BASE, GICD_BASE, GICM_BASE, GICR_BASE, GICR_SIZE, INTID_ACPI_GED, INTID_PCIE_INTA, INTID_PL011,
-    INTID_PMU, INTID_TIMER_NS_EL1, INTID_TIMER_NS_EL2, INTID_TIMER_S_EL1, INTID_TIMER_VIRT, IpaLayout,
-    MSI_INTID_BASE, MSI_INTID_COUNT, PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, PCIE_MMIO64_BASE, PCIE_MMIO64_SIZE,
-    PL011_BASE, PL011_SIZE, RAM_BASE, TPM_CRB_BASE, TPM_CRB_CTRL_AREA_IPA, TPM_CRB_SIZE, host_page_size,
+    ACPI_GED_BASE, GICD_BASE, GICM_BASE, GICR_BASE, GICR_SIZE, INTID_ACPI_GED, INTID_GIC_MAINT,
+    INTID_PCIE_INTA, INTID_PL011, INTID_PMU, INTID_TIMER_NS_EL1, INTID_TIMER_NS_EL2, INTID_TIMER_S_EL1,
+    INTID_TIMER_VIRT, IpaLayout, MSI_INTID_BASE, MSI_INTID_COUNT, PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE,
+    PCIE_MMIO64_BASE, PCIE_MMIO64_SIZE, PL011_BASE, PL011_SIZE, RAM_BASE, TPM_CRB_BASE,
+    TPM_CRB_CTRL_AREA_IPA, TPM_CRB_SIZE, host_page_size,
 };
 use crate::mem::GuestMemory;
 use crate::traits::MmioDevice;
@@ -816,5 +817,34 @@ fn vmbus_rejects_invalid_gic_interrupts_and_empty_or_wrapping_windows() {
             ..AcpiConfig::default()
         };
         assert!(std::panic::catch_unwind(|| build_acpi_tables(&cfg)).is_err());
+    }
+}
+
+#[test]
+fn acpi_el2_sets_fadt_smc_and_madt_vgic_maintenance_irq() {
+    for (el2, expected_boot_arch, expected_maint_irq) in
+        [(false, 0x0003u16, 0u32), (true, 0x0001u16, INTID_GIC_MAINT)]
+    {
+        let cfg = AcpiConfig { num_cpus: 4, el2, ..AcpiConfig::default() };
+        let image = execute_linker_loader(&build_acpi_tables(&cfg));
+        let tables = linked_tables(&image);
+
+        let fadt = tables[b"FACP"];
+        let arm_boot_arch = u16::from_le_bytes(fadt[129..131].try_into().unwrap());
+        assert_eq!(arm_boot_arch, expected_boot_arch, "el2={el2}");
+
+        let mut entries = &tables[b"APIC"][44..];
+        let mut gicc_count = 0;
+        while !entries.is_empty() {
+            let len = usize::from(entries[1]);
+            let (entry, rest) = entries.split_at(len);
+            if entry[0] == 0x0b {
+                let maint = u32::from_le_bytes(entry[56..60].try_into().unwrap());
+                assert_eq!(maint, expected_maint_irq, "el2={el2} cpu={gicc_count}");
+                gicc_count += 1;
+            }
+            entries = rest;
+        }
+        assert_eq!(gicc_count, 4);
     }
 }

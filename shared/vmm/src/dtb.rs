@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use crate::layout::{
     DTB_MAX_SIZE, FW_CFG_BASE, FW_CFG_DT_SIZE, GED_BASE, GED_SIZE, GICD_BASE, GICD_SIZE, GICM_BASE,
-    GICM_SIZE, GICR_BASE, GICR_SIZE, INTID_GED, INTID_PCIE_INTA, INTID_PL011, INTID_PL031,
+    GICM_SIZE, GICR_BASE, GICR_SIZE, INTID_GED, INTID_GIC_MAINT, INTID_PCIE_INTA, INTID_PL011, INTID_PL031,
     INTID_TIMER_NS_EL1, INTID_TIMER_NS_EL2, INTID_TIMER_S_EL1, INTID_TIMER_VIRT, IpaLayout, MSI_INTID_BASE,
     MSI_INTID_COUNT, PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, PFLASH0_BASE, PFLASH0_SIZE, PFLASH1_BASE,
     PFLASH1_SIZE, PL011_BASE, PL011_SIZE, PL031_BASE, PL031_SIZE, RAM_BASE, intid_to_dt_ppi, intid_to_dt_spi,
@@ -53,6 +53,8 @@ pub struct DtbConfig {
     pub kaslr_seed: Option<u64>,
     /// Host-selected IPA memory map (`IPA36` or `IPA40`).
     pub ipa_layout: IpaLayout,
+    /// Whether guest vCPUs boot at EL2 (nested virtualization): uses SMC PSCI and advertises GIC maintenance PPI.
+    pub el2: bool,
 }
 
 /// Low-level FDT v17 binary encoder.
@@ -257,7 +259,7 @@ pub fn build_guest_dtb(cfg: &DtbConfig) -> Result<Vec<u8>, String> {
     // `/psci`
     fdt.begin_node("psci");
     fdt.prop_string_list("compatible", &["arm,psci-1.0", "arm,psci-0.2"]);
-    fdt.prop_string("method", "hvc");
+    fdt.prop_string("method", if cfg.el2 { "smc" } else { "hvc" });
     fdt.end_node();
 
     // `/cpus`
@@ -299,6 +301,12 @@ pub fn build_guest_dtb(cfg: &DtbConfig) -> Result<Vec<u8>, String> {
     fdt.prop_empty("ranges");
     fdt.prop_empty("interrupt-controller");
     fdt.prop_reg_pairs(&[(GICD_BASE, GICD_SIZE), (GICR_BASE, GICR_SIZE)]);
+    if cfg.el2 {
+        fdt.prop_cells(
+            "interrupts",
+            &[GIC_FDT_IRQ_TYPE_PPI, intid_to_dt_ppi(INTID_GIC_MAINT), GIC_FDT_IRQ_FLAGS_LEVEL_HI],
+        );
+    }
     fdt.prop_u32("phandle", PHANDLE_GIC);
 
     fdt.begin_node(&format!("v2m@{GICM_BASE:x}"));
@@ -581,6 +589,7 @@ mod tests {
             bootargs: Some("console=ttyAMA0".to_string()),
             kaslr_seed: Some(0x0123_4567_89ab_cdef),
             ipa_layout: IpaLayout::IPA40,
+            el2: false,
         })
         .unwrap();
 
@@ -658,11 +667,42 @@ mod tests {
             bootargs: None,
             kaslr_seed: None,
             ipa_layout: IpaLayout::IPA36,
+            el2: false,
         })
         .unwrap();
         let fdt = ParsedFdt::parse(&blob);
         assert_eq!(fdt.prop_cells("/pcie@e00000000", "reg"), vec![0x0e, 0x0000_0000, 0, 0x1000_0000]);
         let ranges = fdt.prop_cells("/pcie@e00000000", "ranges");
         assert_eq!(ranges[7..], [FDT_PCI_RANGE_MMIO64, 0x0f, 0, 0x0f, 0, 0x01, 0]);
+    }
+
+    #[test]
+    fn guest_dtb_el2_sets_smc_psci_and_gic_maintenance_irq() {
+        let el1_blob = build_guest_dtb(&DtbConfig {
+            num_vcpus: 2,
+            ram_size: 2 * 1024 * 1024 * 1024,
+            bootargs: None,
+            kaslr_seed: None,
+            ipa_layout: IpaLayout::IPA40,
+            el2: false,
+        })
+        .unwrap();
+        let el1_fdt = ParsedFdt::parse(&el1_blob);
+        assert_eq!(el1_fdt.prop_str("/psci", "method"), "hvc");
+        assert!(!el1_fdt.nodes["/intc@8000000"].contains_key("interrupts"));
+
+        let el2_blob = build_guest_dtb(&DtbConfig {
+            num_vcpus: 2,
+            ram_size: 2 * 1024 * 1024 * 1024,
+            bootargs: None,
+            kaslr_seed: None,
+            ipa_layout: IpaLayout::IPA40,
+            el2: true,
+        })
+        .unwrap();
+        let el2_fdt = ParsedFdt::parse(&el2_blob);
+        assert_eq!(el2_fdt.prop_str("/psci", "method"), "smc");
+        assert_eq!(el2_fdt.prop_cells("/intc@8000000", "interrupts"), vec![1, 9, 4]);
+        assert_eq!(el2_fdt.prop_cells("/timer", "interrupts"), vec![1, 13, 4, 1, 14, 4, 1, 11, 4, 1, 10, 4]);
     }
 }

@@ -59,6 +59,8 @@ pub struct AcpiConfig {
     pub ipa_layout: crate::layout::IpaLayout,
     /// Optional Hyper-V / VMBus ACPI table configuration (`"MsHyperV"` FADT + DSDT `VMOD`/`VMBS`).
     pub hyperv: Option<Arm64HypervAcpiConfig>,
+    /// Whether guest vCPUs boot at EL2 (nested virtualization): uses SMC PSCI and advertises VGIC maintenance IRQ.
+    pub el2: bool,
 }
 
 impl Default for AcpiConfig {
@@ -70,6 +72,7 @@ impl Default for AcpiConfig {
             gic_msi: AcpiGicMsiMode::MsiFrame,
             ipa_layout: crate::layout::IpaLayout::IPA40,
             hyperv: None,
+            el2: false,
         }
     }
 }
