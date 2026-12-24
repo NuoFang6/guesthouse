@@ -619,7 +619,9 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                 | C::IsSyncObjectSignaled,
             ) => answer_status(Status::SUCCESS, out),
 
-            Some(C::Unknown(number)) => {
+            // Windows' list of pages that it has lent over VMBus. A Linux host has none, so here it's unknown too.
+            Some(command @ (C::SetGuestPageList | C::Unknown(_))) => {
+                let number = command.to_wire();
                 if self.unknown_commands.len() < limits::MOST_UNKNOWN_COMMANDS_SAID
                     && self.unknown_commands.insert(number)
                 {

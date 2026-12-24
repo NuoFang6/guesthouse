@@ -7,7 +7,7 @@ const COMMAND_WAKE_EVENT: u64 = 0;
 const COMMAND_PRESENT_DONE: u64 = 1;
 
 /// What the host tells the guest without being asked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Notice {
     /// Wakes a guest event. With `release` set, the host held the only reference to it.
     WakeEvent { event: u64, release: u64 },
