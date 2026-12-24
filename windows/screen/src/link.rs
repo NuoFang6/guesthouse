@@ -57,6 +57,15 @@ struct VmmPipes {
     memory: Option<FrameMemory>,
     /// The size of the last picture, which the pointer's place is in.
     picture: Cell<Option<(u32, u32)>>,
+    /// Until a window takes it.
+    clipboard: Option<ToClipboard>,
+}
+
+/// The way to the guest's clipboard helper.
+pub(crate) struct ToClipboard {
+    pub(crate) port: SerialPort,
+    /// The machine's own ID.
+    pub(crate) machine: Option<u128>,
 }
 
 pub struct Link {
@@ -90,13 +99,15 @@ impl Link {
     /// container puts the pictures into the process that opened them, so it's the viewer that calls this. One that
     /// `only_looks` leaves the input to another.
     pub fn open_vmm(vmm: OwnVmm, only_looks: bool) -> Result<Self, String> {
-        let (frames, input, memory) = match vmm {
-            OwnVmm::Open { frames, input, memory } => {
-                // SAFETY: the service put these three into this process for nothing but this, and says so once.
+        let (frames, input, memory, clipboard) = match vmm {
+            OwnVmm::Open { frames, input, memory, clipboard, machine } => {
+                // SAFETY: the service put these into this process for nothing but this, and says so once.
                 let own = |handle: u64| unsafe { OwnedHandle::from_raw_handle(handle as _) };
                 let port = |pipe| SerialPort::from_opened(own(pipe));
-                let (frames, input) = (port(frames), input.map(port));
-                (frames, input.filter(|_| !only_looks), Some(FrameMemory::map(&own(memory))?))
+                let (frames, input, clipboard) = (port(frames), input.map(port), clipboard.map(port));
+                let input = input.filter(|_| !only_looks);
+                let clipboard = clipboard.map(|port| ToClipboard { port, machine });
+                (frames, input, Some(FrameMemory::map(&own(memory))?), clipboard)
             }
             OwnVmm::Named { process, frames, input } => {
                 let end = Instant::now() + PLACE_PATIENCE;
@@ -106,15 +117,31 @@ impl Link {
                 };
                 let frames = open(&frames, "picture")?;
                 let input = (!only_looks).then(|| open(&input, "keyboard and the pointer")).transpose()?;
-                (frames, input, None)
+                (frames, input, None, None)
             }
         };
         let frames = Arc::new(frames);
         let input = input.map(VmmInput::start).transpose().map_err(|error| error.to_string())?;
         let port = Arc::clone(&frames);
         let (packets, arrived, reader) = read_packets(move |bytes| port.read(bytes))?;
-        let pipes = VmmPipes { frames, reader: Some(reader), input, memory, picture: Cell::new(None) };
+        let picture = Cell::new(None);
+        let pipes = VmmPipes { frames, reader: Some(reader), input, memory, picture, clipboard };
         Ok(Self { stream: Stream::Vmm(pipes), packets, arrived })
+    }
+
+    /// The way to the guest's clipboard helper, for the one window that has it.
+    pub(crate) fn take_clipboard(&mut self) -> Option<ToClipboard> {
+        match &mut self.stream {
+            Stream::Guest(_) => None,
+            Stream::Vmm(pipes) => pipes.clipboard.take(),
+        }
+    }
+
+    /// Has the input that is sent after this wait for `length`, once what was sent before is with the VMM.
+    pub(crate) fn pause_input(&self, length: Duration) {
+        if let Stream::Vmm(VmmPipes { input: Some(input), .. }) = &self.stream {
+            input.pause(length);
+        }
     }
 
     /// Where the VMM puts the pictures, if that's no texture. A ring's handles are places in there then, and no

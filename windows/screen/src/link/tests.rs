@@ -272,7 +272,14 @@ fn pictures_come_from_memory_over_a_pipe_that_the_service_opened() {
         give(pipe.as_handle(), this, Rights::Same).unwrap()
     };
     let memory = give(painter.for_viewer().as_handle(), this, Rights::Same).unwrap();
-    let vmm = OwnVmm::Open { frames: given(&frames.name), input: Some(given(&input.name)), memory };
+    let (frames_there, input_there) = (given(&frames.name), given(&input.name));
+    let vmm = OwnVmm::Open {
+        frames: frames_there,
+        input: Some(input_there),
+        memory,
+        clipboard: None,
+        machine: None,
+    };
     let mut link = Link::open_vmm(vmm, true).unwrap();
     // It only looks, so nothing holds the other pipe.
     assert_eq!(input.client().read(&mut [0]).unwrap_or(0), 0);

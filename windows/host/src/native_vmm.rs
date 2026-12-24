@@ -98,6 +98,8 @@ pub const PIPES: &str = r"\\.\pipe\";
 pub const PIPES_INSIDE: &str = r"\\.\pipe\LOCAL\";
 /// What a machine's pipes are called there, where no other machine's are.
 const INSIDE: &str = "machine";
+/// The guest's name for the port that its clipboard helper opens, the same with every VMM and host.
+const CLIPBOARD_PORT: &str = "com.ruxn.guesthouse.clipboard";
 
 /// The pipes of a running machine, by their full names. The VMM serves them all but the sound's.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +115,8 @@ pub struct Pipes {
     pub serial: String,
     /// Where the sound helper waits for the VMM.
     pub sound: String,
+    /// The text that's copied and pasted between the viewer and a Linux guest ([`Self::clipboard_words`]).
+    pub clipboard: String,
 }
 
 impl Pipes {
@@ -127,6 +131,7 @@ impl Pipes {
             input: pipe("input"),
             serial: pipe("serial"),
             sound: pipe("sound"),
+            clipboard: pipe("clipboard"),
         }
     }
 
@@ -153,6 +158,12 @@ impl Pipes {
     /// What it has besides once the sound helper is there. A machine runs without sound if it isn't.
     pub fn sound_words(&self) -> [&str; 2] {
         ["--sound-sock", &self.sound]
+    }
+
+    /// What it has besides for a Linux guest: a port of the name that the guest's clipboard helper looks for,
+    /// as on a Linux host. Windows has no driver of its own for the device, so a Windows guest gets none.
+    pub fn clipboard_words(&self) -> [String; 2] {
+        ["--virtio-serial-port".into(), format!("{CLIPBOARD_PORT}={}", self.clipboard)]
     }
 
     /// The sound helper's command line, for a VMM in `container` if it's in one. It gets no microphone, as

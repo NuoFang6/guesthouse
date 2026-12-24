@@ -330,7 +330,7 @@ pub struct MachineConfig {
     /// The console log has no line from where it has this text.
     pub console_log_leave_out: Option<String>,
     pub serial_sock: Option<PathBuf>,
-    /// `virtio-serial-pci` and its named ports, on Linux.
+    /// `virtio-serial-pci` and its named ports, on Linux and Windows.
     pub virtio_serial: VirtioSerialConfig,
     pub vmm_sock: Option<PathBuf>,
     pub pid_file: Option<PathBuf>,

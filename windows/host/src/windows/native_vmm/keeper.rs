@@ -50,6 +50,14 @@ impl Keeper {
         Keeper::Jail { jail: Jail::for_machine(machine.0, MEMORY), machine: machine.0 }
     }
 
+    pub(super) fn machine(&self) -> Option<MachineId> {
+        match self {
+            Keeper::Jail { machine, .. } => Some(MachineId(*machine)),
+            #[cfg(test)]
+            Keeper::Nothing => None,
+        }
+    }
+
     /// Whether what it starts gets at no more than it's let at. It's all that says so.
     pub(super) fn is_a_jail(&self) -> bool {
         match self {

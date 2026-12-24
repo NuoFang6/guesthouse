@@ -37,6 +37,16 @@ struct Queue {
     open: bool,
     over: bool,
     events: VecDeque<Input>,
+    /// In their order. No two have the same place, so their number has the events' limit.
+    pauses: VecDeque<Pause>,
+}
+
+/// A wait between two events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Pause {
+    /// How many of those that wait go before it.
+    after: usize,
+    length: Duration,
 }
 
 #[derive(Default)]
@@ -93,6 +103,21 @@ impl VmmInput {
             self.shared.came.notify_one();
         }
     }
+
+    /// Has what is sent after this wait for `length`, once what was sent before is with the VMM.
+    pub(crate) fn pause(&self, length: Duration) {
+        let mut queue = self.shared.queue();
+        // Nothing is kept before the VMM answers, so there is nothing to wait either.
+        if !queue.open {
+            return;
+        }
+        let after = queue.events.len();
+        match queue.pauses.back_mut().filter(|last| last.after == after) {
+            Some(last) => last.length = last.length.max(length),
+            None => queue.pauses.push_back(Pause { after, length }),
+        }
+        self.shared.came.notify_one();
+    }
 }
 
 impl Drop for VmmInput {
@@ -124,13 +149,27 @@ fn talk(port: &SerialPort, shared: &Shared) -> io::Result<()> {
     loop {
         let events: Vec<Value> = {
             let mut queue = shared.queue();
-            while queue.events.is_empty() && !queue.over {
-                queue = shared.came.wait(queue).unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if queue.over {
+                    return Ok(());
+                }
+                let first = queue.pauses.front().copied();
+                if let Some(Pause { length, .. }) = first.filter(|pause| pause.after == 0) {
+                    queue.pauses.pop_front();
+                    let waits = |queue: &mut Queue| !queue.over;
+                    let waited = shared.came.wait_timeout_while(queue, length, waits);
+                    queue = waited.unwrap_or_else(PoisonError::into_inner).0;
+                } else if queue.events.is_empty() {
+                    queue = shared.came.wait(queue).unwrap_or_else(PoisonError::into_inner);
+                } else {
+                    break;
+                }
             }
-            if queue.over {
-                return Ok(());
+            let before_a_pause = queue.pauses.front().map_or(usize::MAX, |pause| pause.after);
+            let most = queue.events.len().min(MOST_AT_ONCE).min(before_a_pause);
+            for pause in &mut queue.pauses {
+                pause.after -= most;
             }
-            let most = queue.events.len().min(MOST_AT_ONCE);
             let mut events = Vec::new();
             for input in queue.events.drain(..most) {
                 events.extend(words(input));

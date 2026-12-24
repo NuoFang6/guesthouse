@@ -211,7 +211,9 @@ fn the_vmm_reads_from_the_words_what_was_meant() {
         let needs = needs(settings, record, launch).unwrap();
         let words = needs.line.into_iter().map(|word| word.into_string().unwrap());
         let pipes = pipes();
+        let clipboard = pipes.clipboard_words();
         let of_pipes = pipes.words().into_iter().chain(pipes.sound_words());
+        let of_pipes = of_pipes.chain(clipboard.iter().map(String::as_str));
         // By its keeper, with made up numbers.
         let network = needs.network.iter().flat_map(|_| ["--net-helper-handles", "section=4"]);
         let tpm = needs.tpm.iter().flat_map(|_| ["--tpm-handles", "requests=12"]);
@@ -232,12 +234,16 @@ fn the_vmm_reads_from_the_words_what_was_meant() {
     assert_eq!(config.console_log, Some(folder.0.join("console.log")));
     assert_eq!(config.console_log_leave_out.as_deref(), Some(CHANNEL));
     let pipe = |path: Option<PathBuf>| path.unwrap().into_os_string().into_string().unwrap();
+    let [port] = &config.virtio_serial.ports[..] else { panic!("{:?}", config.virtio_serial) };
+    // The guest's program and its rule for the port know it by this name.
+    assert_eq!(port.name, "com.ruxn.guesthouse.clipboard");
     let read_pipes = Pipes {
         control: pipe(config.vmm_sock),
         frames: pipe(config.frame_sock),
         input: pipe(config.input_sock),
         serial: pipe(config.serial_sock),
         sound: pipe(config.sound_sock),
+        clipboard: pipe(Some(port.socket.clone())),
     };
     assert_eq!(read_pipes, pipes());
     assert_eq!(config.xhci, Some(true));
@@ -405,6 +411,25 @@ fn a_machine_as_the_app_makes_it_is_told_everything_that_is_missing() {
         assert!(refused.contains(said), "{refused}");
     }
     assert_eq!(refused.matches("; ").count(), 3, "{refused}");
+}
+
+#[test]
+fn the_guests_clipboard_helper_looks_for_the_port_that_the_vmm_makes() {
+    let [flag, port] = pipes().clipboard_words();
+    let name = port.strip_suffix(r"=\\.\pipe\guesthouse-test-clipboard-7").unwrap();
+    assert_eq!(flag, "--virtio-serial-port");
+    let device = format!("/dev/virtio-ports/{name}");
+    let rule = format!("ATTR{{name}}==\"{name}\"");
+    for (file, said) in [
+        ("clipboard.py", &device),
+        ("guesthouse-clipboard.service", &device),
+        ("70-guesthouse-clipboard.rules", &rule),
+        ("gpu.sh", &device),
+    ] {
+        let path = format!(r"guesthouse\{file}");
+        let (_, text) = crate::guest::linux::FILES.iter().find(|(name, _)| *name == path).unwrap();
+        assert!(text.contains(said.as_str()), "{file} has no {said}");
+    }
 }
 
 #[test]

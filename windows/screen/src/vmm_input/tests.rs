@@ -111,3 +111,49 @@ fn every_key_a_window_has_gets_a_number_of_its_own_that_the_vmm_knows_it_by() {
     // F13, which would be Print Screen there.
     assert_eq!(number(183), None);
 }
+
+#[test]
+fn a_pause_holds_back_what_comes_after_it_and_nothing_else() {
+    const LENGTH: Duration = Duration::from_millis(300);
+    let (input, pipe) = started();
+    let (sender, commands) = channel();
+    let serving = thread::spawn(move || answer_all(pipe, &sender));
+    wait_until(|| input.shared.queue().open);
+    assert_eq!(commands.recv_timeout(LIMIT).unwrap()["execute"], "qmp_capabilities");
+    let started = Instant::now();
+    let ctrl = Input::Key { code: 29, down: true };
+    input.send(ctrl, None);
+    input.pause(LENGTH);
+    input.send(key(true), None);
+    input.send(key(false), None);
+    assert_eq!(next(&commands), words(ctrl));
+    // The key and its release may come in one command or two.
+    let mut later = next(&commands);
+    assert!(started.elapsed() >= LENGTH, "it didn't wait");
+    if later.len() == 1 {
+        later.extend(next(&commands));
+    }
+    assert_eq!(later, [words(key(true)), words(key(false))].concat());
+
+    // Two that are asked for while the VMM is busy with neither are both kept.
+    let started = Instant::now();
+    for _ in 0..2 {
+        input.send(ctrl, None);
+        input.pause(LENGTH);
+    }
+    input.send(key(true), None);
+    let mut told = Vec::new();
+    while told.len() < 3 {
+        told.extend(next(&commands));
+        assert!(told.len() < 2 || started.elapsed() >= LENGTH, "the first one is lost");
+    }
+    assert!(started.elapsed() >= 2 * LENGTH, "one of them is lost");
+    assert_eq!(told, [words(ctrl), words(ctrl), words(key(true))].concat());
+
+    // A viewer that closes doesn't wait for it.
+    let started = Instant::now();
+    input.pause(LIMIT);
+    drop(input);
+    assert!(started.elapsed() < LIMIT / 2, "it waited");
+    serving.join().unwrap();
+}

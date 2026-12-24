@@ -64,6 +64,14 @@ ubuntu/sway | debian/sway) packages="sway swaybg sway-backgrounds foot wmenu" se
     ;;
 esac
 packages="$gdm $packages"
+# What the clipboard's helper (gpu.sh puts it in place) reaches the desktop's clipboard with.
+case $distro/$desktop in
+ubuntu/gnome | debian/gnome) packages="$packages python3-gi" ;;
+fedora/gnome) packages="$packages python3-gobject" ;;
+arch/gnome) packages="$packages python-gobject" ;;
+arch/*) packages="$packages python wl-clipboard" ;;
+*) packages="$packages wl-clipboard" ;;
+esac
 [ -f "$payload/guesthouse-presenter" ] && { [ -f "$payload/ghkms-mesa.tar.gz" ] || [ -d "$payload/mesa-patches" ]; } || {
     say "no desktop files at $payload"
     exit 1

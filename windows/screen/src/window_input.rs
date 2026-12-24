@@ -4,11 +4,11 @@
 
 use guesthouse_frames_core::input::{
     AXIS_HORIZONTAL, AXIS_VERTICAL, BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE,
-    Input, key_from_scan_code,
+    Input, key_from_scan_code, scan_code_from_key,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, ReleaseCapture, SetCapture,
+    MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW, ReleaseCapture, SetCapture,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageTime, MSG, PM_NOREMOVE, PeekMessageW, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
@@ -121,6 +121,15 @@ fn key(message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<Raw> {
     key_from_scan_code(scan, extended).map(|code| Raw::Key { code, down })
 }
 
+/// The letter that a key has on it in this PC's layout, by the guest's number of the key.
+pub(crate) fn letter(code: u32) -> Option<char> {
+    // No letter is among the keys that were added later.
+    let (scan, false) = scan_code_from_key(code)? else { return None };
+    // SAFETY: a plain lookup. A letter's key has the letter's own number.
+    let key = unsafe { MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX) };
+    char::from_u32(key).filter(char::is_ascii_uppercase)
+}
+
 /// Whether this left Ctrl is the one Windows makes up before right Alt on a layout with AltGr: the
 /// right Alt's message is next in the queue, with the same time.
 fn altgr_follows(message: u32) -> bool {
@@ -167,6 +176,11 @@ impl Translate {
     pub fn is_fullscreen_key(&self, raw: Raw) -> bool {
         let held = |codes: [u32; 2]| codes.iter().any(|code| self.held_keys.contains(code));
         matches!(raw, Raw::Key { code, down: true } if ENTERS.contains(&code)) && held(CTRLS) && held(ALTS)
+    }
+
+    /// The keys that the guest has down.
+    pub(crate) fn held_keys(&self) -> &[u32] {
+        &self.held_keys
     }
 
     pub fn take(&mut self, raw: Raw, place: Option<Place>) -> Vec<Input> {

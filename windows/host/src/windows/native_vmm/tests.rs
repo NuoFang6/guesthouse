@@ -59,6 +59,7 @@ impl Folder {
             restart_pause: Duration::from_millis(10),
             told: Vec::new(),
             jail: false,
+            has_clipboard: true,
             _new: None,
         }
     }

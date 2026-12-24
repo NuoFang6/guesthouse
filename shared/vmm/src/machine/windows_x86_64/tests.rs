@@ -23,6 +23,7 @@ mod confined;
 mod control;
 mod firmware;
 mod screen;
+mod serial_ports;
 mod small_reads;
 mod timer;
 mod tpm;

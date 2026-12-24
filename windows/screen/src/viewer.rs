@@ -14,6 +14,8 @@ use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerforma
 use windows::Win32::UI::WindowsAndMessaging::{MsgWaitForMultipleObjects, QS_ALLINPUT};
 
 use crate::bar;
+use crate::clipboard::pc::WindowClipboard;
+use crate::clipboard::{self, Clipboard};
 use crate::cursor::Cursor;
 use crate::d3d::Device;
 use crate::display;
@@ -28,8 +30,11 @@ use crate::window::{
     TOLD, active_work_area, client_size, is_fullscreen, is_maximized, is_minimized, make_window,
     make_window_placed, pump, scale, show_cursor, toggle_fullscreen, window_rect, work_area_for,
 };
-use crate::window_input::{Raw, Translate};
+use crate::window_input::{Raw, Translate, letter};
 use crate::window_state::{self, SavedWindow};
+
+/// How long the bar says that a text has come from the guest.
+const COPIED_SHOWS: Duration = Duration::from_secs(2);
 
 /// What a viewer saw, for its log.
 pub type Report<'a> = &'a mut dyn FnMut(&str);
@@ -97,6 +102,25 @@ pub fn run(
     TOLD.with(|told| told.kept.set(settings.as_deref().is_some_and(|folder| bar::read_kept(folder, title))));
     let mut laid_out = (0u32, 0.0f32);
     let Connection { screen: mut link, mut helper, later, .. } = connection;
+    // Text is copied and pasted between this PC and a Linux guest on Guesthouse's own VMM, by this machine's
+    // setting.
+    let mut clipboard = None;
+    let mut machine = None;
+    // For a moment after a text has come from the guest, the bar says so in place of the machine's name.
+    let copied_from = format!("Copied from {title}");
+    let mut copied_until: Option<Instant> = None;
+    let mut name = title;
+    if let Some(way) = link.as_mut().and_then(Link::take_clipboard) {
+        machine = way.machine;
+        let shares = settings.as_deref().is_some_and(|folder| clipboard::read_shared(folder, title, machine));
+        match Clipboard::new(way.port, Box::new(WindowClipboard::new(window)), shares) {
+            Ok(made) => {
+                TOLD.with(|told| told.clipboard.set(Some(shares)));
+                clipboard = Some(made);
+            }
+            Err(error) => report(&format!("the clipboard: {error}")),
+        }
+    }
     // A Windows guest's session helper: the keyboard, the pointer and the window's size go there,
     // as only the user's session can use them. It's there from the start: a Windows guest's driver
     // sends its first frame only once Windows draws, which the helper has it do when a viewer comes.
@@ -178,9 +202,15 @@ pub fn run(
             let until = at.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000);
             timeout = timeout.min(until.min(u128::from(u32::MAX - 1)) as u32);
         }
+        let next_look = clipboard.as_ref().and_then(Clipboard::next_look);
+        if let Some(at) = [next_look, copied_until].into_iter().flatten().min() {
+            let until = at.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000);
+            timeout = timeout.min(until.min(u128::from(u32::MAX - 1)) as u32);
+        }
         let mut events = vec![draw.passed];
         events.extend(link.as_ref().map(Link::arrived));
         events.extend(later.as_ref().map(Later::arrived));
+        events.extend(clipboard.as_ref().map(Clipboard::arrived));
         unsafe { MsgWaitForMultipleObjects(Some(&events), false, timeout, QS_ALLINPUT) };
         if !pump() {
             if !is_measuring
@@ -208,11 +238,35 @@ pub fn run(
             draw.fit().map_err(|error| format!("resizing the swap chain: {error}"))?;
             redraw = true;
         }
+        if let Some(shares) = TOLD.with(|told| told.clipboard.get().filter(|_| told.clipboard_changed.take()))
+        {
+            if let Some(clipboard) = &mut clipboard {
+                clipboard.set_shares(shares);
+            }
+            if let Some(folder) = &settings
+                && let Err(error) = clipboard::write_shared(folder, title, machine, shares)
+            {
+                report(&format!("saving the clipboard's setting: {error}"));
+            }
+        }
+        if let Some(clipboard) = &mut clipboard
+            && clipboard.look(TOLD.with(|told| told.focused.get()), Instant::now())
+        {
+            copied_until = Some(Instant::now() + COPIED_SHOWS);
+        }
+        if clipboard.as_ref().is_some_and(Clipboard::is_over) {
+            report("there is no way to the guest's clipboard any more");
+            clipboard = None;
+            TOLD.with(|told| told.clipboard.set(None));
+        }
+        copied_until = copied_until.filter(|until| *until > Instant::now());
         let (client_width, _) = client_size(window);
         let window_scale = scale(window);
-        if (client_width, window_scale) != laid_out {
+        let name_now = if copied_until.is_some() { copied_from.as_str() } else { title };
+        if (client_width, window_scale) != laid_out || name != name_now {
+            name = name_now;
             let layout = draw
-                .bar_layout(client_width as f32, window_scale, title)
+                .bar_layout(client_width as f32, window_scale, name)
                 .map_err(|error| format!("the bar: {error}"))?;
             if laid_out.0 == 0 {
                 let pill = layout.pill;
@@ -314,7 +368,7 @@ pub fn run(
                         draw.sdr_white = sdr_white;
                         let (cw, _) = client_size(window);
                         let ws = scale(window);
-                        if let Ok(layout) = draw.bar_layout(cw as f32, ws, title) {
+                        if let Ok(layout) = draw.bar_layout(cw as f32, ws, name) {
                             TOLD.with(|told| {
                                 *told.layout.borrow_mut() = layout;
                                 told.scale.set(ws);
@@ -368,7 +422,7 @@ pub fn run(
                                     draw.sdr_white = sdr_white;
                                     let (cw, _) = client_size(window);
                                     let ws = scale(window);
-                                    if let Ok(layout) = draw.bar_layout(cw as f32, ws, title) {
+                                    if let Ok(layout) = draw.bar_layout(cw as f32, ws, name) {
                                         TOLD.with(|told| {
                                             *told.layout.borrow_mut() = layout;
                                             told.scale.set(ws);
@@ -475,7 +529,7 @@ pub fn run(
                 }
                 let shown = TOLD.with(|told| told.bar_shown().then(|| told.layout.borrow().clone()));
                 let content = Content {
-                    name: title,
+                    name,
                     hint: hint(),
                     hover: TOLD.with(|told| told.hover.get()),
                     fullscreen: is_fullscreen(),
@@ -539,6 +593,16 @@ pub fn run(
             if translate.is_fullscreen_key(raw) {
                 toggle_fullscreen(window);
                 continue;
+            }
+            if let (Some(clipboard), Raw::Key { code, down: true }) = (&mut clipboard, raw)
+                && let Some(chord) = clipboard::chord(code, translate.held_keys(), letter)
+                && let Some(pause) = clipboard.pressed(chord, Instant::now())
+            {
+                // The guest gets the text, and only then the key that pastes it.
+                send(&mut view, &mut link, &mut helper, report)?;
+                if let Some(link) = &link {
+                    link.pause_input(pause);
+                }
             }
             for input in translate.take(raw, place) {
                 view.input(input);

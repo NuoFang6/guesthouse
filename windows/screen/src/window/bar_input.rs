@@ -239,9 +239,11 @@ fn act(window: HWND, hit: Hit) {
 fn more(window: HWND) {
     const KEEP: usize = 1;
     const FULLSCREEN: usize = 2;
-    let (kept, button) = TOLD.with(|told| {
+    const CLIPBOARD: usize = 3;
+    let (kept, clipboard, button) = TOLD.with(|told| {
         let layout = told.layout.borrow();
-        (told.kept.get(), layout.buttons.iter().find(|(hit, _)| *hit == Hit::More).map(|(_, rect)| *rect))
+        let button = layout.buttons.iter().find(|(hit, _)| *hit == Hit::More).map(|(_, rect)| *rect);
+        (told.kept.get(), told.clipboard.get(), button)
     });
     let Some(button) = button else { return };
     // SAFETY: a menu this makes, shows and destroys, on this thread's window.
@@ -249,6 +251,10 @@ fn more(window: HWND) {
         let Ok(menu) = CreatePopupMenu() else { return };
         let check = if kept { MF_CHECKED } else { MF_UNCHECKED };
         let _ = AppendMenuW(menu, MF_STRING | check, KEEP, w!("Keep the Bar Shown"));
+        if let Some(shares) = clipboard {
+            let check = if shares { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(menu, MF_STRING | check, CLIPBOARD, w!("Share the Clipboard"));
+        }
         let fullscreen = if frame::is_fullscreen() {
             w!("Leave Fullscreen\tCtrl+Alt+Enter")
         } else {
@@ -282,6 +288,10 @@ fn more(window: HWND) {
             told.bar_changed.set(true);
         }),
         FULLSCREEN => frame::toggle_fullscreen(window),
+        CLIPBOARD => TOLD.with(|told| {
+            told.clipboard.set(clipboard.map(|shares| !shares));
+            told.clipboard_changed.set(true);
+        }),
         _ => {}
     }
     look_again(window);
