@@ -187,10 +187,16 @@ fn nothing_from_before_a_reset_reaches_the_next_driver() {
 #[test]
 fn a_broken_ring_stops_its_queue_until_the_card_is_reset() {
     let rig = Rig::new();
-    for (what, break_it) in WAYS_TO_BREAK_A_RING {
+    for (count, (what, break_it)) in (1..).zip(WAYS_TO_BREAK_A_RING) {
         rig.guest.driver_up();
         rig.offered.set(0);
         break_it(&rig.guest, BUFFERS + 0x8000);
+        // Until it has noticed, the thread may still be busy with the reset.
+        let end = Instant::now() + PATIENCE;
+        while rig.guest.card.shared.complaints.load(Ordering::Relaxed) != count {
+            assert!(Instant::now() < end, "{what}: the card didn't notice");
+            thread::sleep(Duration::from_millis(1));
+        }
         thread::sleep(Duration::from_millis(50));
         let asleep = rig.guest.thread_time();
         thread::sleep(Duration::from_millis(200));
