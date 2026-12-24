@@ -207,7 +207,7 @@ impl SerialPort {
         self.operation(buffer.as_mut_ptr(), buffer.len(), true, None)
     }
 
-    /// The same, but gives up with `TimedOut` at `end`.
+    /// The same, but gives up with `TimedOut` at `end`, or up to a tick of Windows' clock before.
     pub fn read_until(&self, buffer: &mut [u8], end: Instant) -> io::Result<usize> {
         self.operation(buffer.as_mut_ptr(), buffer.len(), true, Some(end))
     }
@@ -298,7 +298,8 @@ impl AsHandle for SerialPort {
     }
 }
 
-/// The time left until `end`, rounded up so that a wait for it isn't over before.
+/// The time left until `end`, rounded up so that a wait for it isn't over long before. Windows counts it in ticks of its
+/// clock and can end a wait within the last one, which is early by less than a tick.
 fn milliseconds_to(end: Instant) -> u32 {
     let left = end.saturating_duration_since(Instant::now()) + Duration::from_micros(999);
     u32::try_from(left.as_millis()).unwrap_or(u32::MAX - 1)
