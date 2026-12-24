@@ -193,7 +193,7 @@ fn handles_that_make_no_helper_are_refused_and_so_is_another_card() {
 #[test]
 fn datagrams_go_to_the_guest_and_back_with_no_port_of_this_pc() {
     let StartedNetHelper { helper, ports, for_vmm, datagrams } =
-        start_net_helper(&program("helper"), &setup(), MACHINE + 4).unwrap();
+        start_net_helper(&program("helper"), &setup(), MACHINE + 6).unwrap();
     assert!(ports.is_empty());
     let bridge = adopted(for_vmm);
     ask_for_an_address(&bridge);
@@ -245,7 +245,7 @@ fn datagrams_go_to_the_guest_and_back_with_no_port_of_this_pc() {
 #[test]
 fn bursts_of_datagrams_come_back_whole() {
     let StartedNetHelper { helper: _helper, for_vmm, datagrams, .. } =
-        start_net_helper(&program("helper"), &setup(), MACHINE + 5).unwrap();
+        start_net_helper(&program("helper"), &setup(), MACHINE + 7).unwrap();
     let bridge = adopted(for_vmm);
     ask_for_an_address(&bridge);
     let flow = datagrams.open(7791).unwrap();
