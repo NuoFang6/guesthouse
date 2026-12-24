@@ -4,13 +4,15 @@
 use super::vsock_service_id;
 use std::io::{self, Read, Write};
 use std::mem::{MaybeUninit, size_of};
+use std::ptr::{self, null};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use windows_sys::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
 use windows_sys::Win32::Networking::WinSock::{
     AF_HYPERV, FIONBIO, INVALID_SOCKET, POLLWRNORM, SD_BOTH, SO_ERROR, SOCK_STREAM, SOCKADDR, SOCKET,
-    SOCKET_ERROR, SOL_SOCKET, WSA_FLAG_OVERLAPPED, WSADuplicateSocketW, WSAGetLastError, WSAPOLLFD,
-    WSAPROTOCOL_INFOW, WSAPoll, WSASocketW, WSAStartup, closesocket, connect, getsockopt, ioctlsocket, recv,
-    send, shutdown, socket,
+    SOCKET_ERROR, SOL_SOCKET, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED, WSADuplicateSocketW,
+    WSAGetLastError, WSAPOLLFD, WSAPROTOCOL_INFOW, WSAPoll, WSASocketW, WSAStartup, closesocket, connect,
+    getsockopt, ioctlsocket, recv, send, shutdown,
 };
 use windows_sys::Win32::System::Hypervisor::{HV_PROTOCOL_RAW, SOCKADDR_HV};
 use windows_sys::core::GUID;
@@ -50,17 +52,35 @@ fn start_winsock() -> io::Result<()> {
     if failed == 0 { Ok(()) } else { Err(io::Error::from_raw_os_error(failed)) }
 }
 
+/// A new socket to a machine, or with `shared` the one that another process handed to this one. No program that
+/// this one starts gets it. Winsock's `socket` makes one that a download's curl would get too.
+fn new_socket(shared: Option<&WSAPROTOCOL_INFOW>) -> io::Result<Owned> {
+    let (family, kind, protocol) = match shared {
+        Some(info) => (info.iAddressFamily, info.iSocketType, info.iProtocol),
+        None => (i32::from(AF_HYPERV), SOCK_STREAM, HV_PROTOCOL_RAW as i32),
+    };
+    let flags = WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT;
+    // SAFETY: `shared` is null or outlives the call, and the answer is checked.
+    let raw = unsafe { WSASocketW(family, kind, protocol, shared.map_or(null(), ptr::from_ref), 0, flags) };
+    if raw == INVALID_SOCKET {
+        return Err(last_error());
+    }
+    let made = Owned(raw);
+    // Winsock passes over the flag for one that was handed over.
+    // SAFETY: the socket is open, and this changes nothing but whether it's inherited.
+    if unsafe { SetHandleInformation(made.0 as HANDLE, HANDLE_FLAG_INHERIT, 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(made)
+}
+
 impl HvStream {
     /// Connects to vsock `port` in the machine whose runtime ID is `vm_id`, giving up after
     /// `timeout`. A machine with nothing listening there, or one that isn't up, is an error.
     pub fn connect(vm_id: u128, port: u32, timeout: Duration) -> io::Result<HvStream> {
         start_winsock()?;
-        // SAFETY: plain call; the answer is checked.
-        let raw = unsafe { socket(i32::from(AF_HYPERV), SOCK_STREAM, HV_PROTOCOL_RAW as i32) };
-        if raw == INVALID_SOCKET {
-            return Err(last_error());
-        }
-        let owned = Arc::new(Owned(raw));
+        let owned = Arc::new(new_socket(None)?);
+        let raw = owned.0;
         let address = SOCKADDR_HV {
             Family: AF_HYPERV,
             Reserved: 0,
@@ -106,22 +126,9 @@ impl HvStream {
         }
         start_winsock()?;
         // SAFETY: the bytes are a WSAPROTOCOL_INFOW (checked by length; Winsock checks the rest),
-        // copied out unaligned; the socket made from it is owned from here.
-        unsafe {
-            let info = std::ptr::read_unaligned(info.as_ptr().cast::<WSAPROTOCOL_INFOW>());
-            let raw = WSASocketW(
-                info.iAddressFamily,
-                info.iSocketType,
-                info.iProtocol,
-                &info,
-                0,
-                WSA_FLAG_OVERLAPPED,
-            );
-            if raw == INVALID_SOCKET {
-                return Err(last_error());
-            }
-            Ok(HvStream { socket: Arc::new(Owned(raw)) })
-        }
+        // copied out unaligned.
+        let info = unsafe { ptr::read_unaligned(info.as_ptr().cast::<WSAPROTOCOL_INFOW>()) };
+        Ok(HvStream { socket: Arc::new(new_socket(Some(&info))?) })
     }
 
     /// Ends the connection in both directions, so a read or write waiting on it returns.
@@ -193,5 +200,24 @@ impl Write for HvStream {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Foundation::GetHandleInformation;
+
+    #[test]
+    fn no_program_that_this_one_starts_gets_a_socket_to_a_guest() {
+        start_winsock().unwrap();
+        let made = HvStream { socket: Arc::new(new_socket(None).unwrap()) };
+        let handed_over = HvStream::from_shared(&made.share_with(std::process::id()).unwrap()).unwrap();
+        for stream in [&made, &handed_over] {
+            let mut flags = 0;
+            // SAFETY: the socket is open, and there is a place for the answer.
+            assert_ne!(unsafe { GetHandleInformation(stream.socket.0 as HANDLE, &mut flags) }, 0);
+            assert_eq!(flags & HANDLE_FLAG_INHERIT, 0);
+        }
     }
 }
