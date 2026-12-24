@@ -181,10 +181,10 @@ fn a_viewer_that_hangs_holds_nothing_up_and_the_next_one_takes_its_place() {
     let mut next = OtherProcess::start(&guest.name);
     next.wait_for(&drawn);
     while hung.wait(LIMIT).is_ok() {}
-    // That one crashes. Its place is free again, and nothing is kept for it.
+    // That one crashes. Its place is free again, and nothing is kept for it once the copy under way is over.
     drop(next);
     wait_until("it still counts", || guest.sink.sink().viewer.is_none());
-    assert!(guest.sink.sink().studio.is_empty());
+    wait_until("something is kept", || guest.sink.sink().studio.is_empty());
     guest.draw(&ODD, 61);
     let mut last = Viewer::connect(&guest.name);
     let drawn = guest.draw(&ODD, 62);
