@@ -8,6 +8,7 @@ use crate::net::datagrams::{Datagram, MOST_DATA, MOST_FLOWS};
 use crate::net::dhcp_dns::{GUEST_IPV4, GW_IPV4, GW_MAC, build_ipv4_udp_frame};
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, SyncSender};
+use std::time::Duration;
 
 /// Below those that the other forwards use, so that no port stands for two.
 const FIRST_PORT: u16 = 32_768;
@@ -58,6 +59,13 @@ impl Carried {
 
     pub(super) fn forget_idle(&mut self) {
         self.flows.retain(|_, flow| flow.last.elapsed() < UDP_IDLE_TIMEOUT);
+    }
+
+    /// The guest was held for this long, in which it could answer nothing.
+    pub(super) fn stood_still(&mut self, stood: Duration) {
+        for flow in self.flows.values_mut() {
+            flow.last += stood.min(flow.last.elapsed());
+        }
     }
 
     pub(super) fn forget_all(&mut self) {
@@ -134,7 +142,30 @@ mod tests {
     use super::super::tests_v6::Nat;
     use super::*;
     use std::sync::mpsc::sync_channel;
-    use std::time::Duration;
+
+    #[test]
+    fn a_held_guest_keeps_the_ports_that_stand_for_its_flows() {
+        let long = UDP_IDLE_TIMEOUT * 2;
+        for held in [true, false] {
+            let mut nat = Nat::new(true);
+            let (to_guest, for_guest) = sync_channel(4);
+            let (from_guest, _answers) = sync_channel(4);
+            nat.engine.carry(for_guest, from_guest);
+            to_guest.send(Datagram { flow: 1, port: 5000, data: vec![1] }).unwrap();
+            nat.engine.deliver_carried();
+            let left = |nat: &Nat| nat.engine.carried.as_ref().unwrap().flows.len();
+            assert_eq!(left(&nat), 1);
+            nat.hold(held);
+            awake::go_on(long);
+            if held {
+                nat.engine.reap_expired_dgrams();
+                assert_eq!(left(&nat), 1);
+            }
+            nat.hold(false);
+            nat.engine.reap_expired_dgrams();
+            assert_eq!(left(&nat), usize::from(held));
+        }
+    }
 
     /// By the clock that stands still while the PC sleeps, as with all else that the NAT keeps for the guest.
     #[test]
