@@ -10,7 +10,8 @@ use super::native_vmm_live::build::{DATA_AT, WAITING, calls, initrd, program};
 use super::native_vmm_live::needs::{built, for_every_container, skipped, vmm_and_kernel};
 use super::native_vmm_live::own_name;
 use super::*;
-use crate::windows::viewer::{OpenVmm, Window, follow};
+use crate::windows::viewer::{Gets, OpenVmm, Window, follow};
+use guesthouse_hcs::hvsock::handoff::OwnVmm;
 use guesthouse_hcs::named_pipe::has_place;
 use guesthouse_hcs::serial::SerialPort;
 use guesthouse_host_windows::events::{Kept, Sink};
@@ -127,11 +128,16 @@ impl Window for OfTest<'_> {
 
     fn open(&self, reach: &Reach) -> Result<Self::Vmm, String> {
         has_all_beside(reach);
-        Ok((OpenVmm::open(&NAME, reach, false)?, reach.pipes.frames.clone()))
+        Ok((OpenVmm::open(&NAME, reach, Gets::InputAndClipboard)?, reach.pipes.frames.clone()))
     }
 
     fn give(&self, (vmm, frames): Self::Vmm) -> Result<Option<SerialPort>, String> {
-        let (_, input) = vmm.put_into(&NAME, std::process::id())?;
+        let (handoff, input) = vmm.put_into(&NAME, std::process::id())?;
+        // The guest has no helper for it, so nothing is copied.
+        let own_vmm = handoff.own_vmm;
+        let has_clipboard =
+            matches!(own_vmm, Some(OwnVmm::Open { clipboard: Some(_), machine: Some(_), .. }));
+        assert!(has_clipboard, "{own_vmm:?}");
         assert!(input.as_ref().is_some_and(|input| !input.has_ended()), "it can be typed into");
         let mut given = self.given.lock().unwrap();
         given.push(frames);
@@ -230,7 +236,7 @@ fn a_window_is_given_each_vmm_that_a_real_guest_restarts_in_until_the_machine_st
     // Without that the VMM would draw with the graphics card.
     assert!(first.memory.is_some());
     has_all_beside(&first);
-    drop(OpenVmm::open(&NAME, &first, false).unwrap());
+    drop(OpenVmm::open(&NAME, &first, Gets::InputAndClipboard).unwrap());
 
     let frames = first.pipes.frames.clone();
     let given = Mutex::new(vec![frames.clone()]);

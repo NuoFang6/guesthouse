@@ -12,7 +12,7 @@ pub(super) mod needs;
 
 use super::network::{log, start_and_run};
 use super::*;
-use crate::windows::viewer::own_handoff;
+use crate::windows::viewer::{Gets, own_handoff};
 use guesthouse_control::Forward;
 use guesthouse_frames_core::Format;
 use guesthouse_frames_core::guest_view::{Change, GuestView};
@@ -84,7 +84,7 @@ pub(super) struct Viewer {
 impl Viewer {
     /// As the service starts one, which gets the hand-over and nothing else.
     pub(super) fn open(name: &str, reach: &Reach) -> Self {
-        let record = own_handoff(name, reach, std::process::id(), false).unwrap().0.record();
+        let record = own_handoff(name, reach, std::process::id(), Gets::Input).unwrap().0.record();
         let handoff = Handoff::read_record(&mut record.as_slice()).unwrap().unwrap();
         let format = Format { fourcc: u32::from_le_bytes(*b"XR24"), modifier: 0 };
         Self {
@@ -170,7 +170,7 @@ pub(super) fn has_a_preview(name: &str, reach: &Reach, folder: &Path) -> Option<
     let mut command = Command::new(program);
     let mut viewer =
         command.arg("--snapshot").env("LOCALAPPDATA", folder).stdin(Stdio::piped()).spawn().unwrap();
-    let (given, _) = own_handoff(name, reach, viewer.id(), true).unwrap();
+    let (given, _) = own_handoff(name, reach, viewer.id(), Gets::Nothing).unwrap();
     // With the pictures in memory it opens no graphics card. It would open the PC's own one otherwise, which may
     // draw the screen of whoever runs this.
     if !matches!(given.own_vmm, Some(OwnVmm::Open { .. })) {

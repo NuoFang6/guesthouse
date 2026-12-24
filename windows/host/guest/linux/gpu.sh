@@ -47,6 +47,27 @@ if [ -f "$files/guesthouse/copy" ] && [ -f "$here/new-identity.sh" ]; then
     say_each identity < "$log"
 fi
 
+# Copy and paste with the host's viewer, on a machine with a desktop whose VMM has a port for it. The
+# files disk's own files are put in place at each start, so an older guest gets them too, and before
+# anyone signs in, as the display manager waits for this script.
+if [ -f /etc/guesthouse/desktop ] && [ -f "$here/clipboard.py" ] &&
+    [ -e /dev/virtio-ports/com.ruxn.guesthouse.clipboard ]; then
+    wants=/etc/systemd/user/graphical-session.target.wants
+    mkdir -p /usr/lib/guesthouse "$wants"
+    # Without the files disk this script is the copy beside the helper.
+    if { [ "$here" = /usr/lib/guesthouse ] ||
+        install -m 644 "$here/clipboard.py" /usr/lib/guesthouse/clipboard.py; } &&
+        install -m 644 "$here/guesthouse-clipboard.service" /etc/systemd/user/ &&
+        install -m 644 "$here/70-guesthouse-clipboard.rules" /etc/udev/rules.d/ &&
+        ln -sf ../guesthouse-clipboard.service "$wants/guesthouse-clipboard.service"; then
+        udevadm control --reload 2>&1 | say_each clipboard
+        udevadm trigger --subsystem-match=virtio-ports 2>&1 | say_each clipboard
+        say "clipboard: its helper starts with the desktop"
+    else
+        say "clipboard: its helper isn't in place"
+    fi
+fi
+
 # The serial port is the host's window on this guest, and dxgkrnl logs each driver request the host
 # refuses as a kernel error, a handful per nvidia-smi, which is normal over GPU-PV. Only the kernel's
 # critical messages and worse go to the console now. The rest are still in dmesg and the journal,

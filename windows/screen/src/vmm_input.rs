@@ -92,6 +92,20 @@ struct Queue {
     captured: bool,
     /// The VMM refused something, as another has the input.
     refused: bool,
+    /// In their order. No two have the same place, so their number has the events' limit.
+    pauses: VecDeque<Pause>,
+    /// Until when nothing is sent, and the answer that ends it.
+    waits: Option<(Instant, Option<u64>)>,
+}
+
+/// A wait between two events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Pause {
+    /// How many of those that wait go before it.
+    after: usize,
+    length: Duration,
+    /// The number of the answer that ends it earlier. A later one does too.
+    answer: Option<u64>,
 }
 
 #[derive(Default)]
@@ -155,6 +169,36 @@ impl VmmInput {
             queue.events.push_back(event);
             self.shared.came.notify_one();
         }
+    }
+
+    /// Has what is sent after this wait for `length`, once what was sent before is with the VMM, or until
+    /// [`VmmInput::answered`] is told of this `answer`.
+    pub(crate) fn pause(&self, length: Duration, answer: Option<u64>) {
+        let mut queue = self.shared.queue();
+        // Nothing is kept before the VMM answers, so there is nothing to wait either.
+        if !queue.open {
+            return;
+        }
+        let after = queue.events.len();
+        match queue.pauses.back_mut().filter(|last| last.after == after) {
+            Some(last) => (last.length, last.answer) = (last.length.max(length), answer.or(last.answer)),
+            None => queue.pauses.push_back(Pause { after, length, answer }),
+        }
+        self.shared.came.notify_one();
+    }
+
+    /// The `answer` is here, so what waits for it or for an earlier one goes at that time.
+    pub(crate) fn answered(&self, answer: u64, at: Instant) {
+        let rest = at.saturating_duration_since(Instant::now());
+        let mut queue = self.shared.queue();
+        let is_it = |waits_for: Option<u64>| waits_for.is_some_and(|number| number <= answer);
+        for pause in queue.pauses.iter_mut().filter(|pause| is_it(pause.answer)) {
+            pause.length = pause.length.min(rest);
+        }
+        if let Some((until, _)) = queue.waits.as_mut().filter(|(_, waits_for)| is_it(*waits_for)) {
+            *until = (*until).min(at);
+        }
+        self.shared.came.notify_one();
     }
 
     /// Whether the VMM has gone, or has let go of this client. Only a new pipe helps then.
@@ -263,11 +307,35 @@ fn talk(port: &SerialPort, shared: &Shared) -> io::Result<()> {
             let mut queue = shared.queue();
             queue.busy = false;
             shared.went.notify_all();
-            while queue.events.is_empty() && queue.typed_in == typed_in && !queue.over {
-                queue = shared.came.wait(queue).unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if queue.over {
+                    return Ok(());
+                }
+                let first = queue.pauses.front().copied();
+                if queue.events.is_empty() && queue.typed_in != typed_in {
+                    // Nothing that was typed waits, so whose turn it is doesn't either.
+                    break;
+                } else if let Some((until, _)) = queue.waits {
+                    let left = until.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        queue.waits = None;
+                    } else {
+                        let waited = shared.came.wait_timeout(queue, left);
+                        queue = waited.unwrap_or_else(PoisonError::into_inner).0;
+                    }
+                } else if let Some(Pause { length, answer, .. }) = first.filter(|pause| pause.after == 0) {
+                    queue.pauses.pop_front();
+                    queue.waits = Some((Instant::now() + length, answer));
+                } else if queue.events.is_empty() {
+                    queue = shared.came.wait(queue).unwrap_or_else(PoisonError::into_inner);
+                } else {
+                    break;
+                }
             }
-            if queue.over {
-                return Ok(());
+            let before_a_pause = queue.pauses.front().map_or(usize::MAX, |pause| pause.after);
+            let most = queue.events.len().min(MOST_AT_ONCE).min(before_a_pause);
+            for pause in &mut queue.pauses {
+                pause.after -= most;
             }
             queue.busy = true;
             let mut commands = Vec::new();
@@ -278,7 +346,6 @@ fn talk(port: &SerialPort, shared: &Shared) -> io::Result<()> {
                 typed_in = queue.typed_in;
                 commands.extend(typed_in.map(turn));
             }
-            let most = queue.events.len().min(MOST_AT_ONCE);
             let only_motion = !changed && queue.events.iter().take(most).all(Event::is_motion);
             let mut words = Vec::new();
             for event in queue.events.drain(..most) {

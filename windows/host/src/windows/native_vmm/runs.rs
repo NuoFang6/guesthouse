@@ -6,7 +6,7 @@ use std::sync::{Arc, Weak};
 /// How it is with a run of a machine.
 #[derive(Debug, Clone)]
 pub enum Now {
-    Runs(Reach),
+    Runs(Box<Reach>),
     /// It's about to have a VMM: it starts, or its guest restarts and needs a new one.
     Waits,
     /// It's over.
@@ -31,7 +31,7 @@ impl Running {
     pub fn now(&self, run: &Run) -> Now {
         match self.all().get(&run.name) {
             Some(vmm) if Weak::ptr_eq(&run.vmm, &Arc::downgrade(vmm)) => {
-                vmm.reach().clone().map_or(Now::Waits, Now::Runs)
+                vmm.reach().clone().map_or(Now::Waits, |reach| Now::Runs(Box::new(reach)))
             }
             _ => Now::Gone,
         }

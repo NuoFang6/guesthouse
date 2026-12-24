@@ -44,6 +44,9 @@ struct GuestPort {
     ready: bool,
     /// A program in the guest has it open.
     open: bool,
+    /// What the client has said so far isn't for the program that has it open, as it was said before that
+    /// one came. Always so while none has.
+    has_old_input: bool,
     sending: Option<Sending>,
     /// Taken from the ring and not filled yet. A chain can't be put back.
     receiving: Option<DescriptorChain>,
@@ -159,6 +162,7 @@ impl GuestSide {
             name: Arc::clone(name),
             ready: false,
             open: false,
+            has_old_input: true,
             sending: None,
             receiving: None,
         };
@@ -181,6 +185,19 @@ impl GuestSide {
     /// Whether a program in the guest has the port open.
     pub fn is_open(&self, at: usize) -> bool {
         self.ports.get(at).is_some_and(|port| port.open)
+    }
+
+    /// Whether what waits from the client of the named port at `at` was said before the program came that has
+    /// the port open, or none has.
+    pub fn has_old_input(&self, at: usize) -> bool {
+        self.ports.get(at).is_none_or(|port| port.has_old_input)
+    }
+
+    /// The old input has been seen to. What comes from now on is for the program that has the port open.
+    pub fn old_input_is_gone(&mut self, at: usize) {
+        if let Some(port) = self.ports.get_mut(at) {
+            port.has_old_input = !port.open;
+        }
     }
 
     /// Whether the guest would take input at the port now, by the last look.
@@ -235,7 +252,11 @@ impl GuestSide {
                     self.to_guest.open_port(id_of(at), true);
                 }
             }
-            PORT_OPEN => port.open = said.value != 0,
+            PORT_OPEN => {
+                port.open = said.value != 0;
+                // Kept if it's opened again before anybody looks.
+                port.has_old_input |= !port.open;
+            }
             _ => {}
         }
     }
@@ -322,7 +343,7 @@ impl GuestSide {
         let (_, q) = queues_of(at);
         let mut chains = CHAINS_PER_PASS;
         let mut bytes = BYTES_PER_PASS;
-        // While no program has the port open, input waits in the client's socket.
+        // While no program has the port open, input waits in the client's socket, or is dropped before this.
         while self.ports[at].open {
             let chain = match self.ports[at].receiving.take() {
                 Some(chain) => chain,
