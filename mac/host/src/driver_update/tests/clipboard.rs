@@ -82,7 +82,7 @@ fn reported_both(world: &World) {
     request::keep_heard(
         &world.folder,
         &report::parse(
-            "guesthouse: virtio-serial ok 0.1.302\nguesthouse: clipboard-helper ok ready-v8\n",
+            "guesthouse: virtio-serial ok 0.1.302\nguesthouse: clipboard-helper ok ready-v12\n",
             false,
         ),
     );
@@ -209,7 +209,7 @@ fn a_serial_driver_that_cannot_be_downloaded_stays_behind_and_the_rest_goes() {
     assert!(!sticks.run_file.contains("virtio-serial"));
     // Alone, the same failure is the answer.
     let world = World::new("clip-no-iso-alone", Guest::Windows);
-    request::keep_heard(&world.folder, &report::parse("guesthouse: clipboard-helper ok ready-v8", false));
+    request::keep_heard(&world.folder, &report::parse("guesthouse: clipboard-helper ok ready-v12", false));
     let mut sticks = Sticks::default();
     let refused = ask_for(&world, Action::Clipboard, &mut SiteWithIso { no_iso: true }, &mut sticks);
     assert!(refused.unwrap_err().starts_with("The serial port driver could not be downloaded"));
@@ -236,7 +236,7 @@ fn the_parts_alone_go_without_a_driver_and_end_once_each_has_a_final_word() {
     // This machine has not reported its start-time task, so it is shown the command.
     assert_eq!(waiting["clipboard"]["message"], words::RUN_COMMAND_NOW);
     assert_eq!(waiting["clipboard"]["command"], windows_task::ONE_TIME_COMMAND);
-    let later = "guesthouse: virtio-serial later 0.1.302\nguesthouse: clipboard-helper ok sign-in-v8\n";
+    let later = "guesthouse: virtio-serial later 0.1.302\nguesthouse: clipboard-helper ok sign-in-v12\n";
     assert_eq!(request::settle(&world.folder, Guest::Windows, &pending, later, false), Stage::Waiting);
     assert_eq!(world.machine_file()["stick"], STICK_IMAGE, "the next start checks the serial driver again");
     let done = format!("{later}guesthouse: virtio-serial ok 0.1.302\n");
@@ -277,7 +277,7 @@ fn the_parts_alone_are_refused_while_running_or_once_in() {
 fn an_install_records_both_parts_from_its_first_logons_own_report() {
     let world = World::new("clip-install", Guest::Windows);
     let said = "guesthouse: system installed\nguesthouse: virtio-serial ok 0.1.302\n\
-                guesthouse: clipboard-helper ok sign-in-v8\nguesthouse: driver installed\n\
+                guesthouse: clipboard-helper ok sign-in-v12\nguesthouse: driver installed\n\
                 guesthouse: start task 1\nguesthouse: first start ok\n";
     note_install(&world.folder, said);
     let record = clipboard_parts::record(&world.folder);
@@ -291,7 +291,7 @@ fn an_update_ends_a_false_closed_port_and_nothing_is_offered_after_it() {
     let world = World::new("clip-false-closed", Guest::Windows);
     // As an update left it whose installer took a missing port class for a closed port.
     let closed =
-        "guesthouse: virtio-serial ok 0.1.302\nguesthouse: clipboard-helper failed 0xportclosed-v8\n";
+        "guesthouse: virtio-serial ok 0.1.302\nguesthouse: clipboard-helper failed 0xportclosed-v12\n";
     request::keep_heard(&world.folder, &report::parse(closed, false));
     let before = status(&world.machine(), false);
     assert_eq!(before["clipboard"]["message"], words::PORT_CLOSED);
@@ -304,7 +304,7 @@ fn an_update_ends_a_false_closed_port_and_nothing_is_offered_after_it() {
         sticks.names.iter().any(|name| name == "guesthouse-remove.ps1"),
         "the repaired script goes along"
     );
-    let said = "guesthouse: clipboard-helper ok ready-v8\n";
+    let said = "guesthouse: clipboard-helper ok ready-v12\n";
     assert_eq!(request::settle(&world.folder, Guest::Windows, &pending, said, false), Stage::ClipboardEnded);
     let after = status(&world.machine(), false);
     assert!(after["clipboard"]["offer"].is_null());
@@ -312,7 +312,7 @@ fn an_update_ends_a_false_closed_port_and_nothing_is_offered_after_it() {
 
     // A test build's higher number is no reason for an offer either.
     let mut record = clipboard_parts::record(&world.folder);
-    record.helper_version = 10;
+    record.helper_version = 12;
     let kept = serde_json::to_string(&record).unwrap();
     std::fs::write(world.folder.join("clipboard-parts.json"), kept).unwrap();
     assert!(clipboard_parts::wanted(&world.folder, Some(Guest::Windows)).is_empty());
@@ -327,7 +327,7 @@ fn the_stick_stays_for_port_migration_even_when_graphics_is_done() {
     let said = "guesthouse: graphics-driver ok 0.0.0\nguesthouse: clipboard-helper restart ports\n";
     assert_eq!(request::settle(&world.folder, Guest::Windows, &pending, said, false), Stage::NeedsRestart);
     assert_eq!(world.machine_file()["stick"], STICK_IMAGE);
-    let done = format!("{said}guesthouse: clipboard-helper ok ready-v8\n");
+    let done = format!("{said}guesthouse: clipboard-helper ok ready-v12\n");
     assert!(matches!(
         request::settle(&world.folder, Guest::Windows, &pending, &done, false),
         Stage::Ended(_)

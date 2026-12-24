@@ -8,10 +8,10 @@ pub(crate) use crate::net::gso::{GsoError, MAX_GSO_SEGMENTS, MIN_GSO_MSS};
 pub(crate) use crate::net::gso::{MAX_BATCH_SEGMENTS, segment_gso_frame, validate_gso_segment_count};
 #[cfg(unix)]
 pub(crate) use crate::net::mapped::MappedNetShm;
-use crate::shm::ShmRegion;
 /// A section is mapped the same way by whoever has its handle.
 #[cfg(windows)]
 pub(crate) use crate::shm::ShmRegion as MappedNetShm;
+use crate::shm::{ShmRegion, shm_read_bytes, shm_write_bytes};
 use guesthouse_kosm_bus_proto::{
     KOSM_BUS_MSIX_NET_RX_BASE, KOSM_BUS_MSIX_NET_TX_BASE, KOSM_BUS_RING_F_GUEST_TO_HOST,
     KOSM_BUS_RING_F_HOST_TO_GUEST, KOSM_BUS_RING_F_IRQ_COALESCE, KOSM_BUS_RING_MAGIC, KOSM_BUS_RING_VERSION,
@@ -368,7 +368,9 @@ impl NetTxRings {
     /// Drains up to `TX_BATCH_LIMIT` frames per queue across all TX queues in round-robin order.
     ///
     /// Copies each validated frame into `scratch` (avoiding aliasing guest-mutable SHM) and
-    /// invokes `on_frame(frame_slice, meta)`. Updates `ctrl.arena_tail`, `hdr.tail`, and wakes
+    /// invokes `on_frame(frame_slice, meta)`. A short MSS goes to the GSO check with an empty
+    /// slice, as the descriptor alone is enough to reject it and count the drop.
+    /// Updates `ctrl.arena_tail`, `hdr.tail`, and wakes
     /// any stopped guest TX queue via `MSIX_NET_TX_BASE + q`.
     ///
     /// Returns `(total_consumed, hit_batch_stop)`.
@@ -462,17 +464,18 @@ impl NetTxRings {
                 continue;
             };
 
-            scratch.clear();
-            scratch.reserve(data_len);
-            // SAFETY: `src_ptr` covers `data_len` bytes within the mapped BAR 4 SHM slice,
-            // and `scratch` has capacity >= `data_len` with non-overlapping host allocation.
-            unsafe {
-                std::ptr::copy_nonoverlapping(src_ptr, scratch.as_mut_ptr(), data_len);
-                scratch.set_len(data_len);
-            }
-
             let meta = TxFrameMeta { flags: desc.flags, gso_size: desc.gso_size };
-            match on_frame(scratch.as_slice(), meta) {
+            let len = if meta.small_mss() { 0 } else { data_len };
+            // The guest can still write to its arena. Keep the scratch space initialized between
+            // frames, and only pass on what this descriptor covered.
+            if scratch.len() < len {
+                scratch.resize(len, 0);
+            }
+            let frame = &mut scratch[..len];
+            // SAFETY: `ptr_at` checked the whole frame in the mapped arena.
+            unsafe { shm_read_bytes(src_ptr, frame) };
+
+            match on_frame(frame, meta) {
                 TxDrainAction::Consumed => {
                     tail = tail.wrapping_add(1);
                     consumed += 1;
@@ -668,11 +671,8 @@ impl NetRxRings {
         let ctrl = self.shm.net_ring_ctrl_at(qs.ctrl_off);
 
         let dst_ptr = self.shm.ptr_at(qs.arena_off + data_off as usize, frame_len).ok_or(())?;
-        // SAFETY: `dst_ptr` lies inside the producer-owned unoccupied arena span before `head`
-        // is advanced with `Release` ordering; `frame` is a disjoint host slice.
-        unsafe {
-            std::ptr::copy_nonoverlapping(frame.as_ptr(), dst_ptr, frame_len);
-        }
+        // SAFETY: `ptr_at` checked the whole range. The guest can look even before we publish it.
+        unsafe { shm_write_bytes(dst_ptr, frame) };
 
         let mut flags = KOSM_NET_DESC_F_DATA_VALID;
         if wrapped {

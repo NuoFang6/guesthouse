@@ -80,6 +80,8 @@ use std::time::Instant as ConnectionInstant;
 const NEIGHBOR_REFRESH_INTERVAL: Duration = Duration::from_secs(25);
 /// Cadence for background idle/timeout reaping (closed sockets & timer expirations reap immediately).
 const REAP_INTERVAL: Duration = Duration::from_millis(250);
+/// How long a guest that always has more to send can keep the host waiting between batches.
+const BUSY_POLL_INTERVAL: Duration = Duration::from_millis(1);
 /// What a socket held to an interface gets once that has gone. Windows holds none to one.
 #[cfg(unix)]
 const INTERFACE_GONE: i32 = libc::ENODEV;
@@ -551,6 +553,7 @@ impl NetEngine {
     /// can retain them across sessions or drop them cleanly.
     pub(crate) fn run(mut self) -> PreboundHostFwds {
         let mut events = [crate::os_poll::Event::default(); 64];
+        let mut next_poll = Instant::now();
 
         loop {
             if self.reset_flag.swap(false, Ordering::AcqRel) {
@@ -606,27 +609,22 @@ impl NetEngine {
             // 7. Coalesced RX MSI-X raise for all frames pushed in this turn.
             self.dev.tx_sink.rings.flush_rx_irqs();
 
-            // If a full TX batch was drained or progress was made and more TX work is waiting,
-            // keep spinning without blocking to sustain multi-Gbit/s streaming.
-            if (drained_tx > 0 || pumped) && self.has_immediate_tx_work() {
-                continue;
-            }
-
-            // 8. Dekker sleep protocol: arm cons_sleeping = 1 and re-check TX rings before sleep.
-            if self.tx_rings.as_ref().expect("tx_rings present").prepare_sleep_check_tx() {
+            // A download can keep the guest busy indefinitely. Look for answers, new connections
+            // and a stop request even when there is no reason to sleep.
+            let busy = ((drained_tx > 0 || pumped) && self.has_immediate_tx_work())
+                || self.tx_rings.as_ref().expect("tx_rings present").prepare_sleep_check_tx();
+            if busy && now_std < next_poll {
                 continue;
             }
 
             self.resume_forwards();
-
-            // 9. Compute the poll timeout (None = 0 idle wakeups/s when idle!).
-            let timeout = self.compute_wait_timeout();
-
+            next_poll = now_std + BUSY_POLL_INTERVAL;
+            let timeout = if busy { Some(Duration::ZERO) } else { self.compute_wait_timeout() };
             let n = match self.kq.wait(&mut events, timeout) {
                 Ok(n) => n,
                 Err(_) => break,
             };
-            if n == 0 {
+            if n == 0 && !busy {
                 // Timer expired: ensure expired TCP/UDP/DNS/ICMP entries reap on the next turn.
                 self.force_reap = true;
             }

@@ -91,6 +91,13 @@ enum vdec_cmd {
  * HEVC Main10, VP9 profile 2 and AV1 streams of 10 bits in IOSurface mode. */
 #define VDEC_OPEN_10BIT 0x10u
 #define VDEC_FEAT_10BIT 0x10u
+/* VP9 and AV1 only. One presentation time per DECODE: zero or more hidden frames, then
+ * optionally one shown frame. Only the shown picture comes back. FLUSH forgets references.
+ * AV1 still starts with the sequence header above. A frame may also be a sized FRAME_HEADER
+ * followed by its sized TILE_GROUPs, or a FRAME_HEADER showing a slot. Short reference
+ * signalling with all slots present and a size from a reference are allowed. */
+#define VDEC_OPEN_TEMPORAL 0x20u
+#define VDEC_FEAT_TEMPORAL 0x20u
 /* FRAME: rows without gaps, luma then interleaved chroma of half as many rows (rounded up). A chroma
  * row of an odd width is one sample longer than a luma row.
  * ERR.extra: 1 OPEN without a free session or with an unknown codec, 2 unknown session, 3 the

@@ -325,7 +325,8 @@ static id<MTLRenderPipelineState> make_pipeline(
 
 - (void)updateCursorGlyphWidth:(uint32_t)w height:(uint32_t)h hotX:(uint32_t)hx hotY:(uint32_t)hy bgra:(const uint8_t *)pixels bytes:(size_t)len {
     size_t need = (size_t)w * (size_t)h * 4u;
-    if (!_device || w == 0 || h == 0 || w > 256 || h > 256 || !pixels || len < need) return;
+    // 256 from the guest, and an outline.
+    if (!_device || w == 0 || h == 0 || w > 512 || h > 512 || !pixels || len < need) return;
     @autoreleasepool {
         MTLTextureDescriptor *desc =
             [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm

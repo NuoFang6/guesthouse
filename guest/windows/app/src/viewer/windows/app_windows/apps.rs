@@ -7,6 +7,9 @@ use super::native::*;
 use super::picture::{Image, png_on_square, png_stretched};
 use super::state::*;
 use super::xml;
+use crate::viewer::package_id::{
+    AUMID_PREFIX as AUMID, IdentityAction, is_packaged_aumid, packaged_shell_path,
+};
 use guesthouse_basics::text::base64_encode;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -256,26 +259,15 @@ pub fn apps(link: Arc<Link>, n: i64, icons: bool) {
     });
 }
 
-/// How the id of a packaged program starts, here and in a window's `app`.
-const AUMID: &str = "aumid:";
-/// How many characters of a package's family name say who made it.
-const PUBLISHER: usize = 13;
-
 /// Whether this is a packaged program's Application User Model ID: Name_publisher!App. An ordinary
 /// program in the list of all programs has a path there, or a word of its own choice.
 pub fn is_packaged(aumid: &str) -> bool {
-    let Some((family, app)) = aumid.split_once('!') else { return false };
-    let Some((name, publisher)) = family.rsplit_once('_') else { return false };
-    let plain = |text: &str| {
-        !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-    };
-    plain(name) && plain(app) && publisher.len() == PUBLISHER && plain(publisher)
+    is_packaged_aumid(aumid)
 }
 
 /// What the shell starts a packaged program by, from the id `apps` gave it. None for another id.
 pub fn packaged_path(id: &str) -> Option<String> {
-    let aumid = id.strip_prefix(AUMID).filter(|aumid| is_packaged(aumid))?;
-    Some(format!("shell:AppsFolder\\{aumid}"))
+    packaged_shell_path(id)
 }
 
 /// The folder of the package a packaged program is of, "" when Windows does not say.
@@ -477,8 +469,6 @@ pub fn shell_start(path: &str, args: &str) -> Result<(), String> {
 // "aumid:" and the Application User Model ID of a packaged (Store) app. A Store app's window belongs to
 // ApplicationFrameHost.exe, the same process for all of them, so the program is the process of the
 // CoreWindow inside the frame. `name` is what the program calls itself, not the window's title.
-// scans a frame host's window waits for its CoreWindow before it counts as the host's own
-const ID_TRIES_MOST: i32 = 3;
 
 /// Something of a process read into a buffer of a given length, "" when it cannot be.
 fn process_text(
@@ -722,22 +712,50 @@ fn read_manifest(folder: &str) -> Result<Option<xml::Document>, String> {
 }
 
 impl Helper {
-    pub fn identify(&mut self, h: Hwnd) {
-        let c = &mut self.cells[h];
-        c.id_tries += 1;
-        let mut pid = c.pid;
-        let host = c.exe.eq_ignore_ascii_case("ApplicationFrameHost.exe");
-        if host {
-            let real = core_window_pid(c.src);
-            if real != 0 && real != pid {
-                pid = real;
-            } else if c.id_tries <= ID_TRIES_MOST {
-                // the CoreWindow comes a moment after its frame: ask again at the next scan
-                return;
-            }
+    pub fn maybe_identify(&mut self, h: Hwnd, now: i64) {
+        let should = {
+            let c = &mut self.cells[h];
+            let host = c.exe.eq_ignore_ascii_case("ApplicationFrameHost.exe");
+            c.id_state.should_identify(host, c.dormant_at, now)
+        };
+        if should {
+            self.identify(h, now);
+        }
+    }
+
+    pub fn identify(&mut self, h: Hwnd, now: i64) {
+        let (src, base_pid, host, was_settled, prev_app_pid, has_app) = {
+            let c = &self.cells[h];
+            (
+                c.src,
+                c.pid,
+                c.exe.eq_ignore_ascii_case("ApplicationFrameHost.exe"),
+                c.id_state.settled,
+                c.app_pid,
+                !c.app.is_empty(),
+            )
+        };
+        let core_pid = if host { core_window_pid(src) } else { 0 };
+        let action = {
+            let c = &mut self.cells[h];
+            let action = c.id_state.step(host, base_pid, core_pid, now);
+            c.id_tries = c.id_state.tries;
+            c.id_settled = c.id_state.settled;
+            action
+        };
+        let pid = match action {
+            IdentityAction::Wait | IdentityAction::KeepWaiting => return,
+            IdentityAction::Fallback(pid) | IdentityAction::Resolved(pid) => pid,
+        };
+        if was_settled && prev_app_pid == pid && has_app {
+            return;
         }
         let path = full_path_of(pid);
         let aumid = aumid_of(pid);
+        if path.is_empty() && aumid.is_empty() && was_settled && host {
+            self.cells[h].id_state.keep_retrying(now);
+            return;
+        }
         let app = if aumid.is_empty() { path.clone() } else { format!("aumid:{aumid}") };
         let name = self.name_of_program(&app, &path, pid);
         let c = &mut self.cells[h];
@@ -772,7 +790,9 @@ impl Helper {
             }
         }
         let name = at_most_100(name);
-        self.program_names.insert(key, name.clone());
+        if !name.is_empty() {
+            self.program_names.insert(key, name.clone());
+        }
         name
     }
 

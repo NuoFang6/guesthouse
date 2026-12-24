@@ -5,6 +5,7 @@ use std::io;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::pci::xhci::StickImage;
 use crate::pci::{AhciPci, NvmePci};
 use crate::storage::patience::Aside;
 use crate::virtio::VirtioBlkDevice;
@@ -21,6 +22,7 @@ pub(in crate::machine) fn flush_disks<'a>(
     nvme: impl Iterator<Item = &'a Arc<NvmePci>>,
     virtio: &[Arc<VirtioBlkDevice>],
     sata: &[Arc<AhciPci>],
+    stick: Option<&Arc<StickImage>>,
 ) -> Vec<String> {
     let mut flushes: Vec<(String, Flush)> = Vec::new();
     for (index, disk) in nvme.enumerate() {
@@ -34,6 +36,10 @@ pub(in crate::machine) fn flush_disks<'a>(
     for (index, disk) in sata.iter().enumerate() {
         let disk = Arc::clone(disk);
         flushes.push((format!("SATA disk {index}"), Box::new(move || disk.sync_disk(patience))));
+    }
+
+    if let Some(stick) = stick.cloned() {
+        flushes.push(("USB stick".into(), Box::new(move || stick.sync())));
     }
 
     let asked = Instant::now();
@@ -72,7 +78,7 @@ mod tests {
         // Goes before the devices, which wait for their disks.
         let _holds = holds;
         let asked = Instant::now();
-        let errors = flush_disks(PATIENCE, std::iter::empty(), &virtio, &[]);
+        let errors = flush_disks(PATIENCE, std::iter::empty(), &virtio, &[], None);
         assert!(asked.elapsed() < 2 * PATIENCE, "{:?}", asked.elapsed());
         assert_eq!(errors.len(), 2, "{errors:?}");
         for (index, error) in errors.iter().enumerate() {
@@ -90,14 +96,14 @@ mod tests {
         // The guest goes on in between, as far as the disk lets it.
         for _ in 0..2 {
             let asked = Instant::now();
-            let errors = flush_disks(PATIENCE, std::iter::empty(), &virtio, &[]);
+            let errors = flush_disks(PATIENCE, std::iter::empty(), &virtio, &[], None);
             assert!(asked.elapsed() < 4 * PATIENCE, "{:?}", asked.elapsed());
             assert_eq!(errors, ["flush virtio-blk 0 failed: the disk has not answered"]);
         }
         assert_eq!(*disks[1].flushes.lock().unwrap(), [1, 1]);
         std::thread::scope(|scope| {
             // However long, as on a Mac.
-            let pause = scope.spawn(|| flush_disks(Duration::MAX, std::iter::empty(), &virtio, &[]));
+            let pause = scope.spawn(|| flush_disks(Duration::MAX, std::iter::empty(), &virtio, &[], None));
             until("it is not asked again", || disks[0].flushes.lock().unwrap().len() == 3);
             let early = pause.is_finished();
             drop(hold);

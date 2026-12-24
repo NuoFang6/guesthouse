@@ -376,6 +376,7 @@ pub(super) fn run_net_helper(initial_ppid: libc::pid_t, args: &[String]) -> Resu
 
     let stop = bound.stop_handle();
     let _sig = sig_pipe.start_relay(move || stop.stop())?;
+    report_ready()?;
     bound.run().map_err(|e| format!("run net-helper: {e}"))
 }
 

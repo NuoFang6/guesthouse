@@ -256,6 +256,7 @@ impl WindowsMachine {
             board.nvme_primary.iter().chain(&board.nvme_extras),
             &board.blk_devices,
             &board.sata_disks,
+            board.xhci.as_ref().and_then(|x| x.stick.as_ref()),
             nvram.clone().map(|nvram| move || nvram.flush()),
             board.tpm_crb.as_ref(),
         )?;
