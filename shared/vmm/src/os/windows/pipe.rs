@@ -50,7 +50,8 @@ const CHUNK: usize = 4096;
 ///
 /// In a `container` this process has little trust itself (`LW`), and can't ask for more than it has. The
 /// container has to be let at the pipe too, or its own program could make only the first of the instances.
-/// What keeps a browser's sandbox out then is that the service starts such a VMM, as a user of Windows' own.
+/// A browser's sandbox stays out all the same: Windows refuses a program of little trust what one single container
+/// is let at, unless it's that container's own. That's as seen on Windows 11 (build 26300), in the tests.
 fn access_text(user: &str, container: Option<&str>) -> String {
     match container {
         None => format!("O:{user}D:P(A;;FA;;;{user})S:(ML;;NWNR;;;ME)"),

@@ -442,6 +442,22 @@ fn in_console(console: HPCON, place: &Place) -> Process {
     }
 }
 
+/// Without a helper that it's given, the VMM starts one, unless the machine has no network.
+#[test]
+fn the_log_names_the_net_helper_that_the_vmm_started() {
+    let Some(_turn) = turn() else { return };
+    for (more, named) in [(&[][..], true), (&["--no-net", "1"], false)] {
+        let place = Place::new();
+        let vmm = place.start(more);
+        wait_for(|| place.console() == "R\n");
+        assert_eq!(place.ask("powerdown"), json!({"ok": true}));
+        let (code, said) = (vmm.exit_code(), place.said());
+        assert_eq!(code, 0, "{said}");
+        assert!(said.contains("sandbox=partial container=no"), "{said}");
+        assert_eq!(said.contains("talk to a net helper"), named, "{said}");
+    }
+}
+
 #[test]
 fn ctrl_c_ctrl_break_and_closing_the_console_end_the_machine_cleanly() {
     let Some(_turn) = turn() else { return };
