@@ -10,7 +10,7 @@ use super::{linux_boot, volumes};
 use crate::events::Sink;
 use crate::guest::fedora;
 use crate::guest::linux::{
-    ACCOUNT, Distro, FILES, HOSTS, LABEL, USER_DATA, WSL_DRIVERS, WSL_LIB, account, unix_text,
+    ACCOUNT, COPY, Distro, FILES, HOSTS, LABEL, USER_DATA, WSL_DRIVERS, WSL_LIB, account, unix_text,
 };
 use crate::machine::{Desktop, Guest};
 use crate::record::{Record, files_disk};
@@ -23,6 +23,9 @@ use guesthouse_hcs::guest_volume::{Entry, GuestVolume};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+
+/// What a firmware starts from a disk of which it knows nothing. On the files disk that is the installer.
+const LOADER: &str = r"EFI\BOOT\BOOTX64.EFI";
 
 /// The file on the files disk that names the shares for gpu.sh, a line each, as `NAME PORT ro` or
 /// `NAME PORT rw`.
@@ -233,12 +236,12 @@ fn desktop_files(
 /// Brings the host's GPU files on the files disk up to date with the host's, while no machine has
 /// the disk open. Only the disk prepare made is touched: one FAT32 volume labelled CIDATA. The
 /// guest has the disk read-only, so its installer can't take its account and answer file off it
-/// once it has installed, and they're taken off here, at the first start after `installed`.
+/// once it has installed, and they're taken off here, at the first start once `record` says so.
 pub fn refresh_disk(
     files: &Path,
     card: Option<&Card>,
     shares: &[Share],
-    installed: bool,
+    record: &Record,
     hosts: Option<&str>,
     sink: &dyn Sink,
 ) -> Result<(), String> {
@@ -264,18 +267,8 @@ pub fn refresh_disk(
             made.label
         ));
     }
-    if installed {
-        for path in [ACCOUNT, USER_DATA, fedora::KICKSTART] {
-            match guest.remove_file(path) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.to_string()),
-                _ => {}
-            }
-        }
-        // The desktop's files were for the install alone (about 25 MB).
-        match guest.remove_tree(Path::new(GUEST_SCRIPTS).join(DESKTOP_FOLDER)) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.to_string()),
-            _ => {}
-        }
+    if record.installed {
+        take_off_the_installers(&guest)?;
     }
     // Who may sign in by SSH besides the loopback. With nothing to tell, the file goes, and only the
     // loopback may.
@@ -285,7 +278,27 @@ pub fn refresh_disk(
             let _ = guest.remove_file(HOSTS);
         }
     }
+    match &record.copy {
+        Some(number) => write(&guest, COPY, &format!("{number}\n"))?,
+        None => {
+            let _ = guest.remove_file(COPY);
+        }
+    }
     refresh(&guest, card, shares, sink)
+}
+
+/// Takes off the files disk what was for the installer alone. What starts the installer is part of that: a firmware
+/// that can't start the machine's own disk may look for a loader on every other, and the installer would empty it.
+fn take_off_the_installers(guest: &GuestVolume) -> Result<(), String> {
+    let gone = |removed: io::Result<()>| match removed {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.to_string()),
+        _ => Ok(()),
+    };
+    for path in [LOADER, ACCOUNT, USER_DATA, fedora::KICKSTART] {
+        gone(guest.remove_file(path))?;
+    }
+    // The desktop's files, about 25 MB.
+    gone(guest.remove_tree(Path::new(GUEST_SCRIPTS).join(DESKTOP_FOLDER)))
 }
 
 /// The GPU files on the files disk at `root`. WSL's own libraries go first and the driver's on top,
@@ -411,6 +424,8 @@ mod tests {
 mod link_tests {
     use super::*;
     use crate::events::Kept;
+    use crate::guest::arch;
+    use crate::guest::linux::BOOT_FILES;
     use crate::windows::tests::junction;
 
     /// A folder standing in for the files disk's volume, one for the host's own files beside it,
@@ -433,6 +448,25 @@ mod link_tests {
             memory: None,
         };
         (base, root, host, card)
+    }
+
+    #[test]
+    fn a_guest_that_is_set_up_has_nothing_left_that_starts_its_installer() {
+        let (base, root, _, _) = scratch("installers");
+        let guest = GuestVolume::open(&root).unwrap();
+        for path in [LOADER, ACCOUNT, r"guesthouse\start.sh"] {
+            write(&guest, path, "there").unwrap();
+        }
+        // The second time there is nothing to take off.
+        for _ in 0..2 {
+            take_off_the_installers(&guest).unwrap();
+            assert!(!root.join(LOADER).exists() && !root.join(ACCOUNT).exists());
+            assert!(root.join(r"guesthouse\start.sh").exists());
+        }
+        // Each installer's is where that is.
+        assert_eq!((BOOT_FILES[0].1, arch::LOADER.1), (LOADER, LOADER));
+        drop(guest);
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

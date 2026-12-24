@@ -4,12 +4,16 @@
 
 use std::cell::Cell;
 use std::net::{Ipv4Addr, UdpSocket};
+use std::os::windows::io::AsHandle;
 use std::process::{ChildStderr, Command, Stdio};
+use std::sync::atomic::AtomicU32;
 use std::time::{Duration, Instant};
 
 use kosm_bus_host::NetHostFwd;
 use kosm_bus_host::fd::RawFd;
-use kosm_bus_host::net::{NetHelperProgram, NetHelperSetup, run_net_helper};
+use kosm_bus_host::net::{
+    NetHelperProgram, NetHelperSetup, StartedNetHelper, run_net_helper, start_bridged_helper,
+};
 
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Threading::TerminateProcess;
@@ -19,6 +23,9 @@ use super::*;
 use crate::error::VmmError;
 use crate::traits::{IrqChip, MsiMessage};
 use crate::virtio::queue::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
+
+#[path = "../../../../../../mac/kosm-bus-host/src/net/switch_port/stand_in.rs"]
+pub(crate) mod stand_in;
 
 /// Stands before what the child is to be, where the harness sees only the name of a test to leave out.
 const CHILD: &str = "--skip=as-a-";
@@ -162,6 +169,46 @@ fn frames_go_both_ways_whole_and_a_reset_card_works_again() {
             let len = rig.peer.recv(&mut answer).unwrap();
             assert!(answer[..len] == data);
         }
+    }
+}
+
+/// Starts the helper of a guest that is bridged, in its jail, as whoever starts the VMM does.
+pub(crate) fn on_a_switch(mac: [u8; 6]) -> (StartedNetHelper, stand_in::StandIn) {
+    // One jail for each, as for machines.
+    static MACHINES: AtomicU32 = AtomicU32::new(0);
+    let machine =
+        u128::from_be_bytes(*b"gh_vmm_test_brdg") + u128::from(MACHINES.fetch_add(1, Ordering::Relaxed));
+    let (port, network) = stand_in::stand_in();
+    (start_bridged_helper(&helper("helper"), mac, 1500, port.as_handle(), machine).unwrap(), network)
+}
+
+/// On the network itself, where the guest is heard as its own card and as no other.
+#[test]
+fn a_bridged_guest_s_frames_go_both_ways_whole() {
+    let (StartedNetHelper { helper: _helper, for_vmm, .. }, network) = on_a_switch(MAC);
+    let guest = Guest::new(HelperNetCard::adopt(for_vmm, MAC, 1500).unwrap());
+    let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let rig = Rig { guest, peer, offered: Cell::new(0) };
+    let another = [2, 0, 0, 0, 0, 9];
+    let frame = |to: [u8; 6], from: [u8; 6], data: &[u8]| [&to[..], &from, &[8, 0], data].concat();
+    for round in 1..=3u8 {
+        rig.guest.driver_up();
+        rig.offered.set(0);
+        let data: Vec<u8> = (0..1500u32).map(|n| (n as u8) ^ round).collect();
+        rig.guest.send(1, &frame(another, another, &data));
+        rig.guest.wait_used(TX_QUEUE, 1);
+        let mine = frame(another, MAC, &data);
+        rig.guest.send(2, &mine);
+        assert!(network.next(|_| true) == mine, "it came out changed, or as another card's");
+        let for_it = frame(MAC, another, &data);
+        network.send(&[&frame(another, another, b"not for it"), &for_it]);
+        assert!(rig.next_frame(|_| true) == for_it);
+    }
+    drop(network);
+    let end = Instant::now() + PATIENCE;
+    while rig.guest.link() != 0 {
+        assert!(Instant::now() < end, "the link stays up without a network");
+        thread::sleep(Duration::from_millis(1));
     }
 }
 

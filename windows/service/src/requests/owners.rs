@@ -78,7 +78,10 @@ pub fn named(request: &Request) -> Option<&str> {
         Request::Start { name }
         | Request::Stop { name }
         | Request::End { name }
+        | Request::Pause { name }
+        | Request::Continue { name }
         | Request::Screen { name }
+        | Request::RemoteDesktop { name }
         | Request::View { name }
         | Request::Delete { name }
         | Request::Grow { name, .. }
@@ -89,6 +92,7 @@ pub fn named(request: &Request) -> Option<&str> {
         | Request::Watch { name }
         | Request::Change { name, .. }
         | Request::Move { name, .. }
+        | Request::Duplicate { name, .. }
         | Request::Share { name, .. }
         | Request::RemoteView { name }
         | Request::PairClose { name }

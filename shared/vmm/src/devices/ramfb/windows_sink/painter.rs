@@ -10,7 +10,7 @@ use super::super::RamFbConfig;
 use super::super::cards::{Card, Cards, Progress};
 use super::super::view::View;
 use super::{Complaints, RING_SLOTS, Shape};
-use crate::mem::GuestMemory;
+use crate::mem::{GuestMemory, Kept};
 use crate::os::RawObject;
 
 /// A copy takes a millisecond. A card that needs this long has hung, and Windows is about to restart it.
@@ -55,6 +55,8 @@ struct Parts<C: Card> {
     // Before the view that it was made from.
     picture: Option<C::Picture>,
     view: Option<View>,
+    /// Keeps the RAM that the view shows from being given back to the PC.
+    kept: Option<Kept>,
     ring: Option<Ring<C::Texture>>,
     card: C,
 }
@@ -68,7 +70,7 @@ pub(super) struct Painter<C: Card> {
 
 impl<C: Card> Painter<C> {
     fn new(name: String, card: C) -> Self {
-        let parts = ManuallyDrop::new(Parts { picture: None, view: None, ring: None, card });
+        let parts = ManuallyDrop::new(Parts { picture: None, view: None, kept: None, ring: None, card });
         Self { name, parts, copying: None }
     }
 
@@ -83,7 +85,10 @@ impl<C: Card> Painter<C> {
         if parts.view.as_ref().is_none_or(|view| view.cfg() != cfg) {
             parts.picture = None;
             parts.view = None;
-            let offset = mem.checked_offset(cfg.addr, cfg.stride as usize * cfg.height as usize);
+            parts.kept = None;
+            let size = cfg.stride as usize * cfg.height as usize;
+            let kept = mem.keep(cfg.addr, size);
+            let offset = mem.checked_offset(cfg.addr, size).filter(|_| kept.is_some());
             let offset = offset.ok_or_else(|| io::Error::other("it isn't in guest RAM"))?;
             // SAFETY: guest RAM's own section, a whole number of MiB long, and the picture was just found to be
             // in it.
@@ -91,6 +96,7 @@ impl<C: Card> Painter<C> {
             // SAFETY: the two stay together, and the view goes last.
             parts.picture = Some(unsafe { parts.card.picture(&view) }?);
             parts.view = Some(view);
+            parts.kept = kept;
         }
         if let Some(generation) = *new_ring {
             parts.ring = None;
@@ -104,7 +110,7 @@ impl<C: Card> Painter<C> {
 
     fn begin(&mut self, begun: Begun) -> io::Result<()> {
         assert!(self.copying.is_none(), "one after the other");
-        let Parts { picture: Some(picture), view: Some(view), ring: Some(ring), card } = &mut *self.parts
+        let Parts { picture: Some(picture), view: Some(view), ring: Some(ring), card, .. } = &mut *self.parts
         else {
             return Err(io::Error::other("there is nothing to copy"));
         };
@@ -283,6 +289,7 @@ impl<C: Cards> Studio<C> {
 
     /// The viewer that all of this was for has gone.
     pub(super) fn clear(&mut self) {
+        self.cards.start_over();
         if let Some(mut painter) = self.painter.take()
             && painter.is_busy()
         {

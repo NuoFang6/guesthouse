@@ -59,6 +59,27 @@ pub(super) struct WantedSize {
     hears: Option<Box<dyn Fn(u32, u32) + Send>>,
 }
 
+/// The sizes that several viewers at the same sink would like. The last one to say something new counts, as with one
+/// viewer after the other, and it still does once that has gone.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(super) struct Wishes {
+    each: Vec<Option<(u32, u32)>>,
+    last: Option<(u32, u32)>,
+}
+
+#[cfg(any(windows, test))]
+impl Wishes {
+    /// The size that counts, now that each would like `each`, which has them in the same order every time.
+    pub(super) fn now(&mut self, each: Vec<Option<(u32, u32)>>) -> Option<(u32, u32)> {
+        let is_new = |(at, wish): &(usize, &Option<(u32, u32)>)| self.each.get(*at) != Some(*wish);
+        let new = each.iter().enumerate().filter(is_new).filter_map(|(_, wish)| *wish).next_back();
+        self.last = new.or(self.last);
+        self.each = each;
+        self.last
+    }
+}
+
 impl RamFbState {
     /// What there is to see, and the memory that it's in: `ram` for the framebuffer.
     pub(super) fn shown(&self, ram: &Arc<GuestMemory>) -> Option<(Arc<GuestMemory>, ActiveRamFb)> {

@@ -181,6 +181,20 @@ fn a_variable_is_there_after_a_reset_and_for_the_next_process() {
     }
 }
 
+/// The firmware's own drivers for the USB controller and for drives on it find the stick.
+#[test]
+fn the_firmware_starts_a_program_from_a_usb_stick() {
+    let (Some(code), Some(vars)) = (built("OVMF_CODE.fd"), built("OVMF_VARS.fd")) else { return };
+    let _turn = one_at_a_time();
+    let vars = std::fs::read(vars).unwrap();
+    let mut machine = Setup::new(code, &vars, &vec![0; 1 << 20], DiskController::Nvme);
+    let stick = machine.folder.path().join("stick.img");
+    std::fs::write(&stick, fat(&[(PROGRAM, &counter(2))])).unwrap();
+    machine.cfg.usb_stick = Some(stick);
+    let (end, log) = machine.run();
+    assert_eq!((end, said(&log).len()), (ExitReason::PowerOff, 2), "{log}");
+}
+
 #[test]
 fn secure_boot_starts_only_what_its_keys_allow() {
     let (Some(code), Some(vars)) = (built("OVMF_CODE.fd"), built("OVMF_VARS.secboot.fd")) else { return };

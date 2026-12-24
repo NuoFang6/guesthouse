@@ -5,11 +5,12 @@
 //! page, and on a busy PC each page costs the guest a tenth of a millisecond: 8 seconds for 256 MiB. Asked for a
 //! whole piece at once, it takes less than that for all 512 pages. So the guest leaves at the first access, finds the
 //! piece there, and does its instruction again. What it never gets to takes nothing from the PC.
+//! RAM that it gives back is missing again after that, so it gets it as fast the next time.
 
 use std::any::Any;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use windows_sys::Win32::System::Hypervisor::*;
 
@@ -18,7 +19,7 @@ use super::partition::WhpPartition;
 use crate::arch::x86_64::X86PFlashBacking;
 use crate::error::VmmError;
 use crate::hypervisor::Stage2Mapper;
-use crate::mem::GuestMemory;
+use crate::mem::{GuestMemory, GuestSide};
 use crate::os::{SUPERPAGE_ALIGN, has_ram_to_spare, host_page_size};
 
 const PIECE: u64 = SUPERPAGE_ALIGN as u64;
@@ -33,6 +34,8 @@ struct Mapping {
     writable: bool,
     /// For RAM, whether the guest has each piece by now. Of anything else it has all from the start.
     pieces: Option<Vec<bool>>,
+    /// Whether the guest may still have some of what counts as missing. Then the memory is kept for good.
+    unsure: bool,
     /// What keeps the memory alive, for as long as the guest can reach it.
     _owner: Option<Arc<dyn Any + Send + Sync>>,
 }
@@ -77,7 +80,35 @@ impl Mapping {
             self.mark(&range, unmapped.is_err());
             result = result.and(unmapped);
         }
+        if self.unsure {
+            return result.and(Err(VmmError::hypervisor("the guest may still have some of its RAM")));
+        }
         result
+    }
+
+    /// Take some pieces of RAM from the guest. It gets each again at its next access there.
+    fn take(&mut self, partition: &WhpPartition, range: &Range<u64>) -> Result<(), VmmError> {
+        for there in self.there() {
+            let part = there.start.max(range.start)..there.end.min(range.end);
+            if part.is_empty() {
+                continue;
+            }
+            let taken = unmap(partition, &part);
+            if taken.is_err() {
+                // Some of it may be gone. Windows replaces what is still there.
+                let host = self.host + (part.start - self.ipa) as usize;
+                self.not_taken(&part, map(partition, host, &part).is_ok());
+                return taken;
+            }
+            self.mark(&part, false);
+        }
+        Ok(())
+    }
+
+    /// Note what became of pieces that Windows didn't take. Unless they are all `back`, the guest may still have some.
+    fn not_taken(&mut self, part: &Range<u64>, back: bool) {
+        self.mark(part, back);
+        self.unsure |= !back;
     }
 
     /// Note whether the guest has these pieces.
@@ -145,8 +176,8 @@ impl Mappings {
     }
 
     /// See to it that the guest has its RAM at `gpa`, where a processor left it. `given` is what [`Self::given`] was
-    /// before that ran. Each [`Access::Again`] is for a piece that was given to the guest since then, so no processor
-    /// stays at one instruction for good.
+    /// before that ran. Each [`Access::Again`] is for a piece that was given to the guest since then, so a processor
+    /// stays at one instruction only while the guest gives that piece back over and over. Even then a cancel ends it.
     pub(super) fn access(&self, partition: &WhpPartition, gpa: u64, given: u64) -> Access {
         let piece = {
             let mut places = self.lock();
@@ -296,6 +327,8 @@ impl WhpStage2Mapper {
             let pieces = Some(vec![false; pieces as usize]);
             self.insert(span.host_ptr, span.gpa, span.size, true, pieces, Some(owner))?;
         }
+        // No reference that counts, as the partition's table has one to the memory.
+        mem.set_guest_side(Arc::new(Ram(Arc::downgrade(&self.partition))));
         Ok(())
     }
 
@@ -329,8 +362,43 @@ impl WhpStage2Mapper {
             };
             check("WHvMapGpaRange", result)?;
         }
-        places.mapped.push(Mapping { ipa, size, host: host_ptr as usize, writable, pieces, _owner: owner });
+        places.mapped.push(Mapping {
+            ipa,
+            size,
+            host: host_ptr as usize,
+            writable,
+            pieces,
+            unsure: false,
+            _owner: owner,
+        });
         Ok(())
+    }
+}
+
+/// The guest's RAM, for who gives some of it back.
+struct Ram(Weak<WhpPartition>);
+
+impl GuestSide for Ram {
+    fn without_guest(&self, gpa: u64, len: u64, free: &mut dyn FnMut()) -> Result<(), VmmError> {
+        let gone = || VmmError::bad_argument("the guest has no such RAM");
+        let partition = self.0.upgrade().ok_or_else(gone)?;
+        let size = usize::try_from(len).map_err(|_| gone())?;
+        // Held to the end, so a processor that leaves the guest for this waits in `Mappings::access`.
+        let mut places = partition.mappings.lock();
+        let of_ram = |m: &&mut Mapping| m.pieces.is_some() && m.host(gpa, size).is_some();
+        let ram = places.mapped.iter_mut().find(of_ram).ok_or_else(gone)?;
+        let range = gpa..gpa + len;
+        if !range.start.is_multiple_of(PIECE) || !range.end.is_multiple_of(PIECE) {
+            return Err(VmmError::bad_argument("only whole pieces of RAM can be given back"));
+        }
+        let taken = ram.take(&partition, &range);
+        if taken.is_ok() {
+            free();
+        } else {
+            // A processor may have left the guest for what was gone for a moment. It is to try again.
+            partition.mappings.given.fetch_add(1, Ordering::SeqCst);
+        }
+        taken
     }
 }
 

@@ -611,7 +611,7 @@ pub(crate) mod windows_sink;
 #[cfg(windows)]
 pub use memory::FrameMemory;
 #[cfg(windows)]
-pub use windows_sink::FramePipeRamFbSink;
+pub use windows_sink::FramePipeSeats;
 
 #[cfg(test)]
 mod tests;

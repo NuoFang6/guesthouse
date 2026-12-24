@@ -14,6 +14,7 @@ fn each_state_in_the_apps_words() {
         (State::Stopping, "It's stopping."),
         (State::StoppingStalled, "It's still stopping."),
         (State::Failed, "It failed."),
+        (State::Paused, "It's paused."),
     ] {
         assert_eq!(Line::of(Event::State(state)).text, said);
     }

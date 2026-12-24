@@ -154,6 +154,21 @@ fn a_viewers_size_is_told_once_and_stays_when_it_goes() {
 }
 
 #[test]
+fn of_several_viewers_the_last_to_say_a_size_counts() {
+    let (small, large) = (Some((800, 600)), Some((1920, 1080)));
+    let mut wishes = Wishes::default();
+    assert_eq!(wishes.now(vec![None, None, None]), None);
+    assert_eq!(wishes.now(vec![small, None, None]), small);
+    assert_eq!(wishes.now(vec![small, None, large]), large);
+    // The first one's is no news, and nothing changes as the other goes.
+    assert_eq!(wishes.now(vec![small, None, large]), large);
+    assert_eq!(wishes.now(vec![small, None, None]), large);
+    // Another one comes in the place of the first and wants what that did.
+    assert_eq!(wishes.now(vec![None, None, None]), large);
+    assert_eq!(wishes.now(vec![small, None, None]), small);
+}
+
+#[test]
 fn a_change_wakes_a_publisher_that_rests() {
     let Guest { video, looks, ramfb, .. } = guest();
     let publisher = ramfb.start_publisher(100);
