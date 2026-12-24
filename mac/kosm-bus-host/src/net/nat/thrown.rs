@@ -8,8 +8,12 @@
 //! An ACK that comes three times more has smoltcp send again what the guest misses first. So it gets the ACK that
 //! opens the window that often, and each later one that says what is missing next. This needs no timer of its own.
 //! It only begins with an ACK that has no data with it, as smoltcp doesn't count the others.
+//!
+//! smoltcp forgets that it wanted to send something again if there is no room for it in the guest's queue just then,
+//! and has no timer running either. So [`Repeats`] keeps the guest's ACK until the segment is on its way.
 
 use super::NetEngine;
+use crate::net::dhcp_dns::ETH_HLEN;
 use smoltcp::socket::tcp::Socket;
 
 const FIN: u8 = 0x01;
@@ -33,6 +37,9 @@ pub(super) struct GuestWindow {
     again_to: Option<u32>,
     /// From where it was sent again last.
     again_from: u32,
+    /// The last ACK and window, and how often they came again as smoltcp counts it.
+    last: Option<(u32, u16)>,
+    times: u8,
 }
 
 /// Whether `a` comes after `b`. The numbers begin again at 0 behind the last one.
@@ -84,6 +91,24 @@ impl GuestWindow {
     }
 }
 
+impl GuestWindow {
+    /// Whether smoltcp sends again by itself after this one. It does so once, but it knows better than we do from
+    /// when on something was on its way. So this says it for each later one too.
+    fn is_repeated(&mut self, tcp: &[u8], is_unanswered: bool) -> bool {
+        let Some(&[_, _, _, _, _, _, _, _, a, b, c, d, _, flags, high, low]) = tcp.first_chunk() else {
+            return false;
+        };
+        if flags & (ACK | SYN | RST) != ACK {
+            return false;
+        }
+        let this = Some((u32::from_be_bytes([a, b, c, d]), u16::from_be_bytes([high, low])));
+        let counts = self.last == this && is_unanswered && tcp.len() <= header_len(tcp);
+        self.times = if counts { self.times.saturating_add(1) } else { 0 };
+        self.last = this;
+        usize::from(self.times) >= COPIES
+    }
+}
+
 fn header_len(tcp: &[u8]) -> usize {
     tcp.get(12).map_or(0, |len| usize::from(len >> 4) * 4)
 }
@@ -101,14 +126,171 @@ fn scale(tcp: &[u8]) -> u8 {
     }
 }
 
+/// The ACKs of the guest after which smoltcp was to send a segment again that isn't on its way yet. There is one for
+/// a connection at most, without anything behind its headers. So it's never more than [`Self::MOST_BYTES`] for each.
+#[derive(Default)]
+pub(super) struct Repeats {
+    all: Vec<Repeat>,
+    /// Whether smoltcp was refused something in its last turn.
+    pub(super) is_one_refused: bool,
+}
+
+struct Repeat {
+    id: usize,
+    port: u16,
+    number: u32,
+    ack: Vec<u8>,
+    /// smoltcp hasn't had a turn since.
+    is_new: bool,
+}
+
+impl Repeats {
+    /// The longest headers that Ethernet, IPv4 and TCP can have.
+    const MOST_BYTES: usize = ETH_HLEN + 60 + 60;
+
+    fn expect(&mut self, id: usize, frame: &[u8], tcp: &[u8]) {
+        self.forget(id);
+        let Some(at) = ip_end(frame) else { return };
+        let len = at + header_len(tcp);
+        if let (Some(ack), Some((port, number))) = (frame.get(..len), port_and_ack(tcp))
+            && len <= Self::MOST_BYTES
+        {
+            let mut one = Repeat { id, port, number, ack: ack.to_vec(), is_new: true };
+            // The guest's FIN counts once only.
+            if let Some(flags) = one.ack.get_mut(at + 13) {
+                *flags &= !FIN;
+            }
+            if one.renew(tcp).is_some() {
+                self.all.push(one);
+            }
+        }
+    }
+
+    /// What the guest says since then on a connection. The kept ACK says what one without data would now.
+    fn hear(&mut self, id: usize, tcp: &[u8]) {
+        self.all.retain_mut(|one| one.id != id || one.renew(tcp).is_some());
+    }
+
+    /// The connection is gone.
+    pub(super) fn forget(&mut self, id: usize) {
+        self.all.retain(|one| one.id != id);
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.all.clear();
+    }
+
+    /// smoltcp sends this frame to the guest.
+    #[inline]
+    pub(super) fn goes_out(&mut self, frame: &[u8]) {
+        if !self.all.is_empty()
+            && let Some((port, number)) = port_and_number_of_data(frame)
+        {
+            self.all.retain(|one| (one.port, one.number) != (port, number));
+        }
+    }
+
+    /// Whether there is one that may have been refused.
+    pub(super) fn is_waiting(&self) -> bool {
+        self.is_one_refused && !self.all.is_empty()
+    }
+}
+
+impl Repeat {
+    /// `None` if the guest has given the connection up.
+    fn renew(&mut self, tcp: &[u8]) -> Option<()> {
+        let flags = *tcp.get(13)?;
+        let at = ip_end(&self.ack)?;
+        let kept = self.ack.get_mut(at..)?;
+        if flags & RST != 0 {
+            return None;
+        }
+        // smoltcp only looks at an ACK whose own number is the one that it expects next. It has taken all that the
+        // guest sent before, as a guest sends no more than it was let.
+        let len = tcp.len().saturating_sub(header_len(tcp)) + usize::from(flags & FIN != 0);
+        let next = u32::from_be_bytes(*tcp.get(4..)?.first_chunk()?).wrapping_add(u32::try_from(len).ok()?);
+        let before = u32::from_be_bytes(*kept.get(4..)?.first_chunk()?);
+        if after(next, before) {
+            kept.get_mut(4..8)?.copy_from_slice(&next.to_be_bytes());
+        }
+        let (_, number) = port_and_ack(tcp)?;
+        if !after(self.number, number) {
+            self.number = number;
+            kept.get_mut(8..12)?.copy_from_slice(&number.to_be_bytes());
+            kept.get_mut(14..16)?.copy_from_slice(tcp.get(14..16)?);
+        }
+        Some(())
+    }
+}
+
+/// The guest's port, and what it misses first.
+fn port_and_ack(tcp: &[u8]) -> Option<(u16, u32)> {
+    Some((u16::from_be_bytes(*tcp.first_chunk()?), u32::from_be_bytes(*tcp.get(8..)?.first_chunk()?)))
+}
+
+/// The same of a frame to the guest that has data in it.
+fn port_and_number_of_data(frame: &[u8]) -> Option<(u16, u32)> {
+    let tcp = frame.get(ip_end(frame)?..)?;
+    let port = u16::from_be_bytes(*tcp.get(2..)?.first_chunk()?);
+    let number = u32::from_be_bytes(*tcp.get(4..)?.first_chunk()?);
+    (tcp.len() > header_len(tcp).max(20)).then_some((port, number))
+}
+
+/// Where the IP header of a frame ends.
+fn ip_end(frame: &[u8]) -> Option<usize> {
+    let first = frame.get(ETH_HLEN)?;
+    Some(ETH_HLEN + if first >> 4 == 6 { 40 } else { usize::from(first & 0x0f) * 4 })
+}
+
+/// A TCP frame of the guest with another window. smoltcp doesn't look at the sums of what the guest sends.
+fn with_window(frame: &[u8], window: u16) -> Option<Vec<u8>> {
+    let at = ip_end(frame)? + 14;
+    let mut frame = frame.to_vec();
+    frame.get_mut(at..)?.first_chunk_mut::<2>()?.copy_from_slice(&window.to_be_bytes());
+    Some(frame)
+}
+
 impl NetEngine {
+    /// Has smoltcp send again what it was refused, once there is room. This is before a turn of smoltcp.
+    pub(super) fn repeat_what_was_refused(&mut self) {
+        let sink = &mut self.dev.tx_sink;
+        if !sink.repeats.is_waiting() {
+            // It had its turn, and didn't want to send what is left here.
+            sink.repeats.all.retain_mut(|one| std::mem::take(&mut one.is_new));
+            sink.repeats.is_one_refused = false;
+            return;
+        }
+        if !sink.has_space_for(self.mtu as usize + ETH_HLEN) {
+            return;
+        }
+        sink.repeats.is_one_refused = false;
+        let acks: Vec<_> = sink.repeats.all.iter().map(|one| one.ack.clone()).collect();
+        for ack in &acks {
+            let window = ip_end(ack).and_then(|end| ack.get(end + 14..)?.first_chunk());
+            let Some(window) = window.map(|window| u16::from_be_bytes(*window)) else { continue };
+            // smoltcp counts the same ACK from the start again after one with another window.
+            let Some(other) = with_window(ack, window.checked_sub(1).unwrap_or(1)) else { continue };
+            self.dev.push_ingress(&other);
+            for _ in 0..1 + COPIES {
+                self.dev.push_ingress(ack);
+            }
+        }
+    }
+
     /// Gives smoltcp a segment of a connection that there is.
     pub(super) fn pass_on_segment(&mut self, id: usize, frame: &[u8], tcp: &[u8]) {
         self.mark_tcp_ready(id);
         self.enqueue_tcp_ingress(frame);
         let Some(conn) = self.tcp_conns.get_mut(&id) else { return };
         let socket = self.sockets.get::<Socket>(conn.smol_handle);
-        if conn.guest_window.look_at(tcp, || socket.send_queue()) {
+        self.dev.tx_sink.repeats.hear(id, tcp);
+        let again = conn.guest_window.look_at(tcp, || socket.send_queue());
+        let is_unanswered = socket.send_queue() > 0;
+        let is_repeated = conn.guest_window.is_repeated(tcp, is_unanswered);
+        if (again || is_repeated) && is_unanswered {
+            self.dev.tx_sink.repeats.expect(id, frame, tcp);
+        }
+        if again {
             for _ in 0..COPIES {
                 self.enqueue_tcp_ingress(frame);
             }
