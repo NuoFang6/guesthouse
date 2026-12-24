@@ -431,7 +431,7 @@ fn bridged_network(adapter: &str, sink: &dyn Sink) -> Result<GUID, String> {
 }
 
 /// The serial port's writing end, as `ctl` writes to it.
-struct Writing(Arc<SerialPort>);
+pub(super) struct Writing(pub(super) Arc<SerialPort>);
 
 impl LineWriter for Writing {
     fn write_line(&self, line: &[u8]) -> std::io::Result<()> {
@@ -445,7 +445,7 @@ fn ask_on_port(ctl: &GuestCtl) -> bool {
 }
 
 /// The serial port read as a stream.
-struct Reading(Arc<SerialPort>);
+pub(super) struct Reading(pub(super) Arc<SerialPort>);
 
 impl Read for Reading {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {

@@ -34,8 +34,9 @@ pub struct X86AcpiConfig {
 
 impl X86AcpiConfig {
     pub(super) fn validate(&self) -> Result<(), &'static str> {
-        if !(1..=256).contains(&self.num_cpus) {
-            return Err("MADT needs eight-bit local APIC IDs");
+        // The DSDT has three digits for each.
+        if !(1..=0x1000).contains(&self.num_cpus) {
+            return Err("ACPI tables are made for 1 to 4096 processors");
         }
         if !(1..=X86_LOW_RAM_MAX).contains(&self.low_ram_size)
             || X86_HIGH_RAM_BASE.checked_add(self.high_ram_size).is_none_or(|end| end > self.pci_mmio64_base)
@@ -333,9 +334,18 @@ fn madt(num_cpus: u32) -> Vec<u8> {
     t[36..40].copy_from_slice(&(X86_LAPIC_BASE as u32).to_le_bytes());
     t[40] = 1; // PCAT_COMPAT
     for id in 0..num_cpus {
-        t.extend_from_slice(&[0, 8, id as u8, id as u8, 1, 0, 0, 0]);
+        // 255 is all processors where an ID has eight bits, so from there on they are those of an x2APIC.
+        if id < 255 {
+            t.extend_from_slice(&[0, 8, id as u8, id as u8, 1, 0, 0, 0]);
+        } else {
+            t.extend_from_slice(&[9, 16, 0, 0]);
+            for word in [id, 1, id] {
+                t.extend_from_slice(&word.to_le_bytes()); // ID, enabled, _UID
+            }
+        }
     }
-    t.extend_from_slice(&[1, 12, num_cpus as u8, 0]); // I/O APIC
+    let io_apic = if num_cpus < 255 { num_cpus as u8 } else { 0 };
+    t.extend_from_slice(&[1, 12, io_apic, 0]);
     t.extend_from_slice(&(X86_IOAPIC_BASE as u32).to_le_bytes());
     t.extend_from_slice(&0u32.to_le_bytes());
     for (irq, gsi, flags) in [(0, GSI_PIT, 0u16), (9, GSI_ACPI_SCI, 0x0d)] {
@@ -344,6 +354,9 @@ fn madt(num_cpus: u32) -> Vec<u8> {
         t.extend_from_slice(&flags.to_le_bytes());
     }
     t.extend_from_slice(&[4, 6, 0xff, 0, 0, 1]); // Local APIC NMI on every LINT1
+    if num_cpus > 255 {
+        t.extend_from_slice(&[10, 12, 0, 0, 0xff, 0xff, 0xff, 0xff, 1, 0, 0, 0]); // The same for x2APICs
+    }
     t
 }
 

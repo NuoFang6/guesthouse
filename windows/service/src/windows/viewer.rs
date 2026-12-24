@@ -140,7 +140,7 @@ pub(super) fn open_with_args(machine: Machine, args: &[&str], begun: Option<&Beg
 /// The record for the viewer of the machine `name` that Guesthouse's own VMM runs, which is process `pid`. What
 /// it needs is put into that process, and one that `only_looks` gets no way to type.
 pub fn own_handoff(name: &str, reach: &Reach, pid: u32, only_looks: bool) -> Result<Handoff, String> {
-    let Reach { pipes, process, memory } = reach;
+    let Reach { pipes, process, memory, .. } = reach;
     let own_vmm = match memory {
         // Its VMM puts the pictures into the process that opened the pipe.
         None => {

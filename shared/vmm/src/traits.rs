@@ -166,6 +166,12 @@ pub trait VmControlTarget: Send + Sync {
     /// Request a graceful guest powerdown (e.g. via GED power button IRQ).
     fn powerdown(&self) -> Result<(), String>;
 
+    /// The same, and the guest is to end the programs that don't want to go, with what isn't saved in them. A
+    /// guest that can't be told that is only asked once more.
+    fn powerdown_by_force(&self) -> Result<(), String> {
+        self.powerdown()
+    }
+
     /// Request a guest reset.
     fn reset(&self) -> Result<(), String>;
 

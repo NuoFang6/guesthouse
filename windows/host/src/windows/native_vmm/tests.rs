@@ -12,14 +12,17 @@ use needs::{built, for_every_container, skipped, vmm_and_kernel};
 use std::fs;
 use std::sync::mpsc::RecvTimeoutError;
 
+mod camera;
 mod console;
 mod ends;
 mod guest;
 mod keeper;
 mod kept;
-mod needs;
+pub(super) mod needs;
+mod partitions;
 mod parts;
-mod sound;
+mod pausing;
+mod plays;
 mod stops;
 mod tpm;
 
@@ -43,17 +46,22 @@ impl Folder {
         fs::write(&batch, format!("@echo off\r\n{script}\r\n")).unwrap();
         Ready {
             name: "guesthouse-test".into(),
+            disk: self.path("m.vhdx"),
+            guest: Guest::Linux,
             to_set_up: None,
             program: PathBuf::from(std::env::var_os("ComSpec").unwrap()),
             keeper: Keeper::Nothing,
-            sound_helper: None,
+            sound: None,
+            camera: None,
             network: None,
             tpm: None,
+            partitions: None,
             line: vec!["/d".into(), "/c".into(), batch.into()],
             console_log: self.path("console.log"),
             // It has no pipe to answer on.
             patience: Duration::ZERO,
             second_press_after: LIMIT,
+            button_first: false,
             silence: None,
             restart_pause: Duration::from_millis(10),
             told: Vec::new(),
@@ -172,7 +180,7 @@ fn each_start_of_the_vmm_has_pipes_of_its_own() {
         line.split(' ').filter(|word| word.starts_with(PIPES)).map(str::to_owned).collect()
     };
     let (first, second) = (pipes(&starts[0]), pipes(&starts[1]));
-    assert_eq!((first.len(), second.len()), (3, 3), "{starts:?}");
+    assert_eq!((first.len(), second.len()), (4, 4), "{starts:?}");
     assert!(first.iter().all(|pipe| !second.contains(pipe)), "{starts:?}");
 }
 
@@ -194,36 +202,24 @@ fn says_its_words(folder: &Folder) -> String {
 }
 
 #[test]
-fn a_machine_whose_sound_helper_does_not_come_runs_without_sound_and_says_so() {
-    let folder = Folder::new("silent");
-    let watched = Watched::default();
-    // This one ends at once, as it has nothing to read.
-    let not_it = PathBuf::from(std::env::var_os("ComSpec").unwrap());
-    for helper in [folder.path("no.exe"), not_it] {
-        let ready = Ready { sound_helper: Some(helper), ..folder.stand_in(&says_its_words(&folder)) };
-        watched.run(&ready).unwrap();
-    }
-    let said = watched.log();
-    let count = |is_it: &dyn Fn(&Event) -> bool| said.iter().filter(|event| is_it(event)).count();
-    let no_sound = |event: &Event| matches!(event, Event::Problem(said) if said.contains("no sound"));
-    let started = |event: &Event| matches!(event, Event::Guest(said) if said.starts_with("started with") && !said.contains("--sound-sock"));
-    assert_eq!((count(&no_sound), count(&started)), (2, 2), "{said:?}");
-}
-
-#[test]
-fn the_vmm_is_led_to_the_real_sound_helper_which_goes_with_it() {
-    let Some(helper) = built(SOUND_HELPER) else {
-        skipped("guesthouse-kosm-helper isn't built");
-        return;
-    };
+fn every_vmm_is_led_to_its_sound_whoever_hears_it_and_that_goes_with_it() {
     let folder = Folder::new("sound");
+    // Not even the program needs to be there: a machine learns nothing of what plays it.
+    for heard_by in [HeardBy::This, HeardBy::Owner("S-1-5-21-1-2-3-1001".into()), HeardBy::Nobody] {
+        let watched = Watched::default();
+        let sound = Some((folder.path("no.exe"), heard_by));
+        watched.run(&Ready { sound, ..folder.stand_in(&says_its_words(&folder)) }).unwrap();
+        let started = watched.starts();
+        let (_, pipe) = started[0].split_once("--sound-sock ").unwrap_or_else(|| panic!("{started:?}"));
+        assert!(pipe.starts_with(PIPES), "{pipe}");
+        assert!(!named_pipe::has_place(pipe), "its sound is still there");
+        // It has no control pipe, and that is all that is wrong.
+        let wrong = |event: &Event| matches!(event, Event::Problem(said) if !said.contains("control pipe"));
+        assert!(!watched.log().iter().any(wrong), "{:?}", watched.log());
+    }
     let watched = Watched::default();
-    let ready = Ready { sound_helper: Some(helper), ..folder.stand_in(&says_its_words(&folder)) };
-    watched.run(&ready).unwrap();
-    let started = watched.starts();
-    let (_, pipe) = started[0].split_once("--sound-sock ").unwrap_or_else(|| panic!("{started:?}"));
-    assert!(pipe.starts_with(PIPES), "{pipe}");
-    assert!(!named_pipe::has_place(pipe), "the helper is still there");
+    watched.run(&folder.stand_in(&says_its_words(&folder))).unwrap();
+    assert!(!watched.starts()[0].contains("--sound-sock"));
 }
 
 #[test]
@@ -308,8 +304,13 @@ fn a_forward_that_cannot_be_made_is_left_out() {
     let start =
         Start::Kernel { kernel: folder.path("kernel"), initrd: folder.path("initrd"), append: "".into() };
     let vmm = PathBuf::from(std::env::var_os("ComSpec").unwrap());
-    let running =
-        Running::with(Parts { vmm, sound_helper: None, tpm: folder.path("none"), start: Some(start) });
+    let running = Running::with(Parts {
+        vmm,
+        sound_helper: None,
+        camera_helper: None,
+        tpm: folder.path("none"),
+        start: Some(start),
+    });
     let ready = ready(&settings, &running).unwrap();
     assert_eq!(ready.network.unwrap().forwards, [(ssh, 22), (free, 80)]);
     let [Event::Note(way), Event::Note(leads), Event::Problem(is_busy), Event::Problem(is_ssh)] =
@@ -368,7 +369,13 @@ fn real_with(
     let record = Record { guest, installed: true, ..Record::load(&settings.disk).unwrap() };
     record.save(&settings.disk).unwrap();
     let tpm = tpm.unwrap_or_else(|| folder.path("none"));
-    Some(ready(&settings, &Running::with(Parts { vmm, sound_helper, tpm, start })).unwrap())
+    Some(
+        ready(
+            &settings,
+            &Running::with(Parts { vmm, sound_helper, camera_helper: built(CAMERA_HELPER), tpm, start }),
+        )
+        .unwrap(),
+    )
 }
 
 struct Ends<'a>(&'a Watched, &'a str);
@@ -415,6 +422,26 @@ fn the_real_vmm_runs_a_guest_on_a_raw_disk_to_its_end() {
     assert!(watched.said(&Event::Guest(guest::ON_THE_DISK.trim_end().into())));
     let after = fs::read(folder.path("m.raw")).unwrap();
     assert!(after[guest::WRITES_AT..].starts_with(guest::WRITTEN.as_bytes()));
+}
+
+/// In the jail Windows gives the VMM what a guest with virtual machines needs too. `shared/vmm` has a test in which
+/// a guest runs one.
+#[test]
+fn the_real_vmm_runs_a_guest_that_may_have_virtual_machines() {
+    if let Err(reason) = whp::can_nest() {
+        skipped(&reason);
+        return;
+    }
+    let folder = Folder::new("nested");
+    let settings = BootSettings { nested_virtualization: true, ..real_settings(&folder) };
+    let Some(ready) = real_with(&folder, guest::reads_and_writes(), settings, None, None) else { return };
+    // Together the VMM would refuse them, also on a PC that can give a guest either.
+    for expected in [["--nested", "1"], ["--hyperv", "off"]] {
+        assert!(ready.line.windows(2).any(|words| words == expected), "{:?}", ready.line);
+    }
+    let watched = Watched::default();
+    run_for_a_while(&watched, &ready, || ());
+    assert!(watched.said(&Event::Guest(guest::ON_THE_DISK.trim_end().into())));
 }
 
 /// A guest that never ends by itself and doesn't mind the power button.

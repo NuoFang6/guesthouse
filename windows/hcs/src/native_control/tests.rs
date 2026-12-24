@@ -84,6 +84,9 @@ fn each_question_is_a_line_the_vmm_knows() {
     let (question, _) = asked(DONE, |control| control.send_key("spc"));
     let question: Value = serde_json::from_str(&question).unwrap();
     assert_eq!(question, json!({"op": "send_key", "qcode": "spc"}));
+    let (question, _) = asked(DONE, NativeControl::powerdown_by_force);
+    let question: Value = serde_json::from_str(&question).unwrap();
+    assert_eq!(question, json!({"op": "powerdown", "force": true}));
 }
 
 #[test]
@@ -100,6 +103,17 @@ fn a_refusal_and_an_answer_that_is_none_are_errors() {
     let error = NativeControl::new(name, std::process::id()).powerdown().unwrap_err();
     assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
     server.join().unwrap();
+}
+
+#[test]
+fn a_guest_whose_disks_were_not_written_out_may_be_held_and_the_vmms_words_are_kept() {
+    let held = "{\"ok\":false,\"error\":\"VM remains paused: disk\",\"paused\":true}\n";
+    match asked(held, NativeControl::stop).1 {
+        Ok(Stop::Unconfirmed(why)) => assert_eq!(why.to_string(), "VM remains paused: disk"),
+        other => panic!("{other:?}"),
+    }
+    let runs = "{\"ok\":false,\"error\":\"a processor is busy\",\"paused\":false}\n";
+    assert_eq!(asked(runs, NativeControl::stop).1.unwrap_err().to_string(), "a processor is busy");
 }
 
 #[test]

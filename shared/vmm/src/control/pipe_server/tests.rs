@@ -22,6 +22,7 @@ struct Vm {
     opening: Mutex<()>,
     discs: AtomicUsize,
     powerdowns: AtomicUsize,
+    by_force: AtomicUsize,
     quits: AtomicUsize,
     input: Mutex<Vec<VmmInputEvent>>,
     typed: Mutex<Option<Duration>>,
@@ -61,6 +62,11 @@ impl VmControlTarget for Vm {
 
     fn powerdown(&self) -> Result<(), String> {
         self.powerdowns.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn powerdown_by_force(&self) -> Result<(), String> {
+        self.by_force.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -191,6 +197,8 @@ fn requests_are_answered_as_on_a_socket() {
     assert_eq!(answer(&mut client), json!({"ok": true}));
     assert_eq!(answer(&mut client), json!({"ok": true}));
     assert_eq!(vm.powerdowns.load(Ordering::SeqCst), 1);
+    assert_eq!(ask(&mut client, &json!({"op": "powerdown", "force": true})), json!({"ok": true}));
+    assert_eq!((vm.powerdowns.load(Ordering::SeqCst), vm.by_force.load(Ordering::SeqCst)), (1, 1));
 
     // What isn't text ends the connection, once that is said.
     client.pipe.write_all(b"\xff\xff\n{\"op\":\"powerdown\"}\n").unwrap();

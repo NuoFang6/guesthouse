@@ -56,6 +56,13 @@ impl Nat {
         frame
     }
 
+    /// The VMM says that the guest is held, or goes on.
+    #[cfg(windows)]
+    pub(super) fn hold(&mut self, held: bool) {
+        self.shm.net_header().held().store(u8::from(held), Ordering::Release);
+        self.engine.look_whether_the_guest_is_held();
+    }
+
     /// Lets the NAT send, and gives the frames the guest got since the last time.
     pub(super) fn answers(&mut self) -> Vec<Vec<u8>> {
         // Like NetEngine::run, give the frames left from last time the first turn.
@@ -263,7 +270,7 @@ fn pending_ipv6_syn_defers_syn_ack_handles_dup_rst_and_timeout() {
             remote_ip: IpAddr::V6(GW_IPV6_ULA),
             remote_port: port,
         };
-        let deadline = Instant::now() + Duration::from_millis(50);
+        let deadline = ConnectionInstant::now() + Duration::from_millis(50);
         let new_id = nat.engine.alloc_id();
         nat.engine.tcp_tuples.insert(tuple, new_id);
         nat.engine.tcp_conns.insert(
@@ -282,6 +289,7 @@ fn pending_ipv6_syn_defers_syn_ack_handles_dup_rst_and_timeout() {
                 host_eof: false,
                 guest_eof: false,
                 in_ready_queue: false,
+                guest_window: Default::default(),
                 dns_filter: None,
                 last_activity: ConnectionInstant::now(),
             },
@@ -300,7 +308,7 @@ fn pending_ipv6_syn_defers_syn_ack_handles_dup_rst_and_timeout() {
     assert!(nat.engine.tcp_conns.contains_key(&pending_id));
     // Once deadline expires, reap removes it and emits RST so Happy Eyeballs falls back immediately.
     nat.engine.tcp_conns.get_mut(&pending_id).unwrap().pending_syn.as_mut().unwrap().deadline =
-        Instant::now() - Duration::from_millis(1);
+        ConnectionInstant::now().checked_sub(Duration::from_millis(1)).unwrap();
     nat.engine.reap_closed_tcp();
     assert!(!nat.engine.tcp_conns.contains_key(&pending_id));
     let flags = tcp_flags(&nat.answers());
@@ -314,7 +322,7 @@ fn pending_ipv6_syn_defers_syn_ack_handles_dup_rst_and_timeout() {
         c.pending_syn = Some(PendingSyn {
             frame: vec![0u8; TRANSPORT + 20].into_boxed_slice(),
             isn: 200,
-            deadline: Instant::now() + TCP_CONNECT_TIMEOUT_V6,
+            deadline: ConnectionInstant::now() + TCP_CONNECT_TIMEOUT_V6,
         });
     }
     nat.tcp_pkt(GW_IPV6_ULA, port, 41_001, 201, RST);
@@ -405,6 +413,7 @@ fn a_quiet_connection_goes_only_when_another_one_needs_its_place() {
                 host_eof: false,
                 guest_eof: false,
                 in_ready_queue: false,
+                guest_window: Default::default(),
                 dns_filter: None,
                 last_activity: ConnectionInstant::now(),
             },

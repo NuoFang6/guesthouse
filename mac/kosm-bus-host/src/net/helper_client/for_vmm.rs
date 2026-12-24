@@ -7,6 +7,7 @@
 //! guest's memory. A helper that was taken over can read, change and make up the guest's traffic, and can
 //! write nonsense into the rings, which the VMM checks. It gets at no memory of the guest or the VMM.
 
+use super::super::datagrams::{GuestDatagrams, pipe};
 use super::super::helper::{NetHelperProgram, NetHelperSetup, bind_forwards};
 use super::super::init_net_shm;
 use super::{Introduced, Shared, introduce, limited};
@@ -32,6 +33,8 @@ pub struct StartedNetHelper {
     /// The ports of this PC that lead to the guest, in the setup's order, and whether each is a UDP one.
     pub ports: Vec<(u16, bool)>,
     pub for_vmm: NetHelperHandles,
+    /// The way to the guest's UDP ports for this process alone. Nothing is open on this PC for it.
+    pub datagrams: GuestDatagrams,
 }
 
 /// The VMM's side of a helper: handles of this process, each good for no more than the VMM needs. The VMM
@@ -111,17 +114,23 @@ pub fn start_net_helper(
 
     let event = || new_event().map(OwnedFd::Handle);
     let (wake, tx_doorbell, rx_doorbell) = (event()?, event()?, event()?);
+    let ((its_from, to_guest), (from_guest, its_to)) = (pipe()?, pipe()?);
+    let [its_from, its_to] = [its_from, its_to].map(OwnedFd::Handle);
     let shared = Shared {
         section: init.shm.as_raw_fd(),
         wake: wake.as_raw_fd(),
         tx_doorbell: tx_doorbell.as_raw_fd(),
         rx_doorbell: rx_doorbell.as_raw_fd(),
+        datagrams: Some([its_from.as_raw_fd(), its_to.as_raw_fd()]),
     };
     let process: HANDLE = helper.as_handle().as_raw_handle().cast();
     let sockets = forwards.shared_with(helper.id())?;
     // The sockets stay open here until the helper has its own.
     let Introduced { lifeline, reset, ports } = introduce(process, input, output, &setup, &shared, sockets)?;
     drop(forwards);
+    // The helper has its own of these too. Its end shows only once nobody else has any.
+    drop((its_from, its_to));
+    let datagrams = GuestDatagrams::over(from_guest, to_guest)?;
 
     let of = |fd: &OwnedFd, rights| limited(fd.as_raw_fd().handle(), rights);
     let for_vmm = NetHelperHandles {
@@ -133,5 +142,5 @@ pub fn start_net_helper(
         helper: limited(process, PROCESS_SYNCHRONIZE)?,
         lifeline: limited(lifeline.as_raw_handle().cast(), SYNCHRONIZATION_SYNCHRONIZE)?,
     };
-    Ok(StartedNetHelper { helper, ports, for_vmm })
+    Ok(StartedNetHelper { helper, ports, for_vmm, datagrams })
 }

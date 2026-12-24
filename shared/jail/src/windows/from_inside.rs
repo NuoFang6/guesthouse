@@ -188,6 +188,24 @@ fn took(is_so: bool) -> io::Result<()> {
     if is_so { Ok(()) } else { Err(io::Error::other("Windows said yes and didn't do it")) }
 }
 
+/// Puts this process in a job with the limits of [`super::Jail`]'s, for one that is started into another session than
+/// its starter's: it starts no program, gets at no clipboard and no other program's windows, and may allocate no more
+/// than `memory` bytes.
+pub fn limit_itself(memory: usize) -> io::Result<()> {
+    enter(&super::job(memory, 0)?)
+}
+
+/// Puts this process in `job`, for as long as it runs.
+fn enter(job: &OwnedHandle) -> io::Result<()> {
+    let mut inside = 0;
+    // SAFETY: the job is open, the pseudo-handle needs no closing, and `inside` is a place for the answer.
+    unsafe {
+        super::check(AssignProcessToJobObject(job.as_raw_handle(), GetCurrentProcess()))?;
+        super::check(IsProcessInJob(GetCurrentProcess(), job.as_raw_handle(), &mut inside))?;
+    }
+    took(inside != 0)
+}
+
 /// Puts this process in a new job with this one limit, inside of any it is in. The job lasts as long as the
 /// process, and with its only handle closed nothing can change it.
 ///
@@ -201,15 +219,12 @@ unsafe fn enter_job<T>(class: JOBOBJECTINFOCLASS, limit: &T) -> io::Result<()> {
     }
     // SAFETY: CreateJobObjectW gave the handle to this process, to own.
     let job = unsafe { OwnedHandle::from_raw_handle(job) };
-    let (raw, limit) = (job.as_raw_handle(), std::ptr::from_ref(limit).cast());
-    let mut inside = 0;
-    // SAFETY: the job is open, the limit is what the caller promised, and `inside` is a place for the answer.
-    unsafe {
-        super::check(SetInformationJobObject(raw, class, limit, size_of::<T>() as u32))?;
-        super::check(AssignProcessToJobObject(raw, GetCurrentProcess()))?;
-        super::check(IsProcessInJob(GetCurrentProcess(), raw, &mut inside))?;
-    }
-    took(inside != 0)
+    let limit = std::ptr::from_ref(limit).cast();
+    // SAFETY: the job is open, and the limit is what the caller promised.
+    super::check(unsafe {
+        SetInformationJobObject(job.as_raw_handle(), class, limit, size_of::<T>() as u32)
+    })?;
+    enter(&job)
 }
 
 fn remove_privileges() -> io::Result<()> {

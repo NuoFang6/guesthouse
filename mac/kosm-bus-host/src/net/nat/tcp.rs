@@ -9,6 +9,7 @@ use super::sockets::{
     own_uid, recv_some, send_some, verify_peer_uid,
 };
 use super::tags::{TAG_HOSTFWD_TCP, TAG_TCP_CONN, make_tag};
+use super::thrown::GuestWindow;
 use super::{ConnectionInstant, NetEngine};
 use crate::fd::{AsRawFd, OwnedFd};
 use crate::net::dhcp_dns::{GUEST_IPV4, GW_IPV4};
@@ -18,7 +19,7 @@ use smoltcp::wire::{IpAddress, IpEndpoint};
 use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// 1 MiB RX + 1 MiB TX per active TCP socket for the first 16 connections
 /// (unlocks 6-10+ Gbit/s single-stream throughput over BAR 4 SHM).
@@ -49,7 +50,7 @@ pub(super) const TCP_FORGOTTEN_TIMEOUT: Duration = Duration::from_secs(2 * 3600 
 pub(super) struct PendingSyn {
     pub(super) frame: Box<[u8]>,
     pub(super) isn: u32,
-    pub(super) deadline: Instant,
+    pub(super) deadline: ConnectionInstant,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -74,6 +75,7 @@ pub(super) struct TcpConn {
     pub(super) host_eof: bool,
     pub(super) guest_eof: bool,
     pub(super) in_ready_queue: bool,
+    pub(super) guest_window: GuestWindow,
     pub(super) dns_filter: Option<DnsTcpFilter>,
     /// The guest is as silent as the PC while that sleeps, which doesn't count.
     pub(super) last_activity: ConnectionInstant,
@@ -129,15 +131,35 @@ impl NetEngine {
         if self.has_tcp_slot(per_dir_buf) {
             return true;
         }
+        if self.held.is_some() {
+            // Nothing can be told to be over while the guest can't say anything.
+            return false;
+        }
         self.reap_closed_tcp();
         self.reap_expired_dgrams();
-        if !self.has_tcp_slot(per_dir_buf) {
-            self.cut_the_quietest_tcp();
-        }
+        self.make_a_tcp_slot(per_dir_buf);
         self.has_tcp_slot(per_dir_buf)
     }
 
-    /// Makes one place. A forward's connection keeps its own.
+    /// Both sides have closed it, and at most the answer to the guest's FIN is still to be sent.
+    fn has_ended(&self, conn: &TcpConn) -> bool {
+        let state = self.sockets.get::<tcp::Socket>(conn.smol_handle).state();
+        conn.pending_syn.is_none()
+            && (state == TcpState::Closed || (state == TcpState::TimeWait && conn.guest_eof && conn.host_eof))
+    }
+
+    /// Connections that have ended go first, though the guest may miss a last answer: a new one needs the place
+    /// more. If there are none, one that was quiet for long goes. A forward's keeps its place until it ends.
+    fn make_a_tcp_slot(&mut self, per_dir_buf: usize) {
+        while !self.has_tcp_slot(per_dir_buf) {
+            let ended = self.tcp_conns.iter().filter(|(_, conn)| self.has_ended(conn));
+            let Some((_, id)) = ended.map(|(&id, conn)| (conn.last_activity.elapsed(), id)).max() else {
+                return self.cut_the_quietest_tcp();
+            };
+            self.remove_tcp_conn(id);
+        }
+    }
+
     fn cut_the_quietest_tcp(&mut self) {
         let others = self.tcp_conns.iter().filter(|(_, conn)| !conn.is_hostfwd);
         let quietest = others.map(|(&id, conn)| (conn.last_activity.elapsed(), id)).max();
@@ -257,6 +279,7 @@ impl NetEngine {
                 host_eof: false,
                 guest_eof: false,
                 in_ready_queue: false,
+                guest_window: GuestWindow::of_syn(tcp_hdr),
                 dns_filter: Some(DnsTcpFilter::new(upstream)),
                 last_activity: ConnectionInstant::now(),
             },
@@ -302,8 +325,7 @@ impl NetEngine {
                     return;
                 }
             } else {
-                self.mark_tcp_ready(id);
-                self.enqueue_tcp_ingress(frame);
+                self.pass_on_segment(id, frame, tcp_hdr);
                 return;
             }
         }
@@ -357,7 +379,7 @@ impl NetEngine {
             }
         }
 
-        let now = Instant::now();
+        let now = ConnectionInstant::now();
         let pending_syn = if connecting {
             let timeout = if matches!(tuple.remote_ip, IpAddr::V6(_)) {
                 TCP_CONNECT_TIMEOUT_V6
@@ -389,6 +411,7 @@ impl NetEngine {
                 host_eof: false,
                 guest_eof: false,
                 in_ready_queue: false,
+                guest_window: GuestWindow::of_syn(tcp_hdr),
                 dns_filter: None,
                 last_activity: ConnectionInstant::now(),
             },
@@ -474,6 +497,7 @@ impl NetEngine {
                     host_eof: false,
                     guest_eof: false,
                     in_ready_queue: false,
+                    guest_window: GuestWindow::default(),
                     dns_filter: None,
                     last_activity: ConnectionInstant::now(),
                 },
@@ -763,17 +787,14 @@ impl NetEngine {
         if self.tcp_conns.is_empty() {
             return;
         }
-        let now = Instant::now();
+        let now = ConnectionInstant::now();
         let mut to_remove = std::mem::take(&mut self.reap_tcp_scratch);
         to_remove.clear();
         for (&id, conn) in &self.tcp_conns {
             let sock = self.sockets.get::<tcp::Socket>(conn.smol_handle);
             let state = sock.state();
             let idle = conn.last_activity.elapsed();
-            let is_pending = conn.pending_syn.is_some();
-            let clean_done = !is_pending
-                && (state == TcpState::Closed
-                    || (state == TcpState::TimeWait && conn.guest_eof && conn.host_eof));
+            let clean_done = self.has_ended(conn);
             let half_open_expired = if let Some(ref p) = conn.pending_syn {
                 now >= p.deadline
             } else {
@@ -783,7 +804,11 @@ impl NetEngine {
             };
             let dns_idle_expired = conn.dns_filter.is_some() && idle >= TCP_HALF_OPEN_TIMEOUT;
             let stale_idle = !conn.is_hostfwd && idle >= TCP_FORGOTTEN_TIMEOUT;
-            if clean_done {
+            if clean_done && state == TcpState::TimeWait && self.dev.tx_sink.kept_back {
+                // The answer to the guest's FIN may be among what had no room yet, and it would go with the
+                // connection. The guest would then ask for it again and again.
+                self.tcp_reap_needed = true;
+            } else if clean_done {
                 to_remove.push((id, false));
             } else if half_open_expired || dns_idle_expired || stale_idle {
                 to_remove.push((id, true));
@@ -805,8 +830,8 @@ impl NetEngine {
         to_remove.clear();
         self.reap_tcp_scratch = to_remove;
         // A connection waits in a forward's backlog.
-        if self.forwards_paused && !self.has_tcp_slot(self.tcp_buffer_size()) {
-            self.cut_the_quietest_tcp();
+        if self.forwards_paused {
+            self.make_a_tcp_slot(self.tcp_buffer_size());
         }
     }
 
@@ -939,6 +964,7 @@ mod tests {
                 host_eof: false,
                 guest_eof: false,
                 in_ready_queue: false,
+                guest_window: GuestWindow::default(),
                 dns_filter: None,
                 last_activity: ConnectionInstant::now(),
             },

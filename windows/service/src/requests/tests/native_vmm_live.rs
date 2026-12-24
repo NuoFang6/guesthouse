@@ -5,7 +5,7 @@
 #[path = "../../../../host/src/windows/native_vmm/tests/guest.rs"]
 #[allow(dead_code)] // the host's tests have the rest
 pub(super) mod build;
-mod guest;
+pub(super) mod guest;
 #[path = "../../../../host/src/windows/native_vmm/tests/needs.rs"]
 pub(super) mod needs;
 
@@ -247,7 +247,7 @@ fn a_machine_is_seen_and_typed_at_paused_stopped_and_started_again_on_the_own_vm
         append: guest::command_line(),
     };
     let sound_helper = built("guesthouse-kosm-helper.exe");
-    let parts = Parts { vmm, sound_helper, tpm: files.join("none"), start: Some(start) };
+    let parts = Parts { vmm, sound_helper, camera_helper: None, tpm: files.join("none"), start: Some(start) };
     let running = Arc::new(Running::with(parts));
     let boots: Box<Boots> = {
         let running = Arc::clone(&running);

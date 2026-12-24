@@ -537,6 +537,9 @@ impl<'a> Q35Builder<'a> {
             Com1Serial::new_unstarted(Arc::clone(&irq), console_path.as_deref())
                 .map_err(|e| format!("open console log: {e}"))?,
         );
+        if let Some(text) = &cfg.console_log_leave_out {
+            com1.leave_out_of_log(text);
+        }
         #[cfg(windows)]
         if let Some(vars) = &self.uefi_vars {
             let com1 = Arc::clone(&com1);

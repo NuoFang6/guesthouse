@@ -22,6 +22,7 @@ fn machine(name: &str, system: System, state: State) -> Machine {
         network_mode: NetworkMode::Shared,
         forwards: Vec::new(),
         nested_virtualization: false,
+        camera: false,
         vmm_backend: VmmBackend::HyperV,
         ssh_port: None,
         size_gb: None,
@@ -107,7 +108,7 @@ fn a_screen_on_the_own_vmm_is_there_for_as_long_as_the_machine_runs() {
             vmm_backend,
             ..machine("new", system, state)
         };
-        for state in [State::Running, State::Stopping, State::StoppingStalled] {
+        for state in [State::Running, State::Paused, State::Stopping, State::StoppingStalled] {
             assert!(can_open_screen(&it(state, VmmBackend::Native), false), "{system:?} {state:?}");
             assert!(!can_open_screen(&it(state, VmmBackend::HyperV), false), "{system:?} {state:?}");
         }
@@ -122,8 +123,8 @@ fn a_screen_on_the_own_vmm_is_there_for_as_long_as_the_machine_runs() {
 #[test]
 fn only_what_can_be_done_now_is_offered() {
     let mut machines = machines();
-    // Off: Start and no Shut Down; running: Shut Down and no Start; stopping: neither, as Force Stop
-    // isn't offered.
+    // Off: Start and no Shut Down; running: Shut Down and no Start; stopping: its screen and neither,
+    // as Force Stop isn't offered.
     machines[0].state = State::Stopping;
     machines[1].working = Some("Taking a snapshot".into());
     let list = offered(Here::Elsewhere, Some(&machines), false);
@@ -131,6 +132,7 @@ fn only_what_can_be_done_now_is_offered() {
         keys(&list),
         [
             "go:gaming",
+            "screen:gaming",
             "go:media",
             "go:build-box",
             "stop:build-box",
@@ -287,36 +289,74 @@ fn the_buttons_and_the_palette_agree_on_what_can_be_done() {
         State::Installing,
         State::Starting,
         State::Running,
+        State::Paused,
         State::Stopping,
         State::StoppingStalled,
         State::Failed,
     ] {
+        let on = matches!(state, State::Running | State::Paused);
         let windows = machine("m", System::Windows, state);
         assert_eq!(can_start(&windows), matches!(state, State::Off | State::Failed), "{state:?}");
-        assert_eq!(can_ask_to_stop(&windows), matches!(state, State::Starting | State::Running), "{state:?}");
+        assert_eq!(can_ask_to_stop(&windows), on || state == State::Starting, "{state:?}");
+        assert!(!can_pause(&windows), "it's on Hyper-V");
+        assert_eq!(can_continue(&windows), state == State::Paused, "{state:?}");
         let stopping = matches!(state, State::Stopping | State::StoppingStalled);
         assert_eq!(can_force_stop(&windows), stopping, "{state:?}");
-        assert_eq!(can_open_screen(&windows, true), state == State::Running, "{state:?}");
+        // A program in it may ask whether to save something, so its screen is there while it stops too.
+        let screen = on || stopping;
+        assert_eq!(can_open_screen(&windows, true), screen, "{state:?}");
         assert!(!can_open_screen(&windows, false));
         // A Linux guest's screen is Guesthouse's viewer's alone, which needs no address.
         let linux = machine("l", System::Linux, state);
-        assert_eq!(can_open_screen(&linux, false), state == State::Running, "{state:?}");
+        assert_eq!(can_open_screen(&linux, false), screen, "{state:?}");
         let server = Machine { desktop: None, ..machine("s", System::Linux, state) };
         assert!(!can_open_screen(&server, true), "a server has no screen to open");
         // Seen: the owner's Arch, started from its drive, had no Open screen, as its record names no
         // desktop. It's the user's own system, so its screen is offered.
         let drive = guesthouse_control::DriveSource::numbered(1, &[1, 2]);
         let own = Machine { desktop: None, drive: Some(drive), ..machine("a", System::Linux, state) };
-        // Nothing but the person can shut it down, so its screen is there while it stops too.
-        assert_eq!(can_open_screen(&own, false), state == State::Running || stopping, "{state:?}");
+        assert_eq!(can_open_screen(&own, false), screen, "{state:?}");
         // The palette says how it's shut down, and leaves asking its guest to the ones that can be.
         for (machine, how) in [(own, "from inside it"), (linux, "asks its guest")] {
             let list = offered(Here::Elsewhere, Some(&[machine]), false);
             let stop = list.iter().find(|entry| entry.key.starts_with("stop:"));
-            let said = matches!(state, State::Starting | State::Running).then_some(how);
+            let said = (on || state == State::Starting).then_some(how);
             assert_eq!(stop.map(|entry| entry.hint.as_str()), said, "{state:?}");
         }
     }
+}
+
+#[test]
+fn pause_and_continue_are_offered_only_where_the_service_takes_them() {
+    let own = Machine {
+        vmm_backend: VmmBackend::Native,
+        chosen_card: Card::None,
+        ..machine("own", System::Linux, State::Running)
+    };
+    let paused = Machine { state: State::Paused, ..own.clone() };
+    let of_it = |machine: &Machine, here| {
+        let list = offered(here, Some(std::slice::from_ref(machine)), false);
+        let is_it = |entry: &&Entry| entry.key.starts_with("pause:") || entry.key.starts_with("continue:");
+        list.iter().filter(is_it).map(|entry| (entry.name.clone(), entry.steps.clone())).collect::<Vec<_>>()
+    };
+    let page = || Here::Machine("own".into(), Section::Overview);
+    let open = || Step::Open("own".into());
+    assert_eq!(of_it(&own, page()), [("Pause".into(), vec![Step::Pause])]);
+    assert_eq!(of_it(&own, Here::Elsewhere), [("Pause own".into(), vec![open(), Step::Pause])]);
+    assert_eq!(of_it(&paused, page()), [("Continue".into(), vec![Step::Continue])]);
+    assert_eq!(of_it(&paused, Here::Elsewhere), [("Continue own".into(), vec![open(), Step::Continue])]);
+    for not in [
+        Machine { vmm_backend: VmmBackend::HyperV, ..own.clone() },
+        Machine { chosen_card: Card::Default, ..own.clone() },
+        Machine { set_up: false, ..own.clone() },
+        Machine { needs_owner: true, ..own.clone() },
+        Machine { state: State::Stopping, ..own.clone() },
+        Machine { needs_owner: true, ..paused.clone() },
+    ] {
+        assert_eq!(of_it(&not, page()), [], "{not:?}");
+    }
+    let list = offered(page(), Some(&[paused]), false);
+    assert_eq!(keys(&matching(&list, "resume")), ["continue:own"]);
 }
 
 #[test]

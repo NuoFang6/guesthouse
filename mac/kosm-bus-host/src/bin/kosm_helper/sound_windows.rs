@@ -7,10 +7,14 @@
 //! from somebody who only looks for the pipe. One thread reads them and never waits for the sound. The speaker
 //! and the microphone each have a thread of their own, which may.
 //!
+//! This is for a VMM that somebody starts by hand. The service has `sound-player` ([`player`]), which runs in a jail
+//! and has no microphone.
+//!
 //! For whoever starts it: one for each start of a machine, with a new random name for the pipe, and the VMM
 //! once that is there ([`kosm_bus_host::packet_pipe`]). A VMM in a container (`Jail::for_machine`) only gets in
 //! if `--container` has that one's SID.
 
+pub(super) mod player;
 mod wasapi;
 
 #[cfg(test)]

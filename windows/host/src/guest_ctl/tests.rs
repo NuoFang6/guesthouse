@@ -313,6 +313,61 @@ fn a_status_nobody_answers_gives_up_sooner_than_a_command() {
     assert!(took >= STATUS_WAIT && took < ANSWER_WAIT, "{took:?}");
 }
 
+/// The port gives what the guest says in whatever pieces it likes.
+struct Pieces(Vec<u8>);
+
+impl Read for Pieces {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = buffer.len().min(3).min(self.0.len());
+        buffer[..count].copy_from_slice(&self.0[..count]);
+        self.0.drain(..count);
+        Ok(count)
+    }
+}
+
+/// Reads `said` off the port once the guest was asked, and gives what the request came to.
+fn asked_and_read(said: String) -> Result<Answer, CtlError> {
+    let (ctl, fake) = guest(|_, _| Vec::new());
+    let reader = ctl.clone();
+    let reading = thread::spawn(move || {
+        while fake.written.lock().unwrap().is_empty() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        read_answers(Pieces(said.into_bytes()), &reader);
+        reader.detach();
+    });
+    let answer = ctl.ask(&ctl::status(), LONG);
+    reading.join().unwrap();
+    answer
+}
+
+#[test]
+fn answers_are_read_from_the_port_among_all_else_that_the_guest_says() {
+    let lines = answer_lines(1, 0, status_json().as_bytes()).unwrap();
+    assert!(lines.len() > 1);
+    // The reader came in the middle of a line.
+    let said = format!("er 1 0 1/1 abcd\r\n{}\r\nlogin: ", lines.join("\r\nguesthouse: clock: now\r\n"));
+    assert_eq!(asked_and_read(said), Ok(Answer { code: 0, text: status_json() }));
+}
+
+#[test]
+fn an_answer_that_is_cut_off_on_the_port_is_none() {
+    let lines = answer_lines(1, 0, status_json().as_bytes()).unwrap();
+    let cut = &lines[1][..lines[1].len() / 2];
+    // The port closes in the middle of the second part.
+    assert!(asked_and_read(format!("{}\n{cut}", lines[0])).is_err());
+}
+
+#[test]
+fn answers_nobody_asked_for_are_not_held() {
+    let ctl = GuestCtl::new();
+    let line = answer_lines(7, 0, b"{}").unwrap().join("") + "\n";
+    read_answers(Cursor::new(line.repeat(5000).into_bytes()), &ctl);
+    read_answers(NoLineEnd(LINE_LIMIT * 100), &ctl);
+    let state = ctl.lock();
+    assert!(state.pending.is_none() && !state.asking);
+}
+
 /// A guest that never ends a line, and then goes away with an error.
 struct NoLineEnd(usize);
 
