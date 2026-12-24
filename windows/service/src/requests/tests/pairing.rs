@@ -54,17 +54,21 @@ fn asked_count(service: &Arc<Service<Pretend>>) -> usize {
 }
 
 /// Waits, without the app asking, for the service's own readings to have made `ready` true.
+#[track_caller]
 fn wait_until(service: &Arc<Service<Pretend>>, what: &str, ready: impl Fn(&ShareInfo) -> bool) -> ShareInfo {
-    for _ in 0..100 {
-        let now = service.sessions.with("win", |session| {
+    let now = || {
+        service.sessions.with("win", |session| {
             session.shown("win", &Policy::windows(&viewer()), ShareState::Listening, Some(7792), None)
-        });
-        if ready(&now) {
-            return now;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    panic!("never {what}: {:?}", service.work.remoteman.asked());
+        })
+    };
+    waits::wait(what, || (now(), service.work.remoteman.asked()), || Some(now()).filter(|now| ready(now)))
+}
+
+/// How many commands are sent in `millis` from now.
+fn sent_within(service: &Arc<Service<Pretend>>, millis: u64) -> usize {
+    let before = asked_count(service);
+    thread::sleep(Duration::from_millis(millis));
+    asked_count(service) - before
 }
 
 fn never_cut(service: &Arc<Service<Pretend>>) {
@@ -78,17 +82,18 @@ fn a_device_pairs_waits_with_its_code_is_accepted_limited_and_pairing_closes_aft
     let setup = running("pair-accept");
     let service = &setup.service;
     let before = asked_count(service);
-    let opened = open(service, None);
+    // For the longest time there is, so that it doesn't run out by itself while the test waits.
+    let opened = open(service, Some(3600));
     assert!(opened.pairing && opened.pairing_until_ms.is_some(), "{opened:?}");
     assert_eq!(sent(service, before), ["allow clipboard off", "allow files off", "pair on"]);
 
-    // Read by the service once a second while it's open, with nobody asking.
-    let reading = asked_count(service);
-    thread::sleep(Duration::from_millis(2_500));
-    assert!(asked_count(service) >= reading + 2, "{:?}", service.work.remoteman.asked());
+    // Read by the service once a second while it's open, with nobody asking. This is about how often, so the time
+    // is a fixed one. On a busy PC the service can be late in it, so it has more than one try.
+    let asked = || service.work.remoteman.asked();
+    waits::wait_until("four readings within 4.5 s", asked, || sent_within(service, 4_500) >= 4);
 
     arrive(service, PHONE, "Zoë's phone", "123 456");
-    let waiting = wait_until(service, "showed the device waiting", |info| info.pending.is_some());
+    let waiting = wait_until(service, "the device shown as waiting", |info| info.pending.is_some());
     let pending = waiting.pending.unwrap();
     assert_eq!(
         (pending.name.as_str(), pending.code.as_str(), pending.fingerprint.as_str()),
@@ -98,7 +103,7 @@ fn a_device_pairs_waits_with_its_code_is_accepted_limited_and_pairing_closes_aft
 
     let before = asked_count(service);
     ask_info(service, Request::PairAccept { name: "win".into() });
-    let paired = wait_until(service, "paired", |info| info.closed_reason.is_some());
+    let paired = wait_until(service, "the device paired", |info| info.closed_reason.is_some());
     assert_eq!(paired.closed_reason, Some(CloseReason::Paired));
     assert_eq!(paired.paired.as_deref(), Some("Zoë's phone"));
     assert_eq!(
@@ -129,11 +134,9 @@ fn a_device_pairs_waits_with_its_code_is_accepted_limited_and_pairing_closes_aft
     assert!(!shown.devices[0].permissions.clipboard && !shown.devices[0].permissions.files);
     assert_eq!(shown.fingerprint.as_deref(), Some(HOST));
 
-    // One device used the opening: nothing more is sent, and the service stops reading by itself.
-    thread::sleep(Duration::from_millis(1_500));
-    let settled = asked_count(service);
-    thread::sleep(Duration::from_millis(2_500));
-    assert_eq!(asked_count(service), settled, "{:?}", service.work.remoteman.asked());
+    // One device used the opening: nothing more is sent, and the service stops reading by itself. It may be at its
+    // last reading now.
+    waits::wait_until("the service no longer reading", asked, || sent_within(service, 2_500) == 0);
     never_cut(service);
     stop(service, "win");
 }
@@ -144,10 +147,10 @@ fn a_device_declined_or_left_to_run_out_or_stopped_gives_the_switches_back() {
     let service = &setup.service;
     open(service, None);
     arrive(service, KITCHEN, "Kitchen tablet", "654 321");
-    wait_until(service, "showed the device waiting", |info| info.pending.is_some());
+    wait_until(service, "the device shown as waiting", |info| info.pending.is_some());
     let before = asked_count(service);
     ask_info(service, Request::PairDecline { name: "win".into() });
-    let declined = wait_until(service, "declined", |info| info.closed_reason.is_some());
+    let declined = wait_until(service, "the device declined", |info| info.closed_reason.is_some());
     assert_eq!(declined.closed_reason, Some(CloseReason::Declined));
     assert_eq!(
         sent(service, before),
@@ -157,7 +160,8 @@ fn a_device_declined_or_left_to_run_out_or_stopped_gives_the_switches_back() {
     // Run out: pairing for a second, and nobody comes.
     let before = asked_count(service);
     open(service, Some(1));
-    let ran_out = wait_until(service, "ran out", |info| info.closed_reason == Some(CloseReason::Timeout));
+    let ran_out =
+        wait_until(service, "the pairing run out", |info| info.closed_reason == Some(CloseReason::Timeout));
     assert!(!ran_out.pairing);
     assert_eq!(
         sent(service, before),
@@ -288,12 +292,9 @@ fn switching_off_or_stopping_while_pairing_closes_it_and_a_pairing_found_open_is
     service.work.remoteman.model.lock().unwrap().pairing = true;
     let before = asked_count(service);
     start_and_run(service, "win");
-    for _ in 0..100 {
-        if !service.work.remoteman.model.lock().unwrap().pairing {
-            break;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
+    wait_until(service, "remoteman's pairing closed", |_| {
+        !service.work.remoteman.model.lock().unwrap().pairing
+    });
     assert_eq!(sent(service, before), ["pair off"]);
     never_cut(service);
     stop(service, "win");
@@ -324,9 +325,9 @@ fn no_name_or_code_reaches_a_log() {
     let service = &setup.service;
     open(service, None);
     arrive(service, PHONE, "Zoë's phone", "123 456");
-    wait_until(service, "showed the device waiting", |info| info.pending.is_some());
+    wait_until(service, "the device shown as waiting", |info| info.pending.is_some());
     ask_info(service, Request::PairAccept { name: "win".into() });
-    wait_until(service, "paired", |info| info.closed_reason.is_some());
+    wait_until(service, "the device paired", |info| info.closed_reason.is_some());
     stop(service, "win");
     let events = fs::read_to_string(service.machines().store.events("win")).unwrap();
     let logged = service.work.logged.lock().unwrap().join("\n");
@@ -367,7 +368,7 @@ fn a_removed_device_is_revoked_again_at_each_start_before_the_view_opens_until_i
     // Paired again here, it's no longer one that was removed.
     open(service, None);
     arrive(service, PHONE, "Phone", "123 456");
-    wait_until(service, "showed the device waiting", |info| info.pending.is_some());
+    wait_until(service, "the device shown as waiting", |info| info.pending.is_some());
     ask_info(service, Request::PairAccept { name: "win".into() });
     assert!(removed_list(&setup).is_empty());
     stop(service, "win");
