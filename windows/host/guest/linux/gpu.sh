@@ -12,6 +12,10 @@ say_each() {
     while IFS= read -r line; do say "$1: $line"; done
 }
 
+# Hyper-V's bus, which its network card, its sockets and GPU-PV are on. Guesthouse's own VMM has none
+# of them: there the card is virtio's, SSH comes in by a port of the host's, and there is no GPU-PV.
+if [ -d /sys/bus/vmbus ]; then on_hyper_v=yes; else on_hyper_v=no; fi
+
 # The listener for the host's request to shut down is a service of its own, so it outlives this
 # script. A guest installed before it existed has none, and this script comes from the files disk at
 # every start, so it puts the listener in place and starts it here, before anything slow. A guest
@@ -75,11 +79,12 @@ fi
 printf 'kernel.printk = 3 4 1 3\n' > /etc/sysctl.d/90-guesthouse-console.conf
 sysctl -q -p /etc/sysctl.d/90-guesthouse-console.conf
 
-# Hyper-V's network card, by its driver, so it asks for an address whatever its MAC, which the
+# The machine's network card, by its driver, so it asks for an address whatever its MAC, which the
 # installer's own settings may be tied to. Fedora's NetworkManager asks on every card as it is.
 netplan=/etc/netplan/90-guesthouse.yaml
 if command -v netplan > /dev/null && [ ! -f "$netplan" ]; then
-    printf 'network:\n  version: 2\n  ethernets:\n    guesthouse:\n      match:\n        driver: hv_netvsc\n      dhcp4: true\n' > "$netplan"
+    if [ "$on_hyper_v" = yes ]; then driver=hv_netvsc; else driver=virtio_net; fi
+    printf 'network:\n  version: 2\n  ethernets:\n    guesthouse:\n      match:\n        driver: %s\n      dhcp4: true\n' "$driver" > "$netplan"
     chmod 600 "$netplan"
     netplan apply 2>&1 | say_each netplan
 fi
@@ -121,7 +126,7 @@ if [ -f "$files/guesthouse/guesthouse-hv_sock.conf" ] &&
     ! cmp -s "$files/guesthouse/guesthouse-hv_sock.conf" /etc/modules-load.d/guesthouse-hv_sock.conf; then
     install -m 644 "$files/guesthouse/guesthouse-hv_sock.conf" /etc/modules-load.d/guesthouse-hv_sock.conf
 fi
-if [ -f "$units/guesthouse-ssh.socket" ]; then
+if [ "$on_hyper_v" = yes ] && [ -f "$units/guesthouse-ssh.socket" ]; then
     modprobe hv_sock 2> /dev/null
     if [ "$changed" = yes ]; then
         systemctl daemon-reload
@@ -167,7 +172,11 @@ if [ -f "$here/ssh-from.sh" ] && [ -d /etc/ssh/sshd_config.d ]; then
     fi
 fi
 
-if ! modprobe dxgkrnl 2> /dev/null; then
+# Without Hyper-V's bus dxgkrnl never loads, so building it would only fetch its compiler and its
+# source again at every start.
+if [ "$on_hyper_v" = no ]; then
+    say "dxgkrnl: not built, as this machine isn't on Hyper-V"
+elif ! modprobe dxgkrnl 2> /dev/null; then
     say "dxgkrnl: building it for $(uname -r)"
     log=/var/log/guesthouse-dxgkrnl.log
     if sh "$here/dxgkrnl/build.sh" > "$log" 2>&1 && modprobe dxgkrnl; then
@@ -180,7 +189,7 @@ fi
 
 # A machine made with a desktop draws it on ghkms, built for each kernel like dxgkrnl, and after
 # it, which brings the compiler. The display manager and the presenter wait for this script.
-if [ -f /etc/guesthouse/desktop ] && ! modprobe ghkms 2> /dev/null; then
+if [ "$on_hyper_v" = yes ] && [ -f /etc/guesthouse/desktop ] && ! modprobe ghkms 2> /dev/null; then
     say "ghkms: building it for $(uname -r)"
     log=/var/log/guesthouse-ghkms.log
     if sh "$here/ghkms/build.sh" > "$log" 2>&1 && modprobe ghkms; then

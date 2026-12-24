@@ -591,6 +591,26 @@ mod linux_tests {
         assert!(gpu.contains("if said=$(sshd -t 2>&1); then"), "settings sshd won't read are never kept");
     }
 
+    /// Guesthouse's own VMM has no Hyper-V bus: dxgkrnl would never load there, and each start would build it.
+    #[test]
+    fn gpu_sh_takes_what_is_on_hyper_vs_bus_only_where_there_is_one() {
+        let gpu = file("gpu.sh");
+        let place = |text: &str| gpu.find(text).unwrap_or_else(|| panic!("gpu.sh has no {text}"));
+        let asked = place("if [ -d /sys/bus/vmbus ]; then on_hyper_v=yes; else on_hyper_v=no; fi\n");
+        assert!(
+            asked
+                < place("if [ \"$on_hyper_v\" = yes ]; then driver=hv_netvsc; else driver=virtio_net; fi\n")
+        );
+        assert!(gpu.contains("driver: %s\\n      dhcp4: true\\n' \"$driver\" > \"$netplan\"\n"));
+        assert!(
+            gpu.contains("if [ \"$on_hyper_v\" = yes ] && [ -f \"$units/guesthouse-ssh.socket\" ]; then\n")
+        );
+        assert!(gpu.contains("if [ \"$on_hyper_v\" = yes ] && [ -f /etc/guesthouse/desktop ] && ! modprobe"));
+        let elsewhere = place("if [ \"$on_hyper_v\" = no ]; then\n");
+        assert!(elsewhere < place("\nelif ! modprobe dxgkrnl"));
+        assert!(!gpu[..elsewhere].contains("modprobe dxgkrnl"));
+    }
+
     #[test]
     fn gpu_sh_gives_a_copys_guest_its_own_identity_before_the_network_and_anything_slow() {
         let gpu = file("gpu.sh");
