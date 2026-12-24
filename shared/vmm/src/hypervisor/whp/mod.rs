@@ -18,6 +18,7 @@ mod api;
 mod boot;
 mod clock;
 mod cpuid;
+mod crash;
 mod ioapic;
 mod irq;
 mod memory;
@@ -33,8 +34,10 @@ pub(crate) mod tests;
 
 pub use boot::{enter_firmware, enter_linux};
 pub use clock::WhpClock;
+#[cfg(test)]
+pub(crate) use cpuid::host_is_amd;
 pub use irq::WhpIrqChip;
-pub use memory::WhpStage2Mapper;
+pub use memory::{WhpReservation, WhpStage2Mapper};
 pub use partition::WhpPartition;
 pub use pit::WhpPit;
 pub use synic::WhpSynic;

@@ -45,6 +45,8 @@ pub(super) const TPM_RC_CURVE: u32 = 0x0000_00A6;
 pub(super) const TPM_RC_ECC_POINT: u32 = 0x0000_00A7;
 pub(super) const TPM_RC_INITIALIZE: u32 = 0x0000_0100;
 pub(super) const TPM_RC_FAILURE: u32 = 0x0000_0101;
+/// The guest is to send the command again.
+pub(super) const TPM_RC_RETRY: u32 = 0x0000_0922;
 pub(super) const TPM_RC_AUTH_MISSING: u32 = 0x0000_0125;
 pub(super) const TPM_RC_AUTH_UNAVAILABLE: u32 = 0x0000_012F;
 pub(super) const TPM_RC_COMMAND_SIZE: u32 = 0x0000_0142;

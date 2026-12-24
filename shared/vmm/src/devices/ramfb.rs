@@ -176,6 +176,15 @@ pub trait RamFbFrameSink: Send + Sync {
     /// cached frame to newly ready viewers).
     fn service(&self) {}
 
+    /// The size that its viewer would like the guest's screen to have, if there is one that said so.
+    fn wanted_size(&self) -> Option<(u32, u32)> {
+        None
+    }
+
+    /// The guest's pointer is another one than before. Called on the publisher's thread. A sink that has no way to
+    /// show it leaves that out.
+    fn pointer(&self, _pointer: Pointer) {}
+
     /// The publisher ends. Called on its thread, for what must not hold up any other.
     fn close(&self) {}
 }
@@ -205,6 +214,10 @@ impl ActiveRamFb {
 
 struct RamFbState {
     active: Option<ActiveRamFb>,
+    /// What is shown in its place.
+    screen: Option<Screen>,
+    /// One that the sink hasn't heard of yet.
+    pointer: Option<Pointer>,
     generation: u64,
     paused: bool,
     wake_pipe: Option<Arc<WakePipe>>,
@@ -244,6 +257,7 @@ pub struct RamFb {
     sink: Arc<dyn RamFbFrameSink>,
     state: Mutex<RamFbState>,
     capture: Mutex<CaptureState>,
+    wanted: Mutex<WantedSize>,
 }
 
 impl RamFb {
@@ -252,8 +266,16 @@ impl RamFb {
         let ramfb = Arc::new(Self {
             mem,
             sink,
-            state: Mutex::new(RamFbState { active: None, generation: 0, paused: false, wake_pipe: None }),
+            state: Mutex::new(RamFbState {
+                active: None,
+                screen: None,
+                pointer: None,
+                generation: 0,
+                paused: false,
+                wake_pipe: None,
+            }),
             capture: Mutex::new(CaptureState { last_generation: 0, last_hash: None, buf: Vec::new() }),
+            wanted: Mutex::default(),
         });
         let weak = Arc::downgrade(&ramfb);
         fw_cfg.add_writable_file(
@@ -296,15 +318,16 @@ impl RamFb {
     pub fn reset(&self) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.active = None;
+        st.screen = None;
         st.generation = st.generation.wrapping_add(1);
         if let Some(ref wp) = st.wake_pipe {
             wp.wake();
         }
     }
 
-    /// Return the currently active validated `ramfb` configuration, or `None` when disabled.
+    /// Return the validated configuration of what is shown, or `None` when nothing is.
     pub fn current_config(&self) -> Option<RamFbConfig> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).active.map(ActiveRamFb::to_config)
+        self.shown().map(|(_, fb)| fb.to_config())
     }
 
     /// Pause or resume background frame publishing. Pausing parks the publisher thread with zero
@@ -323,18 +346,18 @@ impl RamFb {
     /// capture of the same configuration generation, and return `true` when a frame was published.
     pub fn capture_once(&self) -> bool {
         let mut cap = self.capture.lock().unwrap_or_else(|e| e.into_inner());
-        let (active, generation) = {
+        let (shown, generation) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            (st.active, st.generation)
+            (st.shown(&self.mem), st.generation)
         };
-        let Some(fb) = active else {
+        let Some((mem, fb)) = shown else {
             cap.last_hash = None;
             return false;
         };
-        if self.mem.checked_offset(fb.addr, fb.byte_len).is_none() {
+        if mem.checked_offset(fb.addr, fb.byte_len).is_none() {
             return false;
         }
-        if let Some(published) = self.sink.publish_in_place(&self.mem, &fb.to_config()) {
+        if let Some(published) = self.sink.publish_in_place(&mem, &fb.to_config()) {
             return published;
         }
         let Some(row_bytes) = (fb.width as usize).checked_mul(4) else {
@@ -348,7 +371,7 @@ impl RamFb {
         }
 
         if fb.stride as usize == row_bytes {
-            if self.mem.read_bytes(fb.addr, &mut cap.buf).is_none() {
+            if mem.read_bytes(fb.addr, &mut cap.buf).is_none() {
                 return false;
             }
         } else {
@@ -361,7 +384,7 @@ impl RamFb {
                     return false;
                 };
                 let dst_off = y * row_bytes;
-                if self.mem.read_bytes(src_gpa, &mut cap.buf[dst_off..dst_off + row_bytes]).is_none() {
+                if mem.read_bytes(src_gpa, &mut cap.buf[dst_off..dst_off + row_bytes]).is_none() {
                     return false;
                 }
             }
@@ -424,9 +447,13 @@ impl RamFb {
                         break;
                     }
 
+                    ramfb.ask_for_size();
+                    if let Some(pointer) = ramfb.new_pointer() {
+                        ramfb.sink.pointer(pointer);
+                    }
                     let (is_active, is_paused, cur_gen) = {
                         let st = ramfb.state.lock().unwrap_or_else(|e| e.into_inner());
-                        (st.active.is_some(), st.paused, st.generation)
+                        (st.is_active(), st.paused, st.generation)
                     };
                     let has_viewers = ramfb.sink.has_viewers();
 
@@ -442,8 +469,9 @@ impl RamFb {
                                 next_capture_at = None;
                                 None
                             } else {
-                                next_capture_at = Some(Instant::now() + period);
-                                Some(period)
+                                let wait = ramfb.next_look(period);
+                                next_capture_at = Some(Instant::now() + wait);
+                                Some(wait)
                             }
                         } else {
                             let deadline = next_capture_at.expect("deadline set when not due");
@@ -558,6 +586,9 @@ impl Drop for RamFbPublisher {
 
 mod picture;
 pub use picture::Picture;
+mod screen;
+pub use screen::{Pointer, PointerShape};
+use screen::{Screen, WantedSize};
 
 #[cfg(target_os = "linux")]
 mod linux_sink;
@@ -580,7 +611,7 @@ pub(crate) mod windows_sink;
 #[cfg(windows)]
 pub use memory::FrameMemory;
 #[cfg(windows)]
-pub use windows_sink::FramePipeRamFbSink;
+pub use windows_sink::FramePipeSeats;
 
 #[cfg(test)]
 mod tests;

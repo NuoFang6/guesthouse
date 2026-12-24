@@ -4,7 +4,9 @@
 use std::io;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use guesthouse_basics::awake::Patience;
 
 use super::BlockBackend;
 
@@ -16,14 +18,15 @@ pub(crate) const PAUSE_PATIENCE: Duration =
 
 /// Waits until `quiet` holds. Looks again and again, so that no request has to tell anybody that it has ended.
 pub(crate) fn settle(patience: Duration, quiet: impl Fn() -> bool) -> io::Result<()> {
-    let asked = Instant::now();
-    while !quiet() {
-        if asked.elapsed() >= patience {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "a request of the disk has not ended"));
+    let look = |_| {
+        let is_quiet = quiet();
+        if !is_quiet {
+            thread::sleep(Duration::from_millis(1));
         }
-        thread::sleep(Duration::from_millis(1));
-    }
-    Ok(())
+        is_quiet.then_some(())
+    };
+    let too_long = || io::Error::new(io::ErrorKind::TimedOut, "a request of the disk has not ended");
+    Patience::new(patience).wait_for(look).ok_or_else(too_long)
 }
 
 /// The flush at the end of the machine. Whether the disk took everything.
@@ -72,8 +75,7 @@ impl Aside {
 
     /// Whether everything is done, after `patience` at the latest.
     pub(crate) fn wait(&self, patience: Duration) -> bool {
-        let left = self.0.less.wait_timeout_while(self.count(), patience, |count| *count != 0);
-        *left.unwrap_or_else(|e| e.into_inner()).0 == 0
+        *Patience::new(patience).wait_on(&self.0.less, self.count(), |count| *count != 0) == 0
     }
 
     fn count(&self) -> MutexGuard<'_, usize> {

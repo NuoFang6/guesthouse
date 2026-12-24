@@ -12,7 +12,7 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 pub mod announce;
-pub mod awake;
+pub mod copied;
 pub mod drive_setup;
 pub mod events;
 pub mod firmware_state;
@@ -21,6 +21,7 @@ pub mod guest_ctl;
 pub mod hyper_v;
 pub mod identity;
 pub mod machine;
+pub mod moving_over;
 pub mod native_vmm;
 pub mod network;
 pub mod printable;

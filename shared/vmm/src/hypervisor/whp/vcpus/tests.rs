@@ -2,6 +2,7 @@
 
 use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Instant;
 
 use windows_sys::Win32::System::Hypervisor::WHvPartitionPropertyCodeInterruptClockFrequency;
 

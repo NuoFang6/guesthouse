@@ -59,6 +59,8 @@ pub enum Job {
     Continue(String),
     Delete(String),
     Account(String),
+    /// Where Remote Desktop reaches the machine.
+    RemoteDesktop(String),
     /// The machine's screen in Guesthouse's own viewer, which the service starts.
     View(String),
     /// What a stopped machine is given at each boot from now on.
@@ -72,6 +74,8 @@ pub enum Job {
     DeleteSnapshot(String, u64),
     /// Move a stopped machine's disks to a folder, or with an empty one back to the service's own.
     Move(String, PathBuf),
+    /// Make another machine out of a stopped one, beside it, by a name that the service finds free.
+    Duplicate(String),
     /// Turn local MCP control (`ruxn-mcp`) on or off for this machine.
     SetAllowMcp(String, bool),
     /// Capture one overwriting guest screen preview JPEG when no live viewer is open.
@@ -88,6 +92,7 @@ impl Job {
             | Job::Continue(name)
             | Job::Delete(name)
             | Job::Account(name)
+            | Job::RemoteDesktop(name)
             | Job::View(name)
             | Job::Change(name, _)
             | Job::Grow(name, _)
@@ -95,6 +100,7 @@ impl Job {
             | Job::Revert(name, _)
             | Job::DeleteSnapshot(name, _)
             | Job::Move(name, _)
+            | Job::Duplicate(name)
             | Job::SetAllowMcp(name, _)
             | Job::CapturePreview(name) => name,
         }
@@ -109,12 +115,14 @@ impl Job {
             Job::Continue(name) => Request::Continue { name },
             Job::Delete(name) => Request::Delete { name },
             Job::Account(name) => Request::Account { name },
+            Job::RemoteDesktop(name) => Request::RemoteDesktop { name },
             Job::View(name) => Request::View { name },
             Job::Grow(name, size_gb) => Request::Grow { name, size_gb },
             Job::Snapshot(name, label) => Request::Snapshot { name, label },
             Job::Revert(name, id) => Request::Revert { name, id },
             Job::DeleteSnapshot(name, id) => Request::DeleteSnapshot { name, id },
             Job::Move(name, folder) => Request::Move { name, folder },
+            Job::Duplicate(name) => Request::Duplicate { name, copy: None, folder: None },
             Job::SetAllowMcp(name, on) => Request::SetAllowMcp { name, on },
             Job::CapturePreview(name) => Request::CapturePreview { name },
         }

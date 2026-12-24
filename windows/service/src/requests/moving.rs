@@ -3,7 +3,26 @@
 
 use super::*;
 
+/// What's said to who asks for a second copy meanwhile.
+pub(super) const ONE_COPY: &str =
+    "Another machine's disks are being copied. That's done for one at a time, so wait for it.";
+
+/// Kept while a machine's disks are copied, for a move or a duplicate. Only one is at a time, as each
+/// goes by the room that is free when it begins.
+pub(super) struct Copying(Arc<AtomicBool>);
+
+impl Drop for Copying {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 impl<W: Work> Service<W> {
+    /// Leave to copy a machine's disks, if none are being copied.
+    pub(super) fn begin_copying(&self) -> Option<Copying> {
+        (!self.copying.swap(true, Ordering::SeqCst)).then(|| Copying(Arc::clone(&self.copying)))
+    }
+
     /// Moves a stopped machine's disks to a folder of its name in `folder`, or back to the service's
     /// own folder if `folder` is empty. The user asking is checked as for a new machine's place, and
     /// there must be room. What's left is done on a thread of its own, as the copy takes a while, with
@@ -66,22 +85,31 @@ impl<W: Work> Service<W> {
             Err(reason) => return refused(reason),
         };
         let on = if own { target.clone() } else { target.parent().map_or(folder, Path::to_owned) };
-        match self.work.free_space(&on) {
-            Ok(free) if free >= needed.saturating_add(SPARE) => {}
-            Ok(free) => {
-                return refused(format!(
-                    "{} has {} free, and the disks take {}, so there isn't room.",
-                    on.display(),
-                    size_words(free),
-                    size_words(needed)
-                ));
-            }
-            Err(reason) => return refused(reason),
+        let Some(copying) = self.begin_copying() else { return refused(ONE_COPY.into()) };
+        if let Some(reason) = self.room_refusal(&on, needed, SPARE) {
+            return refused(reason);
         }
         let doing = format!("Moving its disks to {}", target.display());
         self.in_background(&name.clone(), doing, move |service, _| {
+            let _copying = copying;
             service.move_disks(&name, &source, &target, own, held)
         })
+    }
+
+    /// Why `needed` bytes of disks can't be copied to a folder in `on` with `spare` left free, if
+    /// there's no room.
+    pub(super) fn room_refusal(&self, on: &Path, needed: u64, spare: u64) -> Option<String> {
+        match self.work.free_space(on) {
+            Ok(free) if free >= needed.saturating_add(spare) => None,
+            Ok(free) => Some(format!(
+                "{} has {} free. The disks take {}, and {} has to stay free, so there isn't room.",
+                on.display(),
+                size_words(free),
+                size_words(needed),
+                size_words(spare)
+            )),
+            Err(reason) => Some(reason),
+        }
     }
 
     /// Copies a machine's disks, and everything beside them, to `target`, then checks the copy, then
@@ -130,7 +158,11 @@ impl<W: Work> Service<W> {
             }
         };
         let held = held.map_err(|why| discard(None, why))?;
-        if let Err(error) = self.copy_disks(name, source, target, &old_disk, &*sink) {
+        let copied = self.copy_disks(source, target, &old_disk, &*sink).and_then(|()| {
+            // The copy's disks are read from each other where they are now.
+            snapshots::relocate(&old_disk, &target.join(format!("{name}.vhdx")), self.work.disks())
+        });
+        if let Err(error) = copied {
             return Err(discard(Some(held), error));
         }
         // The record is written, and the place changed, in one step.
@@ -155,11 +187,10 @@ impl<W: Work> Service<W> {
         Ok(format!("Moved its disks to {}.", target.display()))
     }
 
-    /// Copies what's in `source` to `target`, checks every file is there at its size, and has the
-    /// copy's disks read from each other where it is now.
-    fn copy_disks(
+    /// Copies what's in `source` to `target`, and checks every file is there at its size. The copy's disks
+    /// still name each other where they were.
+    pub(super) fn copy_disks(
         &self,
-        name: &str,
         source: &Path,
         target: &Path,
         old_disk: &Path,
@@ -188,6 +219,6 @@ impl<W: Work> Service<W> {
             return Err("The copy has files the original doesn't.".into());
         }
         sink.note("Checked the copy: every file is there, at the size it is.");
-        snapshots::relocate(old_disk, &target.join(format!("{}.vhdx", name)), self.work.disks())
+        Ok(())
     }
 }

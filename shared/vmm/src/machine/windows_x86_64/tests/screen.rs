@@ -177,13 +177,13 @@ pub(super) fn keyboard(name: &std::ffi::OsStr) -> Client {
     keyboard
 }
 
-fn send(keyboard: &mut Client, events: &[Value]) {
+pub(super) fn send(keyboard: &mut Client, events: &[Value]) {
     let request = json!({"execute": "input-send-event", "arguments": {"events": events}});
     keyboard.say(&format!("{request}\n"));
     assert_eq!(hear(keyboard), json!({"return": {}}));
 }
 
-fn key(name: &str, down: bool) -> Value {
+pub(super) fn key(name: &str, down: bool) -> Value {
     json!({"type": "key", "data": {"key": {"type": "qcode", "data": name}, "down": down}})
 }
 
@@ -193,7 +193,7 @@ pub(super) fn press(keyboard: &mut Client, name: &str) {
 }
 
 /// Ends the guest when a test fails, which would wait for it otherwise.
-struct Ends(WhpVcpuRemote);
+pub(super) struct Ends(pub(super) WhpVcpuRemote);
 
 impl Drop for Ends {
     fn drop(&mut self) {

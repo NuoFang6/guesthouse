@@ -233,8 +233,8 @@ fn a_stop_with_this_pc_goes_by_the_clock() {
     let ended = || !setup.service.work.ended.lock().unwrap().is_empty();
     wait_until("the machine being ended", || network::log(&setup.service, "win"), ended);
     assert_eq!(*setup.service.work.ended.lock().unwrap(), ["guesthouse-win"]);
-    // Each of its waits may be a look late.
-    assert!(gap * looks.get() <= GRACE + UNMAKE_WAIT + gap * 4, "{} looks", looks.get());
+    // The first look is at 0, and only the last one may be late.
+    assert!(gap * (looks.get() - 1) < GRACE + UNMAKE_WAIT + gap, "{} looks", looks.get());
     ends.store(true, Ordering::SeqCst);
     wait_until(
         "the machine having gone",
@@ -273,7 +273,7 @@ fn a_machine_that_cannot_be_ended_does_not_keep_the_others_from_being_ended() {
 /// Windows ends the service once the time it was asked to wait is over, whatever its machines do then.
 #[test]
 fn the_whole_stop_fits_in_the_time_that_windows_waits() {
-    use crate::requests::stop_all::{HURRY_AFTER, LAST_WRITES};
+    use crate::requests::stop_all::{HURRY_AFTER, LAST_WRITES, ended_from};
     let setup = include_str!("../../../../installer/setup.ps1");
     let number = |name: &str| -> u64 {
         let line = setup.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(" = "));
@@ -287,6 +287,15 @@ fn the_whole_stop_fits_in_the_time_that_windows_waits() {
     assert!(whole + spare <= Duration::from_secs(number("$stopWaitSeconds")));
     // One that is ended after its last writes has a moment to take its forwards away.
     assert_eq!(UNMAKE_WAIT - LAST_WRITES, Duration::from_secs(4));
+    // Being late takes nothing from the last writes at first, and never makes the whole longer.
+    let late = |seconds| ended_from(GRACE + Duration::from_secs(seconds), GRACE);
+    assert_eq!([late(0), late(3), late(4)], [81, 84, 85].map(Duration::from_secs));
+    assert_eq!(late(10), whole);
+    // The VMM may take two seconds to answer, and two more for what it was asked before.
+    #[cfg(windows)]
+    assert!(
+        LAST_WRITES >= guesthouse_host_windows::windows::native_vmm::LAST_WRITES + Duration::from_secs(4)
+    );
     // A guest that is asked by force needs a while to shut down.
     assert_eq!(GRACE - HURRY_AFTER, Duration::from_secs(20));
 }

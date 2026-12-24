@@ -5,6 +5,8 @@ use std::io;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use guesthouse_basics::awake::Awake;
+
 use crate::pci::xhci::StickImage;
 use crate::pci::{AhciPci, NvmePci};
 use crate::storage::patience::Aside;
@@ -42,7 +44,9 @@ pub(in crate::machine) fn flush_disks<'a>(
         flushes.push(("USB stick".into(), Box::new(move || stick.sync())));
     }
 
-    let asked = Instant::now();
+    // What finds no thread is flushed here, which may take a while.
+    let mut awake = Awake::default();
+    awake.look(Instant::now());
     let aside = Aside::default();
     let mut answers = Vec::new();
     for (name, flush) in flushes {
@@ -52,7 +56,7 @@ pub(in crate::machine) fn flush_disks<'a>(
             let _ = answer.set(flush());
         });
     }
-    aside.wait(patience.saturating_sub(asked.elapsed()));
+    aside.wait(patience.saturating_sub(awake.look(Instant::now())));
     let failed = |(name, answer): &(String, Arc<OnceLock<io::Result<()>>>)| match answer.get() {
         Some(Ok(())) => None,
         Some(Err(e)) => Some(format!("flush {name} failed: {e}")),

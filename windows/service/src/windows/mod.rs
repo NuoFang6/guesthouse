@@ -23,9 +23,11 @@ use guesthouse_hcs::host;
 use guesthouse_hcs::system::ComputeSystem;
 use guesthouse_host_windows::events::Sink;
 use guesthouse_host_windows::guest_ctl::GuestCtl;
+use guesthouse_host_windows::native_vmm::HeldShares;
 use guesthouse_host_windows::settings::{BootSettings, PrepareSettings};
 use guesthouse_host_windows::windows::network as host_network;
 use guesthouse_host_windows::windows::{self as host_work, boot, drive_setup, native_vmm, prepare};
+use guesthouse_relay::Through;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -107,19 +109,28 @@ impl Work for HostWork {
     fn boot(
         &self,
         settings: &BootSettings,
+        held: &HeldShares,
         sink: Arc<dyn Sink>,
         stop: Arc<AtomicBool>,
         ctl: GuestCtl,
     ) -> Result<(), String> {
         if settings.vmm_backend == VmmBackend::Native {
-            return native_vmm::boot(settings, sink, stop, ctl, &self.native);
+            return native_vmm::boot(settings, held, sink, stop, ctl, &self.native);
         }
         console_certificate_before(&settings.name, sink.as_ref());
         boot::boot_with(settings, sink, stop, ctl)
     }
 
+    fn random(&self, bytes: &mut [u8]) {
+        host::random_bytes(bytes);
+    }
+
     fn native_vmm(&self) -> NativeVmm {
         native_vmm::available()
+    }
+
+    fn ports_of_its_vmm(&self, id: &str) -> Vec<u16> {
+        self.native.ports_for_others(id)
     }
 
     fn cards(&self) -> Vec<CardInfo> {
@@ -201,6 +212,10 @@ impl Work for HostWork {
     /// Announced through Windows' own mDNS responder, by the machine's name.
     fn open_view(&self, view: &ViewSettings) -> Result<Opened, String> {
         open_relay(view, Box::new(guesthouse_host_windows::announce::DnsSd::new()))
+    }
+
+    fn way_to_view(&self, id: &str) -> Option<Through> {
+        self.native.reach(id)?.view
     }
 
     fn private_folder(&self, folder: &Path) -> Result<(), String> {
@@ -439,7 +454,9 @@ mod tests {
         let settings =
             BootSettings { vmm_backend: VmmBackend::Native, ..BootSettings::new("guesthouse-test", disk) };
         let (sink, stop) = (Arc::new(Kept::default()), Arc::new(AtomicBool::new(false)));
-        let refused = HostWork::default().boot(&settings, sink, stop, GuestCtl::new()).unwrap_err();
+        let refused = HostWork::default()
+            .boot(&settings, &HeldShares::default(), sink, stop, GuestCtl::new())
+            .unwrap_err();
         assert!(refused.contains("Guesthouse's own VMM isn't ready"), "{refused}");
         let _ = std::fs::remove_dir_all(&folder);
     }

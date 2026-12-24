@@ -484,3 +484,71 @@ fn builtin_tpm2_rng_fails_closed_without_fallback_on_getentropy_error() {
     assert_eq!(ok, Ok(()));
     assert_eq!(ok_buf, [0x55u8; 32]);
 }
+
+/// Answers when the test says so.
+#[derive(Default)]
+struct Held(Mutex<Option<(Vec<u8>, Answer)>>);
+
+impl Held {
+    fn answer(&self, code: u32) -> Vec<u8> {
+        let (command, answer) = self.0.lock().unwrap().take().unwrap();
+        answer(tpm2_simple_response(code));
+        command
+    }
+}
+
+impl TpmBackend for Held {
+    fn execute(&self, _: &[u8]) -> Vec<u8> {
+        unreachable!("the registers don't wait")
+    }
+
+    fn execute_then(&self, cmd: &[u8], answer: Answer) {
+        assert!(self.0.lock().unwrap().replace((cmd.to_vec(), answer)).is_none());
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "held"
+    }
+}
+
+/// The guest gave up on the first command, and is anywhere in its next one when the answer comes.
+#[test]
+fn a_late_answer_is_never_the_next_commands_and_leaves_that_one_whole() {
+    let first = build_tpm2_cmd(TPM_ST_NO_SESSIONS, TPM2_CC_GET_RANDOM, &[0, 8]);
+    let next = build_tpm2_cmd(TPM_ST_NO_SESSIONS, TPM2_CC_STARTUP, &[0, 1, 2, 3, 4]);
+    let another = build_tpm2_cmd(TPM_ST_NO_SESSIONS, TPM2_CC_GET_CAPABILITY, &[6; 12]);
+    for (written, given_up_on_another) in (1..=next.len()).flat_map(|n| [(n, false), (n, true)]) {
+        let held = Arc::new(Held::default());
+        let crb = TpmCrb::new(Arc::clone(&held) as Arc<dyn TpmBackend>);
+        crb_write_buffer(&crb, &first);
+        crb.write(REG_CTRL_START, 4, 1);
+        if given_up_on_another {
+            crb_write_buffer(&crb, &another);
+            crb.write(REG_CTRL_START, 4, 1);
+        }
+
+        crb_write_buffer(&crb, &next[..written]);
+        assert_eq!(held.answer(7), first);
+        for (at, byte) in next.iter().enumerate().skip(written) {
+            crb.write(REG_DATA_BUFFER + at as u64, 1, u64::from(*byte));
+        }
+        assert_eq!(crb.read(REG_CTRL_START, 4), 0);
+        crb.write(REG_CTRL_START, 4, 1);
+        assert_eq!(held.answer(8), next, "{written} bytes of it were there, {given_up_on_another}");
+        assert_eq!(parse_rsp_header(&crb_read_response(&crb)).2, 8);
+    }
+
+    let held = Arc::new(Held::default());
+    let crb = TpmCrb::new(Arc::clone(&held) as Arc<dyn TpmBackend>);
+    for command in [&first, &next] {
+        crb_write_buffer(&crb, command);
+        crb.write(REG_CTRL_START, 4, 1);
+    }
+    assert_eq!(held.answer(7), first);
+    assert_eq!(crb.read(REG_CTRL_START, 4), 0);
+    assert_eq!(parse_rsp_header(&crb_read_response(&crb)).2, TPM_RC_RETRY);
+    crb_write_buffer(&crb, &next);
+    crb.write(REG_CTRL_START, 4, 1);
+    assert_eq!(held.answer(8), next);
+    assert_eq!(parse_rsp_header(&crb_read_response(&crb)).2, 8);
+}

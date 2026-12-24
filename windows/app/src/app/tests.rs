@@ -26,6 +26,7 @@ fn machine() -> Machine {
         network_mode: NetworkMode::Shared,
         forwards: Vec::new(),
         nested_virtualization: false,
+        camera: false,
         vmm_backend: VmmBackend::HyperV,
         ssh_port: None,
         size_gb: Some(128),
@@ -36,6 +37,7 @@ fn machine() -> Machine {
         address: None,
         remote_view: false,
         remote_port: None,
+        checked_address: None,
         console_pipe: None,
         drive: None,
         needs_owner: false,
@@ -136,12 +138,13 @@ fn an_ubuntu_guest_is_reached_by_its_port_and_by_its_address_when_it_has_one() {
     assert!(ssh_lines(&machine, "me").is_empty());
     machine.ssh_port = Some(2203);
     assert_eq!(ssh_lines(&machine, "me"), [("SSH", "ssh -p 2203 me@127.0.0.1".to_owned())]);
+    // What the guest says of itself isn't shown until the service has looked.
     machine.address = Some("172.24.80.12".to_owned());
+    assert_eq!(ssh_lines(&machine, "me").len(), 1);
+    machine.checked_address = machine.address.clone();
     let lines = ssh_lines(&machine, "me");
     assert_eq!(lines.len(), 2);
     assert_eq!(lines[1].1, "ssh me@172.24.80.12");
-    machine.address = Some("not an address".to_owned());
-    assert_eq!(ssh_lines(&machine, "me").len(), 1);
 }
 
 #[test]
@@ -152,6 +155,16 @@ fn nested_virtualization_starts_off_and_turning_it_on_is_a_change() {
     draft.nested_virtualization = true;
     assert!(draft.changed(&machine));
     assert!(draft.settings().unwrap().nested_virtualization);
+}
+
+#[test]
+fn a_machine_has_no_camera_until_its_switch_is_on() {
+    let machine = machine();
+    let mut main = test_main(vec![machine.clone()]);
+    assert!(!Draft::of(&machine).settings().unwrap().camera);
+    main.handle_ui_action(guesthouse_ui::UiAction::HardwareToggleCamera);
+    let draft = main.draft.as_ref().unwrap();
+    assert!(draft.changed(&machine) && draft.settings().unwrap().camera);
 }
 
 #[test]
@@ -478,7 +491,6 @@ fn test_main(machines: Vec<Machine>) -> Main {
         draft: None,
         pending_fwd_host: String::new(),
         pending_fwd_guest: String::new(),
-        pending_fwd_proto: "tcp".to_owned(),
         bridge_ask: false,
         hyper_v_ask: false,
         hyper_v_asking: false,

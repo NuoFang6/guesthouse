@@ -81,13 +81,20 @@ impl Input {
 
 /// Keys a Windows keyboard sends with the E0 prefix ("extended"), by scan code, and their evdev
 /// numbers. Without the prefix a scan code below 0x59 is already evdev's number: Linux numbered its
-/// keys after the PC keyboard's first set.
+/// keys after the PC keyboard's first set. The codes are those of Microsoft's table in "Keyboard Input
+/// Overview". The power, sleep and wake keys (0x5e, 0x5f, 0x63) are left out: they are this PC's.
 const EXTENDED: &[(u32, u32)] = &[
+    (0x10, 165), // previous track
+    (0x19, 163), // next track
     (0x1c, 96),  // keypad Enter
     (0x1d, 97),  // right Ctrl
     (0x20, 113), // mute
+    (0x21, 140), // calculator
+    (0x22, 164), // play/pause
+    (0x24, 166), // stop playing
     (0x2e, 114), // volume down
     (0x30, 115), // volume up
+    (0x32, 172), // browser home
     (0x35, 98),  // keypad /
     (0x37, 99),  // Print Screen
     (0x38, 100), // right Alt
@@ -106,17 +113,49 @@ const EXTENDED: &[(u32, u32)] = &[
     (0x5b, 125), // left Windows
     (0x5c, 126), // right Windows
     (0x5d, 127), // Menu
+    (0x65, 217), // search
+    (0x66, 156), // bookmarks
+    (0x67, 173), // refresh
+    (0x68, 128), // stop loading
+    (0x69, 159), // forward
+    (0x6a, 158), // back
+    (0x6b, 157), // this computer
+    (0x6c, 155), // mail
+    (0x6d, 226), // media player
 ];
 
-/// Keys past the first set's plain range without the prefix: the Japanese and Brazilian keys.
+/// Keys past the first set's plain range without the prefix: F13 to F24, and the Japanese, Korean and
+/// Brazilian keys.
 const PLAIN: &[(u32, u32)] = &[
+    (0x59, 117), // keypad =
+    (0x64, 183), // F13
+    (0x65, 184),
+    (0x66, 185),
+    (0x67, 186),
+    (0x68, 187),
+    (0x69, 188),
+    (0x6a, 189),
+    (0x6b, 190),
+    (0x6c, 191),
+    (0x6d, 192),
+    (0x6e, 193), // F23
     (0x70, 93),  // katakana/hiragana
+    (0x71, 123), // Hanja
+    (0x72, 122), // Hangul
     (0x73, 89),  // ro
+    (0x76, 194), // F24
     (0x79, 92),  // henkan
     (0x7b, 94),  // muhenkan
     (0x7d, 124), // yen
     (0x7e, 121), // keypad , (Brazilian)
+    // As a window's messages have the two Korean keys.
+    (0xf1, 123),
+    (0xf2, 122),
 ];
+
+/// Print Screen, which is another scan code while Alt is held.
+const PRINT_SCREEN: u32 = 99;
+const PRINT_SCREEN_WITH_ALT: u32 = 0x54;
 
 /// Pause, which a keyboard sends as E1 1D 45 and Windows reports as scan code 0x45 without the
 /// prefix (and Num Lock as 0x45 with it).
@@ -129,6 +168,7 @@ pub fn key_from_scan_code(scan_code: u32, extended: bool) -> Option<u32> {
     }
     match scan_code {
         0x45 => Some(KEY_PAUSE),
+        PRINT_SCREEN_WITH_ALT => Some(PRINT_SCREEN),
         1..=0x58 => Some(scan_code),
         _ => PLAIN.iter().find(|(scan, _)| *scan == scan_code).map(|(_, key)| *key),
     }

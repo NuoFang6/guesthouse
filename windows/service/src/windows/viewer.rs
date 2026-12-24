@@ -12,9 +12,10 @@
 //!
 //! A machine on Guesthouse's own VMM has no such sockets. Nobody but the service may open the pipes of its VMM,
 //! which is in a container, so the service opens them for the viewer, and gives it the memory with the guest's
-//! pictures to read. The VMM shows the picture to the last viewer that came, so nothing takes it from a window that is open or
-//! opening, and a window ends what has it ([`super::shown`]). A guest that restarts can get another VMM with pipes and
-//! memory of its own, which the viewer is given then ([`follow`]), so the window stays.
+//! pictures to read. A window, an MCP client and a preview can have the picture at the same time
+//! ([`super::shown`]). The VMM takes the keyboard and the pointer from one of them at a time, first of all
+//! from the window that the person is in. It can let go of a viewer's pipe for these, and a guest that restarts can get
+//! another VMM with pipes and memory of its own. The viewer is given the next one of either ([`follow`]), so it stays.
 
 use std::collections::HashMap;
 use std::io::ErrorKind;
@@ -94,11 +95,11 @@ pub fn open(machine: Machine, card: Option<&str>) -> Result<(), String> {
     open_with_args(machine, &args, Some(&begun))
 }
 
-/// Saves a one-shot preview JPEG of `machine` when no live viewer window is open for it.
+/// Saves a one-shot preview JPEG of `machine`. On Hyper-V only when no live viewer window is open for it.
 pub fn capture_preview(machine: Machine, card: Option<&str>) -> Result<(), String> {
     let name = machine.name;
-    let alone = machine.own_vmm.is_some();
-    let Ok(begun) = SHOWN.begin(name, By::Preview, alone) else { return Ok(()) };
+    let own_vmm = machine.own_vmm.is_some();
+    let Ok(begun) = SHOWN.begin(name, By::Preview, own_vmm) else { return Ok(()) };
     {
         let mut guard = LAST_SNAPSHOT.lock().unwrap();
         let map = guard.get_or_insert_with(HashMap::new);
@@ -109,7 +110,7 @@ pub fn capture_preview(machine: Machine, card: Option<&str>) -> Result<(), Strin
     }
     let mut args = vec![SNAPSHOT];
     push_card_arg(&mut args, card);
-    open_with_args(machine, &args, alone.then_some(&begun))
+    open_with_args(machine, &args, own_vmm.then_some(&begun))
 }
 
 pub(super) fn push_card_arg<'a>(args: &mut Vec<&'a str>, card: Option<&'a str>) {
@@ -129,24 +130,18 @@ pub(super) fn open_with_args(machine: Machine, args: &[&str], begun: Option<&Beg
     let Machine { id, name, linux, own_vmm } = machine;
     if let Some(Native { reach, run, running }) = own_vmm {
         let only_looks = args.contains(&SNAPSHOT);
+        let mut input = None;
         let viewer = session::start_viewer(&program, args, |pid| {
             begun.map_or(Ok(()), |begun| begun.started(pid))?;
-            Ok(own_handoff(name, reach, pid, only_looks)?.record())
+            let (handoff, port) = own_handoff(name, reach, pid, only_looks)?;
+            input = port;
+            Ok(handoff.record())
         })?;
         // For one picture nothing more will come, so its input closes as this returns.
         if !only_looks {
-            let (name, shown) = (name.to_owned(), reach.pipes.frames.clone());
-            let (run, running) = (run.clone(), Arc::clone(running));
-            std::thread::spawn(move || {
-                let open = |reach: &Reach| OpenVmm::open(&name, reach, false);
-                let give = |vmm: OpenVmm| -> Result<(), String> {
-                    viewer.give(&vmm.put_into(&name, viewer.pid)?.record())?;
-                    super::log(&format!("{name}'s viewer: the machine's next VMM was handed over"));
-                    Ok(())
-                };
-                let log = |error: &str| super::log(&format!("{name}'s viewer: {error}"));
-                follow(shown, || viewer.ended_within(A_MOMENT), || running.now(&run), open, give, log);
-            });
+            let (run, running, shown) = (run.clone(), Arc::clone(running), reach.pipes.frames.clone());
+            let window = OfMachine { viewer, name: name.to_owned(), run, running };
+            std::thread::spawn(move || follow(&window, shown, input));
         }
         return Ok(());
     }
@@ -169,46 +164,150 @@ pub(super) fn open_with_args(machine: Machine, args: &[&str], begun: Option<&Beg
     Ok(())
 }
 
-/// Gives a viewer each next VMM of its machine, whose pictures come from the pipe `shown` at first, until the viewer
-/// has `ended`, which takes a moment to say, or the machine's run has. The viewer's input closes then, and that tells
-/// it that nothing more will come. A VMM that can't be opened yet is tried again, and why goes to `log` once. A viewer
-/// that can't be given one gets no other.
-pub(crate) fn follow<T>(
-    mut shown: String,
-    ended: impl Fn() -> bool,
-    now: impl Fn() -> Now,
-    open: impl Fn(&Reach) -> Result<T, String>,
-    give: impl Fn(T) -> Result<(), String>,
-    log: impl Fn(&str),
-) {
+/// A viewer that stays while its machine runs, and what [`follow`] needs of it.
+pub(crate) trait Window {
+    /// What a VMM has for it, before any of it is in the viewer.
+    type Vmm;
+    /// This side's copy of the pipe that the viewer types into. It only tells when the VMM has let go of that.
+    type Input;
+
+    /// Whether the viewer has closed, which takes a moment to say.
+    fn has_closed(&self) -> bool;
+    fn now(&self) -> Now;
+    fn open(&self, reach: &Reach) -> Result<Self::Vmm, String>;
+    /// The input comes back, if this side opened that.
+    fn give(&self, vmm: Self::Vmm) -> Result<Option<Self::Input>, String>;
+    fn has_ended(&self, input: &Self::Input) -> bool;
+    fn open_input(&self, reach: &Reach) -> Result<Self::Input, String>;
+    fn give_input(&self, input: &Self::Input) -> Result<(), String>;
+    fn log(&self, what: &str);
+}
+
+/// Gives a viewer each next VMM of its machine, and another pipe for its input each time that the VMM has let go of the
+/// last, until the viewer has closed or the machine's run is over. It has the pictures of the pipe `shown` at first, and
+/// `input` is this side's copy of the other. The viewer's own input closes at the end, and that tells it that nothing
+/// more will come.
+///
+/// What can't be opened is tried again, as a VMM may have only just started and its places may only be taken for now.
+/// What can't be given isn't: it may be in the viewer by then and stay there, so each further try would take another
+/// place.
+pub(crate) fn follow<W: Window>(window: &W, mut shown: String, mut input: Option<W::Input>) {
     let mut why = None;
-    while !ended() {
-        let reach = match now() {
-            // Its name is another for each VMM.
-            Now::Runs(reach) if reach.pipes.frames != shown => reach,
-            Now::Runs(_) | Now::Waits => continue,
+    // Since when it has been without an input, and how often another was tried.
+    let mut without: Option<(Instant, u32)> = None;
+    while !window.has_closed() {
+        let reach = match window.now() {
+            Now::Runs(reach) => reach,
+            Now::Waits => continue,
             Now::Gone => return,
         };
-        match open(&reach) {
-            Ok(vmm) => {
-                if let Err(error) = give(vmm) {
-                    return log(&error);
+        // Its name is another for each VMM.
+        if reach.pipes.frames != shown {
+            match window.open(&reach).map(|vmm| window.give(vmm)) {
+                Ok(Ok(its_input)) => {
+                    (shown, input) = (reach.pipes.frames, its_input);
+                    (why, without) = (None, None);
                 }
-                (shown, why) = (reach.pipes.frames, None);
+                Ok(Err(error)) => return window.log(&error),
+                Err(error) if why.as_ref() != Some(&error) => {
+                    window.log(&error);
+                    why = Some(error);
+                }
+                Err(_) => {}
             }
-            Err(error) if why.as_ref() != Some(&error) => {
-                log(&error);
-                why = Some(error);
+            continue;
+        }
+        if without.is_none() && !input.as_ref().is_some_and(|input| window.has_ended(input)) {
+            continue;
+        }
+        match window.open_input(&reach) {
+            Ok(another) => {
+                if let Err(error) = window.give_input(&another) {
+                    return window.log(&format!("it has no keyboard and pointer any more: {error}"));
+                }
+                (input, without) = (Some(another), None);
+                window.log("the VMM let go of its keyboard and pointer, and has them again");
             }
-            Err(_) => {}
+            Err(error) => {
+                let (since, tries) = without.get_or_insert_with(|| (Instant::now(), 0));
+                *tries += 1;
+                // A VMM that ends lets go of it too, and that is known a moment later.
+                if *tries == 2 {
+                    window.log(&format!("it has no keyboard and pointer: {error}"));
+                }
+                if since.elapsed() >= KEEP_TRYING {
+                    (input, without) = (None, None);
+                }
+            }
         }
     }
 }
 
+/// The viewer of a machine on Guesthouse's own VMM.
+struct OfMachine {
+    viewer: Viewer,
+    name: String,
+    run: Run,
+    running: Arc<Running>,
+}
+
+impl Window for OfMachine {
+    type Vmm = OpenVmm;
+    type Input = SerialPort;
+
+    fn has_closed(&self) -> bool {
+        self.viewer.ended_within(A_MOMENT)
+    }
+
+    fn now(&self) -> Now {
+        self.running.now(&self.run)
+    }
+
+    fn open(&self, reach: &Reach) -> Result<OpenVmm, String> {
+        OpenVmm::open(&self.name, reach, false)
+    }
+
+    fn give(&self, vmm: OpenVmm) -> Result<Option<SerialPort>, String> {
+        let (handoff, input) = vmm.put_into(&self.name, self.viewer.pid)?;
+        self.viewer.give(&handoff.record())?;
+        self.log("the machine's next VMM was handed over");
+        Ok(input)
+    }
+
+    fn has_ended(&self, input: &SerialPort) -> bool {
+        input.has_ended()
+    }
+
+    fn open_input(&self, reach: &Reach) -> Result<SerialPort, String> {
+        let (server, end) = ([Server::Process(reach.process)], Instant::now() + PLACE_PATIENCE);
+        SerialPort::open_by(&reach.pipes.input, &server, end).map_err(|error| error.to_string())
+    }
+
+    fn give_input(&self, input: &SerialPort) -> Result<(), String> {
+        let given =
+            give(input.as_handle(), self.viewer.pid, Rights::Same).map_err(|error| error.to_string())?;
+        self.viewer.give(&own_record(&self.name, OwnVmm::Input(given)).record())
+    }
+
+    fn log(&self, what: &str) {
+        super::log(&format!("{}'s viewer: {what}", self.name));
+    }
+}
+
 /// The record for the viewer of the machine `name` that Guesthouse's own VMM runs, which is process `pid`. What
-/// it needs is put into that process, and one that `only_looks` gets no way to type.
-pub fn own_handoff(name: &str, reach: &Reach, pid: u32, only_looks: bool) -> Result<Handoff, String> {
+/// it needs is put into that process, and one that `only_looks` gets no way to type. A copy of the pipe for the
+/// input comes with it, if this opened that.
+pub fn own_handoff(
+    name: &str,
+    reach: &Reach,
+    pid: u32,
+    only_looks: bool,
+) -> Result<(Handoff, Option<SerialPort>), String> {
     OpenVmm::open(name, reach, only_looks)?.put_into(name, pid)
+}
+
+fn own_record(name: &str, own_vmm: OwnVmm) -> Handoff {
+    Handoff { vm: 0, name: name.to_owned(), screen: None, helper: None, own_vmm: Some(own_vmm) }
 }
 
 /// What a viewer needs of a VMM, before any of it is in the viewer.
@@ -225,7 +324,7 @@ pub(crate) enum OpenVmm {
 impl OpenVmm {
     /// Waits up to [`PLACE_PATIENCE`] for the VMM's pipes.
     pub(crate) fn open(name: &str, reach: &Reach, only_looks: bool) -> Result<Self, String> {
-        let Reach { pipes, process, memory } = reach;
+        let Reach { pipes, process, memory, .. } = reach;
         let end = Instant::now() + PLACE_PATIENCE;
         // Its VMM puts the pictures into the process that opened the pipe, and that one doesn't wait for a VMM that
         // has just started.
@@ -254,22 +353,25 @@ impl OpenVmm {
     }
 
     /// Puts it into the viewer of process `pid`, where it stays open until that ends. So it's done once for a VMM.
-    pub(crate) fn put_into(self, name: &str, pid: u32) -> Result<Handoff, String> {
-        let own_vmm = match self {
-            Self::Named(named) => named,
-            Self::Open { frames, input, memory } => {
-                let put = |handle: BorrowedHandle, rights, what: &str| {
-                    give(handle, pid, rights).map_err(|error| format!("{name}'s {what}: {error}"))
-                };
-                let input = input
-                    .as_ref()
-                    .map(|input| put(input.as_handle(), Rights::Same, "keyboard and pointer"))
-                    .transpose()?;
-                let memory = put(memory.as_handle(), Rights::Read, "pictures")?;
-                OwnVmm::Open { frames: put(frames.as_handle(), Rights::Same, "screen")?, input, memory }
-            }
+    /// This side keeps a copy of the input alone: the viewer has the only one of the screen's pipe, so the VMM knows at
+    /// once when it goes.
+    pub(crate) fn put_into(self, name: &str, pid: u32) -> Result<(Handoff, Option<SerialPort>), String> {
+        let (frames, input, memory) = match self {
+            Self::Named(named) => return Ok((own_record(name, named), None)),
+            Self::Open { frames, input, memory } => (frames, input, memory),
         };
-        Ok(Handoff { vm: 0, name: name.to_owned(), screen: None, helper: None, own_vmm: Some(own_vmm) })
+        let put = |handle: BorrowedHandle, rights, what: &str| {
+            give(handle, pid, rights).map_err(|error| format!("{name}'s {what}: {error}"))
+        };
+        let own_vmm = OwnVmm::Open {
+            frames: put(frames.as_handle(), Rights::Same, "screen")?,
+            input: input
+                .as_ref()
+                .map(|input| put(input.as_handle(), Rights::Same, "keyboard and pointer"))
+                .transpose()?,
+            memory: put(memory.as_handle(), Rights::Read, "pictures")?,
+        };
+        Ok((own_record(name, own_vmm), input))
     }
 }
 

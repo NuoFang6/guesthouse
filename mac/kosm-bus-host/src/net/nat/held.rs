@@ -38,6 +38,10 @@ impl NetEngine {
                 for time in others {
                     *time += stood.min(time.elapsed());
                 }
+                #[cfg(windows)]
+                if let Some(carried) = &mut self.carried {
+                    carried.stood_still(stood);
+                }
             }
             _ => {}
         }

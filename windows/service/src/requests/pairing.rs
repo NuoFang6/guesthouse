@@ -26,6 +26,7 @@ use super::remote_view::policy;
 use super::{Service, Work, no_machine, no_machine_words};
 use guesthouse_control::Answer;
 use guesthouse_host_windows::guest_ctl::GuestCtl;
+use guesthouse_host_windows::record::Record;
 use guesthouse_remote_view_core::ctl::Words;
 use guesthouse_remote_view_core::pairing::{Event, Pairing};
 use guesthouse_remote_view_core::policy::Policy;
@@ -109,7 +110,13 @@ impl<W: Work> Service<W> {
     /// Tells the running guest again to stop trusting each device removed from it, and lets its view
     /// open once each was answered. Whether it was: one the guest didn't answer is told again later.
     fn tell_removed(&self, name: &str, ctl: &GuestCtl) -> bool {
-        let policy = policy(&self.machines.store.disk(name));
+        let disk = self.machines.store.disk(name);
+        let policy = policy(&disk);
+        if Record::load(&disk).unwrap_or_default().copy.is_some()
+            && !self.lists_own_viewer(name, ctl, &policy)
+        {
+            return false;
+        }
         let mut answered = true;
         for fingerprint in revoked::removed(&self.machines.store.folder(name)) {
             let Ok(words) = policy.device_revoke(&fingerprint) else { continue };
@@ -122,6 +129,16 @@ impl<W: Work> Service<W> {
             entry.removed_told = true;
         }
         answered
+    }
+
+    /// Whether the guest lists this machine's own viewer now. A copy's guest has a list of its own from when
+    /// remoteman is set up in it with that viewer, at its start, and its view waits for that.
+    fn lists_own_viewer(&self, name: &str, ctl: &GuestCtl, policy: &Policy) -> bool {
+        self.read_now(name, ctl, false);
+        self.sessions.with(name, |session| {
+            let reading = session.reading.as_ref().filter(|_| session.reason.is_none());
+            reading.is_some_and(|now| now.devices.iter().any(|device| policy.hides(&device.fingerprint)))
+        })
     }
 
     /// Sends one command about a paired device, made by `words` with the machine's policy, which

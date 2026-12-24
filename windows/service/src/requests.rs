@@ -8,19 +8,22 @@ use crate::store::{Settings, Store, empty, usable_name};
 use disk_tree::{copy_tree, remove_disks, tree};
 use guesthouse_control::report::pieces;
 use guesthouse_control::{
-    Answer, Bridging, Card, CardInfo, DEFAULT_USER, Distro, Event, HyperV, MachineSettings, NativeVmm,
-    NetworkMode, NewMachine, Request, Share, State, VmmBackend, forwards_refusal, shares_refusal,
-    user_problem, valid_edition,
+    Answer, Bridging, Card, CardInfo, DEFAULT_USER, DESKTOP_PORT, Distro, Event, HyperV, MachineSettings,
+    NativeVmm, NetworkMode, NewMachine, Request, Share, State, VmmBackend, desktop_forward, forwards_refusal,
+    shares_refusal, user_problem, valid_edition,
 };
 use guesthouse_host_windows::events::Sink;
 use guesthouse_host_windows::guest_ctl::GuestCtl;
 use guesthouse_host_windows::machine::Guest;
+use guesthouse_host_windows::native_vmm::HeldShares;
 use guesthouse_host_windows::network::Network;
 use guesthouse_host_windows::record::Record;
 use guesthouse_host_windows::settings::{self as host_settings, BootSettings, GpuChoice, PrepareSettings};
 use guesthouse_host_windows::snapshots::{self, Disks};
+use guesthouse_relay::Through;
 use guesthouse_remote_view_core::pairing::Event as PairingEvent;
 use guesthouse_remote_view_core::session::Sessions;
+use shares::share_refusal;
 use ssh_port::keep_port;
 use std::fs;
 use std::io;
@@ -50,10 +53,11 @@ const HYPER_V_KEPT: Duration = Duration::from_secs(2);
 pub trait Work: Send + Sync + 'static {
     fn prepare(&self, settings: &PrepareSettings, sink: &dyn Sink) -> Result<(), String>;
     /// Runs the machine until it stops. `ctl` is the way to ask remoteman's host in its guest while
-    /// it runs, which the boot gives the guest's serial port.
+    /// it runs, which the boot gives the guest's serial port. `held` is of the folders in `settings`.
     fn boot(
         &self,
         settings: &BootSettings,
+        held: &HeldShares,
         sink: Arc<dyn Sink>,
         stop: Arc<AtomicBool>,
         ctl: GuestCtl,
@@ -63,6 +67,11 @@ pub trait Work: Send + Sync + 'static {
     /// Whether machines can be given Guesthouse's own VMM here.
     fn native_vmm(&self) -> NativeVmm {
         NativeVmm::default()
+    }
+    /// The ports of this PC that Guesthouse's own VMM forwards to the guest of the machine known by `id` now, and that
+    /// other devices are to reach.
+    fn ports_of_its_vmm(&self, _id: &str) -> Vec<u16> {
+        Vec::new()
     }
     /// Stops at once the machine known by `id`, if there is one, whatever runs it.
     fn end(&self, id: &str);
@@ -100,6 +109,11 @@ pub trait Work: Send + Sync + 'static {
     /// can be, which stays open until what comes back is dropped, and has taken its announcement
     /// back and let go of its port once it has been.
     fn open_view(&self, view: &ViewSettings) -> Result<Opened, String>;
+    /// How other devices' datagrams get to remoteman in the guest of the machine with this ID, if that runs on
+    /// Guesthouse's own VMM now and has a network. Its guest has no address on this PC.
+    fn way_to_view(&self, _id: &str) -> Option<Through> {
+        None
+    }
     /// This PC's own addresses now, which a Windows guest lets reach its screen's port.
     fn this_pcs_addresses(&self) -> Vec<std::net::Ipv4Addr> {
         guesthouse_host_windows::screen::this_pcs_addresses()
@@ -114,6 +128,8 @@ pub trait Work: Send + Sync + 'static {
     fn private_folder(&self, folder: &Path) -> Result<(), String> {
         fs::create_dir(folder).map_err(|error| format!("{}: {error}", folder.display()))
     }
+    /// Fills `bytes` at random, for what tells one machine from another.
+    fn random(&self, bytes: &mut [u8]);
     /// How many bytes are free on the drive `folder` is on.
     fn free_space(&self, folder: &Path) -> Result<u64, String>;
     /// Shows the running machine HCS knows by `id` in Guesthouse's own viewer, in the user's session.
@@ -191,6 +207,10 @@ pub trait Connection {
     /// It must be the folder itself, by its own path, and not a link to another. What comes back
     /// holds the folder open, so nothing can put another in its place while it's held.
     fn may_share(&mut self, path: &Path, read_only: bool) -> Result<Held, String>;
+    /// The user asking, for a program of theirs that is started later: a token of theirs, if there is one to be had.
+    fn user(&mut self) -> Option<Held> {
+        None
+    }
     /// Whether the user asking may keep a machine in the folder at `path`: make a folder in it. It
     /// must be the folder itself, by its own path, not a link and not reached through one, on one
     /// of this PC's fixed drives. What comes back holds it open while the machine's folder is made.
@@ -225,6 +245,8 @@ pub struct Service<W: Work> {
     bridging: Mutex<Option<(Instant, Bridging)>>,
     /// How turning Hyper-V on stands, while it's done and after it failed.
     turning: Mutex<hyper_v::Turning>,
+    /// Whether a machine's disks are being copied: see `moving::Copying`.
+    copying: Arc<AtomicBool>,
     /// Port forwards are made and taken away one machine at a time, as `netsh` is.
     forwarding: Mutex<()>,
     /// Whether the forwards and remote views' rules a stopped service left behind have been looked
@@ -246,6 +268,9 @@ impl<W: Work> Service<W> {
     /// The service, with the machines in `store`. Any of them still running from before the service
     /// last stopped is stopped, as nothing is watching it now.
     pub fn new(store: Store, work: W) -> Arc<Self> {
+        for said in store.clear_copies() {
+            work.log(&said);
+        }
         let machines = Machines::new(store);
         let names: Vec<String> = machines.lock().keys().cloned().collect();
         for name in names {
@@ -284,6 +309,7 @@ impl<W: Work> Service<W> {
             machines,
             work: Arc::new(work),
             making: Mutex::new(None),
+            copying: Arc::default(),
             cards: Mutex::new(None),
             bridging: Mutex::new(None),
             turning: Mutex::default(),
@@ -339,11 +365,13 @@ impl<W: Work> Service<W> {
             Request::Pause { name } => self.pause(&name, true),
             Request::Continue { name } => self.pause(&name, false),
             Request::Screen { name } => self.screen(&name),
+            Request::RemoteDesktop { name } => self.remote_desktop(&name),
             Request::View { name } => self.view(&name),
             Request::Delete { name } => self.delete(&name),
             Request::Change { name, settings } => self.change(&name, settings, connection),
             Request::Grow { name, size_gb } => self.grow(&name, size_gb),
             Request::Move { name, folder } => self.move_machine(&name, folder, connection),
+            Request::Duplicate { name, copy, folder } => self.duplicate(&name, copy, folder, connection),
             Request::Snapshot { name, label } => self.take_snapshot(&name, label),
             Request::Revert { name, id } => self.revert(&name, id),
             Request::DeleteSnapshot { name, id } => self.delete_snapshot(&name, id),
@@ -457,37 +485,15 @@ impl<W: Work> Service<W> {
             entry.state = State::Starting;
             // What the guest said last run isn't where its forwards lead until it says it again.
             entry.run_address = None;
+            entry.run_forwards.clear();
+            self.forget_guest_address(&name);
             entry.console_pipe = None;
         }
         let store = &self.machines.store;
         let disk = store.disk(&name);
         drop_installer(store, &name, &disk);
-        let (entry_settings, remote_view) = {
-            let entries = self.machines.lock();
-            (entries[&name].settings.clone(), entries[&name].remote_view.allow_remote_view)
-        };
-        // Each share is checked again at every start, as whoever is starting the machine, and held
-        // open while it runs: what was checked when it was chosen could have been put in a link's
-        // place since, and the boot gives the folder to the machine as the system. One refused
-        // leaves only itself out, and its slot empty, so the others keep their names in the guest.
-        let mut held = Vec::new();
-        let mut shares = Vec::new();
-        for (slot, share) in entry_settings.shares.iter().enumerate() {
-            match share_refusal(share, connection) {
-                Ok(folder) => {
-                    held.push(folder);
-                    shares.push(host_settings::Share {
-                        folder: share.folder.clone(),
-                        read_only: share.read_only,
-                        slot,
-                    });
-                }
-                Err(reason) => self.machines.tell(
-                    &name,
-                    Event::Problem(format!("This boot doesn't share {}: {reason}", share.folder.display())),
-                ),
-            }
-        }
+        let entry_settings = self.machines.lock()[&name].settings.clone();
+        let (held, shares) = self.hold_shares(&name, &entry_settings, connection);
         let host_addresses = self.work.this_pcs_addresses();
         if let Some(entry) = self.machines.lock().get_mut(&name) {
             entry.boot_addresses = host_addresses.clone();
@@ -504,14 +510,15 @@ impl<W: Work> Service<W> {
             processors: entry_settings.processors,
             gpu: gpu_choice(&entry_settings.card),
             console_access: self.work.console_access(entry_settings.owner.as_deref()),
+            owner: entry_settings.owner.clone(),
             nvapi_wrapper: entry_settings.nvapi_wrapper,
             tpm: entry_settings.tpm,
             nested_virtualization: entry_settings.nested_virtualization,
+            camera: entry_settings.camera,
             vmm_backend: entry_settings.vmm_backend,
             network: entry_settings.network,
             shares,
             forwards: forwards::forwards_of_its_vmm(&entry_settings),
-            remote_view,
             bridge: match &entry_settings.network_mode {
                 NetworkMode::Shared => None,
                 NetworkMode::Bridged { adapter } => Some(adapter.clone()),
@@ -551,7 +558,7 @@ impl<W: Work> Service<W> {
                 let (service, name, over) = (Arc::clone(&service), name.clone(), Arc::clone(&over));
                 thread::spawn(move || service.keep_pairing(&name, &over))
             };
-            if let Err(error) = service.work.boot(&settings, Arc::clone(&sink), stop, ctl) {
+            if let Err(error) = service.work.boot(&settings, &held, Arc::clone(&sink), stop, ctl) {
                 sink.problem(error);
             }
             over.store(true, Ordering::SeqCst);
@@ -607,6 +614,7 @@ impl<W: Work> Service<W> {
         match self.machines.store.remove(&name) {
             Ok(()) => {
                 entries.remove(&name);
+                self.forget_guest_address(&name);
                 Answer::Ok
             }
             Err(reason) => Answer::Refused { reason },
@@ -813,21 +821,6 @@ fn gpu_choice(card: &Card) -> GpuChoice {
     }
 }
 
-/// Why `share` can't be shared, if it can't: a folder on this PC's own drives, which the user asking
-/// may read, write unless it's read-only, and give others into.
-fn share_refusal(share: &Share, connection: &mut dyn Connection) -> Result<Held, String> {
-    let folder = &share.folder;
-    if !folder.is_absolute() || folder.to_string_lossy().starts_with(r"\\") {
-        return Err(format!("{} isn't a folder on this PC's own drives.", folder.display()));
-    }
-    // Asked as the user first, as for an image.
-    let held = connection.may_share(folder, share.read_only)?;
-    if !folder.is_dir() {
-        return Err(format!("{} isn't a folder.", folder.display()));
-    }
-    Ok(held)
-}
-
 /// The name of the card `card` means on this PC now, if any.
 fn resolved<'a>(card: &'a Card, cards: &'a [CardInfo]) -> Option<&'a str> {
     match card {
@@ -943,6 +936,7 @@ mod create;
 mod disk_tree;
 mod drive;
 mod drive_setup;
+mod duplicate;
 mod forwards;
 mod guest_address;
 mod hyper_v;
@@ -953,6 +947,7 @@ mod pairing;
 mod pausing;
 mod remote_view;
 mod screens;
+mod shares;
 mod ssh_port;
 mod status;
 mod stop_all;

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use guesthouse_frames_core::guest_view::{Change, GuestView};
 use guesthouse_frames_core::wire::{MOST_CLIPBOARD_BYTES, Mode, Packet};
 use guesthouse_frames_core::{Format, Frame};
+use guesthouse_hcs::hvsock::handoff::OwnVmm;
 use guesthouse_mcp_core::encode::{EncodeOptions, EncodedImage, FrameView, PixelFormat, encode_screenshot};
 use guesthouse_mcp_core::keys::{EvdevStep, to_evdev};
 use guesthouse_mcp_core::wire::{
@@ -60,6 +61,8 @@ const DEFAULT_WIDTH: u32 = 1280;
 const DEFAULT_HEIGHT: u32 = 800;
 const DEFAULT_REFRESH_MHZ: u32 = 60_000;
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the own VMM may take to answer for what is typed.
+const INPUT_PATIENCE: Duration = Duration::from_secs(2);
 const SLOT_KEY_RETRIES: u32 = 50;
 const SLOT_KEY_RETRY_WAIT: Duration = Duration::from_millis(1);
 
@@ -473,15 +476,25 @@ fn drain_later(state: &mut PumpState) {
                 state.view.resize(mode);
             }
         }
-        // In place of the VMM before, whose end may not have been read yet.
-        if let Some(vmm) = record.own_vmm {
-            forget_vmm(state);
-            let next = Link::open_vmm(vmm, false).map_err(|error| format!("the machine's next VMM: {error}"));
-            (state.link_closed, state.awaits_vmm) = (next.is_err(), false);
-            (state.link, state.next_failed) = match next {
-                Ok(next) => (Some(next), None),
-                Err(why) => (None, Some(why)),
-            };
+        match record.own_vmm {
+            None => {}
+            // The VMM is still the same.
+            Some(input @ OwnVmm::Input(_)) => {
+                if let Some(link) = &mut state.link {
+                    link.take_input(input);
+                }
+            }
+            // In place of the VMM before, whose end may not have been read yet.
+            Some(vmm) => {
+                forget_vmm(state);
+                let next =
+                    Link::open_vmm(vmm, false).map_err(|error| format!("the machine's next VMM: {error}"));
+                (state.link_closed, state.awaits_vmm) = (next.is_err(), false);
+                (state.link, state.next_failed) = match next {
+                    Ok(next) => (Some(next), None),
+                    Err(why) => (None, Some(why)),
+                };
+            }
         }
     }
     if state.awaits_vmm && is_over {
@@ -685,6 +698,12 @@ fn current_dimensions(state: &PumpState) -> (u32, u32) {
 }
 
 fn send_input(state: &mut PumpState, ask: InputAsk) -> Result<usize, RpcError> {
+    if let Some(link) = &mut state.link {
+        link.mend_input();
+    }
+    if let Some(input) = state.link.as_ref().and_then(Link::vmm_input) {
+        input.ready(INPUT_PATIENCE).map_err(RpcError::transport)?;
+    }
     let (w, h) = current_dimensions(state);
     let steps = to_evdev(&ask.actions, ask.coord_space, w, h).map_err(RpcError::invalid)?;
     let count = ask.actions.len();
@@ -698,6 +717,10 @@ fn send_input(state: &mut PumpState, ask: InputAsk) -> Result<usize, RpcError> {
         }
     }
     flush_outgoing(state).map_err(RpcError::transport)?;
+    // The own VMM may have given the input to a window. A guest's session doesn't say.
+    if let Some(input) = state.link.as_ref().and_then(Link::vmm_input) {
+        input.taken(INPUT_PATIENCE).map_err(RpcError::transport)?;
+    }
     Ok(count)
 }
 
@@ -871,7 +894,7 @@ mod tests {
     /// It draws nothing, so it opens no card.
     #[test]
     fn a_next_vmm_that_cannot_be_reached_ends_the_view_and_says_why() {
-        use guesthouse_hcs::hvsock::handoff::{Handoff, OwnVmm};
+        use guesthouse_hcs::hvsock::handoff::Handoff;
         use std::io::Write;
         let (input, mut service) = std::io::pipe().unwrap();
         let later = Some(Later::read(input).unwrap());

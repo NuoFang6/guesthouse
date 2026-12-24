@@ -1,19 +1,23 @@
 //! A window through the restarts of a real guest, each of which takes another VMM. It's the service's side of it: what
-//! the window is given is put into this process, and nothing draws it. Nothing leaves this PC.
+//! the window is given is put into this process, and nothing draws it. Nothing leaves this PC. Each VMM has its sound, its
+//! camera and its way to the guest from other devices beside it too. The guest plays and films nothing, so neither
+//! helper starts, and this PC's camera stays off.
 //!
 //! The VMM restarts a guest in place if it can. It can't if the kernel's file is damaged at that moment, so it is from
 //! when the guest runs, and it's whole again before the next VMM starts.
 
 use super::native_vmm_live::build::{DATA_AT, WAITING, calls, initrd, program};
-use super::native_vmm_live::needs::{for_every_container, vmm_and_kernel};
+use super::native_vmm_live::needs::{built, for_every_container, skipped, vmm_and_kernel};
 use super::native_vmm_live::own_name;
 use super::*;
-use crate::windows::viewer::{OpenVmm, follow};
+use crate::windows::viewer::{OpenVmm, Window, follow};
+use guesthouse_hcs::named_pipe::has_place;
+use guesthouse_hcs::serial::SerialPort;
 use guesthouse_host_windows::events::{Kept, Sink};
-use guesthouse_host_windows::native_vmm::Start;
+use guesthouse_host_windows::native_vmm::{HeldShares, Start};
 use guesthouse_host_windows::record::Record;
 use guesthouse_host_windows::settings::GpuChoice;
-use guesthouse_host_windows::windows::native_vmm::{self, Now, Parts, Running};
+use guesthouse_host_windows::windows::native_vmm::{self, Now, Parts, Reach, Run, Running};
 use std::io::{Seek, SeekFrom, Write};
 use std::sync::LazyLock;
 
@@ -73,9 +77,95 @@ impl Drop for Ends {
     }
 }
 
+/// The window, whose machine is stopped once its guest has restarted twice.
+struct OfTest<'a> {
+    running: &'a Running,
+    run: Run,
+    kept: &'a Kept,
+    started: Instant,
+    /// The names of the pipes with the pictures.
+    given: Mutex<Vec<String>>,
+}
+
+impl OfTest<'_> {
+    fn in_time(&self) {
+        assert!(self.started.elapsed() < LIMIT, "{:?}", self.kept.0.lock().unwrap());
+    }
+}
+
+/// Whether the VMM has its end of the pipe that the service serves for a helper.
+fn is_taken(pipe: &str) -> bool {
+    let pipes = fs::read_dir(r"\\.\pipe\").unwrap();
+    let is_there = pipes.flatten().any(|found| pipe.ends_with(&*found.file_name().to_string_lossy()));
+    is_there && !has_place(pipe)
+}
+
+fn has_all_beside(reach: &Reach) {
+    assert!(reach.view.is_some(), "other devices reach it");
+    let started = Instant::now();
+    for pipe in [&reach.pipes.sound, &reach.pipes.camera] {
+        while !is_taken(pipe) {
+            assert!(started.elapsed() < LIMIT, "the VMM never takes {pipe}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Window for OfTest<'_> {
+    type Vmm = (OpenVmm, String);
+    type Input = SerialPort;
+
+    fn has_closed(&self) -> bool {
+        self.in_time();
+        thread::sleep(Duration::from_millis(200));
+        false
+    }
+
+    fn now(&self) -> Now {
+        self.running.now(&self.run)
+    }
+
+    fn open(&self, reach: &Reach) -> Result<Self::Vmm, String> {
+        has_all_beside(reach);
+        Ok((OpenVmm::open(&NAME, reach, false)?, reach.pipes.frames.clone()))
+    }
+
+    fn give(&self, (vmm, frames): Self::Vmm) -> Result<Option<SerialPort>, String> {
+        let (_, input) = vmm.put_into(&NAME, std::process::id())?;
+        assert!(input.as_ref().is_some_and(|input| !input.has_ended()), "it can be typed into");
+        let mut given = self.given.lock().unwrap();
+        given.push(frames);
+        if given.len() == 3 {
+            self.running.end(&NAME);
+        }
+        Ok(input)
+    }
+
+    fn has_ended(&self, input: &SerialPort) -> bool {
+        input.has_ended()
+    }
+
+    fn open_input(&self, _: &Reach) -> Result<SerialPort, String> {
+        Err("this VMM is about to end".into())
+    }
+
+    fn give_input(&self, _: &SerialPort) -> Result<(), String> {
+        unreachable!("none is opened")
+    }
+
+    fn log(&self, what: &str) {
+        println!("{what}");
+    }
+}
+
 #[test]
 fn a_window_is_given_each_vmm_that_a_real_guest_restarts_in_until_the_machine_stops() {
     let Some((vmm, kernel)) = vmm_and_kernel() else { return };
+    let helpers = ["guesthouse-kosm-helper.exe", "guesthouse-camera-helper.exe"].map(built);
+    if helpers.iter().any(Option::is_none) {
+        return skipped("the sound's and the camera's helpers aren't built");
+    }
+    let [sound_helper, camera_helper] = helpers;
     let files = std::env::temp_dir().join(format!("gh-window-live-{}", std::process::id()));
     fs::create_dir_all(&files).unwrap();
     let (own_kernel, own_initrd) = (files.join("kernel"), files.join("initrd"));
@@ -86,7 +176,15 @@ fn a_window_is_given_each_vmm_that_a_real_guest_restarts_in_until_the_machine_st
     }
     let append = "console=ttyS0 panic=-1 quiet".into();
     let start = Some(Start::Kernel { kernel: own_kernel.clone(), initrd: own_initrd, append });
-    let parts = Parts { vmm, sound_helper: None, tpm: files.join("none"), start };
+    let parts = Parts {
+        vmm,
+        sound_helper,
+        camera_helper,
+        tpm: files.join("none"),
+        folders: files.join("none"),
+        switch: None,
+        start,
+    };
     let running = Arc::new(Running::with(parts));
     let ends = Ends(files.clone(), Arc::clone(&running));
     let disk = files.join("m.vhdx");
@@ -96,7 +194,8 @@ fn a_window_is_given_each_vmm_that_a_real_guest_restarts_in_until_the_machine_st
         memory_mb: 512,
         processors: 2,
         gpu: GpuChoice::None,
-        network: false,
+        network: true,
+        camera: true,
         jail: false,
         vmm_backend: VmmBackend::Native,
         ..BootSettings::new(&NAME, disk)
@@ -106,7 +205,16 @@ fn a_window_is_given_each_vmm_that_a_real_guest_restarts_in_until_the_machine_st
     let kept = &sink.kept;
     let booted = {
         let (running, sink) = (Arc::clone(&running), Arc::<Damages>::clone(&sink));
-        thread::spawn(move || native_vmm::boot(&settings, sink, Arc::default(), GuestCtl::new(), &running))
+        thread::spawn(move || {
+            native_vmm::boot(
+                &settings,
+                &HeldShares::default(),
+                sink,
+                Arc::default(),
+                GuestCtl::new(),
+                &running,
+            )
+        })
     };
     let started = Instant::now();
     let in_time = || assert!(started.elapsed() < LIMIT, "{:?}", kept.0.lock().unwrap());
@@ -121,35 +229,14 @@ fn a_window_is_given_each_vmm_that_a_real_guest_restarts_in_until_the_machine_st
     };
     // Without that the VMM would draw with the graphics card.
     assert!(first.memory.is_some());
+    has_all_beside(&first);
     drop(OpenVmm::open(&NAME, &first, false).unwrap());
 
-    let given = Mutex::new(vec![first.pipes.frames.clone()]);
-    let opened = Mutex::new(String::new());
-    follow(
-        first.pipes.frames.clone(),
-        || {
-            in_time();
-            thread::sleep(Duration::from_millis(200));
-            false
-        },
-        || running.now(&run),
-        |reach| {
-            let vmm = OpenVmm::open(&NAME, reach, false)?;
-            opened.lock().unwrap().clone_from(&reach.pipes.frames);
-            Ok(vmm)
-        },
-        |vmm| {
-            vmm.put_into(&NAME, std::process::id())?;
-            let mut given = given.lock().unwrap();
-            given.push(opened.lock().unwrap().clone());
-            // It's stopped once its guest has restarted twice.
-            if given.len() == 3 {
-                running.end(&NAME);
-            }
-            Ok(())
-        },
-        |error| println!("tried again after: {error}"),
-    );
+    let frames = first.pipes.frames.clone();
+    let given = Mutex::new(vec![frames.clone()]);
+    let window = OfTest { running: &running, run, kept, started, given };
+    follow(&window, frames, None);
+    let given = window.given;
     // The window's input closes now, as the machine has stopped.
     let ran = booted.join().unwrap();
     drop(ends);

@@ -1,76 +1,171 @@
-//! A window on a machine whose guest restarts, with stand-ins for the viewer and for the VMMs.
+//! What a window is given while its machine's guest restarts and its VMM lets go of its pipe for the input, with
+//! stand-ins for the viewer and for the VMMs.
 
 use super::*;
 use guesthouse_host_windows::native_vmm::Pipes;
 use std::cell::{Cell, RefCell};
 
 /// The VMM that is started with this tag.
-fn runs(tag: &str) -> Now {
-    Now::Runs(Reach { pipes: Pipes::new(r"\\.\pipe\", "guesthouse-test", tag), process: 7, memory: None })
+fn reach(tag: &str) -> Reach {
+    Reach { pipes: Pipes::new(r"\\.\pipe\", "guesthouse-test", tag), process: 7, memory: None, view: None }
 }
 
-/// What a viewer is given, by the tags of the VMMs, and what is logged, while it's with the machine as each of `then`
-/// says, one after the other. It stays open for all of them. `opens` says which tries to open a VMM succeed, and
-/// `takes` whether the viewer can be given one.
-fn followed(then: Vec<Now>, opens: impl Fn(usize) -> bool, takes: bool) -> (Vec<String>, Vec<String>, usize) {
-    let (at, tries) = (Cell::new(0), Cell::new(0));
-    let (given, logged) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
-    let Now::Runs(first) = runs("a") else { unreachable!() };
-    follow(
-        first.pipes.frames,
-        || at.get() == then.len(),
-        || {
-            at.set(at.get() + 1);
-            then[at.get() - 1].clone()
-        },
-        |reach| {
-            tries.set(tries.get() + 1);
-            let tag = reach.pipes.frames.rsplit('-').next().unwrap().to_owned();
-            opens(tries.get()).then_some(tag).ok_or_else(|| "not yet".into())
-        },
-        |tag| {
-            given.borrow_mut().push(tag);
-            takes.then_some(()).ok_or_else(|| "its input is closed".into())
-        },
-        |error| logged.borrow_mut().push(error.to_owned()),
-    );
-    (given.into_inner(), logged.into_inner(), at.get())
+fn runs(tag: &str) -> Now {
+    Now::Runs(reach(tag))
+}
+
+fn tag(reach: &Reach) -> String {
+    reach.pipes.frames.rsplit('-').next().unwrap().to_owned()
+}
+
+/// A viewer that stays open while its machine is as each of `then` says, one after the other.
+struct StandIn {
+    then: Vec<Now>,
+    looks: Cell<usize>,
+    /// The looks at which the VMM lets go of the input that the viewer has.
+    lets_go: Vec<usize>,
+    /// Which tries to open something succeed.
+    opens: fn(usize) -> bool,
+    tries: Cell<usize>,
+    /// Whether the viewer can be given anything.
+    takes: bool,
+    given: RefCell<Vec<String>>,
+    logged: RefCell<Vec<String>>,
+}
+
+impl StandIn {
+    fn new(then: Vec<Now>) -> Self {
+        Self {
+            then,
+            looks: Cell::default(),
+            lets_go: Vec::new(),
+            opens: |_| true,
+            tries: Cell::default(),
+            takes: true,
+            given: RefCell::default(),
+            logged: RefCell::default(),
+        }
+    }
+
+    fn opened<T>(&self, what: T) -> Result<T, String> {
+        self.tries.set(self.tries.get() + 1);
+        (self.opens)(self.tries.get()).then_some(what).ok_or_else(|| "not yet".into())
+    }
+
+    fn given(&self, what: String) -> Result<(), String> {
+        self.given.borrow_mut().push(what);
+        self.takes.then_some(()).ok_or_else(|| "its input is closed".into())
+    }
+
+    /// What it's given, by the tags of the VMMs. It has all of the VMM `a` at first.
+    fn followed(&self) -> Vec<String> {
+        follow(self, reach("a").pipes.frames, Some(("a".into(), 0)));
+        self.given.borrow().clone()
+    }
+}
+
+impl Window for StandIn {
+    type Vmm = String;
+    /// Which VMM's it is, and the look at which it was opened.
+    type Input = (String, usize);
+
+    fn has_closed(&self) -> bool {
+        self.looks.get() == self.then.len()
+    }
+
+    fn now(&self) -> Now {
+        self.looks.set(self.looks.get() + 1);
+        self.then[self.looks.get() - 1].clone()
+    }
+
+    fn open(&self, reach: &Reach) -> Result<String, String> {
+        self.opened(tag(reach))
+    }
+
+    fn give(&self, vmm: String) -> Result<Option<Self::Input>, String> {
+        self.given(vmm.clone())?;
+        Ok(Some((vmm, self.looks.get())))
+    }
+
+    fn has_ended(&self, (_, opened): &Self::Input) -> bool {
+        self.lets_go.iter().any(|look| opened < look && *look <= self.looks.get())
+    }
+
+    fn open_input(&self, reach: &Reach) -> Result<Self::Input, String> {
+        self.opened((tag(reach), self.looks.get()))
+    }
+
+    fn give_input(&self, (vmm, _): &Self::Input) -> Result<(), String> {
+        self.given(format!("{vmm}'s input"))
+    }
+
+    fn log(&self, what: &str) {
+        self.logged.borrow_mut().push(what.to_owned());
+    }
 }
 
 #[test]
 fn a_window_gets_each_next_vmm_of_its_machine_once() {
     let then =
         vec![runs("a"), runs("a"), Now::Waits, runs("b"), runs("b"), Now::Waits, Now::Waits, runs("c")];
-    let looks = then.len();
-    let (given, logged, looked) = followed(then, |_| true, true);
-    assert_eq!((given, looked), (vec!["b".to_owned(), "c".into()], looks));
-    assert!(logged.is_empty(), "{logged:?}");
+    let window = StandIn::new(then);
+    assert_eq!(window.followed(), ["b", "c"]);
+    assert_eq!(window.looks.get(), window.then.len());
+    assert!(window.logged.borrow().is_empty(), "{:?}", window.logged);
 }
 
 #[test]
 fn a_window_whose_machine_has_stopped_is_given_nothing_more() {
-    let (given, _, looked) = followed(vec![runs("a"), Now::Waits, Now::Gone, runs("b")], |_| true, true);
-    assert_eq!((given, looked), (vec![], 3));
+    let window = StandIn::new(vec![runs("a"), Now::Waits, Now::Gone, runs("b")]);
+    assert_eq!((window.followed(), window.looks.get()), (vec![], 3));
 }
 
 #[test]
 fn a_vmm_that_cannot_be_given_yet_is_tried_again_and_that_is_logged_once() {
     let then = (0..5).map(|_| runs("b")).collect();
-    let (given, logged, _) = followed(then, |attempt| attempt >= 4, true);
-    assert_eq!((given, logged), (vec!["b".to_owned()], vec!["not yet".to_owned()]));
+    let window = StandIn { opens: |attempt| attempt >= 4, ..StandIn::new(then) };
+    assert_eq!(window.followed(), ["b"]);
+    assert_eq!(*window.logged.borrow(), ["not yet"]);
 }
 
 #[test]
 fn a_viewer_that_cannot_be_given_a_vmm_is_not_given_it_again() {
-    let (given, logged, looked) = followed((0..5).map(|_| runs("b")).collect(), |_| true, false);
-    assert_eq!((given, looked), (vec!["b".to_owned()], 1));
-    assert_eq!(logged, ["its input is closed"]);
+    let window = StandIn { takes: false, ..StandIn::new((0..5).map(|_| runs("b")).collect()) };
+    assert_eq!((window.followed(), window.looks.get()), (vec!["b".to_owned()], 1));
+    assert_eq!(*window.logged.borrow(), ["its input is closed"]);
+}
+
+#[test]
+fn a_viewer_gets_another_input_each_time_and_waits_for_a_place() {
+    let then = || (0..7).map(|_| runs("a")).collect();
+    let window = StandIn { lets_go: vec![2, 3, 6], ..StandIn::new(then()) };
+    assert_eq!(window.followed(), ["a's input"; 3]);
+    let window = StandIn { lets_go: vec![2], opens: |attempt| attempt >= 4, ..StandIn::new(then()) };
+    assert_eq!(window.followed(), ["a's input"]);
+    assert_eq!(window.logged.borrow().iter().filter(|said| said.contains("not yet")).count(), 1);
+}
+
+#[test]
+fn a_viewer_that_cannot_be_told_of_an_input_gets_no_more_of_them() {
+    let then = (0..5).map(|_| runs("a")).collect();
+    let window = StandIn { lets_go: vec![1, 2, 3], takes: false, ..StandIn::new(then) };
+    assert_eq!((window.followed(), window.looks.get()), (vec!["a's input".to_owned()], 1));
+}
+
+/// The input goes with a VMM that ends, and it's the whole next one that the window gets then.
+#[test]
+fn a_window_that_lost_its_input_with_the_vmm_gets_the_next_vmm_and_its_inputs() {
+    let then = vec![runs("a"), runs("a"), Now::Waits, runs("b"), runs("b"), runs("b")];
+    let window = StandIn { lets_go: vec![2, 6], opens: |attempt| attempt != 1, ..StandIn::new(then) };
+    assert_eq!(window.followed(), ["b", "b's input"]);
+    // One failure right before the VMM's end is nothing to tell of.
+    assert!(!window.logged.borrow().iter().any(|said| said.contains("not yet")), "{:?}", window.logged);
 }
 
 /// It has no pipe yet when the service knows of it, and the viewer that is given its name wouldn't wait.
 #[test]
 fn a_vmm_without_a_place_for_a_viewer_is_not_given() {
-    let Now::Runs(reach) = runs(&format!("none-{}", std::process::id())) else { unreachable!() };
-    let refused = own_handoff("win", &reach, std::process::id(), false).unwrap_err();
+    let reach = reach(&format!("none-{}", std::process::id()));
+    let refused = own_handoff("win", &reach, std::process::id(), false).err().unwrap();
     assert!(refused.contains("no place"), "{refused}");
 }
