@@ -8,7 +8,7 @@
 
 use super::boot::{end_earlier, keep_set_up, says_set_up};
 use super::linux::refresh_disk;
-use super::refresh_windows_report;
+use super::{print_guest_report, refresh_windows_report};
 use crate::events::{Event, Sink, State};
 use crate::firmware_state::{Held, held};
 use crate::guest::hosts_file;
@@ -303,7 +303,14 @@ pub fn boot(
         for event in &ready.told {
             sink.event(event.clone());
         }
-        run(&ready, &sink, &stop, &ctl, running)
+        let ran = run(&ready, &sink, &stop, &ctl, running);
+        // As on Hyper-V, once the VMM has let go of the disk.
+        if running.parts.is_none()
+            && Record::load(&settings.disk).is_ok_and(|record| record.guest == Guest::Windows)
+        {
+            print_guest_report(&settings.disk, sink.as_ref());
+        }
+        ran
     });
     ctl.end();
     sink.state(State::Off);

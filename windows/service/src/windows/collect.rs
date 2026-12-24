@@ -96,18 +96,19 @@ pub fn host_parts() -> Vec<Part> {
     vec![
         part("windows.txt", windows_version()),
         part("services.txt", services()),
-        part(
-            "virtual-machine-platform.txt",
-            run(
-                "dism.exe",
-                &["/English", "/Online", "/Get-FeatureInfo", "/FeatureName:VirtualMachinePlatform"],
-                Duration::from_secs(60),
-            ),
-        ),
+        part("virtual-machine-platform.txt", feature("VirtualMachinePlatform")),
+        // What Guesthouse's own VMM runs on, a feature apart from the one that Hyper-V's machines need.
+        part("windows-hypervisor-platform.txt", feature("HypervisorPlatform")),
         part("hyper-v-events.txt", hyper_v_events()),
         part("crashes.txt", crashes()),
         part("wsl.txt", wsl()),
     ]
+}
+
+/// What Windows says of one of its optional features, and whether it's on.
+fn feature(name: &str) -> Result<String, String> {
+    let feature = format!("/FeatureName:{name}");
+    run("dism.exe", &["/English", "/Online", "/Get-FeatureInfo", &feature], Duration::from_secs(60))
 }
 
 /// The Windows edition, version and build, from the registry, as `Name: value` lines.
@@ -199,4 +200,23 @@ fn wsl() -> Result<String, String> {
 /// Whether a file is there, in a word.
 fn found(path: &Path) -> &'static str {
     if path.exists() { "present" } else { "missing" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A part that this PC can't give is there too, with the reason.
+    #[test]
+    fn a_report_says_of_both_windows_features_whether_they_are_on() {
+        let parts = host_parts();
+        for name in ["virtual-machine-platform.txt", "windows-hypervisor-platform.txt"] {
+            let part = parts.iter().find(|part| part.name == name).expect(name);
+            // DISM answers only an administrator.
+            match &part.text {
+                Ok(said) => assert!(said.contains("Feature Name : "), "{said}"),
+                Err(why) => assert!(why.starts_with("dism.exe"), "{why}"),
+            }
+        }
+    }
 }
