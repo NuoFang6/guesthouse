@@ -214,3 +214,65 @@ fn a_guest_that_keeps_asking_fills_nothing() {
     g.post(&message(7, &[2]));
     assert_eq!(g.bridge.bus.lock().unwrap().pending.len(), MAX_PENDING + 1);
 }
+
+const CALLER: VmbusGuid = VmbusGuid([0x53; 16]);
+
+/// Calls the guest on the channel 2, which it is offered as one that the host asks for.
+fn called(g: &Guest) {
+    assert!(g.bridge.call(2, CALLER));
+    let offer = g.reply(1);
+    assert_eq!((&offer[8..24], &offer[24..40]), (&SERVICE[..], &CALLER.0[..]));
+    assert_eq!(le16(&offer, 56), 0x2011);
+    let mut from_host = [0; 120];
+    from_host[4] = 1;
+    assert_eq!(&offer[60..180], &from_host);
+    assert_eq!(le32(&offer, 184), 2);
+    g.no_replies();
+}
+
+#[test]
+fn a_call_is_offered_unasked_and_taken_back_at_its_end() {
+    let (g, ends) = with_sockets(1);
+    for closes in 1..=2 {
+        called(&g);
+        assert!(!g.bridge.call(2, CALLER), "one at a time");
+        assert_eq!(opened(&g, 2), 0);
+        assert!(!g.bridge.call(2, CALLER));
+        g.bridge.end_call(2);
+        assert_eq!(g.reply(2), message(2, &[2]));
+        assert_eq!(*ends[0].closes.lock().unwrap(), closes);
+        g.bridge.end_call(2);
+        assert!(!g.bridge.call(2, CALLER), "the guest has it still");
+        g.no_replies();
+        g.post(&message(13, &[2]));
+    }
+    // Nobody takes this one.
+    called(&g);
+    g.bridge.end_call(2);
+    assert_eq!(g.reply(2), message(2, &[2]));
+    assert_ne!(opened(&g, 2), 0, "too late");
+    g.post(&message(13, &[2]));
+    called(&g);
+}
+
+#[test]
+fn only_a_guest_that_has_found_the_bus_is_called_and_only_at_a_socket() {
+    let g = Guest::new();
+    assert_eq!(g.bridge.register_device(Arc::<End>::default()), Ok(2));
+    assert!(!g.bridge.call(2, CALLER));
+    g.connect(VMBUS_VERSION_WIN10_V5_3);
+    for relid in [0, 1, 3, u32::MAX] {
+        assert!(!g.bridge.call(relid, CALLER), "{relid}");
+    }
+    g.no_replies();
+    called(&g);
+    g.bridge.reset();
+    assert!(!g.bridge.call(2, CALLER));
+    g.connect(VMBUS_VERSION_WIN10_V5_3);
+    called(&g);
+    // An older one knows of none.
+    let g = Guest::new();
+    assert_eq!(g.bridge.register_device(Arc::<End>::default()), Ok(2));
+    g.connect(VMBUS_VERSION_WIN8_1);
+    assert!(!g.bridge.call(2, CALLER));
+}

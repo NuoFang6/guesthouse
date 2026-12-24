@@ -378,6 +378,10 @@ pub struct MachineConfig {
     /// The pipes to the program that serves them, as `name_ends` of `guesthouse-folders` says it. The VMM opens no
     /// file of a user's itself. A Windows host only.
     pub share_handles: Option<String>,
+    /// The port that this PC calls the guest on, by a Hyper-V socket, and the pipes to the program that does it, as
+    /// `name_ends` of `guesthouse-folders` says them. A Windows host only.
+    pub call_port: Option<u32>,
+    pub call_handles: Option<String>,
     pub net_guestfwds: Vec<NetGuestFwd>,
     pub audio_rate: u32,
     pub audio_channels: u16,
@@ -528,6 +532,8 @@ impl Default for MachineConfig {
             net_helper_handles: None,
             share_port: None,
             share_handles: None,
+            call_port: None,
+            call_handles: None,
             net_guestfwds: Vec::new(),
             audio_rate: DEFAULT_AUDIO_RATE,
             audio_channels: DEFAULT_AUDIO_CHANNELS,

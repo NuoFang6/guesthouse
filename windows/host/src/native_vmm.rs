@@ -85,10 +85,16 @@ fn has_secure_boot(guest: Guest) -> bool {
 }
 
 /// Whether the guest can't do without Hyper-V's own devices. Windows brings a driver along for the network card among
-/// them and none for virtio's. Linux gets the one that keeps its clock right and the sockets
-/// that its shared folders are on, where this PC can give it those.
+/// them and none for virtio's. Linux gets the one that keeps its clock right and the sockets that its shared folders
+/// and SSH without a network are on, where this PC can give it those.
 fn needs_hyper_vs_devices(guest: Guest) -> bool {
     guest == Guest::Windows
+}
+
+/// The port of this PC that leads to the guest's SSH over a Hyper-V socket. With a network it's one of the network's
+/// forwards instead, and a guest that isn't set up yet has no SSH.
+pub fn call_port(settings: &BootSettings, record: &Record) -> Option<u16> {
+    settings.ssh_port.filter(|_| !settings.network && record.guest == Guest::Linux && record.installed)
 }
 
 /// Where the guest looks for its shared folders, which is where Hyper-V has them for it.

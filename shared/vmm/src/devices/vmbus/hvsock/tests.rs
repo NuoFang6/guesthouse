@@ -23,10 +23,32 @@ struct Between {
 
 impl Between {
     fn new() -> Self {
+        Self::with(|_, ours| HvSocket::new(service_of(564), ours))
+    }
+
+    /// One whose program calls the guest. The guest hasn't found the bus, so it's never offered anything here.
+    fn calling() -> Self {
+        Self::with(|bridge, ours| {
+            let socket = HvSocket::calling(service_of(22), ours);
+            socket.is_on(bridge.register_device(socket.clone()).unwrap());
+            socket
+        })
+    }
+
+    /// Until the call with this number is the one that the guest may take, or none is.
+    fn wants(&self, number: Option<u32>) {
+        let end = std::time::Instant::now() + LIMIT;
+        while self.socket.shared.lock().wanted != number {
+            assert!(std::time::Instant::now() < end);
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn with(make: impl FnOnce(&VmbusBridge, Ends) -> Arc<HvSocket>) -> Self {
         let mem = Arc::new(GuestMemory::new_shm(0, 1 << 20).unwrap());
         let bridge = VmbusBridge::new(mem, Arc::new(NoopSynicBackend), 7, 0, 0).unwrap();
         let (ours, Ends { from, to }) = pair().unwrap();
-        let socket = HvSocket::new(service_of(564), ours);
+        let socket = make(&bridge, ours);
         socket.start(&bridge).unwrap();
         let (tell, heard) = mpsc::channel();
         thread::spawn(move || {
@@ -175,6 +197,48 @@ fn nobody_is_there_once_the_program_is_gone() {
         assert!(std::time::Instant::now() < end);
         thread::sleep(Duration::from_millis(1));
     }
+    let channel = InMemoryVmbusChannel::new(2, 100);
+    assert!(between.socket.on_open(channel.handle(), &[0; 120]).is_err());
+}
+
+#[test]
+fn a_program_that_calls_the_guest_hears_when_it_is_taken() {
+    let between = Between::calling();
+    assert!(!between.socket.is_ready(), "the guest can't ask for it");
+    let nobody = InMemoryVmbusChannel::new(2, 100);
+    assert!(between.socket.on_open(nobody.handle(), &[0; 120]).is_err(), "nobody has called");
+    for number in [5, 9] {
+        between.answers(Kind::Open, number, b"");
+        between.wants(Some(number));
+        let channel = between.opened(1 << 20);
+        between.hears(Kind::Open, number, b"");
+        // Said again just as it was taken.
+        between.answers(Kind::Open, number, b"");
+        between.answers(Kind::Data, number, b"hello");
+        assert_eq!(reads(&between, &channel), b"hello");
+        writes(&between, &channel, b"and back");
+        between.hears(Kind::Data, number, b"and back");
+        between.answers(Kind::Close, number, b"");
+        assert_eq!(reads(&between, &channel), b"");
+        between.closed(&channel);
+        between.hears(Kind::Close, number, b"");
+        // It's over, and isn't called for once more.
+        between.answers(Kind::Open, number, b"");
+        between.answers(Kind::Open, number + 1, b"");
+        between.wants(Some(number + 1));
+        between.answers(Kind::Close, number + 1, b"");
+        between.wants(None);
+        assert!(between.socket.on_open(nobody.handle(), &[0; 120]).is_err(), "it was called off");
+    }
+}
+
+#[test]
+fn a_call_ends_with_its_program() {
+    let mut between = Between::calling();
+    between.answers(Kind::Open, 1, b"");
+    between.wants(Some(1));
+    between.to = None;
+    between.wants(None);
     let channel = InMemoryVmbusChannel::new(2, 100);
     assert!(between.socket.on_open(channel.handle(), &[0; 120]).is_err());
 }

@@ -108,8 +108,14 @@ fn a_machine_the_vmm_can_run_is_put_in_its_words() {
     let share = Share { folder: folder.0.join("of the user's"), read_only: false, slot: 0 };
     let sharing = needed(&BootSettings { shares: vec![share], ..with.clone() });
     assert_eq!((sharing.line, sharing.files), (words(&["--mac", "00:15:5D:0A:0B:0C"]), needed(&with).files));
-    // A port leads nowhere without a network.
-    assert_eq!(needed(&BootSettings { network: false, ..with }), needed(&without));
+    // A port leads nowhere without a network, and SSH's does by Hyper-V's sockets, which the VMM hears of later.
+    let offline = BootSettings { network: false, ..with };
+    assert_eq!(needed(&offline), needed(&without));
+    assert_eq!(call_port(&offline, &linux()), Some(2201));
+    let not_set_up = Record { installed: false, ..linux() };
+    let windows = Record { guest: Guest::Windows, ..linux() };
+    assert_eq!([&not_set_up, &windows].map(|record| call_port(&offline, record)), [None, None]);
+    assert_eq!(call_port(&BootSettings { network: true, ..offline }, &linux()), None);
 }
 
 /// Snapshots' disks that are there and hold only which one they're made on.

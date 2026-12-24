@@ -44,6 +44,16 @@ pub fn share_handles(option: &str) -> io::Result<Vec<Ends>> {
     unsafe { take_ends(option) }
 }
 
+/// The pipes to the program that calls the guest, by what `--call-handles` says. That works once too.
+pub fn call_handles(option: &str) -> io::Result<Vec<Ends>> {
+    static TAKEN: AtomicBool = AtomicBool::new(false);
+    if TAKEN.swap(true, Ordering::Relaxed) {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "this process has its caller already"));
+    }
+    // SAFETY: as above.
+    unsafe { take_ends(option) }
+}
+
 /// The memory for the guest's pictures, by the number that `--frame-memory` gives. That works once too.
 pub fn frame_memory(number: usize) -> io::Result<FrameMemory> {
     static TAKEN: AtomicBool = AtomicBool::new(false);

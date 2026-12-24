@@ -335,15 +335,20 @@ impl MachineConfig {
                 return Err(format!("--net-helper-handles conflicts with {option}"));
             }
         }
-        if self.share_port.is_some() || self.share_handles.is_some() {
-            if !cfg!(windows) {
-                return Err("--share-port and --share-handles are only taken on Windows".to_string());
+        let shares = (self.share_port.is_some(), self.share_handles.is_some());
+        let calls = (self.call_port.is_some(), self.call_handles.is_some());
+        for (what, (has_port, has_handles)) in [("share", shares), ("call", calls)] {
+            if !has_port && !has_handles {
+                continue;
             }
-            if self.share_port.is_none() || self.share_handles.is_none() {
-                return Err("--share-port and --share-handles need each other".to_string());
+            if !cfg!(windows) {
+                return Err(format!("--{what}-port and --{what}-handles are only taken on Windows"));
+            }
+            if !has_port || !has_handles {
+                return Err(format!("--{what}-port and --{what}-handles need each other"));
             }
             if !self.hyperv_enabled() {
-                return Err("--share-port is on Hyper-V's VMBus, and needs --hyperv on".to_string());
+                return Err(format!("--{what}-port is on Hyper-V's VMBus, and needs --hyperv on"));
             }
         }
         if self.net_card == NetCard::HyperV {

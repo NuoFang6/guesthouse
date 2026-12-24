@@ -9,6 +9,7 @@
 //! Neither can it open what it's given by name, so it inherits all of this.
 
 use super::Vmm;
+use super::calls::Calls;
 use super::shares::Shares;
 #[cfg(test)]
 use super::start_in;
@@ -113,6 +114,7 @@ impl Keeper {
         network: Option<&GuestNetwork>,
         tpm: Option<(&Path, &Path)>,
         shares: Option<&Shares>,
+        calls: Option<&Calls>,
         sink: &Arc<dyn Sink>,
     ) -> Result<Beside, String> {
         match self {
@@ -120,6 +122,13 @@ impl Keeper {
                 let mut beside = Beside::start(program, network, tpm, *machine)?;
                 if let Some(shares) = shares {
                     beside.share(shares, *machine, sink)?;
+                }
+                if let Some(calls) = calls {
+                    let (handles, words) = calls
+                        .start()
+                        .map_err(|error| format!("The way to the guest's SSH wasn't made: {error}"))?;
+                    beside.handles.extend(handles);
+                    beside.words.extend(words);
                 }
                 Ok(beside)
             }

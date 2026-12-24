@@ -93,10 +93,23 @@ fn offer(relid: u32, cfg: VmbusChannelConfig) -> Vec<u8> {
 
 /// A connection that the guest has asked for, from its `endpoint`.
 pub(super) fn socket_offer(relid: u32, endpoint: VmbusGuid, cfg: VmbusChannelConfig) -> Vec<u8> {
+    // No user data: a pipe of bytes, and one that the guest has asked for, not the host.
+    offer_socket(relid, endpoint, cfg, [0; 120])
+}
+
+/// A connection that the host asks for, from its `endpoint` to the guest's service.
+pub(super) fn called_offer(relid: u32, endpoint: VmbusGuid, cfg: VmbusChannelConfig) -> Vec<u8> {
+    // Behind the pipe's mode.
+    const FROM_HOST: usize = 4;
+    let mut user_data = [0; 120];
+    user_data[FROM_HOST] = 1;
+    offer_socket(relid, endpoint, cfg, user_data)
+}
+
+fn offer_socket(relid: u32, endpoint: VmbusGuid, cfg: VmbusChannelConfig, user_data: [u8; 120]) -> Vec<u8> {
     const SOCKET: u16 = 0x2000;
     let flags = SOCKET | VMBUS_CHANNEL_NAMED_PIPE_MODE | 1;
-    // No user data: a pipe of bytes, and one that the guest has asked for, not the host.
-    offer_with(relid, VmbusChannelConfig { instance_id: endpoint, user_data: [0; 120], ..cfg }, flags)
+    offer_with(relid, VmbusChannelConfig { instance_id: endpoint, user_data, ..cfg }, flags)
 }
 
 fn offer_with(relid: u32, cfg: VmbusChannelConfig, flags: u16) -> Vec<u8> {
@@ -116,7 +129,7 @@ fn offer_with(relid: u32, cfg: VmbusChannelConfig, flags: u16) -> Vec<u8> {
 
 #[derive(Clone, Copy)]
 pub(super) struct Contact {
-    version: u32,
+    pub(super) version: u32,
     pub(super) target: u32,
     connection: u32,
     // Dedicated interrupts don't require polling the legacy pages.

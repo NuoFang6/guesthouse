@@ -16,7 +16,7 @@ use crate::mem::GuestMemory;
 pub(super) struct Vmbus {
     bridge: Arc<VmbusBridge>,
     timesync: Arc<HvTimeSync>,
-    /// Where the guest finds the folders that are shared with it.
+    /// Where the guest finds the folders that are shared with it, and where it's called.
     sockets: Mutex<Vec<Arc<HvSocket>>>,
 }
 
@@ -58,6 +58,17 @@ impl Vmbus {
         Ok(())
     }
 
+    /// Lets a program call the guest at `port`, as often at a time as there are `ends`. Before the guest starts.
+    pub(super) fn add_calls(&self, port: u32, ends: Vec<Ends>) -> Result<(), VmmError> {
+        let mut sockets = self.sockets.lock().unwrap_or_else(PoisonError::into_inner);
+        for ends in ends {
+            let socket = HvSocket::calling(service_of(port), ends);
+            socket.is_on(self.bridge.register_device(Arc::clone(&socket) as Arc<dyn VmbusDevice>)?);
+            sockets.push(socket);
+        }
+        Ok(())
+    }
+
     /// What the processors hand the guest's messages to.
     pub(super) fn handler(&self) -> Arc<dyn VmbusExitHandler> {
         Arc::clone(&self.bridge) as Arc<dyn VmbusExitHandler>
@@ -68,7 +79,7 @@ impl Vmbus {
         self.bridge.start_workers().map_err(|e| format!("start the VMBus: {e}"))?;
         self.timesync.start_worker().map_err(|e| format!("start the time sync: {e}"))?;
         for socket in &*self.sockets.lock().unwrap_or_else(PoisonError::into_inner) {
-            socket.start(&self.bridge).map_err(|e| format!("start the shared folders: {e}"))?;
+            socket.start(&self.bridge).map_err(|e| format!("start the guest's sockets: {e}"))?;
         }
         // The guest's wall clock stood still with the rest of it.
         let timesync = Arc::clone(&self.timesync);

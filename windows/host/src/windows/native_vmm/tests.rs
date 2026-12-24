@@ -21,6 +21,7 @@ mod needs;
 mod parts;
 mod shares;
 mod sound;
+mod ssh;
 mod stops;
 mod tpm;
 
@@ -58,6 +59,7 @@ impl Folder {
             second_press_after: LIMIT,
             restart_pause: Duration::from_millis(10),
             told: Vec::new(),
+            calls: None,
             jail: false,
             _new: None,
         }

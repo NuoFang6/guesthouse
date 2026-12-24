@@ -318,7 +318,7 @@ pub trait VmbusDevice: Send + Sync {
     fn is_socket(&self) -> bool {
         false
     }
-    /// Whether a socket can take a connection now.
+    /// Whether a socket can take a connection that the guest asks for now.
     fn is_ready(&self) -> bool {
         true
     }

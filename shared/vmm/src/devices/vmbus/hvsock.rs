@@ -3,14 +3,17 @@
 //! (`windows/folders`). The guest connects to one port, as to Hyper-V's own server for that, and each connection has
 //! a pair of pipes to the program for as long as it lasts.
 //!
+//! It also works the other way round, for a program that calls the guest: it says when it wants a connection to the
+//! port that the socket is for, and by which number, and hears that number again once the guest has taken it.
+//!
 //! What goes through is bytes, and nothing here looks at them. The VMM opens no file of the user's, and the program
 //! has no other way to the guest.
 
 use std::io;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread;
 
-use guesthouse_folders::link::{self, Kind};
+use guesthouse_folders::link::{self, Frame, Kind};
 use guesthouse_folders::windows::Ends;
 
 use super::{
@@ -29,9 +32,17 @@ pub fn service_of(port: u32) -> VmbusGuid {
     VmbusGuid::from_fields(port, 0xfacb, 0x11e6, [0xbd, 0x58, 0x64, 0x00, 0x6a, 0x79, 0x86, 0xd3])
 }
 
-/// One end for a guest's connections, one at a time.
+/// Who asks for a socket's connections.
+enum Asks {
+    Guest,
+    /// The program, on the channel with this number, which the bus gives it.
+    Program(OnceLock<u32>),
+}
+
+/// One end for connections with the guest, one at a time.
 pub struct HvSocket {
     service: VmbusGuid,
+    asks: Asks,
     shared: Arc<Shared>,
     /// The program's pipes, until the threads have them.
     ends: Mutex<Option<Ends>>,
@@ -47,8 +58,10 @@ struct Shared {
 struct State {
     /// The connection there is now.
     channel: Option<VmbusChannelHandle>,
-    /// Which one it is since the machine's start.
+    /// Which one it is since the machine's start, or the program's own number for it.
     number: u32,
+    /// The connection that the program wants, until the guest has taken it.
+    wanted: Option<u32>,
     /// The guest has written or read something since each of the two threads last looked.
     written: bool,
     read: bool,
@@ -99,35 +112,64 @@ impl Shared {
 impl HvSocket {
     /// An end for `service`, which the program with the other ends of these pipes serves.
     pub fn new(service: VmbusGuid, ends: Ends) -> Arc<Self> {
+        Self::with(service, ends, Asks::Guest)
+    }
+
+    /// An end for a program that calls the guest at `service`. It has to be told its channel before it starts.
+    pub fn calling(service: VmbusGuid, ends: Ends) -> Arc<Self> {
+        Self::with(service, ends, Asks::Program(OnceLock::new()))
+    }
+
+    fn with(service: VmbusGuid, ends: Ends, asks: Asks) -> Arc<Self> {
         let shared = Arc::<Shared>::default();
         shared.lock().serves = true;
-        Arc::new(Self { service, shared, ends: Mutex::new(Some(ends)) })
+        Arc::new(Self { service, asks, shared, ends: Mutex::new(Some(ends)) })
+    }
+
+    /// The channel that the bus gave it, for one that calls the guest.
+    pub fn is_on(&self, relid: u32) {
+        if let Asks::Program(channel) = &self.asks {
+            let _ = channel.set(relid);
+        }
     }
 
     /// Starts its two threads. This is to be before the guest starts, and only once.
     pub fn start(&self, bridge: &Arc<VmbusBridge>) -> io::Result<()> {
         let ends = self.ends.lock().unwrap_or_else(PoisonError::into_inner).take();
         let Ends { from, to } = ends.ok_or_else(|| io::Error::other("it was started before"))?;
+        let calls_on = match &self.asks {
+            Asks::Guest => None,
+            Asks::Program(channel) => {
+                Some(*channel.get().ok_or_else(|| io::Error::other("it has no channel to call on"))?)
+            }
+        };
         let (shared, bus) = (Arc::clone(&self.shared), Arc::downgrade(bridge));
         thread::Builder::new().name("hvsock-out".into()).spawn(move || {
             // Both ways of a connection end together, and so do those of the pipes.
             let _ = from_guest(&shared, &bus, &to);
-            give_up(&shared, &bus);
+            give_up(&shared, &bus, calls_on);
         })?;
         let (shared, bus) = (Arc::clone(&self.shared), Arc::downgrade(bridge));
         thread::Builder::new().name("hvsock-in".into()).spawn(move || {
-            let _ = to_guest(&shared, &bus, &from);
-            give_up(&shared, &bus);
+            let _ = to_guest(&shared, &bus, &from, calls_on);
+            give_up(&shared, &bus, calls_on);
         })?;
         Ok(())
     }
 }
 
-/// The program is gone, or this end of it. The guest's next connection is refused.
-fn give_up(shared: &Shared, bus: &Weak<VmbusBridge>) {
+/// The program is gone, or this end of it. The guest's next connection is refused, and a call that it hasn't taken yet
+/// is taken back.
+fn give_up(shared: &Shared, bus: &Weak<VmbusBridge>, calls_on: Option<u32>) {
     let channel = shared.lock().channel.clone();
-    shared.change(|state| state.serves = false);
-    hang_up(bus, channel);
+    shared.change(|state| {
+        state.serves = false;
+        state.wanted = None;
+    });
+    match (calls_on, bus.upgrade()) {
+        (Some(relid), Some(bus)) => bus.end_call(relid),
+        _ => hang_up(bus, channel),
+    }
 }
 
 /// The state must not be locked, as [`HvSocket::on_close`] wants it.
@@ -182,15 +224,27 @@ fn from_guest(shared: &Shared, bus: &Weak<VmbusBridge>, to: &io::PipeWriter) -> 
 
 /// Passes on what the program answers. It reads on whatever becomes of the connection, so that the program never
 /// waits for one that is over.
-fn to_guest(shared: &Shared, bus: &Weak<VmbusBridge>, from: &io::PipeReader) -> io::Result<()> {
+fn to_guest(
+    shared: &Shared,
+    bus: &Weak<VmbusBridge>,
+    from: &io::PipeReader,
+    calls_on: Option<u32>,
+) -> io::Result<()> {
     let mut data = Vec::new();
     while let Some(frame) = link::read(from, &mut data)? {
         let channel = {
             let state = shared.lock();
             state.channel.clone().filter(|_| state.number == frame.connection)
         };
-        let Some(channel) = channel else { continue };
+        let Some(channel) = channel else {
+            if let Some(relid) = calls_on {
+                call(shared, bus, relid, &frame);
+            }
+            continue;
+        };
         match frame.kind {
+            // Said again just as the guest took it.
+            Kind::Open if calls_on.is_some() => {}
             Kind::Data => {
                 if !send(shared, &channel, frame.connection, &data) {
                     hang_up(bus, Some(channel));
@@ -204,6 +258,39 @@ fn to_guest(shared: &Shared, bus: &Weak<VmbusBridge>, from: &io::PipeReader) -> 
         }
     }
     Ok(())
+}
+
+/// What a program that calls the guest says while it isn't connected. It hears nothing of a call that the guest
+/// can't be offered now or doesn't take. So it says it again while it waits, and ends it when it has waited for long
+/// enough.
+fn call(shared: &Shared, bus: &Weak<VmbusBridge>, relid: u32, frame: &Frame) {
+    let Some(bus) = bus.upgrade() else { return };
+    match frame.kind {
+        Kind::Open => {
+            let mut state = shared.lock();
+            // It was there already, and may be over again.
+            if state.number == frame.connection {
+                return;
+            }
+            state.wanted = Some(frame.connection);
+            drop(state);
+            // No two that the guest has at a time are from the same place.
+            bus.call(relid, service_of(relid << 16 | frame.connection & 0xffff));
+        }
+        Kind::Close => {
+            // In one look, as the guest may be about to take it.
+            let mut state = shared.lock();
+            let was_wanted = state.wanted.take_if(|wanted| *wanted == frame.connection).is_some();
+            let taken = state.channel.clone().filter(|_| state.number == frame.connection);
+            drop(state);
+            if was_wanted {
+                bus.end_call(relid);
+            } else if let Some(channel) = taken {
+                bus.hang_up(&channel);
+            }
+        }
+        Kind::Data => {}
+    }
 }
 
 /// Puts `data` in the guest's ring as there is room, and says whether all of it got there.
@@ -246,14 +333,16 @@ impl VmbusDevice for HvSocket {
     }
 
     fn on_open(&self, channel: VmbusChannelHandle, _: &[u8; 120]) -> Result<(), VmmError> {
-        if !self.shared.lock().serves {
-            return Err(VmmError::NoDevice);
-        }
-        self.shared.change(|state| {
-            state.channel = Some(channel);
-            state.number = state.number.wrapping_add(1).max(1);
-            (state.written, state.read) = (false, false);
-        });
+        let mut state = self.shared.lock();
+        let number = match self.asks {
+            Asks::Guest => Some(state.number.wrapping_add(1).max(1)),
+            Asks::Program(_) => state.wanted.take(),
+        };
+        let number = number.filter(|_| state.serves).ok_or(VmmError::NoDevice)?;
+        (state.channel, state.number) = (Some(channel), number);
+        (state.written, state.read) = (false, false);
+        drop(state);
+        self.shared.changed.notify_all();
         Ok(())
     }
 
@@ -270,7 +359,7 @@ impl VmbusDevice for HvSocket {
     }
 
     fn is_ready(&self) -> bool {
-        self.shared.lock().serves
+        matches!(self.asks, Asks::Guest) && self.shared.lock().serves
     }
 }
 

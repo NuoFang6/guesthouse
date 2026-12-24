@@ -16,12 +16,14 @@ use crate::guest_ctl::GuestCtl;
 use crate::identity::MachineId;
 use crate::machine::Guest;
 use crate::native_vmm::{
-    Firmware, GuestNetwork, HeldShares, Launch, Needs, Pipes, Start, Tpm, has_a_tpm, is_setting_up, needs,
+    Firmware, GuestNetwork, HeldShares, Launch, Needs, Pipes, Start, Tpm, call_port, has_a_tpm,
+    is_setting_up, needs,
 };
 use crate::printable::{LINE_LIMIT, printable};
 use crate::record::{Record, files_disk};
 use crate::settings::{BootSettings, Share};
 use crate::ssh::{HAS_THE_PORT, port_free};
+use calls::Calls;
 use console::{Following, empty, read_guest};
 use guesthouse_control::{Forward, NativeVmm};
 use guesthouse_hcs::control::VmmControl;
@@ -48,6 +50,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod calls;
 mod console;
 mod keeper;
 mod shares;
@@ -357,6 +360,8 @@ struct Ready {
     restart_pause: Duration,
     /// How the guest is reached from this PC, said once nothing keeps the machine from starting.
     told: Vec<Event>,
+    /// The port of this PC that leads to the guest's SSH without a network.
+    calls: Option<u16>,
     /// Whether what the guest writes is read in the jail.
     jail: bool,
     /// Kept until the machine has ended.
@@ -395,6 +400,14 @@ fn ready(settings: &BootSettings, held_shares: &HeldShares, running: &Running) -
     let (forwards, of_forwards) = forwards_to_make(settings, &record);
     let (shares, of_shares) = Shares::of(settings, held_shares, &parts.folders, record.guest);
     let shared = shares.as_ref().map(Shares::list).unwrap_or_default();
+    let asked = call_port(settings, &record);
+    let calls = asked.filter(|_| launch.can_have_hyper_vs_devices);
+    // The machine starts without it, as it's no reason to refuse one that started before.
+    let of_calls = (asked != calls).then(|| {
+        let why = "There is no SSH to it, as this version of Windows is too old to give it Hyper-V's sockets, which \
+                   SSH without a network needs.";
+        Event::Problem(why.into())
+    });
     let settings_now = BootSettings { forwards, shares: shared, ..settings.clone() };
     let Needs { line, files, network, tpm } = needs(&settings_now, &record, &launch)?;
     parts.has_vmm()?;
@@ -415,19 +428,16 @@ fn ready(settings: &BootSettings, held_shares: &HeldShares, running: &Running) -
         record.save(&settings.disk)?;
     }
     let keeper = keeper.with(&files, &crate::snapshots::set_aside(&settings.disk)?)?;
-    let ssh = settings.ssh_port.filter(|_| record.guest == Guest::Linux).map(|port| {
-        if settings.network {
-            format!("SSH to it: {}, once the guest is up.", guesthouse_control::ssh_line(port, "USER"))
-        } else {
-            "There is no SSH to it, as Guesthouse's own VMM has that only for a machine with a network."
-                .into()
-        }
+    // Without a network it's said once the port is there.
+    let ssh = settings.ssh_port.filter(|_| settings.network && record.guest == Guest::Linux).map(|port| {
+        format!("SSH to it: {}, once the guest is up.", guesthouse_control::ssh_line(port, "USER"))
     });
     let (sound_helper, of_sound) = that_may_play(parts.sound_helper, host::has_few_rights());
     let sets_up = is_setting_up(&record).then(|| Event::Note(SETS_UP.into()));
     let told = sets_up
         .into_iter()
         .chain(ssh.map(Event::Note))
+        .chain(of_calls)
         .chain(of_forwards)
         .chain(of_shares)
         .chain(of_sound)
@@ -447,6 +457,7 @@ fn ready(settings: &BootSettings, held_shares: &HeldShares, running: &Running) -
         second_press_after: SECOND_PRESS_AFTER,
         restart_pause: RESTART_PAUSE,
         told,
+        calls,
         jail: settings.jail,
         _new: new,
     })
@@ -508,10 +519,12 @@ fn run(
 ) -> Result<(), String> {
     let listed = running.begin(&ready.name)?;
     let (vmm, mut restarts) = (&listed.vmm, Restarts::default());
+    // For all of its restarts, so that nobody else has the port in between.
+    let calls = ready.calls.map(|port| Calls::listen(port, sink));
     // A stop asked for while no VMM runs has nothing to stop but the next one's start.
     while !vmm.was_ended() && !stop.swap(false, Ordering::SeqCst) {
         let started = Instant::now();
-        if !once(ready, vmm, sink, stop, ctl)? {
+        if !once(ready, vmm, calls.as_ref(), sink, stop, ctl)? {
             return Ok(());
         }
         // Linux' installer turns the machine off. If it ever restarted it, the first disk would still be the one
@@ -558,6 +571,7 @@ impl Restarts {
 fn once(
     ready: &Ready,
     vmm: &Vmm,
+    calls: Option<&Calls>,
     sink: &Arc<dyn Sink>,
     stop: &AtomicBool,
     ctl: &GuestCtl,
@@ -575,7 +589,7 @@ fn once(
     });
     let tpm = ready.tpm.as_ref().map(|(program, state)| (program.as_path(), state.as_path()));
     let network = ready.network.as_ref();
-    let mut beside = ready.keeper.beside(&ready.program, network, tpm, ready.shares.as_ref(), sink)?;
+    let mut beside = ready.keeper.beside(&ready.program, network, tpm, ready.shares.as_ref(), calls, sink)?;
     let (child, errors) = start(ready, &its_pipes, vmm, sound.is_some(), &mut beside)?;
     let words = words(errors, sink);
     let control = NativeControl::new(&pipes.control, child.id());

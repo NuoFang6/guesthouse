@@ -42,7 +42,7 @@ pub use unix::*;
 pub(crate) use windows::pipe_tests;
 #[cfg(windows)]
 pub use windows::{
-    ClientProcess, PipeEnd, WakePipe, advise_anon_reclaim, advise_anon_reuse, advise_guest_ram,
+    ClientProcess, PipeEnd, WakePipe, advise_anon_reclaim, advise_anon_reuse, advise_guest_ram, call_handles,
     configure_disk_nocache, create_secret, discard_guest_ram, end_if_thread_was_left_behind, frame_memory,
     is_signed_by, leave_thread_behind, local_time_offset_secs, make_removable, map_guest_ram,
     net_helper_handles, new_notify_event, on_console_end, reflink_file, remove_opened, security, serve_pipe,

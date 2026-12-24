@@ -326,8 +326,14 @@ impl MachineConfig {
                 }
                 "--share-port" => {
                     let v = next_val("--share-port", &mut iter)?;
-                    let port = v.parse::<u32>().ok().filter(|port| *port != 0);
-                    cfg.share_port = Some(port.ok_or_else(|| format!("invalid --share-port '{v}'"))?);
+                    cfg.share_port = Some(parse_socket_port("--share-port", &v)?);
+                }
+                "--call-port" => {
+                    let v = next_val("--call-port", &mut iter)?;
+                    cfg.call_port = Some(parse_socket_port("--call-port", &v)?);
+                }
+                "--call-handles" => {
+                    cfg.call_handles = Some(next_val("--call-handles", &mut iter)?);
                 }
                 "--share-handles" => {
                     cfg.share_handles = Some(next_val("--share-handles", &mut iter)?);
@@ -533,6 +539,10 @@ fn parse_bool_flag(flag: &str, v: &str) -> Result<bool, String> {
     }
 }
 
+fn parse_socket_port(flag: &str, v: &str) -> Result<u32, String> {
+    v.parse().ok().filter(|port| *port != 0).ok_or_else(|| format!("invalid {flag} '{v}'"))
+}
+
 fn parse_u16_hex_or_dec(flag: &str, v: &str) -> Result<u16, String> {
     let number = parse_u64_hex_or_dec(flag, v).ok().and_then(|number| u16::try_from(number).ok());
     number.ok_or_else(|| format!("invalid {flag} '{v}' (expected decimal or 0x-prefixed hex u16)"))
@@ -704,6 +714,9 @@ Options:
   --share-port <port>             Hyper-V socket port where the guest finds the folders shared with it (Windows)
   --share-handles <list>          Handles of the pipes to a folder server that is running already, by number,
                                   for one connection each (Windows)
+  --call-port <port>              Hyper-V socket port on which this PC calls the guest (Windows)
+  --call-handles <list>           Handles of the pipes to the program that calls it, by number, for one
+                                  connection each (Windows)
   --net-guestfwd <ip:port:sock>   Forward guest TCP IP:port to host Unix socket (repeatable)
   --audio-rate <hz>               Kosm-Audio sample rate in Hz (default: 48000)
   --audio-channels <N>            Kosm-Audio channel count (1 or 2, default: 2)

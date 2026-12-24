@@ -25,7 +25,7 @@ use crate::hypervisor::whp::{
     WhpVcpuRemote, enter_firmware, enter_linux,
 };
 use crate::mem::GuestMemory;
-use crate::os::{on_console_end, share_handles};
+use crate::os::{call_handles, on_console_end, share_handles};
 use crate::pci::HdaPci;
 use crate::psci::ExitReason;
 use crate::sandbox::{SandboxReport, jail_wanted};
@@ -211,6 +211,11 @@ impl WindowsMachine {
             let vmbus = vmbus.as_ref().ok_or("--share-port needs --hyperv on")?;
             let ends = share_handles(option).map_err(|e| format!("--share-handles: {e}"))?;
             vmbus.add_sockets(port, ends).map_err(|e| format!("put the shared folders on the VMBus: {e}"))?;
+        }
+        if let (Some(port), Some(option)) = (cfg.call_port, &cfg.call_handles) {
+            let vmbus = vmbus.as_ref().ok_or("--call-port needs --hyperv on")?;
+            let ends = call_handles(option).map_err(|e| format!("--call-handles: {e}"))?;
+            vmbus.add_calls(port, ends).map_err(|e| format!("put the calls on the VMBus: {e}"))?;
         }
         let board = builder.finish(Q35Host {
             vm_clock: Arc::new(WhpClock::new(Arc::clone(&partition))),
