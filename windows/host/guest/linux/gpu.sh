@@ -12,9 +12,10 @@ say_each() {
     while IFS= read -r line; do say "$1: $line"; done
 }
 
-# Hyper-V's bus, which its network card, its sockets and GPU-PV are on. Guesthouse's own VMM has none
-# of them: there the card is virtio's, SSH comes in by a port of the host's, and there is no GPU-PV.
-if [ -d /sys/bus/vmbus ]; then on_hyper_v=yes; else on_hyper_v=no; fi
+# Hyper-V has its network card, its sockets and GPU-PV on its bus. Guesthouse's own VMM has none of them:
+# there the card is virtio's, SSH comes in by a port of the host's, and there is no GPU-PV. It can have the
+# bus all the same, for the clock, so its name in the firmware's tables tells the two apart.
+if [ -d /sys/bus/vmbus ] && ! grep -qsx Guesthouse /sys/class/dmi/id/sys_vendor; then on_hyper_v=yes; else on_hyper_v=no; fi
 
 # The listener for the host's request to shut down is a service of its own, so it outlives this
 # script. A guest installed before it existed has none, and this script comes from the files disk at
@@ -172,7 +173,7 @@ if [ -f "$here/ssh-from.sh" ] && [ -d /etc/ssh/sshd_config.d ]; then
     fi
 fi
 
-# Without Hyper-V's bus dxgkrnl never loads, so building it would only fetch its compiler and its
+# Without GPU-PV dxgkrnl never loads, so building it would only fetch its compiler and its
 # source again at every start.
 if [ "$on_hyper_v" = no ]; then
     say "dxgkrnl: not built, as this machine isn't on Hyper-V"

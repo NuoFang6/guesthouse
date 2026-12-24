@@ -39,10 +39,11 @@ in_target() {
     fi
 }
 
-# On Guesthouse's own VMM there is no Hyper-V bus, so there is no ghkms, nothing for the presenter to
-# reach, and no GPU-PV for our Mesa. The desktop is then on the framebuffer that the firmware leaves,
-# by the kernel's simple driver, drawn by the processor with the release's own Mesa.
-if [ -d /sys/bus/vmbus ]; then on_hyper_v=yes; else on_hyper_v=no; fi
+# On Guesthouse's own VMM there is no ghkms, nothing for the presenter to reach, and no GPU-PV for our
+# Mesa. The desktop is then on the framebuffer that the firmware leaves, by the kernel's simple driver,
+# drawn by the processor with the release's own Mesa. That VMM can have Hyper-V's bus too, for the clock,
+# so its name in the firmware's tables tells the two apart.
+if [ -d /sys/bus/vmbus ] && ! grep -qsx Guesthouse /sys/class/dmi/id/sys_vendor; then on_hyper_v=yes; else on_hyper_v=no; fi
 
 distro=$(. "$target/etc/os-release" && echo "$ID")
 # gdm is the display manager for every desktop: it's the one seen working on ghkms (sddm isn't yet),
@@ -80,10 +81,12 @@ arch/plasma) packages="$packages python wl-clipboard xclip" ;;
 arch/*) packages="$packages python wl-clipboard" ;;
 *) packages="$packages wl-clipboard" ;;
 esac
-[ -f "$payload/guesthouse-presenter" ] && { [ -f "$payload/ghkms-mesa.tar.gz" ] || [ -d "$payload/mesa-patches" ]; } || {
-    say "no desktop files at $payload"
-    exit 1
-}
+if [ "$on_hyper_v" = yes ]; then
+    [ -f "$payload/guesthouse-presenter" ] && { [ -f "$payload/ghkms-mesa.tar.gz" ] || [ -d "$payload/mesa-patches" ]; } || {
+        say "no desktop files at $payload"
+        exit 1
+    }
+fi
 
 # What Guesthouse's Mesa links to, as a desktop may not bring all of it (ldd of its libraries on each
 # release), and what gpu.sh builds ghkms and dxgkrnl with.

@@ -591,12 +591,16 @@ mod linux_tests {
         assert!(gpu.contains("if said=$(sshd -t 2>&1); then"), "settings sshd won't read are never kept");
     }
 
-    /// Guesthouse's own VMM has no Hyper-V bus: dxgkrnl would never load there, and each start would build it.
+    /// How both scripts ask for Hyper-V. Guesthouse's own VMM can have its bus too, and says its name.
+    const ASKS_FOR_HYPER_V: &str = "if [ -d /sys/bus/vmbus ] && ! grep -qsx Guesthouse /sys/class/dmi/id/sys_vendor; \
+         then on_hyper_v=yes; else on_hyper_v=no; fi\n";
+
+    /// Guesthouse's own VMM has no GPU-PV: dxgkrnl would never load there, and each start would build it.
     #[test]
-    fn gpu_sh_takes_what_is_on_hyper_vs_bus_only_where_there_is_one() {
+    fn gpu_sh_takes_what_is_hyper_vs_only_on_hyper_v() {
         let gpu = file("gpu.sh");
         let place = |text: &str| gpu.find(text).unwrap_or_else(|| panic!("gpu.sh has no {text}"));
-        let asked = place("if [ -d /sys/bus/vmbus ]; then on_hyper_v=yes; else on_hyper_v=no; fi\n");
+        let asked = place(ASKS_FOR_HYPER_V);
         assert!(
             asked
                 < place("if [ \"$on_hyper_v\" = yes ]; then driver=hv_netvsc; else driver=virtio_net; fi\n")
@@ -616,8 +620,7 @@ mod linux_tests {
     #[test]
     fn desktop_sh_puts_ghkms_and_its_mesa_in_only_on_hyper_v() {
         let desktop = file("desktop.sh");
-        let asked = "if [ -d /sys/bus/vmbus ]; then on_hyper_v=yes; else on_hyper_v=no; fi\n";
-        assert!(desktop.contains(asked));
+        assert!(desktop.contains(ASKS_FOR_HYPER_V));
         let (mut on_hyper_v, mut elsewhere, mut there) = (String::new(), String::new(), false);
         for line in desktop.lines().filter(|line| !line.trim_start().starts_with('#')) {
             match line {
@@ -631,6 +634,7 @@ mod linux_tests {
             part.push('\n');
         }
         for what in [
+            "no desktop files at",
             "etc/ld.so.conf.d/",
             "vulkan/icd.d",
             "modules-load.d/ghkms.conf",
