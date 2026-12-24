@@ -69,7 +69,7 @@ use crate::screen_gpu::setup_card;
 use crate::settings::max_vram_gib_for;
 use crate::snapshots::{delete_snapshot, finish_cut_short, go_back, take_snapshot};
 use crate::start_checks::{card_mates, start_problems, video_cap};
-use crate::tasks::{TaskRecord, wait_for_launch, write_task};
+use crate::tasks::{TaskRecord, start_of, wait_for_launch, write_task};
 use crate::text::shell_quote;
 use crate::vm_args::{Boot, VmPlan};
 use crate::vm_control::vm_in_slot;
@@ -204,6 +204,7 @@ impl<'a> Task<'a> {
             action: self.action.clone(),
             machine: self.machine.id.clone(),
             pid,
+            started: start_of(self.context, pid),
             step: step.to_owned(),
             error: self.error.clone(),
         }
@@ -887,6 +888,7 @@ pub fn run_task(
                     action: action.to_owned(),
                     machine: machine_id.to_owned(),
                     pid: 0,
+                    started: 0,
                     step: String::new(),
                     error: error.0.clone(),
                 };

@@ -64,6 +64,9 @@ pub struct TaskRecord {
     /// Zero once it has finished, so a pid left here means it was killed and couldn't say so.
     #[serde(default)]
     pub pid: u32,
+    /// When that process started, as the system counts it. Zero if it isn't known.
+    #[serde(default)]
+    pub started: u64,
     #[serde(default)]
     pub step: String,
     #[serde(default)]
@@ -125,7 +128,18 @@ pub fn write_task(context: &Context, slot: Option<Slot>, record: &TaskRecord) ->
     write_json(&task_path(context, slot), record)
 }
 
+/// When the process with this pid started, for a task's record.
+pub(crate) fn start_of(context: &Context, pid: u32) -> u64 {
+    Seen::now(context, pid).map_or(0, |seen| seen.started)
+}
+
+/// Whether the task in this record is running. `spawn` returns while the kernel is still loading the
+/// task, and until that's done its name isn't there to find. So the process is known by when it started.
 pub fn task_alive(context: &Context, record: &TaskRecord) -> bool {
+    if record.started != 0 {
+        return start_of(context, record.pid) == record.started;
+    }
+    // A task of an older version doesn't say when it started, and has only its name.
     let file = context.processes.join(record.pid.to_string()).join("cmdline");
     let words = fs::read(file).unwrap_or_default();
     words.windows(TASK_PROGRAM.len()).any(|part| part == TASK_PROGRAM.as_bytes())
@@ -137,9 +151,12 @@ pub fn still_working(context: &Context, pid: u32) -> bool {
     slots::all().any(|slot| read_task(context, Some(slot)).pid == pid)
 }
 
-/// Whether a task's process has really gone. `task_alive` can't say: `spawn` returns while the kernel
-/// is still loading the task, and until that's done its name isn't there to find.
+/// Whether a task's process has really gone. `task_alive` can't say it of a record without a start time,
+/// as the task's name may only not be there yet.
 fn task_ended(context: &Context, record: &TaskRecord) -> bool {
+    if record.started != 0 {
+        return !task_alive(context, record);
+    }
     process_stat::has_ended(process_stat::read(context, record.pid).as_deref())
 }
 
@@ -361,6 +378,7 @@ pub fn launch(
         action: action.to_owned(),
         machine: machine.id.clone(),
         pid: process.id(),
+        started: start_of(context, process.id()),
         step: "Getting ready".to_owned(),
         error: String::new(),
     };
@@ -380,15 +398,20 @@ mod tests {
         Machine::new("sample", "Sample", "/d", "/v")
     }
 
+    /// A context whose tasks are real processes that run this script, and are looked for as such.
+    fn with_real_tasks(scratch: &Scratch, script: &str) -> Context {
+        let mut context = scratch_context(scratch);
+        context.processes = "/proc".into();
+        context.paths.binaries = scratch.root().to_owned();
+        scratch.program(TASK_PROGRAM, script);
+        fs::create_dir_all(context.paths.log_file().parent().unwrap()).unwrap();
+        context
+    }
+
     #[test]
     fn tasks_launched_at_the_same_moment_get_a_slot_each() {
         let scratch = Scratch::new();
-        let mut context = scratch_context(&scratch);
-        // The tasks are real processes here, and are looked for as such.
-        context.processes = "/proc".into();
-        context.paths.binaries = scratch.root().to_owned();
-        scratch.program(TASK_PROGRAM, "#!/bin/sh\nwhile :; do sleep 0.1; done\n");
-        fs::create_dir_all(context.paths.log_file().parent().unwrap()).unwrap();
+        let context = with_real_tasks(&scratch, "#!/bin/sh\nwhile :; do sleep 0.1; done\n");
         let ids: Vec<String> = (0..SLOTS).map(|number| format!("machine-{number}")).collect();
         let together = std::sync::Barrier::new(ids.len());
         let start_one = |id: &String| {
@@ -411,6 +434,49 @@ mod tests {
             let _ = task.wait();
         }
         assert_eq!((recorded, failures), (ids, Vec::new()));
+    }
+
+    /// A task's name can't be seen at first, while the kernel is loading it. The tasks here go on as
+    /// `sleep`, so theirs is gone for good.
+    #[test]
+    fn a_task_has_its_slot_while_its_name_cannot_be_seen() {
+        let scratch = Scratch::new();
+        let context = with_real_tasks(&scratch, "#!/bin/sh\nexec sleep 60\n");
+        let start = |id: &str| launch(&context, "start", &Machine::new(id, id, "/d", "/v"), &[], None);
+        let ids: Vec<String> = (0..SLOTS).map(|number| format!("machine-{number}")).collect();
+        let mut started = Vec::new();
+        for id in &ids {
+            let task = start(id).unwrap();
+            let words = context.processes.join(task.id().to_string()).join("cmdline");
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while fs::read(&words).unwrap() != b"sleep\x0060\0" {
+                assert!(std::time::Instant::now() < end, "the task did not go on as sleep");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            started.push(task);
+        }
+        let recorded: Vec<String> =
+            slots::all().map(|slot| read_task(&context, Some(slot)).machine).collect();
+        let again: Vec<Option<String>> = ids.iter().map(|id| start(id).err().map(|why| why.0)).collect();
+        for task in &mut started {
+            let _ = task.kill();
+            let _ = task.wait();
+        }
+        assert_eq!(recorded, ids);
+        assert_eq!(again, vec![Some(STILL_BUSY.to_owned()); ids.len()], "one task at a time for a machine");
+        assert_eq!(free_slot(&context), Some(slots::first()), "tasks that were killed hold no slot");
+    }
+
+    #[test]
+    fn a_task_that_ends_at_once_or_never_starts_holds_no_slot() {
+        let scratch = Scratch::new();
+        let mut context = with_real_tasks(&scratch, "#!/bin/sh\nexit 0\n");
+        launch(&context, "start", &machine(), &[], None).unwrap().wait().unwrap();
+        assert_eq!(free_slot(&context), Some(slots::first()));
+        context.paths.binaries = scratch.root().join("none");
+        launch(&context, "start", &machine(), &[], Some(slots::number(1))).unwrap_err();
+        assert_eq!(read_task(&context, Some(slots::number(1))), TaskRecord::default());
+        assert_eq!(slot_of(&context, &machine()), None);
     }
 
     /// The launch is as far as having started the task, and has not written its record yet.
@@ -452,6 +518,7 @@ mod tests {
             action: "start".into(),
             machine: machine.into(),
             pid,
+            started: 0,
             step: "x".into(),
             error: error.into(),
         }
@@ -635,6 +702,27 @@ mod tests {
             fs::write(context.processes.join("79/stat"), "79 (a) b) R 1 79").unwrap();
             assert_eq!(status(&context, &machine()).error, "", "{words:?}");
         }
+    }
+
+    #[test]
+    fn a_task_is_known_by_when_it_started() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let task = TaskRecord { started: 500, ..record("sample", 79, "") };
+        write_task(&context, None, &task).unwrap();
+        fake_process(&context, 79, &[""], &[], "");
+        stand_in::write_stat(&context, 79, 'R', 500);
+        assert!(status(&context, &machine()).busy, "it has no name yet");
+        assert_eq!(slot_of(&context, &machine()), Some(slots::first()));
+        assert_eq!(free_slot(&context), Some(slots::number(1)));
+        stand_in::write_stat(&context, 79, 'Z', 500);
+        assert_eq!(free_slot(&context), Some(slots::first()), "it has ended");
+        fake_process(&context, 79, &["guesthouse-task", "start", "other"], &[], "");
+        stand_in::write_stat(&context, 79, 'S', 600);
+        let found = status(&context, &machine());
+        assert!(!found.busy, "a later task got the same pid");
+        assert_eq!(found.error, TASK_DIED);
+        assert_eq!(free_slot(&context), Some(slots::first()));
     }
 
     #[test]
