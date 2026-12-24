@@ -18,9 +18,6 @@ mod tests;
 
 /// The most processors the VMM has for a guest.
 const MOST_PROCESSORS: u32 = 64;
-/// Whether a guest finds Hyper-V's own devices. They stay off for every guest, as what Windows gives a VMM
-/// for them can leave a process that nobody can end. This is the one place that says so.
-const HYPER_V: &str = "off";
 /// Where a Linux guest's sshd listens on its network.
 const SSH: u16 = 22;
 
@@ -82,6 +79,12 @@ impl Firmware {
 
 /// Windows has Secure Boot, and Linux hasn't, as on Hyper-V.
 fn has_secure_boot(guest: Guest) -> bool {
+    guest == Guest::Windows
+}
+
+/// Whether the guest finds Hyper-V's own devices. Windows brings a driver along for the network card among them and
+/// none for virtio's, and one of them keeps its clock right. Linux has all it needs without them, and they stay off.
+fn has_hyper_vs_devices(guest: Guest) -> bool {
     guest == Guest::Windows
 }
 
@@ -147,6 +150,8 @@ pub struct Launch {
     pub held: Held,
     /// The one that made the state beside the machine's disk, or makes it for a new machine.
     pub tpm: Option<Tpm>,
+    /// Whether this PC's Windows can give a guest Hyper-V's own devices.
+    pub can_have_hyper_vs_devices: bool,
     /// Whether it's started in a jail, where it gets at the machine's files and nothing else.
     pub has_few_rights: bool,
     /// Where the VMM keeps what the guest writes on its serial port.
@@ -215,7 +220,8 @@ pub fn needs(settings: &BootSettings, record: &Record, launch: &Launch) -> Resul
     push("--guest", if record.guest == Guest::Windows { "windows" } else { "linux" }.into());
     push("--cpus", settings.processors.to_string().into());
     push("--memory-mb", settings.memory_mb.to_string().into());
-    push("--hyperv", HYPER_V.into());
+    let hyper_v = has_hyper_vs_devices(record.guest);
+    push("--hyperv", if hyper_v { "on" } else { "off" }.into());
     // It runs no guest if it finds that anything of its jail is missing.
     push("--require-sandbox", "1".into());
     match start {
@@ -261,6 +267,9 @@ pub fn needs(settings: &BootSettings, record: &Record, launch: &Launch) -> Resul
         let mac = address(written)
             .ok_or_else(|| format!("{written:?} isn't an address that a network card can have."))?;
         push("--mac", written.replace('-', ":").into());
+        if hyper_v {
+            push("--net-card", "hyperv".into());
+        }
         Some(GuestNetwork { mac, forwards: forwards(settings, record) })
     } else {
         push("--no-net", "1".into());
@@ -308,11 +317,6 @@ fn missing(settings: &BootSettings, record: &Record, launch: &Launch) -> Vec<Str
             "the file with its firmware's settings isn't beside its disk, and it isn't started with new ones \
              unless it never ran",
         ),
-        // Nobody has tried yet to set it up on this VMM as the app makes such a machine.
-        (
-            record.guest == Guest::Windows && !record.installed,
-            "it isn't set up yet, which only Hyper-V can do for Windows",
-        ),
         (
             is_setting_up(record) && (record.installer.is_none() || !has_files_disk(settings)),
             "it isn't set up yet, and its installer isn't there",
@@ -325,6 +329,11 @@ fn missing(settings: &BootSettings, record: &Record, launch: &Launch) -> Vec<Str
         (
             has_a_tpm(settings, record) && launch.tpm.is_none() && launch.held != Held::HyperV,
             "it has a TPM, which would forget the keys that Windows keeps in it",
+        ),
+        (
+            has_hyper_vs_devices(record.guest) && !launch.can_have_hyper_vs_devices,
+            "this version of Windows is too old to give it Hyper-V's network card and clock, which Windows needs \
+             there",
         ),
         (settings.nested_virtualization, "it may run virtual machines of its own"),
         (settings.processors > MOST_PROCESSORS, &too_many),

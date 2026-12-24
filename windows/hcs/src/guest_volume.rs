@@ -25,7 +25,6 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
@@ -380,7 +379,7 @@ impl GuestVolume {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(self.context(relative, error)),
         }
-        let temporary = temporary_name(name);
+        let temporary = leftovers::new_name(name);
         let handle = open_at(
             at.raw(),
             &temporary,
@@ -397,6 +396,8 @@ impl GuestVolume {
                 }
                 None => Ok(()),
             })
+            // On the disk before it has the name, or a power cut could leave an empty file in place of the old one.
+            .and_then(|()| file.sync_all())
             .and_then(|()| rename_in_place(&file, name));
         if done.is_err() {
             let _ = dispose(file.as_raw_handle());
@@ -640,16 +641,6 @@ fn rename_in_place(file: &File, name: &OsStr) -> io::Result<()> {
             FileRenameInformation,
         )
     })
-}
-
-/// A name for a new file beside `name` that nothing has.
-fn temporary_name(name: &OsStr) -> OsString {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let mut temporary = OsString::from(".");
-    temporary.push(name);
-    temporary.push(format!(".{}-{stamp}-{}.part", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-    temporary
 }
 
 /// Opens `name` in the folder `folder`, the link itself if it is one, never what it names.
@@ -986,5 +977,6 @@ fn from_wide(units: &[u16]) -> String {
     String::from_utf16_lossy(&units[..end])
 }
 
+mod leftovers;
 #[cfg(test)]
 pub(crate) mod tests;

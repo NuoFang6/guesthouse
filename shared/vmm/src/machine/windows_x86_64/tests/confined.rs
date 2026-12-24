@@ -18,9 +18,10 @@ use crate::machine::NetCard;
 use crate::machine::windows_x86_64::net_tests::{Guest, LISTENS, PART, PORT, connect, there_and_back};
 use crate::storage::{BlockFlushMode, open_raw_backend};
 use crate::virtio::HelperNetCard;
-use guesthouse_jail::windows::{Handles, Jail};
+use guesthouse_jail::windows::{Handles, Jail, Jailed};
 
 mod handed_tpm;
+mod killed;
 mod whole;
 
 const CHILD: &str = "machine::windows_x86_64::tests::confined::child";
@@ -92,19 +93,7 @@ fn passes_with(more: Vec<OwnedHandle>, case: &str, folder: &Path, start: Start) 
         Start::Contained | Start::UnderAnotherId => {
             // Windows gives no process an odd number, so that no other run has this one.
             let id = machine() + u128::from(start == Start::UnderAnotherId);
-            let mut jail = Jail::for_machine(id, MEMORY);
-            for file in std::fs::read_dir(folder).unwrap() {
-                jail = jail.changes_alone(&file.unwrap().path());
-            }
-            // Where the test's kernel is. Nothing else of this process's environment gets there.
-            for name in ["ProgramFiles", "GUESTHOUSE_TEST_KERNEL"] {
-                if let Some(value) = std::env::var_os(name) {
-                    jail = jail.variable(name, value);
-                }
-            }
-            let arguments = arguments.each_ref().map(OsStr::new);
-            let handles = Handles { stdin: None, stdout: Some(out.into()), stderr: Some(err.into()) };
-            let child = jail.spawn_with(&program, &arguments, handles, more).unwrap();
+            let child = in_a_container(id, more, case, folder, [out, err]);
             loop {
                 if let Some(code) = child.try_wait().unwrap() {
                     break Some(code as i32);
@@ -124,6 +113,25 @@ fn passes_with(more: Vec<OwnedHandle>, case: &str, folder: &Path, start: Start) 
     let container = if start == Start::Plain { "container=no" } else { "container=yes" };
     assert!(text.contains(container), "{case}, {start:?}, said:\n{text}");
     text
+}
+
+/// Starts one in the container of the machine `id`, which is let at the files in the folder.
+fn in_a_container(id: u128, more: Vec<OwnedHandle>, case: &str, folder: &Path, said: [File; 2]) -> Jailed {
+    let mut jail = Jail::for_machine(id, MEMORY);
+    for file in std::fs::read_dir(folder).unwrap() {
+        jail = jail.changes_alone(&file.unwrap().path());
+    }
+    // Where the test's kernel is. Nothing else of this process's environment gets there.
+    for name in ["ProgramFiles", "GUESTHOUSE_TEST_KERNEL"] {
+        if let Some(value) = std::env::var_os(name) {
+            jail = jail.variable(name, value);
+        }
+    }
+    let arguments = for_child(case, folder);
+    let [out, err] = said.map(|file| Some(file.into()));
+    let handles = Handles { stdin: None, stdout: out, stderr: err };
+    let program = std::env::current_exe().unwrap();
+    jail.spawn_with(&program, &arguments.each_ref().map(OsStr::new), handles, more).unwrap()
 }
 
 /// Does nothing unless a test here started this process for it.
@@ -183,7 +191,10 @@ fn child() {
             let refused = run_whole(&folder).unwrap_err();
             assert!(refused.contains("it can still call the window system"), "{refused}");
         }
-        case => has_hyper_v_s_network_card(place, case.strip_prefix(NETWORK).expect(case)),
+        case => match case.strip_prefix(killed::BUSY) {
+            Some(helper) => killed::child(place, helper),
+            None => has_hyper_v_s_network_card(place, case.strip_prefix(NETWORK).expect(case)),
+        },
     }
     is_confined(&folder);
 }
@@ -254,13 +265,25 @@ fn has_hyper_v_s_network_card(place: Place, helper: &str) {
     guest.listen();
     guest.answer(PART);
     guest.hang_up();
-    let change = |cfg: &mut MachineConfig| {
+    let (log, _, copy) = boot_in(place, over_a_helper(helper), &[guest.end(POWER_OFF)], |_, _| ()).unwrap();
+    check_copy(&copy, &log);
+}
+
+/// Hyper-V's network card, over the helper with these handles.
+fn over_a_helper(helper: &str) -> impl FnOnce(&mut MachineConfig) {
+    |cfg| {
         cfg.hyperv = HypervMode::On;
         cfg.net_card = NetCard::HyperV;
         cfg.net_helper_handles = Some(helper.to_owned());
-    };
-    let (log, _, copy) = boot_in(place, change, &[guest.end(POWER_OFF)], |_, _| ()).unwrap();
-    check_copy(&copy, &log);
+    }
+}
+
+/// A net helper for a VMM in a container, with a port of this PC that leads to the guest's.
+fn a_helper() -> StartedNetHelper {
+    let MachineConfig { mac, mtu, .. } = MachineConfig::default();
+    let host_fwds = vec![NetHostFwd { host_port: 0, guest_port: PORT, udp: false }];
+    let setup = NetHelperSetup { mac, mtu: mtu.into(), host_loopback: false, host_only: false, host_fwds };
+    start_net_helper(&HelperNetCard::this_program().unwrap(), &setup, machine()).unwrap()
 }
 
 /// As with virtio's card, a VMM in a container is given the net helper. It has no network itself there, so it's
@@ -274,11 +297,7 @@ fn a_confined_guest_has_hyper_v_s_network_card_over_a_helper_that_its_vmm_was_gi
     for name in FILES {
         std::fs::write(folder.path().join(name), "").unwrap();
     }
-    let MachineConfig { mac, mtu, .. } = MachineConfig::default();
-    let host_fwds = vec![NetHostFwd { host_port: 0, guest_port: PORT, udp: false }];
-    let setup = NetHelperSetup { mac, mtu: mtu.into(), host_loopback: false, host_only: false, host_fwds };
-    let program = HelperNetCard::this_program().unwrap();
-    let StartedNetHelper { helper, ports, for_vmm } = start_net_helper(&program, &setup, machine()).unwrap();
+    let StartedNetHelper { helper, ports, for_vmm } = a_helper();
     let (handles, numbers) = for_vmm.into_parts();
     let (case, console) =
         (format!("{NETWORK}{numbers}"), File::open(folder.path().join("console.log")).unwrap());

@@ -223,6 +223,16 @@ impl Guest {
         self.0.call(WRITE, &[SECOND, Program::ROOM, size as u64]);
     }
 
+    /// Takes a connection, and sends the first disk on it again and again. It never ends by itself.
+    pub(super) fn sends_for_ever(mut self) -> Vec<u8> {
+        self.0.call(ACCEPT, &[FIRST, 0, 0]);
+        let again = self.0.here();
+        self.0.call(SEEK, &[FROM, 0, 0]);
+        self.0.call(SENDFILE, &[SECOND, FROM, 0, DISK as u64]);
+        self.0.jump(again);
+        self.0.elf()
+    }
+
     /// Lets the other side close the connection first.
     pub(super) fn hang_up(&mut self) {
         self.0.call(READ, &[SECOND, Program::ROOM, 1]);

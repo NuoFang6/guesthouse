@@ -9,14 +9,14 @@ use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
 /// A folder standing in for a guest's volume, and one beside it standing in for the host's own
 /// files, which nothing done on the volume may reach.
-struct Scratch {
+pub(super) struct Scratch {
     base: PathBuf,
-    volume: PathBuf,
-    host: PathBuf,
+    pub(super) volume: PathBuf,
+    pub(super) host: PathBuf,
 }
 
 impl Scratch {
-    fn new(name: &str) -> Scratch {
+    pub(super) fn new(name: &str) -> Scratch {
         let base = std::env::temp_dir().join(format!("gh-guest-volume-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let (volume, host) = (base.join("volume"), base.join("host"));
@@ -25,7 +25,7 @@ impl Scratch {
         Scratch { base, volume, host }
     }
 
-    fn open(&self) -> GuestVolume {
+    pub(super) fn open(&self) -> GuestVolume {
         GuestVolume::open(&self.volume).unwrap()
     }
 }

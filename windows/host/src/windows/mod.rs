@@ -1,6 +1,7 @@
 //! The work that calls into Windows: making a machine's disks, and running the machine.
 
 pub mod boot;
+mod clock;
 mod display;
 pub mod drive_boot;
 pub mod drive_setup;
@@ -79,6 +80,8 @@ pub const SHARE_FILE: &str = r"Guesthouse\share.txt";
 /// `C:\Guesthouse`, where the guest's SYSTEM runs `report.ps1`, the screen's script and the
 /// installers from.
 const GUESTHOUSE_FOLDER: &str = "Guesthouse";
+/// The guest's account, in its screen folder.
+const LOGON: &str = "logon.txt";
 /// Who may use that folder: the guest's SYSTEM and its administrators. Whoever owns a file in it
 /// may only read its permissions.
 const GUEST_FOLDER_GRANTS: [Grant; 3] = [("SY", "FA"), ("BA", "FA"), ("OW", "RC")];
@@ -295,20 +298,13 @@ fn refresh_windows_disk(
 ) -> Result<(), String> {
     let setup = screen_setup();
     // Attached at every boot, even with nothing else to give, as the share's file may have to go.
-    let mut attached = open_machine_disk(disk)?;
-    attached.attach(false).map_err(|error| error.to_string())?;
-    let windows = volumes(&attached)?
-        .into_iter()
-        .filter_map(|volume| GuestVolume::open(&volume.root).ok())
-        .find(|volume| volume.is_dir(r"Windows\System32"))
-        .ok_or_else(|| format!("{} has no volume with Windows on it.", disk.display()))?;
-    // Before anything is written in it, at every start, so a guest made before it has it too.
-    give_guest_folder(&windows)?;
-    if has_gpu_this_boot {
-        let _ = windows.remove_file(crate::guest::NO_GPU_PATH);
-    } else {
-        windows.write(crate::guest::NO_GPU_PATH, "no gpu this boot\n").map_err(|error| error.to_string())?;
-    }
+    let (_attached, windows) = open_windows(disk)?;
+    let windows = windows.ok_or_else(|| format!("{} has no volume with Windows on it.", disk.display()))?;
+    remove_leftovers(&windows, sink);
+    // It has something to do only after a start on Guesthouse's own VMM that failed, so it keeps no machine from
+    // starting here.
+    let _ = clock::tell(disk, &windows, false);
+    give_report(&windows, has_gpu_this_boot, hosts)?;
     if let Some(card) = card {
         let folder = card.driver_folder.as_ref().ok_or_else(|| {
             format!(
@@ -318,9 +314,6 @@ fn refresh_windows_disk(
         })?;
         copy_into(folder, &windows, nvapi_wrapper, sink)?;
     }
-    // Written again at every boot, as guests made before it changed have an older one.
-    windows.write(crate::guest::REPORT_PATH, crate::guest::REPORT).map_err(|error| error.to_string())?;
-    give_hosts(&windows, hosts)?;
     give_share(&windows, shares, sink)?;
     display::give(&windows, sink)?;
     match setup {
@@ -330,6 +323,74 @@ fn refresh_windows_disk(
             Ok(())
         }
     }
+}
+
+/// What Guesthouse's own VMM gives a Windows guest at each start. It refuses a machine with a card or shared folders,
+/// and shows the screen itself, so the guest needs nothing for those.
+fn refresh_windows_report(disk: &Path, hosts: Option<&str>, sink: &dyn Sink) -> Result<(), String> {
+    // As on Hyper-V, the VMM that had it may only just have ended.
+    hold_when_released(disk)?;
+    let (_attached, windows) = open_windows(disk)?;
+    if let Some(windows) = &windows {
+        remove_leftovers(windows, sink);
+        clock::tell(disk, windows, true)?;
+    }
+    give_report_if_it_can(windows.as_ref(), hosts, sink)
+}
+
+/// Removes what a cut-off write left on the guest's disk, before the guest starts. What can't be removed keeps no
+/// machine from starting.
+fn remove_leftovers(guest: &GuestVolume, sink: &dyn Sink) {
+    for path in [Path::new(crate::guest::ANSWER_FILE_PATH), &Path::new(screen::GUEST_FOLDER).join(LOGON)] {
+        if let Err(error) = guest.remove_leftovers(path) {
+            sink.problem(format!("A half-written file on the guest's disk couldn't be removed: {error}"));
+        }
+    }
+}
+
+/// A guest that has locked its disk with BitLocker starts with what it was given before.
+fn give_report_if_it_can(
+    windows: Option<&GuestVolume>,
+    hosts: Option<&str>,
+    sink: &dyn Sink,
+) -> Result<(), String> {
+    match windows {
+        Some(windows) => give_report(windows, false, hosts),
+        None => {
+            sink.problem(
+                "Windows can't be read on the machine's disk, as when BitLocker has locked it. The machine starts \
+                 without this PC's news for it, such as the addresses that may reach its Remote Desktop.",
+            );
+            Ok(())
+        }
+    }
+}
+
+/// A guest's disk, attached for as long as this is kept, and the volume with Windows on it, with Guesthouse's folder
+/// there. There is none if this PC can't read it.
+fn open_windows(disk: &Path) -> Result<(VirtualDisk, Option<GuestVolume>), String> {
+    let mut attached = open_machine_disk(disk)?;
+    attached.attach(false).map_err(|error| error.to_string())?;
+    let windows = volumes(&attached)?
+        .into_iter()
+        .filter_map(|volume| GuestVolume::open(&volume.root).ok())
+        .find(|volume| volume.is_dir(r"Windows\System32"));
+    // Before anything is written in it, at every start, so a guest made before it has it too.
+    windows.as_ref().map_or(Ok(()), give_guest_folder)?;
+    Ok((attached, windows))
+}
+
+/// Gives the guest its report, and what that goes by: whether there is a card to wait for at this start, and who may
+/// reach the ports it lets in.
+fn give_report(guest: &GuestVolume, has_card: bool, hosts: Option<&str>) -> Result<(), String> {
+    if has_card {
+        let _ = guest.remove_file(crate::guest::NO_GPU_PATH);
+    } else {
+        guest.write(crate::guest::NO_GPU_PATH, "no gpu this boot\n").map_err(|error| error.to_string())?;
+    }
+    // Written again at every boot, as guests made before it changed have an older one.
+    guest.write(crate::guest::REPORT_PATH, crate::guest::REPORT).map_err(|error| error.to_string())?;
+    give_hosts(guest, hosts)
 }
 
 /// Tells the guest who may reach the ports it lets in. With nothing to tell, the file goes, and the
@@ -429,7 +490,7 @@ fn give_screen(
     write("screen.ps1", screen::SCRIPT)?;
     let account = disk.with_extension("account.txt");
     if let Ok(text) = std::fs::read_to_string(&account) {
-        write("logon.txt", &text)?;
+        write(LOGON, &text)?;
     }
     let copied = copy_if_changed(setup, guest, &folder.join(screen::GUEST_SETUP))
         .map_err(|error| error.to_string())?;
@@ -630,6 +691,61 @@ mod tests {
     }
 
     #[test]
+    fn a_windows_guest_gets_its_report_at_every_start_and_waits_only_for_a_card_that_comes() {
+        let (disk, folder, root) = scratch("report");
+        std::fs::create_dir_all(&folder).unwrap();
+        let guest = GuestVolume::open(&root).unwrap();
+        let read = |path: &str| std::fs::read_to_string(root.join(path)).ok();
+        std::fs::write(root.join(crate::guest::REPORT_PATH), "# an older one").unwrap();
+        for has_card in [false, true, false] {
+            give_report(&guest, has_card, Some("shared\n")).unwrap();
+            assert_eq!(read(crate::guest::NO_GPU_PATH).is_none(), has_card);
+            assert_eq!(read(crate::guest::REPORT_PATH).unwrap(), crate::guest::REPORT);
+            assert_eq!(read(crate::guest::HOSTS_PATH).unwrap(), "shared\n");
+        }
+        give_report(&guest, false, None).unwrap();
+        assert_eq!(read(crate::guest::HOSTS_PATH), None);
+
+        // On Guesthouse's own VMM. One that can't be read keeps no machine from starting there.
+        let sink = Kept::default();
+        give_report_if_it_can(Some(&guest), Some("shared\n"), &sink).unwrap();
+        assert_eq!(read(crate::guest::HOSTS_PATH).unwrap(), "shared\n");
+        assert!(sink.0.lock().unwrap().is_empty());
+        give_report_if_it_can(None, Some("shared\n"), &sink).unwrap();
+        assert!(matches!(&sink.0.lock().unwrap()[..], [Event::Problem(why)] if why.contains("BitLocker")));
+        drop(guest);
+        let _ = std::fs::remove_dir_all(disk.parent().unwrap());
+    }
+
+    #[test]
+    fn what_a_cut_off_write_left_on_the_guests_disk_is_removed_before_it_starts() {
+        let (disk, folder, root) = scratch("leftovers");
+        let answers = root.join(crate::guest::ANSWER_FILE_PATH);
+        let panther = answers.parent().unwrap();
+        let left = [panther.join(".unattend.xml.12-345-6.part"), folder.join(".logon.txt.12-345-7.part")];
+        let kept = [answers.clone(), folder.join("logon.txt"), panther.join("setup.part")];
+        std::fs::create_dir_all(panther).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        for file in left.iter().chain(&kept) {
+            std::fs::write(file, "x").unwrap();
+        }
+        let guest = GuestVolume::open(&root).unwrap();
+        let sink = Kept::default();
+        remove_leftovers(&guest, &sink);
+        assert!(left.iter().all(|file| !file.exists()));
+        assert!(kept.iter().all(|file| file.exists()));
+        assert!(sink.0.lock().unwrap().is_empty());
+
+        // A guest that made its folder a link is told of, and still starts.
+        std::fs::remove_dir_all(panther).unwrap();
+        junction(panther, &folder);
+        remove_leftovers(&guest, &sink);
+        assert!(matches!(&sink.0.lock().unwrap()[..], [Event::Problem(why)] if why.contains("link")));
+        drop(guest);
+        let _ = std::fs::remove_dir_all(disk.parent().unwrap());
+    }
+
+    #[test]
     fn a_linux_guest_has_its_files_disk_read_only() {
         let record = Record {
             guest: Guest::Linux,
@@ -684,6 +800,18 @@ mod tests {
             GUEST_FOLDER_GRANTS.contains(&("OW", "RC")),
             "an owner gets no more than reading permissions"
         );
+    }
+
+    #[test]
+    fn windows_is_only_looked_for_on_a_disk_that_was_checked() {
+        let (disk, _, root) = scratch("checked");
+        let base = root.join("base.vhdx");
+        disk::create_vhdx(&base, 64 << 20).unwrap();
+        disk::create_differencing_vhdx(&disk, &base).unwrap();
+        // No list of snapshots says that it's made on another.
+        let refused = crate::snapshots::hold_to_index(&disk, &RealDisks).unwrap_err();
+        assert_eq!(open_windows(&disk).map(drop), Err(refused));
+        let _ = std::fs::remove_dir_all(disk.parent().unwrap());
     }
 
     #[test]
