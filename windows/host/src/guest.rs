@@ -168,6 +168,8 @@ pub mod linux {
     /// [`super::hosts_file`] writes it:
     /// `gpu.sh` reads it at every start with `ssh-from.sh`.
     pub const HOSTS: &str = r"guesthouse\hosts.txt";
+    /// The number of a machine that is a copy, by which `new-identity.sh` knows that it is one.
+    pub const COPY: &str = r"guesthouse\copy";
     /// Ubuntu's installer's answer file, which the host takes off with the account, so the installed
     /// system never takes it for its own.
     pub const USER_DATA: &str = "user-data";
@@ -176,7 +178,7 @@ pub mod linux {
 
     /// Files written to the files disk, by their path on it. The boot menu is in each place
     /// Ubuntu's GRUB may look for it, by the folder it started from or by its own search.
-    pub const FILES: [(&str, &str); 29] = [
+    pub const FILES: [(&str, &str); 30] = [
         (r"EFI\BOOT\grub.cfg", GRUB),
         (r"EFI\ubuntu\grub.cfg", GRUB),
         (r"boot\grub\grub.cfg", GRUB),
@@ -196,6 +198,7 @@ pub mod linux {
         (r"guesthouse\guesthouse-ssh.service", include_str!("../guest/linux/guesthouse-ssh.service")),
         (r"guesthouse\guesthouse-hv_sock.conf", include_str!("../guest/linux/guesthouse-hv_sock.conf")),
         (r"guesthouse\ssh-from.sh", include_str!("../guest/linux/ssh-from.sh")),
+        (r"guesthouse\new-identity.sh", include_str!("../guest/linux/new-identity.sh")),
         (r"guesthouse\dxgkrnl\build.sh", include_str!("../guest/linux/dxgkrnl/build.sh")),
         (r"guesthouse\dxgkrnl\Kbuild", include_str!("../guest/linux/dxgkrnl/Kbuild")),
         (
@@ -575,6 +578,63 @@ mod linux_tests {
         assert!(gpu.contains("sh \"$here/ssh-from.sh\""));
         assert!(gpu.contains("ssh_from=/etc/ssh/sshd_config.d/10-guesthouse-from.conf"));
         assert!(gpu.contains("if said=$(sshd -t 2>&1); then"), "settings sshd won't read are never kept");
+    }
+
+    #[test]
+    fn gpu_sh_gives_a_copys_guest_its_own_identity_before_the_network_and_anything_slow() {
+        let gpu = file("gpu.sh");
+        let at = |text: &str| gpu.find(text).unwrap_or_else(|| panic!("{text}"));
+        let number = format!("\"$files/{}\"", COPY.replace('\\', "/"));
+        let given = at(&format!("sh \"$here/new-identity.sh\" {number}"));
+        assert!(at("LABEL=CIDATA") < given);
+        for later in ["netplan apply", "ip -4 -o address show", "dxgkrnl/build.sh"] {
+            assert!(given < at(later), "{later}");
+        }
+    }
+
+    /// The script itself, on a folder in place of the guest's root. None where there's no `sh` or `ssh-keygen`.
+    #[cfg(unix)]
+    #[test]
+    fn a_copys_guest_makes_itself_keys_and_a_machine_id_once() {
+        let base = std::env::temp_dir().join(format!("gh-copy-{}-{}", std::process::id(), next_number()));
+        let ssh = base.join("root/etc/ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::create_dir_all(base.join("root/var/lib/dhcpcd")).unwrap();
+        let write = |name: &str, text: &str| std::fs::write(base.join(name), text).unwrap();
+        let read = |name: &str| std::fs::read_to_string(base.join(name)).unwrap_or_default();
+        write("root/var/lib/dhcpcd/duid", "the original's\n");
+        write("new-identity.sh", &unix_text(file("new-identity.sh")));
+        write("uuid", "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0\n");
+        write("root/etc/machine-id", "the original's\n");
+        write("root/etc/ssh/ssh_host_ed25519_key", "the original's");
+        write("root/etc/ssh/ssh_host_dsa_key", "of a kind that isn't made any more");
+        let run = |number: &str| {
+            write("number", number);
+            let mut sh = std::process::Command::new("sh");
+            sh.arg(base.join("new-identity.sh")).arg(base.join("number"));
+            sh.env("GUESTHOUSE_GUEST_ROOT", base.join("root"))
+                .env("GUESTHOUSE_UUID_SOURCE", base.join("uuid"));
+            crate::output_of(&mut sh).unwrap()
+        };
+        let has_keygen = crate::output_of(std::process::Command::new("ssh-keygen").arg("-?")).is_ok();
+        if has_keygen {
+            assert!(run("not a number\n").stdout.is_empty());
+            assert_eq!(read("root/etc/machine-id"), "the original's\n");
+
+            let first = run("00000000000000000000000000000009\r\n");
+            assert_eq!(first.stdout, b"renewed\n", "{}", String::from_utf8_lossy(&first.stderr));
+            assert_eq!(read("root/etc/machine-id"), "0f1e2d3c4b5a69788796a5b4c3d2e1f0\n");
+            let key = read("root/etc/ssh/ssh_host_ed25519_key");
+            assert!(key.contains("PRIVATE KEY"), "{key}");
+            assert!(!ssh.join("ssh_host_dsa_key").exists());
+            assert!(!base.join("root/var/lib/dhcpcd/duid").exists());
+
+            assert!(run("00000000000000000000000000000009\n").stdout.is_empty(), "once");
+            assert_eq!(read("root/etc/ssh/ssh_host_ed25519_key"), key);
+            assert_eq!(run("0000000000000000000000000000000a\n").stdout, b"renewed\n", "a copy of the copy");
+            assert_ne!(read("root/etc/ssh/ssh_host_ed25519_key"), key);
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -59,6 +59,12 @@ pub fn dispatch_rpc_with_fd(
             {
                 reply["guest_ram_resident_bytes"] = json!(bytes);
             }
+            if let Some(ago) = target.last_key() {
+                reply["last_key_ms"] = json!(u64::try_from(ago.as_millis()).unwrap_or(u64::MAX));
+            }
+            if let Some(said) = target.system_said() {
+                reply["system_said"] = json!(said);
+            }
             let (sandbox_state, sandbox_reasons) = target.sandbox_status();
             reply["sandbox"] = json!(sandbox_state);
             if !sandbox_reasons.is_empty() {

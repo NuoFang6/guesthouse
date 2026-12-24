@@ -231,6 +231,7 @@ EOF
 systemctl daemon-reload
 gh_unit guesthouse-guest-mode.service || finish "failed: guest mode's unit couldn't be enabled"
 gh_unit guesthouse-drive-presenter.service || finish "failed: the presenter's unit couldn't be enabled"
+gh_line "$GH_KNOWS_OWN_VMM"
 
 # ---- Hyper-V's drivers in an initramfs made for this machine alone (Debian's and Ubuntu's take
 # most drivers as they are).

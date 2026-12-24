@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! RAM that a guest gets piece by piece. A PC without the hypervisor skips the live tests.
+//! RAM that a guest gets piece by piece, and gives back. A PC without the hypervisor skips the live tests.
 
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use super::super::tests::{CODE, Recorder, one_at_a_time, start_in_real_mode};
+use super::super::vcpu::WhpVcpuCanceller;
 use super::super::{WhpExit, WhpIrqChip, WhpVcpu};
 use super::*;
 use crate::mmio::MmioRouter;
@@ -64,7 +66,40 @@ fn guest(num_vcpus: u32, code: &[u8], ram: u64, stack: u64) -> Option<Guest> {
     Some(Guest { vcpus, mapper, mem, ports, partition, _turn: turn })
 }
 
+/// Stops the guest when it is dropped, also by a failed test.
+struct Stop<'a> {
+    over: &'a AtomicBool,
+    canceller: WhpVcpuCanceller,
+}
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        self.over.store(true, Ordering::SeqCst);
+        let _ = self.canceller.cancel();
+    }
+}
+
 impl Guest {
+    /// Run it while `meanwhile` does its work, and stop it then.
+    fn run_during(&mut self, meanwhile: impl FnOnce(&GuestMemory) + Send) {
+        let over = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let (mem, vcpu) = (&*self.mem, &mut self.vcpus[0]);
+            let stop = Stop { over: &over, canceller: vcpu.canceller() };
+            let worker = scope.spawn(move || {
+                let _stop = stop;
+                meanwhile(mem);
+            });
+            while !over.load(Ordering::SeqCst) {
+                match vcpu.run() {
+                    WhpExit::Handled | WhpExit::Cancelled => {}
+                    other => panic!("{other:?}"),
+                }
+            }
+            worker.join().unwrap();
+        });
+    }
+
     /// Run all processors until each has written to a port `writes` times.
     fn run(&mut self, writes: usize) -> Vec<(u64, usize, u64)> {
         let wanted = writes * self.vcpus.len();
@@ -101,7 +136,7 @@ impl Guest {
     }
 
     fn there(&self) -> Vec<Range<u64>> {
-        self.partition.mappings.lock()[0].there()
+        self.partition.mappings.lock().mapped[0].there()
     }
 }
 
@@ -240,6 +275,7 @@ fn pieces_begin_at_multiples_of_their_size() {
         host: 0,
         writable: true,
         pieces: Some(pieces.to_vec()),
+        unsure: false,
         _owner: None,
     };
     let of_all = ram([true; 3]);
@@ -248,6 +284,53 @@ fn pieces_begin_at_multiples_of_their_size() {
     assert_eq!(of_all.there(), std::slice::from_ref(&(MIB..5 * MIB)));
     assert_eq!(ram([true, false, true]).there(), [MIB..2 * MIB, 4 * MIB..5 * MIB]);
     assert_eq!(ram([false; 3]).there(), []);
+}
+
+#[test]
+fn nothing_else_gets_a_place_in_ram_where_the_guest_has_not_been() {
+    const END: u64 = 5 * MIB;
+    let Some(guest) = guest(1, &STAY, END, 0x8000) else { return };
+    let (partition, mappings) = (&guest.partition, &guest.partition.mappings);
+    let bar = Arc::new(GuestMemory::new_shm(0, MIB as usize).unwrap());
+    let reserve = |at, size| WhpReservation::new(Arc::clone(partition), at, size);
+    // SAFETY: `bar` owns the pages it is passed along with.
+    let map = |at| unsafe {
+        guest.mapper.map_shared_slice(bar.host_ptr(), at, MIB as usize, true, Arc::clone(&bar) as _)
+    };
+    // In a whole piece, in the short one at the end, and over the end.
+    for (at, size) in [(2 * MIB, MIB), (2 * MIB, 2 * MIB), (4 * MIB, MIB), (4 * MIB, 2 * MIB)] {
+        assert_eq!(reserve(at, size).err(), Some(VmmError::Exists), "0x{size:x} at 0x{at:x}");
+        assert_eq!(map(at), Err(VmmError::Exists));
+    }
+    assert_eq!(guest.there(), []);
+    // What follows the RAM stays another's when the guest gets the piece before it, also for more RAM.
+    let _kept = reserve(END, MIB).unwrap();
+    assert_eq!(mappings.access(partition, END - 4, 0), Access::Again);
+    assert_eq!(guest.there(), std::slice::from_ref(&(4 * MIB..END)));
+    assert_eq!(mappings.access(partition, END, 0), Access::ToDo);
+    assert_eq!(map(END), Err(VmmError::Exists));
+    let more = Arc::new(GuestMemory::new_shm(END, 4 * MIB as usize).unwrap());
+    assert_eq!(guest.mapper.map_guest_memory(&more), Err(VmmError::Exists));
+    assert_eq!(mappings.access(partition, END + 2 * MIB, 0), Access::ToDo);
+}
+
+#[test]
+fn the_last_piece_of_ram_leaves_what_a_device_has_after_it() {
+    const END: u64 = 5 * MIB;
+    let code = [load(END - 4), load(END), STAY.to_vec()].concat();
+    let Some(mut guest) = guest(1, &code, END, 0x8000) else { return };
+    let bar = Arc::new(GuestMemory::new_shm(0, MIB as usize).unwrap());
+    // SAFETY: `bar` owns the pages it is passed along with.
+    unsafe {
+        guest
+            .mapper
+            .map_shared_slice(bar.host_ptr(), END, MIB as usize, true, Arc::clone(&bar) as _)
+            .unwrap();
+    }
+    guest.mem.write_u32_le(END - 4, 7).unwrap();
+    bar.write_u32_le(0, 9).unwrap();
+    let seen: Vec<_> = guest.run(2).iter().map(|(_, _, value)| *value).collect();
+    assert_eq!(seen, [7, 9]);
 }
 
 #[test]
@@ -269,7 +352,7 @@ fn a_guest_can_be_given_all_that_is_missing() {
 
 /// Windows maps nothing that doesn't begin with a page.
 fn have_ram_refused(guest: &Guest, refused: bool) {
-    let host = &mut guest.partition.mappings.lock()[0].host;
+    let host = &mut guest.partition.mappings.lock().mapped[0].host;
     *host = if refused { *host + 1 } else { *host - 1 };
 }
 
@@ -305,4 +388,150 @@ fn a_guest_that_never_gets_its_ram_ends() {
     have_ram_refused(&guest, false);
     assert!(matches!(&end, WhpExit::Fatal(why) if why.contains("can't have its RAM")), "{end:?}");
     assert!(started.elapsed() >= Duration::from_secs(9), "{:?}", started.elapsed());
+}
+
+#[test]
+fn a_guest_uses_ram_again_that_was_given_back() {
+    const DATA: u64 = 4 * MIB;
+    const BEFORE: u32 = 0x1122_3344;
+    let code = [load(DATA), store(DATA, 0x1234_5678), load(DATA), STAY.to_vec()].concat();
+    let Some(mut guest) = guest(1, &code, 16 * MIB, 0x8000) else { return };
+    let (partition, mappings) = (&*guest.partition, &guest.partition.mappings);
+    for gpa in [DATA - 4, DATA, DATA + 2 * MIB] {
+        guest.mem.write_u32_le(gpa, BEFORE).unwrap();
+        assert_eq!(mappings.access(partition, gpa, 0), Access::Again);
+    }
+    assert_eq!(guest.there(), std::slice::from_ref(&(2 * MIB..8 * MIB)));
+    assert_eq!(guest.mem.discard_range(DATA, 2 * MIB as usize), Some(2 * MIB as usize));
+    assert_eq!(guest.there(), [2 * MIB..4 * MIB, 6 * MIB..8 * MIB]);
+    // What the guest doesn't have can be given back as well.
+    assert_eq!(guest.mem.discard_range(8 * MIB, 4 * MIB as usize), Some(4 * MIB as usize));
+    let seen: Vec<_> = guest.run(2).iter().map(|(_, _, value)| *value).collect();
+    // Windows doesn't promise which.
+    assert!([0, u64::from(BEFORE)].contains(&seen[0]), "{seen:x?}");
+    assert_eq!(seen[1], 0x1234_5678);
+    // Both sides are on the same page, and those beside it are as they were.
+    assert_eq!(guest.mem.read_u32_le(DATA), Some(0x1234_5678));
+    assert_eq!([DATA - 4, DATA + 2 * MIB].map(|gpa| guest.mem.read_u32_le(gpa)), [Some(BEFORE); 2]);
+    assert_eq!(guest.there(), std::slice::from_ref(&(0..8 * MIB)));
+    // It is one mapping still, for who takes all of it away.
+    guest.mapper.unmap(0, 16 * MIB as usize).unwrap();
+}
+
+#[test]
+fn ram_that_was_not_taken_stays_or_is_kept_for_good() {
+    let Some(mut guest) = guest(1, &[load(4 * MIB), STAY.to_vec()].concat(), 16 * MIB, 0x8000) else {
+        return;
+    };
+    let piece = 4 * MIB..6 * MIB;
+    guest.mem.write_u32_le(piece.start, 7).unwrap();
+    let mappings = &guest.partition.mappings;
+    assert_eq!(mappings.access(&guest.partition, piece.start, 0), Access::Again);
+    mappings.lock().mapped[0].not_taken(&piece, true);
+    assert_eq!(guest.there(), std::slice::from_ref(&piece));
+    assert!(!mappings.lock().mapped[0].unsure);
+    mappings.lock().mapped[0].not_taken(&piece, false);
+    assert!(guest.there().is_empty());
+    // The guest goes on with it.
+    assert_eq!(guest.run(1), [(0, 4, 7)]);
+    // It may have had more than the table says, so the memory stays.
+    assert!(guest.mapper.unmap(0, 16 * MIB as usize).is_err());
+    assert_eq!(guest.partition.mappings.lock().mapped.len(), 1);
+}
+
+#[test]
+fn a_guest_never_sees_a_hole_where_its_ram_is_being_given_back() {
+    const DATA: u64 = 4 * MIB;
+    let mut code = vec![0x67, 0x66, 0xa1]; // start: mov eax, [DATA]
+    code.extend((DATA as u32).to_le_bytes());
+    code.extend([0x66, 0x83, 0xf8, 0xff]); // cmp eax, -1    what is read where nothing is
+    code.extend([0x74, 0x0a]); // je hole
+    code.extend([0x67, 0x66, 0xff, 0x05]); // inc dword [DATA + 4]
+    code.extend((DATA as u32 + 4).to_le_bytes());
+    code.extend([0xeb, -23i8 as u8]); // jmp start
+    code.extend([0xe6, 0x10]); // hole: out 0x10, al
+    code.extend(STAY);
+    let Some(mut guest) = guest(1, &code, 16 * MIB, 0x8000) else { return };
+    guest.run_during(|mem| {
+        for _ in 0..300 {
+            assert_eq!(mem.discard_range(DATA, 4 * MIB as usize), Some(4 * MIB as usize));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    assert!(guest.ports.seen().is_empty());
+    // It got it back again and again.
+    assert!(guest.partition.mappings.given() > 10);
+    let before = guest.mem.read_u32_le(DATA + 4);
+    guest.run_during(|_| std::thread::sleep(Duration::from_millis(50)));
+    assert_ne!(guest.mem.read_u32_le(DATA + 4), before, "it doesn't run any more");
+}
+
+/// Prints what each step costs by the size of the piece, and what the PC has of it.
+#[test]
+#[ignore = "takes 1 GiB, and says something only on a quiet PC"]
+fn what_giving_back_a_gib_costs() {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    /// What the PC has left, and what this process takes, in MiB.
+    fn memory() -> [i64; 2] {
+        let mut status =
+            MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        let mut own = PROCESS_MEMORY_COUNTERS::default();
+        // SAFETY: two structures of the sizes said.
+        unsafe {
+            assert_ne!(GlobalMemoryStatusEx(&raw mut status), 0);
+            let size = size_of_val(&own) as u32;
+            assert_ne!(K32GetProcessMemoryInfo(GetCurrentProcess(), &raw mut own, size), 0);
+        }
+        [status.ullAvailPhys, own.WorkingSetSize as u64].map(|bytes| (bytes / MIB) as i64)
+    }
+    const RAM: u64 = 1024 * MIB;
+    const ROUNDS: u32 = 5;
+    let Some(guest) = guest(1, &[0xf4], RAM, 0x8000) else { return };
+    let use_all = || {
+        for gpa in (0..RAM).step_by(4096) {
+            guest.mem.write_u32_le(gpa, 1).unwrap();
+        }
+    };
+    let partition = &guest.mapper.partition;
+    // Each step begins with all of it there.
+    partition.mappings.give_all(partition).unwrap();
+    let (api, handle) = (partition.api, partition.handle);
+    for piece in [2, 8, 32, 64, 256].map(|mib| mib * MIB) {
+        let (mut changes, mut took) = ([0; 2], [Duration::ZERO; 4]);
+        for _ in 0..ROUNDS {
+            let start = Instant::now();
+            use_all();
+            took[0] += start.elapsed();
+            let before = memory();
+            for gpa in (0..RAM).step_by(piece as usize) {
+                let host = guest.mem.host_ptr().wrapping_add(gpa as usize);
+                let mut step = |at: usize, run: &dyn Fn()| {
+                    let start = Instant::now();
+                    run();
+                    took[at] += start.elapsed();
+                };
+                // SAFETY: what `without_guest` does, with nobody else about.
+                unsafe {
+                    step(1, &|| assert_eq!((api.WHvUnmapGpaRange)(handle, gpa, piece), 0));
+                    step(2, &|| crate::os::discard_guest_ram(host, piece as usize).unwrap());
+                    step(3, &|| {
+                        assert_eq!((api.WHvMapGpaRange)(handle, host.cast(), gpa, piece, RAM_FLAGS), 0);
+                    });
+                }
+            }
+            for (change, (after, before)) in changes.iter_mut().zip(memory().into_iter().zip(before)) {
+                *change += after - before;
+            }
+        }
+        let [used, unmap, discard, map] = took.map(|time| time / ROUNDS);
+        let [available, own] = changes.map(|change| change / i64::from(ROUNDS));
+        eprintln!(
+            "by {} MiB: unmap {unmap:.1?}, discard {discard:.1?}, map {map:.1?}, using all of it {used:.1?}. \
+             The PC has {available:+} MiB, this process {own:+} MiB",
+            piece / MIB
+        );
+    }
 }

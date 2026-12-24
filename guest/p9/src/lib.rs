@@ -11,7 +11,8 @@
 mod consts;
 mod error;
 mod fids;
-mod wire;
+/// The messages as bytes, for a server that speaks the same.
+pub mod wire;
 
 #[cfg(test)]
 mod tests;

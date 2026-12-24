@@ -25,6 +25,8 @@ guesthouse-hcs.workspace = true
 # Windows so HCS can pass it through.
 guesthouse-drive-layout = { path = "../../shared/drive-layout" }
 guesthouse-iscsi-target = { path = "../../shared/iscsi-target" }
+# The same disk for Guesthouse's own VMM, over pipes.
+guesthouse-nbd-server = { path = "../../shared/nbd-server" }
 # A Windows guest's screen, through remoteman: the part that no host differs in.
 guesthouse-remote-view-core.workspace = true
 # What a shared folder is called in the guest.
@@ -46,13 +48,17 @@ if-addrs = "0.16"
 guesthouse-jail.workspace = true
 guesthouse-kosm-bus-host = { path = "../../mac/kosm-bus-host" }
 guesthouse-tpm = { path = "../../shared/tpm" }
+guesthouse-folders = { path = "../folders" }
 guesthouse-frames-core.workspace = true
+# How other devices' datagrams get to a guest on Guesthouse's own VMM.
+guesthouse-relay.workspace = true
 # Time without a sleep of this PC.
 guesthouse-basics.workspace = true
 
 # The VMM's own reading of a command line, which the tests hold the one made here to.
 [target.'cfg(windows)'.dev-dependencies]
 guesthouse-vmm = { path = "../../shared/vmm" }
+guesthouse-firmware-store = { path = "../firmware" }
 
 # Whether anybody opens a file or a pipe while a test runs.
 [target.'cfg(windows)'.dev-dependencies.windows-sys]
@@ -61,6 +67,7 @@ features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_IO",
     "Win32_System_Ioctl",
     "Win32_System_Pipes",

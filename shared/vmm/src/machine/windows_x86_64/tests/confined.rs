@@ -22,6 +22,7 @@ use guesthouse_jail::windows::{Handles, Jail, Jailed};
 
 mod handed_tpm;
 mod killed;
+mod partitions;
 mod whole;
 
 const CHILD: &str = "machine::windows_x86_64::tests::confined::child";
@@ -215,10 +216,17 @@ fn child() {
             let refused = run_whole(&folder).unwrap_err();
             assert!(refused.contains("it can still call the window system"), "{refused}");
         }
-        case => match case.strip_prefix(killed::BUSY) {
-            Some(helper) => killed::child(place, helper),
-            None => has_hyper_v_s_network_card(place, case.strip_prefix(NETWORK).expect(case)),
-        },
+        case => {
+            if let Some(helper) = case.strip_prefix(killed::BUSY) {
+                killed::child(place, helper);
+            } else if let Some(pipes) = case.strip_prefix(partitions::READS_AND_WRITES) {
+                partitions::reads_and_writes(pipes);
+            } else if let Some(pipes) = case.strip_prefix(partitions::BOOTS) {
+                partitions::boots(place, pipes);
+            } else {
+                has_hyper_v_s_network_card(place, case.strip_prefix(NETWORK).expect(case));
+            }
+        }
     }
     is_confined(&folder);
 }
@@ -321,7 +329,7 @@ fn a_confined_guest_has_hyper_v_s_network_card_over_a_helper_that_its_vmm_was_gi
     for name in FILES {
         std::fs::write(folder.path().join(name), "").unwrap();
     }
-    let StartedNetHelper { helper, ports, for_vmm } = a_helper();
+    let StartedNetHelper { helper, ports, for_vmm, .. } = a_helper();
     let (handles, numbers) = for_vmm.into_parts();
     let (case, console) =
         (format!("{NETWORK}{numbers}"), File::open(folder.path().join("console.log")).unwrap());

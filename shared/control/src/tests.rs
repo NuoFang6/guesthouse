@@ -55,6 +55,7 @@ fn requests_are_tagged_by_what_they_ask() {
         network_mode: NetworkMode::Shared,
         forwards: Vec::new(),
         nested_virtualization: false,
+        camera: false,
         vmm_backend: VmmBackend::HyperV,
     };
     assert_eq!(
@@ -168,6 +169,14 @@ fn a_machines_place_is_asked_for_and_moved_to_and_an_older_service_says_none() {
         serde_json::to_value(&moved).unwrap(),
         json!({"ask": "move", "name": "u", "folder": "E:\\vms"})
     );
+    for (copy, text) in [
+        (Some("v".to_owned()), json!({"ask": "duplicate", "name": "u", "copy": "v"})),
+        (None, json!({"ask": "duplicate", "name": "u"})),
+    ] {
+        let copied = Request::Duplicate { name: "u".into(), copy, folder: None };
+        assert_eq!(serde_json::to_value(&copied).unwrap(), text);
+        assert_eq!(serde_json::from_value::<Request>(text).unwrap(), copied);
+    }
     assert_eq!(serde_json::from_value::<Request>(serde_json::to_value(&moved).unwrap()).unwrap(), moved);
     let older: Machine = serde_json::from_value(json!({
         "name": "u", "system": "windows", "state": "off", "set_up": true, "memory_mb": 8192,
@@ -200,6 +209,7 @@ fn a_change_carries_the_settings_and_an_older_status_reads_with_defaults() {
         network_mode: NetworkMode::Shared,
         forwards: Vec::new(),
         nested_virtualization: true,
+        camera: false,
         vmm_backend: VmmBackend::HyperV,
     };
     let value = serde_json::to_value(Request::Change { name: "win".into(), settings }).unwrap();
@@ -211,6 +221,7 @@ fn a_change_carries_the_settings_and_an_older_status_reads_with_defaults() {
     let machine: Machine = serde_json::from_value(older).unwrap();
     assert_eq!((machine.chosen_card, machine.nvapi_wrapper), (Card::Default, true));
     assert!(!machine.nested_virtualization, "a service from before nesting says none, which is off");
+    assert!(!machine.camera, "nobody's camera is on without having been turned on");
     assert_eq!(machine.ssh_port, None, "and one from before the SSH port says none");
 }
 

@@ -310,6 +310,7 @@ pub fn settings_of(machine: &Machine) -> MachineSettings {
         network_mode: machine.network_mode.clone(),
         forwards: machine.forwards.clone(),
         nested_virtualization: machine.nested_virtualization,
+        camera: machine.camera,
         vmm_backend: machine.vmm_backend,
     }
 }
@@ -326,6 +327,7 @@ pub struct Draft {
     pub nvapi_wrapper: bool,
     pub tpm: bool,
     pub nested_virtualization: bool,
+    pub camera: bool,
     pub vmm_backend: VmmBackend,
     pub network: bool,
     /// The folders to share, a row each, as the person is editing them.
@@ -386,6 +388,7 @@ impl Draft {
             nvapi_wrapper: machine.nvapi_wrapper,
             tpm: machine.tpm,
             nested_virtualization: machine.nested_virtualization,
+            camera: machine.camera,
             vmm_backend: machine.vmm_backend,
             network: machine.network,
             shares: machine
@@ -418,6 +421,7 @@ impl Draft {
             network_mode: self.network_mode.clone(),
             forwards: self.forwards.iter().map(ForwardRow::forward).collect::<Option<Vec<_>>>()?,
             nested_virtualization: self.nested_virtualization,
+            camera: self.camera,
             vmm_backend: self.vmm_backend,
         })
     }

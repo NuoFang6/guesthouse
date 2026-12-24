@@ -108,7 +108,7 @@ pub fn choose(number: u32, partitions: &[u32]) -> Result<Choice, String> {
 }
 
 /// The chosen partitions, locked, as the layout reads and writes them.
-struct Parts(Vec<Locked>);
+pub(super) struct Parts(Vec<Locked>);
 
 impl PartIo for Parts {
     fn read(&self, index: usize, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
@@ -208,6 +208,14 @@ fn secret() -> Vec<u8> {
 /// The layout around `chosen` of `drive`, in the drive's own blocks, and the new disk's GUID.
 fn layout(drive: &Drive, chosen: &[&partitions::DrivePartition]) -> Result<(Layout, [u8; 16]), String> {
     let block = drive.block_size as u64;
+    // The guest's disk has whole blocks only, and none that is partly another's.
+    if let Some(part) = chosen.iter().find(|part| part.offset % block != 0 || part.length % block != 0) {
+        return Err(format!(
+            "Partition {} of drive {} isn't made of whole blocks of {block} bytes, so it can't be given to a \
+             guest.",
+            part.number, drive.number
+        ));
+    }
     let parts = chosen
         .iter()
         .map(|part| Partition {
@@ -228,9 +236,16 @@ fn layout(drive: &Drive, chosen: &[&partitions::DrivePartition]) -> Result<(Layo
     Ok((layout, disk_guid))
 }
 
-/// Serves the partitions that `choice` tells as a disk of their own, for the machine `machine`, and
-/// gives Windows that disk. `note` hears each step.
-pub fn serve(choice: &Choice, machine: &str, note: &dyn Fn(String)) -> Result<PartitionDisk, String> {
+/// The partitions that `choice` tells, locked for as long as `parts` is held, and the disk around them.
+pub(super) struct LockedDisk {
+    pub(super) layout: Layout,
+    pub(super) parts: Parts,
+    disk_guid: [u8; 16],
+    physical_exponent: u8,
+}
+
+/// Locks them, if they are still the ones that were chosen and Windows uses none of them. `note` hears of it.
+pub(super) fn lock(choice: &Choice, note: &dyn Fn(String)) -> Result<LockedDisk, String> {
     let (choice, drive) = here(choice)?;
     let mut chosen = Vec::new();
     for number in &choice.partitions {
@@ -274,9 +289,15 @@ pub fn serve(choice: &Choice, machine: &str, note: &dyn Fn(String)) -> Result<Pa
         layout.blocks(),
         layout.block_size()
     ));
-    let exponent = (drive.physical_block_size / drive.block_size).max(1).trailing_zeros() as u8;
-    let served =
-        Arc::new(Served { device: LayoutDevice::new(layout, Parts(locked)), physical_exponent: exponent });
+    let physical_exponent = (drive.physical_block_size / drive.block_size).max(1).trailing_zeros() as u8;
+    Ok(LockedDisk { layout, parts: Parts(locked), disk_guid, physical_exponent })
+}
+
+/// Serves the partitions that `choice` tells as a disk of their own, for the machine `machine`, and
+/// gives Windows that disk. `note` hears each step.
+pub fn serve(choice: &Choice, machine: &str, note: &dyn Fn(String)) -> Result<PartitionDisk, String> {
+    let LockedDisk { layout, parts, disk_guid, physical_exponent } = lock(choice, note)?;
+    let served = Arc::new(Served { device: LayoutDevice::new(layout, parts), physical_exponent });
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|error| format!("The disk's target can't listen: {error}"))?;
@@ -436,6 +457,51 @@ mod tests {
             other.identity.as_mut().unwrap().serial.push('x');
             assert!(here(&other).unwrap_err().contains("it has another serial number"));
             assert!(here(&Choice::numbered(drive.number, &numbers)).unwrap_err().contains("Only the number"));
+        }
+    }
+
+    /// A drive that is only told of. Nothing is asked of one here.
+    fn told(block_size: u32, places: &[(u64, u64)]) -> Drive {
+        let partitions = (1..).zip(places).map(|(number, &(offset, length))| partitions::DrivePartition {
+            number,
+            offset,
+            length,
+            type_guid: [1; 16],
+            guid: [number as u8; 16],
+            attributes: 0,
+            name: String::new(),
+        });
+        Drive {
+            number: 7,
+            name: String::new(),
+            serial: String::new(),
+            guid: [0; 16],
+            block_size,
+            physical_block_size: 4096,
+            size: 1 << 30,
+            partitions: partitions.collect(),
+        }
+    }
+
+    #[test]
+    fn a_partition_is_given_in_the_drives_own_whole_blocks_or_not_at_all() {
+        let of = |drive: &Drive| layout(drive, &drive.partitions.iter().collect::<Vec<_>>());
+        const MIB: u64 = 1 << 20;
+        for block in [512, 4096] {
+            let (made, _) = of(&told(block, &[(MIB, MIB), (4 * MIB, 2 * MIB)])).unwrap();
+            let places: Vec<_> = made.partitions().iter().map(|part| (part.start, part.blocks)).collect();
+            let in_blocks = |bytes: u64| bytes / u64::from(block);
+            assert_eq!(made.block_size(), block);
+            assert_eq!(places, [(in_blocks(MIB), in_blocks(MIB)), (in_blocks(4 * MIB), in_blocks(2 * MIB))]);
+        }
+        // Whole blocks of 512 bytes, and none of 4096.
+        for odd in [(MIB + 512, MIB), (MIB, MIB + 512)] {
+            assert!(of(&told(512, &[odd])).is_ok());
+            let refused = of(&told(4096, &[odd])).unwrap_err();
+            assert!(
+                refused.contains("Partition 1 of drive 7 isn't made of whole blocks of 4096"),
+                "{refused}"
+            );
         }
     }
 

@@ -9,7 +9,7 @@ const ADMINISTRATORS: &str = "S-1-5-32-544";
 /// A standard user, and an administrator's account asking elevated. `USER` is an administrator's
 /// account too, whose app asks as itself, unelevated.
 const SOMEONE_ELSE: &str = "S-1-5-21-1-2-3-1002";
-const AN_ADMINISTRATOR: &str = "S-1-5-21-1-2-3-500";
+pub(super) const AN_ADMINISTRATOR: &str = "S-1-5-21-1-2-3-500";
 
 /// A window of someone's in particular, which keeps every answer.
 struct As {
@@ -43,7 +43,12 @@ impl Connection for As {
     }
 }
 
-fn ask_as(service: &Arc<Service<Pretend>>, user: &str, administrator: bool, request: Request) -> Vec<Answer> {
+pub(super) fn ask_as(
+    service: &Arc<Service<Pretend>>,
+    user: &str,
+    administrator: bool,
+    request: Request,
+) -> Vec<Answer> {
     let (answers, received) = channel();
     let asker = Asker { user: user.into(), administrator };
     service.answer(request, &mut As { asker, answers });
@@ -67,6 +72,7 @@ fn every_request_naming(name: &str, settings: MachineSettings) -> Vec<Request> {
         Request::Pause { name: name.clone() },
         Request::Continue { name: name.clone() },
         Request::Screen { name: name.clone() },
+        Request::RemoteDesktop { name: name.clone() },
         Request::View { name: name.clone() },
         Request::Grow { name: name.clone(), size_gb: 200 },
         Request::Snapshot { name: name.clone(), label: "x".into() },
@@ -76,6 +82,7 @@ fn every_request_naming(name: &str, settings: MachineSettings) -> Vec<Request> {
         Request::Watch { name: name.clone() },
         Request::Change { name: name.clone(), settings },
         Request::Move { name: name.clone(), folder: PathBuf::from(r"C:\elsewhere") },
+        Request::Duplicate { name: name.clone(), copy: None, folder: None },
         Request::ReportFiles { machine: Some(name.clone()) },
         Request::Share { name: name.clone(), on: Some(true), pairing: None, pairing_seconds: None },
         Request::RemoteView { name: name.clone() },
@@ -228,6 +235,7 @@ fn a_machine_whose_files_name_no_user_needs_an_owner_and_no_account_takes_it_by_
         address: None,
         remote_view: false,
         remote_port: None,
+        checked_address: None,
         console_pipe: None,
         ..all.clone()
     };

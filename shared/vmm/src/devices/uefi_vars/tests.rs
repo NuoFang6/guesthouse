@@ -661,6 +661,27 @@ fn the_firmware_s_limits_hold_until_the_next_start_whatever_the_guest_does() {
 }
 
 #[test]
+fn it_is_told_once_that_a_system_takes_over() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (guest, told) = (Guest::new(with_keys()), Arc::new(AtomicUsize::new(0)));
+    let count = Arc::clone(&told);
+    guest.vars.when_a_system_starts(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    });
+    assert_eq!(guest.send(END_OF_DXE, &[0]).0, 0);
+    assert_eq!(told.load(Ordering::SeqCst), 0);
+    // The system can say it again itself.
+    for _ in 0..2 {
+        assert_eq!(guest.send(EXIT_BOOT_SERVICES, &[0]).0, 0);
+        assert_eq!(told.load(Ordering::SeqCst), 1);
+    }
+    MmioDevice::reset(&guest.vars);
+    guest.set_up();
+    assert_eq!(guest.send(EXIT_BOOT_SERVICES, &[0]).0, 0);
+    assert_eq!(told.load(Ordering::SeqCst), 2);
+}
+
+#[test]
 fn a_message_that_is_nonsense_changes_nothing() {
     let file = with_keys();
     let guest = Guest::new(file.clone());

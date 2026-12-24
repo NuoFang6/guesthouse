@@ -247,6 +247,27 @@ impl NetCard {
     }
 }
 
+/// The screen that a guest's own drivers find (`--video <firmware|hyperv>`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum VideoCard {
+    /// None but the firmware's framebuffer, whose size stays as it is.
+    #[default]
+    Firmware,
+    /// Hyper-V's on its VMBus, whose size the guest can change. On a Windows host alone.
+    HyperV,
+}
+
+impl VideoCard {
+    /// Parse a `--video` value (`"firmware"` or `"hyperv"`).
+    pub fn parse(v: &str) -> Result<Self, String> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "firmware" => Ok(Self::Firmware),
+            "hyperv" => Ok(Self::HyperV),
+            other => Err(format!("invalid --video '{other}' (expected firmware or hyperv)")),
+        }
+    }
+}
+
 /// Resolve whether x86_64 Q35 SMM should be enabled for `cfg` given host KVM SMM support
 /// (`KVM_CAP_X86_SMM` + `KVM_CAP_MULTI_ADDRESS_SPACE >= 2`).
 ///
@@ -293,6 +314,8 @@ pub struct MachineConfig {
     pub smbios_oem: Vec<String>,
     pub run_dir: PathBuf,
     pub cpus: u32,
+    /// Whether the guest may run virtual machines itself. A Windows host only, as the others decide it by themselves.
+    pub nested: bool,
     pub memory_mb: u64,
     pub ipa_bits: Option<u32>,
     pub code_path: PathBuf,
@@ -327,6 +350,8 @@ pub struct MachineConfig {
     pub tso: bool,
     pub kosm_bus: Option<String>,
     pub console_log: Option<PathBuf>,
+    /// The console log has no line from where it has this text.
+    pub console_log_leave_out: Option<String>,
     pub serial_sock: Option<PathBuf>,
     /// `virtio-serial-pci` and its named ports, on Linux.
     pub virtio_serial: VirtioSerialConfig,
@@ -373,6 +398,15 @@ pub struct MachineConfig {
     /// The net helper that whoever started this process started for it, as `StartedNetHelper` says it. The VMM
     /// starts none then, which it couldn't in a container. A Windows host only.
     pub net_helper_handles: Option<String>,
+    /// The port that the guest finds its shared folders on, on a Hyper-V socket. A Windows host only.
+    pub share_port: Option<u32>,
+    /// The pipes to the program that serves them, as `name_ends` of `guesthouse-folders` says it. The VMM opens no
+    /// file of a user's itself. A Windows host only.
+    pub share_handles: Option<String>,
+    /// The port that this PC calls the guest on, by a Hyper-V socket, and the pipes to the program that does it, as
+    /// `name_ends` of `guesthouse-folders` says them. A Windows host only.
+    pub call_port: Option<u32>,
+    pub call_handles: Option<String>,
     pub net_guestfwds: Vec<NetGuestFwd>,
     pub audio_rate: u32,
     pub audio_channels: u16,
@@ -393,6 +427,8 @@ pub struct MachineConfig {
     /// Without it a viewer gets a graphics card's textures, which a VMM in a sandbox can't make. A Windows host
     /// only.
     pub frame_memory: Option<usize>,
+    /// The screen beside the firmware's framebuffer (`--video <firmware|hyperv>`).
+    pub video: VideoCard,
     /// Where the VM's window sends its keyboard and pointer, in QMP's words (`--input-sock <path>`, Linux).
     pub input_sock: Option<PathBuf>,
     /// Optional pre-opened `/dev/kvm` descriptor passed by a launcher (`--kvm-fd <fd>`).
@@ -456,6 +492,7 @@ impl Default for MachineConfig {
             smbios_oem: Vec::new(),
             run_dir: PathBuf::new(),
             cpus: 4,
+            nested: false,
             memory_mb: 2048,
             ipa_bits: None,
             code_path: PathBuf::new(),
@@ -488,6 +525,7 @@ impl Default for MachineConfig {
             tso: true,
             kosm_bus: None,
             console_log: None,
+            console_log_leave_out: None,
             serial_sock: None,
             virtio_serial: VirtioSerialConfig::default(),
             vmm_sock: None,
@@ -521,13 +559,17 @@ impl Default for MachineConfig {
             net_host_loopback: false,
             net_restrict: false,
             net_helper_handles: None,
+            share_port: None,
+            share_handles: None,
+            call_port: None,
+            call_handles: None,
             net_guestfwds: Vec::new(),
             audio_rate: DEFAULT_AUDIO_RATE,
             audio_channels: DEFAULT_AUDIO_CHANNELS,
             audio_volume: DEFAULT_AUDIO_VOLUME,
             audio_muted: false,
             audio_capture: false,
-            // Windows can't take single pages of a guest's RAM back, so there it would be of no use.
+            // On Windows it doesn't go together with a graphics card, and a Windows guest has no driver for it.
             balloon: !cfg!(windows),
             require_sandbox: false,
             cpu_pin: None,
@@ -535,6 +577,7 @@ impl Default for MachineConfig {
             disk_cow: DiskCowMode::Off,
             frame_sock: None,
             frame_memory: None,
+            video: VideoCard::default(),
             input_sock: None,
             kvm_fd: None,
             no_namespaces: false,

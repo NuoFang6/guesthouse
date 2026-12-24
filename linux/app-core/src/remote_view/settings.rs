@@ -139,6 +139,7 @@ impl Settings {
             name: self.name.clone(),
             fingerprint: self.fingerprint.clone(),
             send_from_network: self.send_from_network,
+            through: None,
         }
     }
 

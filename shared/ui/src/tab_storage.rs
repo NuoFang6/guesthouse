@@ -81,10 +81,18 @@ fn disk(st: &StorageVm, cx: &PageCx) -> Section {
     let folder = controls()
         .child(button("st-move", "Move…", st.can_move, UiAction::MoveDisks, cx))
         .child(button("st-move-default", "Default Place", st.can_move, UiAction::MoveDisksDefault, cx));
+    let copy =
+        controls().child(button("st-copy", "Duplicate", st.can_duplicate, UiAction::DuplicateMachine, cx));
     section("Disk", p)
         .note(&locked(st, "change its disk"))
         .child(setting_row("Virtual Disk", &st.disk_current_label, size.into_any_element(), p))
         .child(setting_row("Disk Folder", &st.disk_folder, folder.into_any_element(), p))
+        .child(setting_row(
+            "Duplicate",
+            "A second machine like this one, with its disks and snapshots",
+            copy.into_any_element(),
+            p,
+        ))
         .children(problem(st.disk_problem.as_ref(), p))
 }
 

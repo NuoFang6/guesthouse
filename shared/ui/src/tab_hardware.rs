@@ -88,6 +88,20 @@ fn processor(hw: &HardwareDraftVm, locked: &str, cx: &PageCx) -> Section {
             cx,
         ))
         .children(hw.show_native.then(|| native(hw, cx)))
+        .children((hw.show_native && hw.native).then(|| {
+            switch(
+                "hw-camera",
+                (
+                    "Camera",
+                    "Gives the machine what this PC's camera sees, and only while a program in it uses the camera. \
+                     Such a program can film without asking you here.",
+                ),
+                hw.camera,
+                UiAction::HardwareToggleCamera,
+                hw,
+                cx,
+            )
+        }))
 }
 
 fn native(hw: &HardwareDraftVm, cx: &PageCx) -> Div {

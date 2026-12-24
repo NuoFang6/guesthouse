@@ -86,6 +86,12 @@ impl Stopping {
         });
     }
 
+    /// The machine is ended without its guest, which isn't asked for anything any more. It isn't started again.
+    pub(super) fn is_ended(&mut self, now: Instant) {
+        let now = self.awake.look(now);
+        (self.wished, self.asked, self.asked_again, self.by_force) = (true, Some(now), true, true);
+    }
+
     /// Does what is due now, and is called again and again while the VMM answers.
     pub(super) fn go_on(&mut self, now: Instant, vmm: &Vmm, control: &dyn VmmControl, sink: &dyn Sink) {
         if !self.wished {
