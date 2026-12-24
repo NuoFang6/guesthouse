@@ -501,7 +501,7 @@ Ubuntu 26.04, Fedora 45, Debian 13 and Arch Linux went through it, with 2 GB of 
 
 The test looks at the screen in the memory that the VMM shares with a viewer, so it opens no graphics card, and leaves `screen.png` and `typed.png` in the trial's folder.
 
-A Linux guest finds Hyper-V's bus there only for its clock, and knows the VMM by the name in the firmware's tables. So its script at each start (`gpu.sh`) builds no `dxgkrnl` and offers no SSH over a Hyper-V socket.
+A Linux guest finds Hyper-V's bus there for its clock and for the sockets of its shared folders and of SSH without a network, and knows the VMM by the name in the firmware's tables. So its script at each start (`gpu.sh`) builds no `dxgkrnl`. Only one of the guest's modules can have its sockets, and virtio's may have them before, though this VMM has no such device: the script takes that one out and loads `hv_sock`.
 
 ### What it has there
 
