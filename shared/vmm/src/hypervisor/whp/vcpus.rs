@@ -353,9 +353,19 @@ impl WhpVcpuManager {
 
     /// Go on after [`Self::stop`], with no time gone by for the guest.
     pub fn cont(&self) -> Result<(), VmmError> {
+        if self.go_on()?
+            && let Some(resumed) = self.shared.resumed.get()
+        {
+            resumed();
+        }
+        Ok(())
+    }
+
+    /// [`Self::cont`] without telling anybody, as after the PC slept. Says whether the VM was paused.
+    pub(crate) fn go_on(&self) -> Result<bool, VmmError> {
         let mut state = self.shared.lock();
         if state.end.is_some() {
-            return Ok(());
+            return Ok(false);
         }
         if state.frozen {
             self.shared.clock.resume_clock(0)?;
@@ -363,12 +373,7 @@ impl WhpVcpuManager {
         }
         let was_paused = std::mem::take(&mut state.paused);
         self.shared.update(&state);
-        // It may ask whether the VM is paused.
-        drop(state);
-        if was_paused && let Some(resumed) = self.shared.resumed.get() {
-            resumed();
-        }
-        Ok(())
+        Ok(was_paused)
     }
 
     /// Have `then` called whenever the VM goes on after a pause.
