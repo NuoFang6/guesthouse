@@ -43,7 +43,7 @@ fn a_guest_that_does_not_go_is_asked_hurried_and_ended_in_time() {
         })
     };
     let work = Pretend {
-        native_vmm: NativeVmm { available: true, reason: None },
+        native_vmm: platform_stands(HyperV::On).into(),
         linux_installer: Some(files.join("image.iso")),
         boots: Some(boots),
         ..Pretend::default()
@@ -58,7 +58,7 @@ fn a_guest_that_does_not_go_is_asked_hurried_and_ended_in_time() {
     }
 
     let service = &setup.service;
-    let machine = NewMachine { card: Card::None, ..new_machine(&setup, NAME) };
+    let machine = NewMachine { card: Some(Card::None), ..new_machine(&setup, NAME) };
     assert_eq!(ask(service, Request::Create { machine }).last(), Some(&Answer::Done { reason: None }));
     let settings =
         MachineSettings { network: false, vmm_backend: VmmBackend::Native, ..hardware(2048, Card::None) };
