@@ -25,6 +25,9 @@ const RAM_PAGE: u64 = 0x2000;
 const DEVICE_PAGE: u64 = 0x3000;
 const READ_ONLY_PAGE: u64 = 0x4000;
 const NO_PAGE: u64 = 0x5000;
+const MORE_PAGE: u64 = 0x6000;
+/// RAM of the outer guest's after the piece that it starts in.
+const MORE: u64 = 0x20_0000;
 /// In all pages of the outer guest that have the number of one of the inner guest's.
 const OUTERS: u32 = 0x6f75_7465;
 /// In the inner guest's own.
@@ -332,25 +335,74 @@ fn a_device_in_an_inner_guest_is_an_error_where_that_was_not_tried() {
     inner.check_outers();
 }
 
+/// As [`inner`], with more RAM where the outer guest hasn't been. The inner guest has it at `page`.
+fn inner_with_more(code: &[u8], page: u64) -> Option<(Inner, Arc<GuestMemory>)> {
+    let inner = inner(code)?;
+    let vm = &inner.guest.vm;
+    let more = Arc::new(GuestMemory::new_shm(MORE, 0x20_0000).unwrap());
+    vm.mapper.map_guest_memory(&more).unwrap();
+    vm.mem.write_u64_le(INNER_TABLES + 0x3000 + page / 4096 * 8, MORE | 7).unwrap();
+    Some((inner, more))
+}
+
+fn check_it_got_more(mut inner: Inner) {
+    assert_eq!(inner.run(), End::Left(VMMCALL_EXIT));
+    // The outer system's own piece, and this one. By the inner guest's address it would have been the first again.
+    assert_eq!(inner.guest.vm.partition.mappings.given(), 2);
+    assert_eq!(inner.words(MORE_PAGE), [0; 3]);
+    inner.check_outers();
+}
+
 /// Also where an inner guest may use no device: the missing RAM must not be taken for one.
 #[test]
 fn an_inner_guest_gets_ram_where_the_outer_one_has_not_been() {
-    const MORE: u64 = 0x20_0000;
-    const MORE_PAGE: u64 = 0x6000;
+    const THERE: u32 = 0x6d6f_7265;
     for serves_inner_guests in [true, false] {
-        let Some(mut inner) = inner(&copies(RAM_PAGE, MORE_PAGE)) else { return };
-        let vm = &inner.guest.vm;
-        let more = Arc::new(GuestMemory::new_shm(MORE, 0x20_0000).unwrap());
-        vm.mapper.map_guest_memory(&more).unwrap();
-        vm.mem.write_u64_le(INNER_TABLES + 0x3000 + MORE_PAGE / 4096 * 8, MORE | 7).unwrap();
+        let words = |more: &GuestMemory| [0, 4, 8].map(|offset| more.read_u32_le(MORE + offset).unwrap());
+        let Some((mut inner, more)) = inner_with_more(&copies(RAM_PAGE, MORE_PAGE), MORE_PAGE) else {
+            return;
+        };
         inner.guest.vcpu.serves_inner_guests = serves_inner_guests;
-        assert_eq!(inner.run(), End::Left(VMMCALL_EXIT), "{serves_inner_guests}");
-        let copied = [0, 4, 8].map(|offset| more.read_u32_le(MORE + offset).unwrap());
-        assert_eq!(copied, [INNERS, INNERS, 0]);
-        // The piece that the outer system is in, and this one.
-        assert_eq!(inner.guest.vm.partition.mappings.given(), 2);
-        inner.check_outers();
+        check_it_got_more(inner);
+        assert_eq!(words(&more), [INNERS, INNERS, 0]);
+
+        let (mut inner, more) = inner_with_more(&copies(MORE_PAGE, RAM_PAGE), MORE_PAGE).unwrap();
+        inner.guest.vcpu.serves_inner_guests = serves_inner_guests;
+        more.write_bytes(MORE, &THERE.to_le_bytes().repeat(2)).unwrap();
+        let mem = Arc::clone(&inner.guest.vm.mem);
+        check_it_got_more(inner);
+        assert_eq!(mem.read_u64_le(place_of(RAM_PAGE)), Some(u64::from(THERE) << 32 | u64::from(THERE)));
     }
+}
+
+#[test]
+fn an_inner_guest_finds_its_code_and_its_tables_where_the_outer_one_has_not_been() {
+    let code = then_ends(&[]);
+    let Some((inner, more)) = inner_with_more(&code, CODE) else { return };
+    more.write_bytes(MORE, &code).unwrap();
+    check_it_got_more(inner);
+
+    let (inner, more) = inner_with_more(&code, MORE_PAGE).unwrap();
+    let mem = &inner.guest.vm.mem;
+    more.write_u64_le(MORE, mem.read_u64_le(INNER_TABLES).unwrap()).unwrap();
+    mem.write_u64_le(VMCB + 0xb0, MORE).unwrap();
+    check_it_got_more(inner);
+}
+
+/// The emulator looks for the place itself then, before the inner guest has been there.
+#[test]
+fn an_inner_guest_copies_from_a_port_to_where_the_outer_one_has_not_been() {
+    #[rustfmt::skip]
+    let code = then_ends(&[
+        0xfc,             // cld
+        0xbf, 0x00, 0x60, // mov di, MORE_PAGE
+        0xba, 0x10, 0x00, // mov dx, 0x10
+        0xb9, 0x04, 0x00, // mov cx, 4
+        0xf3, 0x6c,       // rep insb
+    ]);
+    let Some((inner, more)) = inner_with_more(&code, MORE_PAGE) else { return };
+    check_it_got_more(inner);
+    assert_eq!(more.read_u64_le(MORE), Some(0x5050_5050));
 }
 
 /// The outer guest's own devices aren't in question then.
