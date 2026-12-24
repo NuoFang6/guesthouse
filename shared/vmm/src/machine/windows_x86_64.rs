@@ -226,7 +226,7 @@ impl WindowsMachine {
             pit: Some(pit.ports()),
             io_apic: Some(irq.io_apic()),
         })?;
-        board.com1.start_rx_timer().map_err(|e| format!("start COM1 RX timer: {e}"))?;
+        board.com1.start_threads().map_err(|e| format!("start the threads of COM1: {e}"))?;
         if let Some(card) = &net_card {
             card.start_worker().map_err(|e| format!("start the network card: {e}"))?;
         }
