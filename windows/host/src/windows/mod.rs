@@ -128,6 +128,10 @@ impl crate::snapshots::Disks for RealDisks {
         }
     }
 
+    fn is_damaged(&self, disk: &Path) -> bool {
+        VirtualDisk::open_alone(disk).is_err_and(|error| error.is_damaged())
+    }
+
     fn set_parent(&self, child: &Path, parent: &Path) -> Result<(), String> {
         let opened = VirtualDisk::open_alone(child).map_err(|error| error.to_string())?;
         opened.set_parent(parent).map_err(|error| error.to_string())

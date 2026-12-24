@@ -117,6 +117,10 @@ impl Disks for Empty {
         unreachable!()
     }
 
+    fn is_damaged(&self, _: &Path) -> bool {
+        false
+    }
+
     fn set_parent(&self, _: &Path, _: &Path) -> Result<(), String> {
         unreachable!()
     }

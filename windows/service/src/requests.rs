@@ -248,7 +248,7 @@ impl<W: Work> Service<W> {
             }
             // A snapshot a crash cut short is finished or undone before anything uses the disk.
             match snapshots::repair(&machines.store.disk(&name), work.disks()) {
-                Ok(true) => work.log(&format!("{name}'s disk opens again. A merge of it had been cut off.")),
+                Ok(true) => work.log(&format!("{name}'s disk opens again. Work on it had been cut off.")),
                 Ok(false) => {}
                 Err(error) => eprintln!("{name}'s snapshots couldn't be put right: {error}"),
             }
