@@ -40,6 +40,13 @@ impl Main {
     /// Starts a machine. It runs anew, so a Stop from before was another run's.
     pub(super) fn start_machine(&mut self, name: String) {
         self.forget_stop(&name);
+        // One of whose drive only the number was kept: the person says first that it's the right one.
+        let unconfirmed = |machine: &Machine| {
+            machine.name == name && machine.drive.as_ref().is_some_and(|drive| drive.identity.is_none())
+        };
+        if self.machines().iter().any(unconfirmed) {
+            return self.drive_message(DriveMessage::AskConfirm(name));
+        }
         self.ask_of(name, Job::Start);
     }
 

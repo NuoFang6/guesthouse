@@ -736,6 +736,7 @@ fn new_machine(main: &mut Main, state: &str) {
                 kind: kind.to_owned(),
                 name: String::new(),
                 mounted: mounted.iter().map(|at| (*at).to_owned()).collect(),
+                ..HostPartition::default()
             };
             main.form.drives = Some(Ok(vec![HostDrive {
                 number: 1,
@@ -746,7 +747,7 @@ fn new_machine(main: &mut Main, state: &str) {
                     partition(2, 1_000_204_886_016, "Linux root", &[]),
                     partition(3, 999_656_177_664, "Windows data", &["E:"]),
                 ],
-                windows: false,
+                ..HostDrive::default()
             }]));
             main.form.choose_partition(1, 1, true);
         }

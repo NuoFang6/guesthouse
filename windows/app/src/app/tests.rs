@@ -1,6 +1,7 @@
 use super::*;
 use guesthouse_control::{Forward, MachineSettings, NativeVmm, Share, SnapshotInfo, VmmBackend};
 
+mod drives;
 mod news;
 mod pages;
 mod stopping;
@@ -245,7 +246,7 @@ fn a_machine_from_a_drive_needs_a_name_and_partitions_of_one_drive() {
     form.choose_partition(1, 2, true);
     form.choose_partition(1, 1, true);
     let machine = form.machine().unwrap();
-    assert_eq!(machine.drive, Some(guesthouse_control::DriveSource { drive: 1, partitions: vec![1, 2] }));
+    assert_eq!(machine.drive, Some(guesthouse_control::DriveSource::numbered(1, &[1, 2])));
     assert_eq!(machine.card, form.card, "the card chosen, used if the system has the guest drivers");
     // A partition of another drive starts the choice again.
     form.choose_partition(2, 3, true);
@@ -459,6 +460,7 @@ fn test_main(machines: Vec<Machine>) -> Main {
         force_ask: None,
         stops_sent: Vec::new(),
         drive_ask: None,
+        drive_confirm: None,
         updates: Updates::new(false, guesthouse_control::WINDOWS_VERSION),
         updater: Arc::new(crate::system::Network::new(None)),
         look_stop: Arc::new(AtomicBool::new(false)),

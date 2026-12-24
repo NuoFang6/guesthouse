@@ -118,7 +118,9 @@ impl<W: Work> Service<W> {
         files.push(("machines.txt".to_owned(), Ok(self.machines_text(&connection.asker()))));
         if let Some(name) = &named {
             for (shown, path) in report_machine_files(&self.machines.store, name) {
-                files.push((shown, tail_file(&path, REPORT_TAIL)));
+                let text = tail_file(&path, REPORT_TAIL);
+                let text = if shown == SETTINGS_FILE { text.and_then(without_drive_identity) } else { text };
+                files.push((shown, text));
             }
         }
         for (name, text) in files {
@@ -172,6 +174,20 @@ fn only_what_it_is(machine: Machine) -> Machine {
     }
 }
 
+const SETTINGS_FILE: &str = "machine.json";
+
+/// A machine's settings without what tells its drive apart: a drive's serial number and GUIDs stay
+/// on this PC, as no report needs them.
+fn without_drive_identity(text: String) -> Result<String, String> {
+    let mut settings: serde_json::Value =
+        serde_json::from_str(&text).map_err(|error| format!("The settings couldn't be read: {error}"))?;
+    let known = settings.get_mut("drive").and_then(|drive| drive.as_object_mut()?.remove("identity"));
+    match known {
+        Some(_) => serde_json::to_string_pretty(&settings).map_err(|error| error.to_string()),
+        None => Ok(text),
+    }
+}
+
 /// A report's files for a machine are these and nothing else: its folder also holds the guest's
 /// account and password, the viewer's private key, and its disks. Each is optional. A file is
 /// named in the report as it's shown here.
@@ -181,7 +197,7 @@ fn report_machine_files(store: &Store, name: &str) -> Vec<(String, PathBuf)> {
     let record = Record::path(&store.disk(name));
     let record_name = record.file_name().map(|file| file.to_string_lossy().into_owned()).unwrap_or_default();
     vec![
-        ("machine.json".to_owned(), folder.join("machine.json")),
+        (SETTINGS_FILE.to_owned(), folder.join(SETTINGS_FILE)),
         (record_name, record),
         ("snapshots/index.json".to_owned(), place.join("snapshots").join("index.json")),
         ("events.log".to_owned(), store.events(name)),

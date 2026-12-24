@@ -106,6 +106,8 @@ pub enum UiAction {
     AskDriveSetup {
         remove: bool,
     },
+    /// Asks whether the drive that's there is the one the machine starts from.
+    ConfirmDrive,
     RecheckDrive,
     TakeSnapshot,
     RestoreSnapshot(String),

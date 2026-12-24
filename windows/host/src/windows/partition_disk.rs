@@ -10,6 +10,8 @@
 //! when this is dropped.
 
 use super::own_drive::{HostDrives, OwnDrive};
+use crate::drive_setup::check::guid_words;
+use guesthouse_control::{HostDrive, HostPartition};
 use guesthouse_drive_layout::{DeviceError, Layout, LayoutDevice, PartIo, Partition};
 use guesthouse_hcs::iscsi::{self, SYSTEM_PROCESS};
 use guesthouse_hcs::partitions::{self, Drive, Locked};
@@ -52,40 +54,57 @@ pub fn kind(type_guid: &[u8; 16]) -> &'static str {
 }
 
 /// This host's GPT drives and their partitions, for the app to choose from.
-pub fn host_drives() -> Vec<guesthouse_control::HostDrive> {
-    let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()).to_ascii_uppercase();
+pub fn host_drives() -> Vec<HostDrive> {
+    (0..MOST_DRIVES).filter_map(|number| partitions::drive(number).ok()).map(|drive| listed(&drive)).collect()
+}
+
+/// `drive` as the app is shown it, with where Windows has its partitions mounted now.
+fn listed(drive: &Drive) -> HostDrive {
+    let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
     let system =
         format!("{}{}", system.trim_end_matches(std::path::MAIN_SEPARATOR), std::path::MAIN_SEPARATOR);
-    let mut drives: Vec<guesthouse_control::HostDrive> = (0..MOST_DRIVES)
-        .filter_map(|number| partitions::drive(number).ok())
-        .map(|drive| guesthouse_control::HostDrive {
-            number: drive.number,
-            name: partitions::drive_name(drive.number).unwrap_or_else(|| format!("Drive {}", drive.number)),
-            size: drive.size,
-            partitions: drive
-                .partitions
+    let partitions: Vec<HostPartition> = drive
+        .partitions
+        .iter()
+        .map(|part| HostPartition {
+            number: part.number,
+            size: part.length,
+            kind: kind(&part.type_guid).to_owned(),
+            name: part.name.clone(),
+            mounted: guesthouse_hcs::disk::partition_mount_points(drive.number, part.number)
                 .iter()
-                .map(|part| guesthouse_control::HostPartition {
-                    number: part.number,
-                    size: part.length,
-                    kind: kind(&part.type_guid).to_owned(),
-                    name: part.name.clone(),
-                    mounted: guesthouse_hcs::disk::partition_mount_points(drive.number, part.number)
-                        .iter()
-                        .map(|point| point.display().to_string())
-                        .collect(),
-                })
+                .map(|point| point.display().to_string())
                 .collect(),
-            windows: false,
+            guid: guid_words(&part.guid),
+            start: part.offset,
         })
         .collect();
-    for drive in &mut drives {
-        drive.windows = drive
-            .partitions
+    HostDrive {
+        number: drive.number,
+        name: if drive.name.is_empty() { format!("Drive {}", drive.number) } else { drive.name.clone() },
+        size: drive.size,
+        windows: partitions
             .iter()
-            .any(|part| part.mounted.iter().any(|point| point.eq_ignore_ascii_case(&system)));
+            .any(|part| part.mounted.iter().any(|point| point.eq_ignore_ascii_case(&system))),
+        partitions,
+        serial: drive.serial.clone(),
+        guid: guid_words(&drive.guid),
     }
-    drives
+}
+
+/// The drive that `choice` is on now, told by what it is, and the choice with the numbers of now. What
+/// comes back is all from one open drive, and fits.
+pub(super) fn here(choice: &Choice) -> Result<(Choice, Drive), String> {
+    let now = choice.here(&host_drives())?;
+    let drive = partitions::drive(now.drive).map_err(|error| error.to_string())?;
+    // The number could be another drive's since the list was made.
+    Ok((choice.here(&[listed(&drive)])?, drive))
+}
+
+/// The choice of `partitions` of drive `number` as it is now, for one made and used at once.
+pub fn choose(number: u32, partitions: &[u32]) -> Result<Choice, String> {
+    let drive = partitions::drive(number).map_err(|error| error.to_string())?;
+    listed(&drive).source(partitions).ok_or_else(|| format!("Drive {number} hasn't all of those partitions."))
 }
 
 /// The chosen partitions, locked, as the layout reads and writes them.
@@ -209,10 +228,10 @@ fn layout(drive: &Drive, chosen: &[&partitions::DrivePartition]) -> Result<(Layo
     Ok((layout, disk_guid))
 }
 
-/// Serves the partitions `choice` names as a disk of their own, for the machine `machine`, and
+/// Serves the partitions that `choice` tells as a disk of their own, for the machine `machine`, and
 /// gives Windows that disk. `note` hears each step.
 pub fn serve(choice: &Choice, machine: &str, note: &dyn Fn(String)) -> Result<PartitionDisk, String> {
-    let drive = partitions::drive(choice.drive).map_err(|error| error.to_string())?;
+    let (choice, drive) = here(choice)?;
     let mut chosen = Vec::new();
     for number in &choice.partitions {
         let part = drive
@@ -246,7 +265,7 @@ pub fn serve(choice: &Choice, machine: &str, note: &dyn Fn(String)) -> Result<Pa
     let (layout, disk_guid) = layout(&drive, &chosen)?;
     let locked = chosen
         .iter()
-        .map(|part| Locked::open(choice.drive, part).map_err(|error| error.to_string()))
+        .map(|part| Locked::open(&drive, part).map_err(|error| error.to_string()))
         .collect::<Result<Vec<_>, _>>()?;
     note(format!(
         "Partitions {:?} of drive {} are locked for this run: {} blocks of {} bytes in the guest's disk.",
@@ -400,6 +419,24 @@ mod tests {
     #[test]
     fn a_target_name_takes_only_letters_digits_and_dashes() {
         assert_eq!(target_name("Arch on Disk 1"), "iqn.2026-12.com.ruxn.guesthouse:arch-on-disk-1");
+    }
+
+    /// The drives are only asked, which needs no rights: nothing on them is read.
+    #[test]
+    fn the_hosts_own_drives_are_found_by_what_they_are_whatever_number_was_kept() {
+        for drive in host_drives() {
+            let numbers: Vec<u32> = drive.partitions.iter().map(|part| part.number).collect();
+            if numbers.is_empty() {
+                continue;
+            }
+            let chosen = choose(drive.number, &numbers).unwrap();
+            let (found, told) = here(&Choice { drive: drive.number + 1, ..chosen.clone() }).unwrap();
+            assert_eq!((found, told.number), (chosen.clone(), drive.number));
+            let mut other = chosen.clone();
+            other.identity.as_mut().unwrap().serial.push('x');
+            assert!(here(&other).unwrap_err().contains("it has another serial number"));
+            assert!(here(&Choice::numbered(drive.number, &numbers)).unwrap_err().contains("Only the number"));
+        }
     }
 
     #[test]

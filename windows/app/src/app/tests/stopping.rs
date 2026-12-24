@@ -166,7 +166,7 @@ fn a_machine_can_be_shut_down_again_once_it_was_not_or_runs_anew() {
 
 #[test]
 fn a_system_that_cannot_be_asked_is_shut_down_from_inside() {
-    let drive = guesthouse_control::DriveSource { drive: 1, partitions: vec![1, 2] };
+    let drive = guesthouse_control::DriveSource::numbered(1, &[1, 2]);
     let shown = |state, drive| {
         let mut main = test_main(vec![Machine { drive, ..on(state, "a") }]);
         let model = after(&mut main, [press("win")]);

@@ -86,6 +86,7 @@ fn every_request_naming(name: &str, settings: MachineSettings) -> Vec<Request> {
         Request::SetAllowMcp { name: name.clone(), on: true },
         Request::McpScreen { name: name.clone() },
         Request::CapturePreview { name: name.clone() },
+        Request::ConfirmDrive { name: name.clone(), source: super::drive::source(&[1, 2]) },
         Request::Delete { name },
     ]
 }

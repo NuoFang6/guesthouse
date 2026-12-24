@@ -290,7 +290,7 @@ fn what_the_vmm_has_nothing_for_is_refused_by_name() {
     let folder = Folder::new("missing");
     let plain = plain(folder.file("m.vhdx", &[0; 512]));
     let share = Share { folder: folder.0.clone(), read_only: true, slot: 0 };
-    let drive = DriveChoice { drive: 1, partitions: vec![2] };
+    let drive = DriveChoice::numbered(1, &[2]);
     let bridge = Some("Ethernet".into());
     let machine = || plain.clone();
     let without_a_tpm = || BootSettings { tpm: false, ..plain.clone() };

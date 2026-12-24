@@ -13,6 +13,7 @@
 
 pub mod client;
 pub mod drive_setup;
+mod drives;
 pub mod events;
 pub mod protocol;
 pub mod report;
@@ -21,6 +22,7 @@ pub mod updates;
 mod vmm_backend;
 
 pub use drive_setup::{DriveCheck, DriveSetupPlan, Support};
+pub use drives::{DriveIdentity, DriveSource, HostDrive, HostPartition, PartitionIdentity};
 pub use events::{Event, State};
 pub use guesthouse_remote_view_core::share::ShareInfo;
 pub use vmm_backend::{NativeVmm, VmmBackend};
@@ -74,6 +76,10 @@ pub enum Request {
         #[serde(default)]
         remove: bool,
     },
+    /// Has machine `name`, which starts from a drive and is off, start from `source` from now on, whose
+    /// drive and partitions the person has just been shown and confirmed. Answered with `Done`.
+    /// Administrators only.
+    ConfirmDrive { name: String, source: DriveSource },
     /// Asks a running machine's guest to shut down. Asked again, the machine is stopped at once.
     Stop { name: String },
     /// Stops a running machine at once, as pulling its power would, with no shutdown in the guest.
@@ -275,39 +281,6 @@ impl Distro {
             Distro::Arch => "Arch Linux",
         }
     }
-}
-
-/// Some of the partitions of one of this PC's drives, by Windows' numbers for them, which a Linux
-/// machine starts from in place of a disk of its own. The drive's other partitions stay this PC's.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DriveSource {
-    pub drive: u32,
-    pub partitions: Vec<u32>,
-}
-
-/// One of this PC's GPT drives, as `Drives` lists them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostDrive {
-    pub number: u32,
-    pub name: String,
-    pub size: u64,
-    pub partitions: Vec<HostPartition>,
-    /// Whether Windows runs from it: none of its partitions can be given to a machine, as its EFI
-    /// partition is the one this PC boots from.
-    #[serde(default)]
-    pub windows: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostPartition {
-    pub number: u32,
-    pub size: u64,
-    /// What its GPT type says it is, in words: "EFI system", "Linux root", "Windows data" and so on.
-    pub kind: String,
-    /// Its GPT name, which may be empty.
-    pub name: String,
-    /// Where Windows has it mounted. A mounted partition can't be given to a machine.
-    pub mounted: Vec<String>,
 }
 
 /// How a machine's network card reaches the network.

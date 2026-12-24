@@ -283,7 +283,7 @@ fn the_buttons_and_the_palette_agree_on_what_can_be_done() {
         assert!(!can_open_screen(&server, true), "a server has no screen to open");
         // Seen: the owner's Arch, started from its drive, had no Open screen, as its record names no
         // desktop. It's the user's own system, so its screen is offered.
-        let drive = guesthouse_control::DriveSource { drive: 1, partitions: vec![1, 2] };
+        let drive = guesthouse_control::DriveSource::numbered(1, &[1, 2]);
         let own = Machine { desktop: None, drive: Some(drive), ..machine("a", System::Linux, state) };
         // Nothing but the person can shut it down, so its screen is there while it stops too.
         assert_eq!(can_open_screen(&own, false), state == State::Running || stopping, "{state:?}");

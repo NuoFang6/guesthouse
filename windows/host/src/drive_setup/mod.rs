@@ -8,6 +8,7 @@
 
 pub mod check;
 pub mod entry;
+pub mod files;
 pub mod grub_image;
 pub mod plan;
 pub mod setup_disk;

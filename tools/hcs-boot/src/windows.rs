@@ -9,7 +9,7 @@ use guesthouse_hcs::serial::pipe_tag;
 use guesthouse_host_windows::events::{Event, Sink};
 use guesthouse_host_windows::record::Record;
 use guesthouse_host_windows::windows::drive_boot::{self, DriveBootSettings};
-use guesthouse_host_windows::windows::partition_disk::Choice;
+use guesthouse_host_windows::windows::partition_disk;
 use guesthouse_host_windows::windows::{absolute, boot, chosen_card, machine, prepare};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,7 +48,7 @@ impl Sink for Printed {
 fn run_drive_boot(options: &Options) -> Result<(), String> {
     let settings = DriveBootSettings {
         name: options.name.clone(),
-        choice: Choice { drive: options.drive.unwrap_or_default(), partitions: options.partitions.clone() },
+        choice: partition_disk::choose(options.drive.unwrap_or_default(), &options.partitions)?,
         disk: options.state_folder.clone().unwrap_or_default().join(format!("{}.vhdx", options.name)),
         memory_mb: options.memory_mb,
         processors: options.processors,

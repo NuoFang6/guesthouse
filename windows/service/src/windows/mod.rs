@@ -66,8 +66,7 @@ impl Work for HostWork {
         &self,
         source: &guesthouse_control::DriveSource,
     ) -> Result<guesthouse_host_windows::drive_setup::check::Found, String> {
-        let choice = drive_setup::Choice { drive: source.drive, partitions: source.partitions.clone() };
-        drive_setup::check(&choice)
+        drive_setup::check(source)
     }
 
     fn drive_setup(
@@ -78,9 +77,8 @@ impl Work for HostWork {
         card: &guesthouse_host_windows::settings::GpuChoice,
         sink: &dyn Sink,
     ) -> Result<(), String> {
-        let choice = drive_setup::Choice { drive: source.drive, partitions: source.partitions.clone() };
         let card = guesthouse_host_windows::windows::chosen_card(card)?;
-        drive_setup::arm(&choice, disk, remove, card.as_ref(), sink)
+        drive_setup::arm(source, disk, remove, card.as_ref(), sink)
     }
 
     fn kept_drive_manifest(&self, disk: &Path) -> Option<String> {
