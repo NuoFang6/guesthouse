@@ -88,7 +88,6 @@ pub enum UiAction {
     SaveHardware,
     ToggleNetworkEnabled,
     SelectNetworkMode(String),
-    CycleForwardProtocol,
     AddPortForward,
     RemovePortForward(String),
     SaveNetwork,

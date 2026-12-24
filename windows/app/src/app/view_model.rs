@@ -465,7 +465,6 @@ fn network_vm(main: &Main, m: &Machine) -> NetworkDraftVm {
         forwards,
         new_host_port: main.pending_fwd_host.clone(),
         new_guest_port: main.pending_fwd_guest.clone(),
-        new_protocol: main.pending_fwd_proto.clone(),
         hyper_v_needed: matches!(main.hyper_v(), HyperV::Off),
         restart_pending: matches!(main.hyper_v(), HyperV::RestartPending),
         hyper_v_note: main.bridging().and_then(|b| b.reason.clone()),

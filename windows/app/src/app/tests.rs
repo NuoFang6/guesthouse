@@ -477,7 +477,6 @@ fn test_main(machines: Vec<Machine>) -> Main {
         draft: None,
         pending_fwd_host: String::new(),
         pending_fwd_guest: String::new(),
-        pending_fwd_proto: "tcp".to_owned(),
         bridge_ask: false,
         hyper_v_ask: false,
         hyper_v_asking: false,

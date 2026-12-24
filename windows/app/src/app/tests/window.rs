@@ -442,6 +442,28 @@ fn a_guest_on_the_own_vmm_is_reached_by_its_forwards_alone() {
 }
 
 #[test]
+fn a_forward_is_added_as_it_is_typed_and_is_tcp() {
+    let mut main = test_main(vec![machine()]);
+    let typed = |field, value: &str| UiAction::TextChanged { field, value: value.to_owned() };
+    let shown = after(
+        &mut main,
+        [
+            typed(TextFieldId::PortForwardHost, "8080"),
+            typed(TextFieldId::PortForwardGuest, "80"),
+            UiAction::AddPortForward,
+        ],
+    );
+    let forwards = &shown.machines[0].network.forwards;
+    let shown: Vec<_> =
+        forwards.iter().map(|it| [&it.protocol, &it.host_port, &it.guest_port].map(String::as_str)).collect();
+    assert_eq!(shown, [["tcp", "8080", "80"]]);
+    assert_eq!(
+        main.draft.as_ref().unwrap().settings().unwrap().forwards,
+        [Forward { host_port: 8080, guest_port: 80 }]
+    );
+}
+
+#[test]
 fn remote_desktop_is_asked_of_the_service_which_knows_where_it_is() {
     let mut main = test_main(vec![machine()]);
     let (jobs, asked) = std::sync::mpsc::channel();
