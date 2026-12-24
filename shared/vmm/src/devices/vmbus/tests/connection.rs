@@ -239,10 +239,10 @@ fn signal_fallback_rescind_release_reset_and_unload() {
     assert!(g.bridge.bus.lock().unwrap().worker.is_none());
 }
 
-/// The guest's call tells it what became of its own message. That we have no place for the reply is another
-/// matter, and none of what waited for that comes later.
+/// The guest's call tells it what became of its own message. That it doesn't take the reply is another matter, and
+/// the reply waits for it.
 #[test]
-fn a_message_that_was_carried_out_is_no_error_where_its_reply_is_lost() {
+fn a_message_that_was_carried_out_is_no_error_where_its_reply_waits() {
     let g = Guest::new();
     g.connect(VMBUS_VERSION_WIN10_V5_3);
     g.establish();
@@ -253,6 +253,9 @@ fn a_message_that_was_carried_out_is_no_error_where_its_reply_is_lost() {
     assert_eq!(g.post_on(1, &message(99, &[])), HV_STATUS_INVALID_PARAMETER, "there is no such message");
     g.synic.sint_off.store(false, Ordering::Release);
     g.eom();
+    g.reply(1);
+    g.reply(4);
+    assert_eq!(g.reply(6), message(6, &[1, 99, 0]));
     g.no_replies();
     g.post(&message(7, &[1]));
     g.post(&open(3, 0));
