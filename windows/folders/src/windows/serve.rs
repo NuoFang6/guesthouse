@@ -67,7 +67,7 @@ struct Fid {
 
 enum Open {
     Not,
-    File { file: File, read: bool, write: bool, append: bool },
+    File { file: File, id: u64, read: bool, write: bool, append: bool },
     Folder { entries: Vec<Entry>, _kept: Kept },
 }
 
@@ -384,12 +384,22 @@ impl Session {
                 &opened
             }
         };
-        let _alone = self.memory.resizes();
+        let _alone = self.memory.resizes(held::look(file)?.id);
         let seen = held::look(file)?;
-        if size > seen.allocated && !seen.may_have_holes() {
-            held::has_room(file, size - seen.allocated)?;
-        }
+        let takes = size > seen.allocated && !seen.may_have_holes();
+        let _room = takes.then(|| self.memory.takes(file, size - seen.allocated)).transpose()?;
         held::resize(file, size)
+    }
+
+    /// What an open file is, once it's emptied if it was opened for that.
+    fn emptied(&self, file: &File, empty: bool) -> Result<Seen, Refused> {
+        let seen = held::look(file)?;
+        if !empty {
+            return Ok(seen);
+        }
+        let _alone = self.memory.resizes(seen.id);
+        held::resize(file, 0)?;
+        held::look(file)
     }
 
     fn open(&mut self, body: &mut Decoder, reply: &mut Encoder) -> Result<(), Refused> {
@@ -414,11 +424,8 @@ impl Session {
         } else {
             self.room_for_a_file()?;
             let file = folder.file(path, read, write || empty)?;
-            if empty {
-                let _alone = self.memory.resizes();
-                held::resize(&file, 0)?;
-            }
-            Open::File { file, read, write, append: flags & open::O_APPEND != 0 }
+            let id = self.emptied(&file, empty)?.id;
+            Open::File { file, id, read, write, append: flags & open::O_APPEND != 0 }
         };
         self.opened(fid, open, seen.qid(), reply);
         Ok(())
@@ -442,16 +449,13 @@ impl Session {
             read_only: mode & 0o222 == 0,
         };
         let file = {
-            let _alone = self.memory.resizes();
-            let file = folder.make_file(&made.path, how)?;
-            if empty {
-                held::resize(&file, 0)?;
-            }
-            file
+            let _alone = self.memory.makes();
+            folder.make_file(&made.path, how)?
         };
-        let qid = held::look(&file)?.qid();
+        let seen = self.emptied(&file, empty)?;
         self.fids.insert(fid, made);
-        self.opened(fid, Open::File { file, read, write, append: flags & open::O_APPEND != 0 }, qid, reply);
+        let open = Open::File { file, id: seen.id, read, write, append: flags & open::O_APPEND != 0 };
+        self.opened(fid, open, seen.qid(), reply);
         Ok(())
     }
 
@@ -488,23 +492,15 @@ impl Session {
     fn write(&self, body: &mut Decoder, reply: &mut Encoder) -> Result<(), Refused> {
         let (fid, offset, count) = (body.u32()?, body.u64()?, body.u32()?);
         let data = body.take(count as usize)?;
-        let Open::File { file, write: true, append, .. } = &self.fid(fid)?.open else {
+        let Open::File { file, id, write: true, append, .. } = &self.fid(fid)?.open else {
             return Err(Refused(errno::EBADF));
         };
         let offset = (!append).then_some(offset);
-        let staying = self.memory.stays();
+        let _writing = self.memory.writes(*id);
         // What is there already can be written over even if the volume is full.
-        let written = if takes(&held::look(file)?, offset, count)?.is_none() {
-            held::write(file, offset, data)?
-        } else {
-            drop(staying);
-            let _alone = self.memory.resizes();
-            // Another connection may have changed it meanwhile.
-            if let Some(bytes) = takes(&held::look(file)?, offset, count)? {
-                held::has_room(file, bytes)?;
-            }
-            held::write(file, offset, data)?
-        };
+        let takes = takes(&held::look(file)?, offset, count)?;
+        let _room = takes.map(|bytes| self.memory.room(file, bytes)).transpose()?;
+        let written = held::write(file, offset, data)?;
         reply.u32(written as u32);
         Ok(())
     }
@@ -557,7 +553,7 @@ impl Session {
         let (fid, name) = (body.u32()?, body.str()?);
         let (folder, path) = self.place_to_change(fid)?;
         let path = below(path, &name)?;
-        let _alone = self.memory.resizes();
+        let _alone = self.memory.makes();
         folder.make_folder(&path)?.qid().put(reply);
         Ok(())
     }

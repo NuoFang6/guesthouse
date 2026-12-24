@@ -4,6 +4,7 @@
 
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
+use std::time::{Duration, Instant};
 
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_CASE_SENSITIVE_INFORMATION, FileCaseSensitiveInformation, NtSetInformationFile,
@@ -147,41 +148,115 @@ fn without_room_nothing_new_is_made_and_what_is_there_still_opens() {
     assert_eq!(fs::read_dir(&shared.inside).unwrap().count(), 1);
 }
 
-/// Each of two that look at the room at once would take what is there for one.
-#[test]
-fn one_at_a_time_takes_more_of_the_volume() {
-    let shared = Shared::new();
-    let memory = Arc::new(Memory::default());
-    let session = Session::new(shared.opener(), Arc::clone(&memory));
+/// A guest of its own, whose connection shares `memory` with the test.
+fn with_memory(shared: &Shared, memory: &Arc<Memory>) -> Guest {
+    let session = Session::new(shared.opener(), Arc::clone(memory));
     let mut guest = Guest::new(Wire { session, replies: Vec::new() });
     guest.version(65536).unwrap();
     let root = guest.new_fid();
     guest.attach(root, "shared", "nobody", 0).unwrap();
+    guest
+}
+
+type Does = fn(&mut Guest, u32);
+
+/// Has `does` done while `held` is held, and says whether it waited for that, which it is to do if it `waits`. One
+/// that isn't to has as long as a busy PC may take.
+fn waited<T>(held: T, waits: bool, does: impl FnOnce() + Send) -> bool {
+    let limit = Duration::from_millis(if waits { 200 } else { 20_000 });
+    std::thread::scope(|scope| {
+        let (since, other) = (Instant::now(), scope.spawn(does));
+        while !other.is_finished() && since.elapsed() < limit {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let waited = !other.is_finished();
+        drop(held);
+        other.join().unwrap();
+        waited
+    })
+}
+
+/// Each of two that look at the room at once would take what is there for one.
+#[test]
+fn room_is_promised_to_one_only() {
+    let shared = Shared::new();
+    let memory = Memory::default();
+    let file = fs::File::create(shared.inside.join("f")).unwrap();
+    let room = held::room(&file).unwrap();
+    let free = room.available * u64::from(room.unit);
+    let most = free / 4 * 3;
+    let promise = memory.room(&file, free / 2).unwrap();
+    assert_eq!(memory.room(&file, most).unwrap_err(), Refused(Errno::ENOSPC));
+    assert_eq!(memory.takes(&file, most).unwrap_err(), Refused(Errno::ENOSPC));
+    memory.room(&file, 1).unwrap();
+    drop(promise);
+    memory.room(&file, most).unwrap();
+    // What is taken at once isn't promised too.
+    assert_eq!(*memory.takes(&file, most).unwrap(), 0);
+}
+
+#[test]
+fn only_what_takes_room_waits_for_a_look_at_it() {
+    let shared = Shared::new();
+    let memory = Arc::new(Memory::default());
+    let mut guest = with_memory(&shared, &memory);
     write(&mut guest, "", "f", &"x".repeat(5000)).unwrap();
     let fid = opened(&mut guest, "f", open::O_RDWR).unwrap();
-    {
-        let _staying = memory.stays();
-        assert_eq!(guest.write(fid, 0, b"what takes nothing doesn't wait").unwrap(), 31);
-    }
-    type Takes = fn(&mut Guest, u32);
-    let takes: [(&str, Takes); 6] = [
-        ("a write", |guest, fid| assert_eq!(guest.write(fid, 1 << 20, b"x").unwrap(), 1)),
-        ("a size", |guest, fid| grown(guest, fid, 4 << 20).unwrap()),
-        ("a smaller size", |guest, fid| grown(guest, fid, 4000).unwrap()),
-        ("an emptied file", |guest, _| opened(guest, "f", open::O_WRONLY | open::O_TRUNC).map(drop).unwrap()),
-        ("a file", |guest, _| write(guest, "", "new", "").unwrap()),
-        ("a folder", |guest, _| guest.mkdir(0, "d", 0o755, 0).map(drop).unwrap()),
+    let all: [(&str, bool, Does); 6] = [
+        ("what is written over", false, |guest, fid| assert_eq!(guest.write(fid, 0, b"y").unwrap(), 1)),
+        ("a smaller size", false, |guest, fid| grown(guest, fid, 4500).unwrap()),
+        ("a write", true, |guest, fid| assert_eq!(guest.write(fid, 1 << 20, b"x").unwrap(), 1)),
+        ("a size", true, |guest, fid| grown(guest, fid, 4 << 20).unwrap()),
+        ("a file", true, |guest, _| write(guest, "", "new", "").unwrap()),
+        ("a folder", true, |guest, _| guest.mkdir(0, "d", 0o755, 0).map(drop).unwrap()),
     ];
-    for (what, takes) in takes {
-        let alone = memory.resizes();
-        std::thread::scope(|scope| {
-            let other = scope.spawn(|| takes(&mut guest, fid));
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            assert!(!other.is_finished(), "{what} waits for nobody");
-            drop(alone);
-        });
+    for (what, waits, does) in all {
+        assert_eq!(waited(memory.makes(), waits, || does(&mut guest, fid)), waits, "{what}");
     }
     assert!(shared.inside.join("new").exists() && shared.inside.join("d").exists());
+}
+
+/// However long Windows takes with one file, the guest's others are made, grown and emptied.
+#[test]
+fn a_long_write_holds_up_its_own_file_only() {
+    let shared = Shared::new();
+    let memory = Arc::new(Memory::default());
+    let mut guest = with_memory(&shared, &memory);
+    let file = |name: &str| fs::File::open(shared.inside.join(name)).unwrap();
+    let id = |name: &str| held::look(&file(name)).unwrap().id;
+    write(&mut guest, "", "f", "there").unwrap();
+    let (long, own) = (id("f"), opened(&mut guest, "f", open::O_RDWR).unwrap());
+    // One with a lock of its own.
+    let name = (0..9).map(|n| format!("other {n}")).find(|name| {
+        write(&mut guest, "", name, "there").unwrap();
+        !std::ptr::eq(memory.length(id(name)), memory.length(long))
+    });
+    let name = name.unwrap();
+    let other = opened(&mut guest, &name, open::O_RDWR).unwrap();
+    let written: Does = |guest, fid| assert_eq!(guest.write(fid, 1 << 20, b"x").unwrap(), 1);
+    let sized: Does = |guest, fid| grown(guest, fid, 2 << 20).unwrap();
+    let made: Does = |guest, _| {
+        let fid = walked(guest, "").unwrap();
+        guest.lcreate(fid, "new", open::O_WRONLY, 0o644, 0).map(drop).unwrap();
+        guest.mkdir(0, "d", 0o755, 0).map(drop).unwrap();
+    };
+    for (what, fid, waits, does) in [
+        ("another's write", other, false, written),
+        ("another's size", other, false, sized),
+        ("new ones", other, false, made),
+        // Writes to one file go side by side.
+        ("its own write", own, false, written),
+        ("its own size", own, true, sized),
+    ] {
+        // What a write holds that Windows has much to do for.
+        let writes = (memory.writes(long), memory.room(&file("f"), MOST_GAP).unwrap());
+        assert_eq!(waited(writes, waits, || does(&mut guest, fid)), waits, "{what}");
+    }
+    for (name, waits) in [(&name[..], false), ("f", true)] {
+        let emptied = || opened(&mut guest, name, open::O_WRONLY | open::O_TRUNC).map(drop).unwrap();
+        assert_eq!(waited(memory.writes(long), waits, emptied), waits, "{name}");
+        assert_eq!(file(name).metadata().unwrap().len(), 0);
+    }
 }
 
 /// What a write waited for may have made the file shorter.
@@ -189,27 +264,25 @@ fn one_at_a_time_takes_more_of_the_volume() {
 fn a_write_that_waited_looks_at_the_file_anew() {
     let shared = Shared::new();
     let memory = Arc::new(Memory::default());
-    let session = Session::new(shared.opener(), Arc::clone(&memory));
-    let mut guest = Guest::new(Wire { session, replies: Vec::new() });
-    guest.version(65536).unwrap();
-    let root = guest.new_fid();
-    guest.attach(root, "shared", "nobody", 0).unwrap();
+    let mut guest = with_memory(&shared, &memory);
     write(&mut guest, "", "f", "").unwrap();
     let fid = opened(&mut guest, "f", open::O_RDWR).unwrap();
+    let file = fs::OpenOptions::new().write(true).open(shared.inside.join("f")).unwrap();
+    let id = held::look(&file).unwrap().id;
     let long = MOST_GAP + (1 << 20);
     // At the end, where it takes more, and before it, where it takes none as long as the file is that long.
     for offset in [long, long - 1] {
         grown(&mut guest, fid, long).unwrap();
-        let alone = memory.resizes();
+        let alone = memory.resizes(id);
         std::thread::scope(|scope| {
             let other = scope.spawn(|| guest.write(fid, offset, b"x"));
-            std::thread::sleep(std::time::Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(200));
             assert!(!other.is_finished());
-            fs::OpenOptions::new().write(true).open(shared.inside.join("f")).unwrap().set_len(0).unwrap();
+            file.set_len(0).unwrap();
             drop(alone);
             assert_eq!(errno(other.join().unwrap()), errno::EFBIG, "{offset}");
         });
-        assert_eq!(fs::metadata(shared.inside.join("f")).unwrap().len(), 0);
+        assert_eq!(file.metadata().unwrap().len(), 0);
     }
 }
 
