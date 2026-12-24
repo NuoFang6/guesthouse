@@ -499,7 +499,7 @@ impl MmioDevice for TpmCrb {
         *state = CrbState::new(state.command + 1);
         drop(state);
         if let Err(err) = self.backend.reset() {
-            // The backend answers TPM_RC_FAILURE from now on. The guest can boot without it.
+            // The guest can boot without it: its commands fail, at least until the next reset.
             eprintln!("guesthouse-vmm: {} reset failed: {err}", self.backend.backend_name());
         }
     }
