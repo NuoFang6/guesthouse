@@ -26,6 +26,9 @@ struct Pretend {
     /// The bytes free wherever a machine is moved to. Plenty, unless it says.
     free_space: Option<u64>,
     disks: FileDisks,
+    /// The disks are Windows' own, and not the files that stand in for them.
+    #[cfg(windows)]
+    real_disks: bool,
     /// remoteman's host in the guest, at the far end of its serial port.
     remoteman: Arc<Remoteman>,
     /// The service's log.
@@ -263,7 +266,12 @@ impl Work for Pretend {
         owner.map(str::to_owned).into_iter().collect()
     }
 
-    fn grow(&self, _: &Path, size_gb: u64) -> Result<(), String> {
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    fn grow(&self, disk: &Path, size_gb: u64) -> Result<(), String> {
+        #[cfg(windows)]
+        if self.real_disks {
+            return guesthouse_host_windows::windows::grow_own_disk(disk, size_gb);
+        }
         self.grown.lock().unwrap().push(size_gb);
         Ok(())
     }
@@ -273,6 +281,10 @@ impl Work for Pretend {
     }
 
     fn disks(&self) -> &dyn Disks {
+        #[cfg(windows)]
+        if self.real_disks {
+            return &guesthouse_host_windows::windows::RealDisks;
+        }
         &self.disks
     }
 
@@ -951,6 +963,8 @@ mod mcp;
 mod native_vmm;
 #[cfg(windows)]
 mod native_vmm_live;
+#[cfg(windows)]
+mod native_vmm_live_disks;
 #[cfg(windows)]
 mod native_vmm_view;
 mod nested;

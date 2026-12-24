@@ -10,6 +10,8 @@ use super::*;
 use crate::os::RawObject;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) use connection::check_resampled_offers;
+use std::sync::atomic::AtomicUsize;
+use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
 use std::{fs::File, io::Write, os::fd::AsRawFd};
 
@@ -29,6 +31,8 @@ struct Synic {
     slot_busy: AtomicBool,
     /// The guest takes neither messages nor signals.
     sint_off: AtomicBool,
+    /// How often something was sent while it was off.
+    refused: AtomicUsize,
     single_slot: AtomicBool,
     eventfd_supported: AtomicBool,
     eventfd: Mutex<Option<(u32, RawObject)>>,
@@ -45,6 +49,7 @@ impl SynicBackend for Synic {
         assert_eq!((vp, sint, ty), (1, 2, 1));
         assert!(bytes.len() <= 240);
         if self.sint_off.load(Ordering::Acquire) {
+            self.refused.fetch_add(1, Ordering::Relaxed);
             return Err(VmmError::NoDevice);
         }
         if self.slot_busy.load(Ordering::Acquire) {
@@ -67,6 +72,7 @@ impl SynicBackend for Synic {
     fn signal_event_flag(&self, vp: u32, sint: u8, flag: u16) -> Result<(), VmmError> {
         assert_eq!(sint, 2);
         if self.sint_off.load(Ordering::Acquire) {
+            self.refused.fetch_add(1, Ordering::Relaxed);
             return Err(VmmError::NoDevice);
         }
         self.events.lock().unwrap().push((vp, flag));
@@ -486,6 +492,56 @@ fn a_signal_that_is_not_delivered_breaks_no_ring_and_is_made_up_for() {
             assert_eq!(signals(), 1, "it hears of it once");
         }
     }
+}
+
+/// Nothing else happens after the guest has the interrupt back: no packet, no message and no call.
+#[test]
+fn what_came_while_the_interrupt_was_masked_is_given_again() {
+    let g = Guest::new();
+    let channel = g.opened(0x50003);
+    g.bridge.start_workers().unwrap();
+    let signals = || g.synic.events.lock().unwrap().len();
+    let replies = || g.synic.replies.lock().unwrap().len();
+    for round in 1..=2 {
+        g.synic.sint_off.store(true, Ordering::Release);
+        // The ring has to be empty, or the packet needs no signal.
+        let sent = g.mem.read_u32_le(RX).unwrap();
+        g.mem.write_u32_le(RX + 4, sent).unwrap();
+        assert_eq!(channel.send_inband(b"x", 1, false), Ok(true));
+        g.post(&message(3, &[]));
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!((signals(), replies()), (round - 1, 0));
+        g.synic.sint_off.store(false, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (signals(), replies()) != (round, 2) {
+            assert!(Instant::now() < deadline, "{} signals and {} replies", signals(), replies());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        g.reply(1);
+        g.reply(4);
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!((signals(), replies()), (2, 0), "each once");
+}
+
+#[test]
+fn a_guest_that_never_takes_the_interrupt_is_seldom_asked() {
+    let g = Guest::new();
+    let channel = g.opened(0x50003);
+    g.bridge.start_workers().unwrap();
+    g.synic.sint_off.store(true, Ordering::Release);
+    assert_eq!(channel.send_inband(b"x", 1, false), Ok(true));
+    g.post(&message(3, &[]));
+    std::thread::sleep(Duration::from_millis(500));
+    // Twice at first, and then both after 1, 2, 4 and so on up to 256 milliseconds, once more for the second.
+    let refused = g.synic.refused.load(Ordering::Relaxed);
+    assert!((4..=24).contains(&refused), "{refused} times");
+    // Nothing is left to give after these.
+    g.bridge.reset();
+    std::thread::sleep(Duration::from_millis(300));
+    let refused = g.synic.refused.load(Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(g.synic.refused.load(Ordering::Relaxed), refused);
 }
 
 #[test]
