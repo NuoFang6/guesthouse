@@ -5,6 +5,7 @@
 
 use super::native_vmm_live::build::{DATA_AT, calls, initrd, program};
 use super::native_vmm_live::needs::{for_every_container, skipped, vmm_and_kernel};
+use super::native_vmm_live::own_name;
 use super::network::{log, net, problems, start_and_run};
 use super::remote_view::{HOST, PHONE, info, share, shown, wait_view};
 use super::*;
@@ -14,11 +15,12 @@ use guesthouse_host_windows::windows::native_vmm::{self, Parts, Running};
 use guesthouse_remote_view_core::ctl_wire::{ANSWER, ASK};
 use guesthouse_remote_view_core::share::ShareState;
 use std::net::{Ipv4Addr, UdpSocket};
+use std::sync::LazyLock;
 use std::time::Instant;
 
 /// How long each step may take, which is far more than it does even on a busy PC.
 const LIMIT: Duration = Duration::from_secs(180);
-const NAME: &str = "win";
+static NAME: LazyLock<String> = LazyLock::new(|| own_name("view"));
 const REMOTEMAN: u16 = 7791;
 const SAYS_ITS_ADDRESS: &str = "guesthouse: address: 10.0.2.15";
 /// What a datagram begins with that has the guest restart.
@@ -136,7 +138,7 @@ fn stand_in_for_remoteman() -> Vec<u8> {
 fn wait_until(service: &Arc<Service<Pretend>>, what: &str, mut is_so: impl FnMut() -> bool) {
     let started = Instant::now();
     while !is_so() {
-        assert!(started.elapsed() < LIMIT, "{what}: {:?}", log(service, NAME));
+        assert!(started.elapsed() < LIMIT, "{what}: {:?}", log(service, &NAME));
         thread::sleep(Duration::from_millis(20));
     }
 }
@@ -209,12 +211,12 @@ fn other_devices_reach_the_guest_while_the_switch_is_on_and_nothing_listens_othe
     }
 
     let service = &setup.service;
-    ask(service, Request::Create { machine: NewMachine { card: Card::None, ..new_machine(&setup, NAME) } });
+    ask(service, Request::Create { machine: NewMachine { card: Card::None, ..new_machine(&setup, &NAME) } });
     let settings =
         MachineSettings { vmm_backend: VmmBackend::Native, tpm: false, ..hardware(2048, Card::None) };
-    assert_eq!(change(service, settings), [Answer::Ok]);
+    assert_eq!(ask(service, Request::Change { name: NAME.clone(), settings }), [Answer::Ok]);
     // What a set-up machine has, in place of what the pretended setup made.
-    let disk = service.machines().store.disk(NAME);
+    let disk = service.machines().store.disk(&NAME);
     fs::remove_file(&disk).unwrap();
     disk::create_vhdx(&disk, 1 << 30).unwrap();
     Record { guest: Guest::Windows, installed: true, ..Record::default() }.save(&disk).unwrap();
@@ -222,28 +224,29 @@ fn other_devices_reach_the_guest_while_the_switch_is_on_and_nothing_listens_othe
     struct Ends(Arc<Running>);
     impl Drop for Ends {
         fn drop(&mut self) {
-            self.0.end(&vm_id(NAME));
+            self.0.end(&vm_id(&NAME));
         }
     }
     let _ends = Ends(Arc::clone(&running));
 
-    let starts =
-        || log(service, NAME).iter().filter(|event| **event == Event::Guest(SAYS_ITS_ADDRESS.into())).count();
+    let starts = || {
+        log(service, &NAME).iter().filter(|event| **event == Event::Guest(SAYS_ITS_ADDRESS.into())).count()
+    };
     let off = |what: &str| {
         wait_until(service, what, || {
             let machines = service.machines().lock();
-            machines[NAME].state == State::Off && machines[NAME].idle()
+            machines[&*NAME].state == State::Off && machines[&*NAME].idle()
         });
         assert!(net(service).rules.is_empty(), "{what}");
     };
 
     // Off, it's as it was. On, two devices at once get their own answers, as large as they come.
-    start_and_run(service, NAME);
+    start_and_run(service, &NAME);
     wait_until(service, "the guest never started", || starts() == 1);
     thread::sleep(Duration::from_millis(300));
     assert_eq!(net(service).calls, [""; 0]);
-    let port = info(share(service, NAME, Some(true))).port.unwrap();
-    wait_view(service, NAME, ShareState::Listening);
+    let port = info(share(service, &NAME, Some(true))).port.unwrap();
+    wait_view(service, &NAME, ShareState::Listening);
     assert_eq!(net(service).calls[1], format!("open_view {port} 10.0.2.15:{REMOTEMAN} through"));
     let (one, two) = (Device::new(), Device::new());
     one.reaches(service, port, b"one");
@@ -252,11 +255,11 @@ fn other_devices_reach_the_guest_while_the_switch_is_on_and_nothing_listens_othe
 
     // What the service asks on the serial port is answered there, and shown to nobody else.
     wait_until(service, "remoteman never said its status", || {
-        let shown = shown(service, NAME);
+        let shown = shown(service, &NAME);
         shown.fingerprint.as_deref() == Some(HOST)
             && shown.devices.iter().any(|device| device.name == "Phone")
     });
-    assert!(!log(service, NAME).iter().any(|event| format!("{event:?}").contains("ctl")));
+    assert!(!log(service, &NAME).iter().any(|event| format!("{event:?}").contains("ctl")));
     let console = || fs::read_to_string(disk.with_extension("console.log")).unwrap();
     let kept_no_answer =
         |console: &str| console.contains(SAYS_ITS_ADDRESS) && !console.contains("guesthouse: ctl");
@@ -267,23 +270,23 @@ fn other_devices_reach_the_guest_while_the_switch_is_on_and_nothing_listens_othe
     let closed = |service| {
         wait_until(service, "the port stays open", || is_free(port) && net(service).rules.is_empty());
     };
-    share(service, NAME, Some(false));
+    share(service, &NAME, Some(false));
     closed(service);
     let taken = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
     assert!(!one.hears_back(port, b"nobody"));
-    share(service, NAME, Some(true));
-    wait_view(service, NAME, ShareState::Failed);
-    assert!(shown(service, NAME).reason.unwrap().contains(&port.to_string()));
+    share(service, &NAME, Some(true));
+    wait_view(service, &NAME, ShareState::Failed);
+    assert!(shown(service, &NAME).reason.unwrap().contains(&port.to_string()));
     assert!(net(service).rules.is_empty());
     drop(taken);
-    share(service, NAME, Some(false));
-    wait_view(service, NAME, ShareState::Off);
-    share(service, NAME, Some(true));
-    wait_view(service, NAME, ShareState::Listening);
+    share(service, &NAME, Some(false));
+    wait_view(service, &NAME, ShareState::Off);
+    share(service, &NAME, Some(true));
+    wait_view(service, &NAME, ShareState::Listening);
     one.reaches(service, port, b"back");
 
     // A guest that restarts does so in its VMM. Its network and the relay stay, and the devices find it again.
-    let of_now = || (running.reach(&vm_id(NAME)).unwrap().process, net(service).calls.len());
+    let of_now = || (running.reach(&vm_id(&NAME)).unwrap().process, net(service).calls.len());
     let before = of_now();
     one.0.send_to(&[RESTART], (Ipv4Addr::LOCALHOST, port)).unwrap();
     wait_until(service, "the guest never restarted", || starts() == 2);
@@ -300,32 +303,32 @@ fn other_devices_reach_the_guest_while_the_switch_is_on_and_nothing_listens_othe
         });
     }
     let began = Instant::now();
-    share(service, NAME, Some(false));
+    share(service, &NAME, Some(false));
     closed(service);
     assert!(began.elapsed() < Duration::from_secs(10), "it took {:?}", began.elapsed());
-    share(service, NAME, Some(true));
-    wait_view(service, NAME, ShareState::Listening);
+    share(service, &NAME, Some(true));
+    wait_view(service, &NAME, ShareState::Listening);
 
     // Ended at once, it leaves nothing behind.
-    running.end(&vm_id(NAME)).unwrap().unwrap();
+    running.end(&vm_id(&NAME)).unwrap().unwrap();
     off("it never ended");
     assert!(is_free(port));
-    assert!(running.reach(&vm_id(NAME)).is_none());
+    assert!(running.reach(&vm_id(&NAME)).is_none());
     assert!(kept_no_answer(&console()), "{}", console());
 
     // The switch stays on for the next start, which a stop ends. This guest doesn't mind being asked to shut
     // down, so it's asked twice.
-    start_and_run(service, NAME);
+    start_and_run(service, &NAME);
     wait_until(service, "the guest never started again", || starts() == 3);
-    wait_view(service, NAME, ShareState::Listening);
+    wait_view(service, &NAME, ShareState::Listening);
     two.reaches(service, port, b"two again");
     for _ in 0..2 {
-        ask(service, Request::Stop { name: NAME.into() });
-        super::wait_for(service, NAME, State::Stopping);
+        ask(service, Request::Stop { name: NAME.clone() });
+        super::wait_for(service, &NAME, State::Stopping);
     }
     off("it never stopped");
     assert!(is_free(port));
 
-    let [problem] = &problems(service, NAME)[..] else { panic!("{:?}", problems(service, NAME)) };
+    let [problem] = &problems(service, &NAME)[..] else { panic!("{:?}", problems(service, &NAME)) };
     assert!(problem.contains(&format!("port {port}")), "{problem}");
 }
