@@ -221,12 +221,7 @@ impl NetEngine {
                             progress = true;
                             conn.last_activity = ConnectionInstant::now();
                         }
-                        Err(err) if is_passing(&err) => {
-                            if !conn.read_armed && self.kq.add_read(fd, tag).is_ok() {
-                                conn.read_armed = true;
-                            }
-                            break;
-                        }
+                        Err(err) if is_passing(&err) => break,
                         Err(_) => {
                             fatal = true;
                             break;
@@ -282,6 +277,18 @@ impl NetEngine {
                 }
                 filter.s2c_out.drain(..sent);
                 progress = true;
+            }
+
+            // Answers that there is no room for stay with the server's connection. Being told of them again
+            // and again would keep the loop running until the guest takes some.
+            if !conn.host_eof {
+                let has_room = filter.s2c_in.len() < MAX_DNS_TCP_FRAME_BUF;
+                if has_room && !conn.read_armed {
+                    conn.read_armed = self.kq.add_read(fd, tag).is_ok();
+                } else if !has_room && conn.read_armed {
+                    self.kq.disable_read(fd, tag);
+                    conn.read_armed = false;
+                }
             }
         }
 
