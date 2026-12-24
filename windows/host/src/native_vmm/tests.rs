@@ -449,6 +449,9 @@ fn what_its_settings_lack_the_vmm_for_is_known_before_a_start() {
     assert!(
         lacks_for(&nested, Guest::Windows, true, false, None)[0].contains("virtual machines of its own, and")
     );
+    let sharing = BootSettings { shares: much.shares, ..nested.clone() };
+    let lacks = lacks_for(&sharing, Guest::Linux, true, false, None);
+    assert!(lacks.len() == 1 && lacks[0].ends_with("which its shared folders need"), "{lacks:?}");
     let on_this_pc = lacks_for(&nested, Guest::Linux, true, false, Some("not here".into()));
     assert!(on_this_pc[0].ends_with("doesn't offer on this PC: not here"), "{on_this_pc:?}");
 }
