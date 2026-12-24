@@ -24,8 +24,18 @@ impl Drop for Ends {
 #[test]
 #[ignore = "it takes a minute, as the service's stop does"]
 fn a_guest_that_does_not_go_is_asked_hurried_and_ended_in_time() {
+    stops("stop-live", false);
+}
+
+#[test]
+#[ignore = "it takes a minute, as the service's stop does"]
+fn a_paused_guest_goes_on_and_is_asked_hurried_and_ended_in_time() {
+    stops("stop-paused-live", true);
+}
+
+fn stops(called: &str, paused: bool) {
     let Some((vmm, kernel)) = vmm_and_kernel() else { return };
-    let files = std::env::temp_dir().join(format!("gh-requests-stop-live-{}", std::process::id()));
+    let files = std::env::temp_dir().join(format!("gh-requests-{called}-{}", std::process::id()));
     let start = Start::Kernel {
         kernel: files.join("kernel"),
         initrd: files.join("initrd"),
@@ -41,13 +51,18 @@ fn a_guest_that_does_not_go_is_asked_hurried_and_ended_in_time() {
             native_vmm::boot(&settings, sink, stop, ctl, &running)
         })
     };
+    let pauses: Box<Pauses> = {
+        let running = Arc::clone(&running);
+        Box::new(move |id, on, sink| running.pause(id, on, sink))
+    };
     let work = Pretend {
         native_vmm: NativeVmm { available: true, reason: None },
         linux_installer: Some(files.join("image.iso")),
         boots: Some(boots),
+        pauses: Some(pauses),
         ..Pretend::default()
     };
-    let setup = setup("stop-live", work);
+    let setup = setup(called, work);
     assert_eq!(setup.root, files);
     fs::copy(kernel, files.join("kernel")).unwrap();
     // It does nothing at the press of its power button.
@@ -78,6 +93,10 @@ fn a_guest_that_does_not_go_is_asked_hurried_and_ended_in_time() {
     service.work.ended.lock().unwrap().clear();
 
     let id = vm_id(NAME);
+    if paused {
+        assert_eq!(ask(service, Request::Pause { name: NAME.into() }), [Answer::Ok]);
+        assert_eq!(status(service)[0].state, State::Paused);
+    }
     let started = Instant::now();
     let stopping = {
         let service = Arc::clone(service);
