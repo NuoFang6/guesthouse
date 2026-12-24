@@ -5,6 +5,7 @@ mod drives;
 mod native;
 mod news;
 mod pages;
+mod pausing;
 mod platform;
 mod stopping;
 mod window;

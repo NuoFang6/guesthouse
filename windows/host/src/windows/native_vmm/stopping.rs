@@ -35,6 +35,8 @@ pub(super) struct Stopping {
     asked: Option<Instant>,
     asked_again: bool,
     failed: bool,
+    /// Whether it was said that the guest is paused and won't go on.
+    told_paused: bool,
     /// Whether it was said why the guest is asked by force, and whether it has been.
     told_to_hurry: bool,
     by_force: bool,
@@ -52,6 +54,7 @@ impl Stopping {
             asked: None,
             asked_again: false,
             failed: false,
+            told_paused: false,
             told_to_hurry: false,
             by_force: false,
             told_late: false,
@@ -65,11 +68,11 @@ impl Stopping {
     /// The guest is to shut down. `up` is whether the VMM answers yet.
     pub(super) fn wish(&mut self, up: bool, vmm: &Vmm, sink: &dyn Sink) {
         self.wished = true;
+        vmm.hold.stops(sink);
         if !up {
             sink.note("The guest is asked to shut down once it has started. Asking again stops it at once.");
             return;
         }
-        sink.state(State::Stopping);
         self.told_to_wait = vmm.sets_windows_up.load(Ordering::SeqCst);
         sink.note(if self.told_to_wait {
             SETS_UP_FIRST
@@ -82,6 +85,18 @@ impl Stopping {
     pub(super) fn go_on(&mut self, now: Instant, vmm: &Vmm, control: &dyn VmmControl, sink: &dyn Sink) {
         if !self.wished {
             return;
+        }
+        // A paused one goes on first, as it would hear nothing. Until it does, all that is wished stays so, and its
+        // time to go by itself doesn't begin.
+        match vmm.hold.wake(control) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                if !std::mem::replace(&mut self.told_paused, true) {
+                    sink.problem(format!("The guest couldn't be asked to shut down yet: {error}"));
+                }
+                return;
+            }
         }
         let button_first = vmm.button_first.load(Ordering::SeqCst);
         let had_its_time =

@@ -62,6 +62,8 @@ impl Main {
                 Step::Section(section) => Message::Section(Some(section.label().to_owned())),
                 Step::Start => Message::Start,
                 Step::Stop => Message::Stop,
+                Step::Pause => Message::Pause,
+                Step::Continue => Message::Continue,
                 Step::Screen => Message::Screen,
                 Step::AllMachines => {
                     self.leave_for(true);

@@ -20,6 +20,7 @@ mod kept;
 mod needs;
 mod partitions;
 mod parts;
+mod pausing;
 mod sound;
 mod stops;
 mod tpm;

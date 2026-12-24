@@ -11,6 +11,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use self::pid_file::PidFile;
+use super::net_card::NetCard;
 use super::{Q35Board, WhpResetCause, WhpVcpuManager};
 use crate::arch::x86_64::serial::{Com1SerialPipe, SERIAL_PIPE_ENDS};
 use crate::arch::x86_64::{Ich9PmDevice, X86PFlash};
@@ -172,6 +173,7 @@ pub(super) struct WindowsControlTarget {
     sound: Option<Arc<HdaPci>>,
     ramfb: Option<Arc<RamFb>>,
     com1: Arc<crate::arch::x86_64::Com1Serial>,
+    pub(super) net_card: Option<NetCard>,
     input: MachineInputRouter,
     pub(super) sandbox: Arc<OnceLock<SandboxReport>>,
 }
@@ -207,6 +209,7 @@ impl WindowsControlTarget {
             sound,
             ramfb: board.ramfb.clone(),
             com1: Arc::clone(&board.com1),
+            net_card: None,
             input: MachineInputRouter::with_com1(None, board.xhci.clone(), Arc::clone(&board.com1)),
             sandbox: Arc::default(),
         }
@@ -268,6 +271,9 @@ impl VmControlTarget for WindowsControlTarget {
 
     fn stop(&self) -> Result<(), String> {
         self.vcpus.stop().map_err(|e| e.to_string())?;
+        if let Some(card) = &self.net_card {
+            card.set_paused(true);
+        }
         if let Some(sound) = &self.sound {
             sound.set_paused(true);
         }
@@ -282,6 +288,9 @@ impl VmControlTarget for WindowsControlTarget {
 
     fn cont(&self) -> Result<(), String> {
         self.vcpus.cont().map_err(|e| e.to_string())?;
+        if let Some(card) = &self.net_card {
+            card.set_paused(false);
+        }
         if let Some(sound) = &self.sound {
             sound.set_paused(false);
         }

@@ -152,6 +152,11 @@ impl Main {
                     self.stop_machine(&name);
                 }
             }
+            Message::Pause | Message::Continue => {
+                if let Some(name) = self.selected.clone() {
+                    self.pause_machine(&name, matches!(message, Message::Pause));
+                }
+            }
             Message::ForceStopAnswered(confirmed) => self.force_stop_answered(confirmed),
             Message::More(key) => match key.as_deref() {
                 Some(DELETE_KEY) => self.deleting = self.selected.clone(),

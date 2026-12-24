@@ -247,6 +247,10 @@ impl Work for HostWork {
         self.native.hurry(id);
     }
 
+    fn pause(&self, id: &str, on: bool, sink: &dyn Sink) -> Result<(), String> {
+        self.native.pause(id, on, sink)
+    }
+
     fn end(&self, id: &str) {
         if let Some(ended) = self.native.end(id) {
             if let Err(error) = ended {

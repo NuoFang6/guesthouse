@@ -5,7 +5,7 @@
 #[path = "../../../../host/src/windows/native_vmm/tests/guest.rs"]
 #[allow(dead_code)] // the host's tests have the rest
 pub(super) mod build;
-mod guest;
+pub(super) mod guest;
 #[path = "../../../../host/src/windows/native_vmm/tests/needs.rs"]
 pub(super) mod needs;
 

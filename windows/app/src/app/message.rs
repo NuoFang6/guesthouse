@@ -56,6 +56,8 @@ pub enum Message {
     ReportStartOver,
     Start,
     Stop,
+    Pause,
+    Continue,
     More(Option<String>),
     DeleteAnswered(bool),
     ForceStopAnswered(bool),

@@ -52,7 +52,14 @@ struct Pretend {
     native_vmm: Mutex<NativeVmm>,
     /// Runs its machines for real, where a test says how.
     boots: Option<Box<Boots>>,
+    /// Each machine paused, or let go on, by its ID, and why the VMM won't, where a test says.
+    paused: Mutex<Vec<(String, bool)>>,
+    keeps: Mutex<Option<String>>,
+    /// Pauses its machines for real, where a test says how.
+    pauses: Option<Box<Pauses>>,
 }
+
+type Pauses = dyn Fn(&str, bool, &dyn Sink) -> Result<(), String> + Send + Sync;
 
 type Boots =
     dyn Fn(&BootSettings, Arc<dyn Sink>, Arc<AtomicBool>, GuestCtl) -> Result<(), String> + Send + Sync;
@@ -265,6 +272,16 @@ impl Work for Pretend {
         while self.ends_hang.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    fn pause(&self, id: &str, on: bool, sink: &dyn Sink) -> Result<(), String> {
+        self.paused.lock().unwrap().push((id.to_owned(), on));
+        if let Some(pauses) = &self.pauses {
+            return pauses(id, on, sink);
+        }
+        self.keeps.lock().unwrap().clone().map_or(Ok(()), Err)?;
+        sink.state(if on { State::Paused } else { State::Running });
+        Ok(())
     }
 
     fn open_viewer(&self, id: &str, _name: &str, linux: bool, _card: Option<&str>) -> Result<(), String> {
@@ -860,6 +877,9 @@ mod new_machine_live;
 mod own_vmm;
 mod owners;
 mod pairing;
+mod pausing;
+#[cfg(windows)]
+mod pausing_live;
 mod places;
 mod ports;
 use ports::linux_setup;

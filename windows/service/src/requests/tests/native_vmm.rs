@@ -8,11 +8,11 @@ use guesthouse_host_windows::firmware_state::{of_hyper_v, variables};
 use guesthouse_host_windows::native_vmm::tpm_state;
 use guesthouse_remote_view_core::share::ShareState;
 
-fn native() -> MachineSettings {
+pub(super) fn native() -> MachineSettings {
     MachineSettings { vmm_backend: VmmBackend::Native, ..hardware(8192, Card::None) }
 }
 
-fn has_it() -> Pretend {
+pub(super) fn has_it() -> Pretend {
     Pretend { native_vmm: platform_stands(HyperV::On).into(), ..Pretend::default() }
 }
 

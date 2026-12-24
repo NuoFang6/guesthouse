@@ -78,6 +78,11 @@ pub trait Work: Send + Sync + 'static {
     /// Has the machine known by `id`, whose guest was asked to shut down, do so without waiting for its programs.
     /// Only Guesthouse's own VMM has a way to say that to a guest.
     fn hurry(&self, _id: &str) {}
+    /// Pauses the machine known by `id`, or has it go on, and tells `sink` where it stands then.
+    /// An error is what follows the machine's name.
+    fn pause(&self, _id: &str, _on: bool, _sink: &dyn Sink) -> Result<(), String> {
+        Err("can't be paused here.".into())
+    }
     /// The owner of the file or folder at `path`, as a SID.
     fn files_owner(&self, path: &Path) -> Option<String>;
     /// The accounts this PC keeps a profile for, as SIDs, Windows' own among them.
@@ -337,6 +342,8 @@ impl<W: Work> Service<W> {
             Request::Start { name } => self.start(&name, connection),
             Request::Stop { name } => self.stop(&name),
             Request::End { name } => self.end(&name),
+            Request::Pause { name } => self.pause(&name, true),
+            Request::Continue { name } => self.pause(&name, false),
             Request::Screen { name } => self.screen(&name),
             Request::View { name } => self.view(&name),
             Request::Delete { name } => self.delete(&name),
@@ -950,6 +957,7 @@ mod moving;
 mod own_vmm;
 mod owners;
 mod pairing;
+mod pausing;
 mod remote_view;
 mod screens;
 mod ssh_port;
