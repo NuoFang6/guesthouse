@@ -71,6 +71,8 @@ jobs:
         run: make -C guest/drivers/linux-pvg/vdec check
       - name: The drive setup's manifest and its undo, on a made-up system
         run: sh tests/windows/drive-manifest.sh && bash tests/windows/drive-manifest.sh
+      - name: Guest mode on a made-up system
+        run: sh tests/windows/guest-mode.sh && bash tests/windows/guest-mode.sh
       - name: Release notes, on a made-up repo
         run: python3 tests/release-notes/test.py
       - name: The attribution check, on a made-up repo
