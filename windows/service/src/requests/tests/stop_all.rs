@@ -1,0 +1,148 @@
+//! What the service does with its machines as it stops itself, or as this PC shuts down.
+
+use super::*;
+
+const LONG: Duration = Duration::from_secs(120);
+
+/// How a pretend machine's run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    ByItsGuest,
+    AtOnce,
+}
+
+/// Runs a machine as both VMMs do: asked once its guest shuts down, which takes a moment, and asked again it's
+/// ended at once.
+fn shuts_down(sink: &dyn Sink, stop: &AtomicBool) -> Ended {
+    until(|| stop.swap(false, Ordering::SeqCst));
+    sink.state(State::Stopping);
+    goes(stop)
+}
+
+/// The moment that a guest takes to shut down. It's longer than the service takes to ask all of them.
+fn goes(stop: &AtomicBool) -> Ended {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(1) {
+        if stop.swap(false, Ordering::SeqCst) {
+            return Ended::AtOnce;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ended::ByItsGuest
+}
+
+fn until(done: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !done() {
+        assert!(started.elapsed() < LONG, "it never happens");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A service with a machine called win that runs as `run` says, and how each run of it ended.
+fn with_a_machine(
+    test: &str,
+    run: impl Fn(&dyn Sink, &AtomicBool) -> Ended + Send + Sync + 'static,
+) -> (Setup, Arc<Mutex<Vec<Ended>>>) {
+    let ended = Arc::<Mutex<Vec<_>>>::default();
+    let kept = Arc::clone(&ended);
+    let boots: Box<Boots> = Box::new(move |_, sink, stop, _| {
+        let how = run(sink.as_ref(), &stop);
+        kept.lock().unwrap().push(how);
+        sink.state(State::Off);
+        Ok(())
+    });
+    let setup = setup(test, Pretend { boots: Some(boots), ..Pretend::default() });
+    // What the service ends as it starts is no part of this.
+    setup.service.work.ended.lock().unwrap().clear();
+    ask(&setup.service, Request::Create { machine: new_machine(&setup, "win") });
+    assert_eq!(ask(&setup.service, Request::Start { name: "win".into() }), [Answer::Ok]);
+    (setup, ended)
+}
+
+/// The service stops, and nothing of it ends the machine but its guest.
+fn stops_with_its_guest(setup: &Setup, ended: &Mutex<Vec<Ended>>) {
+    setup.service.stop_all(LONG);
+    assert_eq!(*ended.lock().unwrap(), [Ended::ByItsGuest]);
+    assert!(setup.service.machines().lock()["win"].idle());
+    assert!(setup.service.work.ended.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_running_machine_is_asked_and_waited_for() {
+    let (setup, ended) = with_a_machine("all-running", |sink, stop| {
+        sink.state(State::Running);
+        shuts_down(sink, stop)
+    });
+    wait_for(&setup.service, "win", State::Running);
+    stops_with_its_guest(&setup, &ended);
+}
+
+#[test]
+fn a_machine_that_is_shutting_down_already_is_waited_for_and_not_asked_again() {
+    let (setup, ended) = with_a_machine("all-stopping", |sink, stop| {
+        sink.state(State::Running);
+        shuts_down(sink, stop)
+    });
+    wait_for(&setup.service, "win", State::Running);
+    assert_eq!(ask(&setup.service, Request::Stop { name: "win".into() }), [Answer::Ok]);
+    wait_for(&setup.service, "win", State::Stopping);
+    stops_with_its_guest(&setup, &ended);
+}
+
+/// Guesthouse's own VMM takes the wish before its guest can be asked, and says that it's stopping only then.
+#[test]
+fn a_machine_that_was_asked_while_it_started_is_not_asked_again() {
+    let (setup, ended) = with_a_machine("all-starting", |sink, stop| {
+        sink.state(State::Starting);
+        until(|| stop.swap(false, Ordering::SeqCst));
+        sink.state(State::Installing);
+        goes(stop)
+    });
+    wait_for(&setup.service, "win", State::Starting);
+    assert_eq!(ask(&setup.service, Request::Stop { name: "win".into() }), [Answer::Ok]);
+    // Its stand-in for the wish being taken.
+    wait_for(&setup.service, "win", State::Installing);
+    stops_with_its_guest(&setup, &ended);
+}
+
+/// On Hyper-V, a Windows that has just been set up is shut down for its card and started again, and nobody
+/// asked for that.
+#[test]
+fn a_machine_that_restarts_for_its_card_is_asked_once_it_starts_again() {
+    let (setup, ended) = with_a_machine("all-card", |sink, stop| {
+        sink.state(State::Stopping);
+        if goes(stop) == Ended::AtOnce {
+            return Ended::AtOnce;
+        }
+        sink.state(State::Starting);
+        shuts_down(sink, stop)
+    });
+    wait_for(&setup.service, "win", State::Stopping);
+    stops_with_its_guest(&setup, &ended);
+}
+
+#[test]
+fn a_machine_that_was_asked_already_and_does_not_go_is_ended_after_the_same_time() {
+    let ends = Arc::new(AtomicBool::new(false));
+    let hangs = Arc::clone(&ends);
+    let (setup, _) = with_a_machine("all-hangs", move |sink, stop| {
+        sink.state(State::Running);
+        until(|| stop.swap(false, Ordering::SeqCst));
+        sink.state(State::Stopping);
+        until(|| hangs.load(Ordering::SeqCst));
+        Ended::AtOnce
+    });
+    wait_for(&setup.service, "win", State::Running);
+    ask(&setup.service, Request::Stop { name: "win".into() });
+    wait_for(&setup.service, "win", State::Stopping);
+    let service = Arc::clone(&setup.service);
+    let grace = Duration::from_millis(500);
+    let started = Instant::now();
+    let stopping = thread::spawn(move || service.stop_all(grace));
+    until(|| !setup.service.work.ended.lock().unwrap().is_empty());
+    assert!(started.elapsed() >= grace, "it had its time");
+    assert_eq!(*setup.service.work.ended.lock().unwrap(), ["guesthouse-win"]);
+    ends.store(true, Ordering::SeqCst);
+    stopping.join().unwrap();
+}

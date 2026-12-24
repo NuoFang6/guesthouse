@@ -168,6 +168,11 @@ pub fn arm(
     Ok(())
 }
 
+/// The setup's disk is made on nothing, which is looked at each time before Windows opens it.
+pub fn is_on_nothing(files: &Path) -> Result<(), String> {
+    super::is_on_nothing(files, "Setting the system up for Guesthouse again makes this disk anew.")
+}
+
 /// After a start with the setup's disk: how the setup went, from its disk; the manifest kept beside
 /// the record; and the disk gone. Nothing to do when the start had no setup's disk.
 #[allow(clippy::disallowed_methods)] // the host's own files, not a guest's disk
@@ -176,8 +181,7 @@ pub fn finish(disk: &Path, sink: &dyn Sink) -> Result<(), String> {
     if !files.is_file() {
         return Ok(());
     }
-    // It's made on nothing.
-    disk::names_no_parent(&files).map_err(|error| error.to_string())?;
+    is_on_nothing(&files)?;
     let mut attached = VirtualDisk::open(&files, disk::Kind::Vhdx).map_err(|error| error.to_string())?;
     attached.attach(false).map_err(|error| error.to_string())?;
     let found = volumes(&attached)?;

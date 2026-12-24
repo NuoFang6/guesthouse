@@ -344,7 +344,7 @@ pub(super) fn all_of(mut file: &File) -> Vec<u8> {
 /// Every part that a process takes from itself has to take, and more isn't required of one that nobody started
 /// in a container.
 fn confine() {
-    match crate::sandbox::windows::enter(applied().contained()).unwrap() {
+    match crate::sandbox::windows::enter(applied().contained(), false).unwrap() {
         SandboxStatus::Partial { missing } => {
             assert!(Part::ALL.iter().all(|part| !missing.contains(&part.name())), "{missing:?}");
         }

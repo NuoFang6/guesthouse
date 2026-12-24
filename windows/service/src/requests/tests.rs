@@ -974,4 +974,5 @@ mod snapshots;
 mod viewer;
 use snapshots::{set_up, wait_idle};
 mod start_refusals;
+mod stop_all;
 use network::FakeNet;

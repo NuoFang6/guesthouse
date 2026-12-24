@@ -72,7 +72,8 @@ impl Machine {
         on_console_end(move || vcpus.request_shutdown(ExitReason::Quit))
             .map_err(|e| format!("watch the console: {e}"))?;
         // All it works with is open.
-        let status = crate::sandbox::windows::enter(cfg.require_sandbox)?;
+        let own_net_helper = machine.net_card.is_some() && cfg.net_helper_handles.is_none();
+        let status = crate::sandbox::windows::enter(cfg.require_sandbox, own_net_helper)?;
         let _ = machine.sandbox.set(SandboxReport::from_status(&status));
         Ok(machine)
     }

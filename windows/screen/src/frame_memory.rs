@@ -181,10 +181,9 @@ pub(crate) mod tests {
         rows.chunks(picture.stride as usize).flat_map(|bytes| &bytes[..row]).copied().collect()
     }
 
-    /// On Windows' own renderer, so on no graphics card.
     #[test]
     fn pictures_become_textures_and_one_of_the_same_size_is_used_again() {
-        let device = Device::on_no_card().unwrap();
+        let device = Device::for_tests();
         let painter = Painter::new();
         let memory = FrameMemory::map(&painter.for_viewer()).unwrap();
         let mut texture: Option<ID3D11Texture2D> = None;

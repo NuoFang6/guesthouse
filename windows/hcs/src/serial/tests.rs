@@ -229,11 +229,15 @@ fn a_read_or_write_gives_up_at_its_end_and_the_port_goes_on() {
     let port = SerialPort::open(&name, &[Server::Process(std::process::id())]).unwrap();
     let started = Instant::now();
     let patience = Duration::from_millis(150);
+    // The longest that Windows' clock has. A wait can end that much early, and nobody minds: it's only there so that
+    // nothing waits forever.
+    let tick = Duration::from_millis(16);
     let mut buffer = [0u8; 16];
     let error = port.read_until(&mut buffer, started + patience).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-    // Not before. How much later is up to how busy this PC is.
-    assert!((patience..Duration::from_secs(20)).contains(&started.elapsed()), "{:?}", started.elapsed());
+    // How much later is up to how busy this PC is.
+    let waited = started.elapsed();
+    assert!((patience - tick..Duration::from_secs(20)).contains(&waited), "{waited:?}");
     // More than the pipe holds, with nobody reading it.
     let error = port.write_all_until(&vec![0; 1 << 20], Instant::now() + patience).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);

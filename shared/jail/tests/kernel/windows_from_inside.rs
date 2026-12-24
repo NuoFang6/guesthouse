@@ -213,9 +213,12 @@ fn window() {
 /// Windows says yes to a thread that hasn't used the window system, whatever the others did.
 fn window_elsewhere() {
     load(Path::new("user32.dll"), LOAD_LIBRARY_SEARCH_SYSTEM32).unwrap();
-    let failed = std::thread::spawn(|| give_up(&[Part::WindowSystem])).join().unwrap();
-    let parts: Vec<Part> = failed.iter().map(|(part, _)| *part).collect();
-    assert_eq!(parts, [Part::WindowSystem], "{failed:?}");
+    let elsewhere = || std::thread::spawn(|| give_up(&[Part::WindowSystem])).join().unwrap();
+    // The policy is on after the first time, which makes it no better.
+    for failed in [elsewhere(), elsewhere(), give_up(&[Part::WindowSystem])] {
+        let parts: Vec<Part> = failed.iter().map(|(part, _)| *part).collect();
+        assert_eq!(parts, [Part::WindowSystem], "{failed:?}");
+    }
 }
 
 fn handle() {

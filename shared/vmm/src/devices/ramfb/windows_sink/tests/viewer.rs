@@ -26,6 +26,7 @@ use windows_sys::Win32::Foundation::GetHandleInformation;
 use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 
 use super::super::super::gpu::{Direct3D, function};
+use super::super::super::test_card;
 use super::memory::Window;
 use super::*;
 use crate::os::pipe_tests::Client;
@@ -86,6 +87,7 @@ impl Card {
     /// As in the VMM, Direct3D is only loaded here. The other tests of this program confine themselves, which
     /// one that is linked to it can't do whole.
     pub(crate) fn on(adapter: &IDXGIAdapter1) -> Self {
+        test_card::check(adapter).unwrap();
         let (mut device, mut context) = (None, None);
         let (kind, flags) = (D3D_DRIVER_TYPE_UNKNOWN, D3D11_CREATE_DEVICE_BGRA_SUPPORT);
         let (none, sdk) = (null_mut(), D3D11_SDK_VERSION);

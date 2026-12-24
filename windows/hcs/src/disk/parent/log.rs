@@ -17,6 +17,9 @@ use std::os::windows::fs::FileExt;
 const LONGEST: u64 = 64 * MIB;
 /// The most that is made zeros. The table of the largest disk there can be is a quarter of that.
 const MOST_ZEROS: u64 = 1 << 30;
+/// How far past the file's end a log may reach. Windows makes the file longer before the log says so, and a power
+/// cut takes only what wasn't flushed, of which there were never more than 256 MiB in merges of up to 4 GiB.
+const MOST_LOST: u64 = 1 << 30;
 /// An entry's own fields, and each description of a change behind them.
 const HEAD: usize = 64;
 const DESCRIPTION: usize = 32;
@@ -105,14 +108,18 @@ impl Log {
 
     /// All that Windows could change in the file from this log. It is more than what it would, as each entry
     /// counts, whether or not it is whole and among the newest.
-    pub(super) fn may_change(&self) -> io::Result<Vec<Range<u64>>> {
+    ///
+    /// The file is `len` bytes long. A log that reaches far past that is neither Windows' nor our VMM's.
+    pub(super) fn may_change(&self, len: u64) -> io::Result<Vec<Range<u64>>> {
         let mut changes = Vec::new();
+        let mut longest = 0;
         // No log needs the same bytes gone over again and again.
         let mut budget = self.ring.len();
         for (index, head) in self.ring.as_chunks::<PAGE>().0.iter().enumerate() {
             if &head[..4] != b"loge" || head[32..48] != *self.guid() {
                 continue;
             }
+            longest = longest.max(le64(head, 56));
             let count = le32(head, 24) as usize;
             budget = budget.checked_sub(count).ok_or_else(senseless)?;
             for number in 0..count.min(self.ring.len() / DESCRIPTION) {
@@ -127,9 +134,14 @@ impl Log {
                 // Windows refuses a disk with one of another number.
                 if change[24..32] == head[16..24] {
                     let start = le64(change, 16);
-                    changes.push(start..start.saturating_add(length));
+                    let end = start.saturating_add(length);
+                    longest = longest.max(end);
+                    changes.push(start..end);
                 }
             }
+        }
+        if longest > len.saturating_add(MOST_LOST) {
+            return Err(damaged("its log wants it far longer than it is"));
         }
         Ok(changes)
     }

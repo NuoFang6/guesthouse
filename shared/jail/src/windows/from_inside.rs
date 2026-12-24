@@ -11,6 +11,7 @@ use std::io;
 use std::mem::size_of;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, CreateWellKnownSid, GetSidSubAuthority, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_REMOVED,
     SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
@@ -157,15 +158,21 @@ fn policy(policy: PROCESS_MITIGATION_POLICY, flags: u32) -> io::Result<()> {
 
 /// Windows refuses the policy only to a thread that has called win32k itself. Asked from another one it says
 /// yes, and the first still makes windows. A library that calls it does so on whichever thread loads it, so
-/// one that is there counts as a call. The policy is still asked for then, for the threads to come.
+/// one that is there counts as a call. The policy is still asked for then, for the threads to come. It is on from
+/// then on, so that the process has to remember that it came too late.
 fn no_window_system() -> io::Result<()> {
+    static TOO_LATE: AtomicBool = AtomicBool::new(false);
     let already = policy_flags(ProcessSystemCallDisablePolicy)? & ON != 0;
     // SAFETY: names of libraries that end in a zero, which are only looked for.
     let used = [w!("user32.dll"), w!("win32u.dll")]
         .into_iter()
         .any(|name| !unsafe { GetModuleHandleW(name) }.is_null());
+    // Before the policy is on, for another thread that finds it so.
+    if used && !already {
+        TOO_LATE.store(true, Ordering::SeqCst);
+    }
     policy(ProcessSystemCallDisablePolicy, ON)?;
-    if already || !used { Ok(()) } else { Err(io::Error::other("it has used it already")) }
+    if TOO_LATE.load(Ordering::SeqCst) { Err(io::Error::other("it has used it already")) } else { Ok(()) }
 }
 
 fn policy_flags(policy: PROCESS_MITIGATION_POLICY) -> io::Result<u32> {

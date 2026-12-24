@@ -10,7 +10,13 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Wdk::Storage::FileSystem::{FILE_PIPE_CONNECTED_STATE, FILE_PIPE_REJECT_REMOTE_CLIENTS};
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY};
+use windows_sys::Win32::Security::{
+    CreateWellKnownSid, DuplicateTokenEx, RevertToSelf, SID_AND_ATTRIBUTES, SecurityImpersonation,
+    SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_MANDATORY_LABEL,
+    TOKEN_QUERY, TokenImpersonation, TokenIntegrityLevel, WinLowLabelSid,
+};
 use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken, SetThreadToken};
 
 use super::super::security::access_text_of;
 use super::*;
@@ -143,6 +149,55 @@ fn only_the_user_may_open_a_pipe_and_only_on_this_computer() {
     let client = Client::connect(&name);
     assert_eq!(access_text_of(&client.pipe).unwrap(), wanted);
     wait_for(|| ends.iter_mut().any(|end| end.accept().unwrap()));
+}
+
+/// Does `as_it` on this thread as a program that the user's own account runs with little trust, such as a
+/// browser's sandbox.
+fn with_little_trust<T>(as_it: impl FnOnce() -> T) -> T {
+    let done = |succeeded: BOOL| assert_ne!(succeeded, 0, "{}", io::Error::last_os_error());
+    let mut low = [0u32; 17];
+    let mut size = size_of_val(&low) as u32;
+    let (mut own, mut token) = (null_mut(), null_mut());
+    // SAFETY: the buffers are as long as said, and what they are for goes with the class. Both tokens are new
+    // handles, freed at the end, and the second is for this thread alone.
+    unsafe {
+        done(CreateWellKnownSid(WinLowLabelSid, null_mut(), low.as_mut_ptr().cast(), &raw mut size));
+        done(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &raw mut own));
+        let _own = OwnedHandle::from_raw_handle(own.cast());
+        let access = TOKEN_QUERY | TOKEN_IMPERSONATE | TOKEN_ADJUST_DEFAULT;
+        let kind = TokenImpersonation;
+        done(DuplicateTokenEx(own, access, null(), SecurityImpersonation, kind, &raw mut token));
+        let _token = OwnedHandle::from_raw_handle(token.cast());
+        // As a label of trust, in Windows' SDK.
+        let sid = SID_AND_ATTRIBUTES { Sid: low.as_mut_ptr().cast(), Attributes: 0x20 };
+        let label = TOKEN_MANDATORY_LABEL { Label: sid };
+        let length = size_of_val(&label) as u32;
+        done(SetTokenInformation(token, TokenIntegrityLevel, (&raw const label).cast(), length));
+        done(SetThreadToken(null(), token));
+        let result = as_it();
+        done(RevertToSelf());
+        result
+    }
+}
+
+/// What `docs/security.md` says. A VMM in a container can't ask for more trust than it has, but Windows keeps such
+/// programs from what one single container is let at. The last list shows that it's this that does it.
+#[test]
+fn the_users_programs_of_little_trust_get_at_no_pipe() {
+    let user = own_user().unwrap();
+    let lists = [
+        (access_text(&user, None), false),
+        (access_text(&user, Some("S-1-15-2-1-2-3-4-5-6-7")), false),
+        (format!("O:{user}D:P(A;;FA;;;{user})S:(ML;;NWNR;;;LW)"), true),
+    ];
+    for (list, lets_in) in lists {
+        let name = new_name();
+        let access = Descriptor::from_text(&list).unwrap();
+        let _end = PipeEnd::new(&wide(&name).unwrap(), &access, 1, BUFFER, true).unwrap();
+        let opened = with_little_trust(|| Client::try_connect(&name).map(drop));
+        let refused = opened.err().and_then(|error| error.raw_os_error());
+        assert_eq!(refused, (!lets_in).then_some(ERROR_ACCESS_DENIED as i32), "{list}");
+    }
 }
 
 #[test]

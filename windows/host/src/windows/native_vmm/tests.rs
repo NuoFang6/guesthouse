@@ -53,6 +53,7 @@ impl Folder {
             console_log: self.path("console.log"),
             // It has no pipe to answer on.
             patience: Duration::ZERO,
+            second_press_after: LIMIT,
             restart_pause: Duration::from_millis(10),
             told: Vec::new(),
             jail: false,
