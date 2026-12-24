@@ -611,7 +611,22 @@ mod linux_tests {
         );
         assert!(gpu.contains("if [ \"$on_hyper_v\" = yes ] && [ -f /etc/guesthouse/desktop ] && ! modprobe"));
         assert!(gpu.contains("if [ \"$on_hyper_v\" = yes ] && [ -x /usr/lib/wsl/lib/nvidia-smi ]; then\n"));
-        let elsewhere = place("if [ \"$on_hyper_v\" = no ]; then\n");
+        // Hyper-V's sockets aren't there, and a machine that comes from Hyper-V stops asking for them.
+        let list = "/etc/modules-load.d/guesthouse-hv_sock.conf";
+        let taken_away = gpu.split_once("if [ \"$on_hyper_v\" = no ]; then\n").unwrap().1;
+        let taken_away = taken_away.split_once("\nelif [ -f ").unwrap().0;
+        assert!(taken_away.ends_with(&format!("rm -f {list}")), "{taken_away}");
+        let install = file("install.sh");
+        let guarded = "if ! grep -qsx Guesthouse /sys/class/dmi/id/sys_vendor; then\n    cp ";
+        assert!(
+            install
+                .split_once(guarded)
+                .unwrap()
+                .1
+                .starts_with("\"$files/guesthouse/guesthouse-hv_sock.conf\"")
+        );
+        assert_eq!(install.matches("guesthouse-hv_sock.conf\" \"$target").count(), 1);
+        let elsewhere = place("\nif [ \"$on_hyper_v\" = no ]; then\n    say ");
         assert!(elsewhere < place("\nelif ! modprobe dxgkrnl"));
         assert!(!gpu[..elsewhere].contains("modprobe dxgkrnl"));
     }

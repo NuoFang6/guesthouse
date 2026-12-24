@@ -32,8 +32,12 @@ chroot "$target" systemctl enable /usr/lib/guesthouse/guesthouse-shutdown.servic
 # at every start, so a guest installed before them has them too.
 cp "$files/guesthouse/guesthouse-ssh.socket" "$files/guesthouse/guesthouse-ssh.service" \
     "$target/etc/systemd/system/"
-cp "$files/guesthouse/guesthouse-hv_sock.conf" "$target/etc/modules-load.d/"
-chmod 0644 "$target/etc/systemd/system/guesthouse-ssh.socket" "$target/etc/systemd/system/guesthouse-ssh.service"     "$target/etc/modules-load.d/guesthouse-hv_sock.conf"
+chmod 0644 "$target/etc/systemd/system/guesthouse-ssh.socket" "$target/etc/systemd/system/guesthouse-ssh.service"
+# On Guesthouse's own VMM another module may have the sockets already, and hv_sock then fails at each start.
+if ! grep -qsx Guesthouse /sys/class/dmi/id/sys_vendor; then
+    cp "$files/guesthouse/guesthouse-hv_sock.conf" "$target/etc/modules-load.d/"
+    chmod 0644 "$target/etc/modules-load.d/guesthouse-hv_sock.conf"
+fi
 chroot "$target" systemctl enable guesthouse-ssh.socket
 
 # A machine made with a desktop says which in its files disk's guesthouse\desktop. Ubuntu's gets it

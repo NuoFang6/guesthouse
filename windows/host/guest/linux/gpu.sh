@@ -123,7 +123,10 @@ for unit in guesthouse-ssh.socket guesthouse-ssh.service; do
         install -m 644 "$files/guesthouse/$unit" "$units/$unit" && changed=yes
     fi
 done
-if [ -f "$files/guesthouse/guesthouse-hv_sock.conf" ] &&
+if [ "$on_hyper_v" = no ]; then
+    # Another module may have the sockets there, and systemd would say at each start that hv_sock failed.
+    rm -f /etc/modules-load.d/guesthouse-hv_sock.conf
+elif [ -f "$files/guesthouse/guesthouse-hv_sock.conf" ] &&
     ! cmp -s "$files/guesthouse/guesthouse-hv_sock.conf" /etc/modules-load.d/guesthouse-hv_sock.conf; then
     install -m 644 "$files/guesthouse/guesthouse-hv_sock.conf" /etc/modules-load.d/guesthouse-hv_sock.conf
 fi
