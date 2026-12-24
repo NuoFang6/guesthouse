@@ -2,15 +2,13 @@
 //! Hand-audited C ABI declarations for Apple's ARM64 `Hypervisor.framework` (macOS 15–27).
 //!
 //! Direct `extern "C"` linkage is restricted to symbols available since macOS 11–15.0 so
-//! binaries launch cleanly on macOS 15, 26, and 27. Symbols introduced in macOS 26.0 and
-//! macOS 27.0 are resolved lazily via `dlsym(RTLD_DEFAULT, ...)` and cached in `OnceLock`.
+//! binaries launch cleanly on macOS 15, 26, and 27. Symbols introduced in macOS 15.2, 26.0,
+//! and 27.0 are resolved lazily via `dlsym(RTLD_DEFAULT, ...)` and cached in `OnceLock`.
 
 #![allow(non_camel_case_types)]
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-use core::ffi::{CStr, c_void};
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-use std::sync::OnceLock;
+use core::ffi::c_void;
 
 // ---------------------------------------------------------------------------
 // Return codes (usr/include/arm64/hv/hv_kern_types.h)
@@ -136,6 +134,14 @@ pub struct hv_vcpu_exit_t {
 #[repr(C, align(16))]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct hv_simd_fp_uchar16_t(pub [u8; 16]);
+
+/// SME PSTATE control flags (`PSTATE.SM` and `PSTATE.ZA`, macOS 15.2+).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct hv_vcpu_sme_state_t {
+    pub streaming_sve_mode_enabled: bool,
+    pub za_storage_enabled: bool,
+}
 
 /// ARM64 general-purpose and control register identifiers.
 pub type hv_reg_t = u32;
@@ -788,204 +794,161 @@ pub unsafe fn hv_vcpu_set_simd_fp_reg(
 }
 
 // ---------------------------------------------------------------------------
-// Runtime weak-linked symbols via dlsym (macOS 26.0 / 27.0)
+// Runtime weak-linked symbols via dlsym (macOS 15.2 / 26.0 / 27.0)
 // ---------------------------------------------------------------------------
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn lookup_symbol(name: &'static CStr) -> *mut c_void {
-    // SAFETY: `name` is a static NUL-terminated C string.
-    let ptr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
-    if !ptr.is_null() {
-        return ptr;
-    }
+mod weak {
+    use core::ffi::{CStr, c_void};
+    use std::sync::OnceLock;
 
-    // Fallback: if a test binary dead-stripped the Hypervisor framework load command because it
-    // only queries optional symbols, explicitly open the framework from the dyld shared cache.
-    static FW_HANDLE: OnceLock<usize> = OnceLock::new();
-    let handle = *FW_HANDLE.get_or_init(|| {
-        let path = c"/System/Library/Frameworks/Hypervisor.framework/Hypervisor";
-        // SAFETY: `path` is a static NUL-terminated C string.
-        unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) as usize }
-    }) as *mut c_void;
-    if handle.is_null() {
-        return core::ptr::null_mut();
-    }
-    // SAFETY: `handle` is a valid dlopen handle and `name` is NUL-terminated.
-    unsafe { libc::dlsym(handle, name.as_ptr()) }
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-macro_rules! weak_hv_fn {
-    (
-        $resolver:ident,
-        $sym_name:literal,
-        $fn_ty:ty
-    ) => {
-        fn $resolver() -> Option<$fn_ty> {
-            static CELL: OnceLock<Option<$fn_ty>> = OnceLock::new();
-            *CELL.get_or_init(|| {
-                let ptr = lookup_symbol($sym_name);
-                if ptr.is_null() {
-                    None
-                } else {
-                    // SAFETY: `ptr` was resolved from Hypervisor.framework with the exact C ABI
-                    // signature audited from the macOS 27.2 SDK headers.
-                    Some(unsafe { core::mem::transmute::<*mut c_void, $fn_ty>(ptr) })
-                }
-            })
-        }
+    use super::{
+        HV_UNSUPPORTED, hv_ipa_granule_t, hv_return_t, hv_tlbi_op_t, hv_vcpu_sme_state_t, hv_vcpu_t,
+        hv_vm_config_t,
     };
-}
 
-// macOS 26.0 IPA granule configuration symbols
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-type FnGetDefaultIpaGranule = unsafe extern "C" fn(*mut hv_ipa_granule_t) -> hv_return_t;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-type FnGetIpaGranule = unsafe extern "C" fn(hv_vm_config_t, *mut hv_ipa_granule_t) -> hv_return_t;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-type FnSetIpaGranule = unsafe extern "C" fn(hv_vm_config_t, hv_ipa_granule_t) -> hv_return_t;
+    fn lookup_symbol(name: &'static CStr) -> *mut c_void {
+        // SAFETY: `name` is a static NUL-terminated C string.
+        let ptr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+        if !ptr.is_null() {
+            return ptr;
+        }
 
-// macOS 27.0 vCPU symbols
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-type FnGetWfiTime = unsafe extern "C" fn(hv_vcpu_t, *mut u64) -> hv_return_t;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-type FnInvalidateTlb = unsafe extern "C" fn(hv_vcpu_t, hv_tlbi_op_t, u64) -> hv_return_t;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-type FnGetSerror = unsafe extern "C" fn(hv_vcpu_t, *mut bool) -> hv_return_t;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-type FnSetSerror = unsafe extern "C" fn(hv_vcpu_t, bool) -> hv_return_t;
+        // Fallback: if a test binary dead-stripped the Hypervisor framework load command because
+        // it only queries optional symbols, explicitly open the framework from the dyld shared cache.
+        static FW_HANDLE: OnceLock<usize> = OnceLock::new();
+        let handle = *FW_HANDLE.get_or_init(|| {
+            let path = c"/System/Library/Frameworks/Hypervisor.framework/Hypervisor";
+            // SAFETY: `path` is a static NUL-terminated C string.
+            unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) as usize }
+        }) as *mut c_void;
+        if handle.is_null() {
+            return core::ptr::null_mut();
+        }
+        // SAFETY: `handle` is a valid dlopen handle and `name` is NUL-terminated.
+        unsafe { libc::dlsym(handle, name.as_ptr()) }
+    }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-weak_hv_fn!(sym_get_default_ipa_granule, c"hv_vm_config_get_default_ipa_granule", FnGetDefaultIpaGranule);
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-weak_hv_fn!(sym_get_ipa_granule, c"hv_vm_config_get_ipa_granule", FnGetIpaGranule);
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-weak_hv_fn!(sym_set_ipa_granule, c"hv_vm_config_set_ipa_granule", FnSetIpaGranule);
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-weak_hv_fn!(sym_get_wfi_time, c"hv_vcpu_get_wait_for_interrupt_time", FnGetWfiTime);
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-weak_hv_fn!(sym_invalidate_tlb, c"hv_vcpu_invalidate_tlb", FnInvalidateTlb);
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-weak_hv_fn!(sym_get_serror, c"hv_vcpu_get_serror", FnGetSerror);
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-weak_hv_fn!(sym_set_serror, c"hv_vcpu_set_serror", FnSetSerror);
+    macro_rules! weak_hv_fns {
+        ($(
+            $resolver:ident => $sym_name:literal :
+            pub unsafe fn $fn_name:ident($($arg:ident: $arg_ty:ty),* $(,)?) -> hv_return_t;
+        )*) => {$(
+            fn $resolver() -> Option<unsafe extern "C" fn($($arg_ty),*) -> hv_return_t> {
+                static CELL: OnceLock<Option<unsafe extern "C" fn($($arg_ty),*) -> hv_return_t>> =
+                    OnceLock::new();
+                *CELL.get_or_init(|| {
+                    let ptr = lookup_symbol($sym_name);
+                    if ptr.is_null() {
+                        None
+                    } else {
+                        // SAFETY: `ptr` was resolved from Hypervisor.framework with the exact
+                        // C ABI signature audited from the macOS SDK headers.
+                        Some(unsafe {
+                            core::mem::transmute::<
+                                *mut c_void,
+                                unsafe extern "C" fn($($arg_ty),*) -> hv_return_t,
+                            >(ptr)
+                        })
+                    }
+                })
+            }
 
-/// Whether all macOS 26.0 IPA granule configuration symbols are present at runtime.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub fn has_ipa_granule_symbols() -> bool {
-    sym_get_default_ipa_granule().is_some()
-        && sym_get_ipa_granule().is_some()
-        && sym_set_ipa_granule().is_some()
-}
+            /// Weak-linked `Hypervisor.framework` symbol resolved via `dlsym`.
+            ///
+            /// # Safety
+            /// Caller must uphold the `Hypervisor.framework` thread-ownership, handle, and
+            /// pointer preconditions for this C ABI symbol.
+            pub unsafe fn $fn_name($($arg: $arg_ty),*) -> hv_return_t {
+                match $resolver() {
+                    // SAFETY: caller upholds the Hypervisor.framework C ABI preconditions.
+                    Some(f) => unsafe { f($($arg),*) },
+                    None => HV_UNSUPPORTED,
+                }
+            }
+        )*};
+    }
 
-/// Whether macOS 27.0 `hv_vcpu_get_wait_for_interrupt_time` is present at runtime.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub fn has_wfi_time_symbol() -> bool {
-    sym_get_wfi_time().is_some()
-}
+    weak_hv_fns! {
+        // macOS 15.2 SME symbols (hv_sme_config.h, hv_vcpu.h)
+        sym_sme_get_max_svl_bytes => c"hv_sme_config_get_max_svl_bytes":
+            pub unsafe fn hv_sme_config_get_max_svl_bytes(value: *mut usize) -> hv_return_t;
+        sym_vcpu_get_sme_state => c"hv_vcpu_get_sme_state":
+            pub unsafe fn hv_vcpu_get_sme_state(vcpu: hv_vcpu_t, sme_state: *mut hv_vcpu_sme_state_t) -> hv_return_t;
+        sym_vcpu_set_sme_state => c"hv_vcpu_set_sme_state":
+            pub unsafe fn hv_vcpu_set_sme_state(vcpu: hv_vcpu_t, sme_state: *const hv_vcpu_sme_state_t) -> hv_return_t;
 
-/// Whether macOS 27.0 `hv_vcpu_invalidate_tlb` is present at runtime.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub fn has_invalidate_tlb_symbol() -> bool {
-    sym_invalidate_tlb().is_some()
-}
+        // macOS 26.0 IPA granule configuration symbols (hv_vm_config.h)
+        sym_get_default_ipa_granule => c"hv_vm_config_get_default_ipa_granule":
+            pub unsafe fn hv_vm_config_get_default_ipa_granule(granule: *mut hv_ipa_granule_t) -> hv_return_t;
+        sym_get_ipa_granule => c"hv_vm_config_get_ipa_granule":
+            pub unsafe fn hv_vm_config_get_ipa_granule(config: hv_vm_config_t, granule: *mut hv_ipa_granule_t) -> hv_return_t;
+        sym_set_ipa_granule => c"hv_vm_config_set_ipa_granule":
+            pub unsafe fn hv_vm_config_set_ipa_granule(config: hv_vm_config_t, granule: hv_ipa_granule_t) -> hv_return_t;
 
-/// Whether macOS 27.0 `hv_vcpu_{get,set}_serror` symbols are present at runtime.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub fn has_serror_symbols() -> bool {
-    sym_get_serror().is_some() && sym_set_serror().is_some()
-}
+        // macOS 27.0 vCPU symbols (hv_vcpu.h)
+        sym_get_wfi_time => c"hv_vcpu_get_wait_for_interrupt_time":
+            pub unsafe fn hv_vcpu_get_wait_for_interrupt_time(vcpu: hv_vcpu_t, time: *mut u64) -> hv_return_t;
+        sym_invalidate_tlb => c"hv_vcpu_invalidate_tlb":
+            pub unsafe fn hv_vcpu_invalidate_tlb(vcpu: hv_vcpu_t, op: hv_tlbi_op_t, param: u64) -> hv_return_t;
+        sym_get_serror => c"hv_vcpu_get_serror":
+            pub unsafe fn hv_vcpu_get_serror(vcpu: hv_vcpu_t, pending: *mut bool) -> hv_return_t;
+        sym_set_serror => c"hv_vcpu_set_serror":
+            pub unsafe fn hv_vcpu_set_serror(vcpu: hv_vcpu_t, pending: bool) -> hv_return_t;
+    }
 
-/// Weak-linked `hv_vm_config_get_default_ipa_granule` (macOS 26.0+).
-///
-/// # Safety
-/// `granule` must be a valid writable pointer.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub unsafe fn hv_vm_config_get_default_ipa_granule(granule: *mut hv_ipa_granule_t) -> hv_return_t {
-    match sym_get_default_ipa_granule() {
-        // SAFETY: caller upholds pointer validity.
-        Some(f) => unsafe { f(granule) },
-        None => HV_UNSUPPORTED,
+    /// Whether macOS 15.2 `hv_sme_config_get_max_svl_bytes` is present at runtime.
+    pub fn has_sme_max_svl_symbol() -> bool {
+        sym_sme_get_max_svl_bytes().is_some()
+    }
+
+    /// Whether macOS 15.2 `hv_vcpu_{get,set}_sme_state` symbols are present at runtime.
+    pub fn has_sme_state_symbols() -> bool {
+        sym_vcpu_get_sme_state().is_some() && sym_vcpu_set_sme_state().is_some()
+    }
+
+    /// Whether all macOS 15.2 SME symbols are present at runtime.
+    pub fn has_sme_symbols() -> bool {
+        has_sme_max_svl_symbol() && has_sme_state_symbols()
+    }
+
+    /// Whether all macOS 26.0 IPA granule configuration symbols are present at runtime.
+    pub fn has_ipa_granule_symbols() -> bool {
+        sym_get_default_ipa_granule().is_some()
+            && sym_get_ipa_granule().is_some()
+            && sym_set_ipa_granule().is_some()
+    }
+
+    /// Whether macOS 27.0 `hv_vcpu_get_wait_for_interrupt_time` is present at runtime.
+    pub fn has_wfi_time_symbol() -> bool {
+        sym_get_wfi_time().is_some()
+    }
+
+    /// Whether macOS 27.0 `hv_vcpu_invalidate_tlb` is present at runtime.
+    pub fn has_invalidate_tlb_symbol() -> bool {
+        sym_invalidate_tlb().is_some()
+    }
+
+    /// Whether macOS 27.0 `hv_vcpu_{get,set}_serror` symbols are present at runtime.
+    pub fn has_serror_symbols() -> bool {
+        sym_get_serror().is_some() && sym_set_serror().is_some()
+    }
+
+    /// Eagerly resolve and cache all optional `dlsym` symbols so no lazy `dlopen`/`dlsym`
+    /// filesystem probe occurs after Seatbelt sandbox entry.
+    pub fn pre_resolve_optional_symbols() {
+        let _ = sym_sme_get_max_svl_bytes();
+        let _ = sym_vcpu_get_sme_state();
+        let _ = sym_vcpu_set_sme_state();
+        let _ = sym_get_default_ipa_granule();
+        let _ = sym_get_ipa_granule();
+        let _ = sym_set_ipa_granule();
+        let _ = sym_get_wfi_time();
+        let _ = sym_invalidate_tlb();
+        let _ = sym_get_serror();
+        let _ = sym_set_serror();
     }
 }
 
-/// Weak-linked `hv_vm_config_get_ipa_granule` (macOS 26.0+).
-///
-/// # Safety
-/// `config` must be a valid `hv_vm_config_t` and `granule` must be writable.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub unsafe fn hv_vm_config_get_ipa_granule(
-    config: hv_vm_config_t,
-    granule: *mut hv_ipa_granule_t,
-) -> hv_return_t {
-    match sym_get_ipa_granule() {
-        // SAFETY: caller upholds handle and pointer validity.
-        Some(f) => unsafe { f(config, granule) },
-        None => HV_UNSUPPORTED,
-    }
-}
-
-/// Weak-linked `hv_vm_config_set_ipa_granule` (macOS 26.0+).
-///
-/// # Safety
-/// `config` must be a valid `hv_vm_config_t`.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub unsafe fn hv_vm_config_set_ipa_granule(config: hv_vm_config_t, granule: hv_ipa_granule_t) -> hv_return_t {
-    match sym_set_ipa_granule() {
-        // SAFETY: caller upholds handle validity.
-        Some(f) => unsafe { f(config, granule) },
-        None => HV_UNSUPPORTED,
-    }
-}
-
-/// Weak-linked `hv_vcpu_get_wait_for_interrupt_time` (macOS 27.0+).
-///
-/// # Safety
-/// Must be called on the thread owning `vcpu`; `time` must be writable.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub unsafe fn hv_vcpu_get_wait_for_interrupt_time(vcpu: hv_vcpu_t, time: *mut u64) -> hv_return_t {
-    match sym_get_wfi_time() {
-        // SAFETY: caller upholds thread ownership and pointer validity.
-        Some(f) => unsafe { f(vcpu, time) },
-        None => HV_UNSUPPORTED,
-    }
-}
-
-/// Weak-linked `hv_vcpu_invalidate_tlb` (macOS 27.0+).
-///
-/// # Safety
-/// Must be called on the thread owning `vcpu`.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub unsafe fn hv_vcpu_invalidate_tlb(vcpu: hv_vcpu_t, op: hv_tlbi_op_t, param: u64) -> hv_return_t {
-    match sym_invalidate_tlb() {
-        // SAFETY: caller upholds thread ownership.
-        Some(f) => unsafe { f(vcpu, op, param) },
-        None => HV_UNSUPPORTED,
-    }
-}
-
-/// Weak-linked `hv_vcpu_get_serror` (macOS 27.0+).
-///
-/// # Safety
-/// Must be called on the thread owning `vcpu`; `pending` must be writable.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub unsafe fn hv_vcpu_get_serror(vcpu: hv_vcpu_t, pending: *mut bool) -> hv_return_t {
-    match sym_get_serror() {
-        // SAFETY: caller upholds thread ownership and pointer validity.
-        Some(f) => unsafe { f(vcpu, pending) },
-        None => HV_UNSUPPORTED,
-    }
-}
-
-/// Weak-linked `hv_vcpu_set_serror` (macOS 27.0+).
-///
-/// # Safety
-/// Must be called on the thread owning `vcpu`.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub unsafe fn hv_vcpu_set_serror(vcpu: hv_vcpu_t, pending: bool) -> hv_return_t {
-    match sym_set_serror() {
-        // SAFETY: caller upholds thread ownership.
-        Some(f) => unsafe { f(vcpu, pending) },
-        None => HV_UNSUPPORTED,
-    }
-}
+pub use weak::*;

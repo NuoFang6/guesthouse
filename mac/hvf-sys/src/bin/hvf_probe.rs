@@ -26,8 +26,8 @@ mod darwin_main {
     use std::process::{Command, ExitCode};
 
     use guesthouse_hvf_sys::{
-        Capabilities, GicConfig, GicParams, HvError, IpaGranule, MemoryFlags, VcpuExit, Vm, VmAllocation,
-        VmConfig, sys,
+        Capabilities, GicConfig, GicParams, HvError, IpaGranule, MemoryFlags, VcpuConfig, VcpuExit, Vm,
+        VmAllocation, VmConfig, sys,
     };
     use guesthouse_jail::macos as jail_macos;
 
@@ -51,11 +51,35 @@ mod darwin_main {
     /// `ESR_EL2.EC` for HVC instruction execution in AArch64 state.
     const EC_HVC64: u8 = 0x16;
 
+    const FEATURE_REGS: [(&str, sys::hv_feature_reg_t); 18] = [
+        ("ID_AA64DFR0_EL1", sys::HV_FEATURE_REG_ID_AA64DFR0_EL1),
+        ("ID_AA64DFR1_EL1", sys::HV_FEATURE_REG_ID_AA64DFR1_EL1),
+        ("ID_AA64ISAR0_EL1", sys::HV_FEATURE_REG_ID_AA64ISAR0_EL1),
+        ("ID_AA64ISAR1_EL1", sys::HV_FEATURE_REG_ID_AA64ISAR1_EL1),
+        ("ID_AA64MMFR0_EL1", sys::HV_FEATURE_REG_ID_AA64MMFR0_EL1),
+        ("ID_AA64MMFR1_EL1", sys::HV_FEATURE_REG_ID_AA64MMFR1_EL1),
+        ("ID_AA64MMFR2_EL1", sys::HV_FEATURE_REG_ID_AA64MMFR2_EL1),
+        ("ID_AA64PFR0_EL1", sys::HV_FEATURE_REG_ID_AA64PFR0_EL1),
+        ("ID_AA64PFR1_EL1", sys::HV_FEATURE_REG_ID_AA64PFR1_EL1),
+        ("CTR_EL0", sys::HV_FEATURE_REG_CTR_EL0),
+        ("CLIDR_EL1", sys::HV_FEATURE_REG_CLIDR_EL1),
+        ("DCZID_EL0", sys::HV_FEATURE_REG_DCZID_EL0),
+        ("ID_AA64SMFR0_EL1", sys::HV_FEATURE_REG_ID_AA64SMFR0_EL1),
+        ("ID_AA64ZFR0_EL1", sys::HV_FEATURE_REG_ID_AA64ZFR0_EL1),
+        ("ID_AA64ISAR2_EL1", sys::HV_FEATURE_REG_ID_AA64ISAR2_EL1),
+        ("ID_AA64PFR2_EL1", sys::HV_FEATURE_REG_ID_AA64PFR2_EL1),
+        ("ID_AA64MMFR3_EL1", sys::HV_FEATURE_REG_ID_AA64MMFR3_EL1),
+        ("ID_AA64MMFR4_EL1", sys::HV_FEATURE_REG_ID_AA64MMFR4_EL1),
+    ];
+
     #[derive(Default)]
     struct ProbeReport {
         ok: bool,
         error: Option<String>,
         capabilities: Option<Capabilities>,
+        has_sme_api: bool,
+        sme_max_svl_bytes: Option<usize>,
+        feature_regs: Vec<(&'static str, Option<u64>)>,
         configured_ipa_size: Option<u32>,
         configured_ipa_granule: Option<IpaGranule>,
         gic_params: Option<GicParams>,
@@ -130,6 +154,25 @@ mod darwin_main {
     fn execute_probe(report: &mut ProbeReport) -> Result<(), String> {
         let caps = Capabilities::query().map_err(|e| format!("Capabilities::query: {e}"))?;
         report.capabilities = Some(caps);
+        report.has_sme_api = sys::has_sme_symbols();
+        report.sme_max_svl_bytes = match VmConfig::sme_max_svl_bytes() {
+            Ok(bytes) => Some(bytes),
+            Err(HvError::Unsupported) => None,
+            Err(e) => return Err(format!("hv_sme_config_get_max_svl_bytes: {e}")),
+        };
+
+        let vcpu_cfg = VcpuConfig::new().map_err(|e| format!("VcpuConfig::new: {e}"))?;
+        report.feature_regs = FEATURE_REGS
+            .iter()
+            .map(|&(name, reg)| {
+                let val = match vcpu_cfg.feature_reg(reg) {
+                    Ok(v) => Some(v),
+                    Err(HvError::Unsupported | HvError::BadArgument) => None,
+                    Err(_) => None,
+                };
+                (name, val)
+            })
+            .collect();
 
         let mut vm_cfg = VmConfig::new().map_err(|e| format!("VmConfig::new: {e}"))?;
         vm_cfg
@@ -237,18 +280,33 @@ mod darwin_main {
             println!("  error: {err}");
         }
         if let Some(c) = r.capabilities {
+            let sme_svl = r.sme_max_svl_bytes.map_or_else(|| "unsupported".to_string(), |n| format!("{n}B"));
             println!(
-                "  caps: max_vcpus={} ipa={}/{}b el2={} default_granule={}",
+                "  caps: max_vcpus={} ipa={}/{}b el2_supported={} sme_max_svl_bytes={} default_granule={}",
                 c.max_vcpu_count,
                 c.default_ipa_size,
                 c.max_ipa_size,
                 c.el2_supported,
+                sme_svl,
                 granule_name(c.default_ipa_granule),
             );
             println!(
-                "  symbols: ipa_granule(26)={} wfi_time(27)={} tlbi(27)={} serror(27)={}",
-                c.has_ipa_granule_api, c.has_wfi_time_api, c.has_invalidate_tlb_api, c.has_serror_api,
+                "  symbols: sme(15.2)={} ipa_granule(26)={} wfi_time(27)={} tlbi(27)={} serror(27)={}",
+                r.has_sme_api,
+                c.has_ipa_granule_api,
+                c.has_wfi_time_api,
+                c.has_invalidate_tlb_api,
+                c.has_serror_api,
             );
+        }
+        if !r.feature_regs.is_empty() {
+            println!("  feature_regs:");
+            for &(name, val) in &r.feature_regs {
+                match val {
+                    Some(v) => println!("    {name}=0x{v:016x}"),
+                    None => println!("    {name}=unsupported"),
+                }
+            }
         }
         if let Some(bits) = r.configured_ipa_size {
             println!("  vm: ipa={}b granule={}", bits, granule_name(r.configured_ipa_granule),);
@@ -366,6 +424,8 @@ mod darwin_main {
                 let _ = writeln!(s, "    \"default_ipa_size\": {},", c.default_ipa_size);
                 let _ = writeln!(s, "    \"max_ipa_size\": {},", c.max_ipa_size);
                 let _ = writeln!(s, "    \"el2_supported\": {},", c.el2_supported);
+                let _ = writeln!(s, "    \"has_sme_api\": {},", r.has_sme_api);
+                let _ = writeln!(s, "    \"sme_max_svl_bytes\": {},", json_opt_usize(r.sme_max_svl_bytes));
                 let _ =
                     writeln!(s, "    \"default_ipa_granule\": {},", json_opt_granule(c.default_ipa_granule));
                 let _ = writeln!(s, "    \"has_ipa_granule_api\": {},", c.has_ipa_granule_api);
@@ -378,6 +438,20 @@ mod darwin_main {
                 let _ = writeln!(s, "  \"capabilities\": null,");
             }
         }
+
+        let _ = writeln!(s, "  \"feature_regs\": {{");
+        for (idx, &(name, val)) in r.feature_regs.iter().enumerate() {
+            let comma = if idx + 1 < r.feature_regs.len() { "," } else { "" };
+            match val {
+                Some(v) => {
+                    let _ = writeln!(s, "    \"{name}\": \"0x{v:016x}\"{comma}");
+                }
+                None => {
+                    let _ = writeln!(s, "    \"{name}\": null{comma}");
+                }
+            }
+        }
+        let _ = writeln!(s, "  }},");
 
         let _ = writeln!(s, "  \"vm\": {{");
         let _ = writeln!(s, "    \"configured_ipa_size\": {},", json_opt_u32(r.configured_ipa_size));
