@@ -606,6 +606,7 @@ mod linux_tests {
             gpu.contains("if [ \"$on_hyper_v\" = yes ] && [ -f \"$units/guesthouse-ssh.socket\" ]; then\n")
         );
         assert!(gpu.contains("if [ \"$on_hyper_v\" = yes ] && [ -f /etc/guesthouse/desktop ] && ! modprobe"));
+        assert!(gpu.contains("if [ \"$on_hyper_v\" = yes ] && [ -x /usr/lib/wsl/lib/nvidia-smi ]; then\n"));
         let elsewhere = place("if [ \"$on_hyper_v\" = no ]; then\n");
         assert!(elsewhere < place("\nelif ! modprobe dxgkrnl"));
         assert!(!gpu[..elsewhere].contains("modprobe dxgkrnl"));

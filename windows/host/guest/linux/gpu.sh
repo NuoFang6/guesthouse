@@ -257,7 +257,7 @@ if [ -e /dev/dxg ]; then say "dxg: present"; else say "dxg: missing"; fi
 for driver in /usr/lib/wsl/drivers/*; do
     [ -d "$driver" ] && say "host driver: ${driver##*/}"
 done
-if [ -x /usr/lib/wsl/lib/nvidia-smi ]; then
+if [ "$on_hyper_v" = yes ] && [ -x /usr/lib/wsl/lib/nvidia-smi ]; then
     /usr/lib/wsl/lib/nvidia-smi -L 2>&1 | say_each nvidia-smi
 fi
 say "report done"

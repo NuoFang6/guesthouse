@@ -295,6 +295,8 @@ fn a_distribution_that_was_set_up_starts_from_its_own_disk() {
         let clock = said.lines().find_map(|line| line.strip_prefix("clock: ")).expect("no SSH to it");
         assert!(seconds().abs_diff(clock.parse().unwrap()) < 60, "its clock is wrong: {clock}");
         assert!(said.contains("secrets: 0"), "the account's password is still on the files disk");
+        // What the installer says that it downloaded, for whoever pays for it.
+        trial.ssh("root grep -rhoE 'Fetched [0-9.]+ .?B.*|Total download size: .*' /var/log/installer /var/log/anaconda | sort | uniq -c");
         let packages = trial.ssh(
             "if command -v apt-get > /dev/null; then root apt-get update; elif command -v dnf > /dev/null; then root dnf makecache; \
              else root pacman -Sy; fi > /tmp/packages 2>&1 && echo 'packages: reached'; tail -n 5 /tmp/packages\n\

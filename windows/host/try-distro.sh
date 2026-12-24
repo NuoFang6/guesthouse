@@ -49,9 +49,14 @@ image=$(ls "$images"/*.iso)
 
 # What the files disk takes of it. Windows' own tar reads an ISO with nothing attached.
 tar=$(cygpath -u "$SYSTEMROOT")/System32/tar.exe
-"$tar" -xf "$image" -C "$trial/iso" --include '.disk/info' --include 'EFI/*' --include 'casper/vmlinuz' \
-    --include 'casper/initrd' --include 'install.amd/vmlinuz' --include 'install.amd/initrd.gz' \
-    --include 'images/pxeboot/*' --include 'arch/boot/x86_64/*' --include 'loader/*'
+case $distro in
+    ubuntu) parts='.disk/info EFI casper/vmlinuz casper/initrd' ;;
+    debian) parts='.disk/info EFI install.amd/vmlinuz install.amd/initrd.gz' ;;
+    fedora) parts='EFI images/pxeboot' ;;
+    arch) parts='EFI arch/boot/x86_64 loader' ;;
+esac
+# shellcheck disable=SC2086 # one word for each
+"$tar" -xf "$image" -C "$trial/iso" $parts
 
 export GUESTHOUSE_TRIAL="$trial" GUESTHOUSE_TRIAL_IMAGE="$image" GUESTHOUSE_TRIAL_ISO="$trial/iso" \
     GUESTHOUSE_TRIAL_MINUTES="$minutes"
