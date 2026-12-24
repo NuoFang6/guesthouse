@@ -11,7 +11,7 @@ use crate::events::{Event, Sink, State};
 use crate::guest_ctl::GuestCtl;
 use crate::identity::MachineId;
 use crate::machine::Guest;
-use crate::native_vmm::{GuestNetwork, Launch, Needs, Pipes, Start, Tpm, has_a_tpm, needs, tpm_state};
+use crate::native_vmm::{GuestNetwork, Launch, Needs, Pipes, Start, has_a_tpm, needs};
 use crate::printable::{LINE_LIMIT, printable};
 use crate::record::Record;
 use crate::settings::BootSettings;
@@ -25,9 +25,9 @@ use guesthouse_hcs::network::mac_from;
 use guesthouse_hcs::process::Process;
 use guesthouse_hcs::{host, serial, whp};
 use guesthouse_jail::windows::Jailed;
-use guesthouse_tpm::state::{self, Kind};
 use keeper::{Beside, Child, Keeper};
 use sound::SoundHelper;
+pub(super) use state::copy_tpm;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, PipeReader, Read};
@@ -44,6 +44,7 @@ use std::time::{Duration, Instant};
 mod console;
 mod keeper;
 mod sound;
+mod state;
 #[cfg(test)]
 mod tests;
 
@@ -276,7 +277,7 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
     let parts = running.parts.clone().map_or_else(Parts::installed, Ok)?;
     let launch = Launch {
         start: parts.start.clone(),
-        tpm: if has_a_tpm(settings, &record) { tpm_of(&settings.disk)? } else { None },
+        tpm: if has_a_tpm(settings, &record) { state::tpm_of(&settings.disk)? } else { None },
         has_few_rights: keeper.is_a_jail(),
         console_log: settings.disk.with_extension("console.log"),
     };
@@ -314,20 +315,6 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
         told,
         jail: settings.jail,
     })
-}
-
-/// Which TPM made the state beside the machine's disk. If there is none, none is made: Windows would find a TPM
-/// without its keys.
-fn tpm_of(disk: &Path) -> Result<Option<Tpm>, String> {
-    let path = tpm_state(disk);
-    match guesthouse_tpm::windows::open_alone(&path).and_then(|file| state::kind(&file)) {
-        Ok(Kind::Builtin) => Ok(Some(Tpm::BuiltIn)),
-        Ok(Kind::Full) => Ok(Some(Tpm::Full)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => {
-            Err(format!("The state of the machine's TPM can't be used ({}): {error}", path.display()))
-        }
-    }
 }
 
 fn new_id() -> Result<MachineId, String> {

@@ -75,6 +75,10 @@ impl Disks for Files {
             folder.join("snapshots").join(name)
         })
     }
+
+    fn copy_secret(&self, _: &Path, _: &Path) -> Result<(), String> {
+        unreachable!()
+    }
 }
 
 struct Machine {

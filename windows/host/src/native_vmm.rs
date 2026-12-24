@@ -32,9 +32,12 @@ pub enum Tpm {
     Full,
 }
 
+/// How the name of a TPM's state ends.
+pub const TPM_STATE: &str = "tpm";
+
 /// Where the TPM of the machine with this disk keeps its state. That of its Hyper-V one is with the firmware's.
 pub fn tpm_state(disk: &Path) -> PathBuf {
-    disk.with_extension("tpm")
+    disk.with_extension(TPM_STATE)
 }
 
 /// What a guest starts from. All but the firmware's variables is the same for every machine, and is where

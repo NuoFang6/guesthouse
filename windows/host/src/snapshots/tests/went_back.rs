@@ -87,6 +87,32 @@ fn going_back_is_finished_and_no_kept_snapshot_changes() {
     }
 }
 
+/// The TPM and the variables of Guesthouse's own VMM come after the disk too, one by one.
+#[test]
+fn what_the_own_vmm_has_is_put_in_place_too() {
+    let fake = Fake::default();
+    let m = machine("went-back-own");
+    let own = |disk: &Path| [tpm_state(disk), variables(disk)];
+    let write_both = |text: &str| own(&m.disk).map(|file| fs::write(file, text).unwrap());
+    let read_both = || own(&m.disk).map(|file| fs::read_to_string(file).unwrap());
+    write_both("then");
+    let id = take(&m.disk, "", 1, &fake).unwrap();
+    let new = going_back(&m.disk);
+    for in_place in 0..=1 {
+        write_both("since");
+        revert(&m.disk, id, &fake).unwrap();
+        let back = read_both();
+        assert!(back.iter().all(|text| text.ends_with("then")), "{back:?}");
+        for (file, waits) in own(&m.disk).into_iter().zip(own(&new)).skip(in_place) {
+            fs::rename(&file, waits).unwrap();
+            fs::write(file, "since").unwrap();
+        }
+        assert_eq!(repair(&m.disk, &fake), Ok(false));
+        assert_eq!(read_both(), back);
+        assert!(own(&new).iter().all(|file| !file.exists()));
+    }
+}
+
 /// The service puts it right at its start, and may not have been started since.
 #[test]
 fn deleting_or_taking_one_right_after_goes_by_the_disk() {
@@ -309,6 +335,9 @@ fn a_state_that_was_never_whole_is_not_put_in_place() {
         }
         fn parent_of(&self, child: &Path) -> Result<PathBuf, String> {
             self.0.parent_of(child)
+        }
+        fn copy_secret(&self, from: &Path, to: &Path) -> Result<(), String> {
+            self.0.copy_secret(from, to)
         }
     }
     let fake = Fake::default();

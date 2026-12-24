@@ -1,6 +1,8 @@
 //! A machine's files as they're moved: what's in its folder, copied, and deleted, but its own.
 
 use crate::store::OWN_FILES;
+use guesthouse_host_windows::native_vmm::TPM_STATE;
+use guesthouse_host_windows::snapshots::Disks;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -42,11 +44,12 @@ pub(super) fn tree(folder: &Path) -> Result<BTreeMap<String, u64>, String> {
 }
 
 /// Copies what's in `from` into `to`, which is there, but a machine's own files at the top. Each file
-/// that's copied is told to `done` by its place and its size.
+/// that's copied is told to `done` by its place and its size. A TPM's state is as secret there as it was.
 pub(super) fn copy_tree(
     from: &Path,
     to: &Path,
     top: bool,
+    disks: &dyn Disks,
     done: &mut dyn FnMut(&str, u64),
 ) -> Result<(), String> {
     let entries = fs::read_dir(from).map_err(|error| format!("{}: {error}", from.display()))?;
@@ -63,10 +66,15 @@ pub(super) fn copy_tree(
         }
         if kind.is_dir() {
             fs::create_dir(&copy).map_err(|error| format!("{}: {error}", copy.display()))?;
-            copy_tree(&source, &copy, false, done)?;
+            copy_tree(&source, &copy, false, disks, done)?;
         } else {
-            let bytes = fs::copy(&source, &copy)
-                .map_err(|error| format!("Copying {} to {}: {error}", source.display(), copy.display()))?;
+            let said = |error| format!("Copying {} to {}: {error}", source.display(), copy.display());
+            let bytes = if source.extension().is_some_and(|kind| kind.eq_ignore_ascii_case(TPM_STATE)) {
+                disks.copy_secret(&source, &copy).map_err(said)?;
+                fs::metadata(&copy).map_err(|error| said(error.to_string()))?.len()
+            } else {
+                fs::copy(&source, &copy).map_err(|error| said(error.to_string()))?
+            };
             done(&name.to_string_lossy(), bytes);
         }
     }

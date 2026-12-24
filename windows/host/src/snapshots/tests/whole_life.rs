@@ -104,6 +104,13 @@ impl Disks for Breaking<'_> {
     fn parent_of(&self, child: &Path) -> Result<PathBuf, String> {
         self.1.parent_of(child)
     }
+
+    fn copy_secret(&self, from: &Path, to: &Path) -> Result<(), String> {
+        assert!(!to.exists(), "{} would keep the rights it has", to.display());
+        fs::write(to, "half of ").unwrap();
+        may_be_cut_off();
+        fs::copy(from, to).map(drop).map_err(|error| error.to_string())
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -148,8 +155,13 @@ const LIFE: [Step; 28] = [
     Delete("f"),
 ];
 
-/// What a machine or a snapshot has: its disk, its TPM's state and its record.
-type Has = (String, String, Option<String>);
+/// What a machine or a snapshot has: its disk, what either VMM keeps for its firmware and its TPM, and its record.
+type Has = (String, [String; 3], Option<String>);
+
+/// No machine has the files of both VMMs. Here it has, as each is kept for itself.
+fn states(disk: &Path) -> [PathBuf; 3] {
+    [state_file(disk), tpm_state(disk), variables(disk)]
+}
 
 /// All that must not change unasked.
 #[derive(Clone)]
@@ -171,7 +183,8 @@ impl Life<'_> {
     fn has(&self, disk: &Path) -> Has {
         let data =
             self.world.read(disk).unwrap_or_else(|error| panic!("{} doesn't open: {error}", disk.display()));
-        (data, fs::read_to_string(state_file(disk)).unwrap(), Record::load(disk).unwrap().screen)
+        let kept = states(disk).map(|file| fs::read_to_string(file).unwrap());
+        (data, kept, Record::load(disk).unwrap().screen)
     }
 
     fn find(&self, label: &str) -> Option<u64> {
@@ -193,7 +206,9 @@ impl Life<'_> {
     fn write(&self, what: u8) {
         let disk = &self.m.disk;
         self.world.write(disk, what);
-        fs::write(state_file(disk), format!("tpm {what}")).unwrap();
+        for (at, file) in states(disk).iter().enumerate() {
+            fs::write(file, format!("state {at} {what}")).unwrap();
+        }
         Record { installed: true, screen: Some(what.to_string()), ..Record::load(disk).unwrap() }
             .save(disk)
             .unwrap();
@@ -268,8 +283,8 @@ impl Life<'_> {
         assert_eq!(names(&folder(&self.m.disk)), ["index.json"]);
         assert_eq!(
             names(&self.m.root).len(),
-            4,
-            "only the disk, its state, its record and its snapshots' folder: {:?}",
+            6,
+            "only the disk, its three states, its record and its snapshots' folder: {:?}",
             names(&self.m.root)
         );
     }

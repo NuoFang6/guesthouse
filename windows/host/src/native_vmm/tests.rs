@@ -110,6 +110,10 @@ impl Disks for Empty {
         fs::write(child, parent.to_str().unwrap()).map_err(|error| error.to_string())
     }
 
+    fn copy_secret(&self, _: &Path, _: &Path) -> Result<(), String> {
+        unreachable!()
+    }
+
     fn merge_into_parent(&self, _: &Path) -> Result<(), String> {
         unreachable!()
     }

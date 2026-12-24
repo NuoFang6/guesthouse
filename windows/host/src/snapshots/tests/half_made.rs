@@ -82,6 +82,9 @@ fn a_disk_that_could_not_go_back_at_once_goes_back_later() {
         fn parent_of(&self, child: &Path) -> Result<PathBuf, String> {
             self.0.parent_of(child)
         }
+        fn copy_secret(&self, _: &Path, _: &Path) -> Result<(), String> {
+            unreachable!()
+        }
     }
     let m = machine("blocked");
     write(&m.disk, "mine");

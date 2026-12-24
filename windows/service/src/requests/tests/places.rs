@@ -41,7 +41,7 @@ fn wait_for_event(service: &Arc<Service<Pretend>>, name: &str, text: &str) {
     panic!("{name} never said {text}: {:?}", history(service, name));
 }
 
-fn refused_with(answers: &[Answer]) -> &str {
+pub fn refused_with(answers: &[Answer]) -> &str {
     match answers {
         [Answer::Refused { reason }] => reason,
         other => panic!("{other:?}"),
@@ -195,6 +195,10 @@ fn a_stopped_machine_is_moved_with_its_snapshots_and_back_again() {
     let drive = drive(&setup);
     with_snapshots(&setup, "win");
     let home = setup.root.join("machines").join("win");
+    // What it has on Guesthouse's own VMM, with that of a snapshot.
+    for state in ["win.vars.fd", "win.tpm", "snapshots/1.tpm"] {
+        fs::write(home.join(state), state).unwrap();
+    }
     let before = names(&home);
     assert!(before.contains(&"snapshots".to_owned()) && before.contains(&"win.account.txt".to_owned()));
 
@@ -214,6 +218,12 @@ fn a_stopped_machine_is_moved_with_its_snapshots_and_back_again() {
             .cloned()
             .collect::<Vec<_>>()
     );
+    for state in ["win.vars.fd", "win.tpm", "snapshots/1.tpm"] {
+        assert_eq!(fs::read_to_string(there.join(state)).unwrap(), state);
+    }
+    let mut secrets = std::mem::take(&mut *service.work.disks.secrets.lock().unwrap());
+    secrets.sort();
+    assert_eq!(secrets, ["1.tpm", "win.tpm"], "only a TPM's keys, and each of them");
     // Each disk made on another reads from the new place, and not the old.
     let child = fs::read_to_string(there.join("win.vhdx")).unwrap();
     assert!(child.starts_with(&format!("on {}", there.join("snapshots").display())), "{child}");

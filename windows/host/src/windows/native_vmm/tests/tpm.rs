@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::native_vmm::tpm_state;
-use guesthouse_tpm::state::{Kind, kind};
+use guesthouse_tpm::state::kind;
 use guesthouse_tpm::windows::{create_secret, open_alone};
 use guesthouse_vmm::{BuiltinTpm2Backend, make_full_tpm_state};
 use std::fs::File;
@@ -31,10 +31,13 @@ pub fn state_in(folder: &Folder) -> PathBuf {
 
 /// The state of a new TPM, as `guesthouse-vmm` makes it when it's told to.
 pub fn make_state(folder: &Folder, of: Kind) {
-    let path = state_in(folder);
+    make_state_at(&state_in(folder), of);
+}
+
+pub fn make_state_at(path: &Path, of: Kind) {
     match of {
-        Kind::Builtin => BuiltinTpm2Backend::make_state(&path),
-        Kind::Full => make_full_tpm_state(&path),
+        Kind::Builtin => BuiltinTpm2Backend::make_state(path),
+        Kind::Full => make_full_tpm_state(path),
     }
     .unwrap();
 }

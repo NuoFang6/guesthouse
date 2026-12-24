@@ -1,4 +1,5 @@
 use super::*;
+use crate::firmware_state::of_hyper_v as state_file;
 use crate::identity::MachineId;
 use crate::identity::tests::identify;
 use serde_json::json;
@@ -107,6 +108,12 @@ impl Disks for Fake {
         let disk = read_file(child)?;
         disk["parent"].as_str().map(PathBuf::from).ok_or_else(|| "it has no parent".into())
     }
+
+    fn copy_secret(&self, from: &Path, to: &Path) -> Result<(), String> {
+        assert!(!to.exists(), "{} would keep the rights it has", to.display());
+        fs::write(to, format!("in secret: {}", fs::read_to_string(from).unwrap())).unwrap();
+        Ok(())
+    }
 }
 
 /// Copies a folder and everything in it, as moving a machine does.
@@ -160,6 +167,34 @@ fn going_back_gives_the_disk_its_tpm_and_its_record_as_they_were() {
     assert_eq!(fs::read_to_string(state_file(&m.disk)).unwrap(), "tpm 1");
     assert_eq!(Record::load(&m.disk).unwrap().screen, None);
     assert_eq!(list(&m.disk).unwrap(), [Snapshot { id, label: "before".into(), taken: 100, current: true }]);
+}
+
+/// What Guesthouse's own VMM has beside the disk, too.
+#[test]
+fn a_snapshot_has_the_firmwares_variables_and_the_tpms_state_of_either_vmm() {
+    let m = machine("own-state");
+    let fake = Fake::default();
+    let own = |disk: &Path| [variables(disk), tpm_state(disk)];
+    let kept = |disk: &Path| own(disk).map(|file| fs::read_to_string(file).ok());
+    let write_both = |text: &str| own(&m.disk).map(|file| fs::write(file, text).unwrap());
+    write_both("1");
+    let id = take(&m.disk, "before", 1, &fake).unwrap();
+    // As the copy of a file that nobody else may read is made.
+    let copy = [Some("1".into()), Some("in secret: 1".to_owned())];
+    assert_eq!(kept(&snapshot_disk(&m.disk, id)), copy);
+    write_both("2");
+    // What an attempt left that a crash ended is no reason not to go back.
+    let new = going_back(&m.disk);
+    fs::copy(&m.disk, &new).unwrap();
+    fs::write(tpm_state(&new), "left").unwrap();
+    revert(&m.disk, id, &fake).unwrap();
+    assert_eq!(kept(&m.disk), [Some("1".into()), Some("in secret: in secret: 1".to_owned())]);
+    assert!(own(&new).iter().all(|file| !file.exists()));
+
+    // They go with the snapshot, and the machine keeps its own.
+    delete(&m.disk, id, &fake).unwrap();
+    assert_eq!(kept(&snapshot_disk(&m.disk, id)), [None, None]);
+    assert!(own(&m.disk).iter().all(|file| file.exists()));
 }
 
 #[test]
@@ -260,6 +295,8 @@ fn a_take_cut_short_after_the_disk_moved_is_undone() {
 fn a_collapse_cut_short_before_the_index_was_written_is_finished() {
     let m = machine("crash-collapse");
     let fake = Fake::default();
+    fs::write(tpm_state(&m.disk), "keys").unwrap();
+    fs::write(variables(&m.disk), "variables").unwrap();
     let id = take(&m.disk, "x", 1, &fake).unwrap();
     write(&m.disk, "b");
     let mut index = load(&m.disk).unwrap();
@@ -267,7 +304,11 @@ fn a_collapse_cut_short_before_the_index_was_written_is_finished() {
     save(&m.disk, &index).unwrap();
     fake.merge_into_parent(&m.disk).unwrap();
     fs::rename(snapshot_disk(&m.disk, id), &m.disk).unwrap();
+    let are_there = |disk: &Path| beside(disk).map(|(file, _)| file.exists());
+    assert_eq!(are_there(&snapshot_disk(&m.disk, id)), [true; 4]);
     repair(&m.disk, &fake).unwrap();
+    // What was kept for the snapshot goes with it, and the machine's own stays.
+    assert_eq!((are_there(&snapshot_disk(&m.disk, id)), are_there(&m.disk)), ([false; 4], [true; 4]));
     assert!(!made_on_another(&m.disk).unwrap());
     assert_eq!(read(&m.disk).unwrap(), ["installed", "b"]);
 }
@@ -412,6 +453,9 @@ fn a_disk_still_reading_the_old_copy_fails_the_relocation() {
         }
         fn parent_of(&self, child: &Path) -> Result<PathBuf, String> {
             self.0.parent_of(child)
+        }
+        fn copy_secret(&self, from: &Path, to: &Path) -> Result<(), String> {
+            self.0.copy_secret(from, to)
         }
     }
     let m = machine("stubborn");
