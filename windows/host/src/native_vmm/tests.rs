@@ -83,7 +83,7 @@ fn a_machine_the_vmm_can_run_is_put_in_its_words() {
     let words = |network: &[&str]| -> Vec<OsString> {
         #[rustfmt::skip]
         let before = [
-            "--guest", "linux", "--cpus", "3", "--memory-mb", "3072", "--hyperv", "off",
+            "--guest", "linux", "--cpus", "3", "--memory-mb", "3072", "--hyperv", "on",
             "--require-sandbox", "1", "--kernel", &path("kernel"), "--initrd", &path("initrd"), "--append", "console=ttyS0 panic=-1",
             "--disk-spec", &spec,
         ];
@@ -245,7 +245,10 @@ fn the_vmm_reads_from_the_words_what_was_meant() {
     let with = BootSettings { network: true, ssh_port: Some(2201), forwards: vec![web], ..without };
     let config = read(&with, &linux(), &launch);
     assert_eq!(config.mac, [0x00, 0x15, 0x5d, 0x0a, 0x0b, 0x0c]);
-    assert!(!config.hyperv_enabled() && config.net_card == NetCard::Virtio);
+    // Its clock is kept right by one of Hyper-V's devices, but its network card is virtio's.
+    assert!(config.hyperv_enabled() && config.net_card == NetCard::Virtio);
+    let on_an_old_windows = Launch { can_have_hyper_vs_devices: false, ..launch.clone() };
+    assert!(!read(&with, &linux(), &on_an_old_windows).hyperv_enabled());
     assert!(!config.no_net);
 
     // With firmware it starts from the first disk. That is the machine's own but for an installer, which has its
