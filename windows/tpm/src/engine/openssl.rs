@@ -195,7 +195,7 @@ extern "C" fn EC_GFp_nist_method() -> *const c_void {
 extern "C" fn OPENSSL_die(what: *const c_char, _file: *const c_char, _line: c_int) -> ! {
     // SAFETY: it is a text in OpenSSL's code.
     let what = unsafe { CStr::from_ptr(what) };
-    eprintln!("guesthouse-tpm: OpenSSL stops: {}", what.to_string_lossy());
+    crate::say(format_args!("OpenSSL stops: {}", what.to_string_lossy()));
     std::process::abort()
 }
 
@@ -203,7 +203,7 @@ macro_rules! called_by_nobody {
     ($($name:ident)*) => {$(
         #[unsafe(no_mangle)]
         extern "C" fn $name() -> ! {
-            eprintln!(concat!("guesthouse-tpm: OpenSSL needs ", stringify!($name), ", which isn't there"));
+            crate::say(concat!("OpenSSL needs ", stringify!($name), ", which isn't there"));
             std::process::abort()
         }
     )*};

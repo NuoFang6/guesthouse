@@ -209,7 +209,7 @@ extern "C" fn _plat__NvCommit() -> i32 {
     match commit() {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("guesthouse-tpm: the TPM's state can't be saved: {error}");
+            crate::say(format_args!("the TPM's state can't be saved: {error}"));
             1
         }
     }

@@ -242,9 +242,7 @@ extern "C" fn _plat__Fail(function: *const c_char, line: c_int, location: u64, c
         // SAFETY: it is the name that the compiler gave the function that failed, which stays where it is.
         unsafe { CStr::from_ptr(function) }.to_string_lossy()
     };
-    eprintln!(
-        "guesthouse-tpm: the TPM stops until the machine is reset: error {code} in {name}, line {line}"
-    );
+    crate::say(format_args!("the TPM stops until the machine is reset: error {code} in {name}, line {line}"));
 }
 
 #[unsafe(no_mangle)]

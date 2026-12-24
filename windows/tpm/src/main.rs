@@ -19,7 +19,15 @@ mod serve;
 #[cfg(all(windows, not(tpm_built)))]
 use {guesthouse_jail as _, guesthouse_tpm as _};
 
+use std::fmt::Display;
+use std::io::Write;
 use std::process::ExitCode;
+
+/// Tells the user something. Nobody may be there to read it, as when the VMM was killed, and `eprintln!` would
+/// panic then.
+fn say(what: impl Display) {
+    let _ = writeln!(std::io::stderr(), "guesthouse-tpm: {what}");
+}
 
 fn main() -> ExitCode {
     #[cfg(all(windows, tpm_built))]
@@ -30,7 +38,7 @@ fn main() -> ExitCode {
     match ended {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("guesthouse-tpm: {error}");
+            say(error);
             ExitCode::FAILURE
         }
     }

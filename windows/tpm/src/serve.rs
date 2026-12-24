@@ -175,13 +175,13 @@ fn read(desk: &Desk, mut requests: impl Read) -> i32 {
         match Request::read(&mut requests) {
             Ok(Some(request)) => {
                 if !desk.take_in(request) {
-                    eprintln!("guesthouse-tpm: the VMM sent a command before the one before had its answer");
+                    crate::say("the VMM sent a command before the one before had its answer");
                     return 1;
                 }
             }
             Ok(None) => return 0,
             Err(error) => {
-                eprintln!("guesthouse-tpm: {error}");
+                crate::say(error);
                 return 1;
             }
         }

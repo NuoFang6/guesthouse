@@ -22,7 +22,7 @@ pub fn run() -> io::Result<ExitCode> {
     let (file, found) = StateFile::open(state_file()?, Kind::Full)
         .map_err(|error| io::Error::new(error.kind(), format!("the TPM's state: {error}")))?;
     if let Some(doubt) = found.doubt() {
-        eprintln!("guesthouse-tpm: {doubt}");
+        crate::say(doubt);
     }
     let engine = Engine::start(file, found)?;
     let code = serve::serve(engine, engine::cancel(), io::stdin(), io::stdout().lock(), |code| {
