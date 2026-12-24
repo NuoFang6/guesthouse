@@ -328,6 +328,25 @@ fn a_process_that_talks_nonsense_is_ended() {
     }
 }
 
+/// It may answer what a reset took from the guest, but only once and in its turn.
+#[test]
+fn an_answer_that_nobody_can_wait_for_is_nonsense_too() {
+    for answers in [&[1, 1][..], &[2], &[1, 3], &[0]] {
+        let (tpm, mut inside) = ready(LIMITS);
+        let guest = Registers::over(&tpm);
+        guest.start(&a_command(1));
+        guest.0.reset();
+        guest.start(&a_command(2));
+        for number in answers {
+            // The last one may find the pipe closed already.
+            let _ = Reply::Answer { number: *number, saved: true, answer: response(9) }
+                .write(&mut inside.replies);
+        }
+        assert_eq!(guest.response(), FAILURE, "{answers:?}");
+        assert!(inside.program.killed.load(Ordering::SeqCst), "{answers:?}");
+    }
+}
+
 #[test]
 fn a_state_that_is_not_on_the_disk_is_said_at_the_end() {
     let (tpm, mut inside) = ready(LIMITS);
@@ -402,6 +421,35 @@ fn the_real_tpm_keeps_a_storage_key_and_what_is_sealed_under_it() {
     assert_eq!(guest.unseal(loaded, ANYBODY).unwrap_err(), INITIALIZE, "it was reset with the machine");
     guest.startup(CLEAR).unwrap();
     guest.load(STORAGE_KEY, &sealed).unwrap();
+}
+
+/// Before the process has read the command, while it runs, and after. One that owed another answer than the VMM
+/// thinks would be ended.
+#[test]
+fn the_real_tpm_outlives_a_reset_at_any_moment() {
+    let Some(program) = program() else { return };
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("tpm.state");
+    make_full_tpm_state(&path).unwrap();
+    let tpm = Arc::new(TpmProcess::start(&program, &path).unwrap());
+    let mut guest = Registers::over(&tpm);
+    for round in 0..300 {
+        // Often several before the process has seen the first.
+        for _ in 0..round % 4 {
+            guest.start(&a_command(0));
+            guest.0.reset();
+        }
+        guest.start(&a_command(0));
+        std::thread::sleep(Duration::from_micros(round * 7));
+        guest.0.reset();
+        if round % 10 == 0 {
+            guest.startup(CLEAR).unwrap();
+        }
+    }
+    guest.0.reset();
+    guest.startup(CLEAR).unwrap();
+    guest.storage_key();
+    assert!(!tpm.program.has_ended() && guest.0.shutdown());
 }
 
 /// Asked of Windows from outside. The program looks from inside before it says that it is ready.

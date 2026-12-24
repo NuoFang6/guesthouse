@@ -169,12 +169,12 @@ impl Desk {
                 }
                 Ok(Some(Reply::Answer { number, saved, answer })) => {
                     let mut state = self.state();
-                    if number.wrapping_sub(state.last).cast_signed() > 0 {
+                    // It answers each command once, in their order. One that a guest has taken over could otherwise
+                    // keep this thread busy with answers to nothing.
+                    if state.owed.pop_front().is_none_or(|owed| owed.number != number) {
                         return NONSENSE;
                     }
                     state.unsaved = !saved;
-                    // It takes the commands in their order.
-                    state.owed.retain(|owed| owed.number.wrapping_sub(number).cast_signed() > 0);
                     // Any other was lost in a reset.
                     let running = state.running.take_if(|running| running.number == number);
                     drop(state);
