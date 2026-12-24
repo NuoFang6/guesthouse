@@ -247,8 +247,10 @@ impl<W: Work> Service<W> {
                 continue;
             }
             // A snapshot a crash cut short is finished or undone before anything uses the disk.
-            if let Err(error) = snapshots::repair(&machines.store.disk(&name)) {
-                eprintln!("{name}'s snapshots couldn't be put right: {error}");
+            match snapshots::repair(&machines.store.disk(&name), work.disks()) {
+                Ok(true) => work.log(&format!("{name}'s disk opens again. A merge of it had been cut off.")),
+                Ok(false) => {}
+                Err(error) => eprintln!("{name}'s snapshots couldn't be put right: {error}"),
             }
             // A machine from before its disk's size was kept has it read once. One started from a
             // drive has no disk of its own (seen: a failed read logged at each start).

@@ -387,6 +387,10 @@ impl Disks for FileDisks {
         Ok(())
     }
 
+    fn knows_its_parent(&self, _: &Path) -> Result<bool, String> {
+        Ok(true)
+    }
+
     fn set_parent(&self, child: &Path, parent: &Path) -> Result<(), String> {
         if self.fail_set_parent.load(Ordering::SeqCst) {
             return Err(format!("{} can't be opened to be told its parent.", child.display()));

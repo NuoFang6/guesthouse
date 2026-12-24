@@ -454,7 +454,7 @@ A stopped machine that has been set up can have up to 32 snapshots, taken, gone 
 
 The machine always has a disk: a new one is made under another name and renamed over the old. Taking a snapshot moves the disk before the new one can be made, so the index says what's being done first, and a crash in between is put right when the service or `boot` next starts. Merging a disk can take minutes, so the service does the work on a thread of its own, with the machine busy meanwhile, and the app shows what it's doing. The service makes each snapshot's ID itself and takes only one its index has.
 
-A deleted snapshot is only hidden while another disk is made on it. When the machine's own disk is all that is, the machine's disk is merged into it and takes its place, so deleting the newest snapshot gives its space back at once. A disk made on snapshots can't grow, deleted ones' included, until they've all gone.
+A deleted snapshot is only hidden while another disk is made on it. When the machine's own disk is all that is, the machine's disk is merged into it and takes its place, so deleting the newest snapshot gives its space back at once. If the power fails at the wrong moment of a merge, Windows won't open the machine's disk any more, though all of its data is still there. The service and `boot` put that right when they next start, and going back to a snapshot isn't done until that disk can be read. A disk made on snapshots can't grow, deleted ones' included, until they've all gone.
 
 ## A disk that grows
 

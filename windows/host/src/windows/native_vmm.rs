@@ -248,7 +248,7 @@ struct Ready {
 
 fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
     // A snapshot cut short by a crash is finished or undone first, as for Hyper-V.
-    crate::snapshots::repair(&settings.disk)?;
+    crate::snapshots::repair(&settings.disk, &super::RealDisks)?;
     let mut record = Record::load(&settings.disk)?;
     let before = record.clone();
     if settings.network && record.mac.is_none() {

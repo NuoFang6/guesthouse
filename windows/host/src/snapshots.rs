@@ -13,6 +13,11 @@
 //! one can be made on it, so what it's doing is written in the index first, and `repair` finishes or
 //! undoes it after a crash. The index is written last, through a file of its own renamed over it.
 //!
+//! A merge gives both disks a new identity, the parent first, twice on its way. If the power fails in the
+//! few milliseconds between, the machine's disk names a parent that isn't there any more and doesn't open.
+//! All that the machine wrote is still in the two files, in the second case only in the deleted snapshot's. So
+//! `repair` tells the disk its parent again, and nothing takes either file away while they can't be read.
+//!
 //! The disk work is behind [`Disks`], so all of this is tested without Windows.
 
 #![allow(clippy::disallowed_methods)] // the host's own files, not a guest's disk
@@ -25,8 +30,8 @@ use guesthouse_snapshot_core::windows_host::{
 pub use guesthouse_snapshot_core::windows_host::{
     LONGEST_LABEL, MOST, Snapshot, checked_label, count_refusal,
 };
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 /// What's asked of virtual disks.
@@ -36,9 +41,12 @@ pub trait Disks {
     fn differencing(&self, child: &Path, parent: &Path) -> Result<(), String>;
     /// Writes what `child` holds into its parent.
     fn merge_into_parent(&self, child: &Path) -> Result<(), String>;
+    /// Whether `child`, a differencing disk, opens with those it's made on. It doesn't if its parent has
+    /// another identity than the one it names. It's an error if anything else keeps it from opening.
+    fn knows_its_parent(&self, child: &Path) -> Result<bool, String>;
     /// Makes `child`, a differencing disk, read the rest from `parent` in place of the disk it was
-    /// made on. A disk stores where its parent is as a path, so one that's been copied still reads
-    /// from the original until it's told.
+    /// made on, whatever identity `parent` has. A disk stores where its parent is as a path, so one
+    /// that's been copied still reads from the original until it's told.
     fn set_parent(&self, child: &Path, parent: &Path) -> Result<(), String>;
     /// Where `child`, a differencing disk, reads its parent from, as it finds it now. It's an error
     /// if it can't.
@@ -63,8 +71,14 @@ fn save(disk: &Path, index: &Index) -> Result<(), String> {
     fs::create_dir_all(&folder).map_err(|error| format!("{}: {error}", folder.display()))?;
     let path = folder.join(INDEX);
     let new = folder.join(NEW_INDEX);
-    fs::write(&new, index_text(index)).map_err(|error| format!("{}: {error}", new.display()))?;
-    fs::rename(&new, &path).map_err(|error| format!("{}: {error}", path.display()))
+    // On the disk and not only in Windows' cache, its name too, before what it says is begun. After a power cut
+    // `repair` goes by it.
+    File::create(&new)
+        .and_then(|mut file| file.write_all(index_text(index).as_bytes()).and_then(|()| file.sync_all()))
+        .map_err(|error| format!("{}: {error}", new.display()))?;
+    fs::rename(&new, &path)
+        .and_then(|()| File::options().write(true).open(&path)?.sync_all())
+        .map_err(|error| format!("{}: {error}", path.display()))
 }
 
 /// Copies `from` to `to` if it's there, and takes `to` away if it isn't, so a copy never outlives
@@ -160,8 +174,29 @@ pub fn made_on_another(disk: &Path) -> Result<bool, String> {
     Ok(load(disk)?.current.is_some())
 }
 
-/// Finishes or undoes what a crash left half done. Nothing else may be using the machine's disks.
-pub fn repair(disk: &Path) -> Result<(), String> {
+/// The deleted snapshot's disk that the machine's own is being merged into. `collect` merges the two as soon as
+/// the machine's is all that's made on it, so only a merge that didn't end leaves them.
+fn merging_into(index: &Index, disk: &Path) -> Option<PathBuf> {
+    let id = index.current?;
+    let hidden = index.snapshots.iter().any(|entry| entry.id == id && entry.hidden);
+    let others = index.snapshots.iter().any(|entry| entry.parent == Some(id));
+    (hidden && !others).then(|| snapshot_disk(disk, id))
+}
+
+fn not_read(disk: &Path, parent: &Path, error: &str) -> String {
+    format!(
+        "Merging {} into {} was cut off, and they can't be read now: {error}. What the machine wrote last is in \
+         these two files, and both are kept. Restart this PC and try again. To go back to a snapshot \
+         without it, move both files to another folder first.",
+        disk.display(),
+        parent.display()
+    )
+}
+
+/// Finishes or undoes what a crash left half done, but for a merge, which goes on when a snapshot is next
+/// deleted or gone back to. Says whether the machine's disk didn't open and does now. Nothing else may be
+/// using the machine's disks.
+pub fn repair(disk: &Path, disks: &dyn Disks) -> Result<bool, String> {
     let mut index = load(disk)?;
     let mut changed = false;
     if let Some(entry) = index.taking.take() {
@@ -191,11 +226,24 @@ pub fn repair(disk: &Path) -> Result<(), String> {
         index.current = index.snapshots.remove(at).parent;
         changed = true;
     }
-    if changed { save(disk, &index) } else { Ok(()) }
+    if changed {
+        save(disk, &index)?;
+    }
+    let Some(parent) = merging_into(&index, disk) else { return Ok(false) };
+    // What else keeps it from opening, such as a machine from an earlier run, is for whoever opens it next.
+    if disks.knows_its_parent(disk) != Ok(false) {
+        return Ok(false);
+    }
+    match disks.set_parent(disk, &parent).and_then(|()| disks.knows_its_parent(disk)) {
+        Ok(true) => Ok(true),
+        Ok(false) => Err(not_read(disk, &parent, "the one doesn't take the other for its parent")),
+        Err(error) => Err(not_read(disk, &parent, &error)),
+    }
 }
 
 /// Takes a snapshot of the stopped machine's disk, labelled `label`, at `now`. Returns its ID.
 pub fn take(disk: &Path, label: &str, now: u64, disks: &dyn Disks) -> Result<u64, String> {
+    repair(disk, disks)?;
     let mut index = load(disk)?;
     let id = index.next_id.max(1);
     let entry = Entry { id, label: label.to_owned(), taken: now, parent: index.current, hidden: false };
@@ -234,9 +282,22 @@ pub fn take(disk: &Path, label: &str, now: u64, disks: &dyn Disks) -> Result<u64
 }
 
 /// Gives the stopped machine a new disk made on snapshot `id`, with that snapshot's firmware state
-/// and record, but the id it has now. What the machine's disk held since is gone.
+/// and record, but the id it has now. What the machine's disk held since is gone. So it isn't done while
+/// that can't be read, or couldn't until now, as whoever asks may only want a machine that starts again.
 pub fn revert(disk: &Path, id: u64, disks: &dyn Disks) -> Result<(), String> {
+    if repair(disk, disks)? {
+        let said = "The machine's disk didn't open, as merging it had been cut off. That's put right now, and \
+                    nothing is lost. Start the machine and see. If you still want to go back, do it again.";
+        return Err(said.into());
+    }
     let mut index = load(disk)?;
+    if let Some(parent) = merging_into(&index, disk) {
+        match disks.knows_its_parent(disk) {
+            Ok(true) => {}
+            Ok(false) => return Err(not_read(disk, &parent, "another program had them open until now")),
+            Err(error) => return Err(not_read(disk, &parent, &error)),
+        }
+    }
     if !index.snapshots.iter().any(|entry| entry.id == id && !entry.hidden) {
         return Err(format!("There's no snapshot {id}."));
     }
@@ -277,6 +338,7 @@ pub fn revert(disk: &Path, id: u64, disks: &dyn Disks) -> Result<(), String> {
 
 /// Deletes snapshot `id`. Its file goes now, or once nothing is made on it.
 pub fn delete(disk: &Path, id: u64, disks: &dyn Disks) -> Result<(), String> {
+    repair(disk, disks)?;
     let mut index = load(disk)?;
     let Some(entry) = index.snapshots.iter_mut().find(|entry| entry.id == id && !entry.hidden) else {
         return Err(format!("There's no snapshot {id}."));
