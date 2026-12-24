@@ -70,8 +70,14 @@ impl Viewer {
         let memory = reach.memory.as_ref().expect("the VMM is in no container");
         let memory = give(memory.as_handle(), this, Rights::Read).unwrap();
         let input = Some(open(&reach.pipes.input));
-        let vmm =
-            OwnVmm::Open { frames: open(&reach.pipes.frames), input, memory, clipboard: None, machine: None };
+        let vmm = OwnVmm::Open {
+            frames: open(&reach.pipes.frames),
+            input,
+            memory,
+            clipboard: None,
+            helper: None,
+            machine: None,
+        };
         let format = Format { fourcc: u32::from_le_bytes(*b"XR24"), modifier: 0 };
         Self {
             link: Link::open_vmm(vmm, false).unwrap(),
