@@ -571,6 +571,8 @@ mod cards;
 mod gpu;
 #[cfg(windows)]
 mod memory;
+#[cfg(all(windows, test))]
+mod test_card;
 #[cfg(windows)]
 mod view;
 #[cfg(windows)]

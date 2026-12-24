@@ -54,6 +54,8 @@ impl Cards for Direct3D {
             let cards = (0..).map_while(|index| factory.EnumAdapters1(index).ok());
             cards.map(|card| Ok((card.GetDesc1()?, card))).collect::<io::Result<Vec<_>>>()?
         };
+        #[cfg(test)]
+        super::test_card::keep_allowed(&mut cards)?;
         let software = |flags| flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
         cards.sort_by_key(|(desc, _)| (software(desc.Flags), Reverse(desc.DedicatedVideoMemory)));
         let name = |name: &[u16]| String::from_utf16_lossy(name).trim_end_matches('\0').to_string();
@@ -88,6 +90,8 @@ fn new_factory() -> io::Result<IDXGIFactory1> {
 fn new_device(card: &IDXGIAdapter1, device: &mut Option<ID3D12Device3>) -> io::Result<()> {
     type Create =
         unsafe extern "system" fn(*mut c_void, D3D_FEATURE_LEVEL, *const GUID, *mut *mut c_void) -> HRESULT;
+    #[cfg(test)]
+    super::test_card::check(card)?;
     let place = std::ptr::from_mut(device).cast();
     // SAFETY: the function is of this type in Windows' SDK, and puts an object of the interface asked for in
     // the place, which is empty and as large as a pointer to one.

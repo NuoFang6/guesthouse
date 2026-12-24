@@ -131,10 +131,6 @@ fn the_next_viewer_doesnt_wait_for_a_card_that_hangs() {
     cards.rules().slow = names[..1].to_vec();
     guest.draw(&ODD, 2);
     wait_until_copying(&guest);
-    if names.len() < 2 {
-        println!("not all of it tested: this PC has no second card");
-        return cards.speed_up();
-    }
     let mut next = Viewer::connect(&guest.name);
     wait_for(&mut next, &guest.draw(&ODD, 3));
     assert!(cards.in_use(), "the first one still has a copy under way");

@@ -149,10 +149,7 @@ fn is_open(handle: u64) -> bool {
 
 #[test]
 fn the_vmms_pictures_are_shown_and_their_handles_do_not_pile_up() {
-    let Ok(device) = Device::on_preferred_card(None) else {
-        eprintln!("skipped: no graphics card");
-        return;
-    };
+    let device = Device::for_tests();
     let frames = Served::new();
     let mut link = Link::open_vmm(vmm(&frames, ""), true).unwrap();
     let mut server = frames.client();

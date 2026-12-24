@@ -17,7 +17,7 @@ use guesthouse_frames_core::Format;
 use guesthouse_frames_core::guest_view::{Change, GuestView};
 use guesthouse_frames_core::input::Input;
 use guesthouse_hcs::disk;
-use guesthouse_hcs::hvsock::handoff::Handoff;
+use guesthouse_hcs::hvsock::handoff::{Handoff, OwnVmm};
 use guesthouse_hcs::native_control::NativeControl;
 use guesthouse_hcs::serial::{SerialPort, Server};
 use guesthouse_host_windows::machine::Guest;
@@ -167,6 +167,12 @@ fn has_a_preview(reach: &Reach, folder: &Path) {
     let mut viewer =
         command.arg("--snapshot").env("LOCALAPPDATA", folder).stdin(Stdio::piped()).spawn().unwrap();
     let given = own_handoff(NAME, reach, viewer.id(), true).unwrap();
+    // With the pictures in memory it opens no graphics card. It would open the PC's own one otherwise, which may
+    // draw the screen of whoever runs this.
+    if !matches!(given.own_vmm, Some(OwnVmm::Open { .. })) {
+        let _ = viewer.kill();
+        panic!("the preview isn't given the memory with the pictures: {given:?}");
+    }
     viewer.stdin.take().unwrap().write_all(&given.record()).unwrap();
     let started = Instant::now();
     let ended = loop {
@@ -180,6 +186,7 @@ fn has_a_preview(reach: &Reach, folder: &Path) {
     }
     let said = fs::read_to_string(folder.join(format!(r"Guesthouse\viewer-{NAME}-preview.log")));
     assert!(ended.is_some_and(|status| status.success()), "{ended:?}: {said:?}");
+    assert!(said.as_ref().is_ok_and(|said| said.contains("snapshot on no card")), "{said:?}");
     let picture = fs::read(folder.join(format!(r"Guesthouse\previews\{NAME}.jpg"))).unwrap();
     assert!(picture.starts_with(&[0xff, 0xd8]), "{picture:?}");
 }

@@ -119,6 +119,8 @@ Each handler has tests in `core/src/session/tests.rs`, which send whole messages
 
 `core/tests/handler_fuzz.rs`, and the same in `backend-nvidia/tests/boot.rs` on the fake RM, send random messages and fail on any panic. `FUZZ_ROUNDS=20000000 FUZZ_SEED=7 cargo test --release -p guesthouse-core --test handler_fuzz` runs one for longer. The same two variables are for what a Windows machine's firmware can ask the VMM: `cargo test --release -p guesthouse-vmm --lib random`.
 
+On Windows, tests that draw do it with Windows' own renderer in software, as the graphics card may be drawing your screen. `GUESTHOUSE_GPU_CARD` has them use a real card, by any part of its name: `$env:GUESTHOUSE_GPU_CARD = "amd"`. A new test takes its device from `Device::for_tests` in `windows/screen/src/d3d.rs` or its cards from `Direct3D.list` in `shared/vmm`, which see to that.
+
 `tests/install/run.sh` tests `install.sh` and `uninstall.sh` with stand-ins for sudo, curl and the package manager. It needs bubblewrap, as each test runs with everything but its own folder read-only. `tests/install/real-run.sh` does a whole install and uninstall with a real release's files, in a fake HOME, and `tests/install/in-containers.sh` runs one on each distro image you already have. `tests/install/real-in-containers.sh` installs a real release on Ubuntu 24.04 and Debian 13, the oldest systems it runs on.
 
 `packaging/packages/build-packages.sh PAYLOAD` builds the deb, rpm and pacman packages from a payload, each in a container of its system, and `publish-repo.sh` puts them in a local copy of a signed repository, which is how to try a change to either with a key of your own.
