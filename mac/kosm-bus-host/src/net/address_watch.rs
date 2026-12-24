@@ -215,7 +215,14 @@ mod tests {
         let watch = AddressWatch::open().unwrap();
         let asked = sets(watch.addresses().unwrap());
         assert!(asked.0.contains(&Ipv4Addr::LOCALHOST), "{asked:?}");
-        assert_eq!(asked, sets(snapshot_host_ips()));
+        let mut listed = sets(snapshot_host_ips());
+        // WSL gives the loopback this second address, which is its own broadcast address. The kernel tells of that,
+        // and the C library of no broadcast address of the loopback.
+        let of_wsl = Ipv4Addr::new(10, 255, 255, 254);
+        if asked.0.contains(&of_wsl) {
+            listed.2.insert(of_wsl);
+        }
+        assert_eq!(asked, listed);
         assert_eq!(asked, sets(watch.addresses().unwrap()), "it can be asked again");
         assert!(!watch.changed());
     }
