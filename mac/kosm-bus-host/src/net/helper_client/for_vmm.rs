@@ -10,14 +10,14 @@
 use super::super::helper::{NetHelperProgram, NetHelperSetup, bind_forwards};
 use super::super::init_net_shm;
 use super::{Introduced, Shared, introduce, limited};
-use crate::fd::{AsRawFd, OwnedFd};
+use crate::fd::{AsRawFd, OwnedFd, RawFd};
 use crate::shm::new_event;
 use crate::{NetConfig, NetHostFwd};
 use guesthouse_jail::windows::{Handles, Jail, Jailed, name_handles, take_named};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::net::Ipv4Addr;
-use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, OwnedHandle};
 use std::path::Path;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Memory::{SECTION_MAP_READ, SECTION_MAP_WRITE};
@@ -113,6 +113,37 @@ pub fn start_net_helper_for_others(
     for_others: &ForOthers,
     machine: u128,
 ) -> io::Result<StartedNetHelper> {
+    let jail = if setup.host_loopback && !setup.host_only {
+        Jail::for_network_with_this_pc(machine)
+    } else {
+        Jail::for_network(machine)
+    };
+    start(program, setup, for_others, None, jail)
+}
+
+/// Starts `program` as the helper of a guest that is bridged onto a network. It only passes frames between the
+/// guest and `switch_port`, a card's handle as Windows' `vmsif.dll` gives one, which has to be open for
+/// overlapped use. Its jail lets it at no network by itself. The guest speaks as `mac` alone, and gets its
+/// address from the network. Whoever has the handle keeps it for as long as the helper runs.
+pub fn start_bridged_helper(
+    program: &NetHelperProgram,
+    mac: [u8; 6],
+    mtu: u32,
+    switch_port: BorrowedHandle<'_>,
+    machine: u128,
+) -> io::Result<StartedNetHelper> {
+    let setup = NetHelperSetup { mac, mtu, host_loopback: false, host_only: false, host_fwds: Vec::new() };
+    let switch_port = RawFd::Handle(switch_port.as_raw_handle() as isize);
+    start(program, &setup, &ForOthers::default(), Some(switch_port), Jail::for_helper("bridge", machine))
+}
+
+fn start(
+    program: &NetHelperProgram,
+    setup: &NetHelperSetup,
+    for_others: &ForOthers,
+    switch_port: Option<RawFd>,
+    jail: Jail,
+) -> io::Result<StartedNetHelper> {
     let config = NetConfig { mac: setup.mac, num_queues: 1, mtu: setup.mtu, ..NetConfig::default() };
     let init = init_net_shm(Path::new(""), &config)?;
     let forwards = bind_forwards(&setup.host_fwds, for_others)?;
@@ -120,11 +151,6 @@ pub fn start_net_helper_for_others(
     let host_fwds = bound.map(|(fwd, (port, _))| NetHostFwd { host_port: *port, ..*fwd }).collect();
     let setup = NetHelperSetup { mac: init.mac, mtu: init.mtu, host_fwds, ..setup.clone() };
 
-    let jail = if setup.host_loopback && !setup.host_only {
-        Jail::for_network_with_this_pc(machine)
-    } else {
-        Jail::for_network(machine)
-    };
     let (its_input, input) = io::pipe()?;
     let (output, its_output) = io::pipe()?;
     let handles = Handles {
@@ -145,6 +171,7 @@ pub fn start_net_helper_for_others(
         wake: wake.as_raw_fd(),
         tx_doorbell: tx_doorbell.as_raw_fd(),
         rx_doorbell: rx_doorbell.as_raw_fd(),
+        switch_port,
     };
     let process: HANDLE = helper.as_handle().as_raw_handle().cast();
     let sockets = forwards.shared_with(helper.id())?;

@@ -13,6 +13,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{DuplicateHandle, HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::Storage::FileSystem::{FILE_READ_DATA, FILE_WRITE_DATA};
 use windows_sys::Win32::System::Memory::{SECTION_MAP_READ, SECTION_MAP_WRITE};
 use windows_sys::Win32::System::Threading::{
     EVENT_MODIFY_STATE, GetCurrentProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
@@ -21,7 +22,8 @@ use windows_sys::Win32::System::Threading::{
 
 mod for_vmm;
 pub use for_vmm::{
-    ForOthers, NetHelperHandles, StartedNetHelper, start_net_helper, start_net_helper_for_others,
+    ForOthers, NetHelperHandles, StartedNetHelper, start_bridged_helper, start_net_helper,
+    start_net_helper_for_others,
 };
 
 /// A busy PC takes its time to start a program.
@@ -37,6 +39,8 @@ pub(super) struct Shared {
     pub(super) wake: RawFd,
     pub(super) tx_doorbell: RawFd,
     pub(super) rx_doorbell: RawFd,
+    /// The guest's card on a virtual switch, for one that is bridged onto a network.
+    pub(super) switch_port: Option<RawFd>,
 }
 
 /// A running net helper, which ends when this is dropped.
@@ -127,6 +131,10 @@ fn introduce(
         tx_doorbell: give(shared.tx_doorbell, LISTEN)?,
         rx_doorbell: give(shared.rx_doorbell, LISTEN)?,
         reset: give(reset.as_raw_fd(), LISTEN)?,
+        switch_port: shared
+            .switch_port
+            .map(|port| give(port, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZATION_SYNCHRONIZE))
+            .transpose()?,
     };
 
     // On a thread of its own, as neither pipe has a time limit. If time runs out, the helper is ended,

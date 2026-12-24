@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The net helper of a Windows host: the NAT in a process of its own, so that the one with the guest's
-//! memory needs no network and never looks into a packet.
+//! memory needs no network and never looks into a packet. For a guest that is bridged onto a network, it's
+//! what passes its frames on and holds it to its own card's address.
 //!
 //! It is the same program started again, by the process whose guest it serves and for that guest only. There
 //! is no socket or pipe with a name that another program could find. What it needs comes over its standard
 //! input, with the numbers of handles that were put into it, and its first line of output says how it went.
 //! It ends when that input does, so it never outlives the machine.
 
+use super::bridged::{BridgedBackend, BridgedNetEngine};
+use super::guard::Guarded;
 use super::helper_client::ForOthers;
 use super::nat::{NetEngine, NetEnvironment, NetStats, PreboundHostFwds};
 use super::reach::Reach;
 use super::ring::NetRingSet;
+use super::switch_port::SwitchPort;
 use crate::fd::{AsRawFd, OwnedFd};
 use crate::shm::{Doorbell, PipePair, ShmRegion, drain_doorbell_fd, kick_doorbell_fd};
 use crate::{ClockOffsetHandler, HostCallbacks, NetConfig, NetHostFwd, RaiseMsixHandler};
@@ -67,6 +71,8 @@ pub(super) struct SharedHandles {
     pub(super) tx_doorbell: usize,
     pub(super) rx_doorbell: usize,
     pub(super) reset: usize,
+    /// The guest's card on a virtual switch, if it's bridged onto a network. It has no NAT then.
+    pub(super) switch_port: Option<usize>,
 }
 
 fn invalid(what: impl Into<String>) -> io::Error {
@@ -81,7 +87,7 @@ pub(super) fn write_setup(
     handles: SharedHandles,
     sockets: &[String],
 ) -> io::Result<()> {
-    let SharedHandles { section, wake, tx_doorbell, rx_doorbell, reset } = handles;
+    let SharedHandles { section, wake, tx_doorbell, rx_doorbell, reset, switch_port } = handles;
     let mut mac = [0u8; 8];
     mac[2..].copy_from_slice(&setup.mac);
     let mac = u64::from_be_bytes(mac);
@@ -92,6 +98,9 @@ pub(super) fn write_setup(
         u8::from(setup.host_loopback),
         u8::from(setup.host_only),
     );
+    if let Some(port) = switch_port {
+        text.push_str(&format!(" switch_port={port}"));
+    }
     for NetHostFwd { host_port, guest_port, udp } in &setup.host_fwds {
         let kind = if *udp { "udp" } else { "tcp" };
         text.push_str(&format!(" {kind}={host_port}:{guest_port}"));
@@ -119,7 +128,8 @@ fn read_setup(from: &mut impl Read) -> io::Result<(NetHelperSetup, SharedHandles
 
     let mut setup =
         NetHelperSetup { mac: [0; 6], mtu: 0, host_loopback: false, host_only: false, host_fwds: Vec::new() };
-    let mut handles = SharedHandles { section: 0, wake: 0, tx_doorbell: 0, rx_doorbell: 0, reset: 0 };
+    let mut handles =
+        SharedHandles { section: 0, wake: 0, tx_doorbell: 0, rx_doorbell: 0, reset: 0, switch_port: None };
     let mut sockets = Vec::new();
     for word in text.split_ascii_whitespace() {
         let wrong = || invalid(format!("the net helper doesn't understand {word:?}"));
@@ -149,11 +159,12 @@ fn read_setup(from: &mut impl Read) -> io::Result<(NetHelperSetup, SharedHandles
             "tx_doorbell" => handles.tx_doorbell = handle,
             "rx_doorbell" => handles.rx_doorbell = handle,
             "reset" => handles.reset = handle,
+            "switch_port" => handles.switch_port = Some(handle),
             _ => return Err(wrong()),
         }
     }
-    let SharedHandles { section, wake, tx_doorbell, rx_doorbell, reset } = handles;
-    if [section, wake, tx_doorbell, rx_doorbell, reset].contains(&0) {
+    let SharedHandles { section, wake, tx_doorbell, rx_doorbell, reset, switch_port } = handles;
+    if [section, wake, tx_doorbell, rx_doorbell, reset, switch_port.unwrap_or(1)].contains(&0) {
         return Err(invalid("the net helper got no handles"));
     }
     Ok((setup, handles, sockets))
@@ -224,6 +235,78 @@ pub(super) fn bind_forwards(forwards: &[NetHostFwd], for_others: &ForOthers) -> 
     })
 }
 
+type Doorbells = Arc<[Option<Doorbell>; KOSM_NET_MAX_DOORBELL_QUEUES as usize]>;
+/// What runs on the thread of its own, for as long as there is a network.
+type Engine = Box<dyn FnOnce() + Send>;
+
+/// The guest's network behind an address of this PC's, and the ports that lead to the guest.
+fn nat(
+    setup: &NetHelperSetup,
+    sockets: &[String],
+    rings: NetRingSet,
+    doorbells: Doorbells,
+    reset_flag: Arc<AtomicBool>,
+) -> io::Result<(Engine, Vec<(u16, bool)>)> {
+    let reach = if setup.host_only { Reach::HostOnly } else { Reach::Anywhere };
+    // A guest that may reach this PC may do so by every address it has, and needs nobody to hear of new ones.
+    // Windows wouldn't tell its helper either, see `Jail::for_network_with_this_pc`.
+    let environment = NetEnvironment::for_helper(reach, setup.host_loopback)?;
+    let prebound = match sockets {
+        [] => bind_forwards(&setup.host_fwds, &ForOthers::default())?,
+        sockets => PreboundHostFwds::taken(&setup.host_fwds, sockets)?,
+    };
+    let ports = prebound.bound_ports().to_vec();
+    let config = NetConfig {
+        mac: setup.mac,
+        num_queues: QUEUES,
+        mtu: setup.mtu,
+        host_loopback: setup.host_loopback,
+        host_fwds: setup.host_fwds.clone(),
+        guest_fwds: Vec::new(),
+    };
+    let engine = NetEngine::prepare_with_prebound(
+        &config,
+        setup.mtu,
+        EthernetAddress(setup.mac),
+        rings,
+        doorbells,
+        Arc::new(PipePair::new()?),
+        reset_flag,
+        Arc::new(NetStats::default()),
+        prebound,
+        environment,
+        // A virtio card says nothing of checksums, so the guest checks them.
+        true,
+    )
+    .map_err(|(_, err)| err)?
+    .engine;
+    Ok((Box::new(move || _ = engine.run()), ports))
+}
+
+/// The network that `port` is on, for a guest with an address of its own there.
+fn bridge(
+    setup: &NetHelperSetup,
+    port: OwnedFd,
+    rings: NetRingSet,
+    doorbells: Doorbells,
+    reset_flag: Arc<AtomicBool>,
+) -> io::Result<Engine> {
+    let network = Guarded::new(SwitchPort::new(port, setup.mtu)?, setup.mac);
+    let mtu = network.mtu();
+    let engine = BridgedNetEngine::new(
+        rings,
+        doorbells,
+        Arc::new(PipePair::new()?),
+        Arc::default(),
+        reset_flag,
+        Arc::new(NetStats::default()),
+        Box::new(network),
+        mtu,
+    )
+    .map_err(|(_, err)| err)?;
+    Ok(Box::new(move || _ = engine.run()))
+}
+
 fn start(setup: &NetHelperSetup, handles: SharedHandles, sockets: &[String]) -> io::Result<Vec<(u16, bool)>> {
     let shm = Arc::new(ShmRegion::map_fd(taken(handles.section), KOSM_BUS_BAR4_NET_SIZE as usize)?);
     let wake = taken(handles.wake);
@@ -234,16 +317,6 @@ fn start(setup: &NetHelperSetup, handles: SharedHandles, sockets: &[String]) -> 
         doorbells[queue.expect("queue 0") as usize] = Some(PipePair::from_event(taken(handle)));
     }
 
-    let reach = if setup.host_only { Reach::HostOnly } else { Reach::Anywhere };
-    // A guest that may reach this PC may do so by every address it has, and needs nobody to hear of new ones.
-    // Windows wouldn't tell its helper either, see `Jail::for_network_with_this_pc`.
-    let environment = NetEnvironment::for_helper(reach, setup.host_loopback)?;
-    let prebound = match sockets {
-        [] => bind_forwards(&setup.host_fwds, &ForOthers::default())?,
-        sockets => PreboundHostFwds::taken(&setup.host_fwds, sockets)?,
-    };
-    let ports = prebound.bound_ports().to_vec();
-
     let callbacks = HostCallbacks {
         // Both vectors mean the same to a card that looks at both rings.
         raise_msix: RaiseMsixHandler::Rust(Arc::new(move |_| kick_doorbell_fd(wake.as_raw_fd()))),
@@ -251,32 +324,14 @@ fn start(setup: &NetHelperSetup, handles: SharedHandles, sockets: &[String]) -> 
     };
     let arena = net_arena_size_for_queues(QUEUES).expect("one queue has an arena");
     let rings = NetRingSet::from_mapped(shm, Arc::new(callbacks), QUEUES, arena);
-    let config = NetConfig {
-        mac: setup.mac,
-        num_queues: QUEUES,
-        mtu: setup.mtu,
-        host_loopback: setup.host_loopback,
-        host_fwds: setup.host_fwds.clone(),
-        guest_fwds: Vec::new(),
-    };
     let reset_flag = Arc::new(AtomicBool::new(false));
     let doorbells = Arc::new(doorbells);
-    let engine = NetEngine::prepare_with_prebound(
-        &config,
-        setup.mtu,
-        EthernetAddress(setup.mac),
-        rings,
-        Arc::clone(&doorbells),
-        Arc::new(PipePair::new()?),
-        Arc::clone(&reset_flag),
-        Arc::new(NetStats::default()),
-        prebound,
-        environment,
-        // A virtio card says nothing of checksums, so the guest checks them.
-        true,
-    )
-    .map_err(|(_, err)| err)?
-    .engine;
+    let (engine, ports) = match handles.switch_port {
+        Some(port) => {
+            (bridge(setup, taken(port), rings, Arc::clone(&doorbells), Arc::clone(&reset_flag))?, Vec::new())
+        }
+        None => nat(setup, sockets, rings, Arc::clone(&doorbells), Arc::clone(&reset_flag))?,
+    };
 
     let reset = taken(handles.reset);
     thread::Builder::new().name("net-resets".to_owned()).spawn(move || {
@@ -291,7 +346,7 @@ fn start(setup: &NetHelperSetup, handles: SharedHandles, sockets: &[String]) -> 
         }
     })?;
     thread::Builder::new().name("kosm-net-io".to_owned()).spawn(move || {
-        engine.run();
+        engine();
         // Nobody stops it, so it can't go on. The other side sees this process end and takes the link away.
         eprintln!("guesthouse-net-helper: the network stopped by itself");
         std::process::exit(1);
