@@ -2,6 +2,7 @@ use super::*;
 use guesthouse_control::{Forward, MachineSettings, NativeVmm, Share, SnapshotInfo, VmmBackend};
 
 mod drives;
+mod native;
 mod news;
 mod pages;
 mod stopping;

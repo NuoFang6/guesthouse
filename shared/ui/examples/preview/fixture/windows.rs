@@ -45,6 +45,7 @@ pub fn hardware() -> HardwareDraftVm {
         show_tpm: true,
         tpm: true,
         show_native: true,
+        can_change_native: !asked("locked"),
         dirty: asked("refused"),
         can_edit: !asked("locked"),
         apply_hint: hint.map(String::from),

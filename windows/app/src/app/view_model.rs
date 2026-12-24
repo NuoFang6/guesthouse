@@ -380,6 +380,7 @@ fn hardware_vm(main: &Main, m: &Machine) -> HardwareDraftVm {
     let own_vmm = main.status().map(|status| &status.native_vmm);
     let can_be_native = own_vmm.is_some_and(|own| own.available);
     let native_refused = own_vmm.filter(|own| !own.available).and_then(|own| own.reason.clone());
+    let is_on_it = m.vmm_backend == VmmBackend::Native;
 
     HardwareDraftVm {
         memory_gb: mem_gb,
@@ -397,11 +398,10 @@ fn hardware_vm(main: &Main, m: &Machine) -> HardwareDraftVm {
         tpm: draft.map_or(m.tpm, |d| d.tpm),
         nested_virtualization: draft.map_or(m.nested_virtualization, |d| d.nested_virtualization),
         // One that is on it can always be taken off it.
-        show_native: can_be_native
-            || native_refused.is_some()
-            || native
-            || m.vmm_backend == VmmBackend::Native,
+        show_native: can_be_native || native_refused.is_some() || native || is_on_it,
         native,
+        // One whose switch was only just turned off is on it until that's saved, so it can be turned on again.
+        can_change_native: can_edit && (native || is_on_it || native_refused.is_none()),
         native_refused,
         dirty: draft.is_some_and(|d| d.changed(m)),
         saving: draft.is_some_and(|d| d.saving),

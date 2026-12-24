@@ -88,8 +88,9 @@ const SETS_UP: &str =
 
 /// Whether a machine of the app's may start on Guesthouse's own VMM. **This is the one place that switches it on.**
 ///
-/// It's off until the service's checks of a machine's disk are complete. Until then nothing of it shows in the app,
-/// and no machine starts.
+/// It's off until machines of the installed app have been seen on it from their making to their shutdown. The
+/// service's checks of a machine's disk, for which it was off before, are there. Until it's on, nothing of it shows
+/// in the app, and no machine starts.
 const MAY_START: bool = false;
 const NOT_YET: &str = "Guesthouse's own VMM isn't ready to run machines yet. Turn off Native Backend on the \
                        machine's Hardware page, and Hyper-V runs it.";
@@ -100,7 +101,12 @@ pub fn available() -> NativeVmm {
     if !MAY_START {
         return NativeVmm::default();
     }
-    let reason = Parts::installed().and_then(|parts| parts.are_there()).and_then(|()| whp::available()).err();
+    can_run_with(Parts::installed())
+}
+
+/// Whether this PC can run a machine with these parts, or the first thing that it lacks for that.
+fn can_run_with(parts: Result<Parts, String>) -> NativeVmm {
+    let reason = parts.and_then(|parts| parts.are_there()).and_then(|()| whp::available()).err();
     NativeVmm { available: reason.is_none(), reason }
 }
 

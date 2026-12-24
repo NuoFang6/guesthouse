@@ -91,19 +91,10 @@ fn processor(hw: &HardwareDraftVm, locked: &str, cx: &PageCx) -> Section {
 }
 
 fn native(hw: &HardwareDraftVm, cx: &PageCx) -> Div {
-    let about = match &hw.native_refused {
-        Some(why) => format!("{NATIVE_TEXT} It can't be used now. {why}"),
-        None => NATIVE_TEXT.to_owned(),
-    };
-    let can_change = hw.can_edit && (hw.native || hw.native_refused.is_none());
     let action = cx.on(UiAction::HardwareToggleNative);
-    let control = toggle_switch("hw-native", hw.native, can_change, cx.p, action);
-    setting_row("Native Backend (Experimental)", &about, control.into_any_element(), cx.p)
+    let control = toggle_switch("hw-native", hw.native, hw.can_change_native, cx.p, action);
+    setting_row("Native Backend (Experimental)", &hw.about_native(), control.into_any_element(), cx.p)
 }
-
-const NATIVE_TEXT: &str = "Guesthouse's own VMM runs the machine in place of Hyper-V. It's new, and starting a \
-                           machine says what it lacks. Choose before the machine's first start, as it stays with \
-                           the one that ran it first.";
 
 fn graphics(hw: &HardwareDraftVm, cx: &PageCx) -> Section {
     let p = cx.p;

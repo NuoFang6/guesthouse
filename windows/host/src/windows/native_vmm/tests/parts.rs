@@ -59,3 +59,26 @@ fn a_part_that_is_not_there_is_named() {
     let without = Parts { start: None, ..parts };
     assert!(without.are_there().unwrap_err().contains("no firmware"));
 }
+
+/// What the app is told of a PC once [`MAY_START`] is on.
+#[test]
+fn a_pc_is_said_to_run_it_only_with_every_part_and_windows_own() {
+    let folder = Folder::new("can-run");
+    let said = |parts| can_run_with(Ok(parts));
+    let parts = Parts::in_folder(&folder.0);
+    let refused = said(parts.clone());
+    assert_eq!(refused, NativeVmm { available: false, reason: parts.are_there().err() });
+    assert!(refused.reason.unwrap().contains(VMM));
+
+    fs::create_dir_all(folder.path(FIRMWARE)).unwrap();
+    for part in ALL {
+        fs::write(folder.path(part), part).unwrap();
+    }
+    // The rest is Windows', which may have it off on this PC.
+    let platform = whp::available().err();
+    assert_eq!(said(parts), NativeVmm { available: platform.is_none(), reason: platform });
+
+    let unknown = "Guesthouse's own folder isn't known.".to_owned();
+    let without = NativeVmm { available: false, reason: Some(unknown.clone()) };
+    assert_eq!(can_run_with(Err(unknown)), without);
+}

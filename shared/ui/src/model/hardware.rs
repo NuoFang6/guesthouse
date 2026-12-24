@@ -22,8 +22,24 @@ pub struct HardwareDraftVm {
     pub native: bool,
     /// Why the machine can't be put on it on this PC now. One that is on it can still be taken off.
     pub native_refused: Option<String>,
+    /// Whether its switch can be pressed.
+    pub can_change_native: bool,
     pub dirty: bool,
     pub saving: bool,
     pub can_edit: bool,
     pub apply_hint: Option<String>,
 }
+
+impl HardwareDraftVm {
+    /// What is said beside the switch for Guesthouse's own VMM.
+    pub fn about_native(&self) -> String {
+        match &self.native_refused {
+            Some(why) => format!("{NATIVE_TEXT} It can't be used now. {why}"),
+            None => NATIVE_TEXT.to_owned(),
+        }
+    }
+}
+
+const NATIVE_TEXT: &str = "Guesthouse's own VMM runs the machine in place of Hyper-V. It's new, and starting a \
+                           machine says what it lacks. Choose before the machine's first start, as it stays with \
+                           the one that ran it first.";
