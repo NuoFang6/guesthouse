@@ -661,8 +661,13 @@ mod linux_tests {
             assert!(on_hyper_v.contains(what) && !elsewhere.contains(what), "{what}");
         }
         // Debian's kernel has no display there that a Wayland session could draw on.
-        let on_debian = "if [ \"$on_hyper_v\" = no ] && [ \"$distro/$desktop\" = debian/plasma ]; then\n";
-        assert!(desktop.split_once(on_debian).unwrap().1.contains("    session=plasmax11\nfi\n"));
+        let on_debian = "if [ \"$on_hyper_v\" = no ] && [ \"$distro\" = debian ]; then\n";
+        let (before, on_debian) = desktop.split_once(on_debian).unwrap();
+        let on_debian = on_debian.split_once("\nfi\n").unwrap().0;
+        assert!(on_debian.contains("    plasma)\n") && on_debian.contains("session=plasmax11\n"));
+        let refused = on_debian.split_once("    sway | hyprland)\n").unwrap().1;
+        assert!(refused.contains("choose GNOME, Plasma or another distribution\"\n        exit 1\n"));
+        assert!(!before.contains("apt-get install"), "it says so before it fetches anything");
         for what in ["enable --force gdm.service", "AutomaticLogin=$user", "WLR_RENDERER=pixman"] {
             assert!(elsewhere.contains(what) && !on_hyper_v.contains(what), "{what}");
         }

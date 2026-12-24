@@ -83,9 +83,17 @@ arch/*) packages="$packages python wl-clipboard" ;;
 esac
 # Debian's kernel has no simple driver for a display, only the older framebuffer, which only Xorg draws on
 # (seen). gdm falls back to that by itself for GNOME, but Plasma's session on it has another name.
-if [ "$on_hyper_v" = no ] && [ "$distro/$desktop" = debian/plasma ]; then
-    packages="$packages kwin-x11 xserver-xorg"
-    session=plasmax11
+if [ "$on_hyper_v" = no ] && [ "$distro" = debian ]; then
+    case $desktop in
+    plasma)
+        packages="$packages kwin-x11 xserver-xorg"
+        session=plasmax11
+        ;;
+    sway | hyprland)
+        say "$desktop needs a display that Debian's kernel doesn't have on Guesthouse's own VMM: choose GNOME, Plasma or another distribution"
+        exit 1
+        ;;
+    esac
 fi
 if [ "$on_hyper_v" = yes ]; then
     [ -f "$payload/guesthouse-presenter" ] && { [ -f "$payload/ghkms-mesa.tar.gz" ] || [ -d "$payload/mesa-patches" ]; } || {
