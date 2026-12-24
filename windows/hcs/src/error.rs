@@ -3,7 +3,8 @@
 
 use std::fmt;
 use windows_sys::Win32::Foundation::{
-    E_ACCESSDENIED, ERROR_ACCESS_DENIED, ERROR_VHD_CHILD_PARENT_ID_MISMATCH, GetLastError, WIN32_ERROR,
+    E_ACCESSDENIED, ERROR_ACCESS_DENIED, ERROR_FILE_CORRUPT, ERROR_VHD_CHILD_PARENT_ID_MISMATCH,
+    GetLastError, WIN32_ERROR,
 };
 use windows_sys::core::HRESULT;
 
@@ -47,6 +48,11 @@ impl Error {
 
     pub fn access_denied(&self) -> bool {
         self.code == E_ACCESSDENIED || self.code == hresult_from_win32(ERROR_ACCESS_DENIED)
+    }
+
+    /// Whether a file was read and what it holds is damaged, or isn't what it should be.
+    pub fn is_damaged(&self) -> bool {
+        self.code == hresult_from_win32(ERROR_FILE_CORRUPT)
     }
 
     /// Whether a differencing disk didn't open as its parent has another identity than the one it names.

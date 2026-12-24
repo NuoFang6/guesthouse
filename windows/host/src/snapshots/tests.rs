@@ -5,7 +5,9 @@ use serde_json::json;
 use std::cell::Cell;
 
 mod cut_off;
+mod half_made;
 mod went_back;
+pub(super) mod whole_life;
 
 /// Disks as files of JSON: a disk's own writes, and its parent by path with the parent's generation
 /// when it was made. A merge changes the parent's generation, so a disk made on it before no longer
@@ -19,7 +21,7 @@ struct Fake {
 
 fn read_file(path: &Path) -> Result<serde_json::Value, String> {
     let text = fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    Ok(serde_json::from_str(&text).unwrap())
+    serde_json::from_str(&text).map_err(|error| format!("{} is damaged: {error}", path.display()))
 }
 
 /// What a disk reads as: its parents' writes, then its own.
@@ -84,6 +86,10 @@ impl Disks for Fake {
         let disk = read_file(child)?;
         let parent = disk["parent"].as_str().ok_or("it has no parent")?;
         Ok(read_file(Path::new(parent))?["gen"] == disk["parent_gen"])
+    }
+
+    fn is_damaged(&self, disk: &Path) -> bool {
+        self.not_in_use().is_ok() && read_file(disk).is_err_and(|error| error.contains("is damaged"))
     }
 
     fn set_parent(&self, child: &Path, parent: &Path) -> Result<(), String> {
@@ -397,6 +403,9 @@ fn a_disk_still_reading_the_old_copy_fails_the_relocation() {
         }
         fn knows_its_parent(&self, child: &Path) -> Result<bool, String> {
             self.0.knows_its_parent(child)
+        }
+        fn is_damaged(&self, disk: &Path) -> bool {
+            self.0.is_damaged(disk)
         }
         fn set_parent(&self, _: &Path, _: &Path) -> Result<(), String> {
             Ok(())

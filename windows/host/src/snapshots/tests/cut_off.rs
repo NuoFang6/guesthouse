@@ -122,7 +122,7 @@ fn a_disk_that_is_in_use_does_not_keep_the_machine_from_starting() {
     assert_eq!(repair(&m.disk, &fake), Ok(false));
 }
 
-/// A disk that isn't being merged is only asked what it's made on.
+/// A disk that isn't being merged is only asked what it's made on and whether it's damaged.
 #[test]
 fn no_other_disk_is_changed() {
     struct Asked;
@@ -135,6 +135,9 @@ fn no_other_disk_is_changed() {
         }
         fn knows_its_parent(&self, _: &Path) -> Result<bool, String> {
             unreachable!()
+        }
+        fn is_damaged(&self, disk: &Path) -> bool {
+            Fake::default().is_damaged(disk)
         }
         fn set_parent(&self, _: &Path, _: &Path) -> Result<(), String> {
             unreachable!()
@@ -157,26 +160,26 @@ fn no_other_disk_is_changed() {
 /// The same on real disks through virtdisk, with a block written into the files, as attaching a disk to write to
 /// it needs elevation.
 #[cfg(windows)]
-mod real {
+pub(super) mod real {
     use super::*;
     use crate::windows::RealDisks;
     use guesthouse_hcs::disk::create_vhdx;
     use std::os::windows::fs::FileExt;
 
     const KIB: u64 = 1 << 10;
-    const MIB: u64 = 1 << 20;
+    pub(in super::super) const MIB: u64 = 1 << 20;
     /// The size of a block of a disk that's made on another.
-    const BLOCK: usize = 2 << 20;
+    pub(in super::super) const BLOCK: usize = 2 << 20;
     /// What an entry in the list of blocks says of one that is all there.
-    const THERE: u64 = 6;
+    pub(in super::super) const THERE: u64 = 6;
     /// The list of blocks, as the list of a VHDX's regions names it.
     const BLOCKS: [u8; 16] = 0x6677_c22d_23f6_0042_9d64_115e_9bfd_4a08_u128.to_be_bytes();
 
-    fn open(path: &Path) -> File {
+    pub(in super::super) fn open(path: &Path) -> File {
         File::options().read(true).write(true).open(path).unwrap()
     }
 
-    fn at(file: &File, place: u64, length: usize) -> Vec<u8> {
+    pub(in super::super) fn at(file: &File, place: u64, length: usize) -> Vec<u8> {
         let mut bytes = vec![0; length];
         let mut done = 0;
         while done < length {
@@ -185,11 +188,11 @@ mod real {
         bytes
     }
 
-    fn put(file: &File, place: u64, bytes: &[u8]) {
+    pub(in super::super) fn put(file: &File, place: u64, bytes: &[u8]) {
         assert_eq!(file.seek_write(bytes, place).unwrap(), bytes.len());
     }
 
-    fn number(bytes: &[u8]) -> u64 {
+    pub(in super::super) fn number(bytes: &[u8]) -> u64 {
         u64::from_le_bytes(bytes[..8].try_into().unwrap())
     }
 
@@ -202,7 +205,7 @@ mod real {
     }
 
     /// Gives the disk another identity, in both of its headers.
-    fn give_identity(path: &Path, identity: u8) {
+    pub(in super::super) fn give_identity(path: &Path, identity: u8) {
         let file = open(path);
         for place in [64 * KIB, 128 * KIB] {
             let mut header = at(&file, place, 4096);
@@ -215,13 +218,13 @@ mod real {
     }
 
     /// Where the entry of the disk's first block is.
-    fn first_entry(file: &File) -> u64 {
+    pub(in super::super) fn first_entry(file: &File) -> u64 {
         let regions = at(file, 192 * KIB, 4096);
         let blocks = regions[16..].chunks(32).find(|entry| entry[..16] == BLOCKS).unwrap();
         number(&blocks[16..])
     }
 
-    fn write_block(path: &Path, with: u8) {
+    pub(in super::super) fn write_block(path: &Path, with: u8) {
         let file = open(path);
         let end = file.metadata().unwrap().len().next_multiple_of(MIB);
         put(&file, end, &vec![with; BLOCK]);

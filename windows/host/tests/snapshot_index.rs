@@ -55,6 +55,10 @@ impl Disks for Files {
         Ok(true)
     }
 
+    fn is_damaged(&self, _: &Path) -> bool {
+        false
+    }
+
     fn set_parent(&self, child: &Path, parent: &Path) -> Result<(), String> {
         fs::write(child, format!("on {}", parent.file_name().unwrap().to_string_lossy()))
             .map_err(|error| error.to_string())

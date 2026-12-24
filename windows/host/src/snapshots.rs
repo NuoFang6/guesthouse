@@ -36,7 +36,7 @@ pub use guesthouse_snapshot_core::windows_host::{
     LONGEST_LABEL, MOST, Snapshot, checked_label, count_refusal,
 };
 use std::fs::{self, File};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// What's asked of virtual disks.
@@ -49,6 +49,9 @@ pub trait Disks {
     /// Whether `child`, a differencing disk, opens with those it's made on. It doesn't if its parent has
     /// another identity than the one it names. It's an error if anything else keeps it from opening.
     fn knows_its_parent(&self, child: &Path) -> Result<bool, String>;
+    /// Whether `disk` could be read, and what it holds isn't a whole virtual disk. Not so if it's in use, or for
+    /// what's wrong with those it's made on.
+    fn is_damaged(&self, disk: &Path) -> bool;
     /// Makes `child`, a differencing disk, read the rest from `parent` in place of the disk it was
     /// made on, whatever identity `parent` has. A disk stores where its parent is as a path, so one
     /// that's been copied still reads from the original until it's told.
@@ -81,8 +84,33 @@ fn save(disk: &Path, index: &Index) -> Result<(), String> {
     File::create(&new)
         .and_then(|mut file| file.write_all(index_text(index).as_bytes()).and_then(|()| file.sync_all()))
         .map_err(|error| format!("{}: {error}", new.display()))?;
+    changed();
     fs::rename(&new, &path)
         .and_then(|()| File::options().write(true).open(&path)?.sync_all())
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    changed();
+    Ok(())
+}
+
+/// Called after each change of a file, which is where the test of a whole life cuts the power.
+fn changed() {
+    #[cfg(test)]
+    tests::whole_life::may_be_cut_off();
+}
+
+fn remove(file: impl AsRef<Path>) -> std::io::Result<()> {
+    fs::remove_file(file)?;
+    changed();
+    Ok(())
+}
+
+/// Puts a finished file on the disk and not only in Windows' cache, before it takes another's place. Its name could
+/// be there after a power cut and what's in it not.
+fn flush(path: &Path) -> Result<(), String> {
+    File::options()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.sync_all())
         .map_err(|error| format!("{}: {error}", path.display()))
 }
 
@@ -90,9 +118,12 @@ fn save(disk: &Path, index: &Index) -> Result<(), String> {
 /// its file.
 fn copy_if_there(from: &Path, to: &Path) -> Result<(), String> {
     match fs::copy(from, to) {
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            changed();
+            flush(to)
+        }
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            let _ = fs::remove_file(to);
+            let _ = remove(to);
             Ok(())
         }
         Err(error) => Err(format!("Copying {} to {}: {error}", from.display(), to.display())),
@@ -100,13 +131,16 @@ fn copy_if_there(from: &Path, to: &Path) -> Result<(), String> {
 }
 
 fn remove_if_there(file: &Path) -> Result<(), String> {
-    fs::remove_file(file).or_else(|error| {
+    remove(file).or_else(|error| {
         if error.kind() == ErrorKind::NotFound { Ok(()) } else { Err(format!("{}: {error}", file.display())) }
     })
 }
 
 fn rename(from: &Path, to: &Path) -> Result<(), String> {
-    fs::rename(from, to).map_err(|error| format!("Moving {} to {}: {error}", from.display(), to.display()))
+    fs::rename(from, to)
+        .map_err(|error| format!("Moving {} to {}: {error}", from.display(), to.display()))?;
+    changed();
+    Ok(())
 }
 
 /// The machine's snapshots, oldest first, without those deleted.
@@ -206,6 +240,11 @@ fn merging_into(index: &Index, disk: &Path) -> Option<PathBuf> {
     (hidden && !others).then(|| snapshot_disk(disk, id))
 }
 
+/// Where a disk is made that takes the place of the machine's once it's whole.
+fn new_disk(disk: &Path) -> PathBuf {
+    disk.with_extension("new.vhdx")
+}
+
 fn not_read(disk: &Path, parent: &Path, error: &str) -> String {
     format!(
         "Merging {} into {} was cut off, and they can't be read now: {error}. What the machine wrote last is in \
@@ -227,6 +266,12 @@ fn going_back(disk: &Path) -> PathBuf {
 /// so without it they belong to a disk that has been put in place, and `repair` puts them there too.
 fn forget(new: &Path) -> Result<(), String> {
     [state_file(new), Record::path(new), new.to_owned()].iter().try_for_each(|file| remove_if_there(file))
+}
+
+/// Takes away what's beside a snapshot's disk that has gone.
+fn forget_beside(file: &Path) {
+    let _ = remove(state_file(file));
+    let _ = remove(Record::path(file));
 }
 
 /// Puts the state and the record of a disk that has been renamed over the machine's in place too.
@@ -305,7 +350,8 @@ pub fn repair(disk: &Path, disks: &dyn Disks) -> Result<bool, String> {
         changed = true;
         let moved = snapshot_disk(disk, entry.id);
         if !disk.exists() && moved.exists() {
-            // Moved, and no new disk made on it: it goes back.
+            // Moved, and no whole disk made on it: it goes back.
+            let _ = remove(new_disk(disk));
             rename(&moved, disk)?;
         } else if disk.exists() && moved.exists() {
             // Both made, and only the index not written: the snapshot was taken.
@@ -314,8 +360,7 @@ pub fn repair(disk: &Path, disks: &dyn Disks) -> Result<bool, String> {
         }
         // Not taken, so only its copies may be left.
         if !moved.exists() {
-            let _ = fs::remove_file(state_file(&moved));
-            let _ = fs::remove_file(Record::path(&moved));
+            forget_beside(&moved);
         }
     }
     // A collapse that renamed a hidden snapshot's disk over the machine's, with the index not yet
@@ -326,6 +371,18 @@ pub fn repair(disk: &Path, disks: &dyn Disks) -> Result<bool, String> {
             break;
         }
         index.current = index.snapshots.remove(at).parent;
+        forget_beside(&snapshot_disk(disk, id));
+        changed = true;
+    }
+    // One that nothing was made on, whose files were being taken away.
+    let gone = |entry: &Entry| {
+        let on_it = index.snapshots.iter().any(|other| other.parent == Some(entry.id));
+        entry.hidden && !on_it && index.current != Some(entry.id) && !snapshot_disk(disk, entry.id).exists()
+    };
+    for id in index.snapshots.iter().filter(|entry| gone(entry)).map(|entry| entry.id).collect::<Vec<_>>() {
+        let file = snapshot_disk(disk, id);
+        forget_beside(&file);
+        index.snapshots.retain(|entry| entry.id != id);
         changed = true;
     }
     // The machine went back, and its new disk is in place. What goes with that comes after it, the index last.
@@ -347,6 +404,9 @@ pub fn repair(disk: &Path, disks: &dyn Disks) -> Result<bool, String> {
     if changed {
         save(disk, &index)?;
     }
+    if made_again(&index, disk, disks)? {
+        return Ok(true);
+    }
     let Some(parent) = merging_into(&index, disk) else { return Ok(false) };
     // What else keeps it from opening, such as a machine from an earlier run, is for whoever opens it next.
     if disks.knows_its_parent(disk) != Ok(false) {
@@ -357,6 +417,53 @@ pub fn repair(disk: &Path, disks: &dyn Disks) -> Result<bool, String> {
         Ok(false) => Err(not_read(disk, &parent, "the one doesn't take the other for its parent")),
         Err(error) => Err(not_read(disk, &parent, &error)),
     }
+}
+
+/// Makes the machine's disk again if a crash cut off its making. Up to 0.24 a snapshot's new disk was made in the
+/// machine's place. Only one that is damaged and has nothing in it, so all of the machine is in the snapshot below.
+fn made_again(index: &Index, disk: &Path, disks: &dyn Disks) -> Result<bool, String> {
+    let Some(id) = index.current else { return Ok(false) };
+    if !disks.is_damaged(disk) {
+        return Ok(false);
+    }
+    let new = new_disk(disk);
+    let _ = remove(&new);
+    // If this can't be done, there's more wrong than that, and whoever opens the disk next says what.
+    let empty = disks.differencing(&new, &snapshot_disk(disk, id)).is_ok()
+        && flush(&new).is_ok()
+        && has_nothing(disk, &new).unwrap_or(false);
+    let made = empty && rename(&new, disk).is_ok();
+    if !made {
+        let _ = remove(&new);
+    }
+    Ok(made)
+}
+
+/// Whether `disk` has nothing in it but what a `new` one on the same parent has. It isn't longer, and is empty where
+/// that is. That's so in the list of blocks, which would name each that was written or emptied, and in the log.
+fn has_nothing(disk: &Path, new: &Path) -> std::io::Result<bool> {
+    const PAGE: usize = 4096;
+    let (mut disk, mut new) = (File::open(disk)?, File::open(new)?);
+    let mut left = disk.metadata()?.len();
+    if left > new.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut ours, mut theirs) = (vec![0; 256 * PAGE], vec![0; 256 * PAGE]);
+    while left > 0 {
+        let length = left.min(ours.len() as u64) as usize;
+        disk.read_exact(&mut ours[..length])?;
+        new.read_exact(&mut theirs[..length])?;
+        let empty = |page: &[u8]| page.iter().all(|byte| *byte == 0);
+        if ours[..length]
+            .chunks(PAGE)
+            .zip(theirs.chunks(PAGE))
+            .any(|(our, their)| empty(their) && !empty(our))
+        {
+            return Ok(false);
+        }
+        left -= length as u64;
+    }
+    Ok(true)
 }
 
 /// Takes a snapshot of the stopped machine's disk, labelled `label`, at `now`. Returns its ID.
@@ -371,13 +478,18 @@ pub fn take(disk: &Path, label: &str, now: u64, disks: &dyn Disks) -> Result<u64
     save(disk, &index)?;
 
     let moved = snapshot_disk(disk, id);
+    let new = new_disk(disk);
     let made = (|| {
         copy_if_there(&state_file(disk), &state_file(&moved))?;
         copy_if_there(&Record::path(disk), &Record::path(&moved))?;
         rename(disk, &moved)?;
-        if let Err(error) = disks.differencing(disk, &moved) {
+        // Under another name until it's whole, so that a crash leaves no disk or a whole one.
+        let _ = remove(&new);
+        let placed =
+            disks.differencing(&new, &moved).and_then(|()| flush(&new)).and_then(|()| rename(&new, disk));
+        if let Err(error) = placed {
             // The disk goes back where it was, as it is still.
-            let _ = fs::remove_file(disk);
+            let _ = remove(&new);
             rename(&moved, disk)?;
             return Err(error);
         }
@@ -391,9 +503,11 @@ pub fn take(disk: &Path, label: &str, now: u64, disks: &dyn Disks) -> Result<u64
             save(disk, &index)?;
             Ok(id)
         }
+        // It couldn't go back, as when another program has it open. The index still says what was being done, so
+        // `repair` takes it back later.
+        Err(error) if moved.exists() => Err(error),
         Err(error) => {
-            let _ = fs::remove_file(state_file(&moved));
-            let _ = fs::remove_file(Record::path(&moved));
+            forget_beside(&moved);
             save(disk, &index)?;
             Err(error)
         }
@@ -405,7 +519,7 @@ pub fn take(disk: &Path, label: &str, now: u64, disks: &dyn Disks) -> Result<u64
 /// that can't be read, or couldn't until now, as whoever asks may only want a machine that starts again.
 pub fn revert(disk: &Path, id: u64, disks: &dyn Disks) -> Result<(), String> {
     if repair(disk, disks)? {
-        let said = "The machine's disk didn't open, as merging it had been cut off. That's put right now, and \
+        let said = "The machine's disk didn't open, as work on it had been cut off. That's put right now, and \
                     nothing is lost. Start the machine and see. If you still want to go back, do it again.";
         return Err(said.into());
     }
@@ -425,6 +539,7 @@ pub fn revert(disk: &Path, id: u64, disks: &dyn Disks) -> Result<(), String> {
     let _ = forget(&disk.with_extension("new.vhdx"));
     forget(&new)?;
     disks.differencing(&new, &snapshot)?;
+    flush(&new)?;
     // The new disk's state and record are put beside it under its own name, then each is renamed over
     // the machine's.
     let placed = (|| {
@@ -435,6 +550,8 @@ pub fn revert(disk: &Path, id: u64, disks: &dyn Disks) -> Result<(), String> {
             && Record::path(&new).exists()
         {
             Record { identity: Some(identity), ..Record::load(&new)? }.save(&new)?;
+            changed();
+            flush(&Record::path(&new))?;
         }
         rename(&new, disk)?;
         place_beside(&new, disk)
@@ -488,13 +605,13 @@ fn collect(disk: &Path, index: &mut Index, disks: &dyn Disks) -> Result<(), Stri
                 // The machine's disk into the snapshot's, which then takes its place. Nothing else is
                 // made on the snapshot's, so the merge changes no other disk.
                 disks.merge_into_parent(disk)?;
+                flush(&file)?;
                 rename(&file, disk)?;
                 index.current = entry.parent;
             } else {
                 remove_if_there(&file)?;
             }
-            let _ = fs::remove_file(state_file(&file));
-            let _ = fs::remove_file(Record::path(&file));
+            forget_beside(&file);
             index.snapshots.retain(|other| other.id != entry.id);
             save(disk, index)?;
             changed = true;

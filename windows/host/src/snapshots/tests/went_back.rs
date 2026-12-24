@@ -298,6 +298,9 @@ fn a_state_that_was_never_whole_is_not_put_in_place() {
         fn merge_into_parent(&self, child: &Path) -> Result<(), String> {
             self.0.merge_into_parent(child)
         }
+        fn is_damaged(&self, disk: &Path) -> bool {
+            self.0.is_damaged(disk)
+        }
         fn knows_its_parent(&self, child: &Path) -> Result<bool, String> {
             self.0.knows_its_parent(child)
         }
