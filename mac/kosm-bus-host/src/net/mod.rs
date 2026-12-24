@@ -10,6 +10,8 @@ mod address_watch;
 mod address_watch;
 pub mod bridge;
 mod bridged;
+#[cfg(windows)]
+mod datagrams;
 mod dhcp_dns;
 pub mod egress;
 mod gso;
@@ -44,6 +46,8 @@ pub use bridged::BridgedBackend;
 pub use tap::TapBridgedBackend;
 
 pub use bridge::{FramePush, NetHelperFrameBridge};
+#[cfg(windows)]
+pub use datagrams::{GuestDatagrams, GuestFlow};
 #[cfg(windows)]
 pub use helper::{NetHelperProgram, NetHelperSetup, run_net_helper};
 #[cfg(windows)]

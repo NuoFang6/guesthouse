@@ -88,6 +88,7 @@ functions! {
         WHvDeletePartition(WHV_PARTITION_HANDLE);
         WHvMapGpaRange(WHV_PARTITION_HANDLE, *const c_void, u64, u64, WHV_MAP_GPA_RANGE_FLAGS);
         WHvUnmapGpaRange(WHV_PARTITION_HANDLE, u64, u64);
+        WHvAdviseGpaRange(WHV_PARTITION_HANDLE, *const WHV_MEMORY_RANGE_ENTRY, u32, WHV_ADVISE_GPA_RANGE_CODE, *const c_void, u32);
         WHvCreateVirtualProcessor(WHV_PARTITION_HANDLE, u32, u32);
         WHvDeleteVirtualProcessor(WHV_PARTITION_HANDLE, u32);
         WHvRunVirtualProcessor(WHV_PARTITION_HANDLE, u32, *mut c_void, u32);

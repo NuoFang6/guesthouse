@@ -13,6 +13,7 @@
 //! - `switch_port`: vmsif.dll, a card on such a network for a machine that HCS doesn't run.
 //! - `adapters`: the host's network adapters, and which of them a machine can be bridged onto.
 //! - `services`: whether a Windows service is installed and running, and in which process.
+//! - `signed_in`: who is signed in at the console, for what a service starts for them.
 //! - `disk`: virtdisk.dll, which makes, attaches and detaches a VHDX or an ISO, and the volumes on them.
 //! - `gpu`: the host's cards that can be shared with a guest, and their drivers' folders.
 //! - `drivers`: the copy of a card's driver a guest needs, put on its disk while the machine is off.
@@ -83,6 +84,7 @@ pub mod serial;
 #[cfg(windows)]
 pub mod services;
 #[cfg(windows)]
+pub mod signed_in;
 pub mod switch_port;
 #[cfg(windows)]
 pub mod system;

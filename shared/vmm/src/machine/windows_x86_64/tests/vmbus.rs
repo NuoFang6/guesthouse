@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The kernel's own drivers for Hyper-V on our VMBus.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use super::*;
 use crate::devices::vmbus::{HV_STATUS_INVALID_CONNECTION_ID, HVCALL_SIGNAL_EVENT, HypercallInfo};
 use crate::hypervisor::whp::{WhpPartition, WhpResetCause};
@@ -40,11 +42,11 @@ fn read_clocks_and(then: u64) -> Vec<u8> {
     program.elf()
 }
 
-/// How far the wall clock was ahead of the time since the start, each time.
-fn offsets(disk: &[u8]) -> Vec<f64> {
+/// The wall clock and the time since the start in seconds, each time.
+fn readings(disk: &[u8]) -> Vec<[f64; 2]> {
     let number = |at: usize| u64::from_le_bytes(disk[at..at + 8].try_into().unwrap()) as f64;
     let seconds = |at| number(at) + number(at + 8) / 1e9;
-    (0..CLOCKS).map(|n| seconds(n * 32) - seconds(n * 32 + 16)).collect()
+    (0..CLOCKS).map(|n| [seconds(n * 32), seconds(n * 32 + 16)]).collect()
 }
 
 fn greetings(console: &File) -> usize {
@@ -57,6 +59,7 @@ fn a_windows_that_keeps_the_guests_calls_to_itself_is_told_by_name() {
     const HYPERCALL_EXIT: u64 = 1 << 5;
     const UNKNOWN_SYNIC_CONNECTION: u64 = 1 << 10;
     if WhpPartition::available().is_err() {
+        skipped("no hypervisor");
         return;
     }
     let _turn = one_at_a_time();
@@ -95,7 +98,7 @@ fn a_reset_from_outside_closes_the_channels() {
     let programs = [read_clocks_and(RESTART), copy_and(0..DISK, POWER_OFF)];
     run(HypervMode::On, "", &programs, |machine, console| {
         let bus = machine.vmbus.as_ref().unwrap().handler();
-        // As the guest does it to the time sync, the only device there is.
+        // As the guest does it to the time sync, the first device there is.
         let signal = || {
             let input = 1 << 16 | u64::from(HVCALL_SIGNAL_EVENT);
             bus.on_hypercall(HypercallInfo { input, params: [1, 0], longmode: true, ..Default::default() })
@@ -126,8 +129,8 @@ fn a_reset_from_outside_closes_the_channels() {
 #[test]
 fn linux_finds_our_vmbus_and_sets_its_clock_after_a_pause() {
     // Sooner than the time sync would find it out by itself.
-    let heard = sets_its_clock_after(|vcpus| vcpus.cont());
-    assert!(heard.is_none_or(|heard| heard < 15), "only at the clock's reading {heard:?}");
+    let took = sets_its_clock_after(|vcpus| vcpus.cont());
+    assert!(took.is_none_or(|took| took < 1.0), "only {took:?} s after the pause");
 }
 
 /// As when the PC slept: the guest's time stood still, and nobody says so.
@@ -136,10 +139,14 @@ fn linux_sets_its_clock_when_it_stood_still_and_nobody_says_so() {
     sets_its_clock_after(|vcpus| vcpus.go_on().map(drop));
 }
 
-/// Which reading of its clocks was the last before it set the one on the wall. None if this PC can't run the test.
-fn sets_its_clock_after(go_on: impl FnOnce(&WhpVcpuManager) -> Result<(), VmmError>) -> Option<usize> {
+/// How many seconds after the end of the pause its clock on the wall was last read wrong, and less than none if it
+/// was right at once. None if this PC can't run the test.
+///
+/// This doesn't count from the greeting. That takes a while to get here if the disk with the console's log is busy,
+/// and the guest goes on reading its clocks meanwhile.
+fn sets_its_clock_after(go_on: impl FnOnce(&WhpVcpuManager) -> Result<(), VmmError>) -> Option<f64> {
     const PAUSE: Duration = Duration::from_secs(2);
-    let mut paused = 0.0;
+    let (mut paused, mut went_on) = (0.0, 0.0);
     let programs = [copy_and(0..DISK / 2, RESTART), read_clocks_and(POWER_OFF)];
     let (log, _, disk) = boot(HypervMode::On, "", &programs, |machine, console| {
         while greetings(console) < 2 && machine.vcpus.status().exit_reason.is_none() {
@@ -149,19 +156,97 @@ fn sets_its_clock_after(go_on: impl FnOnce(&WhpVcpuManager) -> Result<(), VmmErr
         let stopped = Instant::now();
         machine.vcpus.stop().unwrap();
         std::thread::sleep(PAUSE);
+        went_on = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
         go_on(&machine.vcpus).unwrap();
         paused = stopped.elapsed().as_secs_f64();
     })?;
     for driver in ["hv_vmbus: Vmbus version:", "hv_utils: TimeSync IC version"] {
         assert_eq!(log.matches(driver).count(), programs.len(), "{driver}\n{log}");
     }
-    let offsets = offsets(&disk);
+    let readings = readings(&disk);
+    let offsets: Vec<_> = readings.iter().map(|[wall, up]| wall - up).collect();
     // The pause is the longest step. A shorter one may come first: until it hears from us, Linux has the time
     // from a clock that knows only whole seconds.
     let step = |at: &usize| offsets[at + 1] - offsets[*at];
     let before = (0..CLOCKS - 1).max_by(|a, b| step(a).total_cmp(&step(b))).unwrap();
     let step = offsets[CLOCKS - 1] - offsets[before];
-    println!("after a pause of {paused} s set at the clock's reading {before}");
+    // The guest's clock is right by the last reading, which says what the guest's time was when the pause ended.
+    let [took, right] = [before, before + 1].map(|at| readings[at][1] - (went_on - offsets[CLOCKS - 1]));
+    println!(
+        "after a pause of {paused} s last wrong {took:.3} s after its end, at the clock's reading {before}"
+    );
     assert!((step - paused).abs() < 0.25, "after a pause of {paused} s: {offsets:?}\n{log}");
-    Some(before)
+    // It can't be right before the pause has ended, unless its clock isn't the PC's.
+    assert!(right > -0.25, "right {right} s after the pause: {offsets:?}\n{log}");
+    Some(took)
+}
+
+/// Linux panics when its first program ends, and says so to Hyper-V before it starts anew.
+#[test]
+fn a_linux_that_crashes_says_so_once() {
+    const WRITE: u32 = 1;
+    const EXIT: u32 = 60;
+    let mut ends = Program::default();
+    let greeting = ends.text(GREETING);
+    ends.call(WRITE, &[1, greeting, GREETING.len() as u64]);
+    ends.call(EXIT, &[0]);
+    let mut told = (0, [0; 5]);
+    let programs = [ends.elf(), copy_and(0..DISK, POWER_OFF)];
+    let Some((log, _)) = run(HypervMode::On, "", &programs, |machine, console| {
+        while greetings(console) < 2 && machine.vcpus.status().exit_reason.is_none() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        told = machine.vcpus.crashes_told();
+    }) else {
+        return;
+    };
+    let (count, [_, system, instruction, ..]) = told;
+    assert_eq!((count, system >> 48), (1, 0x8100), "{told:x?}\n{log}");
+    assert_ne!(instruction, 0);
+    assert_eq!(log.matches("Attempted to kill init").count(), 1, "{log}");
+}
+
+/// Writes [`GREETING`] and never ends by itself.
+fn stay() -> Vec<u8> {
+    const WRITE: u32 = 1;
+    const NANOSLEEP: u32 = 35;
+    let mut program = Program::default();
+    let (greeting, second) = (program.text(GREETING), program.space(&[1, 0]));
+    program.call(WRITE, &[1, greeting, GREETING.len() as u64]);
+    let start = program.here();
+    program.call(NANOSLEEP, &[second, 0]);
+    program.jump(start);
+    program.elf()
+}
+
+/// The kernel has the driver in it. There is no program in this guest that could shut it down, so the kernel turns
+/// it off itself. The power button is never pressed.
+fn shuts_down_by_hyper_vs_service(force: bool) {
+    const SERVICE: &str = "hv_utils: Shutdown IC version 3.2";
+    let ran = boot(HypervMode::On, "", &[stay()], |machine, console| {
+        let service = machine.vmbus.as_ref().unwrap().shutdown_service();
+        let is_up = || {
+            let log = String::from_utf8_lossy(&all_of(console)).into_owned();
+            log.contains(SERVICE) && log.contains(GREETING.trim_end())
+        };
+        while !is_up() {
+            assert!(machine.vcpus.status().exit_reason.is_none(), "it ended before it was asked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The kernel says its version a moment before we hear of it. Then the guest is asked as soon as we have.
+        service.ask(force);
+    });
+    if let Some((log, ..)) = ran {
+        assert!(log.contains("Power down") || log.contains("Power off"), "{log}");
+    }
+}
+
+#[test]
+fn linux_shuts_down_when_hyper_vs_service_asks_it() {
+    shuts_down_by_hyper_vs_service(false);
+}
+
+#[test]
+fn linux_shuts_down_by_force_too() {
+    shuts_down_by_hyper_vs_service(true);
 }

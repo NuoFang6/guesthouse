@@ -50,8 +50,18 @@
     CGSize h_draw = viewOf(windows[@"14"]).picture.drawableSize;
     printf("largest window %.0fx%.0f points, drawable %.0fx%.0f\n", windows[@"14"].contentView.bounds.size.width,
         windows[@"14"].contentView.bounds.size.height, h_draw.width, h_draw.height);
-    H_CHECK(h_draw.width <= 4096 && h_draw.height <= 4096 && h_draw.width * h_draw.height <= 4096.0 * 2160,
-        "largest window keeps one 4K drawable");
+    GHCellView *large = viewOf(windows[@"14"]);
+    CGFloat backing = large.window.backingScaleFactor ?: 1;
+    [large setBoundsSize:NSMakeSize(8192 / backing, 8192 / backing)];
+    [large layout];
+    h_draw = large.picture.drawableSize;
+    H_CHECK(h_draw.width <= 8192 && h_draw.height <= 8192 && h_draw.width * h_draw.height <= 5120.0 * 2880,
+        "an oversized crop gets at most one desktop of drawable pixels");
+    large.cell = h_cell(14, 1, @{@"cell":@{@"x":@0,@"y":@0,@"w":@5120,@"h":@2880}});
+    [large setBoundsSize:NSMakeSize(5120 / backing, 2880 / backing)];
+    [large layout];
+    H_CHECK(CGSizeEqualToSize(large.picture.drawableSize, CGSizeMake(5120, 2880)) &&
+        large.picture.contentsScale == backing, "one Mac pixel for each pixel of a 5K guest desktop");
 
     // A window widened during a live resize, before Windows supplies more
     // pixels. On a 1x display double the bounds to request the same number
@@ -60,6 +70,10 @@
         h_cell(15, 1, @{@"cell":@{@"x":@0,@"y":@0,@"w":@800,@"h":@450}})]});
     GHCellView *h_probe = viewOf(windows[@"15"]);
     CGFloat h_scale = h_probe.window.backingScaleFactor ?: 1;
+    [h_probe setBoundsSize:NSMakeSize(400 / h_scale, 700 / h_scale)];
+    [h_probe layout];
+    H_CHECK(CGSizeEqualToSize(h_probe.picture.drawableSize, CGSizeMake(400, 225)) &&
+        [h_probe.picture.contentsGravity isEqual:kCAGravityResizeAspect], "a narrow resize keeps the crop's proportions");
     [h_probe setBoundsSize:NSMakeSize(1600 / h_scale, 900 / h_scale)];
     [h_probe layout];
     [CATransaction flush];
@@ -103,6 +117,7 @@
     [h_gone rightMouseDown:h_click]; [h_gone rightMouseUp:h_click]; [h_gone mouseMoved:h_click];
     [h_gone keyDown:late]; [h_gone keyUp:late]; [h_gone performKeyEquivalent:late];
     [h_gone windowDidBecomeKey:h_note]; [h_gone windowDidResignKey:h_note]; [h_gone windowDidResize:h_note];
+    [h_gone windowWillBeginSheet:h_note]; [h_gone windowDidEndSheet:h_note];
     [h_gone windowWillMiniaturize:h_note]; [h_gone windowDidDeminiaturize:h_note];
     [h_gone viewDidEndLiveResize]; [h_gone windowShouldClose:h_gone_window]; [h_gone acceptFocus];
     H_CHECK(h_actions() == h_calls && keys + ups == h_keys && !h_gone.pendingKeys,
@@ -160,6 +175,27 @@
         windows[@"1"].contentView.layer.borderWidth == 0, "only the popup has a one-point host border");
     H_CHECK(h_popup.level == NSNormalWindowLevel && !h_popup.canBecomeKeyWindow,
         "a popup stays at the normal level and takes no keys");
+    NSWindowCollectionBehavior menuFlags = NSWindowCollectionBehaviorTransient | NSWindowCollectionBehaviorIgnoresCycle;
+    H_CHECK((h_popup.collectionBehavior & menuFlags) == menuFlags && h_popup.excludedFromWindowsMenu,
+        "popups stay out of Mission Control and window cycling");
+    H_CHECK(NSContainsRect(windows[@"1"].screen.visibleFrame, h_popup.frame) &&
+        viewOf(h_popup).picture.contentsScale == windows[@"1"].backingScaleFactor,
+        "a far-off popup fits its parent's display at that display's scale");
+    NSDictionary *menu = h_cell(2, 1, @{@"popup":@YES, @"parent":@"1", @"rel":@{@"x":@30, @"y":@30}});
+    NSDictionary *subMenu = h_cell(3, 1, @{@"popup":@YES, @"parent":@"2", @"rel":@{@"x":@15, @"y":@15}});
+    layout(@[subMenu, menu, h_cell(1, 1, @{})]);
+    NSRect h_menu = [h_popup convertRectToScreen:h_popup.contentView.bounds];
+    H_CHECK(windows[@"3"].parentWindow == h_popup && h_popup.parentWindow == windows[@"1"] &&
+        fabs(NSMinX(windows[@"3"].frame) - NSMinX(h_menu) - 15 / viewOf(h_popup).ratio) <= 1,
+        "a submenu arriving first uses its parent's final position");
+    [windows[@"1"] orderOut:nil];
+    layout(@[menu, h_cell(1, 1, @{})]);
+    H_CHECK(!windows[@"1"].visible && !h_popup.visible && !h_popup.parentWindow,
+        "a popup leaves a locally hidden parent alone");
+    layout(@[subMenu, menu, h_cell(1, 1, @{@"state":@"covered"})]);
+    H_CHECK(!windows[@"1"].visible && !h_popup.visible && !h_popup.parentWindow &&
+        !windows[@"3"].visible && !windows[@"3"].parentWindow && !ui.presenter.appTargets.count,
+        "popups cannot bring a hidden parent back");
 
     // 7. Thirty-two windows that change their process with every layout.
     double h_worst = 0, h_start = CACurrentMediaTime();
@@ -174,7 +210,8 @@
     }
     printf("churn: 6 layouts of 32 rebuilt windows %.0f ms, worst %.0f ms\n",
         (CACurrentMediaTime() - h_start) * 1e3, h_worst * 1e3);
-    H_CHECK(windows.count == 32 && ui.presenter.appTargets.count == 32, "32 windows rebuilt six times");
+    checkTargets(32);
+    H_CHECK(windows.count == 32, "32 windows rebuilt six times");
 
     // 8. Frames on another thread while the guest adds, removes and renumbers windows.
     NSDictionary *h_left = h_cell(1, 1, @{@"cell":@{@"x":@0,@"y":@0,@"w":@478,@"h":@591}});
@@ -270,8 +307,63 @@
         (unsigned long)windows[@"2"].title.length);
     H_CHECK(h_widest <= 90, "Dock menu titles are short");
 
+    // 11. A program name is never a preferences key or a path.
+    layout(@[]);
+    NSString *oldFolder = machineFolder;
+    machineFolder = NSUUID.UUID.UUIDString;
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *key = positionsKey();
+    NSDictionary *h_program = h_cell(11, 42, @{@"app":@"../../odd"});
+    [defaults setObject:@[@{@"app":@"../../odd", @"frame":@"{{-600000, 0}, {400, 300}}"}] forKey:key];
+    layout(@[h_program]);
+    NSWindow *h_doc = windows[@"11"];
+    H_CHECK(NSContainsRect(h_doc.screen.visibleFrame, h_doc.frame),
+        "a position saved on a missing monitor does not hide a program");
+    [defaults setObject:@[@1, @{@"app":@"../../odd", @"frame":@42}] forKey:key];
+    H_CHECK(NSIsEmptyRect(savedFrame(programOf(h_program))), "a malformed saved frame is ignored");
+    GHCellView *h_doc_view = viewOf(h_doc);
+    for (int i = 0; i < 40; ++i) {
+        h_doc_view.cell = h_cell(11, 42, @{@"exe":@(i).stringValue});
+        rememberWindow(h_doc);
+    }
+    H_CHECK(positions().count == 32 && NSIsEmptyRect(savedFrame(@"0")) && !NSIsEmptyRect(savedFrame(@"39")),
+        "a machine remembers at most 32 programs, newest first");
+    layout(@[]);
+    [defaults removeObjectForKey:key];
+    machineFolder = oldFolder;
+    // 12. Note pill stays inside the cell view and clears when returning to the desktop.
+    layout(@[h_cell(2, 2, @{})]);
+    NSUInteger h_before_note = h_visible();
+    GHAppsSetNote(@"Copied to Windows Desktop");
+    H_CHECK(h_visible() == h_before_note && noteCell != nil && !noteCell.notePill.hidden,
+        "Osmose note pill opens no extra window");
+
+    // 13. Menus skip hidden/removed windows and ignore stale menu items cleanly.
+    NSMenu *h_bar = GHAppsBuildMainMenu();
+    NSMenu *h_winMenu = [h_bar itemAtIndex:3].submenu;
+    [h_winMenu.delegate menuNeedsUpdate:h_winMenu];
+    NSMenuItem *h_stale = [h_winMenu itemAtIndex:[h_winMenu indexOfItemWithRepresentedObject:@"2"]];
+    assert(h_stale != nil);
+    [windows[@"2"] orderOut:nil];
+    [h_winMenu.delegate menuNeedsUpdate:h_winMenu];
+    H_CHECK([h_winMenu indexOfItemWithRepresentedObject:@"2"] == -1 &&
+            [GHAppsDockMenu() indexOfItemWithRepresentedObject:@"2"] == -1,
+        "hidden windows stay out of Window and Dock menus");
+    int h_menuActions = h_actions();
+    layout(@[]);
+    H_CHECK(![menuTarget validateMenuItem:h_stale] && [menuTitle(nil) isEqual:@"Windows"],
+        "stale menu items are invalid and untitled windows get a fallback title");
+    [menuTarget raise:h_stale];
+    H_CHECK(h_actions() == h_menuActions, "activating a stale Osmose menu item sends nothing");
+
     update(&ui, @{@"desktop":@YES});
-    H_CHECK(!GHAppsActive() && ui.window.visible && h_visible() == h_before, "the desktop returns with no window left");
+    H_CHECK(!GHAppsActive() && noteCell == nil && ui.window.visible && h_visible() == h_before,
+        "the desktop returns with no window left");
+    [h_winMenu.delegate menuNeedsUpdate:h_winMenu];
+    NSMenuItem *h_deskItem = nil;
+    for (NSMenuItem *it in h_winMenu.itemArray) if (it.action == @selector(raiseWindow:)) h_deskItem = it;
+    H_CHECK(h_deskItem && [h_deskItem.representedObject isKindOfClass:NSNumber.class],
+        "Show Screen Window menu item stores windowNumber rather than retaining NSWindow");
     printf("hostile layouts: %d failed\n", h_failed);
     assert(h_failed == 0);
 #undef H_CHECK

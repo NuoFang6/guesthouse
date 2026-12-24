@@ -2,7 +2,7 @@
 //! A viewer without a window. It goes by the rules of the real one, which are `GuestView`'s, and opens what it
 //! gets with Direct3D 11 as that does. Then it looks at the pixels.
 
-use std::ffi::c_void;
+use std::ffi::{OsStr, c_void};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Lines, Read, Write};
 use std::mem::transmute;
@@ -55,7 +55,7 @@ impl Seen {
     }
 
     /// As a file that every program for pictures opens.
-    fn bitmap(&self) -> Vec<u8> {
+    pub(crate) fn bitmap(&self) -> Vec<u8> {
         let size = 54 + self.pixels.len() as u32 * 4;
         let mut file = b"BM".to_vec();
         file.extend([size, 0, 54, 40, self.width].iter().flat_map(|n| n.to_le_bytes()));

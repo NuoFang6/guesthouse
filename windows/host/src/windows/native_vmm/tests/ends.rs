@@ -52,10 +52,10 @@ fn is_there(pipe: &str) -> bool {
     fs::read_dir(PIPES).unwrap().any(|there| there.unwrap().file_name() == pipe)
 }
 
-/// Waits until the VMM, the network, the sound helper and the TPM have gone, by what each of them has.
+/// Waits until the VMM, the network, the sound and the TPM have gone, by what each of them has.
 fn wait_until_all_is_gone(folder: &Folder, control: &str, sound: &str, port: u16) {
     until("the VMM goes on", || !is_there(control));
-    until("the sound helper goes on", || !is_there(sound));
+    until("the sound goes on", || !is_there(sound));
     until("the network goes on", || port_free(port));
     until("the TPM goes on", || tpm::is_free(folder));
 }

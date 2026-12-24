@@ -16,16 +16,23 @@ use crate::arch::x86_64::layout::{PORT_COM1_BASE, PORT_PM_BASE};
 use crate::hypervisor::whp::tests::one_at_a_time;
 use crate::machine::{DiskController, DiskCowMode, DiskSpec, HypervMode, NetGuestFwd};
 use crate::sandbox::SandboxStatus;
+use crate::skipped::skipped;
 use guesthouse_jail::windows::applied;
 use guesthouse_jail::windows::from_inside::Part;
 
 mod confined;
 mod control;
 mod firmware;
+mod first_use;
+mod gives_back;
+mod input;
+mod nested;
 mod screen;
+mod shares;
 mod small_reads;
 mod timer;
 mod tpm;
+mod usb;
 mod vmbus;
 
 pub(super) const DISK: usize = 16 << 20;
@@ -79,8 +86,9 @@ impl Program {
     }
 
     pub(super) fn call(&mut self, number: u32, arguments: &[u64]) {
-        // mov into rdi, rsi, rdx, r10 and r8
-        const INTO: [[u8; 2]; 5] = [[0x48, 0xbf], [0x48, 0xbe], [0x48, 0xba], [0x49, 0xba], [0x49, 0xb8]];
+        // mov into rdi, rsi, rdx, r10, r8 and r9
+        const INTO: [[u8; 2]; 6] =
+            [[0x48, 0xbf], [0x48, 0xbe], [0x48, 0xba], [0x49, 0xba], [0x49, 0xb8], [0x49, 0xb9]];
         for (into, argument) in INTO.iter().zip(arguments) {
             self.code.extend_from_slice(into);
             self.code.extend_from_slice(&argument.to_le_bytes());
@@ -128,10 +136,25 @@ pub(super) const RESTART: u64 = 0x0123_4567;
 /// Copies `part` of the virtio disk to the NVMe disk, writes [`GREETING`] and turns the machine off or restarts
 /// it.
 fn copy_and(part: Range<usize>, then: u64) -> Vec<u8> {
+    copy("/dev/nvme0n1", part, Duration::ZERO, then)
+}
+
+/// The same to the same place of `disk`.
+fn copy_to(disk: &str, part: Range<usize>, then: u64) -> Vec<u8> {
+    copy(disk, part, Duration::ZERO, then)
+}
+
+/// As [`copy_and`], with some sleep by the guest's own clock before the end.
+fn copy_and_sleep(part: Range<usize>, sleep: Duration, then: u64) -> Vec<u8> {
+    copy("/dev/nvme0n1", part, sleep, then)
+}
+
+fn copy(disk: &str, part: Range<usize>, sleep: Duration, then: u64) -> Vec<u8> {
     const WRITE: u32 = 1;
     const OPEN: u32 = 2;
     const SEEK: u32 = 8;
     const SENDFILE: u32 = 40;
+    const NANOSLEEP: u32 = 35;
     const FSYNC: u32 = 74;
     const MOUNT: u32 = 165;
     const REBOOT: u32 = 169;
@@ -141,7 +164,7 @@ fn copy_and(part: Range<usize>, then: u64) -> Vec<u8> {
     const TO: u64 = 4;
     let mut program = Program::default();
     let (devices, folder) = (program.text("devtmpfs"), program.text("/dev"));
-    let (from, to) = (program.text("/dev/vda"), program.text("/dev/nvme0n1"));
+    let (from, to) = (program.text("/dev/vda"), program.text(disk));
     let greeting = program.text(GREETING);
     program.call(MOUNT, &[devices, folder, devices, 0, 0]);
     program.call(OPEN, &[from, 0]);
@@ -150,6 +173,9 @@ fn copy_and(part: Range<usize>, then: u64) -> Vec<u8> {
     program.call(SEEK, &[TO, part.start as u64, 0]);
     program.call(SENDFILE, &[TO, FROM, 0, part.len() as u64]);
     program.call(FSYNC, &[TO]);
+    let time: Vec<u8> = [sleep.as_secs(), sleep.subsec_nanos().into()].map(u64::to_le_bytes).concat();
+    let time = program.bytes(&time);
+    program.call(NANOSLEEP, &[time, 0]);
     program.call(WRITE, &[1, greeting, GREETING.len() as u64]);
     program.call(REBOOT, &[0xfee1_dead, 672_274_793, then]);
     program.elf()
@@ -167,8 +193,15 @@ fn disk(path: &Path, contents: &[u8], controller: DiskController) -> DiskSpec {
 
 /// An initial file system with `/init` in it.
 fn initrd(program: Vec<u8>) -> Vec<u8> {
+    initrd_with(program, &[])
+}
+
+/// The same with more files beside it.
+fn initrd_with(program: Vec<u8>, files: &[(String, Vec<u8>)]) -> Vec<u8> {
     let mut archive = Vec::new();
-    for (name, mode, data) in [("init", 0o100_755, program), ("TRAILER!!!", 0, Vec::new())] {
+    let files = files.iter().map(|(name, data)| (name.as_str(), 0o100_644, data.as_slice()));
+    let all = [("init", 0o100_755, program.as_slice())].into_iter().chain(files);
+    for (name, mode, data) in all.chain([("TRAILER!!!", 0, &[][..])]) {
         let fields = [1, mode, 0, 0, 1, 0, data.len(), 0, 0, 0, 0, name.len() + 1, 0];
         archive.extend_from_slice(b"070701");
         archive.extend(fields.iter().flat_map(|field| format!("{field:08x}").into_bytes()));
@@ -179,13 +212,6 @@ fn initrd(program: Vec<u8>) -> Vec<u8> {
         archive.resize(archive.len().next_multiple_of(4), 0);
     }
     archive
-}
-
-/// Say that this test doesn't run. The test runner keeps what a good test prints to itself, but not this.
-fn skipped(why: &str) {
-    use std::io::Write as _;
-    let thread = std::thread::current();
-    let _ = writeln!(std::io::stderr(), "skipped: {}: {why}", thread.name().unwrap_or_default());
 }
 
 /// A guest that hangs must fail its test, not hang it.
@@ -229,7 +255,7 @@ fn can_run() -> bool {
 /// Where a test's guest has its files, and whether the process confines itself before it runs. That is for a
 /// process that does nothing else, as it is so for good.
 #[derive(Clone, Copy)]
-struct Place<'a> {
+pub(super) struct Place<'a> {
     folder: &'a Path,
     confined: bool,
 }
@@ -273,13 +299,14 @@ fn plain(hyperv: HypervMode, append: &str) -> impl FnOnce(&mut MachineConfig) {
     }
 }
 
-/// [`run`] with a machine that `change` can give more than two disks.
+/// [`run`] with a machine that `change` can give more than two disks, for a test that has its [`Place`] already.
 pub(super) fn run_with(
+    place: Place,
     change: impl FnOnce(&mut MachineConfig),
     programs: &[Vec<u8>],
     meanwhile: impl FnOnce(&WindowsMachine, &File),
 ) -> Option<(String, Duration)> {
-    let (log, took, copy) = boot_changed(change, programs, meanwhile)?;
+    let (log, took, copy) = boot_in(place, change, programs, meanwhile)?;
     check_copy(&copy, &log);
     Some((log, took))
 }
@@ -301,7 +328,10 @@ fn boot_in(
     programs: &[Vec<u8>],
     meanwhile: impl FnOnce(&WindowsMachine, &File),
 ) -> Option<(String, Duration, Vec<u8>)> {
-    let kernel = kernel().filter(|_| can_run())?;
+    if !can_run() {
+        return None;
+    }
+    let kernel = kernel()?;
     let file = |name: &str| place.folder.join(name);
     let (console, from, to) = (file("console.log"), file("from.img"), file("to.img"));
     // One after the other. The machine reads it again at each restart.
@@ -377,8 +407,9 @@ fn confine() {
     }
 }
 
-/// Runs `test` in a folder of its own.
-fn in_a_folder(test: impl FnOnce(Place)) {
+/// Runs `test` in a folder of its own, once no other test has a guest. What listens for the guest is opened in
+/// there: the wait can take minutes, and any program on this PC could connect meanwhile.
+pub(super) fn in_a_folder(test: impl FnOnce(Place)) {
     let (_turn, folder) = (one_at_a_time(), tempfile::tempdir().unwrap());
     test(Place { folder: folder.path(), confined: false });
 }
@@ -440,8 +471,10 @@ fn linux_does_not_notice_a_pause() {
 fn pauses_go_unnoticed(place: Place, hyperv: HypervMode, append: &str) {
     const PAUSE: Duration = Duration::from_millis(400);
     const PAUSES: u32 = 5;
+    /// The copy alone can be over before a busy PC gets to the second pause.
+    const SLEEP: Duration = Duration::from_secs(3);
     let mut paused = Duration::ZERO;
-    let (change, program) = (plain(hyperv, append), [copy_and(0..DISK, POWER_OFF)]);
+    let (change, program) = (plain(hyperv, append), [copy_and_sleep(0..DISK, SLEEP, POWER_OFF)]);
     let Some((log, took, copy)) = boot_in(place, change, &program, |machine, console| {
         let cpus = &machine.vcpus;
         // Its clock starts when it has unpacked itself.
@@ -559,6 +592,10 @@ fn what_windows_lacks_is_refused_by_its_name() {
     // What a Windows guest gets without a word about it.
     let hyperv = MachineConfig { hyperv: HypervMode::On, ..plain.clone() };
     refuse_what_is_missing(&hyperv).unwrap();
+    let balloon = MachineConfig { balloon: true, ..plain.clone() };
+    refuse_what_is_missing(&balloon).unwrap();
+    let with_a_card = MachineConfig { gpupv_vgpu_sock: Some("vgpu.sock".into()), ..balloon };
+    assert!(refuse_what_is_missing(&with_a_card).unwrap_err().contains("--balloon 1 together"));
     let asked = MachineConfig {
         gpupv_global_sock: Some("global.sock".into()),
         gpupv_vgpu_sock: Some("vgpu.sock".into()),

@@ -108,6 +108,8 @@ fn a_setup_and_an_answer_arrive_as_they_were_sent() {
         rx_doorbell: 16,
         reset: 1 << 40,
         switch_port: None,
+        for_guest: 20,
+        from_guest: 24,
     };
     let setup = NetHelperSetup {
         host_loopback: true,

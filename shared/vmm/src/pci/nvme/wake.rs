@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
+use super::direct_write::DirectWrites;
 use super::shadow::Shadow;
 use crate::storage::look::Look;
 
@@ -17,6 +18,7 @@ pub(super) fn parse_poll_us(val: Option<&str>) -> u64 {
 /// Quiescent per-I/O-SQ wakeup controller (zero idle wakeups/s).
 pub(super) struct SqWake {
     pub(super) tail: AtomicU16,
+    pub(super) direct_writes: DirectWrites,
     sleeping: AtomicBool,
     poll_ns: u64,
     /// Only the SQ worker updates this countdown, once per attempt to sleep.
@@ -43,6 +45,7 @@ impl SqWake {
     pub(super) fn with_poll_ns(poll_ns: u64) -> Self {
         Self {
             tail: AtomicU16::new(0),
+            direct_writes: DirectWrites::default(),
             poll_ns,
             poll_skip: AtomicU32::new(0),
             sleeping: AtomicBool::new(false),

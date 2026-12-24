@@ -26,6 +26,8 @@ void ruxnwddm_dpc(RUXNWDDM_ADAPTER *a)
 {
 	if (a->kosm) {
 		kosm_dpc(a->kosm);
+		if (a->video_online)
+			KeSetEvent(&a->video_wake, IO_NO_INCREMENT, FALSE);
 		if (a->flip.running)
 			KeSetEvent(&a->flip.show_wake, IO_NO_INCREMENT, FALSE);
 	}

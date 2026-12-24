@@ -52,6 +52,10 @@ impl<W: Work> Service<W> {
         let mut refused_address: Option<String> = None;
         loop {
             let finished = over.load(Ordering::SeqCst);
+            // The app shows it, for a machine without forwards too.
+            if !finished {
+                self.look_after_address(name);
+            }
             let wanted = if finished || !self.cleaned.load(Ordering::SeqCst) {
                 None
             } else {

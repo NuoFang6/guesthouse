@@ -19,25 +19,28 @@ use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY,
-    ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WIN32_ERROR,
+    DUPLICATE_HANDLE_OPTIONS, DuplicateHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_MORE_DATA,
+    ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
+    HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WIN32_ERROR,
 };
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::Storage::FileSystem::{
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_ANONYMOUS,
-    WriteFile,
+    FILE_ACCESS_RIGHTS, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_ANONYMOUS, WriteFile,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT, SetNamedPipeHandleState,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT, PeekNamedPipe, SetNamedPipeHandleState,
 };
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, INFINITE, TerminateProcess, WaitForSingleObject,
+};
 use windows::core::HSTRING;
 
 pub use self::access::Container;
@@ -45,6 +48,8 @@ use self::access::{Access, CLIENT, is_own};
 
 /// What waits for the other end each way, a third of a second of sound. More than that is lost.
 const ROOM: u32 = 64 * 1024;
+/// How often it's looked whether the other end is still there, where nothing waits for it.
+const LOOK: Duration = Duration::from_millis(200);
 /// Somebody who only looked for the pipe may be there still, and then it takes a moment until there is room
 /// for the next.
 const BUSY_PATIENCE: Duration = Duration::from_secs(2);
@@ -135,6 +140,71 @@ impl PacketPipe {
         Ok(Self { pipe, sent: event()?, received: event()? })
     }
 
+    /// The served end once more, for a program that is to read the packets in this one's place and can't send any.
+    pub fn for_a_reader(&self) -> io::Result<OwnedHandle> {
+        self.once_more(FILE_GENERIC_READ)
+    }
+
+    /// The same for a program that answers too.
+    pub fn for_a_helper(&self) -> io::Result<OwnedHandle> {
+        self.once_more(FILE_GENERIC_READ | FILE_GENERIC_WRITE)
+    }
+
+    fn once_more(&self, rights: FILE_ACCESS_RIGHTS) -> io::Result<OwnedHandle> {
+        let mut copy = HANDLE::default();
+        // SAFETY: our own pipe, a pseudo-handle that needs no closing, and a place for the copy, which is owned at
+        // once.
+        unsafe {
+            let this = GetCurrentProcess();
+            let (rights, options) = (rights.0, DUPLICATE_HANDLE_OPTIONS(0));
+            DuplicateHandle(this, raw(&self.pipe), this, &raw mut copy, rights, false, options)?;
+            Ok(OwnedHandle::from_raw_handle(copy.0))
+        }
+    }
+
+    /// The end that was made by [`Self::for_a_reader`] or [`Self::for_a_helper`], in the program that it was handed to.
+    pub fn handed_down(pipe: OwnedHandle) -> io::Result<Self> {
+        Self::over(pipe)
+    }
+
+    /// How many bytes have come and weren't read, in all packets together. An error is the other end's end.
+    pub fn waiting(&self) -> io::Result<usize> {
+        let mut waiting = 0;
+        // SAFETY: our own pipe, and a place for the number. Nothing is read.
+        unsafe { PeekNamedPipe(raw(&self.pipe), None, 0, None, Some(&raw mut waiting), None)? };
+        Ok(waiting as usize)
+    }
+
+    /// Drops what has come and wasn't read, without a look at it.
+    pub fn forget(&self) -> io::Result<()> {
+        let mut unseen = [0; 4096];
+        // Whoever sends without end isn't followed for ever.
+        for _ in 0..2 * ROOM as usize / unseen.len() {
+            match self.receive(&mut unseen, Some(Duration::ZERO)) {
+                Ok(Some(1..)) => {}
+                // The rest of a longer one comes with the next.
+                Err(error) if error.raw_os_error() == Some(ERROR_MORE_DATA.0 as i32) => {}
+                other => return other.map(|_| ()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends this whole process with `code` once the other end has gone and `patience` is over, whatever its threads
+    /// wait for by then. For a program that nothing else may end, and that calls what may never return.
+    pub fn end_with_it(self: &Arc<Self>, patience: Duration, code: u32) -> io::Result<()> {
+        let pipe = Arc::clone(self);
+        let watches = move || {
+            while pipe.waiting().is_ok() {
+                thread::sleep(LOOK);
+            }
+            thread::sleep(patience);
+            // SAFETY: the pseudo-handle needs no closing. Nothing here holds anything that outlives the process.
+            let _ = unsafe { TerminateProcess(GetCurrentProcess(), code) };
+        };
+        thread::Builder::new().name("end".into()).spawn(watches).map(|_| ())
+    }
+
     /// Makes one request and sees it to its end, which is after `patience` at the latest. Returns how much
     /// it moved, or `None` if it didn't.
     fn request(
@@ -192,7 +262,12 @@ impl PacketPipe {
 
     /// Sends a packet if there is room for it at once, and says whether there was.
     pub fn send(&self, packet: &[u8]) -> io::Result<bool> {
-        let sent = self.request(&self.sent, Some(Duration::ZERO), |pipe, overlapped| {
+        self.send_within(packet, Duration::ZERO)
+    }
+
+    /// The same for a packet that may wait this long for room.
+    pub fn send_within(&self, packet: &[u8], patience: Duration) -> io::Result<bool> {
+        let sent = self.request(&self.sent, Some(patience), |pipe, overlapped| {
             // SAFETY: `request` sees it to its end before the structure and the packet go.
             unsafe { WriteFile(pipe, Some(packet), None, Some(overlapped)) }
         })?;

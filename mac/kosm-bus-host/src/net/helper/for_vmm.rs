@@ -78,7 +78,7 @@ fn datagram(to: Ipv4Addr, from_port: u16, to_port: u16, data: &[u8]) -> Vec<u8> 
 fn a_helper_in_a_container_serves_who_takes_it_over_and_brings_its_forwards() {
     let host_fwds = vec![forward(0, 53, true), forward(0, 80, false)];
     let setup = NetHelperSetup { host_fwds, ..setup() };
-    let StartedNetHelper { helper, ports, for_vmm } =
+    let StartedNetHelper { helper, ports, for_vmm, .. } =
         start_net_helper(&program("helper"), &setup, MACHINE).unwrap();
     let [(udp, true), (tcp, false)] = ports[..] else { panic!("{ports:?}") };
     assert!(udp != 0 && tcp != 0);
@@ -267,4 +267,85 @@ fn handles_that_make_no_helper_are_refused_and_so_is_another_card() {
     let another = NetHelperFrameBridge::adopt(handles, [2, 0, 0, 0, 0, 1], 1500).err().unwrap();
     assert!(another.to_string().contains("another MAC address"), "{another}");
     assert!(ends_by_itself(&started.helper), "nobody has the helper any more");
+}
+
+/// What another device's viewer needs, with nothing on this PC that another program could send to.
+#[test]
+fn datagrams_go_to_the_guest_and_back_with_no_port_of_this_pc() {
+    let StartedNetHelper { helper, ports, for_vmm, datagrams } =
+        start_net_helper(&program("helper"), &setup(), MACHINE + 6).unwrap();
+    assert!(ports.is_empty());
+    let bridge = adopted(for_vmm);
+    ask_for_an_address(&bridge);
+
+    let (one, two) = (datagrams.open(7791).unwrap(), datagrams.open(7791).unwrap());
+    let asked = |flow: &crate::net::GuestFlow, data: &[u8]| {
+        flow.send(data).unwrap();
+        let frame = next_frame(&bridge, |frame| to_port(frame, 17, 7791));
+        assert_eq!((&frame[26..30], &frame[42..]), (&[10, 0, 2, 2][..], data));
+        u16::from_be_bytes([frame[34], frame[35]])
+    };
+    let (port_one, port_two) = (asked(&one, b"one"), asked(&two, &[2; 1472]));
+    assert_ne!(port_one, port_two);
+    assert_eq!(asked(&one, b"again"), port_one);
+
+    let gateway = Ipv4Addr::new(10, 0, 2, 2);
+    let answer = |from: u16, to: u16, data: &[u8]| {
+        assert_eq!(bridge.push_frame(&datagram(gateway, from, to, data)), FramePush::Sent);
+    };
+    // From a port that nobody asked, and to one that stands for nobody.
+    answer(7792, port_one, b"not asked");
+    answer(7791, port_two + 1, b"nobody");
+    answer(7791, port_two, b"for two");
+    answer(7791, port_one, b"for one");
+    assert_eq!(one.recv(PATIENCE).unwrap(), b"for one");
+    assert_eq!(two.recv(PATIENCE).unwrap(), b"for two");
+
+    // Once it's over the guest's answer has nowhere to go. The other's comes after it.
+    drop(two);
+    asked(&one, b"after");
+    answer(7791, port_two, b"late");
+    answer(7791, port_one, b"still");
+    assert_eq!(one.recv(PATIENCE).unwrap(), b"still");
+
+    // The guest's card starts again, and whoever asks goes on.
+    assert!(bridge.reset(|| true));
+    ask_for_an_address(&bridge);
+    let port = asked(&one, b"reset");
+    answer(7791, port, b"back");
+    assert_eq!(one.recv(PATIENCE).unwrap(), b"back");
+
+    drop(bridge);
+    assert!(ends_by_itself(&helper), "the helper stays without its VMM");
+    assert_eq!(one.recv(PATIENCE).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    assert!(datagrams.open(7791).is_err());
+}
+
+/// As many as a screen's video at 100 Mbit/s has in a second go through in bursts, and few are lost.
+#[test]
+fn bursts_of_datagrams_come_back_whole() {
+    let StartedNetHelper { helper: _helper, for_vmm, datagrams, .. } =
+        start_net_helper(&program("helper"), &setup(), MACHINE + 7).unwrap();
+    let bridge = adopted(for_vmm);
+    ask_for_an_address(&bridge);
+    let flow = datagrams.open(7791).unwrap();
+    flow.send(b"hello").unwrap();
+    let hello = next_frame(&bridge, |frame| to_port(frame, 17, 7791));
+    let port = u16::from_be_bytes([hello[34], hello[35]]);
+    let started = Instant::now();
+    let mut heard = 0;
+    for burst in 0..75u8 {
+        for _ in 0..139 {
+            let video = datagram(Ipv4Addr::new(10, 0, 2, 2), 7791, port, &[burst; 1200]);
+            while bridge.push_frame(&video) != FramePush::Sent {
+                thread::yield_now();
+            }
+        }
+        while heard < (usize::from(burst) + 1) * 139 {
+            let data = flow.recv(PATIENCE).unwrap();
+            assert_eq!(data, [burst; 1200]);
+            heard += 1;
+        }
+    }
+    println!("{heard} datagrams in {:?}", started.elapsed());
 }

@@ -53,6 +53,9 @@ pub fn open_handed_drive(handed: HandedDrive, serial: String) -> io::Result<Arc<
     Ok(match handed.kind {
         HandedDriveKind::Block => Arc::new(HostDriveBackend::adopt(fd, serial)?),
         HandedDriveKind::Nbd => Arc::new(NbdBackend::connect(fd.into(), serial)?),
+        HandedDriveKind::NbdPipes { .. } => {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "a drive over pipes is Windows'"));
+        }
     })
 }
 

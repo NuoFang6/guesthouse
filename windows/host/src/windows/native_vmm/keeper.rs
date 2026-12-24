@@ -3,26 +3,33 @@
 //! Each machine's VMM is in a jail of its own, which lets it at the machine's files and at nothing else of the
 //! user's. It can connect to nothing in there, so the guest's network is another program in another jail.
 //! It can start nothing either, so a Windows guest's TPM is started beside it, in a jail of its own.
+//! What serves the folders that the machine shares is started there too, and what opens them for that, with the rights
+//! of the user who shares them.
 //! Direct3D doesn't start in there, so the VMM puts the guest's picture in memory that it shares with the viewers.
 //! Neither can it open what it's given by name, so it inherits all of this.
 
 use super::Vmm;
 use super::bridge::{Plugged, Switch};
+use super::calls::Calls;
+use super::shares::Shares;
 #[cfg(test)]
 use super::start_in;
 use crate::events::Sink;
 use crate::identity::MachineId;
 use crate::native_vmm::{GuestNetwork, PIPES_INSIDE, Pipes, Use};
+use crate::screen;
+use guesthouse_folders::windows::start::Programs;
 use guesthouse_frames_core::memory;
 use guesthouse_hcs::handles::{Rights, copy, shared_memory};
 #[cfg(test)]
 use guesthouse_hcs::process::Process;
 use guesthouse_jail::windows::{Handles, Jail, Jailed};
+use guesthouse_relay::{Through, Way};
 use guesthouse_tpm::windows::{BesideVmm, Started, open_alone};
 use kosm_bus_host::NetHostFwd;
 use kosm_bus_host::net::{
-    ForOthers, NetHelperProgram, NetHelperSetup, StartedNetHelper, start_bridged_helper,
-    start_net_helper_for_others,
+    ForOthers, GuestDatagrams, GuestFlow, NetHelperProgram, NetHelperSetup, StartedNetHelper,
+    start_bridged_helper, start_net_helper_for_others,
 };
 use std::ffi::OsStr;
 use std::io::{self, PipeReader};
@@ -52,6 +59,15 @@ pub(super) enum Keeper {
 impl Keeper {
     pub(super) fn of(machine: MachineId) -> Self {
         Keeper::Jail { jail: Jail::for_machine(machine.0, MEMORY), machine: machine.0 }
+    }
+
+    /// The machine's ID, which the containers of all that is started for it are named after.
+    pub(super) fn machine(&self) -> MachineId {
+        match self {
+            Keeper::Jail { machine, .. } => MachineId(*machine),
+            #[cfg(test)]
+            Keeper::Nothing => MachineId(0),
+        }
     }
 
     /// Whether what it starts gets at no more than it's let at. It's all that says so.
@@ -109,17 +125,32 @@ impl Keeper {
         }
     }
 
-    /// Starts what the VMM needs beside it. `program` is the VMM's, and `tpm` the full TPM's with its state.
+    /// Starts what the VMM needs beside it. `program` is the VMM's, and `tpm` the full TPM's with its state. What the
+    /// folders' server has to say goes to `sink`.
     pub(super) fn beside(
         &self,
         program: &Path,
-        network: Option<&GuestNetwork>,
-        switch: Option<&dyn Switch>,
+        (network, switch): (Option<&GuestNetwork>, Option<&dyn Switch>),
         tpm: Option<(&Path, &Path)>,
+        shares: Option<&Shares>,
+        calls: Option<&Calls>,
         sink: &Arc<dyn Sink>,
     ) -> Result<Beside, String> {
         match self {
-            Keeper::Jail { machine, .. } => Beside::start(program, network, switch, tpm, *machine, sink),
+            Keeper::Jail { machine, .. } => {
+                let mut beside = Beside::start(program, network, switch, tpm, *machine, sink)?;
+                if let Some(shares) = shares {
+                    beside.share(shares, *machine, sink)?;
+                }
+                if let Some(calls) = calls {
+                    let (handles, words) = calls
+                        .start()
+                        .map_err(|error| format!("The way to the guest's SSH wasn't made: {error}"))?;
+                    beside.handles.extend(handles);
+                    beside.words.extend(words);
+                }
+                Ok(beside)
+            }
             #[cfg(test)]
             Keeper::Nothing => Ok(Beside::default()),
         }
@@ -190,6 +221,10 @@ pub(super) struct Beside {
     pub(super) network: Option<Jailed>,
     /// A bridged machine's card, which that program has the frames of, and who hears of it if the program keeps it.
     plugged: Option<(Box<dyn Plugged>, Arc<dyn Sink>)>,
+    /// What serves the machine's shared folders. A guest that took it over loses them with this too.
+    folders: Option<Programs>,
+    /// The way to remoteman in the guest, for this program alone.
+    pub(super) view: Option<Through>,
     /// Where the VMM puts the guest's pictures, for each viewer to read.
     pub(super) memory: Option<Arc<OwnedHandle>>,
     /// What the VMM inherits, and what its command line says of that.
@@ -201,6 +236,11 @@ pub(super) struct Beside {
 }
 
 impl Beside {
+    /// Whether the guest had a network that has ended.
+    pub(super) fn network_is_gone(&self) -> bool {
+        self.network.as_ref().is_some_and(|helper| !matches!(helper.try_wait(), Ok(None)))
+    }
+
     pub(super) fn start(
         program: &Path,
         network: Option<&GuestNetwork>,
@@ -235,6 +275,8 @@ impl Beside {
             };
             let started = started.map_err(|error| format!("The guest's network didn't start: {error}"))?;
             beside.network = Some(started.helper);
+            // A bridged guest has an address of its own on the network.
+            beside.view = network.bridge.is_none().then(|| to_remoteman(started.datagrams));
             let (handles, option) = started.for_vmm.into_parts();
             beside.handles.extend(handles);
             beside.words.extend(["--net-helper-handles".to_owned(), option]);
@@ -247,6 +289,33 @@ impl Beside {
         beside.memory = Some(Arc::new(memory));
         Ok(beside)
     }
+
+    fn share(&mut self, shares: &Shares, machine: u128, sink: &Arc<dyn Sink>) -> Result<(), String> {
+        let (programs, handles, words) = shares
+            .start(machine, sink)
+            .map_err(|error| format!("The machine's shared folders didn't start: {error}"))?;
+        self.folders = Some(programs);
+        self.handles.extend(handles);
+        self.words.extend(words);
+        Ok(())
+    }
+}
+
+/// Each device that the relay lets in, as the guest's network carries it.
+struct Device(GuestFlow);
+
+impl Way for Device {
+    fn send(&self, data: &[u8]) -> io::Result<()> {
+        self.0.send(data)
+    }
+
+    fn recv(&self, patience: Duration) -> io::Result<Vec<u8>> {
+        self.0.recv(patience)
+    }
+}
+
+fn to_remoteman(guest: GuestDatagrams) -> Through {
+    Through::new(move || Ok(Box::new(Device(guest.open(screen::PORT)?))))
 }
 
 impl Drop for Beside {

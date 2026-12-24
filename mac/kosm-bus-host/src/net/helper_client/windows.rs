@@ -41,6 +41,8 @@ pub(super) struct Shared {
     pub(super) rx_doorbell: RawFd,
     /// The guest's card on a virtual switch, for one that is bridged onto a network.
     pub(super) switch_port: Option<RawFd>,
+    /// The helper's ends of the pipes for datagrams, if it is to have any: the one it reads, and the other.
+    pub(super) datagrams: Option<[RawFd; 2]>,
 }
 
 /// A running net helper, which ends when this is dropped.
@@ -125,6 +127,13 @@ fn introduce(
     let reset = OwnedFd::Handle(new_event()?);
     let give = |fd: RawFd, rights| Ok::<_, io::Error>(duplicate(fd.handle(), process, rights)? as usize);
     const LISTEN: u32 = SYNCHRONIZATION_SYNCHRONIZE | EVENT_MODIFY_STATE;
+    let [for_guest, from_guest] = match shared.datagrams {
+        Some([from, to]) => [
+            give(from, FILE_READ_DATA | SYNCHRONIZATION_SYNCHRONIZE)?,
+            give(to, FILE_WRITE_DATA | SYNCHRONIZATION_SYNCHRONIZE)?,
+        ],
+        None => [0, 0],
+    };
     let handles = SharedHandles {
         section: give(shared.section, SECTION_MAP_READ | SECTION_MAP_WRITE)?,
         wake: give(shared.wake, EVENT_MODIFY_STATE)?,
@@ -135,6 +144,8 @@ fn introduce(
             .switch_port
             .map(|port| give(port, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZATION_SYNCHRONIZE))
             .transpose()?,
+        for_guest,
+        from_guest,
     };
 
     // On a thread of its own, as neither pipe has a time limit. If time runs out, the helper is ended,

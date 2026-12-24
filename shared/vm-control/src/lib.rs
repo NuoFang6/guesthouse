@@ -5,11 +5,13 @@
 //! the VM, so a host leaves out what it has no way to do, and that answers as not supported.
 
 use std::io;
+use std::time::Duration;
 
 #[derive(Debug)]
 pub enum Stop {
     Held,
-    /// The command reached the socket but we could not establish whether the VMM stopped.
+    /// The command reached the socket but we could not establish whether the VMM stopped, or that everything its
+    /// disks had to write was written. The error says which. `is_running` tells whether the guest is held.
     Unconfirmed(io::Error),
 }
 
@@ -38,6 +40,12 @@ pub trait VmmControl: Send + Sync {
         Err(unsupported("hold a running VM"))
     }
 
+    /// Pauses the guest CPUs and drains outstanding disk I/O, keeping any error reported alongside a
+    /// held guest (such as a disk that failed to flush while the vCPUs stayed paused).
+    fn stop_with_warning(&self) -> io::Result<(Stop, Option<io::Error>)> {
+        self.stop().map(|stop| (stop, None))
+    }
+
     /// Resumes a paused guest.
     fn cont(&self) -> io::Result<()> {
         Err(unsupported("let a held VM go on"))
@@ -45,6 +53,12 @@ pub trait VmmControl: Send + Sync {
 
     /// Sends an ACPI power-button press so the guest can shut down cleanly.
     fn powerdown(&self) -> io::Result<()>;
+
+    /// Asks the guest to shut down and to end programs that don't want to go, with what isn't saved in them. A
+    /// host that can't say that to a guest only asks it once more.
+    fn powerdown_by_force(&self) -> io::Result<()> {
+        self.powerdown()
+    }
 
     /// Immediately resets the virtual machine hardware.
     fn reset(&self) -> io::Result<()> {
@@ -59,6 +73,17 @@ pub trait VmmControl: Send + Sync {
     /// Injects a key press and release identified by its QKeyCode (`qcode`, e.g. `"spc"`).
     fn send_key(&self, qcode: &str) -> io::Result<()> {
         Err(unsupported(&format!("press {qcode} in a running VM")))
+    }
+
+    /// How long ago a person last pressed a key in the VM, if one ever did and the VMM says so.
+    fn last_key(&self) -> io::Result<Option<Duration>> {
+        Ok(None)
+    }
+
+    /// Whether the guest's own system has written to the serial port. What its firmware and a boot loader show there
+    /// doesn't count. `None` if the VMM can't tell.
+    fn system_said(&self) -> io::Result<Option<bool>> {
+        Ok(None)
     }
 
     /// Total bytes written to the main system drive (`hd`), if reported.
@@ -124,6 +149,8 @@ mod tests {
         assert!(vm.audio_mixer(Some((50, false))).is_err());
         assert_eq!(vm.bytes_written().unwrap(), None, "a count nobody keeps isn't zero");
         assert_eq!(vm.disc_bytes_read().unwrap(), None);
+        assert_eq!(vm.last_key().unwrap(), None);
+        assert_eq!(vm.system_said().unwrap(), None);
     }
 
     #[test]

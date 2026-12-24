@@ -4,6 +4,8 @@
 //! this PC's own or another device's, is refused.
 
 use super::{Service, Work};
+use crate::machines::Entry;
+use guesthouse_control::VmmBackend;
 use guesthouse_host_windows::network::usable_guest_address;
 use guesthouse_host_windows::record::Record;
 use std::net::Ipv4Addr;
@@ -31,10 +33,43 @@ impl<W: Work> Service<W> {
         if let Some(checked) = self.checked().get(name).filter(|checked| kept(checked)) {
             return checked.found.clone();
         }
+        self.guest_address_now(name, said)
+    }
+
+    /// The same, looked at now whatever was found before, for what a person asks for once.
+    pub(super) fn guest_address_now(&self, name: &str, said: &str) -> Result<Ipv4Addr, String> {
         let found = self.look_at(name, said);
         let checked = Checked { said: said.to_owned(), found: found.clone(), when: Instant::now() };
         self.checked().insert(name.to_owned(), checked);
         found
+    }
+
+    /// Looks at the address that `name`'s guest said this run, so that [`Self::checked_address`] has it. On
+    /// Guesthouse's own VMM the guest is on a network of its own, where this PC finds no card.
+    pub(super) fn look_after_address(&self, name: &str) {
+        let said = {
+            let entries = self.machines.lock();
+            let on_hyper_v = |entry: &&Entry| entry.settings.vmm_backend != VmmBackend::Native;
+            entries.get(name).filter(on_hyper_v).and_then(|entry| entry.run_address.clone())
+        };
+        if let Some(said) = said {
+            let _ = self.guest_address(name, &said);
+        }
+    }
+
+    /// Where `name`'s own card was found to answer, while it runs. It only reads what was found, as the
+    /// machines are held for it.
+    pub(super) fn checked_address(&self, name: &str, entry: &Entry) -> Option<String> {
+        entry.stop.as_ref()?;
+        let said = entry.run_address.as_deref()?;
+        let checked = self.checked();
+        let found = &checked.get(name).filter(|checked| checked.said == said)?.found;
+        found.as_ref().ok().map(Ipv4Addr::to_string)
+    }
+
+    /// Lets go of what was found for `name`, for its next run.
+    pub(super) fn forget_guest_address(&self, name: &str) {
+        self.checked().remove(name);
     }
 
     fn look_at(&self, name: &str, said: &str) -> Result<Ipv4Addr, String> {

@@ -509,11 +509,17 @@ struct RecordingBackend {
     writeback: bool,
     discards: Mutex<Vec<(u64, u64)>>,
     flushes: AtomicU32,
+    fail_flush: AtomicBool,
 }
 
 impl RecordingBackend {
     fn new(writeback: bool) -> Self {
-        Self { writeback, discards: Mutex::new(Vec::new()), flushes: AtomicU32::new(0) }
+        Self {
+            writeback,
+            discards: Mutex::new(Vec::new()),
+            flushes: AtomicU32::new(0),
+            fail_flush: AtomicBool::new(false),
+        }
     }
 }
 
@@ -547,6 +553,9 @@ impl BlockBackend for RecordingBackend {
     }
     fn flush(&self) -> io::Result<()> {
         self.flushes.fetch_add(1, Ordering::AcqRel);
+        if self.fail_flush.load(Ordering::Acquire) {
+            return Err(io::Error::other("flush failed"));
+        }
         Ok(())
     }
     fn discard(&self, offset: u64, len: u64) -> io::Result<()> {
@@ -556,6 +565,33 @@ impl BlockBackend for RecordingBackend {
     fn write_zeroes(&self, _offset: u64, _len: u64, _unmap: bool) -> io::Result<()> {
         Ok(())
     }
+}
+
+#[test]
+fn a_failed_flush_keeps_the_cache_enabled_and_can_be_retried() {
+    let disk = Arc::new(RecordingBackend::new(true));
+    let mut h = NvmeTestHarness::with_backend(1, disk.clone());
+    h.enable_controller(0);
+    let vwc = u32::from(FID_VOLATILE_WRITE_CACHE);
+    disk.fail_flush.store(true, Ordering::Release);
+    assert_eq!(h.submit_admin(ADM_SET_FEATURES, 0, 0, 0, vwc, 0, 0, 0).1, NVME_WRITE_FAULT);
+    assert_eq!(h.submit_admin(ADM_GET_FEATURES, 0, 0, 0, vwc, 0, 0, 0), (1, NVME_SUCCESS));
+    assert!(h.nvme.core.vwc_enabled.load(Ordering::Acquire));
+    disk.fail_flush.store(false, Ordering::Release);
+    assert_eq!(h.submit_admin(ADM_SET_FEATURES, 0, 0, 0, vwc, 0, 0, 0).1, NVME_SUCCESS);
+    assert_eq!(h.submit_admin(ADM_GET_FEATURES, 0, 0, 0, vwc, 0, 0, 0), (0, NVME_SUCCESS));
+    assert_eq!(disk.flushes.load(Ordering::Acquire), 2);
+}
+
+#[test]
+fn a_failed_shutdown_flush_ends_the_wait_with_a_controller_error() {
+    let disk = Arc::new(RecordingBackend::new(true));
+    let mut h = NvmeTestHarness::with_backend(1, disk.clone());
+    h.enable_controller(0);
+    disk.fail_flush.store(true, Ordering::Release);
+    h.reg_write(REG_CC, 4, h.reg_read(REG_CC, 4) | (1 << CC_SHN_SHIFT));
+    assert_eq!(h.reg_read(REG_CSTS, 4), u64::from(CSTS_RDY | CSTS_SHST_COMPLETE | CSTS_CFS));
+    assert!(!h.nvme.shutdown());
 }
 
 #[test]

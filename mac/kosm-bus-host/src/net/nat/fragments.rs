@@ -2,10 +2,11 @@
 //! Datagrams longer than the guest's MTU. The host's sockets send and receive whole ones, so the NAT puts the
 //! guest's pieces together and takes apart what is for the guest.
 
+use super::ConnectionInstant;
 use crate::net::dhcp_dns::{
     ETH_HLEN, ETH_P_IP, ETH_P_IPV6, IPPROTO_ICMP, IPPROTO_ICMPV6, IPPROTO_UDP, internet_checksum,
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const IPV6_HEADER: usize = 40;
 const FRAGMENT_HEADER: usize = 8;
@@ -114,7 +115,7 @@ impl<'a> Piece<'a> {
 
 struct Waiting {
     key: ([u8; 32], u8, u32),
-    since: Instant,
+    since: ConnectionInstant,
     /// The first piece's.
     header: Vec<u8>,
     data: Vec<u8>,
@@ -191,7 +192,7 @@ impl Fragments {
             }
             self.0.push(Waiting {
                 key: piece.key,
-                since: Instant::now(),
+                since: ConnectionInstant::now(),
                 header: Vec::new(),
                 data: Vec::new(),
                 got: Vec::new(),

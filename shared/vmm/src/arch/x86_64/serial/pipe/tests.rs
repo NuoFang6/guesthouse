@@ -198,3 +198,27 @@ fn the_end_is_never_missed_and_the_last_words_never_lost() {
         assert!(line.as_ref().is_some_and(|line| line.ends_with("bye")), "round {round}: {line:?}");
     }
 }
+
+/// Whoever is on the pipe hears all of it, and the log has none of it, whether anybody is there or not.
+#[test]
+fn the_answers_of_the_remote_views_channel_go_to_the_pipe_and_not_to_the_consoles_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("console.log");
+    let uart = Arc::new(Com1Serial::new(Arc::new(NoLines), Some(&path)).unwrap());
+    uart.leave_out_of_log("guesthouse: ctl ");
+    let name = new_name();
+    let pipe = uart.attach_pipe(serve_pipe(&name, SERIAL_PIPE_ENDS).unwrap()).unwrap();
+    guest_says(&uart, b"guesthouse: ctl answer 1 0 1/1 abcd\nnobody is here\n");
+    let mut client = Client::connect(&name);
+    wait_for(|| pipe.client_count() == 1);
+    guest_says(&uart, b"guesthouse: ctl answer 2 0 1/1 abcd\nsomebody is here\n");
+    assert_eq!(client.line().unwrap(), "guesthouse: ctl answer 2 0 1/1 abcd");
+    assert_eq!(client.line().unwrap(), "somebody is here");
+    // It leaves in the middle of one.
+    guest_says(&uart, b"guesthouse: ctl answer 3 0 ");
+    drop(client);
+    wait_for(|| pipe.client_count() == 0);
+    guest_says(&uart, b"1/1 abcd\nnobody is here again\n");
+    uart.flush();
+    assert_eq!(std::fs::read(&path).unwrap(), b"nobody is here\nsomebody is here\nnobody is here again\n");
+}

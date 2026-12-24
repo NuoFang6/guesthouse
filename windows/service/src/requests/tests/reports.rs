@@ -22,7 +22,7 @@ fn a_report_stops_when_the_window_has_gone() {
 /// A report's answers: each file with its text, each file that was missing and why, and every answer.
 pub(super) type Report = (Vec<(String, String)>, Vec<(String, String)>, Vec<Answer>);
 
-fn report(setup: &Setup, machine: Option<&str>) -> Report {
+pub(super) fn report(setup: &Setup, machine: Option<&str>) -> Report {
     let answers = ask(&setup.service, Request::ReportFiles { machine: machine.map(str::to_owned) });
     let mut parts = guesthouse_control::report::Parts::default();
     for answer in &answers {

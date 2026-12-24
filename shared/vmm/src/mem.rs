@@ -23,8 +23,12 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 use std::sync::{Arc, Condvar, Mutex};
 
 mod access;
+#[cfg(windows)]
+mod give_back;
 
 pub(crate) use access::{volatile_copy_from_guest, volatile_copy_to_guest, volatile_zero_guest};
+#[cfg(windows)]
+pub(crate) use give_back::{GuestSide, Kept};
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod resident;
@@ -101,6 +105,8 @@ pub struct GuestMemory {
     dma_drained: (Mutex<()>, Condvar),
     /// Here, as every device of a machine has its memory, and no other machine's.
     pub(crate) looks: Looks,
+    #[cfg(windows)]
+    give_back: give_back::GiveBack,
 }
 
 // SAFETY: `GuestMemory` owns a valid `mmap(MAP_SHARED)` host mapping. Concurrent guest/host
@@ -314,6 +320,8 @@ impl GuestMemory {
             dma_drain_serialize: Mutex::new(()),
             dma_drained: (Mutex::new(()), Condvar::new()),
             looks: Looks::default(),
+            #[cfg(windows)]
+            give_back: give_back::GiveBack::default(),
         })
     }
 

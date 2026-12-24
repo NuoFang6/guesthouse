@@ -168,7 +168,7 @@ for module in "dxgkrnl $dxg_version $dxg" "ghkms $ghkms_version $ghkms"; do
     set -- $module
     printf 'PACKAGE_NAME="%s"\nPACKAGE_VERSION="%s"\nBUILT_MODULE_NAME[0]="%s"\nDEST_MODULE_LOCATION[0]="/updates"\nAUTOINSTALL="yes"\n' \
         "$1" "$2" "$1" > "$3/dkms.conf"
-    step dkms add "$1/$2" && gh_dkms "$1/$2" || finish "failed: DKMS didn't take $1"
+    step gh_dkms "$1/$2" || finish "failed: DKMS didn't take $1"
     for k in $kernels; do
         [ -d "/lib/modules/$k/build" ] || {
             say "kernel $k has no headers: $1 isn't built for it"
@@ -231,6 +231,7 @@ EOF
 systemctl daemon-reload
 gh_unit guesthouse-guest-mode.service || finish "failed: guest mode's unit couldn't be enabled"
 gh_unit guesthouse-drive-presenter.service || finish "failed: the presenter's unit couldn't be enabled"
+gh_line "$GH_KNOWS_OWN_VMM"
 
 # ---- Hyper-V's drivers in an initramfs made for this machine alone (Debian's and Ubuntu's take
 # most drivers as they are).

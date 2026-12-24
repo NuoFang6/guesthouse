@@ -83,7 +83,15 @@ fn parts(folder: &Folder, switch: Option<Arc<dyn Switch>>) -> Parts {
     let start =
         Start::Kernel { kernel: folder.path("kernel"), initrd: folder.path("initrd"), append: "".into() };
     let vmm = PathBuf::from(std::env::var_os("ComSpec").unwrap());
-    Parts { vmm, sound_helper: None, tpm: folder.path("none"), start: Some(start), switch }
+    Parts {
+        vmm,
+        sound_helper: None,
+        camera_helper: None,
+        tpm: folder.path("none"),
+        folders: folder.path("none"),
+        start: Some(start),
+        switch,
+    }
 }
 
 /// Gives its card the address 192.0.2.2, and does nothing for ever.
@@ -272,7 +280,8 @@ fn two_cards_on_a_real_switch_hear_each_other() {
 fn a_bridged_machine_is_refused_until_there_is_a_switch_for_it() {
     let folder = Folder::new("no-switch");
     let settings = bridged(&folder);
-    let refused = ready(&settings, &Running::with(parts(&folder, None))).err().unwrap();
+    let refused =
+        ready(&settings, &HeldShares::default(), &Running::with(parts(&folder, None))).err().unwrap();
     assert!(refused.contains("bridged onto a network"), "{refused}");
     assert!(Parts::in_folder(&folder.0).switch.is_none(), "it's on and hasn't been tried");
 }
@@ -282,7 +291,7 @@ fn a_bridged_machine_is_refused_until_there_is_a_switch_for_it() {
 fn a_bridged_machine_has_no_ports_of_this_pc() {
     let folder = Folder::new("bridged");
     let parts = parts(&folder, Some(Arc::new(OneNetwork::default())));
-    let ready = ready(&bridged(&folder), &Running::with(parts)).unwrap();
+    let ready = ready(&bridged(&folder), &HeldShares::default(), &Running::with(parts)).unwrap();
     let network = ready.network.unwrap();
     assert_eq!((network.bridge.as_deref(), network.mac), (Some(ADAPTER), MAC));
     assert!(network.forwards.is_empty() && network.for_others.is_empty());
