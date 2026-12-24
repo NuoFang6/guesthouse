@@ -145,6 +145,9 @@ fn no_other_disk_is_changed() {
         fn parent_of(&self, child: &Path) -> Result<PathBuf, String> {
             Fake::default().parent_of(child)
         }
+        fn copy_secret(&self, _: &Path, _: &Path) -> Result<(), String> {
+            unreachable!()
+        }
     }
     let m = machine("cut-off-others");
     let fake = Fake::default();

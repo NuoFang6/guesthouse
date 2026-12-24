@@ -141,6 +141,10 @@ impl crate::snapshots::Disks for RealDisks {
         let opened = VirtualDisk::open(child, Kind::Vhdx).map_err(|error| error.to_string())?;
         opened.parent().map_err(|error| error.to_string())
     }
+
+    fn copy_secret(&self, from: &Path, to: &Path) -> Result<(), String> {
+        native_vmm::copy_tpm(from, to).map_err(|error| error.to_string())
+    }
 }
 
 /// The largest a machine's disk may grow to now, in whole GB.

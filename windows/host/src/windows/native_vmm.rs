@@ -6,14 +6,19 @@
 //! What keeps the VMM from the rest of this PC is [`keeper`]'s. The command line, the files that it's let at,
 //! and what is refused before anything starts, are `crate::native_vmm`'s.
 
-use super::boot::end_earlier;
+use super::boot::{end_earlier, keep_set_up, says_set_up};
+use super::linux::refresh_disk;
 use crate::events::{Event, Sink, State};
+use crate::firmware_state::{Held, held};
+use crate::guest::hosts_file;
 use crate::guest_ctl::GuestCtl;
 use crate::identity::MachineId;
 use crate::machine::Guest;
-use crate::native_vmm::{GuestNetwork, Launch, Needs, Pipes, Start, Tpm, has_a_tpm, needs, tpm_state};
+use crate::native_vmm::{
+    Firmware, GuestNetwork, Launch, Needs, Pipes, Start, Tpm, has_a_tpm, is_setting_up, needs,
+};
 use crate::printable::{LINE_LIMIT, printable};
-use crate::record::Record;
+use crate::record::{Record, files_disk};
 use crate::settings::BootSettings;
 use crate::ssh::{HAS_THE_PORT, port_free};
 use console::{Following, empty, read_guest};
@@ -25,9 +30,9 @@ use guesthouse_hcs::network::mac_from;
 use guesthouse_hcs::process::Process;
 use guesthouse_hcs::{host, serial, whp};
 use guesthouse_jail::windows::Jailed;
-use guesthouse_tpm::state::{self, Kind};
 use keeper::{Beside, Child, Keeper};
 use sound::SoundHelper;
+pub(super) use state::copy_tpm;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, PipeReader, Read};
@@ -44,6 +49,7 @@ use std::time::{Duration, Instant};
 mod console;
 mod keeper;
 mod sound;
+mod state;
 #[cfg(test)]
 mod tests;
 
@@ -53,6 +59,8 @@ const VMM: &str = "guesthouse-vmm.exe";
 const SOUND_HELPER: &str = "guesthouse-kosm-helper.exe";
 /// The full TPM of a Windows guest, beside it too.
 const TPM: &str = "guesthouse-tpm.exe";
+/// The folder beside it with what every machine starts from.
+const FIRMWARE: &str = "firmware";
 /// How it ends when the guest restarts and has to be started again for that.
 const RESTARTS: u32 = 75;
 /// What it puts before all it says.
@@ -71,10 +79,25 @@ const RESTART_PAUSE: Duration = Duration::from_secs(1);
 const QUICK_RESTART: Duration = Duration::from_secs(30);
 /// How many such restarts in a row there may be.
 const MOST_QUICK_RESTARTS: u32 = 5;
+const SETS_UP: &str =
+    "This start installs Linux from its installer. The machine turns itself off when it's done.";
 
-/// Whether this PC can run a machine on it: the program is here, and Windows has what it runs on.
+/// Whether a machine of the app's may start on Guesthouse's own VMM. **This is the one place that switches it on.**
+///
+/// It's off until the service checks where a disk says that its parent is before Windows opens it (the pull
+/// request from `pr/disk-parents`). A guest that took its VMM over can write that into its disk, and the service
+/// would follow it with all its rights. Until then nothing of it shows in the app, and no machine starts.
+const MAY_START: bool = false;
+const NOT_YET: &str = "Guesthouse's own VMM isn't ready to run machines yet. Turn off Native Backend on the \
+                       machine's Hardware page, and Hyper-V runs it.";
+
+/// Whether this PC can run a machine on it: all of its parts are here, and Windows has what it runs on. There is no
+/// reason while it's switched off for every PC, as nobody could do anything about that.
 pub fn available() -> NativeVmm {
-    let reason = Parts::installed().and_then(|parts| parts.has_vmm()).and_then(|()| whp::available()).err();
+    if !MAY_START {
+        return NativeVmm::default();
+    }
+    let reason = Parts::installed().and_then(|parts| parts.are_there()).and_then(|()| whp::available()).err();
     NativeVmm { available: reason.is_none(), reason }
 }
 
@@ -90,12 +113,50 @@ pub struct Parts {
 }
 
 impl Parts {
-    /// Those beside this program. There is no firmware yet, on which `needs` refuses each machine.
+    /// Those beside this program, for the machines of the app.
     fn installed() -> Result<Self, String> {
+        if !MAY_START {
+            return Err(NOT_YET.into());
+        }
         let program = std::env::current_exe().map_err(|error| error.to_string())?;
-        let sound_helper = Some(program.with_file_name(SOUND_HELPER));
-        let tpm = program.with_file_name(TPM);
-        Ok(Self { vmm: program.with_file_name(VMM), sound_helper, tpm, start: None })
+        program.parent().map(Self::in_folder).ok_or_else(|| "Guesthouse's own folder isn't known.".into())
+    }
+
+    /// Those in `folder`, where the installer puts them.
+    pub fn in_folder(folder: &Path) -> Self {
+        Self {
+            vmm: folder.join(VMM),
+            sound_helper: Some(folder.join(SOUND_HELPER)),
+            tpm: folder.join(TPM),
+            start: Some(Start::Firmware(Firmware::in_folder(&folder.join(FIRMWARE)))),
+        }
+    }
+
+    /// Whether everything is there that any machine needs, or what isn't, in words for the person. Without the
+    /// sound's helper a machine only has no sound, but it's installed with the others.
+    #[allow(clippy::disallowed_methods)] // the host's own files
+    pub fn are_there(&self) -> Result<(), String> {
+        let firmware = match &self.start {
+            Some(Start::Firmware(Firmware { code, empty, with_keys })) => vec![code, empty, with_keys],
+            Some(Start::Kernel { kernel, initrd, .. }) => vec![kernel, initrd],
+            None => return Err("Guesthouse's own VMM has no firmware to start a machine from.".into()),
+        };
+        let programs = [&self.vmm, &self.tpm].into_iter().chain(&self.sound_helper);
+        // An empty one is what an installer that was cut short can leave.
+        let is_there = |part: &Path| part.metadata().is_ok_and(|file| file.is_file() && file.len() > 0);
+        let missing: Vec<_> = programs
+            .chain(firmware)
+            .filter(|part| !is_there(part))
+            .map(|part| part.display().to_string())
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "Guesthouse's own VMM isn't all installed: there is no {}. Installing Guesthouse again puts it back, if \
+             this version has it.",
+            missing.join(" and no ")
+        ))
     }
 
     /// The full TPM's program, for the machine with this state.
@@ -232,6 +293,10 @@ pub fn boot(
     let ran = ready(settings, running).and_then(|ready| {
         // One left on Hyper-V would still have the disk open.
         end_earlier(&settings.name, sink.as_ref());
+        // Those of a test are files that Windows takes for no disk.
+        if running.parts.is_none() {
+            refresh(settings, sink.as_ref())?;
+        }
         for event in &ready.told {
             sink.event(event.clone());
         }
@@ -242,10 +307,23 @@ pub fn boot(
     ran
 }
 
+/// What the host gives a Linux guest at each start on its files disk, as on Hyper-V: who may sign in with a password.
+/// It also takes the account's password off there once the guest is set up. Windows has none.
+fn refresh(settings: &BootSettings, sink: &dyn Sink) -> Result<(), String> {
+    let record = Record::load(&settings.disk)?;
+    if record.guest != Guest::Linux {
+        return Ok(());
+    }
+    let hosts = settings.host_addresses.as_ref().map(|addresses| hosts_file(false, addresses));
+    refresh_disk(&files_disk(&settings.disk), None, &[], record.installed, hosts.as_deref(), sink)
+}
+
 /// All it takes to start the VMM.
 struct Ready {
     /// The machine's.
     name: String,
+    /// The machine's disk and guest, if that isn't set up yet.
+    to_set_up: Option<(PathBuf, Guest)>,
     program: PathBuf,
     keeper: Keeper,
     sound_helper: Option<PathBuf>,
@@ -262,6 +340,8 @@ struct Ready {
     told: Vec<Event>,
     /// Whether what the guest writes is read in the jail.
     jail: bool,
+    /// Kept until the machine has ended.
+    _new: Option<state::New>,
 }
 
 fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
@@ -274,9 +354,16 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
     }
     let keeper = Keeper::of(record.identify(&settings.disk, new_id)?);
     let parts = running.parts.clone().map_or_else(Parts::installed, Ok)?;
+    let held = held(&settings.disk, &before)?;
     let launch = Launch {
         start: parts.start.clone(),
-        tpm: if has_a_tpm(settings, &record) { tpm_of(&settings.disk)? } else { None },
+        held,
+        tpm: match held {
+            _ if !has_a_tpm(settings, &record) => None,
+            // It's made below, if a start that was cut short didn't.
+            Held::Nobody => Some(state::tpm_of(&settings.disk)?.unwrap_or(Tpm::Full)),
+            _ => state::tpm_of(&settings.disk)?,
+        },
         has_few_rights: keeper.is_a_jail(),
         console_log: settings.disk.with_extension("console.log"),
     };
@@ -285,6 +372,16 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
     let Needs { line, files, network, tpm } = needs(&settings_now, &record, &launch)?;
     parts.has_vmm()?;
     let tpm = tpm.map(|state| parts.with_tpm(state)).transpose()?;
+    // Now that nothing keeps it from starting. Before that, it could still be Hyper-V that runs it first.
+    let new = match &launch.start {
+        Some(Start::Firmware(firmware)) if !record.installed => {
+            if held == Held::Nobody {
+                state::make(&settings.disk, record.guest, firmware)?;
+            }
+            Some(state::New::of(&settings.disk, record.guest, firmware))
+        }
+        _ => None,
+    };
     // Before a file is let to the machine by the ID.
     if record != before {
         record.save(&settings.disk)?;
@@ -299,9 +396,11 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
         }
     });
     let (sound_helper, of_sound) = that_may_play(parts.sound_helper, host::has_few_rights());
-    let told = ssh.map(Event::Note).into_iter().chain(of_forwards).chain(of_sound).collect();
+    let sets_up = is_setting_up(&record).then(|| Event::Note(SETS_UP.into()));
+    let told = sets_up.into_iter().chain(ssh.map(Event::Note)).chain(of_forwards).chain(of_sound).collect();
     Ok(Ready {
         name: settings.name.clone(),
+        to_set_up: (!record.installed).then(|| (settings.disk.clone(), record.guest)),
         program: parts.vmm,
         keeper,
         sound_helper,
@@ -313,21 +412,8 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
         restart_pause: RESTART_PAUSE,
         told,
         jail: settings.jail,
+        _new: new,
     })
-}
-
-/// Which TPM made the state beside the machine's disk. If there is none, none is made: Windows would find a TPM
-/// without its keys.
-fn tpm_of(disk: &Path) -> Result<Option<Tpm>, String> {
-    let path = tpm_state(disk);
-    match guesthouse_tpm::windows::open_alone(&path).and_then(|file| state::kind(&file)) {
-        Ok(Kind::Builtin) => Ok(Some(Tpm::BuiltIn)),
-        Ok(Kind::Full) => Ok(Some(Tpm::Full)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => {
-            Err(format!("The state of the machine's TPM can't be used ({}): {error}", path.display()))
-        }
-    }
 }
 
 fn new_id() -> Result<MachineId, String> {
@@ -392,6 +478,13 @@ fn run(
         if !once(ready, vmm, sink, stop, ctl)? {
             return Ok(());
         }
+        // The installer turns the machine off. If it ever restarted it, the first disk would still be the one that
+        // it starts from, and it would install again.
+        if let Some((disk, _)) = &ready.to_set_up
+            && Record::load(disk)?.installed
+        {
+            break;
+        }
         restarts.again_after(started.elapsed())?;
         sink.note("The guest restarts.");
         let paused = Instant::now();
@@ -454,7 +547,18 @@ fn once(
     let guest = {
         let (sink, ctl, jail) = (Arc::clone(sink), ctl.clone(), ready.jail);
         let console = Following { file: console, over: Arc::clone(&over) };
-        thread::spawn(move || read_guest(console, jail, sink.as_ref(), &ctl))
+        let mut to_set_up = ready.to_set_up.clone();
+        thread::spawn(move || {
+            let mut on_line = |line: &str| {
+                if let Some((disk, _)) = to_set_up.take_if(|(_, guest)| says_set_up(*guest, line)) {
+                    match keep_set_up(&disk) {
+                        Ok(()) => sink.note("The guest is set up."),
+                        Err(error) => sink.problem(error),
+                    }
+                }
+            };
+            read_guest(console, jail, &mut on_line, sink.as_ref(), &ctl)
+        })
     };
     let watched = watch(&child, vmm, &control, sink.as_ref(), stop, ready.patience);
     *vmm.reach() = None;

@@ -161,9 +161,14 @@ fn a_machine_is_put_on_the_native_backend_and_back_by_its_switch() {
         let hardware = view_model::build(main).machines[0].hardware.clone();
         (hardware.show_native, hardware.native, hardware.dirty)
     };
-    assert_eq!(shown(&main), (false, false, false), "a PC that can't run it isn't offered it");
-    main.seen.as_mut().unwrap().native_vmm.available = true;
-    assert_eq!(shown(&main), (true, false, false));
+    assert_eq!(shown(&main), (false, false, false), "a service that runs none on it has no switch");
+    // Where only this PC hasn't what it takes, the switch is there and says what that is.
+    let refused = |main: &Main| view_model::build(main).machines[0].hardware.native_refused.clone();
+    let why = Some("there is no OVMF_CODE.fd".to_owned());
+    main.seen.as_mut().unwrap().native_vmm = NativeVmm { available: false, reason: why.clone() };
+    assert_eq!((shown(&main), refused(&main)), ((true, false, false), why));
+    main.seen.as_mut().unwrap().native_vmm = NativeVmm { available: true, reason: None };
+    assert_eq!((shown(&main), refused(&main)), ((true, false, false), None));
 
     main.handle_ui_action(UiAction::HardwareToggleNative);
     assert_eq!(shown(&main), (true, true, true));

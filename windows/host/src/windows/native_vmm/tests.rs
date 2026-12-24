@@ -7,6 +7,7 @@ use crate::native_vmm::PIPES;
 use crate::settings::GpuChoice;
 use guesthouse_control::VmmBackend;
 use guesthouse_hcs::named_pipe;
+use guesthouse_tpm::state::Kind;
 use needs::{built, for_every_container, skipped, vmm_and_kernel};
 use std::fs;
 use std::sync::mpsc::RecvTimeoutError;
@@ -15,7 +16,9 @@ mod console;
 mod ends;
 mod guest;
 mod keeper;
+mod kept;
 mod needs;
+mod parts;
 mod sound;
 mod stops;
 mod tpm;
@@ -40,6 +43,7 @@ impl Folder {
         fs::write(&batch, format!("@echo off\r\n{script}\r\n")).unwrap();
         Ready {
             name: "guesthouse-test".into(),
+            to_set_up: None,
             program: PathBuf::from(std::env::var_os("ComSpec").unwrap()),
             keeper: Keeper::Nothing,
             sound_helper: None,
@@ -52,6 +56,7 @@ impl Folder {
             restart_pause: Duration::from_millis(10),
             told: Vec::new(),
             jail: false,
+            _new: None,
         }
     }
 }
@@ -266,9 +271,10 @@ fn a_machine_the_vmm_cannot_run_is_refused_before_anything_starts() {
         forwards: vec![guesthouse_control::Forward { host_port: 1, guest_port: 80 }],
         ..BootSettings::new("guesthouse-test", disk)
     };
-    let (watched, stop) = (Watched::default(), Arc::new(AtomicBool::new(false)));
+    let parts = Parts { start: None, ..Parts::in_folder(&folder.0) };
+    let watched = Watched { running: Running::with(parts), ..Watched::default() };
     let sink: Arc<dyn Sink> = Arc::<Kept>::clone(&watched.kept);
-    let refused = boot(&settings, sink, stop, GuestCtl::new(), &watched.running).unwrap_err();
+    let refused = boot(&settings, sink, Arc::default(), GuestCtl::new(), &watched.running).unwrap_err();
     assert!(refused.contains("can't run this machine yet"), "{refused}");
     let states = [Event::State(State::Starting), Event::State(State::Off)];
     assert_eq!(watched.log(), states);
@@ -314,14 +320,6 @@ fn a_forward_that_cannot_be_made_is_left_out() {
     assert!(is_busy.contains(&format!("Port {busy} ")) && is_busy.contains("another program"), "{is_busy}");
     assert!(is_ssh.contains(&format!("Port {ssh} ")) && is_ssh.contains("its own SSH"), "{is_ssh}");
     drop(taken);
-}
-
-#[test]
-fn a_pc_without_the_program_does_not_have_the_vmm() {
-    // Nothing is installed beside a test.
-    let native = available();
-    assert!(!native.available);
-    assert!(native.reason.unwrap().contains("isn't installed"));
 }
 
 /// The real VMM with a Linux guest that has a raw disk and runs `program`. Nothing where this PC has not

@@ -75,10 +75,13 @@ features = [
     "Win32_System_Threading",
 ]
 
-# A test sees a machine as the viewer does.
+# A test sees a machine as the viewer does, and fills a machine's disk through the VMM's own code, as Windows only
+# lets administrators do that.
 [target.'cfg(windows)'.dev-dependencies]
+guesthouse-firmware-store = { path = "../firmware" }
 guesthouse-screen-windows = { path = "../screen" }
 guesthouse-vm-control-core.workspace = true
+guesthouse-vmm = { path = "../../shared/vmm" }
 
 [lints]
 workspace = true

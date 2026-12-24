@@ -19,13 +19,19 @@ const LEFT_OUT: &[u8] =
 /// How much of the file is looked through at a time for that.
 const PART: u64 = 1 << 20;
 
-pub(super) fn read_guest(console: Following, jail: bool, sink: &dyn Sink, ctl: &GuestCtl) {
+pub(super) fn read_guest(
+    console: Following,
+    jail: bool,
+    on_line: &mut impl FnMut(&str),
+    sink: &dyn Sink,
+    ctl: &GuestCtl,
+) {
     if !jail {
-        return read_lines(console, &mut |_: &str| (), sink, ctl);
+        return read_lines(console, on_line, sink, ctl);
     }
     match relay(console) {
         Ok((jailed, lines)) => {
-            read_lines(lines, &mut |_: &str| (), sink, ctl);
+            read_lines(lines, on_line, sink, ctl);
             let _ = jailed.wait();
         }
         Err(error) => sink.problem(format!(

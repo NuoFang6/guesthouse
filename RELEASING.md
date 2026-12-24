@@ -157,6 +157,14 @@ This is on Windows, from a clean checkout, with git, cargo, gh and the cf CLI on
 
 If the release is wrong, publish a new version: a file on the file drop never changes once it's up. To stop apps offering a broken one meanwhile, put the previous version's `guesthouse-windows-latest.json` back.
 
+### Guesthouse's own VMM
+
+The installer carries what a machine on [Guesthouse's own VMM](docs/windows-host.md#guesthouses-own-vmm) needs if the script gets both `-Firmware FOLDER` and `-TpmLibrary FOLDER`. Without them, machines of that installer run on Hyper-V only. As long as no machine may start on it (`MAY_START` in `windows/host/src/windows/native_vmm.rs`), a release needs neither. Once one may, the script stops without them.
+
+Both are built by hand before, from the same checkout of EDK2, as [windows/firmware/README.md](windows/firmware/README.md) and [windows/tpm/README.md](windows/tpm/README.md) say. The scripts download nothing. The firmware has to be built with `-Revocations`, as the installer's script refuses one that lets known bad boot loaders start. Every file is checked against the folder's `SHA256SUMS` before anything is built or copied, and `guesthouse-tpm.exe` against `windows/tpm/check.ps1`.
+
+CI can build neither. It would need EDK2 `edk2-stable202611` with its submodules, NASM 2.16.01, iasl 20230628, Python, MSVC 14.44.35207 and Microsoft's list of revoked programs, each fetched from its project and checked against a SHA-256 in this repo. The other way is what remoteman does: publish one build of both, pin its SHA-256 here and have the script fetch it. Which of the two it is, and whether every release has the same platform key (`-PlatformKey`), isn't decided.
+
 ### In CI, started by hand
 
 `Release build, Windows host` builds the installer on a Windows runner from a tag that's pushed already, with `scripts/windows-release.ps1 -BuildOnly`, which builds the display driver there. With "release" on, it makes the release `Windows VERSION` as a draft, not marked latest, with the installer, its `.sha256`, WinFsp's source and the signed `guesthouse-windows-latest.json`. Download the installer from the draft and try it as step 2 says. Publishing the draft starts `Release files`, which puts the files on files.ruxn.com with the latest file last, and `Point the installer`.

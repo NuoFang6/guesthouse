@@ -32,7 +32,8 @@ impl VmmBackend {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct NativeVmm {
     pub available: bool,
-    /// Why not, in words for the person.
+    /// Why not, in words for the person. A service that runs no machine on it on any PC says nothing here, and then
+    /// the app doesn't show it.
     #[serde(default)]
     pub reason: Option<String>,
 }

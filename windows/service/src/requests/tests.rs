@@ -375,6 +375,8 @@ impl Drop for Relay {
 struct FileDisks {
     /// Telling a disk where its parent is fails, as it can with a disk that can't be opened.
     fail_set_parent: AtomicBool,
+    /// The copies that nobody else may read, by name.
+    secrets: Mutex<Vec<String>>,
 }
 
 impl Disks for FileDisks {
@@ -405,6 +407,11 @@ impl Disks for FileDisks {
     fn parent_of(&self, child: &Path) -> Result<PathBuf, String> {
         let text = fs::read_to_string(child).map_err(|error| error.to_string())?;
         text.strip_prefix("on ").map(PathBuf::from).ok_or_else(|| "it has no parent".into())
+    }
+
+    fn copy_secret(&self, from: &Path, to: &Path) -> Result<(), String> {
+        self.secrets.lock().unwrap().push(to.file_name().unwrap().to_string_lossy().into_owned());
+        fs::copy(from, to).map(drop).map_err(|error| error.to_string())
     }
 }
 
@@ -929,6 +936,8 @@ mod native_vmm;
 mod native_vmm_live;
 mod nested;
 mod network;
+#[cfg(windows)]
+mod new_machine_live;
 mod owners;
 mod pairing;
 mod places;

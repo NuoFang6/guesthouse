@@ -14,6 +14,7 @@
 pub mod announce;
 pub mod drive_setup;
 pub mod events;
+pub mod firmware_state;
 pub mod guest;
 pub mod guest_ctl;
 pub mod hyper_v;

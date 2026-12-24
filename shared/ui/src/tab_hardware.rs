@@ -87,21 +87,23 @@ fn processor(hw: &HardwareDraftVm, locked: &str, cx: &PageCx) -> Section {
             hw,
             cx,
         ))
-        .children(hw.show_native.then(|| {
-            switch(
-                "hw-native",
-                (
-                    "Native Backend (Experimental)",
-                    "Guesthouse's own VMM runs the machine in place of Hyper-V. It's new, and can't run \
-                     the machines made here yet. Starting one says what it lacks.",
-                ),
-                hw.native,
-                UiAction::HardwareToggleNative,
-                hw,
-                cx,
-            )
-        }))
+        .children(hw.show_native.then(|| native(hw, cx)))
 }
+
+fn native(hw: &HardwareDraftVm, cx: &PageCx) -> Div {
+    let about = match &hw.native_refused {
+        Some(why) => format!("{NATIVE_TEXT} It can't be used now. {why}"),
+        None => NATIVE_TEXT.to_owned(),
+    };
+    let can_change = hw.can_edit && (hw.native || hw.native_refused.is_none());
+    let action = cx.on(UiAction::HardwareToggleNative);
+    let control = toggle_switch("hw-native", hw.native, can_change, cx.p, action);
+    setting_row("Native Backend (Experimental)", &about, control.into_any_element(), cx.p)
+}
+
+const NATIVE_TEXT: &str = "Guesthouse's own VMM runs the machine in place of Hyper-V. It's new, and starting a \
+                           machine says what it lacks. Choose before a Linux machine's first start, as it stays with \
+                           the one that ran it first. Windows can't be set up on it yet.";
 
 fn graphics(hw: &HardwareDraftVm, cx: &PageCx) -> Section {
     let p = cx.p;

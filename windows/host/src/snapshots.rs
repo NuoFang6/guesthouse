@@ -2,7 +2,8 @@
 //! stay as it is from then on, and gives the machine a new disk made on it, which holds only what's
 //! written after. Going back to one gives the machine a new disk made on that one instead. The
 //! firmware's state, with the TPM's, and the record beside the disk go into each snapshot as copies,
-//! and come back with it.
+//! and come back with it, whichever VMM the state is of. What a snapshot hasn't got stays as the machine
+//! has it: a machine that has run never becomes one that has no state (`firmware_state`).
 //!
 //! A snapshot that's deleted while a disk is still made on it is only hidden, and its file goes once
 //! nothing is. When the machine's own disk is all that's made on it, the machine's disk is merged
@@ -27,7 +28,9 @@
 
 #![allow(clippy::disallowed_methods)] // the host's own files, not a guest's disk
 
+use crate::firmware_state::{of_hyper_v, variables};
 use crate::identity::same_path;
+use crate::native_vmm::tpm_state;
 use crate::record::Record;
 use guesthouse_snapshot_core::windows_host::{
     Entry, INDEX, Index, NEW_INDEX, chain_in, folder, index_text, links_in, read_index, shown, snapshot_disk,
@@ -59,10 +62,19 @@ pub trait Disks {
     /// Where `child`, a differencing disk, reads its parent from, as it finds it now. It's an error
     /// if it can't.
     fn parent_of(&self, child: &Path) -> Result<PathBuf, String>;
+    /// Copies the file with a TPM's state to `to`, which must not be there yet, and which no other account
+    /// may read either, whatever its folder allows. The copy is on the disk then and not only in Windows' cache.
+    fn copy_secret(&self, from: &Path, to: &Path) -> Result<(), String>;
 }
 
-fn state_file(disk: &Path) -> PathBuf {
-    disk.with_extension("vmgs")
+/// What is kept beside a disk of a machine, and goes into a snapshot with it. The TPM's state is `true`.
+fn beside(disk: &Path) -> [(PathBuf, bool); 4] {
+    [
+        (of_hyper_v(disk), false),
+        (tpm_state(disk), true),
+        (variables(disk), false),
+        (Record::path(disk), false),
+    ]
 }
 
 fn load(disk: &Path) -> Result<Index, String> {
@@ -114,20 +126,25 @@ fn flush(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("{}: {error}", path.display()))
 }
 
-/// Copies `from` to `to` if it's there, and takes `to` away if it isn't, so a copy never outlives
-/// its file.
-fn copy_if_there(from: &Path, to: &Path) -> Result<(), String> {
-    match fs::copy(from, to) {
-        Ok(_) => {
+/// Copies what is beside the disk `from` to beside the disk `to`. What isn't there goes there too, so a copy
+/// never outlives its file.
+fn copy_beside(from: &Path, to: &Path, disks: &dyn Disks) -> Result<(), String> {
+    for ((from, secret), (to, _)) in beside(from).into_iter().zip(beside(to)) {
+        remove_if_there(&to)?;
+        let said = |error| format!("Copying {} to {}: {error}", from.display(), to.display());
+        if !from.try_exists().map_err(|error| said(error.to_string()))? {
+            continue;
+        }
+        if secret {
+            disks.copy_secret(&from, &to).map_err(said)?;
             changed();
-            flush(to)
+        } else {
+            fs::copy(&from, &to).map_err(|error| said(error.to_string()))?;
+            changed();
+            flush(&to)?;
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            let _ = remove(to);
-            Ok(())
-        }
-        Err(error) => Err(format!("Copying {} to {}: {error}", from.display(), to.display())),
     }
+    Ok(())
 }
 
 fn remove_if_there(file: &Path) -> Result<(), String> {
@@ -265,18 +282,20 @@ fn going_back(disk: &Path) -> PathBuf {
 /// The disk goes last, and stays if one of those beside it can't be deleted. They are only ever made with it there,
 /// so without it they belong to a disk that has been put in place, and `repair` puts them there too.
 fn forget(new: &Path) -> Result<(), String> {
-    [state_file(new), Record::path(new), new.to_owned()].iter().try_for_each(|file| remove_if_there(file))
+    beside(new).iter().try_for_each(|(file, _)| remove_if_there(file))?;
+    remove_if_there(new)
 }
 
 /// Takes away what's beside a snapshot's disk that has gone.
-fn forget_beside(file: &Path) {
-    let _ = remove(state_file(file));
-    let _ = remove(Record::path(file));
+fn forget_beside(disk: &Path) {
+    for (file, _) in beside(disk) {
+        let _ = remove(file);
+    }
 }
 
-/// Puts the state and the record of a disk that has been renamed over the machine's in place too.
+/// Puts what is beside a disk that has been renamed over the machine's in place too, the record last.
 fn place_beside(new: &Path, disk: &Path) -> Result<(), String> {
-    for (from, to) in [(state_file(new), state_file(disk)), (Record::path(new), Record::path(disk))] {
+    for ((from, _), (to, _)) in beside(new).into_iter().zip(beside(disk)) {
         if from.exists() {
             rename(&from, &to)?;
         }
@@ -480,8 +499,7 @@ pub fn take(disk: &Path, label: &str, now: u64, disks: &dyn Disks) -> Result<u64
     let moved = snapshot_disk(disk, id);
     let new = new_disk(disk);
     let made = (|| {
-        copy_if_there(&state_file(disk), &state_file(&moved))?;
-        copy_if_there(&Record::path(disk), &Record::path(&moved))?;
+        copy_beside(disk, &moved, disks)?;
         rename(disk, &moved)?;
         // Under another name until it's whole, so that a crash leaves no disk or a whole one.
         let _ = remove(&new);
@@ -543,8 +561,7 @@ pub fn revert(disk: &Path, id: u64, disks: &dyn Disks) -> Result<(), String> {
     // The new disk's state and record are put beside it under its own name, then each is renamed over
     // the machine's.
     let placed = (|| {
-        copy_if_there(&state_file(&snapshot), &state_file(&new))?;
-        copy_if_there(&Record::path(&snapshot), &Record::path(&new))?;
+        copy_beside(&snapshot, &new, disks)?;
         // The snapshot may be from before the machine had an id.
         if let Some(identity) = Record::load(disk).ok().and_then(|now| now.identity)
             && Record::path(&new).exists()

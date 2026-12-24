@@ -1,6 +1,7 @@
 # Releases the Windows host, on Windows, from a clean checkout of main whose windows\version.txt
 # has been raised to the new version:
 #   powershell -ExecutionPolicy Bypass -File scripts\windows-release.ps1 [-DryRun] [-DisplayDriver FOLDER] [-DesktopFiles FOLDER] [-McpFrom FOLDER]
+#                                                                        [-Firmware FOLDER -TpmLibrary FOLDER]
 # 1. checks the tree is clean, and that neither the tag windows-vVERSION nor the installer of this
 #    version is published yet, as a published file never changes;
 # 2. builds the app, then the installer with scripts\windows-setup.ps1, into
@@ -9,7 +10,10 @@
 #    build of it (GuesthouseDisplay.dll and .inf), and without that it is built here, which needs a
 #    Visual Studio with the WDK, as the runner has. -DesktopFiles FOLDER forwards prebuilt Linux
 #    desktop files to scripts\windows-setup.ps1. -McpFrom FOLDER bundles ruxn-mcp.exe from that
-#    folder; when omitted, shared\mcp\mcp.json's pinned Windows binary is fetched and checked;
+#    folder; when omitted, shared\mcp\mcp.json's pinned Windows binary is fetched and checked.
+#    -Firmware FOLDER and -TpmLibrary FOLDER are forwarded too, for Guesthouse's own VMM. Once the
+#    service starts machines on it (MAY_START in windows\host\src\windows\native_vmm.rs), a release
+#    without them is refused;
 # 3. writes guesthouse-windows-latest.json beside them, which the app reads to offer the update, and
 #    signs it with the release key from GUESTHOUSE_RELEASE_KEY (the key's private half, in hex),
 #    which the app checks against the public halves built into it before it offers anything;
@@ -28,7 +32,8 @@
 # release-windows.yml: the tag being on GitHub is what it expects, so only that check is left out. It
 # still wants the key; with -DryRun as well it builds without it, and the latest file is signed after.
 # It needs git, cargo, gh and cf on PATH, each signed in.
-param([switch]$DryRun, [switch]$BuildOnly, [string]$DisplayDriver = '', [string]$DesktopFiles = '', [string]$McpFrom = '')
+param([switch]$DryRun, [switch]$BuildOnly, [string]$DisplayDriver = '', [string]$DesktopFiles = '', [string]$McpFrom = '',
+      [string]$Firmware = '', [string]$TpmLibrary = '')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 Set-Location $root
@@ -45,6 +50,8 @@ function Invoke-Native([string]$What, [scriptblock]$Command) {
 }
 
 function Get-Sha256([string]$Path) { (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant() }
+
+. (Join-Path $PSScriptRoot 'windows-own-vmm.ps1')
 
 # The curl Windows has. Windows PowerShell's own web requests drop the connection on a large download.
 $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
@@ -105,6 +112,14 @@ $commit = (& git rev-parse HEAD).Trim()
 if (-not $BuildOnly -and (& git ls-remote --tags origin "refs/tags/$tag")) { throw "The tag $tag is on GitHub already. Raise windows\version.txt." }
 if (Test-Published $installer) { throw "$base/$installer is published already, and a published file never changes. Raise windows\version.txt." }
 
+# The own VMM's parts are looked at before the long builds, and again by the installer's script.
+if ($Firmware -or $TpmLibrary) {
+    Read-OwnVmmPart $Firmware $TpmLibrary | Out-Null
+} elseif (Test-OwnVmmOn) {
+    throw ("The service starts machines on Guesthouse's own VMM, so a release needs its parts. Give -Firmware FOLDER " +
+        'and -TpmLibrary FOLDER, what windows\firmware\build.ps1 and windows\tpm\build.ps1 left.')
+}
+
 # 2. The app, then the installer with it.
 $out = Join-Path $root "target\windows-release\$version"
 New-Item -ItemType Directory -Force $out | Out-Null
@@ -123,6 +138,7 @@ if ($driverFolder) {
 }
 if ($DesktopFiles) { $setupArgs += @('-DesktopFiles', $DesktopFiles) }
 if ($mcpFolder) { $setupArgs += @('-McpFrom', $mcpFolder) }
+if ($Firmware) { $setupArgs += @('-Firmware', $Firmware, '-TpmLibrary', $TpmLibrary) }
 Invoke-Native 'the installer build' { & powershell @setupArgs }
 $setup = Join-Path $out $installer
 $sums = "$setup.sha256"

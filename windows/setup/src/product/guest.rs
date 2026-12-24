@@ -32,6 +32,7 @@ pub const SCREEN_HOST_SETUP: &str = r"screen\remoteman-host-setup.exe";
 pub const ALSO_ENDED: &[(&str, &str)] = &[("GuesthouseResize.exe", "the display helper")];
 /// The install folder's folders that hold only this version's files.
 pub const OWN_FOLDERS: &[&str] = &["driver", "Kosmodrom", "media"];
+pub const OWN_PROGRAMS: &[&str] = &[];
 
 /// It keeps nothing of the person's.
 pub const KEEPS_MACHINES: bool = false;

@@ -2,6 +2,7 @@
 //! user asking, and given to it from its next start.
 
 use super::*;
+use guesthouse_host_windows::firmware_state::{refusal_on_hyper_v, refusal_on_the_own};
 
 impl<W: Work> Service<W> {
     /// Gives a stopped machine what `wanted` says from its next start. A Windows guest's disk
@@ -35,8 +36,11 @@ impl<W: Work> Service<W> {
         if wanted.vmm_backend == VmmBackend::Native && backend_before != VmmBackend::Native {
             let native = self.work.native_vmm();
             if !native.available {
-                let unsaid = || "Guesthouse's own VMM can't run on this PC.".into();
+                let unsaid = || "Guesthouse's own VMM isn't ready to run machines yet.".into();
                 return Answer::Refused { reason: native.reason.unwrap_or_else(unsaid) };
+            }
+            if let Err(reason) = refusal_on_the_own(&self.machines.store.disk(&name)) {
+                return Answer::Refused { reason };
             }
         }
         // A mode is checked only when it changes, as a card is: an adapter that's gone since needn't
@@ -201,6 +205,14 @@ impl<W: Work> Service<W> {
             words.push_str(&format!(", and {}.", shared.join(", ")));
         }
         self.machines.tell(&name, Event::Note(words));
+        // It can always be taken off the own VMM, but Hyper-V won't start it if that one has run it. That is said
+        // now, and not only then.
+        if saved.vmm_backend == VmmBackend::HyperV
+            && backend_before == VmmBackend::Native
+            && let Err(reason) = refusal_on_hyper_v(&self.machines.store.disk(&name))
+        {
+            self.machines.tell(&name, Event::Problem(reason));
+        }
         Answer::Ok
     }
 }
