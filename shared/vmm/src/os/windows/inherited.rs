@@ -5,6 +5,7 @@ use std::io;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use guesthouse_folders::windows::{Ends, take_ends};
 use guesthouse_tpm::windows::TpmHandles;
 use kosm_bus_host::net::NetHelperHandles;
 
@@ -30,6 +31,17 @@ pub fn tpm_handles(option: &str) -> io::Result<TpmHandles> {
     }
     // SAFETY: as above.
     unsafe { TpmHandles::from_option(option) }
+}
+
+/// The pipes to the program that serves the guest's shared folders, by what `--share-handles` says. That works once
+/// too.
+pub fn share_handles(option: &str) -> io::Result<Vec<Ends>> {
+    static TAKEN: AtomicBool = AtomicBool::new(false);
+    if TAKEN.swap(true, Ordering::Relaxed) {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "this process has its folders already"));
+    }
+    // SAFETY: as above.
+    unsafe { take_ends(option) }
 }
 
 /// The memory for the guest's pictures, by the number that `--frame-memory` gives. That works once too.

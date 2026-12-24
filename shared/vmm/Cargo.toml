@@ -35,6 +35,8 @@ kvm-ioctls = "0.25"
 
 [target.'cfg(windows)'.dependencies]
 guesthouse-firmware-store = { path = "../../windows/firmware" }
+# The pipes to the program that serves the folders shared with the guest.
+guesthouse-folders = { path = "../../windows/folders" }
 # The packets of the guest's picture, and the graphics card that copies it.
 guesthouse-frames-core.workspace = true
 windows = { version = "0.101", features = [

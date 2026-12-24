@@ -7,7 +7,8 @@ use super::gpadl::read_words;
 use super::ring::Rings;
 use super::synic::*;
 use super::{
-    Binding, Bus, VMBUS_CHANNEL_ENUMERATE_DEVICE_INTERFACE, VmbusBridge, VmbusChannelConfig, VmmError,
+    Binding, Bus, VMBUS_CHANNEL_ENUMERATE_DEVICE_INTERFACE, VMBUS_CHANNEL_NAMED_PIPE_MODE, VmbusBridge,
+    VmbusChannelConfig, VmbusGuid, VmmError,
 };
 
 pub const VMBUS_VERSION_WIN8_1: u32 = 0x0003_0000;
@@ -35,7 +36,9 @@ const INITIATE_CONTACT: u32 = 14;
 const VERSION_RESPONSE: u32 = 15;
 const UNLOAD: u32 = 16;
 const UNLOAD_RESPONSE: u32 = 17;
+const CONNECT_SOCKET: u32 = 21;
 const MODIFY_CHANNEL: u32 = 22;
+const CONNECT_RESULT: u32 = 23;
 const MODIFY_RESPONSE: u32 = 24;
 const FAST: u64 = 1 << 16;
 pub(super) const MAX_PENDING: usize = 256;
@@ -62,17 +65,45 @@ fn message(kind: u32, words: &[u32]) -> Vec<u8> {
     bytes
 }
 
+pub(super) fn rescind(relid: u32) -> Vec<u8> {
+    message(RESCIND, &[relid])
+}
+
+/// Why there is no connection from the guest's `endpoint` to `service`. Linux waits for one until its time is up,
+/// whatever it's told.
+pub(super) fn refused(endpoint: VmbusGuid, service: VmbusGuid) -> Vec<u8> {
+    // STATUS_CONNECTION_REFUSED.
+    const NOBODY_LISTENS: u32 = 0xC000_0236;
+    let mut msg = message(CONNECT_RESULT, &[]);
+    msg.extend(endpoint.0);
+    msg.extend(service.0);
+    msg.extend(NOBODY_LISTENS.to_le_bytes());
+    msg
+}
+
 fn offer(relid: u32, cfg: VmbusChannelConfig) -> Vec<u8> {
-    let mut msg = message(OFFER_CHANNEL, &[]);
-    msg.extend(cfg.class_id.0);
-    msg.extend(cfg.instance_id.0);
-    msg.extend([0; 16]);
     // The public device flag is 0x2000. On the wire this would
     // denote a Hyper-V socket, whereas ENUMERATE_DEVICE_INTERFACE is bit 0.
     let mut flags = cfg.channel_flags;
     if flags & VMBUS_CHANNEL_ENUMERATE_DEVICE_INTERFACE != 0 {
         flags = (flags & !VMBUS_CHANNEL_ENUMERATE_DEVICE_INTERFACE) | 1;
     }
+    offer_with(relid, cfg, flags)
+}
+
+/// A connection that the guest has asked for, from its `endpoint`.
+pub(super) fn socket_offer(relid: u32, endpoint: VmbusGuid, cfg: VmbusChannelConfig) -> Vec<u8> {
+    const SOCKET: u16 = 0x2000;
+    let flags = SOCKET | VMBUS_CHANNEL_NAMED_PIPE_MODE | 1;
+    // No user data: a pipe of bytes, and one that the guest has asked for, not the host.
+    offer_with(relid, VmbusChannelConfig { instance_id: endpoint, user_data: [0; 120], ..cfg }, flags)
+}
+
+fn offer_with(relid: u32, cfg: VmbusChannelConfig, flags: u16) -> Vec<u8> {
+    let mut msg = message(OFFER_CHANNEL, &[]);
+    msg.extend(cfg.class_id.0);
+    msg.extend(cfg.instance_id.0);
+    msg.extend([0; 16]);
     msg.extend(flags.to_le_bytes());
     msg.extend(cfg.mmio_size_mb.to_le_bytes());
     msg.extend(cfg.user_data);
@@ -86,7 +117,7 @@ fn offer(relid: u32, cfg: VmbusChannelConfig) -> Vec<u8> {
 #[derive(Clone, Copy)]
 pub(super) struct Contact {
     version: u32,
-    target: u32,
+    pub(super) target: u32,
     connection: u32,
     // Dedicated interrupts don't require polling the legacy pages.
     _interrupt_page: u64,
@@ -170,7 +201,7 @@ impl Bus {
             return Err(VmmError::bad_argument("invalid VMBus relid or VP"));
         }
         let offer = &mut self.offers[(relid - 1) as usize];
-        if offer.open.is_some() {
+        if offer.open.is_some() || offer.rescinded {
             return Err(VmmError::Busy);
         }
         let list = self.gpadls.get(relid, gpadl).ok_or(VmmError::NoDevice)?;
@@ -209,6 +240,8 @@ impl Bus {
         // never leaves a half-open channel or a truncated set of offers.
         let replies = match kind {
             REQUEST_OFFERS => self.offers.len() + 1,
+            // The offer, or that there is none.
+            CONNECT_SOCKET => 1,
             CLOSE_CHANNEL | RESCIND | RELID_RELEASED | UNLOAD => 0,
             MODIFY_CHANNEL if self.contact.is_some_and(|c| c.version < VMBUS_VERSION_WIN10_V5_3) => 0,
             _ => 1,
@@ -220,7 +253,8 @@ impl Bus {
         let vp = contact.target;
         let reply = match kind {
             REQUEST_OFFERS => {
-                for (i, entry) in self.offers.iter_mut().enumerate() {
+                let fixed = self.offers.iter_mut().enumerate().filter(|(_, entry)| !entry.device.is_socket());
+                for (i, entry) in fixed {
                     self.pending.push_back((vp, offer(i as u32 + 1, entry.device.config())));
                     entry.offered = true;
                 }
@@ -258,13 +292,21 @@ impl Bus {
                 let failed = self.open(bridge, msg, num_vcpus).is_err();
                 message(OPEN_RESULT, &[le32(msg, 8), le32(msg, 12), u32::from(failed)])
             }
+            CONNECT_SOCKET if contact.version >= VMBUS_VERSION_WIN10 && msg.len() >= 40 => {
+                let guid = |at: usize| VmbusGuid(msg[at..at + 16].try_into().unwrap());
+                self.connect(guid(8), guid(24))
+            }
             CLOSE_CHANNEL | RELID_RELEASED | RESCIND if msg.len() >= 12 => {
                 let relid = le32(msg, 8);
                 self.close(relid);
                 if kind != CLOSE_CHANNEL && self.offered(relid) {
-                    self.offers[(relid - 1) as usize].offered = false;
+                    let offer = &mut self.offers[(relid - 1) as usize];
+                    offer.offered = false;
+                    offer.rescinded = false;
                     self.gpadls.release(relid);
                 }
+                // A socket that the guest has closed isn't opened again. The guest waits for us to say so.
+                self.take_back(relid);
                 return Ok(());
             }
             MODIFY_CHANNEL if contact.version >= VMBUS_VERSION_WIN10_V4_1 && msg.len() >= 16 => {
@@ -289,6 +331,10 @@ impl Bus {
             _ => return Err(HV_STATUS_INVALID_PARAMETER),
         };
         self.pending.push_back((vp, reply));
+        // A socket is opened once or not at all.
+        if matches!(kind, OPEN_CHANNEL | GPADL_TEARDOWN) && self.binding(le32(msg, 8)).is_none() {
+            self.take_back(le32(msg, 8));
+        }
         Ok(())
     }
 }

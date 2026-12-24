@@ -324,6 +324,14 @@ impl MachineConfig {
                 "--net-helper-handles" => {
                     cfg.net_helper_handles = Some(next_val("--net-helper-handles", &mut iter)?);
                 }
+                "--share-port" => {
+                    let v = next_val("--share-port", &mut iter)?;
+                    let port = v.parse::<u32>().ok().filter(|port| *port != 0);
+                    cfg.share_port = Some(port.ok_or_else(|| format!("invalid --share-port '{v}'"))?);
+                }
+                "--share-handles" => {
+                    cfg.share_handles = Some(next_val("--share-handles", &mut iter)?);
+                }
                 "--net-guestfwd" => {
                     let v = next_val("--net-guestfwd", &mut iter)?;
                     cfg.net_guestfwds.push(parse_net_guestfwd(&v)?);
@@ -693,6 +701,9 @@ Options:
   --net-host-loopback <0|1>       Allow guest access to host loopback (default: 0)
   --net-restrict <0|1>            Let the guest reach nothing and only answer forwards (Windows, default: 0)
   --net-helper-handles <list>     Handles of a net helper that is running already, by number (Windows)
+  --share-port <port>             Hyper-V socket port where the guest finds the folders shared with it (Windows)
+  --share-handles <list>          Handles of the pipes to a folder server that is running already, by number,
+                                  for one connection each (Windows)
   --net-guestfwd <ip:port:sock>   Forward guest TCP IP:port to host Unix socket (repeatable)
   --audio-rate <hz>               Kosm-Audio sample rate in Hz (default: 48000)
   --audio-channels <N>            Kosm-Audio channel count (1 or 2, default: 2)

@@ -373,6 +373,11 @@ pub struct MachineConfig {
     /// The net helper that whoever started this process started for it, as `StartedNetHelper` says it. The VMM
     /// starts none then, which it couldn't in a container. A Windows host only.
     pub net_helper_handles: Option<String>,
+    /// The port that the guest finds its shared folders on, on a Hyper-V socket. A Windows host only.
+    pub share_port: Option<u32>,
+    /// The pipes to the program that serves them, as `name_ends` of `guesthouse-folders` says it. The VMM opens no
+    /// file of a user's itself. A Windows host only.
+    pub share_handles: Option<String>,
     pub net_guestfwds: Vec<NetGuestFwd>,
     pub audio_rate: u32,
     pub audio_channels: u16,
@@ -521,6 +526,8 @@ impl Default for MachineConfig {
             net_host_loopback: false,
             net_restrict: false,
             net_helper_handles: None,
+            share_port: None,
+            share_handles: None,
             net_guestfwds: Vec::new(),
             audio_rate: DEFAULT_AUDIO_RATE,
             audio_channels: DEFAULT_AUDIO_CHANNELS,

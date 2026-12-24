@@ -335,6 +335,17 @@ impl MachineConfig {
                 return Err(format!("--net-helper-handles conflicts with {option}"));
             }
         }
+        if self.share_port.is_some() || self.share_handles.is_some() {
+            if !cfg!(windows) {
+                return Err("--share-port and --share-handles are only taken on Windows".to_string());
+            }
+            if self.share_port.is_none() || self.share_handles.is_none() {
+                return Err("--share-port and --share-handles need each other".to_string());
+            }
+            if !self.hyperv_enabled() {
+                return Err("--share-port is on Hyper-V's VMBus, and needs --hyperv on".to_string());
+            }
+        }
         if self.net_card == NetCard::HyperV {
             if !cfg!(windows) {
                 return Err("--net-card hyperv is only there on Windows yet".to_string());

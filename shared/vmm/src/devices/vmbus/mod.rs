@@ -3,10 +3,13 @@
 
 mod channel;
 mod gpadl;
+#[cfg(windows)]
+pub mod hvsock;
 #[cfg(any(target_os = "linux", windows))]
 pub mod netvsp;
 mod proto;
 mod ring;
+mod sockets;
 pub mod synic;
 #[cfg(test)]
 mod tests;
@@ -310,6 +313,15 @@ pub trait VmbusDevice: Send + Sync {
     fn on_reset(&self) {
         self.on_close();
     }
+    /// Whether this is the host's end of a Hyper-V socket, for one connection at a time. The guest isn't offered it
+    /// before it asks for a connection to the service that is its class.
+    fn is_socket(&self) -> bool {
+        false
+    }
+    /// Whether a socket can take a connection now.
+    fn is_ready(&self) -> bool {
+        true
+    }
 }
 
 /// In-memory [`VmbusChannelTransport`] test helper for unit-testing [`VmbusDevice`] backends
@@ -469,6 +481,7 @@ impl Bus {
         self.pending.clear();
         for offer in &mut self.offers {
             offer.offered = false;
+            offer.rescinded = false;
             if let Some(binding) = offer.open.take() {
                 binding.close(self.worker.as_ref(), reset);
             } else if reset {
@@ -512,7 +525,7 @@ impl VmbusBridge {
         if bus.offers.len() >= MAX_PENDING - 1 {
             return Err(VmmError::NoResources);
         }
-        bus.offers.push(Offer { device, offered: false, open: None });
+        bus.offers.push(Offer::new(device));
         Ok(bus.offers.len() as u32)
     }
 

@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The VMBus of a machine with `--hyperv`, and what is always on it: the time sync.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+use guesthouse_folders::windows::Ends;
 
 use crate::arch::x86_64::X86AcpiConfig;
+use crate::devices::vmbus::hvsock::{HvSocket, service_of};
 use crate::devices::vmbus::{HvTimeSync, VmbusBridge, VmbusDevice, VmbusExitHandler};
 use crate::error::VmmError;
 use crate::hypervisor::whp::{WhpClock, WhpPartition, WhpSynic, WhpVcpuManager, WhpVcpuRemote};
@@ -13,6 +16,8 @@ use crate::mem::GuestMemory;
 pub(super) struct Vmbus {
     bridge: Arc<VmbusBridge>,
     timesync: Arc<HvTimeSync>,
+    /// Where the guest finds the folders that are shared with it.
+    sockets: Mutex<Vec<Arc<HvSocket>>>,
 }
 
 impl Vmbus {
@@ -34,12 +39,23 @@ impl Vmbus {
         bridge
             .register_device(Arc::clone(&timesync) as Arc<dyn VmbusDevice>)
             .map_err(|e| format!("put the time sync on the VMBus: {e}"))?;
-        Ok(Some(Self { bridge, timesync }))
+        Ok(Some(Self { bridge, timesync, sockets: Mutex::default() }))
     }
 
     /// Another device, before the guest starts.
     pub(super) fn add(&self, device: Arc<dyn VmbusDevice>) -> Result<(), VmmError> {
         self.bridge.register_device(device).map(drop)
+    }
+
+    /// Lets the guest connect to `port`, as often at a time as there are `ends`, before it starts.
+    pub(super) fn add_sockets(&self, port: u32, ends: Vec<Ends>) -> Result<(), VmmError> {
+        let mut sockets = self.sockets.lock().unwrap_or_else(PoisonError::into_inner);
+        for ends in ends {
+            let socket = HvSocket::new(service_of(port), ends);
+            self.add(Arc::clone(&socket) as Arc<dyn VmbusDevice>)?;
+            sockets.push(socket);
+        }
+        Ok(())
     }
 
     /// What the processors hand the guest's messages to.
@@ -51,6 +67,9 @@ impl Vmbus {
     pub(super) fn start(&self, vcpus: &WhpVcpuManager) -> Result<(), String> {
         self.bridge.start_workers().map_err(|e| format!("start the VMBus: {e}"))?;
         self.timesync.start_worker().map_err(|e| format!("start the time sync: {e}"))?;
+        for socket in &*self.sockets.lock().unwrap_or_else(PoisonError::into_inner) {
+            socket.start(&self.bridge).map_err(|e| format!("start the shared folders: {e}"))?;
+        }
         // The guest's wall clock stood still with the rest of it.
         let timesync = Arc::clone(&self.timesync);
         vcpus.when_resumed(Box::new(move || timesync.resumed()));

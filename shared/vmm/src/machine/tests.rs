@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 
 mod cli;
+mod shares;
 
 use super::*;
 use std::net::Ipv4Addr;
