@@ -28,6 +28,7 @@ fn the_helper_itself() {
         }
         Some("silent") => std::process::exit(3),
         Some("vmm") => for_vmm::the_vmm_itself(),
+        Some("asker") => for_vmm::the_asker_itself(),
         // It says that it is ready, and then never does anything.
         Some("idle") => {
             print!("\n{}", answer_of(&Ok(Vec::new())));

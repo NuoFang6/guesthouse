@@ -2,8 +2,12 @@
 //! `smoltcp 0.14` TCP transparent proxy, nonblocking socket NAT engine,
 //! `hostfwd`/`guestfwd` bridges, UDP NAT, DNS proxy, and ICMP ping for Kosm-Net.
 
+#[cfg(windows)]
+mod awake;
 mod dispatch;
 mod dns_tcp;
+mod dns_udp;
+mod fragments;
 #[cfg(windows)]
 mod given;
 #[cfg(unix)]
@@ -22,10 +26,14 @@ mod tcp;
 #[cfg(test)]
 mod tests_forwards;
 #[cfg(test)]
+mod tests_many;
+#[cfg(test)]
 mod tests_v6;
 mod udp_icmp;
 mod window;
 
+use self::dns_udp::{DNS_IDLE_TIMEOUT, DNS_PATIENCE, DnsUdpEntry, Silence, dns_in_file};
+use self::fragments::Fragments;
 use self::ping::IcmpPingEntry;
 use self::smol::{SmolShmDevice, build_smoltcp_iface};
 use self::sockets::{open_tcp_listener, open_udp_bound};
@@ -34,10 +42,7 @@ use self::tags::{
     TAG_UDP_NAT, make_tag, split_tag,
 };
 use self::tcp::{HostFwdTcpListener, TCP_HALF_OPEN_TIMEOUT, TcpConn, TcpFourTuple};
-use self::udp_icmp::{
-    DNS_IDLE_TIMEOUT, DnsUdpEntry, HostFwdUdpSocket, ICMP_IDLE_TIMEOUT, UDP_IDLE_TIMEOUT, UdpNatEntry,
-    UdpNatKey, dns_in_file,
-};
+use self::udp_icmp::{HostFwdUdpSocket, ICMP_IDLE_TIMEOUT, UDP_IDLE_TIMEOUT, UdpNatEntry, UdpNatKey};
 use crate::fd::AsRawFd;
 #[cfg(unix)]
 use crate::fd::OwnedFd;
@@ -65,6 +70,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use self::awake::Instant as ConnectionInstant;
+#[cfg(unix)]
+use std::time::Instant as ConnectionInstant;
 
 const NEIGHBOR_REFRESH_INTERVAL: Duration = Duration::from_secs(25);
 /// Cadence for background idle/timeout reaping (closed sockets & timer expirations reap immediately).
@@ -212,7 +222,8 @@ pub(crate) struct NetEngine {
     guest_fwds: Vec<NetGuestFwd>,
     guest_fwd_ips: Vec<Ipv4Addr>,
 
-    start_time: Instant,
+    /// Of the clock that the connections with the guest go by.
+    start_time: ConnectionInstant,
     ip_id: u16,
     next_id: usize,
     next_ephemeral_port: u16,
@@ -221,6 +232,7 @@ pub(crate) struct NetEngine {
     upstream_dns: Vec<SocketAddr>,
     /// What the resolver file said last. The servers above may come from the system itself.
     dns_in_file: Vec<SocketAddr>,
+    dns_silent: HashMap<SocketAddr, Silence>,
 
     tx_rings: Option<NetTxRings>,
     dev: SmolShmDevice,
@@ -248,6 +260,7 @@ pub(crate) struct NetEngine {
     udp_by_key: HashMap<UdpNatKey, usize>,
 
     dns_pending: HashMap<usize, DnsUdpEntry>,
+    fragments: Fragments,
     icmp_by_id: HashMap<usize, IcmpPingEntry>,
     icmp_by_key: HashMap<(Ipv4Addr, Ipv4Addr, u16), usize>,
     #[cfg(windows)]
@@ -336,7 +349,7 @@ impl NetEngine {
         let hostfwd_udp = prebound.udp;
         let hostfwd_bound_ports = prebound.bound_ports;
 
-        let start_time = Instant::now();
+        let now = Instant::now();
         let (tx_rings, rx_rings) = rings.into_parts();
         let mut dev = SmolShmDevice::new(mtu as usize, rx_rings, tcp_tx_csum);
         let iface = build_smoltcp_iface(&mut dev, SmolInstant::from_micros(0));
@@ -370,18 +383,19 @@ impl NetEngine {
             guest_ipv6: None,
             guest_fwds: cfg.guest_fwds.clone(),
             guest_fwd_ips,
-            start_time,
+            start_time: ConnectionInstant::now(),
             ip_id: 1,
             next_id: 1,
             next_ephemeral_port: 49_152,
             last_neighbor_refresh: None,
-            last_dns_refresh: environment.refresh.then_some(start_time),
+            last_dns_refresh: environment.refresh.then_some(now),
             dns_in_file: if environment.refresh {
                 dns_in_file(&environment.upstream_dns)
             } else {
                 Vec::new()
             },
             upstream_dns: environment.upstream_dns,
+            dns_silent: HashMap::new(),
             tx_rings: Some(tx_rings),
             dev,
             iface,
@@ -397,12 +411,13 @@ impl NetEngine {
             pump_scratch_ids: Vec::with_capacity(64),
             reap_tcp_scratch: Vec::with_capacity(32),
             reap_id_scratch: Vec::with_capacity(32),
-            last_reap: start_time,
+            last_reap: now,
             tcp_reap_needed: false,
             force_reap: false,
             udp_by_id: HashMap::new(),
             udp_by_key: HashMap::new(),
             dns_pending: HashMap::new(),
+            fragments: Fragments::default(),
             icmp_by_id: HashMap::new(),
             icmp_by_key: HashMap::new(),
             #[cfg(windows)]
@@ -573,6 +588,7 @@ impl NetEngine {
             }
             if self.force_reap || reap_due {
                 self.reap_expired_dgrams();
+                self.pass_on_dns();
                 self.last_reap = now_std;
                 self.force_reap = false;
             }
@@ -690,14 +706,15 @@ impl NetEngine {
                 let rem = p.deadline.saturating_duration_since(now_std);
                 timeout = Some(timeout.map_or(rem, |cur| cur.min(rem)));
             } else if conn.needs_half_open_timer(&self.sockets) {
-                let rem = TCP_HALF_OPEN_TIMEOUT.saturating_sub(now_std.duration_since(conn.last_activity));
+                let rem = TCP_HALF_OPEN_TIMEOUT.saturating_sub(conn.last_activity.elapsed());
                 timeout = Some(timeout.map_or(rem, |cur| cur.min(rem)));
             }
         }
 
         // Only schedule periodic timeout if transient UDP/DNS/ICMP NAT entries exist.
         for entry in self.dns_pending.values() {
-            let rem = DNS_IDLE_TIMEOUT.saturating_sub(now_std.duration_since(entry.created));
+            let patience = if entry.to_pass_on.is_some() { DNS_PATIENCE } else { DNS_IDLE_TIMEOUT };
+            let rem = patience.saturating_sub(now_std.duration_since(entry.created));
             timeout = Some(timeout.map_or(rem, |cur| cur.min(rem)));
         }
         for entry in self.udp_by_id.values() {
@@ -716,6 +733,7 @@ impl NetEngine {
         self.shutdown_all_sockets();
         self.dev.clear_ingress();
         self.dev.tx_sink.clear_deferred();
+        self.fragments.clear();
         self.tx_rings.as_mut().expect("tx_rings present").reset_all();
         self.dev.tx_sink.rings.reset_all();
         let now = self.smol_now();
