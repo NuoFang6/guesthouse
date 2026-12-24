@@ -510,6 +510,23 @@ fn the_real_tpm_can_be_killed_and_the_machine_goes_on_without() {
 
 const FAILURE_CODE: u32 = guesthouse_tpm::guest::FAILURE;
 
+/// Windows says "Access is denied" of either, and the user has to know of which.
+#[test]
+fn a_program_that_cant_be_started_is_not_taken_for_a_bad_state() {
+    let folder = tempfile::tempdir().unwrap();
+    let [state, program] = ["tpm.state", "guesthouse-tpm.exe"].map(|name| folder.path().join(name));
+    make_full_tpm_state(&state).unwrap();
+    std::fs::write(&program, b"not a program").unwrap();
+    let denied = folder.path(); // A folder can't be started, and that is what Windows says of it.
+    for program in [&*program, denied, Path::new("nowhere.exe")] {
+        let error = TpmProcess::start(program, &state).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::Other, "{error}");
+        assert!(error.to_string().starts_with(&format!("{}: ", program.display())), "{error}");
+    }
+    let error = TpmProcess::start(&program, &folder.path().join("missing")).err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+}
+
 #[test]
 fn neither_tpm_takes_the_others_state() {
     let folder = tempfile::tempdir().unwrap();
