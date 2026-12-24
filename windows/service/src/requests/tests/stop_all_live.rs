@@ -4,7 +4,7 @@
 
 use super::native_vmm_live::build::{WAITING, initrd, waits};
 use super::native_vmm_live::needs::{for_every_container, vmm_and_kernel};
-use super::native_vmm_live::own_name;
+use super::native_vmm_live::{free_ports, own_name};
 use super::network::{log, problems};
 use super::*;
 use crate::requests::stop_all::{GRACE, HURRY_AFTER, Stops, UNMAKE_WAIT};
@@ -106,6 +106,9 @@ fn stops(test: &str, append: &str, paused: bool) -> Option<(Option<Duration>, Du
     let settings =
         MachineSettings { network: false, vmm_backend: VmmBackend::Native, ..hardware(2048, Card::None) };
     assert_eq!(ask(service, Request::Change { name: name.clone(), settings }), [Answer::Ok]);
+    // Not the one that every first machine gets: another service's test may run on this PC too.
+    let [ssh, _] = free_ports();
+    service.machines().lock().get_mut(name.as_str()).unwrap().settings.ssh_port = Some(ssh);
     // What a set-up machine has, in place of what the pretended setup made.
     let disk = service.machines().store.disk(name);
     fs::remove_file(&disk).unwrap();
