@@ -55,10 +55,9 @@ fn let_go(nat: &mut Nat, open: u16) {
     }
     nat.answers();
     let long = Duration::from_secs(200);
-    let long_ago = std::time::Instant::now().checked_sub(long).unwrap();
-    let quiet_since = ConnectionInstant::now().checked_sub(long).unwrap();
+    let long_ago = ConnectionInstant::now().checked_sub(long).unwrap();
     nat.engine.tcp_conns.values_mut().for_each(|conn| {
-        conn.last_activity = quiet_since;
+        conn.last_activity = long_ago;
         if let Some(pending) = &mut conn.pending_syn {
             pending.deadline = long_ago;
         }
@@ -72,7 +71,7 @@ fn let_go(nat: &mut Nat, open: u16) {
 
 #[test]
 fn a_guest_with_many_connections_leaves_nothing_behind() {
-    if std::time::Instant::now().checked_sub(Duration::from_secs(200)).is_none() {
+    if ConnectionInstant::now().checked_sub(Duration::from_secs(200)).is_none() {
         return;
     }
     let listener = TcpListener::bind("[::1]:0").unwrap();

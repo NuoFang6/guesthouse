@@ -38,7 +38,7 @@ impl Tpm<'_> {
 pub(super) fn full_tpm() -> Option<PathBuf> {
     let program = std::env::var_os("GUESTHOUSE_TEST_TPM_PROGRAM").map(PathBuf::from);
     if program.is_none() {
-        eprintln!("skipped: GUESTHOUSE_TEST_TPM_PROGRAM isn't set");
+        skipped("GUESTHOUSE_TEST_TPM_PROGRAM isn't set");
     }
     program
 }
@@ -238,7 +238,7 @@ fn linux_finds_what_it_left_in_the_full_tpm_too() {
 
 fn finds_what_it_left(tpm: Tpm<'_>) {
     let (Ok(()), Some(kernel)) = (WhpPartition::available(), kernel()) else {
-        eprintln!("skipped: no hypervisor, or no kernel to boot");
+        skipped("no hypervisor, or no kernel to boot");
         return;
     };
     let _turn = one_at_a_time();
@@ -275,7 +275,7 @@ fn a_killed_vmm_takes_nothing_from_the_full_tpm_either() {
 /// The VMM is a process of its own here, which runs the same test up to its first question.
 fn keeps_what_the_guest_was_told(tpm: Tpm<'_>) {
     let (Ok(()), Some(kernel)) = (WhpPartition::available(), kernel()) else {
-        eprintln!("skipped: no hypervisor, or no kernel to boot");
+        skipped("no hypervisor, or no kernel to boot");
         return;
     };
     if let Some(folder) = std::env::var_os(TO_BE_KILLED) {
