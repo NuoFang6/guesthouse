@@ -48,7 +48,7 @@ windows = { version = "0.101", features = [
 # A container for the tests to be in, and how much memory a program has.
 [target.'cfg(windows)'.dev-dependencies]
 windows = { version = "0.101", features = ["Win32_Security_Isolation"] }
-windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus"] }
+windows-sys = { version = "0.61", features = ["Win32_System_JobObjects", "Win32_System_ProcessStatus"] }
 
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.61"

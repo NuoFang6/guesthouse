@@ -104,7 +104,7 @@ pub struct Pipes {
     pub frames: String,
     /// The viewer's keyboard and pointer.
     pub input: String,
-    /// Where the sound helper waits for the VMM.
+    /// Where the guest's sound goes, which the VMM's starter serves.
     pub sound: String,
 }
 
@@ -117,8 +117,8 @@ impl Pipes {
         Self { control: pipe("vmm"), frames: pipe("frames"), input: pipe("input"), sound: pipe("sound") }
     }
 
-    /// The same for a VMM in a container, whose pipes are at `place`. The sound helper is in none, so its pipe
-    /// is where it always is.
+    /// The same for a VMM in a container, whose pipes are at `place`. The sound's isn't the VMM's, so it is
+    /// where it always is.
     pub fn in_a_container(place: &str, name: &str, tag: &str) -> Self {
         Self { sound: Self::new(PIPES, name, tag).sound, ..Self::new(place, INSIDE, tag) }
     }
@@ -128,17 +128,9 @@ impl Pipes {
         ["--frame-sock", &self.frames, "--input-sock", &self.input, "--vmm-sock", &self.control]
     }
 
-    /// What it has besides once the sound helper is there. A machine runs without sound if it isn't.
+    /// What it has besides once the sound's pipe is there. A machine has no sound card if it isn't.
     pub fn sound_words(&self) -> [&str; 2] {
         ["--sound-sock", &self.sound]
-    }
-
-    /// The sound helper's command line, for a VMM in `container` if it's in one. It gets no microphone, as
-    /// nobody was asked for one.
-    pub fn sound_helper_line<'a>(&'a self, name: &'a str, container: Option<&'a str>) -> Vec<&'a str> {
-        let container = container.map(|container| ["--container", container]);
-        let line = ["sound-helper", "--sock", &self.sound, "--name", name];
-        line.into_iter().chain(container.into_iter().flatten()).collect()
     }
 }
 

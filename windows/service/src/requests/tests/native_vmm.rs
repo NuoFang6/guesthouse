@@ -38,6 +38,8 @@ fn a_machine_is_on_hyper_v_until_the_other_is_chosen_and_boots_on_what_it_has() 
     assert_eq!(status(service)[0].vmm_backend, VmmBackend::HyperV);
     let before = run();
     assert_eq!(before.vmm_backend, VmmBackend::HyperV);
+    assert_eq!(before.owner, service.machines().store.load()[0].1.owner, "who hears it");
+    assert!(before.owner.is_some());
 
     assert_eq!(change(service, native()), [Answer::Ok]);
     assert_eq!(status(service)[0].vmm_backend, VmmBackend::Native);

@@ -17,9 +17,9 @@ mod ends;
 mod guest;
 mod keeper;
 mod kept;
-mod needs;
+pub(super) mod needs;
 mod parts;
-mod sound;
+mod plays;
 mod stops;
 mod tpm;
 
@@ -46,7 +46,7 @@ impl Folder {
             to_set_up: None,
             program: PathBuf::from(std::env::var_os("ComSpec").unwrap()),
             keeper: Keeper::Nothing,
-            sound_helper: None,
+            sound: None,
             network: None,
             tpm: None,
             line: vec!["/d".into(), "/c".into(), batch.into()],
@@ -193,36 +193,24 @@ fn says_its_words(folder: &Folder) -> String {
 }
 
 #[test]
-fn a_machine_whose_sound_helper_does_not_come_runs_without_sound_and_says_so() {
-    let folder = Folder::new("silent");
-    let watched = Watched::default();
-    // This one ends at once, as it has nothing to read.
-    let not_it = PathBuf::from(std::env::var_os("ComSpec").unwrap());
-    for helper in [folder.path("no.exe"), not_it] {
-        let ready = Ready { sound_helper: Some(helper), ..folder.stand_in(&says_its_words(&folder)) };
-        watched.run(&ready).unwrap();
-    }
-    let said = watched.log();
-    let count = |is_it: &dyn Fn(&Event) -> bool| said.iter().filter(|event| is_it(event)).count();
-    let no_sound = |event: &Event| matches!(event, Event::Problem(said) if said.contains("no sound"));
-    let started = |event: &Event| matches!(event, Event::Guest(said) if said.starts_with("started with") && !said.contains("--sound-sock"));
-    assert_eq!((count(&no_sound), count(&started)), (2, 2), "{said:?}");
-}
-
-#[test]
-fn the_vmm_is_led_to_the_real_sound_helper_which_goes_with_it() {
-    let Some(helper) = built(SOUND_HELPER) else {
-        skipped("guesthouse-kosm-helper isn't built");
-        return;
-    };
+fn every_vmm_is_led_to_its_sound_whoever_hears_it_and_that_goes_with_it() {
     let folder = Folder::new("sound");
+    // Not even the program needs to be there: a machine learns nothing of what plays it.
+    for heard_by in [HeardBy::This, HeardBy::Owner("S-1-5-21-1-2-3-1001".into()), HeardBy::Nobody] {
+        let watched = Watched::default();
+        let sound = Some((folder.path("no.exe"), heard_by));
+        watched.run(&Ready { sound, ..folder.stand_in(&says_its_words(&folder)) }).unwrap();
+        let started = watched.starts();
+        let (_, pipe) = started[0].split_once("--sound-sock ").unwrap_or_else(|| panic!("{started:?}"));
+        assert!(pipe.starts_with(PIPES), "{pipe}");
+        assert!(!named_pipe::has_place(pipe), "its sound is still there");
+        // It has no control pipe, and that is all that is wrong.
+        let wrong = |event: &Event| matches!(event, Event::Problem(said) if !said.contains("control pipe"));
+        assert!(!watched.log().iter().any(wrong), "{:?}", watched.log());
+    }
     let watched = Watched::default();
-    let ready = Ready { sound_helper: Some(helper), ..folder.stand_in(&says_its_words(&folder)) };
-    watched.run(&ready).unwrap();
-    let started = watched.starts();
-    let (_, pipe) = started[0].split_once("--sound-sock ").unwrap_or_else(|| panic!("{started:?}"));
-    assert!(pipe.starts_with(PIPES), "{pipe}");
-    assert!(!named_pipe::has_place(pipe), "the helper is still there");
+    watched.run(&folder.stand_in(&says_its_words(&folder))).unwrap();
+    assert!(!watched.starts()[0].contains("--sound-sock"));
 }
 
 #[test]

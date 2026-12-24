@@ -528,6 +528,7 @@ impl<W: Work> Service<W> {
             processors: entry_settings.processors,
             gpu: gpu_choice(&entry_settings.card),
             console_access: self.work.console_access(entry_settings.owner.as_deref()),
+            owner: entry_settings.owner.clone(),
             nvapi_wrapper: entry_settings.nvapi_wrapper,
             tpm: entry_settings.tpm,
             nested_virtualization: entry_settings.nested_virtualization,
