@@ -311,6 +311,24 @@ fn what_comes_after_a_reset_is_not_for_the_command_before_it() {
 }
 
 #[test]
+fn a_command_never_gets_the_answer_to_the_one_before_it() {
+    let (tpm, mut inside) = ready(LIMITS);
+    let guest = Registers::over(&tpm);
+    guest.start(&a_command(1));
+    inside.asked();
+    // The guest has waited long enough for that one.
+    guest.start(&a_command(2));
+    inside.answer(1, 1);
+    let again = guest.response();
+    assert_eq!(again[6..10], RETRY.to_be_bytes(), "{again:02x?}");
+    guest.start(&a_command(2));
+    assert_eq!(inside.asked(), Request::Command { number: 2, locality: 0, command: a_command(2) });
+    inside.answer(2, 2);
+    assert_eq!(guest.response(), response(2));
+    inside.end();
+}
+
+#[test]
 fn a_guest_can_cancel_and_gets_its_answer_all_the_same() {
     let (tpm, mut inside) = ready(LIMITS);
     let guest = Registers::over(&tpm);
