@@ -104,6 +104,13 @@ fn a_machine_the_vmm_can_run_is_put_in_its_words() {
         let record = Record { mac: broken, ..linux() };
         assert!(refusal(&with, &record, &launch(&folder)).contains("isn't an address"));
     }
+    // The folders are on the bus of Hyper-V's devices, and its card isn't. Which they are is not the VMM's to know.
+    let share = Share { folder: folder.0.join("of the user's"), read_only: false, slot: 0 };
+    let sharing = needed(&BootSettings { shares: vec![share], ..with.clone() });
+    let mut on_the_bus = words(&["--mac", "00:15:5D:0A:0B:0C"]);
+    let off = on_the_bus.iter().position(|word| word == "off").unwrap();
+    on_the_bus[off] = "on".into();
+    assert_eq!((sharing.line, sharing.files), (on_the_bus, needed(&with).files));
     // A port leads nowhere without a network.
     assert_eq!(needed(&BootSettings { network: false, ..with }), needed(&without));
 }
@@ -292,7 +299,6 @@ fn the_vmm_reads_from_the_words_what_was_meant() {
 fn what_the_vmm_has_nothing_for_is_refused_by_name() {
     let folder = Folder::new("missing");
     let plain = plain(folder.file("m.vhdx", &[0; 512]));
-    let share = Share { folder: folder.0.clone(), read_only: true, slot: 0 };
     let drive = DriveChoice::numbered(1, &[2]);
     let bridge = Some("Ethernet".into());
     let machine = || plain.clone();
@@ -304,7 +310,6 @@ fn what_the_vmm_has_nothing_for_is_refused_by_name() {
         (machine(), windows(), "a TPM"),
         (BootSettings { gpu: GpuChoice::Default, ..machine() }, linux(), "a graphics card"),
         (BootSettings { network: true, bridge, ..machine() }, linux(), "bridged"),
-        (BootSettings { shares: vec![share], ..machine() }, linux(), "shares folders"),
         (BootSettings { remote_view: true, ..machine() }, linux(), "other devices"),
         (BootSettings { nested_virtualization: true, ..machine() }, linux(), "virtual machines of its own"),
         (BootSettings { processors: 65, ..machine() }, linux(), "more than 64 processors"),
@@ -320,6 +325,9 @@ fn what_the_vmm_has_nothing_for_is_refused_by_name() {
     let on_an_old_windows = Launch { can_have_hyper_vs_devices: false, ..launch(&folder) };
     assert!(refusal(&without_a_tpm(), &windows(), &on_an_old_windows).contains("Windows is too old"));
     assert!(needs(&plain, &linux(), &on_an_old_windows).is_ok());
+    let share = Share { folder: folder.0.clone(), read_only: true, slot: 0 };
+    let shares = BootSettings { shares: vec![share], ..machine() };
+    assert!(refusal(&shares, &linux(), &on_an_old_windows).contains("its shared folders need"));
     let nothing = Launch { start: None, ..launch(&folder) };
     assert!(refusal(&plain, &linux(), &nothing).contains("firmware"));
     let without_a_jail = Launch { has_few_rights: false, ..launch(&folder) };

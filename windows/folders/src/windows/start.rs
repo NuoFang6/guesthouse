@@ -3,12 +3,18 @@
 
 use std::ffi::OsStr;
 use std::io::{self, PipeReader};
-use std::os::windows::io::{AsRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
+use std::ptr::null_mut;
 use std::sync::Arc;
 use std::thread;
 
 use guesthouse_jail::windows::{Handles, Jail, Jailed, User, take_named};
+use windows_sys::Win32::Foundation::{DuplicateHandle, HANDLE};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_TRAVERSE, SYNCHRONIZE,
+};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use super::ends::{Ends, MOST_ENDS, name_ends, pair, take_ends};
 use super::serve;
@@ -18,6 +24,7 @@ use super::tree::Folder;
 const MEMORY: usize = 1 << 30;
 /// More connections than the machine shares folders, as one that has ended takes a moment to be given back.
 const SPARE: usize = 2;
+const FOLDER_RIGHTS: u32 = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 const PIPES: &str = "--pipes";
 const FOLDER: &str = "--folder";
 
@@ -39,7 +46,8 @@ pub fn start(program: &Path, user: User<'_>, folders: Vec<Folder>) -> io::Result
     let (ends, theirs) = pairs.into_iter().unzip();
     let (pipes, mut more) = name_ends(theirs);
     let mut arguments = vec![PIPES.to_owned(), pipes];
-    for folder in folders {
+    for mut folder in folders {
+        folder.root = with_few_rights(&folder.root)?;
         let may = if folder.read_only { "ro" } else { "rw" };
         let handle = folder.root.as_raw_handle() as usize;
         arguments.extend([FOLDER.to_owned(), format!("{}:{may}:handle={handle}", folder.name)]);
@@ -52,6 +60,22 @@ pub fn start(program: &Path, user: User<'_>, folders: Vec<Folder>) -> io::Result
         .spawn_as(user, program, &arguments, handles, more)
         .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", program.display())))?;
     Ok(Started { process, ends, log })
+}
+
+/// The folder as the program has it: to find what is in it, whose own access lists say the rest. Whoever opened it
+/// may have asked for more, such as to change who else may open it.
+fn with_few_rights(folder: &OwnedHandle) -> io::Result<OwnedHandle> {
+    let mut less: HANDLE = null_mut();
+    // SAFETY: both processes are this one, the folder is open, and `less` is a place for a handle.
+    let copied = unsafe {
+        let this = GetCurrentProcess();
+        DuplicateHandle(this, folder.as_raw_handle(), this, &mut less, FOLDER_RIGHTS, 0, 0)
+    };
+    if copied == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a new handle that nothing else owns.
+    Ok(unsafe { OwnedHandle::from_raw_handle(less) })
 }
 
 /// The program itself, with its arguments. It ends when the VMM has closed all of the pipes.
@@ -109,11 +133,10 @@ pub unsafe fn run(arguments: &[String]) -> io::Result<()> {
 pub fn open_folder(path: &Path) -> io::Result<OwnedHandle> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, SYNCHRONIZE,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
     let folder = std::fs::OpenOptions::new()
-        .access_mode(FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+        .access_mode(FOLDER_RIGHTS)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;

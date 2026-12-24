@@ -2711,6 +2711,7 @@ dependencies = [
  "guesthouse-answers-core",
  "guesthouse-control",
  "guesthouse-drive-layout",
+ "guesthouse-folders",
  "guesthouse-frames-core",
  "guesthouse-guest-names-core",
  "guesthouse-hcs",

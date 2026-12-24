@@ -211,10 +211,13 @@ impl Work for Pretend {
     fn boot(
         &self,
         settings: &BootSettings,
+        held: &HeldShares,
         sink: Arc<dyn Sink>,
         stop: Arc<AtomicBool>,
         ctl: GuestCtl,
     ) -> Result<(), String> {
+        // One that isn't held could be another folder by now.
+        assert_eq!(held.folders.len(), settings.shares.len());
         self.booted.lock().unwrap().push(settings.clone());
         if let Some(boots) = &self.boots {
             return boots(settings, sink, stop, ctl);

@@ -9,7 +9,9 @@ use crate::machine::Guest;
 use crate::record::{Record, files_disk};
 use crate::settings::{BootSettings, GpuChoice};
 use crate::snapshots;
+use guesthouse_hcs::schema::{PLAN9_PORT, PLAN9_WINDOWS_PORT};
 use serde_json::json;
+use std::any::Any;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
@@ -86,6 +88,20 @@ fn has_secure_boot(guest: Guest) -> bool {
 /// them and none for virtio's. Linux only gets the one that keeps its clock right, where this PC can give it that.
 fn needs_hyper_vs_devices(guest: Guest) -> bool {
     guest == Guest::Windows
+}
+
+/// Where the guest looks for its shared folders, which is where Hyper-V has them for it.
+pub fn share_port(guest: Guest) -> u32 {
+    if guest == Guest::Windows { PLAN9_WINDOWS_PORT } else { PLAN9_PORT }
+}
+
+/// What a start holds of the folders that the machine shares. On Hyper-V they only stay where they are by it.
+#[derive(Default)]
+pub struct HeldShares {
+    /// Each of the settings' folders, in their order, as the user who starts the machine opened it.
+    pub folders: Vec<Box<dyn Any + Send>>,
+    /// That user's token. Without one it's whoever runs this process.
+    pub user: Option<Box<dyn Any + Send>>,
 }
 
 /// Where pipes are.
@@ -323,7 +339,6 @@ fn missing(settings: &BootSettings, record: &Record, launch: &Launch) -> Vec<Str
         ),
         (settings.gpu != GpuChoice::None, "it has a graphics card"),
         (settings.bridge.is_some(), "it's bridged onto a network of this PC's"),
-        (!settings.shares.is_empty(), "it shares folders of this PC's"),
         (settings.remote_view, "other devices may view its screen"),
         // No new one takes the place of the one with Windows' keys. That of Hyper-V is named above.
         (
@@ -334,6 +349,10 @@ fn missing(settings: &BootSettings, record: &Record, launch: &Launch) -> Vec<Str
             needs_hyper_vs_devices(record.guest) && !launch.can_have_hyper_vs_devices,
             "this version of Windows is too old to give it Hyper-V's network card and clock, which Windows needs \
              there",
+        ),
+        (
+            !settings.shares.is_empty() && !launch.can_have_hyper_vs_devices,
+            "this version of Windows is too old to give it Hyper-V's sockets, which its shared folders need",
         ),
         (settings.nested_virtualization, "it may run virtual machines of its own"),
         (settings.processors > MOST_PROCESSORS, &too_many),

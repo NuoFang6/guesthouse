@@ -140,7 +140,7 @@ fn a_new_machine_is_set_up_and_started_from_its_own_disk_on_the_own_vmm() {
     let _ends = Ends(Arc::clone(&running));
     let boots: Box<Boots> = Box::new(move |settings, sink, stop, ctl| {
         let settings = BootSettings { jail: false, ..settings.clone() };
-        native_vmm::boot(&settings, sink, stop, ctl, &running)
+        native_vmm::boot(&settings, &HeldShares::default(), sink, stop, ctl, &running)
     });
     let work = Pretend {
         native_vmm: NativeVmm { available: true, reason: None },

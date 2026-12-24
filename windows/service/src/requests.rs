@@ -15,6 +15,7 @@ use guesthouse_control::{
 use guesthouse_host_windows::events::Sink;
 use guesthouse_host_windows::guest_ctl::GuestCtl;
 use guesthouse_host_windows::machine::Guest;
+use guesthouse_host_windows::native_vmm::HeldShares;
 use guesthouse_host_windows::network::Network;
 use guesthouse_host_windows::record::Record;
 use guesthouse_host_windows::settings::{self as host_settings, BootSettings, GpuChoice, PrepareSettings};
@@ -52,10 +53,11 @@ const UNMAKE_WAIT: Duration = Duration::from_secs(15);
 pub trait Work: Send + Sync + 'static {
     fn prepare(&self, settings: &PrepareSettings, sink: &dyn Sink) -> Result<(), String>;
     /// Runs the machine until it stops. `ctl` is the way to ask remoteman's host in its guest while
-    /// it runs, which the boot gives the guest's serial port.
+    /// it runs, which the boot gives the guest's serial port. `held` is of the folders in `settings`.
     fn boot(
         &self,
         settings: &BootSettings,
+        held: &HeldShares,
         sink: Arc<dyn Sink>,
         stop: Arc<AtomicBool>,
         ctl: GuestCtl,
@@ -185,6 +187,10 @@ pub trait Connection {
     /// It must be the folder itself, by its own path, and not a link to another. What comes back
     /// holds the folder open, so nothing can put another in its place while it's held.
     fn may_share(&mut self, path: &Path, read_only: bool) -> Result<Held, String>;
+    /// The user asking, for a program of theirs that is started later: a token of theirs, if there is one to be had.
+    fn user(&mut self) -> Option<Held> {
+        None
+    }
     /// Whether the user asking may keep a machine in the folder at `path`: make a folder in it. It
     /// must be the folder itself, by its own path, not a link and not reached through one, on one
     /// of this PC's fixed drives. What comes back holds it open while the machine's folder is made.
@@ -494,12 +500,12 @@ impl<W: Work> Service<W> {
         // open while it runs: what was checked when it was chosen could have been put in a link's
         // place since, and the boot gives the folder to the machine as the system. One refused
         // leaves only itself out, and its slot empty, so the others keep their names in the guest.
-        let mut held = Vec::new();
+        let mut held = HeldShares::default();
         let mut shares = Vec::new();
         for (slot, share) in entry_settings.shares.iter().enumerate() {
             match share_refusal(share, connection) {
                 Ok(folder) => {
-                    held.push(folder);
+                    held.folders.push(folder);
                     shares.push(host_settings::Share {
                         folder: share.folder.clone(),
                         read_only: share.read_only,
@@ -511,6 +517,9 @@ impl<W: Work> Service<W> {
                     Event::Problem(format!("This boot doesn't share {}: {reason}", share.folder.display())),
                 ),
             }
+        }
+        if !shares.is_empty() {
+            held.user = connection.user();
         }
         let host_addresses = self.work.this_pcs_addresses();
         if let Some(entry) = self.machines.lock().get_mut(&name) {
@@ -575,7 +584,7 @@ impl<W: Work> Service<W> {
                 let (service, name, over) = (Arc::clone(&service), name.clone(), Arc::clone(&over));
                 thread::spawn(move || service.keep_pairing(&name, &over))
             };
-            if let Err(error) = service.work.boot(&settings, Arc::clone(&sink), stop, ctl) {
+            if let Err(error) = service.work.boot(&settings, &held, Arc::clone(&sink), stop, ctl) {
                 sink.problem(error);
             }
             over.store(true, Ordering::SeqCst);

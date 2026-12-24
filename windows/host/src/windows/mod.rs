@@ -332,15 +332,21 @@ fn refresh_windows_disk(
     }
 }
 
-/// What Guesthouse's own VMM gives a Windows guest at each start. It refuses a machine with a card or shared folders,
-/// and shows the screen itself, so the guest needs nothing for those.
-fn refresh_windows_report(disk: &Path, hosts: Option<&str>, sink: &dyn Sink) -> Result<(), String> {
+/// What Guesthouse's own VMM gives a Windows guest at each start. It refuses a machine with a card, and shows the
+/// screen itself, so the guest needs nothing for those.
+fn refresh_windows_report(
+    disk: &Path,
+    shares: &[Share],
+    hosts: Option<&str>,
+    sink: &dyn Sink,
+) -> Result<(), String> {
     // As on Hyper-V, the VMM that had it may only just have ended.
     hold_when_released(disk)?;
     let (_attached, windows) = open_windows(disk)?;
     if let Some(windows) = &windows {
         remove_leftovers(windows, sink);
         clock::tell(disk, windows, true)?;
+        give_share(windows, shares, sink)?;
     }
     give_report_if_it_can(windows.as_ref(), hosts, sink)
 }

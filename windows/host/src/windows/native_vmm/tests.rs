@@ -19,6 +19,7 @@ mod keeper;
 mod kept;
 mod needs;
 mod parts;
+mod shares;
 mod sound;
 mod stops;
 mod tpm;
@@ -49,6 +50,7 @@ impl Folder {
             sound_helper: None,
             network: None,
             tpm: None,
+            shares: None,
             line: vec!["/d".into(), "/c".into(), batch.into()],
             console_log: self.path("console.log"),
             // It has no pipe to answer on.
@@ -275,7 +277,9 @@ fn a_machine_the_vmm_cannot_run_is_refused_before_anything_starts() {
     let parts = Parts { start: None, ..Parts::in_folder(&folder.0) };
     let watched = Watched { running: Running::with(parts), ..Watched::default() };
     let sink: Arc<dyn Sink> = Arc::<Kept>::clone(&watched.kept);
-    let refused = boot(&settings, sink, Arc::default(), GuestCtl::new(), &watched.running).unwrap_err();
+    let refused =
+        boot(&settings, &HeldShares::default(), sink, Arc::default(), GuestCtl::new(), &watched.running)
+            .unwrap_err();
     assert!(refused.contains("can't run this machine yet"), "{refused}");
     let states = [Event::State(State::Starting), Event::State(State::Off)];
     assert_eq!(watched.log(), states);
@@ -307,9 +311,14 @@ fn a_forward_that_cannot_be_made_is_left_out() {
     let start =
         Start::Kernel { kernel: folder.path("kernel"), initrd: folder.path("initrd"), append: "".into() };
     let vmm = PathBuf::from(std::env::var_os("ComSpec").unwrap());
-    let running =
-        Running::with(Parts { vmm, sound_helper: None, tpm: folder.path("none"), start: Some(start) });
-    let ready = ready(&settings, &running).unwrap();
+    let running = Running::with(Parts {
+        vmm,
+        sound_helper: None,
+        tpm: folder.path("none"),
+        folders: folder.path("none"),
+        start: Some(start),
+    });
+    let ready = ready(&settings, &HeldShares::default(), &running).unwrap();
     assert_eq!(ready.network.unwrap().forwards, [(ssh, 22), (free, 80)]);
     let [Event::Note(way), Event::Note(leads), Event::Problem(is_busy), Event::Problem(is_ssh)] =
         &ready.told[..]
@@ -350,6 +359,18 @@ fn real_with(
     sound_helper: Option<PathBuf>,
     tpm: Option<PathBuf>,
 ) -> Option<Ready> {
+    real_holding(folder, program, settings, &HeldShares::default(), sound_helper, tpm)
+}
+
+/// And with the folders held that it shares.
+fn real_holding(
+    folder: &Folder,
+    program: Vec<u8>,
+    settings: BootSettings,
+    held: &HeldShares,
+    sound_helper: Option<PathBuf>,
+    tpm: Option<PathBuf>,
+) -> Option<Ready> {
     let (vmm, kernel) = vmm_and_kernel()?;
     let initrd = folder.path("initrd");
     if !settings.disk.exists() {
@@ -367,7 +388,8 @@ fn real_with(
     let record = Record { guest, installed: true, ..Record::load(&settings.disk).unwrap() };
     record.save(&settings.disk).unwrap();
     let tpm = tpm.unwrap_or_else(|| folder.path("none"));
-    Some(ready(&settings, &Running::with(Parts { vmm, sound_helper, tpm, start })).unwrap())
+    let folders = built(FOLDERS).unwrap_or_else(|| folder.path("none"));
+    Some(ready(&settings, held, &Running::with(Parts { vmm, sound_helper, tpm, folders, start })).unwrap())
 }
 
 struct Ends<'a>(&'a Watched, &'a str);

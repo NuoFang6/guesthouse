@@ -39,7 +39,8 @@
 #      guest\guesthouse-guest-share.exe and guest\winfsp.msi (as it is) with guest\WinFsp-License.txt
 #      (what the service gives a guest with a shared folder), and WinFsp's licence in THIRD-PARTY.md;
 #      and, with -Firmware and -TpmLibrary, what a machine on Guesthouse's own VMM needs:
-#      guesthouse-vmm.exe, guesthouse-kosm-helper.exe and guesthouse-tpm.exe beside the service,
+#      guesthouse-vmm.exe, guesthouse-kosm-helper.exe, guesthouse-tpm.exe and guesthouse-folders.exe beside the
+#      service,
 #      firmware\ (what a machine starts from) and licences\;
 # 5. builds the installer (windows\setup), makes the uninstaller into the payload as uninstall.exe
 #    (guesthouse-setup --pack --uninstaller) unless one is there, and packs the payload into it

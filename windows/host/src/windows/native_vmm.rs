@@ -16,11 +16,11 @@ use crate::guest_ctl::GuestCtl;
 use crate::identity::MachineId;
 use crate::machine::Guest;
 use crate::native_vmm::{
-    Firmware, GuestNetwork, Launch, Needs, Pipes, Start, Tpm, has_a_tpm, is_setting_up, needs,
+    Firmware, GuestNetwork, HeldShares, Launch, Needs, Pipes, Start, Tpm, has_a_tpm, is_setting_up, needs,
 };
 use crate::printable::{LINE_LIMIT, printable};
 use crate::record::{Record, files_disk};
-use crate::settings::BootSettings;
+use crate::settings::{BootSettings, Share};
 use crate::ssh::{HAS_THE_PORT, port_free};
 use console::{Following, empty, read_guest};
 use guesthouse_control::{Forward, NativeVmm};
@@ -32,6 +32,7 @@ use guesthouse_hcs::process::Process;
 use guesthouse_hcs::{host, serial, whp};
 use guesthouse_jail::windows::Jailed;
 use keeper::{Beside, Child, Keeper};
+use shares::Shares;
 use sound::SoundHelper;
 pub(super) use state::copy_tpm;
 use std::collections::HashMap;
@@ -49,6 +50,7 @@ use std::time::{Duration, Instant};
 
 mod console;
 mod keeper;
+mod shares;
 mod sound;
 mod state;
 #[cfg(test)]
@@ -60,6 +62,8 @@ const VMM: &str = "guesthouse-vmm.exe";
 const SOUND_HELPER: &str = "guesthouse-kosm-helper.exe";
 /// The full TPM of a Windows guest, beside it too.
 const TPM: &str = "guesthouse-tpm.exe";
+/// What serves the folders that a machine shares, beside it too.
+const FOLDERS: &str = "guesthouse-folders.exe";
 /// The folder beside it with what every machine starts from.
 const FIRMWARE: &str = "firmware";
 /// How it ends when the guest restarts and has to be started again for that.
@@ -112,6 +116,8 @@ pub struct Parts {
     pub sound_helper: Option<PathBuf>,
     /// The full TPM's program.
     pub tpm: PathBuf,
+    /// What serves the folders that a machine shares.
+    pub folders: PathBuf,
     pub start: Option<Start>,
 }
 
@@ -131,6 +137,7 @@ impl Parts {
             vmm: folder.join(VMM),
             sound_helper: Some(folder.join(SOUND_HELPER)),
             tpm: folder.join(TPM),
+            folders: folder.join(FOLDERS),
             start: Some(Start::Firmware(Firmware::in_folder(&folder.join(FIRMWARE)))),
         }
     }
@@ -144,7 +151,7 @@ impl Parts {
             Some(Start::Kernel { kernel, initrd, .. }) => vec![kernel, initrd],
             None => return Err("Guesthouse's own VMM has no firmware to start a machine from.".into()),
         };
-        let programs = [&self.vmm, &self.tpm].into_iter().chain(&self.sound_helper);
+        let programs = [&self.vmm, &self.tpm, &self.folders].into_iter().chain(&self.sound_helper);
         // An empty one is what an installer that was cut short can leave.
         let is_there = |part: &Path| part.metadata().is_ok_and(|file| file.is_file() && file.len() > 0);
         let missing: Vec<_> = programs
@@ -287,18 +294,20 @@ impl Drop for Listed<'_> {
 /// shut down, and again to stop it at once. It says what it does as `boot::boot_with` does.
 pub fn boot(
     settings: &BootSettings,
+    held: &HeldShares,
     sink: Arc<dyn Sink>,
     stop: Arc<AtomicBool>,
     ctl: GuestCtl,
     running: &Running,
 ) -> Result<(), String> {
     sink.state(State::Starting);
-    let ran = ready(settings, running).and_then(|ready| {
+    let ran = ready(settings, held, running).and_then(|ready| {
         // One left on Hyper-V would still have the disk open.
         end_earlier(&settings.name, sink.as_ref());
         // Those of a test are files that Windows takes for no disk.
         if running.parts.is_none() {
-            refresh(settings, sink.as_ref())?;
+            let shares = ready.shares.as_ref().map(Shares::list).unwrap_or_default();
+            refresh(settings, &shares, sink.as_ref())?;
         }
         for event in &ready.told {
             sink.event(event.clone());
@@ -311,15 +320,17 @@ pub fn boot(
 }
 
 /// What the host gives a guest at each start, as on Hyper-V: who may sign in with a password or reach its Remote
-/// Desktop, and to Windows its report too. Linux has it on its files disk, which also loses the account's password once
-/// the guest is set up, and Windows on its own.
-fn refresh(settings: &BootSettings, sink: &dyn Sink) -> Result<(), String> {
+/// Desktop, which folders are shared with it, and to Windows its report too. Linux has it on its files disk, which also
+/// loses the account's password once the guest is set up, and Windows on its own.
+fn refresh(settings: &BootSettings, shares: &[Share], sink: &dyn Sink) -> Result<(), String> {
     let record = Record::load(&settings.disk)?;
     let hosts = settings.host_addresses.as_ref().map(|addresses| hosts_file(false, addresses));
     let hosts = hosts.as_deref();
     match record.guest {
-        Guest::Windows => refresh_windows_report(&settings.disk, hosts, sink),
-        Guest::Linux => refresh_disk(&files_disk(&settings.disk), None, &[], record.installed, hosts, sink),
+        Guest::Windows => refresh_windows_report(&settings.disk, shares, hosts, sink),
+        Guest::Linux => {
+            refresh_disk(&files_disk(&settings.disk), None, shares, record.installed, hosts, sink)
+        }
     }
 }
 
@@ -337,6 +348,8 @@ struct Ready {
     network: Option<GuestNetwork>,
     /// The full TPM's program and its state, if the machine has that one.
     tpm: Option<(PathBuf, PathBuf)>,
+    /// The folders that it shares, if there are any.
+    shares: Option<Shares>,
     console_log: PathBuf,
     /// How long the VMM's control pipe may take to answer once it has started.
     patience: Duration,
@@ -350,7 +363,7 @@ struct Ready {
     _new: Option<state::New>,
 }
 
-fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
+fn ready(settings: &BootSettings, held_shares: &HeldShares, running: &Running) -> Result<Ready, String> {
     // A snapshot cut short by a crash is finished or undone first, as for Hyper-V.
     crate::snapshots::repair(&settings.disk, &super::RealDisks)?;
     let mut record = Record::load(&settings.disk)?;
@@ -380,10 +393,13 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
         console_log: settings.disk.with_extension("console.log"),
     };
     let (forwards, of_forwards) = forwards_to_make(settings, &record);
-    let settings_now = BootSettings { forwards, ..settings.clone() };
+    let (shares, of_shares) = Shares::of(settings, held_shares, &parts.folders, record.guest);
+    let shared = shares.as_ref().map(Shares::list).unwrap_or_default();
+    let settings_now = BootSettings { forwards, shares: shared, ..settings.clone() };
     let Needs { line, files, network, tpm } = needs(&settings_now, &record, &launch)?;
     parts.has_vmm()?;
     let tpm = tpm.map(|state| parts.with_tpm(state)).transpose()?;
+    shares.as_ref().map_or(Ok(()), Shares::has_program)?;
     // Now that nothing keeps it from starting. Before that, it could still be Hyper-V that runs it first.
     let new = match &launch.start {
         Some(Start::Firmware(firmware)) if !record.installed => {
@@ -409,7 +425,13 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
     });
     let (sound_helper, of_sound) = that_may_play(parts.sound_helper, host::has_few_rights());
     let sets_up = is_setting_up(&record).then(|| Event::Note(SETS_UP.into()));
-    let told = sets_up.into_iter().chain(ssh.map(Event::Note)).chain(of_forwards).chain(of_sound).collect();
+    let told = sets_up
+        .into_iter()
+        .chain(ssh.map(Event::Note))
+        .chain(of_forwards)
+        .chain(of_shares)
+        .chain(of_sound)
+        .collect();
     Ok(Ready {
         name: settings.name.clone(),
         to_set_up: (!record.installed).then(|| (settings.disk.clone(), record.guest)),
@@ -419,6 +441,7 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
         line,
         network,
         tpm,
+        shares,
         console_log: launch.console_log,
         patience: PIPE_PATIENCE,
         second_press_after: SECOND_PRESS_AFTER,
@@ -551,7 +574,8 @@ fn once(
         started.inspect_err(|error| sink.problem(format!("It has no sound this time: {error}."))).ok()
     });
     let tpm = ready.tpm.as_ref().map(|(program, state)| (program.as_path(), state.as_path()));
-    let mut beside = ready.keeper.beside(&ready.program, ready.network.as_ref(), tpm)?;
+    let network = ready.network.as_ref();
+    let mut beside = ready.keeper.beside(&ready.program, network, tpm, ready.shares.as_ref(), sink)?;
     let (child, errors) = start(ready, &its_pipes, vmm, sound.is_some(), &mut beside)?;
     let words = words(errors, sink);
     let control = NativeControl::new(&pipes.control, child.id());
