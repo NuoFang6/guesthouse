@@ -8,6 +8,7 @@ use std::fs::File;
 use std::io::{Read, Seek};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -196,6 +197,26 @@ fn end_after(machine: &WindowsMachine, limit: Duration) {
     });
 }
 
+/// [`end_after`] for a guest with a console, until `over` has no sender any more. On a busy PC it can take minutes until
+/// the guest's first program runs, but it says something all the while. One that hangs is silent, and one that starts
+/// over and over never ends.
+fn end_when_silent(machine: &WindowsMachine, console: &File, over: Receiver<()>) {
+    const SILENT: Duration = Duration::from_secs(90);
+    const LONGEST: Duration = Duration::from_secs(600);
+    let started = Instant::now();
+    let (mut said, mut since) = (0, started);
+    while over.recv_timeout(Duration::from_millis(500)) == Err(RecvTimeoutError::Timeout)
+        && since.elapsed() < SILENT
+        && started.elapsed() < LONGEST
+    {
+        let now = console.metadata().unwrap().len();
+        if now != said {
+            (said, since) = (now, Instant::now());
+        }
+    }
+    machine.vcpus.request_shutdown(ExitReason::Fatal("the guest took too long".into()));
+}
+
 /// Whether this PC can, and if not, a word about it.
 fn can_run() -> bool {
     let can = WhpPartition::available().is_ok() && kernel().is_some();
@@ -303,7 +324,6 @@ fn boot_in(
     };
     change(&mut cfg);
     let machine = WindowsMachine::new(&cfg).unwrap();
-    end_after(&machine, Duration::from_secs(90));
     if let Some(next) = all.get(1) {
         std::fs::write(file("initrd"), next).unwrap();
     }
@@ -312,6 +332,9 @@ fn boot_in(
         confine();
     }
     let (end, took) = std::thread::scope(|scope| {
+        // It goes with this, also if `meanwhile` panics.
+        let (_sender, over) = channel();
+        scope.spawn(|| end_when_silent(&machine, &console, over));
         let guest = scope.spawn(|| {
             let started = Instant::now();
             (machine.run(), started.elapsed())
@@ -329,6 +352,8 @@ fn boot_in(
     assert_eq!(log.matches(GREETING.trim_end()).count(), programs.len(), "{log}");
     assert_eq!(log.matches("Brought up 1 node, 2 CPUs").count(), programs.len(), "{log}");
     assert!(!log.contains("I/O error"), "{log}");
+    // Linux finds a request whose interrupt never came by itself, after 30 seconds each, and goes on.
+    assert!(!log.contains(" timeout, "), "{log}");
     Some((log, took, all_of(&to)))
 }
 

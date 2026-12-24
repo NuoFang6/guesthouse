@@ -246,17 +246,39 @@ impl Guest {
     }
 }
 
+/// Time for the guest to get somewhere. It begins anew with each word on the console, as a guest on a busy PC is slow
+/// and not silent.
+struct Waiting<'a> {
+    machine: &'a WindowsMachine,
+    console: &'a File,
+    said: u64,
+    since: Instant,
+}
+
+impl<'a> Waiting<'a> {
+    fn for_the(machine: &'a WindowsMachine, console: &'a File) -> Self {
+        Self { machine, console, said: 0, since: Instant::now() }
+    }
+
+    fn goes_on(&mut self) -> bool {
+        let said = self.console.metadata().unwrap().len();
+        if said != self.said {
+            (self.said, self.since) = (said, Instant::now());
+        }
+        self.since.elapsed() < PATIENCE && self.machine.vcpus.status().exit_reason.is_none()
+    }
+}
+
 /// Waits until the guest has said `text` as many times as `count`.
 fn hear(machine: &WindowsMachine, console: &File, text: &str, count: usize) {
-    let end = Instant::now() + PATIENCE;
+    let mut waiting = Waiting::for_the(machine, console);
     loop {
         let log = all_of(console);
         let log = String::from_utf8_lossy(&log);
         if log.matches(text.trim_end()).count() >= count {
             return;
         }
-        let status = machine.vcpus.status();
-        assert!(Instant::now() < end && status.exit_reason.is_none(), "never heard {text:?}\n{log}");
+        assert!(waiting.goes_on(), "never heard {text:?}\n{log}");
         thread::sleep(Duration::from_millis(10));
     }
 }
@@ -267,9 +289,9 @@ fn listener(address: SocketAddr) -> (TcpListener, u16) {
     (listener, port)
 }
 
-fn accept(listener: &TcpListener) -> TcpStream {
+fn accept(listener: &TcpListener, machine: &WindowsMachine, console: &File) -> TcpStream {
     listener.set_nonblocking(true).unwrap();
-    let end = Instant::now() + PATIENCE;
+    let mut waiting = Waiting::for_the(machine, console);
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -278,7 +300,7 @@ fn accept(listener: &TcpListener) -> TcpStream {
                 stream.set_write_timeout(Some(PATIENCE)).unwrap();
                 return stream;
             }
-            Err(err) if err.kind() == ErrorKind::WouldBlock && Instant::now() < end => {
+            Err(err) if err.kind() == ErrorKind::WouldBlock && waiting.goes_on() => {
                 thread::sleep(Duration::from_millis(5));
             }
             Err(err) => panic!("the guest never came: {err}"),
@@ -363,7 +385,7 @@ fn a_disk_goes_both_ways(card: NetCard) {
         if let Some(net_card::NetCard::HyperV(card)) = &machine.net_card {
             left = Some(Arc::downgrade(card));
         }
-        let mut stream = accept(&server);
+        let mut stream = accept(&server, machine, console);
         let mut got = vec![0u8; DISK];
         stream.read_exact(&mut got[..1]).unwrap();
         let started = Instant::now();
@@ -376,7 +398,7 @@ fn a_disk_goes_both_ways(card: NetCard) {
         eprintln!("{card:?}, guest to a server on 127.0.0.1: {:.0} Mbit/s", mbit(DISK, took));
 
         let mut over_v6 = Vec::new();
-        accept(&server_v6).read_to_end(&mut over_v6).unwrap();
+        accept(&server_v6, machine, console).read_to_end(&mut over_v6).unwrap();
         assert!(over_v6 == data[..PART], "{} bytes came over IPv6", over_v6.len());
 
         // The guest restarts with this connection open.
