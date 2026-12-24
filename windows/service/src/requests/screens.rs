@@ -17,7 +17,9 @@ impl<W: Work> Service<W> {
 
     pub(super) fn view(&self, asked: &str) -> Answer {
         let Some(name) = self.machines.find(asked) else { return no_machine(asked) };
-        if self.machines.lock()[&name].stop.is_none() {
+        let running = self.machines.lock().get(&name).map(|entry| entry.stop.is_some());
+        let Some(running) = running else { return no_machine(asked) };
+        if !running {
             return Answer::Refused { reason: format!("{name} isn't running.") };
         }
         // The viewer opens at once and waits for a guest still starting; only a Windows guest has a
@@ -54,7 +56,9 @@ impl<W: Work> Service<W> {
                 ),
             };
         };
-        let Some(address) = self.machines.lock()[&name].settings.address.clone() else {
+        let address = self.machines.lock().get(&name).map(|entry| entry.settings.address.clone());
+        let Some(address) = address else { return no_machine(asked) };
+        let Some(address) = address else {
             return Answer::Refused { reason: format!("{name} hasn't said its address yet.") };
         };
         let client = guesthouse_host_windows::screen::state_beside(&disk).join("client");

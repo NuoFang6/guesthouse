@@ -27,7 +27,8 @@ impl<W: Work> Service<W> {
         }
         let (before, shared_before, mode_before, backend_before) = {
             let entries = self.machines.lock();
-            let settings = &entries[&name].settings;
+            let Some(entry) = entries.get(&name) else { return no_machine(asked) };
+            let settings = &entry.settings;
             let (card, shares) = (settings.card.clone(), settings.shares.clone());
             (card, shares, settings.network_mode.clone(), settings.vmm_backend)
         };
@@ -92,11 +93,13 @@ impl<W: Work> Service<W> {
             let mut entries = self.machines.lock();
             // This PC's ports are the machines' together: one is one machine's forward or SSH port only.
             // A forward from before that was so may stay, and its machine's next start says that it isn't made.
-            let kept = &entries[&name].settings.forwards;
+            // The checks above take a while, and the machine may have been deleted meanwhile.
+            let Some(own) = entries.get(&name).map(|entry| &entry.settings) else { return no_machine(asked) };
+            let kept = &own.forwards;
             let new = |port: u16| {
                 wanted.forwards.iter().any(|forward| forward.host_port == port && !kept.contains(forward))
             };
-            if let Some(port) = entries[&name].settings.ssh_port.filter(|port| new(*port)) {
+            if let Some(port) = own.ssh_port.filter(|port| new(*port)) {
                 return Answer::Refused {
                     reason: format!("This PC's port {port} is {name}'s own SSH port. Forward another one."),
                 };
@@ -120,7 +123,7 @@ impl<W: Work> Service<W> {
                     };
                 }
             }
-            let entry = entries.get_mut(&name).expect("found just now");
+            let entry = entries.get_mut(&name).expect("found above");
             if !entry.idle() {
                 return Answer::Refused {
                     reason: format!("{name} is {}. Its settings change while it's off.", busy_words(entry)),

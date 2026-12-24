@@ -462,7 +462,7 @@ impl<W: Work> Service<W> {
         let ctl = GuestCtl::new();
         {
             let mut entries = self.machines.lock();
-            let entry = entries.get_mut(&name).expect("found just now");
+            let Some(entry) = entries.get_mut(&name) else { return no_machine(asked) };
             if !entry.idle() {
                 return Answer::Refused { reason: format!("{name} is {}.", busy_words(entry)) };
             }
@@ -597,7 +597,7 @@ impl<W: Work> Service<W> {
     fn stop(&self, asked: &str) -> Answer {
         let Some(name) = self.machines.find(asked) else { return no_machine(asked) };
         let mut entries = self.machines.lock();
-        let entry = entries.get_mut(&name).expect("found just now");
+        let Some(entry) = entries.get_mut(&name) else { return no_machine(asked) };
         match &entry.stop {
             Some(stop) => {
                 stop.store(true, Ordering::SeqCst);
@@ -611,7 +611,9 @@ impl<W: Work> Service<W> {
     /// Stops a running machine at once. Its boot sees it stopped and ends as for any stop.
     fn end(&self, asked: &str) -> Answer {
         let Some(name) = self.machines.find(asked) else { return no_machine(asked) };
-        if self.machines.lock()[&name].stop.is_none() {
+        let running = self.machines.lock().get(&name).map(|entry| entry.stop.is_some());
+        let Some(running) = running else { return no_machine(asked) };
+        if !running {
             return Answer::Refused { reason: format!("{name} isn't running.") };
         }
         self.machines.tell(&name, Event::Note("Stopping it at once, as asked.".into()));
@@ -622,7 +624,7 @@ impl<W: Work> Service<W> {
     fn delete(&self, asked: &str) -> Answer {
         let Some(name) = self.machines.find(asked) else { return no_machine(asked) };
         let mut entries = self.machines.lock();
-        let entry = &entries[&name];
+        let Some(entry) = entries.get(&name) else { return no_machine(asked) };
         if !entry.idle() {
             return Answer::Refused { reason: format!("{name} is {}. Stop it first.", busy_words(entry)) };
         }
@@ -648,7 +650,7 @@ impl<W: Work> Service<W> {
             };
         }
         let mut entries = self.machines.lock();
-        let entry = entries.get_mut(&name).expect("found just now");
+        let Some(entry) = entries.get_mut(&name) else { return no_machine(asked) };
         if !entry.idle() {
             return Answer::Refused { reason: format!("{name} is {}. Stop it first.", busy_words(entry)) };
         }
@@ -766,7 +768,8 @@ impl<W: Work> Service<W> {
     ) -> Answer {
         {
             let mut entries = self.machines.lock();
-            let entry = entries.get_mut(name).expect("found by the caller");
+            // The caller found it, and it may have been deleted since.
+            let Some(entry) = entries.get_mut(name) else { return no_machine(name) };
             if !entry.idle() {
                 return Answer::Refused {
                     reason: format!("{name} is {}. Stop it first.", busy_words(entry)),
@@ -880,8 +883,14 @@ fn send_text(connection: &mut dyn Connection, name: &str, text: &str) -> io::Res
     Ok(())
 }
 
+/// Also the answer for one deleted since the request found it: only a machine that is running, or that
+/// something is being done to, can't be deleted meanwhile.
 fn no_machine(name: &str) -> Answer {
-    Answer::Refused { reason: format!("There is no machine called {name}.") }
+    Answer::Refused { reason: no_machine_words(name) }
+}
+
+fn no_machine_words(name: &str) -> String {
+    format!("There is no machine called {name}.")
 }
 
 /// A machine's state in the service's words: its common word, in lower case, as it's said mid-way.

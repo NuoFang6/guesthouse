@@ -20,7 +20,7 @@ impl<W: Work> Service<W> {
         }
         {
             let entries = self.machines.lock();
-            let entry = &entries[&name];
+            let Some(entry) = entries.get(&name) else { return no_machine(asked) };
             if !entry.idle() {
                 return Answer::Refused {
                     reason: format!(

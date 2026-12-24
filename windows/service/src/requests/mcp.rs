@@ -52,7 +52,7 @@ impl<W: Work> Service<W> {
         let Some(name) = self.machines.find(asked) else { return no_machine(asked) };
         let (running, allowed) = {
             let entries = self.machines.lock();
-            let entry = &entries[&name];
+            let Some(entry) = entries.get(&name) else { return no_machine(asked) };
             (entry.stop.is_some(), entry.allow_mcp)
         };
         if !allowed {

@@ -16,7 +16,7 @@
 //! goes to the app and nowhere else: never into the machine's events, a report, or the service's
 //! log, as it names a person's devices and the codes they pair with.
 
-use super::{Service, Work, no_machine};
+use super::{Service, Work, no_machine, no_machine_words};
 use crate::machines::{ViewStanding, write_switch};
 use crate::store::{Held, Settings};
 use guesthouse_control::Event as MachineEvent;
@@ -270,19 +270,21 @@ impl<W: Work> Service<W> {
         let _one_at_a_time = self.switching.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if on {
             let record = Record::load(&self.machines.store.disk(name)).unwrap_or_default();
-            let settings = self.machines.lock()[name].settings.clone();
+            let settings = self.machines.lock().get(name).map(|entry| entry.settings.clone());
+            let settings = settings.ok_or_else(|| no_machine_words(name))?;
             if let Some(reason) = refusal(name, &record, &settings) {
                 return Err(reason);
             }
         }
         let (now, taken) = {
             let entries = self.machines.lock();
+            let Some(entry) = entries.get(name) else { return Err(no_machine_words(name)) };
             let taken = others_ports(
                 entries.iter(),
                 |(other, _)| *other == name,
                 |(_, entry)| entry.remote_view.remote_port,
             );
-            (entries[name].remote_view, taken)
+            (entry.remote_view, taken)
         };
         let turned = now.turned(on, &taken, |port| self.work.udp_port_free(port))?;
         if turned == now {
@@ -309,7 +311,7 @@ impl<W: Work> Service<W> {
         let Some(name) = self.machines.find(asked) else { return no_machine(asked) };
         let (switch, ctl, view) = {
             let entries = self.machines.lock();
-            let entry = &entries[&name];
+            let Some(entry) = entries.get(&name) else { return no_machine(asked) };
             (entry.remote_view, entry.ctl.clone(), entry.view.clone())
         };
         let disk = self.machines.store.disk(&name);
