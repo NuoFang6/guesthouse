@@ -12,9 +12,9 @@ say_each() {
     while IFS= read -r line; do say "$1: $line"; done
 }
 
-# Hyper-V has its network card, its sockets and GPU-PV on its bus. Guesthouse's own VMM has none of them:
-# there the card is virtio's, SSH comes in by a port of the host's, and there is no GPU-PV. It can have the
-# bus all the same, for the clock, so its name in the firmware's tables tells the two apart.
+# Hyper-V has its network card, its sockets and GPU-PV on its bus. Guesthouse's own VMM can have the bus
+# too, with the clock and the sockets on it, but its network card is virtio's and it has no GPU-PV. Its name
+# in the firmware's tables tells the two apart.
 if [ -d /sys/bus/vmbus ] && ! grep -qsx Guesthouse /sys/class/dmi/id/sys_vendor; then on_hyper_v=yes; else on_hyper_v=no; fi
 
 # The listener for the host's request to shut down is a service of its own, so it outlives this
@@ -124,14 +124,22 @@ for unit in guesthouse-ssh.socket guesthouse-ssh.service; do
     fi
 done
 if [ "$on_hyper_v" = no ]; then
-    # Another module may have the sockets there, and systemd would say at each start that hv_sock failed.
+    # Virtio's module may have the sockets by then, and systemd would say at each start that hv_sock failed.
     rm -f /etc/modules-load.d/guesthouse-hv_sock.conf
 elif [ -f "$files/guesthouse/guesthouse-hv_sock.conf" ] &&
     ! cmp -s "$files/guesthouse/guesthouse-hv_sock.conf" /etc/modules-load.d/guesthouse-hv_sock.conf; then
     install -m 644 "$files/guesthouse/guesthouse-hv_sock.conf" /etc/modules-load.d/guesthouse-hv_sock.conf
 fi
-if [ "$on_hyper_v" = yes ] && [ -f "$units/guesthouse-ssh.socket" ]; then
-    modprobe hv_sock 2> /dev/null
+# The host's calls to this guest, for SSH, and this guest's to the host, for its shared folders, are both on
+# hv_sock. Only one module can have a guest's sockets, and on Guesthouse's own VMM virtio's often has them
+# first, though that VMM has no such device. It goes, then.
+if [ -d /sys/bus/vmbus ] && [ ! -d /sys/module/hv_sock ]; then
+    if [ "$on_hyper_v" = no ] && [ -d /sys/module/vmw_vsock_virtio_transport ]; then
+        modprobe -r vmw_vsock_virtio_transport 2>&1 | say_each sockets
+    fi
+    modprobe hv_sock 2>&1 | say_each sockets
+fi
+if [ -d /sys/bus/vmbus ] && [ -f "$units/guesthouse-ssh.socket" ]; then
     if [ "$changed" = yes ]; then
         systemctl daemon-reload
     fi
@@ -224,7 +232,6 @@ fi
 # when the machine has no share, and a folder of these the file doesn't name is unmounted.
 wanted=" "
 if [ -f "$files/guesthouse/share" ]; then
-    modprobe hv_sock 2> /dev/null
     while read -r share_name share_port share_mode; do
         case "$share_name" in shared | shared[0-9]*) ;; *) continue ;; esac
         case "$share_port" in '' | *[!0-9]*) continue ;; esac

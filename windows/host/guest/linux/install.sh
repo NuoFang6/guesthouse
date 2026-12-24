@@ -33,7 +33,7 @@ chroot "$target" systemctl enable /usr/lib/guesthouse/guesthouse-shutdown.servic
 cp "$files/guesthouse/guesthouse-ssh.socket" "$files/guesthouse/guesthouse-ssh.service" \
     "$target/etc/systemd/system/"
 chmod 0644 "$target/etc/systemd/system/guesthouse-ssh.socket" "$target/etc/systemd/system/guesthouse-ssh.service"
-# On Guesthouse's own VMM another module may have the sockets already, and hv_sock then fails at each start.
+# On Guesthouse's own VMM virtio's module may have the sockets by then, so gpu.sh loads hv_sock there.
 if ! grep -qsx Guesthouse /sys/class/dmi/id/sys_vendor; then
     cp "$files/guesthouse/guesthouse-hv_sock.conf" "$target/etc/modules-load.d/"
     chmod 0644 "$target/etc/modules-load.d/guesthouse-hv_sock.conf"

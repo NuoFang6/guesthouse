@@ -1,5 +1,5 @@
 //! A real distribution on Guesthouse's own VMM, from its installer to a start from its own disk, as New Machine makes
-//! it. `windows/host/try-distro.sh` runs these two tests, one after the other, and says what they need.
+//! it. `windows/host/try-distro.sh` runs these three tests, one after the other, and says what they need.
 //!
 //! The service's own code makes the machine, starts it and stops it. Two things are the test's: the files disk is
 //! packed by [`files_disk`](super::files_disk), as only an administrator may attach a disk, and the guest's serial port
@@ -8,10 +8,11 @@
 
 use super::files_disk::pack;
 use super::pictures::Viewer;
+use super::shares::hold;
 use super::*;
 use crate::guest::linux::Distro;
 use crate::machine::Desktop;
-use crate::settings::PrepareSettings;
+use crate::settings::{PrepareSettings, Share};
 use crate::windows::linux::{bring_up_to_date, fill, second_stage};
 use guesthouse_hcs::guest_volume::GuestVolume;
 use std::fs::OpenOptions;
@@ -62,6 +63,9 @@ struct Trial {
     told: Arc<Told>,
     running: Running,
     port: u16,
+    /// With it off, SSH comes in over Hyper-V's sockets.
+    network: bool,
+    shares: Vec<Share>,
 }
 
 fn named(variable: &str) -> Option<PathBuf> {
@@ -79,7 +83,8 @@ impl Trial {
         let parts = Parts { sound_helper: None, tpm: installed.join("none"), ..Parts::in_folder(&installed) };
         let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
         let disk = folder.join("machine.vhdx");
-        Trial { folder, disk, told: Arc::new(told), running: Running::with(parts), port }
+        let (told, running) = (Arc::new(told), Running::with(parts));
+        Trial { folder, disk, told, running, port, network: true, shares: Vec::new() }
     }
 
     fn settings(&self) -> BootSettings {
@@ -90,6 +95,8 @@ impl Trial {
             jail: false,
             vmm_backend: VmmBackend::Native,
             ssh_port: Some(self.port),
+            network: self.network,
+            shares: self.shares.clone(),
             host_addresses: Some(Vec::new()),
             ..BootSettings::new(NAME, self.disk.clone())
         }
@@ -103,7 +110,9 @@ impl Trial {
         let firmware = named("GUESTHOUSE_TEST_FIRMWARE").expect("GUESTHOUSE_TEST_FIRMWARE names no folder");
         let firmware = |name: &str| (firmware.join(name), installed.join(FIRMWARE).join(name));
         let files = ["OVMF_CODE.fd", "OVMF_VARS.fd", "OVMF_VARS.secboot.fd"].map(firmware);
-        for (from, to) in files.into_iter().chain([(vmm, installed.join(VMM))]) {
+        let folders = built(FOLDERS).expect("guesthouse-folders isn't built");
+        let programs = [(vmm, installed.join(VMM)), (folders, installed.join(FOLDERS))];
+        for (from, to) in files.into_iter().chain(programs) {
             fs::copy(from, &to).unwrap();
             for_every_container(&to);
         }
@@ -114,7 +123,7 @@ impl Trial {
         let record = Record::load(&self.disk).unwrap();
         let guest = GuestVolume::open(&self.folder.join("files")).unwrap();
         let sink: &dyn Sink = self.told.as_ref();
-        bring_up_to_date(&guest, None, &[], &record, Some(&hosts_file(false, &[])), sink).unwrap();
+        bring_up_to_date(&guest, None, &self.shares, &record, Some(&hosts_file(false, &[])), sink).unwrap();
         let disk = files_disk(&self.disk);
         if disk.exists() {
             fs::remove_file(&disk).unwrap();
@@ -131,7 +140,7 @@ impl Trial {
             let ran = scope.spawn(|| {
                 let sink = Arc::<Told>::clone(&self.told);
                 let (settings, stop) = (self.settings(), Arc::clone(&stop));
-                let ran = boot(&settings, &HeldShares::default(), sink, stop, GuestCtl::new(), &self.running);
+                let ran = boot(&settings, &hold(&self.shares), sink, stop, GuestCtl::new(), &self.running);
                 if let Err(error) = &ran {
                     self.told.say(error);
                 }
@@ -388,4 +397,43 @@ fn a_distribution_that_was_set_up_starts_from_its_own_disk() {
         stop.store(true, Ordering::SeqCst);
     });
     assert_eq!(trial.count("guesthouse-install-"), 0, "its installer ran again");
+}
+
+/// The machine of the tests above, first with Network off, where SSH comes in over Hyper-V's sockets, and again after
+/// a restart. Then with a network and a shared folder, which is over the same sockets. Another module of the guest's
+/// may have those before.
+#[test]
+#[ignore = "needs the machine of the tests above"]
+fn a_distribution_that_was_set_up_has_ssh_without_a_network_and_a_shared_folder() {
+    let mut trial = Trial::new();
+    trial.install_parts();
+    let asks = "echo \"routes: $(ip route | wc -l)\"; lsmod | grep -E 'vsock|hv_sock'; systemctl is-system-running; \
+                systemctl --failed --no-legend --plain; root journalctl -b --no-pager -o cat | grep -E 'guesthouse: (ssh|share|sockets)'; \
+                echo reached";
+    trial.network = false;
+    trial.run(START * 2, |is_off, stop| {
+        trial.wait_for("its report", is_off, || trial.said(REPORTED));
+        let said = trial.ssh(asks);
+        assert!(said.contains("routes: 0\n") && said.contains("reached"), "{said}");
+        let reports = trial.count(REPORTED);
+        trial.ssh("root systemctl reboot");
+        trial.wait_for("its report after a restart", is_off, || trial.count(REPORTED) > reports);
+        assert!(trial.ssh(asks).contains("reached"), "no SSH after a restart");
+        stop.store(true, Ordering::SeqCst);
+    });
+
+    let folder = trial.folder.join("shared");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("there"), "from this PC\n").unwrap();
+    (trial.network, trial.shares) = (true, vec![Share { folder: folder.clone(), read_only: false, slot: 0 }]);
+    let reports = trial.count(REPORTED);
+    trial.run(START * 2, |is_off, stop| {
+        trial.wait_for("its report", is_off, || trial.count(REPORTED) > reports);
+        let said = trial.ssh(
+            "cat /mnt/shared/there; root sh -c 'echo from the guest > /mnt/shared/new; sync'; findmnt -t 9p",
+        );
+        assert!(said.contains("from this PC"), "{said}");
+        assert_eq!(fs::read_to_string(folder.join("new")).ok().as_deref(), Some("from the guest\n"));
+        stop.store(true, Ordering::SeqCst);
+    });
 }

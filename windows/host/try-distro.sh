@@ -13,12 +13,17 @@
 # The guest downloads its packages from its distribution's servers. It has 2 GB of memory and 2 processors.
 set -eu
 distro=$1
-images=$(cygpath -m "$2")/$distro
-trial=$(cygpath -m "$3")
+images=$(cygpath -am "$2")/$distro
+trial=$(cygpath -am "$3")
 minutes=${4:-60}
 least_free=$((90 * 1000 * 1000 * 1000))
+GUESTHOUSE_TEST_FIRMWARE=$(cygpath -am "${GUESTHOUSE_TEST_FIRMWARE:?names no folder}")
+export GUESTHOUSE_TEST_FIRMWARE
+if [ -n "${GUESTHOUSE_TRIAL_ASKS:-}" ]; then
+    GUESTHOUSE_TRIAL_ASKS=$(cygpath -am "$GUESTHOUSE_TRIAL_ASKS")
+    export GUESTHOUSE_TRIAL_ASKS
+fi
 cd "$(dirname "$0")/../.."
-: "${GUESTHOUSE_TEST_FIRMWARE:?names no folder}"
 
 if [ -e "$trial" ]; then
     echo "$trial is there already."
@@ -45,14 +50,16 @@ program() {
 
 run() {
     echo "== $2"
-    "$trial/programs/$1.exe" --ignored --exact --nocapture "$2" 2>&1 | tee -a "$trial/test.log"
-    # The test's own word, as the pipe has only what tee says.
-    tail -n 5 "$trial/test.log" | grep -q "1 passed"
+    "$trial/programs/$1.exe" --ignored --exact --nocapture "$2" 2>&1 | tee "$trial/step.log"
+    cat "$trial/step.log" >> "$trial/test.log"
+    # The test's own word, as the pipe has only what tee says, and this step's alone.
+    grep -q "^test result: ok. 1 passed" "$trial/step.log"
 }
 
 mkdir -p "$trial/iso" "$trial/programs"
 cargo build --locked -j 4 -p guesthouse-vmm --bin guesthouse-vmm
-cp target/debug/guesthouse-vmm.exe "$trial/programs/"
+cargo build --locked -j 4 -p guesthouse-folders --bin guesthouse-folders
+cp target/debug/guesthouse-vmm.exe target/debug/guesthouse-folders.exe "$trial/programs/"
 program guesthouse-service
 program guesthouse-host-windows
 # Nothing reads the image before its checksum and its publisher's signature are checked, by the service's own code.
@@ -77,4 +84,5 @@ export GUESTHOUSE_TRIAL="$trial" GUESTHOUSE_TRIAL_IMAGE="$image" GUESTHOUSE_TRIA
 tests=windows::native_vmm::tests::distro
 run guesthouse-host-windows $tests::a_distribution_is_set_up_on_the_own_vmm
 run guesthouse-host-windows $tests::a_distribution_that_was_set_up_starts_from_its_own_disk
+run guesthouse-host-windows $tests::a_distribution_that_was_set_up_has_ssh_without_a_network_and_a_shared_folder
 du -sm "$trial"/*

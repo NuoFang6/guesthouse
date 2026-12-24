@@ -595,6 +595,21 @@ mod linux_tests {
     const ASKS_FOR_HYPER_V: &str = "if [ -d /sys/bus/vmbus ] && ! grep -qsx Guesthouse /sys/class/dmi/id/sys_vendor; \
          then on_hyper_v=yes; else on_hyper_v=no; fi\n";
 
+    /// SSH without a network and the shared folders are on Hyper-V's sockets, on Guesthouse's own VMM too. Virtio's
+    /// module, which may have them there, goes first, and stays on Hyper-V.
+    #[test]
+    fn gpu_sh_has_the_sockets_wherever_hyper_vs_bus_is() {
+        let gpu = file("gpu.sh");
+        let place = |text: &str| gpu.find(text).unwrap_or_else(|| panic!("gpu.sh has no {text}"));
+        let sockets = place("\nif [ -d /sys/bus/vmbus ] && [ ! -d /sys/module/hv_sock ]; then\n");
+        let theirs = "    if [ \"$on_hyper_v\" = no ] && [ -d /sys/module/vmw_vsock_virtio_transport ]; then\n        \
+                      modprobe -r vmw_vsock_virtio_transport 2>&1 | say_each sockets\n    fi\n    modprobe hv_sock ";
+        assert!(sockets < place(theirs));
+        let ssh = place("\nif [ -d /sys/bus/vmbus ] && [ -f \"$units/guesthouse-ssh.socket\" ]; then\n");
+        assert!(place(theirs) < ssh && ssh < place("\nif [ -f \"$files/guesthouse/share\" ]; then\n"));
+        assert_eq!(gpu.matches("modprobe hv_sock").count(), 1);
+    }
+
     /// Guesthouse's own VMM has no GPU-PV: dxgkrnl would never load there, and each start would build it.
     #[test]
     fn gpu_sh_takes_what_is_hyper_vs_only_on_hyper_v() {
@@ -606,12 +621,9 @@ mod linux_tests {
                 < place("if [ \"$on_hyper_v\" = yes ]; then driver=hv_netvsc; else driver=virtio_net; fi\n")
         );
         assert!(gpu.contains("driver: %s\\n      dhcp4: true\\n' \"$driver\" > \"$netplan\"\n"));
-        assert!(
-            gpu.contains("if [ \"$on_hyper_v\" = yes ] && [ -f \"$units/guesthouse-ssh.socket\" ]; then\n")
-        );
         assert!(gpu.contains("if [ \"$on_hyper_v\" = yes ] && [ -f /etc/guesthouse/desktop ] && ! modprobe"));
         assert!(gpu.contains("if [ \"$on_hyper_v\" = yes ] && [ -x /usr/lib/wsl/lib/nvidia-smi ]; then\n"));
-        // Hyper-V's sockets aren't there, and a machine that comes from Hyper-V stops asking for them.
+        // systemd would say that hv_sock failed if virtio's module came first, so it is not asked for it there.
         let list = "/etc/modules-load.d/guesthouse-hv_sock.conf";
         let taken_away = gpu.split_once("if [ \"$on_hyper_v\" = no ]; then\n").unwrap().1;
         let taken_away = taken_away.split_once("\nelif [ -f ").unwrap().0;

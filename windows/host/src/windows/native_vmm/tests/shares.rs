@@ -5,6 +5,7 @@ use crate::native_vmm::share_port;
 use crate::settings::Share;
 use guest::{DATA_AT, calls, program};
 use guesthouse_folders::windows::start::open_folder;
+use std::any::Any;
 use std::fs::File;
 
 const TEXT: &str = "guesthouse: from this PC\n";
@@ -63,13 +64,19 @@ fn two(folder: &Folder) -> (Vec<Share>, HeldShares) {
         .enumerate()
         .map(|(slot, (name, read_only))| Share { folder: folder.path(name), read_only, slot })
         .collect();
-    let mut held = HeldShares::default();
     for share in &shares {
         fs::create_dir(&share.folder).unwrap();
         fs::write(share.folder.join("there"), TEXT).unwrap();
-        held.folders.push(Box::new(File::from(open_folder(&share.folder).unwrap())));
     }
+    let held = hold(&shares);
     (shares, held)
+}
+
+/// As the service holds them for the user who starts the machine.
+pub fn hold(shares: &[Share]) -> HeldShares {
+    let open =
+        |share: &Share| -> Box<dyn Any + Send> { Box::new(File::from(open_folder(&share.folder).unwrap())) };
+    HeldShares { folders: shares.iter().map(open).collect(), user: None }
 }
 
 #[test]
