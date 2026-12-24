@@ -4,7 +4,7 @@
 use windows_sys::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
 
 use super::shown::By;
-use super::viewer::{Machine, SHOWN, open_with_args, push_card_arg};
+use super::viewer::{MCP_PIPE, Machine, SHOWN, open_with_args, push_card_arg};
 
 /// Generates a unique per-session pipe name and starts `guesthouse-viewer.exe --mcp-pipe <PIPE>`.
 pub fn open(machine: Machine, card: Option<&str>) -> Result<String, String> {
@@ -18,7 +18,7 @@ pub fn open(machine: Machine, card: Option<&str>) -> Result<String, String> {
     })?;
     let pipe = random_pipe_name()?;
     let mut args: Vec<&str> =
-        if machine.linux { vec!["--mcp-pipe", &pipe, "--linux"] } else { vec!["--mcp-pipe", &pipe] };
+        if machine.linux { vec![MCP_PIPE, &pipe, "--linux"] } else { vec![MCP_PIPE, &pipe] };
     push_card_arg(&mut args, card);
     open_with_args(machine, &args, begun.as_ref())?;
     Ok(pipe)

@@ -52,6 +52,7 @@ use crate::frame_memory::FrameMemory;
 use crate::guest_slots::HeadlessSlots;
 use crate::handed::{self, Later};
 use crate::link::Link;
+use crate::to_helper::ToHelper;
 use crate::viewer::{Connection, Report};
 
 const PIPE_BUFFER: u32 = 256 * 1024;
@@ -162,6 +163,7 @@ fn name_of(card: &Option<Device>) -> &str {
 pub fn run(
     vm: u128,
     connection: Connection,
+    to_helper: Option<ToHelper>,
     pipe_name: &str,
     linux: bool,
     report: Report,
@@ -177,7 +179,7 @@ pub fn run(
     let pump_wake = std::sync::Arc::clone(&wake);
     let pump = std::thread::Builder::new()
         .name("mcp frame pump".into())
-        .spawn(move || run_pump(vm, device, connection, linux, cmd_rx, pump_wake))
+        .spawn(move || run_pump(vm, device, connection, to_helper, linux, cmd_rx, pump_wake))
         .map_err(|e| e.to_string())?;
 
     // Wait for one MCP client on the pipe.
@@ -220,6 +222,7 @@ pub fn snapshot_once(
         link: connection.screen,
         link_closed: false,
         helper: connection.helper,
+        to_helper: None,
         later: connection.later,
         view: new_guest_view(None),
         asked: None,
@@ -325,6 +328,8 @@ struct PumpState {
     link: Option<Link>,
     link_closed: bool,
     helper: Option<Link>,
+    /// In its place for a Windows guest on the own VMM. It takes only the clipboard's texts.
+    to_helper: Option<ToHelper>,
     later: Option<Later>,
     view: GuestView,
     asked: Option<Mode>,
@@ -348,6 +353,7 @@ fn run_pump(
     vm: u128,
     device: Option<Device>,
     connection: Connection,
+    to_helper: Option<ToHelper>,
     linux: bool,
     cmd_rx: Receiver<PumpCmd>,
     wake: std::sync::Arc<Wake>,
@@ -359,6 +365,7 @@ fn run_pump(
         link: connection.screen,
         link_closed: false,
         helper: connection.helper,
+        to_helper,
         later: connection.later,
         view: new_guest_view(None),
         asked: None,
@@ -410,7 +417,8 @@ fn run_pump(
                     let (w, h) = current_dimensions(&state);
                     let _ = reply.send(Ok(json!({
                         "connected": state.link.is_some(),
-                        "has_helper": state.helper.is_some(),
+                        "has_helper": state.helper.is_some()
+                            || state.to_helper.as_mut().is_some_and(ToHelper::is_there),
                         "linux": state.linux,
                         "width": w,
                         "height": h,
@@ -704,16 +712,22 @@ fn send_resize(state: &mut PumpState, ask: ResizeAsk) -> Result<(u32, u32), RpcE
     Ok((ask.width, ask.height))
 }
 
+const NO_CLIPBOARD: &str =
+    "the clipboard can be set only in a Windows guest that Guesthouse's screen helper is in";
+
 fn send_clipboard(state: &mut PumpState, ask: ClipboardAsk) -> Result<(), RpcError> {
     let action = ask.action.trim();
     if !action.is_empty() && !action.eq_ignore_ascii_case("set") {
         return Err(RpcError::unsupported("only clipboard 'set' is supported"));
     }
-    if state.linux {
-        return Err(RpcError::unsupported("clipboard is only supported for Windows guests"));
+    if state.linux && state.to_helper.is_none() {
+        return Err(RpcError::unsupported(NO_CLIPBOARD));
     }
     if ask.text.len() > MOST_CLIPBOARD_BYTES {
         return Err(RpcError::invalid(format!("clipboard text exceeds {MOST_CLIPBOARD_BYTES} bytes")));
+    }
+    if let Some(to_helper) = &mut state.to_helper {
+        return to_helper.set_clipboard(ask.text).map_err(RpcError::transport);
     }
     state.view.clipboard(ask.text);
     flush_outgoing(state).map_err(RpcError::transport)?;

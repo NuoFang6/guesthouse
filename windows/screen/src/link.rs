@@ -91,7 +91,7 @@ impl Link {
     /// `only_looks` leaves the input to another.
     pub fn open_vmm(vmm: OwnVmm, only_looks: bool) -> Result<Self, String> {
         let (frames, input, memory) = match vmm {
-            OwnVmm::Open { frames, input, memory } => {
+            OwnVmm::Open { frames, input, memory, helper: _ } => {
                 // SAFETY: the service put these three into this process for nothing but this, and says so once.
                 let own = |handle: u64| unsafe { OwnedHandle::from_raw_handle(handle as _) };
                 let port = |pipe| SerialPort::from_opened(own(pipe));

@@ -13,9 +13,9 @@
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
-    use guesthouse_hcs::hvsock::handoff::Handoff;
+    use guesthouse_hcs::hvsock::handoff::{Handoff, OwnVmm};
     use guesthouse_screen_windows::handed::{self, Later};
-    use guesthouse_screen_windows::{link::Link, mcp_pipe, preview, vail, viewer};
+    use guesthouse_screen_windows::{link::Link, mcp_pipe, preview, to_helper::ToHelper, vail, viewer};
     use std::io::Write;
     use windows::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -66,6 +66,12 @@ fn main() -> std::process::ExitCode {
         report("preview snapshot skipped: live viewer window is already open");
         return std::process::ExitCode::SUCCESS;
     }
+    let to_helper = match &mut handoff.own_vmm {
+        Some(OwnVmm::Open { helper, .. }) => helper.take(),
+        _ => None,
+    };
+    // SAFETY: the service put these two into this process for nothing but this, and says so once.
+    let to_helper = to_helper.and_then(|handles| unsafe { ToHelper::from_handles(handles) }.ok());
     let screen = if let Some(vmm) = handoff.own_vmm.take() {
         Link::open_vmm(vmm, snapshot_only).map(Some)
     } else {
@@ -93,7 +99,7 @@ fn main() -> std::process::ExitCode {
     };
     let connection = viewer::Connection { screen, helper, later, card };
     let ran = if let Some(pipe) = mcp_pipe {
-        mcp_pipe::run(handoff.vm, connection, &pipe, linux, &mut report)
+        mcp_pipe::run(handoff.vm, connection, to_helper, &pipe, linux, &mut report)
     } else if snapshot_only {
         mcp_pipe::snapshot_once(handoff.vm, connection, &handoff.name, &folder, &mut report)
     } else {

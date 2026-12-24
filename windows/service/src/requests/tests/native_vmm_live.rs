@@ -86,7 +86,7 @@ struct Viewer {
 impl Viewer {
     /// As the service starts one, which gets the hand-over and nothing else.
     fn open(reach: &Reach) -> Self {
-        let record = own_handoff(&NAME, reach, std::process::id(), false).unwrap().record();
+        let record = own_handoff(&NAME, reach, std::process::id(), false, false).unwrap().record();
         let handoff = Handoff::read_record(&mut record.as_slice()).unwrap().unwrap();
         let format = Format { fourcc: u32::from_le_bytes(*b"XR24"), modifier: 0 };
         Self {
@@ -173,7 +173,7 @@ fn has_a_preview(reach: &Reach, folder: &Path) {
     let mut command = Command::new(program);
     let mut viewer =
         command.arg("--snapshot").env("LOCALAPPDATA", folder).stdin(Stdio::piped()).spawn().unwrap();
-    let given = own_handoff(&NAME, reach, viewer.id(), true).unwrap();
+    let given = own_handoff(&NAME, reach, viewer.id(), true, false).unwrap();
     // With the pictures in memory it opens no graphics card. It would open the PC's own one otherwise, which may
     // draw the screen of whoever runs this.
     if !matches!(given.own_vmm, Some(OwnVmm::Open { .. })) {

@@ -12,7 +12,9 @@
 //! A machine on Guesthouse's own VMM has no such sockets, but two pipes, for the picture and for the input. A
 //! VMM in its container lets no program of the user's at them, and puts the pictures in memory. So the service
 //! opens both, and puts them and that memory into the viewer's process. Last come their numbers there (each a
-//! u64, 0 for none).
+//! u64, 0 for none), and those of two more pipes for an MCP client's viewer, which lead to the screen helper in a
+//! Windows guest by way of the service: one to read what the service says of it ([`HelperSays`]), and one for the
+//! texts that the guest's clipboard is to have, each as the packet that the helper takes.
 //!
 //! A VMM without a container puts each picture's handle into the process that opened the pipe, so its viewer
 //! opens them itself. For that one the VMM's process (a u32, 0 for none) and the names of the two pipes (each a
@@ -25,7 +27,25 @@ const MOST_SHARED: usize = 4096;
 /// The most bytes of one record: two sockets' information, the names of two pipes and the machine's.
 const MOST_RECORD: usize = 2 * MOST_SHARED + 3 * 64 * 1024 + 64;
 const MAGIC: &[u8; 4] = b"GHVH";
-const VERSION: u16 = 4;
+const VERSION: u16 = 5;
+
+/// What the service says of a guest's screen helper, a byte each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HelperSays {
+    Gone = 0,
+    There = 1,
+    /// The last text is on its way to the guest, which doesn't say whether it takes it.
+    Passed = 2,
+    /// It isn't, and won't be.
+    NotPassed = 3,
+}
+
+impl HelperSays {
+    pub fn of(byte: u8) -> Option<Self> {
+        [Self::Gone, Self::There, Self::Passed, Self::NotPassed].into_iter().find(|said| *said as u8 == byte)
+    }
+}
 
 /// How a viewer reaches Guesthouse's own VMM.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +57,8 @@ pub enum OwnVmm {
         input: Option<u64>,
         /// Where the pictures are, to be read only (`guesthouse_frames_core::memory`).
         memory: u64,
+        /// What the service says of the guest's screen helper, and where the texts for it go.
+        helper: Option<[u64; 2]>,
     },
     /// By the names of its pipes. One that another process than this serves is let go.
     Named { process: u32, frames: String, input: String },
@@ -66,10 +88,11 @@ impl Handoff {
             bytes.extend(shared);
         }
         let (named, open) = match &self.own_vmm {
-            None => ((0, "", ""), [0; 3]),
-            Some(OwnVmm::Named { process, frames, input }) => ((*process, &frames[..], &input[..]), [0; 3]),
-            Some(OwnVmm::Open { frames, input, memory }) => {
-                ((0, "", ""), [*frames, input.unwrap_or(0), *memory])
+            None => ((0, "", ""), [0; 5]),
+            Some(OwnVmm::Named { process, frames, input }) => ((*process, &frames[..], &input[..]), [0; 5]),
+            Some(OwnVmm::Open { frames, input, memory, helper }) => {
+                let [says, texts] = helper.unwrap_or_default();
+                ((0, "", ""), [*frames, input.unwrap_or(0), *memory, says, texts])
             }
         };
         bytes.extend(named.0.to_le_bytes());
@@ -133,12 +156,16 @@ impl Handoff {
         let named = OwnVmm::Named { process, frames: text(&mut take)?, input: text(&mut take)? };
         let mut handle =
             || -> Result<u64, String> { Ok(u64::from_le_bytes(take(8)?.try_into().expect("eight"))) };
-        let handles: [u64; 3] = [handle()?, handle()?, handle()?];
+        let handles: [u64; 5] = [handle()?, handle()?, handle()?, handle()?, handle()?];
         let own_vmm = match handles {
             _ if process != 0 => Some(named),
-            [0, 0, 0] => None,
-            [frames, input, memory] if frames != 0 && memory != 0 => {
-                Some(OwnVmm::Open { frames, input: Some(input).filter(|input| *input != 0), memory })
+            [0, 0, 0, 0, 0] => None,
+            [frames, input, memory, says, texts]
+                if frames != 0 && memory != 0 && (says == 0) == (texts == 0) =>
+            {
+                let input = Some(input).filter(|input| *input != 0);
+                let helper = (says != 0).then_some([says, texts]);
+                Some(OwnVmm::Open { frames, input, memory, helper })
             }
             _ => return Err("a part of the VMM isn't there".into()),
         };
@@ -174,15 +201,22 @@ mod tests {
         let linux = Handoff { helper: None, ..handoff.clone() };
         assert_eq!(Handoff::decode(&linux.encode()), Ok(linux));
         let named = OwnVmm::Named { process: 7, frames: r"\\.\pipe\f".into(), input: r"\\.\pipe\i".into() };
-        let open = OwnVmm::Open { frames: 0x1a4, input: Some(0x1a8), memory: u64::MAX };
-        let only_looks = OwnVmm::Open { frames: 0x1a4, input: None, memory: 0x1a8 };
-        for vmm in [named, open, only_looks] {
+        let open = OwnVmm::Open { frames: 0x1a4, input: Some(0x1a8), memory: u64::MAX, helper: None };
+        let only_looks = OwnVmm::Open { frames: 0x1a4, input: None, memory: 0x1a8, helper: None };
+        let for_mcp =
+            OwnVmm::Open { frames: 0x1a4, input: Some(0x1a8), memory: 0x1ac, helper: Some([0x1b0, 0x1b4]) };
+        for vmm in [named, open, only_looks, for_mcp] {
             let own = Handoff { screen: None, helper: None, own_vmm: Some(vmm), ..handoff.clone() };
             assert_eq!(Handoff::decode(&own.encode()), Ok(own));
         }
-        let half = OwnVmm::Open { frames: 0x1a4, input: Some(0x1a8), memory: 0 };
-        let half = Handoff { own_vmm: Some(half), ..handoff.clone() };
-        assert!(Handoff::decode(&half.encode()).is_err());
+        for (memory, helper) in [(0, None), (0x1ac, Some([0x1b0, 0])), (0x1ac, Some([0, 0x1b4]))] {
+            let half = OwnVmm::Open { frames: 0x1a4, input: Some(0x1a8), memory, helper };
+            let half = Handoff { own_vmm: Some(half), ..handoff.clone() };
+            assert!(Handoff::decode(&half.encode()).is_err());
+        }
+        for byte in 0..=u8::MAX {
+            assert_eq!(HelperSays::of(byte).map(|said| said as u8), Some(byte).filter(|byte| *byte < 4));
+        }
         let booting = Handoff { screen: None, helper: None, ..handoff };
         assert_eq!(Handoff::decode(&booting.encode()), Ok(booting));
     }
@@ -206,8 +240,8 @@ mod tests {
         let mut long =
             Handoff { vm: 1, name: "x".into(), screen: Some(vec![0; 8]), helper: None, own_vmm: None }
                 .encode();
-        // After it come the helper's length, the VMM's process, the lengths of its two names and three handles.
-        let at = long.len() - 8 - 4 - (4 + 4 + 2 + 2 + 3 * 8);
+        // After it come the helper's length, the VMM's process, the lengths of its two names and five handles.
+        let at = long.len() - 8 - 4 - (4 + 4 + 2 + 2 + 5 * 8);
         long[at..at + 4].copy_from_slice(&(MOST_SHARED as u32 + 1).to_le_bytes());
         assert!(Handoff::decode(&long).is_err());
         let mut cut = Handoff { vm: 1, name: "x".into(), screen: None, helper: None, own_vmm: None }.record();

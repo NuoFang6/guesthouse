@@ -13,7 +13,8 @@
 //! A machine on Guesthouse's own VMM has no such sockets. Nobody but the service may open the pipes of its VMM,
 //! which is in a container, so the service opens them for the viewer, and gives it the memory with the guest's
 //! pictures to read. The VMM shows the picture to the last viewer that came, so nothing takes it from a window that is open or
-//! opening, and a window ends what has it ([`super::shown`]).
+//! opening, and a window ends what has it ([`super::shown`]). An MCP client's viewer also gets a way to the screen helper
+//! in a Windows guest, through the service ([`super::to_helper`]).
 
 use std::collections::HashMap;
 use std::os::windows::io::AsHandle;
@@ -30,11 +31,14 @@ use guesthouse_host_windows::windows::native_vmm::Reach;
 
 use super::session::{self, Viewer};
 use super::shown::{Begun, By, Shown};
+use super::to_helper;
 
 /// The viewer's program, beside the service's.
 const VIEWER: &str = "guesthouse-viewer.exe";
 /// Has it save one picture, and show and take nothing.
 const SNAPSHOT: &str = "--snapshot";
+/// Has it serve an MCP client on a pipe, whose name follows.
+pub(super) const MCP_PIPE: &str = "--mcp-pipe";
 /// How long the guest's screen may take to answer. A guest without one doesn't answer at all.
 const SCREEN_PATIENCE: Duration = Duration::from_secs(3);
 /// How long a Windows guest's helper may take; a Linux guest has none.
@@ -111,10 +115,10 @@ pub(super) fn open_with_args(machine: Machine, args: &[&str], begun: Option<&Beg
     let Machine { id, name, linux, own_vmm } = machine;
     if let Some(reach) = own_vmm {
         // Nothing more will come, so its input closes as this returns.
-        let only_looks = args.contains(&SNAPSHOT);
+        let (only_looks, for_mcp) = (args.contains(&SNAPSHOT), args.contains(&MCP_PIPE));
         let viewer = session::start_viewer(&program, args, |pid| {
             begun.map_or(Ok(()), |begun| begun.started(pid))?;
-            Ok(own_handoff(name, reach, pid, only_looks)?.record())
+            Ok(own_handoff(name, reach, pid, only_looks, for_mcp)?.record())
         });
         return viewer.map(drop);
     }
@@ -138,9 +142,16 @@ pub(super) fn open_with_args(machine: Machine, args: &[&str], begun: Option<&Beg
 }
 
 /// The record for the viewer of the machine `name` that Guesthouse's own VMM runs, which is process `pid`. What
-/// it needs is put into that process, and one that `only_looks` gets no way to type.
-pub fn own_handoff(name: &str, reach: &Reach, pid: u32, only_looks: bool) -> Result<Handoff, String> {
-    let Reach { pipes, process, memory, .. } = reach;
+/// it needs is put into that process, and one that `only_looks` gets no way to type. One `for_mcp` gets the way to the
+/// screen helper too.
+pub fn own_handoff(
+    name: &str,
+    reach: &Reach,
+    pid: u32,
+    only_looks: bool,
+    for_mcp: bool,
+) -> Result<Handoff, String> {
+    let Reach { pipes, process, memory, helper } = reach;
     let own_vmm = match memory {
         // Its VMM puts the pictures into the process that opened the pipe.
         None => {
@@ -159,7 +170,14 @@ pub fn own_handoff(name: &str, reach: &Reach, pid: u32, only_looks: bool) -> Res
             let input = (!only_looks).then(|| open(&pipes.input, "keyboard and pointer")).transpose()?;
             let memory = give(memory.as_handle(), pid, Rights::Read)
                 .map_err(|error| failed("pictures", error.to_string()))?;
-            OwnVmm::Open { frames, input, memory }
+            // Without it, all but the clipboard works.
+            let helper = helper.as_ref().filter(|_| for_mcp).and_then(|helper| {
+                let given = to_helper::start(helper.clone(), pid);
+                given
+                    .inspect_err(|error| super::log(&format!("{name}'s way to its screen helper: {error}")))
+                    .ok()
+            });
+            OwnVmm::Open { frames, input, memory, helper }
         }
     };
     Ok(Handoff { vm: 0, name: name.to_owned(), screen: None, helper: None, own_vmm: Some(own_vmm) })
