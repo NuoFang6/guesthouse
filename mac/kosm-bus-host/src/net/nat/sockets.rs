@@ -75,9 +75,11 @@ fn open_outbound(
     Ok(fd)
 }
 
+/// `_among_the_first` counts on Windows only.
 pub(super) fn open_tcp_client(
     target: TcpTarget,
     only_through: Option<&OutboundInterface>,
+    _among_the_first: bool,
 ) -> io::Result<(OwnedFd, bool)> {
     match target {
         TcpTarget::V4(ip, port) => {
@@ -521,7 +523,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
 
         for (held, expected) in [(Some(&lo), lo_index), (None, 0)] {
-            let (tcp, _) = open_tcp_client(TcpTarget::V4(Ipv4Addr::LOCALHOST, port), held).unwrap();
+            let (tcp, _) = open_tcp_client(TcpTarget::V4(Ipv4Addr::LOCALHOST, port), held, false).unwrap();
             assert_eq!(bound_to(tcp.as_raw_fd()), expected);
             assert_eq!(bound_to(open_udp_client(false, held).unwrap().as_raw_fd()), expected);
             // A PC may have IPv6 or a user's own pings switched off, and nothing listens on `::1`.
@@ -542,7 +544,7 @@ mod tests {
         // An address on the internet, and no listener needed: the packets never leave `lo`, so the
         // connection can only stay unanswered. Nothing may say it's connected.
         let outside = TcpTarget::V4(Ipv4Addr::new(9, 9, 9, 9), 53);
-        let Ok((tcp, connecting)) = open_tcp_client(outside, Some(&lo)) else { return };
+        let Ok((tcp, connecting)) = open_tcp_client(outside, Some(&lo), false) else { return };
         assert!(connecting);
         let mut waited = libc::pollfd { fd: tcp.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
         // SAFETY: one entry, as said.
