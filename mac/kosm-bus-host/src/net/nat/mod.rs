@@ -32,6 +32,7 @@ mod tests_many;
 mod tests_sleep;
 #[cfg(test)]
 mod tests_v6;
+mod thrown;
 mod udp_icmp;
 mod window;
 
