@@ -936,6 +936,8 @@ mod native_vmm;
 mod native_vmm_live;
 mod nested;
 mod network;
+#[cfg(windows)]
+mod new_machine_live;
 mod owners;
 mod pairing;
 mod places;

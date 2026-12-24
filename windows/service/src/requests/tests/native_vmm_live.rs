@@ -4,10 +4,10 @@
 
 #[path = "../../../../host/src/windows/native_vmm/tests/guest.rs"]
 #[allow(dead_code)] // the host's tests have the rest
-mod build;
+pub(super) mod build;
 mod guest;
 #[path = "../../../../host/src/windows/native_vmm/tests/needs.rs"]
-mod needs;
+pub(super) mod needs;
 
 use super::network::{log, start_and_run};
 use super::*;
