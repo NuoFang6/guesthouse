@@ -83,7 +83,8 @@ fn refuse_what_is_missing(cfg: &MachineConfig) -> Result<(), String> {
     let missing = [
         ("--gpupv-* options", cfg.has_any_gpupv_option()),
         ("--smm on", cfg.smm == SmmMode::On),
-        ("--balloon 1", cfg.balloon),
+        // A graphics card uses guest RAM without a word to the VMM.
+        ("--balloon 1 together with --gpupv-* options", cfg.balloon && cfg.has_any_gpupv_option()),
         ("--disk-nocache 1", cfg.disk_nocache),
         ("--ipa-bits", cfg.ipa_bits.is_some()),
         ("--cpu-pin", cfg.cpu_pin.is_some()),
