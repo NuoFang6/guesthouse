@@ -3,7 +3,7 @@ use guesthouse_firmware_store::keys::{Signed, append, are_good};
 use guesthouse_firmware_store::{Guid, SECURITY_DATABASE};
 
 use super::*;
-use crate::devices::uefi_vars::tests::random::{Random, setting};
+use crate::random::{Random, setting};
 
 const CONTENT: &[u8] = b"what is signed";
 

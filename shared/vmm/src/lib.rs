@@ -23,6 +23,8 @@ pub mod pci;
 pub mod pio;
 pub mod probe;
 pub mod psci;
+#[cfg(all(test, any(target_os = "linux", windows)))]
+mod random;
 pub mod sandbox;
 pub mod smbios;
 pub mod storage;

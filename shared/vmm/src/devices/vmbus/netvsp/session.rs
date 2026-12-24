@@ -6,8 +6,10 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 
+use super::join::{self, Join, Kind, Segment};
 use super::nvsp::{self, Request};
-use super::oids::{self, Change, Facts};
+use super::oids::{self, Change, Facts, Joining};
+use super::rndis::Piece;
 use super::{Broken, ETHERNET_HEADER, rndis, word};
 use crate::devices::vmbus::{
     BufferRange, COMPLETION_REQUESTED, GuestBuffer, VmbusChannelHandle, VmbusPacket, VmbusPacketKind,
@@ -28,6 +30,10 @@ const PLACES_FOR_ANSWERS: usize = 16;
 const MAX_ANSWERS: usize = 64;
 /// More than eight of the longest frames with all that is said about them.
 const MAX_MESSAGE: usize = 128 << 10;
+/// Connections whose segments are being joined at the same time.
+const MAX_JOINS: usize = 8;
+/// Places that one packet may have. Linux takes 562 of them, and a whole one of the usual MTU needs 45.
+const MAX_PIECES: usize = 128;
 
 /// The card itself, which stays the same from one opening to the next.
 #[derive(Clone)]
@@ -76,6 +82,10 @@ pub(super) struct Session {
     outgoing: Outgoing,
     /// A frame to the guest, filled up to whole words.
     padded: Vec<u8>,
+    joining: Joining,
+    joins: Vec<Joined>,
+    /// The number of the next packet that has been joined.
+    packet: u16,
     remark: Option<Remark>,
 }
 
@@ -86,9 +96,44 @@ struct Receive {
     id: u16,
     place: usize,
     free: Vec<u32>,
-    /// The places that are the guest's, until its completion.
-    lent: Vec<bool>,
+    /// For each place, whether a packet that is the guest's begins there, and the others it has. All of them are
+    /// the guest's until its completion.
+    lent: Vec<Option<Vec<u32>>>,
     for_answers: usize,
+}
+
+impl Receive {
+    /// A free place, if more than `spare` are.
+    fn take(&mut self, spare: usize) -> Option<u32> {
+        if self.free.len() > spare { self.free.pop() } else { None }
+    }
+
+    /// Writes into a place. The parts are whole words, each with where it goes. `false` when the guest's memory
+    /// isn't there.
+    fn write(&mut self, place: u32, parts: &[(usize, &[u8])]) -> bool {
+        let start = place as usize * self.place;
+        let written = self.buffer.as_ref().is_some_and(|buffer| {
+            parts
+                .iter()
+                .all(|(at, part)| at + part.len() <= self.place && buffer.write(start + at, part).is_ok())
+        });
+        if !written {
+            // A driver that goes takes the memory back while its last message about that is still on its way.
+            self.buffer = None;
+        }
+        written
+    }
+
+    fn range(&self, place: u32, len: usize) -> BufferRange {
+        BufferRange { offset: place * self.place as u32, len: len as u32 }
+    }
+}
+
+/// Segments that wait for more of their connection. Their data is in the guest's memory already.
+struct Joined {
+    join: Join,
+    /// Each with how much data it has. The first has the headers as well.
+    places: Vec<(u32, u32)>,
 }
 
 /// The buffer for what the guest sends.
@@ -124,6 +169,9 @@ impl Session {
             answers: VecDeque::new(),
             outgoing: Outgoing::default(),
             padded: Vec::new(),
+            joining: Joining::default(),
+            joins: Vec::new(),
+            packet: 0,
             remark: None,
         }
     }
@@ -240,7 +288,7 @@ impl Session {
                 }
                 Vec::new()
             }
-            Request::NdisConfig { longest_frame } => {
+            Request::NdisConfig { longest_frame, takes_joined } => {
                 // The places have been divided by it.
                 if self.receive.is_some() || self.longest_frame.is_some() {
                     return Err(Broken("changed its MTU too late"));
@@ -248,6 +296,8 @@ impl Session {
                 let known = LONGEST_FRAMES.contains(&longest_frame);
                 self.longest_frame =
                     Some(if known { longest_frame } else { *LONGEST_FRAMES.start() } as usize);
+                // Windows' driver says so always, and nothing more if they are switched off in its settings.
+                self.joining = Joining { possible: takes_joined, ..Joining::default() };
                 Vec::new()
             }
             Request::ReceiveBuffer { gpadl, id } => self.receive_buffer(gpadl, id)?,
@@ -256,6 +306,7 @@ impl Session {
                     receive.buffer = None;
                 }
                 self.answers.clear();
+                self.joins.clear();
                 Vec::new()
             }
             Request::SendBuffer { gpadl } => {
@@ -300,7 +351,7 @@ impl Session {
             place,
             // The first is on top, and one that has come back is taken again first, as it's still in the cache.
             free: (0..places as u32).rev().collect(),
-            lent: vec![false; places],
+            lent: vec![None; places],
             for_answers: PLACES_FOR_ANSWERS.min(places / 2),
         });
         let fields = [nvsp::SUCCESS, 1, 0, place as u32, places as u32, (places * place) as u32];
@@ -313,10 +364,12 @@ impl Session {
             return Err(Broken("completed something with the wrong message"));
         }
         let lent = self.receive.as_mut().and_then(|receive| {
-            let lent = receive.lent.get_mut(usize::try_from(transaction).ok()?)?;
-            std::mem::take(lent).then_some(&mut receive.free)
+            let others = receive.lent.get_mut(usize::try_from(transaction).ok()?)?.take()?;
+            Some((others, &mut receive.free))
         });
-        lent.ok_or(Broken("completed what it was not sent"))?.push(transaction as u32);
+        let (others, free) = lent.ok_or(Broken("completed what it was not sent"))?;
+        free.extend(others.into_iter().rev());
+        free.push(transaction as u32);
         Ok(())
     }
 
@@ -381,6 +434,8 @@ impl Session {
             rndis::Request::Initialize { id } => {
                 self.running = true;
                 self.filter = 0;
+                // It's off until this driver switches it on.
+                self.joining = Joining { possible: self.joining.possible, ..Joining::default() };
                 rndis::initialized(id)
             }
             rndis::Request::Query { id, oid } => rndis::queried(id, oids::query(&self.facts(), oid)),
@@ -393,8 +448,11 @@ impl Session {
                             self.filter = filter;
                             done
                         }
-                        Change::Offloads => {
-                            let now = rndis::status(rndis::OFFLOADS_NOW, &oids::offloads());
+                        Change::Offloads([ipv4, ipv6]) => {
+                            self.joining.ipv4 = ipv4.unwrap_or(self.joining.ipv4);
+                            self.joining.ipv6 = ipv6.unwrap_or(self.joining.ipv6);
+                            let now = oids::offloads(self.joining.now());
+                            let now = rndis::status(rndis::OFFLOADS_NOW, &now);
                             self.answer(done)?;
                             now
                         }
@@ -414,6 +472,7 @@ impl Session {
             link: self.link,
             filter: self.filter,
             ndis: self.ndis.unwrap_or_default(),
+            joining: self.joining,
         }
     }
 
@@ -432,6 +491,10 @@ impl Session {
     }
 
     fn send_answers(&mut self) -> Result<(), Broken> {
+        // What has been joined comes first: a driver that has switched that off gets none after it has been told so.
+        if !self.answers.is_empty() && !self.flush()? {
+            return Ok(());
+        }
         while let Some(mut answer) = self.answers.pop_front() {
             let len = answer.len();
             answer.resize(len.next_multiple_of(4), 0);
@@ -445,15 +508,155 @@ impl Session {
         Ok(())
     }
 
-    /// Brings a frame of the network to the guest.
+    /// Brings a frame of the network to the guest. One that is `Sent` may still wait here for others of its
+    /// connection, until [`Self::flush`].
     pub fn deliver(&mut self, frame: &[u8]) -> Result<Delivery, Broken> {
-        if !self.running || self.filter == 0 {
+        if !self.listens() {
             return Ok(Delivery::Dropped);
         }
         let longest = self.longest();
         if frame.len() > longest {
             return Ok(Delivery::TooLong(longest));
         }
+        let [ipv4, ipv6] = self.joining.now();
+        let looks = ipv4 || ipv6 || !self.joins.is_empty();
+        let its_turn = match if looks { join::kind(frame) } else { Kind::Other } {
+            Kind::Segment(segment) if if segment.ipv6 { ipv6 } else { ipv4 } => {
+                return self.join(frame, segment);
+            }
+            // It must not get ahead of its own connection. It may of the others, as a network keeps no order between
+            // two of them. So what the guest sends by one doesn't end the joining of what it gets by another.
+            Kind::Segment(Segment { ipv6, .. }) | Kind::Part { ipv6 } => match self.joined_of(frame, ipv6) {
+                Some(n) => self.send_joined(n)?,
+                None => true,
+            },
+            Kind::Alone => self.flush()?,
+            Kind::Other => true,
+        };
+        if its_turn { self.deliver_alone(frame) } else { Ok(Delivery::NoRoom) }
+    }
+
+    /// What is being joined of the connection that a frame is of.
+    fn joined_of(&self, frame: &[u8], ipv6: bool) -> Option<usize> {
+        self.joins.iter().position(|joined| joined.join.is_of(frame, ipv6))
+    }
+
+    /// Whether the driver wants frames. Those that wait for one that doesn't are forgotten.
+    fn listens(&mut self) -> bool {
+        let listens = self.running && self.filter != 0;
+        if !listens && let Some(receive) = &mut self.receive {
+            receive
+                .free
+                .extend(self.joins.drain(..).flat_map(|joined| joined.places).map(|(place, _)| place));
+        }
+        listens
+    }
+
+    /// Joins a segment with those before it, or begins with it.
+    fn join(&mut self, frame: &[u8], segment: Segment) -> Result<Delivery, Broken> {
+        let of_it = self.joined_of(frame, segment.ipv6);
+        let next = of_it.filter(|n| {
+            let Joined { join, places } = &self.joins[*n];
+            places.len() < MAX_PIECES && join.takes(frame, &segment)
+        });
+        if next.is_none() {
+            if let Some(n) = of_it
+                && !self.send_joined(n)?
+            {
+                return Ok(Delivery::NoRoom);
+            }
+            if segment.push {
+                return self.deliver_alone(frame);
+            }
+            if self.joins.len() == MAX_JOINS && !self.send_joined(0)? {
+                return Ok(Delivery::NoRoom);
+            }
+        }
+        let Some(receive) = &mut self.receive else { return Ok(Delivery::Dropped) };
+        let Some(place) = receive.take(receive.for_answers) else {
+            // The guest has to get these to give any back.
+            self.flush()?;
+            return Ok(Delivery::NoRoom);
+        };
+        let len = (frame.len() - segment.data) as u32;
+        let Some(n) = next else {
+            self.joins.push(Joined { join: Join::new(frame, segment), places: vec![(place, len)] });
+            return Ok(Delivery::Sent);
+        };
+        self.padded.clear();
+        self.padded.extend_from_slice(&frame[segment.data..]);
+        self.padded.resize(self.padded.len().next_multiple_of(4), 0);
+        if !receive.write(place, &[(FRAME_AT, &self.padded)]) {
+            return Ok(Delivery::Dropped);
+        }
+        let Joined { join, places } = &mut self.joins[n];
+        join.add(frame, &segment);
+        places.push((place, len));
+        if join.ended() {
+            // Without room for it now, it goes with the next flush.
+            self.send_joined(n)?;
+        }
+        Ok(Delivery::Sent)
+    }
+
+    /// Sends what waits for more of its connection. `false` when the guest has no room for that yet.
+    pub fn flush(&mut self) -> Result<bool, Broken> {
+        if self.listens() {
+            while !self.joins.is_empty() {
+                if !self.send_joined(0)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Sends one of [`Self::joins`] as one packet, if there's room.
+    fn send_joined(&mut self, n: usize) -> Result<bool, Broken> {
+        let Some(receive) = &mut self.receive else {
+            self.joins.clear();
+            return Ok(true);
+        };
+        let Joined { join, places } = &mut self.joins[n];
+        let count = places.len();
+        if count > 1 {
+            join.finish();
+        }
+        self.padded.clear();
+        self.padded.extend_from_slice(&join.first);
+        self.padded.resize(join.first.len().next_multiple_of(4), 0);
+        let whole = receive.place as u32;
+        let mut ranges = Vec::with_capacity(count);
+        for (at, (place, len)) in places.iter().enumerate() {
+            let (first, last) = (at == 0, at + 1 == count);
+            let len = if first { join.first.len() as u32 } else { *len };
+            let piece = Piece { packet: self.packet, first, last, ipv6: join.ipv6() };
+            let (alone, one_of_them);
+            let header: &[u8] = if count == 1 {
+                alone = rndis::before_frame(whole, FRAME_AT as u32, len);
+                &alone
+            } else {
+                one_of_them = rndis::before_piece(whole, FRAME_AT as u32, len, piece);
+                &one_of_them
+            };
+            let parts = [(0, header), (FRAME_AT, &self.padded[..])];
+            if !receive.write(*place, if first { &parts } else { &parts[..1] }) {
+                self.joins.clear();
+                return Ok(true);
+            }
+            ranges.push(receive.range(*place, receive.place));
+        }
+        let first = places[0].0;
+        let others = places[1..].iter().map(|(place, _)| *place).collect();
+        if !self.tell(nvsp::DATA, first, &ranges, others)? {
+            return Ok(false);
+        }
+        self.packet = self.packet.wrapping_add(1);
+        self.joins.remove(n);
+        Ok(true)
+    }
+
+    fn deliver_alone(&mut self, frame: &[u8]) -> Result<Delivery, Broken> {
         let Some(Receive { place, for_answers, .. }) = self.receive else { return Ok(Delivery::Dropped) };
         let header = rndis::before_frame(place as u32, FRAME_AT as u32, frame.len() as u32);
         let mut padded = std::mem::take(&mut self.padded);
@@ -475,29 +678,40 @@ impl Session {
         len: usize,
         parts: &[(usize, &[u8])],
     ) -> Result<Delivery, Broken> {
-        let told = nvsp::message(self.version, nvsp::RNDIS, &[channel, nvsp::NO_SECTION, 0]);
         let Some(receive) = &mut self.receive else { return Ok(Delivery::Dropped) };
-        let Some(buffer) = &receive.buffer else { return Ok(Delivery::Dropped) };
-        if parts.iter().any(|(at, part)| at + part.len() > receive.place) {
+        if receive.buffer.is_none() || parts.iter().any(|(at, part)| at + part.len() > receive.place) {
             return Ok(Delivery::Dropped);
         }
-        if receive.free.len() <= spare {
-            return Ok(Delivery::NoRoom);
-        }
-        let Some(&place) = receive.free.last() else { return Ok(Delivery::NoRoom) };
-        let start = place as usize * receive.place;
-        if parts.iter().any(|(at, part)| buffer.write(start + at, part).is_err()) {
-            // A driver that goes takes the memory back while its last message about that is still on its way.
-            receive.buffer = None;
+        let Some(place) = receive.take(spare) else { return Ok(Delivery::NoRoom) };
+        if !receive.write(place, parts) {
             return Ok(Delivery::Dropped);
         }
-        let range = BufferRange { offset: start as u32, len: len as u32 };
-        let sent = self.channel.send_transfer_pages(u64::from(place), receive.id, &[range], &told);
-        if !sent.map_err(|_| Broken("broke the ring it receives by"))? {
-            return Ok(Delivery::NoRoom);
+        let range = receive.range(place, len);
+        if self.tell(channel, place, &[range], Vec::new())? {
+            return Ok(Delivery::Sent);
         }
-        receive.free.pop();
-        receive.lent[place as usize] = true;
-        Ok(Delivery::Sent)
+        if let Some(receive) = &mut self.receive {
+            receive.free.push(place);
+        }
+        Ok(Delivery::NoRoom)
+    }
+
+    /// Tells the guest of a packet that begins in the place `first` and goes on in `others`. `false` when the ring
+    /// has no room for that.
+    fn tell(
+        &mut self,
+        channel: u32,
+        first: u32,
+        ranges: &[BufferRange],
+        others: Vec<u32>,
+    ) -> Result<bool, Broken> {
+        let told = nvsp::message(self.version, nvsp::RNDIS, &[channel, nvsp::NO_SECTION, 0]);
+        let Some(receive) = &mut self.receive else { return Ok(false) };
+        let sent = self.channel.send_transfer_pages(u64::from(first), receive.id, ranges, &told);
+        let sent = sent.map_err(|_| Broken("broke the ring it receives by"))?;
+        if sent {
+            receive.lent[first as usize] = Some(others);
+        }
+        Ok(sent)
     }
 }

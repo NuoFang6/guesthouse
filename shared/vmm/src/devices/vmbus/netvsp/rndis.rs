@@ -30,7 +30,12 @@ pub(super) const OFFLOADS_NOW: u32 = 0x4002_0006;
 const PACKET_FIELDS: usize = 36;
 /// What a message says about its frame beside the data, each with a length, a kind and an offset before it.
 const INFO_HEADER: usize = 12;
+const INFO_CHECKSUMS: u32 = 0;
 const INFO_VLAN: u32 = 6;
+/// Which piece of a packet a message has. The highest bit is for kinds that NDIS itself doesn't know.
+const INFO_PIECE: u32 = 1 | 1 << 31;
+/// Either of the two that go with a piece.
+const INFO: usize = INFO_HEADER + 4;
 const VLAN_ID: u32 = 0xfff0;
 
 /// What the guest wants of the card.
@@ -190,6 +195,51 @@ pub(super) fn before_frame(whole: u32, data_at: u32, len: u32) -> [u8; HEADER + 
     let fields = [PACKET, whole, data_at - HEADER as u32, len];
     for (bytes, field) in header.as_chunks_mut::<4>().0.iter_mut().zip(fields) {
         *bytes = field.to_le_bytes();
+    }
+    header
+}
+
+/// One of the pieces that a packet of joined frames comes in.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Piece {
+    /// The same for all of a packet.
+    pub packet: u16,
+    pub first: bool,
+    pub last: bool,
+    pub ipv6: bool,
+}
+
+/// As [`before_frame`], for a piece. The first has the headers of the whole and says that its checksums are right.
+pub(super) fn before_piece(
+    whole: u32,
+    data_at: u32,
+    len: u32,
+    piece: Piece,
+) -> [u8; HEADER + PACKET_FIELDS + 2 * INFO] {
+    const PIECE: u32 = 1;
+    const FIRST: u32 = 1 << 1;
+    const LAST: u32 = 1 << 2;
+    const TCP_IS_RIGHT: u32 = 1 << 3;
+    const IPV4_IS_RIGHT: u32 = 1 << 5;
+    let Piece { packet, first, last, ipv6 } = piece;
+    let flag = |set, flag| if set { flag } else { 0 };
+    let flags = PIECE | flag(first, FIRST) | flag(last, LAST);
+    // The version of this comes first.
+    let which = 1 | flags << 8 | u32::from(packet) << 16;
+    let right = TCP_IS_RIGHT | flag(!ipv6, IPV4_IS_RIGHT);
+
+    let mut header = [0; HEADER + PACKET_FIELDS + 2 * INFO];
+    header[..HEADER + PACKET_FIELDS].copy_from_slice(&before_frame(whole, data_at, len));
+    let infos = if first { 2 } else { 1 };
+    let mut put = |at: usize, field: u32| header[at..at + 4].copy_from_slice(&field.to_le_bytes());
+    put(HEADER + 20, PACKET_FIELDS as u32);
+    put(HEADER + 24, (infos * INFO) as u32);
+    for (n, (kind, value)) in
+        [(INFO_PIECE, which), (INFO_CHECKSUMS, right)].into_iter().take(infos).enumerate()
+    {
+        for (field, value) in [INFO as u32, kind, INFO_HEADER as u32, value].into_iter().enumerate() {
+            put(HEADER + PACKET_FIELDS + n * INFO + 4 * field, value);
+        }
     }
     header
 }

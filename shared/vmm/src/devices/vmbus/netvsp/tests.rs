@@ -5,7 +5,9 @@
 mod broken;
 #[cfg(windows)]
 mod helper;
+mod join;
 mod protocol;
+mod random;
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -294,10 +296,15 @@ impl Guest {
 
     /// Up to where RNDIS begins, with an MTU and both buffers.
     fn negotiate(&self, version: u32, longest_frame: u32) {
+        self.negotiate_as(version, longest_frame, 1 << 3);
+    }
+
+    /// The same for a driver that says it can do these things.
+    fn negotiate_as(&self, version: u32, longest_frame: u32, can: u32) {
         let answer = self.ask(&[1, version, version]);
         assert_eq!((at(&answer, 0), at(&answer, 12)), (2, 1), "version {version:x} is taken");
         if version >= 0x3_0002 {
-            assert!(self.ask(&[125, longest_frame, 0, 2, 0]).is_empty());
+            assert!(self.ask(&[125, longest_frame, 0, can, 0]).is_empty());
         }
         let minor = if version >= 0x5_0000 { 30 } else { 1 };
         assert!(self.ask(&[100, 6, minor]).is_empty());

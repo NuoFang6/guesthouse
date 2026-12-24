@@ -12,7 +12,7 @@ use super::service::{
 };
 use super::*;
 
-pub(crate) mod random;
+mod random;
 
 const KEPT: u32 = NON_VOLATILE | BOOT_SERVICE | RUNTIME;
 const KEYS: u32 = KEPT | TIME_BASED_AUTHENTICATED;

@@ -269,7 +269,7 @@ impl Shared {
             if let Some(remark) = session.take_remark() {
                 self.mention(remark);
             }
-            let more = !incoming.held && self.bridge.has_rx_frames();
+            let more = !incoming.held && !incoming.full && self.bridge.has_rx_frames();
             if sent != 0 || received != 0 || more {
                 if std::mem::take(&mut signals) {
                     session.want_signals(false);
@@ -301,7 +301,8 @@ impl Shared {
 
     fn receive(&self, session: &mut Session, incoming: &mut Incoming) -> Result<usize, Broken> {
         let mut taken = 0;
-        while taken < BATCH && !self.stop.load(Ordering::Acquire) {
+        incoming.full = !session.flush()?;
+        while !incoming.full && taken < BATCH && !self.stop.load(Ordering::Acquire) {
             if !incoming.held && !self.bridge.recv_frame(&mut incoming.frame) {
                 break;
             }
@@ -321,6 +322,8 @@ impl Shared {
             }
             taken += 1;
         }
+        // Nothing is kept back for what may still come.
+        incoming.full = !session.flush()?;
         Ok(taken)
     }
 }
@@ -331,4 +334,6 @@ struct Incoming {
     frame: Vec<u8>,
     /// The guest has no place for it yet.
     held: bool,
+    /// Nor has it room for frames before this one, which the session has.
+    full: bool,
 }
