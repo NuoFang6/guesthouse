@@ -242,7 +242,7 @@ pub fn refresh_disk(
     hosts: Option<&str>,
     sink: &dyn Sink,
 ) -> Result<(), String> {
-    disk::names_no_parent(files).map_err(|error| error.to_string())?;
+    super::is_on_nothing(files, "Put a copy of this file back.")?;
     let mut attached = VirtualDisk::open(files, Kind::Vhdx).map_err(|error| error.to_string())?;
     attached.attach(false).map_err(|error| error.to_string())?;
     let found = volumes(&attached)?;

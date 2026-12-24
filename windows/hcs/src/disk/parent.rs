@@ -182,12 +182,12 @@ fn log_with_words(file: &File) -> io::Result<Option<Log>> {
     Ok(log.may_change(view.len)?.iter().any(words).then_some(log))
 }
 
+/// What a refusal of a damaged disk ends with, and no other error. It's for a machine's own disk: a disk that is
+/// in no snapshot has something else said in its place.
+pub const GO_BACK: &str = ". Go back to an earlier snapshot, or put a copy of this file back";
+
 fn about(path: &Path, error: &io::Error) -> io::Error {
-    let advice = if error.kind() == io::ErrorKind::InvalidData {
-        ". Go back to an earlier snapshot, or put a copy of this file back"
-    } else {
-        ""
-    };
+    let advice = if error.kind() == io::ErrorKind::InvalidData { GO_BACK } else { "" };
     io::Error::new(error.kind(), format!("The disk {} can't be used: {error}{advice}", path.display()))
 }
 

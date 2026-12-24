@@ -76,6 +76,9 @@ pub fn boot(settings: &DriveBootSettings, sink: Arc<dyn Sink>, stop: Arc<AtomicB
     let note_sink = Arc::clone(&sink);
     #[allow(clippy::disallowed_methods)] // the host's own file beside the machine's record
     let setup_disk = Some(super::drive_setup::setup_disk(&settings.disk)).filter(|path| path.is_file());
+    if let Some(path) = &setup_disk {
+        super::when_released(|| super::drive_setup::is_on_nothing(path))?;
+    }
     // The setup's start boots from the setup's disk and doesn't see the EFI partition at all.
     let served = match &setup_disk {
         Some(_) => super::drive_setup::setup_choice(&settings.choice)?,
