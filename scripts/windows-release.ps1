@@ -11,8 +11,9 @@
 #    Visual Studio with the WDK, as the runner has. -DesktopFiles FOLDER forwards prebuilt Linux
 #    desktop files to scripts\windows-setup.ps1. -McpFrom FOLDER bundles ruxn-mcp.exe from that
 #    folder; when omitted, shared\mcp\mcp.json's pinned Windows binary is fetched and checked.
-#    -Firmware FOLDER and -TpmLibrary FOLDER are forwarded too, for Guesthouse's own VMM. Once the
-#    service starts machines on it (MAY_START in windows\host\src\windows\native_vmm.rs), a release
+#    -Firmware FOLDER and -TpmLibrary FOLDER are forwarded too, for Guesthouse's own VMM:
+#    scripts\windows-parts.ps1 fetch gets both. Once the service starts machines on it (MAY_START in
+#    windows\host\src\windows\native_vmm.rs), or windows\own-vmm-parts.json pins them, a release
 #    without them is refused;
 # 3. writes guesthouse-windows-latest.json beside them, which the app reads to offer the update, and
 #    signs it with the release key from GUESTHOUSE_RELEASE_KEY (the key's private half, in hex),
@@ -118,6 +119,9 @@ if ($Firmware -or $TpmLibrary) {
 } elseif (Test-OwnVmmOn) {
     throw ("The service starts machines on Guesthouse's own VMM, so a release needs its parts. Give -Firmware FOLDER " +
         'and -TpmLibrary FOLDER, what windows\firmware\build.ps1 and windows\tpm\build.ps1 left.')
+} elseif (Test-Path -LiteralPath 'windows\own-vmm-parts.json') {
+    throw ('windows\own-vmm-parts.json pins the parts of Guesthouse''s own VMM, so a release has them. Run ' +
+        'scripts\windows-parts.ps1 fetch, and give the two folders it names as -Firmware FOLDER and -TpmLibrary FOLDER.')
 }
 
 # 2. The app, then the installer with it.
