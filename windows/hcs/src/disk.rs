@@ -1,6 +1,10 @@
 //! virtdisk.dll: makes a VHDX, and attaches a VHDX or an ISO to the host so its volumes can be read
 //! and written while no machine has it. Also finds the volumes on an attached disk.
 
+mod parent;
+
+pub use parent::{is_unreadable, know_again, knows, name_parent, names, names_no_parent};
+
 use crate::error::{Error, Result, check_win32};
 use crate::text::{from_wide, wide};
 use std::path::{Path, PathBuf};
@@ -24,11 +28,9 @@ use windows_sys::Win32::Storage::Vhd::{
     MERGE_VIRTUAL_DISK_VERSION_2, MergeVirtualDisk, OPEN_VIRTUAL_DISK_FLAG_NO_PARENTS,
     OPEN_VIRTUAL_DISK_FLAG_NONE, OPEN_VIRTUAL_DISK_PARAMETERS, OPEN_VIRTUAL_DISK_RW_DEPTH_DEFAULT,
     OPEN_VIRTUAL_DISK_VERSION_1, OPEN_VIRTUAL_DISK_VERSION_2, OpenVirtualDisk, RESIZE_VIRTUAL_DISK_FLAG_NONE,
-    RESIZE_VIRTUAL_DISK_PARAMETERS, RESIZE_VIRTUAL_DISK_VERSION_1, ResizeVirtualDisk, SET_VIRTUAL_DISK_INFO,
-    SET_VIRTUAL_DISK_INFO_0_0, SET_VIRTUAL_DISK_INFO_PARENT_PATH,
-    SET_VIRTUAL_DISK_INFO_PARENT_PATH_WITH_DEPTH, SetVirtualDiskInformation, VIRTUAL_DISK_ACCESS_NONE,
-    VIRTUAL_DISK_ACCESS_READ, VIRTUAL_STORAGE_TYPE, VIRTUAL_STORAGE_TYPE_DEVICE_ISO,
-    VIRTUAL_STORAGE_TYPE_DEVICE_VHDX, VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT,
+    RESIZE_VIRTUAL_DISK_PARAMETERS, RESIZE_VIRTUAL_DISK_VERSION_1, ResizeVirtualDisk,
+    VIRTUAL_DISK_ACCESS_NONE, VIRTUAL_DISK_ACCESS_READ, VIRTUAL_STORAGE_TYPE,
+    VIRTUAL_STORAGE_TYPE_DEVICE_ISO, VIRTUAL_STORAGE_TYPE_DEVICE_VHDX, VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
@@ -146,12 +148,13 @@ pub struct VirtualDisk {
 }
 
 impl VirtualDisk {
+    /// A disk that a machine wrote to is made to name the right parent first, with [`name_parent`] or
+    /// [`names_no_parent`].
     pub fn open(path: &Path, kind: Kind) -> Result<Self> {
         Self::open_with(path, kind, OPEN_VIRTUAL_DISK_FLAG_NONE)
     }
 
-    /// Opens a VHDX without the disks it's made on, as one whose parent isn't where it says can be
-    /// opened to be told where its parent is.
+    /// Opens a VHDX, whatever is wrong with the disks it's made on.
     pub fn open_alone(path: &Path) -> Result<Self> {
         Self::open_with(path, Kind::Vhdx, OPEN_VIRTUAL_DISK_FLAG_NO_PARENTS)
     }
@@ -252,30 +255,6 @@ impl VirtualDisk {
         let error =
             unsafe { MergeVirtualDisk(self.handle, MERGE_VIRTUAL_DISK_FLAG_NONE, &parameters, null()) };
         check_win32(error, &format!("Merging {} into its parent", self.path.display()))
-    }
-
-    /// Says where this differencing disk's parent is now, in place of where it was made on. It's
-    /// opened with `open_alone`, as it's opened to be told this.
-    pub fn set_parent(&self, parent: &Path) -> Result<()> {
-        let text = wide(parent);
-        let mut info = SET_VIRTUAL_DISK_INFO {
-            Version: SET_VIRTUAL_DISK_INFO_PARENT_PATH_WITH_DEPTH,
-            ..Default::default()
-        };
-        info.Anonymous.ParentPathWithDepthInfo =
-            SET_VIRTUAL_DISK_INFO_0_0 { ChildDepth: 1, ParentFilePath: text.as_ptr() };
-        // SAFETY: the handle is open, and the information and the path in it outlive the call.
-        let mut error = unsafe { SetVirtualDiskInformation(self.handle, &info) };
-        if error != 0 {
-            // A disk that is alone in what it opened has no depth to name, which some versions of
-            // Windows ask for in its place.
-            let mut plain =
-                SET_VIRTUAL_DISK_INFO { Version: SET_VIRTUAL_DISK_INFO_PARENT_PATH, ..Default::default() };
-            plain.Anonymous.ParentFilePath = text.as_ptr();
-            // SAFETY: as above.
-            error = unsafe { SetVirtualDiskInformation(self.handle, &plain) };
-        }
-        check_win32(error, &format!("Making {} read from {}", self.path.display(), parent.display()))
     }
 
     /// Where this differencing disk's parent is, as Windows found it. A disk opened with its

@@ -176,13 +176,37 @@ fn a_state_that_could_not_be_put_in_place_is_put_there_later() {
     assert_eq!(Record::load(&m.disk).unwrap().screen, Some("1".into()));
 }
 
+/// Has `child` say that it's made on `parent`, whatever it was made on.
+fn make_on(child: &Path, parent: &Path) {
+    let mut disk = read_file(child).unwrap();
+    disk["parent"] = json!(parent.to_str().unwrap());
+    disk["parent_gen"] = read_file(parent).unwrap()["gen"].clone();
+    fs::write(child, disk.to_string()).unwrap();
+}
+
+/// A copy of the right one by its identity too, which the disk is told to leave. That's what it holds.
+#[test]
+fn a_disk_that_is_made_on_a_copy_is_told_the_right_one() {
+    let fake = Fake::default();
+    let m = three("went-to-a-copy", &fake);
+    let copy = m.root.join("copy.vhdx");
+    fs::copy(snapshot_disk(&m.disk, 3), &copy).unwrap();
+    make_on(&m.disk, &copy);
+    let (now, before) = (read(&m.disk).unwrap(), fs::read(&copy).unwrap());
+    delete(&m.disk, 3, &fake).unwrap();
+    assert!(fs::read(&copy).unwrap() == before, "it was merged into the copy");
+    fs::remove_file(&copy).unwrap();
+    assert_eq!(read(&m.disk).unwrap(), now);
+}
+
 #[test]
 fn a_disk_that_is_made_on_none_of_them_has_none_taken_or_deleted() {
     let fake = Fake::default();
     let m = three("went-elsewhere", &fake);
     let elsewhere = m.root.join("elsewhere.vhdx");
     fs::copy(snapshot_disk(&m.disk, 3), &elsewhere).unwrap();
-    fake.set_parent(&m.disk, &elsewhere).unwrap();
+    write(&elsewhere, "its own");
+    make_on(&m.disk, &elsewhere);
     let all = || {
         (disks_of(&m.disk, &[1, 2, 3]), fs::read(&m.disk).unwrap(), fs::read(index_file(&m.disk)).unwrap())
     };
@@ -324,8 +348,23 @@ fn a_state_that_was_never_whole_is_not_put_in_place() {
         fn merge_into_parent(&self, child: &Path) -> Result<(), String> {
             self.0.merge_into_parent(child)
         }
+        fn is_unreadable(&self, disk: &Path) -> bool {
+            self.0.is_unreadable(disk)
+        }
         fn is_damaged(&self, disk: &Path) -> bool {
             self.0.is_damaged(disk)
+        }
+        fn knows(&self, child: &Path, parent: &Path) -> Result<bool, String> {
+            self.0.knows(child, parent)
+        }
+        fn names(&self, child: &Path, parent: &Path) -> Result<bool, String> {
+            self.0.names(child, parent)
+        }
+        fn know_again(&self, child: &Path, parent: &Path) -> Result<(), String> {
+            self.0.know_again(child, parent)
+        }
+        fn names_no_parent(&self, disk: &Path) -> Result<(), String> {
+            self.0.names_no_parent(disk)
         }
         fn knows_its_parent(&self, child: &Path) -> Result<bool, String> {
             self.0.knows_its_parent(child)
@@ -376,7 +415,7 @@ fn a_real_snapshot_that_is_kept_does_not_change_by_a_byte() {
     delete(&m.disk, 3, &RealDisks).unwrap();
     assert!(disks_of(&m.disk, &[1, 2]) == kept);
     assert_eq!(current(&m.disk), Some(1));
-    assert!(is_one_file(&RealDisks.parent_of(&m.disk).unwrap(), &snapshot_disk(&m.disk, 1)));
+    assert_eq!(RealDisks.knows(&m.disk, &snapshot_disk(&m.disk, 1)), Ok(true));
     // Once the user deletes the others too, all goes into one disk.
     delete(&m.disk, 2, &RealDisks).unwrap();
     delete(&m.disk, 1, &RealDisks).unwrap();

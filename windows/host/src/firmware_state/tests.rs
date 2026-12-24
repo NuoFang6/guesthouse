@@ -42,16 +42,38 @@ impl Disks for Files {
         Ok(())
     }
 
+    fn knows(&self, child: &Path, parent: &Path) -> Result<bool, String> {
+        self.names(child, parent)
+    }
+
+    fn names(&self, child: &Path, parent: &Path) -> Result<bool, String> {
+        Ok(self.parent_of(child)? == parent)
+    }
+
+    fn know_again(&self, _: &Path, _: &Path) -> Result<(), String> {
+        unreachable!()
+    }
+
     fn knows_its_parent(&self, _: &Path) -> Result<bool, String> {
         Ok(true)
+    }
+
+    fn is_unreadable(&self, _: &Path) -> bool {
+        false
     }
 
     fn is_damaged(&self, _: &Path) -> bool {
         false
     }
 
-    fn set_parent(&self, _: &Path, _: &Path) -> Result<(), String> {
-        unreachable!()
+    fn set_parent(&self, child: &Path, parent: &Path) -> Result<(), String> {
+        assert!(self.names(child, parent)?, "{} has another parent", child.display());
+        Ok(())
+    }
+
+    fn names_no_parent(&self, disk: &Path) -> Result<(), String> {
+        let is_on = self.parent_of(disk)?;
+        if is_on == Path::new("disk") { Ok(()) } else { Err(format!("it's made on {}", is_on.display())) }
     }
 
     fn parent_of(&self, child: &Path) -> Result<PathBuf, String> {

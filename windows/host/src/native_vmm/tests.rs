@@ -123,8 +123,28 @@ impl Disks for Empty {
         unreachable!()
     }
 
+    fn knows(&self, child: &Path, parent: &Path) -> Result<bool, String> {
+        Ok(self.parent_of(child)? == parent)
+    }
+
+    fn names(&self, child: &Path, parent: &Path) -> Result<bool, String> {
+        self.knows(child, parent)
+    }
+
+    fn know_again(&self, _: &Path, _: &Path) -> Result<(), String> {
+        unreachable!()
+    }
+
+    fn names_no_parent(&self, _: &Path) -> Result<(), String> {
+        Ok(())
+    }
+
     fn knows_its_parent(&self, _: &Path) -> Result<bool, String> {
         unreachable!()
+    }
+
+    fn is_unreadable(&self, _: &Path) -> bool {
+        false
     }
 
     fn is_damaged(&self, _: &Path) -> bool {
@@ -132,7 +152,7 @@ impl Disks for Empty {
     }
 
     fn set_parent(&self, _: &Path, _: &Path) -> Result<(), String> {
-        unreachable!()
+        Ok(())
     }
 
     fn parent_of(&self, child: &Path) -> Result<PathBuf, String> {

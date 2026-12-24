@@ -113,6 +113,25 @@ fn a_machine_whose_two_files_were_moved_away_can_go_back() {
     assert_eq!(read(&m.disk).unwrap(), ["installed"]);
 }
 
+/// An older version may have merged into another snapshot than its index says, and been cut off there. Told the one
+/// that the index says, the machine would start with what is in neither.
+#[test]
+fn a_disk_that_names_another_snapshot_is_not_told_the_wrong_one() {
+    let (m, first, into) = cut_off("cut-off-elsewhere", When::Start);
+    let other = snapshot_disk(&m.disk, first);
+    let mut disk = read_file(&m.disk).unwrap();
+    disk["parent"] = json!(other.to_str().unwrap());
+    fs::write(&m.disk, disk.to_string()).unwrap();
+    let mut changed = read_file(&other).unwrap();
+    changed["gen"] = json!(55);
+    fs::write(&other, changed.to_string()).unwrap();
+    let all = || [&m.disk, &into, &other].map(|file| fs::read(file).unwrap());
+    let before = all();
+    assert_eq!(repair(&m.disk, &Fake::default()), Ok(false));
+    revert(&m.disk, first, &Fake::default()).unwrap_err();
+    assert!(all() == before);
+}
+
 /// A machine from an earlier run may still have the disk open, and is ended only after this.
 #[test]
 fn a_disk_that_is_in_use_does_not_keep_the_machine_from_starting() {
@@ -133,17 +152,34 @@ fn no_other_disk_is_changed() {
         fn merge_into_parent(&self, _: &Path) -> Result<(), String> {
             unreachable!()
         }
+        fn knows(&self, child: &Path, parent: &Path) -> Result<bool, String> {
+            Fake::default().knows(child, parent)
+        }
+        fn names(&self, child: &Path, parent: &Path) -> Result<bool, String> {
+            Fake::default().names(child, parent)
+        }
+        fn know_again(&self, _: &Path, _: &Path) -> Result<(), String> {
+            unreachable!()
+        }
+        fn names_no_parent(&self, disk: &Path) -> Result<(), String> {
+            Fake::default().names_no_parent(disk)
+        }
         fn knows_its_parent(&self, _: &Path) -> Result<bool, String> {
             unreachable!()
+        }
+        fn is_unreadable(&self, disk: &Path) -> bool {
+            Fake::default().is_unreadable(disk)
         }
         fn is_damaged(&self, disk: &Path) -> bool {
             Fake::default().is_damaged(disk)
         }
-        fn set_parent(&self, _: &Path, _: &Path) -> Result<(), String> {
-            unreachable!()
+        fn set_parent(&self, child: &Path, parent: &Path) -> Result<(), String> {
+            // It's told only what it says already.
+            assert_eq!((self.names(child, parent), self.knows(child, parent)), (Ok(true), Ok(true)));
+            Ok(())
         }
-        fn parent_of(&self, child: &Path) -> Result<PathBuf, String> {
-            Fake::default().parent_of(child)
+        fn parent_of(&self, _: &Path) -> Result<PathBuf, String> {
+            unreachable!()
         }
         fn copy_secret(&self, _: &Path, _: &Path) -> Result<(), String> {
             unreachable!()

@@ -51,8 +51,29 @@ impl Disks for Files {
         Ok(())
     }
 
+    fn knows(&self, child: &Path, parent: &Path) -> Result<bool, String> {
+        Ok(self.parent_of(child)? == parent)
+    }
+
+    fn names(&self, child: &Path, parent: &Path) -> Result<bool, String> {
+        self.knows(child, parent)
+    }
+
+    fn know_again(&self, _: &Path, _: &Path) -> Result<(), String> {
+        unreachable!()
+    }
+
+    /// An odd index can have a disk made on itself.
+    fn names_no_parent(&self, _: &Path) -> Result<(), String> {
+        Ok(())
+    }
+
     fn knows_its_parent(&self, _: &Path) -> Result<bool, String> {
         Ok(true)
+    }
+
+    fn is_unreadable(&self, _: &Path) -> bool {
+        false
     }
 
     fn is_damaged(&self, _: &Path) -> bool {

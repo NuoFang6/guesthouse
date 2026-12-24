@@ -176,6 +176,8 @@ pub fn finish(disk: &Path, sink: &dyn Sink) -> Result<(), String> {
     if !files.is_file() {
         return Ok(());
     }
+    // It's made on nothing.
+    disk::names_no_parent(&files).map_err(|error| error.to_string())?;
     let mut attached = VirtualDisk::open(&files, disk::Kind::Vhdx).map_err(|error| error.to_string())?;
     attached.attach(false).map_err(|error| error.to_string())?;
     let found = volumes(&attached)?;

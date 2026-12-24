@@ -84,9 +84,8 @@ const SETS_UP: &str =
 
 /// Whether a machine of the app's may start on Guesthouse's own VMM. **This is the one place that switches it on.**
 ///
-/// It's off until the service checks where a disk says that its parent is before Windows opens it (the pull
-/// request from `pr/disk-parents`). A guest that took its VMM over can write that into its disk, and the service
-/// would follow it with all its rights. Until then nothing of it shows in the app, and no machine starts.
+/// It's off until the service's checks of a machine's disk are complete. Until then nothing of it shows in the app,
+/// and no machine starts.
 const MAY_START: bool = false;
 const NOT_YET: &str = "Guesthouse's own VMM isn't ready to run machines yet. Turn off Native Backend on the \
                        machine's Hardware page, and Hyper-V runs it.";

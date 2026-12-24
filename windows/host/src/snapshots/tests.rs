@@ -2,11 +2,17 @@ use super::*;
 use crate::firmware_state::of_hyper_v as state_file;
 use crate::identity::MachineId;
 use crate::identity::tests::identify;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 mod cut_off;
 mod half_made;
+mod held;
+#[cfg(windows)]
+mod names;
+#[cfg(windows)]
+mod watched;
 mod went_back;
 pub(super) mod whole_life;
 
@@ -43,9 +49,16 @@ fn read(path: &Path) -> Result<Vec<String>, String> {
 }
 
 /// The guest writes `what` to the disk.
+/// What a disk gets with each change of what's in it. A new one has that of the disk it's made on until then.
+fn another_identity() -> Value {
+    static NEXT: AtomicU64 = AtomicU64::new(1000);
+    json!(NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
 fn write(path: &Path, what: &str) {
     let mut disk = read_file(path).unwrap();
     disk["data"].as_array_mut().unwrap().push(json!(what));
+    disk["gen"] = another_identity();
     fs::write(path, disk.to_string()).unwrap();
 }
 
@@ -65,8 +78,7 @@ impl Disks for Fake {
         assert!(!child.exists(), "{} is made only once", child.display());
         read(parent)?;
         let generation = read_file(parent)?["gen"].clone();
-        let disk =
-            json!({"parent": parent.to_str().unwrap(), "parent_gen": generation, "gen": 0, "data": []});
+        let disk = json!({"parent": parent.to_str().unwrap(), "parent_gen": generation, "gen": generation, "data": []});
         fs::write(child, disk.to_string()).map_err(|error| error.to_string())
     }
 
@@ -78,8 +90,33 @@ impl Disks for Fake {
         for item in disk["data"].as_array().unwrap() {
             parent_disk["data"].as_array_mut().unwrap().push(item.clone());
         }
-        parent_disk["gen"] = json!(parent_disk["gen"].as_u64().unwrap() + 1);
+        parent_disk["gen"] = another_identity();
         fs::write(&parent, parent_disk.to_string()).map_err(|error| error.to_string())
+    }
+
+    fn knows(&self, child: &Path, parent: &Path) -> Result<bool, String> {
+        let is_there = self.names(child, parent)?;
+        let now = read_file(parent).map(|parent| parent["gen"].clone());
+        Ok(is_there && now.as_ref() == Ok(&read_file(child)?["parent_gen"]))
+    }
+
+    fn names(&self, child: &Path, parent: &Path) -> Result<bool, String> {
+        Ok(same_path(&self.parent_of(child)?, parent))
+    }
+
+    fn know_again(&self, child: &Path, parent: &Path) -> Result<(), String> {
+        if self.fail_next.replace(false) {
+            return Err("the disk couldn't be told".into());
+        }
+        assert_eq!(self.names(child, parent), Ok(true));
+        let mut disk = read_file(child)?;
+        disk["parent_gen"] = read_file(parent)?["gen"].clone();
+        fs::write(child, disk.to_string()).map_err(|error| error.to_string())
+    }
+
+    fn names_no_parent(&self, disk: &Path) -> Result<(), String> {
+        let named = read_file(disk)?["parent"].clone();
+        if named.is_null() { Ok(()) } else { Err(format!("{} names {named}", disk.display())) }
     }
 
     fn knows_its_parent(&self, child: &Path) -> Result<bool, String> {
@@ -89,17 +126,26 @@ impl Disks for Fake {
         Ok(read_file(Path::new(parent))?["gen"] == disk["parent_gen"])
     }
 
+    fn is_unreadable(&self, disk: &Path) -> bool {
+        self.is_damaged(disk)
+    }
+
     fn is_damaged(&self, disk: &Path) -> bool {
         self.not_in_use().is_ok() && read_file(disk).is_err_and(|error| error.contains("is damaged"))
     }
 
     fn set_parent(&self, child: &Path, parent: &Path) -> Result<(), String> {
+        if self.names(child, parent)? {
+            return Ok(());
+        }
         if self.fail_next.replace(false) {
             return Err("the disk couldn't be told".into());
         }
         let mut disk = read_file(child)?;
+        if disk["parent_gen"] != read_file(parent)?["gen"] {
+            return Err(format!("{} was made on another disk", child.display()));
+        }
         disk["parent"] = json!(parent.to_str().unwrap());
-        disk["parent_gen"] = read_file(parent)?["gen"].clone();
         fs::write(child, disk.to_string()).map_err(|error| error.to_string())
     }
 
@@ -442,8 +488,23 @@ fn a_disk_still_reading_the_old_copy_fails_the_relocation() {
         fn merge_into_parent(&self, child: &Path) -> Result<(), String> {
             self.0.merge_into_parent(child)
         }
+        fn knows(&self, child: &Path, parent: &Path) -> Result<bool, String> {
+            self.0.knows(child, parent)
+        }
+        fn names(&self, child: &Path, parent: &Path) -> Result<bool, String> {
+            self.0.names(child, parent)
+        }
+        fn know_again(&self, child: &Path, parent: &Path) -> Result<(), String> {
+            self.0.know_again(child, parent)
+        }
+        fn names_no_parent(&self, disk: &Path) -> Result<(), String> {
+            self.0.names_no_parent(disk)
+        }
         fn knows_its_parent(&self, child: &Path) -> Result<bool, String> {
             self.0.knows_its_parent(child)
+        }
+        fn is_unreadable(&self, disk: &Path) -> bool {
+            self.0.is_unreadable(disk)
         }
         fn is_damaged(&self, disk: &Path) -> bool {
             self.0.is_damaged(disk)

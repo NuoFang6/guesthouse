@@ -7,6 +7,7 @@
 //! It isn't shown what a power cut takes that is only in Windows' cache. So each file is flushed before it takes
 //! another's place.
 
+use super::held::Held;
 use super::*;
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -57,7 +58,7 @@ trait World: Sync {
 }
 
 /// The disks of a world, where the power can be cut in the midst of what Windows does too.
-struct Breaking<'a>(&'a dyn World, Box<dyn Disks>);
+struct Breaking<'a>(&'a dyn World, Held<Box<dyn Disks>>);
 
 impl Disks for Breaking<'_> {
     fn differencing(&self, child: &Path, parent: &Path) -> Result<(), String> {
@@ -76,7 +77,7 @@ impl Disks for Breaking<'_> {
         let changed = || {
             self.0.give_another_identity(&parent);
             may_be_cut_off();
-            self.1.set_parent(child, &parent)
+            self.1.know_again(child, &parent)
         };
         changed()?;
         may_be_cut_off();
@@ -87,8 +88,30 @@ impl Disks for Breaking<'_> {
         Ok(())
     }
 
+    fn knows(&self, child: &Path, parent: &Path) -> Result<bool, String> {
+        self.1.knows(child, parent)
+    }
+
+    fn names(&self, child: &Path, parent: &Path) -> Result<bool, String> {
+        self.1.names(child, parent)
+    }
+
+    fn names_no_parent(&self, disk: &Path) -> Result<(), String> {
+        self.1.names_no_parent(disk)
+    }
+
+    fn know_again(&self, child: &Path, parent: &Path) -> Result<(), String> {
+        self.1.know_again(child, parent)?;
+        may_be_cut_off();
+        Ok(())
+    }
+
     fn knows_its_parent(&self, child: &Path) -> Result<bool, String> {
         self.1.knows_its_parent(child)
+    }
+
+    fn is_unreadable(&self, disk: &Path) -> bool {
+        self.1.is_unreadable(disk)
     }
 
     fn is_damaged(&self, disk: &Path) -> bool {
@@ -177,7 +200,7 @@ struct Life<'a> {
 
 impl Life<'_> {
     fn disks(&self) -> Breaking<'_> {
-        Breaking(self.world, self.world.disks())
+        Breaking(self.world, Held::new(self.world.disks()))
     }
 
     fn has(&self, disk: &Path) -> Has {
@@ -363,7 +386,7 @@ impl World for Model {
 
     fn give_another_identity(&self, disk: &Path) {
         let mut changed = read_file(disk).unwrap();
-        changed["gen"] = json!(changed["gen"].as_u64().unwrap() + 100);
+        changed["gen"] = another_identity();
         fs::write(disk, changed.to_string()).unwrap();
     }
 

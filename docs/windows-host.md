@@ -406,7 +406,7 @@ What hasn't been tried:
 
 A machine runs on Hyper-V unless its Native Backend switch is on, which is experimental and off for every machine. On, the service starts `guesthouse-vmm.exe` (`shared/vmm`) for it instead, which runs the guest through the Windows Hypervisor Platform.
 
-**No machine of the app's starts on it yet, and the app doesn't show the switch.** One constant keeps it so, `MAY_START` in `windows/host/src/windows/native_vmm.rs`, until the service checks where a disk says that its parent is before Windows opens it. A guest that took its VMM over could write that into its disk, and the service would follow it with all its rights. The rest of this section is what holds once it's on. The tests go past it with parts of their own.
+**No machine of the app's starts on it yet, and the app doesn't show the switch.** One constant keeps it so, `MAY_START` in `windows/host/src/windows/native_vmm.rs`, until the service's checks of a machine's disk are complete. The rest of this section is what holds once it's on. The tests go past it with parts of their own.
 
 The switch then shows on every PC. Where something is missing, it can't be turned on and says what that is: a file that isn't installed, by its name, or the Windows feature Windows Hypervisor Platform. A machine that has it on already can always be taken off it. A machine that can't run on it is refused with all that's missing named, rather than started without it, and nothing of it is changed. What is refused is in one place, `windows/host/src/native_vmm.rs`, and so are the VMM's command line and the list of the files that it's let at.
 

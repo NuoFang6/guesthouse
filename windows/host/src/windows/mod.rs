@@ -18,7 +18,7 @@ use crate::machine::{Guest, Machine};
 use crate::record::{Record, files_disk};
 use crate::screen;
 use crate::settings::{BootSettings, GpuChoice, Share};
-use guesthouse_hcs::disk::{Kind, VirtualDisk, Volume};
+use guesthouse_hcs::disk::{self, Kind, VirtualDisk, Volume};
 use guesthouse_hcs::drivers::copy_driver;
 use guesthouse_hcs::gpu::{self, Card};
 use guesthouse_hcs::guest_volume::{Grant, GuestVolume};
@@ -93,7 +93,7 @@ pub fn grow_disk(disk: &Path, size_gb: u64) -> Result<(), String> {
         return Err("A disk with snapshots can't grow, as it's made on them. Delete them first.".into());
     }
     let bytes = size_gb * prepare::BYTES_PER_GB;
-    let opened = VirtualDisk::open(disk, Kind::Vhdx).map_err(|error| error.to_string())?;
+    let opened = open_machine_disk(disk)?;
     let now = opened.size().map_err(|error| error.to_string())?;
     if bytes < now {
         return Err(format!(
@@ -107,7 +107,27 @@ pub fn grow_disk(disk: &Path, size_gb: u64) -> Result<(), String> {
     opened.grow(bytes).map_err(|error| error.to_string())
 }
 
-/// Snapshots' disks, through virtdisk.dll.
+/// Opens a machine's disk with the ones it's made on, which are the snapshots that its index names.
+fn open_machine_disk(disk: &Path) -> Result<VirtualDisk, String> {
+    crate::snapshots::hold_to_index(disk, &RealDisks)?;
+    VirtualDisk::open(disk, Kind::Vhdx).map_err(|error| error.to_string())
+}
+
+/// Has a machine's disk name the ones it's made on, before Hyper-V opens it. The machine may only just have
+/// stopped.
+fn hold_when_released(disk: &Path) -> Result<(), String> {
+    let started = Instant::now();
+    loop {
+        match crate::snapshots::hold_to_index(disk, &RealDisks) {
+            Err(_) if started.elapsed() < Duration::from_secs(RELEASE_SECONDS) => {
+                thread::sleep(Duration::from_millis(500));
+            }
+            held => return held,
+        }
+    }
+}
+
+/// Snapshots' disks, through virtdisk.dll, and without it as long as it isn't known where a disk's parent is.
 pub struct RealDisks;
 
 impl crate::snapshots::Disks for RealDisks {
@@ -120,6 +140,18 @@ impl crate::snapshots::Disks for RealDisks {
         opened.merge_into_parent().map_err(|error| error.to_string())
     }
 
+    fn knows(&self, child: &Path, parent: &Path) -> Result<bool, String> {
+        disk::knows(child, parent).map_err(|error| error.to_string())
+    }
+
+    fn names(&self, child: &Path, parent: &Path) -> Result<bool, String> {
+        disk::names(child, parent).map_err(|error| error.to_string())
+    }
+
+    fn know_again(&self, child: &Path, parent: &Path) -> Result<(), String> {
+        disk::know_again(child, parent).map_err(|error| error.to_string())
+    }
+
     fn knows_its_parent(&self, child: &Path) -> Result<bool, String> {
         match VirtualDisk::open(child, Kind::Vhdx) {
             Ok(_) => Ok(true),
@@ -128,13 +160,20 @@ impl crate::snapshots::Disks for RealDisks {
         }
     }
 
+    fn is_unreadable(&self, disk: &Path) -> bool {
+        disk::is_unreadable(disk)
+    }
+
     fn is_damaged(&self, disk: &Path) -> bool {
         VirtualDisk::open_alone(disk).is_err_and(|error| error.is_damaged())
     }
 
     fn set_parent(&self, child: &Path, parent: &Path) -> Result<(), String> {
-        let opened = VirtualDisk::open_alone(child).map_err(|error| error.to_string())?;
-        opened.set_parent(parent).map_err(|error| error.to_string())
+        disk::name_parent(child, parent).map_err(|error| error.to_string())
+    }
+
+    fn names_no_parent(&self, disk: &Path) -> Result<(), String> {
+        disk::names_no_parent(disk).map_err(|error| error.to_string())
     }
 
     fn parent_of(&self, child: &Path) -> Result<PathBuf, String> {
@@ -149,7 +188,7 @@ impl crate::snapshots::Disks for RealDisks {
 
 /// The largest a machine's disk may grow to now, in whole GB.
 pub fn disk_size_gb(disk: &Path) -> Result<u64, String> {
-    let opened = VirtualDisk::open(disk, Kind::Vhdx).map_err(|error| error.to_string())?;
+    let opened = open_machine_disk(disk)?;
     Ok(opened.size().map_err(|error| error.to_string())? / prepare::BYTES_PER_GB)
 }
 
@@ -239,7 +278,7 @@ fn refresh_windows_disk(
 ) -> Result<(), String> {
     let setup = screen_setup();
     // Attached at every boot, even with nothing else to give, as the share's file may have to go.
-    let mut attached = VirtualDisk::open(disk, Kind::Vhdx).map_err(|error| error.to_string())?;
+    let mut attached = open_machine_disk(disk)?;
     attached.attach(false).map_err(|error| error.to_string())?;
     let windows = volumes(&attached)?
         .into_iter()
@@ -464,8 +503,10 @@ const RELEASE_SECONDS: u64 = 30;
 fn print_guest_report(disk: &Path, sink: &dyn Sink) {
     let started = Instant::now();
     let attached = loop {
-        let opened =
-            VirtualDisk::open(disk, Kind::Vhdx).and_then(|mut opened| opened.attach(false).map(|()| opened));
+        let opened = open_machine_disk(disk).and_then(|mut opened| match opened.attach(false) {
+            Ok(()) => Ok(opened),
+            Err(error) => Err(error.to_string()),
+        });
         match opened {
             Ok(opened) => break opened,
             Err(_) if started.elapsed() < Duration::from_secs(RELEASE_SECONDS) => {
