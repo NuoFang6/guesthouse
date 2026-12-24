@@ -338,7 +338,7 @@ function Add-Winfsp($Pin, [string]$To) {
 Push-Location $root
 try {
     Invoke-Native 'the installer build' { cargo build --release --locked -p guesthouse-installer-windows }
-    $meta = & cargo metadata --format-version 1 --locked | ConvertFrom-Json
+    $meta = & cargo metadata --format-version 1 --locked --no-deps | ConvertFrom-Json
     $release = Join-Path $meta.target_directory 'release'
 
     if (-not $Payload) {
@@ -471,8 +471,9 @@ try {
         -NoNewWindow -Wait -PassThru -RedirectStandardOutput $report
     Get-Content $report
     if ($p.ExitCode -ne 0) { throw "packing failed ($($p.ExitCode))" }
-    # Also of a payload that was made before, as one whose files were signed since.
-    if (Test-Path -LiteralPath (Join-Path $Payload 'guesthouse-vmm.exe')) {
+    # Also of a payload that was made before, as one whose files were signed since. One part of the own VMM is enough to
+    # ask for all of them.
+    if ('guesthouse-vmm.exe', 'guesthouse-tpm.exe', 'firmware' | Where-Object { Test-Path -LiteralPath (Join-Path $Payload $_) }) {
         Assert-OwnVmmPacked $exe $setup $Payload (Join-Path $Out 'packed.txt')
     }
     # Its SHA-256 beside it, as sha256sum writes one ("<hex>  <file>"), for whoever downloads it.
