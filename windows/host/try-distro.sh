@@ -1,0 +1,61 @@
+#!/bin/sh
+# Sets up a distribution on Guesthouse's own VMM as New Machine makes it, and starts it from its own disk, without the
+# installed service, without administrator rights and with no window. For Git Bash on Windows.
+#
+# Usage: try-distro.sh DISTRO IMAGES TRIAL [MINUTES]
+#   DISTRO   ubuntu, fedora, debian or arch
+#   IMAGES   a folder that has DISTRO/ with the installer and its publisher's lists, downloaded by hand
+#   TRIAL    a new folder, where the machine and trial.log go. They stay there.
+#   MINUTES  how long setting it up may take, 60 if it isn't said
+# GUESTHOUSE_TEST_FIRMWARE names the folder with the built firmware.
+#
+# The guest downloads its packages from its distribution's servers. It has 2 GB of memory and 2 processors.
+set -eu
+distro=$1
+images=$(cygpath -m "$2")/$distro
+trial=$(cygpath -m "$3")
+minutes=${4:-60}
+least_free=$((100 * 1000 * 1000 * 1000))
+cd "$(dirname "$0")/../.."
+: "${GUESTHOUSE_TEST_FIRMWARE:?names no folder}"
+
+if [ -e "$trial" ]; then
+    echo "$trial is there already."
+    exit 1
+fi
+free=$(df -B1 --output=avail "$(dirname "$trial")" | tail -n 1 | tr -d ' ')
+# As much as a guest and the copy of its installer take.
+if [ "$free" -lt $((least_free + 20 * 1000 * 1000 * 1000)) ]; then
+    echo "Only $free bytes are free, and 100 GB have to stay."
+    exit 1
+fi
+
+run() {
+    package=$1
+    name=$2
+    echo "== $name"
+    cargo test --locked -j 4 -p "$package" --lib -- --ignored --exact --nocapture "$name" 2>&1 | tee -a "$trial/test.log"
+    # The test's own word, as the pipe has only what tee says.
+    tail -n 5 "$trial/test.log" | grep -q "1 passed"
+}
+
+cargo build --locked -j 4 -p guesthouse-vmm --bin guesthouse-vmm
+mkdir -p "$trial/iso"
+# Nothing reads the image before its checksum and its publisher's signature are checked, by the service's own code.
+GUESTHOUSE_TEST_IMAGES=$images
+export GUESTHOUSE_TEST_IMAGES
+run guesthouse-service fetch::tests::an_installer_downloaded_by_hand_is_the_one_its_publisher_signed
+image=$(ls "$images"/*.iso)
+
+# What the files disk takes of it. Windows' own tar reads an ISO with nothing attached.
+tar=$(cygpath -u "$SYSTEMROOT")/System32/tar.exe
+"$tar" -xf "$image" -C "$trial/iso" --include '.disk/info' --include 'EFI/*' --include 'casper/vmlinuz' \
+    --include 'casper/initrd' --include 'install.amd/vmlinuz' --include 'install.amd/initrd.gz' \
+    --include 'images/pxeboot/*' --include 'arch/boot/x86_64/*' --include 'loader/*'
+
+export GUESTHOUSE_TRIAL="$trial" GUESTHOUSE_TRIAL_IMAGE="$image" GUESTHOUSE_TRIAL_ISO="$trial/iso" \
+    GUESTHOUSE_TRIAL_MINUTES="$minutes"
+tests=windows::native_vmm::tests::distro
+run guesthouse-host-windows $tests::a_distribution_is_set_up_on_the_own_vmm
+run guesthouse-host-windows $tests::a_distribution_that_was_set_up_starts_from_its_own_disk
+du -sm "$trial"/*
