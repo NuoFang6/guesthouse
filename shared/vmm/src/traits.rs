@@ -241,6 +241,12 @@ pub trait VmControlTarget: Send + Sync {
         Err("disc drive is not attached".to_string())
     }
 
+    /// Write what the guest shows into a new file at `path`, as a BMP, and return its width and height
+    /// (`screendump` RPC).
+    fn screendump(&self, _path: &str) -> Result<(u32, u32), String> {
+        Err("pictures of the screen are not there on this host yet".to_string())
+    }
+
     /// List device IDs of host USB devices currently attached via `usb-helper` (`usb_list` RPC).
     fn usb_list(&self) -> Vec<String> {
         Vec::new()

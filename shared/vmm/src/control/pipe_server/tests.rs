@@ -24,6 +24,8 @@ struct Vm {
     powerdowns: AtomicUsize,
     quits: AtomicUsize,
     input: Mutex<Vec<VmmInputEvent>>,
+    /// Refuses input, as with a full queue in the guest.
+    full: AtomicBool,
 }
 
 impl VmControlTarget for Vm {
@@ -65,6 +67,9 @@ impl VmControlTarget for Vm {
     }
 
     fn send_input(&self, events: &[VmmInputEvent]) -> Result<(), String> {
+        if self.full.load(Ordering::SeqCst) {
+            return Err("full".to_string());
+        }
         self.input.lock().unwrap().extend_from_slice(events);
         Ok(())
     }
@@ -331,6 +336,23 @@ fn keys_of_a_client_that_left_are_let_go() {
     wait_for(|| vm.input.lock().unwrap().len() > pressed);
     let input = vm.input.lock().unwrap();
     assert!(matches!(input[pressed], VmmInputEvent::Key { code: 30, down: false }), "{input:?}");
+}
+
+#[test]
+fn a_key_let_go_in_a_batch_that_is_refused_does_not_stay_down() {
+    let (vm, name, _server) = serve(NEVER);
+    let key = |code, down| json!({"kind": "key", "code": code, "down": down});
+    let press = json!({"op": "send_input", "events": [key(30, true)]});
+    let (mut client, answer) = ask_in_time(&name, &format!("{press}\n"));
+    assert_eq!(answer, json!({"ok": true}));
+    vm.input.lock().unwrap().clear();
+    vm.full.store(true, Ordering::SeqCst);
+    let next = json!({"op": "send_input", "events": [key(30, false), key(31, true)]});
+    assert_eq!(ask(&mut client, &next)["ok"], false);
+    vm.full.store(false, Ordering::SeqCst);
+    wait_for(|| !vm.input.lock().unwrap().is_empty());
+    let up = |code| VmmInputEvent::Key { code, down: false };
+    assert_eq!(*vm.input.lock().unwrap(), [up(30), VmmInputEvent::Sync]);
 }
 
 #[test]

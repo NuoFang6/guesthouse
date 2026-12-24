@@ -10,6 +10,8 @@ use super::device::{
     string_descriptor,
 };
 use super::regs::SPEED_HIGH;
+use crate::control::MAX_INPUT_EVENTS_PER_RPC;
+use crate::traits::VmmInputEvent;
 
 // HID class-specific requests.
 const HID_GET_REPORT: u8 = 0x01;
@@ -20,6 +22,8 @@ const HID_SET_IDLE: u8 = 0x0a;
 const HID_SET_PROTOCOL: u8 = 0x0b;
 
 const MAX_QUEUED_REPORTS: usize = 64;
+/// The keyboard's. Any batch fits, once the guest has taken what came before it.
+const MAX_QUEUED_KEYS: usize = MAX_INPUT_EVENTS_PER_RPC;
 
 /// Standard 63-byte USB HID Boot Keyboard report descriptor (8-byte report).
 const KEYBOARD_REPORT_DESC: &[u8] = &[
@@ -180,17 +184,24 @@ impl UsbHidKeyboard {
         self.config_value != 0
     }
 
+    /// Whether the guest can get all of these keys. Those that are only let go always fit: one that stays down is
+    /// worse than one that never came, and no more can be let go than are down.
+    pub(super) fn has_room_for(&self, events: &[VmmInputEvent]) -> bool {
+        let changes = events.iter().filter(|event| matches!(event, VmmInputEvent::Key { .. })).count();
+        let pressed = events.iter().any(|event| matches!(event, VmmInputEvent::Key { down: true, .. }));
+        !pressed || self.reports.len() + changes <= MAX_QUEUED_KEYS
+    }
+
+    /// For keys that [`Self::has_room_for`] has room for.
     pub(super) fn push_evdev(&mut self, evdev: u16, down: bool) {
+        let before = self.current_report();
         if let Some(bit) = evdev_to_modifier_bit(evdev) {
             if down {
                 self.modifiers |= bit;
             } else {
                 self.modifiers &= !bit;
             }
-            self.enqueue_report();
-            return;
-        }
-        if let Some(usage) = evdev_to_hid_usage(evdev) {
+        } else if let Some(usage) = evdev_to_hid_usage(evdev) {
             if down {
                 if self.pressed.len() < 6 {
                     self.pressed.insert(usage);
@@ -198,7 +209,10 @@ impl UsbHidKeyboard {
             } else {
                 self.pressed.remove(&usage);
             }
-            self.enqueue_report();
+        }
+        // Each report says all that is down, so one more of the same would tell the guest nothing.
+        if self.current_report() != before {
+            self.reports.push_back(self.current_report());
         }
     }
 
@@ -208,7 +222,7 @@ impl UsbHidKeyboard {
         }
         self.modifiers = 0;
         self.pressed.clear();
-        self.enqueue_report();
+        self.reports.push_back(self.current_report());
         true
     }
 
@@ -219,13 +233,6 @@ impl UsbHidKeyboard {
             r[2 + i] = usage;
         }
         r
-    }
-
-    fn enqueue_report(&mut self) {
-        if self.reports.len() >= MAX_QUEUED_REPORTS {
-            self.reports.pop_front();
-        }
-        self.reports.push_back(self.current_report());
     }
 }
 

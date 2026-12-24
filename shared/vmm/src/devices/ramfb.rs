@@ -556,6 +556,9 @@ impl Drop for RamFbPublisher {
     }
 }
 
+mod picture;
+pub use picture::Picture;
+
 #[cfg(target_os = "linux")]
 mod linux_sink;
 

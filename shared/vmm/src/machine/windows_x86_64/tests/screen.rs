@@ -282,6 +282,74 @@ fn a_guest_is_seen_and_typed_at_by_other_programs_through_a_pause_and_a_restart(
     assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
 }
 
+/// The pixels of a BMP file as the VMM writes it.
+fn pixels_of(file: &Path) -> Vec<u32> {
+    let file = std::fs::read(file).unwrap();
+    file[54..].as_chunks::<4>().0.iter().map(|pixel| u32::from_le_bytes(*pixel)).collect()
+}
+
+/// No viewer comes here, so no graphics card is opened either.
+#[test]
+fn pictures_are_taken_through_the_control_pipe_and_never_over_a_file() {
+    if !has_hypervisor() {
+        return;
+    }
+    let _turn = one_at_a_time();
+    let folder = tempfile::tempdir().unwrap();
+    let file = |name: &str| folder.path().join(name);
+    std::fs::write(file("code.fd"), drawing_firmware()).unwrap();
+    std::fs::write(file("vars.fd"), [0xff; 4096]).unwrap();
+    let [frames, input, control] = [new_name(), new_name(), new_name()];
+    let cfg = MachineConfig {
+        cpus: 1,
+        no_net: true,
+        memory_mb: 64,
+        code_path: file("code.fd"),
+        vars_path: file("vars.fd"),
+        frame_sock: Some(frames.into()),
+        input_sock: Some(input.clone().into()),
+        vmm_sock: Some(control.clone().into()),
+        ..MachineConfig::default()
+    };
+    let machine = WindowsMachine::new(&cfg).unwrap();
+    end_after(&machine, 2 * LIMIT);
+    let take = |name: &str| {
+        let mut control = Client::connect(&control);
+        control.say(&format!("{}\n", json!({"op": "screendump", "path": file(name)})));
+        hear(&mut control)
+    };
+    // The guest draws after its start and after each key, and says nothing when it is done.
+    let wait_for = |byte: u8| {
+        let started = Instant::now();
+        for n in 0.. {
+            let name = format!("{byte}-{n}.bmp");
+            let answer = take(&name);
+            if answer["ok"] == true {
+                assert_eq!((&answer["width"], &answer["height"]), (&json!(WIDTH), &json!(HEIGHT)));
+                if pixels_of(&file(&name)) == picture_after(byte).pixels {
+                    return name;
+                }
+            }
+            assert!(started.elapsed() < LIMIT, "the last answer: {answer}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        unreachable!()
+    };
+    let end = std::thread::scope(|scope| {
+        let guest = scope.spawn(|| machine.run());
+        let _ends = Ends(machine.vcpus.remote());
+        let first = wait_for(0);
+        let mut keys = keyboard(&input);
+        press(&mut keys, "a");
+        wait_for(b'a');
+        assert_eq!(take(&first)["ok"], false, "a file that is there");
+        assert_eq!(pixels_of(&file(&first)), picture_after(0).pixels);
+        press(&mut keys, "q");
+        guest.join().unwrap()
+    });
+    assert_eq!(end, ExitReason::PowerOff);
+}
+
 const HANGING: &str = "GUESTHOUSE_TEST_HANGING_DRIVER";
 const SAVED: &str = "all is saved";
 /// Another status than that of a test that fails.

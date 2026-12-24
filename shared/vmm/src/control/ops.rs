@@ -126,6 +126,11 @@ pub fn dispatch_rpc_with_fd(
             ok_or_err(target.change_disc(req["path"].as_str(), req["force"].as_bool().unwrap_or(false)))
         }
         "disc_eject" => ok_or_err(target.eject_disc()),
+        "screendump" => match req["path"].as_str().map(|path| target.screendump(path)) {
+            Some(Ok((width, height))) => (json!({"ok": true, "width": width, "height": height}), false),
+            Some(Err(err)) => (json!({"ok": false, "error": err}), false),
+            None => (json!({"ok": false, "error": "missing 'path' field"}), false),
+        },
         "usb_list" => (json!({"ok": true, "devices": target.usb_list()}), false),
         "usb_attach" => {
             let Some(device_id) = req["device_id"].as_str() else {

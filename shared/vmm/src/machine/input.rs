@@ -128,8 +128,7 @@ impl MachineInputRouter {
             && xhci.has_keyboard_ready()
         {
             self.xhci_had_input.store(true, Ordering::Release);
-            xhci.inject_key(evdev);
-            return Ok(());
+            return xhci.inject_key(evdev);
         }
 
         // Pre-OS UEFI boot (or USB/Kosm-Input absent): route common boot/ASCII keys to serial RX.
@@ -139,12 +138,13 @@ impl MachineInputRouter {
         Ok(())
     }
 
-    fn send_usb(&self, events: &[VmmInputEvent]) -> bool {
-        let sent = self.xhci.as_ref().is_some_and(|xhci| xhci.inject_input(events));
+    fn send_usb(&self, events: &[VmmInputEvent]) -> Result<bool, String> {
+        let Some(xhci) = &self.xhci else { return Ok(false) };
+        let sent = xhci.inject_input(events)?;
         if sent {
             self.xhci_had_input.store(true, Ordering::Release);
         }
-        sent
+        Ok(sent)
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -185,7 +185,7 @@ impl MachineInputRouter {
             }
 
             // Pre-OS UEFI / WinPE: prefer xHCI USB HID keyboard/tablet when configured.
-            if self.send_usb(events) {
+            if self.send_usb(events)? {
                 return Ok(());
             }
 
@@ -201,7 +201,7 @@ impl MachineInputRouter {
             return Ok(());
         }
 
-        if self.send_usb(events) {
+        if self.send_usb(events)? {
             return Ok(());
         }
 
@@ -363,10 +363,23 @@ mod tests {
     use crate::pci::ecam::PciEcamDevice;
     #[cfg(unix)]
     use crate::pci::parse_kosm_bus_services;
+    use crate::pci::xhci::tests::with_a_keyboard;
     use crate::traits::MmioDevice;
 
     fn read_pl011_rx(uart: &Pl011, count: usize) -> Vec<u8> {
         (0..count).map(|_| uart.read(0x000, 4) as u8).collect()
+    }
+
+    #[test]
+    fn whoever_types_faster_than_the_usb_keyboard_is_read_is_told() {
+        let pl011 = Arc::new(Pl011::with_writer(Arc::new(FakeIrqSink::new()), None));
+        let router = MachineInputRouter::with_xhci(None, Some(with_a_keyboard()), pl011);
+        let key = |down| VmmInputEvent::Key { code: 30, down };
+        let taken = (0..1000).take_while(|_| router.send_input(&[key(true), key(false)]).is_ok()).count();
+        assert_eq!(taken, 64);
+        assert!(router.send_input(&[key(true)]).unwrap_err().contains("has yet to take"));
+        assert!(router.send_key("a").is_err());
+        router.send_input(&[key(false)]).unwrap();
     }
 
     #[test]
