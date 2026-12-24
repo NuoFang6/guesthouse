@@ -74,7 +74,8 @@ fn the_setups_changes_are_listed_then_readied_for_the_next_start() {
     }
     let armed = ask_admin(&setup.service, true, Request::DriveSetup { name: "arch".into(), remove: false });
     assert!(matches!(armed.as_slice(), [Answer::Done { reason: None }]), "{armed:?}");
-    assert_eq!(*setup.service.work.drive_setups.lock().unwrap(), [(source(&[1, 2]), false)]);
+    let readied = [(source(&[1, 2]), false, GpuChoice::Default)];
+    assert_eq!(*setup.service.work.drive_setups.lock().unwrap(), readied);
 }
 
 #[test]
@@ -114,4 +115,18 @@ fn a_drive_confirmed_while_the_setup_reads_the_one_before_stops_the_setup() {
     }));
     assert_eq!(ready(), [Answer::Done { reason: None }]);
     assert_eq!(setup.service.work.drive_setups.lock().unwrap().len(), 1);
+}
+
+/// Its card can be out of the PC by then, and looking for it would stop the removal.
+#[test]
+fn a_removal_asks_for_no_card_and_a_setup_for_the_machines() {
+    let setup = setup("drive-removal-card", Pretend::default());
+    ask_admin(&setup.service, true, from_drive(&setup, "arch", &[1, 2]));
+    setup.service.machines.lock().get_mut("arch").unwrap().settings.card = Card::Named("Taken out".into());
+    for (remove, card) in [(false, GpuChoice::Matching("Taken out".into())), (true, GpuChoice::None)] {
+        let ready = Request::DriveSetup { name: "arch".into(), remove };
+        assert_eq!(ask_admin(&setup.service, true, ready), [Answer::Done { reason: None }]);
+        let readied = setup.service.work.drive_setups.lock().unwrap().pop();
+        assert_eq!(readied, Some((source(&[1, 2]), remove, card)));
+    }
 }
