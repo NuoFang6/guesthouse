@@ -185,6 +185,24 @@ try {
             Assert-NoPrivateKey $file
         }
     }
+    # No program here makes one, so by hand, as RFC 8410 has it.
+    Test-Refused 'a private key (Ed25519) in the middle of a file' 'looks like a private key' {
+        $file = Join-Path $work 'with-a-key.bin'
+        $drawn = New-Object byte[] 32
+        [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($drawn)
+        [System.IO.File]::WriteAllBytes($file, [byte[]](@(0) * 100 + 0x30, 0x2E, 2, 1, 0, 0x30, 5, 6, 3, 0x2B, 0x65, 0x70, 4, 0x22, 4, 0x20 + $drawn + @(0) * 100))
+        Assert-NoPrivateKey $file
+    }
+    Test-That 'a program that can write keys is let through' {
+        $file = Join-Path $work 'only-forms.bin'
+        # Each form up to where the key goes, with what programs have after it: its next part, zeros or words.
+        $ed = 0x30, 0x51, 2, 1, 1, 0x30, 5, 6, 3, 0x2B, 0x65, 0x70, 4, 0x22, 4, 0x20
+        $sec1 = 0x30, 0x6B, 2, 1, 1, 4, 0x20
+        $words = [System.Text.Encoding]::ASCII.GetBytes('-----BEGIN PRIVATE KEY-----called `Result::unwrap()` on an `Err` value')
+        [System.IO.File]::WriteAllBytes($file, [byte[]]($ed + 0x81, 0x21, 0, 0x75, 0x15 + $words + $sec1 + 0xA1, 0x44, 3, 0x42, 0 + $words + $ed + $words + $sec1 + @(0) * 40))
+        Assert-NoPrivateKey $file
+        $true
+    }
     Test-That 'a certificate and its public key are let through' {
         $request = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=Test', $rsa,
             [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)

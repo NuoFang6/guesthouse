@@ -64,16 +64,20 @@ function Get-BuiltBy([string]$About) {
 }
 
 # Stops if a private key is in $File, in one of the forms that programs keep them in. It sees no key that is
-# compressed or encrypted, and none that is only a number.
+# compressed or encrypted, and none that is only a number. Programs that write keys have the beginnings of these forms
+# in them without a key, so what comes after one has to look drawn at random: no zeros in a row, no words, and not
+# the form's own next part.
 function Assert-NoPrivateKey([string]$File) {
     if ($File -match '\.(pfx|p12|pem|key|pvk|snk|ppk)$') { throw "$File is called as a private key is. Nothing like it is published." }
     $text = [System.Text.Encoding]::GetEncoding(28591).GetString([System.IO.File]::ReadAllBytes($File))
+    $random = '(?![\s\S]{0,29}\x00{3})(?![\s\S]{0,20}[\x20-\x7E]{12})[\s\S]{32}'
     $kinds = [ordered]@{
         'PEM'            = '-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----(?:\r?\n|\\n)(?:[A-Za-z0-9+/=]{16}|Proc-Type)'
         'PuTTY'          = 'PuTTY-User-Key-File-\d: '
-        'PKCS #8'        = '\x02\x01[\x00\x01]\x30[\x05-\x20]\x06(?:\x09\x2A\x86\x48\x86\xF7\x0D\x01\x01[\x01\x0A]|\x07\x2A\x86\x48\xCE\x3D\x02\x01|\x03\x2B\x65[\x6E-\x71]\x04[\x22\x30\x3B\x3C])'
-        'PKCS #1'        = '\x30\x82[\s\S]{2}\x02\x01\x00\x02(?:\x81\x81|\x82[\x01-\x04]\x01)\x00[\x80-\xFF]'
-        'SEC 1'          = '\x30(?:[\x25-\x7F]|\x81[\x80-\xFF])\x02\x01\x01\x04(?:\x20[\s\S]{32}|\x30[\s\S]{48}|\x42[\s\S]{66})(?:\xA0[\x05-\x0B]\x06|\xA1[\x40-\x90]\x03)'
+        # Also within PKCS #8.
+        'RSA'            = "\x30\x82[\s\S]{2}\x02\x01\x00\x02(?:\x81\x81|\x82[\x01-\x04]\x01)\x00[\x80-\xFF]$random"
+        'EC'             = "\x30(?:[\x25-\x7F]|\x81[\x80-\xFF])\x02\x01\x01\x04[\x20\x30\x42](?!\xA1[\x44\x64]\x03|\xA0[\x05-\x0B]\x06)$random"
+        'Ed25519'        = "\x02\x01[\x00\x01]\x30\x05\x06\x03\x2B\x65[\x6E-\x71]\x04[\x22\x30\x3A\x3B]\x04[\x20\x2E\x38\x39](?!\x81[\x21\x3A]\x00)$random"
         'PKCS #12'       = '\x30\x82[\s\S]{2}\x02\x01\x03\x30(?:\x82[\s\S]{2}|\x80)\x06\x09\x2A\x86\x48\x86\xF7\x0D\x01\x07'
         "Windows' (RSA)" = 'RSA[23]\x00[\x04\x08\x0C\x10]\x00\x00(?:[\x01-\x08]\x00\x00\x00|\x01\x00\x01\x00)'
         "Windows' (EC)"  = 'EC[SK][246](?:\x20|\x30|\x42)\x00\x00\x00'

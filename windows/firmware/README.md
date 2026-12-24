@@ -8,7 +8,7 @@
 | `OVMF_VARS.fd` | Empty variables. A machine that starts with them has no Secure Boot until somebody puts keys in. |
 | `OVMF_VARS.secboot.fd` | Variables with the keys, so Secure Boot is on from the first start. |
 | `keys/` | The certificates in it. `platform-key.cer` is made new in each build, unless `-PlatformKey` names an older one. Its private half is never written anywhere. |
-| `licences/`, `built-from.txt`, `SHA256SUMS` | What a release has to carry, and what this was made from. |
+| `licences/`, `built-from.txt`, `SHA256SUMS` | What a release has to carry, and what this was made from. `Built by:` is a hash over `build.ps1` and the tool below, and a release takes only a firmware by its own checkout's. |
 
 Each machine gets its own copy of one of the variable files, which `guesthouse-vmm --code OVMF_CODE.fd --uefi-vars COPY.fd` keeps up to date.
 

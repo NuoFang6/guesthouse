@@ -159,11 +159,23 @@ If the release is wrong, publish a new version: a file on the file drop never ch
 
 ### Guesthouse's own VMM
 
-The installer carries what a machine on [Guesthouse's own VMM](docs/windows-host.md#guesthouses-own-vmm) needs if the script gets both `-Firmware FOLDER` and `-TpmLibrary FOLDER`. Without them, machines of that installer run on Hyper-V only. As long as no machine may start on it (`MAY_START` in `windows/host/src/windows/native_vmm.rs`), a release needs neither. Once one may, the script stops without them.
+The installer carries what a machine on [Guesthouse's own VMM](docs/windows-host.md#guesthouses-own-vmm) needs if the script gets both `-Firmware FOLDER` and `-TpmLibrary FOLDER`. Without them, machines of that installer run on Hyper-V only. As long as no machine may start on it (`MAY_START` in `windows/host/src/windows/native_vmm.rs`), a release needs neither. Once one may, the script stops without them. It also does once `windows/own-vmm-parts.json` is there.
 
-Both are built by hand before, from the same checkout of EDK2, as [windows/firmware/README.md](windows/firmware/README.md) and [windows/tpm/README.md](windows/tpm/README.md) say. The scripts download nothing. The firmware has to be built with `-Revocations`, as the installer's script refuses one that lets known bad boot loaders start. Every file is checked against the folder's `SHA256SUMS` before anything is built or copied, and `guesthouse-tpm.exe` against `windows/tpm/check.ps1`.
+Both are built by hand before, from the same checkout of EDK2, as [windows/firmware/README.md](windows/firmware/README.md) and [windows/tpm/README.md](windows/tpm/README.md) say. The firmware has to be built with `-Revocations`, as the installer's script refuses one that lets known bad boot loaders start. Every file is checked against the folder's `SHA256SUMS` before anything is built or copied, and `guesthouse-tpm.exe` against `windows/tpm/check.ps1`. Both builds note by which scripts they were made, and a release takes only those of its own checkout, so after a change to `windows/firmware` or `windows/tpm` they are built again. No file with a private key gets into an installer. The finished installer is read back, and has to have every file that the service asks for before it starts such a machine.
 
-CI can build neither. It would need EDK2 `edk2-stable202611` with its submodules, NASM 2.16.01, iasl 20230628, Python, MSVC 14.44.35207 and Microsoft's list of revoked programs, each fetched from its project and checked against a SHA-256 in this repo. The other way is what remoteman does: publish one build of both, pin its SHA-256 here and have the script fetch it. Which of the two it is, and whether every release has the same platform key (`-PlatformKey`), isn't decided.
+CI can build neither. It would need EDK2 `edk2-stable202611` with its submodules, NASM 2.16.01, iasl 20230628, Python, MSVC 14.44.35207 and Microsoft's list of revoked programs, each fetched from its project and checked against a SHA-256 in this repo. The other way is what remoteman does: publish one build of both, pin its SHA-256 here and have CI fetch it. Which of the two it is, and whether every release has the same platform key (`-PlatformKey`), isn't decided. The second way is written and off: nothing is published and nothing is pinned, so CI builds an installer without the parts. This turns it on:
+
+1. **Make the file,** from the checkout that both were built with:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts\windows-parts.ps1 make -Firmware FOLDER -TpmLibrary FOLDER -Out FOLDER
+   ```
+
+   It writes `guesthouse-vmm-parts-HASH.tar`, with the start of its SHA-256 in its name, and its pin, `own-vmm-parts.json`. The same two builds always give the same file. It has the firmware, the TPM's library, their licences and their `SHA256SUMS`, and no key: the certificates in `keys/` stay out, and a file with a private key in it stops the script.
+2. **Publish the file once,** and it never changes: `cf r2 objects put pub/guesthouse/guesthouse-vmm-parts-HASH.tar --bucket-name ruxn-files --file FILE --content-type application/x-tar`. Download it back and check its SHA-256.
+3. **Pin it:** put `own-vmm-parts.json` into `windows/` with a pull request.
+
+From then on `Release build, Windows host` fetches that file with `scripts/windows-parts.ps1 fetch`, and stops if it isn't there, isn't whole, has another SHA-256 or was made by other scripts than the tag's. By hand, run the same command first, and give `windows-release.ps1` the two folders that it names. A change to `windows/firmware` (its tests aside), `windows/edk2.ps1`, or the TPM's `build.ps1`, `layout.c` or patches needs a new file and a new pin, and the release stops until it has them.
 
 ### In CI, started by hand
 
