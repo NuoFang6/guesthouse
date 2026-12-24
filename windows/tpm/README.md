@@ -19,7 +19,7 @@ None of the C code is in this repository. `build.ps1` takes it from a checkout o
     cargo build --release -p guesthouse-tpm-program
     powershell -ExecutionPolicy Bypass -File windows\tpm\check.ps1 -Program target\release\guesthouse-tpm.exe
 
-Without `GUESTHOUSE_TPM_LIB` it builds too, as in everybody's checkout and in CI, and says when it is started that there is no TPM in it. `check.ps1` stops if the program lacks one of the compiler's protections or needs a library that it shouldn't. An installed app has to carry the two files in `licences/`.
+Cargo links only a library that this `build.ps1` made, with the patches and switches that are here now. After a change to any of them it says so, and the library has to be built again, into a new folder. Without `GUESTHOUSE_TPM_LIB` it builds too, as in everybody's checkout and in CI, and says when it is started that there is no TPM in it. `check.ps1` stops if the program lacks one of the compiler's protections or needs a library that it shouldn't. An installed app has to carry the two files in `licences/`.
 
 | What | Version |
 |---|---|

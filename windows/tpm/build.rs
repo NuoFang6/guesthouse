@@ -4,6 +4,8 @@
 
 use std::path::Path;
 
+mod recipe;
+
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(tpm_built)");
     println!("cargo::rerun-if-env-changed=GUESTHOUSE_TPM_LIB");
@@ -18,6 +20,16 @@ fn main() {
         return;
     }
     println!("cargo::rerun-if-changed={}", library.display());
+    println!("cargo::rerun-if-changed={}", library.with_file_name("built-from.txt").display());
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    println!("cargo::rerun-if-changed={}", here.join("patches").display());
+    for (_, file) in recipe::files(here).unwrap_or_default() {
+        println!("cargo::rerun-if-changed={}", file.display());
+    }
+    if let Err(why) = recipe::check(Path::new(&folder), here) {
+        println!("cargo::error={why}");
+        return;
+    }
     println!("cargo::rustc-link-search=native={}", library.parent().unwrap().display());
     println!("cargo::rustc-link-lib=static:-bundle=guesthouse_tpm");
     println!("cargo::rustc-cfg=tpm_built");

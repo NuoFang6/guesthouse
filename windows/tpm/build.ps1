@@ -86,6 +86,17 @@ function Get-SourceHash([string]$Folder) {
     [System.BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($list))).Replace('-', '').ToLowerInvariant()
 }
 
+# Over all here that has a say in what the library is. recipe.rs works it out too, and cargo links no library of
+# another. Git may have changed the ends of the lines, so they don't count.
+function Get-RecipeHash {
+    $names = [string[]](@('../edk2.ps1', 'build.ps1', 'layout.c') +
+        (Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'patches') | ForEach-Object { "patches/$($_.Name)" }))
+    [Array]::Sort($names, [StringComparer]::Ordinal)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $hash = { param($Text) [System.BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Text))).Replace('-', '').ToLowerInvariant() }
+    & $hash (($names | ForEach-Object { "$(& $hash ([System.IO.File]::ReadAllText((Join-Path $PSScriptRoot $_)).Replace("`r", '')))  $_" }) -join "`n")
+}
+
 # Changes text in a file of the source, and stops if it isn't there as often as it should be.
 function Edit-Source([string]$File, [string]$Pattern, [string]$New, [int]$Times = 1) {
     $text = [System.IO.File]::ReadAllText($File)
@@ -173,7 +184,7 @@ New-Item -ItemType Directory $licences | Out-Null
 Copy-Item -LiteralPath (Join-Path $source 'tpm\LICENSE') (Join-Path $licences 'TCG-TPM.txt')
 Copy-Item -LiteralPath (Join-Path $ssl 'LICENSE.txt') (Join-Path $licences 'OpenSSL.txt')
 $about = "TCG's reference TPM, commit $($commits[$tpmIn])", "OpenSSL's crypto/aes, bn, ec and sha, commit $($commits[$opensslIn])",
-    "Both as in $tag, commit $commit. SHA-256 of the source: $hash", "MSVC $msvc for x64",
+    "Both as in $tag, commit $commit. SHA-256 of the source: $hash", "MSVC $msvc for x64", "Built by: $(Get-RecipeHash)",
     "Changed: $(($switches.Keys | ForEach-Object { "$_=$($switches[$_])" }) -join ' ')"
 [System.IO.File]::WriteAllText((Join-Path $Out 'built-from.txt'), ($about -join "`n") + "`n")
 $files = Get-ChildItem -File -Recurse -LiteralPath $Out | Where-Object { -not $_.FullName.StartsWith("$work\") } | Sort-Object FullName

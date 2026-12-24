@@ -3066,6 +3066,7 @@ version = "0.24.0"
 dependencies = [
  "guesthouse-jail",
  "guesthouse-tpm",
+ "sha2",
  "tempfile",
 ]
 
