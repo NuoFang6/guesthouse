@@ -1,20 +1,77 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! External `swtpm` Unix control + `SCM_RIGHTS` data socket client (`SwtpmBackend`).
+//!
+//! `swtpm` can take long, on a host with much else to do or when it makes a key. A thread waits for its answer then,
+//! and the guest's processor goes on. Once that has taken too long, the guest's commands fail until the machine
+//! restarts. The connection stays, as the VMM's jail lets it make no other: the late answer is read off it at the
+//! restart, and `swtpm` starts anew.
 
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
 use super::proto::{TPM_RC_COMMAND_SIZE, TPM_RC_FAILURE, TPM2_HEADER_SIZE, tpm2_simple_response};
-use super::{TPM_CRB_DATA_BUFFER_SIZE, TpmBackend};
+use super::{Answer, TPM_CRB_DATA_BUFFER_SIZE, TpmBackend};
 use crate::os::{disable_sigpipe, verify_peer_euid};
 
-/// Default read/write timeout on `swtpm` control and data Unix sockets.
-pub const SWTPM_IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long `swtpm` may take.
+#[derive(Clone, Copy)]
+struct Limits {
+    /// For each answer while the VMM starts.
+    start: Duration,
+    /// For one command. The longest makes an RSA key, in a second or so, or in many on a host with much else to do.
+    /// A restart of the machine gets as long for all of it.
+    command: Duration,
+    /// So long a guest's processor waits for the commands in [`SOON`]. A restart of the machine gives up on one that is
+    /// away for 30 s, and Linux complains after 20.
+    hold: Duration,
+    /// For everything at the machine's end.
+    end: Duration,
+}
+
+const LIMITS: Limits = Limits {
+    start: Duration::from_secs(30),
+    command: Duration::from_secs(60),
+    hold: Duration::from_secs(15),
+    end: Duration::from_secs(5),
+};
+
+/// Some versions of Linux wait three seconds at most for these commands, and less than one for a few. Linux counts from
+/// when it has sent the command, so it keeps its TPM if its processor comes back with the answer. It waits half a
+/// minute or more for any other.
+const SOON: [u32; 13] = [
+    0x121, // HierarchyControl
+    0x129, // HierarchyChangeAuth
+    0x13e, // SequenceComplete
+    0x143, // SelfTest
+    0x144, // Startup
+    0x14e, // NV_Read
+    0x15c, // SequenceUpdate
+    0x177, // VerifySignature
+    0x17a, // GetCapability
+    0x17b, // GetRandom
+    0x182, // PCR_Extend
+    0x185, // EventSequenceComplete
+    0x186, // HashSequenceStart
+];
+
+impl Limits {
+    /// How long the guest's processor waits for the answer to `command`.
+    fn hold(&self, command: &[u8]) -> Duration {
+        let code = command.get(6..10).map(|code| u32::from_be_bytes([code[0], code[1], code[2], code[3]]));
+        if code.is_some_and(|code| SOON.contains(&code)) {
+            self.hold
+        } else {
+            // Nearly every answer is there by then.
+            Duration::from_millis(100)
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // `swtpm` Unix control channel wire protocol (`backends/tpm/tpm_ioctl.h`)
@@ -38,27 +95,247 @@ pub(super) const SWTPM_REQUIRED_CAPS: u32 =
 
 pub(super) const SWTPM_REQUESTED_BUFFER_SIZE: u32 = 4096;
 
+/// One of the two sockets. `swtpm` answers everything on it, in order.
+struct Line {
+    socket: UnixStream,
+    /// An answer hasn't come, or not all of it.
+    owed: bool,
+    /// What has come of it.
+    part: Vec<u8>,
+}
+
+impl Line {
+    fn new(socket: UnixStream) -> Self {
+        Self { socket, owed: false, part: Vec::new() }
+    }
+
+    fn send(&mut self, bytes: &[u8], until: Instant) -> io::Result<()> {
+        self.socket.set_write_timeout(Some(left(until)?))?;
+        // Half of it may be there now, so this is not only late.
+        self.socket.write_all(bytes).map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, err))?;
+        self.owed = true;
+        Ok(())
+    }
+
+    /// Waits until `len` bytes of the answer have come. What has come stays for the next try if that takes too long.
+    fn fill(&mut self, len: usize, until: Instant) -> io::Result<()> {
+        let mut buf = [0u8; 4096];
+        while self.part.len() < len {
+            // macOS refuses a limit once the other end is closed. What it sent last can still be read, without a wait.
+            match self.socket.set_read_timeout(Some(left(until)?)) {
+                Err(err) if err.kind() != io::ErrorKind::InvalidInput => return Err(err),
+                _ => {}
+            }
+            let room = (len - self.part.len()).min(buf.len());
+            match self.socket.read(&mut buf[..room]) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => self.part.extend_from_slice(&buf[..n]),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+
+    fn take(&mut self) -> Vec<u8> {
+        self.owed = false;
+        std::mem::take(&mut self.part)
+    }
+}
+
+fn left(until: Instant) -> io::Result<Duration> {
+    let left = until.saturating_duration_since(Instant::now());
+    if left.is_zero() { Err(io::ErrorKind::TimedOut.into()) } else { Ok(left) }
+}
+
+/// Nothing is wrong with the connection, `swtpm` only hasn't answered yet.
+fn is_late(err: &io::Error) -> bool {
+    matches!(err.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+}
+
 struct SwtpmConn {
-    ctrl: UnixStream,
-    data: UnixStream,
+    ctrl: Line,
+    data: Line,
     max_buffer_size: usize,
-    io_timeout: Duration,
     current_locality: Option<u8>,
-    shut_down: bool,
+    /// An answer was late, so nothing more is asked until the machine restarts.
+    needs_init: bool,
+    /// None while connected. A broken connection can never confirm shutdown later.
+    shutdown_ok: Option<bool>,
 }
 
 impl SwtpmConn {
     fn disconnect(&mut self) {
-        self.shut_down = true;
-        let _ = self.data.shutdown(Shutdown::Both);
-        let _ = self.ctrl.shutdown(Shutdown::Both);
+        self.shutdown_ok = Some(false);
+        let _ = self.data.socket.shutdown(Shutdown::Both);
+        let _ = self.ctrl.socket.shutdown(Shutdown::Both);
+    }
+
+    fn control(&mut self, what: &str, cmd: u32, payload: &[u8], until: Instant) -> io::Result<()> {
+        self.ctrl.send(&ctrl_request(cmd, payload), until)?;
+        self.ctrl.fill(4, until)?;
+        let result = self.ctrl.take();
+        if result != [0; 4] {
+            return Err(io::Error::other(format!("swtpm {what} failed with ptm_res={result:02x?}")));
+        }
+        Ok(())
+    }
+
+    fn response(&mut self, until: Instant) -> io::Result<Vec<u8>> {
+        self.data.fill(TPM2_HEADER_SIZE, until)?;
+        let len =
+            u32::from_be_bytes([self.data.part[2], self.data.part[3], self.data.part[4], self.data.part[5]]);
+        let len = len as usize;
+        if len < TPM2_HEADER_SIZE || len > self.max_buffer_size {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.data.fill(len, until)?;
+        Ok(self.data.take())
+    }
+
+    fn try_execute(&mut self, cmd: &[u8], locality: u8, until: Instant) -> io::Result<Vec<u8>> {
+        if self.current_locality != Some(locality) {
+            // `struct ptm_loc` is a 4-byte union (`u.req.loc` at byte 0, bytes 1..3 zeroed).
+            self.control("CMD_SET_LOCALITY", CMD_SET_LOCALITY, &[locality, 0, 0, 0], until)?;
+            self.current_locality = Some(locality);
+        }
+        self.data.send(cmd, until)?;
+        self.response(until)
+    }
+
+    fn execute(&mut self, cmd: &[u8], locality: u8, limit: Duration) -> Vec<u8> {
+        if self.needs_init || self.shutdown_ok.is_some() {
+            return tpm2_simple_response(TPM_RC_FAILURE);
+        }
+        if cmd.len() > self.max_buffer_size {
+            return tpm2_simple_response(TPM_RC_COMMAND_SIZE);
+        }
+        self.try_execute(cmd, locality, Instant::now() + limit).unwrap_or_else(|err| {
+            if is_late(&err) {
+                self.needs_init = true;
+                eprintln!("guesthouse-vmm: swtpm took too long. The guest has no TPM until it restarts");
+            } else {
+                eprintln!(
+                    "guesthouse-vmm: lost swtpm: {err}. The guest has no TPM until the VMM starts anew"
+                );
+                self.disconnect();
+            }
+            tpm2_simple_response(TPM_RC_FAILURE)
+        })
+    }
+
+    /// Reads the answers that were late.
+    fn settle(&mut self, until: Instant) -> io::Result<()> {
+        if self.data.owed {
+            self.response(until)?;
+        }
+        if self.ctrl.owed {
+            self.ctrl.fill(4, until)?;
+            self.ctrl.take();
+        }
+        Ok(())
+    }
+
+    /// `CMD_INIT` on a running emulator is a `_TPM_Init` pulse: swtpm terminates libtpms and starts it again from the
+    /// permanent state.
+    fn restart(&mut self, until: Instant) -> io::Result<()> {
+        if self.shutdown_ok.is_some() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        // Never talk to one in an unknown state.
+        self.needs_init = true;
+        // A new instance starts without a locality.
+        self.current_locality = None;
+        let result =
+            self.settle(until).and_then(|()| self.control("CMD_INIT", CMD_INIT, &0u32.to_be_bytes(), until));
+        match &result {
+            Ok(()) => self.needs_init = false,
+            Err(err) if is_late(err) => {}
+            Err(_) => self.disconnect(),
+        }
+        result
+    }
+
+    fn end(&mut self, until: Instant) {
+        if self.shutdown_ok.is_some() {
+            return;
+        }
+        let result = self.settle(until).and_then(|()| self.control("CMD_SHUTDOWN", CMD_SHUTDOWN, &[], until));
+        self.disconnect();
+        match result {
+            Ok(()) => self.shutdown_ok = Some(true),
+            Err(err) => eprintln!("guesthouse-vmm: swtpm shutdown failed: {err}"),
+        }
+    }
+}
+
+struct State {
+    /// Whoever asks `swtpm` something has it meanwhile.
+    conn: Option<SwtpmConn>,
+    /// The machine restarted while somebody had it.
+    needs_init: bool,
+    ended: bool,
+}
+
+struct Desk {
+    state: Mutex<State>,
+    back: Condvar,
+}
+
+impl Desk {
+    fn new(conn: SwtpmConn) -> Self {
+        let state = State { conn: Some(conn), needs_init: false, ended: false };
+        Self { state: Mutex::new(state), back: Condvar::new() }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn take(&self, until: Instant) -> Option<SwtpmConn> {
+        let left = until.saturating_duration_since(Instant::now());
+        let waited = self.back.wait_timeout_while(self.state(), left, |state| state.conn.is_none());
+        waited.unwrap_or_else(|poisoned| poisoned.into_inner()).0.conn.take()
+    }
+
+    fn put(&self, mut conn: SwtpmConn) {
+        let mut state = self.state();
+        conn.needs_init |= std::mem::take(&mut state.needs_init);
+        state.conn = Some(conn);
+        drop(state);
+        self.back.notify_all();
+    }
+}
+
+/// A command for the thread that waits in place of the guest's processor.
+struct Order {
+    conn: SwtpmConn,
+    cmd: Vec<u8>,
+    locality: u8,
+    answer: Answer,
+    /// Dropped once the answer is there.
+    done: mpsc::Sender<()>,
+}
+
+impl Order {
+    fn run(self, desk: &Desk, limit: Duration) {
+        let Self { mut conn, cmd, locality, answer, done } = self;
+        let response = conn.execute(&cmd, locality, limit);
+        // First, as the guest can send its next command as soon as it has the answer.
+        desk.put(conn);
+        answer(response);
+        drop(done);
     }
 }
 
 /// Real `swtpm` external emulator client communicating over the Unix control socket
 /// (`swtpm socket --tpm2 --ctrl type=unixio,path=...`) and an `SCM_RIGHTS` data socketpair.
 pub struct SwtpmBackend {
-    conn: Mutex<SwtpmConn>,
+    desk: Arc<Desk>,
+    limits: Limits,
+    locality: AtomicU8,
+    /// Started with the first command, as the jail is made for a process with one thread. `None` inside if it couldn't.
+    waiter: OnceLock<Option<mpsc::Sender<Order>>>,
 }
 
 #[repr(C)]
@@ -125,11 +402,12 @@ fn send_ctrl_cmd_with_fd(ctrl: &mut UnixStream, cmd: u32, fd_to_send: RawFd) -> 
     Ok(())
 }
 
+fn ctrl_request(cmd: u32, payload: &[u8]) -> Vec<u8> {
+    [&cmd.to_be_bytes(), payload].concat()
+}
+
 fn swtpm_ctrl_write(ctrl: &mut UnixStream, cmd: u32, req_payload: &[u8]) -> io::Result<()> {
-    let mut buf = Vec::with_capacity(4 + req_payload.len());
-    buf.extend_from_slice(&cmd.to_be_bytes());
-    buf.extend_from_slice(req_payload);
-    ctrl.write_all(&buf)
+    ctrl.write_all(&ctrl_request(cmd, req_payload))
 }
 
 pub(super) fn swtpm_read_u32_be(stream: &mut UnixStream) -> io::Result<u32> {
@@ -138,44 +416,21 @@ pub(super) fn swtpm_read_u32_be(stream: &mut UnixStream) -> io::Result<u32> {
     Ok(u32::from_be_bytes(b))
 }
 
-/// `CMD_INIT` powers the emulator on. On a running one it is a `_TPM_Init` pulse: swtpm
-/// terminates libtpms and starts it again from the permanent state.
-fn swtpm_init(ctrl: &mut UnixStream) -> io::Result<()> {
-    swtpm_ctrl_write(ctrl, CMD_INIT, &0u32.to_be_bytes())?;
-    let init_res = swtpm_read_u32_be(ctrl)?;
-    if init_res != 0 {
-        return Err(io::Error::other(format!("swtpm CMD_INIT failed with ptm_res=0x{init_res:08x}")));
-    }
-    Ok(())
-}
-
-fn swtpm_send_set_locality(conn: &mut SwtpmConn, locality: u8) -> io::Result<()> {
-    if conn.current_locality == Some(locality) {
-        return Ok(());
-    }
-    // `struct ptm_loc` is a 4-byte union (`u.req.loc` at byte 0, bytes 1..3 zeroed).
-    let req = [locality, 0, 0, 0];
-    swtpm_ctrl_write(&mut conn.ctrl, CMD_SET_LOCALITY, &req)?;
-    let res = swtpm_read_u32_be(&mut conn.ctrl)?;
-    if res != 0 {
-        return Err(io::Error::other(format!(
-            "swtpm CMD_SET_LOCALITY({locality}) failed with ptm_res=0x{res:08x}"
-        )));
-    }
-    conn.current_locality = Some(locality);
-    Ok(())
-}
-
 impl SwtpmBackend {
-    /// Connect to a running `swtpm` Unix control socket with [`SWTPM_IO_TIMEOUT`] and perform
+    /// Connect to a running `swtpm` Unix control socket and perform
     /// peer-UID verification + the full control channel handshake (`CMD_GET_CAPABILITY`,
     /// `CMD_SET_DATAFD`, `CMD_SET_BUFFERSIZE`, `CMD_INIT`).
     pub fn connect(ctrl_socket: &Path) -> io::Result<Self> {
-        Self::connect_with_timeout(ctrl_socket, SWTPM_IO_TIMEOUT)
+        Self::connect_within(ctrl_socket, LIMITS)
     }
 
-    /// Connect to a running `swtpm` Unix control socket using an explicit socket I/O timeout.
-    pub fn connect_with_timeout(ctrl_socket: &Path, io_timeout: Duration) -> io::Result<Self> {
+    fn over(conn: SwtpmConn, limits: Limits) -> Self {
+        let desk = Arc::new(Desk::new(conn));
+        Self { desk, limits, locality: AtomicU8::new(0), waiter: OnceLock::new() }
+    }
+
+    fn connect_within(ctrl_socket: &Path, limits: Limits) -> io::Result<Self> {
+        let io_timeout = limits.start;
         let mut ctrl = UnixStream::connect(ctrl_socket)?;
         disable_sigpipe(ctrl.as_raw_fd());
         verify_peer_euid(ctrl.as_raw_fd())?;
@@ -203,8 +458,6 @@ impl SwtpmBackend {
         let (data_local, data_remote) = UnixStream::pair()?;
         disable_sigpipe(data_local.as_raw_fd());
         disable_sigpipe(data_remote.as_raw_fd());
-        data_local.set_read_timeout(Some(io_timeout))?;
-        data_local.set_write_timeout(Some(io_timeout))?;
         send_ctrl_cmd_with_fd(&mut ctrl, CMD_SET_DATAFD, data_remote.as_raw_fd())?;
         let datafd_res = swtpm_read_u32_be(&mut ctrl)?;
         drop(data_remote);
@@ -229,117 +482,104 @@ impl SwtpmBackend {
         let max_buffer_size = (negotiated as usize).clamp(TPM2_HEADER_SIZE, TPM_CRB_DATA_BUFFER_SIZE);
 
         // 4. CMD_INIT -> initialize emulator with `init_flags = 0`.
-        swtpm_init(&mut ctrl)?;
-
-        Ok(Self {
-            conn: Mutex::new(SwtpmConn {
-                ctrl,
-                data: data_local,
-                max_buffer_size,
-                io_timeout,
-                current_locality: None,
-                shut_down: false,
-            }),
-        })
+        let mut conn = SwtpmConn {
+            ctrl: Line::new(ctrl),
+            data: Line::new(data_local),
+            max_buffer_size,
+            current_locality: None,
+            needs_init: true,
+            shutdown_ok: None,
+        };
+        conn.restart(Instant::now() + io_timeout)?;
+        Ok(Self::over(conn, limits))
     }
+
+    fn waiter(&self) -> Option<&mpsc::Sender<Order>> {
+        let start = || {
+            let (orders, to_run) = mpsc::channel::<Order>();
+            let (desk, limit) = (Arc::clone(&self.desk), self.limits.command);
+            let work = move || to_run.into_iter().for_each(|order| order.run(&desk, limit));
+            std::thread::Builder::new().name("swtpm-answers".into()).spawn(work).ok()?;
+            Some(orders)
+        };
+        self.waiter.get_or_init(start).as_ref()
+    }
+}
+
+/// The command without what is behind it, if its length can be right.
+fn whole_command(cmd: &[u8]) -> Option<&[u8]> {
+    let declared: [u8; 4] = cmd.get(2..6)?.try_into().ok()?;
+    cmd.get(..u32::from_be_bytes(declared) as usize).filter(|cmd| cmd.len() >= TPM2_HEADER_SIZE)
 }
 
 impl TpmBackend for SwtpmBackend {
     fn execute(&self, cmd: &[u8]) -> Vec<u8> {
-        if cmd.len() < TPM2_HEADER_SIZE {
-            return tpm2_simple_response(TPM_RC_COMMAND_SIZE);
-        }
-        let declared_len = u32::from_be_bytes([cmd[2], cmd[3], cmd[4], cmd[5]]) as usize;
-        if declared_len < TPM2_HEADER_SIZE || declared_len > cmd.len() {
-            return tpm2_simple_response(TPM_RC_COMMAND_SIZE);
-        }
+        let (sender, answer) = mpsc::channel();
+        self.execute_then(cmd, Box::new(move |response| drop(sender.send(response))));
+        answer.recv().unwrap_or_else(|_| tpm2_simple_response(TPM_RC_FAILURE))
+    }
 
-        let Ok(mut conn) = self.conn.lock() else {
-            return tpm2_simple_response(TPM_RC_FAILURE);
+    fn execute_then(&self, cmd: &[u8], answer: Answer) {
+        let Some(cmd) = whole_command(cmd) else {
+            return answer(tpm2_simple_response(TPM_RC_COMMAND_SIZE));
         };
-        if conn.shut_down {
-            return tpm2_simple_response(TPM_RC_FAILURE);
+        // The registers take one command at a time, so nobody else has it but one from before a restart.
+        let Some(conn) = self.desk.take(Instant::now()) else {
+            return answer(tpm2_simple_response(TPM_RC_FAILURE));
+        };
+        let (done, waits) = mpsc::channel();
+        let order =
+            Order { conn, cmd: cmd.to_vec(), locality: self.locality.load(Ordering::Relaxed), answer, done };
+        let not_taken = match self.waiter() {
+            Some(waiter) => waiter.send(order).err().map(|refused| refused.0),
+            None => Some(order),
+        };
+        if let Some(order) = not_taken {
+            return order.run(&self.desk, self.limits.command.min(self.limits.hold)); // This is the guest's processor.
         }
-        if declared_len > conn.max_buffer_size {
-            return tpm2_simple_response(TPM_RC_COMMAND_SIZE);
-        }
-
-        // Ensure locality 0 is established before the first data command if not already set.
-        if conn.current_locality.is_none() && swtpm_send_set_locality(&mut conn, 0).is_err() {
-            conn.disconnect();
-            return tpm2_simple_response(TPM_RC_FAILURE);
-        }
-
-        if conn.data.write_all(&cmd[..declared_len]).is_err() {
-            conn.disconnect();
-            return tpm2_simple_response(TPM_RC_FAILURE);
-        }
-
-        let mut hdr = [0u8; TPM2_HEADER_SIZE];
-        if conn.data.read_exact(&mut hdr).is_err() {
-            conn.disconnect();
-            return tpm2_simple_response(TPM_RC_FAILURE);
-        }
-
-        let rsp_len = u32::from_be_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]) as usize;
-        if rsp_len < TPM2_HEADER_SIZE || rsp_len > conn.max_buffer_size {
-            conn.disconnect();
-            return tpm2_simple_response(TPM_RC_FAILURE);
-        }
-
-        let mut rsp = vec![0u8; rsp_len];
-        rsp[..TPM2_HEADER_SIZE].copy_from_slice(&hdr);
-        if rsp_len > TPM2_HEADER_SIZE && conn.data.read_exact(&mut rsp[TPM2_HEADER_SIZE..]).is_err() {
-            conn.disconnect();
-            return tpm2_simple_response(TPM_RC_FAILURE);
-        }
-
-        rsp
+        // It ends when the answer is there, or when the guest's processor has waited long enough.
+        let _ = waits.recv_timeout(self.limits.hold(cmd));
     }
 
+    /// `swtpm` hears of it with the next command.
     fn set_locality(&self, locality: u8) {
-        if locality > 4 {
-            return;
-        }
-        if let Ok(mut conn) = self.conn.lock() {
-            if conn.shut_down {
-                return;
-            }
-            if swtpm_send_set_locality(&mut conn, locality).is_err() {
-                conn.disconnect();
-            }
+        if locality <= 4 {
+            self.locality.store(locality, Ordering::Relaxed);
         }
     }
 
+    /// Waits for the command that `swtpm` is still at, as it can't be told to leave it.
     fn reset(&self) -> io::Result<()> {
-        let mut conn = self.conn.lock().map_err(|_| io::Error::other("swtpm client poisoned"))?;
-        if conn.shut_down {
-            return Err(io::ErrorKind::NotConnected.into());
-        }
-        let result = swtpm_init(&mut conn.ctrl);
-        // A new instance starts without a locality. Never talk to one in an unknown state.
-        conn.current_locality = None;
-        if result.is_err() {
-            conn.disconnect();
-        }
+        let until = Instant::now() + self.limits.command;
+        let Some(mut conn) = self.desk.take(until) else {
+            let mut state = self.desk.state();
+            match &mut state.conn {
+                Some(conn) => conn.needs_init = true, // It has just come back.
+                None => state.needs_init = true,
+            }
+            return Err(io::ErrorKind::TimedOut.into());
+        };
+        let result = conn.restart(until);
+        self.desk.put(conn);
         result
     }
 
     fn shutdown(&self) {
-        if let Ok(mut conn) = self.conn.lock() {
-            if conn.shut_down {
-                return;
-            }
-            conn.shut_down = true;
-            let shut_timeout = conn.io_timeout.min(Duration::from_secs(1));
-            let _ = conn.ctrl.set_read_timeout(Some(shut_timeout));
-            let _ = conn.ctrl.set_write_timeout(Some(shut_timeout));
-            if swtpm_ctrl_write(&mut conn.ctrl, CMD_SHUTDOWN, &[]).is_ok() {
-                let _ = swtpm_read_u32_be(&mut conn.ctrl);
-            }
-            let _ = conn.data.shutdown(Shutdown::Both);
-            let _ = conn.ctrl.shutdown(Shutdown::Both);
+        if std::mem::replace(&mut self.desk.state().ended, true) {
+            return;
         }
+        let until = Instant::now() + self.limits.end;
+        let Some(mut conn) = self.desk.take(until) else {
+            eprintln!("guesthouse-vmm: swtpm is still at a command at the machine's end");
+            return;
+        };
+        conn.end(until);
+        self.desk.put(conn);
+    }
+
+    /// `swtpm` keeps the state itself, and only its answer to the shutdown says that it's written.
+    fn saved(&self) -> bool {
+        self.desk.state().conn.as_ref().is_some_and(|conn| conn.shutdown_ok == Some(true))
     }
 
     fn backend_name(&self) -> &'static str {
@@ -354,6 +594,8 @@ impl Drop for SwtpmBackend {
 }
 
 #[cfg(test)]
+mod late_tests;
+#[cfg(test)]
 mod protocol_tests;
 
 #[cfg(test)]
@@ -362,27 +604,67 @@ mod tests {
     use super::*;
     use std::thread;
 
+    pub(super) fn conn(ctrl: UnixStream, data: UnixStream, max_buffer_size: usize) -> SwtpmConn {
+        SwtpmConn {
+            ctrl: Line::new(ctrl),
+            data: Line::new(data),
+            max_buffer_size,
+            current_locality: None,
+            needs_init: false,
+            shutdown_ok: None,
+        }
+    }
+
+    pub(super) fn limits(all: Duration) -> Limits {
+        Limits { start: all, command: all, hold: Duration::from_secs(60), end: all }
+    }
+
+    fn shutdown_pair() -> (super::super::TpmCrb, UnixStream) {
+        let (ctrl, peer) = UnixStream::pair().unwrap();
+        let (data, _) = UnixStream::pair().unwrap();
+        let conn = conn(ctrl, data, TPM_CRB_DATA_BUFFER_SIZE);
+        let backend = SwtpmBackend::over(conn, limits(Duration::from_secs(1)));
+        (super::super::TpmCrb::new(Arc::new(backend)), peer)
+    }
+
+    #[test]
+    fn shutdown_requires_a_success_reply_and_remembers_it() {
+        for reply in [Some(0u32), Some(1), None] {
+            let (tpm, mut peer) = shutdown_pair();
+            let server = thread::spawn(move || {
+                assert_eq!(swtpm_read_u32_be(&mut peer).unwrap(), CMD_SHUTDOWN);
+                if let Some(code) = reply {
+                    peer.write_all(&code.to_be_bytes()).unwrap();
+                }
+            });
+            let ok = tpm.shutdown();
+            server.join().unwrap();
+            assert_eq!(ok, reply == Some(0), "{reply:?}");
+            assert_eq!(tpm.shutdown(), ok);
+        }
+    }
+
+    #[test]
+    fn losing_the_peer_before_shutdown_never_counts_as_a_save() {
+        let (tpm, peer) = shutdown_pair();
+        drop(peer);
+        assert!(tpm.backend.reset().is_err());
+        assert!(!tpm.shutdown());
+        assert!(!tpm.shutdown());
+    }
+
     #[test]
     fn execute_rejects_command_exceeding_max_buffer_size_without_desync() {
         let (ctrl_client, ctrl_server) = UnixStream::pair().unwrap();
         let (data_client, mut data_server) = UnixStream::pair().unwrap();
         // Drop the peer ctrl end so `SwtpmBackend::drop` shutdown fails cleanly without waiting.
         drop(ctrl_server);
-        data_client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        data_client.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
         data_server.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         data_server.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
 
-        let backend = SwtpmBackend {
-            conn: Mutex::new(SwtpmConn {
-                ctrl: ctrl_client,
-                data: data_client,
-                max_buffer_size: 64,
-                io_timeout: Duration::from_secs(1),
-                current_locality: Some(0),
-                shut_down: false,
-            }),
-        };
+        let mut conn = conn(ctrl_client, data_client, 64);
+        conn.current_locality = Some(0);
+        let backend = SwtpmBackend::over(conn, limits(Duration::from_secs(1)));
 
         // 1. Outbound command larger than negotiated `max_buffer_size` (64) must return
         //    TPM_RC_COMMAND_SIZE before writing anything to the data socket.
@@ -400,7 +682,7 @@ mod tests {
         let err = data_server.read(&mut probe).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "oversized cmd must not write to data socket");
         data_server.set_nonblocking(false).unwrap();
-        assert!(!backend.conn.lock().unwrap().shut_down);
+        assert!(backend.desk.state().conn.as_ref().unwrap().shutdown_ok.is_none());
 
         // 2. Subsequent valid command (<= 64 bytes) still frames cleanly with zero desync.
         let mut valid_cmd = vec![0u8; 12];

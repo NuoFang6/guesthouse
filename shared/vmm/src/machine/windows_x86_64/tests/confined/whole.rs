@@ -174,8 +174,7 @@ fn linux_has_disks_a_network_a_screen_and_sound_in_a_container() {
     let line = json!({"options": options.concat(), "theirs": theirs});
     std::fs::write(file(LINE), line.to_string()).unwrap();
 
-    let said = tempfile::tempfile().unwrap();
-    let [out, err] = [said.try_clone().unwrap(), said.try_clone().unwrap()];
+    let (said, [out, err]) = for_its_words();
     let standard = Handles { stdin: None, stdout: Some(out.into()), stderr: Some(err.into()) };
     let (program, arguments) = (std::env::current_exe().unwrap(), for_child("whole stack", folder.path()));
     let vmm = jail.spawn_with(&program, &arguments.each_ref().map(OsStr::new), standard, handles).unwrap();

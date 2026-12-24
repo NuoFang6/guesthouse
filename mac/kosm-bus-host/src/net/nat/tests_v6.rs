@@ -37,7 +37,7 @@ impl Nat {
         Self { engine, shm, stats, arena_size, read: 0, _dir: dir }
     }
 
-    fn syn(&mut self, to: Ipv6Addr, port: u16, from_port: u16) {
+    fn syn(&mut self, to: Ipv6Addr, port: u16, from_port: u16) -> Vec<u8> {
         let mut frame = vec![0u8; TRANSPORT + 20];
         frame[..6].copy_from_slice(&GW_MAC.0);
         frame[6..12].copy_from_slice(&self.engine.guest_mac.0);
@@ -53,10 +53,13 @@ impl Nat {
         frame[TRANSPORT + 12] = 0x50;
         frame[TCP_FLAGS] = 0x02;
         self.engine.process_guest_frame(&frame);
+        frame
     }
 
     /// Lets the NAT send, and gives the frames the guest got since the last time.
     pub(super) fn answers(&mut self) -> Vec<Vec<u8>> {
+        // Like NetEngine::run, give the frames left from last time the first turn.
+        self.engine.dev.tx_sink.drain_deferred();
         let now = self.engine.smol_now();
         self.engine.iface.poll(now, &mut self.engine.dev, &mut self.engine.sockets);
         let ring = net_rx_ring_offset(0).unwrap();
@@ -95,7 +98,14 @@ impl Nat {
         }
     }
 
-    pub(super) fn tcp_pkt(&mut self, to: Ipv6Addr, port: u16, from_port: u16, seq: u32, flags: u8) {
+    pub(super) fn tcp_pkt(
+        &mut self,
+        to: Ipv6Addr,
+        port: u16,
+        from_port: u16,
+        seq: u32,
+        flags: u8,
+    ) -> Vec<u8> {
         let mut frame = vec![0u8; TRANSPORT + 20];
         frame[..6].copy_from_slice(&GW_MAC.0);
         frame[6..12].copy_from_slice(&self.engine.guest_mac.0);
@@ -112,6 +122,7 @@ impl Nat {
         frame[TRANSPORT + 12] = 0x50;
         frame[TCP_FLAGS] = flags;
         self.engine.process_guest_frame(&frame);
+        frame
     }
 }
 
@@ -252,7 +263,7 @@ fn pending_ipv6_syn_defers_syn_ack_handles_dup_rst_and_timeout() {
             remote_ip: IpAddr::V6(GW_IPV6_ULA),
             remote_port: port,
         };
-        let deadline = Instant::now() + Duration::from_millis(50);
+        let deadline = ConnectionInstant::now() + Duration::from_millis(50);
         let new_id = nat.engine.alloc_id();
         nat.engine.tcp_tuples.insert(tuple, new_id);
         nat.engine.tcp_conns.insert(
@@ -289,7 +300,7 @@ fn pending_ipv6_syn_defers_syn_ack_handles_dup_rst_and_timeout() {
     assert!(nat.engine.tcp_conns.contains_key(&pending_id));
     // Once deadline expires, reap removes it and emits RST so Happy Eyeballs falls back immediately.
     nat.engine.tcp_conns.get_mut(&pending_id).unwrap().pending_syn.as_mut().unwrap().deadline =
-        Instant::now() - Duration::from_millis(1);
+        ConnectionInstant::now().checked_sub(Duration::from_millis(1)).unwrap();
     nat.engine.reap_closed_tcp();
     assert!(!nat.engine.tcp_conns.contains_key(&pending_id));
     let flags = tcp_flags(&nat.answers());
@@ -303,7 +314,7 @@ fn pending_ipv6_syn_defers_syn_ack_handles_dup_rst_and_timeout() {
         c.pending_syn = Some(PendingSyn {
             frame: vec![0u8; TRANSPORT + 20].into_boxed_slice(),
             isn: 200,
-            deadline: Instant::now() + TCP_CONNECT_TIMEOUT_V6,
+            deadline: ConnectionInstant::now() + TCP_CONNECT_TIMEOUT_V6,
         });
     }
     nat.tcp_pkt(GW_IPV6_ULA, port, 41_001, 201, RST);
@@ -506,4 +517,48 @@ fn a_quiet_connection_goes_only_when_another_one_needs_its_place() {
         nat.engine.reap_closed_tcp();
         assert!(nat.engine.tcp_conns.is_empty(), "its silence is counted by another clock");
     }
+}
+
+#[test]
+fn a_guest_that_makes_room_for_one_frame_at_a_time_gets_each_download() {
+    const DOWNLOADS: u16 = 32;
+    let listener = TcpListener::bind("[::1]:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut nat = Nat::new(true);
+    let mut peers = Vec::new();
+    for n in 0..DOWNLOADS {
+        let mut ack = nat.syn(GW_IPV6_ULA, port, 40_000 + n);
+        assert_eq!(nat.engine.tcp_conns.len(), usize::from(n + 1));
+        peers.push(listener.accept().unwrap().0);
+        nat.complete_pending();
+        let reply = nat.answers().pop().unwrap();
+        assert_eq!(reply[TCP_FLAGS], SYN_ACK);
+        let seq = u32::from_be_bytes(reply[TRANSPORT + 4..TRANSPORT + 8].try_into().unwrap());
+        ack[TRANSPORT + 4..TRANSPORT + 8].copy_from_slice(&1u32.to_be_bytes());
+        ack[TRANSPORT + 8..TRANSPORT + 12].copy_from_slice(&seq.wrapping_add(1).to_be_bytes());
+        ack[TCP_FLAGS] = 0x10;
+        ack[TRANSPORT + 14..TRANSPORT + 16].copy_from_slice(&32768u16.to_be_bytes());
+        nat.engine.process_guest_frame(&ack);
+        nat.answers();
+    }
+
+    let engine = &mut nat.engine;
+    for conn in engine.tcp_conns.values() {
+        let socket = engine.sockets.get_mut::<smoltcp::socket::tcp::Socket>(conn.smol_handle);
+        socket.send_slice(&[1; 16 * 1024]).unwrap();
+    }
+    // Keep the ring full and give one place back before each turn. No clock has to run.
+    while engine.dev.tx_sink.rings.push_rx(0, &[0; 64]).is_ok() {}
+    let ring = nat.shm.ring_hdr_at(net_rx_ring_offset(0).unwrap() as usize);
+    nat.read = ring.head.load(Ordering::Acquire);
+    let now = engine.smol_now();
+    for _ in 0..DOWNLOADS {
+        ring.tail.fetch_add(1, Ordering::Release);
+        engine.dev.tx_sink.drain_deferred();
+        engine.iface.poll_egress(now, &mut engine.dev, &mut engine.sockets);
+    }
+    let mut ports: Vec<_> =
+        nat.answers().iter().map(|f| u16::from_be_bytes([f[TRANSPORT + 2], f[TRANSPORT + 3]])).collect();
+    ports.sort_unstable();
+    assert_eq!(ports, (40_000..40_000 + DOWNLOADS).collect::<Vec<_>>());
 }

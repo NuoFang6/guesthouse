@@ -447,3 +447,81 @@ fn release_builds_ignore_guesthouse_jail_off_env() {
     let status = helper.wait_exit(Duration::from_secs(3));
     assert!(status.success(), "audio-helper did not exit cleanly on SIGTERM: {status}");
 }
+
+#[test]
+fn the_sound_helper_started_for_one_machine_ends_when_its_vmm_disconnects() {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    if !kernel_supports_strict_jail() {
+        return;
+    }
+    let dir = TempDir::new("sound");
+    let path = dir.path().join("sound.sock");
+    let (mut ready, notify) = UnixStream::pair().unwrap();
+    ready.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let helper = ChildGuard::new(
+        Command::new(HELPER_BIN)
+            .args(["sound-helper", "--detached", "--one-session", "--socket"])
+            .arg(&path)
+            .env_clear()
+            .env("GUESTHOUSE_READY_ON_STDIN", "1")
+            .stdin(Stdio::from(OwnedFd::from(notify)))
+            .spawn()
+            .unwrap(),
+    );
+    ready.read_exact(&mut [0]).unwrap();
+    assert_eq!(proc_status_field(helper.pid(), "Seccomp:").as_deref(), Some("2"));
+    assert_eq!(proc_status_field(helper.pid(), "NoNewPrivs:").as_deref(), Some("1"));
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: creates a local SEQPACKET socket and connects to the test's own socket path.
+    let vmm = unsafe {
+        let fd = libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0);
+        assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+        let owned = OwnedFd::from_raw_fd(fd);
+        let mut addr: libc::sockaddr_un = std::mem::zeroed();
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        assert!(bytes.len() < addr.sun_path.len());
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr.sun_path.as_mut_ptr().cast(), bytes.len());
+        let len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
+        assert_eq!(
+            libc::connect(owned.as_raw_fd(), (&raw const addr).cast(), len),
+            0,
+            "connect: {}",
+            std::io::Error::last_os_error()
+        );
+        owned
+    };
+    drop(vmm);
+    assert!(helper.wait_exit(Duration::from_secs(3)).success());
+}
+
+#[test]
+fn require_sandbox_zero_without_jail_off_keeps_helpers_jailed() {
+    use std::os::fd::OwnedFd;
+
+    if !kernel_supports_strict_jail() {
+        return;
+    }
+    let dir = TempDir::new("keep-jailed");
+    for (subcommand, sock_name) in [("sound-helper", "sound.sock"), ("usb-helper", "usb.sock")] {
+        let sock = dir.path().join(sock_name);
+        let (mut ready, notify) = UnixStream::pair().unwrap();
+        ready.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let helper = ChildGuard::new(
+            Command::new(HELPER_BIN)
+                .args([subcommand, "--detached", "--require-sandbox", "0", "--socket"])
+                .arg(&sock)
+                .env_clear()
+                .env("GUESTHOUSE_READY_ON_STDIN", "1")
+                .stdin(Stdio::from(OwnedFd::from(notify)))
+                .spawn()
+                .unwrap(),
+        );
+        ready.read_exact(&mut [0]).unwrap();
+        assert_eq!(proc_status_field(helper.pid(), "Seccomp:").as_deref(), Some("2"), "{subcommand}");
+        assert_eq!(proc_status_field(helper.pid(), "NoNewPrivs:").as_deref(), Some("1"), "{subcommand}");
+        helper.send_sigterm();
+        let _ = helper.wait_exit(Duration::from_secs(3));
+    }
+}

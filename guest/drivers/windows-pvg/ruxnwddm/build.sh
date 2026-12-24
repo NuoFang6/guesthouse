@@ -71,7 +71,7 @@ sign() {
 }
 
 objects=
-for file in driver driver_full adapter caps allocation standard_primary paging render flip scanout vidpn present interrupt escape pages record blt_present alloc_list klog \
+for file in driver driver_full adapter caps allocation standard_primary paging render flip scanout vidpn present interrupt escape vdec pages record blt_present alloc_list klog \
 		pvg_client pvg_surface pvg_cursor pvg_kosm pvg_kosm_ctx pvg_kosm_wait pvg_kosm_pages pvg_kosm_surface pvg_kosm_display; do
 	# shellcheck disable=SC2086
 	clang $kernel -c "$src/$file.c" -o "$out/$file.o"
@@ -170,7 +170,7 @@ fi
 # shellcheck disable=SC2086
 for file in umd_adapter umd_device umd_format umd_resource umd_present umd_framecap umd_async umd_surfsync umd_stubs umd_log umd_util umd_monitor \
 		$umd_capture umd_inner umd_resource_inner umd_view umd_state umd_shader umd_draw umd_compute umd_blt umd_dxbc umd_md5 \
-		umd_residency umd_video umd_video_stubs \
+		umd_residency umd_video umd_video_stubs umd_decoder \
 		umd12_inner umd12_adapter umd12_device umd12_resource umd12_state umd12_cmdlist umd12_cmdqueue umd12_present \
 		umd12_stubs umd12_diag umd12_tiled umd12_remap umd12_ddi0082 umd12_cmdpool umd12_query umd12_pipelib umd12_psolog umd12_heaplog umd12_stats umd12_standin umd12_probe umd12_trace umd12_trace_views umd12_trace_rec umd12_trace_pso umd12_trace_read umd12_present_convert umd12_async; do
 	# shellcheck disable=SC2086
@@ -284,6 +284,12 @@ for test in create_failure_test create_failure12_test; do
 		/entry:test_entry /out:"$out/$test.exe" "$out/$test.o" "$mingw_lib/libkernel32.a"
 done
 
+"$mingw_bin/aarch64-w64-mingw32-clang++" -std=c++17 -O2 -Wall -Wextra -Werror -municode -static \
+	"$src/d3d11vdec.cpp" -o "$out/d3d11vdec.exe" -ld3d11 -ldxgi -ldxguid -lole32 -luuid
+
+"$mingw_bin/aarch64-w64-mingw32-clang++" -std=c++17 -O2 -Wall -Wextra -Werror -municode -static \
+	"$src/dxva-reader.cpp" -o "$out/dxva-reader.exe" -ld3d11 -ldxgi -ldxguid -lmfplat -lmfreadwrite -lmfuuid -lole32 -luuid
+
 # dispcfg: the display topology (display settings only), with llvm-mingw's
 # C runtime, as the dxmt-win programs are built.
 "$root/.tools/llvm-mingw/bin/aarch64-w64-mingw32-clang" -O2 -Wall -Wextra -Werror -mconsole \
@@ -296,7 +302,7 @@ if [ "${STICK:-0}" = 1 ]; then
 		wow64_stick="$out/ruxnumd32.dll"
 	fi
 	# shellcheck disable=SC2086
-	cp "$out/dispcfg.exe" "$out/umdtest.exe" "$out/ruxnwddm.sys" "$out/ruxnumd.dll" $wow64_stick "$out/wddmtool.exe" "$src/wddm.ps1" \
+	cp "$out/d3d11vdec.exe" "$out/dxva-reader.exe" "$out/dispcfg.exe" "$out/umdtest.exe" "$out/ruxnwddm.sys" "$out/ruxnumd.dll" $wow64_stick "$out/wddmtool.exe" "$src/wddm.ps1" \
 		"$src/wddm-install.cmd" "$src/wddm-check.cmd" "$src/wddm-solo.cmd" "$src/wddm-full.cmd" "$src/wddm-dxdiag.cmd" "$src/wddm-umd.cmd" "$src/wddm-collect.cmd" "$src/wddm-dwm.cmd" "$src/wddm-trace.cmd" "$src/wddm-dwmrun.cmd" "$src/ruxnwddm-full.inf" \
 		${STICK_EXTRA:-} "$out/stick/"
 	echo "built $out/ruxnwddm.sys and wddmtool.exe; for the stick: $out/stick/"

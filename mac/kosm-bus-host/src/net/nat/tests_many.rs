@@ -55,10 +55,9 @@ fn let_go(nat: &mut Nat, open: u16) {
     }
     nat.answers();
     let long = Duration::from_secs(200);
-    let long_ago = std::time::Instant::now().checked_sub(long).unwrap();
-    let quiet_since = ConnectionInstant::now().checked_sub(long).unwrap();
+    let long_ago = ConnectionInstant::now().checked_sub(long).unwrap();
     nat.engine.tcp_conns.values_mut().for_each(|conn| {
-        conn.last_activity = quiet_since;
+        conn.last_activity = long_ago;
         if let Some(pending) = &mut conn.pending_syn {
             pending.deadline = long_ago;
         }
@@ -72,7 +71,7 @@ fn let_go(nat: &mut Nat, open: u16) {
 
 #[test]
 fn a_guest_with_many_connections_leaves_nothing_behind() {
-    if std::time::Instant::now().checked_sub(Duration::from_secs(200)).is_none() {
+    if ConnectionInstant::now().checked_sub(Duration::from_secs(200)).is_none() {
         return;
     }
     let listener = TcpListener::bind("[::1]:0").unwrap();
@@ -105,4 +104,20 @@ fn a_guest_with_many_connections_leaves_nothing_behind() {
     // One for each connection would be more than a thousand.
     let grown = handles().saturating_sub(before);
     assert!(grown < 300, "{grown} handles more than before");
+}
+
+#[test]
+fn stopping_does_not_have_to_wait_for_the_guest_to_stop_sending() {
+    use crate::net::tests::{TempDir, prepare_test_engine};
+    use guesthouse_kosm_bus_proto::{KOSM_NET_RING_ENTRIES, net_tx_ring_offset};
+
+    let dir = TempDir::new("stop");
+    let (shm, _, engine, _) = prepare_test_engine(&dir, 1);
+    let tx = shm.ring_hdr_at(net_tx_ring_offset(0).unwrap() as usize);
+    // Even empty frames take several turns to drain. The stop is ready before the first.
+    tx.head.store(u64::from(KOSM_NET_RING_ENTRIES), Ordering::Release);
+    engine.stop_pipe.kick();
+    engine.run();
+    let taken = tx.tail.load(Ordering::Acquire);
+    assert!(taken < u64::from(KOSM_NET_RING_ENTRIES), "took all {taken} frames");
 }

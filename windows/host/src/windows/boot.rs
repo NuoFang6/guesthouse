@@ -4,6 +4,7 @@
 //! when its last handle closes, or until its time is up.
 
 use super::reader::{GRACE, read_to_the_end};
+use super::silence::Silence;
 use super::{
     absolute, chosen_card, hold_when_released, linux, machine, need_elevation, print_guest_report,
     refresh_windows_disk,
@@ -462,6 +463,7 @@ fn wait(
     sink: &Arc<dyn Sink>,
 ) -> Result<bool, String> {
     let started = Instant::now();
+    let mut silent = Silence::from(started);
     let mut asked = false;
     // The shutdown was asked for the card, and nobody has asked for a stop since.
     let mut again = false;
@@ -480,7 +482,7 @@ fn wait(
         }
         if let Some((quiet, heard)) = &silence
             && !heard.load(Ordering::SeqCst)
-            && started.elapsed() >= *quiet
+            && silent.lasts(Instant::now()) >= *quiet
         {
             sink.note(
                 "The installer has said nothing on the serial port, which it does only when the files \

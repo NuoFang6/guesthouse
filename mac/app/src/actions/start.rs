@@ -56,6 +56,7 @@ pub struct Asked {
     pub machine: String,
     /// Checks already passed by with Start Anyway, plus this one when it offers that.
     pub passed: Vec<StartCheck>,
+    pub for_apps: bool,
     pub answer: Answer,
 }
 
@@ -79,7 +80,7 @@ pub struct StartState {
 
 /// Reads the facts for machine `id` off the loop thread, then judges them on it and starts or
 /// asks. `passed` are the checks the person already said to start without.
-pub fn check(app: &mut App, id: &str, passed: Vec<StartCheck>) {
+pub fn check(app: &mut App, id: &str, passed: Vec<StartCheck>, for_apps: bool) {
     let Some(entry) = app.entry(id) else { return };
     let disk = PathBuf::from(&entry.machine.disk);
     let folder = PathBuf::from(&entry.machine.folder);
@@ -96,7 +97,7 @@ pub fn check(app: &mut App, id: &str, passed: Vec<StartCheck>) {
                 ..read_facts(&disk)
             })
         },
-        move |app, facts| decide(app, &id, passed, &facts),
+        move |app, facts| decide(app, &id, passed, for_apps, &facts),
     );
 }
 
@@ -230,13 +231,13 @@ fn driver_problem(app: &App, id: &str, driver: &DriverState) -> Option<Problem> 
 }
 
 /// On the loop thread with the facts in: starts `id`, or shows the first problem.
-fn decide(app: &mut App, id: &str, passed: Vec<StartCheck>, facts: &HostFacts) {
+fn decide(app: &mut App, id: &str, passed: Vec<StartCheck>, for_apps: bool, facts: &HostFacts) {
     // Something else started or took it meanwhile: the start was asked before that.
     if app.entry(id).is_none_or(|entry| entry.is_busy()) {
         return;
     }
     let Some((which, problem)) = first_problem(app, id, &passed, facts) else {
-        app.start_now(id);
+        app.start_now(id, for_apps);
         return;
     };
     app.push_log(format!("Start of '{id}' held: {}", problem.title));
@@ -261,7 +262,7 @@ fn decide(app: &mut App, id: &str, passed: Vec<StartCheck>, facts: &HostFacts) {
         confirm_enabled: true,
         kind: DialogKind::ForceStop(problem.machine),
     });
-    app.areas.start.asked = Some(Asked { machine: id.to_owned(), passed, answer });
+    app.areas.start.asked = Some(Asked { machine: id.to_owned(), passed, for_apps, answer });
 }
 
 /// The dialog's answer: `yes` for its confirm button. Cancel sends nothing.
@@ -276,7 +277,7 @@ pub fn answered(app: &mut App, yes: bool) {
         return;
     }
     match asked.answer {
-        Answer::StartAnyway => app.start_machine_past(&asked.machine, asked.passed),
+        Answer::StartAnyway => app.start_machine_with(&asked.machine, asked.passed, asked.for_apps),
         Answer::ChangeMemory => {
             if app.entry(&asked.machine).is_some() {
                 app.show_machine(&asked.machine);

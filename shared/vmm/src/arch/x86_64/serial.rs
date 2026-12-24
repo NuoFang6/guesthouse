@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! COM1 16550A. TX drains synchronously into a capped log and a nonblocking
-//! console queue. Only the socket thread touches client sockets.
+//! COM1 16550A. TX drains synchronously into the queue of a capped log and a
+//! nonblocking console queue. Only the log's thread waits for the disk, and only
+//! the socket thread touches client sockets.
 
 use self::log::ConsoleLog;
 use super::layout::GSI_COM1;
 use crate::devices::capped_log::CappedLog;
+use crate::devices::log_writer::LogWriter;
 use crate::devices::pl011::{DEFAULT_CONSOLE_LOG_MAX_BYTES, MAX_CLIENT_TX_BUF};
 use crate::os::WakePipe;
 use crate::pio::PioDevice;
@@ -134,10 +136,8 @@ impl Uart {
             self.receive(&[byte]);
             return;
         }
-        if let Some(sink) = &mut self.log
-            && sink.put(byte).is_err()
-        {
-            self.log = None;
+        if let Some(log) = &mut self.log {
+            log.put(byte);
         }
         if let Some(hub) = &self.socket {
             hub.send(byte);
@@ -259,12 +259,12 @@ impl Com1Serial {
         max_log_bytes: u64,
     ) -> io::Result<Self> {
         let serial = Self::new_unstarted_with_cap(irq, console_log, max_log_bytes)?;
-        serial.start_rx_timer()?;
+        serial.start_threads()?;
         Ok(serial)
     }
 
-    /// Create a COM1 UART opening `console_log` without spawning the `com1-rx` background
-    /// thread yet (so single-threaded Linux confinement can be entered before spawning threads).
+    /// Create a COM1 UART opening `console_log` without spawning the `com1-rx` and `console-log`
+    /// background threads yet (so single-threaded Linux confinement can be entered before spawning threads).
     pub fn new_unstarted(irq: Arc<dyn IrqChip>, console_log: Option<&Path>) -> io::Result<Self> {
         Self::new_unstarted_with_cap(irq, console_log, DEFAULT_CONSOLE_LOG_MAX_BYTES)
     }
@@ -292,14 +292,19 @@ impl Com1Serial {
             stopping: false,
             thr_irq: false,
             asserted: false,
-            log: log.map(ConsoleLog::new),
+            log: log.map(|log| ConsoleLog::new(LogWriter::new(log))),
             socket: None,
         }));
         Ok(Self { irq, uart, timer: Mutex::new(None) })
     }
 
-    /// Spawn the quiescent `com1-rx` FIFO timeout thread if it has not been started yet.
-    pub fn start_rx_timer(&self) -> io::Result<()> {
+    /// Spawn the thread that writes the log and the quiescent `com1-rx` FIFO timeout thread if they have
+    /// not been started yet.
+    pub fn start_threads(&self) -> io::Result<()> {
+        let log = self.log_writer();
+        if let Some(log) = log {
+            log.start()?;
+        }
         let mut slot = self.timer.lock().unwrap();
         if slot.is_some() {
             return Ok(());
@@ -366,9 +371,14 @@ impl Com1Serial {
         }
     }
 
+    /// To wait for it without the UART's lock, as a processor may want that meanwhile.
+    fn log_writer(&self) -> Option<Arc<LogWriter<CappedLog>>> {
+        self.uart.lock().unwrap().log.as_ref().map(ConsoleLog::writer)
+    }
+
     pub fn flush(&self) {
-        if let Some(log) = self.uart.lock().unwrap().log.as_mut() {
-            let _ = log.flush();
+        if self.log_writer().is_some_and(|log| !log.flush()) {
+            eprintln!("guesthouse-vmm: the end of the console log could not be written");
         }
     }
 }
@@ -410,8 +420,8 @@ impl PioDevice for Com1Serial {
         let mut st = self.uart.lock().unwrap();
         let old_len = st.rx.len();
         st.power_on_registers();
-        if st.log.as_mut().is_some_and(|log| log.guest_reset().is_err()) {
-            st.log = None;
+        if let Some(log) = &mut st.log {
+            log.guest_reset();
         }
         // Also wakes a client that waits for the old guest to make room.
         self.update(&mut st, old_len);

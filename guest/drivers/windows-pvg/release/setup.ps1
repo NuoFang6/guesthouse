@@ -14,9 +14,11 @@
 #            certificate (driver\ruxn-driver.cer) is a test-signed one: the certificate is trusted
 #            when it is for signing code and nothing else, and test signing is turned on. A
 #            package without one is signed by Microsoft and needs neither. Then the driver goes to
-#            Windows with pnputil, and the display helper is set to start at every sign-in.
+#            Windows with pnputil, the display helper is set to start at every sign-in, and
+#            hibernation is turned off (Stop-Hibernation says why).
 # uninstall: removes the display helper's task and takes the driver out of Windows. The
 #            certificate and test signing are left as they are: other drivers may need them.
+#            Hibernation stays off: powercfg /hibernate on brings it back.
 # Both say how it went on the first serial port, in the words the Mac app waits for.
 # Exit code 0, or 3010 when it worked but Windows has to restart first, or 1 with the reason as the
 # last line of setup.log.
@@ -243,6 +245,20 @@ function Get-PublishedInfs {
     return $found
 }
 
+# Hibernation switches the machine off, and with it goes the Mac's side of every program that draws.
+# Windows then resumes those programs, the desktop and the lock screen among them, with connections
+# to a helper that is gone, and the screen stays black. Fast Startup goes along with it. A machine
+# that keeps hibernation still has its driver, so this is no reason to fail.
+function Stop-Hibernation {
+    try {
+        $said = (powercfg.exe /hibernate off 2>&1) -join ' '
+        if ($LASTEXITCODE -ne 0) { throw "error $(Hex $LASTEXITCODE): $said" }
+        Say 'Hibernation is off'
+    } catch {
+        Say "Hibernation could not be turned off, and the screen stays black after it: $($_.Exception.Message)"
+    }
+}
+
 function Install {
     $scanDirs = @($app, $driver)
     if (Test-Path -LiteralPath $kosmbus -PathType Container) { $scanDirs += $kosmbus }
@@ -268,6 +284,7 @@ function Install {
     }
     if ($code -eq $restartNeeded) { $restart = $true }
     Say 'Windows has the driver'
+    Stop-Hibernation
 
     if (Test-Path -LiteralPath $kosmbus -PathType Container) {
         foreach ($name in @($kosmbusCatalog) + $kosmbusDrivers) {
@@ -296,7 +313,7 @@ function Install {
 
     try { Start-DisplayResize } catch { Fail 0xe0000004 "The display helper could not be set up: $($_.Exception.Message)" }
     try { & (Join-Path $app 'media.ps1') install } catch { Fail 0xe0000005 "Video decoder setup failed: $($_.Exception.Message)" }
-    Say 'Media Foundation has the Guesthouse H.264 and HEVC decoder'
+    Say 'Media Foundation has the Guesthouse video decoder'
     Remove-EarlierCopies
 
     Tell-Host 'guesthouse: driver installed'

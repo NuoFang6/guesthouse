@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 use crate::app::{App, MachineEntry, message::AppMsg};
 use guesthouse_basics::json_file::write_json;
+use guesthouse_core::protocol::{AppWindowsState, Op, Response};
 use guesthouse_core::{app_windows as viewer, launch::WINDOWS, store};
 use guesthouse_ui::areas::devices::{AppsVm, DevicesSwitch, ProgramVm, SwitchVm};
 use guesthouse_window_cells_core::App as Program;
@@ -21,6 +22,8 @@ const BUILTINS: [(&str, &str); 3] =
 pub struct State {
     pages: HashMap<String, Page>,
     pending: HashMap<String, (String, Instant)>,
+    ignored_unknown: HashSet<u64>,
+    pending_continue: HashMap<u64, String>,
 }
 
 #[derive(Default)]
@@ -48,6 +51,7 @@ pub fn page(app: &App, entry: &MachineEntry) -> Option<AppsVm> {
     let st = &app.areas.apps;
     let page = st.pages.get(&m.id);
     let ready = entry.is_running() && run(app, &m.id).join("apps.sock").exists();
+    let paused_ready = entry.state == "paused" && run(app, &m.id).join("apps.sock").exists();
     let mut vm = AppsVm {
         switch: SwitchVm {
             key: DevicesSwitch::AppWindows,
@@ -58,7 +62,8 @@ pub fn page(app: &App, entry: &MachineEntry) -> Option<AppsVm> {
             can_edit: !entry.is_installing() && m.startable,
         },
         heading: "Windows Apps".into(),
-        note: (on && entry.is_busy() && !ready).then(|| "Restart this machine to enable Osmose.".into()),
+        note: (on && entry.is_busy() && !ready && !paused_ready)
+            .then(|| "Restart this machine to enable Osmose.".into()),
         footnote: concat!(
             "Show Screen returns to the Windows desktop. ",
             "Add to Mac puts a shortcut in Applications → Guesthouse. Open the program once first for its Windows icon. ",
@@ -105,7 +110,7 @@ pub fn page(app: &App, entry: &MachineEntry) -> Option<AppsVm> {
             subtitle: subtitle.into(),
             in_launcher: pins.contains_key(id),
             mac_shortcut: (listed || installed).then(|| (m.id.clone(), installed)),
-            can_open: !entry.is_busy() || ready,
+            can_open: !entry.is_busy() || ready || paused_ready,
             opening: st.pending.get(&m.id).is_some_and(|(key, _)| key == id),
             ..Default::default()
         });
@@ -136,6 +141,9 @@ pub fn page(app: &App, entry: &MachineEntry) -> Option<AppsVm> {
     }
     if !entry.is_busy() {
         vm.message = Some("Open starts this machine. Sign in to list Start menu programs.".into());
+    }
+    if paused_ready && !vm.looking {
+        vm.message = Some("This machine is paused. Open continues it and opens the program.".into());
     }
     if ready && !vm.looking && vm.message.is_none() && page.is_none() {
         vm.message = Some("Sign in to Windows to list Start menu programs.".into());
@@ -252,7 +260,8 @@ fn programs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Program>, D::E
                 }
                 app.icon = String::new();
                 app.name = viewer::label(&app.name);
-                app.target = viewer::label(&app.target);
+                app.target =
+                    if viewer::packaged_id(&app.id) { app.id.clone() } else { viewer::label(&app.target) };
                 if viewer::menu_id(&app.id) && !app.name.is_empty() && seen.insert(app.id.clone()) {
                     apps.push(app);
                 }
@@ -287,9 +296,7 @@ fn read_catalog(run: &Path) -> Result<Vec<Program>, String> {
     let stream = UnixStream::connect(run.join("apps.sock")).map_err(|e| e.to_string())?;
     stream.set_write_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
     let mut reader = BufReader::new(Until(&stream, Instant::now() + Duration::from_secs(8)));
-    if viewer::record(&mut reader, 128).ok().as_deref() != Some("ready") {
-        return Err("Helper unavailable.".into());
-    }
+    viewer::wait_ready(&mut reader).map_err(|_| "Helper unavailable.")?;
     writeln!(&stream, "catalog").map_err(|e| e.to_string())?;
     let line = viewer::record(&mut reader, 4 << 20).map_err(|e| e.to_string())?;
     catalog(&line)
@@ -314,6 +321,30 @@ fn helper() -> Option<std::path::PathBuf> {
 
 pub fn cancel(app: &mut App, id: &str) {
     app.areas.apps.pending.remove(id);
+}
+
+pub fn notify_state(app: &mut App, id: &str, state: AppWindowsState) {
+    let req = app.agent.send(Op::AppWindows { machine: id.to_owned(), state });
+    let ignored = &mut app.areas.apps.ignored_unknown;
+    if ignored.len() >= 256 {
+        ignored.clear();
+    }
+    ignored.insert(req);
+}
+
+/// Handles replies to Osmose rest-coordination requests. Returns `true` when the reply is
+/// consumed and must not raise a generic error toast (for example, an older agent replying
+/// `unknown variant` to `Op::AppWindows`).
+pub fn handle_reply(app: &mut App, resp: &Response) -> bool {
+    if app.areas.apps.ignored_unknown.remove(&resp.id) {
+        return resp.ok || resp.error.as_deref().is_some_and(|e| e.contains("unknown variant"));
+    }
+    if let Some(id) = app.areas.apps.pending_continue.remove(&resp.id)
+        && !resp.ok
+    {
+        app.areas.apps.pending.remove(&id);
+    }
+    false
 }
 
 pub fn open(app: &mut App, entry: &MachineEntry, key: String) {
@@ -343,15 +374,24 @@ pub fn open(app: &mut App, entry: &MachineEntry, key: String) {
     if !viewer::program_key(&key) {
         return;
     }
-    if !entry.is_busy()
-        || entry.state == "starting"
-        || app.areas.apps.pages.get(id).is_some_and(|p| p.looking)
-    {
+    if !entry.is_busy() {
         app.areas.apps.pending.insert(id.clone(), (key, Instant::now()));
-        if !entry.is_busy() {
-            app.start_machine(id);
+        app.start_machine_for_apps(id);
+    } else if entry.state == "paused" {
+        if !run(app, id).join("apps.sock").exists() {
+            app.set_toast("Restart this machine to enable Osmose.", true);
+            return;
         }
+        app.areas.apps.pending.insert(id.clone(), (key, Instant::now()));
+        let req = app.continue_machine_for_apps(id.clone());
+        app.areas.apps.pending_continue.insert(req, id.clone());
+    } else if entry.state == "starting" || app.areas.apps.pages.get(id).is_some_and(|p| p.looking) {
+        if entry.is_running() {
+            notify_state(app, id, AppWindowsState::Opening);
+        }
+        app.areas.apps.pending.insert(id.clone(), (key, Instant::now()));
     } else if entry.is_running() {
+        notify_state(app, id, AppWindowsState::Opening);
         app.open_viewer(id, Some(&key));
     }
 }
@@ -408,5 +448,20 @@ mod tests {
         let programs = read_catalog(temp.path()).unwrap();
         assert_eq!(programs[0].name, "Editor");
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn app_windows_catalog_accepts_strict_packaged_ids_and_keeps_them_opaque() {
+        let line = r#"{"t":"answer","re":1,"ok":true,"apps":[
+          {"name":"Contoso Editor","id":"aumid:Contoso.Editor_8wekyb3d8bbwe!App","target":"C:\\spoofed.exe"},
+          {"name":"Bad Args","id":"aumid:Contoso.Editor_8wekyb3d8bbwe!App /c calc"},
+          {"name":"Bad Path","id":"aumid:../Evil_8wekyb3d8bbwe!App"},
+          {"name":"Bad Url","id":"aumid:https://evil.example_8wekyb3d8bbwe!App"},
+          {"name":"Bad Colon","id":"aumid:Contoso.Editor_8wekyb3d8bbwe!App:extra"}]}"#;
+        let apps = catalog(line).unwrap();
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].id, "aumid:Contoso.Editor_8wekyb3d8bbwe!App");
+        assert_eq!(apps[0].target, "aumid:Contoso.Editor_8wekyb3d8bbwe!App");
+        assert_eq!(apps[0].name, "Contoso Editor");
     }
 }
