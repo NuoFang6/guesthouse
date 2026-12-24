@@ -327,11 +327,11 @@ impl Helper {
         (Self::greets(pipe, &mut clipboard, Instant::now()), clipboard)
     }
 
-    /// That of the machine's next VMM, which the window goes on with. It's looked at some seconds later.
-    fn of_the_next_vmm(clipboard: &mut Clipboard) -> Self {
+    /// That of the machine's next VMM, which the window goes on with. It's looked at `later` than now.
+    fn of_the_next_vmm(clipboard: &mut Clipboard, later: Duration) -> Self {
         let (pipe, port) = vmms_pipe();
         clipboard.go_on(port).unwrap();
-        Self::greets(pipe, clipboard, Instant::now() + 5 * BETWEEN_HELPERS)
+        Self::greets(pipe, clipboard, Instant::now() + later)
     }
 
     fn greets(pipe: File, clipboard: &mut Clipboard, looks_at: Instant) -> Self {
@@ -532,13 +532,14 @@ fn a_shared_clipboard_goes_on_with_the_machines_next_vmm() {
     assert_eq!(helper.hears(), json!({"text": "shared"}));
     drop(helper);
     wait_until(|| clipboard.is_over());
-    let mut helper = Helper::of_the_next_vmm(&mut clipboard);
+    let mut helper = Helper::of_the_next_vmm(&mut clipboard, 5 * BETWEEN_HELPERS);
     assert_eq!(helper.hears(), json!({"text": "shared"}), "the guest has lost it");
 
     // Its last VMM's end needn't have been seen.
     let reads = pc.reads();
     pc.copy_text("later");
-    let mut helper = Helper::of_the_next_vmm(&mut clipboard);
+    // Long after the last hello, as a helper that says so again at once gets nothing either way.
+    let mut helper = Helper::of_the_next_vmm(&mut clipboard, 10 * BETWEEN_HELPERS);
     assert_eq!(pc.reads(), reads, "the window had the keyboard all along");
     clipboard.pressed(Chord::Paste, Instant::now());
     assert_eq!(helper.hears(), json!({"text": "later"}));
@@ -558,7 +559,7 @@ fn a_clipboard_that_is_not_shared_stays_so_with_the_next_vmm() {
     clipboard.set_shares(false);
     pc.copy_text("this PC's");
     let reads = pc.reads();
-    let mut helper = Helper::of_the_next_vmm(&mut clipboard);
+    let mut helper = Helper::of_the_next_vmm(&mut clipboard, 5 * BETWEEN_HELPERS);
     clipboard.look(false, Instant::now());
     clipboard.look(true, Instant::now());
     assert!(!clipboard.shares());
