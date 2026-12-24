@@ -29,7 +29,7 @@ const MOST_PER_SECOND: u64 = 4 << 30;
 
 /// The hypervisor's side of guest RAM.
 pub(crate) trait GuestSide: Send + Sync {
-    /// Keep the guest from `[gpa, gpa + len)` while `free` runs, and let it go on there after that. After an error
+    /// Keep the guest from these whole pieces while `free` runs, and let it go on there after that. After an error
     /// `free` may not have run, and this isn't to be tried again.
     fn without_guest(&self, gpa: u64, len: u64, free: &mut dyn FnMut()) -> Result<(), VmmError>;
 }
@@ -150,13 +150,23 @@ impl GuestMemory {
     ///
     /// The caller must not hold a [`DmaGuard`], as this waits for all of them.
     pub fn discard_range(&self, gpa: u64, len: usize) -> Option<usize> {
+        self.discard_range_until(gpa, len, || false)
+    }
+
+    /// As [`Self::discard_range`], and leaves the rest alone once `stopped` says so.
+    pub(crate) fn discard_range_until(
+        &self,
+        gpa: u64,
+        len: usize,
+        stopped: impl Fn() -> bool,
+    ) -> Option<usize> {
         self.checked_offset(gpa, len)?;
         let GiveBack { kept, guest, failed, .. } = &self.give_back;
         if self.is_shared_with_external_worker() || failed.load(Ordering::Acquire) {
             return Some(0);
         }
         let guest = lock(guest).clone();
-        // Without a guest there is nothing to map again.
+        // Without a guest there is nobody to take it from.
         let piece = if guest.is_some() { PIECE } else { host_page_size() as u64 };
         let start = gpa.checked_next_multiple_of(piece)?;
         let end = (gpa + len as u64) / piece * piece;
@@ -169,7 +179,7 @@ impl GuestMemory {
         };
 
         let (mut at, mut freed) = (start, 0);
-        while at < end {
+        while at < end && !stopped() {
             let kept = lock(kept);
             let part = Range { start: at, end: end.min(at + MOST_AT_ONCE) };
             let Some(free) = first_free(&kept, part, piece) else {

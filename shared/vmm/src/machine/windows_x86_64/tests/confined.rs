@@ -174,7 +174,7 @@ fn child() {
         "tpm" => {
             let (end, log) = tpm::run_in(place, kernel().unwrap(), true, Tpm(None));
             assert_eq!(end, ExitReason::PowerOff, "{log}");
-            println!("left and found {:?}.", tpm::left_and_found(&log));
+            println!("left and found {:?}.\n{}", tpm::left_and_found(&log), tpm::about_the_tpm(&log));
         }
         "full tpm" if applied().contained() => {
             let refused = WindowsMachine::new(&MachineConfig {
@@ -194,7 +194,7 @@ fn child() {
             let program = tpm::full_tpm().unwrap();
             let (end, log) = tpm::run_in(place, kernel().unwrap(), true, Tpm(Some(&program)));
             assert_eq!(end, ExitReason::PowerOff, "{log}");
-            println!("left and found {:?}.", tpm::left_and_found(&log));
+            println!("left and found {:?}.\n{}", tpm::left_and_found(&log), tpm::about_the_tpm(&log));
         }
         "handed tpm" => handed_tpm::child(place, true),
         "handed tpm, waits" => handed_tpm::child(place, false),
@@ -407,7 +407,7 @@ fn a_confined_machine_has_the_full_tpm_that_was_started_before() {
     for first in [true, false] {
         let said = passes_in_a_child("full tpm", folder.path(), Start::Plain);
         let expected = format!("left and found ({}, 1).", usize::from(first));
-        assert!(said.contains(&expected), "{said}");
+        assert!(said.contains(&expected), "the first start: {first}. {said}");
     }
     passes_in_a_child("full tpm", folder.path(), Start::Contained);
 }
