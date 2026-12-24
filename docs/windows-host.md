@@ -132,7 +132,7 @@ HCS needs an administrator, and Guesthouse's app runs as you, so the app never t
 - A Linux guest is given a copy of its installer in its folder, as each boot changes the permissions of every disk it's given, and the service mustn't do that to your file. The copy goes once the guest has installed.
 - A machine's disks can be kept in a folder you choose, and moved later, and each is held to the rules in Where a machine is kept below.
 - Machines are HCS's `guesthouse-NAME`, so no other program's machines are touched. One left running when the service last stopped is stopped when it starts.
-- When the service stops, or Windows shuts down, each running guest is asked to shut down, and stopped if it hasn't in a minute.
+- When the service stops, or Windows shuts down, each running guest is asked to shut down, and stopped if it hasn't in a minute. One that is shutting down already isn't asked again, and has that minute too.
 
 To try it without installing it, in an elevated prompt:
 

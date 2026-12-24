@@ -33,6 +33,8 @@ pub struct Entry {
     pub state: State,
     /// Set while the machine runs: once asks its guest to shut down, again stops it at once.
     pub stop: Option<Arc<AtomicBool>>,
+    /// Whether the service has set `stop` this run, so it doesn't do so again on its own account.
+    pub asked_to_stop: bool,
     /// What's being done to the stopped machine, such as taking a snapshot, if anything.
     pub busy: Option<String>,
     /// The address the guest has reported since this run began, which its forwards lead to. The
@@ -67,6 +69,7 @@ impl Entry {
             settings,
             state,
             stop: None,
+            asked_to_stop: false,
             busy: None,
             run_address: None,
             console_pipe: None,
