@@ -85,7 +85,8 @@ fn has_secure_boot(guest: Guest) -> bool {
 }
 
 /// Whether the guest can't do without Hyper-V's own devices. Windows brings a driver along for the network card among
-/// them and none for virtio's. Linux only gets the one that keeps its clock right, where this PC can give it that.
+/// them and none for virtio's. Linux gets the one that keeps its clock right and the sockets
+/// that its shared folders are on, where this PC can give it those.
 fn needs_hyper_vs_devices(guest: Guest) -> bool {
     guest == Guest::Windows
 }

@@ -12,7 +12,7 @@ use super::network::{log, problems};
 use super::*;
 use guest::{Do, MIB, NOTHING, Piece, Said};
 use guesthouse_hcs::disk;
-use guesthouse_host_windows::native_vmm::Start;
+use guesthouse_host_windows::native_vmm::{HeldShares, Start};
 use guesthouse_host_windows::snapshots;
 use guesthouse_host_windows::windows::native_vmm::{self, Parts, Running};
 use std::collections::BTreeMap;
@@ -80,14 +80,20 @@ impl Machine {
             initrd: initrd.clone(),
             append: guest::COMMAND_LINE.into(),
         };
-        let parts = Parts { vmm, sound_helper: None, tpm: files.join("none"), start: Some(start) };
+        let parts = Parts {
+            vmm,
+            sound_helper: None,
+            tpm: files.join("none"),
+            folders: files.join("none"),
+            start: Some(start),
+        };
         let running = Arc::new(Running::with(parts));
         let ends = Ends(Arc::clone(&running));
         let boots: Box<Boots> = {
             let running = Arc::clone(&running);
             Box::new(move |settings, sink, stop, ctl| {
                 let settings = BootSettings { jail: false, ..settings.clone() };
-                native_vmm::boot(&settings, sink, stop, ctl, &running)
+                native_vmm::boot(&settings, &HeldShares::default(), sink, stop, ctl, &running)
             })
         };
         let work = Pretend {
