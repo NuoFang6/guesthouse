@@ -299,11 +299,23 @@ impl WindowsMachine {
                 return Err(VmmError::hypervisor("the firmware's RAM can't be cleared"));
             }
         }
-        self.boot.reload(&self.mem).map_err(|e| VmmError::hypervisor(format!("reload boot payload: {e}")))
+        self.boot.reload(&self.mem).map_err(|e| VmmError::hypervisor(format!("reload boot payload: {e}")))?;
+        self.start_tpm();
+        Ok(())
+    }
+
+    /// Firmware starts the TPM and is patient. Without one Linux does it, and if that takes more than 750 ms it does
+    /// without a TPM until the next restart. It can take longer, as the TPM's state is on the disk before the answer
+    /// comes, and other programs may keep the disk busy.
+    fn start_tpm(&self) {
+        if let (X86Boot::Direct { .. }, Some(tpm)) = (&*self.boot, &self.board.tpm_crb) {
+            tpm.start_up();
+        }
     }
 
     /// Run the guest to its end on this thread, restarting it whenever a reset is due.
     fn run(&self) -> ExitReason {
+        self.start_tpm();
         self.vcpus.start();
         let mut resets = 0;
         while let Some(cause) = self.vcpus.wait_for_reset() {

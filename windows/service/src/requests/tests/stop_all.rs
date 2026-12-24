@@ -3,8 +3,6 @@
 use super::*;
 use crate::requests::stop_all::{GRACE, Stops, UNMAKE_WAIT};
 
-const LONG: Duration = Duration::from_secs(120);
-
 /// How a pretend machine's run ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ended {
@@ -15,9 +13,14 @@ enum Ended {
 /// Runs a machine as both VMMs do: asked once its guest shuts down, which takes a moment, and asked again it's
 /// ended at once.
 fn shuts_down(sink: &dyn Sink, stop: &AtomicBool) -> Ended {
-    until(|| stop.swap(false, Ordering::SeqCst));
+    is_asked(stop);
     sink.state(State::Stopping);
     goes(stop)
+}
+
+/// Waits for the machine to be asked to stop, and takes the wish.
+fn is_asked(stop: &AtomicBool) {
+    wait_until("the machine being asked to stop", || "no wish", || stop.swap(false, Ordering::SeqCst));
 }
 
 /// The moment that a guest takes to shut down. It's longer than the service takes to ask all of them.
@@ -30,14 +33,6 @@ fn goes(stop: &AtomicBool) -> Ended {
         thread::sleep(Duration::from_millis(5));
     }
     Ended::ByItsGuest
-}
-
-fn until(done: impl Fn() -> bool) {
-    let started = Instant::now();
-    while !done() {
-        assert!(started.elapsed() < LONG, "it never happens");
-        thread::sleep(Duration::from_millis(5));
-    }
 }
 
 /// A service with a machine called win that runs as `run` says, and how each run of it ended.
@@ -63,7 +58,7 @@ fn with_a_machine(
 
 /// The service stops, and nothing of it ends the machine but its guest.
 fn stops_with_its_guest(setup: &Setup, ended: &Mutex<Vec<Ended>>) {
-    setup.service.stop_all(LONG, Stops::Alone);
+    setup.service.stop_all(waits::LIMIT, Stops::Alone);
     assert_eq!(*ended.lock().unwrap(), [Ended::ByItsGuest]);
     assert!(setup.service.machines().lock()["win"].idle());
     assert!(setup.service.work.ended.lock().unwrap().is_empty());
@@ -109,7 +104,7 @@ fn a_paused_machine_is_asked_like_a_running_one() {
 fn a_machine_that_was_asked_while_it_started_is_not_asked_again() {
     let (setup, ended) = with_a_machine("all-starting", |sink, stop| {
         sink.state(State::Starting);
-        until(|| stop.swap(false, Ordering::SeqCst));
+        is_asked(stop);
         sink.state(State::Installing);
         goes(stop)
     });
@@ -142,9 +137,9 @@ fn a_machine_that_was_asked_already_and_does_not_go_is_ended_after_the_same_time
     let hangs = Arc::clone(&ends);
     let (setup, _) = with_a_machine("all-hangs", move |sink, stop| {
         sink.state(State::Running);
-        until(|| stop.swap(false, Ordering::SeqCst));
+        is_asked(stop);
         sink.state(State::Stopping);
-        until(|| hangs.load(Ordering::SeqCst));
+        wait_until("the test's end", || "a machine that hangs", || hangs.load(Ordering::SeqCst));
         Ended::AtOnce
     });
     wait_for(&setup.service, "win", State::Running);
@@ -154,9 +149,11 @@ fn a_machine_that_was_asked_already_and_does_not_go_is_ended_after_the_same_time
     let grace = Duration::from_millis(1500);
     let started = Instant::now();
     let stopping = thread::spawn(move || service.stop_all(grace, Stops::Alone));
-    until(|| !setup.service.work.hurried.lock().unwrap().is_empty());
+    let state = || network::log(&setup.service, "win");
+    let hurried = || !setup.service.work.hurried.lock().unwrap().is_empty();
+    wait_until("the machine being asked by force", state, hurried);
     assert!(started.elapsed() >= grace / 3 * 2, "it had most of its time before that");
-    until(|| !setup.service.work.ended.lock().unwrap().is_empty());
+    wait_until("the machine being ended", state, || !setup.service.work.ended.lock().unwrap().is_empty());
     assert!(started.elapsed() >= grace, "it had its time");
     assert_eq!(*setup.service.work.ended.lock().unwrap(), ["guesthouse-win"]);
     assert_eq!(*setup.service.work.hurried.lock().unwrap(), ["guesthouse-win"], "and only once");
@@ -173,7 +170,7 @@ fn a_sleep_of_this_pc_takes_no_time_from_the_guests() {
     });
     wait_for(&setup.service, "win", State::Running);
     let (started, looks) = (Instant::now(), std::cell::Cell::new(0));
-    setup.service.stop_all_by(LONG, Stops::Alone, || {
+    setup.service.stop_all_by(waits::LIMIT, Stops::Alone, || {
         looks.set(looks.get() + 1);
         started + Duration::from_secs(3600) * looks.get()
     });
@@ -190,7 +187,7 @@ fn a_stop_with_this_pc_goes_by_the_clock() {
     let hangs = Arc::clone(&ends);
     let (setup, _) = with_a_machine("all-clock", move |sink, _| {
         sink.state(State::Running);
-        until(|| hangs.load(Ordering::SeqCst));
+        wait_until("the test's end", || "a machine that hangs", || hangs.load(Ordering::SeqCst));
         Ended::AtOnce
     });
     wait_for(&setup.service, "win", State::Running);
@@ -206,7 +203,11 @@ fn a_stop_with_this_pc_goes_by_the_clock() {
     // Each of its two waits may be a look late.
     assert!(gap * looks.get() <= GRACE + UNMAKE_WAIT + gap * 4, "{} looks", looks.get());
     ends.store(true, Ordering::SeqCst);
-    until(|| setup.service.machines().lock()["win"].idle());
+    wait_until(
+        "the machine having gone",
+        || network::log(&setup.service, "win"),
+        || setup.service.machines().lock()["win"].idle(),
+    );
 }
 
 #[test]
@@ -215,7 +216,7 @@ fn a_machine_that_cannot_be_ended_does_not_keep_the_others_from_being_ended() {
     let hangs = Arc::clone(&ends);
     let (setup, _) = with_a_machine("all-end", move |sink, _| {
         sink.state(State::Running);
-        until(|| hangs.load(Ordering::SeqCst));
+        wait_until("the test's end", || "a machine that hangs", || hangs.load(Ordering::SeqCst));
         Ended::AtOnce
     });
     ask(&setup.service, Request::Create { machine: new_machine(&setup, "two") });
@@ -226,7 +227,11 @@ fn a_machine_that_cannot_be_ended_does_not_keep_the_others_from_being_ended() {
     setup.service.work.ends_hang.store(true, Ordering::SeqCst);
     let service = Arc::clone(&setup.service);
     let stopping = thread::spawn(move || service.stop_all(Duration::ZERO, Stops::Alone));
-    until(|| setup.service.work.ended.lock().unwrap().len() == 2);
+    wait_until(
+        "both being ended",
+        || network::log(&setup.service, "win"),
+        || setup.service.work.ended.lock().unwrap().len() == 2,
+    );
     ends.store(true, Ordering::SeqCst);
     stopping.join().unwrap();
     setup.service.work.ends_hang.store(false, Ordering::SeqCst);

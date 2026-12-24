@@ -70,7 +70,7 @@ fn a_watcher_gets_what_happened_and_what_happens_until_it_goes() {
     assert_eq!(received.recv().unwrap(), Answer::Event { event: Event::State(State::Installing) });
     ask(&service, Request::Start { name: "win".into() });
     let running = Answer::Event { event: Event::State(State::Running) };
-    while received.recv_timeout(Duration::from_secs(2)).unwrap() != running {}
+    while received.recv_timeout(waits::LIMIT).unwrap() != running {}
     // The window closes its end: the watch ends with the next event.
     drop(received);
     ask(&service, Request::Stop { name: "win".into() });
@@ -109,7 +109,7 @@ fn machines_left_running_are_ended_when_the_service_starts_and_stops() {
 
     ask(&again, Request::Start { name: "win".into() });
     wait_for(&again, "win", State::Running);
-    again.stop_all(Duration::from_secs(2), Stops::Alone);
+    again.stop_all(waits::LIMIT, Stops::Alone);
     assert!(again.machines().lock()["win"].idle(), "asked to shut down, it did");
 }
 

@@ -1,4 +1,5 @@
 use super::*;
+use crate::waits::{self, wait_until};
 use guesthouse_control::{Machine, SnapshotInfo, System};
 use guesthouse_host_windows::guest_ctl::LineWriter;
 use guesthouse_remote_view_core::ctl_wire::{answer_lines, read_request};
@@ -546,21 +547,13 @@ fn status(service: &Arc<Service<Pretend>>) -> Vec<Machine> {
     }
 }
 
+#[track_caller]
 fn wait_for(service: &Arc<Service<Pretend>>, name: &str, state: State) {
-    let started = std::time::Instant::now();
-    // Far more than it takes even on a busy PC.
-    while started.elapsed() < Duration::from_secs(120) {
-        if service
-            .machines()
-            .lock()
-            .get(name)
-            .is_some_and(|entry| entry.state == state && (state != State::Off || entry.idle()))
-        {
-            return;
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-    panic!("{name} never became {state:?}: {:?}", network::log(service, name));
+    let is_so = || {
+        let machines = service.machines().lock();
+        machines.get(name).is_some_and(|entry| entry.state == state && (state != State::Off || entry.idle()))
+    };
+    wait_until(&format!("{name} being {state:?}"), || network::log(service, name), is_so);
 }
 
 #[test]

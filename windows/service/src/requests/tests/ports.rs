@@ -1,10 +1,9 @@
 //! Each Linux guest's SSH port on this PC's loopback: its own, kept between starts, and chosen again
 //! when it's found busy.
 
-use super::network::{net, problems, start_and_run, stop};
+use super::network::{net, problems, start_and_run, stop, wait_for_problem};
 use super::*;
 use guesthouse_control::Forward;
-use std::time::Instant;
 
 /// A setup whose machines are all Ubuntu guests, with ports in `busy` taken by other programs.
 pub(super) fn linux_setup(test: &str, busy: &[u16]) -> Setup {
@@ -151,18 +150,10 @@ fn a_machine_whose_forward_is_on_its_ssh_port_is_told_so() {
     // It takes other changes.
     assert_eq!(change(service, MachineSettings { memory_mb: 4096, ..both }), [Answer::Ok]);
     start_and_run(service, "win");
-    wait_for_problem(service, "win");
+    wait_for_problem(service, "win", "a problem", |_| true);
     let [problem] = &problems(service, "win")[..] else { panic!("{:?}", problems(service, "win")) };
     assert!(problem.contains("Port 2201 ") && problem.contains("its own SSH"), "{problem}");
     assert_eq!(net(service).calls, [""; 0], "nothing is made for it");
     stop(service, "win");
     assert_eq!(ports(service), [("win".to_owned(), Some(2201))]);
-}
-
-fn wait_for_problem(service: &Arc<Service<Pretend>>, name: &str) {
-    let started = Instant::now();
-    while problems(service, name).is_empty() {
-        assert!(started.elapsed() < Duration::from_secs(20), "no problem was told");
-        thread::sleep(Duration::from_millis(5));
-    }
 }
