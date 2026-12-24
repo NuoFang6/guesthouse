@@ -97,6 +97,9 @@ const WHOLE_SHUTDOWN: &str = "shutdown.exe /s /f /t 0; if ($LASTEXITCODE -eq 0) 
 
 const SHUTTING_DOWN: &str = "shutting down";
 const NOT_FROM_DRIVE: &str = "The VM did not start, as it is set to start from a drive of this PC and this start was not made for one.";
+/// How long a guest has to shut down before its power button is pressed once more, as on the other hosts.
+/// The first press only wakes a Windows whose screen is off, and a plain VM may have one.
+const SECOND_PRESS_AFTER_SECONDS: u64 = 5;
 const STOPPED_LATE: &str = "The VM would not stop. Try Force Off.";
 const AGENT_UP_SCRIPT: &str = "\"up\"";
 
@@ -173,6 +176,19 @@ impl LocalHost<'_> {
         }
         let _ = vm_in_slot(self.context, None).powerdown();
         self.wait_gone(DRIVE_STOP_SECONDS - alone)
+    }
+
+    /// Presses the power button, and once more if the guest hasn't gone a moment later. That moment is part
+    /// of the stop's `seconds`, and this says how long it was.
+    fn press_power_button(&self, seconds: u64) -> u64 {
+        let _ = vm_in_slot(self.context, None).powerdown();
+        if seconds <= SECOND_PRESS_AFTER_SECONDS {
+            return 0;
+        }
+        if !self.wait_gone(SECOND_PRESS_AFTER_SECONDS) {
+            let _ = vm_in_slot(self.context, None).powerdown();
+        }
+        SECOND_PRESS_AFTER_SECONDS
     }
 
     /// passt quits once QEMU has gone, as QEMU was its one client. This is for one that hasn't yet,
@@ -584,7 +600,7 @@ impl VmHost for LocalHost<'_> {
                     let _ = vm_in_slot(self.context, None).powerdown();
                 }
             } else {
-                let _ = vm_in_slot(self.context, None).powerdown();
+                left -= self.press_power_button(seconds);
             }
             if !self.wait_gone(left) {
                 terminate(qemu_pid(self.context, None));

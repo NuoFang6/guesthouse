@@ -98,6 +98,8 @@ mod drive_tests;
 #[cfg(test)]
 mod native_throwaway_tests;
 #[cfg(test)]
+mod power_button_tests;
+#[cfg(test)]
 mod stale_tests;
 #[cfg(test)]
 mod system_drive_tests;
