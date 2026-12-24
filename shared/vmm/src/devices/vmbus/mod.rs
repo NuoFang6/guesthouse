@@ -3,6 +3,7 @@
 
 mod channel;
 mod gpadl;
+pub mod hvvideo;
 #[cfg(any(target_os = "linux", windows))]
 pub mod netvsp;
 mod proto;

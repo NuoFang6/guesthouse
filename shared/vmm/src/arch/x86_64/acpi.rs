@@ -18,6 +18,9 @@ pub struct X86VmbusAcpiConfig {
     pub irq: u8,
     pub mmio_base: u64,
     pub mmio_size: u64,
+    /// It has [`X86_VMBUS_MMIO32_BASE`] too. Windows looks below 4 GiB for the memory of a device that says how much
+    /// it needs.
+    pub mmio32: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,6 +57,7 @@ impl X86AcpiConfig {
                 (X86_LOW_RAM_BASE, self.low_ram_size),
                 (X86_HIGH_RAM_BASE, self.high_ram_size),
                 (X86_PCIE_MMIO32_BASE, X86_PCIE_MMIO32_SIZE),
+                (X86_VMBUS_MMIO32_BASE, if bus.mmio32 { X86_VMBUS_MMIO32_SIZE } else { 0 }),
                 (self.pci_mmio64_base, self.pci_mmio64_size),
             ] {
                 if size != 0 && bus.mmio_base < base + size && base < end {
@@ -204,24 +208,19 @@ fn vmbus_device(bus: &X86VmbusAcpiConfig) -> Vec<u8> {
     } else {
         aml_interrupt(true, true, false, false, &[u32::from(bus.irq)])
     };
-    let mmio = aml_qword_memory(
-        false,
-        true,
-        true,
-        MEM_NON_CACHEABLE,
-        true,
-        0,
-        bus.mmio_base,
-        bus.mmio_base + bus.mmio_size - 1,
-        0,
-        bus.mmio_size,
-    );
+    let window = |base, size| {
+        aml_qword_memory(false, true, true, MEM_NON_CACHEABLE, true, 0, base, base + size - 1, 0, size)
+    };
+    let mut windows = vec![window(bus.mmio_base, bus.mmio_size)];
+    if bus.mmio32 {
+        windows.insert(0, window(X86_VMBUS_MMIO32_BASE, X86_VMBUS_MMIO32_SIZE));
+    }
     aml_device(
         "VMOD",
         &[
             aml_name_decl("_HID", &aml_string("ACPI0004")),
             aml_name_decl("_UID", &encode_int(0)),
-            aml_name_decl("_CRS", &aml_resource_template(&[mmio])),
+            aml_name_decl("_CRS", &aml_resource_template(&windows)),
             aml_device(
                 "VMBS",
                 &[

@@ -247,6 +247,27 @@ impl NetCard {
     }
 }
 
+/// The screen that a guest's own drivers find (`--video <firmware|hyperv>`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum VideoCard {
+    /// None but the firmware's framebuffer, whose size stays as it is.
+    #[default]
+    Firmware,
+    /// Hyper-V's on its VMBus, whose size the guest can change. On a Windows host alone.
+    HyperV,
+}
+
+impl VideoCard {
+    /// Parse a `--video` value (`"firmware"` or `"hyperv"`).
+    pub fn parse(v: &str) -> Result<Self, String> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "firmware" => Ok(Self::Firmware),
+            "hyperv" => Ok(Self::HyperV),
+            other => Err(format!("invalid --video '{other}' (expected firmware or hyperv)")),
+        }
+    }
+}
+
 /// Resolve whether x86_64 Q35 SMM should be enabled for `cfg` given host KVM SMM support
 /// (`KVM_CAP_X86_SMM` + `KVM_CAP_MULTI_ADDRESS_SPACE >= 2`).
 ///
@@ -393,6 +414,8 @@ pub struct MachineConfig {
     /// Without it a viewer gets a graphics card's textures, which a VMM in a sandbox can't make. A Windows host
     /// only.
     pub frame_memory: Option<usize>,
+    /// The screen beside the firmware's framebuffer (`--video <firmware|hyperv>`).
+    pub video: VideoCard,
     /// Where the VM's window sends its keyboard and pointer, in QMP's words (`--input-sock <path>`, Linux).
     pub input_sock: Option<PathBuf>,
     /// Optional pre-opened `/dev/kvm` descriptor passed by a launcher (`--kvm-fd <fd>`).
@@ -535,6 +558,7 @@ impl Default for MachineConfig {
             disk_cow: DiskCowMode::Off,
             frame_sock: None,
             frame_memory: None,
+            video: VideoCard::default(),
             input_sock: None,
             kvm_fd: None,
             no_namespaces: false,

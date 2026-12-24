@@ -39,6 +39,7 @@ mod net_tests;
 mod sound;
 #[cfg(test)]
 mod tests;
+mod video;
 mod vmbus;
 
 use net_card::NetCard;
@@ -165,7 +166,7 @@ struct WindowsMachine {
     last_saves: Arc<LastSaves>,
     #[cfg_attr(not(test), allow(dead_code))]
     net_card: Option<NetCard>,
-    _mapper: WhpStage2Mapper,
+    _mapper: Arc<WhpStage2Mapper>,
     mem: Arc<GuestMemory>,
 }
 
@@ -183,7 +184,7 @@ impl WindowsMachine {
             usize::try_from(cfg.memory_mb << 20).map_err(|_| "RAM size overflows usize".to_string())?;
         let mem = GuestMemory::new_split(X86_LOW_RAM_BASE, X86_LOW_RAM_MAX as usize, X86_HIGH_RAM_BASE, size);
         let mem = Arc::new(mem.map_err(|e| format!("guest RAM ({} MiB): {e}", cfg.memory_mb))?);
-        let mapper = WhpStage2Mapper::new(Arc::clone(&partition));
+        let mapper = Arc::new(WhpStage2Mapper::new(Arc::clone(&partition)));
         mapper.map_guest_memory(&mem).map_err(|e| format!("map guest memory: {e}"))?;
         let (boot, ovmf_vars) = payload(cfg, &mem, &mapper)?;
         let boot = Arc::new(boot);
@@ -225,6 +226,7 @@ impl WindowsMachine {
             pit: Some(pit.ports()),
             io_apic: Some(irq.io_apic()),
         })?;
+        video::add(cfg, &mem, &mapper, vmbus.as_ref(), board.ramfb.as_ref())?;
         board.com1.start_rx_timer().map_err(|e| format!("start COM1 RX timer: {e}"))?;
         if let Some(card) = &net_card {
             card.start_worker().map_err(|e| format!("start the network card: {e}"))?;

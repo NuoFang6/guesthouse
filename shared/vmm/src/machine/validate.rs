@@ -343,6 +343,17 @@ impl MachineConfig {
                 return Err("--net-card hyperv is on Hyper-V's VMBus, and needs --hyperv on".to_string());
             }
         }
+        if self.video == VideoCard::HyperV {
+            if !cfg!(windows) {
+                return Err("--video hyperv is only there on Windows yet".to_string());
+            }
+            if !self.hyperv_enabled() {
+                return Err("--video hyperv is on Hyper-V's VMBus, and needs --hyperv on".to_string());
+            }
+            if self.frame_sock.is_none() {
+                return Err("--video hyperv requires --frame-sock <path>, where its picture goes".to_string());
+            }
+        }
         if self.no_net && self.kosm_net_active() {
             return Err("--no-net 1 conflicts with --kosm-bus containing 'net'".to_string());
         }

@@ -3,7 +3,7 @@
 
 use super::{
     BootOrder, DEFAULT_LINUX_PVG_SLOT, DEFAULT_VIRTIO_NET_MTU, DiskController, DiskCowMode, DiskSpec,
-    GuestOs, HypervMode, MachineConfig, NetCard, SmmMode,
+    GuestOs, HypervMode, MachineConfig, NetCard, SmmMode, VideoCard,
 };
 use crate::virtio::blk::BlockFlushMode;
 use crate::virtio::net::parse_mac;
@@ -381,6 +381,7 @@ impl MachineConfig {
                     let number = v.parse().map_err(|e| format!("invalid --frame-memory '{v}': {e}"))?;
                     cfg.frame_memory = Some(number);
                 }
+                "--video" => cfg.video = VideoCard::parse(&next_val("--video", &mut iter)?)?,
                 "--kvm-fd" => {
                     let v = next_val("--kvm-fd", &mut iter)?;
                     cfg.kvm_fd = Some(v.parse::<i32>().map_err(|_| format!("invalid --kvm-fd '{v}'"))?);
@@ -718,6 +719,9 @@ Options:
   --frame-sock <path>             Linux ramfb guesthouse-frame-socket listener path; on Windows a pipe's full name,
                                   for the firmware's and the boot's picture
   --frame-memory <number>         Handle of the memory that viewers read the picture from (Windows, in a sandbox)
+  --video <firmware|hyperv>       The guest's screen: the firmware's, or beside it one that the guest can change the
+                                  size of. Windows and Linux bring drivers along for hyperv, which is on the VMBus
+                                  and needs --hyperv and --frame-sock (Windows, default: firmware)
   --kvm-fd <fd>                   Pre-opened /dev/kvm file descriptor (>= 3; Linux KVM)
   --ram-fd <fd>                   Pre-opened sealed memfd for guest RAM handover (>= 3; Linux KVM)
   --no-namespaces [0|1]           Skip unprivileged Linux user/net/ipc/uts namespace isolation

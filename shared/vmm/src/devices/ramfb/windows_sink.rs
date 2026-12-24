@@ -23,18 +23,20 @@ use guesthouse_frames_core::wire::Packet;
 use guesthouse_frames_core::{Colour, Descriptor, Format, Frame, Message};
 
 use self::painter::{Begun, End, Studio, Wanted};
+use self::pointer::Newest;
 use self::viewer::Viewer;
 use super::cards::Cards;
 use super::gpu::Direct3D;
 use super::memory::{FrameMemory, Processor};
 use super::{
-    DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888, RamFbConfig,
+    DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888, Pointer, RamFbConfig,
     RamFbFrameSink,
 };
 use crate::mem::GuestMemory;
 use crate::os::{PipeEnd, RawObject, serve_unbuffered_pipe};
 
 mod painter;
+mod pointer;
 mod viewer;
 
 /// The one with a viewer, and one for the next to come to.
@@ -106,6 +108,7 @@ struct Sink<C: Cards> {
     frames: u64,
     last_ring: Option<Instant>,
     last_mapping: Option<Instant>,
+    pointer: Newest,
 }
 
 impl<C: Cards> Sink<C> {
@@ -248,6 +251,19 @@ impl<C: Cards> Sink<C> {
         Ok(())
     }
 
+    /// Have the viewer read what it was told, and tell it of the pointer after that.
+    fn talk(&mut self) {
+        let Self { ends, viewer: Some(viewer), pointer, .. } = self else { return };
+        let Some(end) = &mut ends[viewer.place] else { return };
+        let told = viewer.flush(end).and_then(|()| {
+            pointer.tell(viewer);
+            viewer.flush(end)
+        });
+        if told.is_err() {
+            self.send_away();
+        }
+    }
+
     fn go_on(&mut self) {
         match self.studio.progress(&mut self.complaints) {
             Some(End::Over(copy)) => {
@@ -296,6 +312,7 @@ impl<C: Cards> FramePipeRamFbSink<C> {
             frames: 0,
             last_ring: None,
             last_mapping: None,
+            pointer: Newest::default(),
         })))
     }
 
@@ -309,7 +326,21 @@ impl<C: Cards> RamFbFrameSink for FramePipeRamFbSink<C> {
     fn publish_frame(&self, _width: u32, _height: u32, _stride: u32, _fourcc: u32, _pixels: &[u8]) {}
 
     fn publish_in_place(&self, mem: &GuestMemory, cfg: &RamFbConfig) -> Option<bool> {
-        Some(self.sink().begin(mem, cfg))
+        let mut sink = self.sink();
+        if let Some(viewer) = &mut sink.viewer {
+            viewer.pointer.had_its_turn = false;
+        }
+        Some(sink.begin(mem, cfg))
+    }
+
+    fn wanted_size(&self) -> Option<(u32, u32)> {
+        self.sink().viewer.as_ref()?.wanted
+    }
+
+    fn pointer(&self, pointer: Pointer) {
+        let mut sink = self.sink();
+        sink.pointer.take(pointer);
+        sink.talk();
     }
 
     fn poll_interests(&self) -> Vec<(RawObject, bool)> {
@@ -337,9 +368,10 @@ impl<C: Cards> RamFbFrameSink for FramePipeRamFbSink<C> {
         let Sink { ends, viewer: Some(viewer), .. } = &mut *sink else { return };
         let Some(end) = &mut ends[viewer.place] else { return };
         // One that goes says so by its end of the pipe, which is no error to speak of.
-        if viewer.hear(end).and_then(|()| viewer.flush(end)).is_err() {
+        if viewer.hear(end).is_err() {
             sink.send_away();
         }
+        sink.talk();
     }
 
     /// Here, as this thread is the only one that a graphics driver may hold up.

@@ -165,7 +165,7 @@ fn vmbus_acpi(irq: u8, mmio_base: u64, mmio_size: u64) -> X86AcpiConfig {
         smm_enabled: true,
         pci_mmio64_base: 256 << 30,
         pci_mmio64_size: 512 << 30,
-        vmbus: Some(X86VmbusAcpiConfig { irq, mmio_base, mmio_size }),
+        vmbus: Some(X86VmbusAcpiConfig { irq, mmio_base, mmio_size, mmio32: false }),
     }
 }
 
@@ -187,6 +187,34 @@ fn vmbus_acpi_checks_both_ends_of_the_window_and_irq() {
     }
     assert!(vmbus_acpi(1, 8 << 30, 248 << 30).validate().is_ok());
     assert!(vmbus_acpi(23, 768 << 30, 4096).validate().is_ok());
+}
+
+#[test]
+fn vmbus_has_a_second_window_below_4_gib_if_it_is_to() {
+    let window = |base: u64, size: u64| {
+        let mut crs = vec![0x8a, 43, 0, 0, 0x0c, 1];
+        for field in [0, base, base + size - 1, 0, size] {
+            crs.extend(field.to_le_bytes());
+        }
+        crs
+    };
+    let low = window(X86_VMBUS_MMIO32_BASE, X86_VMBUS_MMIO32_SIZE);
+    let both = [&low[..], &window(768 << 30, 16 << 30)].concat();
+    for mmio32 in [false, true] {
+        let mut cfg = vmbus_acpi(7, 768 << 30, 16 << 30);
+        cfg.vmbus.as_mut().unwrap().mmio32 = mmio32;
+        cfg.validate().unwrap();
+        let mut blobs = build_x86_acpi_tables(&cfg);
+        link_acpi(&mut blobs);
+        check_acpi(&blobs.tables, TABLES_BASE, &blobs.rsdp, &cfg);
+        let has = |bytes: &[u8]| blobs.tables.windows(bytes.len()).any(|part| part == bytes);
+        assert_eq!((has(&low), has(&both)), (mmio32, mmio32));
+    }
+    const { assert!(X86_VMBUS_MMIO32_BASE + X86_VMBUS_MMIO32_SIZE <= X86_IOAPIC_BASE) };
+    let mut cfg = vmbus_acpi(7, X86_VMBUS_MMIO32_BASE, X86_VMBUS_MMIO32_SIZE);
+    cfg.validate().unwrap();
+    cfg.vmbus.as_mut().unwrap().mmio32 = true;
+    assert!(cfg.validate().is_err());
 }
 
 #[test]
