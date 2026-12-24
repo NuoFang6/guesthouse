@@ -397,6 +397,21 @@ fn a_guest_is_heard_while_the_program_on_the_host_reads_nothing() {
     }
 }
 
+/// The other side of a sleep that counts as nothing: a guest or a program that is really gone is still found out.
+#[cfg(windows)]
+#[test]
+fn a_guest_that_is_silent_while_the_pc_is_awake_loses_its_connection() {
+    for v6 in [false, true] {
+        let mut nat = Connection::new(v6).nat;
+        for (seconds, left) in [(60, 1), (120, 0)] {
+            crate::net::nat::awake::go_on(Duration::from_secs(seconds));
+            nat.answers();
+            nat.engine.reap_closed_tcp();
+            assert_eq!(nat.engine.tcp_conns.len(), left, "after {seconds} s more (IPv6: {v6})");
+        }
+    }
+}
+
 #[test]
 fn acks_without_end_cost_nothing_and_keep_no_connection_alive() {
     let mut connection = Connection::new(false);

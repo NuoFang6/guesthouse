@@ -7,6 +7,9 @@
 
 #![cfg(all(windows, target_arch = "x86_64"))]
 
+#[path = "../src/skipped.rs"]
+mod skipped;
+
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -23,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use guesthouse_vmm::hypervisor::whp::WhpPartition;
 use serde_json::{Value, json};
+use skipped::skipped;
 use tempfile::TempDir;
 use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
@@ -71,7 +75,7 @@ fn firmware() -> Vec<u8> {
 fn turn() -> Option<MutexGuard<'static, ()>> {
     static TURN: Mutex<()> = Mutex::new(());
     if WhpPartition::available().is_err() {
-        eprintln!("skipped: no hypervisor");
+        skipped("no hypervisor");
         return None;
     }
     Some(TURN.lock().unwrap_or_else(|e| e.into_inner()))
