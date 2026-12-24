@@ -325,7 +325,12 @@ pub fn needs(settings: &BootSettings, record: &Record, launch: &Launch) -> Resul
     for (disk, read_only) in disks(settings, record) {
         lets_at(&disk, if read_only { Use::Reads } else { Use::Changes });
         let path = disk.to_str().ok_or_else(|| format!("{} isn't written in Unicode.", disk.display()))?;
-        push("--disk-spec", json!({"path": path, "read_only": read_only}).to_string().into());
+        let mut spec = json!({"path": path, "read_only": read_only});
+        if record.guest == Guest::Windows {
+            // It has no driver for the virtio disk that the VMM makes of one that doesn't say.
+            spec["controller"] = "nvme".into();
+        }
+        push("--disk-spec", spec.to_string().into());
     }
     if let Some(installer) = record.installer.as_ref().filter(|_| !record.installed) {
         push("--cdrom", installer.into());
