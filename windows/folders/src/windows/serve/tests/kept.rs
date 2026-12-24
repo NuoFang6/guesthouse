@@ -160,27 +160,57 @@ fn one_at_a_time_takes_more_of_the_volume() {
     write(&mut guest, "", "f", &"x".repeat(5000)).unwrap();
     let fid = opened(&mut guest, "f", open::O_RDWR).unwrap();
     {
-        let _growing = memory.grow();
+        let _staying = memory.stays();
         assert_eq!(guest.write(fid, 0, b"what takes nothing doesn't wait").unwrap(), 31);
-        grown(&mut guest, fid, 4000).unwrap();
     }
     type Takes = fn(&mut Guest, u32);
-    let takes: [(&str, Takes); 4] = [
+    let takes: [(&str, Takes); 6] = [
         ("a write", |guest, fid| assert_eq!(guest.write(fid, 1 << 20, b"x").unwrap(), 1)),
         ("a size", |guest, fid| grown(guest, fid, 4 << 20).unwrap()),
+        ("a smaller size", |guest, fid| grown(guest, fid, 4000).unwrap()),
+        ("an emptied file", |guest, _| opened(guest, "f", open::O_WRONLY | open::O_TRUNC).map(drop).unwrap()),
         ("a file", |guest, _| write(guest, "", "new", "").unwrap()),
         ("a folder", |guest, _| guest.mkdir(0, "d", 0o755, 0).map(drop).unwrap()),
     ];
     for (what, takes) in takes {
-        let growing = memory.grow();
+        let alone = memory.resizes();
         std::thread::scope(|scope| {
             let other = scope.spawn(|| takes(&mut guest, fid));
             std::thread::sleep(std::time::Duration::from_millis(200));
             assert!(!other.is_finished(), "{what} waits for nobody");
-            drop(growing);
+            drop(alone);
         });
     }
     assert!(shared.inside.join("new").exists() && shared.inside.join("d").exists());
+}
+
+/// What a write waited for may have made the file shorter.
+#[test]
+fn a_write_that_waited_looks_at_the_file_anew() {
+    let shared = Shared::new();
+    let memory = Arc::new(Memory::default());
+    let session = Session::new(shared.opener(), Arc::clone(&memory));
+    let mut guest = Guest::new(Wire { session, replies: Vec::new() });
+    guest.version(65536).unwrap();
+    let root = guest.new_fid();
+    guest.attach(root, "shared", "nobody", 0).unwrap();
+    write(&mut guest, "", "f", "").unwrap();
+    let fid = opened(&mut guest, "f", open::O_RDWR).unwrap();
+    let long = MOST_GAP + (1 << 20);
+    // At the end, where it takes more, and before it, where it takes none as long as the file is that long.
+    for offset in [long, long - 1] {
+        grown(&mut guest, fid, long).unwrap();
+        let alone = memory.resizes();
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| guest.write(fid, offset, b"x"));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!other.is_finished());
+            fs::OpenOptions::new().write(true).open(shared.inside.join("f")).unwrap().set_len(0).unwrap();
+            drop(alone);
+            assert_eq!(errno(other.join().unwrap()), errno::EFBIG, "{offset}");
+        });
+        assert_eq!(fs::metadata(shared.inside.join("f")).unwrap().len(), 0);
+    }
 }
 
 #[test]

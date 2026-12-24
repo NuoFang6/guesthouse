@@ -240,7 +240,10 @@ fn neither_can_do_much_else() {
     let Programs { server, opener } = &started.programs;
     // To the first Windows adds others by itself, not in a container alone.
     let both = [ProcessSystemCallDisablePolicy, ProcessDynamicCodePolicy, ProcessChildProcessPolicy];
-    assert_eq!(flags(server, both), flags(opener, both));
+    let has = flags(server, both);
+    assert_eq!(has, flags(opener, both));
+    // `DisallowFsctlSystemCalls`.
+    assert!(has[0] & 4 != 0, "{has:?}");
     flags(opener, [ProcessSignaturePolicy; 3]);
 }
 

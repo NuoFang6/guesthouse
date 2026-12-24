@@ -384,12 +384,11 @@ impl Session {
                 &opened
             }
         };
+        let _alone = self.memory.resizes();
         let seen = held::look(file)?;
-        if size <= seen.allocated || seen.may_have_holes() {
-            return held::resize(file, size);
+        if size > seen.allocated && !seen.may_have_holes() {
+            held::has_room(file, size - seen.allocated)?;
         }
-        let _growing = self.memory.grow();
-        held::has_room(file, size - seen.allocated)?;
         held::resize(file, size)
     }
 
@@ -416,6 +415,7 @@ impl Session {
             self.room_for_a_file()?;
             let file = folder.file(path, read, write || empty)?;
             if empty {
+                let _alone = self.memory.resizes();
                 held::resize(&file, 0)?;
             }
             Open::File { file, read, write, append: flags & open::O_APPEND != 0 }
@@ -442,12 +442,13 @@ impl Session {
             read_only: mode & 0o222 == 0,
         };
         let file = {
-            let _growing = self.memory.grow();
-            folder.make_file(&made.path, how)?
+            let _alone = self.memory.resizes();
+            let file = folder.make_file(&made.path, how)?;
+            if empty {
+                held::resize(&file, 0)?;
+            }
+            file
         };
-        if empty {
-            held::resize(&file, 0)?;
-        }
         let qid = held::look(&file)?.qid();
         self.fids.insert(fid, made);
         self.opened(fid, Open::File { file, read, write, append: flags & open::O_APPEND != 0 }, qid, reply);
@@ -490,23 +491,21 @@ impl Session {
         let Open::File { file, write: true, append, .. } = &self.fid(fid)?.open else {
             return Err(Refused(errno::EBADF));
         };
-        let seen = held::look(file)?;
-        let start = if *append { seen.size } else { offset };
-        // Numbers after that mean other places to Windows.
-        let end = start.checked_add(u64::from(count)).filter(|end| i64::try_from(*end).is_ok());
-        let end = end.ok_or(Refused(Errno::EINVAL))?;
-        // One with holes gets another there.
-        let gap = if seen.may_have_holes() { 0 } else { start.saturating_sub(seen.size) };
-        if gap > MOST_GAP {
-            return Err(Refused(errno::EFBIG));
-        }
+        let offset = (!append).then_some(offset);
+        let staying = self.memory.stays();
         // What is there already can be written over even if the volume is full.
-        let grows = end > seen.allocated || seen.may_have_holes();
-        let _growing = grows.then(|| self.memory.grow());
-        if grows {
-            held::has_room(file, u64::from(count) + gap)?;
-        }
-        reply.u32(held::write(file, (!append).then_some(offset), data)? as u32);
+        let written = if takes(&held::look(file)?, offset, count)?.is_none() {
+            held::write(file, offset, data)?
+        } else {
+            drop(staying);
+            let _alone = self.memory.resizes();
+            // Another connection may have changed it meanwhile.
+            if let Some(bytes) = takes(&held::look(file)?, offset, count)? {
+                held::has_room(file, bytes)?;
+            }
+            held::write(file, offset, data)?
+        };
+        reply.u32(written as u32);
         Ok(())
     }
 
@@ -558,7 +557,7 @@ impl Session {
         let (fid, name) = (body.u32()?, body.str()?);
         let (folder, path) = self.place_to_change(fid)?;
         let path = below(path, &name)?;
-        let _growing = self.memory.grow();
+        let _alone = self.memory.resizes();
         folder.make_folder(&path)?.qid().put(reply);
         Ok(())
     }
@@ -628,6 +627,21 @@ impl Session {
 }
 
 const SEPARATOR: u16 = b'\\' as u16;
+
+/// How much of the volume a write of `count` bytes to the file `seen` takes at most, if it takes any. Without an
+/// `offset` it goes to the end.
+fn takes(seen: &Seen, offset: Option<u64>, count: u32) -> Result<Option<u64>, Refused> {
+    let (start, count) = (offset.unwrap_or(seen.size), u64::from(count));
+    // Numbers after that mean other places to Windows.
+    let end = start.checked_add(count).filter(|end| i64::try_from(*end).is_ok());
+    let end = end.ok_or(Refused(Errno::EINVAL))?;
+    // One with holes gets another there.
+    let gap = if seen.may_have_holes() { 0 } else { start.saturating_sub(seen.size) };
+    if gap > MOST_GAP {
+        return Err(Refused(errno::EFBIG));
+    }
+    Ok((end > seen.allocated || seen.may_have_holes()).then_some(count + gap))
+}
 
 /// The path of `name` in the folder at `path`.
 fn below(path: &[u16], name: &str) -> Result<Vec<u16>, Refused> {
