@@ -39,6 +39,7 @@ features = [
 version = "0.61"
 features = [
     "Win32_NetworkManagement_Dns",
+    "Win32_System_Console",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Memory",
     "Win32_System_Pipes",
