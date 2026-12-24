@@ -151,6 +151,25 @@ fn a_machine_that_was_asked_already_and_does_not_go_is_ended_after_the_same_time
     stopping.join().unwrap();
 }
 
+/// This PC sleeps for an hour each time the service has looked at its machines, and they stand still then.
+#[test]
+fn a_sleep_of_this_pc_takes_no_time_from_the_guests() {
+    let (setup, ended) = with_a_machine("all-sleeps", |sink, stop| {
+        sink.state(State::Running);
+        shuts_down(sink, stop)
+    });
+    wait_for(&setup.service, "win", State::Running);
+    let (started, looks) = (Instant::now(), std::cell::Cell::new(0));
+    setup.service.stop_all_by(LONG, || {
+        looks.set(looks.get() + 1);
+        started + Duration::from_secs(3600) * looks.get()
+    });
+    assert!(looks.get() > 1, "it slept");
+    assert_eq!(*ended.lock().unwrap(), [Ended::ByItsGuest]);
+    assert!(setup.service.work.ended.lock().unwrap().is_empty());
+    assert!(setup.service.work.hurried.lock().unwrap().is_empty(), "it had time left");
+}
+
 #[test]
 fn a_machine_that_cannot_be_ended_does_not_keep_the_others_from_being_ended() {
     let ends = Arc::new(AtomicBool::new(false));

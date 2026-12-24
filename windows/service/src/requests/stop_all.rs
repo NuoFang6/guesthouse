@@ -1,6 +1,7 @@
 //! What becomes of the running machines as the service itself stops: this PC shuts down, or Guesthouse is updated.
 
 use super::*;
+use guesthouse_host_windows::awake::Awake;
 
 // The whole plan of the service's stop. As this PC shuts down, Windows waits 90 seconds for the service, which
 // `windows/installer/setup.ps1` asks it for, so all of it has to fit in there. A test adds it up.
@@ -19,11 +20,21 @@ impl<W: Work> Service<W> {
     /// thirds of a shorter `grace`, those that are left are asked not to wait for their programs any more: what isn't
     /// saved is lost then, but their disks are left as they should be. The rest are stopped at once.
     pub fn stop_all(&self, grace: Duration) {
+        self.stop_all_by(grace, Instant::now);
+    }
+
+    /// The same by another clock. This PC may sleep meanwhile, as when Guesthouse is updated, and the guests stand
+    /// still then.
+    pub(crate) fn stop_all_by(&self, grace: Duration, clock: impl Fn() -> Instant) {
         let hurry_after = HURRY_AFTER.min(grace / 3 * 2);
-        let started = Instant::now();
+        let mut awake = Awake::default();
         let mut hurried = false;
-        while self.ask_all_to_stop() && started.elapsed() < grace {
-            if !hurried && started.elapsed() >= hurry_after {
+        while self.ask_all_to_stop() {
+            let gone = awake.look(clock());
+            if gone >= grace {
+                break;
+            }
+            if !hurried && gone >= hurry_after {
                 hurried = true;
                 for name in self.still_on() {
                     self.work.hurry(&vm_id(&name));
@@ -39,8 +50,8 @@ impl<W: Work> Service<W> {
             }
         }
         // An ended machine's boot ends, and its forwards are taken away, on their own threads.
-        let until = Instant::now() + UNMAKE_WAIT;
-        while Instant::now() < until && !self.still_on().is_empty() {
+        let mut awake = Awake::default();
+        while awake.look(clock()) < UNMAKE_WAIT && !self.still_on().is_empty() {
             thread::sleep(Duration::from_millis(50));
         }
     }
