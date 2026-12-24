@@ -2992,6 +2992,7 @@ name = "guesthouse-screen-windows"
 version = "0.24.0"
 dependencies = [
  "guesthouse-basics",
+ "guesthouse-clipboard-core",
  "guesthouse-frames-core",
  "guesthouse-hcs",
  "guesthouse-mcp-core",

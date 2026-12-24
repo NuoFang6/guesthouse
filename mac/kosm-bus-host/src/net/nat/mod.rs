@@ -815,5 +815,6 @@ impl NetEngine {
 
 #[cfg(all(test, windows))]
 pub(super) fn test_tcp_client(port: u16) -> io::Result<crate::fd::OwnedFd> {
-    sockets::open_tcp_client(sockets::TcpTarget::V4(Ipv4Addr::LOCALHOST, port), None).map(|(fd, _)| fd)
+    let target = sockets::TcpTarget::V4(Ipv4Addr::LOCALHOST, port);
+    sockets::open_tcp_client(target, None, false).map(|(fd, _)| fd)
 }

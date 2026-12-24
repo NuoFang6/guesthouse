@@ -114,7 +114,7 @@ impl NetEngine {
                 SocketAddr::V4(v4) => TcpTarget::V4(*v4.ip(), v4.port()),
                 SocketAddr::V6(v6) => TcpTarget::V6(v6),
             };
-            match open_tcp_client(target, self.reach.interface()) {
+            match open_tcp_client(target, self.reach.interface(), false) {
                 Ok((host_fd, connecting)) => {
                     let reg = if connecting {
                         self.kq.add_write(host_fd.as_raw_fd(), tag)
