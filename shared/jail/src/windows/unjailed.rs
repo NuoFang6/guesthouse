@@ -6,6 +6,7 @@ use super::*;
 /// Starts `program` with `arguments`, and with `handles` as the only ones it gets of this process. There
 /// has to be one at least. Gives the process, which nothing ends when this is dropped.
 pub fn start_unjailed(program: &Path, arguments: &[&OsStr], handles: Handles) -> io::Result<OwnedHandle> {
+    let handles = handles.that_are_open();
     let standard = [&handles.stdin, &handles.stdout, &handles.stderr];
     let handed = HandedDown::new(standard.into_iter().flatten().map(AsHandle::as_handle))?;
     let attributes = AttributeList::new(1)?;
