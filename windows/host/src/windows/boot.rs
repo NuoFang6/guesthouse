@@ -3,6 +3,7 @@
 //! gives a GPU only to a running machine. It stays until the machine stops, as the machine stops
 //! when its last handle closes, or until its time is up.
 
+use super::reader::{GRACE, read_to_the_end};
 use super::{
     absolute, chosen_card, hold_when_released, linux, machine, need_elevation, print_guest_report,
     refresh_windows_disk,
@@ -578,9 +579,10 @@ fn print_serial(
         }
         match relay(Reading(port)) {
             Ok((jailed, lines)) => {
-                read_lines(lines, &mut on_line, sink.as_ref(), ctl);
-                ctl.detach();
-                let _ = jailed.wait();
+                read_to_the_end(&jailed, ended, GRACE, || {
+                    read_lines(lines, &mut on_line, sink.as_ref(), ctl);
+                    ctl.detach();
+                });
             }
             Err(error) => {
                 ctl.detach();

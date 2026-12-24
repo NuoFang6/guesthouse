@@ -3,6 +3,8 @@
 
 use guesthouse_relay::{Config, Relay};
 use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -271,6 +273,75 @@ fn stopping_waits_for_every_thread_and_gives_the_port_back() {
     relay.stop();
     assert!(began.elapsed() < Duration::from_secs(2), "stopping took {:?}", began.elapsed());
     UdpSocket::bind(address).expect("the port is free again");
+}
+
+/// The forward sends to `source` without a break until this is dropped.
+struct Endless(Arc<AtomicBool>, Option<thread::JoinHandle<()>>);
+
+impl Endless {
+    fn start(from: &UdpSocket, source: SocketAddr) -> Self {
+        let over = Arc::new(AtomicBool::new(false));
+        let (from, ended) = (from.try_clone().unwrap(), Arc::clone(&over));
+        let sends = thread::spawn(move || {
+            while !ended.load(Ordering::Relaxed) {
+                let _ = from.send_to(&[0u8; 1200], source);
+            }
+        });
+        Self(over, Some(sends))
+    }
+}
+
+impl Drop for Endless {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+        let _ = self.1.take().map(thread::JoinHandle::join);
+    }
+}
+
+#[test]
+fn stopping_takes_no_longer_while_the_guest_sends_without_a_break() {
+    let (relay, forward) = relay_with(|_| {});
+    let address = relay.local_addr();
+    let device = socket();
+    device.send_to(b"hi", address).unwrap();
+    let endless = Endless::start(&forward, receive(&forward).1);
+    receive(&device);
+    let (stopped, stops) = mpsc::channel();
+    let stopping = thread::spawn(move || {
+        relay.stop();
+        let _ = stopped.send(());
+    });
+    let in_time = stops.recv_timeout(Duration::from_secs(2));
+    let port = UdpSocket::bind(address);
+    // Before the test ends, so that nothing of it goes on either way.
+    drop(endless);
+    stopping.join().unwrap();
+    in_time.expect("the relay still runs");
+    port.expect("the port is free again");
+}
+
+#[test]
+fn an_idle_device_is_dropped_while_the_guest_sends_without_a_break() {
+    let (relay, forward) = relay_with(|config| config.idle_timeout = Duration::from_millis(300));
+    let device = socket();
+    device.send_to(b"hi", relay.local_addr()).unwrap();
+    let _endless = Endless::start(&forward, receive(&forward).1);
+    receive(&device);
+    wait_until("the idle device to be dropped", || relay.counters().clients_expired == 1);
+    assert!(relay.clients().is_empty());
+}
+
+#[test]
+fn a_place_the_guest_never_answers_goes_while_others_send_to_it() {
+    let (relay, forward) = relay_with(|config| {
+        config.only_upstream_answers = true;
+        config.unanswered_timeout = Duration::from_millis(300);
+    });
+    let device = socket();
+    device.send_to(b"hi", relay.local_addr()).unwrap();
+    let _endless = Endless::start(&socket(), receive(&forward).1);
+    wait_until("the unanswered place to go", || relay.counters().clients_expired == 1);
+    assert!(relay.counters().refused_stranger > 0);
 }
 
 #[test]
