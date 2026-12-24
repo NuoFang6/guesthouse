@@ -66,7 +66,7 @@ pub(super) fn source(partitions: &[u32]) -> DriveSource {
 }
 
 /// The PC with its drives numbered anew: another one has the number of the machine's.
-fn renumbered() -> Vec<HostDrive> {
+pub(super) fn renumbered() -> Vec<HostDrive> {
     let mut drives = two_drives();
     drives[0].number = 5;
     let mut other = two_drives().remove(0);
@@ -337,5 +337,22 @@ fn a_drive_isnt_confirmed_while_the_last_systems_files_cant_be_deleted() {
             "{said}"
         );
         assert_eq!(kept(&setup), source(&[1, 2]));
+    }
+}
+
+#[test]
+fn two_drives_that_say_the_same_are_said_to_do_so() {
+    let setup = setup("drive-alike", Pretend::default());
+    ask_admin(&setup.service, true, from_drive(&setup, "arch", &[1, 2]));
+    let mut drives = two_drives();
+    drives.push(HostDrive { number: 7, ..drives[0].clone() });
+    *setup.service.work.drives_now.lock().unwrap() = Some(drives);
+    for asked in [
+        confirm(&setup, true, source(&[1, 2])),
+        ask_admin(&setup.service, true, from_drive(&setup, "arch-2", &[1, 2])),
+        start(&setup),
+    ] {
+        let said = refused(&asked);
+        assert!(said.contains("Drives 1 and 7 both say") && said.contains("Take one of them out"), "{said}");
     }
 }

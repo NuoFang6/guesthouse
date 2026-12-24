@@ -123,9 +123,19 @@ impl<W: Work> Service<W> {
             if remove { "Readying the removal of Guesthouse's setup" } else { "Readying Guesthouse's setup" };
         {
             let mut entries = self.machines.lock();
-            let entry = entries.get_mut(&name).expect("found just now");
+            let Some(entry) = entries.get_mut(&name) else { return no_machine(asked) };
             if !entry.idle() {
                 return Answer::Refused { reason: format!("{name} is {}.", busy_words(entry)) };
+            }
+            // Its drive was read without the lock, and another can have been confirmed meanwhile. Once
+            // it's busy, none can be.
+            if entry.settings.drive.as_ref().and_then(|now| now.identity.as_ref()) != source.identity.as_ref()
+            {
+                return Answer::Refused {
+                    reason: format!(
+                        "{name}'s drive was changed meanwhile. Look at what the setup does again."
+                    ),
+                };
             }
             entry.busy = Some(doing.to_owned());
         }

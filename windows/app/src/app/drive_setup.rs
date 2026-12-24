@@ -268,6 +268,9 @@ fn shown(name: &str, source: Option<&DriveSource>, drives: &[HostDrive]) -> Resu
     let (found, drive) = found.ok_or_else(|| {
         format!("This PC has no drive with {} now. Connect it, and look again.", source.words())
     })?;
+    if let Some(alike) = found.alike(drives) {
+        return Err(alike);
+    }
     let mut lines = Vec::new();
     if let Some(had) = &source.identity {
         if !had.same_drive(drive) {
