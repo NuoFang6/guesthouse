@@ -33,6 +33,8 @@ pub(crate) mod tests;
 
 pub use boot::{enter_firmware, enter_linux};
 pub use clock::WhpClock;
+#[cfg(test)]
+pub(crate) use cpuid::host_is_amd;
 pub use irq::WhpIrqChip;
 pub use memory::WhpStage2Mapper;
 pub use partition::WhpPartition;

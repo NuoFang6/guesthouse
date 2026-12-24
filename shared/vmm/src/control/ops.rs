@@ -76,6 +76,7 @@ pub fn dispatch_rpc_with_fd(
             (reply, quit)
         }
         "cont" => ok_or_err(target.cont()),
+        "powerdown" if req["force"] == true => ok_or_err(target.powerdown_by_force()),
         "powerdown" => ok_or_err(target.powerdown()),
         "reset" => ok_or_err(target.reset()),
         "quit" => (json!({"ok": true}), true),

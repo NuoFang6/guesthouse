@@ -60,11 +60,19 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         }
     }
 
+    /// The guest's kernel can describe a surface in a way that gives no size here. It gets the least
+    /// a standard one has in video memory, so that each mapping has an address of its own. A map that
+    /// needs more makes it larger.
     fn shape_of(&mut self, private: &[u8]) -> AllocationShape {
-        match self.standard_shape_of(private) {
+        let shape = match self.standard_shape_of(private) {
             Some(shape) => shape,
             None => self.backend.describe_allocation(private),
+        };
+        if shape.size != 0 {
+            return shape;
         }
+        log::debug!("a surface with no size gets {STANDARD_GRAIN:#x} bytes: {:?}", shape.surface);
+        AllocationShape { size: STANDARD_GRAIN, ..shape }
     }
 
     /// The shape of a standard surface, if `private` describes one: the daemon's own record, or
@@ -217,9 +225,13 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         waiting.fold(wanted, u64::saturating_add) > self.config.limits.system_budget
     }
 
-    /// What stops these allocations being made, if anything does.
+    /// What stops these allocations being made, if anything does. The guest's own pages are at least
+    /// one, as a size made up here would be pages that the guest doesn't know of.
     fn refusal(&self, guest_backed: bool, shapes: &[AllocationShape]) -> Option<Status> {
         if guest_backed {
+            if shapes.iter().any(|shape| shape.exact_size == 0) {
+                return Some(Status::INVALID_PARAMETER);
+            }
             let wanted = shapes.iter().map(|shape| shape.exact_size).fold(0, u64::saturating_add);
             return self.over_guest_memory(wanted).then_some(Status::NO_MEMORY);
         }

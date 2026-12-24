@@ -8,7 +8,7 @@
 
 #[path = "../../../../../shared/vmm/src/machine/windows_x86_64/tests/firmware/efi.rs"]
 #[allow(dead_code)] // the VMM's tests have the rest
-mod efi;
+pub mod efi;
 
 use super::native_vmm_live::build::{DATA_AT, calls, initrd, program};
 use super::native_vmm_live::needs::{for_every_container, skipped, vmm_and_kernel};
@@ -28,20 +28,20 @@ use std::sync::LazyLock;
 use std::time::Instant;
 
 /// How long a start may take, which is far more than it does even on a busy PC.
-const LIMIT: Duration = Duration::from_secs(180);
+pub const LIMIT: Duration = Duration::from_secs(180);
 static NAME: LazyLock<String> = LazyLock::new(|| own_name("setup"));
 /// What the installer adds to what the firmware starts, as real ones do.
 const ENTRY: &str = "Boot0A00";
-const FINISHED: &str = "guesthouse-install-finished";
-const GREETING: &str = "guesthouse: started from its own disk";
+pub const FINISHED: &str = "guesthouse-install-finished";
+pub const GREETING: &str = "guesthouse: started from its own disk";
 /// What the guest writes behind the files on its disk, and where.
-const WRITTEN: &str = "guesthouse: this is the guest's";
-const PLACE: usize = 60 << 20;
-const DISK: usize = 64 << 20;
+pub const WRITTEN: &str = "guesthouse: this is the guest's";
+pub const PLACE: usize = 60 << 20;
+pub const DISK: usize = 64 << 20;
 
 /// Stands in for a distribution's installer: it adds an entry for the machine's own disk, says that it's done and
 /// turns the machine off. What it would have put on that disk is there already.
-fn installer() -> Vec<u8> {
+pub fn installer() -> Vec<u8> {
     const KEPT: u32 = NON_VOLATILE | BOOT_SERVICE | RUNTIME;
     // The first disk, in the second place on the PC's first bus.
     let bus = [2, 1, 12, 0, 0xd0, 0x41, 0x03, 0x0a, 0, 0, 0, 0];
@@ -56,8 +56,13 @@ fn installer() -> Vec<u8> {
     program.file()
 }
 
-/// The guest that was set up: Linux, and a program that writes to its first disk, says so and turns the machine off.
+/// The guest that was set up.
 fn system(kernel: &[u8]) -> Vec<u8> {
+    fat(&[(PROGRAM, kernel), ("INITRD", &first_files())])
+}
+
+/// What Linux starts there: a program that writes to its first disk, says so and turns the machine off.
+pub fn first_files() -> Vec<u8> {
     let [write, open, pwrite, sync, mount, reboot] = [1, 2, 18, 74, 165, 169];
     const POWER_OFF: u64 = 0x4321_fedc;
     // 0 to 2 are the console.
@@ -80,7 +85,7 @@ fn system(kernel: &[u8]) -> Vec<u8> {
         (write, &[1, greeting, line.len() as u64]),
         (reboot, &[0xfee1_dead, 672_274_793, POWER_OFF]),
     ]);
-    fat(&[(PROGRAM, kernel), ("INITRD", &initrd(program(&code, &data)))])
+    initrd(program(&code, &data))
 }
 
 /// The disk as the VMM has it, which also takes one that is on a snapshot.
@@ -92,7 +97,7 @@ fn opened(disk: &Path) -> Arc<dyn BlockBackend> {
     open_machine_disk(&of_a_machine, &DiskSpec::from_path(disk.into()), "test".into()).unwrap()
 }
 
-fn make_disk(disk: &Path, contents: &[u8]) {
+pub fn make_disk(disk: &Path, contents: &[u8]) {
     let _ = fs::remove_file(disk);
     guesthouse_hcs::disk::create_vhdx(disk, DISK as u64).unwrap();
     let opened = opened(disk);
@@ -101,7 +106,7 @@ fn make_disk(disk: &Path, contents: &[u8]) {
     opened.flush().unwrap();
 }
 
-fn read_disk(disk: &Path) -> Vec<u8> {
+pub fn read_disk(disk: &Path) -> Vec<u8> {
     let mut contents = vec![0; DISK];
     // SAFETY: it's as long as it says, and nothing else has it.
     unsafe { opened(disk).readv(0, &mut [(contents.as_mut_ptr(), contents.len())]) }.unwrap();
@@ -109,7 +114,7 @@ fn read_disk(disk: &Path) -> Vec<u8> {
 }
 
 /// Puts the firmware where the installer does, as every container may read it there.
-fn install_firmware(built: &Path, to: &Path) {
+pub fn install_firmware(built: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for name in ["OVMF_CODE.fd", "OVMF_VARS.fd", "OVMF_VARS.secboot.fd"] {
         fs::copy(built.join(name), to.join(name)).unwrap();
@@ -135,7 +140,13 @@ fn a_new_machine_is_set_up_and_started_from_its_own_disk_on_the_own_vmm() {
     };
     let files = std::env::temp_dir().join(format!("gh-requests-new-live-{}", std::process::id()));
     let installed = files.join("installed");
-    let parts = Parts { vmm, sound_helper: None, tpm: files.join("none"), ..Parts::in_folder(&installed) };
+    let parts = Parts {
+        vmm,
+        sound_helper: None,
+        camera_helper: None,
+        tpm: files.join("none"),
+        ..Parts::in_folder(&installed)
+    };
     let running = Arc::new(Running::with(parts));
     let _ends = Ends(Arc::clone(&running));
     let boots: Box<Boots> = Box::new(move |settings, sink, stop, ctl| {

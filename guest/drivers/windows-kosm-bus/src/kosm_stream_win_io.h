@@ -220,10 +220,29 @@ static BOOLEAN KosmStreamProcessWriteRequest(PKOSM_STREAM_CHANNEL Ch,
 	return parkNow;
 }
 
+/*
+ * A request is parked under IoLock, after a last look at the ring. Taken
+ * without the lock, the queue can still be empty between the two, and the
+ * interrupt for the host's last bytes would wake nobody.
+ */
+static NTSTATUS KosmStreamTakeParked(PKOSM_STREAM_CHANNEL Ch, WDFQUEUE Queue, WDFREQUEST *Request)
+{
+	NTSTATUS status;
+
+	WdfSpinLockAcquire(Ch->IoLock);
+	status = WdfIoQueueRetrieveNextRequest(Queue, Request);
+	WdfSpinLockRelease(Ch->IoLock);
+	return status;
+}
+
 static VOID KosmStreamDrainPendingQueues(PKOSM_STREAM_CHANNEL Ch)
 {
 	WDFREQUEST req;
 	NTSTATUS status;
+
+	/* An epoch can come while the channel's device is made. This queue is the last part of it. */
+	if (!Ch->PendingWriteQueue)
+		return;
 
 	/* Drain parked overlapped read requests while RX ring has bytes or host closed */
 	for (;;) {
@@ -237,7 +256,7 @@ static VOID KosmStreamDrainPendingQueues(PKOSM_STREAM_CHANNEL Ch)
 			break;
 		}
 
-		status = WdfIoQueueRetrieveNextRequest(Ch->PendingReadQueue, &req);
+		status = KosmStreamTakeParked(Ch, Ch->PendingReadQueue, &req);
 		if (!NT_SUCCESS(status))
 			break;
 
@@ -268,7 +287,7 @@ static VOID KosmStreamDrainPendingQueues(PKOSM_STREAM_CHANNEL Ch)
 			break;
 		}
 
-		status = WdfIoQueueRetrieveNextRequest(Ch->PendingWriteQueue, &req);
+		status = KosmStreamTakeParked(Ch, Ch->PendingWriteQueue, &req);
 		if (!NT_SUCCESS(status))
 			break;
 

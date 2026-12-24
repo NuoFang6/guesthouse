@@ -963,6 +963,24 @@ fn memory_for_pictures_is_a_handle_s_number_beside_the_pipe_that_tells_of_them()
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
+fn the_console_log_leaves_out_a_text_of_one_line() {
+    let parse = |more: &[&str]| {
+        let args = ["--run-dir", "/tmp/r", "--kernel", "/vmlinuz", "--console-log-leave-out"];
+        MachineConfig::parse_args(args.iter().chain(more).copied())
+    };
+    let log = ["--console-log", "/tmp/r/log"];
+    let CliParseOutcome::Run(cfg) = parse(&["a: b ", log[0], log[1]]).unwrap() else {
+        panic!("expected Run")
+    };
+    assert_eq!(cfg.console_log_leave_out.as_deref(), Some("a: b "));
+    assert!(parse(&["a: b "]).err().unwrap().contains("requires --console-log"));
+    for text in ["", "a\nb", &"a".repeat(65)] {
+        assert!(parse(&[text, log[0], log[1]]).err().unwrap().contains("printable"), "{text:?}");
+    }
+}
+
+#[test]
 fn a_guest_is_kept_to_its_host_only_where_the_vmm_starts_the_network() {
     let args = ["--run-dir", "/tmp/r", "--kernel", "/vmlinuz", "--net-restrict", "1"];
     let parsed = MachineConfig::parse_args(args);

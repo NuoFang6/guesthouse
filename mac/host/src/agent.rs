@@ -39,6 +39,8 @@ mod memory_pressure;
 mod pairing;
 mod pause;
 mod power;
+mod rest;
+mod room;
 mod share;
 mod shared_folder;
 mod shutdown;
@@ -83,6 +85,8 @@ pub(crate) struct StartAsk<'a> {
     pub restart: bool,
     /// Since when it waits for others who are at the machine: one limit for all of its waits.
     pub began: Option<Instant>,
+    /// Started only because a program was opened in Osmose.
+    pub for_apps: bool,
 }
 
 /// What a restart starts the machine with once its VMM has gone: a `Start`'s inputs, kept for
@@ -215,6 +219,12 @@ struct Slot {
     started: StartAgain,
     /// When the guest restarted, for the limit.
     guest_restarts: Vec<Instant>,
+    /// Whether this run came up only to open a program in Osmose (may rest after the last window).
+    for_apps: bool,
+    /// Per-machine automatic rest state machine.
+    rest: crate::rest::Tracker,
+    /// When the screen size an ended Osmose viewer left was last given back, or tried (`room`).
+    size_back: Option<Instant>,
 }
 
 impl Slot {
@@ -242,6 +252,8 @@ struct Shared {
     pressure: Mutex<memory_pressure::Controller>,
     debug_power: bool,
     debug_pressure: bool,
+    rest_wait: Duration,
+    rest_cpu_window: Duration,
     /// This agent goes as soon as one machine runs (`guesthouse-vm start`): it leaves the others alone.
     for_one_start: bool,
     /// Each machine's pairing, the shared host-timed one (`pairing.rs`).
@@ -285,6 +297,11 @@ impl Agent {
         Self::with_debug_options(config, debug, None)
     }
 
+    #[cfg(test)]
+    fn with_rest_options(config: Config, rest_wait: Duration, rest_cpu_window: Duration) -> Agent {
+        Self::with_all(config, None, None, false, rest_wait, rest_cpu_window)
+    }
+
     /// The agent of a `guesthouse-vm start`, which is gone once that machine runs. The app's agent may
     /// run beside it, so a machine it only found is not its to start again.
     pub fn for_one_start(config: Config) -> Agent {
@@ -301,10 +318,30 @@ impl Agent {
         debug_pressure: Option<&str>,
         for_one_start: bool,
     ) -> Agent {
+        Self::with_all(
+            config,
+            debug_power,
+            debug_pressure,
+            for_one_start,
+            crate::rest::wait_from_env(),
+            crate::idle::REST_SAMPLE_WINDOW,
+        )
+    }
+
+    fn with_all(
+        config: Config,
+        debug_power: Option<&str>,
+        debug_pressure: Option<&str>,
+        for_one_start: bool,
+        rest_wait: Duration,
+        rest_cpu_window: Duration,
+    ) -> Agent {
         let agent = Agent {
             shared: Arc::new(Shared {
                 debug_power: !config.signed && debug_power == Some("1"),
                 debug_pressure: !config.signed && debug_pressure == Some("1"),
+                rest_wait,
+                rest_cpu_window,
                 for_one_start,
                 config,
                 wake: clock::Wake::new(),
@@ -436,6 +473,10 @@ impl Agent {
             };
             if !again {
                 slot.guest_restarts.clear();
+            }
+            slot.for_apps = crate::rest::note_on_start(slot.for_apps, ask.for_apps, again);
+            if ask.for_apps && !again {
+                slot.rest.record_opening(Instant::now());
             }
         }
         if let Err(denied) = self.spawn(run, &machine, &mut launch, qemu, pvg_host, ask) {
@@ -579,6 +620,13 @@ impl Agent {
         );
         if new == Status::Stopped {
             slot.graphics = GraphicsNews::default();
+        }
+        if new != Status::Running {
+            slot.rest.not_running();
+        }
+        if matches!(new, Status::Stopped | Status::Failed { .. }) {
+            slot.for_apps = false;
+            slot.rest.reset();
         }
         if new != Status::Running && !new.stalled() {
             slot.held_up = None;

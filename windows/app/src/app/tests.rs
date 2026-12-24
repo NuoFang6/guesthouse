@@ -4,6 +4,7 @@ use guesthouse_control::{Forward, MachineSettings, NativeVmm, Share, SnapshotInf
 mod drives;
 mod news;
 mod pages;
+mod pausing;
 mod stopping;
 mod window;
 
@@ -25,6 +26,7 @@ fn machine() -> Machine {
         network_mode: NetworkMode::Shared,
         forwards: Vec::new(),
         nested_virtualization: false,
+        camera: false,
         vmm_backend: VmmBackend::HyperV,
         ssh_port: None,
         size_gb: Some(128),
@@ -151,6 +153,16 @@ fn nested_virtualization_starts_off_and_turning_it_on_is_a_change() {
     draft.nested_virtualization = true;
     assert!(draft.changed(&machine));
     assert!(draft.settings().unwrap().nested_virtualization);
+}
+
+#[test]
+fn a_machine_has_no_camera_until_its_switch_is_on() {
+    let machine = machine();
+    let mut main = test_main(vec![machine.clone()]);
+    assert!(!Draft::of(&machine).settings().unwrap().camera);
+    main.handle_ui_action(guesthouse_ui::UiAction::HardwareToggleCamera);
+    let draft = main.draft.as_ref().unwrap();
+    assert!(draft.changed(&machine) && draft.settings().unwrap().camera);
 }
 
 #[test]

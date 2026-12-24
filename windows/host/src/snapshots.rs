@@ -118,8 +118,8 @@ fn save(disk: &Path, index: &Index) -> Result<(), String> {
     Ok(())
 }
 
-/// Called after each change of a file, which is where the test of a whole life cuts the power.
-fn changed() {
+/// Called after each change of a file, which is where the tests cut the power.
+pub(crate) fn changed() {
     #[cfg(test)]
     tests::whole_life::may_be_cut_off();
 }
@@ -713,4 +713,4 @@ fn collect(disk: &Path, index: &mut Index, disks: &dyn Disks) -> Result<(), Stri
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

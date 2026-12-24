@@ -63,6 +63,7 @@ impl<W: Work> Service<W> {
                     network_mode: entry.settings.network_mode.clone(),
                     forwards: entry.settings.forwards.clone(),
                     nested_virtualization: entry.settings.nested_virtualization,
+                    camera: entry.settings.camera,
                     vmm_backend: entry.settings.vmm_backend,
                     ssh_port: entry.settings.ssh_port,
                     size_gb: entry.settings.size_gb,

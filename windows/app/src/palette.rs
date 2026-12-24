@@ -15,7 +15,7 @@
 
 #![allow(dead_code)]
 
-use guesthouse_control::{Machine, State, System, VmmBackend};
+use guesthouse_control::{Card, Machine, State, System, VmmBackend};
 
 use crate::shell::Section;
 
@@ -25,21 +25,36 @@ pub fn can_start(machine: &Machine) -> bool {
 }
 
 /// Whether a machine can be asked to shut down now: Shut Down, and not Force Stop, which its button
-/// turns into once it's stopping, and which the palette doesn't offer.
+/// turns into once it's stopping, and which the palette doesn't offer. The service has a paused one go on
+/// for that.
 pub fn can_ask_to_stop(machine: &Machine) -> bool {
-    matches!(machine.state, State::Starting | State::Running) && !machine.needs_owner
+    matches!(machine.state, State::Starting | State::Running | State::Paused) && !machine.needs_owner
+}
+
+/// Whether Guesthouse's own VMM runs a machine. Only one of those can be paused, and it shows the screen itself, from
+/// the firmware on, whatever the guest is and has.
+pub fn is_on_own_vmm(machine: &Machine) -> bool {
+    machine.vmm_backend == VmmBackend::Native
+}
+
+/// Whether a machine can be paused now, by the service's own rules.
+pub fn can_pause(machine: &Machine) -> bool {
+    machine.state == State::Running
+        && is_on_own_vmm(machine)
+        && machine.chosen_card == Card::None
+        && machine.set_up
+        && !machine.needs_owner
+}
+
+/// Whether a paused machine can go on now.
+pub fn can_continue(machine: &Machine) -> bool {
+    machine.state == State::Paused && !machine.needs_owner
 }
 
 /// Whether a machine that was asked to shut down can be turned off at once now, by Force Stop: its
 /// guest may hang and never shut down. To the service it's a second Stop.
 pub fn can_force_stop(machine: &Machine) -> bool {
     matches!(machine.state, State::Stopping | State::StoppingStalled) && !machine.needs_owner
-}
-
-/// Whether Guesthouse's own VMM runs it. That one shows the screen itself, from the firmware on, whatever the
-/// guest is and has.
-pub fn is_on_own_vmm(machine: &Machine) -> bool {
-    machine.vmm_backend == VmmBackend::Native
 }
 
 /// Whether a Linux guest has a screen to open: one made with a desktop, one started from this PC's
@@ -54,16 +69,18 @@ pub fn shuts_down_from_inside(machine: &Machine) -> bool {
     machine.drive.is_some()
 }
 
-/// Whether a machine's screen can be opened now: running and set up, and a Linux guest with a screen
+/// Whether a machine's screen can be opened now: on and set up, and a Linux guest with a screen
 /// (`linux_has_screen`). Guesthouse's viewer reaches the guest without the network; a Windows guest
-/// still waits for an address, the sign that it's up. One that has to be shut down from inside keeps
-/// its screen while it is. On Guesthouse's own VMM it's there for as long as the machine runs.
+/// still waits for an address, the sign that it's up. One that shuts down keeps its screen until it's
+/// off: a program in it may ask whether to save something, and only the person can answer. On
+/// Guesthouse's own VMM it's there for as long as the machine runs.
 pub fn can_open_screen(machine: &Machine, has_address: bool) -> bool {
+    let is_there = matches!(machine.state, State::Running | State::Paused) || can_force_stop(machine);
     if is_on_own_vmm(machine) {
-        return (machine.state == State::Running || can_force_stop(machine)) && !machine.needs_owner;
+        return is_there && !machine.needs_owner;
     }
     (if machine.system == System::Linux { linux_has_screen(machine) } else { has_address })
-        && (machine.state == State::Running || (can_force_stop(machine) && shuts_down_from_inside(machine)))
+        && is_there
         && machine.set_up
         && !machine.needs_owner
 }
@@ -76,9 +93,11 @@ pub enum Step {
     Open(String),
     /// Show a section of the machine's page that's shown.
     Section(Section),
-    /// The shown machine's Start, Shut Down and Open Screen.
+    /// The shown machine's Start, Shut Down, Pause, Continue and Open Screen.
     Start,
     Stop,
+    Pause,
+    Continue,
     Screen,
     /// The page with every machine on it, as the title bar's All Machines does.
     AllMachines,
@@ -129,6 +148,7 @@ impl Entry {
     fn also(&self) -> &'static str {
         match self.steps.last() {
             Some(Step::Stop) => "stop",
+            Some(Step::Continue) => "resume",
             Some(Step::Section(Section::RemoteView)) => "remote view",
             _ => "",
         }
@@ -181,6 +201,9 @@ pub struct Now<'a> {
     pub machine_bar: bool,
 }
 
+const PAUSE_HINT: &str = "keeps it in memory";
+const CONTINUE_HINT: &str = "goes on where it was";
+
 /// What Shut Down does to a machine, beside it.
 fn stop_hint(machine: &Machine) -> &'static str {
     if shuts_down_from_inside(machine) { "from inside it" } else { "asks its guest" }
@@ -216,6 +239,12 @@ pub fn entries(now: &Now) -> Vec<Entry> {
         if can_ask_to_stop(machine) {
             add("stop", "Shut Down", stop_hint(machine), vec![Step::Stop]);
         }
+        if can_pause(machine) {
+            add("pause", "Pause", PAUSE_HINT, vec![Step::Pause]);
+        }
+        if can_continue(machine) {
+            add("continue", "Continue", CONTINUE_HINT, vec![Step::Continue]);
+        }
         // One that needs an owner has no sections until it has one.
         for other in Section::ALL.into_iter().filter(|other| *other != section && !machine.needs_owner) {
             add(&format!("section {}", other.label()), other.label(), "section", vec![Step::Section(other)]);
@@ -244,7 +273,13 @@ pub fn entries(now: &Now) -> Vec<Entry> {
             add("start", format!("Start {name}"), "boots it", vec![open.clone(), Step::Start]);
         }
         if can_ask_to_stop(machine) {
-            add("stop", format!("Shut Down {name}"), stop_hint(machine), vec![open, Step::Stop]);
+            add("stop", format!("Shut Down {name}"), stop_hint(machine), vec![open.clone(), Step::Stop]);
+        }
+        if can_pause(machine) {
+            add("pause", format!("Pause {name}"), PAUSE_HINT, vec![open.clone(), Step::Pause]);
+        }
+        if can_continue(machine) {
+            add("continue", format!("Continue {name}"), CONTINUE_HINT, vec![open, Step::Continue]);
         }
     }
     let mut app = |key: &str, name: &str, hint: &str, steps: Vec<Step>| {
