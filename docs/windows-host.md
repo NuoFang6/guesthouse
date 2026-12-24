@@ -436,6 +436,19 @@ Hyper-V keeps the firmware's variables and the TPM's state in one file, `NAME.vm
 
 That goes by the files beside the disk and by the machine's record, and not by the switch. So it also holds for a machine whose files were copied or renamed, and for one that went back to a snapshot from before its first start: what the snapshot doesn't have stays as it is. A disk that was copied without its record is taken for one that has run. The own VMM refuses it, and Hyper-V starts it with an empty TPM, as it always has.
 
+### BitLocker in a Windows guest
+
+Windows 11 can turn BitLocker on by itself, in a guest too, and then keeps the key to its disk in the machine's TPM. With the full TPM it starts without asking for the recovery key after a restart, after the machine was off, and after its VMM was killed. That was tried with an installed Windows 11 Pro, which a test started as the service would.
+
+With another TPM than the one that has the key, Windows asks for the recovery key as it starts, as a PC does whose TPM is another one. So keep the recovery key outside of the guest. In the guest, `manage-bde -protectors -get C:` shows it to an administrator.
+
+Once it's typed, Windows starts. If it asks again at the next start, have it keep the key in the TPM that the machine has now, as an administrator in the guest. The first of these suspends BitLocker, and the second resumes it:
+
+```powershell
+manage-bde -protectors -disable C:
+manage-bde -protectors -enable C:
+```
+
 ### What it has there
 
 This is as far as tests with a small Linux guest go. In `windows/service/src/requests/tests/`, `native_vmm_live.rs` has one with a screen and a network, and `new_machine_live.rs` sets a new machine up from the firmware and starts it from its own disk. They need `guesthouse-vmm` built and WSL's kernel, and the second also a built firmware, in `GUESTHOUSE_TEST_FIRMWARE`.
