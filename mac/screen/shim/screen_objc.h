@@ -14,6 +14,9 @@ NS_ASSUME_NONNULL_BEGIN
 // Guest copies may be sent explicitly, but are never automatically offered to another machine.
 #define GHGuestCopyType @"com.ruxn.guesthouse.guest-copy"
 BOOL GHShareableBoard(NSPasteboard *board);
+NSArray<NSURL *> *GHDroppedFileURLsFromPasteboard(NSPasteboard *board);
+NSArray<NSURL *> *GHDroppedFileURLs(id<NSDraggingInfo> sender);
+void gh_screen_test_record_drop(void * _Nullable ctx, const char * _Nullable json);
 BOOL GHClipboardShortcut(NSEventModifierFlags flags, NSString *key);
 void GHSendClipboard(NSWindow *window, GHScreenCallbacks cb);
 
@@ -42,6 +45,7 @@ static inline NSPasteboard *GHSessionBoard(void) { return NSPasteboard.generalPa
 - (GHPixelFormat)updateSlotsGeneration:(uint32_t)gen width:(uint32_t)w height:(uint32_t)h count:(uint32_t)cnt surfaces:(IOSurfaceRef const _Nonnull * _Nullable)surfaces;
 - (void)clearSlots;
 - (BOOL)presentLayerSurface:(nullable IOSurfaceRef)surface format:(GHPixelFormat)fmt;
+- (void)showMetalLayer;
 - (BOOL)presentMetalSlot:(uint32_t)slot
               generation:(uint32_t)gen
                waitValue:(uint64_t)waitValue
@@ -87,8 +91,13 @@ void GHToggleFullscreen(NSWindow *window, NSString * _Nullable monitor);
 @end
 
 NSMenu * _Nullable GHAppsDockMenu(void);
+NSMenu *GHAppsBuildMainMenu(void);
 BOOL GHAppsActive(void);
 BOOL GHAppWindowFocused(void);
+@class GHScreenView;
+void GHAppsSetCursorHost(GHScreenView * _Nullable view);
+void GHAppsSetNote(NSString * _Nullable note);
+void GHAppsApplicationActiveChanged(BOOL active, GHScreenCallbacks cb);
 @interface GHAppDelegate : NSObject <NSApplicationDelegate>
 @property (nonatomic, assign) double quitAfterSecs;
 @property (nonatomic, assign, nullable) void (*onReady)(void * _Nullable);

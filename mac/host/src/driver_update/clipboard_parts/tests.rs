@@ -120,20 +120,20 @@ fn every_line_the_helpers_entry_can_say_is_one_the_mac_reads() {
     assert!(script.contains(&format!(r"$Install = '{{0}}:\{CLIPBOARD_INSTALL_FILE}' -f $Drive")));
     assert!(!has_placeholder(&script));
     let said =
-        results(&script, &[("$Result", "guesthouse: clipboard-helper"), ("$code", "1"), ("$version", "8")]);
+        results(&script, &[("$Result", "guesthouse: clipboard-helper"), ("$code", "1"), ("$version", "12")]);
     assert_eq!(said.len(), 11, "{said:?}");
-    assert!(said.contains(&"guesthouse: clipboard-helper failed 0xoldpolicy-v8".to_owned()));
-    assert!(said.contains(&"guesthouse: clipboard-helper failed 0xportclosed-v8".to_owned()));
+    assert!(said.contains(&"guesthouse: clipboard-helper failed 0xoldpolicy-v12".to_owned()));
+    assert!(said.contains(&"guesthouse: clipboard-helper failed 0xportclosed-v12".to_owned()));
     for line in said {
         assert!(parse(&line).helper.is_some(), "{line} is read");
     }
     assert_eq!(
-        parse("guesthouse: clipboard-helper ok ready-v7").helper,
-        Some(Said::HelperIn { sign_in: false, version: 7 })
+        parse("guesthouse: clipboard-helper ok ready-v11").helper,
+        Some(Said::HelperIn { sign_in: false, version: 11 })
     );
     assert_eq!(
-        parse("guesthouse: clipboard-helper ok sign-in-v7").helper,
-        Some(Said::HelperIn { sign_in: true, version: 7 })
+        parse("guesthouse: clipboard-helper ok sign-in-v11").helper,
+        Some(Said::HelperIn { sign_in: true, version: 11 })
     );
 }
 
@@ -201,12 +201,12 @@ fn a_failed_reset_is_told_apart_from_a_closed_port_and_tried_again() {
     assert!(helper_script().contains(&format!("$code -eq {OLD_POLICY_EXIT}")));
 
     let dir = scratch("old-policy", "windows");
-    let heard = parse("guesthouse: clipboard-helper failed 0xoldpolicy-v8");
-    assert_eq!(heard.helper, Some(Said::OldPolicy { version: 8 }));
+    let heard = parse("guesthouse: clipboard-helper failed 0xoldpolicy-v12");
+    assert_eq!(heard.helper, Some(Said::OldPolicy { version: 12 }));
     keep_heard(&dir, &heard);
     keep_port_open(&dir);
     let kept = record(&dir);
-    assert_eq!((kept.helper, kept.helper_version), (true, 8));
+    assert_eq!((kept.helper, kept.helper_version), (true, 12));
     assert_eq!(kept.helper_failed.as_deref(), Some("0xoldpolicy"), "an open port says nothing of it");
     assert!(wanted(&dir, Some(Guest::Windows)).contains(&Part::ClipboardHelper));
     let told = words::failed(Part::ClipboardHelper, "0xoldpolicy");
@@ -249,7 +249,7 @@ fn only_a_windows_machine_with_the_port_wants_the_parts_it_has_not_reported() {
     assert_eq!(wanted(&dir, Some(Guest::Windows)), Part::ALL);
     keep_heard(&dir, &parse("guesthouse: clipboard-helper ok ready-v6"));
     assert_eq!(wanted(&dir, Some(Guest::Windows)), Part::ALL);
-    keep_heard(&dir, &parse("guesthouse: clipboard-helper ok ready-v8"));
+    keep_heard(&dir, &parse("guesthouse: clipboard-helper ok ready-v12"));
     assert_eq!(wanted(&dir, Some(Guest::Windows)), [Part::VirtioSerial]);
     keep_heard(&dir, &parse("guesthouse: virtio-serial ok 0.1.302"));
     assert!(wanted(&dir, Some(Guest::Windows)).is_empty());
@@ -306,7 +306,7 @@ fn old_install_records_offer_only_the_new_helper_until_its_own_confirmation() {
     assert_eq!(wanted(&dir, Some(Guest::Windows)), [Part::ClipboardHelper]);
     keep_heard(&dir, &parse("guesthouse: clipboard-helper ok sign-in-v6"));
     assert_eq!(wanted(&dir, Some(Guest::Windows)), [Part::ClipboardHelper]);
-    keep_heard(&dir, &parse("guesthouse: clipboard-helper ok sign-in-v8"));
+    keep_heard(&dir, &parse("guesthouse: clipboard-helper ok sign-in-v12"));
     assert!(record(&dir).sign_in && wanted(&dir, Some(Guest::Windows)).is_empty());
     let _ = fs::remove_dir_all(&dir);
 }
@@ -372,10 +372,10 @@ fn osmose_is_replaced_and_runs_only_as_a_signed_in_user() {
 #[test]
 fn a_closed_port_is_kept_with_the_version_the_guest_said_or_none() {
     let dir = scratch("port-version", "windows");
-    keep_heard(&dir, &parse("guesthouse: clipboard-helper ok ready-v8"));
-    keep_heard(&dir, &parse("guesthouse: clipboard-helper failed 0xportclosed-v8"));
+    keep_heard(&dir, &parse("guesthouse: clipboard-helper ok ready-v12"));
+    keep_heard(&dir, &parse("guesthouse: clipboard-helper failed 0xportclosed-v12"));
     let kept = record(&dir);
-    assert_eq!((kept.helper_version, kept.helper_failed.as_deref()), (8, Some("0xportclosed")));
+    assert_eq!((kept.helper_version, kept.helper_failed.as_deref()), (12, Some("0xportclosed")));
     // An entry from before versions went with it: which one it put in is not known.
     let heard = parse("guesthouse: clipboard-helper failed 0xportclosed");
     assert_eq!(heard.helper, Some(Said::PortClosed { version: None }));
@@ -425,10 +425,10 @@ fn a_port_that_opens_later_keeps_the_version_the_guest_said_and_never_this_apps(
     assert!(clipboard(&dir));
 
     // One that says it is the newest is not sent again.
-    keep_heard(&dir, &parse("guesthouse: clipboard-helper failed 0xportclosed-v8"));
+    keep_heard(&dir, &parse("guesthouse: clipboard-helper failed 0xportclosed-v12"));
     assert!(clipboard(&dir), "not while the port is shut");
     keep_port_open(&dir);
-    assert_eq!(record(&dir).helper_version, 8);
+    assert_eq!(record(&dir).helper_version, 12);
     assert!(!clipboard(&dir));
     let _ = fs::remove_dir_all(&dir);
 }

@@ -17,13 +17,21 @@ impl Drop for Decoder {
     }
 }
 
+mod harness;
+
 const MAGIC: u32 = 0x43454456;
 const OPEN: u32 = 1;
 const DECODE: u32 = 2;
 const FLUSH: u32 = 3;
 const CLOSE: u32 = 4;
 const DRAIN: u32 = 5;
+const FREE_SURFACE: u32 = 6;
+const READ_SURFACE: u32 = 7;
 const DISPLAY_ORDER: u32 = 1;
+const LZ4: u32 = 2;
+const IOSURFACE: u32 = 8;
+const TEN_BIT: u32 = 16;
+const TEMPORAL: u32 = 32;
 const RESET: u32 = 4;
 
 /// A frame with its pixels: time, width, height, NV12.
@@ -260,6 +268,139 @@ const AV1: &[u8] = include_bytes!("hidden.av1");
 const AV1_AT: [usize; 8] = [0, 57, 92, 126, 158, 190, 223, 265];
 const AV1_SEQUENCE: usize = 12;
 
+// FNV-1a of FFmpeg's software decode (-pix_fmt p010le -f rawvideo).
+// The VP9 and AV1 streams are single IVF packets without their container headers.
+const P010: [(u32, &[u8], u64); 3] = [
+    (2, include_bytes!("main10.hevc"), 0x82a3_2d99_3c10_e325),
+    (3, include_bytes!("profile2.vp9"), 0xaa35_c395_f050_e325),
+    (4, include_bytes!("main10.av1"), 0xe0e3_7892_8ef3_9042),
+];
+
+fn packed_picture(decoder: &mut Decoder, id: u32, width: u32, height: u32, sample: u32) -> Vec<u8> {
+    let h = decoder.reply();
+    assert_eq!((h[1], h[2], h[4], h[5], h[6], h[7]), (0x82, id, 42, 0, width, height));
+    let y = width * sample;
+    let uv = width.div_ceil(2) * 2 * sample;
+    assert_eq!((h[8] & 0xffff, h[8] >> 16), (y, uv));
+    assert_eq!(h[3], y * height + uv * height.div_ceil(2));
+    let mut bytes = vec![0; h[3] as usize];
+    decoder.1.read_exact(&mut bytes).unwrap();
+    assert!(decoder.frames(id).is_empty());
+    bytes
+}
+
+fn check_p010(decoder: &mut Decoder, id: u32, expected: u64) {
+    let bytes = packed_picture(decoder, id, 192, 128, 2);
+    let hash =
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+    assert_eq!(hash, expected);
+}
+
+#[test]
+fn p010_rows_keep_their_depth_across_a_change_of_stream() {
+    let mut decoder = Decoder::start("p010");
+    decoder.send(OPEN, TEN_BIT, 0, 1, &[]);
+    let h = decoder.reply();
+    assert_eq!((h[1], h[8]), (0x81, 0)); // H.264
+    assert!(decoder.command(h[2], CLOSE).is_empty());
+    for (codec, clip, expected) in P010 {
+        if codec == 4 && !decoder.has_av1() {
+            continue;
+        }
+        let eight = match codec {
+            2 => &HEVC[..200],
+            3 => &VP9[..VP9_AT[1]],
+            _ => &AV1[..AV1_AT[1]],
+        };
+        // The helper has no surface service here. LZ4 is only negotiated for NV12.
+        for flags in [TEN_BIT, TEN_BIT | DISPLAY_ORDER, TEN_BIT | IOSURFACE | LZ4] {
+            decoder.send(OPEN, flags, 0, codec, &[]);
+            let h = decoder.reply();
+            assert_eq!((h[1], h[8]), (0x81, flags & (TEN_BIT | DISPLAY_ORDER)));
+            let id = h[2];
+            decoder.send(DECODE, id, 42, 0, clip);
+            check_p010(&mut decoder, id, expected);
+            decoder.send(DECODE, id, 42, 0, eight);
+            let converted = packed_picture(&mut decoder, id, 128, 96, 2);
+            let other = decoder.open(codec);
+            decoder.send(DECODE, other, 42, 0, eight);
+            let nv12 = packed_picture(&mut decoder, other, 128, 96, 1);
+            for (&p, b) in converted.as_chunks::<2>().0.iter().zip(nv12) {
+                let v = u16::from_le_bytes(p);
+                assert_eq!(v & 63, 0);
+                assert!((v >> 6).abs_diff(u16::from(b) * 4) <= 3);
+            }
+            assert!(decoder.command(other, CLOSE).is_empty());
+            decoder.send(DECODE, id, 42, 0, clip);
+            check_p010(&mut decoder, id, expected);
+            assert!(decoder.command(id, CLOSE).is_empty());
+        }
+    }
+}
+
+#[test]
+fn p010_surface_readback_matches_the_software_decoder() {
+    let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let receiver =
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("receiver-{}", std::process::id()));
+    let mut clang = Command::new("xcrun");
+    clang.current_dir(here).arg("clang").args([
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fobjc-arc",
+        "-I../pvg-host/shim",
+    ]);
+    clang.args([
+        "tests/receiver.c",
+        "../pvg-host/shim/vdec_import.m",
+        "../pvg-host/shim/rmframes/rmframes_peer.c",
+    ]);
+    for framework in ["Foundation", "IOSurface", "Security"] {
+        clang.args(["-framework", framework]);
+    }
+    assert!(clang.arg("-o").arg(&receiver).status().unwrap().success());
+    let service = format!("guesthouse.p010-{}.vdec", std::process::id());
+    let mut host =
+        Command::new(&receiver).arg(&service).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    host.stdout.take().unwrap().read_exact(&mut [0]).unwrap();
+    let mut decoder = Decoder::launch("p010-surface", Stdio::inherit(), |c| {
+        c.args(["--vdec-service", &service]);
+    })
+    .0;
+    for (codec, clip, expected) in P010 {
+        if codec == 4 && !decoder.has_av1() {
+            continue;
+        }
+        decoder.send(OPEN, IOSURFACE | TEN_BIT, 0, codec, &[]);
+        let h = decoder.reply();
+        assert_eq!((h[1], h[8]), (0x81, IOSURFACE | TEN_BIT));
+        let id = h[2];
+        decoder.send(DECODE, id, 42, 0, clip);
+        let h = decoder.reply();
+        assert_eq!((h[1], h[2], h[3], h[4], h[6], h[7]), (0x86, id, 64, 42, 192, 128));
+        let mut meta = [[0; 4]; 16];
+        decoder.1.read_exact(meta.as_flattened_mut()).unwrap();
+        let data = meta.map(u32::from_le_bytes);
+        let handle = h[8];
+        assert_eq!(&data[4..10], &[handle, 192, 128, u32::from_le_bytes(*b"P010"), 0, 2]);
+        assert!(data[10] >= 384 && data[11] >= 384);
+        assert!(decoder.frames(id).is_empty());
+        decoder.send(READ_SURFACE, id, 0, handle, &[]);
+        check_p010(&mut decoder, id, expected);
+        decoder.send(FREE_SURFACE, id, 0, handle, &[]);
+        assert!(decoder.frames(id).is_empty());
+        decoder.send(READ_SURFACE, id, 0, handle, &[]);
+        let h = decoder.reply();
+        assert_eq!((h[1], h[2], h[3], h[8]), (0x84, id, 0, 2));
+        assert!(decoder.command(id, CLOSE).is_empty());
+    }
+    drop(decoder);
+    assert!(host.wait().unwrap().success());
+    std::fs::remove_file(receiver).unwrap();
+}
+
 /// One DECODE: the command of its last answer and the frames before it.
 fn one(decoder: &mut Decoder, id: u32, pts: i64, unit: &[u8]) -> (u32, Vec<(u32, u32, Vec<u8>)>) {
     decoder.send(DECODE, id, pts, 0, unit);
@@ -284,6 +425,134 @@ fn one(decoder: &mut Decoder, id: u32, pts: i64, unit: &[u8]) -> (u32, Vec<(u32,
 fn square(frame: &(u32, u32, Vec<u8>)) -> Option<usize> {
     let row = 48 * frame.0 as usize;
     frame.2[row..row + frame.0 as usize].iter().position(|luma| *luma > 180)
+}
+
+#[test]
+fn temporal_units_return_only_shown_pictures_and_flush_forgets_slots() {
+    let mut decoder = Decoder::start("temporal");
+    for codec in [1, 3, 4] {
+        if codec == 4 && !decoder.has_av1() {
+            continue;
+        }
+        decoder.send(OPEN, DISPLAY_ORDER | TEMPORAL, 0, codec, &[]);
+        let h = decoder.reply();
+        let id = h[2];
+        assert_eq!(h[1], 0x81);
+        if codec == 1 {
+            assert_eq!(h[8], DISPLAY_ORDER);
+            assert!(decoder.command(id, CLOSE).is_empty());
+            continue;
+        }
+        assert_eq!(h[8], DISPLAY_ORDER | TEMPORAL);
+        let seq = &AV1[..AV1_SEQUENCE];
+        let key = if codec == 3 { &VP9[..54] } else { &AV1[..57] };
+        let (end, key_picture) = one(&mut decoder, id, -1, key);
+        assert_eq!((end, key_picture.len()), (0x83, 1));
+        let existing = if codec == 3 {
+            assert_eq!(one(&mut decoder, id, 1, &VP9[54..81]), (0x83, vec![]));
+            vec![0x8a]
+        } else {
+            // Same key picture with a FRAME_HEADER (79 bits and the trailing one) and TILE_GROUP.
+            let split = [seq, &[0x1a, 10], &key[14..23], &[5, 0x22, 33], &key[24..]].concat();
+            let old = decoder.open(4);
+            assert_eq!(one(&mut decoder, old, 0, &split), (0x84, vec![]));
+            assert!(decoder.command(old, CLOSE).is_empty());
+            for bad in [
+                split[..24].to_vec(), // missing tiles
+                [seq, &[0x22, 1, 0]].concat(),
+                [key, &key[AV1_SEQUENCE..]].concat(), // two presentation times
+                [seq, &[0x1a, 1, 0x88]].concat(),     // shown key frames cannot be shown again
+                [seq, &[0x32, 1, 0x88]].concat(),
+            ] {
+                assert_eq!(one(&mut decoder, id, 0, &bad), (0x84, vec![]));
+                assert_eq!(one(&mut decoder, id, 0, key).0, 0x83);
+            }
+            assert_eq!(one(&mut decoder, id, 0, &split), (0x83, key_picture));
+            let hidden = [&AV1[57..92], &AV1[92 + AV1_SEQUENCE..126]].concat();
+            assert_eq!(one(&mut decoder, id, 1, &hidden), (0x83, vec![]));
+            assert_eq!(square(&one(&mut decoder, id, 1, &AV1[126..158]).1[0]), Some(16));
+            [seq, &[0x1a, 1, 0xa8]].concat() // slot 2, the third picture
+        };
+        let (end, frames) = one(&mut decoder, id, 2, &existing);
+        assert_eq!((end, frames.len()), (0x83, 1));
+        assert_eq!(square(&frames[0]), Some(if codec == 3 { 60 } else { 20 }));
+        assert!(decoder.command(id, DRAIN).is_empty());
+        assert!(decoder.command(id, FLUSH).is_empty());
+        assert_eq!(one(&mut decoder, id, 3, &existing), (0x84, vec![]));
+        assert!(decoder.command(id, CLOSE).is_empty());
+    }
+}
+
+#[test]
+fn temporal_vp9_refuses_two_shown_frames_in_a_superframe() {
+    let mut decoder = Decoder::start("vp9-two");
+    decoder.send(OPEN, TEMPORAL, 0, 3, &[]);
+    let h = decoder.reply();
+    assert_eq!((h[1], h[8]), (0x81, TEMPORAL));
+    let key = &VP9[..54];
+    let two = [key, key, &[0xc1, 54, 54, 0xc1]].concat();
+    assert_eq!(one(&mut decoder, h[2], 0, &two), (0x84, vec![]));
+    assert_eq!(one(&mut decoder, h[2], 1, key).1.len(), 1);
+    assert!(decoder.command(h[2], CLOSE).is_empty());
+}
+
+#[test]
+fn temporal_av1_reads_multiple_tile_groups_and_shows_a_hidden_key_once() {
+    let mut decoder = Decoder::start("av1-refs");
+    if !decoder.has_av1() {
+        return;
+    }
+    decoder.send(OPEN, TEMPORAL, 0, 4, &[]);
+    let h = decoder.reply();
+    assert_eq!((h[1], h[8]), (0x81, TEMPORAL));
+    let id = h[2];
+
+    // libaom, 256x128, two tiles in separate groups, grey on the left and white on the right.
+    // The hidden key refreshes every slot. The two inter headers use the same tile data.
+    let seq = &[0x0a, 0x0a, 0x00, 0x00, 0x00, 0x03, 0xb7, 0xff, 0xf3, 0x6b, 0xe4, 0x01];
+    let key_tiles = &[
+        0x22, 0x06, 0x80, 0x01, 0xb5, 0x34, 0xcc, 0x0a, 0x22, 0x09, 0xe0, 0x01, 0xc4, 0xc7, 0xc0, 0xa9, 0xbe,
+        0x9c, 0xa0,
+    ];
+    let inter_tiles = &[0x22, 0x04, 0x80, 0x99, 0x23, 0x60, 0x22, 0x04, 0xe0, 0x99, 0x23, 0x60];
+    let hidden = [
+        seq.as_slice(),
+        &[0x1a, 0x0b, 0x0c, 0x00, 0xff, 0x33, 0xc0, 0x00, 0x00, 0x02, 0x80, 0x00, 0xa0],
+        key_tiles,
+    ]
+    .concat();
+    let show = [seq.as_slice(), &[0x1a, 1, 0x88]].concat();
+    // Short signalling names only LAST and GOLDEN (slots 0 and 1).
+    let short = [
+        seq.as_slice(),
+        &[0x1a, 0x0e, 0x30, 0x03, 0xc0, 0xa0, 0x83, 0x63, 0x80, 0x00, 0x00, 0x05, 0x00, 0x00, 0x40, 0x20],
+        inter_tiles,
+    ]
+    .concat();
+    // frame_size_override_flag and found_ref[0] take the size from slot 0.
+    let size = [
+        seq.as_slice(),
+        &[
+            0x1a, 0x10, 0x31, 0x03, 0xc0, 0x80, 0x00, 0x00, 0x86, 0xc7, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00,
+            0x80, 0x40,
+        ],
+        inter_tiles,
+    ]
+    .concat();
+    assert_eq!(one(&mut decoder, id, 0, &short), (0x84, vec![]));
+    assert_eq!(one(&mut decoder, id, 1, &hidden), (0x83, vec![]));
+    let mut pictures = vec![];
+    for (time, unit) in [(2, &show), (3, &short), (4, &size)] {
+        let (end, mut frames) = one(&mut decoder, id, time, unit);
+        assert_eq!((end, frames.len()), (0x83, 1));
+        let (w, h, nv12) = frames.remove(0);
+        assert_eq!((w, h), (256, 128));
+        assert_eq!((nv12[64], nv12[192]), (126, 235));
+        pictures.push(nv12);
+    }
+    assert!(pictures[0] == pictures[1] && pictures[1] == pictures[2]);
+    assert_eq!(one(&mut decoder, id, 5, &show), (0x84, vec![]));
+    assert!(decoder.command(id, CLOSE).is_empty());
 }
 
 #[test]
@@ -671,87 +940,5 @@ fn frames_with_the_same_time_keep_their_order_in_asynchronous_decode() {
             out
         };
         assert!(play(false) == play(true), "codec {codec}");
-    }
-}
-
-/// The decoder itself between a guest that has sent everything at once, a VideoToolbox that ends
-/// the units as it is told, and a pvg-host that takes surfaces or does not. One thread, so every run
-/// is the same. A picture's width is the number of its unit.
-const HARNESS: &str = include_str!("async_harness.m");
-
-#[test]
-fn units_keep_their_order_and_their_place_however_videotoolbox_ends_them() {
-    let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let dir =
-        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("harness-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let source = dir.join("harness.m");
-    std::fs::write(&source, HARNESS).unwrap();
-    // As it is shipped, and the measurement build.
-    for (name, define) in [("shipped", "-UVDEC_TIMING"), ("timing", "-DVDEC_TIMING")] {
-        let program = dir.join(name);
-        let mut clang = Command::new("xcrun");
-        clang.args(["clang", "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]);
-        clang.args(["-Wall", "-Wextra", "-Werror", "-fobjc-arc", define, "-lcompression", "-I"]).arg(here);
-        for framework in
-            ["Foundation", "CoreFoundation", "CoreMedia", "CoreVideo", "IOSurface", "VideoToolbox"]
-        {
-            clang.args(["-framework", framework]);
-        }
-        assert!(clang.arg(&source).arg("-o").arg(&program).status().unwrap().success());
-        let run = Command::new(&program).arg(here.join("tests/resize.h264")).output().unwrap();
-        assert!(run.status.success(), "{name}: {}", String::from_utf8_lossy(&run.stderr));
-    }
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn the_media_type_alone_can_supply_the_parameter_sets() {
-    let mut decoder = Decoder::start("sets");
-    for (codec, clip, split, end) in [(1, H264, 23, 166), (2, HEVC, 73, 200)] {
-        for mark in [51, 52] {
-            decoder.send(OPEN, DISPLAY_ORDER | 4, mark, codec, &clip[..split]);
-            let h = decoder.reply();
-            assert_eq!((h[1], h[3], h[4], h[8]), (0x81, 0, mark as u32, DISPLAY_ORDER | 4));
-            decoder.send(DECODE, h[2], 123, 1, &clip[split..end]);
-            assert_eq!(decoder.frames(h[2]), [(123, 128, 96)]);
-        }
-    }
-    decoder.send(OPEN, 4, 0, 1, &vec![0; 3 * 4 * (2048 + 4) + 1]);
-    let h = decoder.reply();
-    assert_eq!((h[1], h[2], h[8]), (0x84, 0, 5));
-    decoder.open(1);
-}
-
-#[test]
-#[ignore = "set VDEC_TEST_STREAMS to the directory of indexed 1080p and 2160p kit streams"]
-fn first_picture_in_the_sandbox() {
-    let dir = std::path::PathBuf::from(std::env::var_os("VDEC_TEST_STREAMS").unwrap());
-    assert_ne!(std::env::var("GUESTHOUSE_JAIL").as_deref(), Ok("off"));
-    let mut decoder = Decoder::with_stderr("first", Stdio::piped());
-    println!("decoder pid {}", decoder.0.id());
-    for (codec, name) in [(1, "h264"), (2, "hevc")] {
-        for (w, h) in [(1920, 1080), (3840, 2160)] {
-            let path = dir.join(format!("{name}-{h}.bin"));
-            let index = std::fs::read_to_string(path.with_extension("bin.idx")).unwrap();
-            let size: usize = index.split_whitespace().nth(1).unwrap().parse().unwrap();
-            let mut first = vec![0; size];
-            std::fs::File::open(path).unwrap().read_exact(&mut first).unwrap();
-            let id = decoder.open(codec);
-            decoder.send(DECODE, id, 42, 0, &first);
-            let mut pictures = decoder.frames(id);
-            pictures.extend(decoder.command(id, DRAIN));
-            assert_eq!(pictures, [(42, w, h)]);
-            println!("{name} {w}x{h} first picture OK");
-            assert!(decoder.command(id, CLOSE).is_empty());
-        }
-    }
-    decoder.0.kill().unwrap();
-    decoder.0.wait().unwrap();
-    let mut log = String::new();
-    decoder.0.stderr.take().unwrap().read_to_string(&mut log).unwrap();
-    eprint!("{log}");
-    for session in 1..=4 {
-        assert!(log.contains(&format!("session {session}: hardware yes")));
     }
 }

@@ -14,6 +14,7 @@ mod own_drive;
 pub mod partition_disk;
 pub mod prepare;
 pub mod reader;
+mod silence;
 pub mod ssh;
 
 use crate::events::{Event, Sink};
