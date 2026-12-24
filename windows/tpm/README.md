@@ -4,7 +4,11 @@
 
 It is a lot of C that reads what a guest wrote. So each machine's TPM is a process of its own, in a jail that lets it open no file, start no program and use no network (`shared/jail`). Whoever starts it hands it two pipes, a third one for what the user should know, and the open file with its state (`shared/tpm/src/windows/start.rs`). The Rust code here is what the C code stands on: time, random numbers, the state and the little of OpenSSL that its arithmetic needs around it.
 
-`guesthouse-vmm` starts it with `--tpm-program guesthouse-tpm.exe --tpm-state FILE`, and `guesthouse-vmm --new-full-tpm-state FILE` makes that file for a new machine. The built-in TPM's file is another one, and neither reads the other's. A command that takes longer than a minute ends the process, and the guest then has no TPM until it's started anew. A VMM that runs in a container can start nothing, so it can't have this TPM yet: whoever starts the VMM there has to start the TPM too, which nothing does so far. Tests that run the VMM with this program need its path in `GUESTHOUSE_TEST_TPM_PROGRAM`.
+`guesthouse-vmm` starts it with `--tpm-program guesthouse-tpm.exe --tpm-state FILE`, and `guesthouse-vmm --new-full-tpm-state FILE` makes that file for a new machine. The built-in TPM's file is another one, and neither reads the other's. A command that takes longer than a minute ends the process, and the guest then has no TPM until it's started anew.
+
+A VMM that runs in a container can start nothing. Whoever starts it there starts the TPM first, and has the VMM inherit the pipes, whose numbers `--tpm-handles` says (`shared/tpm/src/windows/for_vmm.rs`). The VMM then has neither the state's file nor its path. The TPM ends by itself when the VMM is gone, however that went, and whoever started it ends it if it doesn't.
+
+Tests that run the VMM with this program need its path in `GUESTHOUSE_TEST_TPM_PROGRAM`.
 
 ## Building it
 

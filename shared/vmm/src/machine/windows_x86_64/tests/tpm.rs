@@ -8,7 +8,7 @@ use super::*;
 use crate::devices::{BuiltinTpm2Backend, TpmBackend, TpmProcess, make_full_tpm_state};
 
 const LEFT: &[u8; 16] = b"kept by the TPM!";
-const STORED: &str = "guest: stored\n";
+pub(super) const STORED: &str = "guest: stored\n";
 const REFUSED: &str = "guest: the TPM refused\n";
 /// A guest is through in seconds. On a PC that has much else to do it takes more than a minute.
 const LONG: Duration = Duration::from_secs(240);
@@ -136,6 +136,22 @@ pub(super) fn run_in(
     then_restart: bool,
     tpm: Tpm<'_>,
 ) -> (ExitReason, String) {
+    let tpm = MachineConfig {
+        tpm_builtin: tpm.0.is_none(),
+        tpm_program: tpm.0.map(Path::to_owned),
+        tpm_state: Some(place.folder.join("tpm.state")),
+        ..MachineConfig::default()
+    };
+    run_with(place, kernel, then_restart, tpm)
+}
+
+/// The same with the TPM that `tpm` names.
+pub(super) fn run_with(
+    place: Place,
+    kernel: PathBuf,
+    then_restart: bool,
+    tpm: MachineConfig,
+) -> (ExitReason, String) {
     let folder = place.folder;
     let console = folder.join("console.log");
     std::fs::write(folder.join("initrd"), initrd(keeper(then_restart))).unwrap();
@@ -146,12 +162,9 @@ pub(super) fn run_in(
         initrd: Some(folder.join("initrd")),
         append: Some("console=ttyS0 earlyprintk=serial,ttyS0 panic=-1".into()),
         console_log: Some(console.clone()),
-        tpm_builtin: tpm.0.is_none(),
-        tpm_program: tpm.0.map(Path::to_owned),
-        tpm_state: Some(folder.join("tpm.state")),
         // In a container it could start no helper for one.
         no_net: true,
-        ..MachineConfig::default()
+        ..tpm
     };
     let machine = WindowsMachine::new(&cfg).unwrap();
     end_after(&machine, LONG);

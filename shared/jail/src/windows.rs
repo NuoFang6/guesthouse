@@ -69,12 +69,14 @@ pub mod from_inside;
 mod handed_down;
 mod helper;
 mod machine;
+mod named;
 mod network;
 mod own_access;
 mod unjailed;
 
 pub use applied::{Applied, applied};
 pub use handed_down::{HandedDown, start_apart};
+pub use named::{name_handles, take_named};
 use own_access::OwnAccess;
 pub use unjailed::start_unjailed;
 

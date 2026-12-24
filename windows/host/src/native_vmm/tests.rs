@@ -54,6 +54,7 @@ fn launch(folder: &Folder) -> Launch {
             initrd: folder.0.join("initrd"),
             append: "console=ttyS0 panic=-1".into(),
         }),
+        tpm: None,
         has_few_rights: true,
         console_log: folder.0.join("console.log"),
     }
@@ -176,7 +177,8 @@ fn the_vmm_reads_from_the_words_what_was_meant() {
         let of_pipes = pipes.words().into_iter().chain(pipes.sound_words());
         // By its keeper, with made up numbers.
         let network = needs.network.iter().flat_map(|_| ["--net-helper-handles", "section=4"]);
-        let given = of_pipes.chain(network).chain(["--frame-memory", "8"]).map(str::to_owned);
+        let tpm = needs.tpm.iter().flat_map(|_| ["--tpm-handles", "requests=12"]);
+        let given = of_pipes.chain(network).chain(tpm).chain(["--frame-memory", "8"]).map(str::to_owned);
         match MachineConfig::parse_args(words.chain(given)) {
             Ok(CliParseOutcome::Run(config)) => config,
             _ => panic!("the VMM doesn't take the words"),
@@ -218,7 +220,14 @@ fn the_vmm_reads_from_the_words_what_was_meant() {
     assert_eq!(config.guest, GuestOs::Windows);
     assert!(!config.hyperv_enabled());
     assert_eq!(needs(&with, &windows, &launch).unwrap().network.unwrap().forwards, [(8080, 80)]);
+    assert!(!config.tpm_enabled());
     assert_eq!((config.code_path, config.vars_path, config.kernel), (code, vars, None));
+
+    let with = BootSettings { tpm: true, ..with };
+    let config = read(&with, &windows, &Launch { tpm: Some(Tpm::BuiltIn), ..launch.clone() });
+    assert_eq!((config.tpm_builtin, config.tpm_state), (true, Some(folder.0.join("m.tpm"))));
+    let config = read(&with, &windows, &Launch { tpm: Some(Tpm::Full), ..launch });
+    assert_eq!((config.tpm_handles.as_deref(), config.tpm_state), (Some("requests=12"), None));
 }
 
 #[test]
@@ -254,6 +263,37 @@ fn what_the_vmm_has_nothing_for_is_refused_by_name() {
     let desktop = Record { desktop: Some(crate::machine::Desktop::Gnome), ..linux() };
     assert!(needs(&plain, &desktop, &launch(&folder)).is_ok());
     assert!(needs(&BootSettings { tpm: false, ..machine() }, &windows(), &launch(&folder)).is_ok());
+}
+
+#[test]
+fn a_windows_machine_has_the_tpm_whose_state_is_beside_its_disk() {
+    let folder = Folder::new("with-a-state");
+    let settings = plain(folder.file("m.vhdx", &[0; 512]));
+    let windows = Record { guest: Guest::Windows, ..linux() };
+    let state = folder.0.join("m.tpm");
+    let with = |tpm| Launch { tpm: Some(tpm), ..launch(&folder) };
+    let without = needs(&settings, &linux(), &launch(&folder)).unwrap();
+
+    // The small one is in the VMM, which has its state.
+    let small = needs(&settings, &windows, &with(Tpm::BuiltIn)).unwrap();
+    let words = ["--tpm-builtin".into(), "1".into(), "--tpm-state".into(), OsString::from(&state)];
+    assert!(small.line.windows(4).any(|four| four == words), "{:?}", small.line);
+    assert!(small.files.contains(&(state.clone(), Use::Changes)));
+    assert_eq!(small.tpm, None);
+
+    // The full one is another program. The VMM isn't let at its state, nor told where it is.
+    let full = needs(&settings, &windows, &with(Tpm::Full)).unwrap();
+    assert_eq!((full.tpm.as_ref(), &full.files), (Some(&state), &without.files));
+    assert!(!full.line.iter().any(|word| word.to_string_lossy().contains("tpm")), "{:?}", full.line);
+
+    // One that the machine isn't to have stays where it is.
+    let off = BootSettings { tpm: false, ..settings.clone() };
+    for (settings, record) in [(&off, &windows), (&settings, &linux())] {
+        for tpm in [Tpm::BuiltIn, Tpm::Full] {
+            let needs = needs(settings, record, &with(tpm)).unwrap();
+            assert_eq!((needs.tpm, needs.files), (None, without.files.clone()));
+        }
+    }
 }
 
 /// A new machine as the app makes it, which nothing here can start yet. What stands in the way is said

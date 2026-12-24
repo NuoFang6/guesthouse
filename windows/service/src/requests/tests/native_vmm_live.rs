@@ -234,7 +234,8 @@ fn a_machine_is_seen_and_typed_at_paused_stopped_and_started_again_on_the_own_vm
         initrd: files.join("initrd"),
         append: guest::command_line(),
     };
-    let parts = Parts { vmm, sound_helper: built("guesthouse-kosm-helper.exe"), start: Some(start) };
+    let sound_helper = built("guesthouse-kosm-helper.exe");
+    let parts = Parts { vmm, sound_helper, tpm: files.join("none"), start: Some(start) };
     let running = Arc::new(Running::with(parts));
     let boots: Box<Boots> = {
         let running = Arc::clone(&running);

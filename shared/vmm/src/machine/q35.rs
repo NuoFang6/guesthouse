@@ -41,6 +41,8 @@ use crate::layout::{INTID_PCIE_INTA, INTID_PCIE_INTD, host_page_size};
 use crate::machine::{BootOrder, DEFAULT_VMBUS_MMIO_BASE, DiskController, MachineConfig, PciSlotPlan};
 use crate::mem::GuestMemory;
 use crate::mmio::MmioRouter;
+#[cfg(windows)]
+use crate::os::tpm_handles;
 use crate::os::{RawObject, open_nofollow};
 use crate::pci::{AhciConfig, AhciPci, NvmePci, NvmePciConfig, PciBdf, PciBus, XhciConfig, XhciPci};
 use crate::pio::{PioDevice, PioRouter};

@@ -5,6 +5,7 @@ use std::io;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use guesthouse_tpm::windows::TpmHandles;
 use kosm_bus_host::net::NetHelperHandles;
 
 use crate::devices::ramfb::FrameMemory;
@@ -19,6 +20,16 @@ pub fn net_helper_handles(option: &str) -> io::Result<NetHelperHandles> {
     // SAFETY: whoever started this process gave it these handles for this and nothing else, and says so on
     // its command line. They weren't taken before.
     unsafe { NetHelperHandles::from_option(option) }
+}
+
+/// This process's side of its guest's TPM, by what `--tpm-handles` says. That works once too.
+pub fn tpm_handles(option: &str) -> io::Result<TpmHandles> {
+    static TAKEN: AtomicBool = AtomicBool::new(false);
+    if TAKEN.swap(true, Ordering::Relaxed) {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "this process has its TPM already"));
+    }
+    // SAFETY: as above.
+    unsafe { TpmHandles::from_option(option) }
 }
 
 /// The memory for the guest's pictures, by the number that `--frame-memory` gives. That works once too.

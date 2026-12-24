@@ -141,13 +141,19 @@ pub(crate) struct Q35Board {
     pub(crate) slot_plan: PciSlotPlan,
 }
 
-/// The TPM's other end: `swtpm` on a socket, the full one in a process of its own, or the one that is built in.
+/// The TPM's other end: `swtpm` on a socket, the full one in a process of its own, which may run already, or the one
+/// that is built in.
 fn tpm_backend(cfg: &MachineConfig) -> Result<Option<Arc<dyn TpmBackend>>, String> {
     #[cfg(unix)]
     if let Some(ref sock) = cfg.tpm_socket {
         let backend = SwtpmBackend::connect(sock)
             .map_err(|e| format!("connect --tpm-socket {}: {e}", sock.display()))?;
         return Ok(Some(Arc::new(backend)));
+    }
+    #[cfg(windows)]
+    if let Some(option) = &cfg.tpm_handles {
+        let backend = tpm_handles(option).and_then(TpmProcess::adopt);
+        return Ok(Some(Arc::new(backend.map_err(|e| format!("the TPM that was handed over: {e}"))?)));
     }
     if let Some(path) = &cfg.tpm_state {
         let refused = |e: std::io::Error, new: &str| {
@@ -165,7 +171,11 @@ fn tpm_backend(cfg: &MachineConfig) -> Result<Option<Arc<dyn TpmBackend>>, Strin
         if let Some(program) = &cfg.tpm_program {
             // Its files are out of reach there too, and a TPM's state isn't what is wrong.
             if guesthouse_jail::windows::applied().contained() {
-                return Err("--tpm-program: in a container the VMM can start no other program".to_string());
+                return Err(
+                    "--tpm-program: in a container the VMM can start no other program. Whoever starts \
+                            it there starts the TPM too, and hands it over with --tpm-handles"
+                        .to_string(),
+                );
             }
             if !program.is_file() {
                 return Err(format!("--tpm-program {}: there is no such file", program.display()));

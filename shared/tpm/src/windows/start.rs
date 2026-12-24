@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Starts a machine's TPM in a process of its own (`windows/tpm`).
 //!
-//! That has to be done by whoever starts the VMM, as a VMM in a jail can start nothing. The VMM's jail then gets
-//! the two ends in [`Started`] the same way as the TPM gets its own here. A VMM without a jail does it itself.
+//! A VMM that is in no container does it itself. One that is in one can start nothing, so whoever starts it does
+//! this before, and hands it what it needs of [`Started`], see [`Started::for_vmm`].
 
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, PipeReader, PipeWriter};
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr::null_mut;
 
@@ -54,8 +54,9 @@ pub fn start(program: &Path, file: File) -> io::Result<Started> {
     Ok(Started { process, requests, replies, log })
 }
 
-/// An id for the container of one start. Whatever is in a container may open all other processes there, and take their
-/// handles. The state's own id won't do: a copied machine's state has the same, and either TPM could change both.
+/// An id for the container of one start, so that no two TPMs share one. The jail keeps the processes in one container
+/// from opening each other, but what is opened to a container is open to all in it. The state's own id won't do, as a
+/// copied machine's state has the same.
 fn new_id() -> io::Result<u128> {
     let mut id = [0; 16];
     // SAFETY: `id` can be written for the length given.
@@ -71,13 +72,17 @@ fn new_id() -> io::Result<u128> {
 /// The same open file, to read and to write and for nothing else: not to delete, not to rename, and not to say who
 /// else may open it.
 fn only_its_bytes(file: File) -> io::Result<OwnedHandle> {
+    with_rights(file.as_handle(), FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+}
+
+/// Another handle of this process for the same thing, with only the rights given.
+pub(super) fn with_rights(handle: BorrowedHandle<'_>, rights: u32) -> io::Result<OwnedHandle> {
     let mut less = null_mut();
-    // SAFETY: the pseudo-handle for this process needs no closing, the file is open, and `less` is a place for a
-    // handle.
+    // SAFETY: the pseudo-handle for this process needs no closing, the handle is open, and `less` is a place for
+    // another.
     let made = unsafe {
         let us = GetCurrentProcess();
-        let rights = FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-        DuplicateHandle(us, file.as_raw_handle(), us, &raw mut less, rights, 0, 0)
+        DuplicateHandle(us, handle.as_raw_handle(), us, &raw mut less, rights, 0, 0)
     };
     if made == 0 {
         return Err(io::Error::last_os_error());

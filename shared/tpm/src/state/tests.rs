@@ -268,6 +268,21 @@ fn damaged_and_foreign_files_are_refused_and_stay_as_they_are() {
 
 /// The hash is right, but it wasn't this code that wrote it.
 #[test]
+fn a_state_says_which_tpm_made_it() {
+    let folder = tempfile::tempdir().unwrap();
+    for made_by in [Kind::Builtin, Kind::Full] {
+        let path = new_file(folder.path(), made_by);
+        let file = File::options().read(true).write(true).open(&path).unwrap();
+        assert_eq!(kind(&file).unwrap(), made_by);
+        for (length, why) in [(made_by.length() - 1, "not all of it"), (HEAD as u64 - 1, "too short")] {
+            file.set_len(length).unwrap();
+            let error = kind(&file).unwrap_err();
+            assert!(error.kind() == io::ErrorKind::InvalidData && error.to_string().contains(why), "{error}");
+        }
+    }
+}
+
+#[test]
 fn a_number_with_no_room_for_the_next_is_refused() {
     let whole = Disk::new(KIND, &state(0)).cached();
     let head: [u8; HEAD] = whole[..HEAD].try_into().unwrap();

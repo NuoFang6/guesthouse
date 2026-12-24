@@ -2,16 +2,19 @@
 //! Who may open a file with a secret in it.
 
 use std::ffi::c_void;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, Prefix};
 use std::ptr::null_mut;
+use std::time::{Duration, Instant};
 
 use guesthouse_jail::windows::close_to_containers;
-use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
+use windows_sys::Win32::Foundation::{
+    ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -24,8 +27,8 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_EA, FILE_TYPE_DISK, GetFileType,
-    READ_CONTROL, SYNCHRONIZE,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_EA, FILE_SHARE_READ, FILE_TYPE_DISK,
+    GetFileType, READ_CONTROL, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::SystemServices::{
     ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE, ACCESS_DENIED_ACE_TYPE,
@@ -95,6 +98,33 @@ fn create_for(path: &Path, list: &str) -> io::Result<File> {
     }
     // SAFETY: opened just now, and nobody else has it.
     on_a_disk(unsafe { File::from_raw_handle(handle.cast()) })
+}
+
+/// The last user of a state can take a moment to go, and a virus scanner to finish.
+const LAST_USER_LEAVES: Duration = Duration::from_secs(2);
+const LOOK_AGAIN: Duration = Duration::from_millis(50);
+
+/// Opens the TPM's state at `path`, if nobody else may open it, see [`keep_for_us`]. Until it is closed no other VM
+/// starts with it, and nobody can write to it or remove it. A link isn't followed.
+pub fn open_alone(path: &Path) -> io::Result<File> {
+    let end = Instant::now() + LAST_USER_LEAVES;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    let file = loop {
+        match options.open(path) {
+            Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {}
+            other => break on_a_disk(other?)?,
+        }
+        if Instant::now() >= end {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "the file is in use: another VM or program has it open. Stop that one first",
+            ));
+        }
+        std::thread::sleep(LOOK_AGAIN);
+    };
+    keep_for_us(&file, path)?;
+    Ok(file)
 }
 
 /// `file`, if it is one on a disk with all its data in it.

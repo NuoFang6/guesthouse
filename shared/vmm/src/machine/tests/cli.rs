@@ -878,6 +878,19 @@ fn the_full_tpm_is_a_program_with_a_state_and_no_other_tpm_beside_it() {
     }
     let contained = [&full[..], &["--require-sandbox", "1"]].concat();
     assert!(parse(&contained).unwrap_err().contains("can start no other program"));
+    // One that runs already goes with a container, and with nothing else that says which TPM it is.
+    let handed = ["--tpm-handles", "requests=4", "--require-sandbox", "1"];
+    if cfg!(windows) {
+        let Ok(CliParseOutcome::Run(cfg)) = parse(&handed) else { panic!("refused") };
+        assert_eq!(cfg.tpm_handles.as_deref(), Some("requests=4"));
+        assert!(cfg.tpm_enabled() && cfg.tpm_state.is_none());
+        for other in [&full[..], &full[2..], &["--tpm-builtin", "1"], &["--tpm-socket", "/tmp/tpm.sock"]] {
+            let both = [&handed[..2], other].concat();
+            assert!(parse(&both).unwrap_err().contains("--tpm-handles conflicts with --tpm-"));
+        }
+    } else {
+        assert!(parse(&handed).unwrap_err().contains("only taken on Windows"));
+    }
     let made = MachineConfig::parse_args(["--new-full-tpm-state", "tpm.state"]).unwrap();
     assert!(matches!(made, CliParseOutcome::NewFullTpmState(path) if path == Path::new("tpm.state")));
 }

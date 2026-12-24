@@ -1,34 +1,24 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The file with a TPM's state, by its path. What is in it is [`guesthouse_tpm::state`]'s.
 
-use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
 
-use guesthouse_tpm::state::{Found, Kind, StateFile, write_new};
-
-use crate::storage::open_own;
+use guesthouse_tpm::state::{self, Found, Kind, StateFile};
 
 /// Makes the file at `path` for a new TPM with `state`. One that is there already is left alone.
 pub(super) fn create(path: &Path, kind: Kind, state: &[u8]) -> io::Result<()> {
     let mut id = [0; 16];
     crate::os::get_random_bytes(&mut id)?;
-    let file = crate::os::create_secret(path)?;
-    let written = write_new(&file, kind, &id, state);
-    drop(file);
-    if written.is_err() {
-        // It was made just now, by this call, and nothing has used it.
-        let _ = std::fs::remove_file(path);
-    }
-    written
+    state::make(path, kind, &id, state, crate::os::create_secret)
 }
 
 /// Opens the file, which nobody else can write to until it is closed.
-pub(super) fn open_alone(path: &Path) -> io::Result<File> {
-    let file = open_own(OpenOptions::new().read(true).write(true), path)?;
-    #[cfg(windows)]
-    crate::os::keep_for_us(&file, path)?;
-    Ok(file)
+#[cfg(windows)]
+pub(super) use guesthouse_tpm::windows::open_alone;
+#[cfg(unix)]
+pub(super) fn open_alone(path: &Path) -> io::Result<std::fs::File> {
+    crate::storage::open_own(std::fs::OpenOptions::new().read(true).write(true), path)
 }
 
 /// Opens the file as [`open_alone`] does, and returns the last state in it.

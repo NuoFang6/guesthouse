@@ -336,6 +336,9 @@ pub struct MachineConfig {
     pub tpm_builtin: bool,
     /// The full TPM, a program that is started for this machine (`windows/tpm`).
     pub tpm_program: Option<PathBuf>,
+    /// The full TPM that whoever started this process started for it, as `TpmHandles` says it. The VMM starts none
+    /// then, which it couldn't in a container, and knows nothing of its state. A Windows host only.
+    pub tpm_handles: Option<String>,
     /// Where the TPM keeps its state. Without it, each start has a new one, which only the built-in one can be.
     pub tpm_state: Option<PathBuf>,
     pub pvg_slot: u8,
@@ -492,6 +495,7 @@ impl Default for MachineConfig {
             tpm_socket: None,
             tpm_builtin: false,
             tpm_program: None,
+            tpm_handles: None,
             tpm_state: None,
             pvg_slot: DEFAULT_LINUX_PVG_SLOT,
             pvg_socket: None,
@@ -590,7 +594,10 @@ impl MachineConfig {
 
     /// Whether a TPM 2.0 CRB device (`swtpm` socket, the built-in one or the full one) is enabled.
     pub fn tpm_enabled(&self) -> bool {
-        self.tpm_socket.is_some() || self.tpm_builtin || self.tpm_program.is_some()
+        self.tpm_socket.is_some()
+            || self.tpm_builtin
+            || self.tpm_program.is_some()
+            || self.tpm_handles.is_some()
     }
 
     /// Whether any `--gpupv-*` option has been configured.
