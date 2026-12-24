@@ -57,9 +57,11 @@ struct Uart {
     stopping: bool,
     thr_irq: bool,
     asserted: bool,
-    /// Whether the guest's system has written something that can be seen, once it has taken over from the firmware.
-    /// What the firmware's console shows comes here too, a boot loader's menu among it.
-    system_said: Option<bool>,
+    /// Whether a system has taken over from the firmware since the last reset. What the firmware's console shows comes
+    /// here too, a boot loader's menu among it.
+    system_runs: bool,
+    /// Whether a system has written something that can be seen. A guest that restarts has still said it.
+    system_said: bool,
     log: Option<LineWriter<CappedLog>>,
     socket: Option<Arc<SocketHub>>,
 }
@@ -78,7 +80,7 @@ impl Uart {
         self.rx_deadline = None;
         self.rx_timeout = false;
         self.thr_irq = false;
-        self.system_said = None;
+        self.system_runs = false;
     }
 
     fn receive(&mut self, data: &[u8]) {
@@ -136,9 +138,7 @@ impl Uart {
             self.receive(&[byte]);
             return;
         }
-        if let Some(said) = &mut self.system_said {
-            *said |= byte.is_ascii_graphic();
-        }
+        self.system_said |= self.system_runs && byte.is_ascii_graphic();
         if let Some(sink) = &mut self.log
             && sink.write_all(&[byte]).is_err()
         {
@@ -297,7 +297,8 @@ impl Com1Serial {
             stopping: false,
             thr_irq: false,
             asserted: false,
-            system_said: None,
+            system_runs: false,
+            system_said: false,
             log: log.map(LineWriter::new),
             socket: None,
         }));
@@ -360,15 +361,15 @@ impl Com1Serial {
         }
     }
 
-    /// The guest's system has taken over from the firmware, which writes nothing more. It can't do so twice.
+    /// The guest's system has taken over from the firmware, which writes nothing more until the guest restarts.
     pub fn system_has_started(&self) {
-        self.uart.lock().unwrap().system_said.get_or_insert(false);
+        self.uart.lock().unwrap().system_runs = true;
     }
 
-    /// Whether the guest's system has written something that can be seen. Nothing does it before
-    /// [`Self::system_has_started`].
+    /// Whether the guest's system has written something that can be seen, since the VMM started. Nothing does it
+    /// before [`Self::system_has_started`].
     pub fn system_said(&self) -> bool {
-        self.uart.lock().unwrap().system_said == Some(true)
+        self.uart.lock().unwrap().system_said
     }
 
     pub fn rx_pending(&self) -> usize {

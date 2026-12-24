@@ -49,13 +49,15 @@ fn what_the_system_writes_is_told_apart_from_what_its_firmware_did() {
     uart.system_has_started();
     write("\r\n ");
     assert!(!uart.system_said(), "nothing that can be seen");
-    write("L");
-    assert!(uart.system_said());
-    uart.system_has_started();
-    assert!(uart.system_said(), "it can't start twice");
+    // The guest restarts, and its firmware writes again.
     PioDevice::reset(&uart);
     write("BdsDxe: loading");
     assert!(!uart.system_said());
+    uart.system_has_started();
+    write("L");
+    assert!(uart.system_said());
+    PioDevice::reset(&uart);
+    assert!(uart.system_said(), "it said it before it restarted");
 }
 
 #[test]
