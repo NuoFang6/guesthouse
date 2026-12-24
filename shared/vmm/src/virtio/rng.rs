@@ -138,12 +138,14 @@ impl VirtioDevice for VirtioRngDevice {
 mod tests {
     use super::*;
     use crate::gic::FakeIrqSink;
-    use crate::layout::{RAM_BASE, host_page_size};
+    use crate::layout::{
+        GICM_DOORBELL_IPA, MSI_INTID_BASE, PCIE_MMIO32_BASE, PCIE_MMIO64_BASE, RAM_BASE, host_page_size,
+    };
     use crate::pci::bus::{PCI_COMMAND_MEMORY, PciBdf, PciBus};
     use crate::pci::ecam::PciEcamDevice;
     use crate::virtio::VIRTIO_RING_F_EVENT_IDX;
     use crate::virtio::pci::VirtioPciDevice;
-    use crate::virtio::queue::{VRING_DESC_F_WRITE, read_u16_le, write_u16_le};
+    use crate::virtio::queue::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, read_u16_le, write_u16_le};
     use std::hint::spin_loop;
     use std::sync::atomic::fence;
     use std::sync::mpsc;
@@ -199,70 +201,101 @@ mod tests {
         assert!(entropy.iter().any(|&b| b != 0));
     }
 
-    #[test]
-    fn t_rng_1_caps_4gib_descriptor_and_batch_size_within_1ms() {
-        let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 6 * host_page_size()).unwrap());
-        let irq = Arc::new(FakeIrqSink::new());
-        let rng = Arc::new(VirtioRngDevice::new());
+    /// The device as a driver with MSI-X sets it up, with a queue of 16 whose descriptors are at the start of the
+    /// memory. What comes back with its interrupts tells it of new requests, and returns once it has done its work.
+    fn started(mem: &Arc<GuestMemory>, avail: u64, used: u64) -> (Arc<FakeIrqSink>, impl Fn()) {
         let bdf = PciBdf::new(0, 5, 0);
-        let dev = Arc::new(VirtioPciDevice::new(bdf, rng, mem.clone(), irq));
+        let irq = Arc::new(FakeIrqSink::new());
         let bus = Arc::new(PciBus::new());
-        bus.add_device(dev).unwrap();
-
-        let ecam = bus.ecam_device();
-        let mmio64 = bus.mmio64_device();
+        let rng = Arc::new(VirtioRngDevice::new());
+        bus.add_device(Arc::new(VirtioPciDevice::new(bdf, rng, mem.clone(), irq.clone()))).unwrap();
+        let (ecam, mmio32, mmio64) = (bus.ecam_device(), bus.mmio32_device(), bus.mmio64_device());
         ecam.write(PciEcamDevice::encode_offset(bdf, 0x04), 2, u64::from(PCI_COMMAND_MEMORY));
-        let rel = bus.mapped_bar_ipa(bdf, 4).unwrap() - crate::layout::PCIE_MMIO64_BASE;
 
-        mmio64.write(rel + 0x14, 1, 0x03);
-        mmio64.write(rel + 0x08, 4, 1);
-        mmio64.write(rel + 0x0c, 4, 1); // VIRTIO_F_VERSION_1
-        mmio64.write(rel + 0x14, 1, 0x0b);
+        let table = bus.mapped_bar_ipa(bdf, 0).unwrap() - PCIE_MMIO32_BASE;
+        mmio32.write(table, 8, GICM_DOORBELL_IPA);
+        mmio32.write(table + 8, 4, u64::from(MSI_INTID_BASE));
+        mmio32.write(table + 12, 4, 0);
+        ecam.write(PciEcamDevice::encode_offset(bdf, 0x42), 2, 1 << 15);
 
-        let desc = RAM_BASE;
-        let avail = RAM_BASE + 0x1000;
-        let used = RAM_BASE + 0x2000;
-        let out = RAM_BASE + 0x4000;
-        mmio64.write(rel + 0x16, 2, 0);
-        mmio64.write(rel + 0x18, 2, 16);
-        mmio64.write(rel + 0x20, 8, desc);
-        mmio64.write(rel + 0x28, 8, avail);
-        mmio64.write(rel + 0x30, 8, used);
-        mmio64.write(rel + 0x1c, 2, 1);
-        mmio64.write(rel + 0x14, 1, 0x0f);
-
-        // Sentinel right after MAX_RNG_BYTES_PER_REQ must remain untouched.
-        let sentinel = [0x5au8; 64];
-        mem.write_bytes(out + MAX_RNG_BYTES_PER_REQ as u64, &sentinel).unwrap();
-
-        // Single 4 GiB (u32::MAX) descriptor.
-        let mut raw = [0u8; 16];
-        raw[0..8].copy_from_slice(&out.to_le_bytes());
-        raw[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
-        raw[12..14].copy_from_slice(&VRING_DESC_F_WRITE.to_le_bytes());
-        mem.write_bytes(desc, &raw).unwrap();
-        mem.write_bytes(avail + 4, &0u16.to_le_bytes()).unwrap();
-        mem.write_bytes(avail + 2, &1u16.to_le_bytes()).unwrap();
-
-        let t0 = std::time::Instant::now();
-        mmio64.write(rel + 0x1000, 2, 0);
-        let elapsed = t0.elapsed();
-
-        assert!(elapsed < std::time::Duration::from_millis(1), "4 GiB RNG kick took {elapsed:?}");
-        assert_eq!(mem.read_u32_le(used + 8), Some(MAX_RNG_BYTES_PER_REQ as u32));
-        let mut after = [0u8; 64];
-        mem.read_bytes(out + MAX_RNG_BYTES_PER_REQ as u64, &mut after).unwrap();
-        assert_eq!(after, sentinel);
-
-        // Per-kick batch cap: a full size-16 ring is processed at once.
-        for slot in 0..16u64 {
-            mem.write_bytes(avail + 4 + 2 * slot, &0u16.to_le_bytes()).unwrap();
+        let rel = bus.mapped_bar_ipa(bdf, 4).unwrap() - PCIE_MMIO64_BASE;
+        for (at, size, value) in [
+            (0x14, 1, 0x03),
+            (0x08, 4, 1),
+            (0x0c, 4, 1), // VIRTIO_F_VERSION_1
+            (0x14, 1, 0x0b),
+            (0x16, 2, 0),
+            (0x18, 2, 16),
+            (0x1a, 2, 0),
+            (0x20, 8, RAM_BASE),
+            (0x28, 8, avail),
+            (0x30, 8, used),
+            (0x1c, 2, 1),
+            (0x14, 1, 0x0f),
+        ] {
+            mmio64.write(rel + at, size, value);
         }
-        mem.write_bytes(avail + 2, &17u16.to_le_bytes()).unwrap();
-        mmio64.write(rel + 0x1000, 2, 0);
-        let mut used_idx_raw = [0u8; 2];
-        mem.read_bytes(used + 2, &mut used_idx_raw).unwrap();
-        assert_eq!(u16::from_le_bytes(used_idx_raw), 17);
+        (irq, move || mmio64.write(rel + 0x1000, 2, 0))
+    }
+
+    /// A buffer of a request. If `more`, the next descriptor is part of the request too.
+    fn buffer(mem: &GuestMemory, index: u16, at: u64, len: u32, more: bool) {
+        let flags = VRING_DESC_F_WRITE | if more { VRING_DESC_F_NEXT } else { 0 };
+        let mut raw = [0u8; 16];
+        raw[0..8].copy_from_slice(&at.to_le_bytes());
+        raw[8..12].copy_from_slice(&len.to_le_bytes());
+        raw[12..14].copy_from_slice(&flags.to_le_bytes());
+        raw[14..16].copy_from_slice(&(index + 1).to_le_bytes());
+        mem.write_bytes(RAM_BASE + 16 * u64::from(index), &raw).unwrap();
+    }
+
+    /// The guest's processor stands still while the device works, so how much it does for one request has an end.
+    #[test]
+    fn a_request_gets_4096_bytes_however_much_it_asks_for() {
+        const AVAIL: u64 = RAM_BASE + 0x1000;
+        const USED: u64 = RAM_BASE + 0x2000;
+        const SECOND: u64 = RAM_BASE + 0x3000;
+        const FIRST: u64 = RAM_BASE + 0x4000;
+        const KEPT: [u8; 64] = [0x5a; 64];
+
+        let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 6 * host_page_size()).unwrap());
+        let (_irq, notify) = started(&mem, AVAIL, USED);
+        // Twice 4 GiB, less one byte.
+        buffer(&mem, 0, FIRST, u32::MAX, true);
+        buffer(&mem, 1, SECOND, u32::MAX, false);
+        // What comes after the first 4096 bytes, and the second buffer.
+        let beyond = [FIRST + 4096, SECOND];
+        beyond.iter().for_each(|at| mem.write_bytes(*at, &KEPT).unwrap());
+        write_u16_le(&mem, AVAIL + 2, 1).unwrap();
+        notify();
+
+        assert_eq!(read_u16_le(&mem, USED + 2), Some(1));
+        assert_eq!(mem.read_u32_le(USED + 8), Some(4096));
+        for at in beyond {
+            let mut now = [0u8; 64];
+            mem.read_bytes(at, &mut now).unwrap();
+            assert_eq!(now, KEPT, "at {at:#x}");
+        }
+    }
+
+    /// Other processors of the guest may offer more requests all the time. It still hears of the finished ones after
+    /// as many as the queue has room for.
+    #[test]
+    fn the_guest_hears_of_a_full_queue_before_the_device_goes_on() {
+        const USED: u64 = RAM_BASE + 0x2000;
+        // The device notes at the end of the used ring how many bytes the 16th request got. The number of requests
+        // offered so far is at the same place. So as soon as that one is done, there are 32.
+        const AVAIL: u64 = USED + 4 + 8 * 15 + 4 - 2;
+
+        let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 6 * host_page_size()).unwrap());
+        let (irq, notify) = started(&mem, AVAIL, USED);
+        // Each entry of the ring offers this one.
+        buffer(&mem, 0, RAM_BASE + 0x3000, 32, false);
+        write_u16_le(&mem, AVAIL + 2, 16).unwrap();
+        notify();
+
+        assert_eq!(read_u16_le(&mem, USED + 2), Some(32), "requests done");
+        assert_eq!(irq.take_events().len(), 2, "interrupts");
     }
 
     /// A driver with `VIRTIO_RING_F_EVENT_IDX`, as Linux' is, notifies the device only when that has asked for it.
