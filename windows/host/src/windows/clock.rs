@@ -84,7 +84,7 @@ mod tests {
         tell(&disk, &windows, true).unwrap();
         assert!(!file.exists());
 
-        let made = answer_file("me & you", "a <word>");
+        let made = answer_file("me & you", "a <word>", "de-DE");
         fs::write(&file, &made).unwrap();
         // Hyper-V's machines have the answers as they were made.
         tell(&disk, &windows, false).unwrap();

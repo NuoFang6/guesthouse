@@ -151,10 +151,12 @@ impl<W: Work> Service<W> {
             entry.busy = Some(doing.to_owned());
         }
         self.machines.tell(&name, Event::Note(format!("{doing}.")));
-        let card = if remove { Card::None } else { self.card_of_setup(&name) };
+        let card = self.card_of_setup(&name);
         let disk = self.machines.store.disk(&name);
         let sink = self.machines.sink(&name);
-        let armed = self.work.drive_setup(&source, &disk, remove, &gpu_choice(&card), sink.as_ref());
+        // A removal puts no driver in, and the PC may no longer have the machine's card.
+        let card = if remove { GpuChoice::None } else { gpu_choice(&card) };
+        let armed = self.work.drive_setup(&source, &disk, remove, &card, sink.as_ref());
         if let Some(entry) = self.machines.lock().get_mut(&name) {
             entry.busy = None;
         }
