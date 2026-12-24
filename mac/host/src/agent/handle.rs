@@ -26,7 +26,7 @@ impl Agent {
                 response.agent = self.shared.build.get().cloned();
                 return response.to_line();
             }
-            Op::Start { machine, qemu, rmhost, pvg_host, scale, refresh_hz, share_program } => self
+            Op::Start { machine, qemu, rmhost, pvg_host, scale, refresh_hz, share_program, for_apps } => self
                 .start(
                     &machine,
                     requested(signed, qemu.as_deref()),
@@ -36,6 +36,7 @@ impl Agent {
                         scale,
                         refresh_hz,
                         share_program: requested(signed, share_program.as_deref()),
+                        for_apps,
                         ..StartAsk::default()
                     },
                 )
@@ -67,7 +68,8 @@ impl Agent {
             }
             Op::Reset { machine } => self.reset(&machine),
             Op::Pause { machine } => self.pause(&machine),
-            Op::Continue { machine } => self.resume(&machine, None),
+            Op::Continue { machine, for_apps } => self.continue_machine(&machine, for_apps),
+            Op::AppWindows { machine, state } => self.app_windows_state(&machine, state),
             Op::DebugPower { event } => self.debug_power(&event),
             Op::DebugPressure { level } => self.debug_pressure(&level),
             Op::TrimCaches { machine, level, force, compact } => {
