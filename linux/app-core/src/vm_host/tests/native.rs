@@ -20,7 +20,7 @@ fn native_windows_gpupv_launch_hands_sealed_memfds_and_starts_helpers_and_daemon
 
     // Pretend `guesthouse-kosm-helper` that creates its `--socket` path and sleeps.
     let helper_script = format!(
-        "#!/bin/sh\necho $$ >> {}\nsock=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--socket' ]; then sock=\"$arg\"; fi\n  prev=\"$arg\"\ndone\n[ -n \"$sock\" ] && touch \"$sock\"\nexec sleep {PRETEND_LIFE_SECONDS}\n",
+        "#!/bin/sh\necho $$ >> {}\nsock=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--socket' ]; then sock=\"$arg\"; fi\n  prev=\"$arg\"\ndone\n[ -n \"$sock\" ] && touch \"$sock\"\necho >&0\nexec sleep {PRETEND_LIFE_SECONDS}\n",
         helper_pids.display()
     );
     let helper_bin = scratch.program("bin/guesthouse-kosm-helper", &helper_script);
@@ -164,7 +164,7 @@ fn native_plain_launch_answers_via_vmm_sock_and_early_helper_failure_cleans_up()
     // Part A: early helper exit cleans up any helper started before it and fails cleanly.
     let first_pid = scratch.path("first-helper-pid");
     let failing_helper = format!(
-        "#!/bin/sh\nif [ \"$1\" = net-helper ]; then\n  sock=''\n  prev=''\n  for arg in \"$@\"; do\n    if [ \"$prev\" = '--socket' ]; then sock=\"$arg\"; fi\n    prev=\"$arg\"\n  done\n  touch \"$sock\"\n  echo $$ > {}\n  exec sleep {PRETEND_LIFE_SECONDS}\nfi\nexit 1\n",
+        "#!/bin/sh\nif [ \"$1\" = net-helper ]; then\n  sock=''\n  prev=''\n  for arg in \"$@\"; do\n    if [ \"$prev\" = '--socket' ]; then sock=\"$arg\"; fi\n    prev=\"$arg\"\n  done\n  touch \"$sock\"\n  echo $$ > {}\n  echo >&0\n  exec sleep {PRETEND_LIFE_SECONDS}\nfi\nwhile [ \"$1\" != --socket ]; do shift; done\ntouch \"$2\"\nsleep 0.05\nexit 1\n",
         first_pid.display()
     );
     let helper_bin = scratch.program("bin/failing-helper", &failing_helper);
@@ -259,7 +259,7 @@ fn native_launch_clears_env_writes_private_forwards_and_protects_symlinked_logs(
     let helper_pids = scratch.path("env-helper-pids");
 
     let helper_script = format!(
-        "#!/bin/sh\necho $$ >> {}\nif [ \"$1\" = net-helper ]; then env > {}; fi\nif [ \"$1\" = sound-helper ]; then env > {}; fi\nsock=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--socket' ]; then sock=\"$arg\"; fi\n  prev=\"$arg\"\ndone\n[ -n \"$sock\" ] && touch \"$sock\"\necho 'helper-log-line'\nexec sleep {PRETEND_LIFE_SECONDS}\n",
+        "#!/bin/sh\necho $$ >> {}\nif [ \"$1\" = net-helper ]; then env > {}; fi\nif [ \"$1\" = sound-helper ]; then env > {}; fi\nsock=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--socket' ]; then sock=\"$arg\"; fi\n  prev=\"$arg\"\ndone\n[ -n \"$sock\" ] && touch \"$sock\"\necho 'helper-log-line'\necho >&0\nexec sleep {PRETEND_LIFE_SECONDS}\n",
         helper_pids.display(),
         net_env.display(),
         audio_env.display()
@@ -493,7 +493,7 @@ fn native_nvidia_nvfwd_worker_clears_env_protects_symlinks_and_cleans_up_on_earl
     let vmm_args = scratch.path("nv-vmm-args");
 
     let helper_script = format!(
-        "#!/bin/sh\nsock=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--socket' ]; then sock=\"$arg\"; fi\n  prev=\"$arg\"\ndone\n[ -n \"$sock\" ] && touch \"$sock\"\necho $$ > {}\nexec sleep {PRETEND_LIFE_SECONDS}\n",
+        "#!/bin/sh\nsock=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--socket' ]; then sock=\"$arg\"; fi\n  prev=\"$arg\"\ndone\n[ -n \"$sock\" ] && touch \"$sock\"\necho $$ > {}\necho >&0\nexec sleep {PRETEND_LIFE_SECONDS}\n",
         net_pid.display()
     );
     let helper_bin = scratch.program("bin/guesthouse-kosm-helper", &helper_script);
@@ -826,7 +826,7 @@ fn native_smm_policy_keeps_linux_nogpu_auto_and_windows_tpm_on() {
     let win_vmm_args = scratch.path("win-tpm-vmm-args");
     let helper_pids = scratch.path("win-tpm-helper-pids");
     let helper_script = format!(
-        "#!/bin/sh\necho $$ >> {}\nsock=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--socket' ] || [ \"$prev\" = '--sock' ]; then sock=\"$arg\"; fi\n  prev=\"$arg\"\ndone\n[ -n \"$sock\" ] && touch \"$sock\"\nexec sleep {PRETEND_LIFE_SECONDS}\n",
+        "#!/bin/sh\necho $$ >> {}\nsock=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--socket' ] || [ \"$prev\" = '--sock' ]; then sock=\"$arg\"; fi\n  prev=\"$arg\"\ndone\n[ -n \"$sock\" ] && touch \"$sock\"\necho >&0\nexec sleep {PRETEND_LIFE_SECONDS}\n",
         helper_pids.display()
     );
     let helper_bin = scratch.program("bin/guesthouse-kosm-helper", &helper_script);
@@ -873,4 +873,90 @@ fn native_smm_policy_keeps_linux_nogpu_auto_and_windows_tpm_on() {
         recorded_win_args.contains(&format!("--tpm-socket\n{}\n", expected_tpm_sock.display())),
         "{recorded_win_args}"
     );
+}
+
+#[test]
+fn a_native_start_without_namespaces_notes_that_on_its_row() {
+    use crate::vmm_backend::{NativeVmmBinaries, VmmBackend};
+
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+    context.clock = Arc::new(QuickClock::default());
+    context.make_run_folder(None).unwrap();
+
+    let helper_pid = scratch.path("ns-net-helper-pid");
+    let vmm_bin = scratch.program("bin/guesthouse-vmm", "#!/bin/sh\necho 'stopped' >&2\nexit 1\n");
+    let bins = NativeVmmBinaries {
+        vmm: vmm_bin,
+        kosm_helper: Some(pretend_net_helper(&scratch, &helper_pid)),
+        nvfwd_worker: None,
+        virgl_worker: None,
+    };
+
+    let machine = Machine {
+        kind: Kind::Plain,
+        vmm_backend: VmmBackend::Native,
+        sound: false,
+        start_without_jail: false,
+        ..Machine::new("plain-ns", "Plain NS", "/vm/plain.raw", "/vm/vars.fd")
+    };
+    let plan = VmPlan::new(&context, &machine, Boot::Plain { iso: String::new() }, slots::first(), 0);
+    // `scratch_context` offers no namespaces, matching a host where bubblewrap cannot make them.
+    let _ = LocalHost::new(&context).start_with_resolution(&plan, &machine, None, Some(bins));
+    end_pretend_program(&helper_pid);
+
+    let note = crate::jailing::read_note(&plan.run_folder);
+    assert_eq!(note.as_deref(), Some("Jailed, without namespaces: bubblewrap can't make them on this PC."));
+}
+
+#[test]
+fn start_without_a_jail_keeps_helpers_jailed_when_kernel_supports_it() {
+    use crate::vmm_backend::{NativeVmmBinaries, VmmBackend};
+
+    let support = guesthouse_jail::Support::probe();
+    if support.landlock_abi < 4 || !support.seccomp {
+        return;
+    }
+
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+    context.clock = Arc::new(QuickClock::default());
+    context.make_run_folder(None).unwrap();
+
+    let helper_pid = scratch.path("jail-keep-helper-pid");
+    let helper_env = scratch.path("jail-keep-helper-env");
+    let helper_script = format!(
+        "#!/bin/sh\necho \"JAIL=${{GUESTHOUSE_JAIL:-}}\" >> {env}\nprintf '%s ' \"$@\" >> {env}\necho >> {env}\necho $$ >> {pid}\nsock=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--socket' ] || [ \"$prev\" = '--sock' ]; then sock=\"$arg\"; fi\n  prev=\"$arg\"\ndone\n[ -n \"$sock\" ] && touch \"$sock\"\necho >&0\nexec sleep {PRETEND_LIFE_SECONDS}\n",
+        env = helper_env.display(),
+        pid = helper_pid.display(),
+    );
+    let helper_bin = scratch.program("bin/guesthouse-kosm-helper", &helper_script);
+    let vmm_bin = scratch.program("bin/guesthouse-vmm", "#!/bin/sh\necho 'stopped' >&2\nexit 1\n");
+    let bins = NativeVmmBinaries {
+        vmm: vmm_bin,
+        kosm_helper: Some(helper_bin),
+        nvfwd_worker: None,
+        virgl_worker: None,
+    };
+
+    let machine = Machine {
+        kind: Kind::Plain,
+        vmm_backend: VmmBackend::Native,
+        sound: true,
+        start_without_jail: true,
+        ..Machine::new("plain-swj", "Plain SWJ", "/vm/plain.raw", "/vm/vars.fd")
+    };
+    let plan = VmPlan::new(&context, &machine, Boot::Plain { iso: String::new() }, slots::first(), 0);
+    let _ = LocalHost::new(&context).start_with_resolution(&plan, &machine, None, Some(bins));
+    if let Ok(pids) = fs::read_to_string(&helper_pid) {
+        for pid in pids.lines().filter_map(|line| line.trim().parse::<u32>().ok()) {
+            let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+        }
+    }
+
+    let recorded = fs::read_to_string(&helper_env).unwrap();
+    assert!(recorded.contains("net-helper"), "{recorded}");
+    assert!(recorded.contains("sound-helper"), "{recorded}");
+    assert!(!recorded.contains("JAIL=off"), "helpers must stay jailed on ABI >= 4 + seccomp: {recorded}");
+    assert!(recorded.contains("--require-sandbox 0"), "{recorded}");
 }

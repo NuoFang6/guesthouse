@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 
 mod gpu;
+mod jail;
 
 use super::*;
 use crate::gpu_identity::{AMD_RENDER, IdentityState, NVIDIA_RENDER, Shown, write_state};
@@ -107,6 +108,8 @@ fn linux_guest_launch_plan_covers_ovmf_direct_kernel_and_helpers() {
         native.forwards
     );
     assert_eq!(native.helpers[1].args[0], "sound-helper");
+    assert!(native.helpers[1].args.iter().any(|arg| arg == "--one-session"));
+    assert!(native.helpers[1].ready_within() > std::time::Duration::from_secs(6));
     assert_eq!(flag_value(&native.args, "--sound-microphone"), Some("0"));
     assert_eq!(flag_value(&native.helpers[1].args, "--name"), Some(machine.name.as_str()));
     assert_eq!(flag_value(&native.helpers[1].args, "--sink"), None);
