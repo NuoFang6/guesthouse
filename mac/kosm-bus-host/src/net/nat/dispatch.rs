@@ -79,13 +79,15 @@ impl NetEngine {
                 }
                 self.refresh_guest_neighbor(self.guest_mac != old_mac);
             }
-            ETH_P_IP => self.process_guest_ipv4(frame),
-            ETH_P_IPV6 => self.process_guest_ipv6(frame),
+            ETH_P_IP => self.process_guest_ipv4(frame, false),
+            ETH_P_IPV6 => self.process_guest_ipv6(frame, false),
             _ => {}
         }
     }
 
-    fn process_guest_ipv4(&mut self, frame: &[u8]) {
+    /// `was_in_pieces`: the guest has cut it for the way already, and a word about its length would come again for
+    /// each time it sends it.
+    fn process_guest_ipv4(&mut self, frame: &[u8], was_in_pieces: bool) {
         let ip = &frame[ETH_HLEN..];
         if ip.len() < 20 || (ip[0] >> 4) != 4 {
             return;
@@ -101,7 +103,7 @@ impl NetEngine {
             if src_ip == GUEST_IPV4
                 && let Some(whole) = self.fragments.take(frame)
             {
-                self.process_guest_ipv4(&whole);
+                self.process_guest_ipv4(&whole, true);
             }
             return;
         }
@@ -230,7 +232,9 @@ impl NetEngine {
                 }
 
                 // Datagram PMTUD enforcement when link MTU > 1500.
-                if let PmtudAction::Drop(reply) = check_dgram_pmtud(frame, self.mtu, &mut self.ip_id) {
+                if !was_in_pieces
+                    && let PmtudAction::Drop(reply) = check_dgram_pmtud(frame, self.mtu, &mut self.ip_id)
+                {
                     if let Some(icmp_frame) = reply {
                         self.dev.tx_sink.send_frame(&icmp_frame);
                     }
@@ -284,7 +288,8 @@ impl NetEngine {
         }
     }
 
-    fn process_guest_ipv6(&mut self, frame: &[u8]) {
+    /// `was_in_pieces`: as for IPv4.
+    fn process_guest_ipv6(&mut self, frame: &[u8], was_in_pieces: bool) {
         // Without a router's or a neighbour's answer the guest never gets an address to send from.
         if !self.reach.has_ipv6() {
             return;
@@ -327,7 +332,7 @@ impl NetEngine {
 
         if next_hdr == IPPROTO_FRAGMENT {
             if let Some(whole) = self.fragments.take(frame) {
-                self.process_guest_ipv6(&whole);
+                self.process_guest_ipv6(&whole, true);
             }
             return;
         }
@@ -405,7 +410,9 @@ impl NetEngine {
                     self.stats.blocked_loopback.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
-                if let PmtudAction::Drop(reply) = check_dgram_pmtud(frame, self.mtu, &mut self.ip_id) {
+                if !was_in_pieces
+                    && let PmtudAction::Drop(reply) = check_dgram_pmtud(frame, self.mtu, &mut self.ip_id)
+                {
                     if let Some(icmp6_frame) = reply {
                         self.dev.tx_sink.send_frame(&icmp6_frame);
                     }

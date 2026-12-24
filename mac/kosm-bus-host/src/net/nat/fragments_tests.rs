@@ -123,21 +123,25 @@ fn a_guest_that_never_sends_the_rest_takes_little_memory() {
     }
 }
 
-/// As from a guest with an MTU of 1500 to a program that answers with all it got.
+/// As from a guest that cuts for an MTU of 1500 to a program that answers with all it got. With a longer one of its
+/// card it does so once it has heard that the way out takes no more.
 #[test]
 fn a_long_datagram_gets_to_the_host_and_back() {
-    for (v6, address) in [(false, "127.0.0.1:0"), (true, "[::1]:0")] {
+    // macOS sends none over 9216 bytes.
+    const LEN: usize = if cfg!(target_os = "macos") { 8000 } else { 20_000 };
+    let ways = [(false, "127.0.0.1:0"), (true, "[::1]:0")];
+    for ((v6, address), mtu) in ways.into_iter().flat_map(|way| [(way, MTU), (way, 32_768)]) {
         let server = UdpSocket::bind(address).unwrap();
         server.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let mut nat = Nat::new(true);
-        nat.engine.mtu = MTU as u32;
-        nat.engine.dev.tx_sink.set_mtu(MTU);
-        for piece in cut(&long_frame(v6, server.local_addr().unwrap().port(), 8000), 1) {
+        nat.engine.mtu = mtu as u32;
+        nat.engine.dev.tx_sink.set_mtu(mtu);
+        for piece in cut(&long_frame(v6, server.local_addr().unwrap().port(), LEN), 1) {
             nat.engine.process_guest_frame(&piece);
         }
         let mut data = vec![0; 65_536];
         let (len, from) = server.recv_from(&mut data).expect("the datagram");
-        assert!(data[..len] == numbers(8000), "{len} bytes that weren't sent");
+        assert!(data[..len] == numbers(LEN), "{len} bytes that weren't sent");
         server.send_to(&data[..len], from).unwrap();
 
         let end = Instant::now() + Duration::from_secs(10);
@@ -149,8 +153,9 @@ fn a_long_datagram_gets_to_the_host_and_back() {
                 nat.engine.read_udp_nat(id);
             }
             for piece in nat.answers() {
-                assert!(piece.len() <= ETH_HLEN + MTU);
-                if let Some(whole) = fragments.take(&piece) {
+                assert!(piece.len() <= ETH_HLEN + mtu);
+                let whole = if mtu > LEN { Some(piece) } else { fragments.take(&piece) };
+                if let Some(whole) = whole {
                     break 'whole whole;
                 }
             }
