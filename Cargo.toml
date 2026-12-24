@@ -90,6 +90,7 @@ default-members = [
     "guest/share",
     "guest/windows/screen-helper",
     "shared/state",
+    "shared/surface-data",
     "windows/service",
     "shared/tpm",
     "windows/tpm",
@@ -130,6 +131,7 @@ guesthouse-settings-core = { path = "shared/settings" }
 guesthouse-snapshot-core = { path = "shared/snapshot" }
 guesthouse-start-checks-core = { path = "shared/start-checks" }
 guesthouse-state-core = { path = "shared/state" }
+guesthouse-surface-data-core = { path = "shared/surface-data" }
 guesthouse-jail = { path = "shared/jail" }
 guesthouse-drive-layout = { path = "shared/drive-layout" }
 guesthouse-nbd-server = { path = "shared/nbd-server" }

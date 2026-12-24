@@ -2409,6 +2409,7 @@ version = "0.24.0"
 dependencies = [
  "guesthouse-backend",
  "guesthouse-messages",
+ "guesthouse-surface-data-core",
  "libc",
  "log",
 ]
@@ -2438,6 +2439,7 @@ dependencies = [
  "guesthouse-core",
  "guesthouse-messages",
  "guesthouse-sensors",
+ "guesthouse-surface-data-core",
  "libc",
  "log",
 ]
@@ -3072,6 +3074,13 @@ version = "0.24.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "guesthouse-surface-data-core"
+version = "0.24.0"
+dependencies = [
+ "guesthouse-messages",
 ]
 
 [[package]]

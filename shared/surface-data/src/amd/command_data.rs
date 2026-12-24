@@ -5,15 +5,13 @@
 //! the kernel would and nothing is written back. The compute runtime's AQL and SDMA submissions
 //! have no private data of this kind.
 
-use super::adapter_info::SUBMISSION_CHECKSUM_VERSION;
+use super::adapter::SUBMISSION_CHECKSUM_VERSION;
 use super::bytes::{dword, index_xor_sum, qword};
 
 const HEADER_SIZE: usize = 8;
 const CLIENT: usize = 0x00;
 const RECORD_COUNT: usize = 0x04;
-/// Client ids run from one to this. Two is the D3D runtime's. The kernel driver asks that its first
-/// record be a [`CHECKSUM`] only on a condition it reads from its own state, not from the
-/// submission, so that rule isn't checked here.
+/// Client ids run from one to this. Two is the D3D runtime's.
 const LAST_CLIENT: u32 = 10;
 /// With no records and nothing past the header, this client id marks an empty submission. A client
 /// in range may send no records as well, on the terms of [`check`].
@@ -61,9 +59,8 @@ const CHECKSUM_VALUE: usize = 0x08;
 /// start. The sum runs over a quarter of that many bytes plus [`CHECKSUM_LENGTH`], in dwords.
 const CHECKSUM_COVERED: usize = 0x0C;
 const CHECKSUM_VERSION: usize = 0x10;
-/// Version 0 sums the submission's own bytes from the record on. Version 1 sums a list the kernel
-/// gathers from the DMA buffer records, with three constants that are not in this tree until the
-/// owner decides, so a version-1 sum is taken unchecked here, though a zero one still fails.
+/// A version 0 sum is over the submission's own bytes from the record on. One of version 1 is over
+/// other data, and only has to be nonzero.
 const CHECKSUM_OVER_BYTES: u32 = 0;
 /// Work for several engines at once.
 const GANG: u32 = 6;
@@ -76,7 +73,7 @@ const GANG_MEMBER: u32 = 0x10;
 /// Tracking information from the user-mode driver.
 const TRACKING: u32 = 8;
 const TRACKING_LENGTH: u32 = 0x20;
-/// Taken with no check of its length.
+/// Of any length.
 const UNCHECKED: u32 = 9;
 
 /// Why the kernel driver would refuse this submission, for the log.
@@ -193,6 +190,36 @@ pub fn command_buffers(data: &[u8]) -> Vec<CommandBuffer> {
     buffers
 }
 
+/// Counts of a submission's mappings and of its bytes in records 9, for the caller.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Unread {
+    /// Address mappings, in all records that change them.
+    pub mappings: u32,
+    /// Bytes in all records with opcode 9.
+    pub bytes: usize,
+}
+
+/// The data must have passed [`check`].
+pub fn unread(data: &[u8]) -> Unread {
+    let mut unread = Unread::default();
+    let mut at = HEADER_SIZE;
+    for _ in 0..dword(data, RECORD_COUNT).unwrap_or(0) {
+        let (Some(opcode), Some(length)) = (dword(data, at + OPCODE), dword(data, at + LENGTH)) else {
+            break;
+        };
+        match opcode {
+            MAPPING_UPDATE => {
+                let mappings = dword(data, at + MAPPING_UPDATE_COUNT).unwrap_or(0);
+                unread.mappings = unread.mappings.saturating_add(mappings);
+            }
+            UNCHECKED => unread.bytes = unread.bytes.saturating_add(length as usize),
+            _ => {}
+        }
+        at += length as usize;
+    }
+    unread
+}
+
 /// Checks a submission's private data as the kernel driver would. `dma_buffer` is the GPU address of
 /// the DMA buffer the submission message names, or zero for none or when it isn't known.
 ///
@@ -241,7 +268,7 @@ pub fn check(data: &[u8], dma_buffer: u64) -> Result<Submission, Refused> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::bytes::{put_dword, put_qword};
+    use crate::amd::bytes::{put_dword, put_qword};
 
     fn record(opcode: u32, length: u32) -> Vec<u8> {
         let mut data = vec![0u8; length as usize];
@@ -406,11 +433,21 @@ mod tests {
     fn a_mapping_update_takes_twenty_bytes_a_mapping() {
         assert_eq!(mapping_update(2).len(), 0x34 + 2 * 20);
         assert!(check(&submission(1, &[mapping_update(2)]), 0).is_ok());
-        // Four bytes a mapping, as one earlier reading had it, is refused.
+        // Four bytes a mapping are refused.
         let mut narrow = record(MAPPING_UPDATE, 0x34 + 2 * 4);
         put_dword(&mut narrow, MAPPING_UPDATE_INNER, MAPPING_UPDATE_INNER_SIZE);
         put_dword(&mut narrow, MAPPING_UPDATE_COUNT, 2);
         assert_eq!(refused(&submission(1, &[narrow])), "a record has the wrong length");
+    }
+
+    #[test]
+    fn mappings_and_bytes_in_records_9_are_counted_over_all_records() {
+        let records = [mapping_update(3), record(UNCHECKED, 0x18), mapping_update(2), record(UNCHECKED, 8)];
+        let data = submission(1, &records);
+        assert!(check(&data, 0).is_ok());
+        assert_eq!(unread(&data), Unread { mappings: 5, bytes: 0x20 });
+        assert_eq!(unread(&submission(1, &[checksum(), dma_buffer(1)])), Unread::default());
+        assert_eq!(unread(&[]), Unread::default());
     }
 
     #[test]

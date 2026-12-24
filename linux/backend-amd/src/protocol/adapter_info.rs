@@ -19,20 +19,14 @@ use super::bytes::{index_xor_sum, put_dword, put_qword, put_word};
 use crate::info::{CardDetails, DeviceInfo};
 use crate::nodes::nodes;
 use guesthouse_backend::GPU_RANGES;
-
-/// The adapter query type that asks for the block, DXGKQAITYPE_UMDRIVERPRIVATE.
-pub const QUERY_TYPE: u32 = 0;
+pub use guesthouse_surface_data_core::amd::adapter::{BLOCK_SIZE, QUERY_TYPE, SUBMISSION_CHECKSUM_VERSION};
+use guesthouse_surface_data_core::amd::adapter::{
+    BLOCK_VERSION, CHECKSUM, MAJOR_VERSION, MINOR_VERSION, SYSTEM_FLAGS, SYSTEM_IN_VIRTUAL_MACHINE,
+};
 
 pub use super::adapter_query::answer;
-/// The block's size. It follows the header in the query's answer.
-pub const BLOCK_SIZE: usize = 0x3A00;
 
 // The block's start. Fixed values.
-/// The block's version, major and minor. The guest's user-mode driver keeps a copy and doesn't
-/// check either, but these are what AMD's own kernel driver says.
-const MAJOR_VERSION: usize = 0x000;
-const MINOR_VERSION: usize = 0x004;
-const BLOCK_VERSION: (u32, u32) = (1, 2);
 // VersionFlags at 0x008 stays zero. Its one known bit, bit 0, says the second virtual-memory block
 // (alignments at 0x3190 and 0x338C, and the IOMMU flags) is valid. The guest's user-mode driver
 // loads none of those fields, so a clear bit and zero fields match everything it reads. The display
@@ -41,9 +35,6 @@ const BLOCK_VERSION: (u32, u32) = (1, 2);
 /// The surface descriptor size the kernel expects in allocation private data. The guest steps
 /// through its descriptors by this size only when [`FEATURE_SURFACE_STRIDE_GIVEN`] is set.
 const SURFACE_DESCRIPTOR_SIZE: usize = 0x00C;
-const SYSTEM_FLAGS: usize = 0x208;
-/// The guest runs in a virtual machine. The secure-VM, IOMMU, Thunderbolt and USB4 bits stay clear.
-const SYSTEM_IN_VIRTUAL_MACHINE: u32 = 1 << 1;
 /// How many GPUs the adapter links. One, with linking off.
 const GPU_COUNT: usize = 0x608;
 
@@ -232,9 +223,6 @@ const FEATURES: u32 = FEATURE_SEVERAL_SURFACES
     | FEATURE_HOST_MEMORY_SIZE_GIVEN
     | FEATURE_PRIVATE_DATA_FITS_128K;
 
-/// The sum the guest checks the block against, kept in the block. See [`index_xor_sum`].
-const CHECKSUM: usize = 0x2E20;
-
 // DriverStorePath at 0x3128 stays zero. The guest takes an empty path and goes on, and a host path
 // means nothing in the guest. The private and shared apertures from 0x2D54 stay zero as well: the
 // guest's user-mode driver doesn't read them.
@@ -248,7 +236,6 @@ const FEATURE_PAIRED_SUBMISSION: u32 = 1 << 2;
 /// The newest submission checksum the kernel takes, which bounds the version a submission's
 /// checksum record may give. One is AMD's own default.
 const CHECKSUM_VERSION: usize = 0x35E0;
-pub const SUBMISSION_CHECKSUM_VERSION: u32 = 1;
 
 /// The family union's arrays have room for four shader engines with two arrays each.
 const ENGINES_IN_BLOCK: usize = 4;

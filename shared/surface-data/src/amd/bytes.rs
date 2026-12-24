@@ -37,6 +37,21 @@ pub fn first_dwords(data: &[u8], count: usize) -> String {
     words.collect::<Vec<_>>().join(", ")
 }
 
+/// Where a whole dword of `data` isn't zero, but for those at `known`, as runs like `0x8..0x10`. It's for a log,
+/// which gets the places and not what is there. Empty if there is nothing.
+pub fn set_places(data: &[u8], known: &[usize]) -> String {
+    let is_set = |&at: &usize| !known.contains(&at) && dword(data, at).is_some_and(|value| value != 0);
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for at in (0..data.len()).step_by(4).filter(is_set) {
+        match runs.last_mut() {
+            Some((_, end)) if *end == at => *end += 4,
+            _ => runs.push((at, at + 4)),
+        }
+    }
+    let runs = runs.iter().map(|(start, end)| format!("{start:#x}..{end:#x}"));
+    runs.collect::<Vec<_>>().join(", ")
+}
+
 /// The sum, over the first `dwords` dwords, of each dword's index XOR its value, with the dword at
 /// byte `skip` counted as zero. That dword is where the sum itself is kept, so a buffer checks out
 /// when the sum equals what is stored there. A buffer shorter than `dwords` counts its missing
@@ -60,6 +75,19 @@ mod tests {
         assert_eq!(dword(&data, 2), None);
         assert_eq!(qword(&data, 0), None);
         assert_eq!(dword(&data, usize::MAX - 1), None);
+    }
+
+    #[test]
+    fn places_are_named_as_runs_and_without_what_is_there() {
+        let mut data = vec![0u8; 0x23];
+        for at in [0, 8, 12, 0x1C] {
+            put_dword(&mut data, at, 0x1234);
+        }
+        // Not a whole dword.
+        data[0x21] = 1;
+        assert_eq!(set_places(&data, &[0]), "0x8..0x10, 0x1c..0x20");
+        assert_eq!(set_places(&data, &[0, 8, 12, 0x1C]), "");
+        assert_eq!(set_places(&[], &[]), "");
     }
 
     #[test]

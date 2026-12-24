@@ -23,8 +23,8 @@ use super::bytes::{dword, put_dword};
 /// sizeof(ATI_LHESCAPE_HDR). The payload, if any, follows it.
 pub const HEADER_SIZE: usize = 0x80;
 
-/// The wrapper in front of the header. Its size field at 0x48 is not read: it holds the inner size
-/// from one sender and the whole size from another, and the inner escape is the rest of the buffer.
+/// The wrapper in front of the header. Its size field at 0x48 is not read, as the inner escape is
+/// the rest of the buffer.
 pub const WRAPPER_SIZE: usize = 0x4C;
 /// The wrapper's first dword.
 pub const WRAPPER_KIND: u32 = 2;
@@ -58,7 +58,7 @@ const SERVICE_3: u32 = 3;
 /// ulEscapeReturnCode for an escape that is done.
 const RETURN_DONE: u32 = 0;
 /// A payload's byte counts, ahead of its input and its output.
-pub(crate) const COUNT_SIZE: usize = 4;
+pub const COUNT_SIZE: usize = 4;
 /// ulEscapeReturnCode for a failed escape. Zero is done, and the guest takes any other value as a
 /// failure.
 const RETURN_FAILED: u32 = 2;
@@ -66,8 +66,7 @@ const RETURN_FAILED: u32 = 2;
 /// The user-mode driver's client number, in the code's low byte.
 pub const USER_MODE_CLIENT: u32 = 3;
 /// Service 3 subfunctions the graphics user-mode driver sends at start and can't go on without,
-/// with the shape of each one's payload. A failure of the first or the third stops the driver; the
-/// second's failure is returned to its caller, and whether that stops it isn't known.
+/// with the shape of each one's payload.
 const NEEDED_AT_START: [Needed; 3] = [
     // Six qwords back, with the status index between the fifth and the sixth. Their meaning isn't
     // known. The driver copies them and tests none, and zeros are what the kernel driver's own
@@ -88,8 +87,7 @@ struct Needed {
     status_at: usize,
 }
 
-/// The status index the kernel driver puts in an escape's output, which is an index and not an
-/// NTSTATUS: the guest maps it to the value it returns. Zero is done.
+/// The status in an escape's output, which is an index and not an NTSTATUS. Zero is done.
 pub const STATUS_DONE: u32 = 0;
 /// What the guest's driver returns for each status index, from zero. Only index zero lets it go on
 /// from the escapes in [`NEEDED_AT_START`].
@@ -205,12 +203,10 @@ fn reply(data: &mut [u8], needed: &Needed) -> bool {
 ///
 /// Its payload differs from the service 3 shape: the input and the output are each a block of
 /// [`PRIMARY_BLOCK`] bytes whose first dword is the block's own size, the output straight after the
-/// input. AMD's kernel driver answers it from its display objects. The guest's adapter drives no
-/// display, so the answer is the one that promises nothing: no tiling demand, no stereo, no
-/// compositing modes and no compressed scanout, which is also what the user-mode driver fills in
-/// itself when it runs without a kernel display. It differs from all zeros in one field only: the
-/// stereo field, three bits at bit 3 of the flags dword, which the kernel driver always starts at
-/// 2, the user-mode driver's own value for no stereo.
+/// input. The guest's adapter drives no display, so the answer is the one that promises nothing: no
+/// tiling demand, no stereo, no compositing modes and no compressed scanout. It differs from all
+/// zeros in one field only: the stereo field, three bits at bit 3 of the flags dword, is 2, which
+/// stands for no stereo.
 pub const PRIMARY_INFO: EscapeCode = EscapeCode { service: 1, subfunction: 0x10, client: USER_MODE_CLIENT };
 /// The size of the request's input block and of its output block, size dword included.
 const PRIMARY_BLOCK: usize = 0x40;
@@ -548,9 +544,9 @@ mod tests {
         }
     }
 
-    /// The first escape a boot showed: 724 bytes, a 256-byte input and a 256-byte output.
+    /// A wrapped escape of 724 bytes, with a 256-byte input and a 256-byte output.
     #[test]
-    fn the_wrapped_escape_from_the_boot_is_read_and_answered_as_failed() {
+    fn a_wrapped_escape_is_read_and_answered_as_failed() {
         let mut inner = vec![0u8; 0x288];
         put_dword(&mut inner, SIZE, HEADER_SIZE as u32);
         put_dword(&mut inner, HEADER_VERSION, LEAST_HEADER_VERSION);
@@ -638,8 +634,8 @@ mod tests {
         put_dword(&mut small, SIZE, 0x40);
         assert_eq!(parse(&small), Err(Refused("its size is less than its header")));
     }
-    /// A primary info request as the Vulkan driver sent it on Short3D's card: source 0, 2560 by 1440,
-    /// 32 bits per pixel, format 0x20, with an output block of junk to be overwritten.
+    /// A primary info request: source 0, 2560 by 1440, 32 bits per pixel, format 0x20, with an output
+    /// block of junk to be overwritten.
     fn primary_request(bits: u32) -> Vec<u8> {
         let size = HEADER_SIZE + 2 * PRIMARY_BLOCK;
         let mut data = vec![0u8; size];

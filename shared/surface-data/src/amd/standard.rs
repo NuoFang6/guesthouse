@@ -18,6 +18,8 @@ const CLAIMED_SIZE: usize = 0x00;
 const FLAGS: usize = 0x04;
 /// The size is the 64-bit one, and the kernel driver made the data.
 const FLAGS_STANDARD: u32 = 0x9;
+/// The size is the 64-bit one, and nothing more.
+const FLAGS_PLAIN: u32 = 0x1;
 const BUFFER_DESCRIPTOR: usize = 0x08;
 const BUFFER_DESCRIPTOR_SIZE: u32 = 0x80;
 const VM_FLAGS: usize = 0x10;
@@ -92,14 +94,33 @@ pub fn data(surface: &StandardSurface) -> Vec<u8> {
     data
 }
 
+/// The same without what says that the kernel driver made it, as if a program had asked for the surface.
+pub fn data_as_a_program(surface: &StandardSurface) -> Vec<u8> {
+    let mut data = data(surface);
+    put_dword(&mut data, FLAGS, FLAGS_PLAIN);
+    put_dword(&mut data, VM_FLAGS, 0);
+    put_dword(&mut data, FIRST_SURFACE + SURFACE_KERNEL_FLAGS, 0);
+    data
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::allocation;
-    use crate::protocol::bytes::dword;
+    use crate::amd::allocation;
+    use crate::amd::bytes::dword;
 
     /// The second information block's offset in the header, which the user-mode driver follows.
     const SECOND_BLOCK_OFFSET: usize = 0xB0;
+
+    #[test]
+    fn a_programs_data_is_the_same_but_for_three_fields() {
+        let (kernels, programs) = (data(&primary()), data_as_a_program(&primary()));
+        let read = |data: &[u8]| allocation::parse(data).unwrap();
+        assert_eq!(read(&kernels).size, read(&programs).size);
+        let differ = (0..SIZE / 4).filter(|&at| dword(&kernels, at * 4) != dword(&programs, at * 4));
+        let fields = [FLAGS, VM_FLAGS, FIRST_SURFACE + SURFACE_KERNEL_FLAGS];
+        assert_eq!(differ.map(|at| at * 4).collect::<Vec<_>>(), fields);
+    }
 
     fn primary() -> StandardSurface {
         StandardSurface {
@@ -132,9 +153,8 @@ mod tests {
 
     #[test]
     fn a_standard_surface_is_rows_in_order() {
-        let shape = allocation::shape(&data(&primary()));
-        let surface = shape.surface.unwrap();
-        assert_eq!(surface.tiling, None);
-        assert_eq!(shape.exact_size, 7680 * 1080);
+        let read = allocation::parse(&data(&primary())).unwrap();
+        assert_eq!(read.surfaces[0].swizzle_mode, SWIZZLE_LINEAR);
+        assert_eq!(read.size, 7680 * 1080);
     }
 }

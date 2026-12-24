@@ -9,6 +9,8 @@
 //!
 //! A field the guest computes is checked and kept as it is. A field the kernel driver would invent
 //! is filled in here.
+//!
+//! What the Windows host needs too is in `guesthouse-surface-data-core`, under the same names.
 
 pub mod adapter_header;
 pub mod adapter_info;
@@ -18,15 +20,13 @@ pub mod adapter_registry;
 pub mod adapter_video;
 pub mod allocation;
 pub mod api_drivers;
-pub(crate) mod bytes;
-pub mod command_data;
-pub mod context;
-pub mod escape;
 pub mod gpu_mmu_caps;
 pub mod guest_driver;
 pub mod hw_queue;
 pub mod node_metadata;
-pub mod standard;
 pub mod tiling;
 pub mod video_escape;
 pub mod wddm_caps;
+
+pub(crate) use guesthouse_surface_data_core::amd::bytes;
+pub use guesthouse_surface_data_core::amd::{command_data, context, escape, standard};

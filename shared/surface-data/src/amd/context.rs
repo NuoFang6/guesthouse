@@ -1,10 +1,9 @@
 //! A new context's private data: a fixed header, and an extension after it when a flag says so.
 //!
 //! The guest computes all of it and the kernel driver only checks it. Nothing is written back, so
-//! the data returns to the guest as it came. The fields this check doesn't name are copied by the
-//! kernel into its own context and never reach the guest again.
+//! the data returns to the guest as it came.
 
-use super::bytes::dword;
+use super::bytes::{dword, set_places};
 
 const HEADER_SIZE: usize = 0x40;
 const EXTENSION_SIZE: usize = 0x168;
@@ -107,10 +106,37 @@ pub fn check(data: &[u8]) -> Result<Option<Context>, Refused> {
     Ok(Some(Context { flags, client_id, has_extension }))
 }
 
+/// The flags of each kind that [`check`] knows.
+const FLAGS_KNOWN: u32 = FLAGS_OBSOLETE | FLAG_DEBUG_VMID | FLAG_HAS_CLIENT_ID | FLAG_HAS_EXTENSION;
+const SESSION_FLAGS_KNOWN: u32 = SESSION_DISPLAY_ENCODING;
+
+/// What data that [`check`] took has beside the usual fields, for the log: flags by their bits, and the rest by its
+/// places alone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Unknown {
+    pub flags: u32,
+    pub session_flags: u32,
+    /// As [`set_places`] writes them. Empty if there are none.
+    pub places: String,
+}
+
+pub fn unknown(data: &[u8]) -> Unknown {
+    let Some(words) = flag_words(data) else {
+        return Unknown { places: set_places(data, &[]), ..Unknown::default() };
+    };
+    let known = [OWN_SIZE, FLAGS, SESSION_FLAGS, CLIENT_ID, EXTENSION_OWN_SIZE];
+    let known = if words.flags & FLAG_HAS_EXTENSION != 0 { &known[..] } else { &known[..4] };
+    Unknown {
+        flags: words.flags & !FLAGS_KNOWN,
+        session_flags: words.session_flags & !SESSION_FLAGS_KNOWN,
+        places: set_places(data, known),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::bytes::put_dword;
+    use crate::amd::bytes::put_dword;
 
     fn header(flags: u32) -> Vec<u8> {
         let mut data = vec![0u8; HEADER_SIZE];
@@ -134,6 +160,25 @@ mod tests {
     fn a_plain_header_is_taken() {
         let context = check(&header(0)).unwrap().unwrap();
         assert_eq!(context, Context { flags: 0, client_id: None, has_extension: false });
+    }
+
+    #[test]
+    fn further_flags_and_places_are_named() {
+        let mut usual = with_extension(FLAG_HAS_CLIENT_ID);
+        put_dword(&mut usual, CLIENT_ID, 3);
+        assert_eq!(unknown(&usual), Unknown::default());
+        put_dword(&mut usual, FLAGS, FLAG_HAS_CLIENT_ID | FLAG_HAS_EXTENSION | 1 << 5);
+        put_dword(&mut usual, SESSION_FLAGS, 1 << 4);
+        put_dword(&mut usual, 0x18, 9);
+        put_dword(&mut usual, 0x100, 9);
+        assert!(check(&usual).is_ok());
+        let places = "0x18..0x1c, 0x100..0x104".into();
+        assert_eq!(unknown(&usual), Unknown { flags: 1 << 5, session_flags: 1 << 4, places });
+        // Without the flag nobody expects an extension there.
+        let mut longer = header(0);
+        longer.extend([1; 4]);
+        assert_eq!(unknown(&longer).places, "0x40..0x44");
+        assert_eq!(unknown(&[1; 8]).places, "0x0..0x8");
     }
 
     #[test]
