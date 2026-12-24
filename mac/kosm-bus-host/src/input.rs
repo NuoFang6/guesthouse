@@ -544,6 +544,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What `push` gives once the lock was free for it: among other producers on a busy computer, one can miss
+    /// it for all of its 10 ms. Whoever still has no turn after ten seconds fails.
+    fn in_turn<T>(mut push: impl FnMut() -> io::Result<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match push() {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {}
+                result => return result.unwrap(),
+            }
+        }
+    }
+
     #[test]
     fn flock_serializes_concurrent_service_and_external_producers_without_corruption() {
         let dir = make_temp_dir("flock");
@@ -633,7 +645,7 @@ mod tests {
                             }
                         })
                         .collect();
-                    let pushed = s.push_batch(&batch).unwrap();
+                    let pushed = in_turn(|| s.push_batch(&batch));
                     if pushed == 0 {
                         thread::yield_now();
                     } else {
@@ -674,7 +686,7 @@ mod tests {
                 while i <= PER_PRODUCER {
                     let batch_len = (PER_PRODUCER - i + 1).min(4);
                     let pushed = {
-                        let _guard = FlockGuard::lock_exclusive(fd.as_raw_fd()).unwrap();
+                        let _guard = in_turn(|| FlockGuard::lock_exclusive(fd.as_raw_fd()));
                         // SAFETY: `base` is page-aligned and valid for 64 KiB.
                         let hdr = unsafe { &*(base.cast::<KosmRingHdr>()) };
                         let head = hdr.head.load(Ordering::Acquire);
@@ -771,8 +783,11 @@ mod tests {
         assert!(!svc.guest_ready());
         assert_eq!(hdr.epoch.load(Ordering::Acquire), epoch_before + 1);
 
-        // Releasing the external lock allows push_batch to succeed immediately.
-        drop(ext_fd);
+        // Releasing the external lock allows push_batch to succeed immediately. It is unlocked,
+        // as producers do it, and not only closed: a process that another test is just starting has a copy of
+        // `ext_fd` until its exec, and that would keep the lock.
+        // SAFETY: `ext_fd` is a valid open descriptor on `kosm-input.shm`.
+        assert_eq!(unsafe { libc::flock(ext_fd.as_raw_fd(), libc::LOCK_UN) }, 0);
         assert_eq!(svc.push_batch(&[ev]).unwrap(), 1);
         assert_eq!(hdr.head.load(Ordering::Acquire), 1);
 

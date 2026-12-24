@@ -21,7 +21,9 @@ fn last_words(scratch: &Scratch, words: &'static [u8]) -> JoinHandle<()> {
     thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         BufReader::new(stream.try_clone().unwrap()).read_line(&mut String::new()).unwrap();
-        // As the kernel closes what a process had, the listener was opened first.
+        // As the kernel closes what a process had, the listener was opened first. Closed alone, it would still
+        // take callers while a process that another test is just starting has a copy of it.
+        rustix::net::shutdown(&listener, rustix::net::Shutdown::Both).unwrap();
         drop(listener);
         stream.write_all(words).unwrap();
     })
