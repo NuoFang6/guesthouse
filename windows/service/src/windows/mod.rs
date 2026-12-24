@@ -413,7 +413,7 @@ mod tests {
             BootSettings { vmm_backend: VmmBackend::Native, ..BootSettings::new("guesthouse-test", disk) };
         let (sink, stop) = (Arc::new(Kept::default()), Arc::new(AtomicBool::new(false)));
         let refused = HostWork::default().boot(&settings, sink, stop, GuestCtl::new()).unwrap_err();
-        assert!(refused.contains("Guesthouse's own VMM can't run this machine yet"), "{refused}");
+        assert!(refused.contains("Guesthouse's own VMM isn't ready"), "{refused}");
         let _ = std::fs::remove_dir_all(&folder);
     }
 }

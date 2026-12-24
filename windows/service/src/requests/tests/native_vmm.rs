@@ -1,7 +1,10 @@
 use super::network::{log, net, problems, start_and_run, stop, wait_net};
+use super::places::refused_with;
 use super::remote_view::{info, refused, share, windows_machine};
 use super::*;
 use guesthouse_control::Forward;
+use guesthouse_host_windows::firmware_state::{of_hyper_v, variables};
+use guesthouse_host_windows::native_vmm::tpm_state;
 use guesthouse_remote_view_core::share::ShareState;
 
 fn native() -> MachineSettings {
@@ -61,6 +64,53 @@ fn a_pc_that_cannot_run_the_vmm_does_not_have_it_turned_on() {
     assert_eq!(change(service, MachineSettings { memory_mb: 4096, ..native() }), [Answer::Ok]);
     assert_eq!(change(service, hardware(4096, Card::Default)), [Answer::Ok]);
     assert_eq!(status(service)[0].vmm_backend, VmmBackend::HyperV);
+}
+
+/// The other would start it with an empty TPM and without its firmware's settings.
+#[test]
+fn a_machine_that_hyper_v_has_run_is_not_put_on_the_own_vmm() {
+    let setup = setup("native-held", has_it());
+    let service = &setup.service;
+    windows_machine(&setup, "win");
+    let disk = service.machines().store.disk("win");
+    // As a start on Hyper-V leaves it.
+    fs::write(of_hyper_v(&disk), "Hyper-V's").unwrap();
+    let reason = refused_with(&change(service, native())).to_owned();
+    assert!(reason.contains("only Hyper-V reads") && reason.contains("it stays on Hyper-V"), "{reason}");
+    assert_eq!(status(service)[0].vmm_backend, VmmBackend::HyperV);
+    assert_eq!(service.machines().store.load()[0].1.vmm_backend, VmmBackend::HyperV);
+    // Everything else about it can change.
+    assert_eq!(change(service, hardware(4096, Card::Default)), [Answer::Ok]);
+
+    // One that is on it from before is told so by its start, and can be taken off.
+    service.machines().lock().get_mut("win").unwrap().settings.vmm_backend = VmmBackend::Native;
+    assert_eq!(change(service, native()), [Answer::Ok]);
+    assert_eq!(change(service, hardware(8192, Card::Default)), [Answer::Ok]);
+    assert_eq!(problems(service, "win"), [""; 0]);
+}
+
+/// Taking it off is allowed, as a PC may not be able to run the own VMM any more. What that means is said at once.
+#[test]
+fn a_machine_taken_off_the_own_vmm_is_told_that_hyper_v_will_not_start_it() {
+    let setup = setup("native-off", has_it());
+    let service = &setup.service;
+    windows_machine(&setup, "win");
+    assert_eq!(change(service, native()), [Answer::Ok]);
+    // Before it has run there, nothing speaks against it.
+    assert_eq!(change(service, hardware(8192, Card::Default)), [Answer::Ok]);
+    assert_eq!(problems(service, "win"), [""; 0]);
+    assert_eq!(change(service, native()), [Answer::Ok]);
+
+    let disk = service.machines().store.disk("win");
+    fs::write(variables(&disk), "variables").unwrap();
+    fs::write(tpm_state(&disk), "keys").unwrap();
+    assert_eq!(change(service, hardware(8192, Card::Default)), [Answer::Ok]);
+    let told = problems(service, "win");
+    assert!(told.len() == 1 && told[0].contains("Windows would find an empty TPM"), "{told:?}");
+    assert!(told[0].contains("Turn on Native Backend"), "{told:?}");
+    // And back again, as nothing has run it since.
+    assert_eq!(change(service, native()), [Answer::Ok]);
+    assert_eq!(problems(service, "win").len(), 1);
 }
 
 #[test]

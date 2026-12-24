@@ -54,10 +54,15 @@ fn launch(folder: &Folder) -> Launch {
             initrd: folder.0.join("initrd"),
             append: "console=ttyS0 panic=-1".into(),
         }),
+        held: Held::Own,
         tpm: None,
         has_few_rights: true,
         console_log: folder.0.join("console.log"),
     }
+}
+
+fn firmware(folder: &Folder) -> Option<Start> {
+    Some(Start::Firmware(Firmware::in_folder(&folder.0.join("firmware"))))
 }
 
 fn pipes() -> Pipes {
@@ -154,14 +159,19 @@ fn the_vmm_is_let_at_the_machines_own_files_and_at_no_others() {
     snapshots::revert(&disk, ids[0], &Empty).unwrap();
     assert_eq!(files(), [snapshot(ids[0]), own.clone(), host, log]);
 
-    let start = |vars: PathBuf| Some(Start::Firmware { code: "C:/firmware/code.fd".into(), vars });
+    // The machine's own variables, and nothing of the firmware's folder, which every machine starts from.
+    let start = firmware(&folder);
     let windows = Record { guest: Guest::Windows, ..linux() };
-    let settings = BootSettings { tpm: false, ..settings.clone() };
-    let with = |vars| needs(&settings, &windows, &Launch { start: start(vars), ..launch(&folder) });
-    assert_eq!(with(in_folder("vars.fd")).unwrap().files[0], (in_folder("vars.fd"), Use::Changes));
-    for elsewhere in [folder.0.with_file_name("vars.fd"), in_folder("..").join("vars.fd")] {
-        let refused = with(elsewhere).unwrap_err();
-        assert!(refused.contains("vars.fd isn't in the machine's folder"), "{refused}");
+    let without_a_tpm = BootSettings { tpm: false, ..settings.clone() };
+    let needed = needs(&without_a_tpm, &windows, &Launch { start, ..launch(&folder) }).unwrap();
+    assert_eq!(needed.files[0], (in_folder("m.vars.fd"), Use::Changes));
+    assert!(needed.files.iter().all(|(file, _)| !file.starts_with(in_folder("firmware"))));
+
+    // An installer that somebody keeps elsewhere isn't let at.
+    for elsewhere in [folder.0.with_file_name("linux.iso"), in_folder("..").join("linux.iso")] {
+        let record = Record { installed: false, installer: Some(elsewhere), ..linux() };
+        let refused = refusal(&settings, &record, &launch(&folder));
+        assert!(refused.contains("linux.iso isn't in the machine's folder"), "{refused}");
     }
 }
 
@@ -169,6 +179,7 @@ fn the_vmm_is_let_at_the_machines_own_files_and_at_no_others() {
 #[cfg(windows)]
 #[test]
 fn the_vmm_reads_from_the_words_what_was_meant() {
+    use guesthouse_vmm::machine::BootOrder;
     use guesthouse_vmm::{CliParseOutcome, GuestOs, MachineConfig};
 
     let folder = Folder::new("read");
@@ -215,17 +226,32 @@ fn the_vmm_reads_from_the_words_what_was_meant() {
     assert_eq!(config.mac, [0x00, 0x15, 0x5d, 0x0a, 0x0b, 0x0c]);
     assert!(!config.no_net);
 
+    // With firmware it starts from the first disk. That is the machine's own but for an installer, which has its
+    // disc and is on the other, that the guest only reads.
+    let launch = Launch { start: firmware(&folder), ..launch.clone() };
+    let (code, own) = (folder.0.join(r"firmware\OVMF_CODE.fd"), Some(folder.0.join("m.vars.fd")));
+    let config = read(&with, &linux(), &launch);
+    assert_eq!((&config.code_path, &config.uefi_vars, &config.kernel), (&code, &own, &None));
+    assert!(config.vars_path.as_os_str().is_empty() && !config.secure_boot.on);
+    assert_eq!((config.boot_order, config.cdrom), (Some(BootOrder::HdCd), None));
+    assert_eq!((&config.disks[0].path, config.disks[0].read_only), (&disk, false));
+    let installer = Some(folder.file("linux.iso", &[0; 2048]));
+    let new = Record { installed: false, installer: installer.clone(), ..linux() };
+    let config = read(&with, &new, &launch);
+    assert_eq!((config.boot_order, config.cdrom), (Some(BootOrder::HdCd), installer));
+    let disks: Vec<_> = config.disks.iter().map(|disk| (disk.path.clone(), disk.read_only)).collect();
+    assert_eq!(disks, [(files, true), (disk, false)]);
+
     // Its own Hyper-V devices would come by themselves with Windows. It has no sshd to lead to.
-    let (code, vars) = (folder.0.join("code.fd"), folder.0.join("vars.fd"));
-    let firmware = Some(Start::Firmware { code: code.clone(), vars: vars.clone() });
     let windows = Record { guest: Guest::Windows, ..linux() };
-    let (with, launch) = (BootSettings { tpm: false, ..with }, Launch { start: firmware, ..launch.clone() });
+    let with = BootSettings { tpm: false, ..with };
     let config = read(&with, &windows, &launch);
     assert_eq!(config.guest, GuestOs::Windows);
     assert!(!config.hyperv_enabled());
     assert_eq!(needs(&with, &windows, &launch).unwrap().network.unwrap().forwards, [(8080, 80)]);
     assert!(!config.tpm_enabled());
-    assert_eq!((config.code_path, config.vars_path, config.kernel), (code, vars, None));
+    assert_eq!((config.code_path, config.uefi_vars, config.kernel), (code, own, None));
+    assert!(config.secure_boot.on && !config.secure_boot.keys_unlocked);
 
     let with = BootSettings { tpm: true, ..with };
     let config = read(&with, &windows, &Launch { tpm: Some(Tpm::BuiltIn), ..launch.clone() });
@@ -242,10 +268,12 @@ fn what_the_vmm_has_nothing_for_is_refused_by_name() {
     let drive = DriveChoice { drive: 1, partitions: vec![2] };
     let bridge = Some("Ethernet".into());
     let machine = || plain.clone();
+    let without_a_tpm = || BootSettings { tpm: false, ..plain.clone() };
     let windows = || Record { guest: Guest::Windows, ..linux() };
     for (settings, record, said) in [
         (BootSettings { drive: Some(drive), ..machine() }, linux(), "this PC's own partitions"),
-        (machine(), Record { installed: false, ..linux() }, "isn't set up yet"),
+        (machine(), Record { installed: false, ..linux() }, "its installer isn't there"),
+        (without_a_tpm(), Record { installed: false, ..windows() }, "only Hyper-V can do for Windows"),
         (machine(), windows(), "a TPM"),
         (BootSettings { gpu: GpuChoice::Default, ..machine() }, linux(), "a graphics card"),
         (BootSettings { network: true, bridge, ..machine() }, linux(), "bridged"),
@@ -256,8 +284,11 @@ fn what_the_vmm_has_nothing_for_is_refused_by_name() {
     ] {
         let refused = refusal(&settings, &record, &launch(&folder));
         assert!(refused.contains(said), "{refused}");
-        assert!(refused.contains("Turn off Native Backend"), "{refused}");
         assert!(!refused.contains("; "), "only what is missing: {refused}");
+        // It runs on Hyper-V then, if it's not this VMM that has its firmware's settings.
+        assert!(refused.contains("Hyper-V can't run it instead"), "{refused}");
+        let nobodys = Launch { held: Held::Nobody, ..launch(&folder) };
+        assert!(refusal(&settings, &record, &nobodys).contains("Turn off Native Backend"));
     }
     let nothing = Launch { start: None, ..launch(&folder) };
     assert!(refusal(&plain, &linux(), &nothing).contains("firmware"));
@@ -266,7 +297,32 @@ fn what_the_vmm_has_nothing_for_is_refused_by_name() {
 
     let desktop = Record { desktop: Some(crate::machine::Desktop::Gnome), ..linux() };
     assert!(needs(&plain, &desktop, &launch(&folder)).is_ok());
-    assert!(needs(&BootSettings { tpm: false, ..machine() }, &windows(), &launch(&folder)).is_ok());
+    assert!(needs(&without_a_tpm(), &windows(), &launch(&folder)).is_ok());
+}
+
+/// It would start with an empty TPM or without what its firmware knew. What it's told is what it has, once.
+#[test]
+fn a_machine_that_another_vmm_has_is_refused() {
+    let folder = Folder::new("others");
+    let machine = plain(folder.file("m.vhdx", &[0; 512]));
+    let windows = Record { guest: Guest::Windows, ..linux() };
+    let without_a_tpm = BootSettings { tpm: false, ..machine.clone() };
+    let with = |held| Launch { start: firmware(&folder), held, ..launch(&folder) };
+    for (settings, record) in [(&machine, &linux()), (&machine, &windows), (&without_a_tpm, &windows)] {
+        let refused = refusal(settings, record, &with(Held::HyperV));
+        assert!(refused.contains("it has run on Hyper-V, which has its firmware's settings"), "{refused}");
+        assert!(refused.contains("Turn off Native Backend") && !refused.contains("; "), "{refused}");
+    }
+    for (held, instead) in
+        [(Held::Lost, "Hyper-V can't run it instead"), (Held::Unknown, "Turn off Native Backend")]
+    {
+        let refused = refusal(&machine, &linux(), &with(held));
+        assert!(refused.contains("isn't beside its disk") && refused.contains(instead), "{refused}");
+        assert_eq!(refused.contains("Going back to a snapshot"), held == Held::Lost, "{refused}");
+    }
+    for held in [Held::Own, Held::Nobody] {
+        assert!(needs(&machine, &linux(), &with(held)).is_ok());
+    }
 }
 
 #[test]
@@ -307,7 +363,7 @@ fn a_machine_as_the_app_makes_it_is_told_everything_that_is_missing() {
     let folder = Folder::new("usual");
     let settings = BootSettings::new("guesthouse-win", folder.file("win.vhdx", b"vhdxfile"));
     let record = Record { installed: true, ..Record::default() };
-    let launch = Launch { start: None, has_few_rights: false, ..launch(&folder) };
+    let launch = Launch { start: None, held: Held::Unknown, has_few_rights: false, ..launch(&folder) };
     let refused = refusal(&settings, &record, &launch);
     for said in ["a graphics card", "a TPM", "the firmware", "all the rights"] {
         assert!(refused.contains(said), "{refused}");

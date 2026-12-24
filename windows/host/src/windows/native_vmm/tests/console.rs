@@ -17,7 +17,9 @@ fn what_the_guest_writes_once_its_log_was_cut_is_shown_too() {
     let following = Following { file: fs::File::open(&path).unwrap(), over: Arc::clone(&over) };
     let watched = Watched::default();
     let sink = Arc::clone(&watched.kept);
-    let reads = thread::spawn(move || read_guest(following, false, sink.as_ref(), &GuestCtl::new()));
+    let reads = thread::spawn(move || {
+        read_guest(following, false, &mut |_: &str| (), sink.as_ref(), &GuestCtl::new())
+    });
     let line = |number: usize| format!("line {number:04}");
     let (mut cuts, mut size) = (0, 0);
     for number in 0..800 {
