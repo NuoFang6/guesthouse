@@ -128,10 +128,16 @@ pub(super) const RESTART: u64 = 0x0123_4567;
 /// Copies `part` of the virtio disk to the NVMe disk, writes [`GREETING`] and turns the machine off or restarts
 /// it.
 fn copy_and(part: Range<usize>, then: u64) -> Vec<u8> {
+    copy_and_sleep(part, Duration::ZERO, then)
+}
+
+/// As [`copy_and`], with some sleep by the guest's own clock before the end.
+fn copy_and_sleep(part: Range<usize>, sleep: Duration, then: u64) -> Vec<u8> {
     const WRITE: u32 = 1;
     const OPEN: u32 = 2;
     const SEEK: u32 = 8;
     const SENDFILE: u32 = 40;
+    const NANOSLEEP: u32 = 35;
     const FSYNC: u32 = 74;
     const MOUNT: u32 = 165;
     const REBOOT: u32 = 169;
@@ -150,6 +156,9 @@ fn copy_and(part: Range<usize>, then: u64) -> Vec<u8> {
     program.call(SEEK, &[TO, part.start as u64, 0]);
     program.call(SENDFILE, &[TO, FROM, 0, part.len() as u64]);
     program.call(FSYNC, &[TO]);
+    let time: Vec<u8> = [sleep.as_secs(), sleep.subsec_nanos().into()].map(u64::to_le_bytes).concat();
+    let time = program.bytes(&time);
+    program.call(NANOSLEEP, &[time, 0]);
     program.call(WRITE, &[1, greeting, GREETING.len() as u64]);
     program.call(REBOOT, &[0xfee1_dead, 672_274_793, then]);
     program.elf()
@@ -440,8 +449,10 @@ fn linux_does_not_notice_a_pause() {
 fn pauses_go_unnoticed(place: Place, hyperv: HypervMode, append: &str) {
     const PAUSE: Duration = Duration::from_millis(400);
     const PAUSES: u32 = 5;
+    /// The copy alone can be over before a busy PC gets to the second pause.
+    const SLEEP: Duration = Duration::from_secs(3);
     let mut paused = Duration::ZERO;
-    let (change, program) = (plain(hyperv, append), [copy_and(0..DISK, POWER_OFF)]);
+    let (change, program) = (plain(hyperv, append), [copy_and_sleep(0..DISK, SLEEP, POWER_OFF)]);
     let Some((log, took, copy)) = boot_in(place, change, &program, |machine, console| {
         let cpus = &machine.vcpus;
         // Its clock starts when it has unpacked itself.
