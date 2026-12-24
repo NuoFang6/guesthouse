@@ -16,7 +16,7 @@ distro=$1
 images=$(cygpath -m "$2")/$distro
 trial=$(cygpath -m "$3")
 minutes=${4:-60}
-least_free=$((100 * 1000 * 1000 * 1000))
+least_free=$((90 * 1000 * 1000 * 1000))
 cd "$(dirname "$0")/../.."
 : "${GUESTHOUSE_TEST_FIRMWARE:?names no folder}"
 
@@ -27,7 +27,7 @@ fi
 free=$(df -B1 --output=avail "$(dirname "$trial")" | tail -n 1 | tr -d ' ')
 # As much as a guest and the copy of its installer take.
 if [ "$free" -lt $((least_free + 20 * 1000 * 1000 * 1000)) ]; then
-    echo "Only $free bytes are free, and 100 GB have to stay."
+    echo "Only $free bytes are free, and 90 GB have to stay."
     exit 1
 fi
 
