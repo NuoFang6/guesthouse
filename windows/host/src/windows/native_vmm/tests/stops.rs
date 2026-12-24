@@ -3,6 +3,7 @@
 use super::*;
 use crate::native_vmm::GuestNetwork;
 use std::io::ErrorKind;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
 
 /// A VMM's control pipe that isn't there until it's said to be.
@@ -290,6 +291,32 @@ fn an_installer_that_says_nothing_has_its_time_again_from_the_last_key() {
     assert!(last.elapsed() >= QUIET);
     // Somebody may be typing when the VMM doesn't say.
     assert!(!is_stopped(&Quiet { system_said: Some(false), typed: Err(ErrorKind::TimedOut) }));
+}
+
+#[test]
+fn an_installer_has_its_time_again_after_the_pc_slept() {
+    let watched = Watched::default();
+    let listed = watched.running.begin("guesthouse-test").unwrap();
+    let cmd = PathBuf::from(std::env::var_os("ComSpec").unwrap());
+    let (child, _errors) = start_in(&listed.vmm, &cmd, &["/d", "/c", WAITS]).unwrap();
+    let child = Child::Free(child);
+    let _ended = EndsVmm(&listed.vmm);
+    // What is asked at each look holds one up for longer than the time there is, as a sleep does.
+    let woke = OnceLock::new();
+    let sleeps = || {
+        woke.get_or_init(|| {
+            thread::sleep(Duration::from_secs(11));
+            Instant::now()
+        });
+        false
+    };
+    let limits = Waits { silence: Some(QUIET), network_is_gone: &sleeps, ..waits(LIMIT, LIMIT) };
+    let control = Quiet { system_said: Some(false), typed: Ok(None) };
+    let sink = watched.kept.as_ref() as &dyn Sink;
+    let ran = watch(&child, &listed.vmm, &control, sink, &watched.stop, limits);
+    assert!(ran.unwrap().1, "it's stopped once it was silent for the whole time");
+    let awake = woke.get().unwrap().elapsed();
+    assert!(awake >= QUIET, "after {awake:?}");
 }
 
 /// Keeps what is said of the ports that lead to the guest.

@@ -26,6 +26,14 @@ impl Silence {
         self.looked = now;
         now.duration_since(self.since)
     }
+
+    /// Something that long before the last look has the time begin anew. If it was before the PC slept, that has
+    /// already done so.
+    pub(super) fn was_broken(&mut self, ago: Duration) {
+        if let Some(at) = self.looked.checked_sub(ago) {
+            self.since = self.since.max(at);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -48,5 +56,21 @@ mod tests {
         assert_eq!(silence.lasts(now), Duration::ZERO);
         now += second;
         assert_eq!(silence.lasts(now), second);
+    }
+
+    #[test]
+    fn it_begins_anew_at_the_last_key_but_not_at_one_from_before_a_sleep() {
+        let second = Duration::from_secs(1);
+        let start = Instant::now();
+        let mut silence = Silence::from(start);
+        assert_eq!(silence.lasts(start + second * 9), second * 9);
+        silence.was_broken(second * 4);
+        assert_eq!(silence.lasts(start + second * 10), second * 5);
+        // Then the PC sleeps for an hour.
+        let woke = start + second * 3610;
+        assert_eq!(silence.lasts(woke), Duration::ZERO);
+        assert_eq!(silence.lasts(woke + second * 5), second * 5);
+        silence.was_broken(second * 3610);
+        assert_eq!(silence.lasts(woke + second * 6), second * 6);
     }
 }

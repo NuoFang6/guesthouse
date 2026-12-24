@@ -8,6 +8,7 @@
 
 use super::boot::{INSTALL_SILENCE, NEVER_SPOKE, end_earlier, keep_set_up, says_set_up};
 use super::linux::refresh_disk;
+use super::silence::Silence;
 use super::{print_guest_report, refresh_windows_report};
 use crate::events::{Event, Sink, State};
 use crate::firmware_state::{Held, held};
@@ -683,8 +684,7 @@ fn watch(
     let Waits { patience, second_press_after, mut silence, network_is_gone } = waits;
     let mut has_network = true;
     let started = Instant::now();
-    // Or the last key since then.
-    let mut quiet_since = started;
+    let mut silent = Silence::from(started);
     // `asked` is what is wanted of the guest, and `pressed` when the VMM took the first press of its power button.
     let (mut up, mut asked, mut failed) = (false, false, false);
     let (mut pressed, mut pressed_again) = (None::<Instant>, false);
@@ -713,10 +713,12 @@ fn watch(
                 }
             }
         }
+        // Before the VMM is asked anything here, as one that doesn't answer isn't a PC that slept.
+        let quiet_for = silent.lasts(Instant::now());
         // The VMM knows whether the installer has said something, as what the firmware or GRUB shows comes to the serial
         // port too. If it doesn't answer it's asked again, and nothing is stopped for that.
         if let Some(most) = silence
-            && quiet_since.elapsed() >= most
+            && quiet_for >= most
             && let (Ok(said), Ok(typed)) = (control.system_said(), control.last_key())
         {
             if said != Some(false) {
@@ -724,9 +726,8 @@ fn watch(
                 continue;
             }
             // Somebody who works in the firmware's menu gets the whole time again with each key.
-            let typed = typed.filter(|ago| *ago < most);
-            if let Some(at) = typed.and_then(|ago| Instant::now().checked_sub(ago)) {
-                quiet_since = at;
+            if let Some(ago) = typed.filter(|ago| *ago < most) {
+                silent.was_broken(ago);
             } else {
                 sink.problem(NEVER_SPOKE);
                 (silence, asked) = (None, true);
