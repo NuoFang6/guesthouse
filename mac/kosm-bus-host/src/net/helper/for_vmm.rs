@@ -12,12 +12,18 @@ use crate::net::{
 use guesthouse_jail::windows::{Handles, Jail, Jailed};
 use std::ffi::{OsStr, OsString};
 use std::os::windows::io::{AsHandle, IntoRawHandle};
+use std::ptr::null_mut;
+use windows_sys::Win32::System::Console::{
+    STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+};
 
 const MACHINE: u128 = u128::from_be_bytes(*b"gh_net_test_helm");
 /// Where the VMM's side finds its option.
 const OPTION: &str = "GH_NET_TEST_HANDLES";
 /// What the servers stand behind.
 const SERVERS: &str = "servers: ";
+/// What the program without a console says before how its starts went.
+const STARTED: &str = "started: ";
 const PATIENCE: Duration = Duration::from_millis(PATIENCE_MS as u64);
 
 /// The handles as numbers, which is all that is left of them here.
@@ -50,6 +56,20 @@ pub(super) fn the_asker_itself() -> ! {
     print!("\n{SERVERS}");
     discover_upstream_dns().iter().for_each(|server| print!("{server} "));
     io::stdout().flush().unwrap();
+    std::process::exit(0)
+}
+
+/// A process without a console, as the service is, that starts a helper in each way. Its output is only there to say
+/// what went wrong.
+pub(super) fn the_service_itself() -> ! {
+    let mut output = std::fs::File::from(io::stdout().as_handle().try_clone_to_owned().unwrap());
+    for standard in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: no memory is passed. What was there stays open.
+        assert_ne!(unsafe { SetStdHandle(standard, null_mut()) }, 0);
+    }
+    let bridge = NetHelperFrameBridge::spawn(&program("helper"), &setup()).map(drop);
+    let jailed = start_net_helper(&program("helper"), &setup(), MACHINE + 6).map(drop);
+    write!(output, "\n{STARTED}{bridge:?} {jailed:?}").unwrap();
     std::process::exit(0)
 }
 
@@ -221,6 +241,16 @@ fn a_vmm_in_its_container_takes_a_helper_over_by_the_numbers_of_its_handles() {
     said.read_to_string(&mut heard).unwrap();
     assert_eq!(vmm.wait().unwrap(), 7, "{heard}");
     assert!(ends_by_itself(&started.helper), "the helper stays without its VMM");
+}
+
+/// A service has none, and what the standard library gives it as its error output is an empty handle.
+#[test]
+fn a_starter_without_a_console_starts_a_helper_too() {
+    let service = program("service");
+    let output = std::process::Command::new(&service.path).args(&service.arguments).output().unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    let started = said.split_once(STARTED).map(|(_, started)| started);
+    assert_eq!(started, Some("Ok(()) Ok(())"), "{said}{}", String::from_utf8_lossy(&output.stderr));
 }
 
 /// The helper looks them up again when the PC may be in another network, and has nobody else to ask.

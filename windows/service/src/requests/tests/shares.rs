@@ -135,7 +135,7 @@ fn a_share_is_checked_again_as_whoever_starts_the_machine() {
 /// Guesthouse's own VMM has the folders opened as whoever starts the machine. On Hyper-V they are the system's to give.
 #[test]
 fn on_the_own_vmm_only_the_owner_shares_folders() {
-    let has_it = NativeVmm { available: true, reason: None };
+    let has_it = platform_stands(HyperV::On).into();
     let setup = setup("owners-shares", Pretend { native_vmm: has_it, ..Pretend::default() });
     let service = &setup.service;
     let folder = setup.root.join("shared");
@@ -162,7 +162,8 @@ fn on_the_own_vmm_only_the_owner_shares_folders() {
         (booted.shares.len(), history.iter().filter(|event| told(event)).count())
     };
     assert_eq!(started(AN_ADMINISTRATOR, true), (1, 0));
-    let own = MachineSettings { vmm_backend: VmmBackend::Native, shares, ..hardware(8192, Card::Default) };
+    // That one has no graphics card for a machine.
+    let own = MachineSettings { vmm_backend: VmmBackend::Native, shares, ..hardware(8192, Card::None) };
     assert_eq!(ask(service, Request::Change { name: "win".into(), settings: own }), [Answer::Ok]);
     assert_eq!(started(USER, false), (1, 0));
     assert_eq!(started(USER, true), (1, 0), "elevated too");

@@ -53,6 +53,7 @@ use crate::frame_memory::FrameMemory;
 use crate::guest_slots::HeadlessSlots;
 use crate::handed::{self, Later};
 use crate::link::Link;
+use crate::to_helper::ToHelper;
 use crate::viewer::{Connection, Report};
 
 const PIPE_BUFFER: u32 = 256 * 1024;
@@ -165,6 +166,7 @@ fn name_of(card: &Option<Device>) -> &str {
 pub fn run(
     vm: u128,
     connection: Connection,
+    to_helper: Option<ToHelper>,
     pipe_name: &str,
     linux: bool,
     report: Report,
@@ -180,7 +182,7 @@ pub fn run(
     let pump_wake = std::sync::Arc::clone(&wake);
     let pump = std::thread::Builder::new()
         .name("mcp frame pump".into())
-        .spawn(move || run_pump(vm, device, connection, linux, cmd_rx, pump_wake))
+        .spawn(move || run_pump(vm, device, connection, to_helper, linux, cmd_rx, pump_wake))
         .map_err(|e| e.to_string())?;
 
     // Wait for one MCP client on the pipe.
@@ -318,6 +320,8 @@ struct PumpState {
     /// Whether the link was to a VMM that has gone, and the service may still hand over the next.
     awaits_vmm: bool,
     helper: Option<Link>,
+    /// In its place for a Windows guest on the own VMM. It takes only the clipboard's texts.
+    to_helper: Option<ToHelper>,
     later: Option<Later>,
     view: GuestView,
     asked: Option<Mode>,
@@ -341,6 +345,7 @@ impl PumpState {
             next_failed: None,
             awaits_vmm: false,
             helper: connection.helper,
+            to_helper: None,
             later: connection.later,
             view: new_guest_view(None),
             asked: None,
@@ -374,11 +379,13 @@ fn run_pump(
     vm: u128,
     device: Option<Device>,
     connection: Connection,
+    to_helper: Option<ToHelper>,
     linux: bool,
     cmd_rx: Receiver<PumpCmd>,
     wake: std::sync::Arc<Wake>,
 ) -> Option<String> {
     let mut state = PumpState::new(vm, device, linux, connection);
+    state.to_helper = to_helper;
     if state.link.is_some() {
         let _ = flush_outgoing(&mut state);
     }
@@ -420,7 +427,8 @@ fn run_pump(
                     let (w, h) = current_dimensions(&state);
                     let _ = reply.send(Ok(json!({
                         "connected": state.link.is_some(),
-                        "has_helper": state.helper.is_some(),
+                        "has_helper": state.helper.is_some()
+                            || state.to_helper.as_mut().is_some_and(ToHelper::is_there),
                         "linux": state.linux,
                         "width": w,
                         "height": h,
@@ -765,20 +773,22 @@ fn send_resize(state: &mut PumpState, ask: ResizeAsk) -> Result<(u32, u32), RpcE
     Ok((ask.width, ask.height))
 }
 
-/// Only the screen helper of a Windows guest takes it, and Guesthouse's own VMM has no way to that one yet.
-const NO_CLIPBOARD: &str = "setting the clipboard works only for a Windows machine on Hyper-V so far, not for a Linux \
-     machine or one on Guesthouse's own VMM";
+const NO_CLIPBOARD: &str =
+    "the clipboard can be set only in a Windows guest that Guesthouse's screen helper is in";
 
 fn send_clipboard(state: &mut PumpState, ask: ClipboardAsk) -> Result<(), RpcError> {
     let action = ask.action.trim();
     if !action.is_empty() && !action.eq_ignore_ascii_case("set") {
         return Err(RpcError::unsupported("only clipboard 'set' is supported"));
     }
-    if state.linux {
+    if state.linux && state.to_helper.is_none() {
         return Err(RpcError::unsupported(NO_CLIPBOARD));
     }
     if ask.text.len() > MOST_CLIPBOARD_BYTES {
         return Err(RpcError::invalid(format!("clipboard text exceeds {MOST_CLIPBOARD_BYTES} bytes")));
+    }
+    if let Some(to_helper) = &mut state.to_helper {
+        return to_helper.set_clipboard(ask.text).map_err(RpcError::transport);
     }
     state.view.clipboard(ask.text);
     flush_outgoing(state).map_err(RpcError::transport)?;
@@ -898,13 +908,16 @@ mod tests {
     /// It draws nothing, so it opens no card.
     #[test]
     fn a_next_vmm_that_cannot_be_reached_ends_the_view_and_says_why() {
-        use guesthouse_hcs::hvsock::handoff::Handoff;
+        use guesthouse_hcs::hvsock::handoff::{Handoff, HelperSays};
         use std::io::Write;
         let (input, mut service) = std::io::pipe().unwrap();
         let later = Some(Later::read(input).unwrap());
         let connection = Connection { screen: None, helper: None, later, card: None };
         let mut state = PumpState::new(0, None, true, connection);
         state.awaits_vmm = true;
+        // The way to the guest's screen helper isn't the VMM's, and no later record brings another.
+        let (to_helper, mut tells, _texts) = crate::to_helper::tests::made();
+        state.to_helper = Some(to_helper);
         let vmm = OwnVmm::Named {
             process: std::process::id(),
             frames: r"\\.\pipe\guesthouse-mcp-test-of-none".into(),
@@ -919,6 +932,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(state.link.is_none() && !state.awaits_vmm);
+        tells.write_all(&[HelperSays::There as u8]).unwrap();
+        while !state.to_helper.as_mut().expect("it's kept").is_there() {
+            assert!(started.elapsed() < Duration::from_secs(60), "the service isn't heard");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let told = state.disconnected().message;
         assert!(told.contains("disconnected: the machine's next VMM: the VMM's pipe"), "{told}");
     }

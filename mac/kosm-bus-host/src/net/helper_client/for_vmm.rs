@@ -14,7 +14,7 @@ use super::{Introduced, Shared, introduce, limited};
 use crate::fd::{AsRawFd, OwnedFd, RawFd};
 use crate::shm::new_event;
 use crate::{NetConfig, NetHostFwd};
-use guesthouse_jail::windows::{Handles, Jail, Jailed, name_handles, take_named};
+use guesthouse_jail::windows::{Handles, Jail, Jailed, name_handles, own_stderr, take_named};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::net::Ipv4Addr;
@@ -157,12 +157,8 @@ fn start(
 
     let (its_input, input) = io::pipe()?;
     let (output, its_output) = io::pipe()?;
-    let handles = Handles {
-        stdin: Some(its_input.into()),
-        stdout: Some(its_output.into()),
-        // A program without a console has none.
-        stderr: io::stderr().as_handle().try_clone_to_owned().ok(),
-    };
+    let handles =
+        Handles { stdin: Some(its_input.into()), stdout: Some(its_output.into()), stderr: own_stderr() };
     let arguments: Vec<&OsStr> = program.arguments.iter().map(OsString::as_os_str).collect();
     let helper = jail
         .spawn(&program.path, &arguments, handles)

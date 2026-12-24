@@ -280,6 +280,7 @@ fn pictures_come_from_memory_over_a_pipe_that_the_service_opened() {
         memory,
         clipboard: None,
         machine: None,
+        helper: None,
     };
     let mut link = Link::open_vmm(vmm, true).unwrap();
     // It only looks, so nothing holds the other pipe.

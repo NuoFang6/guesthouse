@@ -93,6 +93,8 @@ pub enum UiAction {
     RemovePortForward(String),
     SaveNetwork,
     EnableHyperV,
+    /// Turns on Windows' feature that Guesthouse's own VMM runs on.
+    EnableHypervisorPlatform,
     RestartWindows,
     StorageDeltaDisk(i32),
     GrowDisk,
@@ -118,6 +120,7 @@ pub enum UiAction {
     SelectNewDesktop(usize),
     SelectNewCard(usize),
     ToggleNewTpm,
+    ToggleNewNative,
     ToggleNewNetwork,
     ToggleNewShareReadOnly,
     BrowseNewLocation,

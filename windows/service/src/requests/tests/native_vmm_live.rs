@@ -263,7 +263,7 @@ fn on_the_own_vmm(test: &str, (vmm, kernel): (PathBuf, PathBuf)) -> (Setup, Arc<
         })
     };
     let work = Pretend {
-        native_vmm: NativeVmm { available: true, reason: None },
+        native_vmm: platform_stands(HyperV::On).into(),
         linux_installer: Some(files.join("image.iso")),
         boots: Some(boots),
         real_disks: true,
@@ -283,7 +283,7 @@ fn on_the_own_vmm(test: &str, (vmm, kernel): (PathBuf, PathBuf)) -> (Setup, Arc<
 /// to its guest: SSH's and a forward's.
 fn made(setup: &Setup, name: &str) -> (PathBuf, [u16; 2]) {
     let service = &setup.service;
-    let machine = NewMachine { card: Card::None, ..new_machine(setup, name) };
+    let machine = NewMachine { card: Some(Card::None), ..new_machine(setup, name) };
     assert_eq!(ask(service, Request::Create { machine }).last(), Some(&Answer::Done { reason: None }));
     let [ssh, web] = free_ports();
     let settings = MachineSettings {

@@ -170,7 +170,7 @@ fn new_on_the_own_vmm(test: &str) -> Option<New> {
         })
     };
     let work = Pretend {
-        native_vmm: NativeVmm { available: true, reason: None },
+        native_vmm: platform_stands(HyperV::On).into(),
         linux_installer: Some(files.join("image.iso")),
         boots: Some(boots),
         ..Pretend::default()
@@ -182,7 +182,7 @@ fn new_on_the_own_vmm(test: &str) -> Option<New> {
     fs::write(files.join("image.iso"), [0; 4096]).unwrap();
 
     let service = &setup.service;
-    let machine = NewMachine { card: Card::None, ..new_machine(&setup, &name) };
+    let machine = NewMachine { card: Some(Card::None), ..new_machine(&setup, &name) };
     assert_eq!(ask(service, Request::Create { machine }).last(), Some(&Answer::Done { reason: None }));
     let settings = MachineSettings { vmm_backend: VmmBackend::Native, ..hardware(2048, Card::None) };
     assert_eq!(ask(service, Request::Change { name: name.clone(), settings }), [Answer::Ok]);

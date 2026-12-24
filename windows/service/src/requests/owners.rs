@@ -111,6 +111,7 @@ pub fn named(request: &Request) -> Option<&str> {
         Request::Status
         | Request::Create { .. }
         | Request::EnableHyperV
+        | Request::EnableHypervisorPlatform
         | Request::Drives
         | Request::DriveCheck { .. } => None,
     }

@@ -98,10 +98,22 @@ fn needs_hyper_vs_devices(guest: Guest) -> bool {
     guest == Guest::Windows
 }
 
-/// The port of this PC that leads to the guest's SSH over a Hyper-V socket. With a network it's one of the network's
-/// forwards instead, and a guest that isn't set up yet has no SSH.
-pub fn call_port(settings: &BootSettings, record: &Record) -> Option<u16> {
-    settings.ssh_port.filter(|_| !settings.network && record.guest == Guest::Linux && record.installed)
+/// What this PC calls in the guest over a Hyper-V socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Called {
+    /// SSH, from this port of this PC.
+    Ssh(u16),
+    /// Guesthouse's screen helper in Windows, from the service alone.
+    Helper,
+}
+
+/// Windows always has the helper. Linux has SSH, but with a network that's one of the network's forwards instead, and
+/// a guest that isn't set up yet has none.
+pub fn called(settings: &BootSettings, record: &Record) -> Option<Called> {
+    match record.guest {
+        Guest::Windows => Some(Called::Helper),
+        Guest::Linux => settings.ssh_port.filter(|_| !settings.network && record.installed).map(Called::Ssh),
+    }
 }
 
 /// Where the guest looks for its shared folders, which is where Hyper-V has them for it.
@@ -492,6 +504,31 @@ pub(crate) fn missing(settings: &BootSettings, record: &Record, launch: &Launch)
     .collect()
 }
 
+/// What of a machine's settings the VMM has nothing for, in words for whoever chooses them. The rest of what a start
+/// needs isn't there yet or can change, and is said at the start.
+///
+/// The last three are this PC's, as in [`Launch`].
+pub fn lacks_for(
+    settings: &BootSettings,
+    guest: Guest,
+    can_have_hyper_vs_devices: bool,
+    can_bridge: bool,
+    no_nesting: Option<String>,
+) -> Vec<String> {
+    let nowhere = PathBuf::new;
+    let everything_else = Launch {
+        start: Some(Start::Kernel { kernel: nowhere(), initrd: nowhere(), append: String::new() }),
+        held: Held::Nobody,
+        tpm: Some(Tpm::Full),
+        can_have_hyper_vs_devices,
+        can_bridge,
+        no_nesting,
+        has_few_rights: true,
+        console_log: nowhere(),
+    };
+    missing(settings, &Record { guest, installed: true, ..Record::default() }, &everything_else)
+}
+
 /// The machine's own disk, and a Linux guest's files disk, which it only reads. That one is the first until the
 /// guest is set up, as the machine starts from the first, and what starts the installer is on it. Each installer
 /// takes the largest disk for the machine's own. A machine that starts from a drive's partitions has neither, and gets
@@ -524,7 +561,7 @@ pub fn is_setting_up(record: &Record) -> bool {
 
 /// The ports of this PC that lead to one of the guest's. They are listened on for the guest's network. With a
 /// network, a Linux guest's SSH is one of them, and stays on the loopback. Without one it's reached by a Hyper-V
-/// socket: see [`call_port`].
+/// socket: see [`called`].
 fn forwards(settings: &BootSettings, record: &Record) -> Vec<(u16, u16)> {
     let ssh = settings.ssh_port.filter(|_| record.guest == Guest::Linux).map(|port| (port, SSH));
     let others = settings.forwards.iter().map(|forward| (forward.host_port, forward.guest_port));

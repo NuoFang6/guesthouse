@@ -56,6 +56,10 @@ pub struct PrepareSettings {
     /// The disk's largest size.
     pub size_gb: u64,
     pub gpu: GpuChoice,
+    /// The card whose driver a Linux guest's files disk gets room for if the guest is made without one, so that it can
+    /// be given that one later. Its driver isn't copied yet.
+    #[serde(default)]
+    pub room_for: Option<GpuChoice>,
     /// A Linux guest's desktop, or none for a server.
     #[serde(default)]
     pub desktop: Option<crate::machine::Desktop>,
@@ -142,6 +146,7 @@ impl PrepareSettings {
             edition: "Windows 11 Pro".into(),
             size_gb: 128,
             gpu: GpuChoice::Default,
+            room_for: None,
             desktop: None,
         }
     }

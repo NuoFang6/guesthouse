@@ -16,7 +16,8 @@ mod tabs;
 mod tests;
 
 pub use actions::UiAction;
-pub use hardware::HardwareDraftVm;
+pub(crate) use hardware::about_native;
+pub use hardware::{HardwareDraftVm, PlatformVm};
 pub use host::HostText;
 pub use icon::{GuestKind, MachineGlyph, MachineIcon, MachineTint, glyph_svg};
 pub use library::{

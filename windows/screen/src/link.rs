@@ -123,7 +123,7 @@ impl Link {
     /// `only_looks` leaves the input to another.
     pub fn open_vmm(vmm: OwnVmm, only_looks: bool) -> Result<Self, String> {
         let (frames, input, memory, again, clipboard) = match vmm {
-            OwnVmm::Open { frames, input, memory, clipboard, machine } => {
+            OwnVmm::Open { frames, input, memory, clipboard, machine, helper: _ } => {
                 let port = |pipe| SerialPort::from_opened(own(pipe));
                 let (frames, input, clipboard) = (port(frames), input.map(port), clipboard.map(port));
                 let input = input.filter(|_| !only_looks);

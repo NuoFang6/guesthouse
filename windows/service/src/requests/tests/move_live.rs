@@ -81,7 +81,7 @@ impl Moved {
             native_vmm::boot(&settings, &HeldShares::default(), sink, stop, ctl, &runs)
         });
         let work = Pretend {
-            native_vmm: NativeVmm { available: true, reason: None },
+            native_vmm: platform_stands(HyperV::On).into(),
             linux_installer: Some(files.join("image.iso")),
             boots: Some(boots),
             ..Pretend::default()
@@ -91,7 +91,7 @@ impl Moved {
         let firmware = installed.join("firmware");
         install_firmware(&built, &firmware);
         fs::write(files.join("image.iso"), [0; 4096]).unwrap();
-        let machine = NewMachine { card: Card::None, ..new_machine(&setup, &NAME) };
+        let machine = NewMachine { card: Some(Card::None), ..new_machine(&setup, &NAME) };
         let made = ask(&setup.service, Request::Create { machine });
         assert_eq!(made.last(), Some(&Answer::Done { reason: None }));
 

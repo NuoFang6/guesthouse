@@ -4,10 +4,10 @@
 use super::helper::{ANSWER, NetHelperProgram, NetHelperSetup, SharedHandles, read_answer, write_setup};
 use crate::fd::{AsRawFd, OwnedFd, RawFd};
 use crate::shm::{kick_doorbell_fd, new_event};
-use guesthouse_jail::windows::{Handles, start_unjailed};
+use guesthouse_jail::windows::{Handles, own_stderr, start_unjailed};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, PipeReader, PipeWriter, Read};
-use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::null_mut;
 use std::sync::mpsc;
 use std::thread;
@@ -176,12 +176,8 @@ impl NetHelperClient {
     ) -> io::Result<Self> {
         let (its_input, input) = io::pipe()?;
         let (output, its_output) = io::pipe()?;
-        let handles = Handles {
-            stdin: Some(its_input.into()),
-            stdout: Some(its_output.into()),
-            // A program without a console has none.
-            stderr: io::stderr().as_handle().try_clone_to_owned().ok(),
-        };
+        let handles =
+            Handles { stdin: Some(its_input.into()), stdout: Some(its_output.into()), stderr: own_stderr() };
         let arguments: Vec<&OsStr> = program.arguments.iter().map(OsString::as_os_str).collect();
         let owned = start_unjailed(&program.path, &arguments, handles)
             .map_err(|err| io::Error::new(err.kind(), format!("starting the net helper: {err}")))?;

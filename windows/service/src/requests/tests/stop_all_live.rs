@@ -88,7 +88,7 @@ fn stops(test: &str, append: &str, paused: bool) -> Option<(Option<Duration>, Du
         Box::new(move |id, on, sink| running.pause(id, on, sink))
     };
     let work = Pretend {
-        native_vmm: NativeVmm { available: true, reason: None },
+        native_vmm: platform_stands(HyperV::On).into(),
         linux_installer: Some(files.join("image.iso")),
         boots: Some(boots),
         pauses: Some(pauses),
@@ -104,7 +104,7 @@ fn stops(test: &str, append: &str, paused: bool) -> Option<(Option<Duration>, Du
     }
 
     let service = &setup.service;
-    let machine = NewMachine { card: Card::None, ..new_machine(&setup, name) };
+    let machine = NewMachine { card: Some(Card::None), ..new_machine(&setup, name) };
     assert_eq!(ask(service, Request::Create { machine }).last(), Some(&Answer::Done { reason: None }));
     let settings =
         MachineSettings { network: false, vmm_backend: VmmBackend::Native, ..hardware(2048, Card::None) };

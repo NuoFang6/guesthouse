@@ -13,6 +13,7 @@ use guesthouse_ui::{
 use super::app_modals_vm::{dialog_vm, palette_vm, report_vm, settings_vm, update_news};
 use super::ui_actions::tab_for_section;
 use super::{ConsoleState, Kind, Main, now_ms};
+use crate::hyper_v::{Feature, restart_waits_words, waits_words};
 use crate::palette;
 use crate::remote_view::{PairingShown, pairing_left, proposed, waiting_left};
 
@@ -246,7 +247,12 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         network_detail: format!("{} · {forwards}", m.address.as_deref().unwrap_or("No IP yet")),
         overview_banners: shut_down_note(m).into_iter().collect(),
         needs_restart_banner: m.problem.clone().or_else(|| {
-            matches!(main.hyper_v(), HyperV::RestartPending).then(|| crate::hyper_v::RESTART_LINE.to_owned())
+            let line = match (main.hyper_v(), main.platform()) {
+                (HyperV::RestartPending, _) => crate::hyper_v::RESTART_LINE,
+                (_, HyperV::RestartPending) => crate::hyper_v::PLATFORM_RESTART_LINE,
+                _ => return None,
+            };
+            Some(line.to_owned())
         }),
         install_step: if m.state == State::Installing { m.working.clone() } else { None },
         install_detail: None,
@@ -367,6 +373,10 @@ fn sharing_vm(main: &Main, m: &Machine) -> SharingVm {
     }
 }
 
+/// Beside the cards of a machine that Native Backend was just turned on for, if its card went to None by itself.
+const NO_CARD_YET: &str = "Changed to None, as Guesthouse's own VMM can't give a machine a card yet. If you turn \
+                           Native Backend off again later, choose Auto here too.";
+
 fn hardware_vm(main: &Main, m: &Machine) -> HardwareDraftVm {
     let draft = main.draft.as_ref().filter(|d| d.machine == m.name);
     let can_edit = m.state == State::Off && !m.needs_owner;
@@ -390,6 +400,7 @@ fn hardware_vm(main: &Main, m: &Machine) -> HardwareDraftVm {
     let own_vmm = main.status().map(|status| &status.native_vmm);
     let can_be_native = own_vmm.is_some_and(|own| own.available);
     let native_refused = own_vmm.filter(|own| !own.available).and_then(|own| own.reason.clone());
+    let is_on_it = m.vmm_backend == VmmBackend::Native;
 
     HardwareDraftVm {
         memory_gb: mem_gb,
@@ -400,6 +411,9 @@ fn hardware_vm(main: &Main, m: &Machine) -> HardwareDraftVm {
         cpus_max: 32,
         gpu_mode,
         gpu_modes,
+        card_note: draft
+            .is_some_and(|d| d.card_goes_with_vmm && d.card != m.chosen_card)
+            .then(|| NO_CARD_YET.to_owned()),
         gpu_name: m.card.clone().unwrap_or_else(|| "Automatic host GPU".into()),
         show_dlss: super::offers_dlss(m.system, card, main.cards()),
         dlss: draft.map_or(m.nvapi_wrapper, |d| d.nvapi_wrapper),
@@ -408,12 +422,13 @@ fn hardware_vm(main: &Main, m: &Machine) -> HardwareDraftVm {
         nested_virtualization: draft.map_or(m.nested_virtualization, |d| d.nested_virtualization),
         camera: draft.map_or(m.camera, |d| d.camera),
         // One that is on it can always be taken off it.
-        show_native: can_be_native
-            || native_refused.is_some()
-            || native
-            || m.vmm_backend == VmmBackend::Native,
+        show_native: can_be_native || native_refused.is_some() || native || is_on_it,
         native,
+        // One whose switch was only just turned off is on it until that's saved, so it can be turned on again.
+        can_change_native: can_edit && (native || is_on_it || native_refused.is_none()),
         native_refused,
+        on_own_partitions: m.drive.is_some(),
+        platform: crate::hyper_v::platform_shown(&main.platform(), main.turning_on()),
         dirty: draft.is_some_and(|d| d.changed(m)),
         saving: draft.is_some_and(|d| d.saving),
         can_edit,
@@ -460,6 +475,14 @@ fn network_vm(main: &Main, m: &Machine) -> NetworkDraftVm {
             .collect()
     };
 
+    let waits = main.turning_on() == Some(Feature::HypervisorPlatform);
+    let waits_words = match main.hyper_v() {
+        HyperV::Off => Some(waits_words(Feature::HyperV, Feature::HypervisorPlatform)),
+        HyperV::RestartPending => Some(restart_waits_words(Feature::HyperV, Feature::HypervisorPlatform)),
+        _ => None,
+    };
+    let waits_note = waits_words.filter(|_| waits);
+
     NetworkDraftVm {
         enabled: draft.map_or(m.network, |d| d.network),
         selected_mode,
@@ -469,8 +492,9 @@ fn network_vm(main: &Main, m: &Machine) -> NetworkDraftVm {
         new_guest_port: main.pending_fwd_guest.clone(),
         hyper_v_needed: matches!(main.hyper_v(), HyperV::Off),
         restart_pending: matches!(main.hyper_v(), HyperV::RestartPending),
-        hyper_v_note: main.bridging().and_then(|b| b.reason.clone()),
-        hyper_v_busy: main.hyper_v_asking || matches!(main.hyper_v(), HyperV::TurningOn { .. }),
+        hyper_v_note: waits_note.or_else(|| main.bridging().and_then(|b| b.reason.clone())),
+        hyper_v_busy: main.turning_on() == Some(Feature::HyperV),
+        hyper_v_waits: waits,
         forwards_problem: draft
             .and_then(|d| (!d.forwards.is_empty()).then(|| d.forwards_problem()).flatten()),
         dirty: draft.is_some_and(|d| d.changed(m)),

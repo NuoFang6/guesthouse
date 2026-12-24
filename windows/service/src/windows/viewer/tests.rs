@@ -11,6 +11,7 @@ fn reach(tag: &str) -> Reach {
         pipes: Pipes::new(r"\\.\pipe\", "guesthouse-test", tag),
         process: 7,
         memory: None,
+        helper: None,
         view: None,
         machine: None,
     }
@@ -182,6 +183,6 @@ fn only_a_window_of_a_linux_guest_gets_the_clipboard() {
     assert_eq!(Gets::by(&window, true), Gets::InputAndClipboard);
     assert_eq!(Gets::by(&window, false), Gets::Input);
     let mcp_pipe = super::super::mcp_screen::MCP_PIPE;
-    assert_eq!(Gets::by(&[mcp_pipe, r"\\.\pipe\x", "--linux"], true), Gets::Input);
+    assert_eq!(Gets::by(&[mcp_pipe, r"\\.\pipe\x", "--linux"], true), Gets::InputAndHelper);
     assert_eq!(Gets::by(&[SNAPSHOT], true), Gets::Nothing);
 }

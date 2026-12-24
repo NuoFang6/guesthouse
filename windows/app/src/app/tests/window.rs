@@ -359,9 +359,9 @@ fn what_went_wrong_is_old_news_once_the_same_goes_well() {
 fn a_making_or_hyper_v_that_works_the_second_time_leaves_no_word_of_the_first() {
     let now = |main: &Main| said(&view_model::build(main)).map(str::to_owned);
     let mut main = test_main(two());
-    main.update(Message::HyperVDone(Some("DISM failed.".into())));
+    main.update(Message::FeatureDone(Feature::HyperV, Some("DISM failed.".into())));
     assert!(now(&main).is_some_and(|words| words.contains("DISM failed.")));
-    main.update(Message::HyperVDone(None));
+    main.update(Message::FeatureDone(Feature::HyperV, None));
     main.update(Message::NewsDone(main.news_id));
     assert_eq!(now(&main), None);
 

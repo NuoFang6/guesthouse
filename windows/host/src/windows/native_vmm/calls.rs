@@ -1,21 +1,27 @@
-//! SSH to a Linux guest without a network. As on Hyper-V, a port of this PC's loopback leads to the guest's vsock port
-//! 22 ([`crate::ssh`]). The VMM has the guest's end of that, and this has a pair of pipes to it for each connection
-//! that there may be at a time. The port stays the same for as long as the machine runs, and the pipes are each
-//! start's own.
+//! What this PC calls in a guest over a Hyper-V socket. The VMM has the guest's end of that, and this has a pair of
+//! pipes to it for each connection that there may be at a time, which are each start's own. A machine has one of these:
+//!
+//! - SSH to a Linux guest without a network. As on Hyper-V, a port of this PC's loopback leads to the guest's vsock
+//!   port 22 ([`crate::ssh`]), and it stays the same for as long as the machine runs.
+//! - The screen helper in a Windows guest, which nothing but this program can call ([`Helper`]).
 
 use crate::events::Sink;
 use crate::ssh::{Dial, GUEST_PORT, GuestSocket, Listener};
 use guesthouse_folders::link::{self, Kind};
 use guesthouse_folders::windows::{Ends, name_ends, pair};
+use guesthouse_frames_core::wire::SESSION_PORT;
 use std::collections::VecDeque;
+use std::fmt;
 use std::io::{self, ErrorKind, PipeReader, PipeWriter, Read, Write};
 use std::os::windows::io::OwnedHandle;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// How many connections there may be at a time, which is as many pipes as the VMM takes.
-const MOST: usize = 16;
+/// How many connections for SSH there may be at a time, which is as many pipes as the VMM takes.
+const MOST_SSH: usize = 16;
+/// The helper serves one at a time, and the one before may not be over yet.
+const MOST_HELPER: usize = 2;
 /// How long the guest may take to answer, as on Hyper-V.
 const CONNECT: Duration = Duration::from_secs(5);
 /// How often it's called in that time. The guest can't be called while it still lets go of the connection before.
@@ -23,11 +29,29 @@ const AGAIN: Duration = Duration::from_millis(100);
 /// How much of what the guest writes is kept for whoever reads it. The guest waits with the rest.
 const MOST_KEPT: usize = 1 << 20;
 
-/// The port of this PC, and what is behind it now.
+/// The lines to one of the guest's ports.
 pub(super) struct Calls {
+    guest_port: u32,
+    most: usize,
     lines: Arc<Lines>,
-    /// None if the port couldn't be had.
+    /// SSH's, if the port could be had.
     _listener: Option<Listener>,
+}
+
+/// The way to a Windows guest's screen helper, also after the guest has restarted. No other program can use it.
+#[derive(Clone)]
+pub struct Helper(Arc<Lines>);
+
+impl Dial for Helper {
+    fn dial(&self) -> io::Result<Box<dyn GuestSocket>> {
+        self.0.dial()
+    }
+}
+
+impl fmt::Debug for Helper {
+    fn fmt(&self, to: &mut fmt::Formatter) -> fmt::Result {
+        to.write_str("Helper")
+    }
 }
 
 impl Calls {
@@ -44,16 +68,26 @@ impl Calls {
                 "There is no SSH to it this boot, as port {port} can't be listened on: {error}"
             )),
         }
-        Self { lines, _listener: listener.ok() }
+        Self { guest_port: GUEST_PORT, most: MOST_SSH, lines, _listener: listener.ok() }
+    }
+
+    pub(super) fn to_helper() -> Self {
+        Self { guest_port: SESSION_PORT, most: MOST_HELPER, lines: Arc::default(), _listener: None }
+    }
+
+    /// The way to the helper, if these lead there.
+    pub(super) fn helper(&self) -> Option<Helper> {
+        (self.guest_port == SESSION_PORT).then(|| Helper(Arc::clone(&self.lines)))
     }
 
     /// Makes the pipes for one start of the VMM, which inherits the handles and is told the words.
     pub(super) fn start(&self) -> io::Result<(Vec<OwnedHandle>, [String; 4])> {
         let (ours, theirs): (Vec<_>, Vec<_>) =
-            (0..MOST).map(|_| pair()).collect::<io::Result<Vec<_>>>()?.into_iter().unzip();
+            (0..self.most).map(|_| pair()).collect::<io::Result<Vec<_>>>()?.into_iter().unzip();
         self.lines.are_now(ours)?;
         let (option, handles) = name_ends(theirs);
-        let words = ["--call-port".to_owned(), GUEST_PORT.to_string(), "--call-handles".to_owned(), option];
+        let words =
+            ["--call-port".to_owned(), self.guest_port.to_string(), "--call-handles".to_owned(), option];
         Ok((handles, words))
     }
 }
@@ -134,7 +168,7 @@ impl Line {
             changed: Condvar::new(),
         });
         let its = Arc::clone(&line);
-        thread::Builder::new().name("ssh-line".into()).spawn(move || {
+        thread::Builder::new().name("guest-line".into()).spawn(move || {
             // It ends with the VMM, or with one that says nonsense.
             let _ = its.hear(&from);
             its.change(|state| state.is_there = false);

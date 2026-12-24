@@ -65,6 +65,8 @@ const LARGEST_FILES_DISK_GB: u64 = 32;
 /// The library nvidia-smi and CUDA load beside NVIDIA's. It comes with WSL, not with the driver.
 const DXCORE: &str = "libdxcore.so";
 
+/// Makes a Linux guest's disks. It's given `card`, and without one its files disk has room for the driver of
+/// `room_for`.
 #[allow(clippy::disallowed_methods)] // the host's own files, not a guest's disk
 pub fn prepare(
     settings: &PrepareSettings,
@@ -72,7 +74,7 @@ pub fn prepare(
     iso: &Path,
     iso_root: &Path,
     distro: Distro,
-    card: Option<&Card>,
+    (card, room_for): (Option<&Card>, Option<&Card>),
     sink: &dyn Sink,
 ) -> Result<(), String> {
     if let Some(problem) = linux_name_problem(&settings.user) {
@@ -83,7 +85,15 @@ pub fn prepare(
     if files.exists() {
         return Err(format!("{} is there already, and prepare never writes over a disk.", files.display()));
     }
-    let made = make(settings, disk_path, &files, (iso, iso_root), (distro, stage2.as_deref()), card, sink);
+    let made = make(
+        settings,
+        disk_path,
+        &files,
+        (iso, iso_root),
+        (distro, stage2.as_deref()),
+        (card, room_for),
+        sink,
+    );
     if made.is_err() {
         // Half-made disks would only be refused by the next run, so they go.
         let _ = fs::remove_file(disk_path);
@@ -118,7 +128,7 @@ fn make(
     files: &Path,
     iso: (&Path, &Path),
     (distro, stage2): (Distro, Option<&str>),
-    card: Option<&Card>,
+    (card, room_for): (Option<&Card>, Option<&Card>),
     sink: &dyn Sink,
 ) -> Result<(), String> {
     sink.note(format!(
@@ -129,7 +139,8 @@ fn make(
     ));
     disk::create_vhdx(disk_path, settings.size_gb * BYTES_PER_GB).map_err(|error| error.to_string())?;
 
-    let size = files_disk_bytes(card);
+    // It grows as it's filled, so room that nothing is in yet takes next to none of the host's disk.
+    let size = files_disk_bytes(card.or(room_for));
     sink.note(format!("Making its files disk, {} ({} GB).", files.display(), size / BYTES_PER_GB));
     disk::create_vhdx(files, size).map_err(|error| error.to_string())?;
     let attached = attach_new(files)?;

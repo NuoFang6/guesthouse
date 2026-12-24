@@ -37,7 +37,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_ALREADY_EXISTS, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
@@ -179,6 +180,24 @@ pub struct Handles {
     pub stdin: Option<OwnedHandle>,
     pub stdout: Option<OwnedHandle>,
     pub stderr: Option<OwnedHandle>,
+}
+
+impl Handles {
+    /// Without those that have nothing behind them, which Windows lets no program inherit.
+    fn that_are_open(self) -> Self {
+        let Self { stdin, stdout, stderr } = self;
+        Self { stdin: open(stdin), stdout: open(stdout), stderr: open(stderr) }
+    }
+}
+
+/// This program's own error output, for one that is to write there too. A program without a console, such as a service,
+/// may have none. The standard library has an empty handle for it then, and gives an empty copy of that, not an error.
+pub fn own_stderr() -> Option<OwnedHandle> {
+    open(io::stderr().as_handle().try_clone_to_owned().ok())
+}
+
+fn open(handle: Option<OwnedHandle>) -> Option<OwnedHandle> {
+    handle.filter(|handle| ![null_mut(), INVALID_HANDLE_VALUE].contains(&handle.as_raw_handle()))
 }
 
 /// A program running in a jail. Dropping it stops the program: that closes its job, or ends it where it isn't in one
@@ -366,6 +385,7 @@ impl Jail {
             _ => Some(job(self.memory_limit, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?),
         };
 
+        let handles = handles.that_are_open();
         let standard = [&handles.stdin, &handles.stdout, &handles.stderr];
         let handed = HandedDown::new(standard.into_iter().flatten().chain(&more).map(AsHandle::as_handle))?;
 

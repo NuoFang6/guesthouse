@@ -120,11 +120,12 @@ fn a_machine_the_vmm_can_run_is_put_in_its_words() {
     // A port leads nowhere without a network, and SSH's does by Hyper-V's sockets, which the VMM hears of later.
     let offline = BootSettings { network: false, ..with };
     assert_eq!(needed(&offline), needed(&without));
-    assert_eq!(call_port(&offline, &linux()), Some(2201));
+    assert_eq!(called(&offline, &linux()), Some(Called::Ssh(2201)));
     let not_set_up = Record { installed: false, ..linux() };
     let windows = Record { guest: Guest::Windows, ..linux() };
-    assert_eq!([&not_set_up, &windows].map(|record| call_port(&offline, record)), [None, None]);
-    assert_eq!(call_port(&BootSettings { network: true, ..offline }, &linux()), None);
+    assert_eq!([&not_set_up, &windows].map(|record| called(&offline, record)), [None, Some(Called::Helper)]);
+    let with = BootSettings { network: true, ..offline };
+    assert_eq!([&linux(), &windows].map(|record| called(&with, record)), [None, Some(Called::Helper)]);
 }
 
 /// Snapshots' disks that are there and hold only which one they're made on.
@@ -431,6 +432,35 @@ fn what_the_vmm_has_nothing_for_is_refused_by_name() {
         let windows = Record { installed, ..windows() };
         assert!(needs(&without_a_tpm(), &windows, &launch(&folder)).is_ok());
     }
+}
+
+/// Whoever chooses the settings is told what the start would refuse them for, and of nothing that isn't theirs.
+#[test]
+fn what_its_settings_lack_the_vmm_for_is_known_before_a_start() {
+    let folder = Folder::new("chosen");
+    let disk = folder.0.join("not-there-yet.vhdx");
+    let plain = plain(disk);
+    for guest in [Guest::Linux, Guest::Windows] {
+        assert_eq!(lacks_for(&plain, guest, true, false, None), [""; 0], "{guest:?}");
+    }
+    let share = Share { folder: folder.0.clone(), read_only: true, slot: 0 };
+    let much = BootSettings { gpu: GpuChoice::Default, shares: vec![share], ..plain.clone() };
+    assert_eq!(lacks_for(&much, Guest::Linux, true, false, None), ["it has a graphics card"]);
+    let on_an_old_windows = lacks_for(&much, Guest::Linux, false, false, None);
+    let [card, folders] = &on_an_old_windows[..] else { panic!("{on_an_old_windows:?}") };
+    assert_eq!(card, "it has a graphics card");
+    assert!(folders.contains("too old") && folders.ends_with("which its shared folders need"), "{folders}");
+    assert!(lacks_for(&plain, Guest::Windows, false, false, None)[0].contains("Windows is too old"));
+    let nested = BootSettings { nested_virtualization: true, ..plain };
+    assert_eq!(lacks_for(&nested, Guest::Linux, true, false, None), [""; 0]);
+    assert!(
+        lacks_for(&nested, Guest::Windows, true, false, None)[0].contains("virtual machines of its own, and")
+    );
+    let sharing = BootSettings { shares: much.shares, ..nested.clone() };
+    let lacks = lacks_for(&sharing, Guest::Linux, true, false, None);
+    assert!(lacks.len() == 1 && lacks[0].ends_with("which its shared folders need"), "{lacks:?}");
+    let on_this_pc = lacks_for(&nested, Guest::Linux, true, false, Some("not here".into()));
+    assert!(on_this_pc[0].ends_with("doesn't offer on this PC: not here"), "{on_this_pc:?}");
 }
 
 /// It would start with an empty TPM or without what its firmware knew. What it's told is what it has, once.

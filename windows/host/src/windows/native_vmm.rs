@@ -17,7 +17,7 @@ use crate::guest_ctl::GuestCtl;
 use crate::identity::MachineId;
 use crate::machine::Guest;
 use crate::native_vmm::{
-    Firmware, GuestNetwork, HeldShares, Launch, Needs, Pipes, Start, Tpm, call_port, has_a_tpm,
+    Called, Firmware, GuestNetwork, HeldShares, Launch, Needs, Pipes, Start, Tpm, called, has_a_tpm,
     is_setting_up, needs,
 };
 use crate::printable::{LINE_LIMIT, printable};
@@ -25,11 +25,14 @@ use crate::record::{Record, files_disk};
 use crate::screen::fingerprint_in;
 use crate::settings::{BootSettings, Share};
 use crate::ssh::HAS_THE_PORT;
+use available::{MAY_START, NOT_YET};
+pub use available::{available, can_bridge};
 pub use bridge::{Plugged, Switch};
 use calls::Calls;
+pub use calls::Helper;
 use camera::Films;
 use console::{Following, empty, lets_ask, read_guest};
-use guesthouse_control::{Forward, NativeVmm};
+use guesthouse_control::Forward;
 use guesthouse_hcs::control::VmmControl;
 #[cfg(test)]
 use guesthouse_hcs::job::Job;
@@ -66,6 +69,7 @@ pub use stopping::LAST_WRITES;
 use stopping::{LATE_AFTER, SaidUnless, Stopping, Unless, stop_at_once};
 use whole::is_whole;
 
+mod available;
 mod bridge;
 mod calls;
 mod camera;
@@ -115,24 +119,6 @@ const SETS_UP: &str =
     "This start installs Linux from its installer. The machine turns itself off when it's done.";
 const PLAIN_DESKTOP: &str = "Its desktop has no graphics card on Guesthouse's own VMM, so the processor draws it, on a \
                              plain screen of 800 by 600.";
-
-/// Whether a machine of the app's may start on Guesthouse's own VMM. **This is the one place that switches it on.**
-///
-/// It's off until the service's checks of a machine's disk are complete. Until then nothing of it shows in the app,
-/// and no machine starts.
-const MAY_START: bool = false;
-const NOT_YET: &str = "Guesthouse's own VMM isn't ready to run machines yet. Turn off Native Backend on the \
-                       machine's Hardware page, and Hyper-V runs it.";
-
-/// Whether this PC can run a machine on it: all of its parts are here, and Windows has what it runs on. There is no
-/// reason while it's switched off for every PC, as nobody could do anything about that.
-pub fn available() -> NativeVmm {
-    if !MAY_START {
-        return NativeVmm::default();
-    }
-    let reason = Parts::installed().and_then(|parts| parts.are_there()).and_then(|()| whp::available()).err();
-    NativeVmm { available: reason.is_none(), reason }
-}
 
 /// What machines are run with.
 #[derive(Debug, Clone)]
@@ -236,6 +222,8 @@ pub struct Reach {
     /// Where the guest's pictures are (`guesthouse_frames_core::memory`). A VMM that is in no container has none,
     /// and puts them into the process that opened its pipe.
     pub memory: Option<Arc<OwnedHandle>>,
+    /// The way to the screen helper in a Windows guest.
+    pub helper: Option<Helper>,
     /// How other devices' datagrams get to remoteman in the guest, if that has a network. It's another one each
     /// time the VMM starts, and leads nowhere once that has ended.
     pub view: Option<Through>,
@@ -476,8 +464,8 @@ struct Ready {
     restart_pause: Duration,
     /// How the guest is reached from this PC, said once nothing keeps the machine from starting.
     told: Vec<Event>,
-    /// The port of this PC that leads to the guest's SSH without a network.
-    calls: Option<u16>,
+    /// What this PC calls in the guest.
+    calls: Option<Called>,
     /// Whether what the guest writes is read in the jail.
     jail: bool,
     /// Whether the guest has a use for the clipboard's port ([`Pipes::clipboard_words`]).
@@ -529,10 +517,11 @@ fn ready(settings: &BootSettings, held_shares: &HeldShares, running: &Running) -
     let (forwards, of_forwards) = forwards_to_make(settings, &record, listens_at);
     let (shares, of_shares) = Shares::of(settings, held_shares, &parts.folders, record.guest);
     let shared = shares.as_ref().map(Shares::list).unwrap_or_default();
-    let asked = call_port(settings, &record);
+    let asked = called(settings, &record);
     let calls = asked.filter(|_| launch.gives_hyper_vs_devices(settings));
     // The machine starts without it, as it's no reason to refuse one that started before.
-    let of_calls = (asked != calls).then(|| {
+    let has_no_ssh = matches!(asked, Some(Called::Ssh(_))) && calls.is_none();
+    let of_calls = has_no_ssh.then(|| {
         let why = if launch.can_have_hyper_vs_devices {
             "it may run virtual machines of its own, and then it has no Hyper-V sockets"
         } else {
@@ -667,8 +656,11 @@ fn run(
     let (vmm, mut restarts) = (&listed.vmm, Restarts::default());
     vmm.sets_windows_up.store(matches!(ready.to_set_up, Some((_, Guest::Windows))), Ordering::SeqCst);
     vmm.button_first.store(ready.button_first, Ordering::SeqCst);
-    // For all of its restarts, so that nobody else has the port in between.
-    let calls = ready.calls.map(|port| Calls::listen(port, sink));
+    // For all of its restarts, so that nobody else has SSH's port in between.
+    let calls = ready.calls.map(|called| match called {
+        Called::Ssh(port) => Calls::listen(port, sink),
+        Called::Helper => Calls::to_helper(),
+    });
     // A stop asked for while no VMM runs has nothing to stop but the next one's start.
     while !vmm.was_ended() && !stop.swap(false, Ordering::SeqCst) {
         let started = Instant::now();
@@ -761,7 +753,8 @@ fn once(
         thread::spawn(move || lets_ask(&pipe, process, how, &ctl, sink.as_ref(), &over))
     };
     let (memory, view, machine) = (beside.memory.clone(), beside.view.clone(), Some(ready.keeper.machine()));
-    *vmm.reach() = Some(Reach { pipes, process: child.id(), memory, view, machine });
+    let helper = calls.and_then(Calls::helper);
+    *vmm.reach() = Some(Reach { pipes, process: child.id(), memory, helper, view, machine });
     let guest = {
         let (sink, ctl, jail, vmm) = (Arc::clone(sink), ctl.clone(), ready.jail, Arc::clone(vmm));
         let console = Following { file: console, over: Arc::clone(&over) };

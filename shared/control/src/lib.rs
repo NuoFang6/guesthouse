@@ -178,6 +178,9 @@ pub enum Request {
     /// restart. Asked when it's on already, or waiting for a restart, it answers `Done` at once and
     /// changes nothing. A service from before this answers it with `protocol::NOT_A_REQUEST`.
     EnableHyperV,
+    /// Turns on Windows' feature that Guesthouse's own VMM runs on, as [`HYPERVISOR_PLATFORM_FEATURE`] names it. It's
+    /// asked, refused and answered as `EnableHyperV` is, and refused too where the service runs no machine on that VMM.
+    EnableHypervisorPlatform,
     /// Gives `name`, a machine that needs an owner, to `owner`, a user's account as a SID. Only an
     /// administrator asking elevated may, so the app asks it from a helper that Windows asks the
     /// person to allow. `owner` is the app's own user, whoever allows it.
@@ -194,6 +197,9 @@ pub enum Request {
 /// The Windows feature `EnableHyperV` turns on, with its parents, as Microsoft's own instructions
 /// for turning on Hyper-V with DISM name it.
 pub const HYPER_V_FEATURE: &str = "Microsoft-Hyper-V";
+/// The one that `EnableHypervisorPlatform` turns on. Windows' own list calls it Windows Hypervisor Platform, and every
+/// edition has it. Virtual Machine Platform, which the installer turns on, is another.
+pub const HYPERVISOR_PLATFORM_FEATURE: &str = "HypervisorPlatform";
 
 /// What a machine is given at each boot, which can be changed while it's off.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,7 +256,9 @@ pub struct NewMachine {
     pub processors: u32,
     /// The disk's largest size; it only takes what the guest writes.
     pub size_gb: u64,
-    pub card: Card,
+    /// The card that was chosen. Left out, it's [`Card::by_default`]. A service from before that could be needs one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<Card>,
     /// The Windows edition in the image, by name. Empty takes Pro if the image has it, and its
     /// first edition if not. An Ubuntu image has none.
     #[serde(default)]
@@ -281,6 +289,20 @@ pub struct NewMachine {
     /// app sends none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distro: Option<Distro>,
+    /// What runs it. An older app sends none, which reads as Hyper-V.
+    #[serde(
+        default,
+        deserialize_with = "VmmBackend::or_hyper_v",
+        skip_serializing_if = "VmmBackend::is_default"
+    )]
+    pub vmm_backend: VmmBackend,
+}
+
+impl NewMachine {
+    /// The card that it's given: the one chosen, or what a machine on its VMM has by default.
+    pub fn given_card(&self) -> Card {
+        self.card.clone().unwrap_or_else(|| Card::by_default(self.vmm_backend))
+    }
 }
 
 /// A Linux distribution the service fetches, checks against the distribution's signed checksums,
@@ -505,6 +527,17 @@ pub enum Card {
     /// The card of this name, as `Status` lists it.
     Named(String),
     None,
+}
+
+impl Card {
+    /// What a new machine has if nobody chooses a card: none on Guesthouse's own VMM, which has no card for a machine
+    /// yet, so that what is refused there is only ever a card that somebody chose.
+    pub fn by_default(vmm_backend: VmmBackend) -> Card {
+        match vmm_backend {
+            VmmBackend::HyperV => Card::Default,
+            VmmBackend::Native => Card::None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
