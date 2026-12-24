@@ -590,7 +590,7 @@ fn once(
     });
     let tpm = ready.tpm.as_ref().map(|(program, state)| (program.as_path(), state.as_path()));
     let (network, switch) = (ready.network.as_ref(), ready.switch.as_deref());
-    let mut beside = ready.keeper.beside(&ready.program, network, switch, tpm, sink.as_ref())?;
+    let mut beside = ready.keeper.beside(&ready.program, network, switch, tpm, sink)?;
     if let Some(network) = &ready.network {
         vmm.ports_for_others().clone_from(&network.for_others);
     }

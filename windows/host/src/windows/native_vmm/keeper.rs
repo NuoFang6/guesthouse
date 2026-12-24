@@ -29,6 +29,8 @@ use std::io::{self, PipeReader};
 use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// The most that the VMM may take for itself. The guest's memory and its pictures aren't part of that.
 const MEMORY: usize = 1 << 30;
@@ -36,6 +38,8 @@ const MEMORY: usize = 1 << 30;
 pub(super) const NET_HELPER: &str = "net-helper";
 /// The longest frame that the guest's card takes, as the VMM has it by itself.
 pub(super) const MTU: u32 = 1500;
+/// How long the program with a bridged machine's card may take to go once it was ended.
+const PATIENCE: Duration = Duration::from_secs(10);
 
 pub(super) enum Keeper {
     /// The machine's own.
@@ -112,7 +116,7 @@ impl Keeper {
         network: Option<&GuestNetwork>,
         switch: Option<&dyn Switch>,
         tpm: Option<(&Path, &Path)>,
-        sink: &dyn Sink,
+        sink: &Arc<dyn Sink>,
     ) -> Result<Beside, String> {
         match self {
             Keeper::Jail { machine, .. } => Beside::start(program, network, switch, tpm, *machine, sink),
@@ -183,9 +187,9 @@ impl Child {
 /// one that was taken over needn't end by itself.
 #[derive(Default)]
 pub(super) struct Beside {
-    network: Option<Jailed>,
-    /// A bridged machine's card, which that program has the frames of.
-    plugged: Option<Box<dyn Plugged>>,
+    pub(super) network: Option<Jailed>,
+    /// A bridged machine's card, which that program has the frames of, and who hears of it if the program keeps it.
+    plugged: Option<(Box<dyn Plugged>, Arc<dyn Sink>)>,
     /// Where the VMM puts the guest's pictures, for each viewer to read.
     pub(super) memory: Option<Arc<OwnedHandle>>,
     /// What the VMM inherits, and what its command line says of that.
@@ -203,7 +207,7 @@ impl Beside {
         switch: Option<&dyn Switch>,
         tpm: Option<(&Path, &Path)>,
         machine: u128,
-        sink: &dyn Sink,
+        sink: &Arc<dyn Sink>,
     ) -> Result<Self, String> {
         let mut beside = Self::default();
         if let Some((program, state)) = tpm {
@@ -223,9 +227,9 @@ impl Beside {
                 None => start_network(&program, network, machine),
                 Some(adapter) => {
                     let switch = switch.ok_or("This PC has no switch to bridge the machine with.")?;
-                    let plugged = switch.plug(adapter, MachineId(machine), network.mac, sink)?;
+                    let plugged = switch.plug(adapter, MachineId(machine), network.mac, sink.as_ref())?;
                     let started = start_bridged_helper(&program, network.mac, MTU, plugged.card(), machine);
-                    beside.plugged = Some(plugged);
+                    beside.plugged = Some((plugged, Arc::clone(sink)));
                     started
                 }
             };
@@ -247,12 +251,24 @@ impl Beside {
 
 impl Drop for Beside {
     /// The card is known by the machine's name for as long as somebody has it, so the program with its frames has
-    /// to be gone before the next start plugs one in.
+    /// to be gone before the next start plugs one in. Windows lets it go only once the switch's driver is through
+    /// with what it was asked for, and the machine's stop doesn't wait for that for ever.
     fn drop(&mut self) {
-        if let (Some(network), Some(_)) = (&self.network, &self.plugged) {
-            // It fails for one that has just ended by itself.
-            let _ = network.kill();
-            let _ = network.wait();
+        let (Some(network), Some((_, sink))) = (&self.network, &self.plugged) else { return };
+        // It fails for one that has just ended by itself.
+        let _ = network.kill();
+        let since = Instant::now();
+        while matches!(network.try_wait(), Ok(None)) {
+            if since.elapsed() > PATIENCE {
+                sink.problem(format!(
+                    "The program with the machine's network card (process {}) was ended, and is still there after {} \
+                     seconds. The machine's next start can fail until it has gone.",
+                    network.id(),
+                    PATIENCE.as_secs()
+                ));
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
         }
     }
 }

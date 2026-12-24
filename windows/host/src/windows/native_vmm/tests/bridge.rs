@@ -6,7 +6,9 @@ use super::super::keeper::Beside;
 use super::*;
 
 use kosm_bus_host::net::{FramePush, NetHelperFrameBridge, NetHelperHandles};
-use std::os::windows::io::{AsHandle, BorrowedHandle, IntoRawHandle};
+use std::os::windows::io::{AsHandle, BorrowedHandle, FromRawHandle, IntoRawHandle};
+use windows_sys::Win32::System::Diagnostics::Debug::{DebugActiveProcess, DebugActiveProcessStop};
+use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
 
 #[path = "../../../../../../mac/kosm-bus-host/src/net/switch_port/stand_in.rs"]
 mod stand_in;
@@ -161,6 +163,60 @@ fn a_real_guest_answers_at_its_own_address() {
     });
 }
 
+fn on_the_adapter() -> GuestNetwork {
+    GuestNetwork {
+        mac: MAC,
+        bridge: Some(ADAPTER.into()),
+        forwards: Vec::new(),
+        for_others: Vec::new(),
+        listens_at: Ipv4Addr::LOCALHOST,
+    }
+}
+
+/// Windows doesn't let a process go before its debugger has heard of its end. So a debugger that doesn't listen
+/// stands in for a switch's driver that isn't through with what it was asked for.
+#[test]
+fn a_machine_stops_though_the_program_with_its_card_does_not_go() {
+    let Some(vmm) = built(VMM) else {
+        skipped("guesthouse-vmm isn't built");
+        return;
+    };
+    let kept = Arc::<Kept>::default();
+    let sink: Arc<dyn Sink> = Arc::<Kept>::clone(&kept);
+    let switch = OneNetwork::default();
+    let id = new_id().unwrap().0;
+    let started = Beside::start(&vmm, Some(&on_the_adapter()), Some(&switch), None, id, &sink).unwrap();
+    let network = switch.network.lock().unwrap().take().unwrap();
+    let process = started.network.as_ref().unwrap().id();
+    // SAFETY: no memory is passed. This thread is its debugger until it says otherwise.
+    assert_ne!(unsafe { DebugActiveProcess(process) }, 0, "{}", std::io::Error::last_os_error());
+
+    let since = Instant::now();
+    drop(started);
+    let took = since.elapsed();
+    assert!((10..20).contains(&took.as_secs()), "{took:?}");
+    let events = std::mem::take(&mut *kept.0.lock().unwrap());
+    let [Event::Problem(said)] = &events[..] else { panic!("{events:?}") };
+    assert!(said.contains(&format!("process {process}")) && said.contains("still there"), "{said}");
+    assert_eq!(Arc::strong_count(&kept), 2, "somebody still has the log");
+    let is_there = || {
+        // SAFETY: no memory is passed.
+        let found = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, process) };
+        if !found.is_null() {
+            // SAFETY: the handle is new, and nothing else has it.
+            drop(unsafe { OwnedHandle::from_raw_handle(found) });
+        }
+        !found.is_null()
+    };
+    assert!(is_there(), "the program had gone, so nothing was tried");
+
+    // It was ended, so it goes as soon as it can. Windows forgets it then, unless somebody still has a handle of it.
+    // SAFETY: no memory is passed.
+    assert_ne!(unsafe { DebugActiveProcessStop(process) }, 0, "{}", std::io::Error::last_os_error());
+    until("somebody still has a handle of the program", || !is_there());
+    assert_eq!(network.waiting(), None, "somebody still has the card");
+}
+
 /// The next frame of the trial's own kind, past all else that a real network has.
 fn next_of_the_trial(guest: &NetHelperFrameBridge) -> Vec<u8> {
     let mut frame = Vec::new();
@@ -181,7 +237,7 @@ const TRIAL: [u8; 2] = [0x88, 0xb5];
 fn two_cards_on_a_real_switch_hear_each_other() {
     let adapter = std::env::var("GUESTHOUSE_TEST_BRIDGE").expect("GUESTHOUSE_TEST_BRIDGE names no adapter");
     let vmm = built(VMM).expect("guesthouse-vmm isn't built");
-    let sink = Kept::default();
+    let sink: Arc<dyn Sink> = Arc::<Kept>::default();
     let macs = [[0x00, 0x15, 0x5d, 0xfe, 0, 1], [0x00, 0x15, 0x5d, 0xfe, 0, 2]];
     let plug = |id: u128, mac| {
         let network = GuestNetwork {
@@ -236,15 +292,9 @@ fn a_bridged_machine_has_no_ports_of_this_pc() {
 
 #[test]
 fn a_bridged_guest_is_on_the_network_that_its_card_is_plugged_into() {
-    let network = GuestNetwork {
-        mac: MAC,
-        bridge: Some(ADAPTER.into()),
-        forwards: Vec::new(),
-        for_others: Vec::new(),
-        listens_at: Ipv4Addr::LOCALHOST,
-    };
+    let network = on_the_adapter();
     let id = new_id().unwrap();
-    let sink = Kept::default();
+    let sink: Arc<dyn Sink> = Arc::<Kept>::default();
     let beside = |program: &Path, switch: Option<&dyn Switch>| {
         Beside::start(program, Some(&network), switch, None, id.0, &sink)
     };
