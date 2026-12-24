@@ -116,6 +116,24 @@ pub(super) struct Facts {
     pub link: bool,
     pub filter: u32,
     pub ndis: (u32, u32),
+    pub joining: Joining,
+}
+
+/// Joined segments of TCP, which NDIS calls receive segment coalescing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Joining {
+    /// The driver can take them.
+    pub possible: bool,
+    /// It has switched them on.
+    pub ipv4: bool,
+    pub ipv6: bool,
+}
+
+impl Joining {
+    /// For IPv4 and IPv6.
+    pub fn now(self) -> [bool; 2] {
+        [self.possible && self.ipv4, self.possible && self.ipv6]
+    }
 }
 
 /// What a setting changes.
@@ -123,8 +141,9 @@ pub(super) struct Facts {
 pub(super) enum Change {
     Nothing,
     Filter(u32),
-    /// The driver waits to be told which offloads there are now.
-    Offloads,
+    /// The driver waits to be told which offloads there are now. It may have switched the joining for IPv4 and
+    /// IPv6 on or off.
+    Offloads([Option<bool>; 2]),
 }
 
 /// An object of NDIS starts with its kind, its revision and its size.
@@ -134,14 +153,16 @@ fn object(kind: u8, revision: u8, len: usize) -> Vec<u8> {
     object
 }
 
-/// The offloads there are, which is none: checksums of Ethernet frames, of which nothing is done here. It has the
-/// same form for every version of NDIS, as with OpenVMM, as the later ones only add to the end.
-pub(super) fn offloads() -> Vec<u8> {
+/// The offloads there are: joined segments for IPv4 and IPv6, and checksums of Ethernet frames, of which nothing is
+/// done here. It has the same form for every version of NDIS, as with OpenVMM, as the later ones only add to the
+/// end.
+pub(super) fn offloads(joined: [bool; 2]) -> Vec<u8> {
     let mut offloads = object(0xa7, 3, 156);
     // To the network and back, for IPv4 and then IPv6. What is done of each follows it.
     for at in [4, 12, 20, 28] {
         offloads[at..at + 4].copy_from_slice(&IEEE_802_3.to_le_bytes());
     }
+    offloads[144..146].copy_from_slice(&joined.map(u8::from));
     offloads
 }
 
@@ -186,7 +207,8 @@ pub(super) fn query(facts: &Facts, oid: u32) -> Result<Vec<u8>, u32> {
             name
         }
         PERMANENT_ADDRESS | CURRENT_ADDRESS => facts.mac.to_vec(),
-        OFFLOAD_HARDWARE_CAPABILITIES | OFFLOAD_CURRENT_CONFIG => offloads(),
+        OFFLOAD_HARDWARE_CAPABILITIES => offloads([facts.joining.possible; 2]),
+        OFFLOAD_CURRENT_CONFIG => offloads(facts.joining.now()),
         OFFLOAD_ENCAPSULATION => {
             let mut encapsulation = object(0xa8, 1, 28);
             let one_family = [1, IEEE_802_3, ETHERNET_HEADER as u32];
@@ -215,8 +237,18 @@ pub(super) fn set(oid: u32, value: &[u8]) -> Result<Change, u32> {
         CURRENT_PACKET_FILTER => word(value, 0).map(Change::Filter).ok_or(INVALID_DATA),
         // It's told about every frame as a whole, whatever it asks for.
         CURRENT_LOOKAHEAD => word(value, 0).map(|_| Change::Nothing).ok_or(INVALID_DATA),
-        // There is nothing to switch on, and off is what all of it is.
-        OFFLOAD_PARAMETERS => word(value, 0).map(|_| Change::Offloads).ok_or(INVALID_DATA),
+        // Of the rest there is nothing to switch on, and off is what all of it is.
+        OFFLOAD_PARAMETERS => {
+            const OFF: u8 = 1;
+            const ON: u8 = 2;
+            let switch = |at: usize| match value.get(at) {
+                Some(&OFF) => Some(false),
+                Some(&ON) => Some(true),
+                _ => None,
+            };
+            // Drivers for an NDIS before 6.30 don't send as much.
+            word(value, 0).map(|_| Change::Offloads([switch(22), switch(23)])).ok_or(INVALID_DATA)
+        }
         OFFLOAD_ENCAPSULATION | RECEIVE_SCALE_PARAMETERS => {
             word(value, 0).map(|_| Change::Nothing).ok_or(INVALID_DATA)
         }

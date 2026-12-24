@@ -14,14 +14,23 @@
 //! sends HALT, takes back both buffers and closes the channel, and may open it again.
 //!
 //! **Buffers.** The receive buffer is the guest's memory and the host's to divide: into places of the same size,
-//! each for one frame or one answer. The host writes there and says so with a transfer page packet, and the
-//! place is the guest's until its completion comes. Some places are kept for answers, so that frames can't keep
-//! the guest from stopping them. The send buffer has sections of 6 KB that the guest fills. Longer messages
-//! are in pages that the packet itself names, with or without a section before them.
+//! each for one frame, one answer or a piece of a longer packet. The host writes there and says so with a
+//! transfer page packet, and the place is the guest's until its completion comes. Some places are kept for
+//! answers, so that frames can't keep the guest from stopping them. The send buffer has sections of 6 KB that the
+//! guest fills. Longer messages are in pages that the packet itself names, with or without a section before them.
 //!
 //! **One queue, and nothing left to the host.** Subchannels are refused, and the card offers no checksums, no
-//! large sends and no VLANs. The net helper computes every checksum itself, so what the guest gets is whole.
-//! More queues and large sends are for when it's too slow without.
+//! large sends and no VLANs. The net helper computes every checksum itself, so what the guest gets is whole. Of
+//! joined segments it's told that their checksums are right, as each has been looked at. More queues and large
+//! sends are for when it's too slow without.
+//!
+//! **Joined segments.** With every second packet it has read a guest signals the host, once for the acknowledgment
+//! and the place it gives back, and where the hypervisor hands each signal to this process, that takes longer than
+//! the packets do. So segments of TCP that follow each other become one packet ([`join`]) for a driver that has
+//! switched that on, which it can since version 6.1. Each has a place of its own, the first with the headers of
+//! the whole, and one completion gives all of them back. Nothing waits for more to come: what the net helper has
+//! at that moment is what's joined. OpenVMM has only the driver's flag for this. The rest is laid out as Linux'
+//! `hv_netvsc` reads it.
 //!
 //! **Waiting.** A frame that the net helper has no room for keeps its completion back, and nothing more is read
 //! from the guest, which slows it down instead of losing frames. A frame that the guest has no place for waits
@@ -35,6 +44,7 @@
 //! [`session`] is all of this for one opening of the channel. [`card`] has the thread and the net helper.
 
 mod card;
+mod join;
 mod nvsp;
 mod oids;
 mod rndis;

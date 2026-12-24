@@ -43,7 +43,7 @@ pub(super) const CONTROL: u32 = 1;
 pub(super) enum Request {
     Init { version: u32 },
     NdisVersion { major: u32, minor: u32 },
-    NdisConfig { longest_frame: u32 },
+    NdisConfig { longest_frame: u32, takes_joined: bool },
     ReceiveBuffer { gpadl: u32, id: u16 },
     RevokeReceiveBuffer,
     SendBuffer { gpadl: u32 },
@@ -65,7 +65,12 @@ pub(super) fn request(payload: &[u8], version: Option<u32>) -> Result<Request, B
     Ok(match field(0)? {
         INIT if version.is_none() => Request::Init { version: field(4)? },
         NDIS_VERSION if since(V1) => Request::NdisVersion { major: field(4)?, minor: field(8)? },
-        NDIS_CONFIG if since(V2) => Request::NdisConfig { longest_frame: field(4)? },
+        NDIS_CONFIG if since(V2) => {
+            // Hyper-V calls it RSC over VMBus, and has it since this version.
+            const TAKES_JOINED: u32 = 1 << 7;
+            let takes = word(payload, 12).unwrap_or(0) & TAKES_JOINED != 0;
+            Request::NdisConfig { longest_frame: field(4)?, takes_joined: takes && since(V6_1) }
+        }
         RECEIVE_BUFFER if since(V1) => Request::ReceiveBuffer { gpadl: field(4)?, id: field(8)? as u16 },
         REVOKE_RECEIVE_BUFFER if since(V1) => Request::RevokeReceiveBuffer,
         SEND_BUFFER if since(V1) => Request::SendBuffer { gpadl: field(4)? },
