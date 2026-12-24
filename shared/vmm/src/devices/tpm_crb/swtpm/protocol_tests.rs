@@ -239,8 +239,9 @@ fn t_teardown_1_unresponsive_swtpm_peer_returns_rc_failure_and_clamps_buffer_siz
         let _ = data_sock.write_all(&evil_rsp_hdr);
     });
 
-    let swtpm_clamp =
-        Arc::new(SwtpmBackend::connect_with_timeout(&sock_clamp, Duration::from_millis(500)).unwrap());
+    let swtpm_clamp = Arc::new(
+        SwtpmBackend::connect_within(&sock_clamp, super::tests::limits(Duration::from_millis(500))).unwrap(),
+    );
     let crb_clamp = TpmCrb::new(swtpm_clamp);
     let startup = build_tpm2_cmd(TPM_ST_NO_SESSIONS, TPM2_CC_STARTUP, &TPM_SU_CLEAR.to_be_bytes());
     let rsp_clamp = crb_transact(&crb_clamp, &startup);
@@ -281,8 +282,9 @@ fn t_teardown_1_unresponsive_swtpm_peer_returns_rc_failure_and_clamps_buffer_siz
         let _ = done_rx.recv_timeout(Duration::from_secs(5));
     });
 
-    let swtpm_hang =
-        Arc::new(SwtpmBackend::connect_with_timeout(&sock_hang, Duration::from_millis(150)).unwrap());
+    let swtpm_hang = Arc::new(
+        SwtpmBackend::connect_within(&sock_hang, super::tests::limits(Duration::from_millis(150))).unwrap(),
+    );
     let crb_hang = TpmCrb::new(swtpm_hang);
 
     let t0 = Instant::now();

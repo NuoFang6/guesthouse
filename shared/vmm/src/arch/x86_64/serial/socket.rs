@@ -6,7 +6,7 @@ use crate::devices::pl011::MAX_SERIAL_CLIENTS;
 use crate::os::{EventPoller, PollEvent, disable_sigpipe, get_random_bytes, verify_peer_euid};
 use std::ffi::CString;
 use std::fs::{self, DirBuilder};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};

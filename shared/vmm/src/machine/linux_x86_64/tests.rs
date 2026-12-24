@@ -21,6 +21,7 @@ use crate::machine::q35::{
 use crate::machine::{CliParseOutcome, DiskController, DiskCowMode, DiskSpec, PciSlotPlan};
 use crate::mem::FakeStage2Mapper;
 use crate::pci::ecam::PciEcamDevice;
+use crate::skipped::skipped;
 use crate::traits::{FakeIoeventRegistry, MsiMessage};
 
 #[derive(Default)]
@@ -563,13 +564,13 @@ fn pre_jail_bind_splits_and_ovmf_flash_loader_work_cleanly() {
     drop(client);
     srv.shutdown();
 
-    // 3. Com1Serial::new_unstarted + bind_socket -> start_rx_timer + start().
+    // 3. Com1Serial::new_unstarted + bind_socket -> start_threads + start().
     let irq = Arc::new(RecordingIrqChip::default());
     let com1 = Arc::new(Com1Serial::new_unstarted(irq, None).unwrap());
     let serial_sock = dir.path().join("serial.sock");
     let bound_serial = com1.bind_socket(&serial_sock).unwrap();
     assert!(serial_sock.exists());
-    com1.start_rx_timer().unwrap();
+    com1.start_threads().unwrap();
     let mut serial_guard = bound_serial.start().unwrap();
     let mut s_client = UnixStream::connect(&serial_sock).unwrap();
     s_client.write_all(b"Q").unwrap();
@@ -588,7 +589,7 @@ fn pre_jail_bind_splits_and_ovmf_flash_loader_work_cleanly() {
 #[test]
 fn live_kvm_end_to_end_q35_platform_boots_minimal_guest_when_kvm_available() {
     if !Path::new("/dev/kvm").exists() {
-        return;
+        return skipped("no /dev/kvm");
     }
     let Ok(vm) = KvmVm::new(KvmVmConfig {
         create_irqchip: true,
@@ -597,7 +598,7 @@ fn live_kvm_end_to_end_q35_platform_boots_minimal_guest_when_kvm_available() {
         identity_map_addr: Some(X86_KVM_IDENTITY_MAP_ADDR),
         ..Default::default()
     }) else {
-        return;
+        return skipped("/dev/kvm can't be used");
     };
 
     let dir = tempfile::tempdir_in("/tmp").unwrap();
