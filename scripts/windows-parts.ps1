@@ -2,8 +2,8 @@
 # such as CI's, can build a release with them:
 #   powershell -ExecutionPolicy Bypass -File scripts\windows-parts.ps1 make -Firmware FOLDER -TpmLibrary FOLDER -Out FOLDER
 #   powershell -ExecutionPolicy Bypass -File scripts\windows-parts.ps1 fetch [-Out FOLDER] [-From FOLDER]
-# make: checks what windows\firmware\build.ps1 and windows\tpm\build.ps1 left, as an installer's build does, and that no
-#    private key is in it, and writes guesthouse-vmm-parts-HASH.tar with it, HASH being the first 12 digits of its
+# make: checks what windows\firmware\build.ps1 and windows\tpm\build.ps1 left, as an installer's build does, and searches
+#    it for private keys, and writes guesthouse-vmm-parts-HASH.tar with it, HASH being the first 12 digits of its
 #    SHA-256. The same two builds always give the same file. Beside it goes own-vmm-parts.json, the pin: the file's
 #    address once it's published, its size and its SHA-256. It publishes nothing.
 #    -UnmarkedFirmware is for a firmware from before its build noted by what it was built. Whoever gives it says that

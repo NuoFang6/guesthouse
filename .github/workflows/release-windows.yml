@@ -61,9 +61,10 @@ jobs:
 
       # The firmware and the TPM of Guesthouse's own VMM, which a runner can't build: one file at a fixed address, by the
       # SHA-256 in windows/own-vmm-parts.json. Anything wrong with it stops the release. With no pin there is none, and
-      # the build after this stops if the service needs it.
+      # the build after this stops if the service needs it. A tag from before this script goes on without.
       - name: Fetch the parts of Guesthouse's own VMM
         id: parts
+        if: hashFiles('scripts/windows-parts.ps1') != ''
         shell: pwsh
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows-parts.ps1 fetch
 
