@@ -288,7 +288,6 @@ fn damaged_and_foreign_files_are_refused_and_stay_as_they_are() {
     assert!(swapped.contains("neither"), "{swapped}");
 }
 
-/// The hash is right, but it wasn't this code that wrote it.
 #[test]
 fn a_state_says_which_tpm_made_it() {
     let folder = tempfile::tempdir().unwrap();
@@ -304,6 +303,7 @@ fn a_state_says_which_tpm_made_it() {
     }
 }
 
+/// The hash is right, but it wasn't this code that wrote it.
 #[test]
 fn a_number_with_no_room_for_the_next_is_refused() {
     let whole = Disk::new(KIND, &state(0)).cached();
