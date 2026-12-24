@@ -25,6 +25,7 @@ struct Pc {
     listener: Option<u64>,
     does_not_say: bool,
     speaker: Option<&'static str>,
+    does_not_say_which: bool,
     does_not_start: bool,
     looks: usize,
     players: Vec<Played>,
@@ -44,7 +45,8 @@ impl Room for MadeUp {
     }
 
     fn speaker(&mut self) -> Result<Option<String>, String> {
-        Ok(self.0.lock().unwrap().speaker.map(str::to_owned))
+        let pc = self.0.lock().unwrap();
+        if pc.does_not_say_which { Err("no".into()) } else { Ok(pc.speaker.map(str::to_owned)) }
     }
 
     fn play(&mut self, listener: &Listener, _: &PacketPipe) -> Result<Box<dyn Player>, String> {
@@ -224,6 +226,23 @@ fn the_sound_moves_to_the_speaker_that_is_chosen_and_waits_for_one_that_comes() 
     setup.change(|pc| pc.speaker = Some("three"));
     setup.plays_for(SECOND);
     assert_eq!((setup.players().last().unwrap(), setup.running()), (&on(7, "three"), 1));
+}
+
+/// One wrong answer of Windows' is no other speaker, and one that is chosen meanwhile is found afterwards.
+#[test]
+fn a_player_goes_on_while_windows_does_not_say_which_speaker_there_is() {
+    let mut setup = Setup::new(Some(7), Some("one"));
+    setup.plays_for(SECOND);
+    for does_not in [true, false] {
+        setup.change(|pc| pc.does_not_say_which = does_not);
+        setup.plays_for(LOOK * 3);
+        assert_eq!((setup.players(), setup.running()), (vec![on(7, "one")], 1));
+    }
+    setup.change(|pc| (pc.does_not_say_which, pc.speaker) = (true, Some("two")));
+    setup.plays_for(LOOK * 3);
+    setup.change(|pc| pc.does_not_say_which = false);
+    setup.plays_for(LOOK * 3);
+    assert_eq!((setup.players(), setup.running()), (vec![on(7, "one"), on(7, "two")], 1));
 }
 
 #[test]

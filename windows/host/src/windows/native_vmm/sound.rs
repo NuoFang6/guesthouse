@@ -329,15 +329,17 @@ impl Watch {
 
     /// Finds out who and what is there, and ends a player that is for somebody else or on another speaker.
     fn look(&mut self) {
-        let before = (self.logon, self.speaker.take());
+        let before = (self.logon, self.speaker.clone());
         let listener = self.room.listener();
         self.is_known = listener.is_ok();
         self.listener = listener.unwrap_or_else(|why| {
             self.tell(Silent::Unknown, &format!("Windows doesn't say who is signed in: {why}"));
             None
         });
-        // One that isn't known is tried all the same.
-        self.speaker = self.room.speaker().unwrap_or_default();
+        // If Windows doesn't say, it's taken to be the one that it was. That is no reason to end a player.
+        if let Ok(speaker) = self.room.speaker() {
+            self.speaker = speaker;
+        }
         self.logon = self.listener.as_ref().map(|listener| listener.logon);
         let now = (self.logon, self.speaker.clone());
         if self
