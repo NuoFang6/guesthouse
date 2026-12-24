@@ -13,6 +13,7 @@ pub mod network;
 mod own_drive;
 pub mod partition_disk;
 pub mod prepare;
+pub mod reader;
 pub mod ssh;
 
 use crate::events::{Event, Sink};
