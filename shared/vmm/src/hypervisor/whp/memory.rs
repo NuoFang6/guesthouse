@@ -97,14 +97,18 @@ impl Mapping {
             if taken.is_err() {
                 // Some of it may be gone. Windows replaces what is still there.
                 let host = self.host + (part.start - self.ipa) as usize;
-                let back = map(partition, host, &part).is_ok();
-                self.mark(&part, back);
-                self.unsure |= !back;
+                self.not_taken(&part, map(partition, host, &part).is_ok());
                 return taken;
             }
             self.mark(&part, false);
         }
         Ok(())
+    }
+
+    /// Note what became of pieces that Windows didn't take. Unless they are all `back`, the guest may still have some.
+    fn not_taken(&mut self, part: &Range<u64>, back: bool) {
+        self.mark(part, back);
+        self.unsure |= !back;
     }
 
     /// Note whether the guest has these pieces.

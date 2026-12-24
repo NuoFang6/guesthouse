@@ -275,6 +275,7 @@ fn pieces_begin_at_multiples_of_their_size() {
         host: 0,
         writable: true,
         pieces: Some(pieces.to_vec()),
+        unsure: false,
         _owner: None,
     };
     let of_all = ram([true; 3]);
@@ -370,33 +371,23 @@ fn a_guest_uses_ram_again_that_was_given_back() {
     guest.mapper.unmap(0, 16 * MIB as usize).unwrap();
 }
 
-/// Windows takes nothing from a guest that isn't there, so that fails here.
 #[test]
-fn ram_that_can_not_be_taken_stays_or_is_kept_for_good() {
-    let Some(guest) = guest(1, &STAY, 16 * MIB, 0x8000) else { return };
-    let (partition, mappings) = (&*guest.partition, &guest.partition.mappings);
-    let (first, second) = (4 * MIB..6 * MIB, 8 * MIB..10 * MIB);
-    let side = Ram(Arc::downgrade(&guest.partition));
-    let take =
-        |piece: &Range<u64>| side.without_guest(piece.start, 2 * MIB, &mut || panic!("it wasn't taken"));
-    assert_eq!(mappings.access(partition, first.start, 0), Access::Again);
-    unmap(partition, &first).unwrap();
-    let given = mappings.given();
-    assert!(take(&first).is_err());
-    // A processor that left the guest meanwhile tries again.
-    assert_eq!(mappings.access(partition, first.start, given), Access::Again);
-    assert_eq!(guest.there(), std::slice::from_ref(&first));
+fn ram_that_was_not_taken_stays_or_is_kept_for_good() {
+    let Some(mut guest) = guest(1, &[load(4 * MIB), STAY.to_vec()].concat(), 16 * MIB, 0x8000) else { return };
+    let piece = 4 * MIB..6 * MIB;
+    guest.mem.write_u32_le(piece.start, 7).unwrap();
+    let mappings = &guest.partition.mappings;
+    assert_eq!(mappings.access(&guest.partition, piece.start, 0), Access::Again);
+    mappings.lock()[0].not_taken(&piece, true);
+    assert_eq!(guest.there(), std::slice::from_ref(&piece));
     assert!(!mappings.lock()[0].unsure);
-
-    assert_eq!(mappings.access(partition, second.start, 0), Access::Again);
-    unmap(partition, &second).unwrap();
-    have_ram_refused(&guest, true);
-    assert!(take(&second).is_err());
-    have_ram_refused(&guest, false);
-    assert_eq!(guest.there(), std::slice::from_ref(&first));
-    // The guest may still reach the second, so the memory stays.
+    mappings.lock()[0].not_taken(&piece, false);
+    assert!(guest.there().is_empty());
+    // The guest goes on with it.
+    assert_eq!(guest.run(1), [(0, 4, 7)]);
+    // It may have had more than the table says, so the memory stays.
     assert!(guest.mapper.unmap(0, 16 * MIB as usize).is_err());
-    assert_eq!(mappings.lock().len(), 1);
+    assert_eq!(guest.partition.mappings.lock().len(), 1);
 }
 
 #[test]
