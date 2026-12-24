@@ -121,24 +121,38 @@ fn check_madt(t: &[u8], cpus: u32) {
     assert_eq!(dword(t, 36), 0xfee0_0000);
     assert_eq!(dword(t, 40), 1);
     let mut pos = 44;
-    for id in 0..cpus {
+    for id in 0..cpus.min(255) {
         assert_eq!(&t[pos..pos + 8], &[0, 8, id as u8, id as u8, 1, 0, 0, 0]);
         pos += 8;
     }
+    for id in 255..cpus {
+        assert_eq!(&t[pos..pos + 4], &[9, 16, 0, 0]);
+        assert_eq!([4, 8, 12].map(|at| dword(t, pos + at)), [id, 1, id]);
+        pos += 16;
+    }
     assert_eq!(&t[pos..pos + 2], &[1, 12]);
+    assert_ne!(t[pos + 2], 255, "that is every APIC");
     assert_eq!(dword(t, pos + 4), 0xfec0_0000);
     assert_eq!(dword(t, pos + 8), 0);
     pos += 12;
     assert_eq!(&t[pos..pos + 10], &[2, 10, 0, 0, 2, 0, 0, 0, 0, 0]);
     assert_eq!(&t[pos + 10..pos + 20], &[2, 10, 0, 9, 9, 0, 0, 0, 13, 0]);
-    assert_eq!(&t[pos + 20..], &[4, 6, 255, 0, 0, 1]);
+    assert_eq!(&t[pos + 20..pos + 26], &[4, 6, 255, 0, 0, 1]);
+    let of_x2apics: &[u8] = if cpus > 255 { &[10, 12, 0, 0, 255, 255, 255, 255, 1, 0, 0, 0] } else { &[] };
+    assert_eq!(&t[pos + 26..], of_x2apics);
 }
 
 #[test]
 fn acpi_loader_relocates_and_checksums_every_table_with_and_without_tpm_and_smm() {
-    for (num_cpus, tpm_enabled, smm_enabled) in
-        [(1, false, false), (5, true, false), (5, false, true), (64, true, true)]
-    {
+    for (num_cpus, tpm_enabled, smm_enabled) in [
+        (1, false, false),
+        (5, true, false),
+        (5, false, true),
+        (64, true, true),
+        (255, false, false),
+        (256, false, false),
+        (300, false, false),
+    ] {
         let cfg = X86AcpiConfig {
             num_cpus,
             low_ram_size: 2 << 30,

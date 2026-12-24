@@ -39,6 +39,8 @@ guesthouse-firmware-store = { path = "../../windows/firmware" }
 guesthouse-folders = { path = "../../windows/folders" }
 # The packets of the guest's picture, and the graphics card that copies it.
 guesthouse-frames-core.workspace = true
+# As on Linux. The service serves the partitions here.
+guesthouse-nbd-server = { path = "../nbd-server" }
 windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
@@ -92,6 +94,10 @@ smoltcp = { version = "0.14", default-features = false, features = [
 [dev-dependencies]
 guesthouse-tpm = { path = "../tpm", features = ["testing"] }
 tempfile = "3"
+
+# The disk around some partitions, as the service makes it.
+[target.'cfg(windows)'.dev-dependencies]
+guesthouse-drive-layout = { path = "../drive-layout" }
 
 # Has Windows itself make and read disks for the tests.
 [target.'cfg(windows)'.dev-dependencies.windows-sys]

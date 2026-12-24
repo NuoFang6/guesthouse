@@ -74,7 +74,6 @@ pub fn network() -> NetworkDraftVm {
         } else {
             vec![forward("0", "8080", "80"), forward("1", "2222", "22")]
         },
-        new_protocol: "tcp".to_owned(),
         new_host_port: if asked("staged") { "33890".to_owned() } else { String::new() },
         new_guest_port: if asked("staged") { "3389".to_owned() } else { String::new() },
         hyper_v_needed: asked("hyper-v"),

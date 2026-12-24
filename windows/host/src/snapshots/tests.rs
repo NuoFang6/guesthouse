@@ -14,13 +14,13 @@ mod names;
 #[cfg(windows)]
 mod watched;
 mod went_back;
-pub(super) mod whole_life;
+pub(crate) mod whole_life;
 
 /// Disks as files of JSON: a disk's own writes, and its parent by path with the parent's generation
 /// when it was made. A merge changes the parent's generation, so a disk made on it before no longer
 /// reads, as a real one wouldn't. A disk whose parent is gone doesn't read either.
 #[derive(Default)]
-struct Fake {
+pub(crate) struct Fake {
     fail_next: Cell<bool>,
     /// How many more times another program has the disks open.
     in_use: Cell<u32>,
@@ -32,7 +32,7 @@ fn read_file(path: &Path) -> Result<serde_json::Value, String> {
 }
 
 /// What a disk reads as: its parents' writes, then its own.
-fn read(path: &Path) -> Result<Vec<String>, String> {
+pub(crate) fn read(path: &Path) -> Result<Vec<String>, String> {
     let disk = read_file(path)?;
     let mut data = match disk["parent"].as_str() {
         Some(parent) => {
@@ -55,7 +55,7 @@ fn another_identity() -> Value {
     json!(NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
-fn write(path: &Path, what: &str) {
+pub(crate) fn write(path: &Path, what: &str) {
     let mut disk = read_file(path).unwrap();
     disk["data"].as_array_mut().unwrap().push(json!(what));
     disk["gen"] = another_identity();
@@ -163,7 +163,7 @@ impl Disks for Fake {
 }
 
 /// Copies a folder and everything in it, as moving a machine does.
-fn copy_all(from: &Path, to: &Path) {
+pub(crate) fn copy_all(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
@@ -176,9 +176,9 @@ fn copy_all(from: &Path, to: &Path) {
     }
 }
 
-struct Machine {
-    root: PathBuf,
-    disk: PathBuf,
+pub(crate) struct Machine {
+    pub(crate) root: PathBuf,
+    pub(crate) disk: PathBuf,
 }
 
 impl Drop for Machine {
@@ -187,7 +187,7 @@ impl Drop for Machine {
     }
 }
 
-fn machine(test: &str) -> Machine {
+pub(crate) fn machine(test: &str) -> Machine {
     let root = std::env::temp_dir().join(format!("gh-snapshots-{test}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();

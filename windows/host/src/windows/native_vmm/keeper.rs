@@ -16,20 +16,25 @@ use super::start_in;
 use crate::events::Sink;
 use crate::identity::MachineId;
 use crate::native_vmm::{GuestNetwork, PIPES_INSIDE, Pipes, Use};
+use crate::screen;
 use guesthouse_folders::windows::start::Programs;
 use guesthouse_frames_core::memory;
 use guesthouse_hcs::handles::{Rights, copy, shared_memory};
 #[cfg(test)]
 use guesthouse_hcs::process::Process;
 use guesthouse_jail::windows::{Handles, Jail, Jailed};
+use guesthouse_relay::{Through, Way};
 use guesthouse_tpm::windows::{BesideVmm, Started, open_alone};
 use kosm_bus_host::NetHostFwd;
-use kosm_bus_host::net::{NetHelperProgram, NetHelperSetup, StartedNetHelper, start_net_helper};
+use kosm_bus_host::net::{
+    GuestDatagrams, GuestFlow, NetHelperProgram, NetHelperSetup, StartedNetHelper, start_net_helper,
+};
 use std::ffi::OsStr;
 use std::io::{self, PipeReader};
 use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// The most that the VMM may take for itself. The guest's memory and its pictures aren't part of that.
 const MEMORY: usize = 1 << 30;
@@ -49,6 +54,15 @@ pub(super) enum Keeper {
 impl Keeper {
     pub(super) fn of(machine: MachineId) -> Self {
         Keeper::Jail { jail: Jail::for_machine(machine.0, MEMORY), machine: machine.0 }
+    }
+
+    /// The machine's ID, which the containers of all that is started for it are named after.
+    pub(super) fn machine(&self) -> MachineId {
+        match self {
+            Keeper::Jail { machine, .. } => MachineId(*machine),
+            #[cfg(test)]
+            Keeper::Nothing => MachineId(0),
+        }
     }
 
     /// Whether what it starts gets at no more than it's let at. It's all that says so.
@@ -202,6 +216,8 @@ pub(super) struct Beside {
     network: Option<Jailed>,
     /// What serves the machine's shared folders. A guest that took it over loses them with this too.
     folders: Option<Programs>,
+    /// The way to remoteman in the guest, for this program alone.
+    pub(super) view: Option<Through>,
     /// Where the VMM puts the guest's pictures, for each viewer to read.
     pub(super) memory: Option<Arc<OwnedHandle>>,
     /// What the VMM inherits, and what its command line says of that.
@@ -213,6 +229,11 @@ pub(super) struct Beside {
 }
 
 impl Beside {
+    /// Whether the guest had a network that has ended.
+    pub(super) fn network_is_gone(&self) -> bool {
+        self.network.as_ref().is_some_and(|helper| !matches!(helper.try_wait(), Ok(None)))
+    }
+
     fn start(
         program: &Path,
         network: Option<&GuestNetwork>,
@@ -235,6 +256,7 @@ impl Beside {
             let started = start_network(program, network, machine)
                 .map_err(|error| format!("The guest's network didn't start: {error}"))?;
             beside.network = Some(started.helper);
+            beside.view = Some(to_remoteman(started.datagrams));
             let (handles, option) = started.for_vmm.into_parts();
             beside.handles.extend(handles);
             beside.words.extend(["--net-helper-handles".to_owned(), option]);
@@ -257,6 +279,23 @@ impl Beside {
         self.words.extend(words);
         Ok(())
     }
+}
+
+/// Each device that the relay lets in, as the guest's network carries it.
+struct Device(GuestFlow);
+
+impl Way for Device {
+    fn send(&self, data: &[u8]) -> io::Result<()> {
+        self.0.send(data)
+    }
+
+    fn recv(&self, patience: Duration) -> io::Result<Vec<u8>> {
+        self.0.recv(patience)
+    }
+}
+
+fn to_remoteman(guest: GuestDatagrams) -> Through {
+    Through::new(move || Ok(Box::new(Device(guest.open(screen::PORT)?))))
 }
 
 /// The guest gets to other computers and not to this PC, whose own services it could reach otherwise.

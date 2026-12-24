@@ -164,6 +164,7 @@ fn a_tpm_that_cannot_be_the_machines_is_never_replaced_by_a_new_one() {
         let parts = Parts {
             vmm,
             sound_helper: None,
+            camera_helper: None,
             tpm: folder.path("none"),
             folders: folder.path("none"),
             start: Some(start),

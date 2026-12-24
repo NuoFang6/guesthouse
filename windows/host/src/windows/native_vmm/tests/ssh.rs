@@ -95,3 +95,27 @@ fn a_guest_without_a_network_is_reached_on_this_pcs_port_again_after_a_restart()
     assert!(!said.iter().any(|event| matches!(event, Event::Problem(_))), "{said:?}");
     assert!(port_free(port), "it's nobody's any more");
 }
+
+/// The VMM takes no calls for a guest without Hyper-V's sockets, so the machine starts without them.
+#[test]
+fn a_guest_that_may_run_machines_of_its_own_has_no_ssh_without_a_network() {
+    let folder = Folder::new("ssh-nested");
+    let settings = BootSettings { ssh_port: Some(2201), ..real_settings(&folder) };
+    fs::write(&settings.disk, b"no disk").unwrap();
+    Record { guest: Guest::Linux, installed: true, ..Record::default() }.save(&settings.disk).unwrap();
+    let start =
+        Start::Kernel { kernel: folder.path("kernel"), initrd: folder.path("initrd"), append: "".into() };
+    let vmm = PathBuf::from(std::env::var_os("ComSpec").unwrap());
+    let parts = Parts { vmm, sound_helper: None, start: Some(start), ..Parts::in_folder(&folder.0) };
+    let running = Running::with(parts);
+    let made = ready(&settings, &HeldShares::default(), &running).unwrap();
+    assert!(made.calls == Some(2201) && made.told.is_empty(), "{:?}", made.told);
+    drop(made);
+    let nested = BootSettings { nested_virtualization: true, ..settings };
+    let made = ready(&nested, &HeldShares::default(), &running).unwrap();
+    let [Event::Problem(why)] = &made.told[..] else { panic!("{:?}", made.told) };
+    assert!(
+        made.calls.is_none() && why.contains("no SSH") && why.contains("virtual machines of its own"),
+        "{why}"
+    );
+}

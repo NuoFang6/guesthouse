@@ -28,8 +28,12 @@ const MOST_UNSENT: usize = 1 << 20;
 const GREETING: &[u8] = b"{\"execute\":\"qmp_capabilities\"}\n{\"execute\":\"query-mice\",\"id\":\"mice\"}\n";
 const MICE_REPLY: &str = "mice";
 const RESET_EVENT: &str = "RESET";
+const F13: u32 = 183;
+const F24: u32 = 194;
+/// The first Linux key code that can be the number of another key.
+const FIRST_UNSURE_KEY: u32 = 128;
 /// Linux key codes are the PC scan code for the main block. These are the ones that differ.
-const EXTENDED_KEYS: [(u32, u32); 18] = [
+const EXTENDED_KEYS: [(u32, u32); 33] = [
     (96, 0x9C),
     (97, 0x9D),
     (98, 0xB5),
@@ -48,6 +52,21 @@ const EXTENDED_KEYS: [(u32, u32); 18] = [
     (125, 0xDB),
     (126, 0xDC),
     (127, 0xDD),
+    (128, 0xE8),
+    (140, 0xA1),
+    (155, 0xEC),
+    (156, 0xE6),
+    (157, 0xEB),
+    (158, 0xEA),
+    (159, 0xE9),
+    (163, 0x99),
+    (164, 0xA2),
+    (165, 0x90),
+    (166, 0xA4),
+    (172, 0xB2),
+    (173, 0xE7),
+    (217, 0xE5),
+    (226, 0xED),
 ];
 
 #[derive(Default)]
@@ -154,12 +173,26 @@ impl Guest {
         self.send(json!([{"type": "btn", "data": {"button": name, "down": down}}]));
     }
 
+    /// A key that has no name on the socket does nothing.
     pub fn key(&mut self, code: u32, down: bool) {
-        let number = EXTENDED_KEYS.iter().find(|(key, _)| *key == code).map_or(code, |found| found.1);
-        self.send(
-            json!([{"type": "key", "data": {"key": {"type": "number", "data": number}, "down": down}}]),
-        );
+        if let Some(key) = name_of(code) {
+            self.send(json!([{"type": "key", "data": {"key": key, "down": down}}]));
+        }
     }
+}
+
+/// What a key is called on the socket. A number has its high bit for the `E0` before a scan code, so a Linux
+/// code that large would be another key's number. F13 to F24 have names of their own.
+fn name_of(code: u32) -> Option<Value> {
+    let number = match EXTENDED_KEYS.iter().find(|(key, _)| *key == code) {
+        Some((_, number)) => *number,
+        None if (F13..=F24).contains(&code) => {
+            return Some(json!({"type": "qcode", "data": format!("f{}", code - F13 + 13)}));
+        }
+        None if (1..FIRST_UNSURE_KEY).contains(&code) => code,
+        None => return None,
+    };
+    Some(json!({"type": "number", "data": number}))
 }
 
 impl Drop for Guest {
@@ -294,6 +327,23 @@ mod tests {
         next(&commands);
         assert_eq!(next(&commands)["arguments"]["events"][0]["data"]["key"]["data"], 0xC8);
         assert_eq!(next(&commands)["arguments"]["events"][0]["data"]["key"]["data"], 30);
+    }
+
+    #[test]
+    fn every_key_has_a_name_of_its_own_or_none() {
+        let names: Vec<String> = (0..768).filter_map(|code| Some(name_of(code)?.to_string())).collect();
+        assert_eq!(names.iter().collect::<std::collections::HashSet<_>>().len(), names.len());
+        let number = |number: u32| Some(json!({"type": "number", "data": number}));
+        assert_eq!(name_of(30), number(30));
+        assert_eq!((name_of(99), name_of(100)), (number(0xB7), number(0xB8)), "Print Screen and right Alt");
+        // They have the same codes as those two have numbers.
+        assert_eq!(name_of(183), Some(json!({"type": "qcode", "data": "f13"})));
+        assert_eq!(name_of(184), Some(json!({"type": "qcode", "data": "f14"})));
+        assert_eq!(name_of(194), Some(json!({"type": "qcode", "data": "f24"})));
+        // Eject, the keyboard's light, and none at all.
+        for code in [161, 228, 229, 230, 0] {
+            assert_eq!(name_of(code), None, "{code}");
+        }
     }
 
     #[test]

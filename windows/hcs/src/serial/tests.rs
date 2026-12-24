@@ -292,6 +292,23 @@ fn an_account_this_process_may_not_read_is_read_as_the_system() {
 }
 
 #[test]
+fn a_copy_of_a_port_that_another_reads_knows_when_the_other_end_goes() {
+    let name = pipe_name();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let server = serve(&name, move |_| wait.recv());
+    let port = SerialPort::open(&name, &[Server::Process(std::process::id())]).unwrap();
+    let copy = SerialPort::from_opened(port.as_handle().try_clone_to_owned().unwrap());
+    thread::scope(|scope| {
+        let reader = scope.spawn(|| port.read(&mut [0; 16]));
+        assert!(!copy.has_ended());
+        go.send(()).unwrap();
+        assert_eq!(reader.join().unwrap().unwrap(), 0);
+        assert!(copy.has_ended());
+    });
+    server.join().unwrap().unwrap();
+}
+
+#[test]
 fn another_thread_can_end_a_read_that_waits_and_the_port_goes_on() {
     let name = pipe_name();
     let (done, wait) = std::sync::mpsc::channel::<()>();

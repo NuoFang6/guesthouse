@@ -3,9 +3,10 @@
 use super::*;
 
 /// Every file that the installer puts beside the service for it.
-const ALL: [&str; 7] = [
+const ALL: [&str; 8] = [
     VMM,
     SOUND_HELPER,
+    CAMERA_HELPER,
     TPM,
     FOLDERS,
     r"firmware\OVMF_CODE.fd",

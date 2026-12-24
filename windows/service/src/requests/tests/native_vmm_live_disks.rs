@@ -83,6 +83,7 @@ impl Machine {
         let parts = Parts {
             vmm,
             sound_helper: None,
+            camera_helper: None,
             tpm: files.join("none"),
             folders: files.join("none"),
             start: Some(start),

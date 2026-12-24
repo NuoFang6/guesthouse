@@ -14,8 +14,6 @@ use gpui::{Div, IntoElement, ParentElement, SharedString, Styled, div, px};
 
 /// Room for a port's five digits, or the field's name while it is empty.
 const PORT_WIDTH: f32 = 104.0;
-/// The protocols a forward can have, in the order their choice shows them.
-const PROTOCOLS: [&str; 2] = ["TCP", "UDP"];
 
 const HYPER_V_OFF: &str = "Bridged networking needs Windows' Hyper-V virtual switch, which is off.";
 const HYPER_V_RESTART: &str =
@@ -25,7 +23,7 @@ const HYPER_V_RESTART: &str =
 pub(crate) fn render_network(m: &MachineVm, cx: &PageCx) -> Div {
     let p = cx.p;
     let net = &m.network;
-    let mut forwards = section("Port Forwards", p).note("From a port of this PC to a port of the machine.");
+    let mut forwards = section("Port Forwards", p).note("From a TCP port of this PC to one of the machine.");
     if net.forwards.is_empty() {
         forwards = forwards.child(section_block(p).child(row_words("No port forwards yet", "", p)));
     }
@@ -107,17 +105,12 @@ fn forward_row(forward: &PortForwardVm, can_edit: bool, cx: &PageCx) -> Div {
     setting_row(&ports, "", remove.into_any_element(), p)
 }
 
-/// The forward being typed: its protocol, its two ports and the button that adds it.
+/// The forward being typed: its two ports and the button that adds it. It's always TCP, as the service makes no other.
 fn new_forward(net: &NetworkDraftVm, cx: &PageCx) -> Div {
     let p = cx.p;
     let port = |id: &'static str, field, value: &str, name: &str| {
         div().w(px(PORT_WIDTH)).child(cx.text_field(id, field, value, name))
     };
-    let chosen = PROTOCOLS.iter().position(|name| net.new_protocol.eq_ignore_ascii_case(name));
-    // Of two, the one that isn't chosen is the next.
-    let protocol = segmented("net-proto", &PROTOCOLS, chosen, net.can_edit, p, |_| {
-        cx.on(UiAction::CycleForwardProtocol)
-    });
     let ready = net.can_edit && !net.new_host_port.is_empty() && !net.new_guest_port.is_empty();
     let controls = div()
         .flex()
@@ -125,7 +118,6 @@ fn new_forward(net: &NetworkDraftVm, cx: &PageCx) -> Div {
         .items_center()
         .justify_end()
         .gap(px(6.0))
-        .child(protocol)
         .child(port("net-host-port", TextFieldId::PortForwardHost, &net.new_host_port, "Host port"))
         .child(port("net-guest-port", TextFieldId::PortForwardGuest, &net.new_guest_port, "Guest port"))
         .child(clickable_btn(

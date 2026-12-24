@@ -377,9 +377,20 @@ impl Locked {
         Ok(Locked { file, length: partition.length })
     }
 
+    /// Whether that many bytes from `offset` on are all the partition's. Whoever asks for them sees to that too,
+    /// and here it doesn't depend on that.
+    fn holds(&self, offset: u64, bytes: usize) -> std::io::Result<()> {
+        let end = u64::try_from(bytes).ok().and_then(|bytes| offset.checked_add(bytes));
+        if end.is_some_and(|end| end <= self.length) {
+            return Ok(());
+        }
+        Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "that is past the partition's end"))
+    }
+
     /// Fills `buffer` from `offset` bytes into the partition. Both are whole sectors, and the
-    /// buffer is aligned to one.
+    /// buffer is aligned to one. If any of it is past the partition's end, nothing is read.
     pub fn read_at(&self, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+        self.holds(offset, buffer.len())?;
         let mut done = 0;
         while done < buffer.len() {
             let got = self.file.seek_read(&mut buffer[done..], offset + done as u64)?;
@@ -391,7 +402,9 @@ impl Locked {
         Ok(())
     }
 
+    /// The same the other way: all of `buffer` is within the partition, or none of it is written.
     pub fn write_at(&self, offset: u64, buffer: &[u8]) -> std::io::Result<()> {
+        self.holds(offset, buffer.len())?;
         let mut done = 0;
         while done < buffer.len() {
             let wrote = self.file.seek_write(&buffer[done..], offset + done as u64)?;

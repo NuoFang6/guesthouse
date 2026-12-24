@@ -75,6 +75,18 @@ impl MachineConfig {
                 return Err("--vars <vars.fd> is required".to_string());
             }
         }
+        if self.nested {
+            if !cfg!(windows) {
+                return Err("--nested is there on Windows hosts only".to_string());
+            }
+            if self.hyperv_enabled() {
+                return Err(
+                    "--nested 1 and --hyperv on can't be had together, as Windows then keeps the guest's \
+                            messages to the VMBus to itself"
+                        .to_string(),
+                );
+            }
+        }
         if self.uefi_vars.is_some() {
             if !cfg!(windows) {
                 return Err("--uefi-vars is there on Windows hosts only".to_string());
@@ -107,7 +119,12 @@ impl MachineConfig {
             ("--gpupv-iomem-fd", self.gpupv_iomem_fd),
         ];
         let handed_drives = self.disks.iter().filter_map(|disk| disk.handed);
-        inherited_fds.extend(handed_drives.map(|drive| ("--disk-spec fd", Some(drive.fd))));
+        for drive in handed_drives {
+            inherited_fds.push(("--disk-spec fd", Some(drive.fd)));
+            if let HandedDriveKind::NbdPipes { requests } = drive.kind {
+                inherited_fds.push(("--disk-spec requests_fd", Some(requests)));
+            }
+        }
         let scratch_files = self.disks.iter().filter_map(|disk| disk.scratch_fd);
         inherited_fds.extend(scratch_files.map(|fd| ("--disk-spec scratch_fd", Some(fd))));
         for &(flag, fd_opt) in &inherited_fds {
@@ -245,6 +262,18 @@ impl MachineConfig {
         {
             return Err("--frame-sock path must not be empty".to_string());
         }
+        if let Some(ref text) = self.console_log_leave_out {
+            if !cfg!(target_arch = "x86_64") {
+                return Err("--console-log-leave-out is only taken on x86_64".to_string());
+            }
+            if self.console_log.is_none() {
+                return Err("--console-log-leave-out requires --console-log <path>".to_string());
+            }
+            // Each byte that the guest writes is compared with it, and a line has none of these ends.
+            if !(1..=64).contains(&text.len()) || !text.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+                return Err("--console-log-leave-out must be 1 to 64 printable ASCII characters".to_string());
+            }
+        }
         if self.frame_memory.is_some() {
             if !cfg!(windows) {
                 return Err("--frame-memory is only taken on Windows".to_string());
@@ -363,9 +392,13 @@ impl MachineConfig {
             return Err("--no-net 1 conflicts with --kosm-bus containing 'net'".to_string());
         }
         for (idx, disk) in self.disks.iter().enumerate() {
-            if disk.handed.is_some() {
-                if !cfg!(target_os = "linux") {
-                    return Err(format!("disk[{idx}] fd is only taken on Linux"));
+            if let Some(handed) = disk.handed {
+                let over_pipes = matches!(handed.kind, HandedDriveKind::NbdPipes { .. });
+                if over_pipes && !cfg!(windows) {
+                    return Err(format!("disk[{idx}] requests_fd is only taken on Windows"));
+                }
+                if !over_pipes && !cfg!(target_os = "linux") {
+                    return Err(format!("disk[{idx}] fd without a requests_fd is only taken on Linux"));
                 }
                 if !disk.path.as_os_str().is_empty() {
                     return Err(format!("disk[{idx}] has both a path and an fd"));
@@ -432,6 +465,9 @@ impl MachineConfig {
             if path.as_ref().is_some_and(|path| path.as_os_str().is_empty()) {
                 return Err(format!("{flag} path must not be empty"));
             }
+        }
+        if self.camera_sock.is_some() && !self.xhci_active() {
+            return Err("--camera-sock requires xHCI (cannot be combined with --xhci 0)".to_string());
         }
         if self.sound_microphone && self.sound_sock.is_none() {
             return Err("--sound-microphone 1 requires --sound-sock <path>".to_string());

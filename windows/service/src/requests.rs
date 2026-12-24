@@ -8,9 +8,9 @@ use crate::store::{Settings, Store, empty, usable_name};
 use disk_tree::{copy_tree, remove_disks, tree};
 use guesthouse_control::report::pieces;
 use guesthouse_control::{
-    Answer, Bridging, Card, CardInfo, DEFAULT_USER, Distro, Event, HyperV, MachineSettings, NativeVmm,
-    NetworkMode, NewMachine, Request, Share, State, VmmBackend, forwards_refusal, shares_refusal,
-    user_problem, valid_edition,
+    Answer, Bridging, Card, CardInfo, DEFAULT_USER, DESKTOP_PORT, Distro, Event, HyperV, MachineSettings,
+    NativeVmm, NetworkMode, NewMachine, Request, Share, State, VmmBackend, desktop_forward, forwards_refusal,
+    shares_refusal, user_problem, valid_edition,
 };
 use guesthouse_host_windows::events::Sink;
 use guesthouse_host_windows::guest_ctl::GuestCtl;
@@ -20,6 +20,7 @@ use guesthouse_host_windows::network::Network;
 use guesthouse_host_windows::record::Record;
 use guesthouse_host_windows::settings::{self as host_settings, BootSettings, GpuChoice, PrepareSettings};
 use guesthouse_host_windows::snapshots::{self, Disks};
+use guesthouse_relay::Through;
 use guesthouse_remote_view_core::pairing::Event as PairingEvent;
 use guesthouse_remote_view_core::session::Sessions;
 use shares::share_refusal;
@@ -47,8 +48,6 @@ const BRIDGING_KEPT: Duration = Duration::from_secs(30);
 /// How long it's kept while Hyper-V isn't on, when no adapters are read: the host keeps its read of
 /// Hyper-V's feature itself, and reads it again beside a status, never in it.
 const HYPER_V_KEPT: Duration = Duration::from_secs(2);
-/// How long a machine that's been ended has to take its port forwards away, as the service stops.
-const UNMAKE_WAIT: Duration = Duration::from_secs(15);
 
 /// The work done to machines, which only Windows can do.
 pub trait Work: Send + Sync + 'static {
@@ -71,6 +70,14 @@ pub trait Work: Send + Sync + 'static {
     }
     /// Stops at once the machine known by `id`, if there is one, whatever runs it.
     fn end(&self, id: &str);
+    /// Has the machine known by `id`, whose guest was asked to shut down, do so without waiting for its programs.
+    /// Only Guesthouse's own VMM has a way to say that to a guest.
+    fn hurry(&self, _id: &str) {}
+    /// Pauses the machine known by `id`, or has it go on, and tells `sink` where it stands then.
+    /// An error is what follows the machine's name.
+    fn pause(&self, _id: &str, _on: bool, _sink: &dyn Sink) -> Result<(), String> {
+        Err("can't be paused here.".into())
+    }
     /// The owner of the file or folder at `path`, as a SID.
     fn files_owner(&self, path: &Path) -> Option<String>;
     /// The accounts this PC keeps a profile for, as SIDs, Windows' own among them.
@@ -97,6 +104,11 @@ pub trait Work: Send + Sync + 'static {
     /// can be, which stays open until what comes back is dropped, and has taken its announcement
     /// back and let go of its port once it has been.
     fn open_view(&self, view: &ViewSettings) -> Result<Opened, String>;
+    /// How other devices' datagrams get to remoteman in the guest of the machine with this ID, if that runs on
+    /// Guesthouse's own VMM now and has a network. Its guest has no address on this PC.
+    fn way_to_view(&self, _id: &str) -> Option<Through> {
+        None
+    }
     /// This PC's own addresses now, which a Windows guest lets reach its screen's port.
     fn this_pcs_addresses(&self) -> Vec<std::net::Ipv4Addr> {
         guesthouse_host_windows::screen::this_pcs_addresses()
@@ -209,6 +221,8 @@ pub use remote_view::{Opened, Unannounced, ViewSettings, open_relay};
 /// HCS's ID for a machine, which also names its pipes. `boot` stops any machine with its ID that's
 /// still there, so it's never another program's.
 pub use guesthouse_control::vm_id;
+#[cfg(windows)]
+pub(crate) use stop_all::{GRACE, Stops, UNMAKE_WAIT};
 
 /// What a machine's place is given beyond the files being moved to it, in bytes, to be free.
 const SPARE: u64 = 64 << 20;
@@ -332,7 +346,10 @@ impl<W: Work> Service<W> {
             Request::Start { name } => self.start(&name, connection),
             Request::Stop { name } => self.stop(&name),
             Request::End { name } => self.end(&name),
+            Request::Pause { name } => self.pause(&name, true),
+            Request::Continue { name } => self.pause(&name, false),
             Request::Screen { name } => self.screen(&name),
+            Request::RemoteDesktop { name } => self.remote_desktop(&name),
             Request::View { name } => self.view(&name),
             Request::Delete { name } => self.delete(&name),
             Request::Change { name, settings } => self.change(&name, settings, connection),
@@ -362,47 +379,6 @@ impl<W: Work> Service<W> {
             Request::CapturePreview { name } => self.capture_preview(&name),
         };
         let _ = connection.send(&answer);
-    }
-
-    /// Asks every running machine's guest to shut down, waits up to `grace` for them, and stops
-    /// the rest at once, for when the service itself stops.
-    pub fn stop_all(&self, grace: Duration) {
-        let until = Instant::now() + grace;
-        while self.ask_all_to_stop() && Instant::now() < until {
-            thread::sleep(Duration::from_millis(250));
-        }
-        let left: Vec<String> = self
-            .machines
-            .lock()
-            .iter()
-            .filter(|(_, entry)| entry.stop.is_some())
-            .map(|(name, _)| name.clone())
-            .collect();
-        for name in &left {
-            self.work.end(&vm_id(name));
-        }
-        // An ended machine's boot ends, and its forwards are taken away, on their own threads.
-        let until = Instant::now() + UNMAKE_WAIT;
-        while Instant::now() < until && self.machines.lock().values().any(|entry| entry.stop.is_some()) {
-            thread::sleep(Duration::from_millis(50));
-        }
-    }
-
-    /// Asks the guest of each machine that runs to shut down, but for one that is doing so already: asked
-    /// again, that would be ended at once. One that shuts down only to start again, as Windows does on Hyper-V
-    /// for its card, is asked once it has. Says whether any machine still runs.
-    fn ask_all_to_stop(&self) -> bool {
-        let mut any = false;
-        for entry in self.machines.lock().values_mut() {
-            let Some(stop) = &entry.stop else { continue };
-            any = true;
-            let stopping = matches!(entry.state, State::Stopping | State::StoppingStalled);
-            if !entry.asked_to_stop && !stopping {
-                entry.asked_to_stop = true;
-                stop.store(true, Ordering::SeqCst);
-            }
-        }
-        any
     }
 
     fn cards(&self) -> Vec<CardInfo> {
@@ -488,15 +464,14 @@ impl<W: Work> Service<W> {
             entry.state = State::Starting;
             // What the guest said last run isn't where its forwards lead until it says it again.
             entry.run_address = None;
+            entry.run_forwards.clear();
+            self.forget_guest_address(&name);
             entry.console_pipe = None;
         }
         let store = &self.machines.store;
         let disk = store.disk(&name);
         drop_installer(store, &name, &disk);
-        let (entry_settings, remote_view) = {
-            let entries = self.machines.lock();
-            (entries[&name].settings.clone(), entries[&name].remote_view.allow_remote_view)
-        };
+        let entry_settings = self.machines.lock()[&name].settings.clone();
         let (held, shares) = self.hold_shares(&name, &entry_settings, connection);
         let host_addresses = self.work.this_pcs_addresses();
         if let Some(entry) = self.machines.lock().get_mut(&name) {
@@ -514,14 +489,15 @@ impl<W: Work> Service<W> {
             processors: entry_settings.processors,
             gpu: gpu_choice(&entry_settings.card),
             console_access: self.work.console_access(entry_settings.owner.as_deref()),
+            owner: entry_settings.owner.clone(),
             nvapi_wrapper: entry_settings.nvapi_wrapper,
             tpm: entry_settings.tpm,
             nested_virtualization: entry_settings.nested_virtualization,
+            camera: entry_settings.camera,
             vmm_backend: entry_settings.vmm_backend,
             network: entry_settings.network,
             shares,
             forwards: forwards::forwards_of_its_vmm(&entry_settings),
-            remote_view,
             bridge: match &entry_settings.network_mode {
                 NetworkMode::Shared => None,
                 NetworkMode::Bridged { adapter } => Some(adapter.clone()),
@@ -617,6 +593,7 @@ impl<W: Work> Service<W> {
         match self.machines.store.remove(&name) {
             Ok(()) => {
                 entries.remove(&name);
+                self.forget_guest_address(&name);
                 Answer::Ok
             }
             Err(reason) => Answer::Refused { reason },
@@ -945,11 +922,13 @@ pub(crate) mod mcp;
 mod moving;
 mod owners;
 mod pairing;
+mod pausing;
 mod remote_view;
 mod screens;
 mod shares;
 mod ssh_port;
 mod status;
+mod stop_all;
 
 #[cfg(test)]
 mod tests;

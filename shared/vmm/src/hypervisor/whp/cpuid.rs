@@ -31,6 +31,10 @@ pub(super) const HYPERV_FEATURES: u64 = 1 // HypervisorPresent
     | 1 << 27 // NotifyLongSpinWait
     | 1 << 29; // SignalEvents
 
+/// What Hyper-V has besides for a guest with VMs on Intel: EnlightenedVmcs and NestedDebugCtl. Windows
+/// names both on AMD too, where there is nothing they could be of use for.
+pub(super) const NESTED_ON_INTEL: u64 = 1 << 32 | 1 << 33;
+
 /// Bits to replace in one leaf. The others stay as Windows has them.
 #[derive(Copy, Clone, Default)]
 struct Change {
@@ -99,10 +103,29 @@ pub(super) fn one_socket(count: u32, amd: bool) -> Vec<WHV_X64_CPUID_RESULT2> {
     leaves
 }
 
-/// The leaf with what a guest may do, and in it the one hypercall that Windows leaves to us.
-pub(super) fn may_post_messages() -> WHV_X64_CPUID_RESULT2 {
+/// The leaf with what a guest may do, and in it what Windows leaves to us: the registers for a crash, and with a VMBus
+/// the one hypercall.
+pub(super) fn may_say_more(vmbus: bool) -> WHV_X64_CPUID_RESULT2 {
     const POST_MESSAGES: u32 = 1 << 4;
-    Change { ebx: (POST_MESSAGES, POST_MESSAGES), ..Default::default() }.of(0x4000_0003, None, None)
+    const CRASH_REGISTERS: u32 = 1 << 10;
+    let messages = if vmbus { POST_MESSAGES } else { 0 };
+    Change { ebx: (messages, messages), edx: (CRASH_REGISTERS, CRASH_REGISTERS), ..Default::default() }.of(
+        0x4000_0003,
+        None,
+        None,
+    )
+}
+
+/// The leaf with what Hyper-V does for a guest with VMs, without its hypercalls to flush what those have cached of
+/// their memory. Windows names them there, but fails the calls of a partition like ours. OpenVMM found that. Without
+/// them the guest has its processor do it.
+pub(super) fn without_flushes_for_guests() -> WHV_X64_CPUID_RESULT2 {
+    /// Has Windows answer such calls of the inner guests itself, which nobody has tried here.
+    const FLUSH_FOR_INNER_GUESTS: u32 = 1 << 17;
+    const FLUSH_ON_INTEL: u32 = 1 << 18;
+    const FLUSH_ON_AMD: u32 = 1 << 22;
+    let flushes = FLUSH_FOR_INNER_GUESTS | FLUSH_ON_INTEL | FLUSH_ON_AMD;
+    Change { eax: (0, flushes), ..Default::default() }.of(0x4000_000a, None, None)
 }
 
 /// `leaf` in which processor `vcpu` finds its place among `count`.
@@ -116,7 +139,7 @@ fn place_of(leaf: u32, vcpu: u32, count: u32) -> [WHV_X64_CPUID_RESULT2; 3] {
 }
 
 /// Whether this PC's processor is one of those with AMD's leaves.
-pub(super) fn host_is_amd() -> bool {
+pub(crate) fn host_is_amd() -> bool {
     let leaf = std::arch::x86_64::__cpuid(0);
     let vendor = [leaf.ebx, leaf.edx, leaf.ecx].map(u32::to_le_bytes);
     matches!(vendor.as_flattened(), b"AuthenticAMD" | b"HygonGenuine")
@@ -204,13 +227,39 @@ mod tests {
         const SIGNAL_EVENTS: u32 = 1 << 5;
         for (vmbus, expected) in [(false, SIGNAL_EVENTS), (true, POST_MESSAGES | SIGNAL_EVENTS)] {
             vm.partition.describe_processors(vmbus).unwrap();
-            let rights = ask(&vm, vcpu, 0, CPUID, 0x4000_0003, 0)[1];
+            let [_, rights, _, features] = ask(&vm, vcpu, 0, CPUID, 0x4000_0003, 0);
             assert_eq!(rights & (POST_MESSAGES | SIGNAL_EVENTS), expected, "0x{rights:x}");
+            assert_ne!(features & 1 << 10, 0, "the registers for a crash in 0x{features:x}");
         }
         for (msr, what) in [(0x4000_0022, "TSC"), (0x4000_0023, "local APIC")] {
             let [low, _, _, high] = ask(&vm, vcpu, 0, RDMSR, 0, msr);
             let hz = u64::from(high) << 32 | u64::from(low);
             assert!((1_000_000..20_000_000_000).contains(&hz), "{what} at {hz} Hz");
+        }
+    }
+
+    /// More than a VMM's test can start on most PCs. An ID has eight bits in some leaves, and 255 is no processor's.
+    #[test]
+    fn the_leaves_of_many_processors_agree_with_each_other() {
+        for count in [2, 64, 65, 128, 129, 255] {
+            let leaves = one_socket(count, true);
+            let of = |function, index, vcpu: Option<u32>| {
+                let leaf = leaves.iter().find(|leaf| {
+                    (leaf.Function, leaf.Index) == (function, index)
+                        && vcpu.is_none_or(|vcpu| leaf.VpIndex == vcpu)
+                });
+                leaf.unwrap().Output
+            };
+            assert_eq!(of(1, 0, None).Ebx >> 16, count);
+            let cores = of(0x8000_0008, 0, None).Ecx;
+            let bits = cores >> 12;
+            assert_eq!(cores & 0xff, count - 1);
+            assert!(count <= 1 << bits && count > 1 << (bits - 1), "{count} in {bits} bits");
+            for vcpu in 0..count {
+                let [threads, socket] = [0, 1].map(|index| of(0xb, index, Some(vcpu)));
+                assert_eq!((threads.Eax, threads.Ebx, threads.Edx), (0, 1, vcpu));
+                assert_eq!((socket.Eax, socket.Ebx, socket.Edx), (bits, count, vcpu));
+            }
         }
     }
 }

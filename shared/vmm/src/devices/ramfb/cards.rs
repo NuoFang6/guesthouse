@@ -19,6 +19,9 @@ pub trait Cards: Send + 'static {
     fn list(&self) -> io::Result<Vec<(String, Self::Adapter)>>;
 
     fn open(&self, adapter: &Self::Adapter) -> io::Result<Self::Card>;
+
+    /// The viewer has gone, and with it all that it was given.
+    fn start_over(&self) {}
 }
 
 /// How far a copy is.
