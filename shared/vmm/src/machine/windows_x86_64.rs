@@ -227,7 +227,7 @@ impl WindowsMachine {
             io_apic: Some(irq.io_apic()),
         })?;
         video::add(cfg, &mem, &mapper, vmbus.as_ref(), board.ramfb.as_ref())?;
-        board.com1.start_rx_timer().map_err(|e| format!("start COM1 RX timer: {e}"))?;
+        board.com1.start_threads().map_err(|e| format!("start the threads of COM1: {e}"))?;
         if let Some(card) = &net_card {
             card.start_worker().map_err(|e| format!("start the network card: {e}"))?;
         }
