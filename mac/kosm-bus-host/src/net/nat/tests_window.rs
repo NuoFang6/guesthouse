@@ -167,6 +167,8 @@ struct Connection {
     end: u32,
     furthest: u32,
     received: Vec<u8>,
+    /// Segments with data from before `got`.
+    again: usize,
 }
 
 impl Connection {
@@ -209,10 +211,17 @@ impl Connection {
             end,
             furthest: end,
             received,
+            again: 0,
         };
         this.ack();
         this.turn();
         this
+    }
+
+    /// Says what it got, and how much room it has.
+    fn say(&mut self, window: u16) {
+        let tcp = Tcp { seq: self.sent, ack: self.got, window, ..PLAIN };
+        self.nat.engine.process_guest_frame(&frame(self.v6, true, self.port, tcp));
     }
 
     fn send(&mut self, seq: u32, data: &[u8]) {
@@ -255,8 +264,9 @@ impl Connection {
             if after(self.end, self.furthest) {
                 self.furthest = self.end;
             }
+            let data = &tcp[usize::from(tcp[12] >> 4) * 4..];
+            self.again += usize::from(!data.is_empty() && after(self.got, number(tcp, 4)));
             if number(tcp, 4) == self.got {
-                let data = &tcp[usize::from(tcp[12] >> 4) * 4..];
                 self.received.extend(data);
                 self.got = self.got.wrapping_add(data.len() as u32);
             }
@@ -335,6 +345,85 @@ fn a_guest_never_has_to_send_anything_again() {
             assert_eq!(connection.socket().send_queue(), 0, "an ACK is dropped (IPv6: {v6})");
         }
         assert!(read == connection.data(connection.first, read.len() as u32), "it came changed");
+    }
+}
+
+#[test]
+fn what_a_guest_threw_away_comes_again_at_once() {
+    const SIZE: usize = 100_000;
+    let data: Vec<u8> = (0..SIZE).map(|n| (n % 241) as u8).collect();
+    for (v6, window) in [(false, 5), (false, 0x2000), (true, 5), (true, 0x2000)] {
+        let what = format!("IPv6: {v6}, window: {window}");
+        let mut connection = Connection::new(v6);
+        for kept in [1000, 0, SIZE - 1] {
+            assert_eq!(connection.program.write(&data).unwrap(), SIZE);
+            let start = connection.got;
+            let late = Instant::now() + Duration::from_secs(30);
+            while connection.received.len() < SIZE {
+                assert!(Instant::now() < late, "{} bytes came ({what})", connection.received.len());
+                connection.turn();
+            }
+            // Its memory is full. It keeps the first bytes only, and shuts its window.
+            connection.received.truncate(kept);
+            connection.got = start.wrapping_add(kept as u32);
+            connection.say(0);
+            for _ in 0..10 {
+                assert_eq!(connection.turn(), 0, "a guest without room is sent something ({what})");
+            }
+            // From the word of new room on, each turn brings the next bytes, without any wait.
+            while connection.received.len() < SIZE {
+                connection.say(window);
+                let before = connection.received.len();
+                connection.turn();
+                assert!(connection.received.len() > before, "nothing comes after {before} bytes ({what})");
+            }
+            assert!(connection.received == data, "it came changed ({what})");
+            connection.ack();
+            connection.turn();
+            assert_eq!(connection.socket().send_queue(), 0, "it isn't done ({what})");
+            assert_eq!(connection.turn(), 0, "something comes for nothing ({what})");
+            connection.received.clear();
+        }
+    }
+}
+
+/// A program in it reads slowly. It has thrown nothing away.
+#[test]
+fn a_guest_that_was_only_full_gets_nothing_twice() {
+    const STEP: u32 = 1 << 7;
+    const ROOM: u32 = 0x2000 * STEP;
+    let data: Vec<u8> = (0..3 * ROOM).map(|n| (n % 241) as u8).collect();
+    for v6 in [false, true] {
+        let mut connection = Connection::new(v6);
+        let mut written = 0;
+        let mut shut = 0;
+        let mut acked = connection.got;
+        let mut end = acked.wrapping_add(ROOM);
+        // Until it is full, its window ends at the same place, and never before that.
+        let mut say = |connection: &mut Connection, ack: u32| {
+            let steps = end.wrapping_sub(ack).div_ceil(STEP);
+            end = ack.wrapping_add(steps * STEP);
+            let got = std::mem::replace(&mut connection.got, ack);
+            connection.say(steps as u16);
+            connection.got = got;
+            if steps == 0 {
+                end = end.wrapping_add(ROOM);
+                shut += 1;
+            }
+        };
+        let late = Instant::now() + Duration::from_secs(60);
+        while connection.received.len() < data.len() {
+            assert!(Instant::now() < late, "{} bytes came (IPv6: {v6})", connection.received.len());
+            written += connection.program.write(&data[written..]).unwrap_or(0);
+            connection.turn();
+            // With much on the way, it has seen only half of it when it answers.
+            let new = connection.got.wrapping_sub(acked);
+            acked = acked.wrapping_add(if new > 10_000 { new / 2 } else { new });
+            say(&mut connection, acked);
+        }
+        assert!(connection.received == data, "it came changed (IPv6: {v6})");
+        assert!(shut > 1, "it was never full (IPv6: {v6})");
+        assert_eq!(connection.again, 0, "segments that came again (IPv6: {v6})");
     }
 }
 
