@@ -389,7 +389,7 @@ fn an_inner_guest_finds_its_code_and_its_tables_where_the_outer_one_has_not_been
     check_it_got_more(inner);
 }
 
-/// The emulator looks for the place itself then, before the inner guest has been there.
+/// The emulator looks for the place itself then, before the inner guest has been there. That one finds the same after it.
 #[test]
 fn an_inner_guest_copies_from_a_port_to_where_the_outer_one_has_not_been() {
     #[rustfmt::skip]
@@ -399,9 +399,13 @@ fn an_inner_guest_copies_from_a_port_to_where_the_outer_one_has_not_been() {
         0xba, 0x10, 0x00, // mov dx, 0x10
         0xb9, 0x04, 0x00, // mov cx, 4
         0xf3, 0x6c,       // rep insb
+        0x66, 0xa1, 0x00, 0x60, // mov eax, [MORE_PAGE]
+        0x66, 0xe7, 0x10,       // out 0x10, eax
     ]);
     let Some((inner, more)) = inner_with_more(&code, MORE_PAGE) else { return };
+    let ports = Arc::clone(&inner.guest.vm.ports);
     check_it_got_more(inner);
+    assert_eq!(ports.seen()[0], (0, 4, 0x5050_5050));
     assert_eq!(more.read_u64_le(MORE), Some(0x5050_5050));
 }
 
