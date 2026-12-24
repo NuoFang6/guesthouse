@@ -306,6 +306,15 @@ impl Connection {
         self.turn();
     }
 
+    /// Nothing more fits into the guest's queue, nor behind it.
+    fn fill_queue(&mut self) {
+        let sink = &mut self.nat.engine.dev.tx_sink;
+        while sink.has_space_for(1514) {
+            sink.send_frame(&[0; 1514]);
+        }
+        (0..64).for_each(|_| sink.send_frame(&[0; 1514]));
+    }
+
     fn socket(&mut self) -> &mut Socket<'static> {
         let handle = self.nat.engine.tcp_conns.values().next().unwrap().smol_handle;
         self.nat.engine.sockets.get_mut(handle)
@@ -396,10 +405,72 @@ fn what_a_guest_threw_away_comes_again_at_once() {
     }
 }
 
+/// It takes only what comes next, and says nothing of what it throws away behind that.
+#[test]
+fn a_guest_that_stays_short_of_memory_misses_nothing_for_long() {
+    const SIZE: usize = 8 << 20;
+    let data: Vec<u8> = (0..SIZE).map(|n| (n % 241) as u8).collect();
+    for v6 in [false, true] {
+        let mut connection = Connection::new(v6);
+        let (mut written, mut acked, mut rounds, mut most) = (0, 0, 0, 0);
+        let late = Instant::now() + Duration::from_secs(60);
+        for shut_at in [1 << 20, 2 << 20] {
+            // It gets a buffer full, keeps the first bytes, and shuts its window.
+            while connection.received.len() < shut_at {
+                assert!(Instant::now() < late, "{} bytes came (IPv6: {v6})", connection.received.len());
+                written += connection.program.write(&data[written..]).unwrap_or(0);
+                connection.turn();
+                if connection.received.len() < shut_at {
+                    acked = connection.received.len();
+                    connection.ack();
+                }
+            }
+            while connection.turn() > 0 {}
+            let kept = acked + 1000;
+            assert!(kept < connection.received.len());
+            connection.got = connection.got.wrapping_sub((connection.received.len() - kept) as u32);
+            connection.received.truncate(kept);
+            connection.say(0);
+            connection.turn();
+            let end = connection.received.len() + connection.socket().send_queue();
+            connection.ack();
+            while connection.received.len() < end {
+                written += connection.program.write(&data[written..]).unwrap_or(0);
+                let (before, again) = (connection.received.len(), connection.again);
+                connection.turn();
+                assert!(
+                    connection.received.len() > before,
+                    "nothing comes after {before} bytes (IPv6: {v6})"
+                );
+                // A guest would wait with its ACK if a single segment came only once.
+                let is_answered_at_once =
+                    connection.again > again || connection.received.len() - before > 1460;
+                assert!(is_answered_at_once, "it comes once after {before} bytes (IPv6: {v6})");
+                acked = connection.received.len();
+                connection.ack();
+                rounds += 1;
+            }
+        }
+        // Its own window counts again.
+        while connection.received.len() < SIZE {
+            assert!(Instant::now() < late, "{} bytes came (IPv6: {v6})", connection.received.len());
+            written += connection.program.write(&data[written..]).unwrap_or(0);
+            let before = connection.received.len();
+            connection.turn();
+            most = most.max(connection.received.len() - before);
+            connection.ack();
+        }
+        assert!(connection.received == data, "it came changed (IPv6: {v6})");
+        assert!(rounds > 100, "nothing was missing (IPv6: {v6})");
+        assert!(most > 100_000, "{most} bytes at once at most (IPv6: {v6})");
+    }
+}
+
 /// Its queue is full just when it is to get again what it threw away.
 #[test]
 fn what_is_sent_again_waits_for_room_in_the_queue() {
     // It shuts its window (0), sends an ACK (a), data of its own (d) or its FIN (f), and the NAT has a turn (t).
+    // It throws away what comes, and its queue is full again (x). It has more and more room (1, 2, 3).
     let kinds = [
         "0at",
         "aaaat",
@@ -416,6 +487,9 @@ fn what_is_sent_again_waits_for_room_in_the_queue() {
         "aaaaft",
         "aaaatft",
         "0atft",
+        "0axd123t",
+        "0axd123tttt",
+        "0axaaat",
     ];
     thread::scope(|scope| {
         for does in kinds {
@@ -448,17 +522,18 @@ fn it_gets_what_it_misses_after(does: &str, v6: bool, is_idle: bool) {
         }
         connection.received.truncate(kept);
         connection.got = start.wrapping_add(kept as u32);
-        let engine = &mut connection.nat.engine;
-        while engine.dev.tx_sink.has_space_for(1514) {
-            engine.dev.tx_sink.send_frame(&[0; 1514]);
-        }
-        (0..64).for_each(|_| engine.dev.tx_sink.send_frame(&[0; 1514]));
+        connection.fill_queue();
         for does in does.chars() {
             match does {
                 '0' => connection.say(0),
                 'a' => connection.ack(),
                 'd' => connection.send_new(10),
                 'f' => connection.finish(),
+                'x' => {
+                    while !connection.nat.answers().is_empty() {}
+                    connection.fill_queue();
+                }
+                '1'..='9' => connection.say(0x2000 + does as u16),
                 _ => {
                     let engine = &mut connection.nat.engine;
                     engine.dev.tx_sink.drain_deferred();
