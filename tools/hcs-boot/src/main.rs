@@ -147,6 +147,7 @@ impl Options {
             edition: self.edition.clone(),
             size_gb: self.size_gb,
             gpu: self.gpu_choice(),
+            room_for: None,
             desktop: self.desktop,
         }
     }

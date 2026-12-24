@@ -43,8 +43,8 @@ pub struct Settings {
     pub memory_mb: u64,
     pub processors: u32,
     pub card: Card,
-    /// The card that it had before it was given none. A Linux guest's files disk was made with room for that one's
-    /// driver, so it can have it back.
+    /// While it has no card, the one that it can be given: the one it had before, or for a Linux guest that was made
+    /// without one the card that was this PC's default then. Its files disk has room for that one's driver.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub had_card: Option<Card>,
     /// The address the guest last reported.

@@ -277,10 +277,16 @@ impl<W: Work> Service<W> {
             None => Ok(machine.image.clone()),
         };
         let card = machine.given_card();
+        // One that is made without a card can be given this PC's default one later. It's kept by its name, as the
+        // default can be another by then.
+        let default_card = || self.cards().into_iter().find(|known| known.default);
+        let room_for =
+            if card == Card::None { default_card().map(|known| Card::Named(known.name)) } else { None };
         let prepare = |image: PathBuf| {
             let settings = PrepareSettings {
                 size_gb: machine.size_gb,
                 gpu: gpu_choice(&card),
+                room_for: room_for.as_ref().map(gpu_choice),
                 user,
                 edition: machine.edition.trim().to_owned(),
                 desktop: machine.desktop.map(|desktop| match desktop {
@@ -303,7 +309,14 @@ impl<W: Work> Service<W> {
             }
         });
         let made = made.and_then(|()| {
-            let settings = self.machines.lock().get(&name).map(|entry| entry.settings.clone());
+            // Only a Linux guest has a files disk, and which system the image holds is known by now.
+            let is_linux = Record::load(&disk).is_ok_and(|record| record.guest == Guest::Linux);
+            let settings = self.machines.lock().get_mut(&name).map(|entry| {
+                if is_linux {
+                    entry.settings.had_card = room_for.clone();
+                }
+                entry.settings.clone()
+            });
             settings.map_or(Ok(()), |settings| store.save(&name, &settings))
         });
         match &made {

@@ -10,6 +10,7 @@ use std::sync::mpsc::{Sender, channel};
 struct Pretend {
     fail_prepare: bool,
     linux_installer: Option<PathBuf>,
+    has_no_card: bool,
     ended: Mutex<Vec<String>>,
     /// Each viewer asked for: the machine's ID, and whether it's a Linux guest.
     viewers: Mutex<Vec<(String, bool)>>,
@@ -240,6 +241,9 @@ impl Work for Pretend {
     }
 
     fn cards(&self) -> Vec<CardInfo> {
+        if self.has_no_card {
+            return Vec::new();
+        }
         vec![
             CardInfo { name: "Radeon Graphics".into(), memory_mb: Some(512), default: false },
             CardInfo { name: "NVIDIA GeForce RTX 5090".into(), memory_mb: Some(32 * 1024), default: true },

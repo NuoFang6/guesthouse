@@ -5,7 +5,7 @@ use super::own_vmm::not_ready;
 use super::*;
 use guesthouse_host_windows::firmware_state::{refusal_on_hyper_v, refusal_on_the_own};
 
-/// Why Linux machine `name` can't have a card other than the one it was `made_for`.
+/// Why Linux machine `name` can't have a card other than the one that there is room for, which it was `made_for`.
 fn other_card_refusal(name: &str, made_for: &Card, from_drive: bool) -> String {
     let had = match made_for {
         Card::None => {
@@ -23,14 +23,11 @@ fn other_card_refusal(name: &str, made_for: &Card, from_drive: bool) -> String {
         Card::Named(card) => card,
     };
     let why = if from_drive {
-        format!("The system on {name}'s drive is set up with the driver of the card it had")
+        format!("The system on {name}'s drive is set up with the driver of one card")
     } else {
-        format!("{name}'s files disk was made for the driver of the card it had")
+        format!("{name}'s files disk was made for the driver of one card")
     };
-    format!(
-        "{why}, so its card can't change to another yet, only to None and back to {had}. Its memory and processors \
-         can change."
-    )
+    format!("{why}, so its card can only be {had} or None for now. Its memory and processors can change.")
 }
 
 impl<W: Work> Service<W> {
@@ -115,7 +112,7 @@ impl<W: Work> Service<W> {
             // Without a card its files disk only has room to spare: a start leaves the last driver on it.
             if record.guest == Guest::Linux
                 && wanted.card != Card::None
-                && resolved(&wanted.card, &cards) != resolved(&made_for, &cards)
+                && (made_for == Card::None || resolved(&wanted.card, &cards) != resolved(&made_for, &cards))
             {
                 return Answer::Refused { reason: other_card_refusal(&name, &made_for, from_drive) };
             }
@@ -265,9 +262,9 @@ mod tests {
     fn the_refusal_names_the_card_and_says_what_holds_for_where_the_machine_starts_from() {
         let named = Card::Named("Radeon Graphics".into());
         for (made_for, from_drive, starts, back) in [
-            (&named, false, "u's files disk was made for", "back to Radeon Graphics."),
-            (&Card::Default, false, "u's files disk was made for", "back to Auto."),
-            (&named, true, "The system on u's drive", "back to Radeon Graphics."),
+            (&named, false, "u's files disk was made for", "can only be Radeon Graphics or None"),
+            (&Card::Default, false, "u's files disk was made for", "can only be Auto or None"),
+            (&named, true, "The system on u's drive", "can only be Radeon Graphics or None"),
             (&Card::None, false, "u was made without a card, and its files disk", "can't be given one yet."),
             (
                 &Card::None,

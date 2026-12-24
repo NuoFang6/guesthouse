@@ -212,7 +212,7 @@ fn a_card_that_the_person_chose_stays_whatever_runs_the_machine() {
 }
 
 #[test]
-fn a_linux_machine_without_a_card_is_told_that_it_stays_so() {
+fn a_linux_machine_without_a_card_is_told_that_it_stays_so_where_the_pc_has_none() {
     let stays = |main: &Main| {
         let note = view_model::build(main).new_machine.card_note;
         note.is_some_and(|note| note.ends_with("can't be given one later."))
@@ -230,6 +230,9 @@ fn a_linux_machine_without_a_card_is_told_that_it_stays_so() {
         // Chosen on Hyper-V, it's the same.
         after(&mut main, [UiAction::ToggleNewNative, UiAction::SelectNewCard(1)]);
         assert_eq!((main.form.given_card(), stays(&main)), (Card::None, linux), "{choice:?}");
+        // A PC with a card leaves room for it.
+        main.seen.as_mut().unwrap().cards = cards();
+        assert!(!stays(&main), "{choice:?}");
     }
 }
 
