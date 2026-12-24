@@ -406,7 +406,10 @@ pub fn repair(disk: &Path, disks: &dyn Disks) -> Result<bool, String> {
     }
     // The machine went back, and its new disk is in place. What goes with that comes after it, the index last.
     let new = going_back(disk);
-    if !new.exists() {
+    if new.exists() {
+        // It was never put in place, and neither was what goes with it.
+        let _ = forget(&new);
+    } else {
         place_beside(&new, disk)?;
     }
     if let Some(id) = another_than(index.current, disk, disk, &index, disks) {
