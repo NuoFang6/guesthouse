@@ -18,8 +18,6 @@ path = "src/relay.rs"
 guesthouse-account-core.workspace = true
 # What a guest's unattended install is given, as each host makes it.
 guesthouse-answers-core.workspace = true
-# Time without a sleep of this PC.
-guesthouse-basics.workspace = true
 # The events it says what it does in, as the service sends them on to the app.
 guesthouse-control.workspace = true
 guesthouse-hcs.workspace = true
@@ -49,6 +47,8 @@ guesthouse-jail.workspace = true
 guesthouse-kosm-bus-host = { path = "../../mac/kosm-bus-host" }
 guesthouse-tpm = { path = "../../shared/tpm" }
 guesthouse-frames-core.workspace = true
+# Time without a sleep of this PC.
+guesthouse-basics.workspace = true
 
 # The VMM's own reading of a command line, which the tests hold the one made here to.
 [target.'cfg(windows)'.dev-dependencies]
