@@ -1,4 +1,5 @@
 use super::*;
+use crate::requests::stop_all::Stops;
 use crate::waits::{self, wait_until};
 use guesthouse_control::{Machine, SnapshotInfo, System};
 use guesthouse_host_windows::guest_ctl::LineWriter;
