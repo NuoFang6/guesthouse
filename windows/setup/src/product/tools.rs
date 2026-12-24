@@ -37,6 +37,7 @@ pub const SCREEN_HOST_SETUP: &str = r"screen\remoteman-host-setup.exe";
 pub const ALSO_ENDED: &[(&str, &str)] = &[("guesthouse-screen-helper.exe", "the screen helper")];
 /// The install folder's folders that hold only this version's files.
 pub const OWN_FOLDERS: &[&str] = &["idd"];
+pub const OWN_PROGRAMS: &[&str] = &[];
 
 /// What Guesthouse keeps in `C:\ProgramData\Guesthouse` is the host's, and uninstall.ps1's to remove.
 pub const KEEPS_MACHINES: bool = false;

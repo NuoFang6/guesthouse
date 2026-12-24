@@ -423,6 +423,13 @@ impl Run<'_> {
                 log::say(&format!("  {stale} files of the earlier install's {folder}\\ deleted"));
             }
         }
+        for program in product::OWN_PROGRAMS {
+            let file = dir.join(program);
+            if !keep.contains(&program.to_lowercase()) && file.exists() {
+                std::fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+                log::say(&format!("  the earlier install's {program} deleted"));
+            }
+        }
 
         let mut last = Instant::now() - Duration::from_secs(1);
         let emit = &mut self.emit;

@@ -120,7 +120,7 @@ fn setup_ps1_that_cannot_run() {
 /// Installing over an install: the files are replaced, and what an earlier app had and this
 /// one doesn't is deleted.
 #[test]
-// The PC's folders (app, viewer, screen), which only the host product keeps to itself.
+// The PC's folders (app, viewer, screen, firmware, licences), which only the host product keeps to itself.
 #[cfg(not(any(feature = "guest", feature = "tools")))]
 fn files_go_over_an_install() {
     let _serial = SERIAL.lock().unwrap();
@@ -139,6 +139,9 @@ fn files_go_over_an_install() {
     write(&build, r"payload\screen\remoteman-host-setup.exe", b"new host setup");
     write(&build, r"payload\viewer\remoteman.exe", b"new viewer");
     write(&build, r"payload\viewer\a.dll", b"runtime dll");
+    write(&build, r"payload\firmware\OVMF_CODE.fd", b"new firmware");
+    write(&build, r"payload\licences\EDK2.txt", b"its licence");
+    write(&build, r"payload\guesthouse-tpm.exe", b"new TPM");
     write(&build, "stub.exe", b"MZ stub");
     let source = build.join("setup.exe");
     crate::archive::pack(
@@ -157,6 +160,9 @@ fn files_go_over_an_install() {
     // An earlier layout's host files, which the new install doesn't have.
     write(&dir, r"screen\remoteman-host\vcam\old_vcam.dll", b"an earlier host's");
     write(&dir, r"viewer\old.dll", b"an earlier viewer's");
+    write(&dir, r"firmware\OVMF_CODE.fd", b"old firmware");
+    write(&dir, "guesthouse-tpm.exe", b"old TPM");
+    write(&dir, "guesthouse-vmm.exe", b"one that this version comes without");
     // Beside the install's own folders, what isn't theirs is left.
     write(&dir, r"other\kept.txt", b"not the installer's to delete");
 
@@ -173,13 +179,21 @@ fn files_go_over_an_install() {
     assert_eq!(std::fs::read(dir.join(product::VIEWER_EXE)).unwrap(), b"new viewer");
     assert_eq!(std::fs::read(dir.join(r"viewer\a.dll")).unwrap(), b"runtime dll");
     assert!(!dir.join(r"viewer\old.dll").exists());
+    assert_eq!(std::fs::read(dir.join(r"firmware\OVMF_CODE.fd")).unwrap(), b"new firmware");
+    assert_eq!(std::fs::read(dir.join(r"licences\EDK2.txt")).unwrap(), b"its licence");
+    assert_eq!(std::fs::read(dir.join("guesthouse-tpm.exe")).unwrap(), b"new TPM");
+    assert!(!dir.join("guesthouse-vmm.exe").exists());
     assert!(!dir.join(r"screen\remoteman-host").exists());
     assert!(dir.join(r"other\kept.txt").exists());
 
     // An install without the screen over one with it leaves no remoteman behind, so the
-    // service has no old host to give a guest, and nothing of the viewer is left to start.
+    // service has no old host to give a guest, and nothing of the viewer is left to start. The same goes
+    // for the firmware, without which Guesthouse's own VMM isn't all there.
     std::fs::remove_dir_all(build.join(r"payload\screen")).unwrap();
     std::fs::remove_dir_all(build.join(r"payload\viewer")).unwrap();
+    std::fs::remove_dir_all(build.join(r"payload\firmware")).unwrap();
+    std::fs::remove_dir_all(build.join(r"payload\licences")).unwrap();
+    std::fs::remove_file(build.join(r"payload\guesthouse-tpm.exe")).unwrap();
     let plain = build.join("plain.exe");
     crate::archive::pack(
         &build.join("stub.exe"),
@@ -197,6 +211,9 @@ fn files_go_over_an_install() {
     assert!(done.is_ok(), "{done:?}");
     assert!(!dir.join("screen").exists());
     assert!(!dir.join("viewer").exists());
+    assert!(!dir.join("firmware").exists() && !dir.join("licences").exists());
+    assert!(!dir.join("guesthouse-tpm.exe").exists());
+    assert_eq!(std::fs::read(dir.join("guesthouse-service.exe")).unwrap(), b"new service");
     assert_eq!(std::fs::read(dir.join(r"app\guesthouse-app.exe")).unwrap(), b"new app");
     assert!(dir.join(r"other\kept.txt").exists());
     std::fs::remove_dir_all(&dir).unwrap();

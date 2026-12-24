@@ -5,6 +5,7 @@
 #                                                                      [-RemotemanFrom FOLDER] [-RemotemanUnpinned]
 #                                                                      [-NoScreen]
 #                                                                      [-DisplayDriver FOLDER] [-BuildDisplayDriver]
+#                                                                      [-Firmware FOLDER -TpmLibrary FOLDER]
 # 1. builds the service, the serial relay and hcs-boot (cargo, release);
 # 2. finds the app's files, unless -NoApp says not to: -App FOLDER if given, else what
 #    windows\app\stage.ps1 makes if that is there, else guesthouse-app.exe in target\release.
@@ -37,6 +38,9 @@
 #      licences: see -DisplayDriver),
 #      guest\guesthouse-guest-share.exe and guest\winfsp.msi (as it is) with guest\WinFsp-License.txt
 #      (what the service gives a guest with a shared folder), and WinFsp's licence in THIRD-PARTY.md;
+#      and, with -Firmware and -TpmLibrary, what a machine on Guesthouse's own VMM needs:
+#      guesthouse-vmm.exe, guesthouse-kosm-helper.exe and guesthouse-tpm.exe beside the service,
+#      firmware\ (what a machine starts from) and licences\;
 # 5. builds the installer (windows\setup), makes the uninstaller into the payload as uninstall.exe
 #    (guesthouse-setup --pack --uninstaller) unless one is there, and packs the payload into it
 #    (guesthouse-setup --pack).
@@ -56,12 +60,17 @@
 #    -BuildDisplayDriver builds them here instead, with a Visual Studio that has the WDK. With
 #    neither the installer has no display driver, and this says so: the Windows guests of a PC it is
 #    installed on have no screen in the app.
+# -Firmware FOLDER and -TpmLibrary FOLDER are what windows\firmware\build.ps1 and windows\tpm\build.ps1
+#    left, which are built apart, from EDK2's source (their READMEs say how). Nothing of them is downloaded, and
+#    each file has to be what the folder's SHA256SUMS says. With neither the installer has no VMM of
+#    Guesthouse's own, and its machines run on Hyper-V. scripts\windows-own-vmm.ps1 has all of this.
 # -McpFrom FOLDER is a folder holding ruxn-mcp.exe (built from ruxnlabs/ruxn-mcp) to bundle
 #    into the install folder. When omitted, the installer builds without ruxn-mcp.exe.
 # docs/windows-host.md says how to try the result.
 param([string]$Version = '', [string]$Out = '', [string]$App = '', [string]$Payload = '', [switch]$NoApp,
       [string]$RemotemanFrom = '', [switch]$RemotemanUnpinned, [switch]$NoScreen, [string]$DesktopFiles = '',
-      [string]$DisplayDriver = '', [switch]$BuildDisplayDriver, [string]$McpFrom = '')
+      [string]$DisplayDriver = '', [switch]$BuildDisplayDriver, [string]$McpFrom = '',
+      [string]$Firmware = '', [string]$TpmLibrary = '')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 if (-not $Out) { $Out = Join-Path $root 'target\installer' }
@@ -84,6 +93,8 @@ function Invoke-Native([string]$What, [scriptblock]$Command) {
 }
 
 function Get-Sha256([string]$Path) { (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant() }
+
+. (Join-Path $PSScriptRoot 'windows-own-vmm.ps1')
 
 # The two files a build of the display driver is.
 $displayDriverFiles = 'GuesthouseDisplay.dll', 'GuesthouseDisplay.inf'
@@ -341,11 +352,22 @@ try {
         } elseif ($BuildDisplayDriver) {
             $DisplayDriver = Build-DisplayDriver
         }
+        # These too are checked before anything is built.
+        $ownVmm = $null
+        if ($Firmware -or $TpmLibrary) {
+            $ownVmm = Read-OwnVmmPart $Firmware $TpmLibrary
+        } elseif (Test-OwnVmmOn) {
+            Write-Warning ("This installer has nothing of Guesthouse's own VMM, and the app will say so. " +
+                'Give -Firmware FOLDER and -TpmLibrary FOLDER.')
+        } else {
+            Write-Output "Nothing of Guesthouse's own VMM is in it: neither -Firmware nor -TpmLibrary was given."
+        }
 
         Invoke-Native 'the build' {
             cargo build --release --locked -p guesthouse-service -p guesthouse-host-windows -p guesthouse-hcs-boot `
                 -p guesthouse-nvapi-shim -p guesthouse-screen-windows -p guesthouse-screen-helper
         }
+        if ($ownVmm) { Build-OwnVmm $ownVmm $release }
         # The program a Windows guest mounts its shared folder with. Its package may not be in the
         # workspace yet, and then the installer is built without it.
         $shareExe = $null
@@ -423,6 +445,7 @@ try {
             Add-Remoteman $pin $Payload
         }
         if ($McpFrom) { Add-Mcp $McpFrom $Payload }
+        if ($ownVmm) { Add-OwnVmm $ownVmm $release $Payload }
     }
     if (-not (Test-Path (Join-Path $Payload 'setup.ps1'))) { throw "$Payload has no setup.ps1" }
 

@@ -31,8 +31,11 @@ pub const SCREEN_HOST_SETUP: &str = r"screen\remoteman-host-setup.exe";
 pub const ALSO_ENDED: &[(&str, &str)] = &[(VIEWER_EXE, "remoteman's viewer")];
 /// The install folder's folders that hold only this version's files: what an earlier install put
 /// in them and this one doesn't have is deleted, so that an install without the screen leaves no
-/// old remoteman for the service to give a guest.
-pub const OWN_FOLDERS: &[&str] = &["app", "viewer", "screen"];
+/// old remoteman for the service to give a guest, and one without Guesthouse's own VMM leaves no old
+/// firmware for a new machine to start from.
+pub const OWN_FOLDERS: &[&str] = &["app", "viewer", "screen", "firmware", "licences"];
+/// The same for programs beside the service: those of Guesthouse's own VMM, whose licences go with that folder.
+pub const OWN_PROGRAMS: &[&str] = &["guesthouse-vmm.exe", "guesthouse-kosm-helper.exe", "guesthouse-tpm.exe"];
 
 /// It keeps machines in `C:\ProgramData`, which removing it may delete if the person asks.
 pub const KEEPS_MACHINES: bool = true;
