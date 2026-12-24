@@ -150,6 +150,7 @@ impl<W: Work> Service<W> {
             card: machine.given_card(),
             owner: Some(connection.asker().user),
             drive: Some(source),
+            vmm_backend: machine.vmm_backend,
             ..Settings::basic(machine.memory_mb, machine.processors, machine.given_card())
         };
         let saved = record.save(&disk).and_then(|()| self.machines.store.save(&name, &settings));

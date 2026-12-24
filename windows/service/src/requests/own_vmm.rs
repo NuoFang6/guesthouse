@@ -9,8 +9,8 @@ pub(super) fn not_ready(native: NativeVmm) -> String {
     native.reason.unwrap_or_else(|| "Guesthouse's own VMM isn't ready to run machines yet.".into())
 }
 
-/// What a start would give the machine of what the VMM may have nothing for.
-fn as_started(settings: &Settings, remote_view: bool) -> BootSettings {
+/// What a start would give the machine on `disk` of what the VMM may have nothing for. A new one has no disk yet.
+fn as_started(settings: &Settings, disk: PathBuf, remote_view: bool) -> BootSettings {
     let shares = settings.shares.iter().enumerate().map(|(slot, share)| host_settings::Share {
         folder: share.folder.clone(),
         read_only: share.read_only,
@@ -28,7 +28,7 @@ fn as_started(settings: &Settings, remote_view: bool) -> BootSettings {
             NetworkMode::Bridged { adapter } => Some(adapter.clone()),
         },
         drive: settings.drive.clone(),
-        ..BootSettings::new("", PathBuf::new())
+        ..BootSettings::new("", disk)
     }
 }
 
@@ -58,7 +58,7 @@ impl<W: Work> Service<W> {
             ..Settings::basic(machine.memory_mb, machine.processors, machine.given_card())
         };
         // Which system an image holds is only known once it's read, so what Windows alone needs is said later.
-        refused_for(&lacks_for(&as_started(&settings, false), Guest::Linux, true))
+        refused_for(&lacks_for(&as_started(&settings, PathBuf::new(), false), Guest::Linux, true))
     }
 
     /// Why machine `name` can't have what is `wanted` on the own VMM, if it's for that one and can't. One that is on it
@@ -76,9 +76,11 @@ impl<W: Work> Service<W> {
         else {
             return Ok(());
         };
-        let guest = Record::load(&self.machines.store.disk(name)).unwrap_or_default().guest;
+        let disk = self.machines.store.disk(name);
+        let guest = Record::load(&disk).unwrap_or_default().guest;
         let lacks = |settings: &Settings| {
-            lacks_for(&as_started(settings, remote_view), guest, self.work.has_hyper_vs_devices())
+            let settings = as_started(settings, disk.clone(), remote_view);
+            lacks_for(&settings, guest, self.work.has_hyper_vs_devices())
         };
         let had = if before.vmm_backend == VmmBackend::Native { lacks(&before) } else { Vec::new() };
         let after = Settings {

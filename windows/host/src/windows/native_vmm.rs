@@ -11,7 +11,7 @@ use super::hyper_v::KeptFeature;
 use super::linux::refresh_disk;
 use super::refresh_windows_report;
 use crate::events::{Event, Sink, State};
-use crate::firmware_state::{Held, held};
+use crate::firmware_state::{Held, held, held_beside_a_drive};
 use crate::guest::hosts_file;
 use crate::guest_ctl::GuestCtl;
 use crate::hyper_v::{platform_from, platform_refusal};
@@ -34,6 +34,7 @@ use guesthouse_hcs::process::Process;
 use guesthouse_hcs::{host, serial, whp};
 use guesthouse_jail::windows::Jailed;
 use keeper::{Beside, Child, Keeper};
+use partitions::Partitions;
 use sound::SoundHelper;
 pub(super) use state::copy_tpm;
 use std::collections::HashMap;
@@ -51,6 +52,7 @@ use std::time::{Duration, Instant};
 
 mod console;
 mod keeper;
+mod partitions;
 mod sound;
 mod state;
 #[cfg(test)]
@@ -306,11 +308,14 @@ pub fn boot(
     running: &Running,
 ) -> Result<(), String> {
     sink.state(State::Starting);
-    let ran = ready(settings, running).and_then(|ready| {
+    let ran = ready(settings, running).and_then(|mut ready| {
         // One left on Hyper-V would still have the disk open.
         end_earlier(&settings.name, sink.as_ref());
-        // Those of a test are files that Windows takes for no disk.
-        if running.parts.is_none() {
+        if let Some(choice) = &settings.drive {
+            // Locked until the machine has ended, also while its guest restarts.
+            ready.partitions = Some(Partitions::lock(choice, sink.as_ref())?);
+        } else if running.parts.is_none() {
+            // Those of a test are files that Windows takes for no disk.
             refresh(settings, sink.as_ref())?;
         }
         for event in &ready.told {
@@ -350,6 +355,8 @@ struct Ready {
     network: Option<GuestNetwork>,
     /// The full TPM's program and its state, if the machine has that one.
     tpm: Option<(PathBuf, PathBuf)>,
+    /// The disk of a machine that starts from a drive's partitions, once they are locked.
+    partitions: Option<Partitions>,
     console_log: PathBuf,
     /// How long the VMM's control pipe may take to answer once it has started.
     patience: Duration,
@@ -368,6 +375,10 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
     crate::snapshots::repair(&settings.disk, &super::RealDisks)?;
     let mut record = Record::load(&settings.disk)?;
     let before = record.clone();
+    if settings.drive.is_some() {
+        // As on Hyper-V, whatever is on the partitions.
+        (record.guest, record.installed) = (Guest::Linux, true);
+    }
     if settings.network && record.mac.is_none() {
         record.mac = Some(mac_from(&host::new_guid().map_err(|error| error.to_string())?));
     }
@@ -378,7 +389,10 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
     if asks_windows {
         whp::available()?;
     }
-    let held = held(&settings.disk, &before)?;
+    let held = match settings.drive {
+        Some(_) => held_beside_a_drive(&settings.disk)?,
+        None => held(&settings.disk, &before)?,
+    };
     let launch = Launch {
         start: parts.start.clone(),
         held,
@@ -404,6 +418,11 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
                 state::make(&settings.disk, record.guest, firmware)?;
             }
             Some(state::New::of(&settings.disk, record.guest, firmware))
+        }
+        // Its system is there already, and only the firmware is new to it.
+        Some(Start::Firmware(firmware)) if settings.drive.is_some() && held == Held::Nobody => {
+            state::make(&settings.disk, record.guest, firmware)?;
+            None
         }
         _ => None,
     };
@@ -432,6 +451,7 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
         line,
         network,
         tpm,
+        partitions: None,
         console_log: launch.console_log,
         patience: PIPE_PATIENCE,
         second_press_after: SECOND_PRESS_AFTER,
@@ -564,7 +584,14 @@ fn once(
         started.inspect_err(|error| sink.problem(format!("It has no sound this time: {error}."))).ok()
     });
     let tpm = ready.tpm.as_ref().map(|(program, state)| (program.as_path(), state.as_path()));
+    // Before the VMM too, and it's over with this function: the next process of the VMM has another.
+    let disk = ready.partitions.as_ref().map(|partitions| partitions.serve(sink)).transpose()?;
+    let (_serving, of_disk) = disk.unzip();
     let mut beside = ready.keeper.beside(&ready.program, ready.network.as_ref(), tpm)?;
+    if let Some((handles, words)) = of_disk {
+        beside.handles.extend(handles);
+        beside.words.extend(words);
+    }
     let (child, errors) = start(ready, &its_pipes, vmm, sound.is_some(), &mut beside)?;
     let words = words(errors, sink);
     let control = NativeControl::new(&pipes.control, child.id());

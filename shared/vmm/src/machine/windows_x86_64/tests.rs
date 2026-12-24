@@ -128,6 +128,11 @@ pub(super) const RESTART: u64 = 0x0123_4567;
 /// Copies `part` of the virtio disk to the NVMe disk, writes [`GREETING`] and turns the machine off or restarts
 /// it.
 fn copy_and(part: Range<usize>, then: u64) -> Vec<u8> {
+    copy_to("/dev/nvme0n1", part, then)
+}
+
+/// The same to the same place of `disk`.
+fn copy_to(disk: &str, part: Range<usize>, then: u64) -> Vec<u8> {
     const WRITE: u32 = 1;
     const OPEN: u32 = 2;
     const SEEK: u32 = 8;
@@ -141,7 +146,7 @@ fn copy_and(part: Range<usize>, then: u64) -> Vec<u8> {
     const TO: u64 = 4;
     let mut program = Program::default();
     let (devices, folder) = (program.text("devtmpfs"), program.text("/dev"));
-    let (from, to) = (program.text("/dev/vda"), program.text("/dev/nvme0n1"));
+    let (from, to) = (program.text("/dev/vda"), program.text(disk));
     let greeting = program.text(GREETING);
     program.call(MOUNT, &[devices, folder, devices, 0, 0]);
     program.call(OPEN, &[from, 0]);

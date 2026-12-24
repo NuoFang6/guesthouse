@@ -51,13 +51,16 @@ impl<W: Work> Service<W> {
         if let Some(reason) = shares_refusal(&wanted.shares) {
             return Answer::Refused { reason };
         }
-        let (before, made_for, from_drive, shared_before, mode_before, backend_before) = {
+        let (before, made_for, shared_before, mode_before, backend_before, starts_from_a_drive) = {
             let entries = self.machines.lock();
             let Some(entry) = entries.get(&name) else { return no_machine(asked) };
             let settings = &entry.settings;
             let (card, shares) = (settings.card.clone(), settings.shares.clone());
-            let (made_for, from_drive) = (settings.made_for_card().clone(), settings.drive.is_some());
-            (card, made_for, from_drive, shares, settings.network_mode.clone(), settings.vmm_backend)
+            let made_for = settings.made_for_card().clone();
+            // Either VMM runs one that does, whichever ran it before.
+            let starts_from_a_drive = settings.drive.is_some();
+            let mode = settings.network_mode.clone();
+            (card, made_for, shares, mode, settings.vmm_backend, starts_from_a_drive)
         };
         // Asked only when it's turned on, so a machine that has it on a PC that can't run it any more
         // still takes other changes.
@@ -66,7 +69,8 @@ impl<W: Work> Service<W> {
             if !native.available {
                 return Answer::Refused { reason: not_ready(native) };
             }
-            if let Err(reason) = refusal_on_the_own(&self.machines.store.disk(&name)) {
+            if !starts_from_a_drive && let Err(reason) = refusal_on_the_own(&self.machines.store.disk(&name))
+            {
                 return Answer::Refused { reason };
             }
         }
@@ -114,7 +118,7 @@ impl<W: Work> Service<W> {
                 && wanted.card != Card::None
                 && (made_for == Card::None || resolved(&wanted.card, &cards) != resolved(&made_for, &cards))
             {
-                return Answer::Refused { reason: other_card_refusal(&name, &made_for, from_drive) };
+                return Answer::Refused { reason: other_card_refusal(&name, &made_for, starts_from_a_drive) };
             }
         }
         let saved = {
@@ -246,6 +250,7 @@ impl<W: Work> Service<W> {
         // now, and not only then.
         if saved.vmm_backend == VmmBackend::HyperV
             && backend_before == VmmBackend::Native
+            && !starts_from_a_drive
             && let Err(reason) = refusal_on_hyper_v(&self.machines.store.disk(&name))
         {
             self.machines.tell(&name, Event::Problem(reason));

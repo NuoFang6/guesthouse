@@ -1,9 +1,11 @@
 //! What Guesthouse's own VMM needs of Windows is turned on as Hyper-V is, against the double's DISM, and a machine is
 //! refused there for what it has as soon as that's chosen.
 
+use super::drive::{ask_admin, source};
 use super::network::{FakeNet, NetState, net, start_and_run, stop};
 use super::places::refused_with;
 use super::*;
+use guesthouse_host_windows::drive_setup::files::setup_disk;
 use guesthouse_host_windows::network::bridging_from;
 
 fn native_vmm(service: &Arc<Service<Pretend>>) -> NativeVmm {
@@ -151,15 +153,10 @@ fn a_new_machine_is_made_for_it_if_it_can_run_there() {
     let folder = setup.root.join("shared");
     fs::create_dir_all(&folder).unwrap();
     let share = Share { folder, read_only: true };
-    let drive = guesthouse_control::DriveSource::numbered(1, &[1, 2]);
     // One that somebody chose a card for, which "Auto" is too.
     for (machine, lacks) in [
         (native("card"), "it has a graphics card. Change that, or have Hyper-V run it."),
         (NewMachine { card: Some(Card::None), shares: vec![share], ..native("share") }, "shares folders"),
-        (
-            NewMachine { card: Some(Card::None), drive: Some(drive), ..native("drive") },
-            "this PC's own partitions",
-        ),
     ] {
         let refused = make(machine);
         assert!(refused_with(&refused).contains(lacks), "{refused:?}");
@@ -176,6 +173,32 @@ fn a_new_machine_is_made_for_it_if_it_can_run_there() {
     start_and_run(service, "own");
     stop(service, "own");
     assert_eq!(service.work.booted.lock().unwrap().last().unwrap().vmm_backend, VmmBackend::Native);
+}
+
+/// Its system is on the partitions already, so either VMM starts it. Only Hyper-V sets it up.
+#[test]
+fn a_new_machine_from_a_drive_is_made_for_it_and_waits_for_a_setup_on_hyper_v() {
+    let setup = setup("new-native-drive", pc(HyperV::On));
+    let service = &setup.service;
+    let machine = NewMachine {
+        vmm_backend: VmmBackend::Native,
+        card: Some(Card::None),
+        drive: Some(source(&[1, 2])),
+        ..new_machine(&setup, "win")
+    };
+    let made = ask_admin(service, true, Request::Create { machine });
+    assert_eq!(made.last(), Some(&Answer::Done { reason: None }));
+    assert_eq!(service.machines().store.load()[0].1.vmm_backend, VmmBackend::Native, "kept on disk");
+
+    let to = |vmm_backend| change(service, MachineSettings { vmm_backend, ..hardware(8192, Card::None) });
+    assert_eq!(to(VmmBackend::HyperV), [Answer::Ok]);
+    // As a setup leaves it for the next start.
+    let readied = setup_disk(&service.machines().store.disk("win"));
+    fs::write(&readied, "setup").unwrap();
+    let refused = to(VmmBackend::Native);
+    assert!(refused_with(&refused).contains("which only Hyper-V does"), "{refused:?}");
+    fs::remove_file(&readied).unwrap();
+    assert_eq!(to(VmmBackend::Native), [Answer::Ok]);
 }
 
 #[test]
