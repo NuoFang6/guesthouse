@@ -319,8 +319,8 @@ fn missing(settings: &BootSettings, record: &Record, launch: &Launch) -> Vec<Str
         ),
         (
             settings.drive.is_some() && knows_hyper_v_alone(&settings.disk),
-            "an older Guesthouse set up its system, which would show no desktop here: set it up once more on \
-             Hyper-V first",
+            "its system wasn't set up to its end by this Guesthouse, and may show no desktop here: set it up on \
+             Hyper-V, or remove Guesthouse from it there, first",
         ),
         (
             launch.held == Held::HyperV,

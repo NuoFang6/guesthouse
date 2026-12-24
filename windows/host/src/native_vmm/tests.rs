@@ -308,7 +308,7 @@ fn a_machine_from_a_drive_has_no_disk_among_its_files() {
     let list = "drive-setup-manifest.txt";
     folder.file(list, old.as_bytes());
     let refused = refusal(&settings, &linux(), &launch(&folder));
-    assert!(refused.contains("set it up once more on Hyper-V first"), "{refused}");
+    assert!(refused.contains("set it up on Hyper-V, or remove Guesthouse from it there, first"), "{refused}");
     folder.file(list, format!("{old}{}\n", crate::drive_setup::plan::KNOWS_THE_OWN_VMM).as_bytes());
     assert!(needs(&settings, &linux(), &launch(&folder)).is_ok());
 

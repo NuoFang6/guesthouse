@@ -18,11 +18,11 @@ say() {
 
 # Guesthouse's own VMM passes for Hyper-V too, and its name in the firmware's tables tells the two apart.
 # Without GPU-PV there, nobody would show what is drawn on ghkms: the desktop stays on the firmware's display.
+# /dev/dxg doesn't tell, as dxgkrnl makes it wherever Hyper-V's bus is. The bus lists the cards that are given.
 has_gpu_pv() {
     [ "$(systemd-detect-virt --vm)" = microsoft ] || return 1
     grep -qsx Guesthouse "$root/sys/class/dmi/id/sys_vendor" || return 0
-    modprobe dxgkrnl 2> /dev/null
-    [ -e "$root/dev/dxg" ]
+    cat "$root/sys/bus/vmbus/devices/"*/class_id 2> /dev/null | grep -qi 6e382d18-3336-4f4b-acc4-2b7703d4df4a
 }
 
 if has_gpu_pv && [ -d "$root/opt/ghkms-mesa" ]; then
