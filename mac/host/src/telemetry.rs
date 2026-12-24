@@ -220,7 +220,9 @@ pub fn screen_resources(machines: &Path, id: &str, query_guest: bool) -> Result<
         None
     };
     // The Metal timestamp counter describes the entire guest GPU on Kosmodrom's device.
-    let metal_gpu_percent = (machine.kind == crate::launch::WINDOWS && machine.launch.is_some())
+    let metal_gpu_percent = machine
+        .launch
+        .is_some()
         .then(|| probe::graphics_gpu_busy_percent(&run.join("control.sock")))
         .flatten();
     let vmm_memory = crate::vmm::live_pid(&run).and_then(|pid| {
@@ -441,5 +443,35 @@ mod tests {
         let sum: u64 = snap.machines.iter().filter_map(|m| m.resident_memory_bytes).sum();
         assert!(sum > 0);
         assert_eq!(snap.total_guest_resident_bytes, sum, "no VMM here says more than its process does");
+    }
+
+    #[test]
+    fn screen_resources_queries_metal_gpu_percent_for_linux_guests() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = scratch();
+        let machines = dir.0.join("Machines");
+        let run = store::run_folder(&machines, "lin");
+        fs::create_dir_all(machines.join("lin")).unwrap();
+        fs::create_dir_all(&run).unwrap();
+        fs::write(
+            machines.join("lin/machine.json"),
+            r#"{"name":"Fedora","kind":"linux","cores":4,"memory_mb":4096,"disk":"lin.img","firmware_code":"c","firmware_vars":"v"}"#,
+        )
+        .unwrap();
+
+        let listener = UnixListener::bind(run.join("control.sock")).unwrap();
+        let peer = std::thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            BufReader::new(&client).read_line(&mut request).unwrap();
+            assert_eq!(request, "gpu-busy\n");
+            writeln!(client, "gpu_busy_percent 42.50").unwrap();
+        });
+
+        let reading = screen_resources(&machines, "lin", false).unwrap();
+        assert_eq!(reading["metal_gpu_percent"].as_f64(), Some(42.5));
+        peer.join().unwrap();
     }
 }

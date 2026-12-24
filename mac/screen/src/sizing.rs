@@ -51,9 +51,9 @@ impl WantedScreen {
 
     pub fn wanted(points_w: f64, points_h: f64, sharp: bool, refresh_hz: i32) -> Self {
         let factor = if sharp { 2 } else { 1 };
-        let even = |v: f64| (v.floor() as i32) & !1;
-        let width = (even(points_w) * factor).clamp(Self::LEAST_WIDTH, Self::MOST_WIDTH);
-        let height = (even(points_h) * factor).clamp(Self::LEAST_HEIGHT, Self::MOST_HEIGHT);
+        let pixels = |v: f64| (v.floor() as i32).saturating_mul(factor) & !1;
+        let width = pixels(points_w).clamp(Self::LEAST_WIDTH, Self::MOST_WIDTH);
+        let height = pixels(points_h).clamp(Self::LEAST_HEIGHT, Self::MOST_HEIGHT);
         Self {
             points_width: width / factor,
             points_height: height / factor,
@@ -136,12 +136,55 @@ mod tests {
     #[test]
     fn wanted_clamps_and_keeps_even_dimensions() {
         let w = WantedScreen::wanted(1281.8, 761.4, true, 120);
-        assert_eq!(w.points_width, 1280);
-        assert_eq!(w.points_height, 760);
-        assert_eq!(w.pixels_width, 2560);
-        assert_eq!(w.pixels_height, 1520);
+        assert_eq!(w.points_width, 1281);
+        assert_eq!(w.points_height, 761);
+        assert_eq!(w.pixels_width, 2562);
+        assert_eq!(w.pixels_height, 1522);
         assert_eq!(w.scaling_percent, 200);
         assert_eq!(w.refresh_hz, 120);
+
+        let small = WantedScreen::wanted(100.0, 100.0, true, 60);
+        assert_eq!(small.pixels_width, WantedScreen::LEAST_WIDTH);
+        assert_eq!(small.pixels_height, WantedScreen::LEAST_HEIGHT);
+        assert_eq!(small.points_width, WantedScreen::LEAST_WIDTH / 2);
+        assert_eq!(small.points_height, WantedScreen::LEAST_HEIGHT / 2);
+
+        let large = WantedScreen::wanted(5000.0, 3000.0, true, 60);
+        assert_eq!(large.pixels_width, WantedScreen::MOST_WIDTH);
+        assert_eq!(large.pixels_height, WantedScreen::MOST_HEIGHT);
+    }
+
+    #[test]
+    fn wanted_preserves_odd_retina_points_and_rounds_sdr_odd_points() {
+        // M6 14" MBP below notch (1512x950 pt -> 3024x1900 px)
+        let below_notch = WantedScreen::wanted(1512.0, 950.0, true, 120);
+        assert_eq!(below_notch.points_width, 1512);
+        assert_eq!(below_notch.points_height, 950);
+        assert_eq!(below_notch.pixels_width, 3024);
+        assert_eq!(below_notch.pixels_height, 1900);
+        assert_eq!(below_notch.scaling_percent, 200);
+
+        // Odd point height with 37pt notch (1512x945 pt -> 3024x1890 px)
+        let notch_37 = WantedScreen::wanted(1512.0, 945.0, true, 120);
+        assert_eq!(notch_37.points_width, 1512);
+        assert_eq!(notch_37.points_height, 945);
+        assert_eq!(notch_37.pixels_width, 3024);
+        assert_eq!(notch_37.pixels_height, 1890);
+
+        // M6 14" MBP visibleFrame (1512x859 pt -> 3024x1718 px)
+        let visible = WantedScreen::wanted(1512.0, 859.0, true, 120);
+        assert_eq!(visible.points_width, 1512);
+        assert_eq!(visible.points_height, 859);
+        assert_eq!(visible.pixels_width, 3024);
+        assert_eq!(visible.pixels_height, 1718);
+
+        // Non-Retina (sharp = false) still rounds odd points down to even pixels.
+        let sdr_odd = WantedScreen::wanted(1513.9, 945.7, false, 60);
+        assert_eq!(sdr_odd.points_width, 1512);
+        assert_eq!(sdr_odd.points_height, 944);
+        assert_eq!(sdr_odd.pixels_width, 1512);
+        assert_eq!(sdr_odd.pixels_height, 944);
+        assert_eq!(sdr_odd.scaling_percent, 100);
     }
 
     #[test]

@@ -140,7 +140,8 @@ if [ "$test_dxva" = yes ]; then
 fi
 
 # What the graphics process looks up, and nothing it doesn't know.
-for symbol in abi start kick stop stats gpu_busy_percent shown modes own_surface_texture; do
+for symbol in abi start kick stop stats gpu_busy_percent shown modes own_surface_texture \
+    own_surface_iosurface set_clock vdec_bind_iosurface vdec_unbind_iosurface; do
     nm -gU "$work/libkosm_host.dylib" | grep -q " _kosm_host_$symbol\$" \
         || { echo "build-kosm-host.sh: the dylib has no kosm_host_$symbol" >&2; exit 1; }
 done
