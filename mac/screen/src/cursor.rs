@@ -118,6 +118,22 @@ pub fn appearance(
     if guest_draws_cursor { CursorAppearance::Hidden } else { CursorAppearance::SystemDefault }
 }
 
+/// Cursor appearance over an Osmose cell window. Unlike the full screen view, Osmose leaves
+/// the Mac arrow visible until the guest supplies a hardware cursor glyph.
+pub fn apps_appearance(
+    has_hardware_cursor: bool,
+    hardware_cursor_shown: bool,
+    showing: bool,
+    key_window: bool,
+    live_resizing: bool,
+    pointer_inside: bool,
+) -> CursorAppearance {
+    if !showing || !key_window || live_resizing || !pointer_inside || !has_hardware_cursor {
+        return CursorAppearance::SystemDefault;
+    }
+    if hardware_cursor_shown { CursorAppearance::GuestHardware } else { CursorAppearance::Hidden }
+}
+
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn should_hide_host_cursor(
@@ -225,6 +241,18 @@ mod tests {
             appearance(true, true, true, true, true, false, true, false, 1.0, 360.0, 1280.0, 720.0, pic),
             CursorAppearance::SystemDefault
         );
+    }
+
+    #[test]
+    fn osmose_cursor_uses_hardware_glyph_or_hides_and_restores_arrow_outside() {
+        assert_eq!(apps_appearance(true, true, true, true, false, true), CursorAppearance::GuestHardware);
+        assert_eq!(apps_appearance(true, false, true, true, false, true), CursorAppearance::Hidden);
+        // Without a hardware glyph Osmose keeps the Mac arrow instead of hiding it.
+        assert_eq!(apps_appearance(false, true, true, true, false, true), CursorAppearance::SystemDefault);
+        assert_eq!(apps_appearance(true, true, true, true, false, false), CursorAppearance::SystemDefault);
+        assert_eq!(apps_appearance(true, true, true, false, false, true), CursorAppearance::SystemDefault);
+        assert_eq!(apps_appearance(true, true, true, true, true, true), CursorAppearance::SystemDefault);
+        assert_eq!(apps_appearance(true, true, false, true, false, true), CursorAppearance::SystemDefault);
     }
 
     #[cfg(target_os = "macos")]

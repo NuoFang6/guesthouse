@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1 */
-/* Usage: finder_drag in|out PRIVATE_TEST_DIRECTORY. Requires an interactive Mac,
+/* Usage: finder_drag in|out|osmose PRIVATE_TEST_DIRECTORY. Requires an interactive Mac,
  * explicit permission to control the pointer, and the viewer's own libscreen_shim.a.
  * Only drives a uniquely named fixture window in Finder and this process's view. */
 #import "screen_objc.h"
@@ -11,6 +11,10 @@ static BOOL sending, down, copied;
 static int guestX, guestY, guestWidth, guestHeight;
 static BOOL started, handoff, acknowledged, manual;
 static void continueIntoFinder(void);
+#else
+static BOOL osmoseMode, osmoseFocused;
+static NSWindow *targetWindow;
+extern void gh_apps_update(GHScreenUI *ui, const char *json);
 #endif
 static GHScreenUI *ui;
 static id finderWindow;
@@ -117,20 +121,32 @@ static BOOL owned(CGPoint p, pid_t pid) {
 }
 
 #ifndef GH_TEST_FULL_DRAG
+static BOOL received;
+
 // The standalone view links the app-window shim without a Rust session.
-// Neither path may run during a desktop drag test.
+// Desktop drag tests fail on any app-window call; osmose mode simulates Windows focus confirmation.
 void gh_apps_action(const char *action, const char *key, int32_t w, int32_t h) {
-    (void)action; (void)key; (void)w; (void)h;
-    finish(1, "unexpected app-window action");
+    (void)w; (void)h;
+    if (!osmoseMode) finish(1, "unexpected app-window action");
+    if (!strcmp(action, "focus") && !strcmp(key, "1")) {
+        if (received) finish(1, "Osmose drop fired before Windows confirmed focus");
+        after(0.08, ^{
+            osmoseFocused = YES;
+            gh_apps_update(ui, "{\"scale\":100,\"screen\":{\"w\":1920,\"h\":1080},\"cells\":[{\"id\":\"1\","
+                "\"pid\":1,\"exe\":\"explorer.exe\",\"cls\":\"CabinetWClass\",\"title\":\"Documents\","
+                "\"resizable\":true,\"state\":\"shown\",\"focus\":true,"
+                "\"cell\":{\"x\":0,\"y\":0,\"w\":380,\"h\":330}}]}");
+        });
+    }
 }
 void gh_apps_point(void *ctx, const char *key, double x, double y, double w, double h) {
     (void)ctx; (void)key; (void)x; (void)y; (void)w; (void)h;
-    finish(1, "unexpected app-window input");
+    if (!osmoseMode) finish(1, "unexpected app-window input");
 }
 
-static BOOL received;
 static void incoming(void *ctx, const char *json) {
     (void)ctx;
+    if (osmoseMode && !osmoseFocused) finish(1, "Osmose drop arrived without Windows focus");
     NSData *raw = [NSData dataWithBytes:json length:strlen(json)];
     NSArray *paths = [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil];
     if (!sending || paths.count != 2 || ![paths containsObject:[folder stringByAppendingPathComponent:@"Folder"]] ||
@@ -176,6 +192,10 @@ static void verify(void) {
 #else
     if (sending) {
         if (!received) finish(1,"Finder selection missing at viewer callback");
+        if (osmoseMode) {
+            if (!osmoseFocused) finish(1,"Osmose focus never confirmed");
+            finish(0,"Finder to Osmose GHCellView.performDragOperation after Windows focus, two file URLs");
+        }
         finish(0,"Finder to GHScreenView.performDragOperation, two file URLs");
     }
     for (NSString *leaf in @[@"probe.bin", @"Folder/keep.txt", @"Folder/empty"]) {
@@ -238,7 +258,12 @@ static void moveInGuest(CGFloat x, CGFloat y) {
 static void drive(void) {
     CGRect r = rect(finderWindow);
     if (CGRectIsEmpty(r) || !matches(finderWindow)) finish(1,"missing fixture frame");
+#ifdef GH_TEST_FULL_DRAG
     CGRect view = [ui->window convertRectToScreen:ui->view.bounds];
+#else
+    NSWindow *dropWin = targetWindow ?: ui->window;
+    CGRect view = [dropWin convertRectToScreen:dropWin.contentView.bounds];
+#endif
     CGPoint here = CGPointMake(CGRectGetMaxX(view)-75, height-CGRectGetMidY(view));
 #ifdef GH_TEST_FULL_DRAG
     if (!sending) here = guestPoint(guestX,guestY);
@@ -326,7 +351,21 @@ static void launch(void *ctx) {
 #ifndef GH_TEST_FULL_DRAG
     ui = gh_screen_ui_create("Guesthouse Drag Test", "", "org.guesthouse.test.drag",
         (GHScreenCallbacks){.on_drop_files=incoming}, false);
-    [ui->window setFrame:NSMakeRect(screen.size.width-420,height-535,380,330) display:YES];
+    if (osmoseMode) {
+        gh_apps_update(ui, "{\"begin\":true}");
+        gh_apps_update(ui, "{\"scale\":100,\"screen\":{\"w\":1920,\"h\":1080},\"cells\":[{\"id\":\"1\","
+            "\"pid\":1,\"exe\":\"explorer.exe\",\"cls\":\"CabinetWClass\",\"title\":\"Documents\","
+            "\"resizable\":true,\"state\":\"shown\",\"focus\":false,"
+            "\"cell\":{\"x\":0,\"y\":0,\"w\":380,\"h\":330}}]}");
+        for (NSWindow *w in NSApp.windows) {
+            if (w != ui->window && w.visible) { targetWindow = w; break; }
+        }
+        if (!targetWindow) finish(1,"Osmose drop target window missing");
+        [targetWindow setFrame:NSMakeRect(screen.size.width-420,height-535,380,330) display:YES];
+    } else {
+        targetWindow = ui->window;
+        [ui->window setFrame:NSMakeRect(screen.size.width-420,height-535,380,330) display:YES];
+    }
 #endif
     if (sending) {
         [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[
@@ -462,9 +501,10 @@ void GHTestMessage(NSString *text) {
 #else
 int main(int argc, char **argv) {
     @autoreleasepool {
-        if (argc != 3 || (strcmp(argv[1],"in") && strcmp(argv[1],"out"))) return 2;
+        if (argc != 3 || (strcmp(argv[1],"in") && strcmp(argv[1],"out") && strcmp(argv[1],"osmose"))) return 2;
         root = [NSString stringWithUTF8String:argv[2]];
-        sending = !strcmp(argv[1],"in");
+        osmoseMode = !strcmp(argv[1],"osmose");
+        sending = osmoseMode || !strcmp(argv[1],"in");
         folder = [root stringByAppendingPathComponent:[root.lastPathComponent stringByAppendingString:
             sending ? @"-Source" : @"-Destination"]];
         if (!root.isAbsolutePath || ![root.lastPathComponent hasPrefix:@"GH-Drag-"] ||
