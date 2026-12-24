@@ -1,7 +1,7 @@
 //! A bridged machine, with a stand-in for Hyper-V's switch: making a real one takes an administrator, and cuts
 //! this PC's own connection for a moment.
 
-use super::super::bridge::{Plugged, Switch};
+use super::super::bridge::{HyperVs, Plugged, Switch};
 use super::super::keeper::Beside;
 use super::*;
 
@@ -159,6 +159,54 @@ fn a_real_guest_answers_at_its_own_address() {
         drop(ends);
         assert_eq!(ran.join().unwrap(), Ok(()));
     });
+}
+
+/// The next frame of the trial's own kind, past all else that a real network has.
+fn next_of_the_trial(guest: &NetHelperFrameBridge) -> Vec<u8> {
+    let mut frame = Vec::new();
+    until("the frame never came through the switch", || {
+        guest.recv_frame(&mut frame) && frame[12..14] == TRIAL
+    });
+    frame
+}
+
+/// A kind of frame that is set aside for trials, which nothing on a network answers.
+const TRIAL: [u8; 2] = [0x88, 0xb5];
+
+/// Two machines' cards on Hyper-V's own switch, each with its program in its jail. It has to run as an
+/// administrator, where Hyper-V is on, with the adapter's name in `GUESTHOUSE_TEST_BRIDGE`. It makes the switch if
+/// there is none for that adapter, which cuts the PC's connection for a moment, and leaves it there.
+#[test]
+#[ignore = "makes a switch on a real adapter, as an administrator"]
+fn two_cards_on_a_real_switch_hear_each_other() {
+    let adapter = std::env::var("GUESTHOUSE_TEST_BRIDGE").expect("GUESTHOUSE_TEST_BRIDGE names no adapter");
+    let vmm = built(VMM).expect("guesthouse-vmm isn't built");
+    let sink = Kept::default();
+    let macs = [[0x00, 0x15, 0x5d, 0xfe, 0, 1], [0x00, 0x15, 0x5d, 0xfe, 0, 2]];
+    let on_it = macs.map(|mac| {
+        let network = GuestNetwork {
+            mac,
+            bridge: Some(adapter.clone()),
+            forwards: Vec::new(),
+            for_others: Vec::new(),
+            listens_at: Ipv4Addr::LOCALHOST,
+        };
+        let id = new_id().unwrap().0;
+        let mut beside = Beside::start(&vmm, Some(&network), Some(&HyperVs), None, id, &sink).unwrap();
+        let at = beside.words.iter().position(|word| word == "--net-helper-handles").unwrap();
+        std::mem::take(&mut beside.handles).into_iter().for_each(|handle| _ = handle.into_raw_handle());
+        // SAFETY: nothing else has the handles any more.
+        let handles = unsafe { NetHelperHandles::from_option(&beside.words[at + 1]) }.unwrap();
+        (NetHelperFrameBridge::adopt(handles, mac, 1500).unwrap(), beside)
+    });
+    let [(one, _), (other, _)] = &on_it;
+    let frame = |to: [u8; 6], from: [u8; 6], len| [&to[..], &from, &TRIAL, &vec![7; len]].concat();
+    let to_all = frame([0xff; 6], macs[0], 64);
+    assert_eq!(one.push_frame(&to_all), FramePush::Sent);
+    assert_eq!(next_of_the_trial(other), to_all);
+    let to_one = frame(macs[0], macs[1], 1500);
+    assert_eq!(other.push_frame(&to_one), FramePush::Sent);
+    assert_eq!(next_of_the_trial(one), to_one);
 }
 
 #[test]

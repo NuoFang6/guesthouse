@@ -490,7 +490,7 @@ Only the service can plug a card in. The guest's network is a program beside the
 
 No port of this PC leads to such a guest, so its forwards aren't made and a Linux guest's SSH is at its own address. If Windows takes the port away, the guest's card has no link until the machine starts again.
 
-A small Linux guest has answered at its own address with a stand-in for the switch, which is a named pipe that behaves as OpenVMM reads and writes a port. Not tried: a real switch, whether it takes a handle that another process uses, an address from a router, Wi-Fi, and a Windows guest.
+A small Linux guest has answered at its own address with a stand-in for the switch, which is a named pipe that behaves as OpenVMM reads and writes a port. Not tried: a real switch, whether it takes a handle that another process uses, an address from a router, Wi-Fi, and a Windows guest. `two_cards_on_a_real_switch_hear_each_other` in `windows/host` tries the first two, as an administrator, with the adapter's name in `GUESTHOUSE_TEST_BRIDGE`. It's left out unless it's asked for, as it makes the switch.
 
 The other ways that Windows 11 has don't do it without a driver of Guesthouse's own:
 

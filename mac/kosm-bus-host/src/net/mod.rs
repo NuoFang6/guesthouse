@@ -13,7 +13,7 @@ mod bridged;
 mod dhcp_dns;
 pub mod egress;
 mod gso;
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 mod guard;
 #[cfg(unix)]
 pub mod helper;

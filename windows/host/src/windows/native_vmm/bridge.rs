@@ -42,7 +42,7 @@ pub(super) fn installed() -> Option<Arc<dyn Switch>> {
 }
 
 #[derive(Debug)]
-struct HyperVs;
+pub(super) struct HyperVs;
 
 impl Switch for HyperVs {
     fn plug(
