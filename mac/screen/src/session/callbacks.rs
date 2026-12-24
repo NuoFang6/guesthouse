@@ -474,20 +474,32 @@ pub unsafe extern "C" fn cb_on_cursor_glyph(
         return;
     }
     let slice = unsafe { std::slice::from_raw_parts(pixels, bytes as usize) };
-    unsafe { gh_screen_presenter_set_cursor_glyph(s.ui, w, h, hx, hy, slice.as_ptr(), slice.len()) };
+    let glyph = GuestCursorGlyph {
+        width: w as i32,
+        height: h as i32,
+        hot_x: hx as i32,
+        hot_y: hy as i32,
+        bgra: slice.to_vec(),
+    }
+    .legible();
+    unsafe {
+        gh_screen_presenter_set_cursor_glyph(
+            s.ui,
+            glyph.width as u32,
+            glyph.height as u32,
+            glyph.hot_x as u32,
+            glyph.hot_y as u32,
+            glyph.bgra.as_ptr(),
+            glyph.bgra.len(),
+        )
+    };
     let (showing, pic) = {
         let f = s.frames.lock().unwrap();
         (f.showing, f.picture_size)
     };
     let redraw = {
         let mut inp = s.input.lock().unwrap();
-        inp.cursor_glyph = Some(GuestCursorGlyph {
-            width: w as i32,
-            height: h as i32,
-            hot_x: hx as i32,
-            hot_y: hy as i32,
-            bgra: slice.to_vec(),
-        });
+        inp.cursor_glyph = Some(glyph);
         inp.update_cursor(s.ui, showing, pic);
         showing && inp.metal_cursor_active && inp.cursor_shown
     };

@@ -10,6 +10,60 @@ pub struct GuestCursorGlyph {
     pub bgra: Vec<u8>,
 }
 
+/// What a pixel's brightness has to differ by for a pointer to be seen on any ground by itself.
+const OWN_CONTRAST: u8 = 64;
+/// The outline is this part of the pointer's shorter side, and at least a pixel.
+const OUTLINE_PART: usize = 32;
+
+impl GuestCursorGlyph {
+    /// Windows' text pointer turns what is under it to its opposite, which a picture cannot do. The
+    /// driver sends it all white, or all black, and it is gone on a page of that colour. A pointer of
+    /// one shade gets an outline of the other.
+    pub fn legible(self) -> Self {
+        let (w, h) = (self.width.max(0) as usize, self.height.max(0) as usize);
+        let Some(pixels) = w.checked_mul(h).and_then(|n| n.checked_mul(4)).and_then(|n| self.bgra.get(..n))
+        else {
+            return self;
+        };
+        let shade = |p: &[u8; 4]| (u32::from(p[0]) + 6 * u32::from(p[1]) + 3 * u32::from(p[2])) / 10;
+        let solid = || pixels.as_chunks::<4>().0.iter().filter(|p| p[3] >= 128);
+        let (Some(low), Some(high)) = (solid().map(shade).min(), solid().map(shade).max()) else {
+            return self;
+        };
+        if high - low >= u32::from(OWN_CONTRAST) {
+            return self;
+        }
+        let outline = if low + high >= 255 { [0, 0, 0, 255] } else { [255; 4] };
+        let t = (w.min(h) / OUTLINE_PART).max(1);
+        let (nw, nh) = (w + 2 * t, h + 2 * t);
+        let mut bgra = vec![0; nw * nh * 4];
+        for (i, _) in pixels.as_chunks::<4>().0.iter().enumerate().filter(|(_, p)| p[3] >= 128) {
+            // The square around this pixel, whose middle is t further in.
+            for y in i / w..=i / w + 2 * t {
+                let row = (y * nw + i % w) * 4;
+                for p in bgra[row..row + (2 * t + 1) * 4].as_chunks_mut::<4>().0 {
+                    *p = outline;
+                }
+            }
+        }
+        for (i, p) in pixels.as_chunks::<4>().0.iter().enumerate().filter(|(_, p)| p[3] != 0) {
+            let at = ((i / w + t) * nw + i % w + t) * 4;
+            // Premultiplied, so a soft edge lets the outline through.
+            for (under, over) in bgra[at..at + 4].iter_mut().zip(p) {
+                *under = over.saturating_add((u32::from(*under) * u32::from(255 - p[3]) / 255) as u8);
+            }
+        }
+        let t = t as i32;
+        Self {
+            width: self.width + 2 * t,
+            height: self.height + 2 * t,
+            hot_x: self.hot_x + t,
+            hot_y: self.hot_y + t,
+            bgra,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CursorAppearance {
     SystemDefault = 0,
@@ -153,6 +207,45 @@ pub fn should_hide_host_cursor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stroke three pixels high in the middle of a five by five picture.
+    fn stroke(ink: [u8; 4], tip: [u8; 4]) -> GuestCursorGlyph {
+        let mut bgra = vec![0; 5 * 5 * 4];
+        for (y, px) in [(1, tip), (2, ink), (3, ink)] {
+            bgra[(y * 5 + 2) * 4..][..4].copy_from_slice(&px);
+        }
+        GuestCursorGlyph { width: 5, height: 5, hot_x: 2, hot_y: 2, bgra }
+    }
+
+    #[test]
+    fn a_text_pointer_of_one_shade_is_seen_on_white_and_on_black() {
+        const WHITE: [u8; 4] = [255; 4];
+        const BLACK: [u8; 4] = [0, 0, 0, 255];
+        for (ink, other) in [(WHITE, BLACK), (BLACK, WHITE)] {
+            let g = stroke(ink, ink).legible();
+            assert_eq!((g.width, g.height, g.hot_x, g.hot_y, g.bgra.len()), (7, 7, 3, 3, 7 * 7 * 4));
+            let at = |x: usize, y: usize| &g.bgra[(y * 7 + x) * 4..][..4];
+            assert_eq!(at(3, 3), ink, "the stroke stays under the hot spot");
+            for (x, y) in [(2, 3), (4, 3), (3, 1), (3, 5), (2, 1), (4, 5)] {
+                assert_eq!(at(x, y), other, "outline at {x},{y}");
+            }
+            assert_eq!(at(1, 3), [0; 4]);
+            assert_eq!(at(3, 6), [0; 4]);
+        }
+    }
+
+    #[test]
+    fn a_pointer_with_a_border_of_its_own_and_an_odd_one_stay_as_they_are() {
+        for g in [
+            stroke([255; 4], [0, 0, 0, 255]),
+            GuestCursorGlyph { width: 5, height: 5, hot_x: 0, hot_y: 0, bgra: vec![0; 5 * 5 * 4] },
+            GuestCursorGlyph { width: 5, height: 5, hot_x: 0, hot_y: 0, bgra: vec![255; 7] },
+        ] {
+            let before = (g.width, g.hot_x, g.bgra.clone());
+            let after = g.legible();
+            assert_eq!((after.width, after.hot_x, after.bgra), before);
+        }
+    }
 
     #[test]
     fn picture_rect_fits_with_letterboxing_and_zero_checks() {
