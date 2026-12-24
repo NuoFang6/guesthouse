@@ -214,6 +214,60 @@ fn a_process_that_reads_nothing_holds_up_nobody() {
     assert!(inside.program.killed.load(Ordering::SeqCst));
 }
 
+/// Each reset takes the command from the guest, but the process still owes the first one its answer.
+#[test]
+fn a_guest_that_is_reset_again_and_again_keeps_no_process_that_hangs() {
+    let (tpm, inside) = ready(SHORT);
+    let guest = Registers::over(&tpm);
+    let begun = Instant::now();
+    while !inside.program.killed.load(Ordering::SeqCst) {
+        assert!(begun.elapsed() < Duration::from_secs(5), "it hangs, and nobody ends it");
+        guest.start(&a_command(1));
+        std::thread::sleep(Duration::from_millis(20));
+        guest.0.reset();
+    }
+    assert!(begun.elapsed() >= SHORT.command);
+    guest.start(&a_command(2));
+    assert_eq!(guest.response(), FAILURE);
+}
+
+/// Long before its time is up.
+#[test]
+fn what_waits_for_a_process_that_reads_nothing_has_a_bound() {
+    let (tpm, inside) = ready(LIMITS);
+    let guest = Registers::over(&tpm);
+    let mut long = a_command(0);
+    long.resize(guesthouse_tpm::wire::MOST, 0);
+    long[2..6].copy_from_slice(&(guesthouse_tpm::wire::MOST as u32).to_be_bytes());
+    let mut rounds = 0;
+    while !inside.program.killed.load(Ordering::SeqCst) {
+        rounds += 1;
+        assert!(rounds <= UNREAD, "{rounds} commands and as many resets wait");
+        guest.start(&long);
+        guest.0.reset();
+    }
+    guest.start(&a_command(2));
+    assert_eq!(guest.response(), FAILURE);
+}
+
+#[test]
+fn a_process_that_answers_what_a_reset_took_has_all_its_time_again() {
+    let (tpm, mut inside) = ready(SHORT);
+    let guest = Registers::over(&tpm);
+    guest.start(&a_command(1));
+    inside.asked();
+    guest.0.reset();
+    assert_eq!(inside.asked(), Request::Reset);
+    inside.answer(1, 1);
+    std::thread::sleep(SHORT.command * 2);
+    guest.start(&a_command(2));
+    inside.asked();
+    inside.answer(2, 2);
+    assert_eq!(guest.response(), response(2));
+    assert!(!inside.program.killed.load(Ordering::SeqCst));
+    inside.end();
+}
+
 #[test]
 fn what_comes_after_a_reset_is_not_for_the_command_before_it() {
     let (tpm, mut inside) = ready(LIMITS);
@@ -271,6 +325,25 @@ fn a_process_that_talks_nonsense_is_ended() {
         say(&mut inside);
         assert_eq!(guest.response(), FAILURE);
         assert!(inside.program.killed.load(Ordering::SeqCst));
+    }
+}
+
+/// It may answer what a reset took from the guest, but only once and in its turn.
+#[test]
+fn an_answer_that_nobody_can_wait_for_is_nonsense_too() {
+    for answers in [&[1, 1][..], &[2], &[1, 3], &[0]] {
+        let (tpm, mut inside) = ready(LIMITS);
+        let guest = Registers::over(&tpm);
+        guest.start(&a_command(1));
+        guest.0.reset();
+        guest.start(&a_command(2));
+        for number in answers {
+            // The last one may find the pipe closed already.
+            let _ = Reply::Answer { number: *number, saved: true, answer: response(9) }
+                .write(&mut inside.replies);
+        }
+        assert_eq!(guest.response(), FAILURE, "{answers:?}");
+        assert!(inside.program.killed.load(Ordering::SeqCst), "{answers:?}");
     }
 }
 
@@ -350,6 +423,35 @@ fn the_real_tpm_keeps_a_storage_key_and_what_is_sealed_under_it() {
     guest.load(STORAGE_KEY, &sealed).unwrap();
 }
 
+/// Before the process has read the command, while it runs, and after. One that owed another answer than the VMM
+/// thinks would be ended.
+#[test]
+fn the_real_tpm_outlives_a_reset_at_any_moment() {
+    let Some(program) = program() else { return };
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("tpm.state");
+    make_full_tpm_state(&path).unwrap();
+    let tpm = Arc::new(TpmProcess::start(&program, &path).unwrap());
+    let mut guest = Registers::over(&tpm);
+    for round in 0..300 {
+        // Often several before the process has seen the first.
+        for _ in 0..round % 4 {
+            guest.start(&a_command(0));
+            guest.0.reset();
+        }
+        guest.start(&a_command(0));
+        std::thread::sleep(Duration::from_micros(round * 7));
+        guest.0.reset();
+        if round % 10 == 0 {
+            guest.startup(CLEAR).unwrap();
+        }
+    }
+    guest.0.reset();
+    guest.startup(CLEAR).unwrap();
+    guest.storage_key();
+    assert!(!tpm.program.has_ended() && guest.0.shutdown());
+}
+
 /// Asked of Windows from outside. The program looks from inside before it says that it is ready.
 #[test]
 fn the_real_tpm_runs_locked_down() {
@@ -407,6 +509,23 @@ fn the_real_tpm_can_be_killed_and_the_machine_goes_on_without() {
 }
 
 const FAILURE_CODE: u32 = guesthouse_tpm::guest::FAILURE;
+
+/// Windows says "Access is denied" of either, and the user has to know of which.
+#[test]
+fn a_program_that_cant_be_started_is_not_taken_for_a_bad_state() {
+    let folder = tempfile::tempdir().unwrap();
+    let [state, program] = ["tpm.state", "guesthouse-tpm.exe"].map(|name| folder.path().join(name));
+    make_full_tpm_state(&state).unwrap();
+    std::fs::write(&program, b"not a program").unwrap();
+    let denied = folder.path(); // A folder can't be started, and that is what Windows says of it.
+    for program in [&*program, denied, Path::new("nowhere.exe")] {
+        let error = TpmProcess::start(program, &state).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::Other, "{error}");
+        assert!(error.to_string().starts_with(&format!("{}: ", program.display())), "{error}");
+    }
+    let error = TpmProcess::start(&program, &folder.path().join("missing")).err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+}
 
 #[test]
 fn neither_tpm_takes_the_others_state() {

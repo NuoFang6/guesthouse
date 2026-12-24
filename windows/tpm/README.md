@@ -4,7 +4,7 @@
 
 It is a lot of C that reads what a guest wrote. So each machine's TPM is a process of its own, in a jail that lets it open no file, start no program and use no network (`shared/jail`). Whoever starts it hands it two pipes, a third one for what the user should know, and the open file with its state (`shared/tpm/src/windows/start.rs`). The Rust code here is what the C code stands on: time, random numbers, the state and the little of OpenSSL that its arithmetic needs around it.
 
-`guesthouse-vmm` starts it with `--tpm-program guesthouse-tpm.exe --tpm-state FILE`, and `guesthouse-vmm --new-full-tpm-state FILE` makes that file for a new machine. The built-in TPM's file is another one, and neither reads the other's. A command that takes longer than a minute ends the process, and the guest then has no TPM until it's started anew.
+`guesthouse-vmm` starts it with `--tpm-program guesthouse-tpm.exe --tpm-state FILE`, and `guesthouse-vmm --new-full-tpm-state FILE` makes that file for a new machine. The built-in TPM's file is another one, and neither reads the other's. A command that takes longer than a minute ends the process, and the guest then has no TPM until it's started anew. The minute goes on while the PC sleeps, as far as the code tells: a PC that is put to sleep in the middle of a command may take the guest's TPM away like that. No key is lost by it, and nobody has seen it yet.
 
 A VMM that runs in a container can start nothing. Whoever starts it there starts the TPM first, and has the VMM inherit the pipes, whose numbers `--tpm-handles` says (`shared/tpm/src/windows/for_vmm.rs`). The VMM then has neither the state's file nor its path. The TPM ends by itself when the VMM is gone, however that went, and whoever started it ends it if it doesn't.
 
@@ -19,7 +19,7 @@ None of the C code is in this repository. `build.ps1` takes it from a checkout o
     cargo build --release -p guesthouse-tpm-program
     powershell -ExecutionPolicy Bypass -File windows\tpm\check.ps1 -Program target\release\guesthouse-tpm.exe
 
-Without `GUESTHOUSE_TPM_LIB` it builds too, as in everybody's checkout and in CI, and says when it is started that there is no TPM in it. `check.ps1` stops if the program lacks one of the compiler's protections or needs a library that it shouldn't. An installed app has to carry the two files in `licences/`.
+Cargo links only a library that this `build.ps1` made, with the patches and switches that are here now. After a change to any of them it says so, and the library has to be built again, into a new folder. Without `GUESTHOUSE_TPM_LIB` it builds too, as in everybody's checkout and in CI, and says when it is started that there is no TPM in it. `check.ps1` stops if the program lacks one of the compiler's protections or needs a library that it shouldn't. An installed app has to carry the two files in `licences/`.
 
 | What | Version |
 |---|---|
@@ -54,6 +54,7 @@ Holes in this version, as far as its own sources tell: OpenSSL's `CHANGES.md` na
 One file for each machine, with everything the TPM remembers (`shared/tpm/src/state.rs`). A command is answered once what it changed is on the disk. If that fails, the TPM has failed, and answers nothing but errors until the machine is reset.
 
 - Whoever can read the file can open the guest's disk. So only the system, administrators and its owner may, and a file that anybody else can read is refused.
+- A guest that has taken over its TPM's process can do with this one file what it likes: destroy its own keys, or make the file longer until the disk is full. Nothing stops the second while the machine runs, as Windows has no right to write into a file that leaves out making it longer. The next start cuts the file back, and what the TPM had saved is still there if the guest left it alone.
 - An old copy that is put back isn't noticed. The TPM is then what it was, and so is its count of wrong passwords. Going back to a snapshot does the same, on purpose.
 - Two copies of a machine have the same TPM, and the same identity. A copy that is to be another machine needs a new file, and its guest has to be set up with it anew.
 - The first use of a password after a start is answered with "send that again" once, while the TPM notes on the disk that passwords are in use. If the machine is then killed or loses its power, that counts as one wrong guess, as in every TPM. A new TPM allows 3 wrong guesses, and forgets one in 1000 seconds. Guests set that as they like: Windows takes 32 and 10 minutes, as far as we know.

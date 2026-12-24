@@ -15,11 +15,14 @@ path = "src/main.rs"
 guesthouse-jail = { path = "../../shared/jail" }
 guesthouse-tpm = { path = "../../shared/tpm" }
 
-# What serves the requests is tested on every system.
+# To tell an old library from the one that build.ps1 makes.
+[build-dependencies]
+sha2 = "0.11"
+
+# What serves the requests is tested on every system, and so is what may be linked.
 [dev-dependencies]
 guesthouse-tpm = { path = "../../shared/tpm", features = ["testing"] }
-
-[target.'cfg(windows)'.dev-dependencies]
+sha2 = "0.11"
 tempfile = "3"
 
 [lints]

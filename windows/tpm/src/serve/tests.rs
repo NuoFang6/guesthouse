@@ -62,6 +62,7 @@ struct Vmm {
     replies: PipeReader,
     did: Receiver<Did>,
     ended: Receiver<i32>,
+    served: Receiver<io::Result<i32>>,
 }
 
 impl Vmm {
@@ -70,11 +71,14 @@ impl Vmm {
         let (replies, to_vmm) = io::pipe().unwrap();
         let (did, was_done) = channel();
         let (end, ended) = channel();
+        let (returned, served) = channel();
         let cancel: &'static AtomicBool = Box::leak(Box::default());
         std::thread::spawn(move || {
-            serve(Slow { cancel, did }, cancel, from_vmm, to_vmm, move |code| end.send(code).unwrap())
+            let end = move |code| end.send(code).unwrap();
+            // Nobody asks in a test that is through already.
+            let _ = returned.send(serve(Slow { cancel, did }, cancel, from_vmm, to_vmm, end));
         });
-        let mut this = Self { requests: Some(requests), replies, did: was_done, ended };
+        let mut this = Self { requests: Some(requests), replies, did: was_done, ended, served };
         assert_eq!(this.reply(), Some(Reply::Ready));
         this
     }
@@ -102,9 +106,11 @@ impl Vmm {
         assert_eq!(self.did.recv_timeout(Duration::from_secs(20)).unwrap(), what);
     }
 
-    /// The code the process ends with.
+    /// The code the process ends with, by whichever thread is first.
     fn end(&self) -> i32 {
-        self.ended.recv_timeout(Duration::from_secs(20)).unwrap()
+        let code = self.ended.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!(self.served.recv_timeout(Duration::from_secs(20)).unwrap().unwrap(), code);
+        code
     }
 }
 
@@ -155,7 +161,7 @@ fn a_reset_ends_the_command_and_comes_before_the_next() {
     vmm.did(Did::Run(2, 5));
     vmm.answered(1, LONG);
     vmm.answered(2, 5);
-    // Commands that still wait when the machine is reset again are never run.
+    // Commands that still wait when the machine is reset again are never run, and each has its answer.
     vmm.command(3, DEAF);
     vmm.did(Did::Run(2, DEAF));
     for number in 4..100 {
@@ -166,6 +172,9 @@ fn a_reset_ends_the_command_and_comes_before_the_next() {
     vmm.did(Did::Reset);
     vmm.did(Did::Run(2, 9));
     vmm.answered(3, DEAF);
+    for number in 4..99 {
+        assert_eq!(vmm.reply(), Some(Reply::Answer { number, saved: true, answer: FAILURE.to_vec() }));
+    }
     vmm.answered(99, 9);
 }
 

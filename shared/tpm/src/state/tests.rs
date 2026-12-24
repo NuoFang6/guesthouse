@@ -224,6 +224,28 @@ fn a_file_cut_short_while_it_was_made_is_refused() {
 }
 
 #[test]
+fn a_file_that_has_become_longer_is_cut_back_and_keeps_its_state() {
+    let folder = tempfile::tempdir().unwrap();
+    for kind in [Kind::Builtin, Kind::Full] {
+        let path = new_file(folder.path(), kind);
+        open(&path, kind).unwrap().0.save(&state(1)).unwrap();
+        let whole = std::fs::read(&path).unwrap();
+        for more in [1, 5 << 20] {
+            std::fs::write(&path, [&whole[..], &vec![0x5a; more]].concat()).unwrap();
+            assert_eq!(id(&File::open(&path).unwrap(), kind).unwrap(), ID);
+            let (_, found) = open(&path, kind).unwrap();
+            assert!(found == Found { state: state(1), is_last: true });
+            assert!(std::fs::read(&path).unwrap() == whole, "{more} more");
+        }
+        // It has to be a TPM's to be cut.
+        let foreign = vec![0x5a; whole.len() + 1];
+        std::fs::write(&path, &foreign).unwrap();
+        assert_eq!(open(&path, kind).err().unwrap().kind(), io::ErrorKind::InvalidData);
+        assert!(std::fs::read(&path).unwrap() == foreign);
+    }
+}
+
+#[test]
 fn damaged_and_foreign_files_are_refused_and_stay_as_they_are() {
     let whole = Disk::new(KIND, &state(0)).cached();
     let second = PLACES as usize + PLACE;
@@ -266,7 +288,6 @@ fn damaged_and_foreign_files_are_refused_and_stay_as_they_are() {
     assert!(swapped.contains("neither"), "{swapped}");
 }
 
-/// The hash is right, but it wasn't this code that wrote it.
 #[test]
 fn a_state_says_which_tpm_made_it() {
     let folder = tempfile::tempdir().unwrap();
@@ -282,6 +303,7 @@ fn a_state_says_which_tpm_made_it() {
     }
 }
 
+/// The hash is right, but it wasn't this code that wrote it.
 #[test]
 fn a_number_with_no_room_for_the_next_is_refused() {
     let whole = Disk::new(KIND, &state(0)).cached();

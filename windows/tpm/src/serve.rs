@@ -4,12 +4,13 @@
 //! One thread reads and one runs the TPM, so that a command which takes long can be cancelled, and the process
 //! ends soon after the VMM does.
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
-use guesthouse_tpm::wire::{Reply, Request};
+use guesthouse_tpm::wire::{FAILURE, Reply, Request};
 
 /// How long a command may go on when nobody waits for its answer any more. One that is being saved gets
 /// through, which spares the next start a doubtful state.
@@ -31,6 +32,8 @@ struct Command {
 
 #[derive(Default)]
 struct Waiting {
+    /// The commands that a reset came before. They are still to be answered, before anything else is done.
+    lost: VecDeque<u32>,
     /// Comes before the command.
     reset: bool,
     command: Option<Command>,
@@ -38,8 +41,8 @@ struct Waiting {
     running: Option<u32>,
     /// The command nobody wants any more.
     cancelled: Option<u32>,
-    /// Nothing more will come.
-    over: bool,
+    /// Nothing more will come, and the process ends with this code.
+    over: Option<i32>,
 }
 
 struct Desk {
@@ -50,9 +53,10 @@ struct Desk {
 }
 
 enum Work {
+    Lost(u32),
     Reset,
     Command(Command),
-    Nothing,
+    Over(i32),
 }
 
 impl Desk {
@@ -80,7 +84,9 @@ impl Desk {
             }
             Request::Reset => {
                 waiting.reset = true;
-                waiting.command = None;
+                if let Some(lost) = waiting.command.take() {
+                    waiting.lost.push_back(lost.number);
+                }
                 if waiting.running.is_some() {
                     self.cancel.store(true, Ordering::Release);
                 }
@@ -93,8 +99,11 @@ impl Desk {
     fn next(&self) -> Work {
         let mut waiting = self.waiting();
         loop {
-            if waiting.over {
-                return Work::Nothing;
+            if let Some(code) = waiting.over {
+                return Work::Over(code);
+            }
+            if let Some(number) = waiting.lost.pop_front() {
+                return Work::Lost(number);
             }
             if std::mem::take(&mut waiting.reset) {
                 return Work::Reset;
@@ -115,9 +124,9 @@ impl Desk {
     }
 
     /// No more work. Returns when the command that runs is through, or has had its time.
-    fn close(&self) {
+    fn close(&self, code: i32) {
         let mut waiting = self.waiting();
-        waiting.over = true;
+        waiting.over = Some(code);
         self.cancel.store(true, Ordering::Release);
         self.changed.notify_all();
         let running = |waiting: &mut Waiting| waiting.running.is_some();
@@ -126,24 +135,28 @@ impl Desk {
 }
 
 /// Says that the TPM is ready, and then serves it until the requests end. Then `end` gets the process's exit code,
-/// and has to end it: a command that never comes back may still be running.
+/// and has to end it: a command that never comes back may still be running. If this returns first, it's with the same
+/// code.
 pub fn serve(
     mut tpm: impl Tpm,
     cancel: &'static AtomicBool,
     requests: impl Read + Send + 'static,
     mut replies: impl Write,
     end: impl FnOnce(i32) + Send + 'static,
-) -> io::Result<()> {
+) -> io::Result<i32> {
     let desk = Arc::new(Desk { waiting: Mutex::default(), changed: Condvar::new(), cancel });
     let reader = Arc::clone(&desk);
     std::thread::Builder::new().name("requests".into()).spawn(move || {
         let code = read(&reader, requests);
-        reader.close();
+        reader.close(code);
         end(code);
     })?;
     Reply::Ready.write(&mut replies)?;
     loop {
         match desk.next() {
+            Work::Lost(number) => {
+                Reply::Answer { number, saved: tpm.saved(), answer: FAILURE.to_vec() }.write(&mut replies)?;
+            }
             Work::Reset => tpm.reset(),
             Work::Command(Command { number, locality, command }) => {
                 let answer = tpm.run(locality, &command);
@@ -151,7 +164,7 @@ pub fn serve(
                 desk.done();
                 Reply::Answer { number, saved, answer }.write(&mut replies)?;
             }
-            Work::Nothing => return Ok(()),
+            Work::Over(code) => return Ok(code),
         }
     }
 }
@@ -162,13 +175,13 @@ fn read(desk: &Desk, mut requests: impl Read) -> i32 {
         match Request::read(&mut requests) {
             Ok(Some(request)) => {
                 if !desk.take_in(request) {
-                    eprintln!("guesthouse-tpm: the VMM sent a command before the one before had its answer");
+                    crate::say("the VMM sent a command before the one before had its answer");
                     return 1;
                 }
             }
             Ok(None) => return 0,
             Err(error) => {
-                eprintln!("guesthouse-tpm: {error}");
+                crate::say(error);
                 return 1;
             }
         }

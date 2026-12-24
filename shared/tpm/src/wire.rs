@@ -21,7 +21,9 @@ pub const FAILURE: [u8; 10] = [0x80, 0x01, 0, 0, 0, 10, 0, 0, 0x01, 0x01];
 /// What the VMM asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
-    /// The guest's command, sent while the guest has this locality. It is answered under its number.
+    /// The guest's command, sent while the guest has this locality. It is answered under its number, each in its turn.
+    /// One that waited when the machine was reset is never run and answered all the same, so that the VMM knows of a
+    /// process that hangs.
     Command { number: u32, locality: u8, command: Vec<u8> },
     /// The command with this number isn't wanted any more. It's still answered, if it wasn't yet.
     Cancel { number: u32 },

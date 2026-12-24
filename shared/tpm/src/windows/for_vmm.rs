@@ -3,7 +3,8 @@
 //! starts the TPM before it, see [`super::start`], and has the VMM inherit its side.
 //!
 //! That is the pipes and nothing of the state: neither its file nor where it is. A VMM that was taken over can
-//! ask the TPM all that its guest can, and end it, but it can't read the keys in it or put back an old state.
+//! ask the TPM all that its guest can, and end it. It can also reset it at any time and measure a good boot anew, and
+//! so get what the TPM gives out only after one. But it can't read the keys in it or put back an old state.
 
 use std::io::{self, PipeReader, PipeWriter};
 use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};

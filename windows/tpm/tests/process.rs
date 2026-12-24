@@ -3,7 +3,7 @@
 #![cfg(all(windows, tpm_built))]
 
 use std::fs::File;
-use std::io::{self, PipeReader, PipeWriter, Read};
+use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -71,15 +71,19 @@ impl Guest for Machine {
     }
 }
 
-fn ended(process: &Jailed, mut log: PipeReader) -> (u32, String) {
+fn exit_code(process: &Jailed) -> u32 {
     let begun = Instant::now();
-    let code = loop {
+    loop {
         if let Some(code) = process.try_wait().unwrap() {
-            break code;
+            return code;
         }
         assert!(begun.elapsed() < PATIENCE, "it doesn't end");
         std::thread::sleep(Duration::from_millis(5));
-    };
+    }
+}
+
+fn ended(process: &Jailed, mut log: PipeReader) -> (u32, String) {
+    let code = exit_code(process);
     let mut said = String::new();
     log.read_to_string(&mut said).unwrap();
     (code, said)
@@ -169,6 +173,23 @@ fn it_ends_with_the_vmm_whatever_it_is_doing() {
     }
 }
 
+/// Nobody is left then to be told that the request isn't whole.
+#[test]
+fn it_ends_with_a_vmm_that_is_killed_in_the_middle_of_a_request() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = new_state(folder.path());
+    let mut request = Vec::new();
+    Request::Command { number: 1, locality: 0, command: make_an_rsa_key() }.write(&mut request).unwrap();
+    for sent in [1, request.len() - 1] {
+        let Machine { process, mut requests, replies, log, .. } = started(&path);
+        drop((log, replies));
+        requests.write_all(&request[..sent]).unwrap();
+        drop(requests);
+        assert_eq!(exit_code(&process), 1, "after {sent} bytes");
+        open(&path).unwrap();
+    }
+}
+
 #[test]
 fn two_never_have_one_file() {
     let folder = tempfile::tempdir().unwrap();
@@ -178,6 +199,24 @@ fn two_never_have_one_file() {
     assert_eq!(open(&path).unwrap_err().raw_os_error(), Some(32));
     first.end();
     started(&path).end();
+}
+
+/// As a guest leaves it that has taken over the process. The next one cuts it back with the little it may do.
+#[test]
+fn a_file_that_has_become_longer_costs_no_secret() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = new_state(folder.path());
+    let mut machine = started(&path);
+    let parent = machine.storage_key();
+    let sealed = machine.seal(parent, b"secret", b"", b"");
+    machine.end();
+    open(&path).unwrap().set_len(50 << 20).unwrap();
+    let mut machine = started(&path);
+    let parent = machine.storage_key();
+    let object = machine.load(parent, &sealed).unwrap();
+    assert_eq!(machine.unseal(object, ANYBODY).unwrap(), b"secret");
+    machine.end();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), Kind::Full.length());
 }
 
 #[test]
@@ -234,7 +273,6 @@ fn it_reads_nothing_outside_its_jail() {
 
 #[test]
 fn nonsense_from_the_vmm_ends_it() {
-    use std::io::Write;
     let folder = tempfile::tempdir().unwrap();
     let path = new_state(folder.path());
     let mut machine = started(&path);

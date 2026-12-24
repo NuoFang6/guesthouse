@@ -35,9 +35,15 @@ pub struct Started {
 /// Starts `program` with the state in `file`, which has to be open for this process alone, see
 /// [`super::keep_for_us`]. From here on the TPM's process is the only one that has it, and it can't open it, or any
 /// other file, again.
+///
+/// An error of the kind [`io::ErrorKind::Other`] is about the program and names it, any other is about the state.
 pub fn start(program: &Path, file: File) -> io::Result<Started> {
     // Nothing starts with a file that is something else.
     state::id(&file, Kind::Full)?;
+    start_with(program, file).map_err(|error| io::Error::other(format!("{}: {error}", program.display())))
+}
+
+fn start_with(program: &Path, file: File) -> io::Result<Started> {
     let file = only_its_bytes(file)?;
     let (stdin, requests) = io::pipe()?;
     let (replies, stdout) = io::pipe()?;
