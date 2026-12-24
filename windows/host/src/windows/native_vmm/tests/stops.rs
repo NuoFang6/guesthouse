@@ -209,10 +209,11 @@ fn a_sleep_of_this_pc_does_not_keep_the_vmm_from_writing_the_last_of_its_disks()
     }
 }
 
+/// It would be ended in the middle of its last writes otherwise.
 #[test]
-fn a_vmm_that_answers_has_the_time_it_gives_its_disks_and_one_that_does_not_has_less() {
+fn a_vmm_that_is_to_end_has_the_time_it_gives_its_disks_and_also_if_it_does_not_answer() {
     assert!(LAST_WRITES > guesthouse_vmm::storage::last_saves::LIMIT + SECOND);
-    for (answer, by_itself) in [(None, true), (Some(ErrorKind::TimedOut), false)] {
+    for answer in [None, Some(ErrorKind::TimedOut)] {
         let running = Running::default();
         let listed = running.begin("guesthouse-test").unwrap();
         let cmd = PathBuf::from(std::env::var_os("ComSpec").unwrap());
@@ -221,10 +222,67 @@ fn a_vmm_that_answers_has_the_time_it_gives_its_disks_and_one_that_does_not_has_
         let (child, _errors) = start_in(&listed.vmm, &cmd, &line).unwrap();
         let child = Child::Free(child);
         stop_at_once(&child, &listed.vmm, &Quits(answer), Instant::now).unwrap();
-        until("it never ends", || child.try_wait().unwrap().is_some());
-        let ended = child.try_wait().unwrap();
-        assert_eq!(ended == Some(7), by_itself, "{answer:?}: {ended:?}");
+        assert_eq!(child.try_wait().unwrap(), Some(7), "it ended by itself, {answer:?}");
     }
+}
+
+/// A paused VMM that doesn't answer when its guest is to go on. Just then somebody asks for its end at once.
+struct Stuck<'a> {
+    vmm: &'a Vmm,
+    stop: &'a AtomicBool,
+    asked: Mutex<Vec<&'static str>>,
+}
+
+impl VmmControl for Stuck<'_> {
+    fn is_running(&self) -> std::io::Result<Option<bool>> {
+        self.asked.lock().unwrap().push("status");
+        Ok(Some(true))
+    }
+
+    fn stop(&self) -> std::io::Result<Stop> {
+        Ok(Stop::Held)
+    }
+
+    fn cont(&self) -> std::io::Result<()> {
+        self.asked.lock().unwrap().push("cont");
+        self.stop.store(true, Ordering::SeqCst);
+        Err(ErrorKind::TimedOut.into())
+    }
+
+    fn powerdown(&self) -> std::io::Result<()> {
+        self.asked.lock().unwrap().push("powerdown");
+        Ok(())
+    }
+
+    fn quit(&self) -> std::io::Result<()> {
+        self.asked.lock().unwrap().push("quit");
+        self.vmm.end().map_err(std::io::Error::other)
+    }
+}
+
+/// Each question can take two seconds, and the service has reckoned with one before the end.
+#[test]
+fn a_machine_that_is_to_end_at_once_is_asked_nothing_else_first() {
+    let watched = Watched::default();
+    let listed = watched.running.begin("guesthouse-test").unwrap();
+    let cmd = PathBuf::from(std::env::var_os("ComSpec").unwrap());
+    let (child, _errors) = start_in(&listed.vmm, &cmd, &["/d", "/c", WAITS]).unwrap();
+    let (child, vmm) = (Child::Free(child), &listed.vmm);
+    let control = Stuck { vmm, stop: &watched.stop, asked: Mutex::default() };
+    thread::scope(|scope| {
+        let sink: &dyn Sink = watched.kept.as_ref();
+        let ran = scope.spawn(|| watch(&child, vmm, &control, sink, &watched.stop, waits(LIMIT, LIMIT)));
+        // Ended here too when one of these fails.
+        let _ended = EndsVmm(vmm);
+        until("it never runs", || watched.states() == [State::Running]);
+        vmm.hold.pause(&control, sink).unwrap();
+        vmm.hurries.store(true, Ordering::SeqCst);
+        watched.stop.store(true, Ordering::SeqCst);
+        until("the VMM never goes", || ran.is_finished());
+        assert!(ran.join().unwrap().unwrap().1, "it was asked");
+    });
+    assert_eq!(*control.asked.lock().unwrap(), ["status", "cont", "quit"]);
+    assert!(!watched.has_a_problem(), "{:?}", watched.log());
 }
 
 pub(super) struct EndsVmm<'a>(pub(super) &'a Vmm);
@@ -739,4 +797,69 @@ fn only_a_machine_that_runs_can_be_hurried() {
     assert!(!listed.vmm.hurries.load(Ordering::SeqCst));
     running.hurry("guesthouse-test");
     assert!(listed.vmm.hurries.load(Ordering::SeqCst));
+}
+
+#[test]
+fn a_guest_that_restarts_often_waits_longer_each_time_until_it_has_run_for_a_while() {
+    let mut restarts = Restarts::default();
+    let mut pauses =
+        |ran, count| -> Vec<u32> { (0..count).map(|_| restarts.again_after(ran).unwrap()).collect() };
+    let quick = QUICK_RESTART / 2;
+    let first = [1, 1, 1, 1, 1, 2, 4, 8, 16, 16, 16];
+    assert_eq!(pauses(quick, first.len()), first);
+    assert_eq!(pauses(QUICK_RESTART, 1), [1]);
+    assert_eq!(pauses(quick, first.len()), first);
+}
+
+/// As an installer or a big update does.
+#[test]
+fn a_guest_that_restarts_often_and_then_goes_on_is_not_ended() {
+    let folder = Folder::new("often");
+    let watched = Watched::default();
+    let mark = folder.path("start").display().to_string();
+    // Each of the first eight starts leaves a mark and restarts, and the ninth is the last.
+    let script = format!(
+        "for %%i in (1 2 3 4 5 6 7 8) do if not exist {mark}%%i (echo x>{mark}%%i& exit {RESTARTS})\r\nexit 0"
+    );
+    assert_eq!(watched.run_beside(&folder.stand_in(&script), || ()), Ok(()));
+    let said = |text: &str| {
+        watched.log().iter().filter(|event| matches!(event, Event::Note(note) if note.contains(text))).count()
+    };
+    assert_eq!((said("The guest restarts."), said("each pause is longer")), (8, 1));
+    assert!(watched.said(&Event::Note("The machine stopped.".into())));
+}
+
+/// A window on it waits for the next VMM, and closes when none will come.
+#[test]
+fn a_machine_whose_guest_restarts_is_known_to_get_another_vmm() {
+    let folder = Folder::new("now");
+    let watched = Watched::default();
+    let mark = folder.path("mark").display().to_string();
+    let script = format!("if exist {mark} ({WAITS}) else (echo x>{mark}& exit {RESTARTS})");
+    let ready = Ready { restart_pause: Duration::from_secs(3), ..folder.stand_in(&script) };
+    assert!(watched.running.run(&ready.name).is_none());
+    let mut seen = None;
+    let ran = watched.run_beside(&ready, || {
+        watched.wait_for(&Event::Note("The guest restarts.".into()));
+        let run = watched.running.run(&ready.name).unwrap();
+        assert!(matches!(watched.running.now(&run), Now::Waits));
+        until("it never runs again", || matches!(watched.running.now(&run), Now::Runs(_)));
+        watched.running.end(&ready.name);
+        seen = Some(run);
+    });
+    assert_eq!(ran, Ok(()));
+    assert!(matches!(watched.running.now(&seen.unwrap()), Now::Gone));
+}
+
+#[test]
+fn a_run_that_is_over_is_gone_while_the_next_one_of_its_name_runs() {
+    let running = Running::default();
+    let first = running.begin("guesthouse-test").unwrap();
+    let run = running.run("guesthouse-test").unwrap();
+    assert!(matches!(running.now(&run), Now::Waits));
+    drop(first);
+    assert!(matches!(running.now(&run), Now::Gone));
+    let _next = running.begin("guesthouse-test").unwrap();
+    assert!(matches!(running.now(&run), Now::Gone));
+    assert!(matches!(running.now(&running.run("guesthouse-test").unwrap()), Now::Waits));
 }

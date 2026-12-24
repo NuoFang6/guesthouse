@@ -1,6 +1,7 @@
 //! Which parts it has, and the switch that keeps the app's machines from starting on it.
 
 use super::super::available::can_run_with;
+use super::super::whole::{UNINSTALLER, WHOLE};
 use super::*;
 use crate::hyper_v::WindowsFeature;
 use crate::windows::hyper_v::KeptFeature;
@@ -94,4 +95,23 @@ fn a_pc_is_said_to_run_it_only_with_every_part_and_windows_feature() {
     let unknown = "Guesthouse's own folder isn't known.".to_owned();
     let without = NativeVmm { reason: Some(unknown.clone()), ..NativeVmm::default() };
     assert_eq!(can_run_with(Err(unknown), not_asked), without);
+}
+
+#[test]
+fn nothing_starts_from_an_install_that_was_cut_short() {
+    let folder = Folder::new("whole");
+    // A build of the repo has no uninstaller, and nobody says that it's whole.
+    assert_eq!(is_whole(&folder.0), Ok(()));
+    fs::write(folder.path(UNINSTALLER), "MZ").unwrap();
+    assert!(is_whole(&folder.0).unwrap_err().contains("Install it again"));
+    fs::write(folder.path(WHOLE), "").unwrap();
+    assert!(is_whole(&folder.0).is_err(), "an empty one");
+    fs::write(folder.path(WHOLE), "9.9.9").unwrap();
+    assert_eq!(is_whole(&folder.0), Ok(()));
+}
+
+#[test]
+fn the_installer_calls_the_file_that_it_writes_last_the_same() {
+    let installers = include_str!("../../../../../setup/src/product/host.rs");
+    assert!(installers.contains(&format!("pub const WHOLE: Option<&str> = Some(\"{WHOLE}\");")));
 }

@@ -131,6 +131,36 @@ fn a_machine_that_restarts_for_its_card_is_asked_once_it_starts_again() {
     stops_with_its_guest(&setup, &ended);
 }
 
+/// Guesthouse's own VMM finishes what it's writing when it's asked again, and not when its process is ended.
+#[test]
+fn a_guest_that_does_not_shut_down_in_its_time_is_stopped_by_asking_again() {
+    let (setup, ended) = with_a_machine("all-again", |sink, stop| {
+        sink.state(State::Running);
+        is_asked(stop);
+        sink.state(State::Stopping);
+        is_asked(stop);
+        Ended::AtOnce
+    });
+    wait_for(&setup.service, "win", State::Running);
+    ask(&setup.service, Request::Stop { name: "win".into() });
+    wait_for(&setup.service, "win", State::Stopping);
+    setup.service.stop_all(Duration::from_secs(3), Stops::Alone);
+    assert_eq!(*ended.lock().unwrap(), [Ended::AtOnce]);
+    assert!(setup.service.machines().lock()["win"].idle());
+    assert!(setup.service.work.ended.lock().unwrap().is_empty());
+}
+
+#[test]
+fn no_machine_starts_once_the_service_stops() {
+    let setup = setup("all-closing", Pretend::default());
+    ask(&setup.service, Request::Create { machine: new_machine(&setup, "win") });
+    setup.service.stop_all(Duration::ZERO, Stops::Alone);
+    let answers = ask(&setup.service, Request::Start { name: "win".into() });
+    let [Answer::Refused { reason }] = answers.as_slice() else { panic!("{answers:?}") };
+    assert!(reason.contains("is stopping"), "{reason}");
+    assert!(setup.service.machines().lock()["win"].idle());
+}
+
 #[test]
 fn a_machine_that_was_asked_already_and_does_not_go_is_ended_after_the_same_time() {
     let ends = Arc::new(AtomicBool::new(false));
@@ -199,6 +229,9 @@ fn a_stop_with_this_pc_goes_by_the_clock() {
         started + gap * looks.get()
     });
     assert_eq!(*setup.service.work.hurried.lock().unwrap(), ["guesthouse-win"]);
+    // It's ended on a thread of its own, which nobody waits for once the time is over.
+    let ended = || !setup.service.work.ended.lock().unwrap().is_empty();
+    wait_until("the machine being ended", || network::log(&setup.service, "win"), ended);
     assert_eq!(*setup.service.work.ended.lock().unwrap(), ["guesthouse-win"]);
     // The first look is at 0, and only the last one may be late.
     assert!(gap * (looks.get() - 1) < GRACE + UNMAKE_WAIT + gap, "{} looks", looks.get());
@@ -240,7 +273,7 @@ fn a_machine_that_cannot_be_ended_does_not_keep_the_others_from_being_ended() {
 /// Windows ends the service once the time it was asked to wait is over, whatever its machines do then.
 #[test]
 fn the_whole_stop_fits_in_the_time_that_windows_waits() {
-    use crate::requests::stop_all::HURRY_AFTER;
+    use crate::requests::stop_all::{HURRY_AFTER, LAST_WRITES, ended_from};
     let setup = include_str!("../../../../installer/setup.ps1");
     let number = |name: &str| -> u64 {
         let line = setup.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(" = "));
@@ -252,6 +285,17 @@ fn the_whole_stop_fits_in_the_time_that_windows_waits() {
     let spare = Duration::from_secs(5);
     assert!(whole + spare <= Duration::from_millis(number("$preshutdownMs")));
     assert!(whole + spare <= Duration::from_secs(number("$stopWaitSeconds")));
+    // One that is ended after its last writes has a moment to take its forwards away.
+    assert_eq!(UNMAKE_WAIT - LAST_WRITES, Duration::from_secs(4));
+    // Being late takes nothing from the last writes at first, and never makes the whole longer.
+    let late = |seconds| ended_from(GRACE + Duration::from_secs(seconds), GRACE);
+    assert_eq!([late(0), late(3), late(4)], [81, 84, 85].map(Duration::from_secs));
+    assert_eq!(late(10), whole);
+    // The VMM may take two seconds to answer, and two more for what it was asked before.
+    #[cfg(windows)]
+    assert!(
+        LAST_WRITES >= guesthouse_host_windows::windows::native_vmm::LAST_WRITES + Duration::from_secs(4)
+    );
     // A guest that is asked by force needs a while to shut down.
     assert_eq!(GRACE - HURRY_AFTER, Duration::from_secs(20));
 }

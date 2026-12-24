@@ -12,8 +12,8 @@ use guesthouse_hcs::whp;
 /// service's checks of a machine's disk, for which it was off before, are there. Until it's on, nothing of it shows
 /// in the app, and no machine starts.
 pub(super) const MAY_START: bool = false;
-pub(super) const NOT_YET: &str = "Guesthouse's own VMM isn't ready to run machines yet. Turn off Native Backend on the \
-                       machine's Hardware page, and Hyper-V runs it.";
+pub(super) const NOT_YET: &str = "Guesthouse's own VMM isn't ready to run machines yet. Turn off Native \
+                                  Backend on the machine's Hardware page, and Hyper-V runs it.";
 
 /// Whether this PC can run a machine on it: all of its parts are here, and Windows has what it runs on. There is no
 /// reason while it's switched off for every PC, as nobody could do anything about that.

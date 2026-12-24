@@ -4,12 +4,14 @@
 //! or doesn't answer. For Linux the button comes first, and the service only by force. It says which in the machine's
 //! log. So here a guest is only asked to go, asked a second time, and by force in the end.
 
-use super::Vmm;
-use crate::events::{Sink, State};
-use guesthouse_basics::awake::Awake;
+use super::keeper::Child;
+use super::{POLL, Vmm};
+use crate::events::{Event, Sink, State};
+use guesthouse_basics::awake::{Awake, Patience};
 use guesthouse_hcs::control::VmmControl;
-use std::io::ErrorKind;
-use std::sync::atomic::Ordering;
+use std::io::{self, ErrorKind};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 
 /// How long a guest may take before the person is told that it's still there.
@@ -21,6 +23,94 @@ pub(super) const BY_SERVICE_AFTER: Duration = Duration::from_secs(60);
 pub(super) const SETS_UP_WITHIN: Duration = Duration::from_secs(30 * 60);
 const SETS_UP_FIRST: &str = "Windows is still being set up, so it's asked to shut down once that's done, or in half \
                              an hour. Asking again stops it at once.";
+
+/// How long the VMM may take to end by itself when it's to stop at once. It gives the last writes of its disks 15
+/// seconds, and says then what is missing. The service's own stop leaves time for all of this, for the answer, and for
+/// one question that is on the way before: `LAST_WRITES` in `windows/service/src/requests/stop_all.rs`.
+pub const LAST_WRITES: Duration = Duration::from_secs(17);
+
+/// What the VMM is asked while somebody may want the machine to end at once. Once `ended` says so it's asked nothing
+/// more this way: each question can take two seconds, and together they would take the time of the last writes.
+pub(super) struct Unless<'a> {
+    pub(super) control: &'a dyn VmmControl,
+    pub(super) ended: &'a AtomicBool,
+}
+
+impl Unless<'_> {
+    fn ask<T>(&self, question: impl FnOnce(&dyn VmmControl) -> io::Result<T>) -> io::Result<T> {
+        if self.ended.load(Ordering::SeqCst) {
+            return Err(io::Error::other("the machine is to end at once"));
+        }
+        question(self.control)
+    }
+}
+
+/// Those that the machine's own thread asks.
+impl VmmControl for Unless<'_> {
+    fn is_running(&self) -> io::Result<Option<bool>> {
+        self.ask(|control| control.is_running())
+    }
+
+    fn cont(&self) -> io::Result<()> {
+        self.ask(|control| control.cont())
+    }
+
+    fn powerdown(&self) -> io::Result<()> {
+        self.ask(|control| control.powerdown())
+    }
+
+    fn powerdown_by_force(&self) -> io::Result<()> {
+        self.ask(|control| control.powerdown_by_force())
+    }
+
+    fn last_key(&self) -> io::Result<Option<Duration>> {
+        self.ask(|control| control.last_key())
+    }
+
+    fn system_said(&self) -> io::Result<Option<bool>> {
+        self.ask(|control| control.system_said())
+    }
+}
+
+/// The machine's log, for what is said while its guest is asked to shut down. Once the machine is to end at once,
+/// nobody needs to know what the guest couldn't be asked any more.
+pub(super) struct SaidUnless<'a> {
+    pub(super) sink: &'a dyn Sink,
+    pub(super) ended: &'a AtomicBool,
+}
+
+impl Sink for SaidUnless<'_> {
+    fn event(&self, event: Event) {
+        if !self.ended.load(Ordering::SeqCst) {
+            self.sink.event(event);
+        }
+    }
+}
+
+/// Asks the VMM to end, which lets it finish what it's writing, and ends it if it doesn't. A sleep of this PC takes
+/// none of its time.
+pub(super) fn stop_at_once(
+    child: &Child,
+    vmm: &Vmm,
+    control: &dyn VmmControl,
+    clock: impl Fn() -> Instant,
+) -> Result<(), String> {
+    // One that hasn't answered in time may have heard it all the same, and be writing.
+    if control.quit().is_err_and(|error| error.kind() != ErrorKind::TimedOut) {
+        return vmm.end();
+    }
+    let ended = Patience::by(clock, LAST_WRITES).wait_for(|_| {
+        let ended = child.try_wait().transpose();
+        if ended.is_none() {
+            thread::sleep(POLL);
+        }
+        ended
+    });
+    match ended {
+        Some(ended) => ended.map(drop).map_err(|error| error.to_string()),
+        None => vmm.end(),
+    }
+}
 
 /// How far a machine is with its stop.
 pub(super) struct Stopping {

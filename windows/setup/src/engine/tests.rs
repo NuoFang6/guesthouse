@@ -31,7 +31,7 @@ fn facts() -> Facts {
 }
 
 fn run_in<'a>(ctx: &'a Ctx, facts: &'a Facts, emit: &'a mut dyn FnMut(Event)) -> Run<'a> {
-    Run { ctx, facts, emit, at_restart: 0, restart_needed: false, setup_log: true }
+    Run { ctx, facts, emit, at_restart: 0, restart_needed: false, setup_log: true, stops_service: false }
 }
 
 /// setup.ps1 as the installer runs it (hidden PowerShell, -ExecutionPolicy Bypass, in the
@@ -163,14 +163,20 @@ fn files_go_over_an_install() {
     write(&dir, r"firmware\OVMF_CODE.fd", b"old firmware");
     write(&dir, "guesthouse-tpm.exe", b"old TPM");
     write(&dir, "guesthouse-vmm.exe", b"one that this version comes without");
+    write(&dir, "installed.txt", b"1.2.3");
     // Beside the install's own folders, what isn't theirs is left.
     write(&dir, r"other\kept.txt", b"not the installer's to delete");
 
     let (ctx, facts) = (real_in(&dir, source), facts());
-    let mut emit = |_: Event| {};
+    // While the files change, nothing says that they are all of one version.
+    let whole = dir.join(product::WHOLE.unwrap());
+    let mut were_whole = Vec::new();
+    let mut emit = |_: Event| were_whole.push(whole.exists());
     let mut run = run_in(&ctx, &facts, &mut emit);
     let done = run.files();
     assert!(done.is_ok(), "{done:?}");
+    assert!(!were_whole.is_empty() && !were_whole.contains(&true), "{were_whole:?}");
+    assert_eq!(std::fs::read(&whole).unwrap(), b"9.9.9");
     assert_eq!(std::fs::read(dir.join("guesthouse-service.exe")).unwrap(), b"new service");
     assert_eq!(std::fs::read(dir.join(r"app\guesthouse-app.exe")).unwrap(), b"new app");
     assert_eq!(std::fs::read(dir.join(r"app\a.dll")).unwrap(), b"runtime dll");
@@ -204,11 +210,23 @@ fn files_go_over_an_install() {
     )
     .unwrap();
     assert!(!Archive::open(&plain).unwrap().has_screen());
+    // Its program still runs, for which a copy of Windows' own `cmd.exe` stands in.
+    let program = dir.join("guesthouse-tpm.exe");
+    std::fs::copy(system::windows_dir().join(r"System32\cmd.exe"), &program).unwrap();
+    let mut runs = std::process::Command::new(&program)
+        .args(["/d", "/q", "/k"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
     let ctx = real_in(&dir, plain);
     let mut emit = |_: Event| {};
     let mut run = run_in(&ctx, &facts, &mut emit);
     let done = run.files();
-    assert!(done.is_ok(), "{done:?}");
+    let ran_on = runs.try_wait().unwrap().is_none();
+    let _ = runs.kill();
+    runs.wait().unwrap();
+    assert!(done.is_ok() && ran_on, "{done:?}");
     assert!(!dir.join("screen").exists());
     assert!(!dir.join("viewer").exists());
     assert!(!dir.join("firmware").exists() && !dir.join("licences").exists());
@@ -216,8 +234,134 @@ fn files_go_over_an_install() {
     assert_eq!(std::fs::read(dir.join("guesthouse-service.exe")).unwrap(), b"new service");
     assert_eq!(std::fs::read(dir.join(r"app\guesthouse-app.exe")).unwrap(), b"new app");
     assert!(dir.join(r"other\kept.txt").exists());
+
+    // One that can't write a file stops there, and leaves no word that all is of one version.
+    std::fs::remove_file(dir.join("setup.ps1")).unwrap();
+    write(&dir, r"setup.ps1\in-the-way", b"a folder where a file goes");
+    let mut emit = |_: Event| {};
+    let mut run = run_in(&ctx, &facts, &mut emit);
+    let failed = run.files();
+    assert!(failed.is_err(), "{failed:?}");
+    assert!(!whole.exists());
     std::fs::remove_dir_all(&dir).unwrap();
     std::fs::remove_dir_all(&build).unwrap();
+}
+
+/// Windows' own `cmd.exe`, copied, stands in for a VMM that hasn't ended yet. It runs until its input closes.
+#[test]
+fn a_program_that_still_runs_is_waited_for_and_named() {
+    let dir = folder("still-running");
+    let program = dir.join("guesthouse-vmm.exe");
+    std::fs::copy(system::windows_dir().join(r"System32\cmd.exe"), &program).unwrap();
+    let programs = ["guesthouse-vmm.exe", "guesthouse-tpm.exe"];
+    let now = Duration::ZERO;
+    assert!(still_running(&dir, &programs, now).is_empty());
+    let mut runs = std::process::Command::new(&program)
+        .args(["/d", "/q", "/k"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let left = still_running(&dir, &programs, now);
+    let pid = runs.id();
+    let input = runs.stdin.take();
+    let ends = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(600));
+        drop(input);
+        runs.wait().unwrap();
+    });
+    let later = still_running(&dir, &programs, Duration::from_secs(60));
+    ends.join().unwrap();
+    assert_eq!(left, [("guesthouse-vmm.exe", pid)]);
+    assert!(later.is_empty(), "{later:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn only_a_program_of_the_install_folder_is_ended_when_it_does_not_end_by_itself() {
+    let (dir, elsewhere) = (folder("ended"), folder("not-ended"));
+    let start = |dir: &Path| {
+        let program = dir.join("guesthouse-vmm.exe");
+        std::fs::copy(system::windows_dir().join(r"System32\cmd.exe"), &program).unwrap();
+        std::process::Command::new(&program)
+            .args(["/d", "/q", "/k"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let (mut ours, mut other) = (start(&dir), start(&elsewhere));
+    // Its number is another program's by then.
+    system::end_process(other.id(), &dir.join("guesthouse-vmm.exe")).unwrap();
+    let left = end_left(&dir, &["guesthouse-vmm.exe"], Duration::ZERO);
+    let (ours_ended, other_ended) = (ours.try_wait().unwrap(), other.try_wait().unwrap());
+    for child in [&mut ours, &mut other] {
+        let _ = child.kill();
+        child.wait().unwrap();
+    }
+    assert!(left.is_empty(), "{left:?}");
+    assert!(ours_ended.is_some() && other_ended.is_none(), "{ours_ended:?}, {other_ended:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::remove_dir_all(&elsewhere).unwrap();
+}
+
+#[test]
+fn a_program_that_is_started_again_and_again_holds_up_no_install() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let dir = folder("again");
+    let program = dir.join("guesthouse-vmm.exe");
+    std::fs::copy(system::windows_dir().join(r"System32\cmd.exe"), &program).unwrap();
+    let (over, starts) = (AtomicBool::new(false), AtomicUsize::new(0));
+    let left = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !over.load(Ordering::SeqCst) {
+                let mut runs = std::process::Command::new(&program)
+                    .args(["/d", "/q", "/k"])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap();
+                starts.fetch_add(1, Ordering::SeqCst);
+                while runs.try_wait().unwrap().is_none() {
+                    if over.load(Ordering::SeqCst) {
+                        let _ = runs.kill();
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+        while starts.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let left = end_left(&dir, &["guesthouse-vmm.exe"], Duration::ZERO);
+        over.store(true, Ordering::SeqCst);
+        left
+    });
+    assert!(left.is_empty(), "{left:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// With stand-ins for the service.
+#[test]
+fn a_service_that_was_stopped_is_started_again_once_it_has_stopped() {
+    use ServiceState::{Missing, Other, Running, Stopped};
+    use std::cell::{Cell, RefCell};
+    let after = |states: [ServiceState; 2], patience| {
+        let (states, starts) = (RefCell::new(states.into_iter()), Cell::new(0));
+        let state = || states.borrow_mut().next().unwrap();
+        let start = || {
+            starts.set(starts.get() + 1);
+            Ok(())
+        };
+        (start_again(state, start, patience), starts.get())
+    };
+    let long = Duration::from_secs(60);
+    assert_eq!(after([Stopped, Stopped], long), (Some(Ok(())), 1));
+    assert_eq!(after([Other, Stopped], long), (Some(Ok(())), 1));
+    assert_eq!(after([Other, Missing], long), (None, 0));
+    assert_eq!(after([Running, Running], long), (None, 0));
+    let (still, starts) = after([Other, Other], Duration::ZERO);
+    assert!(still.unwrap().unwrap_err().contains("still stopping") && starts == 0);
 }
 
 /// The Start menu's shortcut, written into a folder of the test's own.

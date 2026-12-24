@@ -8,6 +8,7 @@ use std::cell::Cell;
 use std::io::{self, Read, Write};
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -27,6 +28,9 @@ use crate::vmm_input::{VmmInput, stop};
 const PLACE_PATIENCE: Duration = Duration::from_secs(3);
 /// How long the VMM may leave a few bytes unread. A window that waited longer would hang with it.
 const WRITE_PATIENCE: Duration = Duration::from_secs(2);
+/// What Windows says of a pipe whose other end has gone: `ERROR_BROKEN_PIPE`, `ERROR_NO_DATA` and
+/// `ERROR_PIPE_NOT_CONNECTED`.
+const GONE: [i32; 3] = [109, 232, 233];
 
 /// How long after one try a pipe for the input is tried again.
 const BETWEEN_TRIES: Duration = Duration::from_secs(1);
@@ -80,6 +84,8 @@ pub struct Link {
     stream: Stream,
     packets: Receiver<Result<Packet, String>>,
     arrived: Arc<Event>,
+    /// Whether the other end has gone, and not only said what can't be understood.
+    gone: Arc<AtomicBool>,
 }
 
 impl Link {
@@ -99,8 +105,8 @@ impl Link {
     /// the viewer, which may not connect to a VM itself.
     pub fn from_stream(stream: HvStream) -> Result<Self, String> {
         let mut reader = stream.clone();
-        let (packets, arrived, _) = read_packets(move |bytes| reader.read(bytes))?;
-        Ok(Self { stream: Stream::Guest(stream), packets, arrived })
+        let Reading { packets, arrived, gone, .. } = read_packets(move |bytes| reader.read(bytes))?;
+        Ok(Self { stream: Stream::Guest(stream), packets, arrived, gone })
     }
 
     /// The pipes of Guesthouse's own VMM, those that the service opened or by their names. A VMM without a
@@ -131,10 +137,16 @@ impl Link {
         let frames = Arc::new(frames);
         let input = input.map(VmmInput::start).transpose().map_err(|error| error.to_string())?;
         let port = Arc::clone(&frames);
-        let (packets, arrived, reader) = read_packets(move |bytes| port.read(bytes))?;
+        let Reading { packets, arrived, gone, reader } = read_packets(move |bytes| port.read(bytes))?;
         let picture = Cell::new(None);
         let pipes = VmmPipes { frames, reader: Some(reader), input, again, memory, picture };
-        Ok(Self { stream: Stream::Vmm(pipes), packets, arrived })
+        Ok(Self { stream: Stream::Vmm(pipes), packets, arrived, gone })
+    }
+
+    /// Whether this has ended as the pipes of a VMM do whose guest restarts and gets another. A guest on Hyper-V keeps
+    /// its VMM.
+    pub fn may_have_a_next(&self) -> bool {
+        matches!(self.stream, Stream::Vmm(_)) && self.gone.load(Ordering::SeqCst)
     }
 
     /// Goes on with another pipe for the input that the service opened, as the VMM let go of the one before.
@@ -203,6 +215,8 @@ impl Link {
         packets
     }
 
+    /// To a VMM that has gone this sends nothing and is no error: what it still said comes first, and then its end
+    /// ([`Link::take`]).
     pub fn send(&mut self, packets: Vec<Packet>) -> io::Result<()> {
         for packet in packets {
             match (&mut self.stream, packet) {
@@ -213,7 +227,10 @@ impl Link {
                     }
                 }
                 (Stream::Vmm(pipes), packet) => {
-                    pipes.frames.write_all_until(&packet.encode(), Instant::now() + WRITE_PATIENCE)?;
+                    match pipes.frames.write_all_until(&packet.encode(), Instant::now() + WRITE_PATIENCE) {
+                        Err(error) if error.raw_os_error().is_some_and(|code| GONE.contains(&code)) => {}
+                        written => written?,
+                    }
                 }
             }
         }
@@ -250,7 +267,12 @@ impl Drop for Link {
     }
 }
 
-type Reading = (Receiver<Result<Packet, String>>, Arc<Event>, JoinHandle<()>);
+struct Reading {
+    packets: Receiver<Result<Packet, String>>,
+    arrived: Arc<Event>,
+    gone: Arc<AtomicBool>,
+    reader: JoinHandle<()>,
+}
 
 /// Starts the thread that takes packets out of what `read` gives.
 fn read_packets(
@@ -260,7 +282,8 @@ fn read_packets(
     let event = unsafe { CreateEventW(None, false, false, None) }.map_err(|error| error.to_string())?;
     let arrived = Arc::new(Event(event));
     let (sender, packets) = channel();
-    let wake = Arc::clone(&arrived);
+    let gone = Arc::new(AtomicBool::new(false));
+    let (wake, has_gone) = (Arc::clone(&arrived), Arc::clone(&gone));
     let reader = thread::Builder::new()
         .name("guest screen reader".into())
         .spawn(move || {
@@ -268,9 +291,15 @@ fn read_packets(
             let mut bytes = vec![0u8; 64 * 1024];
             let ended = loop {
                 let read = match read(&mut bytes) {
-                    Ok(0) => break "the guest closed the stream".to_owned(),
-                    Ok(read) => read,
-                    Err(error) => break format!("reading: {error}"),
+                    Ok(read) if read > 0 => read,
+                    end => {
+                        // Before the word of it, for who takes that.
+                        has_gone.store(true, Ordering::SeqCst);
+                        break match end {
+                            Ok(_) => "the guest closed the stream".to_owned(),
+                            Err(error) => format!("reading: {error}"),
+                        };
+                    }
                 };
                 incoming.feed(&bytes[..read]);
                 let mut broken = None;
@@ -299,7 +328,7 @@ fn read_packets(
             let _ = unsafe { SetEvent(wake.0) };
         })
         .map_err(|error| error.to_string())?;
-    Ok((packets, arrived, reader))
+    Ok(Reading { packets, arrived, gone, reader })
 }
 
 #[cfg(test)]

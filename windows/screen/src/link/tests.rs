@@ -377,6 +377,37 @@ fn the_input_goes_on_over_another_pipe_once_the_vmm_has_let_go_of_the_first() {
 fn a_vmm_that_goes_is_the_end_of_the_link() {
     let frames = Served::new();
     let link = Link::open_vmm(vmm(&frames, ""), true).unwrap();
+    assert!(!link.may_have_a_next());
     drop(frames.client());
     assert_eq!(next(&link), [Err("the guest closed the stream".to_owned())]);
+    assert!(link.may_have_a_next());
+}
+
+/// What the VMM still said comes first, and a word to it meanwhile isn't what ends the window.
+#[test]
+fn a_word_to_a_vmm_that_has_gone_is_no_error_and_its_last_packets_are_there() {
+    let frames = Served::new();
+    let mut link = Link::open_vmm(vmm(&frames, ""), true).unwrap();
+    let mut server = frames.client();
+    server.write_all(&picture(0, 64, 32).encode()).unwrap();
+    let mut packets = next(&link);
+    drop(server);
+    let mut view = GuestView::new(vec![XRGB], 60_000, None);
+    link.send(view.outgoing()).unwrap();
+    while packets.last().is_some_and(Result::is_ok) {
+        packets.extend(next(&link));
+    }
+    assert!(matches!(packets[..], [Ok(Packet::Message(Message::Frame(_))), Err(_)]), "{packets:?}");
+    link.send(view.outgoing()).unwrap();
+}
+
+#[test]
+fn a_vmm_that_says_what_cannot_be_understood_gets_no_next() {
+    let frames = Served::new();
+    let link = Link::open_vmm(vmm(&frames, ""), true).unwrap();
+    let mut server = frames.client();
+    server.write_all(&[0xff; 64]).unwrap();
+    let said = next(&link);
+    assert!(matches!(&said[..], [Err(error)] if error.starts_with("the stream: ")), "{said:?}");
+    assert!(!link.may_have_a_next());
 }

@@ -269,6 +269,8 @@ pub struct Service<W: Work> {
     /// Whether the forwards and remote views' rules a stopped service left behind have been looked
     /// for. No machine's are made before they have, or they'd be taken away with the rest.
     cleaned: AtomicBool,
+    /// Whether the service itself stops, so that no machine starts any more.
+    closing: AtomicBool,
     /// Remote views are turned on one at a time, so two never take the same port.
     switching: Mutex<()>,
     /// What was last read of each running machine's remoteman, and its pairing.
@@ -330,6 +332,7 @@ impl<W: Work> Service<W> {
             turning: Mutex::default(),
             forwarding: Mutex::new(()),
             cleaned: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
             switching: Mutex::new(()),
             sessions: Sessions::default(),
             driving: Mutex::default(),
@@ -482,6 +485,10 @@ impl<W: Work> Service<W> {
             let Some(entry) = entries.get_mut(&name) else { return no_machine(asked) };
             if !entry.idle() {
                 return Answer::Refused { reason: format!("{name} is {}.", busy_words(entry)) };
+            }
+            if self.closing.load(Ordering::SeqCst) {
+                let reason = format!("Guesthouse's service is stopping. Start {name} once it runs again.");
+                return Answer::Refused { reason };
             }
             if let Some(feature) = self.turning_on() {
                 return Answer::Refused {

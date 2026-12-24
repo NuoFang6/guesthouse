@@ -936,6 +936,8 @@ mod shares;
 mod snapshot_labels;
 mod snapshots;
 mod viewer;
+#[cfg(windows)]
+mod window_live;
 use snapshots::{set_up, wait_idle};
 mod start_refusals;
 mod stop_all;
