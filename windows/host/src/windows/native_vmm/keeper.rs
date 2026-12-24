@@ -185,7 +185,7 @@ impl Child {
 pub(super) struct Beside {
     network: Option<Jailed>,
     /// A bridged machine's card, which that program has the frames of.
-    _plugged: Option<Box<dyn Plugged>>,
+    plugged: Option<Box<dyn Plugged>>,
     /// Where the VMM puts the guest's pictures, for each viewer to read.
     pub(super) memory: Option<Arc<OwnedHandle>>,
     /// What the VMM inherits, and what its command line says of that.
@@ -225,7 +225,7 @@ impl Beside {
                     let switch = switch.ok_or("This PC has no switch to bridge the machine with.")?;
                     let plugged = switch.plug(adapter, MachineId(machine), network.mac, sink)?;
                     let started = start_bridged_helper(&program, network.mac, MTU, plugged.card(), machine);
-                    beside._plugged = Some(plugged);
+                    beside.plugged = Some(plugged);
                     started
                 }
             };
@@ -242,6 +242,18 @@ impl Beside {
         beside.handles.push(its_own);
         beside.memory = Some(Arc::new(memory));
         Ok(beside)
+    }
+}
+
+impl Drop for Beside {
+    /// The card is known by the machine's name for as long as somebody has it, so the program with its frames has
+    /// to be gone before the next start plugs one in.
+    fn drop(&mut self) {
+        if let (Some(network), Some(_)) = (&self.network, &self.plugged) {
+            // It fails for one that has just ended by itself.
+            let _ = network.kill();
+            let _ = network.wait();
+        }
     }
 }
 

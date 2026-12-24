@@ -82,18 +82,22 @@ impl StandIn {
         assert_eq!((&self.network).write(batch).unwrap(), batch.len());
     }
 
+    /// How long the next frame is that came out of the port, or nothing if nobody has the port any more.
+    pub fn waiting(&self) -> Option<u32> {
+        let mut there = 0;
+        // SAFETY: the pipe is open, `there` is writable, and the others may be missing.
+        let peeked = unsafe {
+            let pipe = self.network.as_raw_handle().cast();
+            PeekNamedPipe(pipe, null_mut(), 0, null_mut(), &mut there, null_mut())
+        };
+        (peeked != 0).then_some(there)
+    }
+
     /// The next frame that came out of the port, or nothing in this time.
     pub fn next_within(&self, patience: Duration) -> Option<Vec<u8>> {
         let end = Instant::now() + patience;
         loop {
-            let mut there = 0;
-            // SAFETY: the pipe is open, `there` is writable, and the others may be missing.
-            let peeked = unsafe {
-                let pipe = self.network.as_raw_handle().cast();
-                PeekNamedPipe(pipe, null_mut(), 0, null_mut(), &mut there, null_mut())
-            };
-            assert_ne!(peeked, 0, "the port has gone: {}", std::io::Error::last_os_error());
-            if there > 0 {
+            if self.waiting().expect("the port has gone") > 0 {
                 let mut frame = vec![0; 1 << 16];
                 let len = (&self.network).read(&mut frame).unwrap();
                 frame.truncate(len);

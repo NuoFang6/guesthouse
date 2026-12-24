@@ -183,7 +183,7 @@ fn two_cards_on_a_real_switch_hear_each_other() {
     let vmm = built(VMM).expect("guesthouse-vmm isn't built");
     let sink = Kept::default();
     let macs = [[0x00, 0x15, 0x5d, 0xfe, 0, 1], [0x00, 0x15, 0x5d, 0xfe, 0, 2]];
-    let on_it = macs.map(|mac| {
+    let plug = |id: u128, mac| {
         let network = GuestNetwork {
             mac,
             bridge: Some(adapter.clone()),
@@ -191,22 +191,25 @@ fn two_cards_on_a_real_switch_hear_each_other() {
             for_others: Vec::new(),
             listens_at: Ipv4Addr::LOCALHOST,
         };
-        let id = new_id().unwrap().0;
         let mut beside = Beside::start(&vmm, Some(&network), Some(&HyperVs), None, id, &sink).unwrap();
         let at = beside.words.iter().position(|word| word == "--net-helper-handles").unwrap();
         std::mem::take(&mut beside.handles).into_iter().for_each(|handle| _ = handle.into_raw_handle());
         // SAFETY: nothing else has the handles any more.
         let handles = unsafe { NetHelperHandles::from_option(&beside.words[at + 1]) }.unwrap();
         (NetHelperFrameBridge::adopt(handles, mac, 1500).unwrap(), beside)
-    });
-    let [(one, _), (other, _)] = &on_it;
+    };
+    let ids = [(); 2].map(|()| new_id().unwrap().0);
+    let (other, _others) = plug(ids[1], macs[1]);
+    // A machine that starts again plugs its card in as soon as the last one has gone.
+    drop(plug(ids[0], macs[0]));
+    let (one, _ones) = plug(ids[0], macs[0]);
     let frame = |to: [u8; 6], from: [u8; 6], len| [&to[..], &from, &TRIAL, &vec![7; len]].concat();
     let to_all = frame([0xff; 6], macs[0], 64);
     assert_eq!(one.push_frame(&to_all), FramePush::Sent);
-    assert_eq!(next_of_the_trial(other), to_all);
+    assert_eq!(next_of_the_trial(&other), to_all);
     let to_one = frame(macs[0], macs[1], 1500);
     assert_eq!(other.push_frame(&to_one), FramePush::Sent);
-    assert_eq!(next_of_the_trial(one), to_one);
+    assert_eq!(next_of_the_trial(&one), to_one);
 }
 
 #[test]
@@ -272,4 +275,8 @@ fn a_bridged_guest_is_on_the_network_that_its_card_is_plugged_into() {
     let mut frame = Vec::new();
     until("the frame never came", || guest.has_rx_frames());
     assert!(guest.recv_frame(&mut frame) && frame == for_it);
+
+    // Nobody has the card once this is gone, so the machine's next start can plug one in under the same name.
+    drop(started);
+    assert_eq!(network.waiting(), None);
 }
