@@ -118,20 +118,27 @@ pub fn move_over(
     Ok(before)
 }
 
-/// The snapshot that is the way back of the machine with this disk, if it has one.
+/// The snapshot that is the way back of the machine with this disk, if it has one. Only its record says that the move
+/// was finished. Without that word the machine may have gone on with Hyper-V since the snapshot, so it's an error, and
+/// which disk is the right one is for its user to say.
 pub fn way_back(disk: &Path) -> Result<Option<u64>, String> {
     let snapshots = snapshots::list(disk)?;
-    let before = match Record::load(disk) {
-        Ok(record) => record.moved,
-        // A record that can't be read must not take the way back too. The own VMM's variables are only there after a
-        // move, and go again with going back. A move that was cut off just before its last step leaves them too, and
-        // that machine went on with Hyper-V: only its record tells the two apart, which is why it's asked first.
-        Err(_) if variables(disk).exists() => {
-            snapshots.iter().rev().find(|snapshot| snapshot.label == LABEL).map(|snapshot| snapshot.id)
-        }
-        Err(error) => return Err(error),
-    };
-    Ok(before.filter(|before| snapshots.iter().any(|snapshot| snapshot.id == *before)))
+    let record = Record::load(disk);
+    if let Ok(Record { moved: Some(before), .. }) = record {
+        return Ok(Some(before).filter(|before| snapshots.iter().any(|snapshot| snapshot.id == *before)));
+    }
+    // The own VMM's variables are there from just before a move's last step until the machine has gone back.
+    let is_unsure = record.is_err() || variables(disk).exists();
+    if is_unsure && snapshots.iter().any(|snapshot| snapshot.label == LABEL) {
+        let why = record.err().map(|error| format!(" ({error})")).unwrap_or_default();
+        return Err(format!(
+            "It isn't known whether this machine's move to Guesthouse's own VMM was finished{why}. It may have run on \
+             Hyper-V since, and going back would lose what it wrote there. So nothing was changed, and its disk and \
+             the snapshot \"{LABEL}\" are both kept. If the snapshot is the one you want, go back to it in the \
+             machine's snapshots."
+        ));
+    }
+    record.map(|_| None)
 }
 
 /// Gives the stopped machine back to Hyper-V as it was before the move. What it wrote since is gone.

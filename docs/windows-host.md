@@ -451,7 +451,7 @@ This is written and not offered yet: neither the app nor the service asks for it
 
 A Linux machine is only moved once its user says that it's ready: that the drivers below are in its initramfs, and that its boot loader is there. Its disk isn't looked at. One that doesn't start on the own VMM is as it was after going back. It doesn't start its installer again either: what starts that is taken off the files disk at the first start after the guest was set up.
 
-Going back is one step, which goes back to that snapshot. **What the machine wrote after the move is gone then**, so files made since have to be copied out first. Once its user says that the machine works, the snapshot and `NAME.vmgs` are deleted, and there's no way back any more. Until then both stay.
+Going back is one step, which goes back to that snapshot. **What the machine wrote after the move is gone then**, so files made since have to be copied out first. If the machine's record can't be read, or doesn't say that the move was finished, it may have run on Hyper-V since. Going back stops then and says so, and both disks stay until its user chooses the snapshot or not. Once its user says that the machine works, the snapshot and `NAME.vmgs` are deleted, and there's no way back any more. Until then both stay.
 
 Tried with copies of a Debian 13 and an Arch machine that Guesthouse's installers had set up on the own VMM, each with a made-up `NAME.vmgs`: moved, started twice, and moved back. A guest that was really set up on Hyper-V hasn't been moved yet, so its drivers and its network's settings haven't been tried.
 

@@ -165,8 +165,8 @@ fn snapshots_from_before_and_after_know_whose_the_machine_was() {
     }
 }
 
-/// The variables of a machine that was moved aren't made anew, and neither that nor a damaged record takes its way
-/// back.
+/// The variables of a machine that was moved aren't made anew, and neither that nor a damaged record takes away what
+/// it can go back to.
 #[test]
 fn a_moved_machine_that_lost_something_can_go_back() {
     let m = from_hyper_v("move-lost", Guest::Linux);
@@ -178,14 +178,59 @@ fn a_moved_machine_that_lost_something_can_go_back() {
     go_back(disk, &fake).unwrap();
     is_as_before(disk);
 
+    // Without its record it may as well have gone on with Hyper-V. Its user can still choose the snapshot.
     let id = moves(disk).unwrap();
     fs::write(Record::path(disk), [0; 200]).unwrap();
-    assert_eq!(way_back(disk), Ok(Some(id)));
-    go_back(disk, &fake).unwrap();
+    stops_and_keeps_both(&m);
+    snapshots::revert(disk, id, &fake).unwrap();
     is_as_before(disk);
-    // Once it's back, what it wrote on Hyper-V since isn't taken for something to go back from.
+}
+
+/// Going back says that it doesn't know which disk is the right one, and changes nothing.
+fn stops_and_keeps_both(m: &Machine) {
+    let (files, kept) = (all(m), snapshots::list(&m.disk).unwrap());
+    let said = go_back(&m.disk, &Fake::default()).unwrap_err();
+    assert!(said.contains("isn't known") && said.contains(LABEL), "{said}");
+    assert!(all(m) == files);
+    assert_eq!(snapshots::list(&m.disk).unwrap(), kept);
+}
+
+#[test]
+fn a_move_cut_off_before_its_last_step_never_costs_what_hyper_v_wrote_since() {
+    let m = from_hyper_v("move-unsure", Guest::Linux);
+    let (disk, fake) = (&m.disk, Fake::default());
+    // The power is cut when the variables are there, and the record doesn't say yet that the machine was moved.
+    let saved = m.root.with_extension("saved");
+    copy_all(&m.root, &saved);
+    let mut cuts = 0;
+    loop {
+        assert!(cut_after(cuts, || moves(disk).unwrap()).is_none(), "no cut leaves the variables alone");
+        if variables(disk).exists() {
+            break;
+        }
+        fs::remove_dir_all(&m.root).unwrap();
+        copy_all(&saved, &m.root);
+        cuts += 1;
+    }
+    fs::remove_dir_all(&saved).unwrap();
+    repair(disk, &fake).unwrap();
+    is_as_before(disk);
+    // It goes on with Hyper-V, and its guest writes there.
+    refusal_on_the_own(disk).unwrap_err();
+    write(disk, "since");
+    let wrote = ["installed", "before", "since"];
+    stops_and_keeps_both(&m);
+    // Later its record is damaged, or lost.
     fs::write(Record::path(disk), [0; 200]).unwrap();
-    way_back(disk).unwrap_err();
+    stops_and_keeps_both(&m);
+    fs::remove_file(Record::path(disk)).unwrap();
+    stops_and_keeps_both(&m);
+    keep(disk, &fake).unwrap_err();
+    assert_eq!(read(disk).unwrap(), wrote);
+    // Its user decides.
+    let id = snapshots::list(disk).unwrap()[0].id;
+    snapshots::revert(disk, id, &fake).unwrap();
+    is_as_before(disk);
 }
 
 /// Does `step` on the machine again and again, with the power cut after one change of a file more each time. After
