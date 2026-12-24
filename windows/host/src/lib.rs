@@ -31,3 +31,16 @@ pub mod ssh;
 pub mod wim_info;
 #[cfg(windows)]
 pub mod windows;
+
+/// On Unix a program that is being started has, until it runs, a copy of every socket that is open here, and its
+/// port stays taken until then. A test that needs a port to be free once its socket is closed reads this, and one
+/// that starts programs writes it.
+#[cfg(test)]
+static STARTING_PROGRAMS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// `command`'s output, with no test meanwhile that needs a port to be free.
+#[cfg(all(test, unix))]
+fn output_of(command: &mut std::process::Command) -> std::io::Result<std::process::Output> {
+    let _alone = STARTING_PROGRAMS.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+    command.output()
+}

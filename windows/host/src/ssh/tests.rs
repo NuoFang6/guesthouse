@@ -1,6 +1,7 @@
 use super::*;
 use crate::events::{Event, Kept};
 use std::net::TcpListener;
+use std::sync::RwLockReadGuard;
 use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
 
@@ -63,8 +64,11 @@ fn echo_guest() -> (Arc<Guest>, Arc<AtomicUsize>) {
     (guest, ended)
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port()
+/// A free port, and what keeps other tests from starting programs, which would have a copy of its socket.
+fn free_port() -> (u16, RwLockReadGuard<'static, ()>) {
+    let no_program_starts = crate::STARTING_PROGRAMS.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
+    (port, no_program_starts)
 }
 
 fn sink() -> (Arc<Kept>, Arc<dyn Sink>) {
@@ -93,7 +97,7 @@ fn ask(port: u16, line: &str) -> String {
 fn a_connection_to_the_port_reaches_the_guest_and_back() {
     let (guest, _) = echo_guest();
     let (_, sink) = sink();
-    let port = free_port();
+    let (port, _no_program_starts) = free_port();
     let listener = Listener::start(port, guest, sink).unwrap();
     assert_eq!(listener.port(), port);
     assert_eq!(ask(port, "hello"), "echo: hello\n");
@@ -105,7 +109,7 @@ fn a_connection_to_the_port_reaches_the_guest_and_back() {
 fn a_client_that_closes_closes_the_guests_end_too() {
     let (guest, ended) = echo_guest();
     let (_, sink) = sink();
-    let port = free_port();
+    let (port, _no_program_starts) = free_port();
     let _listener = Listener::start(port, guest, sink).unwrap();
     assert_eq!(ask(port, "once"), "echo: once\n");
     until("the guest's end to close", || ended.load(Ordering::SeqCst) == 1);
@@ -122,7 +126,7 @@ fn a_guest_that_closes_closes_the_clients_end_too() {
         }
     });
     let (_, sink) = sink();
-    let port = free_port();
+    let (port, _no_program_starts) = free_port();
     let _listener = Listener::start(port, guest, sink).unwrap();
     let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
     client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -135,7 +139,7 @@ fn a_guest_that_closes_closes_the_clients_end_too() {
 fn stopping_closes_every_connection_and_frees_the_port() {
     let (guest, _) = echo_guest();
     let (_, sink) = sink();
-    let port = free_port();
+    let (port, _no_program_starts) = free_port();
     let mut listener = Listener::start(port, guest, sink).unwrap();
     let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
     client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -156,7 +160,7 @@ fn stopping_closes_every_connection_and_frees_the_port() {
 fn dropping_it_stops_it_as_well() {
     let (guest, _) = echo_guest();
     let (_, sink) = sink();
-    let port = free_port();
+    let (port, _no_program_starts) = free_port();
     drop(Listener::start(port, guest, sink).unwrap());
     assert!(port_free(port));
 }
@@ -173,7 +177,7 @@ fn a_port_that_is_taken_is_an_error_and_not_a_shared_one() {
 #[test]
 fn a_guest_that_cant_be_reached_closes_the_client_and_is_told_once() {
     let (kept, sink) = sink();
-    let port = free_port();
+    let (port, _no_program_starts) = free_port();
     let _listener = Listener::start(port, Arc::new(Nobody), sink).unwrap();
     for _ in 0..3 {
         let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
