@@ -13,10 +13,8 @@ use guesthouse_host_windows::record::Record;
 use guesthouse_host_windows::windows::native_vmm::{self, Parts, Running};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-static NAME: LazyLock<String> = LazyLock::new(|| own_name("pause"));
 const LIMIT: Duration = Duration::from_secs(120);
 const LISTENS: &str = "guesthouse: the guest listens";
 /// Each connection to the first port gets one record. One connection to the second gets one for each byte.
@@ -129,11 +127,11 @@ fn visit(port: u16) -> Clocks {
 }
 
 /// Ends the machine when the test fails too.
-struct Ends(Arc<Running>);
+struct Ends(Arc<Running>, String);
 
 impl Drop for Ends {
     fn drop(&mut self) {
-        self.0.end(&vm_id(&NAME));
+        self.0.end(&self.1);
     }
 }
 
@@ -159,7 +157,9 @@ fn goes_on(called: &str, seconds: [u64; 2]) {
     };
     let parts = Parts { vmm, sound_helper: None, tpm: files_at.join("none"), start: Some(start) };
     let running = Arc::new(Running::with(parts));
-    let ends = Ends(Arc::clone(&running));
+    let name = &own_name(called);
+    let id = vm_id(name);
+    let ends = Ends(Arc::clone(&running), id.clone());
     let boots: Box<Boots> = {
         let running = Arc::clone(&running);
         Box::new(move |settings, sink, stop, ctl| {
@@ -187,7 +187,7 @@ fn goes_on(called: &str, seconds: [u64; 2]) {
     }
 
     let service = &setup.service;
-    let machine = NewMachine { card: Card::None, ..new_machine(&setup, &NAME) };
+    let machine = NewMachine { card: Card::None, ..new_machine(&setup, name) };
     assert_eq!(ask(service, Request::Create { machine }).last(), Some(&Answer::Done { reason: None }));
     let free = PORTS.map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
     let ports = free.map(|listener| listener.local_addr().unwrap().port());
@@ -196,28 +196,28 @@ fn goes_on(called: &str, seconds: [u64; 2]) {
         vmm_backend: VmmBackend::Native,
         ..hardware(2048, Card::None)
     };
-    assert_eq!(ask(service, Request::Change { name: NAME.clone(), settings }), [Answer::Ok]);
+    assert_eq!(ask(service, Request::Change { name: name.clone(), settings }), [Answer::Ok]);
     // The first is SSH's, which leads there anyway. The port that the service chose for it may be another program's.
-    service.machines().lock().get_mut(NAME.as_str()).unwrap().settings.ssh_port = Some(ports[0]);
+    service.machines().lock().get_mut(name.as_str()).unwrap().settings.ssh_port = Some(ports[0]);
     // What a set-up machine has, in place of what the pretended setup made.
-    let disk = service.machines().store.disk(&NAME);
+    let disk = service.machines().store.disk(name);
     fs::remove_file(&disk).unwrap();
     guesthouse_hcs::disk::create_vhdx(&disk, 1 << 30).unwrap();
     Record { guest: Guest::Linux, installed: true, ..Record::default() }.save(&disk).unwrap();
 
     let begin = || {
         let heard =
-            || log(service, &NAME).iter().filter(|said| **said == Event::Guest(LISTENS.into())).count();
+            || log(service, name).iter().filter(|said| **said == Event::Guest(LISTENS.into())).count();
         let before = heard();
-        start_and_run(service, &NAME);
+        start_and_run(service, name);
         let waited = Instant::now();
         while heard() == before {
-            assert!(waited.elapsed() < LIMIT, "{:?}", log(service, &NAME));
+            assert!(waited.elapsed() < LIMIT, "{:?}", log(service, name));
             thread::sleep(Duration::from_millis(20));
         }
     };
     let pause = || {
-        assert_eq!(ask(service, Request::Pause { name: NAME.clone() }), [Answer::Ok]);
+        assert_eq!(ask(service, Request::Pause { name: name.clone() }), [Answer::Ok]);
         assert_eq!(status(service)[0].state, State::Paused);
     };
     begin();
@@ -255,7 +255,7 @@ fn goes_on(called: &str, seconds: [u64; 2]) {
             println!("paused after {:?}", took.elapsed());
             let held = Instant::now();
             thread::sleep(length);
-            assert_eq!(ask(service, Request::Continue { name: NAME.clone() }), [Answer::Ok]);
+            assert_eq!(ask(service, Request::Continue { name: name.clone() }), [Answer::Ok]);
             let held = held.elapsed().as_secs_f64();
             let went_on = Instant::now();
             assert_eq!(status(service)[0].state, State::Running);
@@ -286,7 +286,7 @@ fn goes_on(called: &str, seconds: [u64; 2]) {
         let error = next(&mut late).unwrap_err();
         assert!(matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock), "{error}");
         late.set_read_timeout(Some(LIMIT)).unwrap();
-        assert_eq!(ask(service, Request::Continue { name: NAME.clone() }), [Answer::Ok]);
+        assert_eq!(ask(service, Request::Continue { name: name.clone() }), [Answer::Ok]);
         Clocks::of(&next(&mut late).unwrap());
         over.store(true, Ordering::SeqCst);
         println!("{} visits", visits.join().unwrap());
@@ -295,14 +295,14 @@ fn goes_on(called: &str, seconds: [u64; 2]) {
         // button, so it's also asked by force, which its kernel hears.
         let last = asks();
         pause();
-        ask(service, Request::Stop { name: NAME.clone() });
-        running.hurry(&vm_id(&NAME));
+        ask(service, Request::Stop { name: name.clone() });
+        running.hurry(&id);
         last
     });
     let is_off_within = |limit| {
         let waited = Instant::now();
-        while !service.machines().lock()[NAME.as_str()].idle() {
-            assert!(waited.elapsed() < limit, "{:?}", log(service, &NAME));
+        while !service.machines().lock()[name.as_str()].idle() {
+            assert!(waited.elapsed() < limit, "{:?}", log(service, name));
             thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(status(service)[0].state, State::Off);
@@ -318,8 +318,8 @@ fn goes_on(called: &str, seconds: [u64; 2]) {
     begin();
     visit(ports[0]);
     pause();
-    running.end(&vm_id(&NAME)).unwrap().unwrap();
+    running.end(&id).unwrap().unwrap();
     is_off_within(LIMIT);
-    assert_eq!(problems(service, &NAME), [""; 0]);
+    assert_eq!(problems(service, name), [""; 0]);
     drop(ends);
 }
