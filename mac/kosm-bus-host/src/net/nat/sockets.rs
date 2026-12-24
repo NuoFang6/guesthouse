@@ -6,7 +6,7 @@ pub(super) use crate::shm::verify_peer_uid;
 use crate::shm::{c_path, set_cloexec, set_nonblock, set_nosigpipe};
 use std::io;
 use std::mem::size_of;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -18,7 +18,7 @@ const HOST_SOCK_BUF_BYTES: libc::c_int = 1024 * 1024;
 
 pub(super) enum TcpTarget {
     V4(Ipv4Addr, u16),
-    V6(Ipv6Addr, u16),
+    V6(SocketAddrV6),
     Unix(PathBuf),
 }
 
@@ -109,7 +109,7 @@ pub(super) fn open_tcp_client(
                 if err.raw_os_error() == Some(libc::EINPROGRESS) { Ok((fd, true)) } else { Err(err) }
             }
         }
-        TcpTarget::V6(ip, port) => {
+        TcpTarget::V6(address) => {
             let fd = open_outbound(libc::AF_INET6, libc::SOCK_STREAM, 0, only_through)?;
             configure_tcp_stream_fd(fd.as_raw_fd())?;
 
@@ -120,8 +120,9 @@ pub(super) fn open_tcp_client(
                 sa.sin6_len = size_of::<libc::sockaddr_in6>() as u8;
             }
             sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-            sa.sin6_port = port.to_be();
-            sa.sin6_addr = libc::in6_addr { s6_addr: ip.octets() };
+            sa.sin6_port = address.port().to_be();
+            sa.sin6_addr = libc::in6_addr { s6_addr: address.ip().octets() };
+            sa.sin6_scope_id = address.scope_id();
 
             // SAFETY: `sa` is initialized for `sizeof(sockaddr_in6)` bytes.
             let rc = unsafe {

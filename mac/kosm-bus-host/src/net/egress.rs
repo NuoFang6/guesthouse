@@ -11,7 +11,9 @@ use super::address_watch::AddressWatch;
 use guesthouse_kosm_bus_proto::{
     KOSM_NET_DEFAULT_DNS_IPV4, KOSM_NET_DEFAULT_GUEST_IPV4, KOSM_NET_DEFAULT_GW_IPV4,
 };
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
+#[cfg(unix)]
+use std::net::SocketAddrV4;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(any(target_os = "linux", windows))]
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -847,14 +849,15 @@ pub fn discover_upstream_dns() -> Vec<SocketAddr> {
     parse_resolv_conf_servers(&contents)
 }
 
-/// The name servers of this PC's network adapters, or else public resolvers.
+/// The name servers of this PC's network adapters, and no others: what a guest looks up goes only to servers
+/// that the PC itself would ask.
 #[cfg(windows)]
 pub fn discover_upstream_dns() -> Vec<SocketAddr> {
-    let servers = windows::dns_servers();
-    if servers.is_empty() { parse_resolv_conf_servers("") } else { servers }
+    windows::dns_servers()
 }
 
 /// Discovers the primary IPv4 upstream DNS server from `/etc/resolv.conf` (fallback `1.1.1.1:53`).
+#[cfg(unix)]
 pub fn discover_upstream_dns_v4() -> SocketAddrV4 {
     for sa in discover_upstream_dns() {
         if let SocketAddr::V4(v4) = sa {

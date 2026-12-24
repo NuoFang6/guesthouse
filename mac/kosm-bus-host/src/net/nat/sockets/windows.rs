@@ -5,7 +5,7 @@
 use crate::fd::{AsRawFd, OwnedFd, RawFd};
 use crate::net::reach::OutboundInterface;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::os::windows::io::{FromRawSocket, OwnedSocket, RawSocket};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
@@ -30,7 +30,7 @@ pub(super) type PeerUid = u32;
 
 pub(super) enum TcpTarget {
     V4(Ipv4Addr, u16),
-    V6(Ipv6Addr, u16),
+    V6(SocketAddrV6),
     Unix(PathBuf),
 }
 
@@ -142,6 +142,7 @@ fn winsock_address(address: SocketAddr) -> (SOCKADDR_INET, i32) {
             raw.Ipv6.sin6_family = AF_INET6;
             raw.Ipv6.sin6_port = v6.port().to_be();
             raw.Ipv6.sin6_addr.u.Byte = v6.ip().octets();
+            raw.Ipv6.Anonymous.sin6_scope_id = v6.scope_id();
             (raw, size_of::<SOCKADDR_IN6>() as i32)
         }
     }
@@ -158,7 +159,9 @@ fn std_address(raw: &SOCKADDR_INET) -> Option<SocketAddr> {
             }
             AF_INET6 => {
                 let ip = Ipv6Addr::from(raw.Ipv6.sin6_addr.u.Byte);
-                Some(SocketAddr::new(IpAddr::V6(ip), u16::from_be(raw.Ipv6.sin6_port)))
+                // An address that is the same everywhere is compared without its interface.
+                let scope = if ip.is_unicast_link_local() { raw.Ipv6.Anonymous.sin6_scope_id } else { 0 };
+                Some(SocketAddrV6::new(ip, u16::from_be(raw.Ipv6.sin6_port), 0, scope).into())
             }
             _ => None,
         }
@@ -195,7 +198,7 @@ pub(super) fn open_tcp_client(
 ) -> io::Result<(OwnedFd, bool)> {
     let (family, address) = match target {
         TcpTarget::V4(ip, port) => (AF_INET, SocketAddr::new(ip.into(), port)),
-        TcpTarget::V6(ip, port) => (AF_INET6, SocketAddr::new(ip.into(), port)),
+        TcpTarget::V6(address) => (AF_INET6, address.into()),
         TcpTarget::Unix(path) => {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,

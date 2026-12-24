@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! What the NAT promises for TCP over IPv6, frame by frame on an engine that no thread runs.
 
-use super::tcp::{PendingSyn, TCP_CONNECT_TIMEOUT_V6};
+use super::tcp::{PendingSyn, TCP_CONNECT_TIMEOUT_V6, TCP_FORGOTTEN_TIMEOUT};
 use super::*;
 use crate::net::dhcp_dns::{ETH_P_IPV6, GW_IPV6_ULA, IPPROTO_ICMPV6, IPPROTO_TCP};
 use crate::net::tests::{TempDir, prepare_test_engine};
@@ -95,7 +95,7 @@ impl Nat {
         }
     }
 
-    fn tcp_pkt(&mut self, to: Ipv6Addr, port: u16, from_port: u16, seq: u32, flags: u8) {
+    pub(super) fn tcp_pkt(&mut self, to: Ipv6Addr, port: u16, from_port: u16, seq: u32, flags: u8) {
         let mut frame = vec![0u8; TRANSPORT + 20];
         frame[..6].copy_from_slice(&GW_MAC.0);
         frame[6..12].copy_from_slice(&self.engine.guest_mac.0);
@@ -272,7 +272,7 @@ fn pending_ipv6_syn_defers_syn_ack_handles_dup_rst_and_timeout() {
                 guest_eof: false,
                 in_ready_queue: false,
                 dns_filter: None,
-                last_activity: Instant::now(),
+                last_activity: ConnectionInstant::now(),
             },
         );
         // Drain any synchronous SYN-ACK from the earlier loopback open before asserting.
@@ -312,7 +312,7 @@ fn pending_ipv6_syn_defers_syn_ack_handles_dup_rst_and_timeout() {
 }
 
 #[test]
-fn idle_hostfwd_connection_survives_300s_reaper() {
+fn a_quiet_connection_goes_only_when_another_one_needs_its_place() {
     use smoltcp::phy::ChecksumCapabilities;
     use smoltcp::socket::tcp::State as TcpState;
     use smoltcp::wire::{
@@ -395,7 +395,7 @@ fn idle_hostfwd_connection_survives_300s_reaper() {
                 guest_eof: false,
                 in_ready_queue: false,
                 dns_filter: None,
-                last_activity: Instant::now(),
+                last_activity: ConnectionInstant::now(),
             },
         );
         // Drive 3-way handshake: SYN (from NAT) -> SYN-ACK (from guest) -> ACK (from NAT).
@@ -430,6 +430,7 @@ fn idle_hostfwd_connection_survives_300s_reaper() {
     let mut nat = Nat::new(true);
     let (hostfwd_id, hostfwd_sh) = establish(&mut nat, 22, 45_000, true);
     let (normal_id, normal_sh) = establish(&mut nat, 8080, 45_001, false);
+    let (quietest_id, _) = establish(&mut nat, 8080, 45_002, false);
     assert_eq!(
         nat.engine.sockets.get::<smoltcp::socket::tcp::Socket>(hostfwd_sh).keep_alive(),
         Some(smoltcp::time::Duration::from_secs(30))
@@ -439,10 +440,12 @@ fn idle_hostfwd_connection_survives_300s_reaper() {
         Some(smoltcp::time::Duration::from_secs(30))
     );
 
-    // Windows counts from its start, and has no time before that.
-    let Some(aged) = Instant::now().checked_sub(Duration::from_secs(360)) else { return };
+    // Not every clock has a time before the PC's start.
+    let ago = |seconds| ConnectionInstant::now().checked_sub(Duration::from_secs(seconds));
+    let (Some(aged), Some(older)) = (ago(360), ago(400)) else { return };
     nat.engine.tcp_conns.get_mut(&hostfwd_id).unwrap().last_activity = aged;
     nat.engine.tcp_conns.get_mut(&normal_id).unwrap().last_activity = aged;
+    nat.engine.tcp_conns.get_mut(&quietest_id).unwrap().last_activity = older;
     nat.engine.reap_closed_tcp();
 
     assert!(nat.engine.tcp_conns.contains_key(&hostfwd_id), "hostfwd ESTABLISHED must survive 360s idle");
@@ -450,5 +453,57 @@ fn idle_hostfwd_connection_survives_300s_reaper() {
         nat.engine.sockets.get::<smoltcp::socket::tcp::Socket>(hostfwd_sh).state(),
         TcpState::Established
     );
-    assert!(!nat.engine.tcp_conns.contains_key(&normal_id), "non-hostfwd ESTABLISHED must be reaped at 300s");
+    assert!(nat.engine.tcp_conns.contains_key(&normal_id), "a quiet connection is cut without need");
+
+    // All places are taken, and nobody needs one.
+    nat.engine.budget.max_tcp = 3;
+    nat.engine.reap_closed_tcp();
+    assert_eq!(nat.engine.tcp_conns.len(), 3, "a quiet connection is cut without need");
+    // One by one others do.
+    let listener = TcpListener::bind("[::1]:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    for (from_port, left) in [(45_010, &[hostfwd_id, normal_id][..]), (45_011, &[hostfwd_id])] {
+        nat.tcp_pkt(GW_IPV6_ULA, port, from_port, 100, 0x02);
+        assert_eq!(nat.engine.tcp_conns.len(), 3, "the new one has no place");
+        let kept = |id: &&usize| nat.engine.tcp_conns.contains_key(id);
+        let kept: Vec<usize> = [hostfwd_id, normal_id, quietest_id].iter().filter(kept).copied().collect();
+        assert_eq!(kept, left);
+    }
+    // The others are busy.
+    nat.tcp_pkt(GW_IPV6_ULA, port, 45_012, 100, 0x02);
+    assert!(nat.engine.tcp_tuples.keys().all(|tuple| tuple.guest_port != 45_012));
+    assert!(nat.engine.tcp_conns.contains_key(&hostfwd_id));
+
+    // The new one is a forward's, and waits in its backlog.
+    let mut nat = Nat::new(true);
+    let ids = [45_020, 45_021].map(|from_port| establish(&mut nat, 8080, from_port, false).0);
+    nat.engine.tcp_conns.get_mut(&ids[0]).unwrap().last_activity = aged;
+    nat.engine.tcp_conns.get_mut(&ids[1]).unwrap().last_activity = older;
+    nat.engine.budget.max_tcp = 2;
+    nat.engine.forwards_paused = true;
+    nat.engine.reap_closed_tcp();
+    nat.engine.reap_closed_tcp();
+    assert!(nat.engine.tcp_conns.keys().eq([&ids[0]]), "not only the quietest one has gone");
+
+    // Nobody remembers it.
+    let mut nat = Nat::new(true);
+    let (id, _) = establish(&mut nat, 8080, 45_001, false);
+    let Some(aged) = ConnectionInstant::now().checked_sub(TCP_FORGOTTEN_TIMEOUT) else { return };
+    nat.engine.tcp_conns.get_mut(&id).unwrap().last_activity = aged;
+    nat.engine.reap_closed_tcp();
+    assert!(nat.engine.tcp_conns.is_empty());
+
+    // The clock that stands still while the PC sleeps is the one that counts. After a night the other one is as far
+    // ahead of it as this one is moved here, and that makes no connection older.
+    #[cfg(windows)]
+    {
+        let mut nat = Nat::new(true);
+        establish(&mut nat, 8080, 45_001, false);
+        awake::go_on(TCP_FORGOTTEN_TIMEOUT - Duration::from_secs(60));
+        nat.engine.reap_closed_tcp();
+        assert_eq!(nat.engine.tcp_conns.len(), 1);
+        awake::go_on(Duration::from_secs(60));
+        nat.engine.reap_closed_tcp();
+        assert!(nat.engine.tcp_conns.is_empty(), "its silence is counted by another clock");
+    }
 }
