@@ -79,6 +79,8 @@ jobs:
       - run: cargo test --locked -p guesthouse-vmm --lib -- uefi_vars windows::signature the_variables_are_either
       # A TPM's state file, who may open it, and the process that has it. The TPM itself isn't built here.
       - run: cargo test --locked -p guesthouse-tpm -p guesthouse-tpm-program
+      # How a release gets the firmware and the TPM, on made-up ones: what's wrong has to stop it.
+      - run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\windows\own-vmm-parts.ps1
       # The folders that a machine shares: every way out of one that a guest could try, and the process that serves them.
       - run: cargo test --locked -p guesthouse-folders
 

@@ -93,8 +93,9 @@ fn asks(commands: &[Vec<u8>]) -> Vec<u8> {
         data.extend(bytes);
         at
     };
+    // A machine with a TPM is a Windows one, whose disk is on NVMe.
     let [devices, folder, disk, tpm] =
-        [&b"devtmpfs\0"[..], b"/dev\0", b"/dev/vda\0", b"/dev/tpm0\0"].map(&mut put);
+        [&b"devtmpfs\0"[..], b"/dev\0", b"/dev/nvme0n1\0", b"/dev/tpm0\0"].map(&mut put);
     // Each command, and a place for its answer.
     let places: Vec<[u64; 3]> =
         commands.iter().map(|command| [put(command), command.len() as u64, put(&[0xff; ANSWER])]).collect();

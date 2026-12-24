@@ -62,7 +62,9 @@ fn wait_until_all_is_gone(folder: &Folder, control: &str, sound: &str, port: u16
 
 /// The same machine again, with the disk that it had, to its guest's own end.
 fn starts_again(folder: &Folder, port: u16) {
-    let ready = machine(folder, guest::reads_and_writes(), port).unwrap();
+    // With the full TPM it's a Windows machine, whose disk is on NVMe.
+    let disk = if tpm::program().is_some() { "/dev/nvme0n1" } else { "/dev/vda" };
+    let ready = machine(folder, guest::reads_and_writes_to(disk), port).unwrap();
     let watched = Watched::default();
     run_for_a_while(&watched, &ready, || ());
     assert!(watched.said(&Event::Guest(guest::ON_THE_DISK.trim_end().into())));

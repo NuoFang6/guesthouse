@@ -221,7 +221,7 @@ fn the_vmm_is_let_at_the_machines_own_files_and_at_no_others() {
 #[test]
 fn the_vmm_reads_from_the_words_what_was_meant() {
     use guesthouse_vmm::machine::{BootOrder, NetCard};
-    use guesthouse_vmm::{CliParseOutcome, GuestOs, MachineConfig};
+    use guesthouse_vmm::{CliParseOutcome, DiskController, GuestOs, MachineConfig};
 
     let folder = Folder::new("read");
     let disk = folder.file("m.vhdx", &[0; 512]);
@@ -245,6 +245,10 @@ fn the_vmm_reads_from_the_words_what_was_meant() {
     assert_eq!((config.guest, config.cpus, config.memory_mb), (GuestOs::Linux, 3, 3072));
     let disks: Vec<_> = config.disks.iter().map(|disk| (disk.path.clone(), disk.read_only)).collect();
     assert_eq!(disks, [(disk.clone(), false), (files.clone(), true)]);
+    let on = |config: &MachineConfig| -> Vec<_> {
+        config.disks.iter().map(|disk| disk.effective_controller(config.disk_controller)).collect()
+    };
+    assert_eq!(on(&config), [DiskController::Virtio; 2]);
     assert_eq!(config.kernel, Some(folder.0.join("kernel")));
     assert_eq!(config.initrd, Some(folder.0.join("initrd")));
     assert_eq!(config.append.as_deref(), Some("console=ttyS0 panic=-1"));
@@ -300,11 +304,13 @@ fn the_vmm_reads_from_the_words_what_was_meant() {
     let disks: Vec<_> = config.disks.iter().map(|disk| (disk.path.clone(), disk.read_only)).collect();
     assert_eq!(disks, [(files, true), (disk, false)]);
 
-    // Windows has drivers for Hyper-V's devices and none for virtio's network card. It has no sshd to lead to.
+    // Windows has drivers for NVMe and for Hyper-V's devices, and none for virtio's disk and network card. It has no
+    // sshd to lead to.
     let windows = Record { guest: Guest::Windows, ..linux() };
     let with = BootSettings { tpm: false, ..with };
     let config = read(&with, &windows, &launch);
     assert_eq!(config.guest, GuestOs::Windows);
+    assert!(on(&config).iter().all(|controller| *controller == DiskController::Nvme), "{:?}", config.disks);
     assert!(config.hyperv_enabled() && config.net_card == NetCard::HyperV);
     assert_eq!((config.no_net, config.mac), (false, [0x00, 0x15, 0x5d, 0x0a, 0x0b, 0x0c]));
     let alone = read(&BootSettings { network: false, ..with.clone() }, &windows, &launch);
