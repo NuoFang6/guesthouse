@@ -73,7 +73,8 @@ pub enum HandedDriveKind {
 }
 
 /// A drive of the host's that the launcher opened and left open for the VMM, which could not open it
-/// itself. On Windows the numbers are of handles. It is the drive itself: a throwaway mode and a flush mode are for images and leave it alone.
+/// itself. It is the drive itself: a throwaway mode and a flush mode are for images and leave it alone. What is
+/// called a descriptor here is a handle's number on Windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HandedDrive {
     pub fd: i32,

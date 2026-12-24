@@ -90,8 +90,12 @@ fn as_on_disk(guid: u128) -> [u8; 16] {
 }
 
 fn around(drive: &Arc<InMemory>, block: u32) -> Partitions {
+    around_with(drive, block, GAP)
+}
+
+fn around_with(drive: &Arc<InMemory>, block: u32, gap: usize) -> Partitions {
     let lengths = drive.parts.each_ref().map(|part| part.lock().unwrap().len());
-    let starts = [FIRST, FIRST + lengths[0] + GAP];
+    let starts = [FIRST, FIRST + lengths[0] + gap];
     // An EFI partition and one for Linux.
     let types = [0xc12a_7328_f81f_11d2_ba4b_00a0_c93e_c93b, 0x0fc6_3daf_8483_4772_8e79_3d69_d847_7de4];
     let partition = |index: usize| Partition {
@@ -159,6 +163,24 @@ fn the_vmm_reads_and_writes_the_partitions_in_the_drives_own_blocks() {
         assert!(now[..one] == vec![0x11; one] && now[one..2 * one] == vec![0x22; one]);
         assert!(now[2 * one..].iter().all(|&byte| byte == 0x11));
         assert_eq!(watched.log(), []);
+    }
+}
+
+#[test]
+fn one_write_across_two_partitions_that_touch_goes_to_both() {
+    for block in [512, 4096] {
+        let (drive, watched) = (InMemory::new(), Watched::default());
+        let sink: Arc<dyn Sink> = Arc::<Kept>::clone(&watched.kept);
+        let partitions = around_with(&drive, block, 0);
+        let (_serving, for_vmm) = partitions.serve(&sink).unwrap();
+        let disk = opened(for_vmm);
+        let one = block as usize;
+        let written = [vec![0x22; one], vec![0x33; one]].concat();
+        write(&*disk, FIRST + MIB - one, &written).unwrap();
+        assert_eq!(read(&*disk, FIRST + MIB - one, 2 * one).unwrap(), written);
+        let [first, second] = drive.parts.each_ref().map(|part| part.lock().unwrap().clone());
+        assert!(first[..MIB - one].iter().all(|&byte| byte == 0x11) && first[MIB - one..] == written[..one]);
+        assert!(second[..one] == written[one..] && second[one..] == guest::disk()[one..]);
     }
 }
 

@@ -49,8 +49,8 @@ pub fn frame_memory(number: usize) -> io::Result<FrameMemory> {
     FrameMemory::map(&section)
 }
 
-/// One end of a pipe, by the number that a disk's options give. Each number works once. Anything but a pipe is
-/// refused, so that no file or drive is ever taken for one.
+/// One end of a pipe, by the number that a disk's options give. Each number works once. A file or a drive
+/// is refused, so that none is ever taken for one. Windows calls a socket a pipe too.
 pub fn pipe_end(number: i32) -> io::Result<File> {
     static TAKEN: Mutex<Vec<i32>> = Mutex::new(Vec::new());
     let raw = usize::try_from(number).ok().filter(|&number| number != 0);

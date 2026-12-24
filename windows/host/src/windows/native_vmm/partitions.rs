@@ -115,9 +115,12 @@ impl Served {
         &self,
         ask: impl FnOnce(&LayoutDevice<Parts>) -> Result<(), DeviceError>,
     ) -> Result<(), BlockError> {
-        let device = self.device();
-        let device = device.as_ref().ok_or_else(|| BlockError::Failed("the machine has ended".into()))?;
-        ask(device).map_err(|error| match error {
+        let done = {
+            let device = self.device();
+            ask(device.as_ref().ok_or_else(|| BlockError::Failed("the machine has ended".into()))?)
+        };
+        // The disk is let go of by now, so whoever is told holds up no machine's end.
+        done.map_err(|error| match error {
             DeviceError::OutOfRange => BlockError::OutOfRange,
             DeviceError::Refused => BlockError::Refused,
             DeviceError::Io(error) => {
