@@ -21,6 +21,7 @@ param([Parameter(Mandatory)][string]$Edk2, [Parameter(Mandatory)][string]$Out,
       [string]$PlatformKey = '', [string]$Revocations = '', [switch]$Flash)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path (Split-Path $PSScriptRoot)
+. (Join-Path $PSScriptRoot '..\recipe.ps1')
 
 # What it is built from. Another compiler or assembler makes other bytes of the same source.
 $tag = 'edk2-stable202611'
@@ -313,7 +314,7 @@ Copy-Item -LiteralPath (Join-Path $source 'License.txt') (Join-Path $licences 'E
 Copy-Item -LiteralPath (Join-Path $source 'CryptoPkg\Library\OpensslLib\openssl\LICENSE.txt') (Join-Path $licences 'OpenSSL.txt')
 
 $about = @("OVMF for x64 from $tag, commit $commit", "$Target build with MSVC $msvc, $nasmVersion and iasl $iaslVersion", $pythonVersion,
-    "Options: $(($options.Keys | ForEach-Object { if ($options[$_]) { "$_=$($options[$_])" } else { $_ } }) -join ' ')")
+    "Options: $(($options.Keys | ForEach-Object { if ($options[$_]) { "$_=$($options[$_])" } else { $_ } }) -join ' ')", "Built by: $(Get-FirmwareRecipe)")
 if (-not $Flash) {
     $keys = Join-Path $Out 'keys'
     New-Item -ItemType Directory $keys | Out-Null
