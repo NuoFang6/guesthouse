@@ -78,7 +78,8 @@ impl Driver {
     }
 
     /// Waits until the thread is asleep, or about to be, and wants to hear of the next command or of `count`
-    /// completions that are taken.
+    /// completions that are taken. Those have to be there already: each one that comes writes the event as well,
+    /// whether the thread sleeps or not.
     fn falls_asleep(&self, doorbell: u64, count: u16) {
         let old = if doorbell == SQ_TAIL { self.tail } else { self.head };
         soon("the thread does not sleep", || wants(&self.h.mem, doorbell, old, (old + count) % QUEUE));
@@ -355,9 +356,9 @@ fn a_pause_wakes_a_thread_that_waits_for_room_the_guest_has_made() {
         driver.give(room);
         soon("the writes did not end", || driver.written() == round * u32::from(QUEUE + 1) - 2);
         driver.give(2);
+        driver.wait(room);
         driver.falls_asleep(CQ_HEAD, room);
         // It takes them all, and is stopped before it writes to the register.
-        driver.wait(room);
         assert!(driver.took(room));
         driver.h.nvme.sync(SOON).unwrap();
         assert_eq!(driver.written(), round * u32::from(QUEUE + 1));
