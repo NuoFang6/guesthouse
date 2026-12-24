@@ -15,6 +15,7 @@ use crate::hypervisor::{IrqChip, MsiMessage, Stage2Mapper};
 use crate::mem::GuestMemory;
 use crate::mmio::{MmioRouter, MmioRouterBuilder};
 use crate::pio::{PioDevice, PioRouterBuilder};
+use crate::skipped::{not_for_this_pc, skipped};
 use crate::traits::MmioDevice;
 
 const RAM: usize = 256 * 1024;
@@ -141,7 +142,7 @@ pub(super) fn start_in_real_mode(
 /// `None` on a PC that can't run one.
 pub(super) fn vm(num_vcpus: u32, code: &[u8]) -> Option<Vm> {
     if let Err(err) = WhpPartition::available() {
-        eprintln!("skipped: {err}");
+        skipped(&err.to_string());
         return None;
     }
     let turn = one_at_a_time();
@@ -316,7 +317,7 @@ fn a_register_nobody_has_is_a_fault_and_amds_are_there() {
 #[test]
 fn amds_registers_are_read_and_written_without_a_fault() {
     if !super::cpuid::host_is_amd() {
-        return;
+        return not_for_this_pc("the processor isn't AMD's");
     }
     #[rustfmt::skip]
     let code = [
@@ -526,6 +527,7 @@ fn mappings_do_not_overlap_and_keep_their_memory() {
 #[test]
 fn a_process_has_one_vm_at_a_time() {
     if WhpPartition::available().is_err() {
+        skipped("no hypervisor");
         return;
     }
     let _turn = one_at_a_time();
