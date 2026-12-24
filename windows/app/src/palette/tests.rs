@@ -100,8 +100,8 @@ fn on_a_running_machines_page_its_own_actions_come_first_then_the_others_then_th
 #[test]
 fn only_what_can_be_done_now_is_offered() {
     let mut machines = machines();
-    // Off: Start and no Shut Down; running: Shut Down and no Start; stopping: neither, as Force Stop
-    // isn't offered.
+    // Off: Start and no Shut Down; running: Shut Down and no Start; stopping: its screen and neither,
+    // as Force Stop isn't offered.
     machines[0].state = State::Stopping;
     machines[1].working = Some("Taking a snapshot".into());
     let list = offered(Here::Elsewhere, Some(&machines), false);
@@ -109,6 +109,7 @@ fn only_what_can_be_done_now_is_offered() {
         keys(&list),
         [
             "go:gaming",
+            "screen:gaming",
             "go:media",
             "go:build-box",
             "stop:build-box",
@@ -274,19 +275,20 @@ fn the_buttons_and_the_palette_agree_on_what_can_be_done() {
         assert_eq!(can_ask_to_stop(&windows), matches!(state, State::Starting | State::Running), "{state:?}");
         let stopping = matches!(state, State::Stopping | State::StoppingStalled);
         assert_eq!(can_force_stop(&windows), stopping, "{state:?}");
-        assert_eq!(can_open_screen(&windows, true), state == State::Running, "{state:?}");
+        // A program in it may ask whether to save something, so its screen is there while it stops too.
+        let screen = state == State::Running || stopping;
+        assert_eq!(can_open_screen(&windows, true), screen, "{state:?}");
         assert!(!can_open_screen(&windows, false));
         // A Linux guest's screen is Guesthouse's viewer's alone, which needs no address.
         let linux = machine("l", System::Linux, state);
-        assert_eq!(can_open_screen(&linux, false), state == State::Running, "{state:?}");
+        assert_eq!(can_open_screen(&linux, false), screen, "{state:?}");
         let server = Machine { desktop: None, ..machine("s", System::Linux, state) };
         assert!(!can_open_screen(&server, true), "a server has no screen to open");
         // Seen: the owner's Arch, started from its drive, had no Open screen, as its record names no
         // desktop. It's the user's own system, so its screen is offered.
         let drive = guesthouse_control::DriveSource::numbered(1, &[1, 2]);
         let own = Machine { desktop: None, drive: Some(drive), ..machine("a", System::Linux, state) };
-        // Nothing but the person can shut it down, so its screen is there while it stops too.
-        assert_eq!(can_open_screen(&own, false), state == State::Running || stopping, "{state:?}");
+        assert_eq!(can_open_screen(&own, false), screen, "{state:?}");
         // The palette says how it's shut down, and leaves asking its guest to the ones that can be.
         for (machine, how) in [(own, "from inside it"), (linux, "asks its guest")] {
             let list = offered(Here::Elsewhere, Some(&[machine]), false);

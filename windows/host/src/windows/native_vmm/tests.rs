@@ -56,6 +56,7 @@ impl Folder {
             // It has no pipe to answer on.
             patience: Duration::ZERO,
             second_press_after: LIMIT,
+            button_first: false,
             restart_pause: Duration::from_millis(10),
             told: Vec::new(),
             jail: false,

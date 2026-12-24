@@ -1,6 +1,7 @@
 //! What the service does with its machines as it stops itself, or as this PC shuts down.
 
 use super::*;
+use crate::requests::stop_all::{GRACE, Stops, UNMAKE_WAIT};
 
 /// How a pretend machine's run ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,10 +58,11 @@ fn with_a_machine(
 
 /// The service stops, and nothing of it ends the machine but its guest.
 fn stops_with_its_guest(setup: &Setup, ended: &Mutex<Vec<Ended>>) {
-    setup.service.stop_all(waits::LIMIT);
+    setup.service.stop_all(waits::LIMIT, Stops::Alone);
     assert_eq!(*ended.lock().unwrap(), [Ended::ByItsGuest]);
     assert!(setup.service.machines().lock()["win"].idle());
     assert!(setup.service.work.ended.lock().unwrap().is_empty());
+    assert!(setup.service.work.hurried.lock().unwrap().is_empty(), "it had time left");
 }
 
 #[test]
@@ -132,13 +134,112 @@ fn a_machine_that_was_asked_already_and_does_not_go_is_ended_after_the_same_time
     ask(&setup.service, Request::Stop { name: "win".into() });
     wait_for(&setup.service, "win", State::Stopping);
     let service = Arc::clone(&setup.service);
-    let grace = Duration::from_millis(500);
+    let grace = Duration::from_millis(1500);
     let started = Instant::now();
-    let stopping = thread::spawn(move || service.stop_all(grace));
+    let stopping = thread::spawn(move || service.stop_all(grace, Stops::Alone));
     let state = || network::log(&setup.service, "win");
+    let hurried = || !setup.service.work.hurried.lock().unwrap().is_empty();
+    wait_until("the machine being asked by force", state, hurried);
+    assert!(started.elapsed() >= grace / 3 * 2, "it had most of its time before that");
     wait_until("the machine being ended", state, || !setup.service.work.ended.lock().unwrap().is_empty());
     assert!(started.elapsed() >= grace, "it had its time");
     assert_eq!(*setup.service.work.ended.lock().unwrap(), ["guesthouse-win"]);
+    assert_eq!(*setup.service.work.hurried.lock().unwrap(), ["guesthouse-win"], "and only once");
     ends.store(true, Ordering::SeqCst);
     stopping.join().unwrap();
+}
+
+/// This PC sleeps for an hour each time the service has looked at its machines, and they stand still then.
+#[test]
+fn a_sleep_of_this_pc_takes_no_time_from_the_guests() {
+    let (setup, ended) = with_a_machine("all-sleeps", |sink, stop| {
+        sink.state(State::Running);
+        shuts_down(sink, stop)
+    });
+    wait_for(&setup.service, "win", State::Running);
+    let (started, looks) = (Instant::now(), std::cell::Cell::new(0));
+    setup.service.stop_all_by(waits::LIMIT, Stops::Alone, || {
+        looks.set(looks.get() + 1);
+        started + Duration::from_secs(3600) * looks.get()
+    });
+    assert!(looks.get() > 1, "it slept");
+    assert_eq!(*ended.lock().unwrap(), [Ended::ByItsGuest]);
+    assert!(setup.service.work.ended.lock().unwrap().is_empty());
+    assert!(setup.service.work.hurried.lock().unwrap().is_empty(), "it had time left");
+}
+
+/// Windows ends the service by the clock as this PC shuts down, however seldom a busy one lets it look.
+#[test]
+fn a_stop_with_this_pc_goes_by_the_clock() {
+    let ends = Arc::new(AtomicBool::new(false));
+    let hangs = Arc::clone(&ends);
+    let (setup, _) = with_a_machine("all-clock", move |sink, _| {
+        sink.state(State::Running);
+        wait_until("the test's end", || "a machine that hangs", || hangs.load(Ordering::SeqCst));
+        Ended::AtOnce
+    });
+    wait_for(&setup.service, "win", State::Running);
+    setup.service.work.ended.lock().unwrap().clear();
+    let (started, looks) = (Instant::now(), std::cell::Cell::new(0));
+    let gap = Duration::from_secs(9);
+    setup.service.stop_all_by(GRACE, Stops::WithThisPc, || {
+        looks.set(looks.get() + 1);
+        started + gap * looks.get()
+    });
+    assert_eq!(*setup.service.work.hurried.lock().unwrap(), ["guesthouse-win"]);
+    assert_eq!(*setup.service.work.ended.lock().unwrap(), ["guesthouse-win"]);
+    // Each of its two waits may be a look late.
+    assert!(gap * looks.get() <= GRACE + UNMAKE_WAIT + gap * 4, "{} looks", looks.get());
+    ends.store(true, Ordering::SeqCst);
+    wait_until(
+        "the machine having gone",
+        || network::log(&setup.service, "win"),
+        || setup.service.machines().lock()["win"].idle(),
+    );
+}
+
+#[test]
+fn a_machine_that_cannot_be_ended_does_not_keep_the_others_from_being_ended() {
+    let ends = Arc::new(AtomicBool::new(false));
+    let hangs = Arc::clone(&ends);
+    let (setup, _) = with_a_machine("all-end", move |sink, _| {
+        sink.state(State::Running);
+        wait_until("the test's end", || "a machine that hangs", || hangs.load(Ordering::SeqCst));
+        Ended::AtOnce
+    });
+    ask(&setup.service, Request::Create { machine: new_machine(&setup, "two") });
+    assert_eq!(ask(&setup.service, Request::Start { name: "two".into() }), [Answer::Ok]);
+    wait_for(&setup.service, "win", State::Running);
+    wait_for(&setup.service, "two", State::Running);
+    setup.service.work.ended.lock().unwrap().clear();
+    setup.service.work.ends_hang.store(true, Ordering::SeqCst);
+    let service = Arc::clone(&setup.service);
+    let stopping = thread::spawn(move || service.stop_all(Duration::ZERO, Stops::Alone));
+    wait_until(
+        "both being ended",
+        || network::log(&setup.service, "win"),
+        || setup.service.work.ended.lock().unwrap().len() == 2,
+    );
+    ends.store(true, Ordering::SeqCst);
+    stopping.join().unwrap();
+    setup.service.work.ends_hang.store(false, Ordering::SeqCst);
+}
+
+/// Windows ends the service once the time it was asked to wait is over, whatever its machines do then.
+#[test]
+fn the_whole_stop_fits_in_the_time_that_windows_waits() {
+    use crate::requests::stop_all::HURRY_AFTER;
+    let setup = include_str!("../../../../installer/setup.ps1");
+    let number = |name: &str| -> u64 {
+        let line = setup.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(" = "));
+        line.expect("the installer sets it").trim().parse().unwrap()
+    };
+    let whole = GRACE + UNMAKE_WAIT;
+    assert_eq!(whole, Duration::from_secs(85));
+    // The service looks at its machines a few times a second, and says that it has stopped.
+    let spare = Duration::from_secs(5);
+    assert!(whole + spare <= Duration::from_millis(number("$preshutdownMs")));
+    assert!(whole + spare <= Duration::from_secs(number("$stopWaitSeconds")));
+    // A guest that is asked by force needs a while to shut down.
+    assert_eq!(GRACE - HURRY_AFTER, Duration::from_secs(20));
 }

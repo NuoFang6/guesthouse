@@ -15,7 +15,7 @@ mod shown;
 pub(crate) mod viewer;
 
 use crate::report_parts::{tail_file, without_refusals};
-use crate::requests::{Opened, Service, ViewSettings, Work, open_relay};
+use crate::requests::{GRACE, Opened, Service, Stops, ViewSettings, Work, open_relay};
 use crate::store::Store;
 use guesthouse_control::{CardInfo, NativeVmm, PIPE, VmmBackend};
 use guesthouse_hcs::gpu;
@@ -37,9 +37,6 @@ use viewer::Machine;
 
 /// How much of the service's log and the installer's a report takes: their ends.
 const LOG_TAIL: u64 = 512 * 1024;
-
-/// How long running guests have to shut down when the service stops, before they're stopped.
-const GRACE: Duration = Duration::from_secs(60);
 
 /// The work itself, as `guesthouse-hcs-boot` does it.
 #[derive(Default)]
@@ -225,6 +222,10 @@ impl Work for HostWork {
         viewer::capture_preview(Machine { id, name, linux, own_vmm: self.native.reach(id).as_ref() }, card)
     }
 
+    fn hurry(&self, id: &str) {
+        self.native.hurry(id);
+    }
+
     fn end(&self, id: &str) {
         if let Some(ended) = self.native.end(id) {
             if let Err(error) = ended {
@@ -343,7 +344,7 @@ fn run_here(root: Option<PathBuf>) -> ExitCode {
         "Stopping. Running guests are asked to shut down, and stopped if they haven't in {} s.",
         GRACE.as_secs()
     );
-    service.stop_all(GRACE);
+    service.stop_all(GRACE, Stops::Alone);
     ExitCode::SUCCESS
 }
 

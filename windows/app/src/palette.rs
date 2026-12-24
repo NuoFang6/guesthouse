@@ -48,13 +48,13 @@ pub fn shuts_down_from_inside(machine: &Machine) -> bool {
     machine.drive.is_some()
 }
 
-/// Whether a machine's screen can be opened now: running and set up, and a Linux guest with a screen
+/// Whether a machine's screen can be opened now: on and set up, and a Linux guest with a screen
 /// (`linux_has_screen`). Guesthouse's viewer reaches the guest without the network; a Windows guest
-/// still waits for an address, the sign that it's up. One that has to be shut down from inside keeps
-/// its screen while it is.
+/// still waits for an address, the sign that it's up. One that shuts down keeps its screen until it's
+/// off: a program in it may ask whether to save something, and only the person can answer.
 pub fn can_open_screen(machine: &Machine, has_address: bool) -> bool {
     (if machine.system == System::Linux { linux_has_screen(machine) } else { has_address })
-        && (machine.state == State::Running || (can_force_stop(machine) && shuts_down_from_inside(machine)))
+        && (machine.state == State::Running || can_force_stop(machine))
         && machine.set_up
         && !machine.needs_owner
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::requests::stop_all::Stops;
 use crate::waits::{self, wait_until};
 use guesthouse_control::{Machine, SnapshotInfo, System};
 use guesthouse_host_windows::guest_ctl::LineWriter;
@@ -11,6 +12,9 @@ struct Pretend {
     fail_prepare: bool,
     linux_installer: Option<PathBuf>,
     ended: Mutex<Vec<String>>,
+    hurried: Mutex<Vec<String>>,
+    /// Whether ending a machine takes until this is unset.
+    ends_hang: AtomicBool,
     /// Each viewer asked for: the machine's ID, and whether it's a Linux guest.
     viewers: Mutex<Vec<(String, bool)>>,
     booted: Mutex<Vec<BootSettings>>,
@@ -240,8 +244,15 @@ impl Work for Pretend {
         ]
     }
 
+    fn hurry(&self, id: &str) {
+        self.hurried.lock().unwrap().push(id.to_owned());
+    }
+
     fn end(&self, id: &str) {
         self.ended.lock().unwrap().push(id.to_owned());
+        while self.ends_hang.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn open_viewer(&self, id: &str, _name: &str, linux: bool, _card: Option<&str>) -> Result<(), String> {
@@ -646,7 +657,7 @@ fn machines_left_running_are_ended_when_the_service_starts_and_stops() {
 
     ask(&again, Request::Start { name: "win".into() });
     wait_for(&again, "win", State::Running);
-    again.stop_all(waits::LIMIT);
+    again.stop_all(waits::LIMIT, Stops::Alone);
     assert!(again.machines().lock()["win"].idle(), "asked to shut down, it did");
 }
 
@@ -964,4 +975,6 @@ mod viewer;
 use snapshots::{set_up, wait_idle};
 mod start_refusals;
 mod stop_all;
+#[cfg(windows)]
+mod stop_all_live;
 use network::FakeNet;
