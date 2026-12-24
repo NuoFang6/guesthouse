@@ -8,15 +8,19 @@ use guesthouse_frame_socket::{Format, FrameSocket, Hello, Message};
 
 use super::*;
 
+/// How often the publisher has left the processor, by itself and not, if it sleeps now.
 fn read_publisher_ctxt() -> Option<(u64, u64)> {
     for entry in fs::read_dir("/proc/self/task").ok()?.flatten() {
         let Ok(text) = fs::read_to_string(entry.path().join("status")) else {
             continue;
         };
-        let (mut name, mut vol, mut nonvol) = (None, None, None);
+        let (mut name, mut sleeps, mut vol, mut nonvol) = (None, false, None, None);
         for line in text.lines() {
             if let Some(rest) = line.strip_prefix("Name:") {
                 name = Some(rest.trim());
+            } else if let Some(rest) = line.strip_prefix("State:") {
+                // One that only waits for a processor doesn't.
+                sleeps = rest.trim().starts_with('S');
             } else if let Some(rest) = line.strip_prefix("voluntary_ctxt_switches:") {
                 vol = rest.trim().parse::<u64>().ok();
             } else if let Some(rest) = line.strip_prefix("nonvoluntary_ctxt_switches:") {
@@ -24,7 +28,7 @@ fn read_publisher_ctxt() -> Option<(u64, u64)> {
             }
         }
         if name == Some("ramfb-publisher") {
-            return Some((vol?, nonvol?));
+            return if sleeps { Some((vol?, nonvol?)) } else { None };
         }
     }
     None
@@ -80,7 +84,7 @@ fn linux_ramfb_publisher_zero_wakeups_configured_no_viewers_and_late_viewer_rece
     let mut publisher = ramfb.start_publisher(60);
     let (vol0, nonvol0) = settled_ctxt(&sink);
     thread::sleep(Duration::from_millis(250));
-    let (vol1, nonvol1) = read_publisher_ctxt().expect("ramfb-publisher thread must stay alive");
+    let (vol1, nonvol1) = read_publisher_ctxt().expect("ramfb-publisher thread must stay alive and asleep");
     assert_eq!(vol1 - vol0, 0, "configured 640x480 ramfb with 0 viewers incurred voluntary wakeups");
     assert_eq!(nonvol1 - nonvol0, 0, "configured 640x480 ramfb with 0 viewers incurred involuntary switches");
 
@@ -118,7 +122,7 @@ fn linux_ramfb_publisher_zero_wakeups_configured_no_viewers_and_late_viewer_rece
     drop(client);
     let (vol2, nonvol2) = settled_ctxt(&sink);
     thread::sleep(Duration::from_millis(200));
-    let (vol3, nonvol3) = read_publisher_ctxt().expect("ramfb-publisher alive after idle wait");
+    let (vol3, nonvol3) = read_publisher_ctxt().expect("ramfb-publisher alive and asleep after idle wait");
     assert_eq!(vol3 - vol2, 0, "ramfb-publisher woke after viewer disconnected");
     assert_eq!(nonvol3 - nonvol2, 0, "ramfb-publisher involuntary switch after viewer disconnected");
 
