@@ -359,13 +359,8 @@ impl<W: Work> Service<W> {
     /// Asks every running machine's guest to shut down, waits up to `grace` for them, and stops
     /// the rest at once, for when the service itself stops.
     pub fn stop_all(&self, grace: Duration) {
-        for entry in self.machines.lock().values() {
-            if let Some(stop) = &entry.stop {
-                stop.store(true, Ordering::SeqCst);
-            }
-        }
         let until = Instant::now() + grace;
-        while Instant::now() < until && self.machines.lock().values().any(|entry| entry.stop.is_some()) {
+        while self.ask_all_to_stop() && Instant::now() < until {
             thread::sleep(Duration::from_millis(250));
         }
         let left: Vec<String> = self
@@ -383,6 +378,23 @@ impl<W: Work> Service<W> {
         while Instant::now() < until && self.machines.lock().values().any(|entry| entry.stop.is_some()) {
             thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// Asks the guest of each machine that runs to shut down, but for one that is doing so already: asked
+    /// again, that would be ended at once. One that shuts down only to start again, as Windows does on Hyper-V
+    /// for its card, is asked once it has. Says whether any machine still runs.
+    fn ask_all_to_stop(&self) -> bool {
+        let mut any = false;
+        for entry in self.machines.lock().values_mut() {
+            let Some(stop) = &entry.stop else { continue };
+            any = true;
+            let stopping = matches!(entry.state, State::Stopping | State::StoppingStalled);
+            if !entry.asked_to_stop && !stopping {
+                entry.asked_to_stop = true;
+                stop.store(true, Ordering::SeqCst);
+            }
+        }
+        any
     }
 
     fn cards(&self) -> Vec<CardInfo> {
@@ -461,6 +473,7 @@ impl<W: Work> Service<W> {
                 };
             }
             entry.stop = Some(Arc::clone(&stop));
+            entry.asked_to_stop = false;
             entry.ctl = Some(ctl.clone());
             entry.boot_addresses = Vec::new();
             entry.removed_told = false;
@@ -585,10 +598,12 @@ impl<W: Work> Service<W> {
 
     fn stop(&self, asked: &str) -> Answer {
         let Some(name) = self.machines.find(asked) else { return no_machine(asked) };
-        let entries = self.machines.lock();
-        match &entries[&name].stop {
+        let mut entries = self.machines.lock();
+        let entry = entries.get_mut(&name).expect("found just now");
+        match &entry.stop {
             Some(stop) => {
                 stop.store(true, Ordering::SeqCst);
+                entry.asked_to_stop = true;
                 Answer::Ok
             }
             None => Answer::Refused { reason: format!("{name} isn't running.") },
