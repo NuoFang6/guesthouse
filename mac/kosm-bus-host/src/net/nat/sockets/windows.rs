@@ -23,6 +23,10 @@ use windows_sys::Win32::Networking::WinSock::{
 
 /// As on the other hosts (1 MiB).
 const HOST_SOCK_BUF_BYTES: i32 = 1024 * 1024;
+/// How much of an answer may be on its way to a connection that is opened while there are few. A server never has
+/// more on its way than this, so one that is 140 ms away sends 7 MB/s at most into 1 MiB, and 30 into this.
+/// Windows keeps about twice as much for a guest that reads nothing, so only a few connections have it.
+const FIRST_RECEIVE_BYTES: i32 = 4 * 1024 * 1024;
 const WINSOCK_2_2: u16 = 0x0202;
 
 /// Windows has no user's number to compare, and a forward to a Unix socket isn't there.
@@ -191,10 +195,11 @@ fn open_outbound(
     Ok(fd)
 }
 
-/// The second value says that the connection isn't there yet.
+/// The second value says that the connection isn't there yet. With `among_the_first` more may be on its way to it.
 pub(super) fn open_tcp_client(
     target: TcpTarget,
     only_through: Option<&OutboundInterface>,
+    among_the_first: bool,
 ) -> io::Result<(OwnedFd, bool)> {
     let (family, address) = match target {
         TcpTarget::V4(ip, port) => (AF_INET, SocketAddr::new(ip.into(), port)),
@@ -208,6 +213,10 @@ pub(super) fn open_tcp_client(
     };
     let fd = open_outbound(family, SOCK_STREAM, IPPROTO_TCP, only_through)?;
     configure_tcp_stream_fd(fd.as_raw_fd())?;
+    if among_the_first {
+        // Before it connects, as the two sides then settle how much can be told of at all.
+        let _ = set_option(fd.as_raw_fd(), SOL_SOCKET, SO_RCVBUF, FIRST_RECEIVE_BYTES);
+    }
     if address.ip().is_loopback() {
         let _ = take_the_first_refusal(fd.as_raw_fd());
     }
