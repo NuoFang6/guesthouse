@@ -2,6 +2,53 @@
 
 use super::*;
 
+thread_local! {
+    pub(super) static STOP_AFTER_CHUNK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[test]
+fn a_short_flash_resumes_filling_at_the_last_written_byte_after_an_interruption() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let original = PFLASH1_SIZE - 3 * UNIFORM_IO_CHUNK as u64;
+    file.as_file().set_len(original).unwrap();
+    STOP_AFTER_CHUNK.set(true);
+    assert!(PFlashNvram::open(file.path()).is_err());
+    assert_eq!(file.as_file().metadata().unwrap().len(), original + UNIFORM_IO_CHUNK as u64);
+    let flash = PFlashNvram::open(file.path()).unwrap();
+    flash.sync().unwrap();
+    let mut tail = vec![0; 3 * UNIFORM_IO_CHUNK + 1];
+    file.as_file().read_exact_at(&mut tail, original - 1).unwrap();
+    assert_eq!(tail[0], 0);
+    assert!(tail[1..].iter().all(|&b| b == 0xff));
+}
+
+#[test]
+fn clearing_flash_status_cannot_hide_a_failed_program_or_erase_from_sync() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let size = 2 * PFLASH_SECTOR_SIZE;
+    file.as_file().set_len(size as u64).unwrap();
+    let open =
+        || PFlashNvram::new_with_backing(size, PFLASH_SECTOR_SIZE, Some(file.reopen().unwrap())).unwrap();
+    let flash = open();
+    let good = flash.inner.lock().unwrap().file.replace(File::open(file.path()).unwrap());
+    flash.write(0, 4, 0x40);
+    flash.write(0, 4, 0x1234);
+    assert_ne!(flash.read(0, 1) & u64::from(STATUS_PROG_ERR), 0);
+    flash.write(0, 4, 0x50);
+    let sector = PFLASH_SECTOR_SIZE as u64;
+    flash.write(sector, 4, 0x20);
+    flash.write(sector, 4, 0xd0);
+    flash.reset();
+    flash.sync().unwrap_err();
+    flash.inner.lock().unwrap().file = good;
+    flash.sync().unwrap();
+    drop(flash);
+    let saved = open();
+    assert_eq!(saved.read(0, 4), 0x1234);
+    assert_eq!(saved.read(sector, 4), 0xffff_ffff);
+    assert_eq!(saved.read(size as u64 - 4, 4), 0xffff_ffff);
+}
+
 #[test]
 fn pflash1_cfi_query_devid_erase_single_and_buffered_program_persist() {
     let dir = tempfile::tempdir().unwrap();

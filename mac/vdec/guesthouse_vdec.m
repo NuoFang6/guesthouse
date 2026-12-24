@@ -103,7 +103,7 @@ struct vdec_transport {
 
 /* A decoded frame waiting for its turn in presentation order. */
 struct vdec_held {
-	uint8_t *nv12;         /* legacy raw/LZ4 mode */
+	uint8_t *packed;       /* display order or LZ4 */
 	CVPixelBufferRef pb;   /* zero-copy IOSurface mode (+1 retained) */
 	size_t bytes;
 	uint32_t w, h;
@@ -166,22 +166,23 @@ struct vdec_session {
 	int send_err;
 	int dec_err; /* VideoToolbox had no picture for the unit */
 	uint64_t err_seq; /* asynchronous: the newest unit dec_err is about */
-	bool unseen; /* the frame being decoded is not its unit's last: its picture is dropped */
+	bool unseen; /* decode for the reference slots only */
+	bool temporal; /* VP9 and AV1: return only a shown picture */
 	/* Presentation order, stable for equal times. Nominal durations can
 	 * overlap or repeat, so they cannot prove that a later B picture
 	 * won't precede the next queued picture. Use the SPS reorder depth. */
 	bool display_order;
 	bool lz4, prefer_raw;
 	bool iosurface;  /* zero-copy IOSurface Mach handoff to pvg-host */
-	bool ten_bit;    /* request P010 ('x420') output for a stream of 10 bits (not H.264) */
-	uint64_t frame_count, nv12_bytes, payload_bytes;
+	bool ten_bit;    /* P010 output, whatever the input depth */
+	uint64_t frame_count, raw_bytes, payload_bytes, surface_reads;
 	uint32_t reorder;
 	struct h264_order order;
 	struct vp9_format vp9; /* what `dec` was made for */
 	uint8_t vp9_have;      /* the reference slots that hold a picture */
 	uint8_t av1_sequence[AV1_MAX_SEQUENCE]; /* the header `dec` was made for */
 	size_t av1_sequence_len;
-	uint8_t av1_have;      /* as vp9_have */
+	struct av1_slots av1;
 	struct vdec_held held[MAX_HELD];
 	size_t nheld;
 	struct vdec_exported exported[VDEC_MACH_MAX_SLOTS];
@@ -712,7 +713,6 @@ static bool send_hdr(struct vdec_transport *io, uint32_t cmd, uint32_t sid, uint
 	return write_all(io, &hdr, sizeof(hdr));
 }
 
-/* Packs a bi-planar pixel buffer (NV12 1 byte/sample or P010 2 bytes/sample) with strides dropped. */
 #include "vdec_mach.h"
 #include "vdec_decode.h"
 
@@ -767,13 +767,14 @@ static void handle_client(int fd) {
 			slot->height = hdr.h;
 			slot->io = &io;
 			/* An older guest sends 0 here and keeps frames in decode order, one DECODE's own. */
-			slot->lz4 = (hdr.session_id & VDEC_OPEN_LZ4) != 0;
+			slot->ten_bit = (hdr.session_id & VDEC_OPEN_10BIT) != 0 && slot->codec != VDEC_CODEC_H264;
+			slot->lz4 = (hdr.session_id & VDEC_OPEN_LZ4) != 0 && !slot->ten_bit;
 			slot->display_order = (hdr.session_id & VDEC_OPEN_DISPLAY_ORDER) != 0;
+			slot->temporal = (hdr.session_id & VDEC_OPEN_TEMPORAL) &&
+					 (slot->codec == VDEC_CODEC_VP9 || slot->codec == VDEC_CODEC_AV1);
 			if ((hdr.session_id & VDEC_OPEN_IOSURFACE) != 0 && mach_connect(false)) {
 				slot->iosurface = true;
 				slot->lz4 = false; /* zero-copy IOSurface mode never sends raw/LZ4 frames */
-				if ((hdr.session_id & VDEC_OPEN_10BIT) != 0 && slot->codec != VDEC_CODEC_H264)
-					slot->ten_bit = true;
 			}
 			slot->logged_reorder = UINT32_MAX;
 			async_open(slot);
@@ -784,6 +785,7 @@ static void handle_client(int fd) {
 			uint32_t granted = (slot->display_order ? VDEC_FEAT_DISPLAY_ORDER : 0) |
 					   (slot->lz4 ? VDEC_FEAT_LZ4 : 0) |
 					   (reset ? VDEC_FEAT_RESET : 0) |
+					   (slot->temporal ? VDEC_FEAT_TEMPORAL : 0) |
 					   (slot->iosurface ? VDEC_FEAT_IOSURFACE : 0) |
 					   (slot->ten_bit ? VDEC_FEAT_10BIT : 0);
 			send_hdr(&io, VDEC_RSP_OK, slot->id, 0, reset ? pts : 0, slot->width, slot->height, granted);
@@ -827,6 +829,10 @@ static void handle_client(int fd) {
 				/* A seek: frames still held are dropped, as an MFT drops its output. */
 				async_drop(s);
 				held_drop(s);
+				if (s->temporal) {
+					s->vp9_have = 0;
+					s->av1 = (struct av1_slots){0};
+				}
 				s->order.consecutive = false;
 				send_hdr(&io, VDEC_RSP_DONE, s->id, 0, 0, 0, 0, 0);
 			} else if (hdr.cmd == VDEC_CMD_FREE_SURFACE && s->iosurface) {
@@ -846,22 +852,9 @@ static void handle_client(int fd) {
 				if (!found) {
 					send_hdr(&io, VDEC_RSP_ERR, s->id, 0, 0, 0, 0, 2);
 				} else {
-					size_t pw = 0, ph = 0, pbytes = 0, rbytes = 0;
-					uint8_t *packed = frame_pack_planar(found->pb, &pw, &ph, &pbytes, &rbytes);
-					if (!packed) {
-						send_hdr(&io, VDEC_RSP_ERR, s->id, 0, 0, 0, 0, 3);
-					} else {
-						uint32_t extra = ((uint32_t)rbytes & 0xffffu) |
-								 (((uint32_t)(rbytes + (pw & 1) * (rbytes / pw)) & 0xffffu)
-								  << 16);
-						bool ok = send_hdr(&io, VDEC_RSP_FRAME, s->id, (uint32_t)pbytes,
-								   (uint64_t)found->pts, (uint32_t)pw, (uint32_t)ph,
-								   extra) &&
-							  write_all(&io, packed, pbytes);
-						free(packed);
-						send_hdr(&io, ok ? VDEC_RSP_DONE : VDEC_RSP_ERR, s->id, 0, 0, 0, 0,
-							 ok ? 0 : 3);
-					}
+					bool ok = frame_write_pb_raw(s, found->pts, found->pb);
+					if (ok) s->surface_reads++;
+					send_hdr(&io, ok ? VDEC_RSP_DONE : VDEC_RSP_ERR, s->id, 0, 0, 0, 0, ok ? 0 : 3);
 				}
 			} else if (hdr.cmd == VDEC_CMD_CLOSE) {
 				session_destroy(s);

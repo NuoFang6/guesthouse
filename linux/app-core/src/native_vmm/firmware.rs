@@ -99,7 +99,8 @@ pub(crate) fn validate_and_resolve_firmware(plan: &VmPlan) -> Result<Option<(Pat
 pub(super) fn build_native_tpm(
     plan: &VmPlan,
     binaries: &NativeVmmBinaries,
-    require_sandbox: bool,
+    jailed: bool,
+    may_go_without: bool,
 ) -> Result<Option<NativeTpmSpec>> {
     let Some(state_dir) = plan.tpm.as_ref() else {
         return Ok(None);
@@ -125,7 +126,7 @@ pub(super) fn build_native_tpm(
     ];
     let swtpm_bin = program_on_path(SWTPM_BINARY).unwrap_or_else(|| PathBuf::from(SWTPM_BINARY));
 
-    if require_sandbox {
+    if jailed {
         if let Some(helper_bin) = binaries.kosm_helper.as_deref() {
             let mut args = vec![
                 "swtpm-jail".to_owned(),
@@ -174,10 +175,12 @@ pub(super) fn build_native_tpm(
                 jailed: true,
             }));
         }
-        return Err(Failure::new(
-            "Native guesthouse-vmm requires guesthouse-kosm-helper (swtpm-jail) or guesthouse-jail to confine swtpm; \
-             refusing to start an unjailed TPM unless Start without a jail is enabled.",
-        ));
+        if !may_go_without {
+            return Err(Failure::new(
+                "Native guesthouse-vmm requires guesthouse-kosm-helper (swtpm-jail) or guesthouse-jail to confine swtpm; \
+                 refusing to start an unjailed TPM unless Start without a jail is enabled.",
+            ));
+        }
     }
 
     Ok(Some(NativeTpmSpec {

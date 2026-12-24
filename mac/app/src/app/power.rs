@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Machine power actions share the same launch options for start and restart.
 
+use guesthouse_core::rest::ContinueFor;
 use guesthouse_core::{store, vmm};
 
 use super::{App, Op, Prefs, Tool, actions};
@@ -17,14 +18,23 @@ struct StartInputs {
 
 impl App {
     pub fn start_machine(&mut self, machine_id: &str) {
-        self.start_machine_past(machine_id, Vec::new());
+        self.start_machine_with(machine_id, Vec::new(), false);
+    }
+
+    pub fn start_machine_for_apps(&mut self, machine_id: &str) {
+        self.start_machine_with(machine_id, Vec::new(), true);
     }
 
     /// Starts once memory and disk are judged (`actions::start`), leaving out the checks in
     /// `passed`, which the person said to start without.
-    pub fn start_machine_past(&mut self, machine_id: &str, passed: Vec<actions::start::StartCheck>) {
+    pub fn start_machine_with(
+        &mut self,
+        machine_id: &str,
+        passed: Vec<actions::start::StartCheck>,
+        for_apps: bool,
+    ) {
         if self.can_start(machine_id) {
-            actions::start::check(self, machine_id, passed);
+            actions::start::check(self, machine_id, passed, for_apps);
         } else {
             actions::apps::cancel(self, machine_id);
         }
@@ -58,7 +68,7 @@ impl App {
     }
 
     /// Sends the start, the checks done.
-    pub fn start_now(&mut self, machine_id: &str) {
+    pub fn start_now(&mut self, machine_id: &str, for_apps: bool) {
         actions::drop_questions(self, machine_id);
         let StartInputs { qemu, rmhost, pvg_host, scale, refresh_hz, share_program } =
             self.start_inputs(machine_id);
@@ -71,6 +81,7 @@ impl App {
             scale,
             refresh_hz,
             share_program,
+            for_apps,
         });
     }
 
@@ -92,7 +103,11 @@ impl App {
     }
 
     pub fn continue_machine(&mut self, machine: String) {
-        self.agent.send(Op::Continue { machine });
+        self.agent.send(Op::Continue { machine, for_apps: None });
+    }
+
+    pub fn continue_machine_for_apps(&mut self, machine: String) -> u64 {
+        self.agent.send(Op::Continue { machine, for_apps: Some(ContinueFor::OpenApp) })
     }
 
     pub fn shutdown_machine(&mut self, machine_id: &str) {

@@ -370,6 +370,18 @@ impl Agent {
         lock(&self.shared.slots).get(id).and_then(|slot| slot.share.info.as_ref().map(|info| info.state))
     }
 
+    pub(super) fn has_remote_viewer(&self, id: &str) -> bool {
+        lock(&self.shared.slots)
+            .get(id)
+            .and_then(|slot| slot.share.info.as_ref())
+            .is_some_and(|info| info.viewer.is_some())
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_share_info(&self, id: &str, info: ShareInfo) {
+        lock(&self.shared.slots).entry(id.to_owned()).or_default().share.info = Some(info);
+    }
+
     /// Stores the share's new state and tells everyone connected if it is a change.
     fn publish_share(&self, id: &str, slot: &mut Slot, info: ShareInfo) {
         if slot.share.info.as_ref() == Some(&info)

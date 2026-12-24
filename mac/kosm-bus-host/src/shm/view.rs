@@ -7,12 +7,21 @@ use guesthouse_kosm_bus_proto::{KOSM_AUDIO_HDR_OFF, KosmAdminPage, KosmAudioHead
 use guesthouse_kosm_bus_proto::{KOSM_NET_HDR_OFF, KosmNetHeader, KosmNetRingCtrl, KosmRingHdr};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
+// A test can check which bytes went through the atomic copies without racing another writer.
+#[cfg(test)]
+thread_local! {
+    static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Atomically copies `dst.len()` bytes from guest-writable SHM at `src` into `dst`
 /// (`AtomicU64` for 8-byte aligned spans, `AtomicU8` for edges), avoiding data-race UB.
 ///
 /// # Safety
 /// `src` must point to at least `dst.len()` readable bytes inside a live mapped SHM region.
 pub(crate) unsafe fn shm_read_bytes(src: *const u8, dst: &mut [u8]) {
+    #[cfg(test)]
+    READ.set(READ.get() + dst.len());
     let (mut s, mut d, mut len) = (src.cast_mut(), dst.as_mut_ptr(), dst.len());
     // SAFETY: Caller guarantees `src[..len]` is mapped SHM and `dst[..len]` is writable;
     // aligned middle loop checks 8-byte alignment before `AtomicU64` loads.
@@ -45,6 +54,8 @@ pub(crate) unsafe fn shm_read_bytes(src: *const u8, dst: &mut [u8]) {
 /// # Safety
 /// `dst` must point to at least `src.len()` writable bytes inside a live mapped SHM region.
 pub(crate) unsafe fn shm_write_bytes(dst: *mut u8, src: &[u8]) {
+    #[cfg(test)]
+    WRITTEN.set(WRITTEN.get() + src.len());
     let (mut d, mut s, mut len) = (dst, src.as_ptr(), src.len());
     // SAFETY: Caller guarantees `dst[..len]` is mapped SHM and `src[..len]` is readable;
     // aligned middle loop checks 8-byte alignment before `AtomicU64` stores.
@@ -100,6 +111,12 @@ pub(crate) unsafe fn shm_zero_bytes(dst: *mut u8, mut len: usize) {
 }
 
 impl ShmRegion {
+    /// Bytes read and written on this thread since the last call.
+    #[cfg(test)]
+    pub(crate) fn take_copy_counts() -> (usize, usize) {
+        (READ.replace(0), WRITTEN.replace(0))
+    }
+
     /// Returns a raw pointer to `[offset .. offset + len]` if entirely in bounds.
     #[inline]
     pub fn ptr_at(&self, offset: usize, len: usize) -> Option<*mut u8> {

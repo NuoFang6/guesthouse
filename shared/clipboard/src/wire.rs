@@ -11,12 +11,17 @@
 //! | word | from | meaning |
 //! |---|---|---|
 //! | `{"data":{"id":I,"kind":K,"bytes":N,"sha256":H}}` and N raw bytes | either | what was copied (host → guest), or the answer to `want` (guest → host) |
+//! | `{"drop":{"id":I}}` | host | settle the drop target for data I before packing begins |
+//! | `{"drop":{"id":I,"folder":F}}` | guest | reservation I settled on folder F |
+//! | `{"drop":{"id":I,"cancel":true}}` | host | free reservation I after cancellation, timeout or failed packing |
 //! | `{"offer":{"id":I,"kind":K}}` | guest | its clipboard holds kind K; no bytes |
 //! | `{"want":{"id":I,"kind":K}}` | either | send offer I's bytes now |
 //! | `{"took":I}` | guest | data I is on its clipboard |
 //! | `{"refuse":{"id":I,"why":W}}` | either | data I or want I is not served |
 //! | `{"gone":I}` | guest | offer I is no longer on its clipboard |
 //!
+//! With "drop-target" the guest settles the folder of a drop at {"drop":{"id":I}}, before the files
+//! come, and answers {"drop":{"id":I,"folder":F}} or refuses it.
 //! With "mac-offer" the host can send {"offer":{"id":I,"kinds":[...]}} without contents.
 //! The guest chooses one advertised kind with want. The reply uses the same ID in a data
 //! header or {"text":"...","reply":I}. An expired offer has no reply.
@@ -41,10 +46,12 @@ pub const FILES: &str = "files";
 pub const DROP: &str = "drop";
 pub const DRAG: &str = "drag";
 pub const MAC_OFFER: &str = "mac-offer";
+/// Said by a helper that settles a drop's folder when it is told of the drop, and answers with it.
+pub const DROP_TARGET: &str = "drop-target";
 pub const EXTRA: [&str; 4] = [RICH, FILES, DROP, DRAG];
 
 pub fn extended_hello() -> String {
-    line(&json!({"hello": VERSION, "kinds": ["text", PNG, RICH, FILES, DROP, DRAG, MAC_OFFER]}))
+    line(&json!({"hello": VERSION, "kinds": ["text", PNG, RICH, FILES, DROP, DRAG, MAC_OFFER, DROP_TARGET]}))
 }
 
 /// The kinds this end knows, as its hello names them.
@@ -89,6 +96,10 @@ pub enum Word {
     Refuse {
         id: u64,
         why: String,
+    },
+    DropSettled {
+        id: u64,
+        folder: String,
     },
     Gone(u64),
     /// A data header whose length is known but whose rest is not right: its body follows and is
@@ -177,6 +188,14 @@ pub fn word(line: &str) -> Word {
         let why = refuse.get("why").and_then(Value::as_str).unwrap_or("").chars().take(200).collect();
         return id_of(refuse).map_or(Word::Other, |id| Word::Refuse { id, why });
     }
+    if let Some(drop) = message.get("drop") {
+        if let (Some(id), Some(folder)) = (id_of(drop), drop.get("folder").and_then(Value::as_str))
+            && !folder.is_empty()
+        {
+            return Word::DropSettled { id, folder: folder.chars().take(512).collect() };
+        }
+        return Word::Other;
+    }
     if let Some(id) = message.get("gone").and_then(Value::as_u64) {
         return Word::Gone(id);
     }
@@ -195,6 +214,17 @@ pub fn hello_line() -> String {
 /// The header that goes before `bytes` raw bytes of `kind`.
 pub fn data_line(id: u64, kind: &str, bytes: u64, sha256: &[u8; 32]) -> String {
     line(&json!({ "data": { "id": id, "kind": kind, "bytes": bytes, "sha256": hex(sha256) } }))
+}
+
+/// Settles the guest's drop target for outbound transfer `id` before packing begins.
+/// Older helpers ignore unknown keys and never answer it.
+pub fn drop_line(id: u64) -> String {
+    line(&json!({ "drop": { "id": id } }))
+}
+
+/// Frees a pending drop target reservation when the drop is cancelled, times out, or fails to pack.
+pub fn cancel_drop_line(id: u64) -> String {
+    line(&json!({ "drop": { "id": id, "cancel": true } }))
 }
 
 pub fn want_line(id: u64, kind: &str) -> String {

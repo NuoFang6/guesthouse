@@ -2,13 +2,12 @@
 //! Datagrams to the guest from the process that started this helper, see [`crate::net::datagrams`]. The guest sees
 //! each flow as a port of its gateway, and may answer there from the port that it was asked at, and from no other.
 
-use super::NetEngine;
 use super::udp_icmp::UDP_IDLE_TIMEOUT;
+use super::{ConnectionInstant, NetEngine};
 use crate::net::datagrams::{Datagram, MOST_DATA, MOST_FLOWS};
 use crate::net::dhcp_dns::{GUEST_IPV4, GW_IPV4, GW_MAC, build_ipv4_udp_frame};
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, SyncSender};
-use std::time::Instant;
 
 /// Below those that the other forwards use, so that no port stands for two.
 const FIRST_PORT: u16 = 32_768;
@@ -19,7 +18,7 @@ const AT_ONCE: usize = 256;
 struct Flow {
     id: u32,
     guest_port: u16,
-    last: Instant,
+    last: ConnectionInstant,
 }
 
 pub(super) struct Carried {
@@ -34,7 +33,7 @@ impl Carried {
     /// The gateway's port for this flow. The one before it isn't used again soon, so an answer that comes late
     /// is nobody's.
     fn port_of(&mut self, id: u32, guest_port: u16) -> u16 {
-        let now = Instant::now();
+        let now = ConnectionInstant::now();
         if let Some((port, flow)) =
             self.flows.iter_mut().find(|(_, flow)| flow.id == id && flow.guest_port == guest_port)
         {
@@ -42,7 +41,8 @@ impl Carried {
             return *port;
         }
         if self.flows.len() >= MOST_FLOWS
-            && let Some(oldest) = self.flows.iter().min_by_key(|(_, flow)| flow.last).map(|(port, _)| *port)
+            && let Some(oldest) =
+                self.flows.iter().max_by_key(|(_, flow)| flow.last.elapsed()).map(|(port, _)| *port)
         {
             self.flows.remove(&oldest);
         }
@@ -56,8 +56,8 @@ impl Carried {
         port
     }
 
-    pub(super) fn forget_idle(&mut self, now: Instant) {
-        self.flows.retain(|_, flow| now.duration_since(flow.last) < UDP_IDLE_TIMEOUT);
+    pub(super) fn forget_idle(&mut self) {
+        self.flows.retain(|_, flow| flow.last.elapsed() < UDP_IDLE_TIMEOUT);
     }
 
     pub(super) fn forget_all(&mut self) {
@@ -115,7 +115,7 @@ impl NetEngine {
         let Some(flow) = carried.flows.get_mut(&to).filter(|flow| flow.guest_port == guest_port) else {
             return false;
         };
-        flow.last = Instant::now();
+        flow.last = ConnectionInstant::now();
         if data.len() <= MOST_DATA {
             // Lost if the other process is behind.
             let _ = carried.from_guest.try_send(Datagram {
@@ -125,5 +125,44 @@ impl NetEngine {
             });
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::awake;
+    use super::super::tests_v6::Nat;
+    use super::*;
+    use std::sync::mpsc::sync_channel;
+    use std::time::Duration;
+
+    /// By the clock that stands still while the PC sleeps, as with all else that the NAT keeps for the guest.
+    #[test]
+    fn a_flow_that_nobody_uses_is_forgotten_only_while_the_pc_is_awake() {
+        let mut nat = Nat::new(true);
+        let (to_guest, for_guest) = sync_channel(4);
+        let (from_guest, _answers) = sync_channel(4);
+        nat.engine.carry(for_guest, from_guest);
+        let say = |nat: &mut Nat, flow| {
+            to_guest.send(Datagram { flow, port: 5000, data: vec![1] }).unwrap();
+            nat.engine.deliver_carried();
+        };
+        let left = |nat: &mut Nat| {
+            nat.engine.reap_expired_dgrams();
+            let mut left: Vec<_> =
+                nat.engine.carried.as_ref().unwrap().flows.values().map(|flow| flow.id).collect();
+            left.sort_unstable();
+            left
+        };
+        say(&mut nat, 1);
+        say(&mut nat, 2);
+        let nearly = UDP_IDLE_TIMEOUT - Duration::from_secs(30);
+        awake::go_on(nearly);
+        assert_eq!(left(&mut nat), [1, 2]);
+        say(&mut nat, 2);
+        awake::go_on(Duration::from_secs(30));
+        assert_eq!(left(&mut nat), [2], "the other one was used meanwhile");
+        awake::go_on(nearly);
+        assert_eq!(left(&mut nat), []);
     }
 }

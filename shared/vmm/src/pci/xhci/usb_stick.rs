@@ -5,14 +5,14 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
-
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use super::device::{ControlResult, SetupPacket, TransferResult, UsbDevice};
 use super::regs::SPEED_SUPER;
 use super::storage::{CBW_SIG, build_csw, handle_bot_control};
 use crate::os::FileExt;
-use crate::storage::open_own;
+use crate::storage::{Flushed, open_own};
 
 const SECTOR_SIZE: u64 = 512;
 const MAX_BOT_TRANSFER_BYTES: usize = 4 * 1024 * 1024;
@@ -57,7 +57,7 @@ enum OutState {
 /// Removable USB 3.0 BOT Mass Storage read-write disk (`EP 0x81` Bulk IN, `EP 0x02` Bulk OUT).
 pub(super) struct UsbMassStorageStick {
     config_value: u8,
-    file: File,
+    pub(super) image: Arc<StickImage>,
     sector_count: u64,
     sense: Option<(u8, u8, u8)>,
     out_state: OutState,
@@ -67,7 +67,52 @@ pub(super) struct UsbMassStorageStick {
     pending_csw: Option<[u8; 13]>,
 }
 
-impl Drop for UsbMassStorageStick {
+/// Pause and shutdown can wait for writes without holding the whole USB controller
+/// while the disk syncs. An incomplete BOT transfer has not written anything yet.
+pub(crate) struct StickImage {
+    file: File,
+    writes: Mutex<Flushed>,
+}
+
+impl StickImage {
+    fn write(&self, target: &WriteTarget) -> io::Result<()> {
+        let guard = self.writes.lock().unwrap();
+        self.file.write_all_at(&target.buf, target.byte_offset)?;
+        drop(guard);
+        if target.fua { self.sync_with(File::sync_data) } else { Ok(()) }
+    }
+
+    fn sync_with(&self, sync: fn(&File) -> io::Result<()>) -> io::Result<()> {
+        let mut flushed = self.writes.lock().unwrap();
+        if let Err(err) = sync(&self.file) {
+            flushed.lost = !cfg!(target_os = "macos");
+            return Err(err);
+        }
+        flushed.said()
+    }
+
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        self.sync_with(File::sync_all)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn save(&self) -> bool {
+        let saved = self.sync();
+        if let Err(e) = &saved {
+            eprintln!("guesthouse-vmm: flush USB stick failed: {e}");
+        }
+        saved.is_ok()
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn fail_sync(&self) {
+        self.sync_with(|_| Err(io::Error::other("writeback failed"))).unwrap_err();
+    }
+}
+
+// Elsewhere LastSaves waits for the image. A second sync here would have no time limit.
+#[cfg(target_os = "macos")]
+impl Drop for StickImage {
     fn drop(&mut self) {
         let _ = self.file.sync_all();
     }
@@ -93,7 +138,7 @@ impl UsbMassStorageStick {
         }
         Ok(Self {
             config_value: 0,
-            file,
+            image: Arc::new(StickImage { file, writes: Mutex::default() }),
             sector_count: byte_len / SECTOR_SIZE,
             sense: None,
             out_state: OutState::ExpectCbw,
@@ -359,7 +404,7 @@ impl UsbMassStorageStick {
             0x2a => self.handle_write10(tag, data_len, dir_in, &cdb),
             0x35 => {
                 // SYNCHRONIZE CACHE(10).
-                match self.file.sync_data() {
+                match self.image.sync_with(File::sync_data) {
                     Ok(()) => self.finish_no_data_ok(tag, data_len, dir_in),
                     Err(_) => self.fail_command(
                         tag,
@@ -499,7 +544,7 @@ impl UsbMassStorageStick {
         }
         let to_read = (byte_len as usize).min(data_len);
         let mut buf = vec![0u8; to_read];
-        match self.file.read_exact_at(&mut buf, byte_offset) {
+        match self.image.file.read_exact_at(&mut buf, byte_offset) {
             Ok(()) => {
                 self.sense = None;
                 self.finish_data_in(tag, data_len, dir_in, buf, CSW_STATUS_GOOD);
@@ -639,11 +684,7 @@ impl UsbMassStorageStick {
             self.out_state = OutState::ExpectCbw;
 
             if let Some(t) = target {
-                let res = self
-                    .file
-                    .write_all_at(&t.buf, t.byte_offset)
-                    .and_then(|()| if t.fua { self.file.sync_data() } else { Ok(()) });
-                match res {
+                match self.image.write(&t) {
                     Ok(()) => {
                         self.sense = None;
                         let residue = done_len.saturating_sub(t.expected_bytes) as u32;
@@ -716,5 +757,26 @@ impl UsbDevice for UsbMassStorageStick {
             }
             _ => TransferResult::Stall,
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::storage::last_saves::tests::a_dead_disk_is_given_up_and_a_slow_one_is_saved;
+
+    #[test]
+    fn a_stick_with_a_write_under_way_is_subject_to_the_last_save_deadline() {
+        let image = Arc::new(StickImage { file: tempfile::tempfile().unwrap(), writes: Mutex::default() });
+        let held = image.writes.lock().unwrap();
+        let stick = Arc::clone(&image);
+        a_dead_disk_is_given_up_and_a_slow_one_is_saved(move || stick.save(), || drop(held));
+    }
+
+    #[test]
+    fn a_later_sync_cannot_hide_a_stick_writeback_error_at_shutdown() {
+        let image = StickImage { file: tempfile::tempfile().unwrap(), writes: Mutex::default() };
+        image.fail_sync();
+        assert!(!image.save());
     }
 }
