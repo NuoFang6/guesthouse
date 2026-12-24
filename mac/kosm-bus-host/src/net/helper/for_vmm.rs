@@ -120,7 +120,7 @@ fn only_the_forwards_for_others_are_listened_for_where_others_come_from() {
     let setup = NetHelperSetup { host_fwds, ..setup() };
     assert!(can_listen(for_others, open));
     let others = ForOthers { at: for_others, ports: vec![open] };
-    let started = start_net_helper_for_others(&program("helper"), &setup, &others, MACHINE + 4).unwrap();
+    let started = start_net_helper_for_others(&program("helper"), &setup, &others, MACHINE + 8).unwrap();
     assert_eq!(started.ports, [(closed, false), (open, false), (open, true)]);
     let bridge = adopted(started.for_vmm);
     ask_for_an_address(&bridge);
@@ -147,7 +147,7 @@ fn from_the_network(to: [u8; 6], says: &[u8]) -> Vec<u8> {
 #[test]
 fn a_bridged_guest_is_on_the_network_itself_and_speaks_as_its_own_card() {
     let (port, network) = stand_in();
-    let started = start_bridged_helper(&program("helper"), MAC, 1500, port.as_handle(), MACHINE + 5).unwrap();
+    let started = start_bridged_helper(&program("helper"), MAC, 1500, port.as_handle(), MACHINE + 7).unwrap();
     assert!(started.ports.is_empty() && started.helper.container().unwrap().is_some());
     let bridge = adopted(started.for_vmm);
 
