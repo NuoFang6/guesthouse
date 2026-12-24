@@ -428,12 +428,13 @@ mod linux_tests {
         if let Some(text) = hosts {
             std::fs::write(&hosts_file, text).unwrap();
         }
-        let ran = std::process::Command::new("sh")
-            .arg(&script)
-            .arg(&hosts_file)
-            .arg(gateways.join(" "))
-            .arg(networks.join(" "))
-            .output();
+        let ran = crate::output_of(
+            std::process::Command::new("sh")
+                .arg(&script)
+                .arg(&hosts_file)
+                .arg(gateways.join(" "))
+                .arg(networks.join(" ")),
+        );
         let _ = std::fs::remove_dir_all(&folder);
         let ran = ran.ok()?;
         assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
@@ -520,10 +521,9 @@ mod linux_tests {
         let folder = std::env::temp_dir().join(format!("gh-sshd-{}-{}", std::process::id(), next_number()));
         std::fs::create_dir_all(&folder).unwrap();
         let key = folder.join("key");
-        let made = std::process::Command::new("ssh-keygen")
-            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
-            .arg(&key)
-            .output();
+        let made = crate::output_of(
+            std::process::Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(&key),
+        );
         if !made.is_ok_and(|made| made.status.success()) {
             let _ = std::fs::remove_dir_all(&folder);
             return;
@@ -543,14 +543,15 @@ mod linux_tests {
         )
         .unwrap();
         let settings = |address: &str| {
-            let ran = std::process::Command::new(sshd)
-                .arg("-T")
-                .arg("-f")
-                .arg(&config)
-                .arg("-C")
-                .arg(format!("user=guesthouse,host=pc,addr={address}"))
-                .output()
-                .unwrap();
+            let ran = crate::output_of(
+                std::process::Command::new(sshd)
+                    .arg("-T")
+                    .arg("-f")
+                    .arg(&config)
+                    .arg("-C")
+                    .arg(format!("user=guesthouse,host=pc,addr={address}")),
+            )
+            .unwrap();
             assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
             let said = String::from_utf8_lossy(&ran.stdout).to_lowercase();
             ["passwordauthentication", "kbdinteractiveauthentication", "pubkeyauthentication"]
