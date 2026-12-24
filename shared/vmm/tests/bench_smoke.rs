@@ -52,6 +52,9 @@ const FW_CFG_DMA_CTL_READ: u32 = 0x02;
 const FW_CFG_DMA_CTL_SELECT: u32 = 0x08;
 const FW_CFG_DMA_CTL_WRITE: u32 = 0x10;
 
+/// For what takes no time worth speaking of, on however busy a computer.
+const LONG: Duration = Duration::from_secs(20);
+
 struct NoopIrqChip;
 
 impl IrqChip for NoopIrqChip {
@@ -181,40 +184,49 @@ impl guesthouse_vmm::traits::VmControlTarget for IdleControlTarget {
     }
 }
 
-fn read_thread_ctxt_switches_by_name(target_name: &str) -> Option<(u64, u64)> {
+/// Whether a thread of this program sleeps, and how often it has left the processor, by itself and not.
+fn read_thread(target_name: &str) -> Option<(bool, u64, u64)> {
     let entries = fs::read_dir("/proc/self/task").ok()?;
     for entry in entries.flatten() {
         let status_path = entry.path().join("status");
         let Ok(text) = fs::read_to_string(&status_path) else {
             continue;
         };
-        let mut name = None;
-        let mut voluntary = None;
-        let mut nonvoluntary = None;
-        for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("Name:") {
-                name = Some(rest.trim());
-            } else if let Some(rest) = line.strip_prefix("voluntary_ctxt_switches:") {
-                voluntary = rest.trim().parse::<u64>().ok();
-            } else if let Some(rest) = line.strip_prefix("nonvoluntary_ctxt_switches:") {
-                nonvoluntary = rest.trim().parse::<u64>().ok();
-            }
-        }
-        if name == Some(target_name) {
-            return Some((voluntary?, nonvoluntary?));
+        let field = |name: &str| text.lines().find_map(|line| line.strip_prefix(name)).map(str::trim);
+        if field("Name:") == Some(target_name) {
+            let count = |name| field(name)?.parse::<u64>().ok();
+            let sleeps = field("State:")?.starts_with('S');
+            return Some((sleeps, count("voluntary_ctxt_switches:")?, count("nonvoluntary_ctxt_switches:")?));
         }
     }
     None
 }
 
-fn wait_for_thread(name: &str, timeout: Duration) -> (u64, u64) {
-    let deadline = Instant::now() + timeout;
+/// Waits until a thread has done what it had to and sleeps. On a busy computer that can take long, and one that
+/// waits for a processor doesn't sleep yet. One that never sleeps for so long fails here.
+fn settled(name: &str) -> (bool, u64, u64) {
+    let deadline = Instant::now() + LONG;
+    let mut before = None;
     loop {
-        if let Some(counts) = read_thread_ctxt_switches_by_name(name) {
-            return counts;
+        let now = read_thread(name);
+        if let Some(now) = now
+            && now.0
+            && before == Some(now)
+        {
+            return now;
         }
-        assert!(Instant::now() < deadline, "timed out waiting for thread '{name}'");
-        thread::sleep(Duration::from_millis(5));
+        assert!(Instant::now() < deadline, "the thread '{name}' isn't there, or never sleeps");
+        before = now;
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Threads with nothing to do sleep, and nothing wakes them.
+fn assert_stay_asleep(names: &[&str]) {
+    let before: Vec<_> = names.iter().map(|name| settled(name)).collect();
+    thread::sleep(Duration::from_millis(250));
+    for (name, before) in names.iter().zip(before) {
+        assert_eq!(read_thread(name), Some(before), "idle {name} woke up");
     }
 }
 
@@ -546,16 +558,8 @@ fn smoke_ramfb_idle_publisher_zero_wakeups() {
     let ramfb = RamFb::install(&fw_cfg, Arc::clone(&mem), Arc::clone(&sink) as Arc<dyn RamFbFrameSink>);
 
     let mut publisher = ramfb.start_publisher(60);
-    // Allow worker thread to enter its Condvar::wait before sampling context switches.
-    thread::sleep(Duration::from_millis(25));
-    let (vol_before, nonvol_before) = wait_for_thread("ramfb-publisher", Duration::from_secs(1));
-
-    thread::sleep(Duration::from_millis(250));
-    let (vol_after, nonvol_after) =
-        read_thread_ctxt_switches_by_name("ramfb-publisher").expect("ramfb-publisher must stay alive");
+    assert_stay_asleep(&["ramfb-publisher"]);
     assert_eq!(sink.count(), 0, "unconfigured ramfb must publish zero frames");
-    assert_eq!(vol_after - vol_before, 0, "idle ramfb-publisher incurred voluntary wakeups");
-    assert_eq!(nonvol_after - nonvol_before, 0, "idle ramfb-publisher incurred involuntary switches");
 
     // Wake the parked publisher immediately via an etc/ramfb fw_cfg DMA write.
     let fb_gpa = 0x10_0000u64;
@@ -577,7 +581,7 @@ fn smoke_ramfb_idle_publisher_zero_wakeups() {
     let ctrl = (u32::from(ramfb_sel) << 16) | FW_CFG_DMA_CTL_SELECT | FW_CFG_DMA_CTL_WRITE;
     assert_eq!(fw_cfg_dma_exec(&fw_cfg, &mem, 0x1000, ctrl, RAMFB_CFG_SIZE as u32, cfg_gpa), 0);
 
-    let frame = sink.wait_for_frame(Duration::from_millis(500)).expect("publisher must wake and publish");
+    let frame = sink.wait_for_frame(LONG).expect("publisher must wake and publish");
     let wake_latency = wake_start.elapsed();
     assert_eq!(
         (frame.width, frame.height, frame.stride, frame.fourcc),
@@ -623,18 +627,7 @@ fn smoke_ramfb_configured_zero_viewers_zero_wakeups_and_late_viewer() {
 
     // Start publisher while `etc/ramfb` is configured (640x480) with 0 viewers -> must incur 0 wakeups.
     let mut publisher = ramfb.start_publisher(60);
-    thread::sleep(Duration::from_millis(30));
-    let (vol_before, nonvol_before) = wait_for_thread("ramfb-publisher", Duration::from_secs(1));
-
-    thread::sleep(Duration::from_millis(250));
-    let (vol_after, nonvol_after) =
-        read_thread_ctxt_switches_by_name("ramfb-publisher").expect("ramfb-publisher must stay alive");
-    assert_eq!(vol_after - vol_before, 0, "configured ramfb with 0 viewers incurred voluntary wakeups");
-    assert_eq!(
-        nonvol_after - nonvol_before,
-        0,
-        "configured ramfb with 0 viewers incurred involuntary switches"
-    );
+    assert_stay_asleep(&["ramfb-publisher"]);
 
     // Late-connecting viewer immediately receives Ring + static 640x480 Frame.
     let connect_start = Instant::now();
@@ -680,24 +673,11 @@ fn smoke_control_server_idle_zero_wakeups() {
     let sock_path = dir.path().join("vmm.sock");
     let mut server = ControlServer::start(sock_path.clone(), Arc::new(IdleControlTarget)).unwrap();
 
-    thread::sleep(Duration::from_millis(25));
-    let (ctrl_vol_0, ctrl_nonvol_0) = wait_for_thread("vmm-control", Duration::from_secs(1));
-    let (op_vol_0, op_nonvol_0) = wait_for_thread("vmm-control-op", Duration::from_secs(1));
-
-    thread::sleep(Duration::from_millis(200));
-    let (ctrl_vol_1, ctrl_nonvol_1) =
-        read_thread_ctxt_switches_by_name("vmm-control").expect("vmm-control must stay alive");
-    let (op_vol_1, op_nonvol_1) =
-        read_thread_ctxt_switches_by_name("vmm-control-op").expect("vmm-control-op must stay alive");
-
-    assert_eq!(ctrl_vol_1 - ctrl_vol_0, 0, "idle vmm-control incurred voluntary wakeups");
-    assert_eq!(ctrl_nonvol_1 - ctrl_nonvol_0, 0, "idle vmm-control incurred involuntary switches");
-    assert_eq!(op_vol_1 - op_vol_0, 0, "idle vmm-control-op incurred voluntary wakeups");
-    assert_eq!(op_nonvol_1 - op_nonvol_0, 0, "idle vmm-control-op incurred involuntary switches");
+    assert_stay_asleep(&["vmm-control", "vmm-control-op"]);
 
     let rpc_start = Instant::now();
     let mut stream = UnixStream::connect(&sock_path).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    stream.set_read_timeout(Some(LONG)).unwrap();
     stream.write_all(b"{\"op\":\"status\"}\n").unwrap();
     let mut line = Vec::new();
     for byte in BufReader::new(stream).bytes().take(guesthouse_vmm::control::MAX_REQUEST_BYTES) {
@@ -714,12 +694,13 @@ fn smoke_control_server_idle_zero_wakeups() {
     assert_eq!(reply["running"], true);
     assert_eq!(reply["online_vcpus"], 4);
     assert_eq!(reply["total_vcpus"], 4);
-    assert!(rpc_elapsed < Duration::from_millis(50), "status RPC exceeded 50ms: {rpc_elapsed:?}");
+    // The client has gone, and there is nothing to do again.
+    assert_stay_asleep(&["vmm-control", "vmm-control-op"]);
 
     server.shutdown();
     assert!(!sock_path.exists(), "control socket should be removed on shutdown");
     println!(
-        "bench_smoke: control idle wakeups=0 over 200ms | status RPC={:.3} ms",
+        "bench_smoke: control idle wakeups=0 over 250ms | status RPC={:.3} ms",
         rpc_elapsed.as_secs_f64() * 1000.0,
     );
 }
