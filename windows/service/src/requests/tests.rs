@@ -497,7 +497,7 @@ fn new_machine(setup: &Setup, name: &str) -> NewMachine {
         memory_mb: 8192,
         processors: 1,
         size_gb: 128,
-        card: Card::Default,
+        card: Some(Card::Default),
         edition: String::new(),
         user: String::new(),
         folder: None,
@@ -844,7 +844,7 @@ fn a_card_thats_gone_from_the_pc_doesnt_stop_a_change_of_size() {
     let gone = Card::Named("A card taken out".into());
     ask(
         service,
-        Request::Create { machine: NewMachine { card: gone.clone(), ..new_machine(&setup, "win") } },
+        Request::Create { machine: NewMachine { card: Some(gone.clone()), ..new_machine(&setup, "win") } },
     );
     assert_eq!(
         ask(service, Request::Change { name: "win".into(), settings: hardware(16384, gone) }),

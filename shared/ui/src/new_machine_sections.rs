@@ -89,7 +89,7 @@ pub(crate) fn hardware(nm: &NewMachineVm, cx: &PageCx) -> Section {
         rows = rows.child(number(disk, nm.disk_gb, "GB", DISK_GB, UiAction::DeltaNewDisk, cx));
     }
     let cards = choice("nm-card", &nm.cards, nm.card_index, UiAction::SelectNewCard, cx);
-    let about = "Shared with the machine through GPU-PV when it starts.";
+    let about = nm.card_note.as_deref().unwrap_or("Shared with the machine through GPU-PV when it starts.");
     rows = rows.child(setting_block("Graphics Card", about, cards, cx.p));
     if nm.is_windows && !nm.drive_mode {
         let words = ("TPM 2.0", "A virtual Trusted Platform Module, for Windows 11.");

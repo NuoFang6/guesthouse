@@ -38,6 +38,18 @@ pub fn stage(model: &mut AppModel, state: &str) {
             ]),
             ..form(DRIVE)
         },
+        "new-native" => NewMachineVm {
+            show_native: true,
+            native: true,
+            can_change_native: true,
+            card_index: 1,
+            card_note: Some(
+                "Changed to None, as Guesthouse's own VMM can't give a machine a card yet. It goes back to Auto when \
+                 Native Backend is turned off."
+                    .to_owned(),
+            ),
+            ..form(0)
+        },
         "new-making" => NewMachineVm {
             creating: true,
             making_lines: making(),

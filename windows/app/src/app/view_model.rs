@@ -363,6 +363,10 @@ fn sharing_vm(main: &Main, m: &Machine) -> SharingVm {
     }
 }
 
+/// Beside the cards of a machine that Native Backend was just turned on for, if its card went to None by itself.
+const NO_CARD_YET: &str = "Changed to None, as Guesthouse's own VMM can't give a machine a card yet. If you turn \
+                           Native Backend off again later, choose Auto here too.";
+
 fn hardware_vm(main: &Main, m: &Machine) -> HardwareDraftVm {
     let draft = main.draft.as_ref().filter(|d| d.machine == m.name);
     let can_edit = m.state == State::Off && !m.needs_owner;
@@ -397,6 +401,9 @@ fn hardware_vm(main: &Main, m: &Machine) -> HardwareDraftVm {
         cpus_max: 32,
         gpu_mode,
         gpu_modes,
+        card_note: draft
+            .is_some_and(|d| d.card_goes_with_vmm && d.card != m.chosen_card)
+            .then(|| NO_CARD_YET.to_owned()),
         gpu_name: m.card.clone().unwrap_or_else(|| "Automatic host GPU".into()),
         show_dlss: super::offers_dlss(m.system, card, main.cards()),
         dlss: draft.map_or(m.nvapi_wrapper, |d| d.nvapi_wrapper),

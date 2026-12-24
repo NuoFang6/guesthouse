@@ -93,6 +93,54 @@ fn a_pc_that_can_run_it_has_a_switch_that_can_be_pressed_and_undone() {
     }
 }
 
+/// The card shown as chosen, and whether a line says that it changed by itself.
+fn card(main: &Main) -> (String, bool) {
+    let page = page(main);
+    (page.gpu_mode, page.card_note.is_some())
+}
+
+#[test]
+fn the_card_goes_to_none_with_the_switch_and_back_until_it_is_saved() {
+    for system in [System::Windows, System::Linux] {
+        let mut main = app(Machine { system, ..machine() }, can());
+        assert_eq!(card(&main), ("Auto".into(), false));
+        press(&mut main);
+        assert_eq!(card(&main), ("None".into(), true));
+        press(&mut main);
+        assert_eq!((card(&main), page(&main).dirty), (("Auto".into(), false), false));
+        press(&mut main);
+        save(&mut main);
+        assert_eq!(main.machine().unwrap().chosen_card, Card::None);
+        assert_eq!(card(&main), ("None".into(), false));
+        // What it had before isn't known any more, so the person chooses.
+        press(&mut main);
+        assert_eq!(card(&main), ("None".into(), false));
+    }
+}
+
+#[test]
+fn a_card_that_was_chosen_stays_whatever_the_switch_says() {
+    let named = "NVIDIA GeForce RTX 5090";
+    // The machine's own, and one chosen on the page before the switch or after it.
+    let chosen = Machine { chosen_card: Card::Named(named.into()), ..machine() };
+    let mut main = app(chosen, can());
+    press(&mut main);
+    assert_eq!(card(&main), (named.into(), false));
+    for mode in ["Auto", "None", named] {
+        let choose = || UiAction::HardwareSelectGpuMode(mode.into());
+        for actions in
+            [[choose(), UiAction::HardwareToggleNative], [UiAction::HardwareToggleNative, choose()]]
+        {
+            let mut main = app(machine(), can());
+            main.seen.as_mut().unwrap().cards = cards();
+            after(&mut main, actions);
+            assert_eq!(card(&main), (mode.into(), false));
+            press(&mut main);
+            assert_eq!(card(&main), (mode.into(), false));
+        }
+    }
+}
+
 #[test]
 fn a_pc_that_lacks_something_says_what_and_has_a_switch_that_cannot_be_pressed() {
     let part = "Guesthouse's own VMM isn't all installed: there is no guesthouse-tpm.exe. Installing Guesthouse again \

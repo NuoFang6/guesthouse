@@ -111,9 +111,10 @@ fn graphics(hw: &HardwareDraftVm, cx: &PageCx) -> Section {
     let modes = segmented("hw-gpu", &hw.gpu_modes, chosen, hw.can_edit, p, |n| {
         cx.on(UiAction::HardwareSelectGpuMode(hw.gpu_modes[n].clone()))
     });
+    let about = hw.card_note.as_deref().unwrap_or(&hw.gpu_name);
     section("Graphics", p)
         // As many choices as this PC has cards, so they go under the words.
-        .child(setting_block("Graphics Acceleration", &hw.gpu_name, start(modes), p))
+        .child(setting_block("Graphics Acceleration", about, start(modes), p))
         .children(hw.show_dlss.then(|| {
             switch(
                 "hw-dlss",

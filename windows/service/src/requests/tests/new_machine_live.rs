@@ -153,7 +153,7 @@ fn a_new_machine_is_set_up_and_started_from_its_own_disk_on_the_own_vmm() {
     fs::write(files.join("image.iso"), [0; 4096]).unwrap();
 
     let service = &setup.service;
-    let machine = NewMachine { card: Card::None, ..new_machine(&setup, NAME) };
+    let machine = NewMachine { card: Some(Card::None), ..new_machine(&setup, NAME) };
     assert_eq!(ask(service, Request::Create { machine }).last(), Some(&Answer::Done { reason: None }));
     let settings = MachineSettings { vmm_backend: VmmBackend::Native, ..hardware(2048, Card::None) };
     assert_eq!(ask(service, Request::Change { name: NAME.into(), settings }), [Answer::Ok]);

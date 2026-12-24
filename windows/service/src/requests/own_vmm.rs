@@ -55,7 +55,7 @@ impl<W: Work> Service<W> {
         let settings = Settings {
             shares: machine.shares.clone(),
             drive: machine.drive.clone(),
-            ..Settings::basic(machine.memory_mb, machine.processors, machine.card.clone())
+            ..Settings::basic(machine.memory_mb, machine.processors, machine.given_card())
         };
         // Which system an image holds is only known once it's read, so what Windows alone needs is said later.
         refused_for(&lacks_for(&as_started(&settings, false), Guest::Linux, true))

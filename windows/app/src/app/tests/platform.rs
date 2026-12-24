@@ -146,6 +146,60 @@ fn a_new_machine_is_made_for_the_vmm_that_is_chosen() {
     assert_eq!(main.form.machine().unwrap().vmm_backend, VmmBackend::HyperV);
 }
 
+/// The card shown as chosen, whether a line says that it changed by itself, and the card that is asked for.
+fn card(main: &Main) -> (String, bool, Card) {
+    let vm = view_model::build(main).new_machine;
+    let asked = main.form.machine().unwrap().card.expect("an older service needs one");
+    (vm.cards[vm.card_index].clone(), vm.card_note.is_some(), asked)
+}
+
+fn auto() -> (String, bool, Card) {
+    ("Auto (Default)".into(), false, Card::Default)
+}
+
+#[test]
+fn the_card_goes_with_the_vmm_until_the_person_chooses_one() {
+    let mut main = app(stands(HyperV::On));
+    new_machine(&mut main, Choice::Distro(guesthouse_control::Distro::Ubuntu));
+    assert_eq!(card(&main), auto());
+    let on = after(&mut main, [UiAction::ToggleNewNative]).new_machine;
+    assert_eq!(card(&main), ("None (CPU only)".into(), true, Card::None));
+    assert!(on.card_note.unwrap().contains("goes back to Auto when Native Backend is turned off"));
+    assert!(!on.plan_lines.iter().any(|line| line.contains("has its card")), "{:?}", on.plan_lines);
+    let off = after(&mut main, [UiAction::ToggleNewNative]).new_machine;
+    assert_eq!(card(&main), auto());
+    assert!(off.plan_lines.iter().any(|line| line.contains("has its card")), "{:?}", off.plan_lines);
+}
+
+#[test]
+fn a_card_that_the_person_chose_stays_whatever_runs_the_machine() {
+    for (index, chosen) in [(0, Card::Default), (1, Card::None)] {
+        // Chosen before the switch is turned on, and after.
+        for actions in [
+            [UiAction::SelectNewCard(index), UiAction::ToggleNewNative],
+            [UiAction::ToggleNewNative, UiAction::SelectNewCard(index)],
+        ] {
+            let mut main = app(stands(HyperV::On));
+            new_machine(&mut main, Choice::Distro(guesthouse_control::Distro::Ubuntu));
+            after(&mut main, actions);
+            let (_, says_it_changed, asked) = card(&main);
+            assert_eq!((says_it_changed, asked), (false, chosen.clone()), "it's theirs");
+            after(&mut main, [UiAction::ToggleNewNative]);
+            assert_eq!(card(&main).2, chosen);
+        }
+    }
+}
+
+#[test]
+fn a_machine_that_starts_from_a_drive_keeps_its_card_as_hyper_v_runs_it() {
+    let mut main = app(stands(HyperV::On));
+    new_machine(&mut main, Choice::Distro(guesthouse_control::Distro::Ubuntu));
+    after(&mut main, [UiAction::ToggleNewNative]);
+    new_machine(&mut main, Choice::Drive);
+    (main.form.drive, main.form.partitions) = (Some(1), vec![1]);
+    assert_eq!(card(&main), auto());
+}
+
 #[test]
 fn new_machine_says_why_the_vmm_cannot_be_chosen() {
     let ubuntu = Choice::Distro(guesthouse_control::Distro::Ubuntu);

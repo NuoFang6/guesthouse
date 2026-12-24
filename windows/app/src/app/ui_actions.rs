@@ -2,7 +2,7 @@
 
 use std::sync::atomic::Ordering;
 
-use guesthouse_control::{Card, NetworkMode, VmmBackend};
+use guesthouse_control::{Card, NetworkMode};
 use guesthouse_ui::{TextFieldId, UiAction};
 
 use super::*;
@@ -149,12 +149,7 @@ impl Main {
             UiAction::HardwareToggleNested => {
                 self.edit(|d| d.nested_virtualization = !d.nested_virtualization)
             }
-            UiAction::HardwareToggleNative => self.edit(|d| {
-                d.vmm_backend = match d.vmm_backend {
-                    VmmBackend::HyperV => VmmBackend::Native,
-                    VmmBackend::Native => VmmBackend::HyperV,
-                }
-            }),
+            UiAction::HardwareToggleNative => self.edit(Draft::change_vmm),
             UiAction::UndoMachineSettings => self.update(Message::UndoSettings),
             UiAction::SaveHardware => self.save_settings(),
             UiAction::ToggleNetworkEnabled => self.edit(|d| d.network = !d.network),
@@ -243,7 +238,7 @@ impl Main {
             UiAction::SelectNewDesktop(idx) => self.form.choose_desktop(idx),
             UiAction::SelectNewCard(idx) => {
                 if let Some(card) = self.card_choices().get(idx).cloned() {
-                    self.form.card = card;
+                    self.form.card = Some(card);
                 }
             }
             UiAction::ToggleNewTpm => self.form.tpm = !self.form.tpm,
@@ -403,7 +398,7 @@ impl Main {
                 .find(|c| matches!(c, Card::Named(n) if n == other))
                 .unwrap_or(Card::Default),
         };
-        self.edit(|d| d.card = chosen);
+        self.edit(|d| d.choose_card(chosen));
     }
 
     fn select_network_mode(&mut self, id: &str) {

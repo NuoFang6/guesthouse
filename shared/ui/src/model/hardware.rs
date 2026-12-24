@@ -14,6 +14,8 @@ pub struct HardwareDraftVm {
     pub gpu_mode: String,
     pub gpu_modes: Vec<String>,
     pub gpu_name: String,
+    /// Why the card changed by itself, if it did.
+    pub card_note: Option<String>,
     pub show_dlss: bool,
     pub dlss: bool,
     pub show_tpm: bool,

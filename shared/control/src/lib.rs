@@ -232,7 +232,9 @@ pub struct NewMachine {
     pub processors: u32,
     /// The disk's largest size; it only takes what the guest writes.
     pub size_gb: u64,
-    pub card: Card,
+    /// The card that was chosen. Left out, it's [`Card::by_default`]. A service from before that could be needs one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<Card>,
     /// The Windows edition in the image, by name. Empty takes Pro if the image has it, and its
     /// first edition if not. An Ubuntu image has none.
     #[serde(default)]
@@ -270,6 +272,13 @@ pub struct NewMachine {
         skip_serializing_if = "VmmBackend::is_default"
     )]
     pub vmm_backend: VmmBackend,
+}
+
+impl NewMachine {
+    /// The card that it's given: the one chosen, or what a machine on its VMM has by default.
+    pub fn given_card(&self) -> Card {
+        self.card.clone().unwrap_or_else(|| Card::by_default(self.vmm_backend))
+    }
 }
 
 /// A Linux distribution the service fetches, checks against the distribution's signed checksums,
@@ -485,6 +494,17 @@ pub enum Card {
     /// The card of this name, as `Status` lists it.
     Named(String),
     None,
+}
+
+impl Card {
+    /// What a new machine has if nobody chooses a card: none on Guesthouse's own VMM, which has no card for a machine
+    /// yet, so that what is refused there is only ever a card that somebody chose.
+    pub fn by_default(vmm_backend: VmmBackend) -> Card {
+        match vmm_backend {
+            VmmBackend::HyperV => Card::Default,
+            VmmBackend::Native => Card::None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

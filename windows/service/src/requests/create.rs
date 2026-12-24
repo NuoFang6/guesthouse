@@ -167,7 +167,7 @@ impl<W: Work> Service<W> {
         let settings = Settings {
             memory_mb: machine.memory_mb,
             processors: machine.processors,
-            card: machine.card.clone(),
+            card: machine.given_card(),
             had_card: None,
             address: None,
             nvapi_wrapper: true,
@@ -276,10 +276,11 @@ impl<W: Work> Service<W> {
             Some(distro) => self.fetch(distro, sink.as_ref()),
             None => Ok(machine.image.clone()),
         };
+        let card = machine.given_card();
         let prepare = |image: PathBuf| {
             let settings = PrepareSettings {
                 size_gb: machine.size_gb,
-                gpu: gpu_choice(&machine.card),
+                gpu: gpu_choice(&card),
                 user,
                 edition: machine.edition.trim().to_owned(),
                 desktop: machine.desktop.map(|desktop| match desktop {

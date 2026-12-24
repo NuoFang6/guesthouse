@@ -152,11 +152,14 @@ fn a_new_machine_is_made_for_it_if_it_can_run_there() {
     fs::create_dir_all(&folder).unwrap();
     let share = Share { folder, read_only: true };
     let drive = guesthouse_control::DriveSource::numbered(1, &[1, 2]);
-    // As the app's form has it at first, with a card.
+    // One that somebody chose a card for, which "Auto" is too.
     for (machine, lacks) in [
         (native("card"), "it has a graphics card. Change that, or have Hyper-V run it."),
-        (NewMachine { card: Card::None, shares: vec![share], ..native("share") }, "shares folders"),
-        (NewMachine { card: Card::None, drive: Some(drive), ..native("drive") }, "this PC's own partitions"),
+        (NewMachine { card: Some(Card::None), shares: vec![share], ..native("share") }, "shares folders"),
+        (
+            NewMachine { card: Some(Card::None), drive: Some(drive), ..native("drive") },
+            "this PC's own partitions",
+        ),
     ] {
         let refused = make(machine);
         assert!(refused_with(&refused).contains(lacks), "{refused:?}");
@@ -165,7 +168,7 @@ fn a_new_machine_is_made_for_it_if_it_can_run_there() {
     assert!(service.work.prepared.lock().unwrap().is_empty());
 
     assert_eq!(
-        make(NewMachine { card: Card::None, ..native("own") }).last(),
+        make(NewMachine { card: Some(Card::None), ..native("own") }).last(),
         Some(&Answer::Done { reason: None })
     );
     assert_eq!(status(service)[0].vmm_backend, VmmBackend::Native);
@@ -176,11 +179,33 @@ fn a_new_machine_is_made_for_it_if_it_can_run_there() {
 }
 
 #[test]
+fn a_new_machine_whose_card_is_left_out_has_none_on_it_and_the_best_on_hyper_v() {
+    let setup = setup("new-native-card", pc(HyperV::On));
+    let service = &setup.service;
+    for (name, vmm_backend, card, gpu) in [
+        ("own", VmmBackend::Native, Card::None, GpuChoice::None),
+        ("other", VmmBackend::HyperV, Card::Default, GpuChoice::Default),
+    ] {
+        let machine = NewMachine { vmm_backend, card: None, ..new_machine(&setup, name) };
+        let made = ask(service, Request::Create { machine });
+        assert_eq!(made.last(), Some(&Answer::Done { reason: None }), "{name}");
+        assert_eq!(service.work.prepared.lock().unwrap().last().unwrap().gpu, gpu, "{name}");
+        assert_eq!(service.machines().lock()[name].settings.card, card, "{name}");
+        start_and_run(service, name);
+        stop(service, name);
+        assert_eq!(service.work.booted.lock().unwrap().last().unwrap().gpu, gpu, "{name}");
+    }
+}
+
+#[test]
 fn a_new_machine_is_not_made_for_it_on_a_pc_that_cannot_run_it() {
     for platform in [HyperV::Off, HyperV::RestartPending, HyperV::Unsaid] {
         let setup = setup("new-native-not", pc(platform.clone()));
-        let machine =
-            NewMachine { vmm_backend: VmmBackend::Native, card: Card::None, ..new_machine(&setup, "win") };
+        let machine = NewMachine {
+            vmm_backend: VmmBackend::Native,
+            card: Some(Card::None),
+            ..new_machine(&setup, "win")
+        };
         let refused = ask(&setup.service, Request::Create { machine });
         assert_eq!(refused_with(&refused), platform_refusal(&platform).unwrap());
         assert_eq!(status(&setup.service).len(), 0);

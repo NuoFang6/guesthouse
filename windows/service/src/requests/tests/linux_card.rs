@@ -11,7 +11,7 @@ fn linux(name: &str, card: Card) -> Setup {
     let iso = std::env::temp_dir().join(format!("gh-requests-{name}-{}.iso", std::process::id()));
     fs::write(&iso, b"ubuntu").unwrap();
     let setup = setup(name, Pretend { linux_installer: Some(iso.clone()), ..pc(HyperV::On) });
-    let machine = NewMachine { card, ..new_machine(&setup, "ubuntu") };
+    let machine = NewMachine { card: Some(card), ..new_machine(&setup, "ubuntu") };
     assert_eq!(ask(&setup.service, Request::Create { machine }).last(), Some(&Answer::Done { reason: None }));
     let _ = fs::remove_file(iso);
     setup

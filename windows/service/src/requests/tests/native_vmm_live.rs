@@ -266,7 +266,7 @@ fn a_machine_is_seen_and_typed_at_paused_stopped_and_started_again_on_the_own_vm
     }
 
     let service = &setup.service;
-    let machine = NewMachine { card: Card::None, ..new_machine(&setup, NAME) };
+    let machine = NewMachine { card: Some(Card::None), ..new_machine(&setup, NAME) };
     assert_eq!(ask(service, Request::Create { machine }).last(), Some(&Answer::Done { reason: None }));
     let [ssh, web] = free_ports();
     let settings = MachineSettings {

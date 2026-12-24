@@ -212,7 +212,7 @@ impl Main {
             Message::Size(value) => self.form.type_size(|form| &mut form.size_gb, value),
             Message::Card(Some(index)) => {
                 if let Some(card) = self.card_choices().get(index) {
-                    self.form.card = card.clone();
+                    self.form.card = Some(card.clone());
                 }
             }
             Message::Card(None) => {}
@@ -246,7 +246,7 @@ impl Main {
             Message::SetProcessors(value) => self.edit(|draft| draft.processors = value),
             Message::SetCard(Some(index)) => {
                 if let Some(card) = self.settings_cards().get(index).cloned() {
-                    self.edit(|draft| draft.card = card);
+                    self.edit(|draft| draft.choose_card(card));
                 }
             }
             Message::SetCard(None) => {}

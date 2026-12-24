@@ -14,7 +14,7 @@ fn requests_are_tagged_by_what_they_ask() {
         memory_mb: 8192,
         processors: 4,
         size_gb: 128,
-        card: Card::Named("NVIDIA GeForce RTX 5090".into()),
+        card: Some(Card::Named("NVIDIA GeForce RTX 5090".into())),
         edition: String::new(),
         user: String::new(),
         folder: None,
@@ -158,6 +158,22 @@ fn a_machines_remote_view_is_listed_and_an_older_service_says_off() {
         (read.name.as_str(), read.state, read.address.as_deref()),
         ("win", State::Running, Some("172.29.1.2"))
     );
+}
+
+#[test]
+fn a_card_that_is_left_out_is_the_vmms_default_and_one_that_is_said_stays() {
+    let machine = |more: serde_json::Value| -> NewMachine {
+        let mut whole =
+            json!({"name": "u", "image": "u.iso", "memory_mb": 8192, "processors": 4, "size_gb": 128});
+        whole.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        serde_json::from_value(whole).unwrap()
+    };
+    let left_out = machine(json!({}));
+    assert_eq!((left_out.card.clone(), left_out.given_card()), (None, Card::Default));
+    assert_eq!(serde_json::to_value(&left_out).unwrap().get("card"), None);
+    assert_eq!(machine(json!({"vmm_backend": "native"})).given_card(), Card::None);
+    let said = machine(json!({"vmm_backend": "native", "card": {"card": "default"}}));
+    assert_eq!((said.card.clone(), said.given_card()), (Some(Card::Default), Card::Default));
 }
 
 #[test]

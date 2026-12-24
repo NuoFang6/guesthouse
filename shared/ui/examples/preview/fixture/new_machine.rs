@@ -9,8 +9,8 @@
 //! - `setup-check`, `setup-driver`, `setup-done`: the first run.
 //! - `install-windows`, `install-linux`, `install-failed`, `install-done`: a machine's installation, as
 //!   the Mac app shows it.
-//! - The Windows app's New Machine: `new-iso`, `new-drive` (a drive to start from), `new-making` and
-//!   `new-refused`.
+//! - The Windows app's New Machine: `new-iso`, `new-drive` (a drive to start from), `new-making`,
+//!   `new-refused` and `new-native` (on Guesthouse's own VMM, which changed the card).
 
 mod details;
 mod install;
