@@ -68,7 +68,8 @@ pub struct Form {
     /// The guest's administrator. Empty is the service's default.
     pub user: String,
     pub tpm: bool,
-    /// Whether Guesthouse's own VMM runs it, in place of Hyper-V. One that starts from a drive is always on Hyper-V.
+    /// Whether Guesthouse's own VMM runs it, in place of Hyper-V. One that starts from a drive is made for Hyper-V, and
+    /// can be switched once it's there.
     pub native: bool,
     pub network: bool,
     /// The folder to share, as typed or picked. Empty shares none.
@@ -121,7 +122,7 @@ impl Form {
         self.choice == Some(Choice::Drive)
     }
 
-    /// What runs it. This PC's own partitions are always Hyper-V's to start.
+    /// What runs it. The form has no switch for a machine that starts from this PC's own partitions, so Hyper-V does.
     pub fn vmm_backend(&self) -> VmmBackend {
         if self.native && !self.starts_from_drive() { VmmBackend::Native } else { VmmBackend::HyperV }
     }

@@ -139,7 +139,7 @@ fn a_new_machine_is_made_for_the_vmm_that_is_chosen() {
     assert_eq!((native_switch(&on), on.native_refused), (Some((true, true)), None));
     assert_eq!(main.form.machine().unwrap().vmm_backend, VmmBackend::Native);
 
-    // This PC's own partitions are Hyper-V's to start, whatever was chosen before.
+    // One that starts from this PC's own partitions is made for Hyper-V, whatever was chosen before.
     assert_eq!(native_switch(&new_machine(&mut main, Choice::Drive)), None);
     main.form.partitions = vec![1];
     main.form.drive = Some(1);

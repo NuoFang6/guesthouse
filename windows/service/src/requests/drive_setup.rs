@@ -140,7 +140,8 @@ impl<W: Work> Service<W> {
             entry.busy = Some(doing.to_owned());
         }
         self.machines.tell(&name, Event::Note(format!("{doing}.")));
-        let card = self.machines.lock()[&name].settings.card.clone();
+        // Also while its card is taken away: it can have that one back with no other setup, and needs the driver then.
+        let card = self.machines.lock()[&name].settings.made_for_card().clone();
         let disk = self.machines.store.disk(&name);
         let sink = self.machines.sink(&name);
         let armed = self.work.drive_setup(&source, &disk, remove, &gpu_choice(&card), sink.as_ref());

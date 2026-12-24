@@ -74,7 +74,22 @@ fn the_setups_changes_are_listed_then_readied_for_the_next_start() {
     }
     let armed = ask_admin(&setup.service, true, Request::DriveSetup { name: "arch".into(), remove: false });
     assert!(matches!(armed.as_slice(), [Answer::Done { reason: None }]), "{armed:?}");
-    assert_eq!(*setup.service.work.drive_setups.lock().unwrap(), [(source(&[1, 2]), false)]);
+    let readied = [(source(&[1, 2]), false, GpuChoice::Default)];
+    assert_eq!(*setup.service.work.drive_setups.lock().unwrap(), readied);
+}
+
+/// It can have the card back without another setup, so the driver goes in all the same.
+#[test]
+fn a_setup_brings_the_driver_of_a_card_that_is_taken_away() {
+    let setup = setup("drive-setup-card", Pretend::default());
+    ask_admin(&setup.service, true, from_drive(&setup, "arch", &[1, 2]));
+    let to = |card| Request::Change { name: "arch".into(), settings: hardware(2048, card) };
+    assert_eq!(ask_admin(&setup.service, true, to(Card::None)), [Answer::Ok]);
+    let ready = Request::DriveSetup { name: "arch".into(), remove: false };
+    assert_eq!(ask_admin(&setup.service, true, ready), [Answer::Done { reason: None }]);
+    let readied = [(source(&[1, 2]), false, GpuChoice::Default)];
+    assert_eq!(*setup.service.work.drive_setups.lock().unwrap(), readied);
+    assert_eq!(ask_admin(&setup.service, true, to(Card::Default)), [Answer::Ok]);
 }
 
 #[test]

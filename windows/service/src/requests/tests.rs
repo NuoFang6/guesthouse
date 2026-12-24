@@ -45,7 +45,7 @@ struct Pretend {
     owners: Vec<(PathBuf, String)>,
     profiles: Vec<String>,
     /// Each drive machine readied to be set up (or have the setup taken out).
-    drive_setups: Mutex<Vec<(guesthouse_control::DriveSource, bool)>>,
+    drive_setups: Mutex<Vec<(guesthouse_control::DriveSource, bool, GpuChoice)>>,
     /// The PC's drives, if they aren't `drive::two_drives`.
     drives_now: Mutex<Option<Vec<guesthouse_control::HostDrive>>>,
     /// Run once while a drive's system is looked at, for what comes in between.
@@ -206,10 +206,10 @@ impl Work for Pretend {
         source: &guesthouse_control::DriveSource,
         _: &Path,
         remove: bool,
-        _: &GpuChoice,
+        card: &GpuChoice,
         _: &dyn Sink,
     ) -> Result<(), String> {
-        self.drive_setups.lock().unwrap().push((source.clone(), remove));
+        self.drive_setups.lock().unwrap().push((source.clone(), remove, card.clone()));
         Ok(())
     }
 
