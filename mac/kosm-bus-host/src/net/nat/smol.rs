@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! `smoltcp 0.14` device adapter backed by BAR 4 SHM rings and interface/socket builders.
 
+use super::window::keep_a_step_back;
 use crate::net::dhcp_dns::{ETH_HLEN, GW_IPV4, GW_IPV6_LL, GW_IPV6_ULA, GW_MAC};
 use crate::net::ring::NetRxRings;
 use smoltcp::iface::{Config as IfaceConfig, Interface};
@@ -166,6 +167,7 @@ impl TxToken for SmolTxToken<'_> {
             self.sink.scratch.resize(len, 0);
         }
         let res = f(&mut self.sink.scratch[..len]);
+        keep_a_step_back(&mut self.sink.scratch[..len]);
         let q = self.sink.rings.select_rx_queue(&self.sink.scratch[..len]);
         if !self.sink.deferred.is_empty() {
             self.sink.drain_deferred();
