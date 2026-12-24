@@ -2,7 +2,7 @@
 
 use super::*;
 use std::io::Write as _;
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::os::windows::io::AsRawSocket;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Networking::WinSock::{SIO_TCP_INFO, TCP_INFO_v0};
@@ -34,42 +34,14 @@ fn a_port_of_this_pc_where_nobody_listens_refuses_at_once() {
     }
 }
 
-/// What a server sends while nobody reads, up to where Windows takes no more.
-fn kept_for_nobody(among_the_first: bool) -> usize {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let target = TcpTarget::V4(Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port());
-    let (_unread, _) = open_tcp_client(target, None, among_the_first).unwrap();
-    let (mut server, _) = listener.accept().unwrap();
-    server.set_write_timeout(Some(Duration::from_millis(500))).unwrap();
-    let mut sent = 0;
-    while let Ok(more) = server.write(&[0; 64 * 1024]) {
-        sent += more;
-        assert!(sent < 64 << 20, "it never ends");
-    }
-    sent
-}
-
-/// A far server is only fast if much may be on its way, and a guest that doesn't read still can't have all it wants.
-#[test]
-fn one_of_the_first_connections_has_room_for_more_and_not_for_all() {
-    let (first, later) = (kept_for_nobody(true), kept_for_nobody(false));
-    println!("{first} bytes are kept for one of the first, {later} for a later one");
-    assert!(later < 3 << 20 && (3 << 20..12 << 20).contains(&first), "{first} and {later}");
-}
-
-/// Past the test harness, which keeps what a test that passes says to itself.
-fn say(what: &str) {
-    let _ = writeln!(std::io::stdout(), "TCP TRIAL: {what}");
-}
-
-/// What Windows says about one side of a connection.
-fn say_of(side: &str, socket: SOCKET) {
+/// How much Windows lets this side of a connection send now, which is what the other side still has room for.
+fn may_send(stream: &TcpStream) -> u32 {
     let (version, mut info, mut returned) = (0u32, TCP_INFO_v0::default(), 0u32);
     // SAFETY: `version` is readable and `info` writable for the sizes given, and without an overlapped structure
     // the request is over when the call returns.
     let failed = unsafe {
         WSAIoctl(
-            socket,
+            stream.as_raw_socket() as SOCKET,
             SIO_TCP_INFO,
             (&raw const version).cast(),
             size_of::<u32>() as u32,
@@ -80,75 +52,38 @@ fn say_of(side: &str, socket: SOCKET) {
             None,
         )
     };
-    let (mut buffer, mut len) = (0i32, size_of::<i32>() as i32);
-    // SAFETY: `buffer` is writable for `len` bytes.
-    unsafe { getsockopt(socket, SOL_SOCKET, SO_RCVBUF, (&raw mut buffer).cast(), &raw mut len) };
-    say(&format!(
-        "  {side}: may send {}, lets the other send {}, receive buffer {} (getsockopt {buffer}), on their way {}, \
-         congestion window {}, segment {}, sent {}, received {}{}",
-        info.SndWnd,
-        info.RcvWnd,
-        info.RcvBuf,
-        info.BytesInFlight,
-        info.Cwnd,
-        info.Mss,
-        info.BytesOut,
-        info.BytesIn,
-        if failed == 0 { "" } else { " (Windows doesn't say)" }
-    ));
+    assert_eq!(failed, 0, "{}", io::Error::last_os_error());
+    info.SndWnd
 }
 
-/// Only says how Windows deals with a receive buffer, for each size and for none, with and without a reader. The
-/// test above finds much less kept on Windows Server than on Windows 11, and this is to show why.
-#[test]
-fn what_windows_makes_of_a_receive_buffer() {
-    for settings in ["global", "supplemental"] {
-        let told =
-            std::process::Command::new("netsh").args(["int", "tcp", "show", settings]).output().unwrap();
-        String::from_utf8_lossy(&told.stdout).lines().filter(|line| line.contains(':')).for_each(say);
-    }
-    for (kind, among_the_first) in [("4 MiB", Some(true)), ("1 MiB", Some(false)), ("no size set", None)] {
-        for reads in [false, true] {
-            say(&format!("{kind}, {}", if reads { "with a reader" } else { "nobody reads" }));
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-            let address = listener.local_addr().unwrap();
-            let guest = match among_the_first {
-                Some(first) => {
-                    let target = TcpTarget::V4(Ipv4Addr::LOCALHOST, address.port());
-                    open_tcp_client(target, None, first).unwrap().0
-                }
-                None => {
-                    let guest = open(AF_INET, SOCK_STREAM, IPPROTO_TCP).unwrap();
-                    let (to, len) = winsock_address(address);
-                    // It waits for nothing: the server, which accepts it below, does.
-                    // SAFETY: `to` is readable for `len` bytes.
-                    unsafe { connect(raw(guest.as_raw_fd()), (&raw const to).cast(), len) };
-                    guest
-                }
-            };
-            let (mut server, _) = listener.accept().unwrap();
-            let sides = [("server", server.as_raw_socket() as SOCKET), ("guest", raw(guest.as_raw_fd()))];
-            say(" at the start");
-            sides.iter().for_each(|(side, socket)| say_of(side, *socket));
-            server.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
-            let (started, mut sent, mut buffer) = (Instant::now(), 0, vec![0u8; 1 << 20]);
-            while sent < 32 << 20 {
-                let Ok(more) = server.write(&[0; 64 * 1024]) else { break };
-                sent += more;
-                let mut left = if reads { more } else { 0 };
-                while left > 0 && started.elapsed() < Duration::from_secs(10) {
-                    // SAFETY: `buffer` is writable for its length.
-                    let got =
-                        unsafe { recv(raw(guest.as_raw_fd()), buffer.as_mut_ptr(), buffer.len() as i32, 0) };
-                    left -= usize::try_from(got).unwrap_or(0);
-                }
-                if [1, 4, 32].contains(&(sent >> 16)) {
-                    say(&format!(" after {sent} bytes"));
-                    sides.iter().for_each(|(side, socket)| say_of(side, *socket));
-                }
-            }
-            say(&format!(" at the end, {sent} bytes in {} ms", started.elapsed().as_millis()));
-            sides.iter().for_each(|(side, socket)| say_of(side, *socket));
+/// What a server may send at first, and what it got rid of when nobody reads and it may send nothing more. A
+/// pause says nothing about the end: a Windows Server 2025 took about 200 ms on average for each 64 KB.
+fn room_for_nobody(among_the_first: bool) -> (u32, usize) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let target = TcpTarget::V4(Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port());
+    let (_unread, _) = open_tcp_client(target, None, among_the_first).unwrap();
+    let (mut server, _) = listener.accept().unwrap();
+    server.set_nonblocking(true).unwrap();
+    let (at_first, started, mut sent) = (may_send(&server), Instant::now(), 0);
+    loop {
+        match server.write(&[0; 64 * 1024]) {
+            Ok(more) => sent += more,
+            Err(error) if error.kind() != io::ErrorKind::WouldBlock => panic!("{error} after {sent} bytes"),
+            Err(_) if may_send(&server) == 0 => break,
+            Err(_) => std::thread::sleep(Duration::from_millis(5)),
         }
+        assert!(sent < 64 << 20, "it never ends");
+        assert!(started.elapsed() < Duration::from_secs(120), "{sent} bytes, and it may still send");
     }
+    println!("{at_first} bytes at first, {sent} in all, after {} ms", started.elapsed().as_millis());
+    (at_first, sent)
+}
+
+/// A far server is only fast if much may be on its way, and a guest that doesn't read still can't have all it wants.
+#[test]
+fn one_of_the_first_connections_has_room_for_more_and_not_for_all() {
+    let first = std::thread::spawn(|| room_for_nobody(true));
+    let (later, first) = (room_for_nobody(false), first.join().unwrap());
+    assert_eq!((first.0, later.0), (4 << 20, 1 << 20));
+    assert!(later.1 < 3 << 20 && (3 << 20..12 << 20).contains(&first.1), "{first:?} and {later:?}");
 }
