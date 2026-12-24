@@ -150,3 +150,26 @@ fn a_machine_that_was_asked_already_and_does_not_go_is_ended_after_the_same_time
     ends.store(true, Ordering::SeqCst);
     stopping.join().unwrap();
 }
+
+#[test]
+fn a_machine_that_cannot_be_ended_does_not_keep_the_others_from_being_ended() {
+    let ends = Arc::new(AtomicBool::new(false));
+    let hangs = Arc::clone(&ends);
+    let (setup, _) = with_a_machine("all-end", move |sink, _| {
+        sink.state(State::Running);
+        until(|| hangs.load(Ordering::SeqCst));
+        Ended::AtOnce
+    });
+    ask(&setup.service, Request::Create { machine: new_machine(&setup, "two") });
+    assert_eq!(ask(&setup.service, Request::Start { name: "two".into() }), [Answer::Ok]);
+    wait_for(&setup.service, "win", State::Running);
+    wait_for(&setup.service, "two", State::Running);
+    setup.service.work.ended.lock().unwrap().clear();
+    setup.service.work.ends_hang.store(true, Ordering::SeqCst);
+    let service = Arc::clone(&setup.service);
+    let stopping = thread::spawn(move || service.stop_all(Duration::ZERO));
+    until(|| setup.service.work.ended.lock().unwrap().len() == 2);
+    ends.store(true, Ordering::SeqCst);
+    stopping.join().unwrap();
+    setup.service.work.ends_hang.store(false, Ordering::SeqCst);
+}

@@ -1,5 +1,6 @@
 //! What happens to a wish to stop, and to a guest that never stops restarting.
 
+use super::super::stopping::SETS_UP_WITHIN;
 use super::*;
 use std::io::ErrorKind;
 use std::sync::atomic::AtomicUsize;
@@ -312,6 +313,67 @@ fn a_guest_without_time_is_asked_by_force_once() {
         stopping.go_on(started + SECOND * after, &vmm, &control, sink);
         assert_eq!(control.so_far(), (1, 1), "it isn't asked for less after that");
     }
+}
+
+/// A VMM that refuses what it's asked by force, until it takes it.
+#[derive(Default)]
+struct Refuses {
+    takes: AtomicBool,
+    asked: Asked,
+}
+
+impl VmmControl for Refuses {
+    fn is_running(&self) -> std::io::Result<Option<bool>> {
+        Ok(Some(true))
+    }
+
+    fn powerdown(&self) -> std::io::Result<()> {
+        self.asked.powerdown()
+    }
+
+    fn powerdown_by_force(&self) -> std::io::Result<()> {
+        if !self.takes.load(Ordering::SeqCst) {
+            return Err(ErrorKind::ConnectionRefused.into());
+        }
+        self.asked.by_force.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_wish_to_hurry_is_kept_until_the_vmm_takes_it() {
+    let (watched, vmm, control) = (Watched::default(), Vmm::new().unwrap(), Refuses::default());
+    let sink: &dyn Sink = watched.kept.as_ref();
+    let mut stopping = a_stop(&watched, &vmm);
+    let started = Instant::now();
+    vmm.hurries.store(true, Ordering::SeqCst);
+    for after in [0, 1, 2] {
+        stopping.go_on(started + SECOND * after, &vmm, &control, sink);
+        assert_eq!(control.asked.so_far(), (1, 0), "it's asked as usual meanwhile");
+    }
+    control.takes.store(true, Ordering::SeqCst);
+    for after in [3, 4, 10] {
+        stopping.go_on(started + SECOND * after, &vmm, &control, sink);
+        assert_eq!(control.asked.so_far(), (1, 1));
+    }
+    for words in ["no more time", "to hurry"] {
+        let is_it = |event: &&Event| matches!(event, Event::Note(text) if text.contains(words));
+        assert_eq!(watched.log().iter().filter(is_it).count(), 1, "{words}");
+    }
+}
+
+#[test]
+fn a_windows_that_never_says_that_it_is_set_up_is_asked_in_the_end() {
+    let (watched, vmm, control) = (Watched::default(), Vmm::new().unwrap(), Asked::default());
+    let sink: &dyn Sink = watched.kept.as_ref();
+    vmm.sets_windows_up.store(true, Ordering::SeqCst);
+    let mut stopping = a_stop(&watched, &vmm);
+    let started = Instant::now();
+    stopping.go_on(started, &vmm, &control, sink);
+    stopping.go_on(started + SETS_UP_WITHIN - SECOND, &vmm, &control, sink);
+    assert_eq!(control.so_far(), (0, 0));
+    stopping.go_on(started + SETS_UP_WITHIN, &vmm, &control, sink);
+    assert_eq!(control.so_far(), (1, 0));
 }
 
 #[test]

@@ -7,13 +7,16 @@
 use super::Vmm;
 use crate::events::{Sink, State};
 use guesthouse_hcs::control::VmmControl;
+use std::io::ErrorKind;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 /// How long a guest may take before the person is told that it's still there.
 pub(super) const LATE_AFTER: Duration = Duration::from_secs(60);
-const SETS_UP_FIRST: &str = "Windows is still being set up, so it's asked to shut down once that's done. Asking \
-                             again stops it at once.";
+/// How long a Windows that is being set up is waited for. One whose setup failed never says that it's done.
+pub(super) const SETS_UP_WITHIN: Duration = Duration::from_secs(30 * 60);
+const SETS_UP_FIRST: &str = "Windows is still being set up, so it's asked to shut down once that's done, or in half \
+                             an hour. Asking again stops it at once.";
 
 /// How far a machine is with its stop.
 pub(super) struct Stopping {
@@ -23,10 +26,14 @@ pub(super) struct Stopping {
     wished: bool,
     /// Whether it was said that Windows is being set up first.
     told_to_wait: bool,
+    /// Since when that is waited for.
+    waits: Option<Instant>,
     /// When the VMM took the first ask.
     asked: Option<Instant>,
     asked_again: bool,
     failed: bool,
+    /// Whether it was said that there's no more time.
+    told_to_hurry: bool,
     told_late: bool,
 }
 
@@ -37,9 +44,11 @@ impl Stopping {
             late_after,
             wished: false,
             told_to_wait: false,
+            waits: None,
             asked: None,
             asked_again: false,
             failed: false,
+            told_to_hurry: false,
             told_late: false,
         }
     }
@@ -69,15 +78,8 @@ impl Stopping {
         if !self.wished {
             return;
         }
-        if vmm.hurries.swap(false, Ordering::SeqCst) {
-            sink.note(
-                "There is no more time, so the guest is asked to shut down without waiting for its programs.",
-            );
-            if let Err(error) = control.powerdown_by_force() {
-                sink.note(format!("The guest couldn't be asked to hurry: {error}"));
-            }
-            // Nothing is left to ask it.
-            (self.asked, self.asked_again) = (self.asked.or(Some(now)), true);
+        if vmm.hurries.load(Ordering::SeqCst) {
+            self.hurry(now, vmm, control, sink);
         }
         let Some(asked) = self.asked else { return self.ask(now, vmm, control, sink) };
         let since = now.saturating_duration_since(asked);
@@ -99,6 +101,28 @@ impl Stopping {
         }
     }
 
+    /// Asks by force. The wish for it is kept until the VMM has taken it, or may have.
+    fn hurry(&mut self, now: Instant, vmm: &Vmm, control: &dyn VmmControl, sink: &dyn Sink) {
+        let first = !std::mem::replace(&mut self.told_to_hurry, true);
+        if first {
+            sink.note(
+                "There is no more time, so the guest is asked to shut down without waiting for its programs.",
+            );
+        }
+        let answer = control.powerdown_by_force();
+        let taken = answer.as_ref().err().is_none_or(|error| error.kind() == ErrorKind::TimedOut);
+        if let Err(error) = answer
+            && (first || taken)
+        {
+            sink.note(format!("The guest couldn't be asked to hurry: {error}"));
+        }
+        if taken {
+            vmm.hurries.store(false, Ordering::SeqCst);
+            // Nothing is left to ask it.
+            (self.asked, self.asked_again) = (self.asked.or(Some(now)), true);
+        }
+    }
+
     fn ask(&mut self, now: Instant, vmm: &Vmm, control: &dyn VmmControl, sink: &dyn Sink) {
         // Windows would shut down in the middle of it.
         if vmm.sets_windows_up.load(Ordering::SeqCst) {
@@ -106,7 +130,9 @@ impl Stopping {
                 self.told_to_wait = true;
                 sink.note(SETS_UP_FIRST);
             }
-            return;
+            if now.saturating_duration_since(*self.waits.get_or_insert(now)) < SETS_UP_WITHIN {
+                return;
+            }
         }
         match control.powerdown() {
             Ok(()) => self.asked = Some(now),

@@ -22,7 +22,11 @@ impl<W: Work> Service<W> {
             thread::sleep(Duration::from_millis(250));
         }
         for name in self.still_on() {
-            self.work.end(&vm_id(&name));
+            // Each on its own thread, as Windows may take any time to end one, and the others are to end too.
+            let (work, id) = (Arc::clone(&self.work), vm_id(&name));
+            if thread::Builder::new().spawn(move || work.end(&id)).is_err() {
+                self.work.end(&vm_id(&name));
+            }
         }
         // An ended machine's boot ends, and its forwards are taken away, on their own threads.
         let until = Instant::now() + UNMAKE_WAIT;
