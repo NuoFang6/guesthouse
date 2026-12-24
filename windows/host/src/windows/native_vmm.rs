@@ -9,7 +9,6 @@
 use super::boot::{end_earlier, keep_set_up, says_set_up};
 use super::linux::refresh_disk;
 use super::refresh_windows_report;
-use crate::awake::Awake;
 use crate::events::{Event, Sink, State};
 use crate::firmware_state::{Held, held};
 use crate::guest::hosts_file;
@@ -24,6 +23,7 @@ use crate::record::{Record, files_disk};
 use crate::settings::BootSettings;
 use crate::ssh::{HAS_THE_PORT, port_free};
 use console::{Following, empty, read_guest};
+use guesthouse_basics::awake::Patience;
 use guesthouse_control::{Forward, NativeVmm};
 use guesthouse_hcs::control::VmmControl;
 use guesthouse_hcs::job::Job;
@@ -78,8 +78,10 @@ const PIPE_PATIENCE: Duration = Duration::from_secs(20);
 /// How long a guest has to shut down before it's asked once more, now by its power button, as on the Mac. The first
 /// press only wakes a Windows whose screen is off. One that is shutting down already takes no notice of the second.
 const SECOND_PRESS_AFTER: Duration = Duration::from_secs(5);
-/// How long it may take to end by itself when it's to stop at once.
+/// How long it may take to end by itself when it's to stop at once and hasn't answered.
 const QUIT_PATIENCE: Duration = Duration::from_secs(5);
+/// And once it has answered. It gives the last writes of its disks 15 seconds, and says then what is missing.
+const LAST_WRITES: Duration = Duration::from_secs(17);
 /// How long the last it said may take to be read once it has ended.
 const WORDS_PATIENCE: Duration = Duration::from_secs(2);
 /// How long to wait before it's started again for a guest that restarts.
@@ -734,17 +736,23 @@ fn stop_at_once(
     control: &dyn VmmControl,
     clock: impl Fn() -> Instant,
 ) -> Result<(), String> {
-    // One that didn't answer in time may have heard it all the same.
-    if control.quit().err().is_none_or(|error| error.kind() == ErrorKind::TimedOut) {
-        let mut awake = Awake::default();
-        while awake.look(clock()) < QUIT_PATIENCE {
-            if child.try_wait().map_err(|error| error.to_string())?.is_some() {
-                return Ok(());
-            }
+    let time = match control.quit() {
+        Ok(()) => LAST_WRITES,
+        // It may have heard it all the same.
+        Err(error) if error.kind() == ErrorKind::TimedOut => QUIT_PATIENCE,
+        Err(_) => return vmm.end(),
+    };
+    let ended = Patience::by(clock, time).wait_for(|_| {
+        let ended = child.try_wait().transpose();
+        if ended.is_none() {
             thread::sleep(POLL);
         }
+        ended
+    });
+    match ended {
+        Some(ended) => ended.map(drop).map_err(|error| error.to_string()),
+        None => vmm.end(),
     }
-    vmm.end()
 }
 
 /// Notes each line the VMM says. The last one comes back at its end, as why it failed if it did.

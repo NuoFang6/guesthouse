@@ -5,8 +5,8 @@
 //! log. So here a guest is only asked to go, asked a second time, and by force in the end.
 
 use super::Vmm;
-use crate::awake::Awake;
 use crate::events::{Sink, State};
+use guesthouse_basics::awake::Awake;
 use guesthouse_hcs::control::VmmControl;
 use std::io::ErrorKind;
 use std::sync::atomic::Ordering;

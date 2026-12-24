@@ -2699,6 +2699,7 @@ version = "0.24.0"
 dependencies = [
  "guesthouse-account-core",
  "guesthouse-answers-core",
+ "guesthouse-basics",
  "guesthouse-control",
  "guesthouse-drive-layout",
  "guesthouse-frames-core",
@@ -3138,6 +3139,7 @@ version = "0.24.0"
 name = "guesthouse-vmm"
 version = "0.24.0"
 dependencies = [
+ "guesthouse-basics",
  "guesthouse-firmware-store",
  "guesthouse-frame-socket",
  "guesthouse-frames-core",

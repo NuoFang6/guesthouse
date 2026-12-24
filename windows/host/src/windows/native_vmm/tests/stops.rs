@@ -199,6 +199,24 @@ fn a_sleep_of_this_pc_does_not_keep_the_vmm_from_writing_the_last_of_its_disks()
     }
 }
 
+#[test]
+fn a_vmm_that_answers_has_the_time_it_gives_its_disks_and_one_that_does_not_has_less() {
+    assert!(LAST_WRITES > guesthouse_vmm::storage::last_saves::LIMIT + SECOND);
+    for (answer, by_itself) in [(None, true), (Some(ErrorKind::TimedOut), false)] {
+        let running = Running::default();
+        let listed = running.begin("guesthouse-test").unwrap();
+        let cmd = PathBuf::from(std::env::var_os("ComSpec").unwrap());
+        // It takes eight seconds to end.
+        let line = ["/d", "/c", "ping -n 9 127.0.0.1 >nul& exit 7"];
+        let (child, _errors) = start_in(&listed.vmm, &cmd, &line).unwrap();
+        let child = Child::Free(child);
+        stop_at_once(&child, &listed.vmm, &Quits(answer), Instant::now).unwrap();
+        until("it never ends", || child.try_wait().unwrap().is_some());
+        let ended = child.try_wait().unwrap();
+        assert_eq!(ended == Some(7), by_itself, "{answer:?}: {ended:?}");
+    }
+}
+
 pub(super) struct EndsVmm<'a>(pub(super) &'a Vmm);
 
 impl Drop for EndsVmm<'_> {

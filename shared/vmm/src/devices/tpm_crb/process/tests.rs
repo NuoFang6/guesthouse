@@ -6,6 +6,7 @@ use std::io::{PipeReader, PipeWriter, pipe};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
+use std::time::Instant;
 
 use guesthouse_tpm::guest::*;
 use guesthouse_tpm::wire::FAILURE;

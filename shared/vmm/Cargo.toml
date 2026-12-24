@@ -15,6 +15,7 @@ name = "guesthouse-vmm"
 path = "src/main.rs"
 
 [dependencies]
+guesthouse-basics = { path = "../basics" }
 guesthouse-jail = { path = "../jail" }
 guesthouse-kosm-bus-host = { path = "../../mac/kosm-bus-host" }
 guesthouse-kosm-bus-proto = { path = "../kosm-bus-proto" }

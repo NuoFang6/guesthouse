@@ -1,7 +1,7 @@
 //! What becomes of the running machines as the service itself stops: this PC shuts down, or Guesthouse is updated.
 
 use super::*;
-use guesthouse_host_windows::awake::Awake;
+use guesthouse_basics::awake::Awake;
 
 // The whole plan of the service's stop. As this PC shuts down, Windows waits 90 seconds for the service, which
 // `windows/installer/setup.ps1` asks it for, so all of it has to fit in there. A test adds it up.

@@ -18,6 +18,8 @@ path = "src/relay.rs"
 guesthouse-account-core.workspace = true
 # What a guest's unattended install is given, as each host makes it.
 guesthouse-answers-core.workspace = true
+# Time without a sleep of this PC.
+guesthouse-basics.workspace = true
 # The events it says what it does in, as the service sends them on to the app.
 guesthouse-control.workspace = true
 guesthouse-hcs.workspace = true
