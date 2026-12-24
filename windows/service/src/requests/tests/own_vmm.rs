@@ -183,11 +183,8 @@ fn a_new_machine_with_a_folder_is_not_made_for_it_on_a_windows_too_old_to_share_
     let service = &setup.service;
     let folder = setup.root.join("shared");
     fs::create_dir_all(&folder).unwrap();
-    let without = NewMachine {
-        vmm_backend: VmmBackend::Native,
-        card: Some(Card::None),
-        ..new_machine(&setup, "own")
-    };
+    let without =
+        NewMachine { vmm_backend: VmmBackend::Native, card: Some(Card::None), ..new_machine(&setup, "own") };
     let with = NewMachine { shares: vec![Share { folder, read_only: true }], ..without.clone() };
     let refused = ask(service, Request::Create { machine: with });
     assert!(refused_with(&refused).contains("which its shared folders need"), "{refused:?}");

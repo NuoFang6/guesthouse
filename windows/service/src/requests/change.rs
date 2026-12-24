@@ -23,7 +23,7 @@ fn other_card_refusal(name: &str, made_for: &Card, from_drive: bool) -> String {
         Card::Named(card) => card,
     };
     let why = if from_drive {
-        format!("The system on {name}'s drive is set up with the driver of one card")
+        format!("Guesthouse's setup puts one card's driver into the system on {name}'s drive")
     } else {
         format!("{name}'s files disk was made for the driver of one card")
     };
@@ -273,7 +273,12 @@ mod tests {
         for (made_for, from_drive, starts, back) in [
             (&named, false, "u's files disk was made for", "can only be Radeon Graphics or None"),
             (&Card::Default, false, "u's files disk was made for", "can only be Auto or None"),
-            (&named, true, "The system on u's drive", "can only be Radeon Graphics or None"),
+            (
+                &named,
+                true,
+                "Guesthouse's setup puts one card's driver into the system on u's drive, so",
+                "can only be Radeon Graphics or None",
+            ),
             (&Card::None, false, "u was made without a card, and its files disk", "can't be given one yet."),
             (
                 &Card::None,
