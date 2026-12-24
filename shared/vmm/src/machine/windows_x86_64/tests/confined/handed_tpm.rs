@@ -81,8 +81,7 @@ impl Handed {
                 jail = jail.variable(name, value);
             }
         }
-        let said = tempfile::tempfile().unwrap();
-        let [out, err] = [said.try_clone().unwrap(), said.try_clone().unwrap()];
+        let (said, [out, err]) = for_its_words();
         let standard = Handles { stdin: None, stdout: Some(out.into()), stderr: Some(err.into()) };
         let arguments = for_child(case, self.folder.path());
         let program = std::env::current_exe().unwrap();
