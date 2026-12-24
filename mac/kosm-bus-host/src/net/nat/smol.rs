@@ -18,6 +18,10 @@ pub(super) const BUF_POOL_CAP: usize = 256;
 
 /// Maximum deferred egress frames when guest RX ring is temporarily full.
 const DEFERRED_EGRESS_CAP: usize = 64;
+/// Leave half the queue for answers to frames the guest sends us.
+const DEFERRED_BATCH: usize = DEFERRED_EGRESS_CAP / 2;
+/// Going through that queue costs a copy. Send eight batches straight to the ring between two of them.
+const DIRECT_FRAMES: usize = 8 * DEFERRED_BATCH;
 
 // ---------------------------------------------------------------------------
 // smoltcp Device Adapter Backed by BAR 4 SHM Rings
@@ -31,6 +35,7 @@ pub(super) struct EgressSink {
     scratch: Vec<u8>,
     pub(super) deferred: VecDeque<Vec<u8>>,
     deferred_pool: Vec<Vec<u8>>,
+    direct_left: usize,
 }
 
 impl EgressSink {
@@ -42,6 +47,7 @@ impl EgressSink {
             scratch: vec![0u8; 65_568],
             deferred: VecDeque::with_capacity(DEFERRED_EGRESS_CAP),
             deferred_pool: Vec::with_capacity(DEFERRED_EGRESS_CAP),
+            direct_left: 0,
         }
     }
 
@@ -56,6 +62,7 @@ impl EgressSink {
     }
 
     pub(super) fn clear_deferred(&mut self) {
+        self.direct_left = 0;
         while let Some(buf) = self.deferred.pop_front() {
             if self.deferred_pool.len() < DEFERRED_EGRESS_CAP {
                 self.deferred_pool.push(buf);
@@ -224,10 +231,20 @@ impl Device for SmolShmDevice {
     }
 
     fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
-        if !self.tx_sink.has_space_for(self.mtu + ETH_HLEN) {
+        // smoltcp starts at the first socket each time. If the guest makes just one place at a time,
+        // let the later sockets queue their frames behind the first one.
+        let sink = &mut self.tx_sink;
+        if sink.deferred.len() >= DEFERRED_BATCH {
+            sink.direct_left = DIRECT_FRAMES;
             return None;
         }
-        Some(SmolTxToken { sink: &mut self.tx_sink })
+        if sink.direct_left > 0 {
+            if !sink.has_space_for(self.mtu + ETH_HLEN) {
+                return None;
+            }
+            sink.direct_left -= 1;
+        }
+        Some(SmolTxToken { sink })
     }
 
     fn capabilities(&self) -> DeviceCapabilities {

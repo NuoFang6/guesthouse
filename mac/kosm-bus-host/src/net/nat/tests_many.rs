@@ -106,3 +106,19 @@ fn a_guest_with_many_connections_leaves_nothing_behind() {
     let grown = handles().saturating_sub(before);
     assert!(grown < 300, "{grown} handles more than before");
 }
+
+#[test]
+fn stopping_does_not_have_to_wait_for_the_guest_to_stop_sending() {
+    use crate::net::tests::{TempDir, prepare_test_engine};
+    use guesthouse_kosm_bus_proto::{KOSM_NET_RING_ENTRIES, net_tx_ring_offset};
+
+    let dir = TempDir::new("stop");
+    let (shm, _, engine, _) = prepare_test_engine(&dir, 1);
+    let tx = shm.ring_hdr_at(net_tx_ring_offset(0).unwrap() as usize);
+    // Even empty frames take several turns to drain. The stop is ready before the first.
+    tx.head.store(u64::from(KOSM_NET_RING_ENTRIES), Ordering::Release);
+    engine.stop_pipe.kick();
+    engine.run();
+    let taken = tx.tail.load(Ordering::Acquire);
+    assert!(taken < u64::from(KOSM_NET_RING_ENTRIES), "took all {taken} frames");
+}
