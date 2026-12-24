@@ -17,6 +17,7 @@ use super::helper_test_support::{
     GuestShm, TempDir, build_dhcp_frame, make_rx_irq_callbacks, new_guest_iface, new_guest_tcp_socket,
     run_dhcpv4_roundtrip, run_guest_tcp_echo_server, smol_now, wait_until,
 };
+use super::tests::came_with_an_interrupt;
 use super::*;
 use crate::{NetGuestFwd, NetHostFwd, RaiseMsixHandler};
 use smoltcp::iface::SocketSet;
@@ -158,7 +159,7 @@ fn helper_e2e_tcp_hostfwd_loopback_roundtrip() {
         None,
     );
     client.join().unwrap();
-    assert!(rx_irqs.load(Ordering::Acquire) >= 1);
+    came_with_an_interrupt(&rx_irqs);
 }
 
 #[test]
@@ -237,7 +238,7 @@ fn helper_e2e_tcp_guestfwd_unix_socket_roundtrip() {
     }
 
     assert_eq!(received.as_slice(), payload);
-    assert!(rx_irqs.load(Ordering::Acquire) >= 1);
+    came_with_an_interrupt(&rx_irqs);
     echo.join().unwrap();
 }
 

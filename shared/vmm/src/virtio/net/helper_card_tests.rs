@@ -187,9 +187,15 @@ fn a_chain_with_a_bad_buffer_is_answered_and_sends_nothing() {
 fn a_broken_ring_stops_its_queue_until_the_card_is_reset() {
     let rig = Rig::new();
     let table = BUFFERS + 0x8000;
-    for (what, break_it) in WAYS_TO_BREAK_A_RING {
+    for (count, (what, break_it)) in (1..).zip(WAYS_TO_BREAK_A_RING) {
         rig.driver_up();
         break_it(&rig, table);
+        // Until it has noticed, the thread may still be busy with the reset.
+        let end = Instant::now() + PATIENCE;
+        while rig.card.shared.complaints.load(Ordering::Relaxed) != count {
+            assert!(Instant::now() < end, "{what}: the card didn't notice");
+            thread::sleep(Duration::from_millis(1));
+        }
         thread::sleep(Duration::from_millis(10));
         let asleep = rig.thread_time();
         thread::sleep(Duration::from_millis(100));

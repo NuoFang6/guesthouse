@@ -237,6 +237,15 @@ fn make_callbacks(rx_irqs: Arc<AtomicU64>) -> Arc<HostCallbacks> {
     })
 }
 
+/// A frame is in the ring before its interrupt is sent, and a test that keeps looking there can be the first.
+pub(super) fn came_with_an_interrupt(rx_irqs: &AtomicU64) {
+    let end = Instant::now() + Duration::from_secs(5);
+    while rx_irqs.load(Ordering::Acquire) == 0 {
+        assert!(Instant::now() < end, "the frames came without an interrupt");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[test]
 fn ring_wraparound_and_malformed_bounds() {
     // 1. Pure circular arena wrap-around & empty-vs-full invariant tests
@@ -395,7 +404,7 @@ fn dhcpv4_discover_offer_request_ack_with_mtu() {
     assert!(shm.send_tx(&svc, 0, &build_dhcp(1, [0x11, 0x22, 0x33, 0x44]), 0, 0));
     let (_, offer, flags) = shm.recv_rx_timeout(&svc, Duration::from_secs(2)).expect("expected DHCPOFFER");
     assert_ne!(flags & KOSM_NET_DESC_F_DATA_VALID, 0);
-    assert!(rx_irqs.load(Ordering::Acquire) >= 1);
+    came_with_an_interrupt(&rx_irqs);
 
     let dhcp = &offer[ETH_HLEN + 20 + 8..];
     assert_eq!(dhcp[0], 2); // BOOTREPLY
