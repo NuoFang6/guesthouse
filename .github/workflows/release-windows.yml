@@ -59,12 +59,24 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "$env:TAG isn't on main. A release is tagged on the version's merge." }
           "version=$version" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
 
+      # The firmware and the TPM of Guesthouse's own VMM, which a runner can't build: one file at a fixed address, by the
+      # SHA-256 in windows/own-vmm-parts.json. Anything wrong with it stops the release. With no pin there is none, and
+      # the build after this stops if the service needs it.
+      - name: Fetch the parts of Guesthouse's own VMM
+        id: parts
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows-parts.ps1 fetch
+
       # It stops if the installer of this version is on files.ruxn.com already.
       - name: Build the app and the installer
         shell: pwsh
         env:
           GUESTHOUSE_RELEASE_KEY: ${{ secrets.GUESTHOUSE_RELEASE_KEY }}
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows-release.ps1 -BuildOnly
+          FIRMWARE: ${{ steps.parts.outputs.firmware }}
+          TPM: ${{ steps.parts.outputs.tpm }}
+        run: |
+          $parts = if ($env:FIRMWARE -or $env:TPM) { '-Firmware', $env:FIRMWARE, '-TpmLibrary', $env:TPM } else { @() }
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows-release.ps1 -BuildOnly @parts
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

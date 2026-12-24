@@ -61,8 +61,10 @@
 #    neither the installer has no display driver, and this says so: the Windows guests of a PC it is
 #    installed on have no screen in the app.
 # -Firmware FOLDER and -TpmLibrary FOLDER are what windows\firmware\build.ps1 and windows\tpm\build.ps1
-#    left, which are built apart, from EDK2's source (their READMEs say how). Nothing of them is downloaded, and
-#    each file has to be what the folder's SHA256SUMS says. With neither the installer has no VMM of
+#    left, which are built apart, from EDK2's source (their READMEs say how), or what scripts\windows-parts.ps1
+#    fetched of them. Nothing of them is downloaded here, each file has to be what the folder's SHA256SUMS says, and
+#    both have to be by this checkout's scripts. The finished installer is read back at the end, and has to have
+#    every file that the service asks for. With neither the installer has no VMM of
 #    Guesthouse's own, and its machines run on Hyper-V. scripts\windows-own-vmm.ps1 has all of this.
 # -McpFrom FOLDER is a folder holding ruxn-mcp.exe (built from ruxnlabs/ruxn-mcp) to bundle
 #    into the install folder. When omitted, the installer builds without ruxn-mcp.exe.
@@ -449,6 +451,9 @@ try {
     }
     if (-not (Test-Path (Join-Path $Payload 'setup.ps1'))) { throw "$Payload has no setup.ps1" }
 
+    # Anybody can unpack an installer.
+    foreach ($file in Get-ChildItem -File -Recurse -Force -LiteralPath $Payload) { Assert-NoPrivateKey $file.FullName }
+
     $setup = Join-Path $Out "guesthouse-setup-$Version.exe"
     $exe = Join-Path $release 'guesthouse-setup.exe'
     # The uninstaller, made here and not at the install, so that a build which signs the payload's
@@ -466,6 +471,10 @@ try {
         -NoNewWindow -Wait -PassThru -RedirectStandardOutput $report
     Get-Content $report
     if ($p.ExitCode -ne 0) { throw "packing failed ($($p.ExitCode))" }
+    # Also of a payload that was made before, as one whose files were signed since.
+    if (Test-Path -LiteralPath (Join-Path $Payload 'guesthouse-vmm.exe')) {
+        Assert-OwnVmmPacked $exe $setup $Payload (Join-Path $Out 'packed.txt')
+    }
     # Its SHA-256 beside it, as sha256sum writes one ("<hex>  <file>"), for whoever downloads it.
     $sum = "$setup.sha256"
     [IO.File]::WriteAllText($sum, "$(Get-Sha256 $setup)  $(Split-Path -Leaf $setup)`n", (New-Object Text.ASCIIEncoding))
