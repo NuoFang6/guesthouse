@@ -538,9 +538,11 @@ fn storage_vm(main: &Main, m: &Machine) -> StorageVm {
         drive_can_remove,
         drive_can_recheck,
     ) = if let Some(source) = &m.drive {
-        let parts: Vec<String> = source.partitions.iter().map(u32::to_string).collect();
-        let summary =
-            format!("Partitions {} of drive {}, read and written in place.", parts.join(", "), source.drive);
+        let summary = if source.identity.is_some() {
+            format!("Starts from {}, read and written in place.", source.words())
+        } else {
+            format!("Starts from {}. Confirm the drive before the next start.", source.words())
+        };
         let off = can_edit && m.working.is_none();
         let found = main.form.drive_checks.of(source);
         let (badge, line, tone, supported, known) = match found {
@@ -574,7 +576,7 @@ fn storage_vm(main: &Main, m: &Machine) -> StorageVm {
             ),
             None => (None, Some("Not checked yet.".to_owned()), 0, false, false),
         };
-        (Some(summary), badge, line, tone, off && supported, off && known, off)
+        (Some(summary), badge, line, tone, off && supported, off && known, off && source.identity.is_some())
     } else {
         (None, None, None, 0, false, false, false)
     };
@@ -608,5 +610,7 @@ fn storage_vm(main: &Main, m: &Machine) -> StorageVm {
         drive_can_setup,
         drive_can_remove,
         drive_can_recheck,
+        drive_can_confirm: m.drive.is_some() && can_edit && m.working.is_none(),
+        drive_unconfirmed: m.drive.as_ref().is_some_and(|source| source.identity.is_none()),
     }
 }

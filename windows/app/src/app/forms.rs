@@ -269,9 +269,17 @@ impl Form {
             network: self.network,
             shares: Vec::new(),
             desktop: None,
-            drive: Some(DriveSource { drive, partitions: self.partitions.clone() }),
+            drive: Some(self.chosen_source(drive)),
             distro: None,
         })
+    }
+
+    /// The chosen partitions of drive `number` as the list has them, with what tells them apart.
+    fn chosen_source(&self, number: u32) -> DriveSource {
+        let listed = self.drives.as_ref().and_then(|drives| drives.as_ref().ok());
+        listed
+            .and_then(|drives| drives.iter().find(|drive| drive.number == number)?.source(&self.partitions))
+            .unwrap_or_else(|| DriveSource::numbered(number, &self.partitions))
     }
 
     /// Chooses partition `partition` of drive `drive`, or doesn't (`on`). Partitions are chosen from

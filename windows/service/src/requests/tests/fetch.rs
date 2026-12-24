@@ -59,7 +59,7 @@ fn a_distribution_with_an_image_or_a_drive_or_no_way_to_fetch_is_refused() {
     };
     let both = NewMachine { image: setup.root.join("image.iso"), ..debian_machine(&setup, "deb") };
     assert!(refusal(both).contains("Choose Debian, or an image of your own, not both"));
-    let drive = guesthouse_control::DriveSource { drive: 1, partitions: vec![1, 2] };
+    let drive = super::drive::source(&[1, 2]);
     let from_drive = NewMachine { drive: Some(drive), ..debian_machine(&setup, "deb") };
     // Asked of `create` itself, past the pipe's own rule that only an administrator names a drive.
     let (answers, received) = channel();

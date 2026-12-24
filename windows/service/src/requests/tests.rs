@@ -36,6 +36,8 @@ struct Pretend {
     profiles: Vec<String>,
     /// Each drive machine readied to be set up (or have the setup taken out).
     drive_setups: Mutex<Vec<(guesthouse_control::DriveSource, bool)>>,
+    /// The PC's drives, if they aren't `drive::two_drives`.
+    drives_now: Mutex<Option<Vec<guesthouse_control::HostDrive>>>,
     /// Whether this PC has Guesthouse's own VMM. It hasn't, unless a test says.
     native_vmm: NativeVmm,
     /// Runs its machines for real, where a test says how.
@@ -156,35 +158,8 @@ impl Work for Pretend {
         self.native_vmm.clone()
     }
 
-    /// One drive like the owner's: an EFI and a Linux partition, and Windows' own mounted at X:.
     fn drives(&self) -> Vec<guesthouse_control::HostDrive> {
-        let partition = |number: u32, kind: &str, mounted: &[&str]| guesthouse_control::HostPartition {
-            number,
-            size: 1 << 30,
-            kind: kind.into(),
-            name: String::new(),
-            mounted: mounted.iter().map(|point| point.to_string()).collect(),
-        };
-        vec![
-            guesthouse_control::HostDrive {
-                number: 1,
-                name: "Some SSD".into(),
-                size: 2 << 40,
-                partitions: vec![
-                    partition(1, "EFI system", &[]),
-                    partition(2, "Linux root", &[]),
-                    partition(3, "Windows data", &["X:\\"]),
-                ],
-                windows: false,
-            },
-            guesthouse_control::HostDrive {
-                number: 0,
-                name: "Windows' SSD".into(),
-                size: 2 << 40,
-                partitions: vec![partition(1, "EFI system", &[]), partition(3, "Windows data", &["C:\\"])],
-                windows: true,
-            },
-        ]
+        self.drives_now.lock().unwrap().clone().unwrap_or_else(drive::two_drives)
     }
 
     fn drive_check(

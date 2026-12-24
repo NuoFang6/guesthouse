@@ -318,6 +318,7 @@ impl<W: Work> Service<W> {
             Request::Status => self.status(&asker),
             Request::Drives => self.drives(&asker),
             Request::DriveCheck { source } => self.drive_check(&source, &asker),
+            Request::ConfirmDrive { name, source } => self.confirm_drive(&name, &source, &asker),
             Request::DriveSetupPlan { name, remove } => self.drive_setup_plan(&name, remove, &asker),
             Request::DriveSetup { name, remove } => self.drive_setup(&name, remove, &asker),
             Request::Create { machine } => return self.create(machine, connection),
@@ -541,10 +542,7 @@ impl<W: Work> Service<W> {
             },
             // Only this PC may reach the guest's screen, whichever network it's on.
             host_addresses: Some(host_addresses.clone()),
-            drive: entry_settings.drive.as_ref().map(|source| host_settings::DriveChoice {
-                drive: source.drive,
-                partitions: source.partitions.clone(),
-            }),
+            drive: entry_settings.drive.clone(),
             ..BootSettings::new(&vm_id(&name), disk)
         };
         if settings.bridge.is_some() && !entry_settings.forwards.is_empty() {

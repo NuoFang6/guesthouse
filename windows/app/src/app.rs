@@ -255,6 +255,7 @@ pub struct Main {
     /// The runs of machines that were sent a Stop, which would end at once by another.
     stops_sent: Vec<stopping::Run>,
     pub drive_ask: Option<drive_setup::SetupAsk>,
+    pub drive_confirm: Option<drive_setup::ConfirmAsk>,
     pub updates: Updates,
     updater: Arc<dyn Updater>,
     look_stop: Arc<AtomicBool>,
@@ -344,6 +345,7 @@ impl Main {
             force_ask: None,
             stops_sent: Vec::new(),
             drive_ask: None,
+            drive_confirm: None,
             bridge_ask: false,
             hyper_v_ask: false,
             hyper_v_asking: false,

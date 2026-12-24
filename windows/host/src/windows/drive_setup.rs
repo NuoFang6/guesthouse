@@ -8,6 +8,7 @@ use super::prepare::{BYTES_PER_GB, attach_new, diskpart, file_disk_number, write
 use super::{partition_disk, volumes};
 use crate::drive_setup::check::{self, EspTree, Found, HEAD_BYTES, PartFacts};
 use crate::drive_setup::entry::Boot;
+pub use crate::drive_setup::files::{kept_manifest, setup_disk};
 use crate::drive_setup::setup_disk::{self, Content};
 use crate::drive_setup::{BOOTSTRAP_SCRIPT, SCRIPTS, SETUP_LABEL, grub_image, plan};
 use crate::events::Sink;
@@ -30,19 +31,9 @@ const GRUB_BYTES: u64 = 16 << 20;
 /// The setup's disk: the GPU files are most of it, as on a normal guest's files disk.
 const SETUP_DISK_GB: u64 = 8;
 
-/// The setup's disk for the machine whose (absent) disk is `disk`, beside its record.
-pub fn setup_disk(disk: &Path) -> PathBuf {
-    disk.with_file_name("drive-setup.vhdx")
-}
-
-/// The manifest the last setup left, kept beside the machine's record for the removal's list.
-pub fn kept_manifest(disk: &Path) -> PathBuf {
-    disk.with_file_name("drive-setup-manifest.txt")
-}
-
 /// What is on the partitions `choice` names, and whether Guesthouse can set it up. Reads only.
 pub fn check(choice: &Choice) -> Result<Found, String> {
-    let drive = partitions::drive(choice.drive).map_err(|error| error.to_string())?;
+    let (choice, drive) = &partition_disk::here(choice)?;
     let mut parts = Vec::new();
     for number in &choice.partitions {
         let part = drive
@@ -117,14 +108,14 @@ fn read_esp(volume: &GuestVolume) -> EspTree {
 /// The chosen partitions the machine sees in the setup's start: all but the EFI partition, which
 /// the setup's disk stands in for, so nothing in that boot can write it.
 pub fn setup_choice(choice: &Choice) -> Result<Choice, String> {
-    let drive = partitions::drive(choice.drive).map_err(|error| error.to_string())?;
+    let (choice, drive) = partition_disk::here(choice)?;
     let kinds: Vec<(u32, &str)> =
         drive.partitions.iter().map(|part| (part.number, partition_disk::kind(&part.type_guid))).collect();
     let served = setup_disk::served_partitions(&choice.partitions, &kinds);
     if served.is_empty() {
         return Err("Only the EFI partition is chosen, and the setup's boot leaves it out.".into());
     }
-    Ok(Choice { partitions: served, ..choice.clone() })
+    Ok(choice.only(&served))
 }
 
 /// Readies the next start of the machine that starts from `choice` to set its system up (or, with
@@ -139,6 +130,7 @@ pub fn arm(
     card: Option<&Card>,
     sink: &dyn Sink,
 ) -> Result<(), String> {
+    let choice = &partition_disk::here(choice)?.0;
     let found = check(choice)?;
     let (Some(esp), Some(boot)) = (found.esp, found.boot.as_ref()) else {
         return Err(found.check.line());
@@ -299,7 +291,7 @@ fn give_serial(attached: &VirtualDisk, serial: u32) -> Result<(), String> {
     let [partition] = drive.partitions.as_slice() else {
         return Err(format!("Disk {number} isn't the setup's disk, with one partition."));
     };
-    let locked = Locked::open(number, partition).map_err(|error| error.to_string())?;
+    let locked = Locked::open(&drive, partition).map_err(|error| error.to_string())?;
     let mut sectors = Box::new(Sectors([0; 64 * 1024]));
     locked.read_at(0, &mut sectors.0).map_err(|error| format!("Reading the setup's disk: {error}"))?;
     setup_disk::with_fat_serial(&mut sectors.0, serial)?;

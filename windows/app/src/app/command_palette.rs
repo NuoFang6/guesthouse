@@ -9,6 +9,7 @@ impl Main {
         self.deleting.is_some()
             || self.force_ask.is_some()
             || self.drive_ask.is_some()
+            || self.drive_confirm.is_some()
             || self.snapshot_ask.is_some()
             || self.bridge_ask
             || self.install_ask

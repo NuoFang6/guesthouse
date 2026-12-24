@@ -24,10 +24,9 @@ const LABEL_WIDTH: f32 = 220.0;
 
 /// Draws the Storage page.
 pub(crate) fn render_storage(m: &MachineVm, cx: &PageCx) -> Div {
-    let p = cx.p;
     let st = &m.storage;
     if m.is_drive {
-        return page_column().child(partitions(st, p)).child(on_its_system(st, cx));
+        return page_column().child(partitions(st, cx)).child(on_its_system(st, cx));
     }
     page_column().child(disk(st, cx)).child(shared_folders(st, cx)).child(snapshots(st, cx))
 }
@@ -178,11 +177,20 @@ fn snapshot_row(snapshot: &SnapshotVm, st: &StorageVm, cx: &PageCx) -> Div {
 }
 
 /// What a machine on a physical drive runs from.
-fn partitions(st: &StorageVm, p: &Palette) -> Section {
+fn partitions(st: &StorageVm, cx: &PageCx) -> Section {
+    let p = cx.p;
     let summary = st.drive_summary.as_deref().unwrap_or_default();
+    let confirm = clickable_btn(
+        "st-drv-confirm",
+        if st.drive_unconfirmed { "Confirm Drive…" } else { "Confirm Again…" },
+        if st.drive_unconfirmed { BtnKind::Primary } else { BtnKind::Secondary },
+        st.drive_can_confirm,
+        p,
+        cx.on(UiAction::ConfirmDrive),
+    );
     section("Physical Drive", p)
         .note("A machine on a drive has no virtual disk, snapshots or shared folders.")
-        .child(section_block(p).child(row_words("Partitions", summary, p)))
+        .child(setting_row("Partitions", summary, confirm.into_any_element(), p))
 }
 
 /// What Guesthouse has put in the system on the drive, and what puts it there or takes it out.

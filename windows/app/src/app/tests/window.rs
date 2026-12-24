@@ -206,7 +206,7 @@ fn the_stop_button_is_there_until_a_machine_is_off_and_then_forces_it() {
 
 #[test]
 fn only_a_linux_server_has_no_screen() {
-    let drive = guesthouse_control::DriveSource { drive: 1, partitions: vec![1, 2] };
+    let drive = guesthouse_control::DriveSource::numbered(1, &[1, 2]);
     let linux = Machine { system: System::Linux, state: State::Running, ..machine() };
     for (made, none) in [
         (Machine { system: System::Windows, ..linux.clone() }, false),

@@ -12,41 +12,44 @@ impl<W: Work> Service<W> {
         if !asker.administrator {
             return Answer::Refused { reason: ADMINISTRATORS_ONLY.into() };
         }
-        if let Some(reason) = self.check_refusal(source) {
-            return Answer::Refused { reason };
-        }
-        match self.work.drive_check(source) {
+        let source = match self.source_to_check(source) {
+            Ok(source) => source,
+            Err(reason) => return Answer::Refused { reason },
+        };
+        match self.work.drive_check(&source) {
             Ok(found) => Answer::DriveCheck { check: found.check },
             Err(reason) => Answer::Refused { reason },
         }
     }
 
-    /// Why `source` can't be read now: a partition Windows has mounted, or a machine running from it.
-    fn check_refusal(&self, source: &DriveSource) -> Option<String> {
+    /// `source` with the numbers of now, if it can be read: not with a partition that Windows has
+    /// mounted, or while a machine runs from it.
+    fn source_to_check(&self, source: &DriveSource) -> Result<DriveSource, String> {
         let drives = self.work.drives();
-        let drive = drives.iter().find(|drive| drive.number == source.drive)?;
-        for number in &source.partitions {
-            let mounted =
-                drive.partitions.iter().find(|part| part.number == *number).map(|part| &part.mounted);
-            if let Some(points) = mounted.filter(|points| !points.is_empty()) {
-                return Some(format!(
-                    "Partition {number} of {} is mounted at {}, so it isn't looked at.",
+        let source = source.here(&drives)?;
+        if let Some(drive) = drives.iter().find(|drive| drive.number == source.drive) {
+            let mounted = |part: &&guesthouse_control::HostPartition| {
+                source.partitions.contains(&part.number) && !part.mounted.is_empty()
+            };
+            if let Some(part) = drive.partitions.iter().find(mounted) {
+                return Err(format!(
+                    "Partition {} of {} is mounted at {}, so it isn't looked at.",
+                    part.number,
                     drive.name,
-                    points.join(", ")
+                    part.mounted.join(", ")
                 ));
             }
         }
         let entries = self.machines.lock();
-        entries
-            .iter()
-            .find(|(_, entry)| {
-                !entry.idle()
-                    && entry.settings.drive.as_ref().is_some_and(|other| {
-                        other.drive == source.drive
-                            && other.partitions.iter().any(|part| source.partitions.contains(part))
-                    })
-            })
-            .map(|(name, _)| format!("{name} is running from those partitions. Look again once it's off."))
+        let running = entries.iter().find(|(_, entry)| {
+            !entry.idle() && entry.settings.drive.as_ref().is_some_and(|other| other.overlaps(&source))
+        });
+        match running {
+            Some((name, _)) => {
+                Err(format!("{name} is running from those partitions. Look again once it's off."))
+            }
+            None => Ok(source),
+        }
     }
 
     /// The drive machine `asked`, off and idle, and what its partitions hold.
@@ -70,6 +73,8 @@ impl<W: Work> Service<W> {
                 reason: format!("{name} has to be off, as its partitions are read and written."),
             }));
         }
+        let source =
+            source.here(&self.work.drives()).map_err(|reason| Box::new(Answer::Refused { reason }))?;
         let found = self.work.drive_check(&source).map_err(|reason| Box::new(Answer::Refused { reason }))?;
         Ok((name, source, found))
     }

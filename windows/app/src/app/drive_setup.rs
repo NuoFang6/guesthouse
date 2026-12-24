@@ -9,6 +9,8 @@ use std::thread;
 
 use guesthouse_control::{Answer, DriveCheck, DriveSetupPlan, DriveSource, HostDrive, Request, client};
 
+use guesthouse_basics::words::size_as_maker_says;
+
 use super::{About, Main, Message};
 use crate::bridge::Window;
 
@@ -17,12 +19,12 @@ pub type Said = Option<Result<DriveCheck, String>>;
 
 /// What the service said of each set of partitions, by drive and partitions.
 #[derive(Clone, Default, PartialEq, Eq)]
-pub struct DriveChecks(HashMap<(u32, Vec<u32>), Said>);
+pub struct DriveChecks(HashMap<DriveSource, Said>);
 
 impl DriveChecks {
     /// What was said of `source`: not asked, being asked (`Some(None)`), or the answer.
     pub fn of(&self, source: &DriveSource) -> Option<&Said> {
-        self.0.get(&(source.drive, source.partitions.clone()))
+        self.0.get(source)
     }
 }
 
@@ -35,8 +37,28 @@ pub struct SetupAsk {
     pub plan: Option<Result<DriveSetupPlan, String>>,
 }
 
+/// Machine `name`'s drive being confirmed: what it would start from, once the service has listed the
+/// PC's drives.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ConfirmAsk {
+    pub name: String,
+    pub found: Option<Result<Shown, String>>,
+}
+
+/// The drive and partitions the person is shown, which are the ones that are confirmed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Shown {
+    pub source: DriveSource,
+    pub lines: Vec<String>,
+}
+
 #[derive(Clone)]
 pub enum DriveMessage {
+    /// Asks the person whether machine `name`'s drive is the one that's there.
+    AskConfirm(String),
+    Listed(Result<Vec<HostDrive>, String>),
+    ConfirmAnswered(bool),
+    Confirmed(String, Result<(), String>),
     Checked(DriveSource, Result<DriveCheck, String>),
     /// Asks about setting up machine `name`'s system, or taking the setup out.
     Ask(String, bool),
@@ -64,7 +86,7 @@ pub fn candidate(drive: &HostDrive) -> Option<DriveSource> {
         .map(|part| part.number)
         .collect();
     let has = |kind: &str| drive.partitions.iter().filter(free).any(|part| part.kind.starts_with(kind));
-    (has("EFI system") && has("Linux")).then_some(DriveSource { drive: drive.number, partitions })
+    (has("EFI system") && has("Linux")).then(|| drive.source(&partitions))?
 }
 
 impl Main {
@@ -82,18 +104,19 @@ impl Main {
         let source = self
             .machine()
             .filter(|machine| machine.state == guesthouse_control::State::Off)
-            .and_then(|machine| machine.drive.clone());
+            .and_then(|machine| machine.drive.clone())
+            // One that has to be confirmed first isn't looked at.
+            .filter(|source| source.identity.is_some());
         if let Some(source) = source {
             self.check(source, false);
         }
     }
 
     fn check(&mut self, source: DriveSource, again: bool) {
-        let key = (source.drive, source.partitions.clone());
-        if !self.live || (!again && self.form.drive_checks.0.contains_key(&key)) {
+        if !self.live || (!again && self.form.drive_checks.0.contains_key(&source)) {
             return;
         }
-        self.form.drive_checks.0.insert(key, None);
+        self.form.drive_checks.0.insert(source.clone(), None);
         let window = self.window.clone();
         let spawned = thread::Builder::new().name("drive check".into()).spawn(move || {
             let said = match client::ask(&Request::DriveCheck { source: source.clone() }) {
@@ -111,8 +134,62 @@ impl Main {
 
     pub(super) fn drive_message(&mut self, message: DriveMessage) {
         match message {
+            DriveMessage::AskConfirm(name) => {
+                self.drive_confirm = Some(ConfirmAsk { name, found: None });
+                if !self.live {
+                    return;
+                }
+                ask_in_turn(self.window.clone(), Request::Drives, |answer| {
+                    DriveMessage::Listed(match answer {
+                        Ok(Answer::Drives { drives }) => Ok(drives),
+                        Ok(Answer::Refused { reason }) => Err(reason),
+                        Ok(_) => Err("The service answered something else.".into()),
+                        Err(why) => Err(why),
+                    })
+                });
+            }
+            DriveMessage::Listed(drives) => {
+                let Some(name) = self.drive_confirm.as_ref().map(|ask| ask.name.clone()) else { return };
+                let source = self
+                    .machines()
+                    .iter()
+                    .find(|machine| machine.name == name)
+                    .and_then(|machine| machine.drive.clone());
+                let found = drives.and_then(|drives| shown(&name, source.as_ref(), &drives));
+                self.drive_confirm = Some(ConfirmAsk { name, found: Some(found) });
+            }
+            DriveMessage::ConfirmAnswered(confirmed) => {
+                let Some(ConfirmAsk { name, found: Some(Ok(shown)) }) = self.drive_confirm.take() else {
+                    return;
+                };
+                if !confirmed || !self.live {
+                    return;
+                }
+                let request = Request::ConfirmDrive { name: name.clone(), source: shown.source };
+                ask_in_turn(self.window.clone(), request, move |answer| {
+                    DriveMessage::Confirmed(
+                        name,
+                        match answer {
+                            Ok(Answer::Done { reason: None }) => Ok(()),
+                            Ok(Answer::Done { reason: Some(reason) }) | Ok(Answer::Refused { reason }) => {
+                                Err(reason)
+                            }
+                            Ok(_) => Err("The service answered something else.".into()),
+                            Err(why) => Err(why),
+                        },
+                    )
+                });
+            }
+            DriveMessage::Confirmed(name, Ok(())) => {
+                self.went_well(&About::Drive(name.clone()));
+                self.tell(format!("{name}'s drive is confirmed. Start it from here."), false);
+            }
+            DriveMessage::Confirmed(name, Err(reason)) => {
+                let words = format!("{name}: {reason}");
+                self.tell_failed(About::Drive(name), words)
+            }
             DriveMessage::Checked(source, said) => {
-                self.form.drive_checks.0.insert((source.drive, source.partitions), Some(said));
+                self.form.drive_checks.0.insert(source, Some(said));
             }
             DriveMessage::CheckAgain(source) => self.check(source, true),
             DriveMessage::Ask(name, remove) => {
@@ -181,6 +258,36 @@ impl Main {
     }
 }
 
+/// What the person is asked to confirm for a machine that starts from `source`.
+fn shown(name: &str, source: Option<&DriveSource>, drives: &[HostDrive]) -> Result<Shown, String> {
+    let source = source.ok_or("The machine doesn't start from a drive any more.")?;
+    let found = source.to_confirm(drives).and_then(|found| {
+        let drive = drives.iter().find(|drive| drive.number == found.drive)?;
+        Some((found, drive))
+    });
+    let (found, drive) = found.ok_or_else(|| {
+        format!("This PC has no drive with {} now. Connect it, and look again.", source.words())
+    })?;
+    let mut lines = Vec::new();
+    if let Some(had) = &source.identity {
+        if !had.same_drive(drive) {
+            lines.push(format!(
+                "This is another drive than the one {name} started from until now, {}, which isn't here as it was.",
+                had.words()
+            ));
+        } else if !source.same_partitions(&found) {
+            lines.push(format!("These are other partitions than the ones {name} started from until now."));
+        }
+    }
+    lines.push(format!("{} ({}), drive {} now:", drive.name, size_as_maker_says(drive.size), drive.number));
+    for part in drive.partitions.iter().filter(|part| found.partitions.contains(&part.number)) {
+        let named = if part.name.is_empty() { String::new() } else { format!(", {}", part.name) };
+        let size = size_as_maker_says(part.size);
+        lines.push(format!("• Partition {}: {}{named}, {size}", part.number, part.kind));
+    }
+    Ok(Shown { source: found, lines })
+}
+
 /// Asks the service `request` on a thread of its own and sends the window `said` of the answer.
 fn ask_in_turn(
     window: Window,
@@ -210,6 +317,7 @@ mod tests {
             kind: kind.into(),
             name: String::new(),
             mounted: mounted.iter().map(|point| point.to_string()).collect(),
+            ..Default::default()
         }
     }
 
@@ -225,9 +333,9 @@ mod tests {
                 part(3, "Windows data", &["X:\\"]),
                 part(4, "Linux swap", &[]),
             ],
-            windows: false,
+            ..Default::default()
         };
-        assert_eq!(candidate(&drive), Some(DriveSource { drive: 1, partitions: vec![1, 2] }));
+        assert_eq!(candidate(&drive), drive.source(&[1, 2]));
         assert_eq!(candidate(&HostDrive { windows: true, ..drive.clone() }), None);
         let no_linux =
             HostDrive { partitions: vec![part(1, "EFI system", &[]), part(3, "Windows data", &[])], ..drive };

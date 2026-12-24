@@ -142,7 +142,7 @@ pub(crate) struct Descriptor {
     bus: STORAGE_BUS_TYPE,
     pub vendor: String,
     pub product: String,
-    serial: String,
+    pub serial: String,
 }
 
 impl Descriptor {

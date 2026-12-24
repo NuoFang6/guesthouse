@@ -65,6 +65,7 @@ pub enum DialogKind {
     DeleteMachine(String),
     RollbackSnapshot { machine: String, snapshot: String },
     DriveSetup { name: String, take_out: bool },
+    ConfirmDrive(String),
     UnpairRemoteView(String),
     ForceStop(String),
     RestartComputer,

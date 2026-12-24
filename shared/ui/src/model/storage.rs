@@ -45,4 +45,7 @@ pub struct StorageVm {
     pub drive_can_setup: bool,
     pub drive_can_remove: bool,
     pub drive_can_recheck: bool,
+    pub drive_can_confirm: bool,
+    /// Only its number was kept, so it doesn't start before it's confirmed.
+    pub drive_unconfirmed: bool,
 }

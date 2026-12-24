@@ -172,7 +172,7 @@ mod tests {
 
     #[test]
     fn a_drives_disk_and_a_bridged_network_say_so() {
-        let drive = DriveSource { drive: 1, partitions: vec![1, 2] };
+        let drive = DriveSource::numbered(1, &[1, 2]);
         let own = Machine { drive: Some(drive), size_gb: None, ..machine() };
         assert_eq!(of(&own).disk, "Physical drive");
         let bridged = NetworkMode::Bridged { adapter: "Ethernet".to_owned() };

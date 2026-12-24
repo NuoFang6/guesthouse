@@ -1,6 +1,8 @@
 //! What making and running a machine are given. The command line fills these from its options, and
 //! the service from what an app window asks for.
 
+/// Which partitions of which of the host's drives.
+pub use guesthouse_control::DriveSource as DriveChoice;
 use guesthouse_control::{Forward, VmmBackend};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -121,13 +123,6 @@ pub struct BootSettings {
     /// on a Windows host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drive: Option<DriveChoice>,
-}
-
-/// Which partitions of which of the host's drives, by Windows' numbers for them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DriveChoice {
-    pub drive: u32,
-    pub partitions: Vec<u32>,
 }
 
 fn on() -> bool {

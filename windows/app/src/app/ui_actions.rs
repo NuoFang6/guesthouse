@@ -216,6 +216,11 @@ impl Main {
                     self.drive_message(drive_setup::DriveMessage::Ask(name, remove));
                 }
             }
+            UiAction::ConfirmDrive => {
+                if let Some(name) = self.selected.clone() {
+                    self.drive_message(drive_setup::DriveMessage::AskConfirm(name));
+                }
+            }
             UiAction::RecheckDrive => {
                 if let Some(src) = self.machine().and_then(|m| m.drive.clone()) {
                     self.drive_message(drive_setup::DriveMessage::CheckAgain(src));
@@ -321,6 +326,8 @@ impl Main {
             self.update(Message::DeleteAnswered(confirmed));
         } else if self.force_ask.is_some() {
             self.update(Message::ForceStopAnswered(confirmed));
+        } else if self.drive_confirm.is_some() {
+            self.drive_message(drive_setup::DriveMessage::ConfirmAnswered(confirmed));
         } else if self.drive_ask.is_some() {
             self.drive_message(drive_setup::DriveMessage::Answered(confirmed));
         } else if self.snapshot_ask.is_some() {

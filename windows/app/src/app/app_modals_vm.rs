@@ -257,6 +257,27 @@ pub(super) fn dialog_vm(main: &Main) -> Option<DialogVm> {
             kind: DialogKind::RestartComputer,
         });
     }
+    if let Some(ask) = &main.drive_confirm {
+        let body = match &ask.found {
+            None => "Looking at this PC's drives...".into(),
+            Some(Err(why)) => why.clone(),
+            Some(Ok(shown)) => format!(
+                "{}\n{} reads and writes these partitions. Confirm only if they hold its system. If they don't, \
+                 cancel: it won't start, and nothing on them changes.",
+                shown.lines.join("\n"),
+                ask.name
+            ),
+        };
+        return Some(DialogVm {
+            title: format!("Is this {}'s drive?", ask.name),
+            body,
+            confirm_label: "Confirm Drive".into(),
+            cancel_label: "Cancel".into(),
+            destructive: false,
+            confirm_enabled: matches!(ask.found, Some(Ok(_))),
+            kind: DialogKind::ConfirmDrive(ask.name.clone()),
+        });
+    }
     if let Some(ask) = &main.drive_ask {
         let ready = matches!(ask.plan, Some(Ok(_)));
         let body = match &ask.plan {
