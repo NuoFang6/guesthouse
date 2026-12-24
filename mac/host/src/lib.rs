@@ -188,7 +188,7 @@ pub unsafe extern "C" fn guesthouse_input_pointer(
     }
 }
 
-/// Button `number` (0 left, 1 right, 2 middle) went down or up. Others are ignored.
+/// Button `number` (0 left, 1 right, 2 middle, 3 side, 4 extra) went down or up. Others are ignored.
 ///
 /// # Safety
 /// See `guesthouse_input_pointer`.
