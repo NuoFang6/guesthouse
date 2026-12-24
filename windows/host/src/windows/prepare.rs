@@ -82,15 +82,24 @@ pub fn prepare(settings: &PrepareSettings, sink: &dyn Sink) -> Result<(), String
         run_captured(&mut dism)
     };
     let (index, edition) = wim_info::choose(&about(None)?, &settings.edition)?;
-    let language = wim_info::language(&about(Some(index))?);
-    let language = language.as_deref().unwrap_or(guest::DEFAULT_LANGUAGE);
+    let language = about(Some(index)).map(|details| wim_info::language(&details)).unwrap_or_else(|error| {
+        sink.note(format!("The language of {edition} couldn't be asked for: {error}"));
+        None
+    });
+    let language = language.unwrap_or_else(|| {
+        sink.note(format!(
+            "The image names no language, so Windows is set up in {}.",
+            guest::DEFAULT_LANGUAGE
+        ));
+        guest::DEFAULT_LANGUAGE.to_owned()
+    });
 
     sink.note(format!("Making {} ({} GB at most).", disk.display(), settings.size_gb));
     disk::create_vhdx(&disk, settings.size_gb * BYTES_PER_GB).map_err(|error| error.to_string())?;
     let made = fill(
         &disk,
         &wim,
-        (index, &edition, language),
+        (index, &edition, &language),
         settings,
         card.as_ref().and_then(|card| card.driver_folder.as_deref()),
         sink,
