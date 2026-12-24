@@ -11,8 +11,8 @@ use guesthouse_basics::awake::Awake;
 pub(crate) const GRACE: Duration = Duration::from_secs(60);
 /// How far into that the guests that are left are asked not to wait for their programs any more.
 pub(crate) const HURRY_AFTER: Duration = Duration::from_secs(40);
-/// How long the machines that are ended have after it: for their VMMs' last writes, and to take away what they had
-/// on this PC, as their port forwards.
+/// How long the machines that are ended have after it, to take away what they had on this PC, as their port
+/// forwards.
 pub(crate) const UNMAKE_WAIT: Duration = Duration::from_secs(25);
 
 /// What the service stops with.
