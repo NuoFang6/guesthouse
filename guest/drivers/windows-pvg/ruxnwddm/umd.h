@@ -127,6 +127,7 @@ typedef struct umd_resource {
 	ULONG64 inner_token;		// inner surface token when display != NULL
 	enum umd_blt_goes blt_goes;	// of the surface, so it rotates with it
 	ULONG blt_count;		// blt presents of the surface
+	LONGLONG frame_turn;		// umd_framecap.c; DXGI presents one buffer of a chain and rotates what is behind it
 	BOOL rotated;			// one of a chain whose identities DXGI rotates
 	BOOL opened;			// another process made it (OpenResource)
 	struct umd_view *views;

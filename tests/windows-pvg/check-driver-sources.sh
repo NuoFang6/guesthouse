@@ -16,6 +16,9 @@
 # 5. A Direct3D 12 command allocator's GPU heap grows, and running out of
 #    memory fails the list without writing over recorded commands.
 #
+# 6. The frame cap holds a program that draws too fast and leaves alone one
+#    that presents once a refresh with some jitter.
+#
 # Usage: check-driver-sources.sh
 set -eu
 
@@ -24,6 +27,9 @@ drv=$root/guest/drivers/windows-pvg
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 fail=0
+
+cc -std=c17 -Wall -Wextra -Werror "$root/tests/windows-pvg/frame-turn.c" -o "$work/frame-turn"
+"$work/frame-turn"
 
 # Exercise the driver's actual allocator, object lifetime and buffer offsets.
 # Omit Windows-only dependencies and supply the platform calls in shared-heaps.c.
