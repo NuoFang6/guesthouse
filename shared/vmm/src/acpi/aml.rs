@@ -7,11 +7,15 @@
 //! - `COM0` (`ARMH0011` PL011 UART0 at `PL011_BASE`, GSI `INTID_PL011`)
 //! - `PWRB` (`PNP0C0C` Control Method Power Button)
 //! - `GED0` (`ACPI0013` Generic Event Device at `ACPI_GED_BASE`, GSI `INTID_ACPI_GED`)
+//! - `ADP1` (`ACPI0003` AC adapter) and `BAT0` (`PNP0C0A` Control Method Battery)
 //! - `TPM0` (`MSFT0101` TPM 2.0 CRB at `TPM_CRB_BASE`, emitted only when `tpm_enabled`)
 //! - Optional `VMOD.VMBS` (Hyper-V VMBus MMIO window and GIC interrupt)
 //! - `L000`..`L003` (`PNP0C0F` PCI interrupt link devices for active-high GSIs `36..=39`)
 //! - `PCI0` (`PNP0A08`/`PNP0A03` ECAM PCIe host bridge with `_CCA=1`, `_CBA`, `_CRS`, `_PRT`,
 //!   `_OSC`, and `RES0` `PNP0C02` ECAM reservation)
+
+#[path = "aml_power.rs"]
+mod aml_power;
 
 use crate::acpi::{AcpiConfig, Arm64HypervAcpiConfig};
 use crate::layout::{
@@ -723,6 +727,11 @@ fn build_ged_device() -> Vec<u8> {
         &[
             aml_store(&encode_name_string("ESEL"), &aml_local(0)),
             aml_if(&aml_and(&aml_local(0), &encode_int(0x03), None), &[aml_notify("\\_SB.PWRB", 0x80)]),
+            aml_if(&aml_and(&aml_local(0), &encode_int(0x08), None), &[aml_notify("\\_SB.BAT0", 0x81)]),
+            aml_if(
+                &aml_and(&aml_local(0), &encode_int(0x04), None),
+                &[aml_notify("\\_SB.ADP1", 0x80), aml_notify("\\_SB.BAT0", 0x80)],
+            ),
         ],
     );
 
@@ -891,7 +900,7 @@ fn build_pci_root_device(layout: IpaLayout) -> Vec<u8> {
 /// Build the complete DSDT AML definition block (everything following the 36-byte SDT header).
 pub fn build_dsdt_aml(cfg: &AcpiConfig) -> Vec<u8> {
     assert!(cfg.num_cpus >= 1, "ACPI DSDT requires at least 1 CPU");
-    let mut sb_children = Vec::with_capacity(cfg.num_cpus as usize + 10);
+    let mut sb_children = Vec::with_capacity(cfg.num_cpus as usize + 12);
 
     for cpu in 0..cfg.num_cpus {
         sb_children.push(build_cpu_device(cpu));
@@ -899,6 +908,8 @@ pub fn build_dsdt_aml(cfg: &AcpiConfig) -> Vec<u8> {
     sb_children.push(build_uart_device());
     sb_children.push(build_power_button_device());
     sb_children.push(build_ged_device());
+    sb_children.push(aml_power::build_ac_adapter_device());
+    sb_children.push(aml_power::build_battery_device());
     if cfg.tpm_enabled {
         sb_children.push(build_tpm_device());
     }

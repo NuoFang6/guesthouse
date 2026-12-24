@@ -18,7 +18,9 @@ use crate::pci::{AhciPci, KosmBusPci, NvmePci, PvgFwdPci, XhciPci};
 use crate::psci::ExitReason;
 use crate::sandbox::SandboxReport;
 use crate::storage::patience::PAUSE_PATIENCE;
-use crate::traits::{AccelStats, BlockStats, DiscError, VmControlTarget, VmStatus, VmmInputEvent};
+use crate::traits::{
+    AccelStats, BlockStats, DiscError, PowerState, VmControlTarget, VmStatus, VmmInputEvent,
+};
 use crate::virtio::VirtioBlkDevice;
 
 static SIGNAL_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
@@ -223,6 +225,17 @@ impl VmControlTarget for MachineControlTarget {
             Some(r) => (r.state, r.reasons.iter().map(|s| (*s).to_string()).collect()),
             None => ("unknown", Vec::new()),
         }
+    }
+
+    fn power_state(&self) -> Option<PowerState> {
+        self.acpi_ged.as_ref().map(|ag| ag.power_state())
+    }
+
+    fn set_power_state(&self, state: PowerState) -> Result<PowerState, String> {
+        let Some(ref ag) = self.acpi_ged else {
+            return Err("power_state is not supported".to_owned());
+        };
+        Ok(ag.set_power_state(state))
     }
 }
 
