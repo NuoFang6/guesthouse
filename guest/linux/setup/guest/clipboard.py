@@ -12,7 +12,7 @@ Desktop backends, tried in order:
      SelectionOwnerChanged/SelectionRead) -- works without window focus.
   2. Wayland data-control (wl-copy / wl-paste --watch) with Plasma Klipper D-Bus
      watch fallback.
-  3. X11 (xclip / xsel).
+  3. X11 (xclip / xsel). Before 2. if no Wayland compositor answers.
 """
 
 import argparse
@@ -695,6 +695,11 @@ class X11ToolsBackend:
         self._on_guest_text = on_guest_text
         self._last = last
         self._lock = threading.Lock()
+        self._writing = threading.Lock()
+        # Odd while a text of the host's is being put there. What was read before or meanwhile is an old one.
+        self._changes = 0
+        # The host's text, what was there before it, and until when it's offered again if that comes back.
+        self._again = None
         self._last_text = self._read_now()
         self._stop = threading.Event()
         threading.Thread(target=self._poll_loop, daemon=True).start()
@@ -709,19 +714,26 @@ class X11ToolsBackend:
         except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
             return None
 
-    def _is_secret(self):
+    def _types(self):
+        """The types of what is there, or None if they can't be told."""
         if self._types_cmd is None:
-            return False
+            return ""
         try:
             r = subprocess.run(self._types_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=2, check=False)
         except (OSError, subprocess.TimeoutExpired):
-            return True
-        return SECRET.encode() in r.stdout
+            return None
+        return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
 
     def set_text(self, text, was_set):
+        with self._writing:
+            is_there = self._write(text, (text, self._last_text, time.monotonic() + ECHO_SECONDS))
+        was_set(is_there)
+
+    def _write(self, text, again):
         with self._lock:
-            self._last_text = text
-        self._last.set(text)
+            before, self._last_text = self._last_text, text
+            self._changes += 1
+            self._last.set(text)
         try:
             ran = subprocess.run(
                 self._write_cmd,
@@ -731,30 +743,67 @@ class X11ToolsBackend:
                 timeout=3,
                 check=False,
             )
-            was_set(ran.returncode == 0)
+            is_there = ran.returncode == 0
         except (OSError, subprocess.TimeoutExpired):
-            was_set(False)
+            is_there = False
+        with self._lock:
+            self._changes += 1
+            self._again = again if is_there else None
+            if not is_there:
+                self._last_text = before
+        return is_there
 
     def _poll_loop(self):
         while not self._stop.wait(0.5):
-            text = self._read_now()
-            if text is None:
-                continue
-            with self._lock:
-                if text == self._last_text:
-                    continue
-                self._last_text = text
-            if self._is_secret():
+            self._look()
+
+    def _look(self):
+        with self._lock:
+            changes = self._changes
+        text = None if changes % 2 else self._read_now()
+        if text is None or text == self._last_text:
+            return
+        types = self._types()
+        again, is_copy = None, False
+        with self._lock:
+            if self._changes != changes:
+                return
+            self._last_text = text
+            if types is None or SECRET in types:
                 self._last.hide(text)
-            elif self._last.is_new(text):
-                self._on_guest_text(text)
+            elif KEPT in types:
+                # Klipper put it back, as the program that had copied has ended. Nobody copied it.
+                again = self._again
+            else:
+                is_copy = self._last.is_new(text)
+            self._again = None
+        if is_copy:
+            self._on_guest_text(text)
+        elif again is not None and text == again[1] and time.monotonic() < again[2]:
+            with self._writing:
+                if self._changes == changes:
+                    self._write(again[0], None)
 
     def close(self):
         self._stop.set()
 
 
+def has_wayland():
+    """Whether a compositor answers where wl-copy looks for one."""
+    folder, name = os.environ.get("XDG_RUNTIME_DIR", ""), os.environ.get("WAYLAND_DISPLAY") or "wayland-0"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as display:
+        display.settimeout(2.0)
+        try:
+            display.connect(os.path.join(folder, name))
+        except OSError:
+            return False
+    return True
+
+
 def open_backend(on_guest_text, last, on_anew):
-    for cls in (MutterBackend, WaylandToolsBackend, X11ToolsBackend):
+    # wl-copy may be installed and yet be of no use, as in Plasma on X11.
+    tools = (WaylandToolsBackend, X11ToolsBackend) if has_wayland() else (X11ToolsBackend, WaylandToolsBackend)
+    for cls in (MutterBackend, *tools):
         try:
             return cls(on_guest_text, last, on_anew)
         except Locked:

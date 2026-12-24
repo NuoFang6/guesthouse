@@ -97,7 +97,7 @@ pub(crate) fn hardware(nm: &NewMachineVm, cx: &PageCx) -> Section {
             rows.child(switch_row("nm-tpm", words, (nm.tpm, !nm.creating), UiAction::ToggleNewTpm, None, cx));
     }
     if nm.show_native {
-        let about = about_native(nm.native_refused.as_deref());
+        let about = about_native(nm.native_refused.as_deref(), false);
         let words = ("Native Backend (Experimental)", about.as_str());
         let state = (nm.native, nm.can_change_native);
         rows = rows.child(switch_row("nm-native", words, state, UiAction::ToggleNewNative, None, cx));

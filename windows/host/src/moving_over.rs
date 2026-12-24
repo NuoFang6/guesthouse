@@ -17,6 +17,7 @@ use crate::firmware_state::{Held, held, of_hyper_v, remove_soon, variables};
 use crate::machine::Guest;
 use crate::native_vmm::tpm_state;
 use crate::record::Record;
+use crate::settings::BootSettings;
 use crate::snapshots::{self, Disks, changed};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
@@ -41,6 +42,18 @@ pub struct New<'a> {
     pub variables: Vec<u8>,
     /// Makes the state of a new TPM, where nothing is yet.
     pub make_tpm: &'a dyn Fn(&Path) -> Result<(), String>,
+}
+
+/// Why the machine with these settings has nothing to move, if it hasn't. One that starts from a drive's own partitions
+/// has no disk, and each VMM keeps variables of its own for it. So its files say nothing about a move.
+pub fn has_a_disk(settings: &BootSettings) -> Result<(), String> {
+    if settings.drive.is_none() {
+        return Ok(());
+    }
+    Err("This machine starts from this PC's own partitions and has no disk of its own, so there is nothing to move. \
+         To run it on Guesthouse's own VMM, turn on Native Backend on its Hardware page. Its next start says if \
+         something is missing there. Turn Native Backend off again, and Hyper-V runs it as before."
+        .into())
 }
 
 /// The record of the machine with this disk, if it can be moved as far as its files say. Asked before its disk is
