@@ -315,12 +315,23 @@ fn a_program_that_is_started_again_and_again_holds_up_no_install() {
     let left = std::thread::scope(|scope| {
         scope.spawn(|| {
             while !over.load(Ordering::SeqCst) {
-                let mut runs = std::process::Command::new(&program)
+                let started = std::process::Command::new(&program)
                     .args(["/d", "/q", "/k"])
                     .stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::null())
-                    .spawn()
-                    .unwrap();
+                    .spawn();
+                let mut runs = match started {
+                    Ok(runs) => runs,
+                    // The start fails with this if the program is ended while Windows still creates it. That can't
+                    // happen to the first, as nothing is ended before that one runs.
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::PermissionDenied
+                            && starts.load(Ordering::SeqCst) > 0 =>
+                    {
+                        continue;
+                    }
+                    Err(error) => panic!("{error}"),
+                };
                 starts.fetch_add(1, Ordering::SeqCst);
                 while runs.try_wait().unwrap().is_none() {
                     if over.load(Ordering::SeqCst) {
@@ -338,7 +349,8 @@ fn a_program_that_is_started_again_and_again_holds_up_no_install() {
         left
     });
     assert!(left.is_empty(), "{left:?}");
-    std::fs::remove_dir_all(&dir).unwrap();
+    // The program has only just ended, and Windows may have its file for a moment more.
+    archive::retry(|| std::fs::remove_dir_all(&dir), &dir).unwrap();
 }
 
 /// With stand-ins for the service.
