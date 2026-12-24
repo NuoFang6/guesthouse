@@ -140,6 +140,8 @@ The Windows graphics workflow stages the signed setup files as the `windows-pvg-
 
 ### Video decode
 
+The full `ruxnwddm/build.sh` build includes Direct3D 11 decoding and `d3d11vdec.exe`. See [Testing DXVA](DXVA.md) for a clone-only signing procedure, picture checks and the test for an interrupted session. The rest of this section covers the separate Media Foundation transform.
+
 Build with `sh ruxnmft/build.sh ROOT` before signing. Put both `ruxnmft.dll` (ARM64X, native ARM64 and x64 through Prism) and `ruxnmft32.dll` (x86) in the signing folder. Both need an embedded signature Windows trusts. The two 64-bit architectures share one COM registration. The installer invokes `media.ps1` for both registry views. It retains the current registered copies under `Decoders` while it updates the payload under `media`. Existing players may keep a DLL loaded until they close. The helper checks both files before changing registration. On a failed install or uninstall it attempts to restore the previous pair in reverse order and reports any rollback errors. Uninstall unregisters the copies it owns before removing the files. If a registered DLL is missing or its signature is invalid, repair the installation before uninstalling.
 
 H.264 and HEVC take Annex B access units, with the parameter sets in the stream or in the media type. Setup registers all four codecs even before the port starts. When a player asks for VP9 or AV1, the transform checks whether the Mac can decode it and return only the shown pictures. If the port is busy, the helper is too old or the Mac lacks the hardware, it refuses the input type so the player can try another decoder.
