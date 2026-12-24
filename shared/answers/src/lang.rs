@@ -32,7 +32,7 @@ pub fn disc_ui_language(lang_ini: &[u8]) -> Option<String> {
 
 /// `en-us` as `en-US`: the language in small letters, the region in capitals. `None` for anything
 /// that is not two or three letters, a dash and a region of two letters.
-fn language_name(name: &str) -> Option<String> {
+pub fn language_name(name: &str) -> Option<String> {
     let (language, region) = name.split_once('-')?;
     let letters = |part: &str, sizes: &[usize]| {
         sizes.contains(&part.len()) && part.chars().all(|c| c.is_ascii_alphabetic())

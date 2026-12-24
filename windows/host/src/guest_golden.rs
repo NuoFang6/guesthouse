@@ -7,7 +7,7 @@
 //! Every account and password here is made up.
 
 use super::linux::{FILES, account, unix_text};
-use super::{answer_file, escape};
+use super::{DEFAULT_LANGUAGE, answer_file, escape};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -61,7 +61,10 @@ fn cases() -> Vec<(&'static str, String, String)> {
 #[test]
 fn a_windows_guests_answer_file_is_as_it_was() {
     for (number, (name, user, password)) in cases().iter().enumerate() {
-        golden(&format!("windows-windows-{:02}-{name}.xml", number + 1), &answer_file(user, password));
+        golden(
+            &format!("windows-windows-{:02}-{name}.xml", number + 1),
+            &answer_file(user, password, DEFAULT_LANGUAGE),
+        );
     }
 }
 

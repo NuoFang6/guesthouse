@@ -12,16 +12,20 @@ pub mod ubuntu;
 
 const COMPONENT: &str = r#"processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS""#;
 
-/// An answer file for the oobeSystem pass: English (US), every first-start question skipped, and one
-/// local administrator.
-pub fn answer_file(user: &str, password: &str) -> String {
-    let (user, password) = (escape(user), escape(password));
+/// The language of an image that doesn't say which it has.
+pub const DEFAULT_LANGUAGE: &str = "en-US";
+
+/// An answer file for the oobeSystem pass: every first-start question skipped, and one local administrator.
+/// `language` is the image's, such as `de-DE`, and the keyboard and the formats are that one's too. Windows
+/// stops and asks if it's named one that it doesn't have.
+pub fn answer_file(user: &str, password: &str, language: &str) -> String {
+    let (user, password, language) = (escape(user), escape(password), escape(language));
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
   <settings pass="oobeSystem">
     <component name="Microsoft-Windows-International-Core" {COMPONENT}>
-      <InputLocale>en-US</InputLocale><SystemLocale>en-US</SystemLocale><UILanguage>en-US</UILanguage><UserLocale>en-US</UserLocale>
+      <InputLocale>{language}</InputLocale><SystemLocale>{language}</SystemLocale><UILanguage>{language}</UILanguage><UserLocale>{language}</UserLocale>
     </component>
     <component name="Microsoft-Windows-Shell-Setup" {COMPONENT}>
       <OOBE>

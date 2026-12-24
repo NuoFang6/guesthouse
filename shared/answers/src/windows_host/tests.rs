@@ -6,10 +6,19 @@ use super::*;
 
 #[test]
 fn the_answer_file_makes_the_named_administrator() {
-    let file = answer_file("guest", "p&ss<word>");
+    let file = answer_file("guest", "p&ss<word>", DEFAULT_LANGUAGE);
     assert!(file.contains("<Name>guest</Name>"));
     assert!(file.contains("<Value>p&amp;ss&lt;word&gt;</Value>"));
     assert!(file.contains("<Group>Administrators</Group>"));
+}
+
+#[test]
+fn the_answer_file_names_the_images_language_alone() {
+    let file = answer_file("guest", "p", "de-DE");
+    for setting in ["InputLocale", "SystemLocale", "UILanguage", "UserLocale"] {
+        assert!(file.contains(&format!("<{setting}>de-DE</{setting}>")), "{setting}");
+    }
+    assert!(!file.contains(DEFAULT_LANGUAGE));
 }
 
 #[test]

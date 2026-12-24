@@ -75,20 +75,22 @@ pub fn prepare(settings: &PrepareSettings, sink: &dyn Sink) -> Result<(), String
         return Err(problem);
     }
 
-    let listing = run_captured(
-        Command::new(system_program("dism.exe"))
-            .arg("/English")
-            .arg("/Get-WimInfo")
-            .raw_arg(format!("/WimFile:\"{}\"", wim.display())),
-    )?;
-    let (index, edition) = wim_info::choose(&listing, &settings.edition)?;
+    let about = |of: Option<u32>| {
+        let mut dism = Command::new(system_program("dism.exe"));
+        dism.arg("/English").arg("/Get-WimInfo").raw_arg(format!("/WimFile:\"{}\"", wim.display()));
+        dism.args(of.map(|index| format!("/Index:{index}")));
+        run_captured(&mut dism)
+    };
+    let (index, edition) = wim_info::choose(&about(None)?, &settings.edition)?;
+    let language = wim_info::language(&about(Some(index))?);
+    let language = language.as_deref().unwrap_or(guest::DEFAULT_LANGUAGE);
 
     sink.note(format!("Making {} ({} GB at most).", disk.display(), settings.size_gb));
     disk::create_vhdx(&disk, settings.size_gb * BYTES_PER_GB).map_err(|error| error.to_string())?;
     let made = fill(
         &disk,
         &wim,
-        (index, &edition),
+        (index, &edition, language),
         settings,
         card.as_ref().and_then(|card| card.driver_folder.as_deref()),
         sink,
@@ -116,7 +118,7 @@ fn attach_iso(image: &Path) -> Result<(VirtualDisk, PathBuf), String> {
 fn fill(
     disk_path: &Path,
     wim: &Path,
-    (index, edition): (u32, &str),
+    (index, edition, language): (u32, &str, &str),
     settings: &PrepareSettings,
     driver: Option<&Path>,
     sink: &dyn Sink,
@@ -156,7 +158,11 @@ fn fill(
     let windows_volume =
         GuestVolume::open(&windows_root).map_err(|error| format!("{}: {error}", windows_root.display()))?;
     give_guest_folder(&windows_volume)?;
-    write(&windows_volume, guest::ANSWER_FILE_PATH, &guest::answer_file(&settings.user, &password))?;
+    write(
+        &windows_volume,
+        guest::ANSWER_FILE_PATH,
+        &guest::answer_file(&settings.user, &password, language),
+    )?;
     write(&windows_volume, guest::SETUP_COMPLETE_PATH, guest::SETUP_COMPLETE)?;
     write(&windows_volume, guest::REPORT_PATH, guest::REPORT)?;
     if let Some(folder) = driver {
