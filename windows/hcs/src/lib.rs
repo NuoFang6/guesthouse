@@ -26,6 +26,7 @@
 //! - `process`: a program started in such a job, with no handle of this process that isn't meant for it.
 //! - `whp`: whether this PC can run Guesthouse's own VMM, which has no use for HCS.
 //! - `partitions`: a host drive's GPT, and its partitions opened and locked for a guest's disk.
+//! - `host_drive`: what one of the host's drives says that it is, and its offline switch.
 //! - `iscsi`: Windows' own iSCSI initiator, which makes Guesthouse's target's disk one Windows has.
 //! - `dns_sd`: announcing a service through Windows' own mDNS responder. What to do after each of
 //!   its answers builds everywhere.
@@ -60,6 +61,8 @@ pub mod guest_volume;
 pub mod handles;
 #[cfg(windows)]
 pub mod host;
+#[cfg(windows)]
+pub mod host_drive;
 #[cfg(windows)]
 pub mod iscsi;
 #[cfg(windows)]

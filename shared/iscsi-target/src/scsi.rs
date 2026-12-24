@@ -151,11 +151,15 @@ fn inquiry(cdb: &[u8; 16], disk: &DiskInfo) -> Command {
     reply(data, room)
 }
 
+/// The NAA identifier that a disk with `id` has, of which the low 60 bits count: one assigned locally.
+pub fn naa(id: u64) -> [u8; 8] {
+    ((0x3 << 60) | (id & 0x0FFF_FFFF_FFFF_FFFF)).to_be_bytes()
+}
+
 /// The disk's names: an NAA one, and a T10 vendor one with its serial number.
 fn designators(disk: &DiskInfo) -> Vec<u8> {
-    let naa = (0x3u64 << 60) | (disk.id & 0x0FFF_FFFF_FFFF_FFFF);
     let mut data = vec![0x01, 0x03, 0x00, 0x08];
-    data.extend(naa.to_be_bytes());
+    data.extend(naa(disk.id));
     let mut vendor = VENDOR.to_vec();
     vendor.extend(disk.serial.as_bytes());
     data.extend([0x02, 0x01, 0x00, vendor.len() as u8]);

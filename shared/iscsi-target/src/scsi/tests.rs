@@ -37,6 +37,7 @@ fn inquiry_says_a_disk_and_its_pages() {
     let names = data(decode(&cdb(&[0x12, 1, 0x83, 0, 255]), &disk()));
     assert_eq!(&names[4..8], &[0x01, 0x03, 0x00, 0x08]);
     assert_eq!(names[8] >> 4, 3, "NAA locally assigned");
+    assert_eq!(names[8..16], naa(disk().id));
     let spin = data(decode(&cdb(&[0x12, 1, 0xB1, 0, 255]), &disk()));
     assert_eq!(&spin[4..6], &[0, 1], "doesn't spin");
     assert_eq!(decode(&cdb(&[0x12, 1, 0xB2, 0, 255]), &disk()), Command::Check(INVALID_FIELD));

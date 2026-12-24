@@ -124,10 +124,10 @@ fn make(
     let size = files_disk_bytes(card);
     sink.note(format!("Making its files disk, {} ({} GB).", files.display(), size / BYTES_PER_GB));
     disk::create_vhdx(files, size).map_err(|error| error.to_string())?;
-    let (attached, number) = attach_new(files)?;
+    let attached = attach_new(files)?;
     // No drive letter: the volume is written by its own path, as at every start (refresh_disk). A
     // letter given here stayed taken after the disk was detached (seen: none left after nine makes).
-    diskpart(number, &format!("create partition efi\nformat quick fs=fat32 label=\"{LABEL}\"\n"), &[])?;
+    diskpart(&attached, &format!("create partition efi\nformat quick fs=fat32 label=\"{LABEL}\"\n"), &[])?;
     let found = volumes(&attached)?;
     let [volume] = found.as_slice() else {
         return Err(format!(

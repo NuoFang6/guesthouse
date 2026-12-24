@@ -5,8 +5,11 @@
 //! only (the connection's owner is its service's process, or the kernel), with a CHAP secret made
 //! for the run; Windows' own initiator logs in, so the disk becomes one
 //! Windows has; it's set offline, and only then does it show its partitions, so the host never
-//! finds anything on it to mount. HCS passes that disk through. All of it goes when this is dropped.
+//! finds anything on it to mount. HCS passes that disk through. Windows tells the disk only by a
+//! number, so it's asked what it is each time before the number is used (`own_drive`). All of it goes
+//! when this is dropped.
 
+use super::own_drive::{HostDrives, OwnDrive};
 use guesthouse_drive_layout::{DeviceError, Layout, LayoutDevice, PartIo, Partition};
 use guesthouse_hcs::iscsi::{self, SYSTEM_PROCESS};
 use guesthouse_hcs::partitions::{self, Drive, Locked};
@@ -144,8 +147,10 @@ fn block_error(error: DeviceError) -> BlockError {
 
 /// A disk made from partitions, served and passed to Windows, until dropped.
 pub struct PartitionDisk {
-    /// The disk Windows has, as `\\.\PhysicalDrive3`, for HCS.
-    pub path: String,
+    /// What tells the disk apart from the host's other drives.
+    own: OwnDrive,
+    /// Windows' number for it, once it has it.
+    number: Option<u32>,
     session: Option<iscsi::Session>,
     started_service: bool,
     stop: Arc<AtomicBool>,
@@ -165,6 +170,13 @@ fn target_name(machine: &str) -> String {
         .map(|character| if character.is_ascii_alphanumeric() { character.to_ascii_lowercase() } else { '-' })
         .collect();
     format!("{TARGET_PREFIX}{tail}")
+}
+
+/// A serial number for one run, which no other drive has.
+fn serial() -> String {
+    let mut bytes = [0u8; 8];
+    random(&mut bytes);
+    format!("gh{:016x}", u64::from_le_bytes(bytes))
 }
 
 fn secret() -> Vec<u8> {
@@ -254,14 +266,19 @@ pub fn serve(choice: &Choice, machine: &str, note: &dyn Fn(String)) -> Result<Pa
     let config = Config {
         target_name: target_name(machine),
         address: address.to_string(),
-        serial: format!("gh{:08x}", address.port()),
+        serial: serial(),
         id: u64::from_le_bytes(disk_guid[..8].try_into().unwrap_or_default()),
         chap: Some(Chap { user: CHAP_USER.to_owned(), secret: secret.clone() }),
         random,
     };
     let stop = Arc::new(AtomicBool::new(false));
     let mut disk = PartitionDisk {
-        path: String::new(),
+        own: OwnDrive {
+            serial: config.serial.clone(),
+            naa: guesthouse_iscsi_target::naa(config.id),
+            bytes: served.blocks() * u64::from(served.block_size()),
+        },
+        number: None,
         session: None,
         started_service: false,
         stop: Arc::clone(&stop),
@@ -279,10 +296,12 @@ pub fn serve(choice: &Choice, machine: &str, note: &dyn Fn(String)) -> Result<Pa
         .map_err(|error| error.to_string())?;
     let session = disk.session.insert(session);
     let number = session.disk_number(DISK_WAIT).map_err(|error| error.to_string())?;
-    iscsi::set_offline(number, true).map_err(|error| error.to_string())?;
+    if let Err(reason) = disk.own.set_offline(&HostDrives, number, true) {
+        return Err(disk.refuse(&reason));
+    }
+    disk.number = Some(number);
     served.device.show();
-    disk.path = format!(r"\\.\PhysicalDrive{number}");
-    note(format!("Windows has the guest's disk as {}, offline, for the machine alone.", disk.path));
+    note(format!("Windows has the guest's disk as drive {number}, offline, for the machine alone."));
     Ok(disk)
 }
 
@@ -327,6 +346,32 @@ fn owner(stream: &TcpStream) -> Option<u32> {
     }
 }
 
+impl PartitionDisk {
+    /// The disk as `\\.\PhysicalDrive3`, for HCS, if that still leads to it. So it's asked for each time
+    /// before it's given to anybody, and not kept. If it leads elsewhere, Windows is logged out.
+    pub fn path(&mut self) -> Result<String, String> {
+        let number = self.check().map_err(|reason| self.refuse(&reason))?;
+        Ok(format!(r"\\.\PhysicalDrive{number}"))
+    }
+
+    /// Windows' number for this disk, if it still leads to it.
+    pub fn check(&self) -> Result<u32, String> {
+        let number = self.number.ok_or("Windows doesn't have the guest's disk.")?;
+        self.own.check(&HostDrives, number)?;
+        Ok(number)
+    }
+
+    /// Logs Windows out, and says so and why.
+    pub fn refuse(&mut self, reason: &str) -> String {
+        self.number = None;
+        let out = match self.session.take().map(iscsi::Session::log_out) {
+            None | Some(Ok(())) => "Windows is logged out of the guest's disk again.".to_owned(),
+            Some(Err(error)) => error.to_string(),
+        };
+        format!("{reason} The machine wasn't started. {out}")
+    }
+}
+
 impl Drop for PartitionDisk {
     fn drop(&mut self) {
         if let Some(session) = self.session.take()
@@ -355,6 +400,13 @@ mod tests {
     #[test]
     fn a_target_name_takes_only_letters_digits_and_dashes() {
         assert_eq!(target_name("Arch on Disk 1"), "iqn.2026-12.com.ruxn.guesthouse:arch-on-disk-1");
+    }
+
+    #[test]
+    fn each_runs_disk_has_a_serial_number_of_its_own() {
+        let made = serial();
+        assert!(made.len() == 18 && made.starts_with("gh"), "{made}");
+        assert_ne!(made, serial());
     }
 
     #[test]

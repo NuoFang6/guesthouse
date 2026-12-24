@@ -15,7 +15,7 @@ mod scsi;
 mod session;
 mod text;
 
-pub use scsi::{DiskInfo, MAX_TRANSFER};
+pub use scsi::{DiskInfo, MAX_TRANSFER, naa};
 
 use std::io::{self, BufReader, BufWriter, Read, Write};
 
