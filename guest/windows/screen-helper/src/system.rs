@@ -151,7 +151,10 @@ pub fn relay(mut viewer: crate::listen::Stream, log: &(dyn Fn(&str) + Sync)) {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     log("a viewer came");
-    let serving: Mutex<Option<Serving>> = Mutex::new(None);
+    let mut first = None;
+    // Before anything is read: the viewer's first packets may have come before this one was served.
+    keep(&mut first, log);
+    let serving = Mutex::new(first);
     let over = AtomicBool::new(false);
     std::thread::scope(|scope| {
         // The session is watched apart from the viewer's stream, which may say nothing for long.
