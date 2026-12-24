@@ -28,6 +28,8 @@ const PROCESSORS: u32 = 2;
 const START: Duration = Duration::from_secs(600);
 const SHUT_DOWN: Duration = Duration::from_secs(150);
 const REPORTED: &str = "guesthouse: report done";
+/// SSH without a network reaches it from this line on, which comes before its wait for an address.
+const SSH_LISTENS: &str = "guesthouse: ssh: listening on vsock port 22";
 const NAME: &str = "guesthouse-trial";
 /// Linux' numbers of the key that each desktop opens its menu or its windows with, and of Enter.
 const SUPER: u32 = 125;
@@ -412,12 +414,15 @@ fn a_distribution_that_was_set_up_has_ssh_without_a_network_and_a_shared_folder(
                 echo reached";
     trial.network = false;
     trial.run(START * 2, |is_off, stop| {
-        trial.wait_for("its report", is_off, || trial.said(REPORTED));
+        // Its sshd may still be starting when it listens.
+        let answers = || trial.ssh("echo reached").contains("reached");
+        trial.wait_for("its SSH", is_off, || trial.said(SSH_LISTENS) && answers());
+        assert!(!trial.said(REPORTED), "SSH answered only after the wait for an address");
         let said = trial.ssh(asks);
         assert!(said.contains("routes: 0\n") && said.contains("reached"), "{said}");
-        let reports = trial.count(REPORTED);
+        let starts = trial.count(SSH_LISTENS);
         trial.ssh("root systemctl reboot");
-        trial.wait_for("its report after a restart", is_off, || trial.count(REPORTED) > reports);
+        trial.wait_for("its SSH after a restart", is_off, || trial.count(SSH_LISTENS) > starts && answers());
         assert!(trial.ssh(asks).contains("reached"), "no SSH after a restart");
         stop.store(true, Ordering::SeqCst);
     });
