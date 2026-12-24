@@ -20,9 +20,10 @@ use crate::native_vmm::{
 };
 use crate::printable::{LINE_LIMIT, printable};
 use crate::record::{Record, files_disk};
+use crate::screen::fingerprint_in;
 use crate::settings::BootSettings;
 use crate::ssh::{HAS_THE_PORT, port_free};
-use console::{Following, empty, read_guest};
+use console::{Following, empty, lets_ask, read_guest};
 use guesthouse_control::{Forward, NativeVmm};
 use guesthouse_hcs::control::VmmControl;
 use guesthouse_hcs::job::Job;
@@ -31,6 +32,7 @@ use guesthouse_hcs::network::mac_from;
 use guesthouse_hcs::process::Process;
 use guesthouse_hcs::{host, serial, whp};
 use guesthouse_jail::windows::Jailed;
+use guesthouse_relay::Through;
 use keeper::{Beside, Child, Keeper};
 use sound::SoundHelper;
 pub(super) use state::copy_tpm;
@@ -191,6 +193,9 @@ pub struct Reach {
     /// Where the guest's pictures are (`guesthouse_frames_core::memory`). A VMM that is in no container has none,
     /// and puts them into the process that opened its pipe.
     pub memory: Option<Arc<OwnedHandle>>,
+    /// How other devices' datagrams get to remoteman in the guest, if that has a network. It's another one each
+    /// time the VMM starts, and leads nowhere once that has ended.
+    pub view: Option<Through>,
 }
 
 /// The machines it runs now, so that one can be ended and seen by others than the thread that watches it.
@@ -327,6 +332,8 @@ fn refresh(settings: &BootSettings, sink: &dyn Sink) -> Result<(), String> {
 struct Ready {
     /// The machine's.
     name: String,
+    disk: PathBuf,
+    guest: Guest,
     /// The machine's disk and guest, if that isn't set up yet.
     to_set_up: Option<(PathBuf, Guest)>,
     program: PathBuf,
@@ -412,6 +419,8 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
     let told = sets_up.into_iter().chain(ssh.map(Event::Note)).chain(of_forwards).chain(of_sound).collect();
     Ok(Ready {
         name: settings.name.clone(),
+        disk: settings.disk.clone(),
+        guest: record.guest,
         to_set_up: (!record.installed).then(|| (settings.disk.clone(), record.guest)),
         program: parts.vmm,
         keeper,
@@ -555,14 +564,32 @@ fn once(
     let (child, errors) = start(ready, &its_pipes, vmm, sound.is_some(), &mut beside)?;
     let words = words(errors, sink);
     let control = NativeControl::new(&pipes.control, child.id());
-    *vmm.reach() = Some(Reach { pipes, process: child.id(), memory: beside.memory.clone() });
     let over = Arc::new(AtomicBool::new(false));
+    let asks = {
+        let (pipe, process, how) =
+            (pipes.serial.clone(), child.id(), (ready.guest == Guest::Windows, ready.jail));
+        let (over, ctl, sink) = (Arc::clone(&over), ctl.clone(), Arc::clone(sink));
+        thread::spawn(move || lets_ask(&pipe, process, how, &ctl, sink.as_ref(), &over))
+    };
+    let (memory, view) = (beside.memory.clone(), beside.view.clone());
+    *vmm.reach() = Some(Reach { pipes, process: child.id(), memory, view });
     let guest = {
         let (sink, ctl, jail) = (Arc::clone(sink), ctl.clone(), ready.jail);
         let console = Following { file: console, over: Arc::clone(&over) };
         let mut to_set_up = ready.to_set_up.clone();
+        let (of_windows, mut screen_kept) =
+            ((ready.guest == Guest::Windows).then(|| ready.disk.clone()), false);
         thread::spawn(move || {
             let mut on_line = |line: &str| {
+                if let (Some(disk), Some(fingerprint)) = (&of_windows, fingerprint_in(line)) {
+                    match Record::keep_screen(disk, fingerprint, &mut screen_kept) {
+                        Ok(true) => {
+                            sink.note("remoteman in the guest is ready, and other devices can know it.")
+                        }
+                        Ok(false) => {}
+                        Err(error) => sink.problem(error),
+                    }
+                }
                 if let Some((disk, _)) = to_set_up.take_if(|(_, guest)| says_set_up(*guest, line)) {
                     match keep_set_up(&disk) {
                         Ok(()) => sink.note("The guest is set up."),
@@ -582,6 +609,9 @@ fn once(
     }
     *vmm.jailed() = None;
     over.store(true, Ordering::SeqCst);
+    let _ = asks.join();
+    // Whoever waits for an answer isn't given one by the next.
+    ctl.detach();
     let _ = guest.join();
     let (status, asked) = watched?;
     let said = words.recv_timeout(WORDS_PATIENCE).unwrap_or_default();

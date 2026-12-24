@@ -9,8 +9,10 @@ use crate::machine::Guest;
 use crate::record::{Record, files_disk};
 use crate::settings::{BootSettings, GpuChoice};
 use crate::snapshots;
+use guesthouse_remote_view_core::ctl_wire::CHANNEL;
 use serde_json::json;
 use std::ffi::OsString;
+use std::net::Ipv4Addr;
 use std::path::{Component, Path, PathBuf};
 
 #[cfg(test)]
@@ -18,6 +20,8 @@ mod tests;
 
 /// The most processors the VMM has for a guest.
 const MOST_PROCESSORS: u32 = 64;
+/// The address that every guest has in the network that is its own, where nothing but its forwards leads.
+pub const GUEST: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
 /// Where a Linux guest's sshd listens on its network.
 const SSH: u16 = 22;
 
@@ -104,6 +108,9 @@ pub struct Pipes {
     pub frames: String,
     /// The viewer's keyboard and pointer.
     pub input: String,
+    /// The guest's serial port, where remoteman is asked and answers. All else that the guest says is read from
+    /// its log.
+    pub serial: String,
     /// Where the sound helper waits for the VMM.
     pub sound: String,
 }
@@ -114,7 +121,13 @@ impl Pipes {
     /// container makes them in a place that others know by another name.
     pub fn new(place: &str, name: &str, tag: &str) -> Self {
         let pipe = |what| format!("{place}{name}-{what}-{tag}");
-        Self { control: pipe("vmm"), frames: pipe("frames"), input: pipe("input"), sound: pipe("sound") }
+        Self {
+            control: pipe("vmm"),
+            frames: pipe("frames"),
+            input: pipe("input"),
+            serial: pipe("serial"),
+            sound: pipe("sound"),
+        }
     }
 
     /// The same for a VMM in a container, whose pipes are at `place`. The sound helper is in none, so its pipe
@@ -124,8 +137,17 @@ impl Pipes {
     }
 
     /// What the VMM's command line has besides for those it serves.
-    pub fn words(&self) -> [&str; 6] {
-        ["--frame-sock", &self.frames, "--input-sock", &self.input, "--vmm-sock", &self.control]
+    pub fn words(&self) -> [&str; 8] {
+        [
+            "--frame-sock",
+            &self.frames,
+            "--input-sock",
+            &self.input,
+            "--serial-sock",
+            &self.serial,
+            "--vmm-sock",
+            &self.control,
+        ]
     }
 
     /// What it has besides once the sound helper is there. A machine runs without sound if it isn't.
@@ -278,6 +300,8 @@ pub fn needs(settings: &BootSettings, record: &Record, launch: &Launch) -> Resul
     // With a keyboard and a tablet on USB, which the viewer's go to.
     push("--xhci", "1".into());
     push("--console-log", (&launch.console_log).into());
+    // What remoteman answers is for whoever asked, on the serial port, and isn't kept.
+    push("--console-log-leave-out", CHANNEL.into());
     lets_at(&launch.console_log, Use::Changes);
     if let Some((file, _)) = files.iter().find(|(file, _)| !is_beside(file, &settings.disk)) {
         return Err(format!("{} isn't in the machine's folder, so the VMM isn't let at it.", file.display()));
@@ -324,7 +348,6 @@ fn missing(settings: &BootSettings, record: &Record, launch: &Launch) -> Vec<Str
         (settings.gpu != GpuChoice::None, "it has a graphics card"),
         (settings.bridge.is_some(), "it's bridged onto a network of this PC's"),
         (!settings.shares.is_empty(), "it shares folders of this PC's"),
-        (settings.remote_view, "other devices may view its screen"),
         // No new one takes the place of the one with Windows' keys. That of Hyper-V is named above.
         (
             has_a_tpm(settings, record) && launch.tpm.is_none() && launch.held != Held::HyperV,

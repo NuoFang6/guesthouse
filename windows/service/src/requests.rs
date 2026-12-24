@@ -19,6 +19,7 @@ use guesthouse_host_windows::network::Network;
 use guesthouse_host_windows::record::Record;
 use guesthouse_host_windows::settings::{self as host_settings, BootSettings, GpuChoice, PrepareSettings};
 use guesthouse_host_windows::snapshots::{self, Disks};
+use guesthouse_relay::Through;
 use guesthouse_remote_view_core::pairing::Event as PairingEvent;
 use guesthouse_remote_view_core::session::Sessions;
 use ssh_port::keep_port;
@@ -94,6 +95,11 @@ pub trait Work: Send + Sync + 'static {
     /// can be, which stays open until what comes back is dropped, and has taken its announcement
     /// back and let go of its port once it has been.
     fn open_view(&self, view: &ViewSettings) -> Result<Opened, String>;
+    /// How other devices' datagrams get to remoteman in the guest of the machine with this ID, if that runs on
+    /// Guesthouse's own VMM now and has a network. Its guest has no address on this PC.
+    fn way_to_view(&self, _id: &str) -> Option<Through> {
+        None
+    }
     /// This PC's own addresses now, which a Windows guest lets reach its screen's port.
     fn this_pcs_addresses(&self) -> Vec<std::net::Ipv4Addr> {
         guesthouse_host_windows::screen::this_pcs_addresses()
@@ -486,10 +492,7 @@ impl<W: Work> Service<W> {
         let store = &self.machines.store;
         let disk = store.disk(&name);
         drop_installer(store, &name, &disk);
-        let (entry_settings, remote_view) = {
-            let entries = self.machines.lock();
-            (entries[&name].settings.clone(), entries[&name].remote_view.allow_remote_view)
-        };
+        let entry_settings = self.machines.lock()[&name].settings.clone();
         // Each share is checked again at every start, as whoever is starting the machine, and held
         // open while it runs: what was checked when it was chosen could have been put in a link's
         // place since, and the boot gives the folder to the machine as the system. One refused
@@ -535,7 +538,6 @@ impl<W: Work> Service<W> {
             network: entry_settings.network,
             shares,
             forwards: forwards::forwards_of_its_vmm(&entry_settings),
-            remote_view,
             bridge: match &entry_settings.network_mode {
                 NetworkMode::Shared => None,
                 NetworkMode::Bridged { adapter } => Some(adapter.clone()),

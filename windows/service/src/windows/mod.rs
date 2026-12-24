@@ -26,6 +26,7 @@ use guesthouse_host_windows::guest_ctl::GuestCtl;
 use guesthouse_host_windows::settings::{BootSettings, PrepareSettings};
 use guesthouse_host_windows::windows::network as host_network;
 use guesthouse_host_windows::windows::{self as host_work, boot, drive_setup, native_vmm, prepare};
+use guesthouse_relay::Through;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -182,6 +183,10 @@ impl Work for HostWork {
     /// Announced through Windows' own mDNS responder, by the machine's name.
     fn open_view(&self, view: &ViewSettings) -> Result<Opened, String> {
         open_relay(view, Box::new(guesthouse_host_windows::announce::DnsSd::new()))
+    }
+
+    fn way_to_view(&self, id: &str) -> Option<Through> {
+        self.native.reach(id)?.view
     }
 
     fn private_folder(&self, folder: &Path) -> Result<(), String> {

@@ -13,7 +13,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{DuplicateHandle, HANDLE, WAIT_OBJECT_0};
-use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_GENERIC_WRITE};
+use windows_sys::Win32::Storage::FileSystem::{FILE_READ_DATA, FILE_WRITE_DATA};
 use windows_sys::Win32::System::Memory::{SECTION_MAP_READ, SECTION_MAP_WRITE};
 use windows_sys::Win32::System::Threading::{
     EVENT_MODIFY_STATE, GetCurrentProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
@@ -123,7 +123,10 @@ fn introduce(
     let give = |fd: RawFd, rights| Ok::<_, io::Error>(duplicate(fd.handle(), process, rights)? as usize);
     const LISTEN: u32 = SYNCHRONIZATION_SYNCHRONIZE | EVENT_MODIFY_STATE;
     let [for_guest, from_guest] = match shared.datagrams {
-        Some([from, to]) => [give(from, FILE_GENERIC_READ)?, give(to, FILE_GENERIC_WRITE)?],
+        Some([from, to]) => [
+            give(from, FILE_READ_DATA | SYNCHRONIZATION_SYNCHRONIZE)?,
+            give(to, FILE_WRITE_DATA | SYNCHRONIZATION_SYNCHRONIZE)?,
+        ],
         None => [0, 0],
     };
     let handles = SharedHandles {

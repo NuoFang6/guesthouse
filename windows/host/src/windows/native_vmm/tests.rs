@@ -43,6 +43,8 @@ impl Folder {
         fs::write(&batch, format!("@echo off\r\n{script}\r\n")).unwrap();
         Ready {
             name: "guesthouse-test".into(),
+            disk: self.path("m.vhdx"),
+            guest: Guest::Linux,
             to_set_up: None,
             program: PathBuf::from(std::env::var_os("ComSpec").unwrap()),
             keeper: Keeper::Nothing,
@@ -171,7 +173,7 @@ fn each_start_of_the_vmm_has_pipes_of_its_own() {
         line.split(' ').filter(|word| word.starts_with(PIPES)).map(str::to_owned).collect()
     };
     let (first, second) = (pipes(&starts[0]), pipes(&starts[1]));
-    assert_eq!((first.len(), second.len()), (3, 3), "{starts:?}");
+    assert_eq!((first.len(), second.len()), (4, 4), "{starts:?}");
     assert!(first.iter().all(|pipe| !second.contains(pipe)), "{starts:?}");
 }
 

@@ -47,6 +47,8 @@ guesthouse-jail.workspace = true
 guesthouse-kosm-bus-host = { path = "../../mac/kosm-bus-host" }
 guesthouse-tpm = { path = "../../shared/tpm" }
 guesthouse-frames-core.workspace = true
+# How other devices' datagrams get to a guest on Guesthouse's own VMM.
+guesthouse-relay.workspace = true
 
 # The VMM's own reading of a command line, which the tests hold the one made here to.
 [target.'cfg(windows)'.dev-dependencies]

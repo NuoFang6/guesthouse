@@ -87,7 +87,8 @@ fn a_machine_the_vmm_can_run_is_put_in_its_words() {
             "--require-sandbox", "1", "--kernel", &path("kernel"), "--initrd", &path("initrd"), "--append", "console=ttyS0 panic=-1",
             "--disk-spec", &spec,
         ];
-        let after = ["--xhci", "1", "--console-log", &path("console.log")];
+        let log = path("console.log");
+        let after = ["--xhci", "1", "--console-log", &log, "--console-log-leave-out", "guesthouse: ctl "];
         [&before, network, &after].concat().into_iter().map(OsString::from).collect()
     };
     let without = plain(disk);
@@ -229,11 +230,13 @@ fn the_vmm_reads_from_the_words_what_was_meant() {
     assert_eq!(config.initrd, Some(folder.0.join("initrd")));
     assert_eq!(config.append.as_deref(), Some("console=ttyS0 panic=-1"));
     assert_eq!(config.console_log, Some(folder.0.join("console.log")));
+    assert_eq!(config.console_log_leave_out.as_deref(), Some(CHANNEL));
     let pipe = |path: Option<PathBuf>| path.unwrap().into_os_string().into_string().unwrap();
     let read_pipes = Pipes {
         control: pipe(config.vmm_sock),
         frames: pipe(config.frame_sock),
         input: pipe(config.input_sock),
+        serial: pipe(config.serial_sock),
         sound: pipe(config.sound_sock),
     };
     assert_eq!(read_pipes, pipes());
@@ -302,7 +305,6 @@ fn what_the_vmm_has_nothing_for_is_refused_by_name() {
         (BootSettings { gpu: GpuChoice::Default, ..machine() }, linux(), "a graphics card"),
         (BootSettings { network: true, bridge, ..machine() }, linux(), "bridged"),
         (BootSettings { shares: vec![share], ..machine() }, linux(), "shares folders"),
-        (BootSettings { remote_view: true, ..machine() }, linux(), "other devices"),
         (BootSettings { nested_virtualization: true, ..machine() }, linux(), "virtual machines of its own"),
         (BootSettings { processors: 65, ..machine() }, linux(), "more than 64 processors"),
     ] {

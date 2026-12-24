@@ -245,6 +245,18 @@ impl MachineConfig {
         {
             return Err("--frame-sock path must not be empty".to_string());
         }
+        if let Some(ref text) = self.console_log_leave_out {
+            if !cfg!(target_arch = "x86_64") {
+                return Err("--console-log-leave-out is only taken on x86_64".to_string());
+            }
+            if self.console_log.is_none() {
+                return Err("--console-log-leave-out requires --console-log <path>".to_string());
+            }
+            // Each byte that the guest writes is compared with it, and a line has none of these ends.
+            if !(1..=64).contains(&text.len()) || !text.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+                return Err("--console-log-leave-out must be 1 to 64 printable ASCII characters".to_string());
+            }
+        }
         if self.frame_memory.is_some() {
             if !cfg!(windows) {
                 return Err("--frame-memory is only taken on Windows".to_string());

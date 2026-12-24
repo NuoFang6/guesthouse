@@ -209,6 +209,9 @@ impl MachineConfig {
                 "--console-log" => {
                     cfg.console_log = Some(PathBuf::from(next_val("--console-log", &mut iter)?));
                 }
+                "--console-log-leave-out" => {
+                    cfg.console_log_leave_out = Some(next_val("--console-log-leave-out", &mut iter)?);
+                }
                 "--serial-sock" => {
                     cfg.serial_sock = Some(PathBuf::from(next_val("--serial-sock", &mut iter)?));
                 }
@@ -700,6 +703,8 @@ Options:
   --audio-muted <0|1>             Kosm-Audio initial mute state (default: 0)
   --audio-capture <0|1>           Enable Kosm-Audio capture ring (default: 0)
   --console-log <path>            Serial console log file path (up to 16 MiB; on Linux with its newest end, on a Mac appended to)
+  --console-log-leave-out <text>  Leave each line out of that log from where it has this text (x86_64);
+                                  --serial-sock still gets it
   --serial-sock <path>            Interactive PL011 Unix stream socket path (0600, getpeereid); on Windows COM1
                                   on a pipe, by its full name, \\\\.\\pipe\\...
   --virtio-serial <0|1>           Linux: attach a virtio-serial-pci controller, also without a port (default: 0)

@@ -1,3 +1,4 @@
+use super::remote_view::open_relay_at;
 use super::*;
 use guesthouse_control::{Machine, SnapshotInfo, System};
 use guesthouse_host_windows::guest_ctl::LineWriter;
@@ -44,8 +45,13 @@ struct Pretend {
     native_vmm: NativeVmm,
     /// Runs its machines for real, where a test says how.
     boots: Option<Box<Boots>>,
+    /// The way to the guest of a machine on the own VMM, where a test has one.
+    ways: Option<Box<Ways>>,
+    /// Whether a remote view's relay is a real one, for this PC alone.
+    relays: bool,
 }
 
+type Ways = dyn Fn(&str) -> Option<Through> + Send + Sync;
 type Boots =
     dyn Fn(&BootSettings, Arc<dyn Sink>, Arc<AtomicBool>, GuestCtl) -> Result<(), String> + Send + Sync;
 
@@ -306,7 +312,11 @@ impl Work for Pretend {
     /// A relay that's only an entry in the double's calls, made as it opens and as it closes.
     fn open_view(&self, view: &ViewSettings) -> Result<Opened, String> {
         let mut state = self.net.state.lock().unwrap();
-        state.calls.push(format!("open_view {} {}", view.port, view.upstream));
+        let through = if view.through.is_some() { " through" } else { "" };
+        state.calls.push(format!("open_view {} {}{through}", view.port, view.upstream));
+        if self.relays {
+            return open_relay_at(std::net::Ipv4Addr::LOCALHOST, view, Box::new(Unannounced));
+        }
         if state.refuse_view {
             return Err("the port is taken".into());
         }
@@ -315,6 +325,10 @@ impl Work for Pretend {
             .name_taken
             .then(|| "The machine isn't announced on the network: the name is taken.".to_owned());
         Ok(Opened { relay: Box::new(Relay { net: Arc::clone(&self.net.state), port: view.port }), unlisted })
+    }
+
+    fn way_to_view(&self, id: &str) -> Option<Through> {
+        self.ways.as_ref().and_then(|ways| ways(id))
     }
 
     fn free_space(&self, _: &Path) -> Result<u64, String> {
@@ -937,6 +951,8 @@ mod mcp;
 mod native_vmm;
 #[cfg(windows)]
 mod native_vmm_live;
+#[cfg(windows)]
+mod native_vmm_view;
 mod nested;
 mod network;
 #[cfg(windows)]

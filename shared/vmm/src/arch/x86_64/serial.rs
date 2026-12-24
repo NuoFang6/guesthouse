@@ -2,6 +2,7 @@
 //! COM1 16550A. TX drains synchronously into a capped log and a nonblocking
 //! console queue. Only the socket thread touches client sockets.
 
+use self::log::ConsoleLog;
 use super::layout::GSI_COM1;
 use crate::devices::capped_log::CappedLog;
 use crate::devices::pl011::{DEFAULT_CONSOLE_LOG_MAX_BYTES, MAX_CLIENT_TX_BUF};
@@ -9,15 +10,16 @@ use crate::os::WakePipe;
 use crate::pio::PioDevice;
 use crate::traits::IrqChip;
 use std::collections::VecDeque;
+use std::io;
 #[cfg(unix)]
 use std::io::ErrorKind;
-use std::io::{self, LineWriter, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+mod log;
 #[cfg(windows)]
 mod pipe;
 #[cfg(unix)]
@@ -57,7 +59,7 @@ struct Uart {
     stopping: bool,
     thr_irq: bool,
     asserted: bool,
-    log: Option<LineWriter<CappedLog>>,
+    log: Option<ConsoleLog>,
     socket: Option<Arc<SocketHub>>,
 }
 
@@ -133,7 +135,7 @@ impl Uart {
             return;
         }
         if let Some(sink) = &mut self.log
-            && sink.write_all(&[byte]).is_err()
+            && sink.put(byte).is_err()
         {
             self.log = None;
         }
@@ -290,7 +292,7 @@ impl Com1Serial {
             stopping: false,
             thr_irq: false,
             asserted: false,
-            log: log.map(LineWriter::new),
+            log: log.map(ConsoleLog::new),
             socket: None,
         }));
         Ok(Self { irq, uart, timer: Mutex::new(None) })
@@ -356,6 +358,14 @@ impl Com1Serial {
         self.uart.lock().unwrap().rx.len()
     }
 
+    /// Leaves each line out of the console log from where it has `text`, which is on one line. Attached clients
+    /// still get all of it. With no text, nothing is left out.
+    pub fn leave_out_of_log(&self, text: &str) {
+        if let Some(log) = self.uart.lock().unwrap().log.as_mut() {
+            log.leave_out(text.as_bytes());
+        }
+    }
+
     pub fn flush(&self) {
         if let Some(log) = self.uart.lock().unwrap().log.as_mut() {
             let _ = log.flush();
@@ -400,6 +410,9 @@ impl PioDevice for Com1Serial {
         let mut st = self.uart.lock().unwrap();
         let old_len = st.rx.len();
         st.power_on_registers();
+        if st.log.as_mut().is_some_and(|log| log.guest_reset().is_err()) {
+            st.log = None;
+        }
         // Also wakes a client that waits for the old guest to make room.
         self.update(&mut st, old_len);
     }
