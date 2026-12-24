@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::net::dhcp_dns::GW_MAC;
+use crate::net::egress::discover_upstream_dns;
 use crate::net::{NetHelperHandles, StartedNetHelper, start_net_helper};
 use guesthouse_jail::windows::{Handles, Jail, Jailed};
 use std::ffi::{OsStr, OsString};
@@ -11,6 +12,8 @@ use std::os::windows::io::IntoRawHandle;
 const MACHINE: u128 = u128::from_be_bytes(*b"gh_net_test_helm");
 /// Where the VMM's side finds its option.
 const OPTION: &str = "GH_NET_TEST_HANDLES";
+/// What the servers stand behind.
+const SERVERS: &str = "servers: ";
 const PATIENCE: Duration = Duration::from_millis(PATIENCE_MS as u64);
 
 /// The handles as numbers, which is all that is left of them here.
@@ -36,6 +39,14 @@ pub(super) fn the_vmm_itself() -> ! {
     assert!(bridge.reset(|| true));
     ask_for_an_address(&bridge);
     std::process::exit(7)
+}
+
+/// A process that says which name servers it finds.
+pub(super) fn the_asker_itself() -> ! {
+    print!("\n{SERVERS}");
+    discover_upstream_dns().iter().for_each(|server| print!("{server} "));
+    io::stdout().flush().unwrap();
+    std::process::exit(0)
 }
 
 fn ends_by_itself(helper: &Jailed) -> bool {
@@ -130,6 +141,30 @@ fn a_vmm_in_its_container_takes_a_helper_over_by_the_numbers_of_its_handles() {
     said.read_to_string(&mut heard).unwrap();
     assert_eq!(vmm.wait().unwrap(), 7, "{heard}");
     assert!(ends_by_itself(&started.helper), "the helper stays without its VMM");
+}
+
+/// The helper looks them up again when the PC may be in another network, and has nobody else to ask.
+#[test]
+fn a_jailed_helper_finds_the_same_name_servers_as_the_user() {
+    let asker = program("asker");
+    let arguments: Vec<&OsStr> = asker.arguments.iter().map(OsString::as_os_str).collect();
+    for (jail, in_container) in
+        [(Jail::for_network(MACHINE + 4), true), (Jail::for_network_with_this_pc(MACHINE + 5), false)]
+    {
+        let (mut said, output) = io::pipe().unwrap();
+        let standard = Handles { stdin: None, stdout: Some(output.into()), stderr: None };
+        let process = jail.spawn_with(&asker.path, &arguments, standard, Vec::new()).unwrap();
+        let mut heard = String::new();
+        said.read_to_string(&mut heard).unwrap();
+        assert_eq!(process.wait().unwrap(), 0, "{heard}");
+        let servers = heard.split_once(SERVERS).expect("an answer").1;
+        let known: Vec<_> = discover_upstream_dns().iter().map(ToString::to_string).collect();
+        let found: Vec<&str> = servers.split_ascii_whitespace().collect();
+        // Without a container Windows doesn't tell of one that a router only announces.
+        assert!(found.iter().all(|server| known.iter().any(|one| one == server)), "{found:?}, not {known:?}");
+        assert_eq!(found.is_empty(), known.is_empty(), "{known:?}");
+        assert!(!in_container || found == known, "{found:?}, not {known:?}");
+    }
 }
 
 #[test]

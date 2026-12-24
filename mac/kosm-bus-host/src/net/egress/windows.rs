@@ -9,15 +9,19 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_FRIENDLY_NAME, GAA_FLAG_SKIP_MULTICAST,
-    GAA_FLAG_SKIP_UNICAST, GetAdaptersAddresses, GetAnycastIpAddressTable, GetBestInterfaceEx,
-    GetUnicastIpAddressTable, IP_ADAPTER_ADDRESSES_LH, MIB_ANYCASTIPADDRESS_TABLE,
-    MIB_UNICASTIPADDRESS_TABLE,
+    GAA_FLAG_SKIP_UNICAST, GetAdaptersAddresses, GetAnycastIpAddressTable, GetBestInterfaceEx, GetIfTable2,
+    GetIpInterfaceEntry, GetUnicastIpAddressTable, IP_ADAPTER_ADDRESSES_LH, MIB_ANYCASTIPADDRESS_TABLE,
+    MIB_IF_ROW2, MIB_IF_TABLE2, MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_TABLE,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows_sys::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, AF_UNSPEC, IN_ADDR, IN_ADDR_0, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET,
     SOCKET_ADDRESS,
 };
+use windows_sys::Win32::System::Registry::{
+    HKEY_LOCAL_MACHINE, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegGetValueW,
+};
+use windows_sys::core::GUID;
 
 /// Windows gives these to an adapter that has no IPv6 name server. Nobody has them.
 const NO_DNS_SERVERS: Ipv6Addr = Ipv6Addr::new(0xfec0, 0, 0, 0xffff, 0, 0, 0, 0);
@@ -164,11 +168,11 @@ pub(super) fn dns_servers() -> Vec<SocketAddr> {
             break;
         }
     }
+    let way_out = way_out();
     if result != ERROR_SUCCESS {
-        return Vec::new();
+        return usable(by_rank(servers_in_registry(way_out)));
     }
 
-    let way_out = way_out();
     let mut ranked = Vec::new();
     let mut next = list.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
     while !next.is_null() {
@@ -191,9 +195,100 @@ pub(super) fn dns_servers() -> Vec<SocketAddr> {
             ranked.push(((!is_way_out, metric), ip, adapter.Ipv6IfIndex));
         }
     }
+    usable(by_rank(ranked))
+}
+
+/// A server, the number of its adapter, and before them what decides when it is asked: those of the way out
+/// come first, then by metric.
+type Ranked = ((bool, u32), IpAddr, u32);
+
+fn by_rank(mut servers: Vec<Ranked>) -> impl Iterator<Item = (IpAddr, u32)> {
     // It keeps the order of an adapter's own servers.
-    ranked.sort_by_key(|(rank, ..)| *rank);
-    usable(ranked.into_iter().map(|(_, ip, interface)| (ip, interface)))
+    servers.sort_by_key(|(rank, ..)| *rank);
+    servers.into_iter().map(|(_, ip, interface)| (ip, interface))
+}
+
+/// The same servers from Windows' settings. The service that would name them refuses a helper that runs as a
+/// restricted user, see `Jail::for_network_with_this_pc`, and every user may read these.
+fn servers_in_registry(way_out: Option<u32>) -> Vec<Ranked> {
+    let mut table: *mut MIB_IF_TABLE2 = null_mut();
+    // SAFETY: `table` is writable.
+    if unsafe { GetIfTable2(&raw mut table) } != ERROR_SUCCESS {
+        return Vec::new();
+    }
+    let table = Table(table);
+    // SAFETY: the table has as many rows as it says.
+    let rows: &[MIB_IF_ROW2] = unsafe {
+        std::slice::from_raw_parts((&raw const (*table.0).Table).cast(), (*table.0).NumEntries as usize)
+    };
+    let mut found = Vec::new();
+    for row in rows.iter().filter(|row| row.OperStatus == IfOperStatusUp) {
+        let index = row.InterfaceIndex;
+        for family in [AF_INET6, AF_INET] {
+            let rank = (way_out != Some(index), metric(index, family));
+            let servers = settings_of(&row.InterfaceGuid, family);
+            found.extend(servers.into_iter().map(|ip| (rank, ip, index)));
+        }
+    }
+    found
+}
+
+fn metric(index: u32, family: u16) -> u32 {
+    let mut row = MIB_IPINTERFACE_ROW { Family: family, InterfaceIndex: index, ..Default::default() };
+    // SAFETY: `row` is writable, and says which one is meant.
+    let result = unsafe { GetIpInterfaceEntry(&raw mut row) };
+    if result == ERROR_SUCCESS { row.Metric } else { u32::MAX }
+}
+
+/// The name servers in the settings of one adapter: what a person entered, or else what the network said.
+fn settings_of(adapter: &GUID, family: u16) -> Vec<IpAddr> {
+    let GUID { data1, data2, data3, data4: d } = adapter;
+    let (service, from_network) =
+        if family == AF_INET6 { ("Tcpip6", "Dhcpv6DNSServers") } else { ("Tcpip", "DhcpNameServer") };
+    let key = format!(
+        "SYSTEM\\CurrentControlSet\\Services\\{service}\\Parameters\\Interfaces\\\
+         {{{data1:08x}-{data2:04x}-{data3:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}}}",
+        d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]
+    );
+    // The first is for one Wi-Fi network.
+    let entered =
+        ["ProfileNameServer", "NameServer"].map(|name| in_text(&setting(&key, name, RRF_RT_REG_SZ)));
+    if let Some(servers) = entered.into_iter().find(|servers| !servers.is_empty()) {
+        return servers;
+    }
+    if family == AF_INET6 {
+        let bytes = setting(&key, from_network, RRF_RT_REG_BINARY);
+        return bytes.as_chunks::<16>().0.iter().map(|ip| Ipv6Addr::from(*ip).into()).collect();
+    }
+    in_text(&setting(&key, from_network, RRF_RT_REG_SZ))
+}
+
+/// The addresses in a text of Windows', which separates them with commas or spaces.
+fn in_text(bytes: &[u8]) -> Vec<IpAddr> {
+    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|unit| u16::from_le_bytes(*unit)).collect();
+    let text = String::from_utf16_lossy(&units);
+    text.split([',', ' ', '\0']).filter_map(|word| word.parse().ok()).collect()
+}
+
+/// Nothing if there is no such setting, or one longer than any list of servers.
+fn setting(key: &str, name: &str, kind: u32) -> Vec<u8> {
+    let [key, name] = [key, name].map(|text| text.encode_utf16().chain([0]).collect::<Vec<u16>>());
+    let mut bytes = vec![0u8; 2048];
+    let mut len = bytes.len() as u32;
+    // SAFETY: both names end with a zero, and `bytes` is writable for `len` bytes.
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            name.as_ptr(),
+            kind,
+            null_mut(),
+            bytes.as_mut_ptr().cast(),
+            &raw mut len,
+        )
+    };
+    bytes.truncate(if result == ERROR_SUCCESS { len as usize } else { 0 });
+    bytes
 }
 
 /// The servers that can be asked, from their addresses and the numbers of their adapters.
@@ -235,6 +330,19 @@ mod tests {
         assert_eq!(usable([(placeholder, 7), (router, 7), (router, 7), (router, 9), (router, 0)]), expected);
         // Without any, no other server is made up.
         assert_eq!(usable([(placeholder, 7)]), []);
+    }
+
+    #[test]
+    fn windows_settings_name_the_servers_that_its_service_does() {
+        let known = dns_servers();
+        let found = usable(by_rank(servers_in_registry(way_out())));
+        assert!(found.iter().all(|server| known.contains(server)), "{found:?}, not {known:?}");
+        assert_eq!(found.is_empty(), known.is_empty(), "{known:?}");
+        let bytes = |text: &str| text.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+        let expected: [IpAddr; 3] =
+            ["192.0.2.1", "192.0.2.2", "2001:db8::1"].map(|text| text.parse().unwrap());
+        assert_eq!(in_text(&bytes("192.0.2.1,192.0.2.2 2001:db8::1,nonsense\0")), expected);
+        assert_eq!(setting("SYSTEM\\No such key", "NameServer", RRF_RT_REG_SZ), []);
     }
 
     #[test]
