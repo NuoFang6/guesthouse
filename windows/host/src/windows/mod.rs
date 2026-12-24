@@ -80,6 +80,8 @@ pub const SHARE_FILE: &str = r"Guesthouse\share.txt";
 /// `C:\Guesthouse`, where the guest's SYSTEM runs `report.ps1`, the screen's script and the
 /// installers from.
 const GUESTHOUSE_FOLDER: &str = "Guesthouse";
+/// The guest's account, in its screen folder.
+const LOGON: &str = "logon.txt";
 /// Who may use that folder: the guest's SYSTEM and its administrators. Whoever owns a file in it
 /// may only read its permissions.
 const GUEST_FOLDER_GRANTS: [Grant; 3] = [("SY", "FA"), ("BA", "FA"), ("OW", "RC")];
@@ -281,6 +283,7 @@ fn refresh_windows_disk(
     // Attached at every boot, even with nothing else to give, as the share's file may have to go.
     let (_attached, windows) = open_windows(disk)?;
     let windows = windows.ok_or_else(|| format!("{} has no volume with Windows on it.", disk.display()))?;
+    remove_leftovers(&windows, sink);
     // It has something to do only after a start on Guesthouse's own VMM that failed, so it keeps no machine from
     // starting here.
     let _ = clock::tell(disk, &windows, false);
@@ -312,9 +315,20 @@ fn refresh_windows_report(disk: &Path, hosts: Option<&str>, sink: &dyn Sink) -> 
     hold_when_released(disk)?;
     let (_attached, windows) = open_windows(disk)?;
     if let Some(windows) = &windows {
+        remove_leftovers(windows, sink);
         clock::tell(disk, windows, true)?;
     }
     give_report_if_it_can(windows.as_ref(), hosts, sink)
+}
+
+/// Removes what a cut-off write left on the guest's disk, before the guest starts. What can't be removed keeps no
+/// machine from starting.
+fn remove_leftovers(guest: &GuestVolume, sink: &dyn Sink) {
+    for path in [Path::new(crate::guest::ANSWER_FILE_PATH), &Path::new(screen::GUEST_FOLDER).join(LOGON)] {
+        if let Err(error) = guest.remove_leftovers(path) {
+            sink.problem(format!("A half-written file on the guest's disk couldn't be removed: {error}"));
+        }
+    }
 }
 
 /// A guest that has locked its disk with BitLocker starts with what it was given before.
@@ -459,7 +473,7 @@ fn give_screen(
     write("screen.ps1", screen::SCRIPT)?;
     let account = disk.with_extension("account.txt");
     if let Ok(text) = std::fs::read_to_string(&account) {
-        write("logon.txt", &text)?;
+        write(LOGON, &text)?;
     }
     let copied = copy_if_changed(setup, guest, &folder.join(screen::GUEST_SETUP))
         .map_err(|error| error.to_string())?;
@@ -682,6 +696,34 @@ mod tests {
         assert!(sink.0.lock().unwrap().is_empty());
         give_report_if_it_can(None, Some("shared\n"), &sink).unwrap();
         assert!(matches!(&sink.0.lock().unwrap()[..], [Event::Problem(why)] if why.contains("BitLocker")));
+        drop(guest);
+        let _ = std::fs::remove_dir_all(disk.parent().unwrap());
+    }
+
+    #[test]
+    fn what_a_cut_off_write_left_on_the_guests_disk_is_removed_before_it_starts() {
+        let (disk, folder, root) = scratch("leftovers");
+        let answers = root.join(crate::guest::ANSWER_FILE_PATH);
+        let panther = answers.parent().unwrap();
+        let left = [panther.join(".unattend.xml.12-345-6.part"), folder.join(".logon.txt.12-345-7.part")];
+        let kept = [answers.clone(), folder.join("logon.txt"), panther.join("setup.part")];
+        std::fs::create_dir_all(panther).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        for file in left.iter().chain(&kept) {
+            std::fs::write(file, "x").unwrap();
+        }
+        let guest = GuestVolume::open(&root).unwrap();
+        let sink = Kept::default();
+        remove_leftovers(&guest, &sink);
+        assert!(left.iter().all(|file| !file.exists()));
+        assert!(kept.iter().all(|file| file.exists()));
+        assert!(sink.0.lock().unwrap().is_empty());
+
+        // A guest that made its folder a link is told of, and still starts.
+        std::fs::remove_dir_all(panther).unwrap();
+        junction(panther, &folder);
+        remove_leftovers(&guest, &sink);
+        assert!(matches!(&sink.0.lock().unwrap()[..], [Event::Problem(why)] if why.contains("link")));
         drop(guest);
         let _ = std::fs::remove_dir_all(disk.parent().unwrap());
     }
