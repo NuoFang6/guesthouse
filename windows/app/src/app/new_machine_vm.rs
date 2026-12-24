@@ -10,6 +10,9 @@ use super::{CHOICES, Choice, DESKTOPS, EDITIONS, Main, Page, downloading, drive_
 const NO_CARD_YET: &str = "Changed to None, as Guesthouse's own VMM can't give a machine a card yet. It goes back to \
                            Auto when Native Backend is turned off.";
 
+/// Beside the cards of a Linux machine that is made without one, as its files disk then has no room for a driver.
+const STAYS_WITHOUT: &str = "A Linux machine that is made without a card can't be given one later.";
+
 /// Builds the full-featured New Machine modal view-model snapshot.
 pub(super) fn build(main: &Main) -> NewMachineVm {
     let f = &main.form;
@@ -46,7 +49,10 @@ pub(super) fn build(main: &Main) -> NewMachineVm {
     let card_choices = main.card_choices();
     let given_card = f.given_card();
     let card_index = card_choices.iter().position(|c| *c == given_card).unwrap_or(0);
-    let card_note = (f.card.is_none() && given_card == Card::None).then(|| NO_CARD_YET.to_owned());
+    let changed = (f.card.is_none() && given_card == Card::None).then_some(NO_CARD_YET);
+    let stays = (is_linux && given_card == Card::None).then_some(STAYS_WITHOUT);
+    let card_notes: Vec<&str> = changed.into_iter().chain(stays).collect();
+    let card_note = (!card_notes.is_empty()).then(|| card_notes.join(" "));
     let cards: Vec<String> = card_choices
         .into_iter()
         .map(|c| match c {

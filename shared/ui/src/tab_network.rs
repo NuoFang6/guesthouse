@@ -80,7 +80,14 @@ fn hyper_v(net: &NetworkDraftVm, cx: &PageCx) -> Option<Div> {
         let restart = cx.on(UiAction::RestartWindows);
         (
             HYPER_V_RESTART,
-            clickable_btn("net-restart-win", "Restart Windows…", BtnKind::Primary, true, p, restart),
+            clickable_btn(
+                "net-restart-win",
+                "Restart Windows…",
+                BtnKind::Primary,
+                !net.hyper_v_waits,
+                p,
+                restart,
+            ),
         )
     } else if net.hyper_v_needed {
         let label = if net.hyper_v_busy { "Turning On Hyper-V…" } else { "Turn On Hyper-V…" };

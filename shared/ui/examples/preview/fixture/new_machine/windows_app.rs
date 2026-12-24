@@ -45,7 +45,8 @@ pub fn stage(model: &mut AppModel, state: &str) {
             card_index: 1,
             card_note: Some(
                 "Changed to None, as Guesthouse's own VMM can't give a machine a card yet. It goes back to Auto when \
-                 Native Backend is turned off."
+                 Native Backend is turned off. A Linux machine that is made without a card can't be given one \
+                 later."
                     .to_owned(),
             ),
             ..form(0)

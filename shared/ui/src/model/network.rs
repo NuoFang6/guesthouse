@@ -23,7 +23,7 @@ pub struct NetworkDraftVm {
     pub restart_pending: bool,
     pub hyper_v_note: Option<String>,
     pub hyper_v_busy: bool,
-    /// Whether it can't be turned on yet, as another feature of Windows is being turned on.
+    /// Whether it can't be turned on yet, nor Windows restarted, as another feature is being turned on.
     pub hyper_v_waits: bool,
     pub forwards_problem: Option<String>,
     pub dirty: bool,

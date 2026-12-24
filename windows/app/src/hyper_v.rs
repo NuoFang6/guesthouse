@@ -50,6 +50,15 @@ pub fn waits_words(feature: Feature, other: Feature) -> String {
     format!("{} is being turned on now. {} can be turned on after that.", other.name(), feature.name())
 }
 
+/// Why Windows isn't to restart yet, though `feature` waits for that: `other` is still being turned on.
+pub fn restart_waits_words(feature: Feature, other: Feature) -> String {
+    format!(
+        "{} is turned on. Windows has to restart to finish, once {} is turned on too.",
+        feature.name(),
+        other.name()
+    )
+}
+
 /// What the Hardware page shows of Windows Hypervisor Platform while something can be done about it, with the feature
 /// that is being turned on now, if one is. Where nothing can, the switch for the own VMM says why.
 pub fn platform_shown(platform: &HyperV, turning_on: Option<Feature>) -> Option<PlatformVm> {
@@ -81,6 +90,12 @@ pub fn platform_shown(platform: &HyperV, turning_on: Option<Feature>) -> Option<
             let log = log.as_ref().map(|log| format!(" DISM's log is {log}.")).unwrap_or_default();
             row(format!("It couldn't be turned on. {reason}{log}"), "Try Again…", true, enable)
         }
+        HyperV::RestartPending if turning_on == Some(Feature::HyperV) => row(
+            restart_waits_words(Feature::HypervisorPlatform, Feature::HyperV),
+            "Restart Windows…",
+            false,
+            UiAction::RestartWindows,
+        ),
         HyperV::RestartPending => {
             let about = "It's turned on. Windows has to restart to finish.";
             row(about.to_owned(), "Restart Windows…", true, UiAction::RestartWindows)

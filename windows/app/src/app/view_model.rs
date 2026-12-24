@@ -12,7 +12,7 @@ use guesthouse_ui::{
 use super::app_modals_vm::{dialog_vm, palette_vm, report_vm, settings_vm, update_news};
 use super::ui_actions::tab_for_section;
 use super::{ConsoleState, Kind, Main, now_ms};
-use crate::hyper_v::{Feature, waits_words};
+use crate::hyper_v::{Feature, restart_waits_words, waits_words};
 use crate::palette;
 use crate::remote_view::{PairingShown, pairing_left, proposed, waiting_left};
 
@@ -464,7 +464,12 @@ fn network_vm(main: &Main, m: &Machine) -> NetworkDraftVm {
     };
 
     let waits = main.turning_on() == Some(Feature::HypervisorPlatform);
-    let waits_note = waits.then(|| waits_words(Feature::HyperV, Feature::HypervisorPlatform));
+    let waits_words = match main.hyper_v() {
+        HyperV::Off => Some(waits_words(Feature::HyperV, Feature::HypervisorPlatform)),
+        HyperV::RestartPending => Some(restart_waits_words(Feature::HyperV, Feature::HypervisorPlatform)),
+        _ => None,
+    };
+    let waits_note = waits_words.filter(|_| waits);
 
     NetworkDraftVm {
         enabled: draft.map_or(m.network, |d| d.network),

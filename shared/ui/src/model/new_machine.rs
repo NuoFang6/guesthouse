@@ -50,7 +50,7 @@ pub struct NewMachineVm {
     pub disk_gb: u32,
     pub cards: Vec<String>,
     pub card_index: usize,
-    /// Why the card changed by itself, if it did.
+    /// Why the card changed by itself, if it did, and what being without one means later.
     pub card_note: Option<String>,
     pub tpm: bool,
     /// Whether there is a switch for Guesthouse's own VMM, as on a machine's Hardware page.

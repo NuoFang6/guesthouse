@@ -146,11 +146,32 @@ fn a_new_machine_is_made_for_the_vmm_that_is_chosen() {
     assert_eq!(main.form.machine().unwrap().vmm_backend, VmmBackend::HyperV);
 }
 
+#[test]
+fn windows_does_not_restart_while_the_other_feature_is_turned_on() {
+    let mut main = app(stands(HyperV::RestartPending));
+    main.feature_asking = Some(Feature::HyperV);
+    let waits = row(&main).unwrap();
+    assert_eq!((waits.button.as_str(), waits.can_press), ("Restart Windows…", false));
+    assert!(waits.about.ends_with("once Hyper-V is turned on too."), "{}", waits.about);
+    main.feature_asking = None;
+    assert!(row(&main).unwrap().can_press);
+
+    let mut main = app(off());
+    main.seen.as_mut().unwrap().bridging.hyper_v = HyperV::RestartPending;
+    let network = |main: &Main| view_model::build(main).machines[0].network.clone();
+    assert!(network(&main).restart_pending && !network(&main).hyper_v_waits);
+    main.feature_asking = Some(Feature::HypervisorPlatform);
+    let waits = network(&main);
+    let note = waits.hyper_v_note.unwrap();
+    assert!(waits.hyper_v_waits && note.starts_with("Hyper-V is turned on."), "{note}");
+}
+
 /// The card shown as chosen, whether a line says that it changed by itself, and the card that is asked for.
 fn card(main: &Main) -> (String, bool, Card) {
     let vm = view_model::build(main).new_machine;
     let asked = main.form.machine().unwrap().card.expect("an older service needs one");
-    (vm.cards[vm.card_index].clone(), vm.card_note.is_some(), asked)
+    let says_it_changed = vm.card_note.is_some_and(|note| note.starts_with("Changed to None"));
+    (vm.cards[vm.card_index].clone(), says_it_changed, asked)
 }
 
 fn auto() -> (String, bool, Card) {
@@ -187,6 +208,28 @@ fn a_card_that_the_person_chose_stays_whatever_runs_the_machine() {
             after(&mut main, [UiAction::ToggleNewNative]);
             assert_eq!(card(&main).2, chosen);
         }
+    }
+}
+
+#[test]
+fn a_linux_machine_without_a_card_is_told_that_it_stays_so() {
+    let stays = |main: &Main| {
+        let note = view_model::build(main).new_machine.card_note;
+        note.is_some_and(|note| note.ends_with("can't be given one later."))
+    };
+    for (choice, linux) in [
+        (Choice::Distro(guesthouse_control::Distro::Ubuntu), true),
+        (Choice::LinuxIso, true),
+        (Choice::Windows, false),
+    ] {
+        let mut main = app(stands(HyperV::On));
+        new_machine(&mut main, choice);
+        assert!(!stays(&main), "it has a card");
+        after(&mut main, [UiAction::ToggleNewNative]);
+        assert_eq!(stays(&main), linux, "{choice:?}");
+        // Chosen on Hyper-V, it's the same.
+        after(&mut main, [UiAction::ToggleNewNative, UiAction::SelectNewCard(1)]);
+        assert_eq!((main.form.given_card(), stays(&main)), (Card::None, linux), "{choice:?}");
     }
 }
 

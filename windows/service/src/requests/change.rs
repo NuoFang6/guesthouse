@@ -5,6 +5,34 @@ use super::own_vmm::not_ready;
 use super::*;
 use guesthouse_host_windows::firmware_state::{refusal_on_hyper_v, refusal_on_the_own};
 
+/// Why Linux machine `name` can't have a card other than the one it was `made_for`.
+fn other_card_refusal(name: &str, made_for: &Card, from_drive: bool) -> String {
+    let had = match made_for {
+        Card::None => {
+            let why = if from_drive {
+                "one that starts from a drive gets its card's driver as it's set up"
+            } else {
+                "its files disk has no room for a card's driver"
+            };
+            return format!(
+                "{name} was made without a card, and {why}, so it can't be given one yet. Its memory and processors \
+                 can change."
+            );
+        }
+        Card::Default => "Auto",
+        Card::Named(card) => card,
+    };
+    let why = if from_drive {
+        format!("The system on {name}'s drive is set up with the driver of the card it had")
+    } else {
+        format!("{name}'s files disk was made for the driver of the card it had")
+    };
+    format!(
+        "{why}, so its card can't change to another yet, only to None and back to {had}. Its memory and processors \
+         can change."
+    )
+}
+
 impl<W: Work> Service<W> {
     /// Gives a stopped machine what `wanted` says from its next start. A Windows guest's disk
     /// isn't touched: each boot puts the driver of the card it's given on it, and picks the screen's
@@ -26,13 +54,13 @@ impl<W: Work> Service<W> {
         if let Some(reason) = shares_refusal(&wanted.shares) {
             return Answer::Refused { reason };
         }
-        let (before, made_for, shared_before, mode_before, backend_before) = {
+        let (before, made_for, from_drive, shared_before, mode_before, backend_before) = {
             let entries = self.machines.lock();
             let Some(entry) = entries.get(&name) else { return no_machine(asked) };
             let settings = &entry.settings;
             let (card, shares) = (settings.card.clone(), settings.shares.clone());
-            let made_for = settings.made_for_card().clone();
-            (card, made_for, shares, settings.network_mode.clone(), settings.vmm_backend)
+            let (made_for, from_drive) = (settings.made_for_card().clone(), settings.drive.is_some());
+            (card, made_for, from_drive, shares, settings.network_mode.clone(), settings.vmm_backend)
         };
         // Asked only when it's turned on, so a machine that has it on a PC that can't run it any more
         // still takes other changes.
@@ -89,18 +117,7 @@ impl<W: Work> Service<W> {
                 && wanted.card != Card::None
                 && resolved(&wanted.card, &cards) != resolved(&made_for, &cards)
             {
-                let reason = if made_for == Card::None {
-                    format!(
-                        "{name} was made without a card, and its files disk has no room for a card's driver, so it \
-                         can't be given one yet. Its memory and processors can change."
-                    )
-                } else {
-                    format!(
-                        "{name}'s files disk was made for the driver of the card it had, so a Linux guest's card \
-                         can't change to another yet, only to None and back. Its memory and processors can change."
-                    )
-                };
-                return Answer::Refused { reason };
+                return Answer::Refused { reason: other_card_refusal(&name, &made_for, from_drive) };
             }
         }
         let saved = {
@@ -141,6 +158,12 @@ impl<W: Work> Service<W> {
             if !entry.idle() {
                 return Answer::Refused {
                     reason: format!("{name} is {}. Its settings change while it's off.", busy_words(entry)),
+                };
+            }
+            // The card was looked at before the machines were held, so it has to be the same one still.
+            if wanted.card != before && *entry.settings.made_for_card() != made_for {
+                return Answer::Refused {
+                    reason: format!("{name}'s card was changed meanwhile. Look at its settings again."),
                 };
             }
             let mut changed = Settings {
@@ -231,5 +254,31 @@ impl<W: Work> Service<W> {
             self.machines.tell(&name, Event::Problem(reason));
         }
         Answer::Ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_refusal_names_the_card_and_says_what_holds_for_where_the_machine_starts_from() {
+        let named = Card::Named("Radeon Graphics".into());
+        for (made_for, from_drive, starts, back) in [
+            (&named, false, "u's files disk was made for", "back to Radeon Graphics."),
+            (&Card::Default, false, "u's files disk was made for", "back to Auto."),
+            (&named, true, "The system on u's drive", "back to Radeon Graphics."),
+            (&Card::None, false, "u was made without a card, and its files disk", "can't be given one yet."),
+            (
+                &Card::None,
+                true,
+                "u was made without a card, and one that starts from a drive",
+                "given one yet.",
+            ),
+        ] {
+            let said = other_card_refusal("u", made_for, from_drive);
+            assert!(said.starts_with(starts) && said.contains(back), "{said}");
+            assert_eq!(from_drive, !said.contains("files disk"), "{said}");
+        }
     }
 }
