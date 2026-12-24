@@ -106,6 +106,7 @@ pub fn run(key: String, reader: Option<std::io::BufReader<super::serial::Port>>)
         jobs: Mutex::new(Some(sender)),
     });
     let mut helper = Helper::new(shared.clone(), session_id(), std::process::id());
+    helper.screen_grows = reader.is_none();
     helper.fit_to_screen_values();
     let Some(window) = create_overlay(&helper) else { return 1 };
     helper.hwnd = window;
@@ -331,10 +332,18 @@ unsafe extern "system" fn on_win_event(
 impl Helper {
     /// The overlay's place and the pack area, before the overlay exists.
     pub fn fit_to_screen_values(&mut self) {
-        self.vx = metric(SM_XVIRTUALSCREEN);
-        self.vy = metric(SM_YVIRTUALSCREEN);
-        self.ov_w = metric(SM_CXVIRTUALSCREEN);
-        self.ov_h = metric(SM_CYVIRTUALSCREEN);
+        if self.screen_grows {
+            self.vx = metric(SM_XVIRTUALSCREEN);
+            self.vy = metric(SM_YVIRTUALSCREEN);
+            self.ov_w = metric(SM_CXVIRTUALSCREEN);
+            self.ov_h = metric(SM_CYVIRTUALSCREEN);
+        } else {
+            // The Mac has one scanout, at the Windows desktop origin.
+            self.vx = 0;
+            self.vy = 0;
+            self.ov_w = metric(SM_CXSCREEN);
+            self.ov_h = metric(SM_CYSCREEN);
+        }
         self.fit_pack_area();
     }
 
@@ -434,6 +443,7 @@ impl Helper {
             // A larger screen may have room for an overflow cell, and a window cut to the old screen gets its whole size back.
             c.cell_w = (if c.src_w > 0 { c.src_w - c.in_l - c.in_r } else { c.cell_w }).min(ov_w);
             c.cell_h = (if c.src_h > 0 { c.src_h - c.in_t - c.in_b } else { c.cell_h }).min(ov_h);
+            c.move_at = 0;
             // Every window is placed again, in order, so the packing is the one the need was worked out for.
             if !c.popup {
                 c.placed = false;
@@ -494,8 +504,11 @@ impl Helper {
                     self.arm_work(if since >= TITLE_MS { DEBOUNCE_MS } else { TITLE_MS - since });
                 }
             }
-            // foreground only changes the "focus" flag, found by the next pass
-            EV_FOREGROUND => self.kick(),
+            EV_FOREGROUND => {
+                // Remember which overlapping window stayed on top when focus goes elsewhere.
+                self.scan_due |= self.cells.values().any(|c| c.overflow);
+                self.kick();
+            }
             EV_DESTROY => {
                 if self.cells.contains(h) {
                     self.scan_due = true;

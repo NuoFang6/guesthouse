@@ -112,6 +112,7 @@ GHScreenUI *gh_screen_ui_create(const char *title, const char *subtitle, const c
     ui->view = view;
     ui->window = win;
     ui->presenter = view.presenter;
+    GHAppsSetCursorHost(view);
 #ifdef GH_TEST_FULL_DRAG
     GHTestAttach(ui);
 #endif
@@ -138,6 +139,7 @@ void gh_screen_ui_destroy(GHScreenUI *ui) {
     ui->view = nil;
     ui->window = nil;
     ui->presenter = nil;
+    GHAppsSetCursorHost(nil);
     free(ui);
 }
 
@@ -194,6 +196,7 @@ void gh_screen_ui_set_pointer_note(GHScreenUI *ui, const char *note_or_null) {
             v.notePill.hidden = YES;
         }
         [v refreshDirectDisplaySnapshot];
+        GHAppsSetNote(GHAppsActive() ? note : nil);
     });
 }
 
@@ -356,7 +359,8 @@ void gh_screen_ui_set_cursor(
     dispatch_async(dispatch_get_main_queue(), ^{
         v.cursorAppearance = appearance;
         NSPoint point = [v convertPoint:v.window.mouseLocationOutsideOfEventStream fromView:nil];
-        if ([v.pillView containsWindowPoint:point]) {
+        BOOL overPill = (!GHAppsActive() || v.window.visible) && [v.pillView containsWindowPoint:point];
+        if (overPill) {
             [NSCursor.arrowCursor set];
         } else if (appearance == GH_CURSOR_HIDDEN) {
             [v.hiddenCursor set];

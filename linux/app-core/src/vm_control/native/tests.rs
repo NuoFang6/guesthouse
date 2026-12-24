@@ -94,10 +94,18 @@ fn a_stop_that_was_refused_or_not_answered_is_judged_by_where_the_guest_stands()
     assert_eq!(vm.stop().unwrap_err().kind(), ErrorKind::NotConnected, "it was lost, and the guest runs");
 
     server.lose_stop_reply.store(true, Ordering::SeqCst);
-    assert!(matches!(vm.stop(), Ok(Stop::Held)), "only the answer was lost");
+    assert!(matches!(vm.stop_with_warning(), Ok((Stop::Held, None))), "only the answer was lost");
 
     server.fail_stop.store(true, Ordering::SeqCst);
-    assert!(matches!(vm.stop(), Ok(Stop::Held)), "a disk would not flush, and the guest is held");
+    match vm.stop_with_warning() {
+        Ok((Stop::Held, Some(warning))) => {
+            assert_eq!(
+                (warning.kind(), warning.to_string()),
+                (ErrorKind::Other, "vcpu barrier busy".to_owned())
+            );
+        }
+        other => panic!("expected held with flush warning, got {other:?}"),
+    }
 }
 
 #[test]
@@ -142,12 +150,18 @@ fn a_refused_stop_goes_by_what_the_refusal_says_of_the_guest() {
             }
             listener
         });
-        let stopped = vm(&scratch).stop();
+        let stopped = vm(&scratch).stop_with_warning();
         match held {
-            "held" => assert!(matches!(stopped, Ok(Stop::Held)), "{stopped:?}"),
+            "held" => match stopped {
+                Ok((Stop::Held, Some(warning))) => assert_eq!(warning.to_string(), "disk full"),
+                other => panic!("{other:?}"),
+            },
             "runs" => assert_eq!(stopped.unwrap_err().to_string(), "disk full"),
             // An older VMM doesn't say, so the note that the machine is paused has to stay.
-            _ => assert!(matches!(stopped, Ok(Stop::Unconfirmed(_))), "{stopped:?}"),
+            _ => match stopped {
+                Ok((Stop::Unconfirmed(why), None)) => assert_eq!(why.to_string(), "disk full"),
+                other => panic!("{other:?}"),
+            },
         }
         drop(server.join().unwrap());
     }

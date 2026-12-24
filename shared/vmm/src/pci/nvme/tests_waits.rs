@@ -30,6 +30,27 @@ fn give(h: &NvmeTestHarness, nth: u16, opcode: u8, gpa: u64) {
 }
 
 #[test]
+fn disabling_the_cache_waits_for_a_single_direct_write() {
+    let disk = Arc::new(HeldDisk::default());
+    let mut h = controller(&disk);
+    let nvme = Arc::clone(&h.nvme);
+    thread::scope(|scope| {
+        let hold = disk.hold();
+        give(&h, 0, IO_WRITE, WR_DATA_BASE);
+        disk.wait_asked(1);
+        let disable = scope.spawn(|| {
+            h.submit_admin(ADM_SET_FEATURES, 0, 0, 0, u32::from(FID_VOLATILE_WRITE_CACHE), 0, 0, 0)
+        });
+        until("cache disable did not start", || !nvme.core.vwc_enabled.load(Ordering::Acquire));
+        assert!(!disable.is_finished());
+        drop(hold);
+        assert_eq!(disable.join().unwrap(), (0, NVME_SUCCESS));
+    });
+    assert_eq!(*disk.flushes.lock().unwrap(), [1]);
+    assert_eq!(h.reap_cqe(super::tests::IO_CQ1_GPA, 1, &mut 0, &mut 1, QUEUE), (0, 0, NVME_SUCCESS));
+}
+
+#[test]
 fn a_pause_flushes_the_disk_after_the_write_it_is_at() {
     let disk = Arc::new(HeldDisk::default());
     let h = controller(&disk);

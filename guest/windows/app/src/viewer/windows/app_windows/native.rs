@@ -5,8 +5,9 @@
 use std::ffi::c_void;
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, RECT};
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DwmSetWindowAttribute};
+use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
-use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW};
+use windows_sys::Win32::System::Threading::{OpenProcess, OpenProcessToken, QueryFullProcessImageNameW};
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
 /// A window, by its handle.
@@ -337,6 +338,30 @@ pub fn full_path_of(pid: u32) -> String {
         let read = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut size) != 0;
         CloseHandle(process);
         if read { String::from_utf16_lossy(&path[..(size as usize).min(1024)]) } else { String::new() }
+    }
+}
+
+/// Whether a process runs as administrator or does not say. Input from this one does not reach it.
+pub fn process_out_of_reach(pid: u32) -> bool {
+    // SAFETY: the handles are closed below, and the answer goes into a local of the size said.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return true;
+        }
+        let mut token = std::ptr::null_mut();
+        let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token) != 0;
+        CloseHandle(process);
+        if !opened {
+            return true;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let size = size_of::<TOKEN_ELEVATION>() as u32;
+        let mut got = 0;
+        let read =
+            GetTokenInformation(token, TokenElevation, (&raw mut elevation).cast(), size, &mut got) != 0;
+        CloseHandle(token);
+        !read || elevation.TokenIsElevated != 0
     }
 }
 

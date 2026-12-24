@@ -22,7 +22,9 @@ impl AppWindowsHub {
             && !is_sec
         {
             match hc {
-                HostChange::Restore => self.send_request(Request::Restore { id: cell_id }),
+                HostChange::Restore => {
+                    self.send_request(Request::Restore { id: cell_id });
+                }
                 HostChange::Nothing => {}
             }
         }

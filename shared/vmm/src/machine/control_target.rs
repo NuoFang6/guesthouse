@@ -68,7 +68,8 @@ impl VmControlTarget for MachineControlTarget {
         // 2. Flush all block devices (NVMe + virtio-blk) and persistent UEFI NVRAM. The machine stands still
         //    whatever comes of it, and the host takes an error for a machine that runs on.
         let nvme = self.nvme_primary.iter().chain(&self.nvme_extras);
-        for error in flush_disks(PAUSE_PATIENCE, nvme, &self.blk_devices, &[]) {
+        let stick = self.xhci.as_ref().and_then(|x| x.stick.as_ref());
+        for error in flush_disks(PAUSE_PATIENCE, nvme, &self.blk_devices, &[], stick) {
             eprintln!("guesthouse-vmm: a pause did not save everything: {error}");
         }
         if let Err(e) = self.pflash1.sync() {

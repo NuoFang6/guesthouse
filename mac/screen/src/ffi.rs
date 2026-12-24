@@ -110,6 +110,7 @@ pub struct GHScreenCallbacks {
     pub on_output_retry: Option<unsafe extern "C" fn(*mut c_void)>,
     pub on_will_terminate: Option<unsafe extern "C" fn(*mut c_void)>,
     pub app_pins: Option<unsafe extern "C" fn(*const c_char) -> *mut c_char>,
+    pub on_app_targets: Option<unsafe extern "C" fn(*mut c_void, bool)>,
 }
 
 unsafe extern "C" {

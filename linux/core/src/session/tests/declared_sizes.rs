@@ -55,6 +55,49 @@ fn a_video_surface_too_big_to_map_is_refused() {
     assert_eq!(status_of(&reply), Status::NO_VIDEO_MEMORY.0);
 }
 
+/// The daemon's own record of a surface 64 pixels wide.
+fn record(height: u32, pitch: u32) -> Vec<u8> {
+    let mut record = b"GPVS".to_vec();
+    record.resize(32, 0);
+    set_u32(&mut record, 8, 64);
+    set_u32(&mut record, 12, height);
+    set_u32(&mut record, 20, pitch);
+    record
+}
+
+#[test]
+fn a_surface_with_no_size_gets_the_least_a_standard_one_has() {
+    for (height, pitch) in [(0, 256), (64, 0)] {
+        let mut session = session();
+        let reply = send(&mut session, &create_message(0, &[private(0x2000), record(height, pitch)]));
+        assert_eq!(status_of(&reply), SUCCESS, "{height} {pitch}");
+        let mut sizes: Vec<u64> = session.allocations.values().map(|allocation| allocation.size).collect();
+        sizes.sort_unstable();
+        assert_eq!(sizes, [0x2000, 0x1_0000], "{height} {pitch}");
+    }
+}
+
+#[test]
+fn a_surface_with_no_size_grows_to_what_its_first_map_needs() {
+    let mut session = session();
+    let (_, surface) = allocate(&mut session, record(0, 256));
+    let (address, status) = map(&mut session, surface, 0, 0, 0x20);
+    assert_eq!(status, SUCCESS);
+    assert_ne!(address, 0);
+    assert_eq!(session.allocations[&surface].size, 0x2_0000);
+    assert_eq!(session.allocations[&surface].mappings[0].length, 0x2_0000);
+}
+
+#[test]
+fn the_guests_own_pages_are_at_least_one() {
+    for (height, pitch) in [(0, 256), (64, 0)] {
+        let mut session = session();
+        let reply = send(&mut session, &create_message(0x20, &[private(0x2000), record(height, pitch)]));
+        assert_eq!(status_of(&reply), Status::INVALID_PARAMETER.0, "{height} {pitch}");
+        assert!(session.allocations.is_empty());
+    }
+}
+
 #[test]
 fn page_lists_stop_at_the_size_of_the_allocation() {
     let mut session = session();

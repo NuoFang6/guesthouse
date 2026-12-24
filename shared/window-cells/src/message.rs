@@ -299,6 +299,9 @@ pub enum Launch {
     Path { path: String, args: String },
 }
 
+/// Windows' WHEEL_DELTA: one notch of a mouse wheel.
+pub const WHEEL_NOTCH: i32 = 120;
+
 /// What the host asks of the helper. Each goes with a number the answer repeats.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
@@ -310,6 +313,22 @@ pub enum Request {
     /// a click on Windows' desktop does, so that an open menu closes. A helper that does not know the
     /// request refuses it and goes on as before.
     Blur,
+    /// Type Unicode text into the foreground app window (for Option characters, dead keys and input
+    /// methods that physical key codes cannot express). When `id` is set, the helper checks right
+    /// before `SendInput` that that window still has the foreground; an older helper ignores `id`,
+    /// and a helper that does not know `text` refuses it and goes on as before.
+    Text {
+        id: String,
+        text: String,
+    },
+    /// Turn the wheel where the pointer is, in parts of [`WHEEL_NOTCH`]: positive `up` and `left`. A
+    /// trackpad moves by less than a notch, which the guest's own mouse cannot say. Many come in a
+    /// second, so only a refusal is answered, and a turn of nothing: that one asks whether the helper
+    /// can. A helper that does not know the request refuses it.
+    Wheel {
+        up: i32,
+        left: i32,
+    },
     Minimize {
         id: String,
     },
@@ -366,6 +385,8 @@ impl Request {
         match self {
             Self::Focus { .. } => "focus",
             Self::Blur => "blur",
+            Self::Text { .. } => "text",
+            Self::Wheel { .. } => "wheel",
             Self::Minimize { .. } => "minimize",
             Self::Restore { .. } => "restore",
             Self::Close { .. } => "close",
@@ -398,6 +419,9 @@ impl Request {
             Self::Apps { icons } => json!({"t": t, "n": n, "icons": icons}),
             Self::Icon { id, size } => json!({"t": t, "n": n, "id": id, "size": size}),
             Self::Layout | Self::Blur => json!({"t": t, "n": n}),
+            Self::Text { id, text } if id.is_empty() => json!({"t": t, "n": n, "text": text}),
+            Self::Text { id, text } => json!({"t": t, "n": n, "id": id, "text": text}),
+            Self::Wheel { up, left } => json!({"t": t, "n": n, "up": up, "left": left}),
             Self::Scale { percent } => json!({"t": t, "n": n, "percent": percent}),
             Self::Screen { floor, ceiling } => json!({"t": t, "n": n, "floor": floor, "ceiling": ceiling}),
             Self::Can { maximize } => json!({"t": t, "n": n, "maximize": maximize}),
