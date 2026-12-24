@@ -67,9 +67,9 @@ impl<W: Work> Service<W> {
                 self.work.end(&vm_id(&name));
             }
         }
-        // An ended machine's boot ends, and its forwards are taken away, on their own threads.
-        let mut time = stops.time();
-        while time.look(clock()) < UNMAKE_WAIT && !self.still_on().is_empty() {
+        // An ended machine's boot ends, and its forwards are taken away, on their own threads. What the guests were
+        // late is taken from this, as Windows waits no longer for it.
+        while time.look(clock()) < grace + UNMAKE_WAIT && !self.still_on().is_empty() {
             thread::sleep(Duration::from_millis(50));
         }
     }

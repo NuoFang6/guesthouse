@@ -200,8 +200,8 @@ fn a_stop_with_this_pc_goes_by_the_clock() {
     });
     assert_eq!(*setup.service.work.hurried.lock().unwrap(), ["guesthouse-win"]);
     assert_eq!(*setup.service.work.ended.lock().unwrap(), ["guesthouse-win"]);
-    // Each of its two waits may be a look late.
-    assert!(gap * looks.get() <= GRACE + UNMAKE_WAIT + gap * 4, "{} looks", looks.get());
+    // The first look is at 0, and only the last one may be late.
+    assert!(gap * (looks.get() - 1) < GRACE + UNMAKE_WAIT + gap, "{} looks", looks.get());
     ends.store(true, Ordering::SeqCst);
     wait_until(
         "the machine having gone",
