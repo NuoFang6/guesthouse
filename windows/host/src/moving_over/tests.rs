@@ -1,5 +1,6 @@
 use super::*;
 use crate::firmware_state::{refusal_on_hyper_v, refusal_on_the_own};
+use crate::settings::DriveChoice;
 use crate::snapshots::repair;
 use crate::snapshots::tests::whole_life::cut_after;
 use crate::snapshots::tests::{Fake, Machine, copy_all, machine, read, write};
@@ -137,6 +138,20 @@ fn a_machine_with_nothing_to_move_is_refused() {
     // Without Hyper-V's file there is nothing to go back to.
     is_set_up(true);
     assert!(may_move(disk).unwrap_err().contains("no way back"));
+}
+
+/// Whichever VMM ran it, its files would give another reason each time, and none that fits.
+#[test]
+fn a_machine_on_this_pcs_own_partitions_is_told_that_it_needs_no_move() {
+    let m = from_hyper_v("move-partitions", Guest::Linux);
+    let with_a_disk = BootSettings::new("m", m.disk.clone());
+    has_a_disk(&with_a_disk).unwrap();
+    let on_partitions = BootSettings { drive: Some(DriveChoice::numbered(1, &[1, 2])), ..with_a_disk };
+    let refused = has_a_disk(&on_partitions).unwrap_err();
+    for part in ["this PC's own partitions", "nothing to move", "turn on Native Backend on its Hardware page"]
+    {
+        assert!(refused.contains(part), "{refused}");
+    }
 }
 
 #[test]
