@@ -3,7 +3,7 @@
 //!
 //! Hyper-V has five registers for a guest to put numbers in, and one with which it says that they are there. Windows
 //! writes the code of its blue screen and what belongs to that, and Linux where its kernel was. On Hyper-V they come
-//! into the PC's event log, and here into the machine's log. The guest does it as its last act, so without this a
+//! into the PC's event log, and here into the machine's log. The guest does it while it crashes, and without this a
 //! crash looks like any other restart.
 
 use std::fmt;
