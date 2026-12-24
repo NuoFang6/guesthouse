@@ -210,6 +210,8 @@ impl<'a> Task<'a> {
         }
     }
 
+    /// Only for the task program: the process that says a step counts as the machine's task until it calls
+    /// `finish` or ends.
     pub fn step(&self, text: &str) {
         println!("{} {} {text}", clock_text(), self.action);
         #[cfg(test)]
