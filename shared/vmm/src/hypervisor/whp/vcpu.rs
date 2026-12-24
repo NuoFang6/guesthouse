@@ -9,6 +9,7 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{E_FAIL, E_INVALIDARG, S_OK};
 use windows_sys::Win32::System::Hypervisor::*;
@@ -26,6 +27,11 @@ use crate::error::VmmError;
 use crate::mem::GuestMemory;
 use crate::mmio::MmioRouter;
 use crate::pio::PioRouter;
+
+/// How often a processor asks for a piece of RAM that Windows refuses, in case the PC is short of memory only for
+/// now. That takes 10 seconds or a little more.
+const TRIES: u32 = 1000;
+const BETWEEN_TRIES: Duration = Duration::from_millis(10);
 
 /// Why [`WhpVcpu::run`] came back.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,6 +75,8 @@ pub struct WhpVcpu {
     pio: Arc<PioRouter>,
     mmio: Arc<MmioRouter>,
     vmbus: Option<Arc<dyn VmbusExitHandler>>,
+    /// How often Windows refused it RAM since it last got some.
+    refused: u32,
     /// A device's panic, which can't unwind through the emulator. [`Self::run`] goes on with it.
     panicked: Cell<Option<Box<dyn Any + Send>>>,
 }
@@ -109,7 +117,8 @@ impl WhpVcpu {
             unsafe { (partition.api.WHvEmulatorDestroyEmulator)(emulator) };
             return Err(err);
         }
-        Ok(Self { partition, index, emulator, irq, mem, pio, mmio, vmbus: None, panicked: Cell::new(None) })
+        let panicked = Cell::new(None);
+        Ok(Self { partition, index, emulator, irq, mem, pio, mmio, vmbus: None, refused: 0, panicked })
     }
 
     /// Hand the guest's messages for a VMBus to this one.
@@ -121,9 +130,8 @@ impl WhpVcpu {
         WhpVcpuCanceller { partition: Arc::clone(&self.partition), index: self.index }
     }
 
-    /// Run the guest until it needs something from us, and see to that.
-    pub fn run(&mut self) -> WhpExit {
-        let taken = self.partition.mappings.taken();
+    /// Have the guest go on until it leaves, whatever for.
+    fn enter(&mut self) -> Result<WHV_RUN_VP_EXIT_CONTEXT, VmmError> {
         let mut exit = Aligned(WHV_RUN_VP_EXIT_CONTEXT::default());
         // SAFETY: `exit` has the size said and the alignment Windows gives it, and `&mut self` makes this the only thread to run it.
         let result = unsafe {
@@ -134,10 +142,39 @@ impl WhpVcpu {
                 size_of::<WHV_RUN_VP_EXIT_CONTEXT>() as u32,
             )
         };
-        if let Err(err) = check("WHvRunVirtualProcessor", result) {
-            return WhpExit::Fatal(format!("processor {}: {err}", self.index));
-        }
-        let Aligned(exit) = exit;
+        check("WHvRunVirtualProcessor", result).map(|()| exit.0)
+    }
+
+    /// Run the guest until it needs something from us, and see to that. If that is a piece of its RAM, it goes on at
+    /// once. A cancel meanwhile isn't lost, it ends the next run.
+    pub fn run(&mut self) -> WhpExit {
+        let exit = loop {
+            let given = self.partition.mappings.given();
+            let exit = match self.enter() {
+                Ok(exit) => exit,
+                Err(err) => return WhpExit::Fatal(format!("processor {}: {err}", self.index)),
+            };
+            if exit.ExitReason != WHvRunVpExitReasonMemoryAccess {
+                break exit;
+            }
+            // SAFETY: this exit reason goes with the memory member.
+            let gpa = unsafe { exit.Anonymous.MemoryAccess.Gpa };
+            // Before all else, as a hypercall may have its parameters where the guest hasn't been yet.
+            match self.partition.mappings.access(&self.partition, gpa, given) {
+                Access::Again => self.refused = 0,
+                Access::Failed(err) => {
+                    self.refused += 1;
+                    if self.refused >= TRIES {
+                        let what = format!("processor {} can't have its RAM at 0x{gpa:x}: {err}", self.index);
+                        return WhpExit::Fatal(what);
+                    }
+                    // The same instruction asks again, unless the VM is to pause or end by then.
+                    std::thread::sleep(BETWEEN_TRIES);
+                    return WhpExit::Handled;
+                }
+                Access::ToDo => break exit,
+            }
+        };
         let handled = |result: Result<(), VmmError>| match result {
             Ok(()) => WhpExit::Handled,
             Err(err) => WhpExit::Fatal(format!("processor {}: {err}", self.index)),
@@ -167,16 +204,6 @@ impl WhpVcpu {
                 let access = unsafe { exit.Anonymous.MemoryAccess };
                 if synic::is_call(&access) {
                     return handled(synic::refuse_address(&self.partition, self.index, &exit.VpContext));
-                }
-                match self.partition.mappings.access(access.Gpa, taken) {
-                    Access::Again => return WhpExit::Handled,
-                    Access::Lost => {
-                        return WhpExit::Fatal(format!(
-                            "processor {} needs RAM at 0x{:x} that Windows didn't give the guest again",
-                            self.index, access.Gpa
-                        ));
-                    }
-                    Access::ToDo => {}
                 }
                 // SAFETY: as with a port.
                 let result = unsafe {
@@ -433,7 +460,17 @@ unsafe extern "system" fn on_translate(
     unsafe {
         let vcpu = vcpu(context);
         let p = &vcpu.partition;
-        let result = (p.api.WHvTranslateGva)(p.handle, vcpu.index, gva, flags, &mut translated, gpa);
+        let mut translate =
+            || (p.api.WHvTranslateGva)(p.handle, vcpu.index, gva, flags, &mut translated, gpa);
+        let mut result = translate();
+        // It fails where page tables are in RAM that the guest doesn't have yet, and doesn't say where that is.
+        // Another processor may have been given that by now, so this tries again in any case.
+        if result < 0 {
+            if let Err(err) = p.mappings.give_all(p) {
+                eprintln!("guesthouse-vmm: a guest can't have the rest of its RAM: {err}");
+            }
+            result = translate();
+        }
         *code = translated.ResultCode;
         result
     }

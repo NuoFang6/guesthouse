@@ -282,6 +282,17 @@ impl GuestMemory {
         Some(aligned_len)
     }
 
+    /// As [`Self::discard_range`], which takes too little time here to be stopped.
+    #[cfg(unix)]
+    pub(crate) fn discard_range_until(
+        &self,
+        gpa: u64,
+        len: usize,
+        _stopped: impl Fn() -> bool,
+    ) -> Option<usize> {
+        self.discard_range(gpa, len)
+    }
+
     /// Overwrite all guest RAM with zeros and return how many bytes that took. Waits for the
     /// transfers in flight. The caller keeps vCPUs and devices from starting new ones.
     ///

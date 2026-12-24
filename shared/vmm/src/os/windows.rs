@@ -31,7 +31,9 @@ use windows_sys::Win32::System::Memory::{
     VirtualAlloc2, VirtualFree, VirtualUnlock,
 };
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, GetSystemTimeAsFileTime, SYSTEM_INFO};
+use windows_sys::Win32::System::SystemInformation::{
+    GetSystemInfo, GetSystemTimeAsFileTime, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
+};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetCurrentThread, GetThreadTimes, INFINITE, ResetEvent, SetEvent,
     SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
@@ -394,6 +396,15 @@ pub unsafe fn map_guest_ram(raw: RawObject, size: usize) -> io::Result<NonNull<u
         unsafe { VirtualFree(place, 0, MEM_RELEASE) };
         err
     })
+}
+
+/// Whether the PC has RAM left for more than what is needed right now: a sixteenth of all, and half a GiB at least.
+pub fn has_ram_to_spare() -> bool {
+    const LEAST: u64 = 512 << 20;
+    let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: a structure of the size said.
+    let known = unsafe { GlobalMemoryStatusEx(&raw mut status) } != 0;
+    known && status.ullAvailPhys > LEAST.max(status.ullTotalPhys / 16)
 }
 
 /// Take back a mapping of [`map_guest_ram`].
