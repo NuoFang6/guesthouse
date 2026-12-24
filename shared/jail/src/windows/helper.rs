@@ -1,8 +1,9 @@
 //! What a jail gives a program that does one thing for a machine and reads what its guest says, such as its TPM.
 //!
 //! As for a machine's own program, each machine's has a container of its own that Windows keeps nothing of, see
-//! [`super::machine`]. It has no capabilities at all. If it needs a file, whoever starts it opens that and
-//! hands it down with [`Jail::spawn_with`], and so no file's access list has to name the container.
+//! [`super::machine`]. It has no capability but the one that every start has for itself, see
+//! [`super::own_access`]. If it needs a file, whoever starts it opens that and hands it down with
+//! [`Jail::spawn_with`], and so no file's access list has to name the container.
 
 use super::{Jail, Runs};
 

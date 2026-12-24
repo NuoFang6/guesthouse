@@ -92,7 +92,7 @@ fn container_of(token: &OwnedHandle) -> io::Result<(bool, bool, bool)> {
 }
 
 /// Whether Windows would let the token's owner read a file with the security `sddl`.
-fn may_read(token: &OwnedHandle, sddl: &str) -> io::Result<bool> {
+pub(super) fn may_read(token: &OwnedHandle, sddl: &str) -> io::Result<bool> {
     let mut asking: HANDLE = null_mut();
     // SAFETY: the token is open, no attributes are given, and `asking` is a place for a handle.
     check(unsafe {
@@ -130,7 +130,7 @@ fn may_read(token: &OwnedHandle, sddl: &str) -> io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::Container;
+    use super::super::{Container, OwnAccess};
     use super::*;
 
     #[test]
@@ -168,7 +168,8 @@ mod tests {
     fn a_container_with_more_than_a_jails_is_not_taken_for_one() {
         let of = |capabilities: &[&str]| {
             let container = Container::derive("guesthouse.jail-test.one").unwrap();
-            container_of(&machine::token(&container, capabilities).unwrap()).unwrap()
+            let own_access = OwnAccess::new().unwrap();
+            container_of(&machine::token(&container, capabilities, &own_access).unwrap()).unwrap()
         };
         // Windows makes a container a less privileged one as it starts a program in it, and not before.
         assert_eq!(of(&machine::CAPABILITIES), (true, false, true));

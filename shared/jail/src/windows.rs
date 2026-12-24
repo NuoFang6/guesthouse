@@ -3,15 +3,18 @@
 //! [`from_inside`], so the parent starts it jailed, with the same three promises as on Linux:
 //!
 //! - Files and network, as Landlock holds them: the program runs in a less privileged AppContainer
-//!   with no capabilities. It may open only what's granted to that container by name, which is the
-//!   program's own file, or to every restricted package, which is the system's DLLs; what's granted
-//!   to all application packages, most of Program Files and the registry among them, it may not. It
-//!   has no network at all, loopback included.
+//!   with no capability that opens anything of the system's or the user's. It may open only what's
+//!   granted to that container by name, which is the program's own file, or to every restricted
+//!   package, which is the system's DLLs; what's granted to all application packages, most of
+//!   Program Files and the registry among them, it may not. It has no network at all, loopback
+//!   included.
 //! - System calls, as seccomp holds them: it can make no win32k calls, so the window manager's half
 //!   of the kernel is out of reach, and it can't make code at run time, load DLLs from a share or a
 //!   low-integrity file, take extension DLLs into itself, or use a handle that isn't valid.
 //! - No new privileges: it can start no process, by policy and by its job, and it stops when the
 //!   job's last handle closes, so it can't outlive the program that started it.
+//!
+//! No other jailed program can open it either, one in the same container included (`own_access.rs`).
 //!
 //! Its standard input, output and error are the handles the parent gives, and nothing else is
 //! inherited, the parent's environment included. That's how the guest's bytes get in and the checked
@@ -67,10 +70,12 @@ mod handed_down;
 mod helper;
 mod machine;
 mod network;
+mod own_access;
 mod unjailed;
 
 pub use applied::{Applied, applied};
 pub use handed_down::{HandedDown, start_apart};
+use own_access::OwnAccess;
 pub use unjailed::start_unjailed;
 
 /// Process mitigations, by the bits Windows' SDK gives them in the first word of
@@ -277,6 +282,7 @@ impl Jail {
     ) -> io::Result<Jailed> {
         let container = self.container()?;
         self.let_at_files(&container)?;
+        let own_access = OwnAccess::new()?;
         // The program of a machine is one for all of them, installed where Windows lets every container run
         // it. A line for each in its access list would only make that longer.
         let token = match self.runs {
@@ -285,20 +291,21 @@ impl Jail {
                     .map_err(|error| about(program, &error))?;
                 None
             }
-            Runs::Machine => Some(machine::token(&container, &machine::CAPABILITIES)?),
-            Runs::Network => Some(machine::token(&container, &network::CAPABILITIES)?),
+            Runs::Machine => Some(machine::token(&container, &machine::CAPABILITIES, &own_access)?),
+            Runs::Network => Some(machine::token(&container, &network::CAPABILITIES, &own_access)?),
             Runs::NetworkWithThisPc => Some(network::token_with_this_pc()?),
-            Runs::Helper => Some(machine::token(&container, &[])?),
+            Runs::Helper => Some(machine::token(&container, &[], &own_access)?),
         };
         let job = job(self.memory_limit)?;
 
         let standard = [&handles.stdin, &handles.stdout, &handles.stderr];
         let handed = HandedDown::new(standard.into_iter().flatten().chain(&more).map(AsHandle::as_handle))?;
 
+        let mut capability = own_access.capability();
         let mut capabilities = SECURITY_CAPABILITIES {
             AppContainerSid: container.sid,
-            Capabilities: null_mut(),
-            CapabilityCount: 0,
+            Capabilities: &raw mut capability,
+            CapabilityCount: 1,
             Reserved: 0,
         };
         let mitigations: u64 = mitigation::ALL;
@@ -348,9 +355,10 @@ impl Jail {
         // its standard handles are all it talks through.
         let flags =
             EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS | CREATE_SUSPENDED;
-        // SAFETY: both strings and the environment end as they should and outlive the call, the command
-        // line is writable as the call needs, the startup information and its attribute list are filled above, and the token,
-        // where there is one, is open.
+        let access = own_access.attributes();
+        // SAFETY: both strings and the environment end as they should and outlive the call, as does the access
+        // list, the command line is writable as the call needs, the startup information and its attribute list
+        // are filled above, and the token, where there is one, is open.
         check(unsafe {
             let (application, line) = (application.as_ptr(), command_line.as_mut_ptr());
             let startup = &raw const startup.StartupInfo;
@@ -359,8 +367,8 @@ impl Jail {
                 None => CreateProcessW(
                     application,
                     line,
-                    null(),
-                    null(),
+                    &access,
+                    &access,
                     1,
                     flags,
                     environment,
@@ -372,8 +380,8 @@ impl Jail {
                     token.as_raw_handle(),
                     application,
                     line,
-                    null(),
-                    null(),
+                    &access,
+                    &access,
                     1,
                     flags,
                     environment,
@@ -395,6 +403,8 @@ impl Jail {
             unsafe { TerminateProcess(process.as_raw_handle(), 1) };
             return Err(error);
         }
+        // Should this fail, or the next, the job's last handle closes and ends it.
+        own_access.set_for_what_it_makes(&process)?;
         // SAFETY: the thread is open, and suspended once, by CREATE_SUSPENDED.
         if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
             return Err(io::Error::last_os_error());

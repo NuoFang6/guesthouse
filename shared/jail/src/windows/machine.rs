@@ -14,7 +14,7 @@
 //! It has no network, this PC's own services included. It's Windows' own filter that refuses each connection,
 //! as the program is in a container without a capability for it.
 
-use super::{Container, Jail, Runs, check, own_token, token_information, wide};
+use super::{Container, Jail, OwnAccess, Runs, check, own_token, token_information, wide};
 use std::ffi::{CStr, OsStr};
 use std::io;
 use std::mem::transmute;
@@ -94,7 +94,7 @@ fn container_name(id: u128) -> String {
 }
 
 /// The token without its privileges but one, and with `group` only for what that is denied.
-fn less_of(own: &OwnedHandle, group: WELL_KNOWN_SID_TYPE) -> io::Result<OwnedHandle> {
+pub(super) fn less_of(own: &OwnedHandle, group: WELL_KNOWN_SID_TYPE) -> io::Result<OwnedHandle> {
     let mut size = SECURITY_MAX_SID_SIZE;
     let mut sid = [0u32; SECURITY_MAX_SID_SIZE as usize / size_of::<u32>()];
     let sid: PSID = sid.as_mut_ptr().cast();
@@ -121,7 +121,11 @@ fn less_of(own: &OwnedHandle, group: WELL_KNOWN_SID_TYPE) -> io::Result<OwnedHan
 }
 
 /// This process's token with as little left of the user as the machine's files need, in the container.
-pub(super) fn token(container: &Container, capabilities: &[&str]) -> io::Result<OwnedHandle> {
+pub(super) fn token(
+    container: &Container,
+    capabilities: &[&str],
+    own_access: &OwnAccess,
+) -> io::Result<OwnedHandle> {
     let create_app_container_token = look_up(c"CreateAppContainerToken")?;
     let own = own_token(TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY)?;
     let less = less_of(&own, NOT_ITS_GROUP)?;
@@ -129,11 +133,11 @@ pub(super) fn token(container: &Container, capabilities: &[&str]) -> io::Result<
     let mut capabilities: Vec<_> = named
         .iter()
         .map(|capability| SID_AND_ATTRIBUTES { Sid: capability.sid(), Attributes: SE_GROUP_ENABLED })
+        .chain([own_access.capability()])
         .collect();
     let capabilities = SECURITY_CAPABILITIES {
         AppContainerSid: container.sid,
-        // Windows refuses an empty list that is somewhere.
-        Capabilities: if capabilities.is_empty() { null_mut() } else { capabilities.as_mut_ptr() },
+        Capabilities: capabilities.as_mut_ptr(),
         CapabilityCount: capabilities.len() as u32,
         Reserved: 0,
     };

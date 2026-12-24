@@ -1,7 +1,7 @@
 //! The case for the jail of a machine's program: whoever starts it tries a list of things that all work, and
 //! the same list is refused on the inside, where only what the machine was let at works.
 
-use crate::windows_attempts::{ask_dns, groups, job, policy, put_a_reparse_point};
+use crate::windows_attempts::{ask_dns, capabilities, groups, job, policy, put_a_reparse_point};
 use guesthouse_jail::windows::{Handles, Jail, applied};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -15,7 +15,7 @@ use std::thread;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{ERROR_NETWORK_ACCESS_DENIED, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::{
-    GetTokenInformation, TOKEN_PRIVILEGES, TOKEN_QUERY, TokenCapabilities, TokenGroups, TokenPrivileges,
+    GetTokenInformation, TOKEN_PRIVILEGES, TOKEN_QUERY, TokenGroups, TokenPrivileges,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, WRITE_DAC,
@@ -261,9 +261,8 @@ fn read_by_the_network(folder: &Path) -> io::Result<()> {
 /// Every limit that nothing in [`attempts`] would miss, read back from Windows.
 fn is_held() {
     // The hypervisor's, and the one for which of Windows' features are on. None is for a network.
-    let capabilities: Vec<String> = groups(TokenCapabilities).into_iter().map(|(sid, _)| sid).collect();
     assert_eq!(
-        capabilities,
+        capabilities(),
         [
             "S-1-15-3-1024-1350733694-1533467442-3402045280-1710179238-1008639688-2282869650-3611451526-669908847",
             "S-1-15-3-1024-1045063015-423899465-3012769174-65638258-1865874412-2349348127-763856749-1075684855",

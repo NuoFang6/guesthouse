@@ -9,6 +9,7 @@ use windows_sys::Win32::NetworkManagement::Dns::{DNS_QUERY_NO_WIRE_QUERY, DNS_TY
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
     GetTokenInformation, SID_AND_ATTRIBUTES, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
+    TokenCapabilities,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::JobObjects::{JOBOBJECTINFOCLASS, QueryInformationJobObject};
@@ -82,6 +83,15 @@ pub unsafe fn job<T: Default>(class: JOBOBJECTINFOCLASS) -> T {
     };
     assert_ne!(read, 0, "{}", io::Error::last_os_error());
     found
+}
+
+/// The capabilities of this process, but for the one that each start has for itself, which has to be there.
+pub fn capabilities() -> Vec<String> {
+    let all = groups(TokenCapabilities).into_iter().map(|(sid, _)| sid);
+    let is_its_own = |sid: &String| sid.starts_with("S-1-15-3-1024-") && sid.ends_with("-0-0-0-0-0-0");
+    let (own, others): (Vec<_>, Vec<_>) = all.partition(is_its_own);
+    assert_eq!(own.len(), 1, "{own:?}");
+    others
 }
 
 /// The groups or the capabilities of this process, each with what Windows does with it.
