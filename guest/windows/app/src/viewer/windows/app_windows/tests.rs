@@ -8,7 +8,8 @@ use super::apps::{
 use super::display::{display_line, need_of, offered_from};
 use super::json::{Value, num, parse_object, text};
 use super::link::{
-    Lines, answer_caller, answer_line, cell_json, hello_line, js, layout_cells, state_of, still,
+    Lines, answer_caller, answer_line, answer_with_target_line, cell_json, hello_line, js, layout_cells,
+    layout_focus, state_of, still,
 };
 use super::native::{Hwnd, Rect, WS_THICKFRAME};
 use super::place::{hit, packs_into};
@@ -16,6 +17,19 @@ use super::popups::{edge_margin, is_blank, lum, margins_of, reads_light};
 use super::state::*;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize};
 use std::sync::{Arc, Mutex};
+
+mod connection;
+
+#[test]
+fn a_trackpads_turn_keeps_its_size_and_direction() {
+    use super::wheel::turns;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL};
+    assert_eq!(turns(-7, 0), Some(vec![(MOUSEEVENTF_WHEEL, -7)]));
+    assert_eq!(turns(3, 2), Some(vec![(MOUSEEVENTF_WHEEL, 3), (MOUSEEVENTF_HWHEEL, -2)]));
+    assert_eq!(turns(0, 0), Some(vec![]));
+    assert_eq!(turns(6001, 0), None);
+    assert_eq!(turns(0, i64::MIN + 1), None);
+}
 
 fn quoted(s: &str) -> String {
     let mut out = String::new();
@@ -41,7 +55,16 @@ fn helper() -> Helper {
 }
 
 fn cell(src: Hwnd, w: i32, h: i32) -> Cell {
-    Cell { src, active: true, cell_w: w, cell_h: h, src_w: w, src_h: h, ..Cell::default() }
+    Cell {
+        src,
+        active: true,
+        frame: Rect { l: 0, t: 0, r: w, b: h },
+        cell_w: w,
+        cell_h: h,
+        src_w: w,
+        src_h: h,
+        ..Cell::default()
+    }
 }
 
 // ================================================================ JSON
@@ -96,6 +119,14 @@ fn hello_answer_and_display_lines() {
     );
     assert_eq!(answer_line(3, true, "ignored"), r#"{"t":"answer","re":3,"ok":true}"#);
     assert_eq!(
+        answer_with_target_line(3, true, "ignored", Some(42)),
+        r#"{"t":"answer","re":3,"ok":true,"target":"42"}"#
+    );
+    assert_eq!(
+        answer_with_target_line(3, false, "denied", Some(42)),
+        r#"{"t":"answer","re":3,"ok":false,"error":"denied"}"#
+    );
+    assert_eq!(
         answer_line(-1, false, "no \"window\""),
         r#"{"t":"answer","re":-1,"ok":false,"error":"no \"window\""}"#
     );
@@ -130,7 +161,7 @@ fn a_cell_in_the_layout() {
     c.owner_cell = 7;
     c.maximized = 2;
     let mut out = String::new();
-    cell_json(&mut out, &c, 1, 2, 8);
+    cell_json(&mut out, &c, 1, 2, 8, Some(42));
     assert_eq!(
         out,
         concat!(
@@ -146,7 +177,7 @@ fn a_cell_in_the_layout() {
 fn a_cell_not_placed_has_no_size() {
     let c = cell(5, 300, 200);
     let mut out = String::new();
-    cell_json(&mut out, &c, 1, 2, 0);
+    cell_json(&mut out, &c, 1, 2, 0, None);
     assert!(out.contains(r#""cell":{"x":0,"y":0,"w":0,"h":0}"#), "{out}");
     assert!(out.contains(r#""state":"covered""#), "{out}");
 }
@@ -163,7 +194,7 @@ fn the_state_of_a_cell() {
     assert_eq!(state_of(&c), "minimized");
     let mut popup = cell(2, 10, 10);
     popup.popup = true;
-    assert_eq!(state_of(&popup), "shown");
+    assert_eq!(state_of(&popup), "covered");
 }
 
 // ================================================================ What the layout tells
@@ -191,18 +222,126 @@ fn a_cell_not_whole_waits_at_most_the_limit() {
 const NEW_SIZE_STILL_MS_FOR_TEST: i64 = super::link::NEW_SIZE_STILL_MS;
 
 #[test]
+fn the_mac_can_fit_a_newcomer_while_linux_grows_the_screen() {
+    use super::work::first_check;
+    for grows in [false, true] {
+        let mut helper = helper();
+        helper.screen_grows = grows;
+        helper.cells.insert(cell(1, 800, 500));
+        let mut new = cell(2, 800, 500);
+        new.born_at = 5000;
+        new.in_done = true;
+        new.id_settled = true;
+        new.fg = true;
+        new.frame = Rect { l: 50, t: 60, r: 850, b: 560 };
+        helper.cells.insert(new);
+        helper.place_all(5000, &[]);
+        assert!(layout_cells(&mut helper.cells, 5000, 1000, 800, grows).is_empty());
+        assert_eq!(first_check(&helper.cells[2], 5000, grows, &[]), Some(if grows { 3000 } else { 200 }));
+        let list = layout_cells(&mut helper.cells, 5200, 1000, 800, grows);
+        if grows {
+            assert!(list.is_empty());
+            assert_eq!(first_check(&helper.cells[2], 5200, grows, &[]), Some(2800));
+            helper.place_all(7999, &[]);
+            assert!(!helper.cells[2].placed);
+            helper.place_all(8000, &[]);
+        } else {
+            assert_eq!(list, [2]);
+            assert_eq!(state_of(&helper.cells[2]), "covered");
+            assert_eq!(state_of(&helper.cells[1]), "shown");
+            assert_eq!(first_check(&helper.cells[2], 5200, grows, &[]), Some(DEBOUNCE_MS));
+            helper.place_all(5200 + DEBOUNCE_MS, &[]);
+        }
+        helper.update_hidden();
+        assert_eq!(state_of(&helper.cells[2]), "shown");
+        assert_eq!(first_check(&helper.cells[2], 8000, grows, &[]), None);
+    }
+}
+
+#[test]
+fn a_newcomer_waits_only_for_its_own_resize_and_only_while_it_needs_room() {
+    use super::work::first_check;
+    let newcomer = || {
+        let mut helper = helper();
+        helper.screen_grows = false;
+        helper.cells.insert(cell(1, 800, 500));
+        let mut new = cell(2, 800, 500);
+        new.in_done = true;
+        new.id_settled = true;
+        new.fg = true;
+        new.style = WS_THICKFRAME;
+        helper.cells.insert(new);
+        helper.place_all(5000, &[]);
+        assert_eq!(layout_cells(&mut helper.cells, 5000, 1000, 800, false), [2]);
+        // A work pass can come before the Mac has replied.
+        helper.place_all(5001, &[]);
+        assert!(!helper.cells[2].placed);
+        helper
+    };
+    let mut other = newcomer();
+    other.held_back = true;
+    other.place_all(5030, &[1]);
+    assert!(!other.cells[2].placed);
+    other.layout_released(5030);
+    other.place_all(5031, &[1]);
+    assert!(!other.cells[2].placed);
+    other.place_all(5060, &[1]);
+    other.update_hidden();
+    assert!(other.cells[2].overflow && other.cells[2].shown());
+
+    let mut fits = newcomer();
+    fits.place_all(5030, &[2]);
+    fits.update_hidden();
+    assert!(fits.cells[1].shown() && !fits.cells[2].placed);
+    assert_eq!(first_check(&fits.cells[2], 5030, false, &[2]), Some(470));
+    fits.cells[2].src_w = 180;
+    fits.size_cell(2, 5100);
+    fits.place_all(5100, &[2]);
+    fits.update_hidden();
+    assert!(fits.cells[1].shown() && fits.cells[2].shown());
+    assert!(!fits.cells[2].overflow);
+    assert_eq!(first_check(&fits.cells[2], 5100, false, &[2]), None);
+
+    let mut stuck = newcomer();
+    assert_eq!(layout_cells(&mut stuck.cells, 5100, 1000, 800, false), [2]);
+    stuck.place_all(5499, &[2]);
+    assert!(!stuck.cells[2].placed);
+    stuck.place_all(5500, &[2]);
+    stuck.update_hidden();
+    assert!(stuck.cells[2].overflow && stuck.cells[2].shown());
+}
+
+#[test]
+fn no_stability_timer_until_the_first_size_or_after_it_settled() {
+    use super::work::first_check;
+    let mut c = cell(1, 300, 200);
+    c.born_at = 5000;
+    c.ever_placed = true;
+    c.in_done = true;
+    assert_eq!(first_check(&c, 5000, false, &[]), None);
+    c.id_settled = true;
+    assert_eq!(first_check(&c, 5000, false, &[]), None);
+    c.cell_w = 250;
+    assert!(!still(&mut c, 5000, 1000, 800));
+    assert_eq!(first_check(&c, 5200, false, &[]), Some(1300));
+    assert_eq!(first_check(&c, 6500, false, &[]), None);
+}
+
+#[test]
 fn the_layout_takes_popups_only_with_their_windows() {
     let mut cells = Cells::default();
     let mut window = cell(10, 300, 200);
     window.in_done = true;
     window.id_settled = true;
     window.ever_placed = true;
-    window.told = true;
+    window.placed = true;
+    window.told_at = Some(0);
     window.order = 2;
     let mut popup = cell(11, 50, 50);
     popup.popup = true;
     popup.in_done = true;
     popup.id_settled = true;
+    popup.placed = true;
     popup.parent = 10;
     popup.order = 3;
     let mut popup_of_popup = popup.clone();
@@ -218,10 +357,122 @@ fn the_layout_takes_popups_only_with_their_windows() {
     for c in [stray_child, popup_of_popup, window, popup, stray] {
         cells.insert(c);
     }
-    assert_eq!(layout_cells(&mut cells, 0, 1000, 800), vec![12, 10, 11]);
+    assert_eq!(layout_cells(&mut cells, 0, 1000, 800, true), vec![12, 10, 11]);
+    cells[10].hidden = true;
+    assert_eq!(layout_cells(&mut cells, 0, 1000, 800, true), [10]);
+    cells[10].hidden = false;
+    cells[11].placed = false;
+    assert_eq!(layout_cells(&mut cells, 0, 1000, 800, true), [10]);
+    cells[11].placed = true;
+    cells[11].parent = 12;
+    assert_eq!(layout_cells(&mut cells, 0, 1000, 800, true), [10]);
+    cells[11].parent = 10;
+    cells[11].frame = Rect { l: 1000, t: 0, r: 1050, b: 50 };
+    assert_eq!(layout_cells(&mut cells, 0, 1000, 800, false), [10]);
+    assert_eq!(layout_cells(&mut cells, 0, 1000, 800, true), [12, 10, 11]);
     // the window goes, and its popups with it
     cells[10].active = false;
-    assert_eq!(layout_cells(&mut cells, 0, 1000, 800), Vec::<Hwnd>::new());
+    assert_eq!(layout_cells(&mut cells, 0, 1000, 800, true), Vec::<Hwnd>::new());
+}
+
+#[test]
+fn a_window_that_was_a_popup_does_not_wait_for_menu_margins() {
+    let mut helper = helper();
+    let mut c = cell(7, 400, 300);
+    c.pid = 42;
+    c.id_settled = true;
+    c.has_orig = true;
+    c.orig_l = 555;
+    c.start_role(true, 100, 1000, 800);
+    assert!(!c.in_done);
+    c.on_site = true;
+    c.placed = true;
+    c.in_l = 7;
+    c.have_cand = true;
+    c.in_tries = 4;
+    c.pre_until = 500;
+    c.start_role(false, 130, 1000, 800);
+    assert!(c.in_done && !c.on_site && !c.placed && !c.have_cand);
+    assert_eq!((c.in_l, c.in_tries, c.pre_until), (0, 0, 0));
+    assert_eq!(c.picture_size(), (400, 300));
+    helper.cells.insert(c);
+    helper.place_all(130, &[]);
+    assert!(layout_cells(&mut helper.cells, 130, 1000, 800, true).is_empty());
+    assert_eq!(layout_cells(&mut helper.cells, 330, 1000, 800, true), [7]);
+    let c = &mut helper.cells[7];
+    c.caption_h = 36;
+    c.move_at = 430;
+    c.start_role(true, 400, 1000, 800);
+    assert!(!c.in_done && c.told_at.is_none() && !c.ever_placed && !c.placed);
+    assert_eq!((c.caption_h, c.move_at, c.in_at), (0, 0, 400 + INSET_FIRST_MS));
+    assert!(c.has_orig && c.id_settled);
+    assert_eq!((c.pid, c.orig_l), (42, 555));
+    assert!(layout_cells(&mut helper.cells, 650, 1000, 800, true).is_empty());
+}
+
+#[test]
+fn a_frame_host_that_changes_role_on_wake_is_identified_once() {
+    let mut c = cell(7, 400, 300);
+    c.popup = true;
+    c.id_settled = true;
+    c.id_state.settled = true;
+    c.dormant_at = 100;
+    c.start_role(false, 130, 1000, 800);
+    assert!(c.id_state.should_identify(true, c.dormant_at, 130));
+    assert!(!c.id_state.should_identify(true, c.dormant_at, 150));
+    c.start_role(true, 180, 1000, 800);
+    assert!(!c.id_state.should_identify(true, c.dormant_at, 180));
+}
+
+#[test]
+fn a_measured_menu_that_loses_its_spot_can_come_back() {
+    let mut helper = helper();
+    helper.ov_w = 1100;
+    helper.pack_r = 1100;
+    let mut parent = cell(1, 800, 760);
+    parent.frame = Rect { l: 0, t: 0, r: 800, b: 760 };
+    parent.in_done = true;
+    parent.id_settled = true;
+    parent.told_at = Some(0);
+    helper.cells.insert(parent);
+    let mut menu = cell(2, 200, 200);
+    menu.frame = Rect { l: 800, t: 0, r: 1000, b: 200 };
+    menu.popup = true;
+    menu.owner = 1;
+    menu.in_done = true;
+    menu.id_settled = true;
+    helper.cells.insert(menu);
+    for (width, ids) in [(1100, vec![1, 2]), (1000, vec![1]), (1100, vec![1, 2])] {
+        helper.pack_r = width;
+        helper.cells[2].placed = false;
+        helper.place_all(100, &[]);
+        helper.compute_parents();
+        assert_eq!(layout_cells(&mut helper.cells, 100, 1100, 800, false), ids);
+    }
+}
+
+#[test]
+fn the_menu_and_its_picture_follow_the_dialog_and_subtract_both_margins() {
+    let mut helper = helper();
+    for (h, x, width) in [(1, 0, 450), (2, 452, 450), (3, 472, 120), (4, 500, 60)] {
+        let mut c = cell(h, width, if h < 3 { 400 } else { 100 });
+        c.frame = Rect { l: x, t: 0, r: x + width, b: c.cell_h };
+        c.owner = h - 1;
+        c.popup = h >= 3;
+        c.in_done = true;
+        c.order = h as i32;
+        helper.cells.insert(c);
+    }
+    helper.cells[3].in_l = 5;
+    helper.cells[3].in_t = 3;
+    helper.cells[4].in_l = 2;
+    helper.place_all(100, &[]);
+    helper.compute_parents();
+    let menu = &helper.cells[3];
+    assert!(menu.on_site);
+    assert_eq!((menu.site_under, menu.parent, menu.rel_x), (2, 2, 25));
+    let sub = &helper.cells[4];
+    assert_eq!((sub.parent, sub.rel_x, sub.rel_y), (3, 25, -3));
 }
 
 // ================================================================ The cells' order
@@ -302,13 +553,207 @@ fn overflow_and_closed_menus_take_no_space() {
 }
 
 #[test]
+fn either_fixed_window_can_come_to_the_front() {
+    let mut helper = helper();
+    for h in 1..=2 {
+        let mut c = cell(h, 800, 500);
+        c.ever_placed = true;
+        c.stamp = h as i32;
+        helper.cells.insert(c);
+    }
+    helper.cells.insert(cell(3, 150, 100));
+    helper.place_all(0, &[]);
+    assert!(helper.cells[2].overflow);
+    helper.cells[2].fg = true;
+    helper.cells[1].stamp = 3;
+    helper.update_hidden();
+    // Until Windows grants the focus, a click would still hit the second window.
+    assert!(helper.cells[1].hidden);
+    for front in [1, 2, 1] {
+        helper.cells[1].fg = front == 1;
+        helper.cells[2].fg = front == 2;
+        helper.update_hidden();
+        assert_eq!(state_of(&helper.cells[front]), "shown");
+        assert_eq!(state_of(&helper.cells[3 - front]), "covered");
+        assert_eq!(state_of(&helper.cells[3]), "shown");
+    }
+}
+
+#[test]
+fn minimizing_either_window_frees_its_spot_and_hides_its_picture() {
+    for minimized in [1, 2] {
+        let mut helper = helper();
+        for h in 1..=2 {
+            let mut c = cell(h, 800, 500);
+            c.ever_placed = true;
+            c.fg = h == 2;
+            helper.cells.insert(c);
+        }
+        helper.place_all(0, &[]);
+        helper.update_hidden();
+        helper.cells[minimized].thumb_dirty = false;
+        helper.cells[minimized].iconic = true;
+        helper.place_all(0, &[]);
+        helper.update_hidden();
+        let c = &helper.cells[minimized];
+        assert_eq!(state_of(c), "minimized");
+        assert!(c.thumb_dirty && !c.placed && !c.overflow);
+        let other = &helper.cells[3 - minimized];
+        assert_eq!(state_of(other), "shown");
+        assert!(!other.overflow);
+        helper.cells[minimized].iconic = false;
+        helper.cells[minimized].fg = true;
+        helper.cells[3 - minimized].fg = false;
+        helper.place_all(0, &[]);
+        helper.update_hidden();
+        assert_eq!(state_of(&helper.cells[minimized]), "shown");
+    }
+}
+
+#[test]
+fn a_full_screen_player_can_be_an_owned_window_but_a_menu_stays_a_menu() {
+    use super::native::{WS_CAPTION, WS_EX_NOACTIVATE, WS_POPUP};
+    use super::scan::{fills_monitor, window_role};
+    let screen = Rect { l: 0, t: 0, r: 1000, b: 800 };
+    assert!(fills_monitor(screen, 1000, 800));
+    assert!(!fills_monitor(Rect { l: 40, ..screen }, 1000, 800));
+    assert!(!fills_monitor(Rect { b: 760, ..screen }, 1000, 800));
+    assert_eq!(window_role(WS_POPUP, 0, false, true, true), (false, true));
+    assert_eq!(window_role(WS_THICKFRAME, 0, false, false, true), (false, true));
+    assert_eq!(window_role(WS_CAPTION, 0, false, false, true), (false, false));
+    assert_eq!(window_role(WS_POPUP, 0, false, true, false), (true, false));
+    assert_eq!(window_role(WS_POPUP, 0, true, true, true), (true, false));
+    assert_eq!(window_role(WS_POPUP, WS_EX_NOACTIVATE, false, true, true), (true, false));
+}
+
+#[test]
+fn full_screen_takes_the_monitor_and_gives_the_other_windows_back() {
+    for (l, t, b) in [(40, 0, 800), (0, 40, 800), (0, 0, 760), (0, 0, 800)] {
+        let mut helper = helper();
+        helper.screen_grows = false;
+        helper.pack_l = l;
+        helper.pack_t = t;
+        helper.pack_b = b;
+        for h in 1..=2 {
+            let mut c = cell(h, 400, 300);
+            c.order = h as i32;
+            c.in_done = true;
+            c.id_settled = true;
+            c.told_at = Some(0);
+            helper.cells.insert(c);
+        }
+        helper.place_all(100, &[]);
+        let old = (helper.cells[1].x, helper.cells[1].y);
+        let c = &mut helper.cells[2];
+        c.start_role(false, 200, 1000, 800);
+        c.full_screen = true;
+        c.fg = true;
+        c.style = WS_THICKFRAME;
+        c.src_w = 1000;
+        c.src_h = 800;
+        c.frame = Rect { l: 0, t: 0, r: 1000, b: 800 };
+        let mut menu = cell(3, 60, 50);
+        menu.popup = true;
+        menu.owner = 1;
+        menu.in_done = true;
+        menu.id_settled = true;
+        helper.cells.insert(menu);
+        helper.place_all(200, &[]);
+        helper.update_hidden();
+        helper.compute_parents();
+        assert_eq!(layout_cells(&mut helper.cells, 200, 1000, 800, false), [1, 2]);
+        assert_eq!(helper.cells.values().filter(|c| c.shown()).count(), 1);
+        assert_eq!(state_of(&helper.cells[1]), "covered");
+        let mut json = String::new();
+        cell_json(&mut json, &helper.cells[2], 0, 0, 0, layout_focus(&helper.cells));
+        assert!(json.contains(r#""focus":true"#));
+        assert!(json.contains(r#""cell":{"x":0,"y":0,"w":1000,"h":800}"#));
+        assert!(json.contains(r#""frame":{"x":0,"y":0,"w":1000,"h":800}"#));
+        assert!(json.contains(r#""resizable":false"#));
+        // A Dock selection can leave the player running in the background.
+        helper.cells[1].fg = true;
+        helper.cells[2].fg = false;
+        helper.update_hidden();
+        assert!(helper.cells[1].shown() && !helper.cells[2].shown());
+        helper.cells[1].fg = false;
+        helper.cells[2].fg = true;
+        helper.update_hidden();
+        assert!(helper.cells[2].shown());
+        // F11 or Escape returns the same window to ordinary packing.
+        let c = &mut helper.cells[2];
+        c.src_w = 400;
+        c.src_h = 300;
+        c.start_role(false, 300, 1000, 800);
+        helper.place_all(300, &[]);
+        helper.update_hidden();
+        assert!(helper.cells[1].shown() && helper.cells[2].shown());
+        assert_eq!((helper.cells[1].x, helper.cells[1].y), old);
+        assert!(helper.cells[2].x >= l && helper.cells[2].y >= t);
+    }
+}
+
+#[test]
+fn an_oversized_window_still_stops_at_the_work_area_edge() {
+    let mut helper = helper();
+    helper.screen_grows = false;
+    helper.pack_l = 40;
+    helper.pack_t = 25;
+    let mut c = cell(1, 1000, 800);
+    c.ever_placed = true;
+    helper.cells.insert(c);
+    helper.place_all(200, &[]);
+    let c = &helper.cells[1];
+    assert_eq!((c.x, c.y, c.picture_size()), (40, 25, (960, 735)));
+}
+
+#[test]
+fn closing_an_owned_full_screen_video_reveals_its_player() {
+    let mut helper = helper();
+    helper.screen_grows = false;
+    let mut owner = cell(1, 600, 400);
+    owner.fg = true;
+    owner.z = 2;
+    helper.cells.insert(owner);
+    let mut video = cell(2, 1000, 800);
+    video.full_screen = true;
+    video.owner = 1;
+    video.z = 1;
+    video.id_settled = true;
+    helper.cells.insert(video);
+    helper.place_all(100, &[]);
+    helper.update_hidden();
+    helper.compute_parents();
+    assert!(helper.cells[2].shown() && !helper.cells[1].shown());
+    assert_eq!(helper.cells[2].owner_cell, 0);
+    let focus = layout_focus(&helper.cells);
+    assert_eq!(focus, Some(2));
+    let mut json = String::new();
+    cell_json(&mut json, &helper.cells[1], 0, 0, 0, focus);
+    assert!(json.contains(r#""focus":false"#));
+    json.clear();
+    cell_json(&mut json, &helper.cells[2], 0, 0, 0, focus);
+    assert!(json.contains(r#""focus":true"#));
+    // A blur keeps the picture but must no longer accept keys.
+    helper.cells[2].told_at = Some(100);
+    helper.cells[1].fg = false;
+    helper.update_hidden();
+    assert!(helper.cells[2].shown());
+    assert_eq!(layout_focus(&helper.cells), None);
+    helper.cells[1].fg = true;
+    helper.cells.remove(2);
+    helper.place_all(150, &[]);
+    helper.update_hidden();
+    assert!(helper.cells[1].shown());
+    assert_eq!(layout_focus(&helper.cells), Some(1));
+}
+
+#[test]
 fn a_settled_resize_keeps_its_place_when_it_fits() {
     let mut helper = helper();
     let mut a = cell(1, 400, 300);
     a.placed = true;
     a.move_at = 5;
-    a.want_w = 450;
-    a.want_h = 300;
+    a.src_w = 450;
     helper.cells.insert(a);
     let mut b = cell(2, 400, 300);
     b.placed = true;
@@ -319,10 +764,127 @@ fn a_settled_resize_keeps_its_place_when_it_fits() {
     assert_eq!(helper.cells[1].cell_w, 450);
     // grown into its neighbour, it gives its place up
     helper.cells[1].move_at = 5;
-    helper.cells[1].want_w = 700;
+    helper.cells[1].src_w = 700;
     helper.settle(10);
     assert!(!helper.cells[1].placed);
     assert_eq!(helper.cells[1].cell_w, 700);
+}
+
+#[test]
+fn a_host_resize_uses_the_last_source_size_even_when_windows_refuses_it() {
+    let mut helper = helper();
+    let mut a = cell(1, 400, 300);
+    a.placed = true;
+    helper.cells.insert(a);
+    let mut b = cell(2, 400, 300);
+    b.placed = true;
+    b.x = 600;
+    helper.cells.insert(b);
+    helper.cells[1].src_w = 700;
+    helper.size_cell(1, 100);
+    helper.settle(100 + SETTLE_MS);
+    assert!(!helper.cells[1].placed);
+    helper.cells.remove(2);
+    helper.place_all(600, &[]);
+    helper.cells[1].src_w = 800;
+    helper.size_cell(1, 700);
+    helper.cells[1].move_at = 801;
+    helper.settle(810);
+    assert_eq!(helper.cells[1].picture_size(), (800, 300));
+    // Another change between losing a spot and being placed again.
+    helper.cells[1].placed = false;
+    helper.cells[1].move_at = 900;
+    helper.cells[1].src_w = 850;
+    helper.size_cell(1, 850);
+    helper.place_all(870, &[]);
+    helper.settle(900);
+    assert_eq!(helper.cells[1].picture_size(), (850, 300));
+    assert_eq!(helper.cells[1].move_at, 0);
+}
+
+#[test]
+fn only_a_wholly_off_screen_frame_waits_for_parking() {
+    let mut helper = helper();
+    let mut a = cell(1, 400, 300);
+    a.placed = true;
+    a.frame = Rect { l: -400, t: 0, r: 0, b: 300 };
+    a.note_park(100, true);
+    helper.cells.insert(a);
+    helper.update_hidden();
+    assert_eq!(state_of(&helper.cells[1]), "covered");
+    helper.cells[1].frame = Rect { l: 0, t: -5, r: 400, b: 295 };
+    helper.cells[1].thumb_dirty = false;
+    let mut menu = cell(2, 100, 100);
+    menu.popup = true;
+    menu.placed = true;
+    menu.x = 500;
+    menu.frame = Rect { l: -5, t: 30, r: 95, b: 130 };
+    helper.cells.insert(menu);
+    helper.update_hidden();
+    assert!(helper.cells[1].thumb_dirty);
+    assert_eq!(state_of(&helper.cells[1]), "shown");
+    assert_eq!(state_of(&helper.cells[2]), "shown");
+}
+
+#[test]
+fn a_posted_move_gets_one_check_and_a_settled_window_none() {
+    let mut c = cell(1, 400, 300);
+    assert!(!c.take_park_check(100));
+    c.note_park(100, true);
+    assert!(!c.take_park_check(100 + PARK_SETTLE_MS - 1));
+    assert!(c.take_park_check(100 + PARK_SETTLE_MS));
+    assert!(!c.take_park_check(100 + PARK_SETTLE_MS + 1));
+    c.note_park(500, false);
+    assert!(!c.take_park_check(500 + PARK_BACKOFF_MS));
+}
+
+#[test]
+fn moving_or_refusing_to_move_does_not_close_either_host_window() {
+    for grows in [false, true] {
+        let mut helper = helper();
+        helper.screen_grows = grows;
+        helper.cells.insert(cell(1, 400, 300));
+        let mut new = cell(2, 400, 300);
+        new.fg = true;
+        new.frame = Rect { l: 50, t: 0, r: 450, b: 300 };
+        new.win = new.frame;
+        helper.cells.insert(new);
+        helper.place_all(100, &[]);
+        assert_eq!(helper.cells[2].x, 400 + CELL_GAP);
+        for sent in [false, true] {
+            let c = &mut helper.cells[2];
+            c.note_park(100, sent);
+            assert_eq!(c.park_after, 100 + if sent { PARK_SETTLE_MS } else { PARK_BACKOFF_MS });
+            assert_eq!(c.has_orig, sent);
+            helper.update_hidden();
+            assert!(helper.cells[1].shown() && helper.cells[2].shown());
+            let mut out = String::new();
+            cell_json(&mut out, &helper.cells[2], 0, 0, 0, layout_focus(&helper.cells));
+            assert!(out.contains(r#""frame":{"x":50,"y":0,"w":400,"h":300}"#));
+        }
+    }
+}
+
+#[test]
+fn an_overflow_window_must_reach_the_screen_to_cover_another() {
+    for grows in [false, true] {
+        let mut helper = helper();
+        helper.screen_grows = grows;
+        helper.pack_l = 40;
+        helper.cells.insert(cell(1, 400, 300));
+        let mut big = cell(2, 1000, 800);
+        big.ever_placed = true;
+        big.fg = true;
+        big.frame = Rect { l: 1000, t: 0, r: 2000, b: 800 };
+        helper.cells.insert(big);
+        helper.place_all(100, &[]);
+        helper.update_hidden();
+        assert!(helper.cells[2].overflow);
+        assert!(helper.cells[1].shown() && !helper.cells[2].shown());
+        helper.cells[2].frame = Rect { l: 40, t: 0, r: 1040, b: 800 };
+        helper.update_hidden();
+        assert!(!helper.cells[1].shown() && helper.cells[2].shown());
+    }
 }
 
 #[test]
@@ -331,8 +893,7 @@ fn a_move_not_due_waits() {
     let mut a = cell(1, 400, 300);
     a.placed = true;
     a.move_at = 50;
-    a.want_w = 2000;
-    a.want_h = 300;
+    a.src_w = 2000;
     helper.cells.insert(a);
     helper.settle(10);
     assert_eq!(helper.cells[1].cell_w, 400);
@@ -420,110 +981,4 @@ fn minor_shortcuts_and_the_order() {
     let mut out = String::new();
     app_json(&mut out, "Tools/Paint", "Paint", r"C:\p.exe", "", false);
     assert_eq!(out, r#"{"id":"Tools/Paint","name":"Paint","target":"C:\\p.exe","icon":"","minor":false}"#);
-}
-
-const MANIFEST: &str = r#"<?xml version="1.0" encoding="utf-8"?>
-<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
-         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10">
-  <Properties>
-    <DisplayName>ms-resource:PackageName</DisplayName>
-    <Logo>Assets\StoreLogo.png</Logo>
-  </Properties>
-  <Applications>
-    <Application Id="First">
-      <uap:VisualElements DisplayName="First app" Square44x44Logo="Assets\Small.png" Square150x150Logo="Assets\Big.png"/>
-    </Application>
-    <Application Id="Second">
-      <uap:VisualElements DisplayName="Second &amp; more"/>
-    </Application>
-    <Application Id="Third"/>
-  </Applications>
-</Package>"#;
-
-#[test]
-fn a_manifest_names_its_apps() {
-    let document = super::xml::parse(MANIFEST).unwrap();
-    assert_eq!(manifest_display_name(&document, "First"), "First app");
-    assert_eq!(manifest_display_name(&document, "Second"), "Second & more");
-    assert_eq!(manifest_display_name(&document, ""), "First app");
-    // an app with no name of its own has the package's
-    assert_eq!(manifest_display_name(&document, "Third"), "ms-resource:PackageName");
-    assert_eq!(manifest_display_name(&document, "Missing"), "ms-resource:PackageName");
-    assert_eq!(manifest_logos(&document, ""), vec![r"Assets\Small.png", r"Assets\Big.png"]);
-    assert!(super::xml::parse("<a><b></a>").is_none());
-}
-
-#[test]
-fn the_logo_nearest_the_size() {
-    // at or above the size wins over below it, unplated wins a tie
-    assert!(logo_score(64, 48, "x.png") < logo_score(44, 48, "x.png"));
-    assert!(
-        logo_score(48, 48, "Small.targetsize-48_altform-unplated.png")
-            < logo_score(48, 48, "Small.targetsize-48.png")
-    );
-    assert!(logo_score(48, 48, "x.png") < logo_score(64, 48, "x.png"));
-}
-
-// ================================================================ The proof, on a loopback connection
-#[test]
-fn the_proof_on_a_connection() {
-    use std::io::Write;
-    use std::net::{TcpListener, TcpStream};
-    let key = "ab".repeat(32);
-    let Ok(listener) = TcpListener::bind("127.0.0.1:0") else { return };
-    let address = listener.local_addr().unwrap();
-    let caller_key = key.clone();
-    let caller = std::thread::spawn(move || {
-        let stream = TcpStream::connect(address).unwrap();
-        let mut writer = stream.try_clone().unwrap();
-        let mut lines = Lines::new(stream);
-        let helper_nonce = lines.read_line(256, None).unwrap();
-        let mine = "c".repeat(32);
-        let proof = crate::viewer::proof(&caller_key, &format!("caller {helper_nonce} {mine}"));
-        writer.write_all(format!("{mine} {proof} side\n").as_bytes()).unwrap();
-        let answer = lines.read_line(256, None).unwrap();
-        crate::viewer::proof_holds(&caller_key, &format!("helper {mine} {helper_nonce}"), &answer)
-    });
-    let (mut stream, _) = listener.accept().unwrap();
-    let mut lines = Lines::new(stream.try_clone().unwrap());
-    let more = answer_caller(&mut stream, &mut lines, &key, &"d".repeat(32));
-    assert_eq!(more, Some(vec!["side".to_owned()]));
-    assert!(caller.join().unwrap());
-}
-
-#[test]
-fn a_wrong_proof_is_refused() {
-    use std::io::Write;
-    use std::net::{TcpListener, TcpStream};
-    let Ok(listener) = TcpListener::bind("127.0.0.1:0") else { return };
-    let address = listener.local_addr().unwrap();
-    let caller = std::thread::spawn(move || {
-        let mut stream = TcpStream::connect(address).unwrap();
-        stream.write_all(format!("{} {}\n", "c".repeat(32), "0".repeat(64)).as_bytes()).unwrap();
-        stream
-    });
-    let (mut stream, _) = listener.accept().unwrap();
-    let mut lines = Lines::new(stream.try_clone().unwrap());
-    assert_eq!(answer_caller(&mut stream, &mut lines, &"ab".repeat(32), &"d".repeat(32)), None);
-    drop(caller.join());
-}
-
-#[test]
-fn a_line_too_long_is_refused() {
-    use std::io::Write;
-    use std::net::{TcpListener, TcpStream};
-    let Ok(listener) = TcpListener::bind("127.0.0.1:0") else { return };
-    let address = listener.local_addr().unwrap();
-    let caller = std::thread::spawn(move || {
-        let mut stream = TcpStream::connect(address).unwrap();
-        stream.write_all(b"short\r\n").unwrap();
-        stream.write_all(&[b'x'; 300]).unwrap();
-        stream.write_all(b"\n").unwrap();
-        stream
-    });
-    let (stream, _) = listener.accept().unwrap();
-    let mut lines = Lines::new(stream);
-    assert_eq!(lines.read_line(256, None).as_deref(), Some("short"));
-    assert_eq!(lines.read_line(256, None), None);
-    drop(caller.join());
 }

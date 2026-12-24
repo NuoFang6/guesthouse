@@ -14,6 +14,7 @@ mod own_drive;
 pub mod partition_disk;
 pub mod prepare;
 pub mod reader;
+mod silence;
 pub mod ssh;
 
 use crate::events::{Event, Sink};
@@ -94,6 +95,11 @@ const MOST_REPORT_BYTES: u64 = 16 * 1024 * 1024;
 /// the room at its next start: `report.ps1` does it in Windows, and `gpu.sh` in Ubuntu.
 pub fn grow_disk(disk: &Path, size_gb: u64) -> Result<(), String> {
     need_elevation()?;
+    grow_own_disk(disk, size_gb)
+}
+
+/// The same for whoever may write to the disk's file, which is all that Windows asks for.
+pub fn grow_own_disk(disk: &Path, size_gb: u64) -> Result<(), String> {
     if crate::snapshots::made_on_another(disk)? {
         return Err("A disk with snapshots can't grow, as it's made on them. Delete them first.".into());
     }

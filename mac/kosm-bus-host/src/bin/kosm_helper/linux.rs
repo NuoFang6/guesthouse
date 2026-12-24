@@ -26,7 +26,7 @@ Subcommands:
   audio-helper   --sock|--socket <path> [--mic-sock <path>] [--rate|--sample-rate <hz>]
                  [--channels <1|2>] [--volume <0..255>] [--muted <0|1>] [--capture <0|1>]
                  [--require-sandbox <0|1>] [--detached|--no-pdeathsig]
-  sound-helper   --sock|--socket <path> [--name <machine>] [--sink <device>]
+  sound-helper   --sock|--socket <path> [--name <machine>] [--sink <device>] [--one-session]
                  [--capture <0|1>] [--require-sandbox <0|1>] [--detached|--no-pdeathsig]
   net-helper     --sock|--socket <path> [--mac <xx:xx:xx:xx:xx:xx>] [--queues <1..4>]
                  [--mtu <bytes>] [--host-loopback <0|1>]
@@ -360,6 +360,22 @@ fn fail_unsupported_arch(label: &str) -> Result<(), String> {
     Err(format!("{label}: strict Linux Landlock/seccomp confinement requires x86_64"))
 }
 
+/// The app waits here because the socket has to exist before the jail can be entered.
+/// Other callers keep their usual stdin, and stdout and stderr stay available to the log.
+fn report_ready() -> Result<(), String> {
+    use std::io::Write;
+    use std::os::fd::AsFd;
+
+    if std::env::var_os("GUESTHOUSE_READY_ON_STDIN").is_some() {
+        std::io::stdin()
+            .as_fd()
+            .try_clone_to_owned()
+            .and_then(|fd| std::fs::File::from(fd).write_all(b"\n"))
+            .map_err(|e| format!("report readiness: {e}"))?;
+    }
+    Ok(())
+}
+
 pub fn run(args: &[String]) -> Result<(), String> {
     // Capture initial parent PID immediately at process entry before socket bind/jail.
     // SAFETY: `getppid` is always safe to call.
@@ -561,6 +577,7 @@ fn run_fs_supervisor(initial_ppid: libc::pid_t, args: &[String]) -> Result<(), S
 
     let stop = sup.stop_notifier();
     let _sig = sig_pipe.start_relay(stop)?;
+    report_ready()?;
     sup.wait().map_err(|e| format!("run fs-supervisor: {e}"))
 }
 
@@ -643,6 +660,7 @@ fn run_audio_helper(initial_ppid: libc::pid_t, args: &[String]) -> Result<(), St
 
     let stop = bound.stop_handle();
     let _sig = sig_pipe.start_relay(move || stop.stop())?;
+    report_ready()?;
     bound.run().map_err(|e| format!("run audio-helper: {e}"))
 }
 
@@ -654,6 +672,7 @@ struct SoundHelperArgs {
     has_microphone: bool,
     skips_sandbox: bool,
     detached: bool,
+    one_session: bool,
 }
 
 fn parse_sound_helper_args(args: &[String]) -> Result<SoundHelperArgs, String> {
@@ -663,6 +682,7 @@ fn parse_sound_helper_args(args: &[String]) -> Result<SoundHelperArgs, String> {
         match arg.as_str() {
             "--sock" | "--socket" => found.socket_path = PathBuf::from(next_val(arg, &mut it)?),
             "--name" => found.name = next_val(arg, &mut it)?.to_owned(),
+            "--one-session" => found.one_session = true,
             "--sink" => found.sink = Some(next_val(arg, &mut it)?.to_owned()),
             "--capture" => found.has_microphone = parse_bool(arg, next_val(arg, &mut it)?)?,
             "--require-sandbox" => found.skips_sandbox = !parse_bool(arg, next_val(arg, &mut it)?)?,
@@ -703,6 +723,10 @@ fn run_sound_helper(initial_ppid: libc::pid_t, args: &[String]) -> Result<(), St
         .map_err(|e| format!("bind sound-helper: {e}"))?;
 
     let is_jailed = should_jail("sound-helper", !args.skips_sandbox, 4);
+    // Without the user's socket a library probe can outlast the app's entire startup timeout.
+    // A standalone, unconfined client may have its own PipeWire configuration.
+    let socket = super::pipewire::socket();
+    let no_server = socket.is_none() && (is_jailed || args.one_session);
     #[cfg(not(target_arch = "x86_64"))]
     if is_jailed {
         fail_unsupported_arch("sound-helper")?;
@@ -717,23 +741,24 @@ fn run_sound_helper(initial_ppid: libc::pid_t, args: &[String]) -> Result<(), St
         check_linux_jail_prereqs_abi(true, 4).map_err(|e| format!("sound-helper: {e}"))?;
         guesthouse_jail::seccomp::ready(&filter)
             .map_err(|e| format!("sound-helper: compile seccomp filter: {e}"))?;
-        guesthouse_jail::landlock::apply(&sound_helper_plan(super::pipewire::socket()))
+        guesthouse_jail::landlock::apply(&sound_helper_plan(socket))
             .map_err(|e| format!("sound-helper: apply Landlock plan: {e}"))?;
     }
-    let lines = match super::pipewire::connect(&args.name, args.sink.as_deref(), args.has_microphone) {
-        Ok(lines) => Some(lines),
-        Err(why) => {
-            eprintln!("guesthouse-kosm-helper sound-helper: no sound: {why}");
-            None
-        }
+    let lines = if no_server {
+        Err("no PipeWire socket".to_owned())
+    } else {
+        super::pipewire::connect(&args.name, args.sink.as_deref(), args.has_microphone)
     };
+    let lines =
+        lines.inspect_err(|why| eprintln!("guesthouse-kosm-helper sound-helper: no sound: {why}")).ok();
     #[cfg(target_arch = "x86_64")]
     if is_jailed {
         guesthouse_jail::disable_dumpable().map_err(|e| format!("sound-helper: mark non-dumpable: {e}"))?;
         guesthouse_jail::seccomp::install(&filter, guesthouse_jail::seccomp::Threads::All)
             .map_err(|e| format!("sound-helper: install seccomp filter: {e}"))?;
     }
-    super::sound::run(&listener, lines).map_err(|e| format!("run sound-helper: {e}"))
+    report_ready()?;
+    super::sound::run(&listener, lines, args.one_session).map_err(|e| format!("run sound-helper: {e}"))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -821,6 +846,7 @@ fn run_usb_helper(initial_ppid: libc::pid_t, args: &[String]) -> Result<(), Stri
 
     let stop = bound.stop_handle();
     let _sig = sig_pipe.start_relay(move || stop.stop())?;
+    report_ready()?;
     bound.run_one_session().map_err(|e| format!("run usb-helper: {e}"))
 }
 

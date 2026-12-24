@@ -4,6 +4,7 @@
 //!
 //! `windows::native_vmm` starts it. Nothing here does, so it builds and is tested on every system.
 
+use crate::drive_setup::files::{knows_hyper_v_alone, setup_disk};
 use crate::firmware_state::{Held, variables};
 use crate::machine::Guest;
 use crate::record::{Record, files_disk};
@@ -20,6 +21,8 @@ mod tests;
 const MOST_PROCESSORS: u32 = 64;
 /// Where a Linux guest's sshd listens on its network.
 const SSH: u16 = 22;
+
+const HYPER_V_RUNS_IT: &str = "Turn off Native Backend on its Hardware page, and Hyper-V runs it as before.";
 
 /// Which TPM a Windows guest has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,9 +85,9 @@ fn has_secure_boot(guest: Guest) -> bool {
     guest == Guest::Windows
 }
 
-/// Whether the guest finds Hyper-V's own devices. Windows brings a driver along for the network card among them and
-/// none for virtio's, and one of them keeps its clock right. Linux has all it needs without them, and they stay off.
-fn has_hyper_vs_devices(guest: Guest) -> bool {
+/// Whether the guest can't do without Hyper-V's own devices. Windows brings a driver along for the network card among
+/// them and none for virtio's. Linux only gets the one that keeps its clock right, where this PC can give it that.
+fn needs_hyper_vs_devices(guest: Guest) -> bool {
     guest == Guest::Windows
 }
 
@@ -160,7 +163,8 @@ pub enum Use {
 /// What it takes to run a machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Needs {
-    /// The VMM's command line, all but its [`Pipes`] and what its jail has it say.
+    /// The VMM's command line, all but its [`Pipes`], what its jail has it say, and the disk around a drive's
+    /// partitions.
     pub line: Vec<OsString>,
     /// The machine's own files, all that the VMM is let at. They are made by the service, and are in the
     /// machine's folder, as it's the service that lets a guest's program at them, which may change any file.
@@ -189,6 +193,8 @@ pub fn needs(settings: &BootSettings, record: &Record, launch: &Launch) -> Resul
         _ => {
             let has_lost_its_tpm = has_a_tpm(settings, record) && launch.tpm.is_none();
             let instead = match launch.held {
+                // Hyper-V has what it needs for it on the partitions, whoever ran it last.
+                _ if settings.drive.is_some() => HYPER_V_RUNS_IT,
                 Held::Own if !has_lost_its_tpm => {
                     "Hyper-V can't run it instead, as its firmware's settings aren't in a file of Hyper-V's."
                 }
@@ -196,9 +202,7 @@ pub fn needs(settings: &BootSettings, record: &Record, launch: &Launch) -> Resul
                     "Hyper-V can't run it instead. Going back to a snapshot from after its first start brings back \
                      what isn't there any more, or putting it beside the disk again."
                 }
-                Held::Nobody | Held::HyperV | Held::Unknown => {
-                    "Turn off Native Backend on its Hardware page, and Hyper-V runs it as before."
-                }
+                Held::Nobody | Held::HyperV | Held::Unknown => HYPER_V_RUNS_IT,
             };
             return Err(format!(
                 "Guesthouse's own VMM can't run this machine yet: {}. {instead}",
@@ -212,8 +216,8 @@ pub fn needs(settings: &BootSettings, record: &Record, launch: &Launch) -> Resul
     push("--guest", if record.guest == Guest::Windows { "windows" } else { "linux" }.into());
     push("--cpus", settings.processors.to_string().into());
     push("--memory-mb", settings.memory_mb.to_string().into());
-    let hyper_v = has_hyper_vs_devices(record.guest);
-    push("--hyperv", if hyper_v { "on" } else { "off" }.into());
+    // Without it nothing sets the guest's clock after the PC slept, or after a pause.
+    push("--hyperv", if launch.can_have_hyper_vs_devices { "on" } else { "off" }.into());
     // It runs no guest if it finds that anything of its jail is missing.
     push("--require-sandbox", "1".into());
     match start {
@@ -235,8 +239,10 @@ pub fn needs(settings: &BootSettings, record: &Record, launch: &Launch) -> Resul
     }
     // A disk that is made on a snapshot says itself where that is. The VMM is let at the one that it's known to
     // be made on, whatever it says, as a guest that took a VMM over can have written that.
-    for snapshot in snapshots::chain(&settings.disk)? {
-        lets_at(&snapshot, Use::Reads);
+    if settings.drive.is_none() {
+        for snapshot in snapshots::chain(&settings.disk)? {
+            lets_at(&snapshot, Use::Reads);
+        }
     }
     for (disk, read_only) in disks(settings, record) {
         lets_at(&disk, if read_only { Use::Reads } else { Use::Changes });
@@ -259,7 +265,7 @@ pub fn needs(settings: &BootSettings, record: &Record, launch: &Launch) -> Resul
         let mac = address(written)
             .ok_or_else(|| format!("{written:?} isn't an address that a network card can have."))?;
         push("--mac", written.replace('-', ":").into());
-        if hyper_v {
+        if needs_hyper_vs_devices(record.guest) {
             push("--net-card", "hyperv".into());
         }
         Some(GuestNetwork { mac, forwards: forwards(settings, record) })
@@ -299,7 +305,15 @@ fn missing(settings: &BootSettings, record: &Record, launch: &Launch) -> Vec<Str
     let too_many = format!("it has more than {MOST_PROCESSORS} processors");
     let has_firmware = matches!(launch.start, Some(Start::Firmware(_)));
     [
-        (settings.drive.is_some(), "it starts from this PC's own partitions"),
+        (
+            settings.drive.is_some() && is_there(&setup_disk(&settings.disk)),
+            "its next start sets up the system on this PC's own partitions, which only Hyper-V does",
+        ),
+        (
+            settings.drive.is_some() && knows_hyper_v_alone(&settings.disk),
+            "its system wasn't set up to its end by this Guesthouse, and may show no desktop here: set it up on \
+             Hyper-V, or remove Guesthouse from it there, first",
+        ),
         (
             launch.held == Held::HyperV,
             "it has run on Hyper-V, which has its firmware's settings and its TPM in a file that only Hyper-V reads",
@@ -323,7 +337,7 @@ fn missing(settings: &BootSettings, record: &Record, launch: &Launch) -> Vec<Str
             "it has a TPM, which would forget the keys that Windows keeps in it",
         ),
         (
-            has_hyper_vs_devices(record.guest) && !launch.can_have_hyper_vs_devices,
+            needs_hyper_vs_devices(record.guest) && !launch.can_have_hyper_vs_devices,
             "this version of Windows is too old to give it Hyper-V's network card and clock, which Windows needs \
              there",
         ),
@@ -344,8 +358,12 @@ fn missing(settings: &BootSettings, record: &Record, launch: &Launch) -> Vec<Str
 
 /// The machine's own disk, and a Linux guest's files disk, which it only reads. That one is the first until the
 /// guest is set up, as the machine starts from the first, and what starts the installer is on it. Each installer
-/// takes the largest disk for the machine's own.
+/// takes the largest disk for the machine's own. A machine that starts from a drive's partitions has neither, and gets
+/// the disk around those by handles.
 fn disks(settings: &BootSettings, record: &Record) -> Vec<(PathBuf, bool)> {
+    if settings.drive.is_some() {
+        return Vec::new();
+    }
     let mut disks = vec![(settings.disk.clone(), false)];
     if has_files_disk(settings) {
         let place = if is_setting_up(record) { 0 } else { 1 };
@@ -354,9 +372,13 @@ fn disks(settings: &BootSettings, record: &Record) -> Vec<(PathBuf, bool)> {
     disks
 }
 
-#[allow(clippy::disallowed_methods)] // the host's own file beside the machine's disk
 fn has_files_disk(settings: &BootSettings) -> bool {
-    files_disk(&settings.disk).is_file()
+    is_there(&files_disk(&settings.disk))
+}
+
+#[allow(clippy::disallowed_methods)] // the host's own files beside the machine's disk
+fn is_there(file: &Path) -> bool {
+    file.is_file()
 }
 
 /// Whether this start is for a Linux guest's installer, which turns the machine off when it's done.

@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use super::super::cpuid::host_is_amd;
-use super::super::tests::{CODE, DEVICE, Vm, vm};
+use super::super::tests::{CODE, DEVICE, Vm, vm, vm_with};
 use super::super::{WhpResetCause, WhpVcpuManager};
 use super::*;
 use crate::devices::vmbus::{
@@ -21,6 +21,8 @@ use crate::os::{AsRawObject, new_notify_event, signal_event, take_event};
 use crate::pio::{PioDevice, PioRouterBuilder};
 
 mod crowd;
+mod first_use;
+mod masked;
 
 // The guest's memory, a page for each.
 const HANDLER: u64 = 0x2000;
@@ -297,7 +299,16 @@ fn guest_on(
     code: &[u8],
     vmbus: impl FnOnce(&Vm, Arc<Bus>) -> Option<Arc<dyn VmbusExitHandler>>,
 ) -> Option<Guest> {
-    let vm = vm(vp + 1, code)?;
+    Some(guest_from(vm(vp + 1, code)?, long, vp, vmbus))
+}
+
+/// The same with the code in a VM that is there already.
+fn guest_from(
+    vm: Vm,
+    long: bool,
+    vp: u32,
+    vmbus: impl FnOnce(&Vm, Arc<Bus>) -> Option<Arc<dyn VmbusExitHandler>>,
+) -> Guest {
     write_tables(&vm.mem);
     vm.mem.write_bytes(IDLE, &[0xf4, 0xeb, 0xfd]).unwrap(); // hlt; jmp back to it
     let synic = Arc::new(WhpSynic::new(Arc::clone(&vm.partition)));
@@ -322,7 +333,7 @@ fn guest_on(
             start_in(long, partition, index, if index == vp { CODE } else { IDLE })
         }),
     );
-    Some(Guest { cpus: cpus.unwrap(), bus, vm })
+    Guest { cpus: cpus.unwrap(), bus, vm }
 }
 
 impl Guest {

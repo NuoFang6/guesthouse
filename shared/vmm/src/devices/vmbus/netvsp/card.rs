@@ -135,6 +135,12 @@ impl HyperVNetCard {
         Ok(())
     }
 
+    /// The machine is paused, or goes on.
+    #[cfg(windows)]
+    pub fn set_paused(&self, paused: bool) {
+        self.shared.bridge.hold_guest(paused);
+    }
+
     /// The ports of this PC that lead to the guest, in the order they were asked for, and whether each is a
     /// UDP one. There are none here if somebody else started the helper, who has them.
     #[cfg(windows)]

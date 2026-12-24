@@ -9,7 +9,7 @@ use guesthouse_tpm::windows::open_alone;
 use std::process::Command;
 
 /// Parts that are named as the installer's are and do nothing, but for a VMM that is there.
-fn parts(folder: &Folder) -> Parts {
+pub(super) fn parts(folder: &Folder) -> Parts {
     let vmm = PathBuf::from(std::env::var_os("ComSpec").unwrap());
     let firmware = folder.path("installed").join(FIRMWARE);
     fs::create_dir_all(&firmware).unwrap();
@@ -29,11 +29,9 @@ fn new_machine(folder: &Folder, guest: Guest) -> BootSettings {
     }
     let installer = (guest == Guest::Linux).then_some(installer);
     Record { guest, installer, ..Record::default() }.save(&disk).unwrap();
-    BootSettings {
-        gpu: GpuChoice::None,
-        vmm_backend: VmmBackend::Native,
-        ..BootSettings::new("guesthouse-test-state", disk)
-    }
+    // Nobody's own machine has this name, as a start ends what runs under it.
+    let name = format!("guesthouse-test-state-{}", std::process::id());
+    BootSettings { gpu: GpuChoice::None, vmm_backend: VmmBackend::Native, ..BootSettings::new(&name, disk) }
 }
 
 fn read(file: &Path) -> Option<String> {

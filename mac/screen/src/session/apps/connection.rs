@@ -34,7 +34,7 @@ impl Notice {
                 "The Osmose helper stopped responding. Input is paused until it replies. Choose Show Screen to return to Windows.",
             ),
             Self::Paused => Some(
-                "Windows is paused. Choose Show Screen and click Continue, or resume the machine in Guesthouse.",
+                "Windows is paused. Open a program in Guesthouse or the Dock menu to continue, or choose Show Screen.",
             ),
         }
     }

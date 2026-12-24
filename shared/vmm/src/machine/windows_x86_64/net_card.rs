@@ -16,6 +16,7 @@ use crate::pci::{PciBdf, PciBus};
 use crate::traits::IrqChip;
 use crate::virtio::{HelperNetCard, VirtioPciDevice};
 
+#[derive(Clone)]
 pub(super) enum NetCard {
     Virtio(Arc<HelperNetCard>),
     HyperV(Arc<HyperVNetCard>),
@@ -26,6 +27,14 @@ impl NetCard {
         match self {
             Self::Virtio(card) => card.start_worker(),
             Self::HyperV(card) => card.start_worker(),
+        }
+    }
+
+    /// A paused guest answers nobody, and its connections aren't to be given up for that.
+    pub(super) fn set_paused(&self, paused: bool) {
+        match self {
+            Self::Virtio(card) => card.set_paused(paused),
+            Self::HyperV(card) => card.set_paused(paused),
         }
     }
 

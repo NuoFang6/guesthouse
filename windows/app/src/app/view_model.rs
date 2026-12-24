@@ -19,7 +19,6 @@ use crate::remote_view::{PairingShown, pairing_left, proposed, waiting_left};
 pub(super) fn state_sort_rank(state: State) -> u8 {
     match state {
         State::Running => 0,
-        // The Windows host never sends a paused machine: see `guesthouse_state_core::common`.
         State::Starting | State::Installing | State::Stopping | State::StoppingStalled | State::Paused => 1,
         State::Off | State::Failed => 2,
     }
@@ -200,8 +199,9 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         },
     };
 
-    let (preview_image, preview_age) =
-        if m.state == State::Running { main.previews.cached(&m.name) } else { (None, None) };
+    // A paused machine still shows the last there was. No new one is asked for.
+    let has_preview = matches!(m.state, State::Running | State::Paused);
+    let (preview_image, preview_age) = if has_preview { main.previews.cached(&m.name) } else { (None, None) };
 
     MachineVm {
         name: m.name.clone(),
@@ -218,6 +218,7 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         can_start: palette::can_start(m),
         can_stop: palette::can_ask_to_stop(m) || palette::can_force_stop(m),
         stop_label: if palette::can_force_stop(m) { "Force Stop" } else { "Shut Down" }.into(),
+        power_menu: super::pausing::power_menu(m),
         can_screen: palette::can_open_screen(m, addr.is_some()),
         no_screen: m.system == System::Linux && !palette::linux_has_screen(m),
         can_rdp,

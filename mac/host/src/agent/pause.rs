@@ -163,7 +163,7 @@ impl Agent {
 
     /// Keep the requested state until QEMU confirms it or refuses it. An unanswered
     /// stop may have succeeded, so keep Continue available when even query-status failed.
-    fn tell(&self, id: &str, ticket: u64, command: &str) {
+    pub(super) fn tell(&self, id: &str, ticket: u64, command: &str) {
         let run_state = self.run_state(id);
         let _turn = lock(&run_state);
         if !self.is_latest(id, ticket) {

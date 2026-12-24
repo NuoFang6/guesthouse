@@ -47,6 +47,9 @@ pub(super) fn pause(context: &Context, machine: &Machine, out: &mut dyn Write) -
     if found.state != State::Paused {
         return Err(follow_up(&found, format!("{name} was not paused.")));
     }
+    if !found.error.is_empty() {
+        writeln!(out, "Note: {}", found.error)?;
+    }
     Ok(writeln!(out, "{name} is paused. continue lets it go on.")?)
 }
 

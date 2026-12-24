@@ -1,0 +1,104 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: MIT -->
+<meta charset="utf-8">
+<title>DXVA playback</title>
+<style>
+  body { margin: 0; background: #222; color: white; font: 16px system-ui }
+  #area, video { width: 960px; height: 540px; overflow: hidden }
+  #bar { background: #5ad; height: 540px; width: 50px }
+  pre { margin: 12px }
+</style>
+<div id="area"><button id="run">Start</button></div>
+<pre id="report"></pre>
+<script>
+"use strict";
+const kind = location.hash.slice(1) || "raf";
+const area = document.getElementById("area");
+const report = document.getElementById("report");
+const button = document.getElementById("run");
+const video = kind === "raf" ? null : document.createElement("video");
+const bar = document.createElement("div");
+bar.id = "bar";
+const stats = {kind, dates: [], visibility: [], second: []};
+let start, previous;
+let raf = 0, callbacks = 0, duration = 0, slow = 0, gaps = 0, maxgap = 0;
+
+function time() {
+    return Math.round(performance.now() - start);
+}
+
+function frame(t) {
+    if (previous !== undefined) {
+        maxgap = Math.max(maxgap, t - previous);
+        if (t - previous > 25) ++gaps;
+    }
+    previous = t;
+    ++raf;
+    if (!video) bar.style.transform = "translateX(" + (Math.sin(t / 300) + 1) * 450 + "px)";
+    if (stats.second.length < 24) requestAnimationFrame(frame);
+}
+
+function picture(t, metadata) {
+    if (!callbacks) stats.first = time();
+    ++callbacks;
+    const ms = (metadata.processingDuration || 0) * 1000;
+    duration += ms;
+    if (ms > 1000 / 60) ++slow;
+    if (stats.second.length < 24) video.requestVideoFrameCallback(picture);
+}
+
+function sample() {
+    const q = video && video.getVideoPlaybackQuality();
+    stats.second.push([time(), video ? Math.round(video.currentTime * 1000) : 0,
+        q ? q.totalVideoFrames : 0, q ? q.droppedVideoFrames : 0, raf, callbacks,
+        Math.round(duration), slow, gaps, Math.round(maxgap)]);
+    duration = slow = gaps = maxgap = 0;
+    if (stats.second.length < 24) {
+        const next = start + (stats.second.length + 1) * 1000;
+        setTimeout(sample, Math.max(1, next - performance.now()));
+    } else {
+        const lines = ["second,elapsed_ms,media_ms,frames,dropped,raf,video_callbacks,processing_ms,over_16_67ms,raf_gaps,max_gap_ms"];
+        let last = [0, 0, 0, 0, 0, 0];
+        stats.second.forEach((s, i) => {
+            const delta = s.slice(2, 6).map((v, j) => v - last[j + 2]);
+            lines.push([i + 1, s[0], s[1], ...delta, ...s.slice(6)].join(","));
+            last = s;
+        });
+        report.textContent = lines.join("\n") + "\n" + JSON.stringify(stats.dates);
+    }
+}
+
+function begin() {
+    if (start !== undefined) return false;
+    area.replaceChildren(video || bar);
+    stats.screenInfo = [screen.width, screen.height, devicePixelRatio, innerWidth, innerHeight];
+    start = performance.now();
+    document.onvisibilitychange = () => stats.visibility.push([time(), document.visibilityState]);
+    document.onvisibilitychange();
+    if (video) {
+        video.muted = video.playsInline = true;
+        for (const event of ["playing", "waiting", "ended", "error", "pause"])
+            video.addEventListener(event, () => stats.dates.push([event, time()]));
+        video.src = kind + ".webm";
+        video.requestVideoFrameCallback(picture);
+        video.play().catch(e => { report.textContent = stats.error = e.message; });
+    }
+    requestAnimationFrame(frame);
+    setTimeout(sample, 1000);
+    return true;
+}
+
+function finish() {
+    stats.elapsed = time();
+    if (video) stats.end = [video.ended, video.paused, video.readyState, video.currentTime, video.error && video.error.message];
+    return JSON.stringify(stats);
+}
+
+if (!["vp720", "vp1080", "av4k", "raf"].includes(kind)) {
+    button.disabled = true;
+    report.textContent = "Choose #vp720, #vp1080, #av4k or #raf and reload.";
+} else {
+    button.textContent = "Start " + (video ? kind + ".webm" : "animation");
+    button.onclick = begin;
+}
+</script>

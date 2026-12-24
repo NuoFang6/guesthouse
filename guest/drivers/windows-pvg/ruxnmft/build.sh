@@ -26,7 +26,7 @@ done
     libole32.a libadvapi32.a libuuid.a libucrtbase.a libmingwex.a
 "$mingw/i686-w64-mingw32-clang" $cflags -shared -Wl,--kill-at "$src/ruxnmft.c" "$src/ruxnmft_vdec.c" "$src/ruxnmft.def" \
     -o "$out/ruxnmft32.dll" $libs
-"$mingw/aarch64-w64-mingw32-clang++" -static -O2 -Wall -Wextra -Werror -mconsole "$src/vtprobe.cpp" "$src/synthetic.cpp" \
+"$mingw/aarch64-w64-mingw32-clang++" -static -O2 -Wall -Wextra -Werror -mconsole "$src/vtprobe.cpp" "$src/synthetic.cpp" "$src/fallback.cpp" "$src/seek.cpp" \
     -o "$out/vtprobe.exe" -ld3d11 -ldxguid -ldwmapi -lgdi32 -luser32 -lwinmm -lcfgmgr32 -lmfreadwrite -lmf -lmfplat -lmfuuid -lole32 -luuid
 
 # A .def alone exports the class only in the EC view. Check both views and x86.

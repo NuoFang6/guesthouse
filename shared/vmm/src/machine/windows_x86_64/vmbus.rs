@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! The VMBus of a machine with `--hyperv`, and what is always on it: the time sync.
+//! The VMBus of a machine with `--hyperv`, and what is always on it: the time sync and the shutdown service.
 
 use std::sync::{Arc, OnceLock};
 
 use crate::arch::x86_64::X86AcpiConfig;
-use crate::devices::vmbus::{HvTimeSync, VmbusBridge, VmbusDevice, VmbusExitHandler};
+use crate::devices::vmbus::{HvShutdown, HvTimeSync, VmbusBridge, VmbusDevice, VmbusExitHandler};
 use crate::error::VmmError;
 use crate::hypervisor::whp::{WhpClock, WhpPartition, WhpSynic, WhpVcpuManager, WhpVcpuRemote};
 use crate::mem::GuestMemory;
@@ -13,6 +13,7 @@ use crate::mem::GuestMemory;
 pub(super) struct Vmbus {
     bridge: Arc<VmbusBridge>,
     timesync: Arc<HvTimeSync>,
+    shutdown: Arc<HvShutdown>,
 }
 
 impl Vmbus {
@@ -34,7 +35,16 @@ impl Vmbus {
         bridge
             .register_device(Arc::clone(&timesync) as Arc<dyn VmbusDevice>)
             .map_err(|e| format!("put the time sync on the VMBus: {e}"))?;
-        Ok(Some(Self { bridge, timesync }))
+        let shutdown = HvShutdown::new();
+        bridge
+            .register_device(Arc::clone(&shutdown) as Arc<dyn VmbusDevice>)
+            .map_err(|e| format!("put the shutdown service on the VMBus: {e}"))?;
+        Ok(Some(Self { bridge, timesync, shutdown }))
+    }
+
+    /// By which the guest is asked to shut down.
+    pub(super) fn shutdown_service(&self) -> Arc<HvShutdown> {
+        Arc::clone(&self.shutdown)
     }
 
     /// Another device, before the guest starts.
@@ -51,6 +61,7 @@ impl Vmbus {
     pub(super) fn start(&self, vcpus: &WhpVcpuManager) -> Result<(), String> {
         self.bridge.start_workers().map_err(|e| format!("start the VMBus: {e}"))?;
         self.timesync.start_worker().map_err(|e| format!("start the time sync: {e}"))?;
+        self.shutdown.start_worker().map_err(|e| format!("start the shutdown service: {e}"))?;
         // The guest's wall clock stood still with the rest of it.
         let timesync = Arc::clone(&self.timesync);
         vcpus.when_resumed(Box::new(move || timesync.resumed()));
@@ -67,5 +78,6 @@ impl Drop for Vmbus {
     fn drop(&mut self) {
         self.bridge.shutdown();
         self.timesync.shutdown();
+        self.shutdown.shutdown();
     }
 }

@@ -2,6 +2,9 @@
 //! Starting and ending the native VMM and what runs beside it.
 
 use super::*;
+use std::io::Read;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 
 impl LocalHost<'_> {
     /// Terminates any managed `guesthouse-kosm-helper` (and noted native `swtpm`) processes still
@@ -54,12 +57,8 @@ impl LocalHost<'_> {
 
     /// Spawns a single companion helper or GPU worker process with a cleared environment,
     /// allow-listed per-worker env vars, optional private `0o700` cache dir, capped symlink-safe
-    /// log, and waits until its socket exists.
-    fn spawn_native_helper(
-        &self,
-        spec: &NativeHelperSpec,
-        require_sandbox: bool,
-    ) -> Result<(Child, Option<u64>)> {
+    /// log, and waits until the helper is ready to take the VMM.
+    fn spawn_native_helper(&self, spec: &NativeHelperSpec, jail_off: bool) -> Result<(Child, Option<u64>)> {
         let _ = fs::remove_file(&spec.socket);
         if let Some(ref cache_dir) = spec.cache_dir {
             ensure_private_dir(cache_dir)?;
@@ -76,23 +75,47 @@ impl LocalHost<'_> {
             }
         }
         command.envs(spec.env.iter().map(|(key, value)| (key, value)));
-        if !require_sandbox {
+        if jail_off {
             command.env("GUESTHOUSE_JAIL", "off");
         }
+        // A Kosm helper binds before it enters its jail. Give it a private way to report success
+        // afterwards, separate from both log streams and from the VMM's one connection.
+        let ready = if matches!(spec.kind, NativeHelperKind::Nvfwd | NativeHelperKind::Virgl) {
+            command.stdin(Stdio::null());
+            None
+        } else {
+            let (read, write) = UnixStream::pair()?;
+            read.set_read_timeout(Some(spec.ready_within()))?;
+            command.env("GUESTHOUSE_READY_ON_STDIN", "1").stdin(Stdio::from(OwnedFd::from(write)));
+            Some(read)
+        };
         let mut child = detached(&mut command)
-            .stdin(Stdio::null())
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log))
             .spawn()
             .map_err(|error| not_run(&spec.program.display().to_string(), &error))?;
+        drop(command);
         let clock = &self.context.clock;
         let end = clock.now() + spec.ready_within();
-        while !spec.socket.exists() {
+        if let Some(mut ready) = ready {
+            let mut byte = [0];
+            if ready.read_exact(&mut byte).is_err() || byte != *b"\n" {
+                self.end_qemu(&mut child);
+                return Err(Failure(format!(
+                    "The VM did not start: {} exited early or did not report readiness in time.",
+                    spec.kind.display_name()
+                )));
+            }
+        }
+        loop {
             if let Some(status) = child.try_wait()? {
                 return Err(Failure(format!(
                     "The VM did not start: {} exited early ({status}).",
                     spec.kind.display_name()
                 )));
+            }
+            if spec.socket.exists() {
+                break;
             }
             if clock.now() >= end {
                 self.end_qemu(&mut child);
@@ -117,7 +140,7 @@ impl LocalHost<'_> {
     /// Spawns the native run's virtual TPM (`swtpm`), confined via `swtpm-jail` or
     /// `guesthouse-jail --tpm` when sandboxing is required, returning a tracked `Child` so early
     /// helper or VMM failures cleanly terminate it.
-    fn spawn_native_tpm(&self, spec: &NativeTpmSpec, require_sandbox: bool) -> Result<Child> {
+    fn spawn_native_tpm(&self, spec: &NativeTpmSpec, jail_off: bool) -> Result<Child> {
         let pattern = swtpm_pattern(&spec.socket);
         let _ = Command::new("pkill").args(["-f", &pattern]).status();
         if let Some(sock_dir) = spec.socket.parent() {
@@ -136,7 +159,7 @@ impl LocalHost<'_> {
         let mut command = Command::new(&spec.program);
         command.env_clear();
         command.args(&spec.args);
-        if !require_sandbox {
+        if jail_off {
             command.env("GUESTHOUSE_JAIL", "off");
         }
         let mut child = detached(&mut command)
@@ -182,7 +205,16 @@ impl LocalHost<'_> {
         }
         // Validate raw disks, raw OVMF firmware, helper availability, and TPM jail up front
         // before stopping anything or touching the run folder.
-        let initial_plan = NativeVmmLaunchPlan::build(plan, machine, binaries)?;
+        let (bwrap_namespaces, direct_namespaces) = match plan.jail.as_ref() {
+            Some(jail) => (jail.namespaces, guesthouse_jail::unprivileged_namespaces()),
+            None => {
+                let offer = (self.context.jail_offer)(plan);
+                (offer.namespaces, offer.direct_namespaces)
+            }
+        };
+        let namespace_host = NamespaceHost::detect(bwrap_namespaces, direct_namespaces);
+        let initial_plan =
+            NativeVmmLaunchPlan::build_with_namespaces(plan, machine, binaries, &namespace_host)?;
         // Before anything is started, so a drive that can't be had leaves nothing running.
         let drives = OpenDrives::open(self.context, &plan.drives)?;
         let mut kept = self.throwaway.lock().unwrap_or_else(PoisonError::into_inner);
@@ -214,7 +246,12 @@ impl LocalHost<'_> {
         self.clear_native_notes();
 
         let native_plan = match run {
-            Some(run) => NativeVmmLaunchPlan::build(&run.applied_to(plan)?, machine, binaries)?,
+            Some(run) => NativeVmmLaunchPlan::build_with_namespaces(
+                &run.applied_to(plan)?,
+                machine,
+                binaries,
+                &namespace_host,
+            )?,
             None => initial_plan,
         };
         jailing::write_note(&plan.run_folder, &native_plan.jail_note)?;
@@ -232,7 +269,7 @@ impl LocalHost<'_> {
             #[cfg(not(feature = "live-ram-preview"))]
             let memory = reserve()?;
             let mut start = DaemonStart::new(self.context, plan.slot, &plan.ram, plan.vram.as_deref());
-            if machine.start_without_jail {
+            if native_plan.jail_off {
                 start = start.without_jail();
             }
             if crate::plugins::wants_mirror(self.context, machine) {
@@ -260,7 +297,7 @@ impl LocalHost<'_> {
         let mut helpers =
             Vec::with_capacity(native_plan.helpers.len() + usize::from(native_plan.tpm.is_some()));
         if let Some(ref tpm_spec) = native_plan.tpm {
-            match self.spawn_native_tpm(tpm_spec, native_plan.require_sandbox) {
+            match self.spawn_native_tpm(tpm_spec, native_plan.jail_off) {
                 Ok(child) => helpers.push(child),
                 Err(err) => {
                     if let Some(mut daemon) = daemon {
@@ -275,7 +312,7 @@ impl LocalHost<'_> {
         let mut net_helper_pid: Option<u32> = None;
         let mut net_helper_start_time: Option<u64> = None;
         for spec in &native_plan.helpers {
-            match self.spawn_native_helper(spec, native_plan.require_sandbox) {
+            match self.spawn_native_helper(spec, native_plan.jail_off) {
                 Ok((child, started)) => {
                     if spec.kind == NativeHelperKind::Net {
                         net_helper_pid = Some(child.id());

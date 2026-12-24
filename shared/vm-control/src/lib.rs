@@ -9,7 +9,8 @@ use std::io;
 #[derive(Debug)]
 pub enum Stop {
     Held,
-    /// The command reached the socket but we could not establish whether the VMM stopped.
+    /// The command reached the socket but we could not establish whether the VMM stopped, or that everything its
+    /// disks had to write was written. The error says which. `is_running` tells whether the guest is held.
     Unconfirmed(io::Error),
 }
 
@@ -38,6 +39,12 @@ pub trait VmmControl: Send + Sync {
         Err(unsupported("hold a running VM"))
     }
 
+    /// Pauses the guest CPUs and drains outstanding disk I/O, keeping any error reported alongside a
+    /// held guest (such as a disk that failed to flush while the vCPUs stayed paused).
+    fn stop_with_warning(&self) -> io::Result<(Stop, Option<io::Error>)> {
+        self.stop().map(|stop| (stop, None))
+    }
+
     /// Resumes a paused guest.
     fn cont(&self) -> io::Result<()> {
         Err(unsupported("let a held VM go on"))
@@ -45,6 +52,12 @@ pub trait VmmControl: Send + Sync {
 
     /// Sends an ACPI power-button press so the guest can shut down cleanly.
     fn powerdown(&self) -> io::Result<()>;
+
+    /// Asks the guest to shut down and to end programs that don't want to go, with what isn't saved in them. A
+    /// host that can't say that to a guest only asks it once more.
+    fn powerdown_by_force(&self) -> io::Result<()> {
+        self.powerdown()
+    }
 
     /// Immediately resets the virtual machine hardware.
     fn reset(&self) -> io::Result<()> {

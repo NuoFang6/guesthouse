@@ -83,7 +83,7 @@ fn a_machine_the_vmm_can_run_is_put_in_its_words() {
     let words = |network: &[&str]| -> Vec<OsString> {
         #[rustfmt::skip]
         let before = [
-            "--guest", "linux", "--cpus", "3", "--memory-mb", "3072", "--hyperv", "off",
+            "--guest", "linux", "--cpus", "3", "--memory-mb", "3072", "--hyperv", "on",
             "--require-sandbox", "1", "--kernel", &path("kernel"), "--initrd", &path("initrd"), "--append", "console=ttyS0 panic=-1",
             "--disk-spec", &spec,
         ];
@@ -245,7 +245,10 @@ fn the_vmm_reads_from_the_words_what_was_meant() {
     let with = BootSettings { network: true, ssh_port: Some(2201), forwards: vec![web], ..without };
     let config = read(&with, &linux(), &launch);
     assert_eq!(config.mac, [0x00, 0x15, 0x5d, 0x0a, 0x0b, 0x0c]);
-    assert!(!config.hyperv_enabled() && config.net_card == NetCard::Virtio);
+    // Its clock is kept right by one of Hyper-V's devices, but its network card is virtio's.
+    assert!(config.hyperv_enabled() && config.net_card == NetCard::Virtio);
+    let on_an_old_windows = Launch { can_have_hyper_vs_devices: false, ..launch.clone() };
+    assert!(!read(&with, &linux(), &on_an_old_windows).hyperv_enabled());
     assert!(!config.no_net);
 
     // With firmware it starts from the first disk. That is the machine's own but for an installer, which has its
@@ -285,18 +288,53 @@ fn the_vmm_reads_from_the_words_what_was_meant() {
     assert_eq!((config.tpm_handles.as_deref(), config.tpm_state), (Some("requests=12"), None));
 }
 
+/// It has no file for a disk, not even one that is beside its record. The disk comes by handles, at each start.
+#[test]
+fn a_machine_from_a_drive_has_no_disk_among_its_files() {
+    let folder = Folder::new("drive");
+    let disk = folder.0.join("m.vhdx");
+    folder.file("m.files.vhdx", b"vhdxfile");
+    let settings = BootSettings { drive: Some(DriveChoice::numbered(1, &[2])), ..plain(disk) };
+    for held in [Held::Own, Held::Nobody] {
+        let launch = Launch { start: firmware(&folder), held, ..launch(&folder) };
+        let needed = needs(&settings, &linux(), &launch).unwrap();
+        assert!(!needed.line.iter().any(|word| word == "--disk-spec"), "{:?}", needed.line);
+        let files = ["m.vars.fd", "console.log"].map(|name| (folder.0.join(name), Use::Changes));
+        assert_eq!(needed.files, files);
+    }
+
+    // Its system may have been set up on Hyper-V, and by a Guesthouse that knew nothing else.
+    let old = "# guesthouse drive manifest 1\nadd /usr/local/lib/guesthouse/guest-mode.sh\n";
+    let list = "drive-setup-manifest.txt";
+    folder.file(list, old.as_bytes());
+    let refused = refusal(&settings, &linux(), &launch(&folder));
+    assert!(refused.contains("set it up on Hyper-V, or remove Guesthouse from it there, first"), "{refused}");
+    folder.file(list, format!("{old}{}\n", crate::drive_setup::plan::KNOWS_THE_OWN_VMM).as_bytes());
+    assert!(needs(&settings, &linux(), &launch(&folder)).is_ok());
+
+    // What sets up its system starts from another disk of its own, on Hyper-V.
+    folder.file("drive-setup.vhdx", b"vhdxfile");
+    let refused = refusal(&settings, &linux(), &launch(&folder));
+    assert!(
+        refused.contains("only Hyper-V does") && refused.contains("Turn off Native Backend"),
+        "{refused}"
+    );
+    // That is nothing to a machine with a disk of its own.
+    folder.file(list, old.as_bytes());
+    let with_a_disk = plain(folder.file("m.vhdx", b"vhdxfile"));
+    assert!(needs(&with_a_disk, &linux(), &launch(&folder)).is_ok());
+}
+
 #[test]
 fn what_the_vmm_has_nothing_for_is_refused_by_name() {
     let folder = Folder::new("missing");
     let plain = plain(folder.file("m.vhdx", &[0; 512]));
     let share = Share { folder: folder.0.clone(), read_only: true, slot: 0 };
-    let drive = DriveChoice::numbered(1, &[2]);
     let bridge = Some("Ethernet".into());
     let machine = || plain.clone();
     let without_a_tpm = || BootSettings { tpm: false, ..plain.clone() };
     let windows = || Record { guest: Guest::Windows, ..linux() };
     for (settings, record, said) in [
-        (BootSettings { drive: Some(drive), ..machine() }, linux(), "this PC's own partitions"),
         (machine(), Record { installed: false, ..linux() }, "its installer isn't there"),
         (machine(), windows(), "a TPM"),
         (BootSettings { gpu: GpuChoice::Default, ..machine() }, linux(), "a graphics card"),

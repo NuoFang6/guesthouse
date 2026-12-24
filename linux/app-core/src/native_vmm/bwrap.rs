@@ -3,9 +3,34 @@
 
 use super::*;
 
-pub(super) fn apparmor_restricts_unprivileged_userns() -> bool {
-    fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
-        .is_ok_and(|s| s.trim() == "1")
+/// What this host allows for unprivileged namespace isolation around `guesthouse-vmm`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NamespaceHost {
+    /// Whether `guesthouse-vmm` can enter user, network, IPC, and UTS namespaces directly via
+    /// `unshare` without bubblewrap (false under Ubuntu AppArmor userns restriction or disabled
+    /// unprivileged user namespaces).
+    pub direct_namespaces: bool,
+    /// Whether `bwrap` can enter unprivileged namespaces on this host (`sandbox_runs()`).
+    pub bwrap_namespaces: bool,
+    /// Path to `bwrap`, if installed.
+    pub bwrap: Option<PathBuf>,
+    /// What the kernel's Landlock can do.
+    pub landlock_abi: u32,
+    /// Whether the kernel supports seccomp filters.
+    pub seccomp: bool,
+}
+
+impl NamespaceHost {
+    pub(crate) fn detect(bwrap_namespaces: bool, direct_namespaces: bool) -> Self {
+        let support = guesthouse_jail::Support::probe();
+        Self {
+            direct_namespaces,
+            bwrap_namespaces,
+            bwrap: find_bwrap(),
+            landlock_abi: support.landlock_abi,
+            seccomp: support.seccomp,
+        }
+    }
 }
 
 pub(super) fn find_bwrap() -> Option<PathBuf> {
