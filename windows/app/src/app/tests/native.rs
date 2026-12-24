@@ -93,6 +93,17 @@ fn a_pc_that_can_run_it_has_a_switch_that_can_be_pressed_and_undone() {
     }
 }
 
+/// How its system starts is on the partitions, where both VMMs find it.
+#[test]
+fn a_machine_on_this_pcs_own_partitions_is_not_told_to_choose_before_its_first_start() {
+    let drive = Some(guesthouse_control::DriveSource::numbered(1, &[1, 2]));
+    for native_vmm in [can(), lacks(NO_FEATURE)] {
+        let about = page(&app(Machine { drive: drive.clone(), ..machine() }, native_vmm)).about_native();
+        assert!(about.contains("so either can run it, whichever ran it first."), "{about}");
+        assert!(!about.contains("first start"), "{about}");
+    }
+}
+
 /// The card shown as chosen, and whether a line says that it changed by itself.
 fn card(main: &Main) -> (String, bool) {
     let page = page(main);

@@ -427,6 +427,7 @@ fn hardware_vm(main: &Main, m: &Machine) -> HardwareDraftVm {
         // One whose switch was only just turned off is on it until that's saved, so it can be turned on again.
         can_change_native: can_edit && (native || is_on_it || native_refused.is_none()),
         native_refused,
+        either_vmm: m.drive.is_some(),
         platform: crate::hyper_v::platform_shown(&main.platform(), main.turning_on()),
         dirty: draft.is_some_and(|d| d.changed(m)),
         saving: draft.is_some_and(|d| d.saving),
