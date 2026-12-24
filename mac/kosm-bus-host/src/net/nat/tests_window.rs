@@ -241,6 +241,13 @@ impl Connection {
         (at..at + len).map(|n| (n % 251) as u8).collect()
     }
 
+    /// The guest has nothing more to send.
+    fn finish(&mut self) {
+        let tcp = Tcp { seq: self.sent, ack: self.got, flags: ACK | FIN, window: 0x2000, ..PLAIN };
+        self.nat.engine.process_guest_frame(&frame(self.v6, true, self.port, tcp));
+        self.sent = self.sent.wrapping_add(1);
+    }
+
     fn send_new(&mut self, len: u32) {
         let data = self.data(self.sent, len);
         self.send(self.sent, &data);
@@ -385,6 +392,131 @@ fn what_a_guest_threw_away_comes_again_at_once() {
             assert_eq!(connection.socket().send_queue(), 0, "it isn't done ({what})");
             assert_eq!(connection.turn(), 0, "something comes for nothing ({what})");
             connection.received.clear();
+        }
+    }
+}
+
+/// Its queue is full just when it is to get again what it threw away.
+#[test]
+fn what_is_sent_again_waits_for_room_in_the_queue() {
+    // It shuts its window (0), sends an ACK (a), data of its own (d) or its FIN (f), and the NAT has a turn (t).
+    let kinds = [
+        "0at",
+        "aaaat",
+        "0atttt",
+        "aaaatttt",
+        "0atdt",
+        "aaaatdt",
+        "0atdtdatdt",
+        "aaaadt",
+        "aadaaat",
+        "0datdat",
+        "aaaataaat",
+        "aaaft",
+        "aaaaft",
+        "aaaatft",
+        "0atft",
+    ];
+    thread::scope(|scope| {
+        for does in kinds {
+            scope.spawn(move || {
+                for (v6, is_idle) in [(false, false), (true, false), (false, true), (true, true)] {
+                    it_gets_what_it_misses_after(does, v6, is_idle);
+                }
+            });
+        }
+    });
+}
+
+fn it_gets_what_it_misses_after(does: &str, v6: bool, is_idle: bool) {
+    const SIZE: usize = 100_000;
+    let data: Vec<u8> = (0..SIZE).map(|n| (n % 241) as u8).collect();
+    let what = format!("IPv6: {v6}, it does {does}, idle before: {is_idle}");
+    let mut connection = Connection::new(v6);
+    for kept in [0, 1000] {
+        // As an answer to being asked whether it's still there.
+        for _ in 0..if is_idle { 5 } else { 0 } {
+            connection.ack();
+            connection.turn();
+        }
+        assert_eq!(connection.program.write(&data).unwrap(), SIZE);
+        let start = connection.got;
+        let late = Instant::now() + Duration::from_secs(10);
+        while connection.received.len() < SIZE {
+            assert!(Instant::now() < late, "{} bytes came ({what})", connection.received.len());
+            connection.turn();
+        }
+        connection.received.truncate(kept);
+        connection.got = start.wrapping_add(kept as u32);
+        let engine = &mut connection.nat.engine;
+        while engine.dev.tx_sink.has_space_for(1514) {
+            engine.dev.tx_sink.send_frame(&[0; 1514]);
+        }
+        (0..64).for_each(|_| engine.dev.tx_sink.send_frame(&[0; 1514]));
+        for does in does.chars() {
+            match does {
+                '0' => connection.say(0),
+                'a' => connection.ack(),
+                'd' => connection.send_new(10),
+                'f' => connection.finish(),
+                _ => {
+                    let engine = &mut connection.nat.engine;
+                    engine.dev.tx_sink.drain_deferred();
+                    engine.repeat_what_was_refused();
+                    engine.iface.poll(engine.smol_now(), &mut engine.dev, &mut engine.sockets);
+                }
+            }
+        }
+        // From now on it takes what comes.
+        let started = Instant::now();
+        while connection.received.len() < SIZE {
+            let len = connection.received.len();
+            assert!(started.elapsed() < Duration::from_secs(5), "{len} bytes came ({what}, {kept} kept)");
+            if connection.turn() > 0 {
+                connection.ack();
+            } else {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert!(connection.received == data, "it came changed ({what})");
+        connection.ack();
+        connection.turn();
+        assert_eq!(connection.socket().send_queue(), 0, "it isn't done ({what})");
+        connection.received.clear();
+        if does.contains('f') {
+            break;
+        }
+    }
+}
+
+/// It says what it misses without end, and takes nothing.
+#[test]
+fn a_guest_that_takes_nothing_has_no_more_and_more_kept_for_it() {
+    const SIZE: usize = 100_000;
+    for v6 in [false, true] {
+        let mut connection = Connection::new(v6);
+        assert_eq!(connection.program.write(&[7; SIZE]).unwrap(), SIZE);
+        let start = connection.got;
+        while connection.received.len() < SIZE {
+            connection.turn();
+        }
+        connection.got = start;
+        let engine = &mut connection.nat.engine;
+        while engine.dev.tx_sink.has_space_for(1514) {
+            engine.dev.tx_sink.send_frame(&[0; 1514]);
+        }
+        for n in 0..20_000 {
+            connection.say([0, 0x2000, 0x2000, 0x2000, 0x2000, 0x1000][n % 6]);
+            if n % 7 == 0 {
+                let engine = &mut connection.nat.engine;
+                engine.dev.tx_sink.drain_deferred();
+                engine.repeat_what_was_refused();
+                engine.iface.poll(engine.smol_now(), &mut engine.dev, &mut engine.sockets);
+                let sink = &engine.dev.tx_sink;
+                assert!(sink.deferred.len() <= 64 && engine.dev.ingress.is_empty(), "IPv6: {v6}");
+                // Nothing is due at once either, as it has to make room first.
+                assert_ne!(engine.compute_wait_timeout(), Some(Duration::ZERO), "IPv6: {v6}");
+            }
         }
     }
 }

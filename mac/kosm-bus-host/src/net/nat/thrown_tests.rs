@@ -36,6 +36,146 @@ fn only_what_was_let_come_and_is_there_comes_again() {
     }
 }
 
+/// A frame with these TCP ports. The numbers are where they are in either direction.
+fn tcp_frame(kind: u8, header: usize, tcp: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0; ETH_HLEN + header];
+    frame[ETH_HLEN] = kind;
+    frame.extend(tcp);
+    frame
+}
+
+const KINDS: [(u8, usize); 3] = [(0x45, 20), (0x4f, 60), (0x60, 40)];
+
+#[test]
+fn an_ack_is_kept_until_its_segment_goes_out() {
+    for (kind, header) in KINDS {
+        let ack = |port: u16, number: u32, window: u16| {
+            let mut tcp = segment(ACK, number, window, &[]);
+            tcp[..2].copy_from_slice(&port.to_be_bytes());
+            tcp
+        };
+        let data = |port: u16, number: u32, len: usize| {
+            let mut tcp = vec![0; 20 + len];
+            tcp[2..4].copy_from_slice(&port.to_be_bytes());
+            tcp[4..8].copy_from_slice(&number.to_be_bytes());
+            tcp[12] = 5 << 4;
+            tcp_frame(kind, header, &tcp)
+        };
+        let mut repeats = Repeats::default();
+        let expect = |repeats: &mut Repeats, id, tcp: &[u8]| {
+            repeats.expect(id, &tcp_frame(kind, header, tcp), tcp);
+        };
+        expect(&mut repeats, 1, &ack(7, 8, 5));
+        expect(&mut repeats, 1, &ack(7, 9, 5));
+        expect(&mut repeats, 2, &ack(6, 9, 5));
+        assert_eq!(repeats.all.len(), 2, "one for each connection");
+        for (other, why) in [(data(7, 8, 1), "an older one"), (data(5, 9, 1), "another connection's")] {
+            repeats.goes_out(&other);
+            assert_eq!(repeats.all.len(), 2, "{why}");
+        }
+        for len in 0..=ETH_HLEN + header + 20 {
+            repeats.goes_out(&data(7, 9, 1)[..len]);
+            assert_eq!(repeats.all.len(), 2, "{len} bytes");
+        }
+        repeats.goes_out(&data(7, 9, 1));
+        assert!(repeats.all.iter().map(|one| one.id).eq([2]));
+
+        // The guest's newest window counts, and one that got on misses something else.
+        repeats.hear(2, &ack(6, 9, 77));
+        assert!(repeats.all[0].ack == tcp_frame(kind, header, &ack(6, 9, 77)));
+        repeats.hear(3, &ack(6, 10, 78));
+        assert!(repeats.all[0].ack == tcp_frame(kind, header, &ack(6, 9, 77)));
+        repeats.hear(2, &ack(6, 10, 78));
+        assert!(repeats.all[0].ack == tcp_frame(kind, header, &ack(6, 10, 78)));
+        repeats.hear(2, &ack(6, 9, 79));
+        assert!(repeats.all[0].ack == tcp_frame(kind, header, &ack(6, 10, 78)), "an old one");
+
+        // What it sends itself moves its own number on, also round 0, and never back.
+        let with_data = |seq: u32, flags: u8, len: usize| {
+            let mut tcp = segment(flags, 10, 78, &vec![0; len]);
+            tcp[..2].copy_from_slice(&6u16.to_be_bytes());
+            tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+            tcp
+        };
+        for (seq, flags, len, next) in [
+            (0, ACK, 0, 0),
+            (0, ACK, 100, 100),
+            (50, ACK, 10, 100),
+            (100, ACK | FIN, 0, 101),
+            (0x7fff_0000, ACK, 1, 0x7fff_0001),
+            (0xfff0_0000, ACK, 1, 0xfff0_0001),
+            (0xffff_fff0, ACK, 0x20, 0x10),
+        ] {
+            repeats.hear(2, &with_data(seq, flags, len));
+            assert!(repeats.all[0].ack == tcp_frame(kind, header, &with_data(next, ACK, 0)), "{seq}");
+        }
+        for len in 0..16 {
+            let mut repeats = Repeats::default();
+            expect(&mut repeats, 2, &ack(6, 9, 5));
+            repeats.hear(2, &ack(6, 9, 6)[..len]);
+            assert!(repeats.all.is_empty(), "{len} bytes");
+        }
+        repeats.hear(2, &with_data(0x10, ACK | RST, 0));
+        assert!(repeats.all.is_empty());
+    }
+}
+
+#[test]
+fn an_ack_that_comes_again_is_counted_as_smoltcp_does() {
+    let count = |all: &[(u16, &[u8], bool)]| -> Vec<bool> {
+        let mut window = GuestWindow::default();
+        all.iter()
+            .map(|(wide, data, sent)| window.is_repeated(&segment(ACK, 9, *wide, data), *sent))
+            .collect()
+    };
+    let same = (5, &b""[..], true);
+    assert_eq!(count(&[same; 5]), [false, false, false, true, true]);
+    let data = (5, &b"data"[..], true);
+    assert_eq!(count(&[same, same, data, same, same, same]), [false, false, false, false, false, true]);
+    let idle = (5, &b""[..], false);
+    assert_eq!(count(&[idle, idle, idle, idle, same, same, same])[3..], [false, false, false, true]);
+    let other = (6, &b"data"[..], true);
+    let wider = (6, &b""[..], true);
+    assert_eq!(count(&[same, other, wider, wider, wider]), [false, false, false, false, true]);
+}
+
+/// Whatever a guest sends, no more than this is kept for it beside its queue.
+#[test]
+fn the_kept_acks_have_a_limit() {
+    let all = crate::net::egress::NatBudget::from_total(usize::MAX).max_tcp;
+    let mut repeats = Repeats::default();
+    for (kind, header) in KINDS {
+        for n in 0..10 * all {
+            // As long a header as there can be, and much behind it.
+            let mut tcp = segment(ACK, n as u32, 5, &[7; 1400]);
+            tcp[12] = 15 << 4;
+            repeats.expect(n % all, &tcp_frame(kind, header, &tcp), &tcp);
+        }
+        let bytes: usize = repeats.all.iter().map(|one| one.ack.capacity()).sum();
+        assert_eq!(repeats.all.len(), all);
+        assert!(bytes <= all * Repeats::MOST_BYTES && bytes < 35_000, "{bytes} bytes");
+    }
+    for frame in [&[][..], &[0x45; 13], &[0x45; 14], &[0x4f; 60]] {
+        let mut repeats = Repeats::default();
+        repeats.expect(1, frame, &segment(ACK, 1, 5, &[]));
+        assert!(repeats.all.is_empty(), "{} bytes", frame.len());
+    }
+}
+
+#[test]
+fn a_frame_gets_another_window_and_nothing_else_changes() {
+    for (kind, header) in KINDS {
+        let mut frame: Vec<u8> = (0..ETH_HLEN + header + 24).map(|n| n as u8).collect();
+        frame[ETH_HLEN] = kind;
+        let mut expected = frame.clone();
+        expected[ETH_HLEN + header + 14..][..2].copy_from_slice(&[0x12, 0x34]);
+        assert!(with_window(&frame, 0x1234) == Some(expected));
+        for len in 0..ETH_HLEN + header + 16 {
+            assert!(with_window(&frame[..len], 1).is_none(), "{len} bytes");
+        }
+    }
+}
+
 #[test]
 fn a_window_that_is_shut_at_its_end_means_nothing() {
     let mut window = GuestWindow::of_syn(&segment(SYN, 0, 0xffff, &[1, 3, 3, 6]));

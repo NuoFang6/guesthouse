@@ -572,6 +572,7 @@ impl NetEngine {
 
             // 1. Flush any deferred RX frames before processing new work.
             self.dev.tx_sink.drain_deferred();
+            self.repeat_what_was_refused();
             #[cfg(windows)]
             self.deliver_carried();
 
@@ -724,6 +725,10 @@ impl NetEngine {
             timeout = Some(timeout.map_or(std_d, |cur| cur.min(std_d)));
         }
 
+        if self.dev.tx_sink.repeats.is_waiting() && self.dev.tx_sink.has_space_or_asks_for_it(frame_len) {
+            timeout = Some(Duration::ZERO);
+        }
+
         // Schedule timeout for pending/half-open TCP connections so they are reaped promptly.
         let now_awake = ConnectionInstant::now();
         for conn in self.tcp_conns.values() {
@@ -776,6 +781,7 @@ impl NetEngine {
             }
             self.sockets.remove(conn.smol_handle);
         }
+        self.dev.tx_sink.repeats.clear();
         self.tcp_tuples.clear();
         self.tcp_buf_bytes = 0;
         self.ready_tcp_ids.clear();
