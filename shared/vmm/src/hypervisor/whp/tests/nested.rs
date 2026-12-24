@@ -19,7 +19,7 @@ struct Asked {
 
 fn asked(nested: bool) -> Option<Asked> {
     let make = if nested { WhpPartition::new_nested } else { WhpPartition::new };
-    let vm = vm_made_by(make, 1, &[])?;
+    let vm = vm_made_by(make, 1, &[], RAM)?;
     let mut pio = PioRouterBuilder::new();
     pio.register(0x10, 4, Arc::clone(&vm.ports) as Arc<dyn PioDevice>);
     let (irq, mem, mmio) = (Arc::clone(&vm.irq), Arc::clone(&vm.mem), Arc::clone(&vm.mmio));
@@ -99,8 +99,7 @@ fn a_guest_without_the_switch_finds_no_virtualization() {
 #[test]
 fn a_guest_with_the_switch_finds_that_of_its_processor() {
     if let Err(err) = WhpPartition::can_nest() {
-        eprintln!("skipped: {err}");
-        return;
+        return skipped(&err.to_string());
     }
     let Some(mut guest) = asked(true) else { return };
     let amd = host_is_amd();

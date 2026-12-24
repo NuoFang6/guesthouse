@@ -34,6 +34,7 @@ mod tests {
     use crate::hypervisor::whp::tests::one_at_a_time;
     use crate::machine::windows_x86_64::WindowsMachine;
     use crate::pci::PciDevice;
+    use crate::skipped::skipped;
     use kosm_bus_host::packet_pipe::PacketPipe;
     use std::path::PathBuf;
     use std::time::Duration;
@@ -41,7 +42,7 @@ mod tests {
     #[test]
     fn a_machine_has_the_card_only_with_a_way_out_for_its_sound() {
         if WhpPartition::available().is_err() {
-            eprintln!("skipped: no hypervisor");
+            skipped("no hypervisor");
             return;
         }
         let _turn = one_at_a_time();

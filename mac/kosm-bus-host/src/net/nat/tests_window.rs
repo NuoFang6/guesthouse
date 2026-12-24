@@ -4,13 +4,14 @@
 use super::*;
 use crate::net::dhcp_dns::{GUEST_IPV4, GW_IPV4, GW_IPV6_ULA, GW_MAC};
 use crate::net::nat::tests_v6::{GUEST_V6, Nat};
-use smoltcp::socket::tcp::Socket;
+use smoltcp::socket::tcp::{Socket, State};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+const FIN: u8 = 0x01;
 const SYN: u8 = 0x02;
 const RST: u8 = 0x04;
 const ACK: u8 = 0x10;
@@ -396,6 +397,21 @@ fn a_guest_is_heard_while_the_program_on_the_host_reads_nothing() {
     }
 }
 
+/// The other side of a sleep that counts as nothing: a guest or a program that is really gone is still found out.
+#[cfg(windows)]
+#[test]
+fn a_guest_that_is_silent_while_the_pc_is_awake_loses_its_connection() {
+    for v6 in [false, true] {
+        let mut nat = Connection::new(v6).nat;
+        for (seconds, left) in [(60, 1), (120, 0)] {
+            crate::net::nat::awake::go_on(Duration::from_secs(seconds));
+            nat.answers();
+            nat.engine.reap_closed_tcp();
+            assert_eq!(nat.engine.tcp_conns.len(), left, "after {seconds} s more (IPv6: {v6})");
+        }
+    }
+}
+
 #[test]
 fn acks_without_end_cost_nothing_and_keep_no_connection_alive() {
     let mut connection = Connection::new(false);
@@ -433,5 +449,42 @@ fn acks_without_end_cost_nothing_and_keep_no_connection_alive() {
         connection.ack();
         connection.turn();
         thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The guest is slow, so there is always something that waits for room, here of others.
+#[test]
+fn a_connection_that_has_ended_waits_for_its_last_answer_only_while_nobody_needs_its_place() {
+    let other = TcpListener::bind("[::1]:0").unwrap();
+    for forward_waits in [false, true] {
+        let mut connection = Connection::new(false);
+        connection.program = TcpStream::connect(other.local_addr().unwrap()).unwrap();
+        let late = Instant::now() + Duration::from_secs(30);
+        while connection.socket().state() != State::FinWait1 {
+            assert!(Instant::now() < late, "the end of the program never came");
+            connection.turn();
+            thread::sleep(Duration::from_millis(1));
+        }
+        connection.got = connection.got.wrapping_add(1);
+        let fin = Tcp { seq: connection.sent, ack: connection.got, flags: FIN | ACK, ..PLAIN };
+        connection.nat.engine.process_guest_frame(&frame(false, true, connection.port, fin));
+        connection.turn();
+        assert_eq!(connection.socket().state(), State::TimeWait);
+
+        let engine = &mut connection.nat.engine;
+        let ended = *engine.tcp_conns.keys().next().unwrap();
+        engine.dev.tx_sink.kept_back = true;
+        engine.reap_closed_tcp();
+        assert!(engine.tcp_conns.contains_key(&ended), "its last answer may be lost");
+        engine.budget.max_tcp = 1;
+        if forward_waits {
+            engine.forwards_paused = true;
+            engine.reap_closed_tcp();
+        } else {
+            let port = other.local_addr().unwrap().port();
+            connection.nat.tcp_pkt(GW_IPV6_ULA, port, 45_100, 100, SYN);
+            assert_eq!(connection.nat.engine.tcp_conns.len(), 1, "the new one has no place");
+        }
+        assert!(!connection.nat.engine.tcp_conns.contains_key(&ended), "it is kept");
     }
 }

@@ -53,8 +53,12 @@ enum End {
 /// A guest with `code` in its inner guest, which runs in real mode. A timer of the outer system's interrupts it if it
 /// lets that. `None` where it can't be tried.
 fn inner(code: &[u8]) -> Option<Inner> {
-    if !host_is_amd() || WhpPartition::can_nest().is_err() {
-        eprintln!("skipped: it's made for AMD's virtualization");
+    if !host_is_amd() {
+        not_for_this_pc("it's made for AMD's virtualization");
+        return None;
+    }
+    if let Err(err) = WhpPartition::can_nest() {
+        skipped(&err.to_string());
         return None;
     }
     let guest = asked(true)?;
@@ -331,8 +335,8 @@ fn a_device_in_an_inner_guest_is_an_error_where_that_was_not_tried() {
 /// The outer guest's own devices aren't in question then.
 #[test]
 fn a_guest_that_may_have_inner_ones_reaches_its_devices_itself() {
-    if WhpPartition::can_nest().is_err() {
-        return;
+    if let Err(err) = WhpPartition::can_nest() {
+        return skipped(&err.to_string());
     }
     let Some(mut guest) = asked(true) else { return };
     guest.vcpu.serves_inner_guests = false;
