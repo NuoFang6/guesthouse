@@ -5,7 +5,7 @@
 
 use super::security::wide;
 use super::{log, start};
-use crate::requests::{GRACE, UNMAKE_WAIT};
+use crate::requests::{GRACE, Stops, UNMAKE_WAIT};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -27,6 +27,8 @@ use windows_sys::core::PWSTR;
 pub const NAME: &str = "Guesthouse";
 
 static STOP: AtomicBool = AtomicBool::new(false);
+/// Whether that is because this PC shuts down.
+static PC_SHUTS_DOWN: AtomicBool = AtomicBool::new(false);
 static STATUS: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 /// The folder asked for on the service's command line, if any.
 static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
@@ -78,12 +80,21 @@ unsafe extern "system" fn handler(
 ) -> u32 {
     match control {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_PRESHUTDOWN => {
+            // First, as the other is what is waited for.
+            if control == SERVICE_CONTROL_PRESHUTDOWN {
+                PC_SHUTS_DOWN.store(true, Ordering::SeqCst);
+            }
             STOP.store(true, Ordering::SeqCst);
             NO_ERROR
         }
         SERVICE_CONTROL_INTERROGATE => NO_ERROR,
         _ => ERROR_CALL_NOT_IMPLEMENTED,
     }
+}
+
+fn stops() -> Option<Stops> {
+    let why = || if PC_SHUTS_DOWN.load(Ordering::SeqCst) { Stops::WithThisPc } else { Stops::Alone };
+    STOP.load(Ordering::SeqCst).then(why)
 }
 
 unsafe extern "system" fn service_main(_count: u32, _arguments: *mut PWSTR) {
@@ -104,12 +115,30 @@ unsafe extern "system" fn service_main(_count: u32, _arguments: *mut PWSTR) {
         }
     };
     report(SERVICE_RUNNING, NO_ERROR, Duration::ZERO);
-    while !STOP.load(Ordering::SeqCst) {
+    let stops = loop {
+        if let Some(stops) = stops() {
+            break stops;
+        }
         std::thread::sleep(Duration::from_millis(250));
-    }
+    };
     log("The service stops. Running guests are asked to shut down.");
     report(SERVICE_STOP_PENDING, NO_ERROR, GRACE + UNMAKE_WAIT);
-    service.stop_all(GRACE);
+    service.stop_all(GRACE, stops);
     log("The service has stopped.");
     report(SERVICE_STOPPED, NO_ERROR, Duration::ZERO);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shutdown_of_this_pc_is_told_from_a_stop_of_the_service() {
+        // SAFETY: it uses nothing but the number.
+        let hears = |control| unsafe { handler(control, 0, null_mut(), null_mut()) };
+        assert_eq!((hears(SERVICE_CONTROL_INTERROGATE), stops()), (NO_ERROR, None));
+        assert_eq!((hears(SERVICE_CONTROL_STOP), stops()), (NO_ERROR, Some(Stops::Alone)));
+        // This PC may begin to shut down right after that.
+        assert_eq!((hears(SERVICE_CONTROL_PRESHUTDOWN), stops()), (NO_ERROR, Some(Stops::WithThisPc)));
+    }
 }

@@ -5,6 +5,7 @@
 //! log. So here a guest is only asked to go, asked a second time, and by force in the end.
 
 use super::Vmm;
+use crate::awake::Awake;
 use crate::events::{Sink, State};
 use guesthouse_hcs::control::VmmControl;
 use std::io::ErrorKind;
@@ -13,9 +14,9 @@ use std::time::{Duration, Instant};
 
 /// How long a guest may take before the person is told that it's still there.
 pub(super) const LATE_AFTER: Duration = Duration::from_secs(60);
-/// How long a guest that hears its power button first has, before Hyper-V's service asks it without waiting for its
-/// programs. GNOME's question at the power button goes away by itself after a minute, and then it shuts down.
-pub(super) const BY_SERVICE_AFTER: Duration = Duration::from_secs(120);
+/// How long after that a guest that hears its power button first is asked by Hyper-V's service, without waiting for
+/// its programs. GNOME's question at the power button goes away by itself after a minute, and then it shuts down.
+pub(super) const BY_SERVICE_AFTER: Duration = Duration::from_secs(60);
 /// How long a Windows that is being set up is waited for. One whose setup failed never says that it's done.
 pub(super) const SETS_UP_WITHIN: Duration = Duration::from_secs(30 * 60);
 const SETS_UP_FIRST: &str = "Windows is still being set up, so it's asked to shut down once that's done, or in half \
@@ -25,14 +26,16 @@ const SETS_UP_FIRST: &str = "Windows is still being set up, so it's asked to shu
 pub(super) struct Stopping {
     second_ask_after: Duration,
     late_after: Duration,
+    /// The guest's time, which all of these are in.
+    awake: Awake,
     /// Whether the guest is to shut down.
     wished: bool,
     /// Whether it was said that Windows is being set up first.
     told_to_wait: bool,
     /// Since when that is waited for.
-    waits: Option<Instant>,
+    waits: Option<Duration>,
     /// When the VMM took the first ask.
-    asked: Option<Instant>,
+    asked: Option<Duration>,
     asked_again: bool,
     failed: bool,
     /// Whether it was said that the guest is paused and won't go on.
@@ -40,7 +43,8 @@ pub(super) struct Stopping {
     /// Whether it was said why the guest is asked by force, and whether it has been.
     told_to_hurry: bool,
     by_force: bool,
-    told_late: bool,
+    /// When it was said that the guest is still there.
+    told_late: Option<Duration>,
 }
 
 impl Stopping {
@@ -48,6 +52,7 @@ impl Stopping {
         Self {
             second_ask_after,
             late_after,
+            awake: Awake::default(),
             wished: false,
             told_to_wait: false,
             waits: None,
@@ -57,7 +62,7 @@ impl Stopping {
             told_paused: false,
             told_to_hurry: false,
             by_force: false,
-            told_late: false,
+            told_late: None,
         }
     }
 
@@ -98,14 +103,14 @@ impl Stopping {
                 return;
             }
         }
+        let now = self.awake.look(now);
         let button_first = vmm.button_first.load(Ordering::SeqCst);
-        let had_its_time =
-            self.asked.is_some_and(|asked| now.saturating_duration_since(asked) >= BY_SERVICE_AFTER);
+        let had_its_time = self.told_late.is_some_and(|told| now - told >= BY_SERVICE_AFTER);
         if vmm.hurries.load(Ordering::SeqCst) || (button_first && had_its_time && !self.by_force) {
             self.hurry(now, vmm, control, sink);
         }
         let Some(asked) = self.asked else { return self.ask(now, vmm, control, sink) };
-        let since = now.saturating_duration_since(asked);
+        let since = now - asked;
         if !self.asked_again && since >= self.second_ask_after {
             // One try, whatever comes of it: a VMM that didn't answer may still have done it, and one that is ending
             // doesn't any more.
@@ -114,8 +119,8 @@ impl Stopping {
                 sink.note(format!("The guest couldn't be asked to shut down a second time: {error}"));
             }
         }
-        if !self.told_late && since >= self.late_after {
-            self.told_late = true;
+        if self.told_late.is_none() && since >= self.late_after {
+            self.told_late = Some(now);
             sink.state(State::StoppingStalled);
             sink.note(
                 "The guest is still shutting down. It may be installing updates, or a program in it may wait for \
@@ -128,7 +133,7 @@ impl Stopping {
     }
 
     /// Asks by force. The wish for it is kept until the VMM has taken it, or may have.
-    fn hurry(&mut self, now: Instant, vmm: &Vmm, control: &dyn VmmControl, sink: &dyn Sink) {
+    fn hurry(&mut self, now: Duration, vmm: &Vmm, control: &dyn VmmControl, sink: &dyn Sink) {
         let first = !std::mem::replace(&mut self.told_to_hurry, true);
         if first {
             sink.note(if vmm.hurries.load(Ordering::SeqCst) {
@@ -152,14 +157,14 @@ impl Stopping {
         }
     }
 
-    fn ask(&mut self, now: Instant, vmm: &Vmm, control: &dyn VmmControl, sink: &dyn Sink) {
+    fn ask(&mut self, now: Duration, vmm: &Vmm, control: &dyn VmmControl, sink: &dyn Sink) {
         // Windows would shut down in the middle of it.
         if vmm.sets_windows_up.load(Ordering::SeqCst) {
             if !self.told_to_wait {
                 self.told_to_wait = true;
                 sink.note(SETS_UP_FIRST);
             }
-            if now.saturating_duration_since(*self.waits.get_or_insert(now)) < SETS_UP_WITHIN {
+            if now - *self.waits.get_or_insert(now) < SETS_UP_WITHIN {
                 return;
             }
         }

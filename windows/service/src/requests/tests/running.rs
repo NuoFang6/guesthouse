@@ -109,7 +109,7 @@ fn machines_left_running_are_ended_when_the_service_starts_and_stops() {
 
     ask(&again, Request::Start { name: "win".into() });
     wait_for(&again, "win", State::Running);
-    again.stop_all(Duration::from_secs(2));
+    again.stop_all(Duration::from_secs(2), Stops::Alone);
     assert!(again.machines().lock()["win"].idle(), "asked to shut down, it did");
 }
 

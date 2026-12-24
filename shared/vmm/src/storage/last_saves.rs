@@ -22,6 +22,9 @@ use std::time::{Duration, Instant};
 const LIMIT: Duration = Duration::from_secs(15);
 /// What the vCPUs get of that to end by themselves. The disks nobody waits for are saved then anyhow.
 const VCPUS: Duration = Duration::from_secs(3);
+/// How much of that goes by at most without a look. Windows' clock goes on while the PC sleeps, and nothing is saved
+/// then, so no wait counts for more than it was to take.
+const LOOK: Duration = Duration::from_millis(250);
 /// The exit status of a machine that could not save everything: `EX_IOERR` of `sysexits.h`.
 pub const EXIT_NOT_SAVED: i32 = 74;
 
@@ -97,7 +100,7 @@ impl LastSaves {
         self.spawn("last-saves", move || {
             let asked = saves.changed.wait_while(saves.state(), |st| st.asked.is_none());
             drop(asked.unwrap_or_else(|e| e.into_inner()));
-            if let Err(why) = saves.watch() {
+            if let Err(why) = saves.watch(Instant::now) {
                 give_up(&why);
             }
         })
@@ -181,17 +184,30 @@ impl LastSaves {
         }
     }
 
+    /// Waits while `open` holds, for `time` at most. How much of it has gone by.
+    fn wait_within(
+        &self,
+        time: Duration,
+        clock: &impl Fn() -> Instant,
+        open: impl Fn(&State) -> bool,
+    ) -> (MutexGuard<'_, State>, Duration) {
+        let (mut st, mut gone) = (self.state(), Duration::ZERO);
+        while open(&st) && gone < time {
+            let look = LOOK.min(time - gone);
+            let began = clock();
+            st = self.changed.wait_timeout(st, look).unwrap_or_else(|e| e.into_inner()).0;
+            gone += clock().saturating_duration_since(began).min(look);
+        }
+        (st, gone)
+    }
+
     /// An error says what the machine must not wait for any longer.
-    fn watch(self: &Arc<Self>) -> Result<(), String> {
-        let end = Instant::now() + self.limit;
-        let st = self.changed.wait_timeout_while(self.state(), self.vcpus, |st| !st.vcpus_ended);
-        drop(st.unwrap_or_else(|e| e.into_inner()));
+    fn watch(self: &Arc<Self>, clock: impl Fn() -> Instant) -> Result<(), String> {
+        let (st, gone) = self.wait_within(self.vcpus, &clock, |st| !st.vcpus_ended);
+        drop(st);
         self.begin();
-        let time = end.saturating_duration_since(Instant::now());
-        let (st, _) = self
-            .changed
-            .wait_timeout_while(self.state(), time, |st| !st.vcpus_ended || st.left != 0)
-            .unwrap_or_else(|e| e.into_inner());
+        let time = self.limit.saturating_sub(gone);
+        let (st, _) = self.wait_within(time, &clock, |st| !st.vcpus_ended || st.left != 0);
         if st.vcpus_ended && st.left == 0 {
             // Whoever ends the machine hears in `wait` what could not be saved.
             return Ok(());
@@ -236,7 +252,7 @@ pub(crate) mod tests {
         let saves = LastSaves::within(vec![("dead".into(), Box::new(save)), other], LONG, SOON);
         saves.state().vcpus_ended = true;
         let asked = Instant::now();
-        let why = saves.watch().unwrap_err();
+        let why = saves.watch(Instant::now).unwrap_err();
         // Answered before any check that may fail, or the test would wait for the disk for good.
         let took = asked.elapsed();
         answer();
@@ -249,7 +265,30 @@ pub(crate) mod tests {
             assert!(Instant::now() < end, "it has answered, and is not saved");
             thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(saves.watch(), Ok(()));
+        assert_eq!(saves.watch(Instant::now), Ok(()));
+    }
+
+    #[test]
+    fn a_sleep_of_the_pc_takes_no_time_from_the_disks() {
+        let (answer, asked) = std::sync::mpsc::channel::<()>();
+        let slow: Save = ("slow".into(), Box::new(move || asked.recv().is_ok()));
+        let saves = LastSaves::within(vec![slow], LONG, LONG);
+        let ending = Arc::clone(&saves);
+        let ends = thread::spawn(move || {
+            thread::sleep(LOOK * 2);
+            ending.vcpus_have_ended();
+            thread::sleep(LOOK * 2);
+            answer.send(()).unwrap();
+        });
+        // An hour goes by between any two looks, before the vCPUs have ended and after it.
+        let (started, looks) = (Instant::now(), std::cell::Cell::new(0));
+        let clock = || {
+            looks.set(looks.get() + 1);
+            started + Duration::from_secs(3600) * looks.get()
+        };
+        assert_eq!(saves.watch(clock), Ok(()));
+        assert!(looks.get() >= 4, "it slept both times");
+        ends.join().unwrap();
     }
 
     #[test]
@@ -257,7 +296,7 @@ pub(crate) mod tests {
         let saved = Arc::new(AtomicBool::new(false));
         let done = Arc::clone(&saved);
         let save: Save = ("disk".into(), Box::new(move || !done.swap(true, Ordering::SeqCst)));
-        let why = LastSaves::within(vec![save], Duration::ZERO, SOON).watch().unwrap_err();
+        let why = LastSaves::within(vec![save], Duration::ZERO, SOON).watch(Instant::now).unwrap_err();
         assert!(why.contains("processors"), "{why}");
         assert!(saved.load(Ordering::SeqCst));
     }
