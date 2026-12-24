@@ -126,8 +126,9 @@ impl NetEngine {
         });
     }
 
-    /// Whether there is a place for one more question at a server. The oldest one may have to go for it.
-    fn has_dns_slot(&mut self) -> bool {
+    /// Whether there is a place to send `question` to one more server. The oldest one may have to go for it, and
+    /// this question itself only if there is no other.
+    fn has_dns_slot(&mut self, question: usize) -> bool {
         let full = |engine: &Self| {
             engine.dns_pending.len() >= engine.budget.max_dns
                 || engine.total_nat_sockets() >= engine.budget.total_sockets
@@ -136,7 +137,8 @@ impl NetEngine {
             self.reap_expired_dgrams();
         }
         if full(self)
-            && let Some(oldest_id) = self.dns_pending.values().min_by_key(|e| e.created).map(|e| e.id)
+            && let Some(oldest_id) =
+                self.dns_pending.values().min_by_key(|e| (e.question == question, e.created)).map(|e| e.id)
         {
             self.remove_dns(oldest_id);
         }
@@ -156,7 +158,7 @@ impl NetEngine {
             && let Some(upstream) = next_server(&self.upstream_dns, &self.dns_silent, &question.asked)
         {
             question.asked.push(upstream);
-            if !self.has_dns_slot() {
+            if !self.has_dns_slot(question.id) {
                 return;
             }
             let Ok(fd) = open_udp_client(upstream.is_ipv6(), self.reach.interface()) else {

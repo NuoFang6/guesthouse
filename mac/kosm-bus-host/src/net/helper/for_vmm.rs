@@ -162,7 +162,7 @@ fn a_jailed_helper_finds_the_same_name_servers_as_the_user() {
         let found: Vec<&str> = servers.split_ascii_whitespace().collect();
         // Without a container Windows doesn't tell of one that a router only announces.
         assert!(found.iter().all(|server| known.iter().any(|one| one == server)), "{found:?}, not {known:?}");
-        assert_eq!(found.is_empty(), known.is_empty(), "{known:?}");
+        assert!(!found.is_empty() || !known.iter().any(|one| !one.starts_with('[')), "{known:?}");
         assert!(!in_container || found == known, "{found:?}, not {known:?}");
     }
 }

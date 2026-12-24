@@ -115,6 +115,23 @@ fn another_server_is_asked_when_one_is_silent_and_the_guest_gets_one_answer() {
     }
 }
 
+#[test]
+fn a_question_that_needs_one_more_place_does_not_take_its_own() {
+    let [(first, a), (_second, b)] = [(); 2].map(|()| server());
+    let mut nat = nat(&[a, b]);
+    nat.engine.budget.max_dns = 2;
+    ask(&mut nat, 8);
+    let question = asked(&first);
+    ask(&mut nat, 9);
+    let ours = nat.engine.dns_pending.values_mut().find(|e| e.tx_id == 8).unwrap();
+    ours.created = ours.created.checked_sub(DNS_PATIENCE).unwrap();
+    nat.engine.pass_on_dns();
+    assert!(nat.engine.dns_pending.values().all(|e| e.tx_id == 8));
+    // The first server wakes up after all.
+    answer(&first, question, 1);
+    assert_eq!(answers(&mut nat)[0].last(), Some(&1));
+}
+
 /// The guest's own address is an IPv4 one all the same.
 #[test]
 fn a_pc_with_only_ipv6_name_servers_has_them_asked() {

@@ -19,7 +19,7 @@ use windows_sys::Win32::Networking::WinSock::{
     SOCKET_ADDRESS,
 };
 use windows_sys::Win32::System::Registry::{
-    HKEY_LOCAL_MACHINE, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegGetValueW,
+    HKEY_LOCAL_MACHINE, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
 };
 use windows_sys::core::GUID;
 
@@ -243,31 +243,39 @@ fn metric(index: u32, family: u16) -> u32 {
 /// The name servers in the settings of one adapter: what a person entered, or else what the network said.
 fn settings_of(adapter: &GUID, family: u16) -> Vec<IpAddr> {
     let GUID { data1, data2, data3, data4: d } = adapter;
-    let (service, from_network) =
-        if family == AF_INET6 { ("Tcpip6", "Dhcpv6DNSServers") } else { ("Tcpip", "DhcpNameServer") };
+    let service = if family == AF_INET6 { "Tcpip6" } else { "Tcpip" };
     let key = format!(
         "SYSTEM\\CurrentControlSet\\Services\\{service}\\Parameters\\Interfaces\\\
          {{{data1:08x}-{data2:04x}-{data3:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}}}",
         d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]
     );
+    servers_of(family, |name, kind| setting(&key, name, kind))
+}
+
+/// The same, where `setting` reads one of an adapter's settings.
+fn servers_of(family: u16, setting: impl Fn(&str, u32) -> Vec<u8>) -> Vec<IpAddr> {
     // The first is for one Wi-Fi network.
-    let entered =
-        ["ProfileNameServer", "NameServer"].map(|name| in_text(&setting(&key, name, RRF_RT_REG_SZ)));
+    let entered = ["ProfileNameServer", "NameServer"].map(|name| in_text(&setting(name, RRF_RT_REG_SZ)));
     if let Some(servers) = entered.into_iter().find(|servers| !servers.is_empty()) {
         return servers;
     }
+    // An adapter that has a fixed address by now may still have what an earlier network said.
+    if setting("EnableDHCP", RRF_RT_REG_DWORD).iter().all(|byte| *byte == 0) {
+        return Vec::new();
+    }
     if family == AF_INET6 {
-        let bytes = setting(&key, from_network, RRF_RT_REG_BINARY);
+        let bytes = setting("Dhcpv6DNSServers", RRF_RT_REG_BINARY);
         return bytes.as_chunks::<16>().0.iter().map(|ip| Ipv6Addr::from(*ip).into()).collect();
     }
-    in_text(&setting(&key, from_network, RRF_RT_REG_SZ))
+    in_text(&setting("DhcpNameServer", RRF_RT_REG_SZ))
 }
 
-/// The addresses in a text of Windows', which separates them with commas or spaces.
+/// The addresses in a text of Windows', which separates them with commas or spaces. The number of an adapter behind
+/// one is left out, as it is that of the adapter whose setting this is.
 fn in_text(bytes: &[u8]) -> Vec<IpAddr> {
     let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|unit| u16::from_le_bytes(*unit)).collect();
     let text = String::from_utf16_lossy(&units);
-    text.split([',', ' ', '\0']).filter_map(|word| word.parse().ok()).collect()
+    text.split([',', ' ', '\0']).filter_map(|word| word.split('%').next()?.parse().ok()).collect()
 }
 
 /// Nothing if there is no such setting, or one longer than any list of servers.
@@ -333,11 +341,36 @@ mod tests {
     }
 
     #[test]
+    fn what_an_earlier_network_said_is_not_asked_once_an_adapter_has_a_fixed_address() {
+        let text = |text: &str| text.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+        let servers = |family: u16, dhcp: Option<u32>, entered: &str| {
+            servers_of(family, |name, kind| match (name, kind) {
+                ("EnableDHCP", RRF_RT_REG_DWORD) => dhcp.map_or(Vec::new(), |on| on.to_le_bytes().to_vec()),
+                ("NameServer", RRF_RT_REG_SZ) => text(entered),
+                ("DhcpNameServer", RRF_RT_REG_SZ) => text("192.0.2.1 192.0.2.2\0"),
+                ("Dhcpv6DNSServers", RRF_RT_REG_BINARY) => vec![0x20; 32],
+                _ => Vec::new(),
+            })
+        };
+        let all = |servers: &[&str]| servers.iter().map(|ip| ip.parse().unwrap()).collect::<Vec<IpAddr>>();
+        let from_network = all(&["2020:2020:2020:2020:2020:2020:2020:2020"; 2]);
+        assert_eq!(servers(AF_INET, Some(1), ""), all(&["192.0.2.1", "192.0.2.2"]));
+        assert_eq!(servers(AF_INET6, Some(1), ""), from_network);
+        for off in [Some(0), None] {
+            assert!(servers(AF_INET, off, "").is_empty() && servers(AF_INET6, off, "").is_empty());
+            assert_eq!(servers(AF_INET6, off, "fe80::1%12,fd00::53"), all(&["fe80::1", "fd00::53"]));
+        }
+        // What a person entered goes first.
+        assert_eq!(servers(AF_INET, Some(1), "192.0.2.9"), all(&["192.0.2.9"]));
+    }
+
+    #[test]
     fn windows_settings_name_the_servers_that_its_service_does() {
         let known = dns_servers();
         let found = usable(by_rank(servers_in_registry(way_out())));
         assert!(found.iter().all(|server| known.contains(server)), "{found:?}, not {known:?}");
-        assert_eq!(found.is_empty(), known.is_empty(), "{known:?}");
+        // One that a router only announces isn't in the settings.
+        assert!(!found.is_empty() || !known.iter().any(SocketAddr::is_ipv4), "{known:?}");
         let bytes = |text: &str| text.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
         let expected: [IpAddr; 3] =
             ["192.0.2.1", "192.0.2.2", "2001:db8::1"].map(|text| text.parse().unwrap());
