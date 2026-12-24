@@ -419,6 +419,15 @@ impl BlockBackend for FileBlockBackend {
         if len == 0 {
             return Ok(());
         }
+        let result = self.zero_range(offset, len, unmap);
+        // Earlier chunks can have reached the file even when a later one failed.
+        self.mark_dirty();
+        result
+    }
+}
+
+impl FileBlockBackend {
+    fn zero_range(&self, offset: u64, len: u64, unmap: bool) -> io::Result<()> {
         let end = offset + len;
         let aligned_start = offset.next_multiple_of(APFS_BLOCK_SIZE).min(end);
         let aligned_end = (end & !(APFS_BLOCK_SIZE - 1)).max(aligned_start);
@@ -436,7 +445,6 @@ impl BlockBackend for FileBlockBackend {
         if end > aligned_end {
             self.pwrite_zeroes(aligned_end, end - aligned_end)?;
         }
-        self.mark_dirty();
         Ok(())
     }
 }
@@ -611,6 +619,25 @@ mod hardening_tests {
     use super::*;
     use crate::os::test_link;
     use std::fs;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_partial_write_zeroes_still_needs_a_flush() {
+        use std::os::unix::fs::FileExt;
+
+        // The unaligned head fits. The sealed file cannot grow to take the next block.
+        let file = File::from(crate::os::create_guest_ram_fd(4096).unwrap());
+        file.write_all_at(&[0xaa], 512).unwrap();
+        let mut disk =
+            FileBlockBackend::from_file(file, "disk".into(), BlockFlushMode::Barrier, false, false).unwrap();
+        disk.capacity = 8192;
+        disk.write_zeroes(512, disk.capacity - 512, false).unwrap_err();
+        let mut byte = [0xaa];
+        disk.file.read_exact_at(&mut byte, 512).unwrap();
+        assert_eq!(byte, [0]);
+        disk.flush().unwrap();
+        assert_eq!(disk.sync_calls.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn file_block_backend_open_enforces_nofollow_cloexec_and_regular_file() {

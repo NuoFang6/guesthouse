@@ -280,7 +280,7 @@ impl Agent {
         let webdav = webdav::start(launch)?;
         let kosm_helpers =
             kosm_helpers::KosmHelperGuard::start(binary, launch, run_dir, self.shared.config.signed)?;
-        let mut command = crate::environment::Child::Tool.command(binary);
+        let mut command = crate::environment::Child::Vmm.command(binary);
         command.args(crate::vmm::native::command_args_with_helpers(
             launch,
             run_dir,
