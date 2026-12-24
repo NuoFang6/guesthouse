@@ -16,7 +16,7 @@ use crate::guest_ctl::GuestCtl;
 use crate::identity::MachineId;
 use crate::machine::Guest;
 use crate::native_vmm::{
-    Firmware, GuestNetwork, HeldShares, Launch, Needs, Pipes, Start, Tpm, call_port, has_a_tpm,
+    Called, Firmware, GuestNetwork, HeldShares, Launch, Needs, Pipes, Start, Tpm, called, has_a_tpm,
     is_setting_up, needs,
 };
 use crate::printable::{LINE_LIMIT, printable};
@@ -24,6 +24,7 @@ use crate::record::{Record, files_disk};
 use crate::settings::{BootSettings, Share};
 use crate::ssh::{HAS_THE_PORT, port_free};
 use calls::Calls;
+pub use calls::Helper;
 use console::{Following, empty, read_guest};
 use guesthouse_control::{Forward, NativeVmm};
 use guesthouse_hcs::control::VmmControl;
@@ -201,6 +202,8 @@ pub struct Reach {
     /// Where the guest's pictures are (`guesthouse_frames_core::memory`). A VMM that is in no container has none,
     /// and puts them into the process that opened its pipe.
     pub memory: Option<Arc<OwnedHandle>>,
+    /// The way to the screen helper in a Windows guest.
+    pub helper: Option<Helper>,
 }
 
 /// The machines it runs now, so that one can be ended and seen by others than the thread that watches it.
@@ -360,8 +363,8 @@ struct Ready {
     restart_pause: Duration,
     /// How the guest is reached from this PC, said once nothing keeps the machine from starting.
     told: Vec<Event>,
-    /// The port of this PC that leads to the guest's SSH without a network.
-    calls: Option<u16>,
+    /// What this PC calls in the guest.
+    calls: Option<Called>,
     /// Whether what the guest writes is read in the jail.
     jail: bool,
     /// Kept until the machine has ended.
@@ -400,10 +403,11 @@ fn ready(settings: &BootSettings, held_shares: &HeldShares, running: &Running) -
     let (forwards, of_forwards) = forwards_to_make(settings, &record);
     let (shares, of_shares) = Shares::of(settings, held_shares, &parts.folders, record.guest);
     let shared = shares.as_ref().map(Shares::list).unwrap_or_default();
-    let asked = call_port(settings, &record);
+    let asked = called(settings, &record);
     let calls = asked.filter(|_| launch.can_have_hyper_vs_devices);
     // The machine starts without it, as it's no reason to refuse one that started before.
-    let of_calls = (asked != calls).then(|| {
+    let has_no_ssh = matches!(asked, Some(Called::Ssh(_))) && calls.is_none();
+    let of_calls = has_no_ssh.then(|| {
         let why = "There is no SSH to it, as this version of Windows is too old to give it Hyper-V's sockets, which \
                    SSH without a network needs.";
         Event::Problem(why.into())
@@ -519,8 +523,11 @@ fn run(
 ) -> Result<(), String> {
     let listed = running.begin(&ready.name)?;
     let (vmm, mut restarts) = (&listed.vmm, Restarts::default());
-    // For all of its restarts, so that nobody else has the port in between.
-    let calls = ready.calls.map(|port| Calls::listen(port, sink));
+    // For all of its restarts, so that nobody else has SSH's port in between.
+    let calls = ready.calls.map(|called| match called {
+        Called::Ssh(port) => Calls::listen(port, sink),
+        Called::Helper => Calls::to_helper(),
+    });
     // A stop asked for while no VMM runs has nothing to stop but the next one's start.
     while !vmm.was_ended() && !stop.swap(false, Ordering::SeqCst) {
         let started = Instant::now();
@@ -593,7 +600,12 @@ fn once(
     let (child, errors) = start(ready, &its_pipes, vmm, sound.is_some(), &mut beside)?;
     let words = words(errors, sink);
     let control = NativeControl::new(&pipes.control, child.id());
-    *vmm.reach() = Some(Reach { pipes, process: child.id(), memory: beside.memory.clone() });
+    *vmm.reach() = Some(Reach {
+        pipes,
+        process: child.id(),
+        memory: beside.memory.clone(),
+        helper: calls.and_then(Calls::helper),
+    });
     let over = Arc::new(AtomicBool::new(false));
     let guest = {
         let (sink, ctl, jail) = (Arc::clone(sink), ctl.clone(), ready.jail);

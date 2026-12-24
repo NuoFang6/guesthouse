@@ -111,11 +111,12 @@ fn a_machine_the_vmm_can_run_is_put_in_its_words() {
     // A port leads nowhere without a network, and SSH's does by Hyper-V's sockets, which the VMM hears of later.
     let offline = BootSettings { network: false, ..with };
     assert_eq!(needed(&offline), needed(&without));
-    assert_eq!(call_port(&offline, &linux()), Some(2201));
+    assert_eq!(called(&offline, &linux()), Some(Called::Ssh(2201)));
     let not_set_up = Record { installed: false, ..linux() };
     let windows = Record { guest: Guest::Windows, ..linux() };
-    assert_eq!([&not_set_up, &windows].map(|record| call_port(&offline, record)), [None, None]);
-    assert_eq!(call_port(&BootSettings { network: true, ..offline }, &linux()), None);
+    assert_eq!([&not_set_up, &windows].map(|record| called(&offline, record)), [None, Some(Called::Helper)]);
+    let with = BootSettings { network: true, ..offline };
+    assert_eq!([&linux(), &windows].map(|record| called(&with, record)), [None, Some(Called::Helper)]);
 }
 
 /// Snapshots' disks that are there and hold only which one they're made on.
