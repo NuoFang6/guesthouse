@@ -17,6 +17,7 @@ use windows_sys::core::HRESULT;
 use super::api::{Aligned, check};
 use super::cpuid::host_is_amd;
 use super::irq::WhpIrqChip;
+use super::memory::Access;
 use super::msr;
 use super::partition::WhpPartition;
 use super::synic;
@@ -122,6 +123,7 @@ impl WhpVcpu {
 
     /// Run the guest until it needs something from us, and see to that.
     pub fn run(&mut self) -> WhpExit {
+        let taken = self.partition.mappings.taken();
         let mut exit = Aligned(WHV_RUN_VP_EXIT_CONTEXT::default());
         // SAFETY: `exit` has the size said and the alignment Windows gives it, and `&mut self` makes this the only thread to run it.
         let result = unsafe {
@@ -165,6 +167,16 @@ impl WhpVcpu {
                 let access = unsafe { exit.Anonymous.MemoryAccess };
                 if synic::is_call(&access) {
                     return handled(synic::refuse_address(&self.partition, self.index, &exit.VpContext));
+                }
+                match self.partition.mappings.access(access.Gpa, taken) {
+                    Access::Again => return WhpExit::Handled,
+                    Access::Lost => {
+                        return WhpExit::Fatal(format!(
+                            "processor {} needs RAM at 0x{:x} that Windows didn't give the guest again",
+                            self.index, access.Gpa
+                        ));
+                    }
+                    Access::ToDo => {}
                 }
                 // SAFETY: as with a port.
                 let result = unsafe {

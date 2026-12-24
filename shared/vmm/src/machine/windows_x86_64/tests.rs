@@ -22,6 +22,7 @@ use guesthouse_jail::windows::from_inside::Part;
 mod confined;
 mod control;
 mod firmware;
+mod gives_back;
 mod screen;
 mod small_reads;
 mod timer;
@@ -564,6 +565,10 @@ fn what_windows_lacks_is_refused_by_its_name() {
     // What a Windows guest gets without a word about it.
     let hyperv = MachineConfig { hyperv: HypervMode::On, ..plain.clone() };
     refuse_what_is_missing(&hyperv).unwrap();
+    let balloon = MachineConfig { balloon: true, ..plain.clone() };
+    refuse_what_is_missing(&balloon).unwrap();
+    let with_a_card = MachineConfig { gpupv_vgpu_sock: Some("vgpu.sock".into()), ..balloon };
+    assert!(refuse_what_is_missing(&with_a_card).unwrap_err().contains("--balloon 1 together"));
     let asked = MachineConfig {
         gpupv_global_sock: Some("global.sock".into()),
         gpupv_vgpu_sock: Some("vgpu.sock".into()),

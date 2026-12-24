@@ -2,7 +2,10 @@
 //! Guest physical memory of a partition.
 
 use std::any::Any;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::Duration;
 
 use windows_sys::Win32::System::Hypervisor::*;
 
@@ -11,8 +14,14 @@ use super::partition::WhpPartition;
 use crate::arch::x86_64::X86PFlashBacking;
 use crate::error::VmmError;
 use crate::hypervisor::Stage2Mapper;
-use crate::mem::GuestMemory;
+use crate::mem::{GuestMemory, GuestSide};
 use crate::os::host_page_size;
+
+const RAM_FLAGS: WHV_MAP_GPA_RANGE_FLAGS =
+    WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagExecute | WHvMapGpaRangeFlagWrite;
+/// How often to try to map pages again that were given back, in case Windows is short of memory.
+const TRIES: u32 = 10;
+const BETWEEN_TRIES: Duration = Duration::from_millis(10);
 
 struct Mapping {
     ipa: u64,
@@ -34,11 +43,48 @@ impl Mapping {
 
 /// All mappings of a partition.
 #[derive(Default)]
-pub(super) struct Mappings(Mutex<Vec<Mapping>>);
+pub(super) struct Mappings {
+    table: Mutex<Vec<Mapping>>,
+    /// Goes up when RAM is taken from the guest to be given back, and again when the guest has it again. So it is
+    /// odd in between.
+    taken: AtomicU64,
+    /// The guest didn't get some of its RAM again.
+    lost: AtomicBool,
+}
+
+/// What there is to do about an access that the guest left at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Access {
+    /// The RAM there was being given back, and the guest has it again. The same instruction finds it.
+    Again,
+    /// The RAM there is lost, and the guest can't go on.
+    Lost,
+    /// It is to be carried out for the guest.
+    ToDo,
+}
 
 impl Mappings {
     fn lock(&self) -> MutexGuard<'_, Vec<Mapping>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.table.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// To be asked before the guest runs, for [`Self::access`].
+    pub(super) fn taken(&self) -> u64 {
+        self.taken.load(Ordering::SeqCst)
+    }
+
+    /// Why the guest left at `gpa`, if `taken` was the number before it ran. Waits for RAM that is just being given
+    /// back. Each [`Access::Again`] is for a time that this was done, so no guest stays at one instruction for good.
+    pub(super) fn access(&self, gpa: u64, taken: u64) -> Access {
+        let lost = self.lost.load(Ordering::SeqCst);
+        if !lost && taken.is_multiple_of(2) && self.taken() == taken {
+            return Access::ToDo;
+        }
+        let table = self.lock();
+        if !table.iter().any(|m| m.writable && m.host(gpa, 1).is_some()) {
+            return Access::ToDo;
+        }
+        if self.lost.load(Ordering::SeqCst) { Access::Lost } else { Access::Again }
     }
 
     /// Read what the guest finds at `gpa`. `false` when that isn't mapped.
@@ -85,6 +131,8 @@ impl WhpStage2Mapper {
             let owner = Arc::clone(mem) as Arc<dyn Any + Send + Sync>;
             self.insert(span.host_ptr, span.gpa, span.size, true, Some(owner))?;
         }
+        // No reference that counts, as the partition's table has one to the memory.
+        mem.set_guest_side(Arc::new(Ram(Arc::downgrade(&self.partition))));
         Ok(())
     }
 
@@ -118,10 +166,7 @@ impl WhpStage2Mapper {
         if mappings.iter().any(|m| ipa < m.ipa + m.size && end > m.ipa) {
             return Err(VmmError::Exists);
         }
-        let mut flags = WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagExecute;
-        if writable {
-            flags |= WHvMapGpaRangeFlagWrite;
-        }
+        let flags = if writable { RAM_FLAGS } else { RAM_FLAGS & !WHvMapGpaRangeFlagWrite };
         // SAFETY: the caller vouches for the range, which `owner` or the caller keeps mapped until
         // it is unmapped here or the partition is gone.
         let result = unsafe {
@@ -130,6 +175,49 @@ impl WhpStage2Mapper {
         check("WHvMapGpaRange", result)?;
         mappings.push(Mapping { ipa, size, host: host_ptr as usize, writable, _owner: owner });
         Ok(())
+    }
+}
+
+/// The guest's RAM, for who gives some of it back.
+struct Ram(Weak<WhpPartition>);
+
+impl GuestSide for Ram {
+    fn without_guest(&self, gpa: u64, len: u64, free: &mut dyn FnMut()) -> Result<(), VmmError> {
+        let gone = || VmmError::bad_argument("the guest has no such RAM");
+        let partition = self.0.upgrade().ok_or_else(gone)?;
+        let size = usize::try_from(len).map_err(|_| gone())?;
+        let (api, mappings) = (partition.api, &partition.mappings);
+        // Held to the end, so a processor that leaves the guest for this waits in `Mappings::access`.
+        let table = mappings.lock();
+        let host = table.iter().filter(|m| m.writable).find_map(|m| m.host(gpa, size)).ok_or_else(gone)?;
+        mappings.taken.fetch_add(1, Ordering::SeqCst);
+        // SAFETY: a part of a range that is mapped in this partition.
+        let result = unsafe { (api.WHvUnmapGpaRange)(partition.handle, gpa, len) };
+        let unmapped = check("WHvUnmapGpaRange", result);
+        if unmapped.is_ok() {
+            free();
+        }
+        // Also after an error, as some of it may be gone. Windows replaces what is still there.
+        let map = || {
+            let host = host as *const c_void;
+            // SAFETY: the same memory as before, which the table's entry stands for.
+            let result = unsafe { (api.WHvMapGpaRange)(partition.handle, host, gpa, len, RAM_FLAGS) };
+            check("WHvMapGpaRange", result)
+        };
+        let mut mapped = map();
+        for _ in 1..TRIES {
+            if mapped.is_ok() {
+                break;
+            }
+            std::thread::sleep(BETWEEN_TRIES);
+            mapped = map();
+        }
+        if mapped.is_err() {
+            mappings.lost.store(true, Ordering::SeqCst);
+        }
+        mappings.taken.fetch_add(1, Ordering::SeqCst);
+        drop(table);
+        unmapped.and(mapped)
     }
 }
 
@@ -179,3 +267,6 @@ impl Drop for WhpStage2Mapper {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
