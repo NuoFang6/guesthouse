@@ -397,6 +397,8 @@ impl GuestVolume {
                 }
                 None => Ok(()),
             })
+            // On the disk before it has the name, or a power cut could leave an empty file in place of the old one.
+            .and_then(|()| file.sync_all())
             .and_then(|()| rename_in_place(&file, name));
         if done.is_err() {
             let _ = dispose(file.as_raw_handle());
