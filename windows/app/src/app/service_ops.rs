@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use guesthouse_control::client::Unreached;
-use guesthouse_control::{Answer, Bridging, Card, CardInfo, Event, HyperV, Machine, NetworkMode, State};
+use guesthouse_control::{
+    Answer, Bridging, Card, CardInfo, Event, HyperV, Machine, NetworkMode, State, VmmBackend,
+};
 
 use super::*;
 use crate::bridge::{self, Ended, Job, Seen};
@@ -364,7 +366,8 @@ impl Main {
             && self.page == Page::Machine
             && self.section == Section::Overview
             && palette::can_open_screen(&machine, address(&machine).is_some())
-            && !preview_cache::live_viewer_window_open(&machine.name)
+            && (machine.vmm_backend == VmmBackend::Native
+                || !preview_cache::live_viewer_window_open(&machine.name))
             && self.previews.needs_capture(&machine.name, Duration::from_secs(12))
         {
             self.previews.mark_asked(&machine.name);

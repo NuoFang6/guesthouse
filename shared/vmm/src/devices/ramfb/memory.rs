@@ -12,7 +12,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use guesthouse_frames_core::memory::{PLACE, PLACES, SIZE};
+use guesthouse_frames_core::memory::{PLACE, PLACES, SIZE, VIEWERS};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Memory::{
     FILE_MAP_WRITE, MEM_COMMIT, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
@@ -62,21 +62,34 @@ impl Drop for FrameMemory {
     }
 }
 
-/// The processor in the place of a card.
+/// The processor in the place of a card, for one viewer.
 pub struct Processor {
     memory: Arc<FrameMemory>,
-    /// How many slots there were so far. Each gets the next place, so a ring of three takes none that a viewer
-    /// may still have of the ring before.
+    /// The viewer's first place.
+    first: usize,
+    /// How many slots the viewer got so far. Each gets the next place, so a ring of three takes none that it may
+    /// still have of the ring before.
     slots: Arc<AtomicUsize>,
     /// Always signaled, as a copy is over when it returns.
     over: Arc<OwnedHandle>,
 }
 
 impl Processor {
+    #[cfg(test)]
     pub fn new(memory: FrameMemory) -> io::Result<Self> {
+        Self::at(Arc::new(memory), 0)
+    }
+
+    /// One for each viewer that there may be. None draws where another's pictures are.
+    pub fn for_each_viewer(memory: FrameMemory) -> io::Result<Vec<Self>> {
+        let memory = Arc::new(memory);
+        (0..VIEWERS).map(|viewer| Self::at(Arc::clone(&memory), viewer * PLACES)).collect()
+    }
+
+    fn at(memory: Arc<FrameMemory>, first: usize) -> io::Result<Self> {
         let over = new_notify_event()?;
         signal_event(over.as_raw_handle() as RawObject)?;
-        Ok(Self { memory: Arc::new(memory), slots: Arc::default(), over: Arc::new(over) })
+        Ok(Self { memory, first, slots: Arc::default(), over: Arc::new(over) })
     }
 }
 
@@ -91,13 +104,20 @@ impl Cards for Processor {
     }
 
     fn open(&self, (): &()) -> io::Result<Copier> {
-        let Self { memory, slots, over } = self;
-        Ok(Copier { memory: Arc::clone(memory), slots: Arc::clone(slots), over: Arc::clone(over) })
+        let Self { memory, first, slots, over } = self;
+        let (memory, slots, over) = (Arc::clone(memory), Arc::clone(slots), Arc::clone(over));
+        Ok(Copier { memory, first: *first, slots, over })
+    }
+
+    /// So the next one's first ring is where this one's was, and takes no memory besides.
+    fn start_over(&self) {
+        self.slots.store(0, Ordering::Relaxed);
     }
 }
 
 pub struct Copier {
     memory: Arc<FrameMemory>,
+    first: usize,
     slots: Arc<AtomicUsize>,
     over: Arc<OwnedHandle>,
 }
@@ -125,7 +145,7 @@ impl Card for Copier {
         if size == 0 || size > PLACE {
             return Err(io::Error::other(format!("there is no room for {width}x{height} pixels")));
         }
-        let at = self.slots.fetch_add(1, Ordering::Relaxed) % PLACES * PLACE;
+        let at = (self.first + self.slots.fetch_add(1, Ordering::Relaxed) % PLACES) * PLACE;
         Ok(Slot { at, first: self.memory.take(at..at + size)?, size })
     }
 

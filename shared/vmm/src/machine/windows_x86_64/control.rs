@@ -18,7 +18,7 @@ use crate::control::held::InputOrder;
 use crate::control::qmp_pipe::{BoundInputPipe, InputPipe};
 use crate::control::{BoundControlServer, ControlServer};
 use crate::devices::AcpiGed;
-use crate::devices::ramfb::{FramePipeRamFbSink, RamFb, RamFbFrameSink, RamFbPublisher};
+use crate::devices::ramfb::{FramePipeSeats, RamFb, RamFbFrameSink, RamFbPublisher};
 use crate::machine::disks::pause::flush_disks;
 use crate::machine::input::MachineInputRouter;
 use crate::machine::{DiskController, MachineConfig};
@@ -87,9 +87,9 @@ impl Names {
 fn frame_sink(name: &Path, memory: Option<usize>) -> Result<Arc<dyn RamFbFrameSink>, String> {
     let name = name.as_os_str();
     let failed = |e| format!("--frame-sock: {e}");
-    let Some(memory) = memory else { return Ok(Arc::new(FramePipeRamFbSink::bind(name).map_err(failed)?)) };
+    let Some(memory) = memory else { return Ok(Arc::new(FramePipeSeats::bind(name).map_err(failed)?)) };
     let memory = frame_memory(memory).map_err(|e| format!("--frame-memory: {e}"))?;
-    Ok(Arc::new(FramePipeRamFbSink::bind_in_memory(name, memory).map_err(failed)?))
+    Ok(Arc::new(FramePipeSeats::bind_in_memory(name, memory).map_err(failed)?))
 }
 
 /// Dropping it takes the PID file away and closes the pipes, in the order of [`Names`], and waits for the graphics
