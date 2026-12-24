@@ -174,6 +174,8 @@ pub fn write_display_jsonl(
     metal_active: bool,
     opaque: bool,
     edr_active: bool,
+    edr_headroom: f32,
+    edr_potential: f32,
     scale_1to1: bool,
     visible_overlays: u32,
     drawables: u32,
@@ -181,9 +183,11 @@ pub fn write_display_jsonl(
     metal_cursor: bool,
     present: Option<super::PresentLatencySnapshot>,
 ) -> io::Result<()> {
+    let edr_headroom = if edr_headroom.is_finite() { edr_headroom } else { 1.0 };
+    let edr_potential = if edr_potential.is_finite() { edr_potential } else { 1.0 };
     write!(
         out,
-        r#"{{"event":"viewer_display","t_mono_ns":{t_mono_ns},"viewer_id":{viewer_id},"direct_display_ready":{ready},"fullscreen":{fullscreen},"metal_active":{metal_active},"opaque":{opaque},"edr_active":{edr_active},"scale_1to1":{scale_1to1},"visible_overlays":{visible_overlays},"drawables":{drawables},"vsync":{vsync},"metal_cursor":{metal_cursor}"#
+        r#"{{"event":"viewer_display","t_mono_ns":{t_mono_ns},"viewer_id":{viewer_id},"direct_display_ready":{ready},"fullscreen":{fullscreen},"metal_active":{metal_active},"opaque":{opaque},"edr_active":{edr_active},"edr_headroom":{edr_headroom:.2},"edr_potential":{edr_potential:.2},"scale_1to1":{scale_1to1},"visible_overlays":{visible_overlays},"drawables":{drawables},"vsync":{vsync},"metal_cursor":{metal_cursor}"#
     )?;
     if let Some(p) = present {
         if let (Some(p50), Some(p95), Some(max)) = (p.p50_us, p.p95_us, p.max_us) {
@@ -288,7 +292,9 @@ mod tests {
             true,
             true,
             true,
-            false,
+            true,
+            4.5,
+            16.0,
             true,
             0,
             2,
@@ -300,7 +306,7 @@ mod tests {
         let line = String::from_utf8(buf).unwrap();
         assert_eq!(
             line.trim(),
-            r#"{"event":"viewer_display","t_mono_ns":1234567890,"viewer_id":42,"direct_display_ready":true,"fullscreen":true,"metal_active":true,"opaque":true,"edr_active":false,"scale_1to1":true,"visible_overlays":0,"drawables":2,"vsync":false,"metal_cursor":true,"present_p50_us":2550,"present_p95_us":4100,"present_max_us":5990,"present_samples":240,"comp_skipped":0}"#
+            r#"{"event":"viewer_display","t_mono_ns":1234567890,"viewer_id":42,"direct_display_ready":true,"fullscreen":true,"metal_active":true,"opaque":true,"edr_active":true,"edr_headroom":4.50,"edr_potential":16.00,"scale_1to1":true,"visible_overlays":0,"drawables":2,"vsync":false,"metal_cursor":true,"present_p50_us":2550,"present_p95_us":4100,"present_max_us":5990,"present_samples":240,"comp_skipped":0}"#
         );
     }
 }

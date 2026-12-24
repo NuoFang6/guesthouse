@@ -155,6 +155,7 @@ static id<MTLRenderPipelineState> make_pipeline(
         if (cs) CGColorSpaceRelease(cs);
         layer.preferredDynamicRange = CADynamicRangeHigh;
         layer.wantsExtendedDynamicRangeContent = YES;
+        layer.EDRMetadata = nil;
     } else if (fmt == GH_FMT_PQ10) {
         layer.pixelFormat = MTLPixelFormatRGBA16Float;
         CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceITUR_2100_PQ);
@@ -162,6 +163,9 @@ static id<MTLRenderPipelineState> make_pipeline(
         if (cs) CGColorSpaceRelease(cs);
         layer.preferredDynamicRange = CADynamicRangeHigh;
         layer.wantsExtendedDynamicRangeContent = YES;
+        layer.EDRMetadata = [CAEDRMetadata HDR10MetadataWithDisplayInfo:nil
+                                                            contentInfo:nil
+                                                     opticalOutputScale:10000.0f];
     } else {
         layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
         CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
@@ -169,6 +173,7 @@ static id<MTLRenderPipelineState> make_pipeline(
         if (cs) CGColorSpaceRelease(cs);
         layer.preferredDynamicRange = CADynamicRangeStandard;
         layer.wantsExtendedDynamicRangeContent = NO;
+        layer.EDRMetadata = nil;
     }
     [CATransaction commit];
 }
@@ -376,7 +381,8 @@ static id<MTLRenderPipelineState> make_pipeline(
 - (BOOL)presentLayerSurface:(nullable IOSurfaceRef)surface format:(GHPixelFormat)fmt {
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    self.pictureLayer.preferredDynamicRange = (fmt == GH_FMT_RGHA16F) ? CADynamicRangeHigh : CADynamicRangeStandard;
+    self.pictureLayer.preferredDynamicRange =
+        (fmt == GH_FMT_RGHA16F || fmt == GH_FMT_PQ10) ? CADynamicRangeHigh : CADynamicRangeStandard;
     self.pictureLayer.hidden = NO;
     if (self.metalLayer) {
         self.metalLayer.hidden = YES;
@@ -628,11 +634,46 @@ int gh_screen_test_rgha_edr_and_metal(void) {
         BOOL ok = (p.metalLayer.pixelFormat == MTLPixelFormatRGBA16Float &&
                    p.metalLayer.wantsExtendedDynamicRangeContent &&
                    [p.metalLayer.preferredDynamicRange isEqualToString:CADynamicRangeHigh] &&
-                   CFEqual(CGColorSpaceGetName(p.metalLayer.colorspace), kCGColorSpaceExtendedLinearSRGB));
+                   CFEqual(CGColorSpaceGetName(p.metalLayer.colorspace), kCGColorSpaceExtendedLinearSRGB) &&
+                   p.metalLayer.EDRMetadata == nil);
+
+        NSDictionary *pqProps = @{
+            (__bridge NSString *)kIOSurfaceWidth: @32,
+            (__bridge NSString *)kIOSurfaceHeight: @32,
+            (__bridge NSString *)kIOSurfaceBytesPerElement: @4,
+            (__bridge NSString *)kIOSurfaceBytesPerRow: @(32 * 4),
+            (__bridge NSString *)kIOSurfaceAllocSize: @(32 * 32 * 4),
+            (__bridge NSString *)kIOSurfacePixelFormat: @((uint32_t)0x6c313072u),
+        };
+        IOSurfaceRef pq10 = IOSurfaceCreate((__bridge CFDictionaryRef)pqProps);
+        if (!pq10) {
+            CFRelease(rgha);
+            return -7;
+        }
+        if (gh_screen_detect_surface_format(pq10) != GH_FMT_PQ10) {
+            CFRelease(pq10);
+            CFRelease(rgha);
+            return -8;
+        }
+        [GHMetalPresenter applyColorFormat:GH_FMT_PQ10 toMetalLayer:p.metalLayer];
+        BOOL pqOk = (p.metalLayer.pixelFormat == MTLPixelFormatRGBA16Float &&
+                     p.metalLayer.wantsExtendedDynamicRangeContent &&
+                     [p.metalLayer.preferredDynamicRange isEqualToString:CADynamicRangeHigh] &&
+                     CFEqual(CGColorSpaceGetName(p.metalLayer.colorspace), kCGColorSpaceITUR_2100_PQ) &&
+                     p.metalLayer.EDRMetadata != nil);
+
+        [GHMetalPresenter applyColorFormat:GH_FMT_RGHA16F toMetalLayer:p.metalLayer];
+        BOOL rghaCleared = (p.metalLayer.pixelFormat == MTLPixelFormatRGBA16Float &&
+                            p.metalLayer.wantsExtendedDynamicRangeContent &&
+                            [p.metalLayer.preferredDynamicRange isEqualToString:CADynamicRangeHigh] &&
+                            CFEqual(CGColorSpaceGetName(p.metalLayer.colorspace), kCGColorSpaceExtendedLinearSRGB) &&
+                            p.metalLayer.EDRMetadata == nil);
+
         [GHMetalPresenter applyColorFormat:GH_FMT_BGRA8 toMetalLayer:p.metalLayer];
         BOOL restored = (p.metalLayer.pixelFormat == MTLPixelFormatBGRA8Unorm &&
                          !p.metalLayer.wantsExtendedDynamicRangeContent &&
-                         [p.metalLayer.preferredDynamicRange isEqualToString:CADynamicRangeStandard]);
+                         [p.metalLayer.preferredDynamicRange isEqualToString:CADynamicRangeStandard] &&
+                         p.metalLayer.EDRMetadata == nil);
         // Verify Metal-pass cursor glyph upload & toggle.
         uint8_t glyph[16 * 16 * 4];
         memset(glyph, 0x80, sizeof(glyph));
@@ -642,7 +683,8 @@ int gh_screen_test_rgha_edr_and_metal(void) {
         BOOL cursorOk = p.metalCursorEnabled;
         [p setMetalCursorEnabled:NO];
         cursorOk = cursorOk && !p.metalCursorEnabled;
+        CFRelease(pq10);
         CFRelease(rgha);
-        return (ok && restored && cursorOk) ? 0 : -6;
+        return (ok && pqOk && rghaCleared && restored && cursorOk) ? 0 : -6;
     }
 }
