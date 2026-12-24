@@ -3,7 +3,7 @@
 use super::{Parts, state};
 use crate::firmware_state::Held;
 use crate::machine::Guest;
-use crate::moving_over::{self, New, has_bitlocker, may_move};
+use crate::moving_over::{self, New, has_a_disk, has_bitlocker, may_move};
 use crate::native_vmm::{Launch, Start, Tpm, missing};
 use crate::settings::BootSettings;
 use crate::snapshots;
@@ -24,6 +24,7 @@ const HEAD_BYTES: usize = 4096;
 pub fn move_over(settings: &BootSettings, is_ready: bool, now: u64) -> Result<u64, String> {
     let Parts { start, switch, .. } = Parts::installed()?;
     whp::available()?;
+    has_a_disk(settings)?;
     let disk = &settings.disk;
     // A snapshot cut short by a crash is finished or undone first, as before a start.
     snapshots::repair(disk, &RealDisks)?;
