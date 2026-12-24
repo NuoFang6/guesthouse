@@ -713,8 +713,11 @@ mod flock_tests {
         assert!(elapsed >= FLOCK_RETRY_TIMEOUT, "returned too early: {elapsed:?}");
         assert!(elapsed < Duration::from_millis(500), "blocked too long: {elapsed:?}");
 
-        drop(holder);
-        // Once the stalled peer releases the lock, writes succeed immediately again.
+        // Once the stalled peer releases the lock, writes succeed immediately again. It is unlocked and not
+        // only closed: a process that another test is just starting has a copy of `holder` until its exec, and
+        // that would keep the lock.
+        // SAFETY: `holder` owns a valid open file descriptor.
+        assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_UN) }, 0);
         assert!(writer.push(RingEvent::rel_xy(3, 4)).unwrap());
     }
 }
