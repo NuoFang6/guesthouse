@@ -56,14 +56,19 @@ pub(crate) struct StandIn {
 }
 
 impl StandIn {
-    /// For all that this PC has.
+    /// For all that tests may use. If that is only the one that every PC has, it is there under a second name
+    /// too, as a card that the next one can stand in for.
     pub(crate) fn for_all() -> Self {
         let shared = Shared {
             rules: Mutex::default(),
             changed: new_notify_event().unwrap(),
             hanging: AtomicUsize::new(0),
         };
-        Self { cards: Direct3D.list().unwrap(), shared: Arc::new(shared) }
+        let mut cards = Direct3D.list().unwrap();
+        if let [(_, software)] = &cards[..] {
+            cards.insert(0, ("Another card".to_string(), software.clone()));
+        }
+        Self { cards, shared: Arc::new(shared) }
     }
 
     /// For the one that every PC has, which is a program of Windows.

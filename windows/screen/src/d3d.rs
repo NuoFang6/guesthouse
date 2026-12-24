@@ -10,10 +10,27 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11Device1,
     ID3D11DeviceContext, ID3D11Texture2D,
 };
+#[cfg(test)]
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1,
 };
 use windows::core::Interface;
+
+/// Names the graphics card that the tests of this crate may use, see [`Device::for_tests`].
+#[cfg(test)]
+const WANTED: &str = "GUESTHOUSE_GPU_CARD";
+
+#[cfg(test)]
+fn wanted_by_tests() -> Option<String> {
+    std::env::var(WANTED).ok().filter(|wanted| !wanted.is_empty())
+}
+
+/// Not by `eprintln`, which nobody sees of a test that passes.
+#[cfg(test)]
+fn say_in_tests(what: &str) {
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("{what}\n").as_bytes());
+}
 
 pub struct Device {
     pub device: ID3D11Device1,
@@ -138,13 +155,36 @@ impl Device {
         out
     }
 
-    /// On Windows' own renderer, which needs no graphics card and leaves those of this PC alone.
+    /// On Windows' own renderer, which needs no graphics card and leaves those of this PC alone: one may draw
+    /// the screen of whoever runs the tests. `GUESTHOUSE_GPU_CARD=amd` has them use a real one, by any part of
+    /// its name.
     #[cfg(test)]
-    pub(crate) fn on_no_card() -> windows::core::Result<Self> {
-        Self::make(None, D3D_DRIVER_TYPE_WARP, "no card".to_owned())
+    pub(crate) fn for_tests() -> Self {
+        let device = match wanted_by_tests() {
+            None => {
+                say_in_tests(&format!("not tried on a real graphics card: {WANTED} names none"));
+                Self::make(None, D3D_DRIVER_TYPE_WARP, "no card".to_owned())
+            }
+            // Another than that isn't opened, see `on`.
+            Some(wanted) => Self::on_preferred_card(Some(&wanted)),
+        };
+        let device = device.unwrap_or_else(|error| panic!("no device for a test: {error}"));
+        // SAFETY: COM calls on interfaces this owns.
+        let description = unsafe {
+            let made: IDXGIDevice = device.device.cast().unwrap();
+            made.GetAdapter().unwrap().GetDesc().unwrap()
+        };
+        let name = String::from_utf16_lossy(&description.Description);
+        say_in_tests(&format!("a test draws on {}", name.trim_end_matches('\0')));
+        device
     }
 
     fn on(adapter: &IDXGIAdapter1, name: String) -> windows::core::Result<Self> {
+        #[cfg(test)]
+        if !wanted_by_tests().is_some_and(|wanted| name.to_lowercase().contains(&wanted.to_lowercase())) {
+            say_in_tests(&format!("{name} isn't used: {WANTED} doesn't name it"));
+            return Err(windows::Win32::Foundation::E_ACCESSDENIED.into());
+        }
         Self::make(Some(adapter), D3D_DRIVER_TYPE_UNKNOWN, name)
     }
 
@@ -222,4 +262,15 @@ impl Device {
         }
         Ok((hash, width, height))
     }
+}
+
+#[test]
+fn no_test_opens_a_real_card_that_is_not_named() {
+    if wanted_by_tests().is_some() {
+        return;
+    }
+    assert!(Device::on_preferred_card(None).is_err());
+    assert!(Device::on_preferred_card(Some("amd")).is_err());
+    assert!(Device::other_cards("").is_empty());
+    assert!(Device::on_card_opening(0, "").is_none());
 }

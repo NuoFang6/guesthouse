@@ -800,9 +800,7 @@ mod tests {
 
     #[test]
     fn d3d11_staging_readback_encodes_gpu_texture_to_png() {
-        let Ok(device) = Device::on_largest_card() else {
-            return;
-        };
+        let device = Device::for_tests();
         // 4x4 BGRA8 solid blue pixel [B=255, G=0, R=0, A=255].
         let row = [255u8, 0, 0, 255].repeat(4);
         let pixels = row.repeat(4);
