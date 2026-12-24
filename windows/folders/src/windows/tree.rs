@@ -36,7 +36,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 use super::errno::{self, Refused, nt};
-use super::held::{Seen, list, look, set, set_raw};
+use super::held::{Seen, has_room, list, look, set, set_raw};
 
 /// Of the two `...InformationEx` classes, as in Windows' SDK: put away at once even while somebody has it open, and
 /// whatever its read-only attribute says.
@@ -169,16 +169,42 @@ impl Folder {
 
     /// Makes the file at `path`, or opens it if it's there and `anew` doesn't say that it mustn't be.
     pub fn make_file(&self, path: &[u16], how: Make) -> Result<File, Refused> {
+        self.make_file_with(has_room(&self.root, 0), path, how)
+    }
+
+    /// The same with what `has_room` says of the volume. Without room, what is there can still be opened.
+    pub fn make_file_with(
+        &self,
+        room: Result<(), Refused>,
+        path: &[u16],
+        how: Make,
+    ) -> Result<File, Refused> {
+        let disposition = match room {
+            Err(refused) if how.anew => return Err(refused),
+            Err(_) => FILE_OPEN,
+            Ok(()) if how.anew => FILE_CREATE,
+            Ok(()) => FILE_OPEN_IF,
+        };
         let way = Way {
             access: rights(how.read, how.write),
-            disposition: if how.anew { FILE_CREATE } else { FILE_OPEN_IF },
+            disposition,
             options: FILE_NON_DIRECTORY_FILE,
             attributes: if how.read_only { FILE_ATTRIBUTE_READONLY } else { FILE_ATTRIBUTE_NORMAL },
         };
-        self.open(path, way).map(|(handle, _)| handle.into())
+        match (self.open(path, way), room) {
+            // It would have been made.
+            (Err(Refused(Errno::ENOENT)), Err(refused)) => Err(refused),
+            (opened, _) => opened.map(|(handle, _)| handle.into()),
+        }
     }
 
     pub fn make_folder(&self, path: &[u16]) -> Result<Seen, Refused> {
+        self.make_folder_with(has_room(&self.root, 0), path)
+    }
+
+    /// The same with what `has_room` says of the volume.
+    pub fn make_folder_with(&self, room: Result<(), Refused>, path: &[u16]) -> Result<Seen, Refused> {
+        room?;
         let way = Way {
             access: FILE_READ_ATTRIBUTES | SYNCHRONIZE,
             disposition: FILE_CREATE,
@@ -230,8 +256,8 @@ impl Folder {
         let folder = self.open_folder(folder)?;
         self.remove(to, true)?;
         rename(moved, &folder, name).inspect_err(|_| {
-            // Why it wasn't renamed is what the guest has to know.
-            let _ = self.make_folder(to);
+            // Why it wasn't renamed is what the guest has to know. It was there before, so it needs no room.
+            let _ = self.make_folder_with(Ok(()), to);
         })
     }
 

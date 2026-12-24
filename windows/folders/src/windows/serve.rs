@@ -385,9 +385,11 @@ impl Session {
             }
         };
         let seen = held::look(file)?;
-        if size > seen.allocated && !seen.may_have_holes() {
-            held::has_room(file, size - seen.allocated)?;
+        if size <= seen.allocated || seen.may_have_holes() {
+            return held::resize(file, size);
         }
+        let _growing = self.memory.grow();
+        held::has_room(file, size - seen.allocated)?;
         held::resize(file, size)
     }
 
@@ -439,7 +441,10 @@ impl Session {
             anew: flags & open::O_EXCL != 0,
             read_only: mode & 0o222 == 0,
         };
-        let file = folder.make_file(&made.path, how)?;
+        let file = {
+            let _growing = self.memory.grow();
+            folder.make_file(&made.path, how)?
+        };
         if empty {
             held::resize(&file, 0)?;
         }
@@ -496,7 +501,9 @@ impl Session {
             return Err(Refused(errno::EFBIG));
         }
         // What is there already can be written over even if the volume is full.
-        if end > seen.allocated {
+        let grows = end > seen.allocated || seen.may_have_holes();
+        let _growing = grows.then(|| self.memory.grow());
+        if grows {
             held::has_room(file, u64::from(count) + gap)?;
         }
         reply.u32(held::write(file, (!append).then_some(offset), data)? as u32);
@@ -550,7 +557,9 @@ impl Session {
     fn make_folder(&self, body: &mut Decoder, reply: &mut Encoder) -> Result<(), Refused> {
         let (fid, name) = (body.u32()?, body.str()?);
         let (folder, path) = self.place_to_change(fid)?;
-        folder.make_folder(&below(path, &name)?)?.qid().put(reply);
+        let path = below(path, &name)?;
+        let _growing = self.memory.grow();
+        folder.make_folder(&path)?.qid().put(reply);
         Ok(())
     }
 

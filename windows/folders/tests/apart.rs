@@ -4,9 +4,10 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
-use std::ptr::null_mut;
+use std::ptr::{null_mut, slice_from_raw_parts};
 use std::time::{Duration, Instant};
 
 use guesthouse_folders::link::{self, Kind};
@@ -15,11 +16,17 @@ use guesthouse_folders::windows::start::{Programs, Started, open_folder, start};
 use guesthouse_folders::windows::tree::Folder;
 use guesthouse_jail::windows::{Jailed, User};
 use guesthouse_p9::{Client, getattr, open};
-use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
-use windows_sys::Win32::Security::{ImpersonateLoggedOnUser, TOKEN_DUPLICATE, TOKEN_QUERY};
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, LocalFree};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::{
+    DACL_SECURITY_INFORMATION, GetFileSecurityW, ImpersonateLoggedOnUser, TOKEN_DUPLICATE, TOKEN_QUERY,
+};
 use windows_sys::Win32::System::Threading::{
     GetProcessMitigationPolicy, OpenProcess, OpenProcessToken, PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE,
-    PROCESS_VM_WRITE, ProcessChildProcessPolicy, ProcessDynamicCodePolicy, ProcessSystemCallDisablePolicy,
+    PROCESS_VM_WRITE, ProcessChildProcessPolicy, ProcessDynamicCodePolicy, ProcessSignaturePolicy,
+    ProcessSystemCallDisablePolicy,
 };
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_guesthouse-folders");
@@ -157,23 +164,84 @@ fn files_are_made_emptied_and_grown_through_the_container() {
     assert!(folder.path().join("older").exists() && !folder.path().join("new").exists());
 }
 
+/// Who may open what is at `path`, in Windows' own words.
+fn access_list(path: &Path) -> String {
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut descriptor = [0u64; 512];
+    let (mut needed, mut text, mut length) = (0, null_mut(), 0);
+    // SAFETY: the path ends in a zero, the buffer is as long as said, there are places for the answers, and the text
+    // is of that length and freed as Windows says.
+    unsafe {
+        let place = descriptor.as_mut_ptr().cast();
+        let size = size_of_val(&descriptor) as u32;
+        assert!(GetFileSecurityW(path.as_ptr(), DACL_SECURITY_INFORMATION, place, size, &mut needed) != 0);
+        let which = DACL_SECURITY_INFORMATION;
+        let (into, long) = (&mut text, &mut length);
+        let said =
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(place, SDDL_REVISION_1, which, into, long);
+        assert!(said != 0, "{}", io::Error::last_os_error());
+        let words = String::from_utf16_lossy(&*slice_from_raw_parts(text, length as usize));
+        LocalFree(text.cast());
+        words.trim_end_matches('\0').to_owned()
+    }
+}
+
+/// The opener's own things are for whoever started it, and what it makes in the folder isn't one of them.
+#[test]
+fn what_a_guest_makes_is_the_users_as_if_the_user_had_made_it() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut lists = Vec::new();
+    for (name, how) in [
+        ("as it's made", &[][..]),
+        // With each entry marked as one from the folder that it is in, as in a user's own folders.
+        ("marked", &["/inheritance:e"]),
+        // The owner alone, for this folder alone.
+        ("hands nothing down", &["/inheritance:r", "/grant:r", "*S-1-3-4:F"]),
+    ] {
+        let path = &folder.path().join(name);
+        fs::create_dir(path).unwrap();
+        if !how.is_empty() {
+            let done = std::process::Command::new("icacls").arg(path).args(how).output().unwrap();
+            assert!(done.status.success(), "{done:?}");
+        }
+        fs::write(path.join("the user's"), "").unwrap();
+        fs::create_dir(path.join("the user's too")).unwrap();
+        let mut started = started(&[("shared", path, false)]);
+        let mut guest = connect(started.ends.remove(0), 1);
+        guest.attach(0, "shared", "nobody", 0).unwrap();
+        guest.mkdir(0, "made too", 0o755, 0).unwrap();
+        guest.lcreate(0, "made", open::O_WRONLY, 0o644, 0).unwrap();
+        for (users, made) in [("the user's", "made"), ("the user's too", "made too")] {
+            let [users, made] = [users, made].map(|name| access_list(&path.join(name)));
+            assert_eq!(made, users, "{name}");
+            lists.push(users);
+        }
+    }
+    let [_, _, marked, _, nothing, _] = &lists[..] else { panic!("{lists:?}") };
+    assert!(marked.contains(";ID;") && !nothing.contains(";ID;"), "{lists:?}");
+}
+
 #[test]
 fn neither_can_do_much_else() {
     let folder = tempfile::tempdir().unwrap();
     let started = started(&[("shared", folder.path(), false)]);
+    let flags = |process: &Jailed, policies: [i32; 3]| {
+        policies.map(|policy| {
+            let mut flags = 0u32;
+            // SAFETY: the process is open, and each of these policies is one 32-bit word of flags.
+            let read = unsafe {
+                let process = process.as_handle().as_raw_handle();
+                GetProcessMitigationPolicy(process, policy, (&raw mut flags).cast(), size_of::<u32>())
+            };
+            assert!(read != 0 && flags & 1 != 0, "{policy}: {flags:#b}");
+            flags
+        })
+    };
     let Programs { server, opener } = &started.programs;
-    for (process, policy) in [server, opener].into_iter().flat_map(|process| {
-        [ProcessSystemCallDisablePolicy, ProcessDynamicCodePolicy, ProcessChildProcessPolicy]
-            .map(|policy| (process, policy))
-    }) {
-        let mut flags = 0u32;
-        // SAFETY: the process is open, and each of these policies is one 32-bit word of flags.
-        let read = unsafe {
-            let process = process.as_handle().as_raw_handle();
-            GetProcessMitigationPolicy(process, policy, (&raw mut flags).cast(), size_of::<u32>())
-        };
-        assert!(read != 0 && flags & 1 != 0, "{policy}");
-    }
+    // To the first Windows adds others by itself, not in a container alone.
+    let both = [ProcessSystemCallDisablePolicy, ProcessDynamicCodePolicy, ProcessChildProcessPolicy];
+    assert_eq!(flags(server, both), flags(opener, both));
+    flags(opener, [ProcessSignaturePolicy; 3]);
 }
 
 /// Runs `does` with the rights of `process`, as far as Windows looks at those of a thread.

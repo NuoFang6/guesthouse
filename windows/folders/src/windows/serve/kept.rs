@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! How much a guest may have the server keep: paths and listings, of all its connections together.
+//! What all of a guest's connections have together: how much the server may keep for them, paths and listings, and
+//! that one at a time takes more of a volume.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::windows::errno::{self, Refused};
 
@@ -14,6 +15,7 @@ const MOST: usize = 192 << 20;
 pub struct Memory {
     used: AtomicUsize,
     most: usize,
+    grows: Mutex<()>,
 }
 
 impl Default for Memory {
@@ -24,7 +26,13 @@ impl Default for Memory {
 
 impl Memory {
     pub fn of(most: usize) -> Self {
-        Memory { used: AtomicUsize::new(0), most }
+        Memory { used: AtomicUsize::new(0), most, grows: Mutex::new(()) }
+    }
+
+    /// To be held from the look at how much room there is until what takes it is done. Two at once would each see the
+    /// room that only one can have.
+    pub fn grow(&self) -> MutexGuard<'_, ()> {
+        self.grows.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     #[cfg(test)]

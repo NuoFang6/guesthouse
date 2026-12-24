@@ -80,7 +80,7 @@ pub use handed_down::{HandedDown, start_apart};
 pub use named::{name_handles, take_named};
 use own_access::OwnAccess;
 pub use unjailed::start_unjailed;
-pub use users_files::User;
+pub use users_files::{User, make_files_with, token_for_files};
 
 /// Process mitigations, by the bits Windows' SDK gives them in the first word of
 /// `PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY`. Each policy has four bits, and 1 in them is "always on".
@@ -93,6 +93,8 @@ mod mitigation {
     pub const NO_EXTENSION_POINTS: u64 = 1 << 32;
     /// No pages made executable after load, so no code can be written and run.
     pub const NO_DYNAMIC_CODE: u64 = 1 << 36;
+    /// No DLLs but those that Microsoft signed. Not for all, as a program may come with some of its own.
+    pub const ONLY_MICROSOFTS_IMAGES: u64 = 1 << 44;
     /// No fonts but the system's.
     pub const SYSTEM_FONTS_ONLY: u64 = 1 << 48;
     /// No DLLs from a network share.
@@ -298,9 +300,25 @@ impl Jail {
         handles: Handles,
         more: Vec<OwnedHandle>,
     ) -> io::Result<Jailed> {
+        let own_access = match self.runs {
+            Runs::UsersFiles => OwnAccess::for_another(&own_access::own_user()?)?,
+            _ => OwnAccess::new()?,
+        };
+        self.start_with(own_access, user, program, arguments, handles, more)
+    }
+
+    /// The same with `own_access` for whoever may open the program.
+    fn start_with(
+        &self,
+        own_access: OwnAccess,
+        user: Option<OwnedHandle>,
+        program: &Path,
+        arguments: &[&OsStr],
+        handles: Handles,
+        more: Vec<OwnedHandle>,
+    ) -> io::Result<Jailed> {
         let container = self.container()?;
         self.let_at_files(&container)?;
-        let own_access = OwnAccess::new()?;
         // The program of a machine is one for all of them, installed where Windows lets every container run
         // it. A line for each in its access list would only make that longer.
         let token = match self.runs {
@@ -330,7 +348,9 @@ impl Jail {
             CapabilityCount: 1,
             Reserved: 0,
         };
-        let mitigations: u64 = mitigation::ALL;
+        // This one needs none but Windows' own.
+        let more_yet = if self.runs == Runs::UsersFiles { mitigation::ONLY_MICROSOFTS_IMAGES } else { 0 };
+        let mitigations: u64 = mitigation::ALL | more_yet;
         let child_policy: u32 = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
         let packages_policy: u32 = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
         let attributes = AttributeList::new(ATTRIBUTES)?;
@@ -425,11 +445,8 @@ impl Jail {
             unsafe { TerminateProcess(process.as_raw_handle(), 1) };
             return Err(error);
         }
-        // Should this fail, or the next, the job's last handle closes and ends it. What a user's program makes are
-        // the user's files, which get Windows' own list where their folder has none for them.
-        if self.runs != Runs::UsersFiles {
-            own_access.set_for_what_it_makes(&process)?;
-        }
+        // Should this fail, or the next, the job's last handle closes and ends it.
+        own_access.set_for_what_it_makes(&process)?;
         // SAFETY: the thread is open, and suspended once, by CREATE_SUSPENDED.
         if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
             return Err(io::Error::last_os_error());

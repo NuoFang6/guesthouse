@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::thread;
 
-use guesthouse_jail::windows::{Handles, Jail, Jailed, User, take_named};
+use guesthouse_jail::windows::{Handles, Jail, Jailed, User, make_files_with, take_named, token_for_files};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_TRAVERSE, SYNCHRONIZE,
 };
@@ -35,9 +35,11 @@ const FOLDER_RIGHTS: u32 = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRI
 const PIPES: &str = "--pipes";
 const OPENER: &str = "--opener";
 const SHARE: &str = "--share";
-/// The opener's: its pipes to the server, the server's process, and each folder.
+/// The opener's: its pipes to the server, the server's process, the token that it opens and makes files with, and
+/// each folder.
 const ASKS: &str = "--asks";
 const SERVER: &str = "--server";
+const TOKEN: &str = "--token";
 const FOLDER: &str = "--folder";
 
 /// The programs, and the VMM's ends of the server's pipes. They end when those are closed.
@@ -87,6 +89,9 @@ pub fn start(program: &Path, user: User<'_>, machine: u128, folders: Vec<Folder>
     let number = |handle: &OwnedHandle| format!("handle={}", handle.as_raw_handle() as usize);
     let mut arguments = vec![ASKS.to_owned(), asks, SERVER.to_owned(), number(&process)];
     more.push(process);
+    let token = token_for_files(user)?;
+    arguments.extend([TOKEN.to_owned(), number(&token)]);
+    more.push(token);
     for Folder { name, read_only, root } in folders {
         // To find what is in it, whose own access lists say the rest. Whoever opened it may have asked for more,
         // such as to change who else may open it.
@@ -117,6 +122,7 @@ struct Given {
     shares: Vec<Share>,
     asks: Vec<Ends>,
     server: Option<OwnedHandle>,
+    token: Option<OwnedHandle>,
     folders: Vec<Folder>,
 }
 
@@ -136,6 +142,10 @@ impl Given {
                     SERVER if given.server.is_none() => {
                         let [server] = take_named("folder server", ["handle"], value)?;
                         given.server = Some(server);
+                    }
+                    TOKEN if given.token.is_none() => {
+                        let [token] = take_named("token", ["handle"], value)?;
+                        given.token = Some(token);
                     }
                     SHARE => {
                         let (name, read_only) = name_of(value)?;
@@ -171,7 +181,7 @@ fn name_of(share: &str) -> io::Result<(String, bool)> {
 pub unsafe fn run(arguments: &[String]) -> io::Result<()> {
     // SAFETY: the caller says so.
     match unsafe { Given::take(arguments) }? {
-        Given { pipes, opener, shares, asks, server: None, folders }
+        Given { pipes, opener, shares, asks, server: None, token: None, folders }
             if !pipes.is_empty()
                 && pipes.len() == opener.len()
                 && !shares.is_empty()
@@ -184,17 +194,22 @@ pub unsafe fn run(arguments: &[String]) -> io::Result<()> {
                 move || serve::serve(ends, opener, &memory)
             }))
         }
-        Given { pipes, opener, shares, asks, server: Some(server), folders }
+        Given { pipes, opener, shares, asks, server: Some(server), token: Some(token), folders }
             if !asks.is_empty()
                 && !folders.is_empty()
                 && pipes.is_empty()
                 && opener.is_empty()
                 && shares.is_empty() =>
         {
-            let (server, folders) = (Arc::new(server), Arc::<[Folder]>::from(folders));
+            let (server, token) = (Arc::new(server), Arc::new(token));
+            let folders = Arc::<[Folder]>::from(folders);
             all_of(asks.into_iter().map(|ends| {
-                let (server, folders) = (Arc::clone(&server), Arc::clone(&folders));
-                move || opener::answer(&ends, &folders, server.as_handle())
+                let (server, token) = (Arc::clone(&server), Arc::clone(&token));
+                let folders = Arc::clone(&folders);
+                move || {
+                    make_files_with(&token)?;
+                    opener::answer(&ends, &folders, server.as_handle())
+                }
             }))
         }
         _ => Err(invalid("there is nothing to serve".to_owned())),

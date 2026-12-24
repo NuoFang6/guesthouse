@@ -127,6 +127,63 @@ fn some_of_the_volume_is_left_to_its_user() {
 }
 
 #[test]
+fn without_room_nothing_new_is_made_and_what_is_there_still_opens() {
+    let shared = Shared::new();
+    fs::write(shared.inside.join("f"), "there").unwrap();
+    let folder = &shared.folders[0];
+    let name = |name: &str| name.encode_utf16().collect::<Vec<_>>();
+    let (none, how) =
+        (Refused(Errno::ENOSPC), Make { read: true, write: true, anew: false, read_only: false });
+    let make = |path: &str, anew| {
+        folder
+            .make_file_with(Err(none), &name(path), Make { anew, ..how })
+            .map(|file| held::look(&file).unwrap().size)
+    };
+    assert_eq!(make("f", false), Ok(5));
+    for (path, anew) in [("f", true), ("new", false), ("new", true)] {
+        assert_eq!(make(path, anew), Err(none), "{path} {anew}");
+    }
+    assert_eq!(folder.make_folder_with(Err(none), &name("d")).unwrap_err(), none);
+    assert_eq!(fs::read_dir(&shared.inside).unwrap().count(), 1);
+}
+
+/// Each of two that look at the room at once would take what is there for one.
+#[test]
+fn one_at_a_time_takes_more_of_the_volume() {
+    let shared = Shared::new();
+    let memory = Arc::new(Memory::default());
+    let session = Session::new(shared.opener(), Arc::clone(&memory));
+    let mut guest = Guest::new(Wire { session, replies: Vec::new() });
+    guest.version(65536).unwrap();
+    let root = guest.new_fid();
+    guest.attach(root, "shared", "nobody", 0).unwrap();
+    write(&mut guest, "", "f", &"x".repeat(5000)).unwrap();
+    let fid = opened(&mut guest, "f", open::O_RDWR).unwrap();
+    {
+        let _growing = memory.grow();
+        assert_eq!(guest.write(fid, 0, b"what takes nothing doesn't wait").unwrap(), 31);
+        grown(&mut guest, fid, 4000).unwrap();
+    }
+    type Takes = fn(&mut Guest, u32);
+    let takes: [(&str, Takes); 4] = [
+        ("a write", |guest, fid| assert_eq!(guest.write(fid, 1 << 20, b"x").unwrap(), 1)),
+        ("a size", |guest, fid| grown(guest, fid, 4 << 20).unwrap()),
+        ("a file", |guest, _| write(guest, "", "new", "").unwrap()),
+        ("a folder", |guest, _| guest.mkdir(0, "d", 0o755, 0).map(drop).unwrap()),
+    ];
+    for (what, takes) in takes {
+        let growing = memory.grow();
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| takes(&mut guest, fid));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!other.is_finished(), "{what} waits for nobody");
+            drop(growing);
+        });
+    }
+    assert!(shared.inside.join("new").exists() && shared.inside.join("d").exists());
+}
+
+#[test]
 fn no_rename_makes_a_path_that_is_too_long() {
     let shared = Shared::new();
     let mut guest = shared.mounted("shared");

@@ -5,8 +5,12 @@
 //! files, whose lists are nobody's to change. So it runs as the user, and Windows refuses it what it refuses the
 //! user. It's less of the user than that: it has no privileges but the one to pass through folders, it's in the
 //! Administrators group only for what that group is denied, and it's of no higher integrity than a program that
-//! wasn't elevated. It starts nothing itself, has no windows, and runs no code but its own. Beside that Windows
+//! wasn't elevated. It starts nothing itself, has no windows, and runs no code but its own and Microsoft's. Beside that Windows
 //! takes it for the user, so it should be small and be told little.
+//!
+//! The user's other programs can't open it or its threads where it was started for the user by another, such as a
+//! service: it may hold what they may not have. What it makes gets the same list as they, which is wrong for the user's
+//! files. So a thread that makes those does it with a token that has the user's own list ([`token_for_files`]).
 //!
 //! It's never the system. Whoever starts it for a user has that user's token, and it runs in the session of whoever
 //! starts it: all that is in one job has to be in one session.
@@ -22,11 +26,12 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Security::{
     CreateWellKnownSid, DuplicateTokenEx, GetSidSubAuthority, GetSidSubAuthorityCount, IsWellKnownSid,
     SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SecurityImpersonation, SetTokenInformation,
-    TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
-    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel, TokenPrimary, TokenSessionId,
-    TokenUser, WinBuiltinAdministratorsSid, WinLocalServiceSid, WinLocalSystemSid, WinMediumLabelSid,
-    WinNetworkServiceSid,
+    TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_IMPERSONATE,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenImpersonation, TokenIntegrityLevel, TokenPrimary,
+    TokenSessionId, TokenUser, WinBuiltinAdministratorsSid, WinLocalServiceSid, WinLocalSystemSid,
+    WinMediumLabelSid, WinNetworkServiceSid,
 };
+use windows_sys::Win32::System::Threading::SetThreadToken;
 
 /// The integrity of a program that wasn't elevated, as in Windows' SDK.
 const MEDIUM: u32 = 0x2000;
@@ -65,6 +70,33 @@ impl Jail {
         }
         self.start(Some(token(user)?), program, arguments, handles, more)
     }
+}
+
+/// For the threads of a program that [`Jail::spawn_as`] starts as `user`: the token that it has itself, but what is made
+/// with it is for whom the user's things are.
+pub fn token_for_files(user: User<'_>) -> io::Result<OwnedHandle> {
+    let token = token(user)?;
+    let mut copy: HANDLE = null_mut();
+    // SAFETY: the token is open, no attributes are given, and `copy` is a place for a handle.
+    check(unsafe {
+        let level = SecurityImpersonation;
+        DuplicateTokenEx(
+            token.as_raw_handle(),
+            TOKEN_IMPERSONATE,
+            null(),
+            level,
+            TokenImpersonation,
+            &mut copy,
+        )
+    })?;
+    // SAFETY: DuplicateTokenEx gave the handle to this process, to own.
+    Ok(unsafe { OwnedHandle::from_raw_handle(copy) })
+}
+
+/// Has this thread do everything with the token of [`token_for_files`] from now on.
+pub fn make_files_with(token: &OwnedHandle) -> io::Result<()> {
+    // SAFETY: no thread is named, which means this one, and the token is open.
+    check(unsafe { SetThreadToken(null(), token.as_raw_handle()) })
 }
 
 /// The user's token with as little left of the user as their files need.
@@ -148,9 +180,19 @@ fn lower(token: &OwnedHandle) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::own_access::{OwnAccess, own_user};
     use super::*;
+    use std::io::Read;
     use std::os::windows::io::AsHandle;
+    use std::sync::{Arc, Barrier};
+    use std::{env, thread};
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED};
     use windows_sys::Win32::Security::{TokenGroups, TokenPrivileges};
+    use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenThread, PROCESS_DUP_HANDLE, PROCESS_VM_WRITE,
+        THREAD_SET_CONTEXT,
+    };
 
     const ADMINISTRATORS: &str = "S-1-5-32-544";
     /// `SE_GROUP_USE_FOR_DENY_ONLY`, as in Windows' SDK.
@@ -175,6 +217,100 @@ mod tests {
             assert_eq!(session(&less).unwrap(), session(&own).unwrap());
             // The one is that to pass through folders. The count comes first.
             assert_eq!(token_information(&less, TokenPrivileges).unwrap()[0] as u32, 1);
+        }
+    }
+
+    const HAS_THREADS: &str = "GH_TEST_HAS_THREADS";
+    const THREADS: &str = "its threads are ";
+
+    /// The program of the next test, with threads of its own, which it can still use as it's used to.
+    #[test]
+    fn a_program_with_threads() {
+        if env::var_os(HAS_THREADS).is_none() {
+            return;
+        }
+        let ends = Arc::new(Barrier::new(3));
+        let (say, said) = std::sync::mpsc::channel();
+        let threads = [(); 2].map(|()| {
+            let (ends, say) = (Arc::clone(&ends), say.clone());
+            thread::spawn(move || {
+                // SAFETY: this only says a number.
+                say.send(unsafe { GetCurrentThreadId() }).unwrap();
+                ends.wait();
+            })
+        });
+        let input = io::stdin();
+        let mut copy = null_mut();
+        // SAFETY: both processes are this one, the handle is open, and `copy` is a place for one.
+        check(unsafe {
+            let this = GetCurrentProcess();
+            DuplicateHandle(this, input.as_raw_handle(), this, &mut copy, 0, 0, DUPLICATE_SAME_ACCESS)
+        })
+        .unwrap();
+        println!("\n{THREADS}{} {}", said.recv().unwrap(), said.recv().unwrap());
+        input.lock().read_to_end(&mut Vec::new()).unwrap();
+        ends.wait();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+    }
+
+    /// This process is the user's too, so it's one of those that are to be kept out where the system is the starter.
+    #[test]
+    fn the_users_other_programs_get_at_none_of_its_threads() {
+        let program = env::current_exe().unwrap();
+        let arguments =
+            ["--exact", "--nocapture", "windows::users_files::tests::a_program_with_threads"].map(OsStr::new);
+        let jail = Jail::for_users_files(256 << 20).variable(HAS_THREADS, "1");
+        for (starter, may) in [(own_user().unwrap(), true), ("S-1-5-18".to_owned(), false)] {
+            let (stdin, goes_on) = io::pipe().unwrap();
+            let (mut output, stdout) = io::pipe().unwrap();
+            let handles =
+                Handles { stdin: Some(stdin.into()), stdout: Some(stdout.into()), ..Handles::default() };
+            let access = OwnAccess::for_another(&starter).unwrap();
+            let user = Some(token(User::Own).unwrap());
+            let started = jail.start_with(access, user, &program, &arguments, handles, Vec::new()).unwrap();
+            let mut said = Vec::new();
+            let threads = loop {
+                let mut part = [0; 256];
+                let count = output.read(&mut part).unwrap();
+                assert!(count != 0, "it ended: {}", String::from_utf8_lossy(&said));
+                said.extend_from_slice(&part[..count]);
+                let said = String::from_utf8_lossy(&said);
+                if let Some((threads, _)) =
+                    said.split_once(THREADS).and_then(|(_, rest)| rest.split_once('\n'))
+                {
+                    break threads.trim_end().to_owned();
+                }
+            };
+            let threads: Vec<u32> = threads.split(' ').map(|id| id.parse().unwrap()).collect();
+            assert_eq!(threads.len(), 2);
+            let opens = |handle: HANDLE| {
+                if handle.is_null() {
+                    let error = io::Error::last_os_error().raw_os_error();
+                    assert_eq!(error, Some(ERROR_ACCESS_DENIED as i32));
+                    return false;
+                }
+                // SAFETY: a new handle that nothing else owns.
+                drop(unsafe { OwnedHandle::from_raw_handle(handle) });
+                true
+            };
+            for right in [THREAD_SET_CONTEXT, WRITE_DAC] {
+                for &thread in &threads {
+                    // SAFETY: this passes no memory.
+                    assert_eq!(opens(unsafe { OpenThread(right, 0, thread) }), may, "{starter} {right:#x}");
+                }
+            }
+            for right in [PROCESS_DUP_HANDLE, PROCESS_VM_WRITE, WRITE_DAC] {
+                // SAFETY: as above.
+                assert_eq!(
+                    opens(unsafe { OpenProcess(right, 0, started.id()) }),
+                    may,
+                    "{starter} {right:#x}"
+                );
+            }
+            drop(goes_on);
+            assert_eq!(started.wait().unwrap(), 0, "it can't use what is its own");
         }
     }
 
