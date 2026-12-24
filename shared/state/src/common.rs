@@ -1,8 +1,8 @@
 //! Where a machine stands, on any host, and the word each state is shown with. These are the Linux
 //! host's five states and words, and two more that a host may need and the Linux host never has:
 //! a shutdown that has stalled, and a machine that failed. The Windows host's states are these too,
-//! and go over its pipe by the names below. The last, a paused machine, only the Linux host has, and
-//! only where pause is turned on; the Windows host never sends it.
+//! and go over its pipe by the names below. The last, a paused machine, the Windows host has only on
+//! Guesthouse's own VMM.
 //!
 //! A failed machine's reason isn't part of its state: each host carries it beside the state, as it
 //! does any other problem, so a state is a plain value every host can copy and compare.

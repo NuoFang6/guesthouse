@@ -1,5 +1,6 @@
 //! Snapshots: taken of a set-up machine, gone back to, deleted, and kept to the service's rules.
 
+use super::places::wait_for_event;
 use super::*;
 
 /// A made machine, set up as its first boot would, with nothing going on.
@@ -10,14 +11,14 @@ pub(super) fn set_up(setup: &Setup, name: &str) {
 }
 
 /// Waits for the service to finish what it's doing to a machine in the background.
+/// The log has how it went only a moment after.
+#[track_caller]
 pub(super) fn wait_idle(service: &Arc<Service<Pretend>>, name: &str) {
-    for _ in 0..400 {
-        if service.machines().lock()[name].idle() {
-            return;
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-    panic!("{name} stayed busy");
+    let doing = || {
+        let busy = service.machines().lock()[name].busy.clone();
+        (busy, network::log(service, name))
+    };
+    wait_until(&format!("{name} having nothing to do"), doing, || service.machines().lock()[name].idle());
 }
 
 fn shown_snapshots(service: &Arc<Service<Pretend>>) -> Vec<SnapshotInfo> {
@@ -64,8 +65,7 @@ fn a_set_up_machine_has_snapshots_taken_gone_back_to_and_deleted() {
         [Answer::Ok],
         "it grows again"
     );
-    let (history, _) = service.machines().watch("win").unwrap();
-    assert!(history.contains(&Event::Note("Took the snapshot clean.".into())));
+    wait_for_event(service, "win", "Took the snapshot clean.");
 }
 
 #[test]

@@ -7,7 +7,7 @@ use crate::storage::vhdx_by_windows::{New, make, read_by_windows, written_by_win
 #[test]
 fn linux_copies_a_vhdx_to_one_that_is_made_on_a_snapshot() {
     let (Ok(()), Some(kernel)) = (WhpPartition::available(), kernel()) else {
-        eprintln!("skipped: no hypervisor, or no kernel to boot");
+        skipped("no hypervisor, or no kernel to boot");
         return;
     };
     let _turn = one_at_a_time();

@@ -515,3 +515,44 @@ fn arp_dad_and_local_icmp_ping() {
     assert_eq!(pong[ETH_HLEN + 20], 0); // Echo Reply
     assert_eq!(&pong[ETH_HLEN + 28..ETH_HLEN + 36], b"kosmping");
 }
+
+#[test]
+fn ring_copies_use_the_shared_memory_accessors_in_both_directions() {
+    let dir = TempDir::new("copies");
+    let (shm, _, _, arena) = prepare_test_engine(&dir, 1);
+    let callbacks = Arc::new(HostCallbacks::default());
+    let (mut tx, mut rx) = NetRingSet::new(shm.clone(), callbacks, 1, arena).into_parts();
+    let ring = net_tx_ring_offset(0).unwrap();
+    let mut scratch = Vec::new();
+
+    let mut dst = KOSM_NET_ARENAS_BASE_OFF + arena;
+    for (slot, len) in [1514, 17, 64, 197, 1499, 37, 1024, 65].into_iter().enumerate() {
+        let data: Vec<u8> = (0..len).map(|i| (i + slot) as u8).collect();
+        let start = KOSM_NET_ARENAS_BASE_OFF as usize + slot;
+        let from = shm.ptr_at(start, len).unwrap();
+        let desc = KosmNetDesc { data_off: slot as u32, data_len: len as u32, ..Default::default() };
+        let at = (ring + KOSM_NET_RING_DESC_OFF) as usize + slot * size_of::<KosmNetDesc>();
+        let entry = shm.ptr_at(at, size_of::<KosmNetDesc>()).unwrap();
+        // SAFETY: both ranges are checked, the descriptor is aligned and the guest owns both.
+        unsafe {
+            crate::shm::shm_write_bytes(from, &data);
+            std::ptr::write_volatile(entry.cast::<KosmNetDesc>(), desc);
+        }
+        shm.ring_hdr_at(ring as usize).head.store(slot as u64 + 1, Ordering::Release);
+        ShmRegion::take_copy_counts();
+        let (taken, _) = tx.drain_tx(&mut scratch, |frame, _| {
+            assert_eq!(frame, data);
+            rx.push_rx(0, frame).unwrap();
+            TxDrainAction::Consumed
+        });
+        assert_eq!(taken, 1);
+        assert_eq!(ShmRegion::take_copy_counts(), (len, len));
+
+        let to = shm.ptr_at(dst as usize, len).unwrap();
+        let mut received = vec![0; len];
+        // SAFETY: the receive buffer is mapped for the whole frame.
+        unsafe { crate::shm::shm_read_bytes(to, &mut received) };
+        assert_eq!(received, data);
+        dst += align_arena_len(len).unwrap();
+    }
+}

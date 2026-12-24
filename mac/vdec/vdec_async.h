@@ -59,21 +59,20 @@ static void async_failed(struct vdec_session *s, uint64_t seq) {
 /* A picture from ready[] into held[], as dec_callback does it for a synchronous session. */
 static void async_hold(struct vdec_session *s, const struct vdec_async_out *out) {
 	uint8_t *packed = NULL;
-	size_t w = out->w, h = out->h, bytes = 0;
+	const size_t w = out->w, h = out->h;
+	const struct vdec_layout layout = frame_layout(w, h, s->ten_bit);
 #ifdef VDEC_TIMING
 	struct vdec_timing *tm = s->timing && out->slot < s->ntiming ? &s->timing[out->slot] : NULL;
 	if (tm) tm->callback = out->callback;
 #endif
 	if (s->iosurface) {
-		if (!w || !h || w > VDEC_MAX_SIDE || h > VDEC_MAX_SIDE || !CVPixelBufferGetIOSurface(out->pb)) {
+		if (!layout.bytes || !CVPixelBufferGetIOSurface(out->pb)) {
 			async_failed(s, out->seq);
 			CVPixelBufferRelease(out->pb);
 			return;
 		}
-		size_t bpc = pb_fourcc(out->pb) == VDEC_FOURCC_P010 ? 2 : 1;
-		bytes = bpc * (w * h + chroma_row(w) * ((h + 1) / 2));
 	} else {
-		packed = frame_pack(out->pb, &w, &h, &bytes);
+		packed = frame_pack(out->pb, layout);
 		CVPixelBufferRelease(out->pb);
 		if (!packed) {
 			async_failed(s, out->seq);
@@ -85,7 +84,7 @@ static void async_hold(struct vdec_session *s, const struct vdec_async_out *out)
 	s->hold_slot = out->slot;
 #endif
 	s->cur_idr = out->idr;
-	held_insert(s, packed, s->iosurface ? out->pb : NULL, bytes, w, h, out->pts);
+	held_insert(s, packed, s->iosurface ? out->pb : NULL, layout.bytes, w, h, out->pts);
 }
 
 /* Where in ready[] the unit is whose turn it is, with async_mu held; nready if it is not there. */

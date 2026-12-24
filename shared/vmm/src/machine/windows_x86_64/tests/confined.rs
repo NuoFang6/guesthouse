@@ -3,7 +3,7 @@
 //! Some are started as the service starts one too, in the machine's own container.
 
 use std::ffi::OsStr;
-use std::io::{self, Read, Seek};
+use std::io::{self, Read, Write};
 use std::os::windows::io::OwnedHandle;
 use std::process::{Command, Stdio};
 
@@ -22,6 +22,7 @@ use guesthouse_jail::windows::{Handles, Jail, Jailed};
 
 mod handed_tpm;
 mod killed;
+mod partitions;
 mod whole;
 
 const CHILD: &str = "machine::windows_x86_64::tests::confined::child";
@@ -72,8 +73,7 @@ fn passes_in_a_child(case: &str, folder: &Path, start: Start) -> String {
 fn passes_with(more: Vec<OwnedHandle>, case: &str, folder: &Path, start: Start) -> String {
     let program = std::env::current_exe().unwrap();
     let arguments = for_child(case, folder);
-    let mut said = tempfile::tempfile().unwrap();
-    let [out, err] = [said.try_clone().unwrap(), said.try_clone().unwrap()];
+    let (said, [out, err]) = for_its_words();
     let started = Instant::now();
     let ended = match start {
         Start::Plain => {
@@ -105,14 +105,39 @@ fn passes_with(more: Vec<OwnedHandle>, case: &str, folder: &Path, start: Start) 
             }
         }
     };
-    let mut text = Vec::new();
-    said.rewind().unwrap();
-    said.read_to_end(&mut text).unwrap();
-    let text = String::from_utf8_lossy(&text).into_owned();
+    let text = String::from_utf8_lossy(&all_of(&said)).into_owned();
     assert_eq!(ended, Some(0), "{case}, {start:?}, said:\n{text}");
     let container = if start == Start::Plain { "container=no" } else { "container=yes" };
     assert!(text.contains(container), "{case}, {start:?}, said:\n{text}");
     text
+}
+
+/// A file for what a child says: to read it here, and twice for the child to write to. Windows keeps the place in a
+/// file for each time that it was opened, and all copies of a handle share it. So the one to read is opened by itself,
+/// or [`all_of`] would move the place that the child writes to.
+fn for_its_words() -> (File, [File; 2]) {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let writes = [file.as_file().try_clone().unwrap(), file.as_file().try_clone().unwrap()];
+    // Its name goes with this, and the file itself with the last that has it open.
+    (file.reopen().unwrap(), writes)
+}
+
+#[test]
+fn a_child_s_words_stay_whole_while_they_are_read() {
+    let (said, [mut out, mut err]) = for_its_words();
+    let words: Vec<_> = (0..5000).map(|line| format!("line {line}\n")).collect();
+    std::thread::scope(|scope| {
+        let child = scope.spawn(|| {
+            for both in words.chunks(2) {
+                out.write_all(both[0].as_bytes()).unwrap();
+                err.write_all(both[1].as_bytes()).unwrap();
+            }
+        });
+        while !child.is_finished() {
+            all_of(&said);
+        }
+    });
+    assert!(all_of(&said) == words.concat().as_bytes(), "the words are out of order or broken");
 }
 
 /// Starts one in the container of the machine `id`, which is let at the files in the folder.
@@ -150,7 +175,7 @@ fn child() {
         "tpm" => {
             let (end, log) = tpm::run_in(place, kernel().unwrap(), true, Tpm(None));
             assert_eq!(end, ExitReason::PowerOff, "{log}");
-            println!("left and found {:?}.", tpm::left_and_found(&log));
+            println!("left and found {:?}.\n{}", tpm::left_and_found(&log), tpm::about_the_tpm(&log));
         }
         "full tpm" if applied().contained() => {
             let refused = WindowsMachine::new(&MachineConfig {
@@ -170,7 +195,7 @@ fn child() {
             let program = tpm::full_tpm().unwrap();
             let (end, log) = tpm::run_in(place, kernel().unwrap(), true, Tpm(Some(&program)));
             assert_eq!(end, ExitReason::PowerOff, "{log}");
-            println!("left and found {:?}.", tpm::left_and_found(&log));
+            println!("left and found {:?}.\n{}", tpm::left_and_found(&log), tpm::about_the_tpm(&log));
         }
         "handed tpm" => handed_tpm::child(place, true),
         "handed tpm, waits" => handed_tpm::child(place, false),
@@ -191,10 +216,17 @@ fn child() {
             let refused = run_whole(&folder).unwrap_err();
             assert!(refused.contains("it can still call the window system"), "{refused}");
         }
-        case => match case.strip_prefix(killed::BUSY) {
-            Some(helper) => killed::child(place, helper),
-            None => has_hyper_v_s_network_card(place, case.strip_prefix(NETWORK).expect(case)),
-        },
+        case => {
+            if let Some(helper) = case.strip_prefix(killed::BUSY) {
+                killed::child(place, helper);
+            } else if let Some(pipes) = case.strip_prefix(partitions::READS_AND_WRITES) {
+                partitions::reads_and_writes(pipes);
+            } else if let Some(pipes) = case.strip_prefix(partitions::BOOTS) {
+                partitions::boots(place, pipes);
+            } else {
+                has_hyper_v_s_network_card(place, case.strip_prefix(NETWORK).expect(case));
+            }
+        }
     }
     is_confined(&folder);
 }
@@ -297,7 +329,7 @@ fn a_confined_guest_has_hyper_v_s_network_card_over_a_helper_that_its_vmm_was_gi
     for name in FILES {
         std::fs::write(folder.path().join(name), "").unwrap();
     }
-    let StartedNetHelper { helper, ports, for_vmm } = a_helper();
+    let StartedNetHelper { helper, ports, for_vmm, .. } = a_helper();
     let (handles, numbers) = for_vmm.into_parts();
     let (case, console) =
         (format!("{NETWORK}{numbers}"), File::open(folder.path().join("console.log")).unwrap());
@@ -383,7 +415,7 @@ fn a_confined_machine_has_the_full_tpm_that_was_started_before() {
     for first in [true, false] {
         let said = passes_in_a_child("full tpm", folder.path(), Start::Plain);
         let expected = format!("left and found ({}, 1).", usize::from(first));
-        assert!(said.contains(&expected), "{said}");
+        assert!(said.contains(&expected), "the first start: {first}. {said}");
     }
     passes_in_a_child("full tpm", folder.path(), Start::Contained);
 }

@@ -576,6 +576,7 @@ fn status() -> Status {
             Vec::new()
         },
         nested_virtualization: false,
+        camera: false,
         vmm_backend: VmmBackend::HyperV,
         ssh_port: (system == System::Linux).then_some(2201),
         size_gb: Some(256),

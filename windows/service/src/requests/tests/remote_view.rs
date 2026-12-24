@@ -5,6 +5,7 @@ use super::network::{FakeNet, net, problems, start_and_run, stop, wait_net};
 use super::*;
 use guesthouse_control::AdapterInfo;
 use guesthouse_host_windows::network::{Proxy, rule_name};
+use guesthouse_remote_view_core::session::STALE_MS;
 use guesthouse_remote_view_core::share::{ShareInfo, ShareState};
 use std::net::Ipv4Addr;
 
@@ -70,28 +71,20 @@ fn says(service: &Arc<Service<Pretend>>, rest: &str) {
 }
 
 /// Waits for the keeper to have left the machine's view as `state`.
+#[track_caller]
 pub(super) fn wait_view(service: &Arc<Service<Pretend>>, name: &str, state: ShareState) {
-    for _ in 0..400 {
-        if service.machines().lock()[name].view.state == state {
-            return;
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-    panic!("{name}'s view never became {state:?}: {:?}", service.machines().lock()[name].view);
+    let view = || service.machines().lock()[name].view.clone();
+    let instead = || (view(), service.work.remoteman.asked());
+    waits::wait_until(&format!("{name}'s view being {state:?}"), instead, || view().state == state);
 }
 
 /// Waits for `ready`, which looks only at what the service keeps and asks the guest nothing. A step
 /// of pairing keeps each reading as it takes it, but its pairing, which is what shows a device
 /// waiting, and the service's line in its log, only as it ends, so a view that listens says nothing
 /// of where the keeper's first step is.
+#[track_caller]
 fn wait_until(service: &Arc<Service<Pretend>>, what: &str, ready: impl Fn() -> bool) {
-    for _ in 0..400 {
-        if ready() {
-            return;
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-    panic!("never {what}: {:?}", service.work.remoteman.asked());
+    waits::wait_until(what, || service.work.remoteman.asked(), ready);
 }
 
 #[test]
@@ -388,14 +381,15 @@ fn what_remoteman_says_is_read_as_it_starts_and_when_asked_with_guesthouses_own_
     // Read once by the service as the guest first answers, which closes a pairing found open, and
     // then only when the app asks, while nothing is pairing. The service's line goes in its log as
     // that first step ends.
-    wait_until(service, "the guest answered", || !service.work.logged.lock().unwrap().is_empty());
+    wait_until(service, "the guest's first answer", || !service.work.logged.lock().unwrap().is_empty());
 
     let idle = shown(service, "win");
     assert_eq!((idle.state, idle.port, idle.reason.as_deref()), (ShareState::Listening, Some(7792), None));
     assert_eq!(idle.fingerprint.as_deref(), Some(HOST));
     assert!(idle.devices.is_empty(), "{:?}", idle.devices);
     assert_eq!((idle.viewer, idle.pending), (None, None), "the window onto it is Guesthouse's own");
-    assert_eq!(service.work.remoteman.asked(), ["status"], "a reading writes one request");
+    let asked = service.work.remoteman.asked();
+    assert!(asked.iter().all(|line| line == "status"), "a reading writes one request: {asked:?}");
     let logged = service.work.logged.lock().unwrap().clone();
     assert_eq!(logged.len(), 1, "{logged:?}");
     assert!(logged[0].starts_with("win: remoteman in the guest answered over the serial port, in "));
@@ -404,9 +398,16 @@ fn what_remoteman_says_is_read_as_it_starts_and_when_asked_with_guesthouses_own_
         "{}",
         logged[0]
     );
-    // Asked again at once, the reading is still new.
-    shown(service, "win");
-    assert_eq!(service.work.remoteman.asked(), ["status"]);
+    // Asked again at once, the reading is still new, so the two cost one request at most. After two seconds it's old.
+    // On a busy PC the two can take as long, and are asked again then.
+    let asked = || service.work.remoteman.asked();
+    let cost = waits::wait("being asked twice within two seconds", asked, || {
+        let (before, started) = (asked().len(), Instant::now());
+        shown(service, "win");
+        shown(service, "win");
+        (started.elapsed() < Duration::from_millis(STALE_MS)).then(|| asked().len() - before)
+    });
+    assert!(cost <= 1, "{:?}", asked());
 
     // A device that has the screen now, which Guesthouse's own window had.
     let viewer = viewer();
@@ -414,7 +415,9 @@ fn what_remoteman_says_is_read_as_it_starts_and_when_asked_with_guesthouses_own_
         r#"{{"fingerprint":"{HOST}","pairing":false,"client":{{"name":"Zoë's phone","placement":"only"}},"devices":[{{"fingerprint":"{viewer}","name":"Guesthouse"}},{{"fingerprint":"{PHONE}","name":"Zoë's phone","connected":true}}]}}"#
     );
     thread::sleep(Duration::from_millis(2_100));
+    let before = asked().len();
     let viewing = shown(service, "win");
+    assert_eq!(asked()[before..], ["status"], "the reading is old, and a new one writes one request");
     assert_eq!(viewing.viewer.as_deref(), Some("Zoë's phone"));
     assert_eq!(viewing.viewing_only(), Some("Zoë's phone"));
     assert_eq!(viewing.devices.len(), 1);

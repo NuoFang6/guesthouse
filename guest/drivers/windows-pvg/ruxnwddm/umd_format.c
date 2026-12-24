@@ -13,6 +13,7 @@
 // the desktop uses can also be shown.
 
 #include "umd.h"
+#include "vdec_request.h"
 
 #define CAN_SAMPLE	D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE
 #define CAN_RENDER	(D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET | D3D10_DDI_FORMAT_SUPPORT_BLENDABLE)
@@ -118,12 +119,12 @@ static UINT support_of(DXGI_FORMAT format)
 	// Formats unsupported by DXMT (`dxmt_format.cpp`) must report
 	// D3D10_DDI_FORMAT_SUPPORT_NOT_SUPPORTED rather than 0, or the D3D11
 	// runtime substitutes default video/planar flags.
-	// NV12 is split into Y (R8_UNORM) + UV (R8G8_UNORM) in umd_resource_inner.c.
+	// NV12 is split into Y (R8_UNORM) + UV (R8G8_UNORM) and P010 into
+	// Y (R16_UNORM) + UV (R16G16_UNORM) in umd_resource_inner.c.
 	case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM:
 	case DXGI_FORMAT_AYUV:
 	case DXGI_FORMAT_Y410:
 	case DXGI_FORMAT_Y416:
-	case DXGI_FORMAT_P010:
 	case DXGI_FORMAT_P016:
 	case DXGI_FORMAT_420_OPAQUE:
 	case DXGI_FORMAT_YUY2:
@@ -312,8 +313,11 @@ void APIENTRY umd_check_format_support(D3D10DDI_HDEVICE h, DXGI_FORMAT format, U
 {
 	static volatile LONG asked[LOGGED_FORMATS];
 
-	UNREFERENCED_PARAMETER(h);
 	*caps = support_of(format);
+	if (format == DXGI_FORMAT_NV12 && (umd_decoder_profiles(h.pDrvPrivate, FALSE) & VIDEO_MASK_8BIT))
+		*caps |= D3D11_1DDI_FORMAT_SUPPORT_DECODER_OUTPUT;
+	if (format == DXGI_FORMAT_P010 && (umd_decoder_profiles(h.pDrvPrivate, FALSE) & VIDEO_MASK_10BIT))
+		*caps |= D3D11_1DDI_FORMAT_SUPPORT_DECODER_OUTPUT;
 	if (*caps & D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE)
 		*caps |= D3D11_1DDI_FORMAT_SUPPORT_SHADER_GATHER;
 	if (supports_uav_writes(format))

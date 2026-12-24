@@ -6,8 +6,8 @@
 use crate::identity::Identity;
 use crate::machine::Guest;
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +32,11 @@ pub struct Record {
     /// version reads the record without it, and loses it when it writes the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<Identity>,
+    /// The snapshot from just before the machine was moved from Hyper-V to Guesthouse's own VMM. With it, the
+    /// machine's state is that VMM's, though Hyper-V's file may still be there (`moving_over`). An older version
+    /// loses it when it writes the record, and then runs the machine on Hyper-V with that file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved: Option<u64>,
 }
 
 impl Record {
@@ -59,7 +64,11 @@ impl Record {
         new.push(".new");
         let new = PathBuf::from(new);
         let put = |error: std::io::Error| format!("{}: {error}", path.display());
-        fs::write(&new, text + "\n").map_err(put)?;
+        // On the disk and not only in Windows' cache before that, or a power cut could leave its name without what's
+        // in it.
+        File::create(&new)
+            .and_then(|mut file| file.write_all((text + "\n").as_bytes()).and_then(|()| file.sync_all()))
+            .map_err(put)?;
         fs::rename(&new, &path).map_err(|error| {
             let _ = fs::remove_file(&new);
             put(error)
@@ -106,6 +115,7 @@ mod tests {
             screen: Some("ab".repeat(32)),
             desktop: Some(crate::machine::Desktop::Plasma),
             identity: None,
+            moved: Some(3),
         };
         record.save(&disk).unwrap();
         assert_eq!(Record::load(&disk).unwrap(), record);

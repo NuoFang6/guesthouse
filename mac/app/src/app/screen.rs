@@ -28,13 +28,16 @@ pub struct ScreenManager {
 
 struct Viewer {
     child: Child,
+    /// Its machine's run folder.
+    run: PathBuf,
     /// Only the log this child actually writes to.
     log: Option<PathBuf>,
     tx: Sender<AppMsg>,
 }
 
 impl Viewer {
-    fn spawn(cmd: &mut Command, log: PathBuf, tx: &Sender<AppMsg>) -> io::Result<Self> {
+    fn spawn(cmd: &mut Command, run: PathBuf, tx: &Sender<AppMsg>) -> io::Result<Self> {
+        let log = run.join(SCREEN_LOG);
         let log = match open_log(&log).and_then(|file| Ok((file.try_clone()?, file))) {
             Ok((out, err)) => {
                 cmd.stdout(out).stderr(err);
@@ -45,24 +48,28 @@ impl Viewer {
                 None
             }
         };
-        Ok(Self { child: cmd.spawn()?, log, tx: tx.clone() })
+        Ok(Self { child: cmd.spawn()?, run, log, tx: tx.clone() })
     }
 
     /// Both the periodic check and a request to reopen may see the exit first.
     fn still_open(&mut self, id: &str) -> bool {
-        match self.child.try_wait() {
-            Ok(None) => true,
-            Ok(Some(status)) if !status.success() => {
-                let closed = ScreenClosed {
-                    machine: id.to_owned(),
-                    how: process::how_ended("it", &status),
-                    log: self.log.take(),
-                };
-                let _ = self.tx.send(AppMsg::ScreenClosed(closed));
-                false
-            }
-            _ => false,
+        let status = match self.child.try_wait() {
+            Ok(None) => return true,
+            Ok(status) => status,
+            Err(_) => None,
+        };
+        // Here, where no other viewer was started for this machine yet: the mark is this one's.
+        // A viewer that crashed could not take it along.
+        let _ = fs::remove_file(self.run.join("apps.active"));
+        if let Some(status) = status.filter(|status| !status.success()) {
+            let closed = ScreenClosed {
+                machine: id.to_owned(),
+                how: process::how_ended("it", &status),
+                log: self.log.take(),
+            };
+            let _ = self.tx.send(AppMsg::ScreenClosed(closed));
         }
+        false
     }
 }
 
@@ -108,7 +115,6 @@ impl ScreenManager {
                 .to_string()
         })?;
 
-        let log = store::run_folder(&support_dir.join("Machines"), machine_id).join(SCREEN_LOG);
         let mut cmd = guesthouse_core::environment::Child::Viewer {
             support: support_dir,
             socket: force_socket,
@@ -116,7 +122,7 @@ impl ScreenManager {
         }
         .command(&bin);
         cmd.args(["--machine", machine_id]).stdin(Stdio::null());
-        let viewer = Viewer::spawn(&mut cmd, log, tx)
+        let viewer = Viewer::spawn(&mut cmd, run, tx)
             .map_err(|e| format!("failed to start guesthouse-screen ({}): {e}", bin.display()))?;
         self.children.insert(machine_id.to_string(), viewer);
         Ok(())
@@ -229,10 +235,10 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let mut screens = ScreenManager::default();
         for (id, script) in [("crashed", "kill -SEGV $$"), ("closed", "exit 0")] {
-            let log = store::run_folder(&support.path().join("Machines"), id).join(SCREEN_LOG);
+            let run = store::run_folder(&support.path().join("Machines"), id);
             let mut cmd = Command::new("/bin/sh");
             cmd.args(["-c", &format!("echo said by {id} >&2; {script}")]);
-            screens.children.insert(id.into(), Viewer::spawn(&mut cmd, log, &tx).unwrap());
+            screens.children.insert(id.into(), Viewer::spawn(&mut cmd, run, &tx).unwrap());
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !screens.children.is_empty() && std::time::Instant::now() < deadline {
@@ -258,7 +264,8 @@ mod tests {
     #[test]
     fn checking_before_reap_reports_each_failure_once_and_only_with_its_own_log() {
         let support = tempfile::tempdir().unwrap();
-        let log = store::run_folder(&support.path().join("Machines"), "win").join(SCREEN_LOG);
+        let run = store::run_folder(&support.path().join("Machines"), "win");
+        let log = run.join(SCREEN_LOG);
         let (tx, rx) = std::sync::mpsc::channel();
         let mut screens = ScreenManager::default();
         for expected in [Some(log.clone()), None] {
@@ -267,7 +274,7 @@ mod tests {
                 fs::remove_file(&log).unwrap();
                 fs::create_dir(&log).unwrap();
             }
-            let mut viewer = Viewer::spawn(&mut Command::new("/usr/bin/false"), log.clone(), &tx).unwrap();
+            let mut viewer = Viewer::spawn(&mut Command::new("/usr/bin/false"), run.clone(), &tx).unwrap();
             viewer.child.wait().unwrap();
             screens.children.insert("win".into(), viewer);
             assert!(!screens.is_open("win"));
@@ -276,6 +283,33 @@ mod tests {
             assert_eq!(closed.log, expected);
             assert!(!screens.reap());
             assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn a_viewer_that_ended_takes_its_osmose_mark_along_before_the_next_one_starts() {
+        let support = tempfile::tempdir().unwrap();
+        let run = store::run_folder(&support.path().join("Machines"), "win");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut screens = ScreenManager::default();
+        for (program, log_opens) in
+            [("/usr/bin/true", true), ("/usr/bin/false", true), ("/usr/bin/true", false)]
+        {
+            fs::create_dir_all(&run).unwrap();
+            if !log_opens {
+                fs::remove_file(run.join(SCREEN_LOG)).unwrap();
+                fs::create_dir(run.join(SCREEN_LOG)).unwrap();
+            }
+            let mut viewer = Viewer::spawn(&mut Command::new(program), run.clone(), &tx).unwrap();
+            viewer.child.wait().unwrap();
+            fs::write(run.join("apps.active"), b"").unwrap();
+            screens.children.insert("win".into(), viewer);
+            assert!(!screens.is_open("win"));
+            assert!(!run.join("apps.active").exists(), "{program}, log {log_opens}");
+            // The next viewer's own mark is left alone.
+            fs::write(run.join("apps.active"), b"").unwrap();
+            assert!(!screens.reap());
+            assert!(run.join("apps.active").exists());
         }
     }
 }

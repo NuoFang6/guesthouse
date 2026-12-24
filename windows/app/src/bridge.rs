@@ -54,6 +54,9 @@ pub type Seen = Result<Status, String>;
 pub enum Job {
     Start(String),
     Stop(String),
+    /// Hold a running machine in memory, or let it go on.
+    Pause(String),
+    Continue(String),
     Delete(String),
     Account(String),
     /// Where Remote Desktop reaches the machine.
@@ -83,6 +86,8 @@ impl Job {
         match self {
             Job::Start(name)
             | Job::Stop(name)
+            | Job::Pause(name)
+            | Job::Continue(name)
             | Job::Delete(name)
             | Job::Account(name)
             | Job::RemoteDesktop(name)
@@ -103,6 +108,8 @@ impl Job {
             Job::Change(name, settings) => Request::Change { name, settings },
             Job::Start(name) => Request::Start { name },
             Job::Stop(name) => Request::Stop { name },
+            Job::Pause(name) => Request::Pause { name },
+            Job::Continue(name) => Request::Continue { name },
             Job::Delete(name) => Request::Delete { name },
             Job::Account(name) => Request::Account { name },
             Job::RemoteDesktop(name) => Request::RemoteDesktop { name },

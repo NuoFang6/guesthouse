@@ -101,6 +101,7 @@ mod tests {
             network_mode: NetworkMode::Shared,
             forwards: Vec::new(),
             nested_virtualization: false,
+            camera: false,
             vmm_backend: VmmBackend::HyperV,
             ssh_port: None,
             size_gb: Some(128),

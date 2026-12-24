@@ -78,7 +78,8 @@ fn answers(nat: &mut Nat) -> Vec<Vec<u8>> {
 
 /// Lets a second go by without an answer.
 fn wait(nat: &mut Nat) {
-    let long = |at: Instant| at.checked_sub(DNS_PATIENCE).expect("this PC has been on for a second");
+    let long =
+        |at: ConnectionInstant| at.checked_sub(DNS_PATIENCE).expect("this PC has been on for a second");
     nat.engine.dns_pending.values_mut().for_each(|e| e.created = long(e.created));
     nat.engine.dns_silent.values_mut().for_each(|s| s.last = long(s.last));
     nat.engine.pass_on_dns();
@@ -168,7 +169,7 @@ fn a_server_that_stays_silent_is_asked_last_for_a_while() {
     assert_eq!(nat.engine.upstream_dns_addr(), Some(b));
 
     // It gets another chance, and an answer makes up for everything.
-    let Some(long_ago) = Instant::now().checked_sub(SILENT_FOR) else { return };
+    let Some(long_ago) = ConnectionInstant::now().checked_sub(SILENT_FOR) else { return };
     nat.engine.dns_silent.values_mut().for_each(|s| s.last = long_ago);
     ask(&mut nat, 6);
     let question = asked(&first);

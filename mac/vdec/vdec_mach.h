@@ -237,58 +237,10 @@ static uint32_t pb_fourcc(CVPixelBufferRef pb) {
 	if (fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
 	    fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)
 		return VDEC_FOURCC_P010;
-	return VDEC_FOURCC_NV12;
-}
-
-/* The decoder waits in read() for the guest's next message, in write() for QEMU to take a frame,
- * or inside VideoToolbox, and none of them returns for a signal: a flag set here was only seen
- * once the guest sent something more. Nothing needs to be put in order before the end. */
-
-/* Samples in a packed row of chroma: pairs, so one more than the luma of an odd width (VP9 has such
- * pictures; H.264 and HEVC in 4:2:0 do not). */
-static size_t chroma_row(size_t w) {
-	return (w + 1) & ~(size_t)1;
-}
-
-static uint8_t *frame_pack_planar(CVPixelBufferRef pb, size_t *w_out, size_t *h_out, size_t *bytes_out,
-				  size_t *row_bytes_out) {
-	if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
-		return NULL;
-	size_t w = CVPixelBufferGetWidth(pb);
-	size_t h = CVPixelBufferGetHeight(pb);
-	size_t uv_h = (h + 1) / 2;
-	size_t bpc = pb_fourcc(pb) == VDEC_FOURCC_P010 ? 2 : 1;
-	size_t row_bytes = w * bpc;
-	size_t y_bytes = row_bytes * h;
-	size_t uv_row = chroma_row(w) * bpc;
-	size_t uv_bytes = uv_row * uv_h;
-	size_t total = y_bytes + uv_bytes;
-	const uint8_t *y_src = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
-	size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
-	const uint8_t *uv_src = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
-	size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
-	bool fits = w && h && w <= VDEC_MAX_SIDE && h <= VDEC_MAX_SIDE &&
-		    CVPixelBufferGetPlaneCount(pb) == 2 && y_src && uv_src && y_stride >= row_bytes &&
-		    uv_stride >= uv_row && CVPixelBufferGetHeightOfPlane(pb, 0) >= h &&
-		    CVPixelBufferGetHeightOfPlane(pb, 1) >= uv_h;
-	uint8_t *packed = fits ? malloc(total) : NULL;
-	if (packed) {
-		for (size_t row = 0; row < h; row++)
-			memcpy(packed + row * row_bytes, y_src + row * y_stride, row_bytes);
-		for (size_t row = 0; row < uv_h; row++)
-			memcpy(packed + y_bytes + row * uv_row, uv_src + row * uv_stride, uv_row);
-	}
-	CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
-	*w_out = w;
-	*h_out = h;
-	*bytes_out = total;
-	if (row_bytes_out) *row_bytes_out = row_bytes;
-	return packed;
-}
-
-/* The frame as packed NV12 (strides dropped), as the guest takes it; NULL if it cannot be read. */
-static uint8_t *frame_pack(CVPixelBufferRef pb, size_t *w_out, size_t *h_out, size_t *bytes_out) {
-	return frame_pack_planar(pb, w_out, h_out, bytes_out, NULL);
+	if (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+	    fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+		return VDEC_FOURCC_NV12;
+	return 0;
 }
 
 /* Zero-copy output: transfers the hardware IOSurface via Mach port to pvg-host and sends only the
