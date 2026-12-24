@@ -152,6 +152,8 @@ pub struct Launch {
     pub tpm: Option<Tpm>,
     /// Whether this PC's Windows can give a guest Hyper-V's own devices.
     pub can_have_hyper_vs_devices: bool,
+    /// What this PC's Windows answers instead, if a guest on it can't run virtual machines of its own.
+    pub no_nesting: Option<String>,
     /// Whether it's started in a jail, where it gets at the machine's files and nothing else.
     pub has_few_rights: bool,
     /// Where the VMM keeps what the guest writes on its serial port.
@@ -220,8 +222,14 @@ pub fn needs(settings: &BootSettings, record: &Record, launch: &Launch) -> Resul
     push("--guest", if record.guest == Guest::Windows { "windows" } else { "linux" }.into());
     push("--cpus", settings.processors.to_string().into());
     push("--memory-mb", settings.memory_mb.to_string().into());
-    // Without it nothing sets the guest's clock after the PC slept, or after a pause.
-    push("--hyperv", if launch.can_have_hyper_vs_devices { "on" } else { "off" }.into());
+    let nested = settings.nested_virtualization;
+    if nested {
+        push("--nested", "1".into());
+    }
+    // Without it nothing sets the guest's clock after the PC slept, or after a pause. Windows doesn't pass on what a
+    // guest with virtual machines of its own says to such a device, so that one runs without.
+    let hyper_v = launch.can_have_hyper_vs_devices && !nested;
+    push("--hyperv", if hyper_v { "on" } else { "off" }.into());
     // It runs no guest if it finds that anything of its jail is missing.
     push("--require-sandbox", "1".into());
     match start {
@@ -306,6 +314,11 @@ fn address(written: &str) -> Option<[u8; 6]> {
 fn missing(settings: &BootSettings, record: &Record, launch: &Launch) -> Vec<String> {
     let too_many = format!("it has more than {MOST_PROCESSORS} processors");
     let has_firmware = matches!(launch.start, Some(Start::Firmware(_)));
+    let nested = settings.nested_virtualization;
+    let no_nesting = format!(
+        "it may run virtual machines of its own, which Windows Hypervisor Platform doesn't offer on this PC: {}",
+        launch.no_nesting.as_deref().unwrap_or_default()
+    );
     [
         (settings.drive.is_some(), "it starts from this PC's own partitions"),
         (
@@ -335,7 +348,12 @@ fn missing(settings: &BootSettings, record: &Record, launch: &Launch) -> Vec<Str
             "this version of Windows is too old to give it Hyper-V's network card and clock, which Windows needs \
              there",
         ),
-        (settings.nested_virtualization, "it may run virtual machines of its own"),
+        (nested && launch.no_nesting.is_some(), &no_nesting),
+        (
+            nested && launch.no_nesting.is_none() && needs_hyper_vs_devices(record.guest),
+            "it may run virtual machines of its own, and Windows Hypervisor Platform then gives a guest neither \
+             Hyper-V's network card nor its clock, which Windows needs there",
+        ),
         (settings.processors > MOST_PROCESSORS, &too_many),
         (launch.start.is_none(), "the firmware that starts a machine, with Secure Boot, isn't there"),
         (

@@ -22,6 +22,7 @@ use guesthouse_jail::windows::from_inside::Part;
 mod confined;
 mod control;
 mod firmware;
+mod nested;
 mod screen;
 mod small_reads;
 mod timer;
@@ -79,8 +80,9 @@ impl Program {
     }
 
     pub(super) fn call(&mut self, number: u32, arguments: &[u64]) {
-        // mov into rdi, rsi, rdx, r10 and r8
-        const INTO: [[u8; 2]; 5] = [[0x48, 0xbf], [0x48, 0xbe], [0x48, 0xba], [0x49, 0xba], [0x49, 0xb8]];
+        // mov into rdi, rsi, rdx, r10, r8 and r9
+        const INTO: [[u8; 2]; 6] =
+            [[0x48, 0xbf], [0x48, 0xbe], [0x48, 0xba], [0x49, 0xba], [0x49, 0xb8], [0x49, 0xb9]];
         for (into, argument) in INTO.iter().zip(arguments) {
             self.code.extend_from_slice(into);
             self.code.extend_from_slice(&argument.to_le_bytes());

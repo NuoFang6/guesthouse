@@ -293,6 +293,8 @@ pub struct MachineConfig {
     pub smbios_oem: Vec<String>,
     pub run_dir: PathBuf,
     pub cpus: u32,
+    /// Whether the guest may run virtual machines itself. A Windows host only, as the others decide it by themselves.
+    pub nested: bool,
     pub memory_mb: u64,
     pub ipa_bits: Option<u32>,
     pub code_path: PathBuf,
@@ -456,6 +458,7 @@ impl Default for MachineConfig {
             smbios_oem: Vec::new(),
             run_dir: PathBuf::new(),
             cpus: 4,
+            nested: false,
             memory_mb: 2048,
             ipa_bits: None,
             code_path: PathBuf::new(),

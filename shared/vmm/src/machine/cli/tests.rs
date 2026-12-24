@@ -603,6 +603,30 @@ fn nvfwd_virgl_and_fw_cfg_cli_parsing_and_validation() {
 }
 
 #[test]
+fn a_guest_with_vms_of_its_own_has_no_vmbus() {
+    // What every host takes.
+    let base = ["--code", "/fw/code.fd", "--vars", "/vm/vars.fd"];
+    let parse = |args: &[&str]| match MachineConfig::parse_args(base.iter().chain(args).copied()) {
+        Ok(CliParseOutcome::Run(cfg)) => Ok(cfg.nested),
+        Ok(_) => panic!("expected Run"),
+        Err(error) => Err(error),
+    };
+    assert_eq!(parse(&[]), Ok(false));
+    assert_eq!(parse(&["--nested", "0"]), Ok(false));
+    if cfg!(all(windows, target_arch = "x86_64")) {
+        assert_eq!(parse(&["--nested", "1"]), Ok(true));
+        assert_eq!(parse(&["--nested", "1", "--guest", "windows", "--hyperv", "off"]), Ok(true));
+        // A Windows guest has one unless it's told otherwise.
+        for with_a_bus in [["--hyperv", "on"], ["--guest", "windows"]] {
+            let refused = parse(&[&["--nested", "1"], &with_a_bus[..]].concat()).unwrap_err();
+            assert!(refused.contains("--hyperv on"), "{refused}");
+        }
+    } else {
+        assert!(parse(&["--nested", "1"]).unwrap_err().contains("Windows hosts only"));
+    }
+}
+
+#[test]
 fn the_variables_are_either_in_a_flash_or_outside_of_the_guest() {
     let parse = |args: &[&str]| match MachineConfig::parse_args(args.iter().copied()) {
         Ok(CliParseOutcome::Run(cfg)) => Ok((cfg.uefi_vars, cfg.secure_boot)),

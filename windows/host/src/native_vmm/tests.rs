@@ -57,6 +57,7 @@ fn launch(folder: &Folder) -> Launch {
         held: Held::Own,
         tpm: None,
         can_have_hyper_vs_devices: true,
+        no_nesting: None,
         has_few_rights: true,
         console_log: folder.0.join("console.log"),
     }
@@ -249,7 +250,11 @@ fn the_vmm_reads_from_the_words_what_was_meant() {
     assert!(config.hyperv_enabled() && config.net_card == NetCard::Virtio);
     let on_an_old_windows = Launch { can_have_hyper_vs_devices: false, ..launch.clone() };
     assert!(!read(&with, &linux(), &on_an_old_windows).hyperv_enabled());
-    assert!(!config.no_net);
+    assert!(!config.no_net && !config.nested);
+    // The VMM refuses the two together.
+    let nested = BootSettings { nested_virtualization: true, ..with.clone() };
+    let config = read(&nested, &linux(), &launch);
+    assert!(config.nested && !config.hyperv_enabled() && config.net_card == NetCard::Virtio);
 
     // With firmware it starts from the first disk. That is the machine's own but for an installer, which has its
     // disc and is on the other, that the guest only reads.
@@ -306,7 +311,11 @@ fn what_the_vmm_has_nothing_for_is_refused_by_name() {
         (BootSettings { network: true, bridge, ..machine() }, linux(), "bridged"),
         (BootSettings { shares: vec![share], ..machine() }, linux(), "shares folders"),
         (BootSettings { remote_view: true, ..machine() }, linux(), "other devices"),
-        (BootSettings { nested_virtualization: true, ..machine() }, linux(), "virtual machines of its own"),
+        (
+            BootSettings { nested_virtualization: true, ..without_a_tpm() },
+            windows(),
+            "virtual machines of its own, and",
+        ),
         (BootSettings { processors: 65, ..machine() }, linux(), "more than 64 processors"),
     ] {
         let refused = refusal(&settings, &record, &launch(&folder));
@@ -320,6 +329,17 @@ fn what_the_vmm_has_nothing_for_is_refused_by_name() {
     let on_an_old_windows = Launch { can_have_hyper_vs_devices: false, ..launch(&folder) };
     assert!(refusal(&without_a_tpm(), &windows(), &on_an_old_windows).contains("Windows is too old"));
     assert!(needs(&plain, &linux(), &on_an_old_windows).is_ok());
+    let nested = BootSettings { nested_virtualization: true, ..without_a_tpm() };
+    let without = Launch { no_nesting: Some("it has no NestedVirtSupport (0x0)".into()), ..launch(&folder) };
+    for record in [linux(), windows()] {
+        let refused = refusal(&nested, &record, &without);
+        assert!(
+            refused.contains("doesn't offer on this PC: it has no NestedVirtSupport (0x0)."),
+            "{refused}"
+        );
+        assert!(!refused.contains("; "), "{refused}");
+        assert!(needs(&without_a_tpm(), &record, &without).is_ok());
+    }
     let nothing = Launch { start: None, ..launch(&folder) };
     assert!(refusal(&plain, &linux(), &nothing).contains("firmware"));
     let without_a_jail = Launch { has_few_rights: false, ..launch(&folder) };

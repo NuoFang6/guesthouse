@@ -78,6 +78,9 @@ impl MachineConfig {
                     let v = next_val("--cpus", &mut iter)?;
                     cfg.cpus = v.parse::<u32>().map_err(|_| format!("invalid --cpus '{v}'"))?;
                 }
+                "--nested" => {
+                    cfg.nested = parse_bool_flag("--nested", &next_val("--nested", &mut iter)?)?;
+                }
                 "--memory-mb" => {
                     let v = next_val("--memory-mb", &mut iter)?;
                     cfg.memory_mb = v.parse::<u64>().map_err(|_| format!("invalid --memory-mb '{v}'"))?;
@@ -616,6 +619,8 @@ Options:
   --smbios-oem <str>              Append SMBIOS Type 11 OEM string, e.g. ds=nocloud (repeatable)
   --run-dir <path>                Runtime directory (default for vmm.sock, vmm.pid, console.log)
   --cpus <N>                      Number of vCPUs (1..=64, default: 4)
+  --nested <0|1>                  Let the guest run virtual machines itself (Windows hosts only, default: 0). It
+                                  can't have --hyperv on then
   --memory-mb <MiB>               Guest RAM size in MiB (default: 2048)
   --ipa-bits <36|40>              Guest IPA width override, macOS only (default: host max up to 40)
   --code <path>                   Read-only UEFI code flash image (edk2-aarch64-code.fd)

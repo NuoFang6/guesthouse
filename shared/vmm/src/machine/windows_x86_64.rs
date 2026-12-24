@@ -177,7 +177,8 @@ impl WindowsMachine {
         validate_or_create_run_dir(&cfg.run_dir)?;
         let names = Names::take(cfg)?;
 
-        let partition = WhpPartition::new(cfg.cpus).map_err(|e| format!("make a VM: {e}"))?;
+        let make = if cfg.nested { WhpPartition::new_nested } else { WhpPartition::new };
+        let partition = make(cfg.cpus).map_err(|e| format!("make a VM: {e}"))?;
         let partition = Arc::new(partition);
         let size =
             usize::try_from(cfg.memory_mb << 20).map_err(|_| "RAM size overflows usize".to_string())?;

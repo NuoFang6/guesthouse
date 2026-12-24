@@ -75,6 +75,18 @@ impl MachineConfig {
                 return Err("--vars <vars.fd> is required".to_string());
             }
         }
+        if self.nested {
+            if !cfg!(windows) {
+                return Err("--nested is there on Windows hosts only".to_string());
+            }
+            if self.hyperv_enabled() {
+                return Err(
+                    "--nested 1 and --hyperv on can't be had together, as Windows then keeps the guest's \
+                            messages to the VMBus to itself"
+                        .to_string(),
+                );
+            }
+        }
         if self.uefi_vars.is_some() {
             if !cfg!(windows) {
                 return Err("--uefi-vars is there on Windows hosts only".to_string());

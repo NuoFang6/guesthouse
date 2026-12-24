@@ -416,6 +416,26 @@ fn the_real_vmm_runs_a_guest_on_a_raw_disk_to_its_end() {
     assert!(after[guest::WRITES_AT..].starts_with(guest::WRITTEN.as_bytes()));
 }
 
+/// In the jail Windows gives the VMM what a guest with virtual machines needs too. `shared/vmm` has a test in which
+/// a guest runs one.
+#[test]
+fn the_real_vmm_runs_a_guest_that_may_have_virtual_machines() {
+    if let Err(reason) = whp::can_nest() {
+        skipped(&reason);
+        return;
+    }
+    let folder = Folder::new("nested");
+    let settings = BootSettings { nested_virtualization: true, ..real_settings(&folder) };
+    let Some(ready) = real_with(&folder, guest::reads_and_writes(), settings, None, None) else { return };
+    // Together the VMM would refuse them, also on a PC that can give a guest either.
+    for expected in [["--nested", "1"], ["--hyperv", "off"]] {
+        assert!(ready.line.windows(2).any(|words| words == expected), "{:?}", ready.line);
+    }
+    let watched = Watched::default();
+    run_for_a_while(&watched, &ready, || ());
+    assert!(watched.said(&Event::Guest(guest::ON_THE_DISK.trim_end().into())));
+}
+
 /// A guest that never ends by itself and doesn't mind the power button.
 #[test]
 fn the_real_vmm_is_asked_on_its_pipe() {

@@ -376,6 +376,7 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
             _ => state::tpm_of(&settings.disk)?,
         },
         can_have_hyper_vs_devices: !asks_windows || whp::has_hyper_vs_devices(),
+        no_nesting: if asks_windows { whp::can_nest().err() } else { None },
         has_few_rights: keeper.is_a_jail(),
         console_log: settings.disk.with_extension("console.log"),
     };
