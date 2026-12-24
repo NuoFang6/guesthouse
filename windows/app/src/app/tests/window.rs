@@ -438,7 +438,9 @@ fn a_guest_on_the_own_vmm_is_reached_by_its_forwards_alone() {
     let linux = Machine { system: System::Linux, ssh_port: Some(2222), ..on_it };
     let ways = |machine: &Machine| ssh_lines(machine, "me").iter().map(|(way, _)| *way).collect::<Vec<_>>();
     assert_eq!(ways(&linux), ["SSH"]);
-    assert_eq!(ways(&Machine { vmm_backend: VmmBackend::HyperV, ..linux }), ["SSH", "SSH by IP"]);
+    let checked_address = Some("172.24.80.12".to_owned());
+    let on_hyper_v = Machine { vmm_backend: VmmBackend::HyperV, checked_address, ..linux };
+    assert_eq!(ways(&on_hyper_v), ["SSH", "SSH by IP"]);
 }
 
 #[test]

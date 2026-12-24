@@ -419,7 +419,7 @@ pub fn address(machine: &Machine) -> Option<IpAddr> {
 }
 
 /// How to reach a Linux machine by SSH, each with a short title, to leave the command room: from this PC
-/// with no network needed, and at the machine's own address if this PC is on its network. The smallest
+/// with no network needed, and at the machine's own address where the service found it. The smallest
 /// window still cuts the command, and shows the whole of it under the pointer.
 #[allow(dead_code)]
 pub fn ssh_lines(machine: &Machine, user: &str) -> Vec<(&'static str, String)> {
@@ -427,7 +427,7 @@ pub fn ssh_lines(machine: &Machine, user: &str) -> Vec<(&'static str, String)> {
     if let Some(port) = machine.ssh_port {
         lines.push(("SSH", guesthouse_control::ssh_line(port, user)));
     }
-    if let Some(address) = address(machine).filter(|_| machine.vmm_backend != VmmBackend::Native) {
+    if let Some(address) = &machine.checked_address {
         lines.push(("SSH by IP", format!("ssh {user}@{address}")));
     }
     lines

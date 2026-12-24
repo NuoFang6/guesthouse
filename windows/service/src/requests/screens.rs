@@ -106,7 +106,10 @@ impl<W: Work> Service<W> {
                 ),
             };
         };
-        let address = self.machines.lock().get(&name).map(|entry| entry.settings.address.clone());
+        let address = self.machines.lock().get(&name).map(|entry| {
+            // What it said last run is no address of this one's.
+            entry.run_address.clone().filter(|_| entry.stop.is_some())
+        });
         let Some(address) = address else { return no_machine(asked) };
         let Some(address) = address else {
             return Answer::Refused { reason: format!("{name} hasn't said its address yet.") };

@@ -32,6 +32,7 @@ fn machine(name: &str, system: System, state: State) -> Machine {
         address: None,
         remote_view: false,
         remote_port: None,
+        checked_address: None,
         console_pipe: None,
         drive: None,
         needs_owner: false,

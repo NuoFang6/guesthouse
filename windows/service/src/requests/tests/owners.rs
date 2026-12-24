@@ -227,6 +227,7 @@ fn a_machine_whose_files_name_no_user_needs_an_owner_and_no_account_takes_it_by_
         address: None,
         remote_view: false,
         remote_port: None,
+        checked_address: None,
         console_pipe: None,
         ..all.clone()
     };

@@ -262,6 +262,7 @@ mod tests {
             address: None,
             remote_view: false,
             remote_port: None,
+            checked_address: None,
             console_pipe: None,
             drive: None,
             needs_owner: false,

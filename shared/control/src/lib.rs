@@ -640,6 +640,10 @@ pub struct Machine {
     pub working: Option<String>,
     /// The address the guest last reported, for Remote Desktop or SSH.
     pub address: Option<String>,
+    /// The address where the machine's own network card answers this PC, while it runs. Nothing before the
+    /// service has looked, or from a service from before this.
+    #[serde(default)]
+    pub checked_address: Option<String>,
     /// Whether it may be viewed from other devices while it runs. A service from before this says
     /// nothing, which reads as off.
     #[serde(default)]
