@@ -56,7 +56,7 @@ case $distro/$desktop in
 ubuntu/gnome) packages="ubuntu-desktop-minimal" session=ubuntu ;;
 debian/gnome) packages="gnome-core" session=gnome ;;
 fedora/gnome) packages="@gnome-desktop" session=gnome ;;
-arch/gnome) packages="gnome-shell gnome-session gnome-control-center gnome-console nautilus" session=gnome ;;
+arch/gnome) packages="gnome-shell evolution-data-server gnome-session gnome-control-center gnome-console nautilus" session=gnome ;;
 ubuntu/plasma | debian/plasma) packages="kde-plasma-desktop" session=plasma ;;
 fedora/plasma) packages="@kde-desktop" session=plasma ;;
 arch/plasma) packages="plasma-desktop konsole dolphin" session=plasma ;;
