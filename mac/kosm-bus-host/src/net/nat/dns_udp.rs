@@ -95,17 +95,12 @@ fn take_new_dns(used: &mut Vec<SocketAddr>, in_file: &mut Vec<SocketAddr>, now: 
 /// Whether a socket open or send failed because the host route to the upstream server is gone
 /// (e.g., after waking from sleep on a different Wi-Fi or dropping a VPN).
 fn is_route_unreachable(err: &std::io::Error) -> bool {
-    if matches!(err.kind(), std::io::ErrorKind::NetworkUnreachable | std::io::ErrorKind::HostUnreachable) {
-        return true;
-    }
     #[cfg(unix)]
-    {
-        matches!(err.raw_os_error(), Some(libc::ENETUNREACH | libc::EHOSTUNREACH))
-    }
+    let raw_unreachable = matches!(err.raw_os_error(), Some(libc::ENETUNREACH | libc::EHOSTUNREACH));
     #[cfg(not(unix))]
-    {
-        false
-    }
+    let raw_unreachable = false;
+    raw_unreachable
+        || matches!(err.kind(), std::io::ErrorKind::NetworkUnreachable | std::io::ErrorKind::HostUnreachable)
 }
 
 /// The first of `servers` that isn't in `asked`, and one that is known to be silent only if there is no

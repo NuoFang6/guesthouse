@@ -470,10 +470,7 @@ mod tests {
             filter_bridgable_interfaces(candidates.clone(), Some(&empty)),
             vec!["bridge0", "en0", "en1", "en2"]
         );
-        assert_eq!(
-            filter_bridgable_interfaces(candidates, None),
-            vec!["bridge0", "en0", "en1", "en2"]
-        );
+        assert_eq!(filter_bridgable_interfaces(candidates, None), vec!["bridge0", "en0", "en1", "en2"]);
 
         let host_ifaces = list_host_interfaces();
         if let Some(vmnet) = vmnet_bridgable_interfaces() {
