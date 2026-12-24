@@ -107,10 +107,7 @@ fn a_machine_the_vmm_can_run_is_put_in_its_words() {
     // The folders are on the bus of Hyper-V's devices, and its card isn't. Which they are is not the VMM's to know.
     let share = Share { folder: folder.0.join("of the user's"), read_only: false, slot: 0 };
     let sharing = needed(&BootSettings { shares: vec![share], ..with.clone() });
-    let mut on_the_bus = words(&["--mac", "00:15:5D:0A:0B:0C"]);
-    let off = on_the_bus.iter().position(|word| word == "off").unwrap();
-    on_the_bus[off] = "on".into();
-    assert_eq!((sharing.line, sharing.files), (on_the_bus, needed(&with).files));
+    assert_eq!((sharing.line, sharing.files), (words(&["--mac", "00:15:5D:0A:0B:0C"]), needed(&with).files));
     // A port leads nowhere without a network.
     assert_eq!(needed(&BootSettings { network: false, ..with }), needed(&without));
 }
