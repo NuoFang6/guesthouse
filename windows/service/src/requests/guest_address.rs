@@ -31,10 +31,20 @@ impl<W: Work> Service<W> {
         if let Some(checked) = self.checked().get(name).filter(|checked| kept(checked)) {
             return checked.found.clone();
         }
+        self.guest_address_now(name, said)
+    }
+
+    /// The same, looked at now whatever was found before, for what a person asks for once.
+    pub(super) fn guest_address_now(&self, name: &str, said: &str) -> Result<Ipv4Addr, String> {
         let found = self.look_at(name, said);
         let checked = Checked { said: said.to_owned(), found: found.clone(), when: Instant::now() };
         self.checked().insert(name.to_owned(), checked);
         found
+    }
+
+    /// Lets go of what was found for `name`, for its next run.
+    pub(super) fn forget_guest_address(&self, name: &str) {
+        self.checked().remove(name);
     }
 
     fn look_at(&self, name: &str, said: &str) -> Result<Ipv4Addr, String> {

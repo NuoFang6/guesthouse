@@ -84,7 +84,7 @@ impl<W: Work> Service<W> {
             };
             return Answer::Refused { reason };
         }
-        match self.guest_address(&name, &said) {
+        match self.guest_address_now(&name, &said) {
             Ok(address) => Answer::RemoteDesktop { address: address.to_string(), port: DESKTOP_PORT },
             Err(reason) => {
                 Answer::Refused { reason: format!("Remote Desktop can't reach {name}: {reason}.") }
@@ -118,7 +118,7 @@ impl<W: Work> Service<W> {
                 ),
             };
         }
-        let address = match self.guest_address(&name, &address) {
+        let address = match self.guest_address_now(&name, &address) {
             Ok(address) => address.to_string(),
             Err(reason) => {
                 return Answer::Refused { reason: format!("{name}'s screen can't be reached: {reason}.") };

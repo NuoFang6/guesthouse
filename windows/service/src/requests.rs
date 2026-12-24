@@ -483,6 +483,7 @@ impl<W: Work> Service<W> {
             // What the guest said last run isn't where its forwards lead until it says it again.
             entry.run_address = None;
             entry.run_forwards.clear();
+            self.forget_guest_address(&name);
             entry.console_pipe = None;
         }
         let store = &self.machines.store;
@@ -633,6 +634,7 @@ impl<W: Work> Service<W> {
         match self.machines.store.remove(&name) {
             Ok(()) => {
                 entries.remove(&name);
+                self.forget_guest_address(&name);
                 Answer::Ok
             }
             Err(reason) => Answer::Refused { reason },

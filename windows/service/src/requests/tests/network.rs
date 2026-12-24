@@ -284,6 +284,61 @@ fn remote_desktop_opens_at_the_address_of_the_machines_own_card() {
 }
 
 #[test]
+fn remote_desktop_looks_at_the_address_each_time_it_is_asked_for() {
+    let silent = AtomicBool::new(true);
+    let setup = setup("desktop-again", Pretend { silent, ..Pretend::default() });
+    let service = &setup.service;
+    ask(service, Request::Create { machine: new_machine(&setup, "win") });
+    start_and_run(service, "win");
+    let guest = Ipv4Addr::new(172, 29, 1, 9);
+    service.machines().tell("win", Event::Report(format!("address: {guest}")));
+    let desktop = || ask(service, Request::RemoteDesktop { name: "win".into() }).remove(0);
+    let there = Answer::RemoteDesktop { address: guest.to_string(), port: DESKTOP_PORT };
+    assert_eq!(desktop(), there);
+    net(service).elsewhere.push(guest);
+    assert!(matches!(desktop(), Answer::Refused { reason } if reason.contains("not the machine's")));
+    net(service).elsewhere.clear();
+    assert_eq!(desktop(), there, "at once, and not after a while");
+    stop(service, "win");
+}
+
+#[test]
+fn the_guests_address_is_looked_at_again_at_each_start() {
+    let setup = setup("forwards-again", Pretend::default());
+    let service = &setup.service;
+    let refused_so_far = || {
+        problems(service, "win").iter().filter(|told| told.starts_with("No port forwards are made")).count()
+    };
+    let begin = || {
+        ask(service, Request::Create { machine: new_machine(&setup, "win") });
+        change(service, with_forwards(&[forward(8080, 80)]));
+    };
+    for is_made_again in [false, true] {
+        net(service).elsewhere.clear();
+        begin();
+        start_and_run(service, "win");
+        wait_net(service, |net| net.proxies.len() == 1);
+        stop(service, "win");
+        if is_made_again {
+            assert_eq!(ask(service, Request::Delete { name: "win".into() }), [Answer::Ok]);
+            begin();
+        }
+        net(service).elsewhere.push(Ipv4Addr::new(172, 29, 1, 2));
+        start_and_run(service, "win");
+        for _ in 0..400 {
+            if refused_so_far() > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(refused_so_far(), 1, "made again: {is_made_again}");
+        assert!(net(service).proxies.is_empty());
+        stop(service, "win");
+        assert_eq!(ask(service, Request::Delete { name: "win".into() }), [Answer::Ok]);
+    }
+}
+
+#[test]
 fn a_forward_leads_only_to_an_address_where_the_machines_own_card_answers() {
     let device = Ipv4Addr::new(10, 0, 0, 5);
     let work =
