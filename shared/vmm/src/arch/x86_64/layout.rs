@@ -9,6 +9,9 @@ pub const X86_PCIE_MMIO32_SIZE: u64 = 0x6000_0000;
 /// Q35 PCIe ECAM (256 MiB) matching EDK2 OVMF `PcdPciExpressBaseAddress = 0xE000_0000`.
 pub const X86_PCIE_ECAM_BASE: u64 = 0xe000_0000;
 pub const X86_PCIE_ECAM_SIZE: u64 = 0x1000_0000;
+/// The VMBus's part of the addresses below 4 GiB, between ECAM and the I/O APIC.
+pub const X86_VMBUS_MMIO32_BASE: u64 = X86_PCIE_ECAM_BASE + X86_PCIE_ECAM_SIZE;
+pub const X86_VMBUS_MMIO32_SIZE: u64 = 0x0800_0000;
 pub const X86_IOAPIC_BASE: u64 = 0xfec0_0000;
 pub const X86_ACPI_GED_BASE: u64 = 0xfed0_4000;
 pub const X86_ACPI_GED_SIZE: u64 = 0x1000;

@@ -576,6 +576,7 @@ fn status() -> Status {
             Vec::new()
         },
         nested_virtualization: false,
+        camera: false,
         vmm_backend: VmmBackend::HyperV,
         ssh_port: (system == System::Linux).then_some(2201),
         size_gb: Some(256),
@@ -599,6 +600,7 @@ fn status() -> Status {
         address: address.map(str::to_owned),
         remote_view: false,
         remote_port: None,
+        checked_address: address.map(str::to_owned),
         console_pipe: None,
         drive: None,
         needs_owner: false,

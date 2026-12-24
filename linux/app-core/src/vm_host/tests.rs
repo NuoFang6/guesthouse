@@ -93,7 +93,7 @@ pub(super) fn end_pretend_program(file: &Path) {
 /// for the host's forwards. Its pid goes to `pid`.
 pub(super) fn pretend_net_helper(scratch: &Scratch, pid: &Path) -> PathBuf {
     let script = format!(
-        "#!/bin/sh\necho $$ > {}\nwhile [ \"$1\" != --socket ]; do shift; done\ntouch \"$2\"\nexec sleep {PRETEND_LIFE_SECONDS}\n",
+        "#!/bin/sh\necho $$ > {}\nwhile [ \"$1\" != --socket ]; do shift; done\ntouch \"$2\"\necho >&0\nexec sleep {PRETEND_LIFE_SECONDS}\n",
         pid.display()
     );
     scratch.program("bin/pretend-net-helper", &script)

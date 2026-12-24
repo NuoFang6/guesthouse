@@ -41,6 +41,8 @@
 #define RUXNWDDM_ESCAPE_KOSM_CLOSE	19	// close the calling device's Kosmodrom context
 #define RUXNWDDM_ESCAPE_KOSM_DOORBELL	20	// kernel-side BAR 4 doorbell ring fallback
 
+#define RUXNWDDM_ESCAPE_VIDEO		21	// video_request and inline data (vdec_request.h)
+
 // What the user-mode driver reports: which event (UMD_NOTE_* in umd.h), a
 // value, and the process it happened in. Kept as counters and last values.
 #define RUXNWDDM_UMD_NOTES		8

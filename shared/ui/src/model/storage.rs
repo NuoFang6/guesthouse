@@ -38,6 +38,7 @@ pub struct StorageVm {
     pub disk_folder: String,
     pub disk_problem: Option<String>,
     pub can_move: bool,
+    pub can_duplicate: bool,
     pub drive_summary: Option<String>,
     pub drive_check_badge: Option<String>,
     pub drive_check_line: Option<String>,

@@ -23,6 +23,8 @@ pub const HV_TIMESYNC_INSTANCE_GUID: VmbusGuid =
 
 const OFFER_DELAY: Duration = Duration::from_millis(10);
 const SAMPLE_PERIOD: Duration = Duration::from_secs(5);
+/// How far off the guest's clock may get before it is asked to set it, in units of 100 ns.
+const TOO_FAR: u64 = 10_000_000;
 const NOTIFY_BATCH: usize = 32;
 const SYNC: u8 = 1;
 const SAMPLE: u8 = 2;
@@ -55,6 +57,37 @@ impl Layout {
             Self::Packed => 4,
             Self::Padded => 2,
         }
+    }
+}
+
+/// The host's wall clock, counted from 1601, and the guest's own time, both in units of 100 ns.
+#[derive(Clone, Copy)]
+struct Moment {
+    wall: u64,
+    guest: u64,
+}
+
+impl Moment {
+    fn now(clock: &dyn VmClock) -> Self {
+        // A thread that has to wait between the two reads a difference that isn't there.
+        const TOGETHER: Duration = Duration::from_millis(5);
+        let mut tries = 0;
+        loop {
+            let began = Instant::now();
+            let wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+            let guest = clock.guest_time_ns() / 100;
+            tries += 1;
+            if began.elapsed() < TOGETHER || tries == 5 {
+                let wall =
+                    (wall.as_secs() + 11_644_473_600) * 10_000_000 + u64::from(wall.subsec_nanos() / 100);
+                return Self { wall, guest };
+            }
+        }
+    }
+
+    /// Changes only when the guest stood still or the host's clock was set, and a little as both drift.
+    fn apart(self) -> u64 {
+        self.wall.saturating_sub(self.guest)
     }
 }
 
@@ -122,16 +155,14 @@ impl Versions {
         data
     }
 
-    fn time(self, clock: &dyn VmClock, flags: u8) -> Vec<u8> {
+    fn time(self, now: Moment, flags: u8) -> Vec<u8> {
         let reference = self.message >= 4;
         let size = if reference { 24 } else { 28 };
         let mut data = self.header(self.layout.time_type(), size, 0, TRANSACTION | REQUEST);
         let sample = &mut data[self.layout.size()..];
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-        let ticks = (now.as_secs() + 11_644_473_600) * 10_000_000 + u64::from(now.subsec_nanos() / 100);
-        sample[..8].copy_from_slice(&ticks.to_le_bytes());
+        sample[..8].copy_from_slice(&now.wall.to_le_bytes());
         if reference {
-            sample[8..16].copy_from_slice(&(clock.guest_time_ns() / 100).to_le_bytes());
+            sample[8..16].copy_from_slice(&now.guest.to_le_bytes());
             sample[16] = flags;
         } else {
             sample[24] = flags;
@@ -146,6 +177,8 @@ struct Session {
     pending: Option<(Vec<u8>, u64)>,
     /// The next sample asks the guest to set its clock, not just to take note of the difference.
     sync_due: bool,
+    /// [`Moment::apart`] when the guest was last asked to set its clock.
+    set_at: Option<u64>,
     drain_pending: bool,
     deadline: Option<Instant>,
 }
@@ -209,9 +242,14 @@ impl Session {
         }
         self.deadline = Some(Instant::now() + SAMPLE_PERIOD);
         if !(service.is_paused)() {
-            let sample = versions.time(service.clock.as_ref(), if self.sync_due { SYNC } else { SAMPLE });
-            if matches!(self.channel.send_inband(&sample, 0, false), Ok(true)) {
+            let now = Moment::now(service.clock.as_ref());
+            // The guest's time stands still while the host sleeps too, and nobody tells us of that.
+            let off = self.set_at.is_some_and(|set_at| now.apart().abs_diff(set_at) > TOO_FAR);
+            let sync = self.sync_due || off;
+            let sample = versions.time(now, if sync { SYNC } else { SAMPLE });
+            if matches!(self.channel.send_inband(&sample, 0, false), Ok(true)) && sync {
                 self.sync_due = false;
+                self.set_at = Some(now.apart());
             }
         }
     }
@@ -288,7 +326,7 @@ impl HvTimeSync {
     /// Have the guest set its wall clock, which did not advance while the VM was paused.
     ///
     /// Hyper-V flags the first sample after a resume the same way. Guests may ignore the periodic
-    /// samples, and Linux does: without this it would stay behind by the length of the pause.
+    /// samples, and Linux does. The next one would find that the guest is behind, but only seconds later.
     /// Call this after the vCPUs run again, samples are withheld before.
     pub fn resumed(&self) {
         let mut state = self.service.state.lock().unwrap();
@@ -349,6 +387,7 @@ impl VmbusDevice for HvTimeSync {
             versions: None,
             pending: None,
             sync_due: false,
+            set_at: None,
             drain_pending: false,
             deadline: Some(Instant::now() + OFFER_DELAY),
         });
@@ -374,7 +413,7 @@ impl VmbusDevice for HvTimeSync {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
     use std::sync::mpsc;
 
     use super::*;
@@ -444,7 +483,7 @@ mod tests {
 
         let clock = GuestClock { host_ns: AtomicU64::new(1_099), tracker: ClockOffsetTracker::new(1_000) };
         let versions = Versions { layout: Layout::Packed, frame: 3, message: 4 };
-        let ticks = || le64(&versions.time(&clock, SAMPLE), 28 + 8);
+        let ticks = || le64(&versions.time(Moment::now(&clock), SAMPLE), 28 + 8);
         assert_eq!(ticks(), 0);
         clock.host_ns.store(1_300, Ordering::Relaxed);
         assert_eq!(ticks(), 3);
@@ -578,6 +617,66 @@ mod tests {
         device.service.state.lock().unwrap().session.as_mut().unwrap().send(&device.service, true);
         assert_eq!(chan.pop_to_guest().unwrap().payload[44], SAMPLE);
         device.shutdown();
+    }
+
+    /// As when the host slept, or its clock was set. Neither is told to us.
+    #[test]
+    fn a_guest_whose_clock_got_too_far_off_is_asked_to_set_it() {
+        /// It goes on like the host's, but for the nanoseconds that the guest stood still.
+        struct Sleeper(Instant, AtomicI64);
+
+        impl VmClock for Sleeper {
+            fn pause_clock(&self) -> Result<u64, VmmError> {
+                unreachable!()
+            }
+            fn resume_clock(&self, _: u64) -> Result<(), VmmError> {
+                unreachable!()
+            }
+            fn clock_offset(&self) -> u64 {
+                unreachable!()
+            }
+            fn guest_time_ns(&self) -> u64 {
+                let ran = Duration::from_secs(100_000) + self.0.elapsed();
+                (ran.as_nanos() as i64 - self.1.load(Ordering::Relaxed)) as u64
+            }
+        }
+
+        let clock = Arc::new(Sleeper(Instant::now(), AtomicI64::new(0)));
+        let device = HvTimeSync::new(clock.clone(), Arc::new(|| false));
+        // Room for one sample.
+        let chan = InMemoryVmbusChannel::new(1, 60);
+        device.on_open(chan.handle(), &[0; 120]).unwrap();
+        chan.push_from_guest(packet(request(28, &[4])));
+        device.on_notify(&chan.handle());
+        assert_eq!(chan.pop_to_guest().unwrap().transaction_id, 456);
+        device.on_notify(&chan.handle());
+        assert_eq!(chan.pop_to_guest().unwrap().payload[44], SYNC);
+
+        let next = |stood_still_ms: i64| {
+            clock.1.fetch_add(stood_still_ms * 1_000_000, Ordering::Relaxed);
+            device.service.state.lock().unwrap().session.as_mut().unwrap().send(&device.service, true);
+        };
+        let flag = || chan.pop_to_guest().unwrap().payload[44];
+        // Little by little counts too.
+        for (stood_still_ms, expected) in [
+            (0, SAMPLE),
+            (400, SAMPLE),
+            (400, SAMPLE),
+            (400, SYNC),
+            (3_600_000, SYNC),
+            (-5_000, SYNC),
+            (0, SAMPLE),
+        ] {
+            next(stood_still_ms);
+            assert_eq!(flag(), expected, "after {stood_still_ms} ms");
+        }
+        // A guest that hasn't read its last message yet is asked later.
+        next(0);
+        next(60_000);
+        assert_eq!(flag(), SAMPLE);
+        next(0);
+        assert_eq!(flag(), SYNC);
+        assert!(chan.pop_to_guest().is_none());
     }
 
     #[test]

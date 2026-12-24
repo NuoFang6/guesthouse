@@ -8,6 +8,7 @@ use crate::net::tests::{TempDir, prepare_test_engine};
 use crate::os_poll::Event;
 use guesthouse_kosm_bus_proto::net_rx_ring_offset;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -49,6 +50,8 @@ fn own_memory() -> usize {
 #[test]
 fn answered_pings_leave_no_memory_behind() {
     const LEN: usize = 60_000;
+    // More than the guest's MTU here.
+    const PIECES: u64 = 2;
     let dir = TempDir::new("ping_memory");
     let (shm, _, mut engine, _) = prepare_test_engine(&dir, 1);
     let ring = shm.ring_hdr_at(net_rx_ring_offset(0).unwrap() as usize);
@@ -59,7 +62,7 @@ fn answered_pings_leave_no_memory_behind() {
         for count in 1..=100 {
             ping(&mut engine, Ipv4Addr::LOCALHOST, LEN);
             take_answers(&mut engine, Duration::from_secs(10));
-            assert_eq!(ring.head.load(Ordering::Acquire), count, "an answer for each");
+            assert_eq!(ring.head.load(Ordering::Acquire), count * PIECES, "an answer for each");
         }
     }
     let grown = own_memory().saturating_sub(before);

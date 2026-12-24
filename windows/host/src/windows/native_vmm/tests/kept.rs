@@ -5,11 +5,12 @@ use crate::firmware_state::{of_hyper_v, variables};
 use crate::native_vmm::tpm_state;
 use crate::snapshots;
 use crate::windows::RealDisks;
+use crate::windows::native_vmm::restarts::MOST_QUICK_RESTARTS;
 use guesthouse_tpm::windows::open_alone;
 use std::process::Command;
 
 /// Parts that are named as the installer's are and do nothing, but for a VMM that is there.
-fn parts(folder: &Folder) -> Parts {
+pub(super) fn parts(folder: &Folder) -> Parts {
     let vmm = PathBuf::from(std::env::var_os("ComSpec").unwrap());
     let firmware = folder.path("installed").join(FIRMWARE);
     fs::create_dir_all(&firmware).unwrap();
@@ -29,11 +30,9 @@ fn new_machine(folder: &Folder, guest: Guest) -> BootSettings {
     }
     let installer = (guest == Guest::Linux).then_some(installer);
     Record { guest, installer, ..Record::default() }.save(&disk).unwrap();
-    BootSettings {
-        gpu: GpuChoice::None,
-        vmm_backend: VmmBackend::Native,
-        ..BootSettings::new("guesthouse-test-state", disk)
-    }
+    // Nobody's own machine has this name, as a start ends what runs under it.
+    let name = format!("guesthouse-test-state-{}", std::process::id());
+    BootSettings { gpu: GpuChoice::None, vmm_backend: VmmBackend::Native, ..BootSettings::new(&name, disk) }
 }
 
 fn read(file: &Path) -> Option<String> {
@@ -51,7 +50,7 @@ fn a_new_linux_machine_gets_its_own_variables_and_id_once() {
     let running = Running::with(parts(&folder));
     let settings = new_machine(&folder, Guest::Linux);
     let disk = &settings.disk;
-    let first = ready(&settings, &running).unwrap();
+    let first = ready(&settings, &HeldShares::default(), &running).unwrap();
     assert_eq!(first.to_set_up, Some((disk.clone(), Guest::Linux)));
     assert_eq!(first.told[0], Event::Note(SETS_UP.into()));
     assert_eq!(read(&variables(disk)).unwrap(), "no keys");
@@ -64,7 +63,7 @@ fn a_new_linux_machine_gets_its_own_variables_and_id_once() {
     drop(first);
     for installed in [false, true] {
         Record { installed, ..Record::load(disk).unwrap() }.save(disk).unwrap();
-        let again = ready(&settings, &running).unwrap();
+        let again = ready(&settings, &HeldShares::default(), &running).unwrap();
         assert_eq!(again.to_set_up.is_some(), !installed);
         assert_eq!(read(&variables(disk)).unwrap(), "written");
         assert_eq!(Record::load(disk).unwrap().id(disk), record.id(disk));
@@ -76,7 +75,7 @@ fn a_new_linux_machine_gets_its_own_variables_and_id_once() {
 
     // Nor does this one make new ones if they are gone.
     fs::remove_file(variables(disk)).unwrap();
-    let refused = ready(&settings, &running).err().unwrap();
+    let refused = ready(&settings, &HeldShares::default(), &running).err().unwrap();
     assert!(refused.contains("isn't beside its disk"), "{refused}");
     assert!(on_hyper_v(&settings).unwrap_err().contains("aren't all beside its disk"));
     assert!(!variables(disk).exists() && !of_hyper_v(disk).exists());
@@ -95,7 +94,7 @@ fn a_machine_from_hyper_v_is_refused_and_nothing_of_it_is_changed() {
         fs::write(of_hyper_v(disk), "Hyper-V's").unwrap();
         Record { installed, ..Record::load(disk).unwrap() }.save(disk).unwrap();
         let before = read(&Record::path(disk));
-        let refused = ready(&settings, &running).err().unwrap();
+        let refused = ready(&settings, &HeldShares::default(), &running).err().unwrap();
         assert!(refused.contains("it has run on Hyper-V"), "{refused}");
         assert!(refused.contains("Turn off Native Backend"), "{refused}");
         assert!(!variables(disk).exists() && !tpm_state(disk).exists());
@@ -113,10 +112,10 @@ fn a_machine_that_is_refused_gets_nothing() {
     let settings = new_machine(&folder, Guest::Linux);
     let disk = &settings.disk;
     let with_a_card = BootSettings { gpu: GpuChoice::Default, ..settings.clone() };
-    let refused = ready(&with_a_card, &Running::with(parts(&folder))).err().unwrap();
+    let refused = ready(&with_a_card, &HeldShares::default(), &Running::with(parts(&folder))).err().unwrap();
     assert!(refused.contains("a graphics card"), "{refused}");
     let without_a_vmm = Parts { vmm: folder.path("none.exe"), ..parts(&folder) };
-    ready(&settings, &Running::with(without_a_vmm)).err().unwrap();
+    ready(&settings, &HeldShares::default(), &Running::with(without_a_vmm)).err().unwrap();
     assert!(!variables(disk).exists());
     assert_eq!(Record::load(disk).unwrap().identity, None);
 }
@@ -137,7 +136,7 @@ fn no_guest_runs(settings: &BootSettings, running: &Running) {
     let started = |network, tpm| {
         let settings = BootSettings { network, tpm, ..settings.clone() };
         let (sink, stop): (Arc<dyn Sink>, _) = (Arc::new(Kept::default()), Arc::new(AtomicBool::new(false)));
-        boot(&settings, sink, stop, GuestCtl::new(), running)
+        boot(&settings, &HeldShares::default(), sink, stop, GuestCtl::new(), running)
     };
     let now = || held(disk, &Record::load(disk).unwrap()).unwrap();
     // It fails at the TPM, at the network and at the VMM itself.
@@ -150,13 +149,13 @@ fn no_guest_runs(settings: &BootSettings, running: &Running) {
     }
 
     // The same if an earlier start was cut off before it could clear up.
-    std::mem::forget(ready(settings, running).unwrap());
+    std::mem::forget(ready(settings, &HeldShares::default(), running).unwrap());
     assert_eq!(now(), Held::Own);
     started(false, false).unwrap_err();
     assert_eq!(now(), Held::Nobody);
 
     // Once the firmware has written to them, it's this VMM's, however the start ends.
-    let first = ready(settings, running).unwrap();
+    let first = ready(settings, &HeldShares::default(), running).unwrap();
     let its_tpm = read(&tpm_state(disk));
     fs::write(variables(disk), "written").unwrap();
     drop(first);
@@ -172,7 +171,7 @@ fn a_new_windows_machine_gets_secure_boots_keys_and_a_tpm_first() {
     let settings = new_machine(&folder, Guest::Windows);
     let disk = &settings.disk;
     let new = Record::load(disk).unwrap();
-    let first = ready(&settings, &running).unwrap();
+    let first = ready(&settings, &HeldShares::default(), &running).unwrap();
     assert_eq!(first.to_set_up, Some((disk.clone(), Guest::Windows)));
     assert_eq!(first.tpm.unwrap().1, tpm_state(disk));
     assert_eq!(read(&variables(disk)).unwrap(), "keys");
@@ -182,7 +181,7 @@ fn a_new_windows_machine_gets_secure_boots_keys_and_a_tpm_first() {
     let tpm = fs::read(tpm_state(disk)).unwrap();
     fs::remove_file(variables(disk)).unwrap();
     new.save(disk).unwrap();
-    let _second = ready(&settings, &running).unwrap();
+    let _second = ready(&settings, &HeldShares::default(), &running).unwrap();
     assert!(fs::read(tpm_state(disk)).unwrap() == tpm);
     assert_eq!(read(&variables(disk)).unwrap(), "keys");
 
@@ -190,7 +189,7 @@ fn a_new_windows_machine_gets_secure_boots_keys_and_a_tpm_first() {
     fs::write(variables(disk), "written").unwrap();
     for installed in [false, true] {
         Record { installed, ..Record::load(disk).unwrap() }.save(disk).unwrap();
-        let again = ready(&settings, &running).unwrap();
+        let again = ready(&settings, &HeldShares::default(), &running).unwrap();
         assert_eq!(again.to_set_up.is_some(), !installed);
         assert_eq!(read(&variables(disk)).unwrap(), "written");
         assert!(fs::read(tpm_state(disk)).unwrap() == tpm);

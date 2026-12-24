@@ -16,5 +16,7 @@ pub mod machines;
 pub mod report_parts;
 pub mod requests;
 pub mod store;
+#[cfg(test)]
+mod waits;
 #[cfg(windows)]
 pub mod windows;

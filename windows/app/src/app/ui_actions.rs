@@ -3,6 +3,7 @@
 use std::sync::atomic::Ordering;
 
 use guesthouse_control::{Card, NetworkMode, VmmBackend};
+use guesthouse_ui::areas::dialogs::{DialogsAction, MacUiAction};
 use guesthouse_ui::{TextFieldId, UiAction};
 
 use super::*;
@@ -149,6 +150,7 @@ impl Main {
             UiAction::HardwareToggleNested => {
                 self.edit(|d| d.nested_virtualization = !d.nested_virtualization)
             }
+            UiAction::HardwareToggleCamera => self.edit(|d| d.camera = !d.camera),
             UiAction::HardwareToggleNative => self.edit(|d| {
                 d.vmm_backend = match d.vmm_backend {
                     VmmBackend::HyperV => VmmBackend::Native,
@@ -159,9 +161,6 @@ impl Main {
             UiAction::SaveHardware => self.save_settings(),
             UiAction::ToggleNetworkEnabled => self.edit(|d| d.network = !d.network),
             UiAction::SelectNetworkMode(mode_id) => self.select_network_mode(&mode_id),
-            UiAction::CycleForwardProtocol => {
-                self.pending_fwd_proto = if self.pending_fwd_proto == "tcp" { "udp" } else { "tcp" }.into();
-            }
             UiAction::AddPortForward => self.add_port_forward(),
             UiAction::RemovePortForward(idx_str) => {
                 if let Ok(idx) = idx_str.parse::<usize>() {
@@ -179,6 +178,7 @@ impl Main {
             UiAction::GrowDisk => self.grow(),
             UiAction::MoveDisks => self.browse_folder(FolderFor::Move),
             UiAction::MoveDisksDefault => self.update(Message::MoveDefault),
+            UiAction::DuplicateMachine => self.ask(Job::Duplicate),
             UiAction::AddSharedFolder => {
                 let mut target_idx = None;
                 self.edit(|d| {
@@ -297,7 +297,8 @@ impl Main {
             UiAction::PathsChosen { .. } => {}
             UiAction::PathsFailed { .. } => {}
             UiAction::ActivationToken(_) => {}
-            // The areas' actions: this app shows none of the areas.
+            UiAction::Dialogs(DialogsAction::Mac(MacUiAction::Power(name, ask))) => self.power(&name, ask),
+            // The areas' other actions: this app shows none of the areas.
             UiAction::Display(_)
             | UiAction::Storage(_)
             | UiAction::Network(_)

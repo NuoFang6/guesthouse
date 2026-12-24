@@ -30,6 +30,7 @@ import time
 PORT = "/dev/virtio-ports/com.ruxn.guesthouse.clipboard"
 MOST_TEXT = 1 << 20
 MOST_LINE = 6 * MOST_TEXT + 64
+REOPEN_MILLISECONDS = 1000
 TEXT_MIMES = (
     "text/plain;charset=utf-8",
     "text/plain",
@@ -180,6 +181,27 @@ class MutterBackend:
         self._GLib = GLib
         self._on_guest_text = on_guest_text
         self._bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self._owner = None
+        self._lock = threading.Lock()
+        self._held = None
+        self._last_text = None
+        self._session = None
+        self._subs = []
+        # Whether the host copied something while there was no session.
+        self._is_waiting = False
+        self._is_over = False
+        try:
+            self._open_session()
+        except Exception:
+            self._end_session()
+            raise
+        self._loop = GLib.MainLoop()
+        self._thread = threading.Thread(target=self._loop.run, daemon=True)
+        self._thread.start()
+
+    def _open_session(self):
+        GLib = self._GLib
+        Gio = self._Gio
         owner = self._bus.call_sync(
             "org.freedesktop.DBus",
             "/org/freedesktop/DBus",
@@ -201,6 +223,7 @@ class MutterBackend:
             self._bus.signal_subscribe(
                 self._owner, RD_SESSION, "SelectionOwnerChanged", self._session, None, 0, self._on_owner_changed
             ),
+            self._bus.signal_subscribe(self._owner, RD_SESSION, "Closed", self._session, None, 0, self._on_closed),
         ]
         self._bus.call_sync(RD, self._session, RD_SESSION, "Start", None, None, Gio.DBusCallFlags.NONE, 5000, None)
         self._bus.call_sync(
@@ -214,12 +237,43 @@ class MutterBackend:
             5000,
             None,
         )
-        self._lock = threading.Lock()
-        self._held = None
-        self._last_text = None
-        self._loop = GLib.MainLoop()
-        self._thread = threading.Thread(target=self._loop.run, daemon=True)
-        self._thread.start()
+
+    def _on_closed(self, _conn, sender, *_):
+        """GNOME ends the session when the screen is locked, and allows none until it's unlocked."""
+        if sender != self._owner:
+            return
+        self._end_session()
+        self._GLib.timeout_add(REOPEN_MILLISECONDS, self._reopen)
+
+    def _reopen(self):
+        if self._is_over:
+            return False
+        try:
+            self._open_session()
+        except Exception:
+            self._end_session()
+            return True
+        if self._is_over:
+            self._end_session()
+        elif self._is_waiting:
+            self._is_waiting = False
+            self._apply_selection()
+        return False
+
+    def _end_session(self):
+        for sub in self._subs:
+            try:
+                self._bus.signal_unsubscribe(sub)
+            except Exception:
+                pass
+        self._subs = []
+        if self._session is None:
+            return
+        try:
+            self._bus.call_sync(RD, self._session, RD_SESSION, "Stop", None, None, self._Gio.DBusCallFlags.NONE, 2000, None)
+        except Exception:
+            pass
+        self._session = None
 
     def set_text(self, text):
         data = text.encode("utf-8")
@@ -229,6 +283,9 @@ class MutterBackend:
         self._GLib.idle_add(self._apply_selection)
 
     def _apply_selection(self):
+        if self._session is None:
+            self._is_waiting = True
+            return False
         GLib = self._GLib
         Gio = self._Gio
         opts = {"mime-types": GLib.Variant("as", list(TEXT_MIMES))}
@@ -364,16 +421,10 @@ class MutterBackend:
         self._on_guest_text(text)
 
     def close(self):
-        for sub in self._subs:
-            try:
-                self._bus.signal_unsubscribe(sub)
-            except Exception:
-                pass
-        try:
-            self._bus.call_sync(RD, self._session, RD_SESSION, "Stop", None, None, self._Gio.DBusCallFlags.NONE, 2000, None)
-        except Exception:
-            pass
+        self._is_over = True
         self._loop.quit()
+        self._thread.join(timeout=10)
+        self._end_session()
 
 
 class WaylandToolsBackend:

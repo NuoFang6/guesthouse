@@ -3,8 +3,8 @@
 //! moves a disk's contents to and from this test on `127.0.0.1` and `::1`. Nothing leaves this PC.
 
 use std::fs::File;
-use std::io::{ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::windows::io::IntoRawHandle;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 use kosm_bus_host::NetHostFwd;
 use kosm_bus_host::net::{NetHelperSetup, StartedNetHelper, start_net_helper};
 
-use super::tests::{DISK, GREETING, POWER_OFF, Program, RESTART, all_of, disk_contents, run_with};
+use super::tests::{
+    DISK, GREETING, POWER_OFF, Place, Program, RESTART, all_of, disk_contents, in_a_folder, run_with,
+};
 use super::{WindowsMachine, net_card};
 use crate::hypervisor::whp::WhpResetCause;
 use crate::machine::{HypervMode, MachineConfig, NetCard};
@@ -289,16 +291,16 @@ fn listener(address: SocketAddr) -> (TcpListener, u16) {
     (listener, port)
 }
 
-fn accept(listener: &TcpListener, machine: &WindowsMachine, console: &File) -> TcpStream {
+fn accept(listener: &TcpListener, machine: &WindowsMachine, console: &File) -> (TcpStream, SocketAddr) {
     listener.set_nonblocking(true).unwrap();
     let mut waiting = Waiting::for_the(machine, console);
     loop {
         match listener.accept() {
-            Ok((stream, _)) => {
+            Ok((stream, from)) => {
                 stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(PATIENCE)).unwrap();
                 stream.set_write_timeout(Some(PATIENCE)).unwrap();
-                return stream;
+                return (stream, from);
             }
             Err(err) if err.kind() == ErrorKind::WouldBlock && waiting.goes_on() => {
                 thread::sleep(Duration::from_millis(5));
@@ -306,6 +308,14 @@ fn accept(listener: &TcpListener, machine: &WindowsMachine, console: &File) -> T
             Err(err) => panic!("the guest never came: {err}"),
         }
     }
+}
+
+/// What was read from a connection to one of the test's listeners. A failure says who was at the other end, as
+/// that needn't have been the guest, and what the guest has said.
+fn came<T>(read: io::Result<T>, from: SocketAddr, console: &File) -> T {
+    read.unwrap_or_else(|err| {
+        panic!("reading from {from}: {err:?}\n{}", String::from_utf8_lossy(&all_of(console)))
+    })
 }
 
 pub(super) fn connect(port: u16) -> TcpStream {
@@ -352,16 +362,16 @@ pub(super) fn there_and_back(stream: &TcpStream, data: &[u8]) -> (Duration, Dura
 
 #[test]
 fn linux_gets_an_address_and_moves_a_disk_both_ways_through_a_pause_and_a_restart() {
-    a_disk_goes_both_ways(NetCard::Virtio);
+    in_a_folder(|place| a_disk_goes_both_ways(place, NetCard::Virtio));
 }
 
 /// With the driver that the kernel has for Hyper-V's card, on our VMBus.
 #[test]
 fn linux_does_the_same_with_hyper_v_s_card() {
-    a_disk_goes_both_ways(NetCard::HyperV);
+    in_a_folder(|place| a_disk_goes_both_ways(place, NetCard::HyperV));
 }
 
-fn a_disk_goes_both_ways(card: NetCard) {
+fn a_disk_goes_both_ways(place: Place, card: NetCard) {
     let data = disk_contents();
     let (server, port) = listener((Ipv4Addr::LOCALHOST, 0).into());
     let (server_v6, port_v6) = listener((Ipv6Addr::LOCALHOST, 0).into());
@@ -381,24 +391,26 @@ fn a_disk_goes_both_ways(card: NetCard) {
     }
 
     let mut left = None;
-    run_with(forward_and(card, true), &[first.end(RESTART), second.end(POWER_OFF)], |machine, console| {
+    let programs = [first.end(RESTART), second.end(POWER_OFF)];
+    run_with(place, forward_and(card, true), &programs, |machine, console| {
         if let Some(net_card::NetCard::HyperV(card)) = &machine.net_card {
             left = Some(Arc::downgrade(card));
         }
-        let mut stream = accept(&server, machine, console);
+        let (mut stream, from) = accept(&server, machine, console);
         let mut got = vec![0u8; DISK];
-        stream.read_exact(&mut got[..1]).unwrap();
+        came(stream.read_exact(&mut got[..1]), from, console);
         let started = Instant::now();
-        stream.read_exact(&mut got[1..]).unwrap();
+        came(stream.read_exact(&mut got[1..]), from, console);
         let took = started.elapsed();
-        assert_eq!(stream.read(&mut [0]).unwrap(), 0, "the guest has sent all it had");
+        assert_eq!(came(stream.read(&mut [0]), from, console), 0, "the guest has sent all it had");
         assert!(got == data, "the disk came changed");
         stream.write_all(&got).unwrap();
         drop(stream);
         eprintln!("{card:?}, guest to a server on 127.0.0.1: {:.0} Mbit/s", mbit(DISK, took));
 
         let mut over_v6 = Vec::new();
-        accept(&server_v6, machine, console).read_to_end(&mut over_v6).unwrap();
+        let (mut stream, from) = accept(&server_v6, machine, console);
+        came(stream.read_to_end(&mut over_v6), from, console);
         assert!(over_v6 == data[..PART], "{} bytes came over IPv6", over_v6.len());
 
         // The guest restarts with this connection open.
@@ -425,16 +437,53 @@ fn a_disk_goes_both_ways(card: NetCard) {
     assert!(left.is_none_or(|card| card.upgrade().is_none()), "the card is still there without its machine");
 }
 
+/// The guest's kernel cuts these up for its card, and the ones for it come cut up too.
+#[test]
+fn linux_sends_and_gets_datagrams_that_are_longer_than_its_card_takes() {
+    for card in [NetCard::Virtio, NetCard::HyperV] {
+        in_a_folder(|place| long_datagrams(place, card));
+    }
+}
+
+fn long_datagrams(place: Place, card: NetCard) {
+    const LEN: usize = 8000;
+    let data = disk_contents();
+    let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    server.set_read_timeout(Some(PATIENCE)).unwrap();
+    let mut guest = Guest::new();
+    guest.copy_the_disk();
+    let address = guest.0.bytes(&ipv4(server.local_addr().unwrap().port(), Ipv4Addr::new(10, 0, 2, 2)));
+    let back = Program::ROOM + PART as u64;
+    guest.0.call(SEEK, &[FROM, 0, 0]);
+    guest.0.call(READ, &[FROM, Program::ROOM, LEN as u64]);
+    guest.0.call(SOCKET, &[INET, DATAGRAM, 0]);
+    guest.0.call(CONNECT, &[FIRST, address, 16]);
+    guest.0.call(WRITE, &[FIRST, Program::ROOM, LEN as u64]);
+    // What the guest got is what it sends the second time.
+    guest.0.call(READ, &[FIRST, back, LEN as u64]);
+    guest.0.call(WRITE, &[FIRST, back, LEN as u64]);
+    // Before the machine is switched off, this has to be out of the card.
+    guest.sleep(Duration::from_millis(500));
+    run_with(place, forward_and(card, true), &[guest.end(POWER_OFF)], |_, _| {
+        for again in [false, true] {
+            let mut got = vec![0u8; 2 * LEN];
+            let (len, from) = server.recv_from(&mut got).expect("a datagram");
+            assert!(got[..len] == data[..LEN], "{len} bytes came changed, again {again}");
+            server.send_to(&got[..len], from).unwrap();
+        }
+    });
+}
+
 /// The host resets the machine while frames come in, and the guest had no chance to close anything. None of them
 /// may be written into the RAM of the next guest.
 #[test]
 fn a_reset_in_the_middle_of_the_traffic_leaves_the_next_guest_alone() {
     for card in [NetCard::Virtio, NetCard::HyperV] {
-        reset_midway(card);
+        in_a_folder(|place| reset_midway(place, card));
     }
 }
 
-fn reset_midway(card: NetCard) {
+fn reset_midway(place: Place, card: NetCard) {
     // Many times what arrives before the reset.
     const READS: usize = 40;
     let data = disk_contents();
@@ -451,7 +500,8 @@ fn reset_midway(card: NetCard) {
     second.listen();
     second.answer(DISK);
     second.hang_up();
-    run_with(forward_and(card, false), &[first.0.elf(), second.end(POWER_OFF)], |machine, console| {
+    let programs = [first.0.elf(), second.end(POWER_OFF)];
+    run_with(place, forward_and(card, false), &programs, |machine, console| {
         hear(machine, console, LISTENS, 1);
         let stream = connect(forwarded_port(machine));
         let sent = AtomicUsize::new(0);
@@ -519,11 +569,15 @@ fn a_guest_that_is_restricted_reaches_nothing_and_answers_forwards() {
 /// As the service has it, whose VMM runs in a container and can't start a helper. This test has both ends.
 #[test]
 fn a_guest_works_with_a_net_helper_that_was_started_for_its_vmm_in_a_container() {
+    in_a_folder(over_a_started_helper);
+}
+
+fn over_a_started_helper(place: Place) {
     let MachineConfig { mac, mtu, .. } = MachineConfig::default();
     let host_fwds = vec![NetHostFwd { host_port: 0, guest_port: PORT, udp: false }];
     let setup = NetHelperSetup { mac, mtu: mtu.into(), host_loopback: false, host_only: false, host_fwds };
     let program = HelperNetCard::this_program().unwrap();
-    let StartedNetHelper { helper, ports, for_vmm } =
+    let StartedNetHelper { helper, ports, for_vmm, .. } =
         start_net_helper(&program, &setup, u128::from_be_bytes(*b"gh_vmm_test_net1")).unwrap();
     let (handles, option) = for_vmm.into_parts();
     let given = |cfg: &mut MachineConfig| {
@@ -531,7 +585,7 @@ fn a_guest_works_with_a_net_helper_that_was_started_for_its_vmm_in_a_container()
         handles.into_iter().for_each(|handle| _ = handle.into_raw_handle());
         cfg.net_helper_handles = Some(option);
     };
-    if !only_forwards_work_at(given, |_| ports[0].0) {
+    if !only_forwards_work_at(place, given, |_| ports[0].0) {
         return;
     }
     let gone = (0..500).any(|_| {
@@ -542,11 +596,12 @@ fn a_guest_works_with_a_net_helper_that_was_started_for_its_vmm_in_a_container()
 }
 
 fn only_forwards_work(change: impl FnOnce(&mut MachineConfig)) {
-    only_forwards_work_at(change, forwarded_port);
+    in_a_folder(|place| _ = only_forwards_work_at(place, change, forwarded_port));
 }
 
 /// Says whether there was a hypervisor and a kernel to try it with.
 fn only_forwards_work_at(
+    place: Place,
     change: impl FnOnce(&mut MachineConfig),
     port_to_guest: impl FnOnce(&WindowsMachine) -> u16,
 ) -> bool {
@@ -565,7 +620,7 @@ fn only_forwards_work_at(
     guest.listen();
     guest.answer(PART);
     guest.hang_up();
-    run_with(change, &[guest.end(POWER_OFF)], |machine, console| {
+    run_with(place, change, &[guest.end(POWER_OFF)], |machine, console| {
         hear(machine, console, LISTENS, 1);
         there_and_back(&connect(port_to_guest(machine)), &data[..PART]);
         assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock, "the guest came through");

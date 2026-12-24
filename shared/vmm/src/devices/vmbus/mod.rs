@@ -3,10 +3,15 @@
 
 mod channel;
 mod gpadl;
+#[cfg(windows)]
+pub mod hvsock;
+pub mod hvvideo;
 #[cfg(any(target_os = "linux", windows))]
 pub mod netvsp;
 mod proto;
 mod ring;
+pub mod shutdown;
+mod sockets;
 pub mod synic;
 #[cfg(test)]
 mod tests;
@@ -22,7 +27,7 @@ use std::sync::{Arc, Mutex};
 use crate::error::VmmError;
 use crate::mem::GuestMemory;
 
-use channel::{Binding, Offer, Worker};
+use channel::{Binding, Late, Offer, Worker};
 use gpadl::Gpadls;
 pub use gpadl::GuestBuffer;
 use proto::{Contact, MAX_PENDING};
@@ -30,6 +35,7 @@ pub use proto::{
     VMBUS_VERSION_WIN8_1, VMBUS_VERSION_WIN10, VMBUS_VERSION_WIN10_V4_1, VMBUS_VERSION_WIN10_V5,
     VMBUS_VERSION_WIN10_V5_1, VMBUS_VERSION_WIN10_V5_2, VMBUS_VERSION_WIN10_V5_3,
 };
+pub use shutdown::{HV_SHUTDOWN_CLASS_GUID, HV_SHUTDOWN_INSTANCE_GUID, HvShutdown, ShutdownAnswer};
 pub use synic::{
     HV_EVENT_FLAGS_BYTE_COUNT, HV_MESSAGE_SIZE, HV_MESSAGE_TYPE_NONE, HV_MESSAGE_TYPE_VMBUS,
     HV_STATUS_ACCESS_DENIED, HV_STATUS_INSUFFICIENT_BUFFERS, HV_STATUS_INVALID_ALIGNMENT,
@@ -310,6 +316,15 @@ pub trait VmbusDevice: Send + Sync {
     fn on_reset(&self) {
         self.on_close();
     }
+    /// Whether this is the host's end of a Hyper-V socket, for one connection at a time. The guest isn't offered it
+    /// before it asks for a connection to the service that is its class.
+    fn is_socket(&self) -> bool {
+        false
+    }
+    /// Whether a socket can take a connection that the guest asks for now.
+    fn is_ready(&self) -> bool {
+        true
+    }
 }
 
 /// In-memory [`VmbusChannelTransport`] test helper for unit-testing [`VmbusDevice`] backends
@@ -440,6 +455,7 @@ struct Bus {
     gpadls: Gpadls,
     pending: VecDeque<(u32, Vec<u8>)>,
     worker: Option<Worker>,
+    late: Arc<Late>,
     stopped: bool,
 }
 
@@ -468,6 +484,7 @@ impl Bus {
         self.pending.clear();
         for offer in &mut self.offers {
             offer.offered = false;
+            offer.rescinded = false;
             if let Some(binding) = offer.open.take() {
                 binding.close(self.worker.as_ref(), reset);
             } else if reset {
@@ -511,7 +528,7 @@ impl VmbusBridge {
         if bus.offers.len() >= MAX_PENDING - 1 {
             return Err(VmmError::NoResources);
         }
-        bus.offers.push(Offer { device, offered: false, open: None });
+        bus.offers.push(Offer::new(device));
         Ok(bus.offers.len() as u32)
     }
 
@@ -522,15 +539,31 @@ impl VmbusBridge {
             return Err(io::Error::other("VMBus is shut down"));
         }
         if bus.worker.is_none() {
-            bus.worker = Some(Worker::start(Arc::downgrade(&self.bus), self.synic.clone(), &bus.offers)?);
+            let (weak, late) = (Arc::downgrade(&self.bus), bus.late.clone());
+            bus.worker = Some(Worker::start(weak, self.synic.clone(), &bus.offers, late)?);
         }
         Ok(())
     }
 
     // Keep only a weak bus reference on the worker so the bridge can always
     // shut it down and join it when the last owner drops the bridge.
-    fn retry_pending(bus: &Mutex<Bus>, synic: &dyn SynicBackend) {
-        bus.lock().unwrap().drain(synic);
+    fn retry_pending(bus: &Mutex<Bus>, synic: &dyn SynicBackend, late: &Late) {
+        if bus.lock().unwrap().drain(synic) {
+            late.ask();
+        }
+    }
+
+    /// Give the guest what it didn't take before. Says whether it still doesn't take all of it.
+    fn give_again(bus: &Mutex<Bus>, synic: &dyn SynicBackend) -> bool {
+        let mut bus = bus.lock().unwrap();
+        let mut owes = bus.drain(synic);
+        let open: Vec<_> = bus.offers.iter().filter_map(|offer| offer.open.clone()).collect();
+        // A device can hold a channel's rings for a while, and the guest's calls need the bus meanwhile.
+        drop(bus);
+        for binding in open {
+            owes |= binding.signal_again();
+        }
+        owes
     }
 
     /// Close every channel and forget the guest's contact, keeping devices, worker and offers.
@@ -581,8 +614,8 @@ impl VmbusExitHandler for VmbusBridge {
         self.synic.on_synic_msr(update);
         let mut bus = self.bus.lock().unwrap();
         bus.observe_vp(update.vcpu_idx);
-        if update.msr == HV_X64_MSR_EOM {
-            bus.drain(self.synic.as_ref());
+        if update.msr == HV_X64_MSR_EOM && bus.drain(self.synic.as_ref()) {
+            bus.late.ask();
         }
     }
 

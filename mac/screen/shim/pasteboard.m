@@ -180,6 +180,12 @@ bool gh_screen_put_item(int kind, const uint8_t *bytes, size_t len) {
     }
 }
 
+void gh_screen_test_record_drop(void *ctx, const char *json) {
+    if (!ctx) return;
+    free(*(char **)ctx);
+    *(char **)ctx = json ? strdup(json) : NULL;
+}
+
 int gh_screen_test_pasteboard(void) {
     @autoreleasepool {
         NSEventModifierFlags shortcut = NSEventModifierFlagControl | NSEventModifierFlagCommand;

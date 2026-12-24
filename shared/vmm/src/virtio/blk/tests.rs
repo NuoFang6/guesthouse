@@ -40,6 +40,21 @@ fn wait_used_idx(mem: &GuestMemory, used_gpa: u64, want: u16) {
 }
 
 #[test]
+fn a_fixed_cache_offers_flush_but_no_writeback_switch() {
+    const CONFIG_WCE: u64 = 1 << 11;
+    for mode in [BlockFlushMode::Barrier, BlockFlushMode::Full, BlockFlushMode::None] {
+        let image = tempfile::tempfile().unwrap();
+        image.set_len(4096).unwrap();
+        let disk = FileBlockBackend::from_file(image, "disk".into(), mode, false, false).unwrap();
+        let blk = VirtioBlkDevice::new(Arc::new(disk), 1);
+        assert_eq!(blk.device_features() & (CONFIG_WCE | VIRTIO_BLK_F_FLUSH), VIRTIO_BLK_F_FLUSH);
+        let mut writeback = [0xff];
+        blk.read_config(0x20, &mut writeback);
+        assert_eq!(writeback, [u8::from(mode != BlockFlushMode::None)]);
+    }
+}
+
+#[test]
 fn virtio_blk_multi_queue_rw_flush_discard_get_id_and_indirect() {
     let dir = tempfile::tempdir().unwrap();
     let img_path = dir.path().join("disk.raw");

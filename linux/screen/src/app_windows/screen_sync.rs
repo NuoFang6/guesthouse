@@ -105,11 +105,12 @@ impl AppWindowsHub {
         if let Some(scale) = scale_to_follow(focused_scale, &all_scales, largest_mon)
             && let Some(pct) = self.scale_follow.look(Some(scale), guest_scale, &offered, now)
         {
+            let hold = pct != guest_scale && self.views.values().any(|view| view.committed);
+            let n = self.send_request(Request::Scale { percent: pct });
             // The windows that are open keep their pictures until the helper has laid them out anew.
-            if pct != guest_scale && self.views.values().any(|view| view.committed) {
-                self.between.scale_asked(self.link.client.model().seq(), now);
+            if hold {
+                self.between.scale_asked(n, self.link.client.model().seq(), now);
             }
-            self.send_request(Request::Scale { percent: pct });
         }
     }
 }

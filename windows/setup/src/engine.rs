@@ -17,7 +17,7 @@ use crate::product;
 use crate::system::{self, ServiceState};
 
 /// How long the service is given to stop. It asks each running machine to shut down first, which
-/// takes about a minute, and a machine that is still shutting down must not be cut off.
+/// takes up to 85 seconds, and a machine that is still shutting down must not be cut off.
 const SERVICE_STOP_WAIT: Duration = Duration::from_secs(90);
 
 /// The first build of Windows 11.

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! The NAT's sockets on Windows. None of this needs elevation, and what listens does so on `127.0.0.1`
-//! only, which the firewall doesn't ask about.
+//! The NAT's sockets on Windows. None of this needs elevation. What listens does so on `127.0.0.1`, which the
+//! firewall doesn't ask about, but for the forwards that whoever starts the helper opens to other devices.
 
 use crate::fd::{AsRawFd, OwnedFd, RawFd};
 use crate::net::reach::OutboundInterface;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::os::windows::io::{FromRawSocket, OwnedSocket, RawSocket};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
@@ -30,7 +30,7 @@ pub(super) type PeerUid = u32;
 
 pub(super) enum TcpTarget {
     V4(Ipv4Addr, u16),
-    V6(Ipv6Addr, u16),
+    V6(SocketAddrV6),
     Unix(PathBuf),
 }
 
@@ -142,6 +142,7 @@ fn winsock_address(address: SocketAddr) -> (SOCKADDR_INET, i32) {
             raw.Ipv6.sin6_family = AF_INET6;
             raw.Ipv6.sin6_port = v6.port().to_be();
             raw.Ipv6.sin6_addr.u.Byte = v6.ip().octets();
+            raw.Ipv6.Anonymous.sin6_scope_id = v6.scope_id();
             (raw, size_of::<SOCKADDR_IN6>() as i32)
         }
     }
@@ -158,7 +159,9 @@ fn std_address(raw: &SOCKADDR_INET) -> Option<SocketAddr> {
             }
             AF_INET6 => {
                 let ip = Ipv6Addr::from(raw.Ipv6.sin6_addr.u.Byte);
-                Some(SocketAddr::new(IpAddr::V6(ip), u16::from_be(raw.Ipv6.sin6_port)))
+                // An address that is the same everywhere is compared without its interface.
+                let scope = if ip.is_unicast_link_local() { raw.Ipv6.Anonymous.sin6_scope_id } else { 0 };
+                Some(SocketAddrV6::new(ip, u16::from_be(raw.Ipv6.sin6_port), 0, scope).into())
             }
             _ => None,
         }
@@ -195,7 +198,7 @@ pub(super) fn open_tcp_client(
 ) -> io::Result<(OwnedFd, bool)> {
     let (family, address) = match target {
         TcpTarget::V4(ip, port) => (AF_INET, SocketAddr::new(ip.into(), port)),
-        TcpTarget::V6(ip, port) => (AF_INET6, SocketAddr::new(ip.into(), port)),
+        TcpTarget::V6(address) => (AF_INET6, address.into()),
         TcpTarget::Unix(path) => {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -233,9 +236,9 @@ fn take_the_first_refusal(fd: RawFd) -> io::Result<()> {
 
 /// Binds to `127.0.0.1` for this program alone. Without that option another program could take the port too,
 /// and with it what is meant for the guest.
-fn bind_to_loopback(fd: RawFd, port: u16) -> io::Result<u16> {
+fn bind_alone(fd: RawFd, address: Ipv4Addr, port: u16) -> io::Result<u16> {
     set_option(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1)?;
-    let (address, len) = winsock_address(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port));
+    let (address, len) = winsock_address(SocketAddr::new(address.into(), port));
     // SAFETY: `address` is readable for `len` bytes.
     counted(unsafe { bind(raw(fd), (&raw const address).cast(), len) })?;
     let mut bound = address;
@@ -246,8 +249,12 @@ fn bind_to_loopback(fd: RawFd, port: u16) -> io::Result<u16> {
 }
 
 pub(super) fn open_tcp_listener(host_port: u16) -> io::Result<(OwnedFd, u16)> {
+    open_tcp_listener_at(Ipv4Addr::LOCALHOST, host_port)
+}
+
+pub(super) fn open_tcp_listener_at(address: Ipv4Addr, host_port: u16) -> io::Result<(OwnedFd, u16)> {
     let fd = open(AF_INET, SOCK_STREAM, IPPROTO_TCP)?;
-    let port = bind_to_loopback(fd.as_raw_fd(), host_port)?;
+    let port = bind_alone(fd.as_raw_fd(), address, host_port)?;
     // SAFETY: no memory is passed.
     counted(unsafe { listen(raw(fd.as_raw_fd()), 128) })?;
     Ok((fd, port))
@@ -256,7 +263,7 @@ pub(super) fn open_tcp_listener(host_port: u16) -> io::Result<(OwnedFd, u16)> {
 pub(super) fn open_udp_bound(host_port: u16) -> io::Result<(OwnedFd, u16)> {
     let fd = open(AF_INET, SOCK_DGRAM, IPPROTO_UDP)?;
     ignore_unreachable_peers(fd.as_raw_fd())?;
-    let port = bind_to_loopback(fd.as_raw_fd(), host_port)?;
+    let port = bind_alone(fd.as_raw_fd(), Ipv4Addr::LOCALHOST, host_port)?;
     Ok((fd, port))
 }
 

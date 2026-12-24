@@ -3,14 +3,17 @@
 
 use super::*;
 use crate::net::dhcp_dns::{GUEST_IPV4, GW_IPV4, GW_IPV6_ULA, GW_MAC};
+#[cfg(windows)]
+use crate::net::nat::awake;
 use crate::net::nat::tests_v6::{GUEST_V6, Nat};
-use smoltcp::socket::tcp::Socket;
+use smoltcp::socket::tcp::{Socket, State};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+const FIN: u8 = 0x01;
 const SYN: u8 = 0x02;
 const RST: u8 = 0x04;
 const ACK: u8 = 0x10;
@@ -166,6 +169,8 @@ struct Connection {
     end: u32,
     furthest: u32,
     received: Vec<u8>,
+    /// Segments with data from before `got`.
+    again: usize,
 }
 
 impl Connection {
@@ -208,10 +213,17 @@ impl Connection {
             end,
             furthest: end,
             received,
+            again: 0,
         };
         this.ack();
         this.turn();
         this
+    }
+
+    /// Says what it got, and how much room it has.
+    fn say(&mut self, window: u16) {
+        let tcp = Tcp { seq: self.sent, ack: self.got, window, ..PLAIN };
+        self.nat.engine.process_guest_frame(&frame(self.v6, true, self.port, tcp));
     }
 
     fn send(&mut self, seq: u32, data: &[u8]) {
@@ -254,8 +266,9 @@ impl Connection {
             if after(self.end, self.furthest) {
                 self.furthest = self.end;
             }
+            let data = &tcp[usize::from(tcp[12] >> 4) * 4..];
+            self.again += usize::from(!data.is_empty() && after(self.got, number(tcp, 4)));
             if number(tcp, 4) == self.got {
-                let data = &tcp[usize::from(tcp[12] >> 4) * 4..];
                 self.received.extend(data);
                 self.got = self.got.wrapping_add(data.len() as u32);
             }
@@ -338,6 +351,85 @@ fn a_guest_never_has_to_send_anything_again() {
 }
 
 #[test]
+fn what_a_guest_threw_away_comes_again_at_once() {
+    const SIZE: usize = 100_000;
+    let data: Vec<u8> = (0..SIZE).map(|n| (n % 241) as u8).collect();
+    for (v6, window) in [(false, 5), (false, 0x2000), (true, 5), (true, 0x2000)] {
+        let what = format!("IPv6: {v6}, window: {window}");
+        let mut connection = Connection::new(v6);
+        for kept in [1000, 0, SIZE - 1] {
+            assert_eq!(connection.program.write(&data).unwrap(), SIZE);
+            let start = connection.got;
+            let late = Instant::now() + Duration::from_secs(30);
+            while connection.received.len() < SIZE {
+                assert!(Instant::now() < late, "{} bytes came ({what})", connection.received.len());
+                connection.turn();
+            }
+            // Its memory is full. It keeps the first bytes only, and shuts its window.
+            connection.received.truncate(kept);
+            connection.got = start.wrapping_add(kept as u32);
+            connection.say(0);
+            for _ in 0..10 {
+                assert_eq!(connection.turn(), 0, "a guest without room is sent something ({what})");
+            }
+            // From the word of new room on, each turn brings the next bytes, without any wait.
+            while connection.received.len() < SIZE {
+                connection.say(window);
+                let before = connection.received.len();
+                connection.turn();
+                assert!(connection.received.len() > before, "nothing comes after {before} bytes ({what})");
+            }
+            assert!(connection.received == data, "it came changed ({what})");
+            connection.ack();
+            connection.turn();
+            assert_eq!(connection.socket().send_queue(), 0, "it isn't done ({what})");
+            assert_eq!(connection.turn(), 0, "something comes for nothing ({what})");
+            connection.received.clear();
+        }
+    }
+}
+
+/// A program in it reads slowly. It has thrown nothing away.
+#[test]
+fn a_guest_that_was_only_full_gets_nothing_twice() {
+    const STEP: u32 = 1 << 7;
+    const ROOM: u32 = 0x2000 * STEP;
+    let data: Vec<u8> = (0..3 * ROOM).map(|n| (n % 241) as u8).collect();
+    for v6 in [false, true] {
+        let mut connection = Connection::new(v6);
+        let mut written = 0;
+        let mut shut = 0;
+        let mut acked = connection.got;
+        let mut end = acked.wrapping_add(ROOM);
+        // Until it is full, its window ends at the same place, and never before that.
+        let mut say = |connection: &mut Connection, ack: u32| {
+            let steps = end.wrapping_sub(ack).div_ceil(STEP);
+            end = ack.wrapping_add(steps * STEP);
+            let got = std::mem::replace(&mut connection.got, ack);
+            connection.say(steps as u16);
+            connection.got = got;
+            if steps == 0 {
+                end = end.wrapping_add(ROOM);
+                shut += 1;
+            }
+        };
+        let late = Instant::now() + Duration::from_secs(60);
+        while connection.received.len() < data.len() {
+            assert!(Instant::now() < late, "{} bytes came (IPv6: {v6})", connection.received.len());
+            written += connection.program.write(&data[written..]).unwrap_or(0);
+            connection.turn();
+            // With much on the way, it has seen only half of it when it answers.
+            let new = connection.got.wrapping_sub(acked);
+            acked = acked.wrapping_add(if new > 10_000 { new / 2 } else { new });
+            say(&mut connection, acked);
+        }
+        assert!(connection.received == data, "it came changed (IPv6: {v6})");
+        assert!(shut > 1, "it was never full (IPv6: {v6})");
+        assert_eq!(connection.again, 0, "segments that came again (IPv6: {v6})");
+    }
+}
+
+#[test]
 fn a_guest_that_never_heard_of_new_room_learns_of_it_when_it_asks() {
     let mut connection = Connection::new(false);
     connection.fill();
@@ -396,6 +488,21 @@ fn a_guest_is_heard_while_the_program_on_the_host_reads_nothing() {
     }
 }
 
+/// The other side of a sleep that counts as nothing: a guest or a program that is really gone is still found out.
+#[cfg(windows)]
+#[test]
+fn a_guest_that_is_silent_while_the_pc_is_awake_loses_its_connection() {
+    for v6 in [false, true] {
+        let mut nat = Connection::new(v6).nat;
+        for (seconds, left) in [(60, 1), (120, 0)] {
+            crate::net::nat::awake::go_on(Duration::from_secs(seconds));
+            nat.answers();
+            nat.engine.reap_closed_tcp();
+            assert_eq!(nat.engine.tcp_conns.len(), left, "after {seconds} s more (IPv6: {v6})");
+        }
+    }
+}
+
 #[test]
 fn acks_without_end_cost_nothing_and_keep_no_connection_alive() {
     let mut connection = Connection::new(false);
@@ -411,12 +518,15 @@ fn acks_without_end_cost_nothing_and_keep_no_connection_alive() {
     assert!(answers < 5, "{answers} answers to 20,000 ACKs");
     assert_eq!(connection.nat.engine.tcp_conns.len(), 1);
 
-    // Nothing has moved for longer than a connection may be idle, and the ACKs go on.
-    if let Some(long_ago) = Instant::now().checked_sub(Duration::from_secs(301)) {
+    // Nothing has moved for longer than a connection may keep the last place, and the ACKs go on.
+    connection.nat.engine.budget.max_tcp = 1;
+    let other = TcpListener::bind("[::1]:0").unwrap();
+    let quiet = *connection.nat.engine.tcp_conns.keys().next().unwrap();
+    if let Some(long_ago) = super::super::ConnectionInstant::now().checked_sub(Duration::from_secs(301)) {
         connection.nat.engine.tcp_conns.values_mut().for_each(|conn| conn.last_activity = long_ago);
         connection.ack();
-        connection.nat.engine.reap_closed_tcp();
-        assert!(connection.nat.engine.tcp_conns.is_empty(), "it is kept");
+        connection.nat.tcp_pkt(GW_IPV6_ULA, other.local_addr().unwrap().port(), 45_100, 100, 0x02);
+        assert!(!connection.nat.engine.tcp_conns.contains_key(&quiet), "it is kept");
     }
 
     // The program ends without having read.
@@ -430,5 +540,74 @@ fn acks_without_end_cost_nothing_and_keep_no_connection_alive() {
         connection.ack();
         connection.turn();
         thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The guest is slow, so there is always something that waits for room, here of others.
+#[test]
+fn a_connection_that_has_ended_waits_for_its_last_answer_only_while_nobody_needs_its_place() {
+    let other = TcpListener::bind("[::1]:0").unwrap();
+    for forward_waits in [false, true] {
+        let mut connection = Connection::new(false);
+        connection.program = TcpStream::connect(other.local_addr().unwrap()).unwrap();
+        let late = Instant::now() + Duration::from_secs(30);
+        while connection.socket().state() != State::FinWait1 {
+            assert!(Instant::now() < late, "the end of the program never came");
+            connection.turn();
+            thread::sleep(Duration::from_millis(1));
+        }
+        connection.got = connection.got.wrapping_add(1);
+        let fin = Tcp { seq: connection.sent, ack: connection.got, flags: FIN | ACK, ..PLAIN };
+        connection.nat.engine.process_guest_frame(&frame(false, true, connection.port, fin));
+        connection.turn();
+        assert_eq!(connection.socket().state(), State::TimeWait);
+
+        let engine = &mut connection.nat.engine;
+        let ended = *engine.tcp_conns.keys().next().unwrap();
+        engine.dev.tx_sink.kept_back = true;
+        engine.reap_closed_tcp();
+        assert!(engine.tcp_conns.contains_key(&ended), "its last answer may be lost");
+        engine.budget.max_tcp = 1;
+        if forward_waits {
+            engine.forwards_paused = true;
+            engine.reap_closed_tcp();
+        } else {
+            let port = other.local_addr().unwrap().port();
+            connection.nat.tcp_pkt(GW_IPV6_ULA, port, 45_100, 100, SYN);
+            assert_eq!(connection.nat.engine.tcp_conns.len(), 1, "the new one has no place");
+        }
+        assert!(!connection.nat.engine.tcp_conns.contains_key(&ended), "it is kept");
+    }
+}
+
+/// Two minutes of silence end a connection, unless the guest can't say anything.
+#[cfg(windows)]
+#[test]
+fn a_held_guest_keeps_its_connections_and_a_silent_one_does_not() {
+    for (v6, held) in [(false, true), (true, true), (false, false)] {
+        let connection = Connection::new(v6);
+        let (mut nat, port) = (connection.nat, connection.port);
+        nat.hold(held);
+        let before = nat.engine.smol_now();
+        awake::go_on(Duration::from_secs(3 * 3600));
+        nat.answers();
+        if held {
+            assert_eq!(nat.engine.smol_now(), before, "its time went on");
+            assert_eq!(nat.engine.compute_wait_timeout(), None);
+            // One more has no place, and doesn't take the place of the one that is there.
+            let places = std::mem::replace(&mut nat.engine.budget.max_tcp, 1);
+            nat.tcp_pkt(GW_IPV6_ULA, port, 45_000, 100, SYN);
+            assert!(nat.engine.tcp_tuples.keys().map(|tuple| tuple.guest_port).eq([GUEST_PORT]));
+            nat.engine.budget.max_tcp = places;
+        }
+        nat.hold(false);
+        nat.answers();
+        nat.engine.reap_closed_tcp();
+        assert_eq!(nat.engine.tcp_conns.len(), usize::from(held));
+        // From then on its silence counts again.
+        awake::go_on(Duration::from_secs(600));
+        nat.answers();
+        nat.engine.reap_closed_tcp();
+        assert!(nat.engine.tcp_conns.is_empty());
     }
 }

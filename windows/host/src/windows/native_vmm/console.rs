@@ -1,8 +1,11 @@
-//! What the guest writes on its serial port, read from the file that the VMM keeps it in.
+//! What the guest writes on its serial port, read from the file that the VMM keeps it in. What remoteman answers
+//! there isn't in the file, and is read from the port itself.
 
 use crate::events::Sink;
-use crate::guest_ctl::{GuestCtl, read_lines};
-use crate::windows::boot::relay;
+use crate::guest_ctl::{GuestCtl, read_answers, read_lines};
+use crate::windows::boot::{Reading, Writing, relay};
+use crate::windows::reader::{GRACE, read_to_the_end};
+use guesthouse_hcs::serial::{SerialPort, Server};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -29,13 +32,52 @@ pub(super) fn read_guest(
     if !jail {
         return read_lines(console, on_line, sink, ctl);
     }
+    let over = Arc::clone(&console.over);
     match relay(console) {
         Ok((jailed, lines)) => {
-            read_lines(lines, on_line, sink, ctl);
-            let _ = jailed.wait();
+            read_to_the_end(&jailed, &over, GRACE, || read_lines(lines, on_line, sink, ctl));
         }
         Err(error) => sink.problem(format!(
             "What the guest writes on its serial port isn't shown, as its reader couldn't be jailed: {error}"
+        )),
+    }
+}
+
+/// Gives `ctl` the guest's serial port once the VMM serves it, to ask remoteman there as on Hyper-V, and reads
+/// the answers there until the VMM ends. It's nobody's fault if that is before. Only a Windows guest answers.
+pub(super) fn lets_ask(
+    pipe: &str,
+    process: u32,
+    (windows, jail): (bool, bool),
+    ctl: &GuestCtl,
+    sink: &dyn Sink,
+    over: &AtomicBool,
+) {
+    let port = loop {
+        if over.load(Ordering::SeqCst) {
+            return;
+        }
+        match SerialPort::open(pipe, &[Server::Process(process)]) {
+            Ok(port) => break Arc::new(port),
+            Err(_) => thread::sleep(POLL),
+        }
+    };
+    let writer = Arc::new(Writing(Arc::clone(&port)));
+    if !windows {
+        return ctl.attach(writer, false);
+    }
+    if !jail {
+        ctl.attach(writer, true);
+        return read_answers(Reading(port), ctl);
+    }
+    match relay(Reading(port)) {
+        Ok((jailed, lines)) => {
+            // Not before there is somebody to read what it answers.
+            ctl.attach(writer, true);
+            read_to_the_end(&jailed, over, GRACE, || read_answers(lines, ctl));
+        }
+        Err(error) => sink.problem(format!(
+            "remoteman in the guest can't be asked, as the reader of its answers couldn't be jailed: {error}"
         )),
     }
 }

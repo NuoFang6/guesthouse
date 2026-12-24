@@ -2,10 +2,12 @@ import importlib.util
 import json
 import os
 import socket
+import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 MODULE_PATH = Path(__file__).resolve().parents[1] / "guest" / "clipboard.py"
 SPEC = importlib.util.spec_from_file_location("gh_clipboard", MODULE_PATH)
@@ -26,6 +28,68 @@ class ClipboardHelpersTest(unittest.TestCase):
         self.assertEqual(clip.pick_text_mime(["UTF8_STRING"]), "UTF8_STRING")
         self.assertEqual(clip.pick_text_mime((["text/plain;charset=utf-8", "UTF8_STRING"],)), "text/plain;charset=utf-8")
         self.assertIsNone(clip.pick_text_mime(["image/png"]))
+
+    def test_mutters_session_is_opened_again_after_the_lock_screen(self):
+        calls, signals, later, passed_on = [], {}, [], []
+        is_locked, refused, owner = False, "Start", "mutter"
+
+        def call(_name, path, _interface, method, *_):
+            calls.append((method, path))
+            if method == "CreateSession" and is_locked:
+                raise RuntimeError("Session creation inhibited")
+            if method == refused:
+                raise RuntimeError("no")
+            sessions = sum(name == "CreateSession" for name, _ in calls)
+            return mock.Mock(unpack=lambda: (owner if method == "GetNameOwner" else f"/session/{sessions}",))
+
+        def subscribe(sender, _interface, signal, path, _arg, _flags, told):
+            self.assertEqual(sender, owner)
+            signals[signal, path] = told
+            return signal, path
+
+        repository = mock.Mock()
+        glib, bus = repository.GLib, repository.Gio.bus_get_sync.return_value
+        bus.call_sync.side_effect = call
+        bus.signal_subscribe.side_effect = subscribe
+        bus.signal_unsubscribe.side_effect = signals.pop
+        glib.idle_add.side_effect = lambda what, *given: what(*given)
+        glib.timeout_add.side_effect = lambda _after, what: later.append(what)
+        with mock.patch.dict(sys.modules, {"gi": mock.Mock(), "gi.repository": repository}):
+            with self.assertRaises(RuntimeError):
+                clip.MutterBackend(passed_on.append)
+            self.assertEqual((calls[-1], signals), (("Stop", "/session/1"), {}), "nothing stays of a failed start")
+            refused = None
+            backend = clip.MutterBackend(passed_on.append)
+        self.assertIn(("Closed", "/session/2"), signals)
+        signals["Closed", "/session/2"](None, "somebody else", None, None, None, None)
+        self.assertEqual(later, [])
+
+        is_locked = True
+        signals["Closed", "/session/2"](None, "mutter", None, None, None, None)
+        self.assertEqual(signals, {})
+        reopen = later.pop()
+        self.assertTrue(reopen(), "it's tried again until the screen is unlocked")
+        backend.set_text("copied on the host meanwhile")
+        self.assertNotIn("SetSelection", dict(calls))
+
+        is_locked, owner = False, "another mutter"
+        self.assertFalse(reopen())
+        self.assertEqual(calls[-1][0], "SetSelection")
+        session = calls[-1][1]
+        self.assertIn(("EnableClipboard", session), calls)
+        self.assertIn(("SelectionOwnerChanged", session), signals)
+        self.assertIn(("SelectionTransfer", session), signals)
+
+        # What it took before the screen was locked isn't offered again: somebody may have emptied the clipboard.
+        signals["Closed", session](None, owner, None, None, None, None)
+        self.assertFalse(later.pop()())
+        self.assertEqual(calls[-1][0], "EnableClipboard")
+        session = calls[-1][1]
+
+        backend.close()
+        self.assertEqual((calls[-1], signals), (("Stop", session), {}))
+        self.assertFalse(reopen())
+        self.assertEqual(calls[-1], ("Stop", session))
 
     def test_parse_and_encode_round_trip(self):
         line = clip.encode_text_line("line1\nline2")

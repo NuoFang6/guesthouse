@@ -81,6 +81,20 @@ pub(super) fn copy_tree(
     Ok(())
 }
 
+/// Has Windows write all of the files under `folder` to the disk, which it otherwise does when it likes.
+pub(super) fn flush_tree(folder: &Path) -> Result<(), String> {
+    for entry in fs::read_dir(folder).map_err(|error| format!("{}: {error}", folder.display()))? {
+        let path = entry.map_err(|error| format!("{}: {error}", folder.display()))?.path();
+        if path.is_dir() {
+            flush_tree(&path)?;
+        } else {
+            let file = fs::OpenOptions::new().write(true).open(&path);
+            file.and_then(|file| file.sync_all()).map_err(|error| format!("{}: {error}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
 /// Deletes what's in a machine's own folder that isn't its own: its disks and what's beside them.
 pub(super) fn remove_disks(folder: &Path) -> Result<(), String> {
     let entries = fs::read_dir(folder).map_err(|error| format!("{}: {error}", folder.display()))?;

@@ -1,8 +1,12 @@
 //! The relay on loopback: a stand-in for QEMU's forward on one side and devices on the other. These run
 //! on Linux and on Windows, and bind nothing but loopback.
 
-use guesthouse_relay::{Config, Relay};
+use guesthouse_relay::{Config, Relay, Through, Way};
+use std::io;
 use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -273,6 +277,75 @@ fn stopping_waits_for_every_thread_and_gives_the_port_back() {
     UdpSocket::bind(address).expect("the port is free again");
 }
 
+/// The forward sends to `source` without a break until this is dropped.
+struct Endless(Arc<AtomicBool>, Option<thread::JoinHandle<()>>);
+
+impl Endless {
+    fn start(from: &UdpSocket, source: SocketAddr) -> Self {
+        let over = Arc::new(AtomicBool::new(false));
+        let (from, ended) = (from.try_clone().unwrap(), Arc::clone(&over));
+        let sends = thread::spawn(move || {
+            while !ended.load(Ordering::Relaxed) {
+                let _ = from.send_to(&[0u8; 1200], source);
+            }
+        });
+        Self(over, Some(sends))
+    }
+}
+
+impl Drop for Endless {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+        let _ = self.1.take().map(thread::JoinHandle::join);
+    }
+}
+
+#[test]
+fn stopping_takes_no_longer_while_the_guest_sends_without_a_break() {
+    let (relay, forward) = relay_with(|_| {});
+    let address = relay.local_addr();
+    let device = socket();
+    device.send_to(b"hi", address).unwrap();
+    let endless = Endless::start(&forward, receive(&forward).1);
+    receive(&device);
+    let (stopped, stops) = mpsc::channel();
+    let stopping = thread::spawn(move || {
+        relay.stop();
+        let _ = stopped.send(());
+    });
+    let in_time = stops.recv_timeout(Duration::from_secs(2));
+    let port = UdpSocket::bind(address);
+    // Before the test ends, so that nothing of it goes on either way.
+    drop(endless);
+    stopping.join().unwrap();
+    in_time.expect("the relay still runs");
+    port.expect("the port is free again");
+}
+
+#[test]
+fn an_idle_device_is_dropped_while_the_guest_sends_without_a_break() {
+    let (relay, forward) = relay_with(|config| config.idle_timeout = Duration::from_millis(300));
+    let device = socket();
+    device.send_to(b"hi", relay.local_addr()).unwrap();
+    let _endless = Endless::start(&forward, receive(&forward).1);
+    receive(&device);
+    wait_until("the idle device to be dropped", || relay.counters().clients_expired == 1);
+    assert!(relay.clients().is_empty());
+}
+
+#[test]
+fn a_place_the_guest_never_answers_goes_while_others_send_to_it() {
+    let (relay, forward) = relay_with(|config| {
+        config.only_upstream_answers = true;
+        config.unanswered_timeout = Duration::from_millis(300);
+    });
+    let device = socket();
+    device.send_to(b"hi", relay.local_addr()).unwrap();
+    let _endless = Endless::start(&socket(), receive(&forward).1);
+    wait_until("the unanswered place to go", || relay.counters().clients_expired == 1);
+    assert!(relay.counters().refused_stranger > 0);
+}
+
 #[test]
 fn a_port_in_use_is_an_error_and_not_a_panic() {
     let taken = socket();
@@ -334,4 +407,96 @@ fn sent_from_the_network_the_forward_sees_this_pc_s_address_and_its_answers_come
     // QEMU answers from a port of its own on loopback.
     socket().send_to(b"video", source).unwrap();
     assert_eq!(receive(&device).0, b"video");
+}
+
+/// A way that a test holds the other end of, as the network of a guest with no address on this PC is.
+struct Held {
+    to_guest: Mutex<Sender<Vec<u8>>>,
+    from_guest: Mutex<Receiver<Vec<u8>>>,
+}
+
+impl Way for Held {
+    fn send(&self, data: &[u8]) -> io::Result<()> {
+        self.to_guest.lock().unwrap().send(data.to_vec()).map_err(|_| io::ErrorKind::BrokenPipe.into())
+    }
+
+    fn recv(&self, patience: Duration) -> io::Result<Vec<u8>> {
+        self.from_guest.lock().unwrap().recv_timeout(patience).map_err(|error| match error {
+            RecvTimeoutError::Timeout => io::ErrorKind::TimedOut.into(),
+            RecvTimeoutError::Disconnected => io::ErrorKind::BrokenPipe.into(),
+        })
+    }
+}
+
+#[test]
+fn each_device_goes_through_a_way_of_its_own_where_there_is_no_socket_to_the_guest() {
+    let (opened, ways) = channel();
+    let opened = Mutex::new(opened);
+    let (relay, forward) = relay_with(|config| {
+        config.through = Some(Through::new(move || {
+            let ((to_guest, asked), (answer, from_guest)) = (channel(), channel());
+            opened.lock().unwrap().send((asked, answer)).map_err(|_| io::ErrorKind::BrokenPipe)?;
+            Ok(Box::new(Held { to_guest: Mutex::new(to_guest), from_guest: Mutex::new(from_guest) }))
+        }));
+    });
+    let (one, two) = (socket(), socket());
+    one.send_to(b"one", relay.local_addr()).unwrap();
+    let (asked_one, answer_one) = ways.recv_timeout(WAIT).unwrap();
+    two.send_to(b"two", relay.local_addr()).unwrap();
+    let (asked_two, answer_two) = ways.recv_timeout(WAIT).unwrap();
+    assert_eq!(asked_one.recv_timeout(WAIT).unwrap(), b"one");
+    assert_eq!(asked_two.recv_timeout(WAIT).unwrap(), b"two");
+    answer_two.send(b"for two".to_vec()).unwrap();
+    answer_one.send(b"for one".to_vec()).unwrap();
+    assert_eq!((receive(&one).0, receive(&two).0), (b"for one".to_vec(), b"for two".to_vec()));
+
+    // The guest's end goes, and the device gets a new way with its next datagram.
+    drop(answer_one);
+    wait_until("the device to lose its place", || relay.clients().len() == 1);
+    one.send_to(b"again", relay.local_addr()).unwrap();
+    let (asked, answer) = ways.recv_timeout(WAIT).unwrap();
+    assert_eq!(asked.recv_timeout(WAIT).unwrap(), b"again");
+    answer.send(b"back".to_vec()).unwrap();
+    assert_eq!(receive(&one).0, b"back");
+
+    // With no way left to open, nothing stops, and nothing goes to the address in the settings.
+    drop((ways, answer));
+    wait_until("the device to lose its place again", || relay.clients().len() == 1);
+    one.send_to(b"nowhere", relay.local_addr()).unwrap();
+    wait_until("the failure to be counted", || relay.counters().errors >= 3);
+    forward.set_nonblocking(true).unwrap();
+    assert!(forward.recv_from(&mut [0; 16]).is_err());
+    relay.stop();
+    assert!(asked_two.recv_timeout(WAIT).is_err(), "stopping gives the ways back");
+}
+
+/// A guest that has always something to say.
+struct NeverSilent;
+
+impl Way for NeverSilent {
+    fn send(&self, _: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn recv(&self, _: Duration) -> io::Result<Vec<u8>> {
+        Ok(vec![0; 1200])
+    }
+}
+
+#[test]
+fn a_way_that_always_has_something_ends_with_the_relay_and_with_its_device() {
+    let (relay, _forward) = relay_with(|config| {
+        config.through = Some(Through::new(|| Ok(Box::new(NeverSilent))));
+        config.idle_timeout = Duration::from_secs(1);
+    });
+    let (address, device) = (relay.local_addr(), socket());
+    device.send_to(b"hi", address).unwrap();
+    receive(&device);
+    wait_until("the idle device to be dropped", || relay.counters().clients_expired == 1);
+    device.send_to(b"hi", address).unwrap();
+    wait_until("the device to be back", || relay.clients().len() == 1);
+    let began = Instant::now();
+    relay.stop();
+    assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
+    UdpSocket::bind(address).expect("the port is free again");
 }
