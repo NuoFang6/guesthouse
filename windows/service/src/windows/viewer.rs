@@ -14,20 +14,23 @@
 //! which is in a container, so the service opens them for the viewer, and gives it the memory with the guest's
 //! pictures to read. A window, an MCP client and a preview can have the picture at the same time
 //! ([`super::shown`]). The VMM takes the keyboard and the pointer from one of them at a time, first of all
-//! from the window that the person is in.
+//! from the window that the person is in. It can let go of a viewer's pipe for these, and a guest that restarts can get
+//! another VMM with pipes and memory of its own. The viewer is given the next one of either ([`follow`]), so it stays.
 
 use std::collections::HashMap;
-use std::os::windows::io::AsHandle;
-use std::sync::Mutex;
+use std::io::ErrorKind;
+use std::os::windows::io::{AsHandle, BorrowedHandle, OwnedHandle};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use guesthouse_frames_core::wire::{GUEST_PORT, SESSION_PORT};
 use guesthouse_hcs::handles::{Rights, give};
 use guesthouse_hcs::hvsock::handoff::{Handoff, OwnVmm};
 use guesthouse_hcs::hvsock::{HvStream, parse_guid};
-use guesthouse_hcs::serial::{SerialPort, Server};
+use guesthouse_hcs::named_pipe::has_place;
+use guesthouse_hcs::serial::{OpenError, SerialPort, Server};
 use guesthouse_hcs::system::ComputeSystem;
-use guesthouse_host_windows::windows::native_vmm::Reach;
+use guesthouse_host_windows::windows::native_vmm::{Now, Reach, Run, Running};
 
 use super::session::{self, Viewer};
 use super::shown::{Begun, By, Shown};
@@ -46,8 +49,10 @@ const HELPER_PATIENCE: Duration = Duration::from_millis(500);
 /// How long after the viewer opens the service keeps trying a socket that didn't answer: a slow
 /// first boot with a desktop, or someone signing in a while after.
 const KEEP_TRYING: Duration = Duration::from_secs(60 * 60);
-/// How long a pipe of the VMM's whose places are all taken is tried.
+/// How long a pipe of the VMM's that isn't there yet, or whose places are all taken, is tried.
 const PLACE_PATIENCE: Duration = Duration::from_secs(5);
+/// The pause between those tries, and between two looks at whether a machine has another VMM.
+const A_MOMENT: Duration = Duration::from_millis(200);
 /// How long the clipboard's is tried, which a window can do without. The last window's place there is free
 /// within a second or so.
 const CLIPBOARD_PATIENCE: Duration = Duration::from_secs(3);
@@ -69,8 +74,18 @@ pub struct Machine<'a> {
     pub name: &'a str,
     /// Only a Windows guest has a session helper.
     pub linux: bool,
-    /// Where it's reached when it isn't one of HCS's.
-    pub own_vmm: Option<&'a Reach>,
+    /// What there is of it when it isn't one of HCS's.
+    pub own_vmm: Option<&'a Native>,
+}
+
+/// A machine on Guesthouse's own VMM.
+pub struct Native {
+    /// Where its VMM is reached now.
+    pub reach: Reach,
+    /// A window stays for this run of the machine, and no longer.
+    pub run: Run,
+    /// Knows where the run's next VMM is.
+    pub running: Arc<Running>,
 }
 
 /// Shows `machine` in a viewer of its own, titled by its name, even when the guest's screen hasn't answered
@@ -139,7 +154,7 @@ pub(super) fn open_with_args(machine: Machine, args: &[&str], begun: Option<&Beg
         .filter(|program| program.is_file())
         .ok_or_else(|| format!("Guesthouse's viewer ({VIEWER}) isn't beside the service."))?;
     let Machine { id, name, linux, own_vmm } = machine;
-    if let Some(reach) = own_vmm {
+    if let Some(Native { reach, run, running }) = own_vmm {
         let gets = Gets::by(args, linux);
         let mut input = None;
         let viewer = session::start_viewer(&program, args, |pid| {
@@ -148,10 +163,11 @@ pub(super) fn open_with_args(machine: Machine, args: &[&str], begun: Option<&Beg
             input = port;
             Ok(handoff.record())
         })?;
-        // Without one nothing more will come, so its input closes as this returns.
-        if let Some(input) = input {
-            let (name, pipe, process) = (name.to_owned(), reach.pipes.input.clone(), reach.process);
-            std::thread::spawn(move || keep_input(&viewer, &name, &pipe, process, input));
+        // For one picture nothing more will come, so its input closes as this returns.
+        if gets != Gets::Nothing {
+            let (run, running, shown) = (run.clone(), Arc::clone(running), reach.pipes.frames.clone());
+            let window = OfMachine { viewer, name: name.to_owned(), gets, run, running };
+            std::thread::spawn(move || follow(&window, shown, input));
         }
         return Ok(());
     }
@@ -174,69 +190,134 @@ pub(super) fn open_with_args(machine: Machine, args: &[&str], begun: Option<&Beg
     Ok(())
 }
 
-/// Opens a pipe of the VMM that is this process, and puts it into the viewer's, `pid`. The number there comes with
-/// it.
-fn give_pipe(pipe: &str, process: u32, pid: u32) -> Result<(SerialPort, u64), String> {
-    let end = Instant::now() + PLACE_PATIENCE;
-    let port =
-        SerialPort::open_by(pipe, &[Server::Process(process)], end).map_err(|error| error.to_string())?;
-    let given = give(port.as_handle(), pid, Rights::Same).map_err(|error| error.to_string())?;
-    Ok((port, given))
+/// A viewer that stays while its machine runs, and what [`follow`] needs of it.
+pub(crate) trait Window {
+    /// What a VMM has for it, before any of it is in the viewer.
+    type Vmm;
+    /// This side's copy of the pipe that the viewer types into. It only tells when the VMM has let go of that.
+    type Input;
+
+    /// Whether the viewer has closed, which takes a moment to say.
+    fn has_closed(&self) -> bool;
+    fn now(&self) -> Now;
+    fn open(&self, reach: &Reach) -> Result<Self::Vmm, String>;
+    /// The input comes back, if this side opened that.
+    fn give(&self, vmm: Self::Vmm) -> Result<Option<Self::Input>, String>;
+    fn has_ended(&self, input: &Self::Input) -> bool;
+    fn open_input(&self, reach: &Reach) -> Result<Self::Input, String>;
+    fn give_input(&self, input: &Self::Input) -> Result<(), String>;
+    fn log(&self, what: &str);
 }
 
-/// Has the viewer go on with another pipe for its input each time that the VMM has let go of it, until one of the
-/// two has gone. `port` is this side's copy of the pipe, which only tells when that is.
-fn keep_input(viewer: &Viewer, name: &str, pipe: &str, process: u32, port: SerialPort) {
-    go_on_with_others(
-        name,
-        port,
-        || viewer.ended_within(BETWEEN_TRIES),
-        SerialPort::has_ended,
-        || give_pipe(pipe, process, viewer.pid),
-        |given| {
-            let own_vmm = Some(OwnVmm::Input(given));
-            let handoff = Handoff { vm: 0, name: name.to_owned(), screen: None, helper: None, own_vmm };
-            viewer.give(&handoff.record())
-        },
-    );
-}
-
-/// [`keep_input`] with a pipe `P` and what is done with it. `open` is tried again for as long as [`KEEP_TRYING`], as
-/// the VMM's places may only be taken for now. `tell` isn't: the pipe is in the viewer by then and stays there, so
-/// each further try would take another place.
-fn go_on_with_others<P>(
-    name: &str,
-    mut port: P,
-    mut viewer_ended: impl FnMut() -> bool,
-    has_ended: impl Fn(&P) -> bool,
-    mut open: impl FnMut() -> Result<(P, u64), String>,
-    mut tell: impl FnMut(u64) -> Result<(), String>,
-) {
-    let mut without: Option<Instant> = None;
-    while !viewer_ended() {
-        if without.is_none() && !has_ended(&port) {
+/// Gives a viewer each next VMM of its machine, and another pipe for its input each time that the VMM has let go of the
+/// last, until the viewer has closed or the machine's run is over. It has the pictures of the pipe `shown` at first, and
+/// `input` is this side's copy of the other. The viewer's own input closes at the end, and that tells it that nothing
+/// more will come.
+///
+/// What can't be opened is tried again, as a VMM may have only just started and its places may only be taken for now.
+/// What can't be given isn't: it may be in the viewer by then and stay there, so each further try would take another
+/// place.
+pub(crate) fn follow<W: Window>(window: &W, mut shown: String, mut input: Option<W::Input>) {
+    let mut why = None;
+    // Since when it has been without an input, and how often another was tried.
+    let mut without: Option<(Instant, u32)> = None;
+    while !window.has_closed() {
+        let reach = match window.now() {
+            Now::Runs(reach) => reach,
+            Now::Waits => continue,
+            Now::Gone => return,
+        };
+        // Its name is another for each VMM.
+        if reach.pipes.frames != shown {
+            match window.open(&reach).map(|vmm| window.give(vmm)) {
+                Ok(Ok(its_input)) => {
+                    (shown, input) = (reach.pipes.frames, its_input);
+                    (why, without) = (None, None);
+                }
+                Ok(Err(error)) => return window.log(&error),
+                Err(error) if why.as_ref() != Some(&error) => {
+                    window.log(&error);
+                    why = Some(error);
+                }
+                Err(_) => {}
+            }
             continue;
         }
-        let (another, given) = match open() {
-            Ok(opened) => opened,
-            Err(error) => {
-                if without.is_none() {
-                    super::log(&format!("{name}'s viewer has no keyboard and pointer: {error}"));
-                }
-                if without.get_or_insert_with(Instant::now).elapsed() >= KEEP_TRYING {
-                    return;
-                }
-                continue;
-            }
-        };
-        if let Err(error) = tell(given) {
-            super::log(&format!("{name}'s viewer has no keyboard and pointer any more: {error}"));
-            return;
+        if without.is_none() && !input.as_ref().is_some_and(|input| window.has_ended(input)) {
+            continue;
         }
-        (port, without) = (another, None);
-        super::log(&format!(
-            "{name}'s viewer: the VMM let go of its keyboard and pointer, and has them again"
-        ));
+        match window.open_input(&reach) {
+            Ok(another) => {
+                if let Err(error) = window.give_input(&another) {
+                    return window.log(&format!("it has no keyboard and pointer any more: {error}"));
+                }
+                (input, without) = (Some(another), None);
+                window.log("the VMM let go of its keyboard and pointer, and has them again");
+            }
+            Err(error) => {
+                let (since, tries) = without.get_or_insert_with(|| (Instant::now(), 0));
+                *tries += 1;
+                // A VMM that ends lets go of it too, and that is known a moment later.
+                if *tries == 2 {
+                    window.log(&format!("it has no keyboard and pointer: {error}"));
+                }
+                if since.elapsed() >= KEEP_TRYING {
+                    (input, without) = (None, None);
+                }
+            }
+        }
+    }
+}
+
+/// The viewer of a machine on Guesthouse's own VMM.
+struct OfMachine {
+    viewer: Viewer,
+    name: String,
+    gets: Gets,
+    run: Run,
+    running: Arc<Running>,
+}
+
+impl Window for OfMachine {
+    type Vmm = OpenVmm;
+    type Input = SerialPort;
+
+    fn has_closed(&self) -> bool {
+        self.viewer.ended_within(A_MOMENT)
+    }
+
+    fn now(&self) -> Now {
+        self.running.now(&self.run)
+    }
+
+    fn open(&self, reach: &Reach) -> Result<OpenVmm, String> {
+        OpenVmm::open(&self.name, reach, self.gets)
+    }
+
+    fn give(&self, vmm: OpenVmm) -> Result<Option<SerialPort>, String> {
+        let (handoff, input) = vmm.put_into(&self.name, self.viewer.pid)?;
+        self.viewer.give(&handoff.record())?;
+        self.log("the machine's next VMM was handed over");
+        Ok(input)
+    }
+
+    fn has_ended(&self, input: &SerialPort) -> bool {
+        input.has_ended()
+    }
+
+    fn open_input(&self, reach: &Reach) -> Result<SerialPort, String> {
+        let (server, end) = ([Server::Process(reach.process)], Instant::now() + PLACE_PATIENCE);
+        SerialPort::open_by(&reach.pipes.input, &server, end).map_err(|error| error.to_string())
+    }
+
+    fn give_input(&self, input: &SerialPort) -> Result<(), String> {
+        let given =
+            give(input.as_handle(), self.viewer.pid, Rights::Same).map_err(|error| error.to_string())?;
+        self.viewer.give(&own_record(&self.name, OwnVmm::Input(given)).record())
+    }
+
+    fn log(&self, what: &str) {
+        super::log(&format!("{}'s viewer: {what}", self.name));
     }
 }
 
@@ -248,43 +329,95 @@ pub fn own_handoff(
     pid: u32,
     gets: Gets,
 ) -> Result<(Handoff, Option<SerialPort>), String> {
-    let Reach { pipes, process, memory, machine, .. } = reach;
-    let mut kept = None;
-    let own_vmm = match memory {
-        // Its VMM puts the pictures into the process that opened the pipe.
-        None => {
+    OpenVmm::open(name, reach, gets)?.put_into(name, pid)
+}
+
+fn own_record(name: &str, own_vmm: OwnVmm) -> Handoff {
+    Handoff { vm: 0, name: name.to_owned(), screen: None, helper: None, own_vmm: Some(own_vmm) }
+}
+
+/// What a viewer needs of a VMM, before any of it is in the viewer.
+pub(crate) enum OpenVmm {
+    /// The viewer opens this one's pipes itself.
+    Named(OwnVmm),
+    Open {
+        frames: SerialPort,
+        input: Option<SerialPort>,
+        memory: Arc<OwnedHandle>,
+        clipboard: Option<SerialPort>,
+        machine: Option<u128>,
+    },
+}
+
+impl OpenVmm {
+    /// Waits up to [`PLACE_PATIENCE`] for the VMM's pipes.
+    pub(crate) fn open(name: &str, reach: &Reach, gets: Gets) -> Result<Self, String> {
+        let Reach { pipes, process, memory, machine, .. } = reach;
+        let end = Instant::now() + PLACE_PATIENCE;
+        // Its VMM puts the pictures into the process that opened the pipe, and that one doesn't wait for a VMM that
+        // has just started.
+        let Some(memory) = memory else {
+            while !has_place(&pipes.frames) {
+                if Instant::now() >= end {
+                    return Err(format!("{name}'s screen: its VMM has no place for a viewer."));
+                }
+                std::thread::sleep(A_MOMENT);
+            }
             let (frames, input) = (pipes.frames.clone(), pipes.input.clone());
-            OwnVmm::Named { process: *process, frames, input }
-        }
-        Some(memory) => {
-            let failed = |what: &str, error: String| format!("{name}'s {what}: {error}");
-            let open =
-                |pipe: &str, what: &str| give_pipe(pipe, *process, pid).map_err(|error| failed(what, error));
-            // The viewer has the only one of these, so the VMM knows at once when it goes.
-            let (_, frames) = open(&pipes.frames, "screen")?;
-            let input =
-                (gets != Gets::Nothing).then(|| open(&pipes.input, "keyboard and pointer")).transpose()?;
-            let input = input.map(|(port, given)| {
-                kept = Some(port);
-                given
-            });
-            let memory = give(memory.as_handle(), pid, Rights::Read)
-                .map_err(|error| failed("pictures", error.to_string()))?;
-            // Last, as only this may fail and leave a window that works. The VMM makes its pipe after the others.
-            let clipboard = (gets == Gets::InputAndClipboard)
-                .then(|| {
-                    let (server, end) = ([Server::Process(*process)], Instant::now() + CLIPBOARD_PATIENCE);
-                    SerialPort::open_once_there(&pipes.clipboard, &server, end)
-                        .map_err(|error| error.to_string())
-                        .and_then(|port| give(port.as_handle(), pid, Rights::Same).map_err(|e| e.to_string()))
-                        .map_err(|error| failed("clipboard", error))
-                })
-                .and_then(|opened| opened.inspect_err(|error| super::log(error)).ok());
-            OwnVmm::Open { frames, input, memory, clipboard, machine: machine.map(|machine| machine.0) }
-        }
-    };
-    let own_vmm = Some(own_vmm);
-    Ok((Handoff { vm: 0, name: name.to_owned(), screen: None, helper: None, own_vmm }, kept))
+            return Ok(Self::Named(OwnVmm::Named { process: *process, frames, input }));
+        };
+        let open = |pipe: &str, what: &str| loop {
+            match SerialPort::open_by(pipe, &[Server::Process(*process)], end) {
+                // One that has just started makes its machine first.
+                Err(OpenError::Io(error)) if error.kind() == ErrorKind::NotFound && Instant::now() < end => {
+                    std::thread::sleep(A_MOMENT);
+                }
+                opened => return opened.map_err(|error| format!("{name}'s {what}: {error}")),
+            }
+        };
+        let frames = open(&pipes.frames, "screen")?;
+        let input =
+            (gets != Gets::Nothing).then(|| open(&pipes.input, "keyboard and pointer")).transpose()?;
+        // Last, as only this may fail and leave a window that works. The VMM makes its pipe after the others.
+        let clipboard = (gets == Gets::InputAndClipboard).then(|| {
+            let end = Instant::now() + CLIPBOARD_PATIENCE;
+            SerialPort::open_once_there(&pipes.clipboard, &[Server::Process(*process)], end)
+        });
+        let clipboard = clipboard.and_then(|opened| {
+            opened.inspect_err(|error| super::log(&format!("{name}'s clipboard: {error}"))).ok()
+        });
+        let machine = machine.map(|machine| machine.0);
+        Ok(Self::Open { frames, input, memory: Arc::clone(memory), clipboard, machine })
+    }
+
+    /// Puts it into the viewer of process `pid`, where it stays open until that ends. So it's done once for a VMM.
+    /// This side keeps a copy of the input alone: the viewer has the only ones of the others, so the VMM knows at once
+    /// when it goes.
+    pub(crate) fn put_into(self, name: &str, pid: u32) -> Result<(Handoff, Option<SerialPort>), String> {
+        let (frames, input, memory, clipboard, machine) = match self {
+            Self::Named(named) => return Ok((own_record(name, named), None)),
+            Self::Open { frames, input, memory, clipboard, machine } => {
+                (frames, input, memory, clipboard, machine)
+            }
+        };
+        let put = |handle: BorrowedHandle, rights, what: &str| {
+            give(handle, pid, rights).map_err(|error| format!("{name}'s {what}: {error}"))
+        };
+        let own_vmm = OwnVmm::Open {
+            frames: put(frames.as_handle(), Rights::Same, "screen")?,
+            input: input
+                .as_ref()
+                .map(|input| put(input.as_handle(), Rights::Same, "keyboard and pointer"))
+                .transpose()?,
+            memory: put(memory.as_handle(), Rights::Read, "pictures")?,
+            // A window works without it too.
+            clipboard: clipboard.and_then(|pipe| {
+                put(pipe.as_handle(), Rights::Same, "clipboard").inspect_err(|error| super::log(error)).ok()
+            }),
+            machine,
+        };
+        Ok((own_record(name, own_vmm), input))
+    }
 }
 
 /// The record for the viewer of process `pid`, with the sockets given shared with it.

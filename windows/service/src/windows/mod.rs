@@ -34,18 +34,40 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use viewer::Machine;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use viewer::{Machine, Native};
 
 /// How much of the service's log and the installer's a report takes: their ends.
 const LOG_TAIL: u64 = 512 * 1024;
+
+/// How long a window that opens waits for a machine that has no VMM now, as its guest restarts.
+const NEXT_VMM: Duration = Duration::from_secs(5);
 
 /// The work itself, as `guesthouse-hcs-boot` does it.
 #[derive(Default)]
 pub struct HostWork {
     network: host_network::RealNetwork,
     /// The machines on Guesthouse's own VMM.
-    native: native_vmm::Running,
+    native: Arc<native_vmm::Running>,
+}
+
+impl HostWork {
+    /// The machine if it's on Guesthouse's own VMM. One that will have a VMM soon is waited for, up to `patience`.
+    fn native(&self, id: &str, patience: Duration) -> Option<Native> {
+        let run = self.native.run(id)?;
+        let until = Instant::now() + patience;
+        loop {
+            match self.native.now(&run) {
+                native_vmm::Now::Runs(reach) => {
+                    return Some(Native { reach: *reach, run, running: Arc::clone(&self.native) });
+                }
+                native_vmm::Now::Waits if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                _ => return None,
+            }
+        }
+    }
 }
 
 impl Work for HostWork {
@@ -209,7 +231,8 @@ impl Work for HostWork {
     }
 
     fn open_viewer(&self, id: &str, name: &str, linux: bool, card: Option<&str>) -> Result<(), String> {
-        let opened = viewer::open(Machine { id, name, linux, own_vmm: self.native.reach(id).as_ref() }, card);
+        let native = self.native(id, NEXT_VMM);
+        let opened = viewer::open(Machine { id, name, linux, own_vmm: native.as_ref() }, card);
         log(&format!(
             "{name}'s viewer: {}",
             opened.as_ref().map_or_else(|error| error.as_str(), |()| "started")
@@ -224,8 +247,8 @@ impl Work for HostWork {
         linux: bool,
         card: Option<&str>,
     ) -> Result<String, String> {
-        let opened =
-            mcp_screen::open(Machine { id, name, linux, own_vmm: self.native.reach(id).as_ref() }, card);
+        let native = self.native(id, NEXT_VMM);
+        let opened = mcp_screen::open(Machine { id, name, linux, own_vmm: native.as_ref() }, card);
         log(&format!(
             "{name}'s mcp screen: {}",
             opened.as_ref().map_or_else(|error| error.as_str(), String::as_str)
@@ -234,7 +257,8 @@ impl Work for HostWork {
     }
 
     fn capture_preview(&self, id: &str, name: &str, linux: bool, card: Option<&str>) -> Result<(), String> {
-        viewer::capture_preview(Machine { id, name, linux, own_vmm: self.native.reach(id).as_ref() }, card)
+        let native = self.native(id, Duration::ZERO);
+        viewer::capture_preview(Machine { id, name, linux, own_vmm: native.as_ref() }, card)
     }
 
     fn hurry(&self, id: &str) {

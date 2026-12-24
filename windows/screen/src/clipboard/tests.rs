@@ -322,18 +322,27 @@ struct Helper {
 impl Helper {
     /// With the window's side of it, whose clipboard has read this one's hello.
     fn with(pc: &Pc, shares: bool) -> (Self, Clipboard) {
-        let served = Served::new();
-        let port = SerialPort::open(&served.name, &[Server::Process(std::process::id())]).unwrap();
-        let pipe = served.client();
+        let (pipe, port) = vmms_pipe();
         let mut clipboard = Clipboard::new(port, Box::new(pc.clone()), shares).unwrap();
+        (Self::greets(pipe, &mut clipboard, Instant::now()), clipboard)
+    }
+
+    /// That of the machine's next VMM, which the window goes on with. It's looked at `later` than now.
+    fn of_the_next_vmm(clipboard: &mut Clipboard, later: Duration) -> Self {
+        let (pipe, port) = vmms_pipe();
+        clipboard.go_on(port).unwrap();
+        Self::greets(pipe, clipboard, Instant::now() + later)
+    }
+
+    fn greets(pipe: File, clipboard: &mut Clipboard, looks_at: Instant) -> Self {
         let mut helper = Self { lines: BufReader::new(pipe.try_clone().unwrap()), pipe };
         assert_eq!(helper.hears(), json!({"hello": 1}));
         assert_eq!(clipboard.pressed(Chord::Paste, Instant::now()), None, "nobody is there yet");
         // As it does after an earlier one that was cut short.
         helper.says("{\"te\n{\"hello\":1}\n");
         wait_until(|| clipboard.guest.helper().is_some());
-        clipboard.look(true, Instant::now());
-        (helper, clipboard)
+        clipboard.look(true, looks_at);
+        helper
     }
 
     fn says(&mut self, line: &str) {
@@ -344,6 +353,13 @@ impl Helper {
         let line = read_capped_line(&mut self.lines, 1 << 23).unwrap().unwrap();
         serde_json::from_str(&line).unwrap()
     }
+}
+
+/// The guest's end of a pipe, and the window's.
+fn vmms_pipe() -> (File, SerialPort) {
+    let served = Served::new();
+    let port = SerialPort::open(&served.name, &[Server::Process(std::process::id())]).unwrap();
+    (served.client(), port)
 }
 
 fn wait_until(mut is_so: impl FnMut() -> bool) {
@@ -506,6 +522,50 @@ fn a_helper_that_starts_again_gets_what_was_shared_and_nothing_later() {
     clipboard.look(false, Instant::now());
     clipboard.look(true, Instant::now());
     assert_eq!(helper.hears(), json!({"text": "later"}));
+}
+
+#[test]
+fn a_shared_clipboard_goes_on_with_the_machines_next_vmm() {
+    let pc = Pc::new();
+    pc.copy_text("shared");
+    let (mut helper, mut clipboard) = Helper::with(&pc, true);
+    assert_eq!(helper.hears(), json!({"text": "shared"}));
+    drop(helper);
+    wait_until(|| clipboard.is_over());
+    let mut helper = Helper::of_the_next_vmm(&mut clipboard, 5 * BETWEEN_HELPERS);
+    assert_eq!(helper.hears(), json!({"text": "shared"}), "the guest has lost it");
+
+    // Its last VMM's end needn't have been seen.
+    let reads = pc.reads();
+    pc.copy_text("later");
+    // Long after the last hello, as a helper that says so again at once gets nothing either way.
+    let mut helper = Helper::of_the_next_vmm(&mut clipboard, 10 * BETWEEN_HELPERS);
+    assert_eq!(pc.reads(), reads, "the window had the keyboard all along");
+    clipboard.pressed(Chord::Paste, Instant::now());
+    assert_eq!(helper.hears(), json!({"text": "later"}));
+
+    clipboard.pressed(Chord::Copy, Instant::now());
+    helper.says("{\"text\":\"from the guest\"}\n");
+    wait_until(|| {
+        clipboard.look(true, Instant::now());
+        pc.holds("from the guest")
+    });
+}
+
+#[test]
+fn a_clipboard_that_is_not_shared_stays_so_with_the_next_vmm() {
+    let pc = Pc::new();
+    let (_helper, mut clipboard) = Helper::with(&pc, true);
+    clipboard.set_shares(false);
+    pc.copy_text("this PC's");
+    let reads = pc.reads();
+    let mut helper = Helper::of_the_next_vmm(&mut clipboard, 5 * BETWEEN_HELPERS);
+    clipboard.look(false, Instant::now());
+    clipboard.look(true, Instant::now());
+    assert!(!clipboard.shares());
+    assert_eq!(pc.reads(), reads, "it isn't even read");
+    clipboard.pressed(Chord::Paste, Instant::now());
+    assert_eq!(helper.hears(), json!({"text": "this PC's"}), "nothing came before it");
 }
 
 #[test]

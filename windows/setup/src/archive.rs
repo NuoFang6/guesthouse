@@ -191,15 +191,13 @@ impl Archive {
                             let _ = std::fs::remove_file(&first);
                             return Err(damaged(format!("{} does not match", paths[0].path)));
                         }
-                        done.push(Unpacked { path: first.clone(), size, sha256: sha.clone() });
+                        done.push(Unpacked { path: first.clone(), size, sha256: sha });
                         for other in &paths[1..] {
                             let to = dest.join(&other.path);
                             each(&other.path);
-                            if let Some(parent) = to.parent() {
-                                std::fs::create_dir_all(parent)?;
-                            }
-                            retry(|| std::fs::copy(&first, &to).map(|_| ()), &to)?;
-                            done.push(Unpacked { path: to, size, sha256: sha.clone() });
+                            let mut from = retry(|| File::open(&first), &first)?;
+                            let (size, sha256) = write_checked(&mut from, &to)?;
+                            done.push(Unpacked { path: to, size, sha256 });
                         }
                     }
                 }
@@ -269,7 +267,8 @@ pub fn check_command(file: &Path) -> i32 {
     }
 }
 
-/// Writes `from` to `path` (making its folder), returning its size and SHA-256.
+/// Writes `from` to `path` (making its folder), returning its size and SHA-256 once it's on the disk, and no longer
+/// only in Windows' memory, should the power go.
 fn write_checked(from: &mut dyn Read, path: &Path) -> io::Result<(u64, String)> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -288,7 +287,7 @@ fn write_checked(from: &mut dyn Read, path: &Path) -> io::Result<(u64, String)> 
         to.write_all(&buffer[..n]).map_err(|e| in_path(e, path))?;
         size += n as u64;
     }
-    to.flush().map_err(|e| in_path(e, path))?;
+    to.flush().and_then(|()| to.get_ref().sync_all()).map_err(|e| in_path(e, path))?;
     Ok((size, hex(&hash.finalize())))
 }
 
@@ -356,7 +355,7 @@ pub fn remove_set_aside(dir: &Path) -> usize {
 
 /// A file that is held open for a moment (an antivirus scanning it) is tried again for a few
 /// seconds before the error is given, naming the file.
-fn retry<T>(mut f: impl FnMut() -> io::Result<T>, path: &Path) -> io::Result<T> {
+pub fn retry<T>(mut f: impl FnMut() -> io::Result<T>, path: &Path) -> io::Result<T> {
     let mut tries = 0;
     loop {
         match f() {

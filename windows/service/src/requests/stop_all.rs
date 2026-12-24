@@ -14,6 +14,17 @@ pub(crate) const HURRY_AFTER: Duration = Duration::from_secs(40);
 /// How long the machines that are ended have after it, to take away what they had on this PC, as their port
 /// forwards.
 pub(crate) const UNMAKE_WAIT: Duration = Duration::from_secs(25);
+/// How much of that a machine has to end by itself. Guesthouse's own VMM finishes its last writes in it: it has 17
+/// seconds for that (`LAST_WRITES` in `windows/host/src/windows/native_vmm.rs`), once it was asked to end, which can
+/// take two, as can what it was asked before that.
+pub(crate) const LAST_WRITES: Duration = Duration::from_secs(21);
+
+/// When the machines that are left are ended, by the time that has gone by since the stop began. They were asked to
+/// end at `asked`. If that was late, it's the time to take things away that is shorter, and not that of the last
+/// writes, as long as there is any.
+pub(crate) fn ended_from(asked: Duration, grace: Duration) -> Duration {
+    (asked + LAST_WRITES.min(grace)).min(grace + UNMAKE_WAIT)
+}
 
 /// What the service stops with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,18 +48,22 @@ impl Stops {
 impl<W: Work> Service<W> {
     /// Asks every running machine's guest to shut down and waits up to `grace` for them. After [`HURRY_AFTER`], or two
     /// thirds of a shorter `grace`, those that are left are asked not to wait for their programs any more: what isn't
-    /// saved is lost then, but their disks are left as they should be. The rest are stopped at once.
+    /// saved is lost then, but their disks are left as they should be. The rest are asked again, which stops them as
+    /// gently as that goes at once, and ended after [`LAST_WRITES`], or `grace` if that's shorter. No machine starts
+    /// any more from the first ask on.
     pub fn stop_all(&self, grace: Duration, stops: Stops) {
         self.stop_all_by(grace, stops, Instant::now);
     }
 
     pub(crate) fn stop_all_by(&self, grace: Duration, stops: Stops, clock: impl Fn() -> Instant) {
+        // `start` looks at it with the machines locked, so one that didn't see it is among those asked.
+        self.closing.store(true, Ordering::SeqCst);
         let hurry_after = HURRY_AFTER.min(grace / 3 * 2);
         let mut time = stops.time();
-        time.look(clock());
+        let mut gone = time.look(clock());
         let mut hurried = false;
         while self.ask_all_to_stop() {
-            let gone = time.look(clock());
+            gone = time.look(clock());
             if gone >= grace {
                 break;
             }
@@ -60,17 +75,38 @@ impl<W: Work> Service<W> {
             }
             thread::sleep(Duration::from_millis(250));
         }
-        for name in self.still_on() {
-            // Each on its own thread, as Windows may take any time to end one, and the others are to end too.
-            let (work, id) = (Arc::clone(&self.work), vm_id(&name));
-            if thread::Builder::new().spawn(move || work.end(&id)).is_err() {
-                self.work.end(&vm_id(&name));
-            }
+        for stop in self.machines.lock().values().filter_map(|entry| entry.stop.as_ref()) {
+            stop.store(true, Ordering::SeqCst);
         }
-        // An ended machine's boot ends, and its forwards are taken away, on their own threads. What the guests were
-        // late is taken from this, as Windows waits no longer for it.
-        while time.look(clock()) < grace + UNMAKE_WAIT && !self.still_on().is_empty() {
+        // All of it goes by the one time, as Windows waits no longer for a stop whose first part was late.
+        let end_from = ended_from(gone, grace);
+        let mut ended = false;
+        loop {
+            let left = self.still_on();
+            if left.is_empty() {
+                break;
+            }
+            let gone = time.look(clock());
+            if !ended && gone >= end_from {
+                ended = true;
+                self.end_all(&left);
+            }
+            if gone >= grace + UNMAKE_WAIT {
+                break;
+            }
             thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Ends the machines called `names` from outside. Their boots end, and their forwards are taken away, on their own
+    /// threads.
+    fn end_all(&self, names: &[String]) {
+        for name in names {
+            // Each on its own thread, as Windows may take any time to end one, and the others are to end too.
+            let (work, id) = (Arc::clone(&self.work), vm_id(name));
+            if thread::Builder::new().spawn(move || work.end(&id)).is_err() {
+                self.work.end(&vm_id(name));
+            }
         }
     }
 

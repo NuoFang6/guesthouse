@@ -38,6 +38,8 @@ pub const ALSO_ENDED: &[(&str, &str)] = &[("guesthouse-screen-helper.exe", "the 
 /// The install folder's folders that hold only this version's files.
 pub const OWN_FOLDERS: &[&str] = &["idd"];
 pub const OWN_PROGRAMS: &[&str] = &[];
+/// Nothing asks whether an install got to its end.
+pub const WHOLE: Option<&str> = None;
 
 /// What Guesthouse keeps in `C:\ProgramData\Guesthouse` is the host's, and uninstall.ps1's to remove.
 pub const KEEPS_MACHINES: bool = false;

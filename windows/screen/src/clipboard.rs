@@ -73,7 +73,7 @@ impl Clipboard {
     /// `shares` is the machine's setting ([`read_shared`]).
     pub(crate) fn new(port: SerialPort, pc: Box<dyn PcClipboard>, shares: bool) -> io::Result<Self> {
         Ok(Self {
-            guest: Guest::start(port)?,
+            guest: Guest::start(port, 0)?,
             share: Share::new(shares),
             pc,
             helper: 0,
@@ -90,9 +90,29 @@ impl Clipboard {
         self.guest.arrived()
     }
 
-    /// Whether the guest's helper can still be reached. Once it can't, this is of no more use.
+    /// Whether the guest's helper can't be reached any more. This is of no use then until it goes on with another VMM.
     pub(crate) fn is_over(&self) -> bool {
         self.guest.is_over()
+    }
+
+    /// Lets go of the way to the guest, so that it's over.
+    pub(crate) fn leave(&mut self) {
+        self.guest.leave();
+        (self.last, self.answer) = (None, None);
+    }
+
+    /// Goes on with the way to the guest that the machine's next VMM has. For the guest it's as if its helper had
+    /// started again: it may get what was shared already, and nothing that was copied on this PC since.
+    pub(crate) fn go_on(&mut self, port: SerialPort) -> io::Result<()> {
+        self.leave();
+        self.guest = Guest::start(port, self.guest.helpers())?;
+        self.helper = 0;
+        Ok(())
+    }
+
+    /// Whether the person shares the clipboard with the guest.
+    pub(crate) fn shares(&self) -> bool {
+        self.share.shares()
     }
 
     /// When to look again although nothing has arrived.

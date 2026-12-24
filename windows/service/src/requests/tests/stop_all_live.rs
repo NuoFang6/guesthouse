@@ -7,7 +7,7 @@ use super::native_vmm_live::needs::{for_every_container, vmm_and_kernel};
 use super::native_vmm_live::own_name;
 use super::network::{log, problems};
 use super::*;
-use crate::requests::stop_all::{GRACE, HURRY_AFTER, Stops, UNMAKE_WAIT};
+use crate::requests::stop_all::{GRACE, HURRY_AFTER, LAST_WRITES, Stops, UNMAKE_WAIT};
 use guesthouse_host_windows::native_vmm::Start;
 use guesthouse_host_windows::record::Record;
 use guesthouse_host_windows::windows::native_vmm::{self, Parts, Running};
@@ -28,16 +28,14 @@ impl Drop for Ends {
 #[ignore = "it takes a minute, as the service's stop does"]
 fn a_guest_that_does_not_go_is_asked_hurried_and_ended_in_time() {
     let Some((ended, whole)) = stops("stop-live", NO_SERVICE, false) else { return };
-    assert!(ended.is_some_and(|ended| is_around(ended, GRACE)), "{ended:?}");
-    assert!(whole < GRACE + UNMAKE_WAIT, "{whole:?}");
+    assert!(ended.is_none() && is_told_to_end(whole), "{ended:?}, {whole:?}");
 }
 
 #[test]
 #[ignore = "it takes a minute, as the service's stop does"]
 fn a_paused_guest_goes_on_and_is_asked_hurried_and_ended_in_time() {
     let Some((ended, whole)) = stops("stop-paused-live", NO_SERVICE, true) else { return };
-    assert!(ended.is_some_and(|ended| is_around(ended, GRACE)), "{ended:?}");
-    assert!(whole < GRACE + UNMAKE_WAIT, "{whole:?}");
+    assert!(ended.is_none() && is_told_to_end(whole), "{ended:?}, {whole:?}");
 }
 
 #[test]
@@ -45,6 +43,11 @@ fn a_paused_guest_goes_on_and_is_asked_hurried_and_ended_in_time() {
 fn a_guest_that_ignores_its_button_goes_when_hyper_vs_service_asks_it() {
     let Some((ended, whole)) = stops("goes-live", "", false) else { return };
     assert!(ended.is_none() && is_around(whole, HURRY_AFTER), "{ended:?}, {whole:?}");
+}
+
+/// Whether the VMM was told to end once the guest's time was over and did so by itself.
+fn is_told_to_end(whole: Duration) -> bool {
+    whole >= GRACE && whole < GRACE + LAST_WRITES
 }
 
 fn is_around(at: Duration, plan: Duration) -> bool {

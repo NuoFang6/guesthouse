@@ -1,5 +1,6 @@
 //! Which parts it has, and the switch that keeps the app's machines from starting on it.
 
+use super::super::whole::{UNINSTALLER, WHOLE};
 use super::*;
 
 /// Every file that the installer puts beside the service for it.
@@ -62,4 +63,23 @@ fn a_part_that_is_not_there_is_named() {
     }
     let without = Parts { start: None, ..parts };
     assert!(without.are_there().unwrap_err().contains("no firmware"));
+}
+
+#[test]
+fn nothing_starts_from_an_install_that_was_cut_short() {
+    let folder = Folder::new("whole");
+    // A build of the repo has no uninstaller, and nobody says that it's whole.
+    assert_eq!(is_whole(&folder.0), Ok(()));
+    fs::write(folder.path(UNINSTALLER), "MZ").unwrap();
+    assert!(is_whole(&folder.0).unwrap_err().contains("Install it again"));
+    fs::write(folder.path(WHOLE), "").unwrap();
+    assert!(is_whole(&folder.0).is_err(), "an empty one");
+    fs::write(folder.path(WHOLE), "9.9.9").unwrap();
+    assert_eq!(is_whole(&folder.0), Ok(()));
+}
+
+#[test]
+fn the_installer_calls_the_file_that_it_writes_last_the_same() {
+    let installers = include_str!("../../../../../setup/src/product/host.rs");
+    assert!(installers.contains(&format!("pub const WHOLE: Option<&str> = Some(\"{WHOLE}\");")));
 }

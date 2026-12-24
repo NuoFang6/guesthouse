@@ -29,7 +29,6 @@ pub use bridge::{Plugged, Switch};
 use calls::Calls;
 use camera::Films;
 use console::{Following, empty, lets_ask, read_guest};
-use guesthouse_basics::awake::Patience;
 use guesthouse_control::{Forward, NativeVmm};
 use guesthouse_hcs::control::VmmControl;
 #[cfg(test)]
@@ -46,12 +45,13 @@ use kosm_bus_host::net::can_listen;
 use partitions::Partitions;
 use pause::Hold;
 use restarts::Restarts;
+pub use runs::{Now, Run};
 use shares::Shares;
 use sound::{HeardBy, Plays, Sound, ThisPc};
 pub(super) use state::copy_tpm;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::io::{BufRead, BufReader, ErrorKind, PipeReader, Read};
+use std::io::{BufRead, BufReader, PipeReader, Read};
 use std::net::Ipv4Addr;
 use std::os::windows::io::OwnedHandle;
 use std::os::windows::process::ExitStatusExt;
@@ -62,7 +62,9 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
-use stopping::{LATE_AFTER, Stopping};
+pub use stopping::LAST_WRITES;
+use stopping::{LATE_AFTER, SaidUnless, Stopping, Unless, stop_at_once};
+use whole::is_whole;
 
 mod bridge;
 mod calls;
@@ -73,12 +75,14 @@ pub mod move_over;
 mod partitions;
 mod pause;
 mod restarts;
+mod runs;
 mod shares;
 mod sound;
 mod state;
 mod stopping;
 #[cfg(test)]
 mod tests;
+mod whole;
 
 /// The VMM, beside this program.
 const VMM: &str = "guesthouse-vmm.exe";
@@ -103,10 +107,6 @@ const PIPE_PATIENCE: Duration = Duration::from_secs(20);
 /// How long a guest has to shut down before it's asked once more, now by its power button, as on the Mac. The first
 /// press only wakes a Windows whose screen is off. One that is shutting down already takes no notice of the second.
 const SECOND_PRESS_AFTER: Duration = Duration::from_secs(5);
-/// How long it may take to end by itself when it's to stop at once and hasn't answered.
-const QUIT_PATIENCE: Duration = Duration::from_secs(5);
-/// And once it has answered. It gives the last writes of its disks 15 seconds, and says then what is missing.
-const LAST_WRITES: Duration = Duration::from_secs(17);
 /// How long the last it said may take to be read once it has ended.
 const WORDS_PATIENCE: Duration = Duration::from_secs(2);
 /// How long to wait before it's started again for a guest that restarts.
@@ -156,7 +156,9 @@ impl Parts {
             return Err(NOT_YET.into());
         }
         let program = std::env::current_exe().map_err(|error| error.to_string())?;
-        program.parent().map(Self::in_folder).ok_or_else(|| "Guesthouse's own folder isn't known.".into())
+        let folder = program.parent().ok_or("Guesthouse's own folder isn't known.")?;
+        is_whole(folder)?;
+        Ok(Self::in_folder(folder))
     }
 
     /// Those in `folder`, where the installer puts them.
@@ -676,10 +678,13 @@ fn run(
         {
             break;
         }
-        restarts.again_after(started.elapsed())?;
+        let times = restarts.again_after(started.elapsed())?;
         sink.note("The guest restarts.");
-        let paused = Instant::now();
-        while paused.elapsed() < ready.restart_pause && !vmm.was_ended() && !stop.load(Ordering::SeqCst) {
+        if times == 2 {
+            sink.note("It has restarted often in a short time, so from now on each pause is longer.");
+        }
+        let (paused, pause) = (Instant::now(), ready.restart_pause * times);
+        while paused.elapsed() < pause && !vmm.was_ended() && !stop.load(Ordering::SeqCst) {
             thread::sleep(POLL.min(ready.restart_pause));
         }
     }
@@ -878,6 +883,7 @@ fn watch(
     let started = Instant::now();
     // Since the last key, too, and since the end of a pause.
     let mut silent = Silence::from(started);
+    let unless = Unless { control, ended: stop };
     let (mut up, mut stopping) = (false, Stopping::new(second_press_after, LATE_AFTER));
     loop {
         if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
@@ -910,7 +916,7 @@ fn watch(
         // port too. If it doesn't answer it's asked again, and nothing is stopped for that.
         if let Some(most) = silence
             && quiet_for >= most
-            && let (Ok(said), Ok(typed)) = (control.system_said(), control.last_key())
+            && let (Ok(said), Ok(typed)) = (unless.system_said(), unless.last_key())
         {
             if said != Some(false) {
                 silence = None;
@@ -936,36 +942,9 @@ fn watch(
             stopping.wish(up, vmm, sink);
         }
         if up {
-            stopping.go_on(Instant::now(), vmm, control, sink);
+            stopping.go_on(Instant::now(), vmm, &unless, &SaidUnless { sink, ended: stop });
         }
         thread::sleep(POLL);
-    }
-}
-
-/// Asks the VMM to end, which lets it finish what it's writing, and ends it if it doesn't. A sleep of this PC takes
-/// none of its time.
-fn stop_at_once(
-    child: &Child,
-    vmm: &Vmm,
-    control: &dyn VmmControl,
-    clock: impl Fn() -> Instant,
-) -> Result<(), String> {
-    let time = match control.quit() {
-        Ok(()) => LAST_WRITES,
-        // It may have heard it all the same.
-        Err(error) if error.kind() == ErrorKind::TimedOut => QUIT_PATIENCE,
-        Err(_) => return vmm.end(),
-    };
-    let ended = Patience::by(clock, time).wait_for(|_| {
-        let ended = child.try_wait().transpose();
-        if ended.is_none() {
-            thread::sleep(POLL);
-        }
-        ended
-    });
-    match ended {
-        Some(ended) => ended.map(drop).map_err(|error| error.to_string()),
-        None => vmm.end(),
     }
 }
 

@@ -20,6 +20,16 @@ use crate::system::{self, ServiceState};
 /// takes up to 85 seconds, and a machine that is still shutting down must not be cut off.
 const SERVICE_STOP_WAIT: Duration = Duration::from_secs(90);
 
+/// How long the own VMM's programs may take to be gone once the service is. Those that it started end with it. One
+/// that something else started can be at its last writes, which take up to 15 seconds.
+const PROGRAMS_WAIT: Duration = Duration::from_secs(16);
+
+/// How often the programs that still run are ended, before new ones are let be.
+const END_ROUNDS: usize = 5;
+
+/// How long a service that didn't stop in its time may still take, before it isn't started again.
+const STILL_STOPPING_WAIT: Duration = Duration::from_secs(30);
+
 /// The first build of Windows 11.
 const FIRST_WINDOWS_11: u32 = 22000;
 
@@ -222,6 +232,8 @@ struct Run<'a> {
     restart_needed: bool,
     /// This run writes to setup.log in the install folder too.
     setup_log: bool,
+    /// This run has stopped the service, or tried to.
+    stops_service: bool,
 }
 
 type StepResult = Result<(String, Option<String>), String>;
@@ -240,7 +252,15 @@ pub fn run(ctx: &Ctx, facts: &Facts, emit: &mut dyn FnMut(Event)) -> Outcome {
     if !ctx.dry_run {
         system::enable_debug_privilege();
     }
-    let mut run = Run { ctx, facts, emit, at_restart: 0, restart_needed: false, setup_log: false };
+    let mut run = Run {
+        ctx,
+        facts,
+        emit,
+        at_restart: 0,
+        restart_needed: false,
+        setup_log: false,
+        stops_service: false,
+    };
     if ctx.mode == Mode::Uninstall && ctx.dir.exists() {
         log::also(Some(ctx.dir.join("setup.log")));
         run.setup_log = true;
@@ -275,6 +295,7 @@ pub fn run(ctx: &Ctx, facts: &Facts, emit: &mut dyn FnMut(Event)) -> Outcome {
             }
             Err(reason) => {
                 log::say(&format!("  FAILED: {reason}"));
+                run.start_service_again(step.id);
                 (run.emit)(Event::Failed(step.id, reason.clone()));
                 failed = Some((step.id, reason));
                 break;
@@ -324,12 +345,24 @@ impl Run<'_> {
             if self.ctx.dry_run {
                 self.would(&format!("end {} (pid {pid})", exe.display()));
             } else {
-                system::end_process(pid)
+                system::end_process(pid, exe)
                     .map_err(|e| format!("{} (pid {pid}) couldn't be stopped: {e}", exe.display()))?;
                 log::say(&format!("  ended {} (pid {pid})", exe.display()));
             }
         }
         Ok(pids.len())
+    }
+
+    /// After a step has failed: whoever has machines here needs the service, whether this worked or not.
+    fn start_service_again(&mut self, id: StepId) {
+        let Some(service) = product::SERVICE.filter(|_| self.stops_service) else { return };
+        self.detail(id, "Starting the service again");
+        let state = || system::service_state(service);
+        match start_again(state, || system::start_service(service), STILL_STOPPING_WAIT) {
+            Some(Ok(())) => log::say("  the service was started again"),
+            Some(Err(reason)) => log::say(&format!("  the service couldn't be started again: {reason}")),
+            None => {}
+        }
     }
 
     // ---- Installing, and uninstalling ----
@@ -361,11 +394,25 @@ impl Run<'_> {
                         self.would(&format!("stop the service \"{service}\" (it is running)"));
                     } else {
                         self.detail(StepId::Stop, product::STOP_WAIT);
+                        self.stops_service = true;
                         system::stop_service(service, SERVICE_STOP_WAIT)
                             .map_err(|e| format!("{e}. {}", product::STOP_REFUSED))?;
                     }
                     stopped.push("the service");
                 }
+            }
+        }
+        // One that can't be ended could only be set aside, and would go on beside files of another version.
+        if !self.ctx.dry_run {
+            let left = end_left(&dir, product::OWN_PROGRAMS, PROGRAMS_WAIT);
+            if !left.is_empty() {
+                let left: Vec<String> =
+                    left.iter().map(|(name, pid)| format!("{name} (process {pid})")).collect();
+                return Err(format!(
+                    "{} still runs from {}. End it, or restart Windows, and try again. No file was changed",
+                    left.join(" and "),
+                    dir.display()
+                ));
             }
         }
         if self.end(&dir.join(APP_EXE))? > 0 {
@@ -394,6 +441,11 @@ impl Run<'_> {
             ));
         }
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        // From here on the files can be of two versions, until the last of them is there.
+        let whole = product::WHOLE.map(|name| dir.join(name));
+        if let Some(whole) = whole.as_ref().filter(|whole| whole.exists()) {
+            remove(whole)?;
+        }
         // Programs an earlier run set aside, as something ran them, once nothing does.
         let aside = archive::remove_set_aside(&dir);
         if aside > 0 {
@@ -414,7 +466,7 @@ impl Run<'_> {
             for file in walk(&own) {
                 let rel = file.strip_prefix(&dir).unwrap().to_string_lossy().to_lowercase();
                 if !keep.contains(&rel) {
-                    std::fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+                    remove(&file)?;
                     stale += 1;
                 }
             }
@@ -426,8 +478,14 @@ impl Run<'_> {
         for program in product::OWN_PROGRAMS {
             let file = dir.join(program);
             if !keep.contains(&program.to_lowercase()) && file.exists() {
-                std::fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-                log::say(&format!("  the earlier install's {program} deleted"));
+                match remove(&file) {
+                    Ok(()) => log::say(&format!("  the earlier install's {program} deleted")),
+                    // One that runs can't be deleted, but renamed. A later install deletes it.
+                    Err(reason) => {
+                        archive::set_aside(&file).map_err(|_| reason)?;
+                        log::say(&format!("  the earlier install's {program} set aside"));
+                    }
+                }
             }
         }
 
@@ -451,6 +509,10 @@ impl Run<'_> {
                 return Err(format!("{} isn't what was written", file.path.display()));
             }
             bytes += size;
+        }
+        if let Some(whole) = &whole {
+            // Each of them is on the disk by now.
+            write_through(whole, &self.facts.version)?;
         }
         let line = format!("{} files, {:.1} MB, each checked", unpacked.len(), bytes as f64 / 1_048_576.0);
         log::say(&format!("  {line}"));
@@ -746,6 +808,84 @@ impl Run<'_> {
         }
         Ok(("Removed".into(), None))
     }
+}
+
+/// Starts the service again by `start` if it has stopped, and says how that went. One that is still stopping is
+/// waited for, up to `patience`. Nothing is done with one that runs, or that isn't there any more.
+fn start_again(
+    state: impl Fn() -> ServiceState,
+    start: impl FnOnce() -> std::io::Result<()>,
+    patience: Duration,
+) -> Option<Result<(), String>> {
+    let started = Instant::now();
+    loop {
+        match state() {
+            ServiceState::Stopped => return Some(start().map_err(|e| e.to_string())),
+            ServiceState::Missing | ServiceState::Running => return None,
+            ServiceState::Other if started.elapsed() >= patience => {
+                return Some(Err("it is still stopping".into()));
+            }
+            ServiceState::Other => std::thread::sleep(Duration::from_millis(250)),
+        }
+    }
+}
+
+/// Waits up to `patience` for `programs` in `dir` to end by themselves, as those do that the service had, and ends the
+/// ones that are left, whoever started them. Which couldn't be ended, with the numbers of their processes. One that is
+/// started again each time is let be in the end: the service has stopped, so it has no machine of the service's, and
+/// its file is replaced, deleted or set aside all the same.
+fn end_left<'a>(dir: &Path, programs: &[&'a str], patience: Duration) -> Vec<(&'a str, u32)> {
+    let mut tried = Vec::new();
+    let mut left = still_running(dir, programs, patience);
+    for _ in 0..END_ROUNDS {
+        if left.iter().all(|one| tried.contains(one)) {
+            break;
+        }
+        for &(name, pid) in &left {
+            match system::end_process(pid, &dir.join(name)) {
+                Ok(()) => log::say(&format!("  ended {name} (pid {pid}), which still ran")),
+                // It may have ended by itself, which the next look tells.
+                Err(e) => log::say(&format!("  {name} (pid {pid}) couldn't be ended: {e}")),
+            }
+        }
+        tried.append(&mut left);
+        left = still_running(dir, programs, Duration::ZERO);
+    }
+    let (held, new): (Vec<_>, Vec<_>) = left.into_iter().partition(|one| tried.contains(one));
+    for (name, pid) in new {
+        log::say(&format!("  {name} was started again (pid {pid}) and is let be"));
+    }
+    held
+}
+
+/// Which of `programs` in `dir` still run after `patience`, with the numbers of their processes.
+fn still_running<'a>(dir: &Path, programs: &[&'a str], patience: Duration) -> Vec<(&'a str, u32)> {
+    let started = Instant::now();
+    loop {
+        let left: Vec<(&str, u32)> = programs
+            .iter()
+            .flat_map(|&name| system::processes_of(&dir.join(name)).into_iter().map(move |pid| (name, pid)))
+            .collect();
+        if left.is_empty() || started.elapsed() >= patience {
+            return left;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn remove(file: &Path) -> Result<(), String> {
+    archive::retry(|| std::fs::remove_file(file), file).map_err(|e| e.to_string())
+}
+
+/// Writes `text` to `file`, and is back once it's on the disk.
+fn write_through(file: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    let written = || {
+        let mut to = std::fs::File::create(file)?;
+        to.write_all(text.as_bytes())?;
+        to.sync_all()
+    };
+    archive::retry(written, file).map_err(|e| e.to_string())
 }
 
 /// Every file under `dir`.

@@ -31,6 +31,8 @@ struct Slots {
     /// How many helpers have said hello. One that restarts has a number of its own, as what the last one had is
     /// gone.
     helper: u64,
+    /// How many there were in the VMMs before this one.
+    before: u64,
     hello_at: Option<Instant>,
     /// Whether it says when a text is on the guest's clipboard.
     answers: bool,
@@ -106,29 +108,38 @@ pub(super) struct Heard {
 }
 
 pub(super) struct Guest {
-    port: Arc<SerialPort>,
+    /// Not there once this has left.
+    port: Option<Arc<SerialPort>>,
     shared: Arc<Shared>,
     threads: Vec<JoinHandle<()>>,
 }
 
 impl Guest {
-    pub(super) fn start(port: SerialPort) -> io::Result<Self> {
+    /// Its helpers are counted on from `before`, those that the machine's last VMMs had.
+    pub(super) fn start(port: SerialPort, before: u64) -> io::Result<Self> {
         // SAFETY: a new auto-reset event, owned by `Event`.
         let event = unsafe { CreateEventW(None, false, false, None) }.map_err(io::Error::other)?;
-        let shared = Shared { slots: Mutex::default(), came: Condvar::new(), arrived: Event(event) };
+        let slots = Mutex::new(Slots { before, ..Slots::default() });
+        let shared = Shared { slots, came: Condvar::new(), arrived: Event(event) };
         // Whichever thread starts is ended by the drop, also if the other one doesn't.
-        let mut guest = Self { port: Arc::new(port), shared: Arc::new(shared), threads: Vec::new() };
-        guest.run("guest clipboard reader", |port, shared| {
+        let port = Arc::new(port);
+        let mut guest = Self { port: Some(Arc::clone(&port)), shared: Arc::new(shared), threads: Vec::new() };
+        guest.run(&port, "guest clipboard reader", |port, shared| {
             let _ = read(port, shared);
         })?;
-        guest.run("guest clipboard writer", |port, shared| {
+        guest.run(&port, "guest clipboard writer", |port, shared| {
             let _ = write(port, shared);
         })?;
         Ok(guest)
     }
 
-    fn run(&mut self, name: &str, talk: fn(&Arc<SerialPort>, &Shared)) -> io::Result<()> {
-        let (port, shared) = (Arc::clone(&self.port), Arc::clone(&self.shared));
+    fn run(
+        &mut self,
+        port: &Arc<SerialPort>,
+        name: &str,
+        talk: fn(&Arc<SerialPort>, &Shared),
+    ) -> io::Result<()> {
+        let (port, shared) = (Arc::clone(port), Arc::clone(&self.shared));
         let thread = thread::Builder::new().name(name.into()).spawn(move || {
             talk(&port, &shared);
             shared.end();
@@ -143,6 +154,12 @@ impl Guest {
 
     pub(super) fn is_over(&self) -> bool {
         self.shared.slots().over
+    }
+
+    /// How many helpers have said hello, with those of the VMMs before.
+    pub(super) fn helpers(&self) -> u64 {
+        let slots = self.shared.slots();
+        slots.helper.max(slots.before)
     }
 
     /// The number of the helper that listens, if one does.
@@ -178,6 +195,15 @@ impl Guest {
     pub(super) fn withdraw(&self) -> bool {
         self.shared.slots().to_guest.take().is_some()
     }
+
+    /// Closes the way to it, which is over then.
+    pub(super) fn leave(&mut self) {
+        let Some(port) = self.port.take() else { return };
+        self.shared.end();
+        for thread in self.threads.drain(..) {
+            stop(&port, thread);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -190,10 +216,7 @@ impl Guest {
 
 impl Drop for Guest {
     fn drop(&mut self) {
-        self.shared.end();
-        for thread in self.threads.drain(..) {
-            stop(&self.port, thread);
-        }
+        self.leave();
     }
 }
 
@@ -215,7 +238,7 @@ fn read(port: &Arc<SerialPort>, shared: &Shared) -> io::Result<()> {
         let mut slots = shared.slots();
         match word {
             Word::Hello { kinds, .. } => {
-                slots.helper += 1;
+                slots.helper = slots.helper.max(slots.before) + 1;
                 slots.answers = kinds.iter().any(|kind| kind == TOOK);
                 slots.hello_at = Some(Instant::now());
                 // What came before is of one that has gone, and what waits was for that one, which may have been
