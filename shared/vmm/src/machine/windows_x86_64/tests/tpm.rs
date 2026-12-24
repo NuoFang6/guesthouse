@@ -10,6 +10,7 @@ use crate::devices::{BuiltinTpm2Backend, TpmBackend, TpmProcess, make_full_tpm_s
 const LEFT: &[u8; 16] = b"kept by the TPM!";
 pub(super) const STORED: &str = "guest: stored\n";
 const REFUSED: &str = "guest: the TPM refused\n";
+const NO_TPM: &str = "guest: there is no /dev/tpm0\n";
 /// A guest is through in seconds. On a PC that has much else to do it takes more than a minute.
 const LONG: Duration = Duration::from_secs(240);
 /// Set for the process that is there to be killed, to the folder with its files.
@@ -76,6 +77,7 @@ fn keeper(then_restart: bool) -> Vec<u8> {
         program.texts.extend_from_slice(command);
         program.call(WRITE, &[TPM, at, command.len() as u64]);
         program.code.extend_from_slice(&[
+            0xc7, 0x44, 0x24, 6, 0xff, 0xff, 0xff, 0xff, // mov dword [rsp + 6], -1, if no answer comes
             0xbf, 3, 0, 0, 0, // mov edi, the TPM
             0x48, 0x89, 0xe6, // mov rsi, rsp
             0xba, 0, 0x10, 0, 0, // mov edx, 4096
@@ -99,9 +101,15 @@ fn keeper(then_restart: bool) -> Vec<u8> {
     let mut program = Program::default();
     let (devices, folder, tpm) = (program.text("devtmpfs"), program.text("/dev"), program.text("/dev/tpm0"));
     let (greeting, stored, refused) = (program.text(GREETING), program.text(STORED), program.text(REFUSED));
+    let no_tpm = program.text(NO_TPM);
     program.code.extend_from_slice(&[0x48, 0x81, 0xec, 0, 0x10, 0, 0]); // sub rsp, 4096
     program.call(MOUNT, &[devices, folder, devices, 0, 0]);
     program.call(OPEN, &[tpm, READ_WRITE]);
+    program.code.extend_from_slice(&[
+        0x85, 0xc0, // test eax, eax
+        0x0f, 0x88, 0, 0, 0, 0, // js
+    ]);
+    let no_device = program.code.len();
     let not_there = ask(&mut program, &command(0x14e, &[OWNER, INDEX], &[0, size, 0, 0]));
     program.code.extend_from_slice(&[
         0xbf, 1, 0, 0, 0, // mov edi, the console
@@ -125,6 +133,9 @@ fn keeper(then_restart: bool) -> Vec<u8> {
         land(&mut program, jump);
     }
     program.call(WRITE, &[1, refused, REFUSED.len() as u64]);
+    program.call(REBOOT, &[MAGIC[0], MAGIC[1], POWER_OFF]);
+    land(&mut program, no_device);
+    program.call(WRITE, &[1, no_tpm, NO_TPM.len() as u64]);
     program.call(REBOOT, &[MAGIC[0], MAGIC[1], POWER_OFF]);
     program.elf()
 }
@@ -202,6 +213,12 @@ pub(super) fn left_and_found(log: &str) -> (usize, usize) {
     (count(STORED.trim_end()), count(std::str::from_utf8(LEFT).unwrap()))
 }
 
+/// What the guest and its kernel said of the TPM, for a test that fails.
+pub(super) fn about_the_tpm(log: &str) -> String {
+    let about = |line: &&str| line.contains("guest: ") || line.to_lowercase().contains("tpm");
+    log.lines().filter(about).map(|line| format!("{line}\n")).collect()
+}
+
 /// Where a process has it that isn't confined.
 fn open_in(folder: &Path) -> Place<'_> {
     Place { folder, confined: false }
@@ -230,6 +247,8 @@ fn finds_what_it_left(tpm: Tpm<'_>) {
     let (end, log) = run_in(open_in(folder.path()), kernel.clone(), true, tpm);
     assert_eq!(end, ExitReason::PowerOff, "{log}");
     assert_eq!(left_and_found(&log), (1, 1), "{log}");
+    // Linux would do it if nobody had, and gives up a TPM that takes its time.
+    assert!(!log.contains("starting up the TPM manually"), "{log}");
     let (end, log) = run_in(open_in(folder.path()), kernel, true, tpm);
     assert_eq!(end, ExitReason::PowerOff, "{log}");
     assert_eq!(left_and_found(&log), (0, 1), "{log}");

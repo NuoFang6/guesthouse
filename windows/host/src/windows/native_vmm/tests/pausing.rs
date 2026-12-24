@@ -1,7 +1,7 @@
 //! Pause and Continue, and what a wish to stop does to a guest that is paused, or is about to be.
 
-use super::super::stopping::{BY_SERVICE_AFTER, Stopping};
-use super::stops::{EndsVmm, SECOND};
+use super::super::stopping::{BY_SERVICE_AFTER, LATE_AFTER, Stopping};
+use super::stops::{EndsVmm, SECOND, go_on_through};
 use super::*;
 use guesthouse_hcs::control::Stop;
 use std::io::{Error, ErrorKind};
@@ -235,22 +235,22 @@ fn the_time_of_a_guest_that_is_asked_begins_when_it_goes_on() {
     vmm.hold.is_up(sink);
     vmm.hold.pause(&guest, sink).unwrap();
     guest.keeps_held.store(true, Ordering::SeqCst);
-    let mut stopping = Stopping::new(SECOND * 5, SECOND * 60);
+    let mut stopping = Stopping::new(SECOND * 5, LATE_AFTER);
     stopping.wish(true, &vmm, sink);
     let started = Instant::now();
-    let mut asked = |after: Duration| {
-        stopping.go_on(started + after, &vmm, &guest, sink);
+    let mut asked = |from: u32, to: u32| {
+        go_on_through(&mut stopping, (started, from, to), &vmm, &guest, sink);
         let [pressed, forced, unheard] =
             [&guest.pressed, &guest.forced, &guest.unheard].map(|count| count.load(Ordering::SeqCst));
         assert_eq!(unheard, 0);
         (pressed - forced, forced)
     };
-    assert_eq!(asked(Duration::ZERO), (0, 0));
-    assert_eq!(asked(BY_SERVICE_AFTER * 2), (0, 0));
+    let its_time = (LATE_AFTER + BY_SERVICE_AFTER).as_secs() as u32;
+    assert_eq!(asked(0, its_time * 2), (0, 0));
     guest.keeps_held.store(false, Ordering::SeqCst);
-    let goes_on = BY_SERVICE_AFTER * 3;
-    assert_eq!(asked(goes_on), (1, 0));
-    assert_eq!(asked(goes_on + SECOND * 10), (2, 0));
-    assert_eq!(asked(goes_on + BY_SERVICE_AFTER - SECOND), (2, 0));
-    assert_eq!(asked(goes_on + BY_SERVICE_AFTER), (2, 1));
+    let goes_on = its_time * 2 + 1;
+    assert_eq!(asked(goes_on, goes_on), (1, 0));
+    assert_eq!(asked(goes_on + 1, goes_on + 10), (2, 0));
+    assert_eq!(asked(goes_on + 11, goes_on + its_time - 1), (2, 0));
+    assert_eq!(asked(goes_on + its_time, goes_on + its_time), (2, 1));
 }

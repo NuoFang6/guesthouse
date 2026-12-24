@@ -154,6 +154,27 @@ fn a_guests_processor_goes_on_while_the_tpm_works() {
 }
 
 #[test]
+fn a_tpm_is_started_before_the_guest_and_the_guest_may_try_after_a_failure() {
+    let (tpm, mut inside) = ready(LIMITS);
+    let guest = Registers::over(&tpm);
+    for (number, failed) in [(1, false), (2, true)] {
+        std::thread::scope(|scope| {
+            let starts = scope.spawn(|| guest.0.start_up());
+            assert_eq!(inside.asked(), Request::Command { number, locality: 0, command: a_command(0) });
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(!starts.is_finished(), "nothing has answered yet");
+            let answer = if failed { FAILURE.to_vec() } else { response(0) };
+            inside.say(Reply::Answer { number, saved: true, answer });
+        });
+        assert!(!guest.runs());
+    }
+    guest.start(&a_command(0));
+    assert_eq!(inside.asked(), Request::Command { number: 3, locality: 0, command: a_command(0) });
+    inside.answer(3, 7);
+    assert_eq!(guest.response(), response(7));
+}
+
+#[test]
 fn a_process_that_hangs_is_ended_and_the_guest_is_told() {
     let (tpm, mut inside) = ready(SHORT);
     let guest = Registers::over(&tpm);
