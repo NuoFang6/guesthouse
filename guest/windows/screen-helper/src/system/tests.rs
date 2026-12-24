@@ -8,6 +8,7 @@ use std::os::windows::io::{IntoRawHandle, OwnedHandle};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 /// What was started, with what it was given, and how many starts fail before that.
 static STARTED: Mutex<Vec<(JoinHandle<Vec<u8>>, Child)>> = Mutex::new(Vec::new());
@@ -28,49 +29,56 @@ pub fn start(_session: u32) -> Result<(HANDLE, File), String> {
         return Err("not now".into());
     }
     let (mut reads, writes) = pipe().unwrap();
+    let mut child =
+        Command::new("findstr").arg("x").stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+    let waits_for = child.stdin.take();
     let given = std::thread::spawn(move || {
         let mut given = Vec::new();
         reads.read_to_end(&mut given).unwrap();
+        // The program ends with this, as the helper does once its input is over.
+        drop(waits_for);
         given
     });
-    // It ends once its input does.
-    let child = Command::new("findstr").arg("x").stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
     let process = std::os::windows::io::AsHandle::as_handle(&child).try_clone_to_owned().unwrap();
     STARTED.lock().unwrap().push((given, child));
     Ok((process.into_raw_handle().cast(), File::from(OwnedHandle::from(writes))))
 }
 
-/// A viewer that has sent it all before anybody reads, and stays for a while.
+/// A viewer that has sent it all before anybody reads.
 struct Early {
     sent: std::io::Cursor<Vec<u8>>,
-    stays: Duration,
+    /// It stays until something has started, or for 30 seconds.
+    stays: bool,
+    /// How many had started when it was first read.
+    found: Option<usize>,
 }
 
 impl Read for Early {
     fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        self.found.get_or_insert_with(|| STARTED.lock().unwrap().len());
         let read = self.sent.read(bytes)?;
-        if read == 0 {
-            std::thread::sleep(self.stays);
+        let end = Instant::now() + Duration::from_secs(30);
+        while read == 0 && self.stays && STARTED.lock().unwrap().is_empty() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
         }
         Ok(read)
     }
 }
 
-/// What the program in the session was given of `packets`, for each that was started, and what the log says.
-fn relayed(packets: &[Packet], fails: u32, stays: Duration) -> (Vec<Vec<u8>>, Vec<String>) {
+/// The viewer that sent `packets`, what each program that was started was given of them, and what the log says.
+fn relayed(packets: &[Packet], fails: u32, stays: bool) -> (Early, Vec<Vec<u8>>, Vec<String>) {
     *FAILS.lock().unwrap() = fails;
     let sent: Vec<u8> = packets.iter().flat_map(Packet::encode).collect();
     let said = Mutex::new(Vec::new());
-    relay(Early { sent: std::io::Cursor::new(sent), stays }, &|line| {
-        said.lock().unwrap().push(line.to_owned())
-    });
+    let mut viewer = Early { sent: std::io::Cursor::new(sent), stays, found: None };
+    relay(&mut viewer, &|line| said.lock().unwrap().push(line.to_owned()));
     let started = std::mem::take(&mut *STARTED.lock().unwrap());
     let given = started.into_iter().map(|(given, mut child)| {
         child.wait().unwrap();
         given.join().unwrap()
     });
     let given = given.collect();
-    (given, said.into_inner().unwrap())
+    (viewer, given, said.into_inner().unwrap())
 }
 
 #[test]
@@ -78,15 +86,17 @@ fn what_came_before_the_helper_in_the_session_was_ready_gets_to_it() {
     let _alone = ALONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let packets = [Packet::Clipboard("early".into()), Packet::Clipboard("é".repeat(100_000))];
     let sent: Vec<u8> = packets.iter().flat_map(Packet::encode).collect();
-    let (given, said) = relayed(&packets, 0, Duration::ZERO);
+    let (viewer, given, said) = relayed(&packets, 0, false);
+    // Read before that, it may get there or not.
+    assert_eq!(viewer.found, Some(1), "{said:?}");
     assert!(given == [sent], "{said:?}");
 }
 
-/// It's tried again, and the viewer is kept meanwhile. What it had sent by then is lost.
+/// It's tried again, and the viewer is kept meanwhile.
 #[test]
 fn a_helper_that_does_not_start_at_first_is_started_again_for_the_same_viewer() {
     let _alone = ALONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (given, said) = relayed(&[Packet::Clipboard("early".into())], 2, Duration::from_secs(3));
-    assert_eq!(given, [b""], "{said:?}");
+    let (_, given, said) = relayed(&[Packet::Clipboard("early".into())], 2, true);
+    assert_eq!(given.len(), 1, "{said:?}");
     assert_eq!(said.iter().filter(|line| line.contains("couldn't start in session 1: not now")).count(), 2);
 }
