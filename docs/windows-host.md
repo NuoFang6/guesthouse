@@ -538,7 +538,7 @@ This is as far as tests with a small Linux guest go. In `windows/service/src/req
 - An update of Guesthouse. The machine is asked to shut down as the service stops, and after a minute its VMM is told to end, and has 17 seconds for that, as it takes up to 15 for its last writes. No machine is started any more meanwhile. It starts with the new firmware and keeps its own variables and TPM. If the service crashes instead, the VMM ends with it, as a PC does that loses its power, and the machine can be started again once Windows has started the service.
 - A Linux installer that says nothing on the serial port for five minutes is stopped, as on Hyper-V. What the firmware shows there doesn't count, nor what GRUB and Linux show through it before Linux itself runs, and each key that is pressed in its window gives it five minutes more, for somebody at work in the firmware's menu.
 
-What is refused by name: a graphics card, a bridged network until it has been tried on a real one ([below](#bridged-on-the-own-vmm)), nested virtualization for a Windows guest, on a PC whose Windows doesn't offer it or for a machine with shared folders, and more than 64 processors. So is a machine that starts from this PC's own partitions while its next start is readied to set up the system on them, which only Hyper-V does. One whose system wasn't set up to its end by this Guesthouse is refused too, until it is set up on Hyper-V or Guesthouse is removed from it there: an older `guest-mode.sh` in it takes this VMM for Hyper-V and draws the desktop where nobody sees it. The service tells by a line in the list of changes that it keeps beside the machine, which is written once a setup has put in everything for the desktop. It has no such list for a system that was set up for another machine, and starts that one.
+What is refused by name: a graphics card ([the VMM can have one](#the-pcs-graphics-card), but the service doesn't start what it needs for that yet), a bridged network until it has been tried on a real one ([below](#bridged-on-the-own-vmm)), nested virtualization for a Windows guest, on a PC whose Windows doesn't offer it or for a machine with shared folders, and more than 64 processors. So is a machine that starts from this PC's own partitions while its next start is readied to set up the system on them, which only Hyper-V does. One whose system wasn't set up to its end by this Guesthouse is refused too, until it is set up on Hyper-V or Guesthouse is removed from it there: an older `guest-mode.sh` in it takes this VMM for Hyper-V and draws the desktop where nobody sees it. The service tells by a line in the list of changes that it keeps beside the machine, which is written once a setup has put in everything for the desktop. It has no such list for a system that was set up for another machine, and starts that one.
 
 The setting is `vmm_backend` in the machine's `machine.json`, and is only written there once it's on. A version from before it passes it over and runs the machine on Hyper-V, and drops it when it next saves the machine's settings.
 
@@ -597,6 +597,46 @@ A running machine can be paused, and goes on where it was with Continue (`window
 - The PC's sleep changes nothing: a machine that was paused is still paused afterwards. Nothing pauses a running one for it.
 - After Continue, a guest is told the time within five seconds, a Linux guest too, through Hyper-V's time sync. A Linux guest without its driver, or on a PC that can't give a guest Hyper-V's devices, is behind by the length of the pause until it asks a time server.
 - The guest's network stands still with it (`mac/kosm-bus-host/src/net/nat/held.rs`). A connection isn't given up because a paused guest doesn't answer, however long the pause is. The program at the other end may give it up by itself.
+
+### The PC's graphics card
+
+With `--gpu-card amd` a guest on Guesthouse's own VMM uses the PC's AMD card too, for Direct3D and calculations, while the PC goes on using it. The guest runs AMD's own driver, and its screen goes through the same framebuffer as without a card. The card copies each picture to the PC's memory, and the processor writes it to the surface that the guest's kernel reads, which takes some of its time. The guest goes on once that is done. It's off unless you give the option, and the app doesn't use it yet.
+
+| Option | What it does |
+|---|---|
+| `--gpu-card amd` | The guest uses the PC's AMD card. `nvidia` is there too, but **doesn't work yet**: on the one card it was tried on, the guest's driver didn't start. `standin` is no card at all, for the tests |
+| `--gpu-card-at 0b:00.0` | Where the card is on the PC's PCI bus, as bus, device and function in hex. Needed if the PC has more than one of this maker's, and without it the VMM says where they are |
+| `--gpu-memory-mb N` | A value for sharing the card out between machines. Without it that's three quarters of the card's own memory and a quarter of what the card may use of the PC's. On a card with little of its own it's 4 GiB, or half of all if that is less |
+| `--gpu-starter-handles LIST` | For whoever starts the VMM in a container: the handles, by number, of the process that starts the guest's programs, which is running already. `--require-sandbox 1` needs it |
+| `--gpu-hold-submissions FOLDER` | The guest's work is written down in this folder and none of it is done, to look at what a driver asks for |
+
+It needs a Windows host with Windows Hypervisor Platform on, and what Hyper-V tells a guest, which `--gpu-card` turns on by itself. So it doesn't go with `--hyperv off`, and not with the `--gpupv-` options either, which are a Linux host's. With `--require-sandbox 1` the VMM runs in a container, where it can start no other program. Whoever starts the VMM therefore first starts the process that starts the guest's graphics programs, has the VMM inherit its side of it (two pipes to ask and be answered, one for the log, the process and its job), and names those handles with `--gpu-starter-handles`. The VMM can then have a graphics process started for each of the guest's programs, and still can't start any other program itself. The starter and all graphics processes end with the VMM. The service doesn't do it, so a machine in the app is refused a graphics card.
+
+Before the guest runs, one process in the same jail opens the card and ends. If that fails or takes more than 10 seconds, the VMM ends with exit code 1 and says `the guest can't have the graphics card` and why.
+
+The guest needs the files of the driver that the PC has, in the same version: a Windows guest in `C:\Windows\System32\HostDriverStore\FileRepository`, a Linux guest in `/usr/lib/wsl/drivers`, each in the folder that the driver has in the PC's own driver store. The VMM doesn't put them there. Without them a Windows guest shows the card with error 43.
+
+Windows 11 guests have been tried on the AMD graphics in a processor, with the desktop and a 3D benchmark. Two faults are known. In some of the pictures that were taken of the guest's screen while the benchmark moved, a straight line goes across, as if the parts above and below it were from two pictures. And Microsoft Edge's graphics process ends on Edge's own page about graphics, `edge://gpu`, and starts again. NVIDIA doesn't work yet. Not tried yet: an AMD card of its own, two cards of one maker, a game or anything else that keeps the card busy for long, OpenGL, Vulkan, and video.
+
+How it's locked up:
+
+- Each program of the guest has a process of its own on the PC, and the guest's kernel has one. Windows keeps their memory on the card apart, as it does with your own programs.
+- Each of these processes is in a less privileged AppContainer of its own, one that no other program or machine has. It can open none of your files, has no network, starts no program, makes no code at run time and has a limit on how much of the PC's own memory it takes for itself. Its environment is all but empty.
+- It isn't on your desktop but on one that is made for the machine, so it sees nothing of your screen or your windows, the clipboard included.
+- The card's driver and the graphics part of Windows take part in what a guest draws. What that means is in [Security](security.md).
+- That process reads the guest's messages. What they name is looked up among what the program has before Windows gets it, and a message that isn't known is refused.
+- The process that starts them is jailed as well, and never sees what a guest sends.
+- One more process copies the guest's screen and does nothing else. It gets the surfaces of the screen and a buffer, and the process of the guest's kernel takes the picture from there. It has the same jail. AMD's driver reads its settings in the registry as it starts, so one thread of that process may read there until the driver has started, which is before anything of the guest's gets to it.
+- The VMM confines itself before the guest runs, as it does without a card.
+
+Its limits:
+
+- 256 programs of a guest can have the card at a time.
+- A program can have 256 devices, 1,024 contexts and queues, 65,536 fences and other things to wait for, and 131,072 allocations. All of them together can have four to sixteen times that. Nobody has counted what programs need, so these are several times what I'd expect of a large game. If one is in a program's way, the log says which.
+- With `--balloon 1` the PC gets back what the guest frees. Not with a card: the graphics processes have the guest's memory too, so it stays as it is.
+- The graphics are a trial, and off unless the VMM is started with `--gpu-card`. Only give a card to a guest that you trust for now.
+- When the guest's work hangs the card, Windows resets it, and your own screen stands still for a few seconds. If that happens twice within a minute, or ten times in all, the guest loses the card until its VMM is started anew. Windows counts the resets for the whole PC, so those that another program brings about count too.
+- A guest also loses the graphics card, until its VMM is started again, when the PC is nearly out of memory. Another program may be the one that uses it up.
 
 ## Where a machine is kept
 
