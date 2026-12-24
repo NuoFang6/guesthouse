@@ -121,62 +121,83 @@ fn a_machine_that_is_refused_gets_nothing() {
     assert_eq!(Record::load(disk).unwrap().identity, None);
 }
 
-/// The VMM here is a program that ends by itself at once, as the guest's network and as the VMM.
+/// The VMM here is a program that ends by itself at once, as the guest's network and as the VMM, and the TPM is too.
 #[test]
 fn a_start_in_which_no_guest_ran_leaves_the_machine_to_either() {
-    let folder = Folder::new("no-guest");
-    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
-    let running = Running::with(Parts { vmm: system.join("hostname.exe"), ..parts(&folder) });
-    let settings = new_machine(&folder, Guest::Linux);
+    let ends = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\hostname.exe");
+    for (guest, test) in [(Guest::Linux, "no-linux"), (Guest::Windows, "no-windows")] {
+        let folder = Folder::new(test);
+        let running = Running::with(Parts { vmm: ends.clone(), tpm: ends.clone(), ..parts(&folder) });
+        no_guest_runs(&new_machine(&folder, guest), &running);
+    }
+}
+
+fn no_guest_runs(settings: &BootSettings, running: &Running) {
     let disk = &settings.disk;
-    let started = |network| {
-        let settings = BootSettings { network, ..settings.clone() };
+    let started = |network, tpm| {
+        let settings = BootSettings { network, tpm, ..settings.clone() };
         let (sink, stop): (Arc<dyn Sink>, _) = (Arc::new(Kept::default()), Arc::new(AtomicBool::new(false)));
-        boot(&settings, sink, stop, GuestCtl::new(), &running)
+        boot(&settings, sink, stop, GuestCtl::new(), running)
     };
     let now = || held(disk, &Record::load(disk).unwrap()).unwrap();
-    for network in [true, false] {
-        started(network).unwrap_err();
+    // It fails at the TPM, at the network and at the VMM itself.
+    for (network, tpm) in [(true, true), (true, false), (false, false)] {
+        started(network, tpm).unwrap_err();
         let record = Record::load(disk).unwrap();
         assert!(record.identity.is_none() && record.mac.is_some());
         assert_eq!(now(), Held::Nobody);
-        assert!(!variables(disk).exists());
+        assert!(!variables(disk).exists() && !tpm_state(disk).exists());
     }
 
     // The same if an earlier start was cut off before it could clear up.
-    std::mem::forget(ready(&settings, &running).unwrap());
+    std::mem::forget(ready(settings, running).unwrap());
     assert_eq!(now(), Held::Own);
-    started(false).unwrap_err();
+    started(false, false).unwrap_err();
     assert_eq!(now(), Held::Nobody);
 
     // Once the firmware has written to them, it's this VMM's, however the start ends.
-    let first = ready(&settings, &running).unwrap();
+    let first = ready(settings, running).unwrap();
+    let its_tpm = read(&tpm_state(disk));
     fs::write(variables(disk), "written").unwrap();
     drop(first);
-    started(false).unwrap_err();
+    started(false, false).unwrap_err();
     assert_eq!(now(), Held::Own);
-    assert_eq!(read(&variables(disk)).unwrap(), "written");
+    assert_eq!((read(&variables(disk)).unwrap(), read(&tpm_state(disk))), ("written".into(), its_tpm));
 }
 
-/// Windows isn't set up on it yet, so this is what its first start would make.
 #[test]
 fn a_new_windows_machine_gets_secure_boots_keys_and_a_tpm_first() {
     let folder = Folder::new("new-windows");
+    let running = Running::with(parts(&folder));
     let settings = new_machine(&folder, Guest::Windows);
-    let refused = ready(&settings, &Running::with(parts(&folder))).err().unwrap();
-    assert!(refused.contains("only Hyper-V can do for Windows") && !refused.contains("; "), "{refused}");
-    let Some(Start::Firmware(firmware)) = parts(&folder).start else { panic!() };
     let disk = &settings.disk;
-    assert!(!tpm_state(disk).exists());
-    state::make(disk, Guest::Windows, &firmware).unwrap();
+    let new = Record::load(disk).unwrap();
+    let first = ready(&settings, &running).unwrap();
+    assert_eq!(first.to_set_up, Some((disk.clone(), Guest::Windows)));
+    assert_eq!(first.tpm.unwrap().1, tpm_state(disk));
     assert_eq!(read(&variables(disk)).unwrap(), "keys");
     assert_eq!(state::tpm_of(disk), Ok(Some(Tpm::Full)));
 
-    // Cut short before the variables, the next start goes on with the same TPM.
+    // Cut short before the variables and the record, the next start goes on with the same TPM.
     let tpm = fs::read(tpm_state(disk)).unwrap();
     fs::remove_file(variables(disk)).unwrap();
-    state::make(disk, Guest::Windows, &firmware).unwrap();
-    assert!(fs::read(tpm_state(disk)).unwrap() == tpm && variables(disk).exists());
+    new.save(disk).unwrap();
+    let _second = ready(&settings, &running).unwrap();
+    assert!(fs::read(tpm_state(disk)).unwrap() == tpm);
+    assert_eq!(read(&variables(disk)).unwrap(), "keys");
+
+    // Cut short while Windows sets itself up, it goes on with all that it had, and only here.
+    fs::write(variables(disk), "written").unwrap();
+    for installed in [false, true] {
+        Record { installed, ..Record::load(disk).unwrap() }.save(disk).unwrap();
+        let again = ready(&settings, &running).unwrap();
+        assert_eq!(again.to_set_up.is_some(), !installed);
+        assert_eq!(read(&variables(disk)).unwrap(), "written");
+        assert!(fs::read(tpm_state(disk)).unwrap() == tpm);
+        let refused = on_hyper_v(&settings).unwrap_err();
+        assert!(refused.contains("Windows would find an empty TPM"), "{refused}");
+    }
+    assert!(!of_hyper_v(disk).exists());
     assert_eq!(
         fs::read_dir(disk.parent().unwrap())
             .unwrap()
@@ -217,23 +238,29 @@ fn a_snapshot_of_a_tpm_is_as_secret_as_the_tpm() {
     snapshots::take(&disk, "", 3, &RealDisks).unwrap();
 }
 
-/// The words are the guest's installer's. A stand-in for the VMM writes them where the guest would.
+/// The words are those of Linux' installer and of the report in Windows. A stand-in for the VMM writes them where the
+/// guest would.
 #[test]
 fn a_guest_that_says_it_is_set_up_is_and_its_installer_does_not_run_again() {
     let folder = Folder::new("set-up");
-    let settings = new_machine(&folder, Guest::Linux);
     let console = folder.path("console.log");
     let says = |line: &str, ends: u32| format!("echo {line}>>{}& exit {ends}", console.display());
-    let run = |line: &str, ends| {
+    let run = |guest, line: &str, ends| {
+        let settings = new_machine(&folder, guest);
         let watched = Watched::default();
-        let to_set_up = Some((settings.disk.clone(), Guest::Linux));
+        let to_set_up = Some((settings.disk.clone(), guest));
         let ran = watched.run(&Ready { to_set_up, ..folder.stand_in(&says(line, ends)) });
         let restarts =
             watched.log().iter().filter(|event| **event == Event::Note("The guest restarts.".into())).count();
         (ran.is_ok(), restarts, Record::load(&settings.disk).unwrap().installed)
     };
-    assert_eq!(run("guesthouse-install-failed", 0), (true, 0, false));
+    let too_many = MOST_QUICK_RESTARTS as usize;
+    assert_eq!(run(Guest::Linux, "guesthouse-install-failed", 0), (true, 0, false));
     // Again and again until it's one time too many.
-    assert_eq!(run("nothing yet", RESTARTS), (false, MOST_QUICK_RESTARTS as usize, false));
-    assert_eq!(run("guesthouse-install-finished", RESTARTS), (true, 0, true));
+    assert_eq!(run(Guest::Linux, "nothing yet", RESTARTS), (false, too_many, false));
+    assert_eq!(run(Guest::Linux, "guesthouse-install-finished", RESTARTS), (true, 0, true));
+    // Windows has no installer that could run again, and restarts as it likes.
+    assert_eq!(run(Guest::Windows, "guesthouse: started", 0), (true, 0, false));
+    assert_eq!(run(Guest::Windows, "guesthouse: report done", 0), (true, 0, true));
+    assert_eq!(run(Guest::Windows, "guesthouse: report done", RESTARTS), (false, too_many, true));
 }

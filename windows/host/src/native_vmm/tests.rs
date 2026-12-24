@@ -56,6 +56,7 @@ fn launch(folder: &Folder) -> Launch {
         }),
         held: Held::Own,
         tpm: None,
+        can_have_hyper_vs_devices: true,
         has_few_rights: true,
         console_log: folder.0.join("console.log"),
     }
@@ -199,7 +200,7 @@ fn the_vmm_is_let_at_the_machines_own_files_and_at_no_others() {
 #[cfg(windows)]
 #[test]
 fn the_vmm_reads_from_the_words_what_was_meant() {
-    use guesthouse_vmm::machine::BootOrder;
+    use guesthouse_vmm::machine::{BootOrder, NetCard};
     use guesthouse_vmm::{CliParseOutcome, GuestOs, MachineConfig};
 
     let folder = Folder::new("read");
@@ -244,6 +245,7 @@ fn the_vmm_reads_from_the_words_what_was_meant() {
     let with = BootSettings { network: true, ssh_port: Some(2201), forwards: vec![web], ..without };
     let config = read(&with, &linux(), &launch);
     assert_eq!(config.mac, [0x00, 0x15, 0x5d, 0x0a, 0x0b, 0x0c]);
+    assert!(!config.hyperv_enabled() && config.net_card == NetCard::Virtio);
     assert!(!config.no_net);
 
     // With firmware it starts from the first disk. That is the machine's own but for an installer, which has its
@@ -262,12 +264,15 @@ fn the_vmm_reads_from_the_words_what_was_meant() {
     let disks: Vec<_> = config.disks.iter().map(|disk| (disk.path.clone(), disk.read_only)).collect();
     assert_eq!(disks, [(files, true), (disk, false)]);
 
-    // Its own Hyper-V devices would come by themselves with Windows. It has no sshd to lead to.
+    // Windows has drivers for Hyper-V's devices and none for virtio's network card. It has no sshd to lead to.
     let windows = Record { guest: Guest::Windows, ..linux() };
     let with = BootSettings { tpm: false, ..with };
     let config = read(&with, &windows, &launch);
     assert_eq!(config.guest, GuestOs::Windows);
-    assert!(!config.hyperv_enabled());
+    assert!(config.hyperv_enabled() && config.net_card == NetCard::HyperV);
+    assert_eq!((config.no_net, config.mac), (false, [0x00, 0x15, 0x5d, 0x0a, 0x0b, 0x0c]));
+    let alone = read(&BootSettings { network: false, ..with.clone() }, &windows, &launch);
+    assert!(alone.no_net && alone.hyperv_enabled());
     assert_eq!(needs(&with, &windows, &launch).unwrap().network.unwrap().forwards, [(8080, 80)]);
     assert!(!config.tpm_enabled());
     assert_eq!((config.code_path, config.uefi_vars, config.kernel), (code, own, None));
@@ -293,7 +298,6 @@ fn what_the_vmm_has_nothing_for_is_refused_by_name() {
     for (settings, record, said) in [
         (BootSettings { drive: Some(drive), ..machine() }, linux(), "this PC's own partitions"),
         (machine(), Record { installed: false, ..linux() }, "its installer isn't there"),
-        (without_a_tpm(), Record { installed: false, ..windows() }, "only Hyper-V can do for Windows"),
         (machine(), windows(), "a TPM"),
         (BootSettings { gpu: GpuChoice::Default, ..machine() }, linux(), "a graphics card"),
         (BootSettings { network: true, bridge, ..machine() }, linux(), "bridged"),
@@ -310,6 +314,9 @@ fn what_the_vmm_has_nothing_for_is_refused_by_name() {
         let nobodys = Launch { held: Held::Nobody, ..launch(&folder) };
         assert!(refusal(&settings, &record, &nobodys).contains("Turn off Native Backend"));
     }
+    let on_an_old_windows = Launch { can_have_hyper_vs_devices: false, ..launch(&folder) };
+    assert!(refusal(&without_a_tpm(), &windows(), &on_an_old_windows).contains("Windows is too old"));
+    assert!(needs(&plain, &linux(), &on_an_old_windows).is_ok());
     let nothing = Launch { start: None, ..launch(&folder) };
     assert!(refusal(&plain, &linux(), &nothing).contains("firmware"));
     let without_a_jail = Launch { has_few_rights: false, ..launch(&folder) };
@@ -317,7 +324,11 @@ fn what_the_vmm_has_nothing_for_is_refused_by_name() {
 
     let desktop = Record { desktop: Some(crate::machine::Desktop::Gnome), ..linux() };
     assert!(needs(&plain, &desktop, &launch(&folder)).is_ok());
-    assert!(needs(&without_a_tpm(), &windows(), &launch(&folder)).is_ok());
+    // A new one needs no installer, as the service has put Windows on its disk already.
+    for installed in [false, true] {
+        let windows = Record { installed, ..windows() };
+        assert!(needs(&without_a_tpm(), &windows, &launch(&folder)).is_ok());
+    }
 }
 
 /// It would start with an empty TPM or without what its firmware knew. What it's told is what it has, once.

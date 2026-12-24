@@ -102,8 +102,8 @@ fn native(hw: &HardwareDraftVm, cx: &PageCx) -> Div {
 }
 
 const NATIVE_TEXT: &str = "Guesthouse's own VMM runs the machine in place of Hyper-V. It's new, and starting a \
-                           machine says what it lacks. Choose before a Linux machine's first start, as it stays with \
-                           the one that ran it first. Windows can't be set up on it yet.";
+                           machine says what it lacks. Choose before the machine's first start, as it stays with \
+                           the one that ran it first.";
 
 fn graphics(hw: &HardwareDraftVm, cx: &PageCx) -> Section {
     let p = cx.p;

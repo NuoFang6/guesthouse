@@ -356,6 +356,11 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
     }
     let keeper = Keeper::of(record.identify(&settings.disk, new_id)?);
     let parts = running.parts.clone().map_or_else(Parts::installed, Ok)?;
+    // What a test starts needs nothing of this PC's Windows.
+    let asks_windows = running.parts.is_none();
+    if asks_windows {
+        whp::available()?;
+    }
     let held = held(&settings.disk, &before)?;
     let launch = Launch {
         start: parts.start.clone(),
@@ -366,6 +371,7 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
             Held::Nobody => Some(state::tpm_of(&settings.disk)?.unwrap_or(Tpm::Full)),
             _ => state::tpm_of(&settings.disk)?,
         },
+        can_have_hyper_vs_devices: !asks_windows || whp::has_hyper_vs_devices(),
         has_few_rights: keeper.is_a_jail(),
         console_log: settings.disk.with_extension("console.log"),
     };
@@ -480,9 +486,9 @@ fn run(
         if !once(ready, vmm, sink, stop, ctl)? {
             return Ok(());
         }
-        // The installer turns the machine off. If it ever restarted it, the first disk would still be the one that
-        // it starts from, and it would install again.
-        if let Some((disk, _)) = &ready.to_set_up
+        // Linux' installer turns the machine off. If it ever restarted it, the first disk would still be the one
+        // that it starts from, and it would install again. Windows is on its own disk and may restart.
+        if let Some((disk, Guest::Linux)) = &ready.to_set_up
             && Record::load(disk)?.installed
         {
             break;

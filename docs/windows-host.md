@@ -424,7 +424,9 @@ These are beside the service's program, in the install folder. [The installer](#
 
 At its first start a new machine gets its own copy of the variables, `NAME.vars.fd` beside its disk, a random number that its container is known by, and, for Windows, a TPM of its own, `NAME.tpm`. All of that is made once everything else has been checked, so a machine that is refused can still be run by Hyper-V. So can one whose start failed. The firmware writes to its variables before it starts anything, so if they are still as they were made when the start is over, no guest ran, and all of that is taken away again. Hyper-V's file goes again too if the machine it was made for doesn't start.
 
-A Linux machine is set up by that first start: it starts from the files disk, whose entry starts the installer from its disc. The installer says when it's done and turns the machine off, and from then on it starts from its own disk only. Windows can't be set up on it yet, and a machine that Hyper-V sets up stays with Hyper-V.
+A Linux machine is set up by that first start: it starts from the files disk, whose entry starts the installer from its disc. The installer says when it's done and turns the machine off, and from then on it starts from its own disk only.
+
+A Windows machine has Windows on its disk from when it's made, whichever VMM it's for, and its first start only finishes setting that up. Windows restarts by itself for it. Once its report is through on the serial port, the machine is set up. A set-up that was cut short goes on where it was, and only on the VMM that began it.
 
 ### A machine stays with the VMM that ran it first
 
@@ -442,12 +444,14 @@ This is as far as tests with a small Linux guest go. In `windows/service/src/req
 
 - Its disk, the same VHDX that Hyper-V uses, with the snapshots it's made on.
 - A network of its own behind this PC's, with the machine's own MAC address. Its port forwards, and a Linux guest's SSH port, reach the guest from this PC alone. Hyper-V's are reached from the network too, through Windows' own forwarding and its firewall. A port that another program has is left out and said in the log.
+- For a Windows guest, Hyper-V's own network card and time sync, as Windows brings drivers for these along and none for the card that Linux gets. The machine's clock keeps UTC, and Windows takes that for its local time, so a guest's time is wrong by its time zone. A PC with a Windows that can't give a guest these devices refuses a Windows machine.
+- For a Windows guest, the report that Guesthouse has in it, written to its disk again before each start, with who may reach its Remote Desktop. A disk that BitLocker has locked can't be read here. The machine starts all the same and its log says so. That hasn't been tried with a real one.
 - Its screen in Guesthouse's viewer, with the keyboard and the pointer. The service opens the VMM's pipes for the viewer, and only the VMM's own process is taken for the one that serves them. The pictures are in memory that the viewer can only read. The VMM shows the screen to the last viewer that came. So there is no preview while a window or an MCP client has it, an MCP client has to wait until the window is closed, and opening the window ends an MCP client's view.
 - For a Windows guest, the TPM whose state is beside the disk, in a file with the disk's name that ends in `.tpm`. The full one is `guesthouse-tpm.exe`. The service starts it before the VMM, in a jail of its own, and the VMM isn't let at the state. A machine with the state of the small one keeps that one. Where a machine that has run has no state, it's refused, and none is made. A snapshot has a copy of the state, and so does a machine that is moved to another drive, each of which only the system and administrators may open.
 - Sound, through `guesthouse-kosm-helper.exe` beside the service's program. A machine whose helper doesn't start runs without sound and says so, and so does each machine of the installed service: see below. It never gets the microphone.
 - Stop, which is kept while the machine is still starting and passed on once the VMM can take it, and restarts of the guest. A guest that restarts more than 5 times in a row, each time within 30 seconds, isn't started again.
 
-What is refused by name: a graphics card, a bridged network, shared folders, viewing from other devices, nested virtualization, more than 64 processors, starting from this PC's own partitions, and a Windows machine that isn't set up yet.
+What is refused by name: a graphics card, a bridged network, shared folders, viewing from other devices, nested virtualization, more than 64 processors, and starting from this PC's own partitions.
 
 The setting is `vmm_backend` in the machine's `machine.json`, and is only written there once it's on. A version from before it passes it over and runs the machine on Hyper-V, and drops it when it next saves the machine's settings.
 
@@ -459,7 +463,7 @@ What isn't done:
 
 - The program that plays a machine's sound runs in no container. The service runs as the system, and that program would too, so the service doesn't start it and such a machine has no sound. It would have to run as the user who is signed in.
 - A VMM that the service starts as the system hasn't been tried, only one that a user's own process starts.
-- Every guest is told that there is no Hyper-V under it, a Windows guest too, which runs slower for it.
+- No Windows machine as the app makes it has been started on it. The Windows that has run there was installed from its own disc, by a script outside the app, and its clock was set to UTC. Whether Windows starts from a disk that the service put it on, with the new variables, hasn't been seen.
 - A real distribution's installer hasn't been run on it, only a small program that does what one does: it adds an entry to the firmware's variables, says that it's done and turns the machine off.
 - The firmware and the TPM are built by hand. CI has none of the tools and sources for them, so a release built there has neither: see [RELEASING.md](../RELEASING.md#guesthouses-own-vmm).
 
