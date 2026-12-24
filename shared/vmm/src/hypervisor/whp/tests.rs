@@ -524,6 +524,34 @@ fn mappings_do_not_overlap_and_keep_their_memory() {
 }
 
 #[test]
+fn a_place_is_given_out_once() {
+    let Some(guest) = guest(&[0xf4], 0) else { return };
+    let page = crate::os::host_page_size();
+    let bar = GuestMemory::new_shm(0, 4 * page).unwrap();
+    let (at, size) = (0x10_0000, page as u64);
+    let reserve = |at, size| WhpReservation::new(Arc::clone(&guest.partition), at, size);
+    let map = |at| guest.mapper.map(bar.host_ptr(), at, page, true);
+    let kept = reserve(at, 4 * size).unwrap();
+    for taken in [at, at + size, at + 3 * size] {
+        assert_eq!(map(taken), Err(VmmError::Exists));
+        assert_eq!(reserve(taken, size).err(), Some(VmmError::Exists));
+    }
+    assert_eq!(reserve(at - size, 6 * size).err(), Some(VmmError::Exists), "around it");
+    assert!(guest.mapper.unmap(at, 4 * page).is_err(), "nothing is mapped there");
+    // Beside it there is room for both.
+    map(at + 4 * size).unwrap();
+    let before = reserve(at - size, size).unwrap();
+    drop(kept);
+    assert_eq!(reserve(at, 5 * size).err(), Some(VmmError::Exists), "over what is mapped");
+    map(at).unwrap();
+    drop(before);
+    map(at - size).unwrap();
+    for (at, size) in [(at + 1, size), (at, 0), (at, 1), (u64::MAX - size + 1, size)] {
+        assert!(matches!(reserve(at, size), Err(VmmError::BadArgument(_))), "{size:#x} at {at:#x}");
+    }
+}
+
+#[test]
 fn a_process_has_one_vm_at_a_time() {
     if WhpPartition::available().is_err() {
         return;
