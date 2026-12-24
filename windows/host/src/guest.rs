@@ -60,12 +60,12 @@ pub const SETUP_COMPLETE_PATH: &str = r"Windows\Setup\Scripts\SetupComplete.cmd"
 /// Windows reads the answer file here on the first start of an image applied with no Setup.
 pub const ANSWER_FILE_PATH: &str = r"Windows\Panther\unattend.xml";
 
-/// An answer file for the oobeSystem pass: English (US), every first-start question skipped, and one
-/// local administrator. The Windows host's, in the shared crate.
-pub use guesthouse_answers_core::windows_host::answer_file;
 /// The Windows host's XML escape, which leaves the apostrophe as it is.
 #[cfg(test)]
 use guesthouse_answers_core::windows_host::escape;
+/// An answer file for the oobeSystem pass, in the image's language: every first-start question skipped, and
+/// one local administrator. The Windows host's, in the shared crate.
+pub use guesthouse_answers_core::windows_host::{DEFAULT_LANGUAGE, answer_file};
 
 #[cfg(test)]
 #[path = "guest_golden.rs"]
@@ -77,7 +77,7 @@ mod tests {
 
     #[test]
     fn the_answer_file_makes_the_named_administrator() {
-        let file = answer_file("guest", "p&ss<word>");
+        let file = answer_file("guest", "p&ss<word>", DEFAULT_LANGUAGE);
         assert!(file.contains("<Name>guest</Name>"));
         assert!(file.contains("<Value>p&amp;ss&lt;word&gt;</Value>"));
         assert!(file.contains("<Group>Administrators</Group>"));
@@ -87,7 +87,7 @@ mod tests {
     /// which go into the file as they are.
     #[test]
     fn a_name_with_capitals_dots_and_spaces_is_written_as_it_is() {
-        let file = answer_file("Ann B.Lee", "p");
+        let file = answer_file("Ann B.Lee", "p", DEFAULT_LANGUAGE);
         assert!(file.contains("<Name>Ann B.Lee</Name>"));
     }
 

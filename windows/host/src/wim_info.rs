@@ -1,5 +1,7 @@
 //! Reads DISM's list of the editions in a Windows image, to find the one asked for by name.
 
+use guesthouse_answers_core::lang::language_name;
+
 /// The editions DISM's `/Get-WimInfo` lists, as index and name, from its English output.
 pub fn editions(listing: &str) -> Vec<(u32, String)> {
     let mut found = Vec::new();
@@ -22,6 +24,18 @@ pub fn editions(listing: &str) -> Vec<(u32, String)> {
 /// The index of the edition with this name, ignoring case.
 pub fn index_of(listing: &str, edition: &str) -> Option<u32> {
     editions(listing).into_iter().find(|(_, name)| name.eq_ignore_ascii_case(edition)).map(|(index, _)| index)
+}
+
+/// The language of an edition, such as `de-DE`, from what DISM's `/Get-WimInfo` says of that one: the one marked
+/// as its default, or else its first. `None` when it says none that has a name of a language and a region.
+pub fn language(details: &str) -> Option<String> {
+    let after = details.lines().skip_while(|line| {
+        !line.split_once(':').is_some_and(|(key, value)| key.trim() == "Languages" && value.trim().is_empty())
+    });
+    let listed: Vec<&str> =
+        after.skip(1).take_while(|line| line.starts_with(char::is_whitespace)).map(str::trim).collect();
+    let default = listed.iter().find_map(|line| line.strip_suffix("(Default)"));
+    language_name(default.or(listed.first().copied())?.trim())
 }
 
 /// The edition a machine is given when none is named.
@@ -74,6 +88,24 @@ The operation completed successfully.
     #[test]
     fn each_edition_is_read_with_its_index() {
         assert_eq!(editions(LISTING), [(1, "Windows 11 Home".to_owned()), (6, "Windows 11 Pro".to_owned())]);
+    }
+
+    #[test]
+    fn the_language_is_the_default_one_or_the_first() {
+        let details = |languages: &str| {
+            format!(
+                "Details for image : E:\\sources\\install.wim\r\n\r\nIndex : 6\r\nName : Windows 11 Pro\r\n\
+                 Edition : Professional\r\nLanguages :\r\n{languages}\r\n\
+                 The operation completed successfully.\r\n"
+            )
+        };
+        let found = |languages| language(&details(languages));
+        assert_eq!(found("\tde-DE (Default)\r\n").as_deref(), Some("de-DE"));
+        assert_eq!(found("\tde-DE\r\n\tfr-FR (Default)\r\n").as_deref(), Some("fr-FR"));
+        assert_eq!(found("\tja-JP\r\n\ten-US\r\n").as_deref(), Some("ja-JP"));
+        assert_eq!(found(""), None);
+        assert_eq!(found("\t<UILanguage>\r\n"), None);
+        assert_eq!(language(LISTING), None);
     }
 
     #[test]
