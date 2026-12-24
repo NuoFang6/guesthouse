@@ -3,8 +3,8 @@
 //! a previously valid page may become SMRAM while a channel is open.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use super::proto::{le16, le32, le64};
 use super::{GuestMemory, VmmError};
@@ -14,9 +14,36 @@ const MAX_PAGES: usize = 65536;
 // range_buflen is a u16. Bound both complete and incomplete mappings per bridge.
 const MAX_GPADLS: usize = 512;
 
+/// The complete lists. A device's own thread looks its buffers up here, and must not wait for the bus, whose
+/// lock is held while a device closes. So these have a lock of their own, under which nothing waits.
+#[derive(Clone, Default)]
+pub(super) struct Ready(Arc<Mutex<Lists>>);
+
+/// By the channel's relid and the guest's handle.
+type Lists = HashMap<(u32, u32), Arc<Gpadl>>;
+
+impl Ready {
+    fn get(&self, relid: u32, handle: u32) -> Option<Arc<Gpadl>> {
+        self.0.lock().unwrap().get(&(relid, handle)).cloned()
+    }
+
+    pub fn buffer(&self, relid: u32, handle: u32) -> Option<GuestBuffer> {
+        self.get(relid, handle).filter(|list| list.whole_pages).map(GuestBuffer)
+    }
+
+    /// Forgets these lists. No device reads or writes their pages any more when this returns.
+    fn give_back(&self, wanted: impl Fn(u32, u32) -> bool) {
+        let gone: Vec<_> =
+            self.0.lock().unwrap().extract_if(|&(relid, handle), _| wanted(relid, handle)).collect();
+        for (_, list) in gone {
+            *list.lent.write().unwrap() = false;
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Gpadls {
-    ready: HashMap<(u32, u32), Arc<Gpadl>>,
+    ready: Ready,
     // The continuation carries only the handle, so two incomplete lists with
     // the same handle would be ambiguous even on different channels.
     partial: HashMap<u32, Assembly>,
@@ -31,19 +58,28 @@ struct Assembly {
 
 impl Gpadls {
     pub fn get(&self, relid: u32, handle: u32) -> Option<Arc<Gpadl>> {
-        self.ready.get(&(relid, handle)).cloned()
+        self.ready.get(relid, handle)
+    }
+
+    pub fn ready(&self) -> Ready {
+        self.ready.clone()
     }
 
     pub fn remove(&mut self, relid: u32, handle: u32) {
-        self.ready.remove(&(relid, handle));
+        self.ready.give_back(|id, list| (id, list) == (relid, handle));
         if self.pending_relid(handle) == Some(relid) {
             self.partial.remove(&handle);
         }
     }
 
     pub fn release(&mut self, relid: u32) {
-        self.ready.retain(|&(id, _), _| id != relid);
+        self.ready.give_back(|id, _| id == relid);
         self.partial.retain(|_, list| list.relid != relid);
+    }
+
+    pub fn clear(&mut self) {
+        self.ready.give_back(|_, _| true);
+        self.partial.clear();
     }
 
     pub fn pending_relid(&self, handle: u32) -> Option<u32> {
@@ -56,12 +92,14 @@ impl Gpadls {
         let handle = le32(msg, 12);
         let expected = usize::from(le16(msg, 16));
         let ranges = usize::from(le16(msg, 18));
-        if self.ready.len() + self.partial.len() >= MAX_GPADLS {
+        let ready = self.ready.0.lock().unwrap();
+        if ready.len() + self.partial.len() >= MAX_GPADLS {
             return Err(VmmError::NoResources);
         }
-        if self.ready.contains_key(&(relid, handle)) || self.partial.contains_key(&handle) {
+        if ready.contains_key(&(relid, handle)) || self.partial.contains_key(&handle) {
             return Err(VmmError::Exists);
         }
+        drop(ready);
         if ranges == 0 || !expected.is_multiple_of(8) || expected < 16 * ranges || msg.len() < 28 {
             return Err(invalid());
         }
@@ -100,7 +138,7 @@ impl Gpadls {
             return Ok(false);
         }
         let gpadl = Gpadl::parse(mem, &list.bytes, list.ranges)?;
-        self.ready.insert((list.relid, handle), Arc::new(gpadl));
+        self.ready.0.lock().unwrap().insert((list.relid, handle), Arc::new(gpadl));
         Ok(true)
     }
 }
@@ -152,6 +190,44 @@ pub(super) struct Gpadl {
     pub mem: Arc<GuestMemory>,
     pages: Vec<u64>,
     whole_pages: bool,
+    /// Until the guest takes the pages back. Who uses them as a device's buffer holds this meanwhile.
+    lent: RwLock<bool>,
+}
+
+/// Whole pages that the guest lends a device for its data, beside the ring. Once the guest has them back,
+/// nothing here reads or writes them any more, however long the device keeps this.
+#[derive(Clone)]
+pub struct GuestBuffer(Arc<Gpadl>);
+
+impl GuestBuffer {
+    #[allow(clippy::len_without_is_empty, reason = "no list is empty")]
+    pub fn len(&self) -> usize {
+        self.0.pages.len() * PAGE
+    }
+
+    fn check(&self, lent: bool, offset: usize, len: usize) -> Result<(), VmmError> {
+        if !lent {
+            return Err(VmmError::bad_argument("the guest has taken this buffer back"));
+        }
+        if offset.checked_add(len).is_none_or(|end| end > self.len()) {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    /// The offset and the length have to be multiples of 4, as every access here is one of whole words.
+    pub fn read(&self, offset: usize, dst: &mut [u8]) -> Result<(), VmmError> {
+        let lent = self.0.lent.read().unwrap();
+        self.check(*lent, offset, dst.len())?;
+        self.0.read_at(offset, dst)
+    }
+
+    /// As [`Self::read`]. After an error, a part may have been written.
+    pub fn write(&self, offset: usize, src: &[u8]) -> Result<(), VmmError> {
+        let lent = self.0.lent.read().unwrap();
+        self.check(*lent, offset, src.len())?;
+        self.0.write_at(offset, src)
+    }
 }
 
 impl Gpadl {
@@ -176,7 +252,7 @@ impl Gpadl {
         if !bytes.is_empty() {
             return Err(invalid());
         }
-        Ok(Self { mem: mem.clone(), pages, whole_pages })
+        Ok(Self { mem: mem.clone(), pages, whole_pages, lent: RwLock::new(true) })
     }
 
     pub fn ring_pages(&self) -> Result<usize, VmmError> {

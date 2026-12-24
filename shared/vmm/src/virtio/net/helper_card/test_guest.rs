@@ -151,22 +151,26 @@ impl Guest {
         time.tv_sec as u64 * 1000 + time.tv_nsec as u64 / 1_000_000
     }
 
-    /// Milliseconds that the card's thread has run, which Windows counts in steps of 16.
+    /// Milliseconds that the card's thread has run.
     #[cfg(windows)]
     pub(super) fn thread_time(&self) -> u64 {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Foundation::FILETIME;
-        use windows_sys::Win32::System::Threading::GetThreadTimes;
-
-        let thread = self.card.thread.lock().unwrap();
-        let handle = thread.as_ref().unwrap().as_raw_handle();
-        let mut times = [FILETIME::default(); 4];
-        let [created, ended, kernel, user] = &mut times;
-        // SAFETY: the thread's handle is held here, and the four outputs are the test's own.
-        assert_ne!(unsafe { GetThreadTimes(handle.cast(), created, ended, kernel, user) }, 0);
-        let units: u64 = [times[2], times[3]].iter().map(|time| u64::from(time.dwLowDateTime)).sum();
-        units / 10_000
+        thread_time(self.card.thread.lock().unwrap().as_ref().unwrap())
     }
+}
+
+/// Milliseconds that a thread has run, which Windows counts in steps of 16.
+#[cfg(windows)]
+pub(crate) fn thread_time(thread: &JoinHandle<()>) -> u64 {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetThreadTimes;
+
+    let mut times = [FILETIME::default(); 4];
+    let [created, ended, kernel, user] = &mut times;
+    // SAFETY: the thread's handle is held here, and the four outputs are the test's own.
+    assert_ne!(unsafe { GetThreadTimes(thread.as_raw_handle().cast(), created, ended, kernel, user) }, 0);
+    let units: u64 = [times[2], times[3]].iter().map(|time| u64::from(time.dwLowDateTime)).sum();
+    units / 10_000
 }
 
 type Breaks = fn(&Guest, u64);

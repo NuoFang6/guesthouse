@@ -56,6 +56,34 @@ fn pci_slot_plan_never_collides_with_any_pvg_slot_in_1_to_31() {
 }
 
 #[test]
+fn hyper_v_s_network_card_is_asked_for_by_name_and_needs_hyper_v() {
+    let parse = |args: &[&str]| {
+        let base = ["--run-dir", "/tmp/r", "--kernel", "/vmlinuz"];
+        match MachineConfig::parse_args(base.iter().chain(args).copied()) {
+            Ok(CliParseOutcome::Run(cfg)) => Ok(*cfg),
+            Ok(_) => panic!("expected Run"),
+            Err(refused) => Err(refused),
+        }
+    };
+    assert_eq!(parse(&[]).unwrap().net_card, NetCard::Virtio);
+    assert_eq!(parse(&["--net-card", "virtio"]).unwrap().net_card, NetCard::Virtio);
+    assert!(parse(&["--net-card", "e1000"]).unwrap_err().contains("--net-card"));
+    let asked = ["--net-card", "hyperv", "--hyperv", "on"];
+    if !cfg!(windows) {
+        assert!(parse(&asked).unwrap_err().contains("--net-card hyperv"));
+        return;
+    }
+    let cfg = parse(&asked).unwrap();
+    assert_eq!(cfg.net_card, NetCard::HyperV);
+    // It's no PCI device.
+    assert_eq!(PciSlotPlan::from_config(&cfg).unwrap().net_bdf, None);
+    for without in [&["--hyperv", "off"][..], &[]] {
+        let refused = parse(&[&["--net-card", "hyperv"], without].concat()).unwrap_err();
+        assert!(refused.contains("--hyperv on"), "{refused}");
+    }
+}
+
+#[test]
 fn no_net_flag_omits_virtio_net_slot_and_rejects_kosm_net_conflict() {
     let base = [
         "--guest",

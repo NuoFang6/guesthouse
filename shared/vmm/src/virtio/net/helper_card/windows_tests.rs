@@ -4,7 +4,7 @@
 
 use std::cell::Cell;
 use std::net::{Ipv4Addr, UdpSocket};
-use std::process::{Command, Stdio};
+use std::process::{ChildStderr, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use kosm_bus_host::NetHostFwd;
@@ -48,7 +48,7 @@ fn the_helper_itself() {
 }
 
 /// This test program as a net helper.
-pub(super) fn helper(what: &str) -> NetHelperProgram {
+pub(crate) fn helper(what: &str) -> NetHelperProgram {
     let test = "virtio::net::helper_card::tests::the_helper_itself";
     // With more threads, the harness says so after a minute, and ends as nobody reads that.
     let mut arguments: Vec<_> = ["--exact", test, "--nocapture", "--test-threads=1"].map(Into::into).into();
@@ -303,16 +303,26 @@ fn a_thread_that_panicked_holds_up_neither_a_reset_nor_the_end() {
 }
 
 /// Runs one of this program's ignored tests in a process of its own, whose log nobody reads.
+pub(crate) fn run_without_a_log(test: &str) {
+    run_alone(test, drop);
+}
+
+/// As [`run_without_a_log`], but it returns the log.
+pub(crate) fn log_of(test: &str) -> String {
+    let read = |log| thread::spawn(|| std::io::read_to_string(log).unwrap());
+    run_alone(test, read).join().unwrap()
+}
+
 // The other process is this very program.
 #[allow(clippy::disallowed_methods)]
-pub(crate) fn run_without_a_log(test: &str) {
+fn run_alone<T>(test: &str, with_its_log: impl FnOnce(ChildStderr) -> T) -> T {
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--ignored", "--nocapture", "--test-threads=1"])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    drop(child.stderr.take());
+    let log = with_its_log(child.stderr.take().unwrap());
     let end = Instant::now() + 6 * PATIENCE;
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -325,6 +335,7 @@ pub(crate) fn run_without_a_log(test: &str) {
         thread::sleep(Duration::from_millis(5));
     };
     assert!(status.success(), "{test}: {status}");
+    log
 }
 
 #[test]

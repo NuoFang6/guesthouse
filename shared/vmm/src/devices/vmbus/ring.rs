@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering, fence};
 
 use super::gpadl::{Gpadl, PAGE};
 use super::proto::{le16, le32, le64};
-use super::{GpaRange, VmbusPacket, VmbusPacketKind, VmmError};
+use super::{BufferRange, COMPLETION_REQUESTED, GpaRange, VmbusPacket, VmbusPacketKind, VmmError};
 
 const WRITE: usize = 0;
 const READ: usize = 4;
@@ -17,6 +17,8 @@ const FEATURES: usize = 64;
 const FEAT_PENDING_SEND_SZ: u32 = 1;
 const DESCRIPTOR: usize = 16;
 const FOOTER: usize = 8;
+/// Only the host sends these.
+const TRANSFER_PAGES: u16 = 7;
 // len8 is a u16. This limit is tighter than a multi-MiB allocation cap.
 const MAX_PACKET: usize = u16::MAX as usize * 8;
 const MAX_RANGES: usize = 256;
@@ -249,24 +251,60 @@ impl Ring {
         transaction_id: u64,
         payload: &[u8],
     ) -> Result<Option<bool>, VmmError> {
+        self.send_with(kind as u16, flags, transaction_id, &[], payload)
+    }
+
+    /// As [`Self::send`], a packet that tells of data in a buffer the guest has named `buffer`. The guest says
+    /// with a completion when it has read it.
+    pub fn send_transfer_pages(
+        &self,
+        transaction_id: u64,
+        buffer: u16,
+        ranges: &[BufferRange],
+        payload: &[u8],
+    ) -> Result<Option<bool>, VmmError> {
+        if ranges.is_empty() || ranges.len() > MAX_RANGES {
+            return Err(invalid());
+        }
+        let mut header = Vec::with_capacity(8 + 8 * ranges.len());
+        header.extend(u32::from(buffer).to_le_bytes());
+        header.extend((ranges.len() as u32).to_le_bytes());
+        for range in ranges {
+            header.extend(range.len.to_le_bytes());
+            header.extend(range.offset.to_le_bytes());
+        }
+        self.send_with(TRANSFER_PAGES, COMPLETION_REQUESTED, transaction_id, &header, payload)
+    }
+
+    /// `extra` is the part of the packet's header after the descriptor, in whole qwords.
+    fn send_with(
+        &self,
+        kind: u16,
+        flags: u16,
+        transaction_id: u64,
+        extra: &[u8],
+        payload: &[u8],
+    ) -> Result<Option<bool>, VmmError> {
         let _dma = self.list.mem.begin_dma();
-        let bytes = self.packet_size(payload.len())?;
+        let bytes = self.packet_size(extra.len() + payload.len())?;
         let Some(indices) = self.reserve(bytes)? else {
             return Ok(None);
         };
         let old = indices.write;
         let padded = bytes - FOOTER;
         let mut descriptor = [0; DESCRIPTOR];
-        descriptor[0..2].copy_from_slice(&(kind as u16).to_le_bytes());
-        descriptor[2..4].copy_from_slice(&2u16.to_le_bytes());
+        let header = DESCRIPTOR + extra.len();
+        descriptor[0..2].copy_from_slice(&kind.to_le_bytes());
+        descriptor[2..4].copy_from_slice(&((header / 8) as u16).to_le_bytes());
         descriptor[4..6].copy_from_slice(&((padded / 8) as u16).to_le_bytes());
         descriptor[6..8].copy_from_slice(&flags.to_le_bytes());
         descriptor[8..16].copy_from_slice(&transaction_id.to_le_bytes());
         self.write(old, &descriptor)?;
+        self.write(old + DESCRIPTOR, extra)?;
         // Publish the last bytes together with their padding so even short
         // payloads use whole, aligned atomic words in aliased GPADL pages.
         let (full, tail) = payload.split_at(payload.len() & !7);
-        self.write(old + DESCRIPTOR, full)?;
+        self.write(old + header, full)?;
         if !tail.is_empty() {
             let mut last = [0; 8];
             last[..tail.len()].copy_from_slice(tail);

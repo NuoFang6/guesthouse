@@ -76,7 +76,8 @@ impl PciSlotPlan {
                 .or_else(|_| alloc_from(mask, 1, "no free PCI bus 0 slots"))
         };
 
-        let net_bdf = if !cfg.no_net && !cfg.kosm_net_active() {
+        let on_pci = cfg.net_card == NetCard::Virtio;
+        let net_bdf = if !cfg.no_net && !cfg.kosm_net_active() && on_pci {
             Some(alloc_preferred(&mut used_mask, 1)?)
         } else {
             None

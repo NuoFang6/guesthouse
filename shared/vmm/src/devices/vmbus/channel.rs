@@ -9,10 +9,11 @@ use std::thread::{self, JoinHandle};
 
 use crate::os::{AsRawObject, EventPoller, OwnedObject, PollEvent, RawObject, WakePipe, take_event};
 
+use super::gpadl::{GuestBuffer, Ready};
 use super::ring::Rings;
 use super::{
-    Bus, SynicBackend, VMBUS_MESSAGE_SINT, VmbusBridge, VmbusChannelHandle, VmbusChannelTransport,
-    VmbusDevice, VmbusPacket, VmbusPacketKind, VmmError,
+    BufferRange, Bus, SynicBackend, VMBUS_MESSAGE_SINT, VmbusBridge, VmbusChannelHandle,
+    VmbusChannelTransport, VmbusDevice, VmbusPacket, VmbusPacketKind, VmmError,
 };
 
 struct Channel {
@@ -21,11 +22,23 @@ struct Channel {
     vp: AtomicU32,
     synic: Arc<dyn SynicBackend>,
     rings: Mutex<Option<Rings>>,
+    /// The guest hasn't heard of what is in its ring. Only used with the rings locked.
+    owes_signal: AtomicBool,
+    buffers: Ready,
 }
 
 impl Channel {
     fn signal(&self) -> Result<(), VmmError> {
         self.synic.signal_event_flag(self.vp.load(Ordering::Acquire), VMBUS_MESSAGE_SINT, self.relid as u16)
+    }
+
+    /// Signals if that is due after a look at the rings. The guest can have the interrupt masked for a moment,
+    /// which says nothing about the rings, where everything is as it should be by now. As the next packet isn't
+    /// the first in the ring and needs no signal of its own, the one that was lost is made up for with it.
+    fn tell(&self, due: bool) {
+        if due || self.owes_signal.load(Ordering::Relaxed) {
+            self.owes_signal.store(self.signal().is_err(), Ordering::Relaxed);
+        }
     }
 }
 
@@ -63,25 +76,36 @@ impl VmbusChannelTransport for Channel {
     ) -> Result<bool, VmmError> {
         let guard = self.rings.lock().unwrap();
         let ring = &guard.as_ref().ok_or_else(closed)?.to_guest;
-        let Some(signal) = ring.send(kind, flags, transaction_id, payload)? else {
-            return Ok(false);
-        };
-        if signal {
-            self.signal()?;
-        }
-        Ok(true)
+        let sent = ring.send(kind, flags, transaction_id, payload)?;
+        self.tell(sent == Some(true));
+        Ok(sent.is_some())
+    }
+
+    fn send_transfer_pages(
+        &self,
+        transaction_id: u64,
+        buffer: u16,
+        ranges: &[BufferRange],
+        payload: &[u8],
+    ) -> Result<bool, VmmError> {
+        let guard = self.rings.lock().unwrap();
+        let ring = &guard.as_ref().ok_or_else(closed)?.to_guest;
+        let sent = ring.send_transfer_pages(transaction_id, buffer, ranges, payload)?;
+        self.tell(sent == Some(true));
+        Ok(sent.is_some())
+    }
+
+    fn guest_buffer(&self, handle: u32) -> Option<GuestBuffer> {
+        let open = self.rings.lock().unwrap();
+        open.as_ref().and_then(|_| self.buffers.buffer(self.relid, handle))
     }
 
     fn try_recv_packet(&self) -> Result<Option<VmbusPacket>, VmmError> {
         let guard = self.rings.lock().unwrap();
         let ring = &guard.as_ref().ok_or_else(closed)?.from_guest;
-        let Some((packet, signal)) = ring.recv()? else {
-            return Ok(None);
-        };
-        if signal {
-            self.signal()?;
-        }
-        Ok(Some(packet))
+        let received = ring.recv()?;
+        self.tell(received.as_ref().is_some_and(|(_, signal)| *signal));
+        Ok(received.map(|(packet, _)| packet))
     }
 
     fn notify_guest(&self) -> Result<(), VmmError> {
@@ -117,6 +141,7 @@ pub(super) struct OpenRequest<'a> {
     pub open_id: u32,
     pub gpadl: u32,
     pub vp: u32,
+    pub buffers: Ready,
     pub user_data: &'a [u8; 120],
 }
 
@@ -153,6 +178,8 @@ impl Binding {
             vp: AtomicU32::new(request.vp),
             synic,
             rings: Mutex::new(Some(rings)),
+            owes_signal: AtomicBool::new(false),
+            buffers: request.buffers,
         });
         let binding =
             Arc::new(Self { gpadl: request.gpadl, channel, device, event, callback: Mutex::new(()) });

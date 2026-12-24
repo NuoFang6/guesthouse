@@ -3,6 +3,8 @@
 
 mod channel;
 mod gpadl;
+#[cfg(any(target_os = "linux", windows))]
+pub mod netvsp;
 mod proto;
 mod ring;
 pub mod synic;
@@ -22,6 +24,7 @@ use crate::mem::GuestMemory;
 
 use channel::{Binding, Offer, Worker};
 use gpadl::Gpadls;
+pub use gpadl::GuestBuffer;
 use proto::{Contact, MAX_PENDING};
 pub use proto::{
     VMBUS_VERSION_WIN8_1, VMBUS_VERSION_WIN10, VMBUS_VERSION_WIN10_V4_1, VMBUS_VERSION_WIN10_V5,
@@ -130,6 +133,16 @@ pub struct GpaRange {
     pub len: u64,
 }
 
+/// A part of a [`GuestBuffer`], as a transfer page packet tells the guest of it.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct BufferRange {
+    pub offset: u32,
+    pub len: u32,
+}
+
+/// The flag of a packet whose receiver has to answer with a completion.
+pub const COMPLETION_REQUESTED: u16 = 1;
+
 /// Decoded VMBus ring packet exchanged between guest and host device backend.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VmbusPacket {
@@ -167,6 +180,20 @@ pub trait VmbusChannelTransport: Send + Sync {
         transaction_id: u64,
         payload: &[u8],
     ) -> Result<bool, VmmError>;
+    /// Sends a packet about data in the guest's buffer that it has given the number `buffer`.
+    fn send_transfer_pages(
+        &self,
+        _transaction_id: u64,
+        _buffer: u16,
+        _ranges: &[BufferRange],
+        _payload: &[u8],
+    ) -> Result<bool, VmmError> {
+        Err(VmmError::unsupported("this channel has no buffers beside its ring"))
+    }
+    /// The buffer that the guest has made known on this channel by this handle, if it's one of whole pages.
+    fn guest_buffer(&self, _handle: u32) -> Option<GuestBuffer> {
+        None
+    }
     fn try_recv_packet(&self) -> Result<Option<VmbusPacket>, VmmError>;
     fn notify_guest(&self) -> Result<(), VmmError>;
     fn set_host_interrupt_mask(&self, masked: bool);
@@ -227,7 +254,7 @@ impl VmbusChannelHandle {
         transaction_id: u64,
         need_comp: bool,
     ) -> Result<bool, VmmError> {
-        let flags = if need_comp { 0x0001 } else { 0 };
+        let flags = if need_comp { COMPLETION_REQUESTED } else { 0 };
         self.send_packet(VmbusPacketKind::Inband, flags, transaction_id, payload)
     }
 
@@ -235,6 +262,25 @@ impl VmbusChannelHandle {
     #[inline]
     pub fn send_completion(&self, payload: &[u8], transaction_id: u64) -> Result<bool, VmmError> {
         self.send_packet(VmbusPacketKind::Completion, 0, transaction_id, payload)
+    }
+
+    /// Tells the guest of data in the buffer it calls `buffer`. It's the guest's until its completion with this
+    /// `transaction_id`. `Ok(false)` as with [`Self::send_packet`].
+    #[inline]
+    pub fn send_transfer_pages(
+        &self,
+        transaction_id: u64,
+        buffer: u16,
+        ranges: &[BufferRange],
+        payload: &[u8],
+    ) -> Result<bool, VmmError> {
+        self.0.send_transfer_pages(transaction_id, buffer, ranges, payload)
+    }
+
+    /// The buffer that the guest has made known on this channel by the GPADL `handle`.
+    #[inline]
+    pub fn guest_buffer(&self, handle: u32) -> Option<GuestBuffer> {
+        self.0.guest_buffer(handle)
     }
 
     /// Pop the next packet from the guest->host ring, or `Ok(None)` when the ring is empty.
@@ -428,7 +474,7 @@ impl Bus {
                 offer.device.on_reset();
             }
         }
-        self.gpadls = Gpadls::default();
+        self.gpadls.clear();
         self.contact = None;
     }
 }

@@ -27,7 +27,7 @@ struct Synic {
     replies: Mutex<VecDeque<Vec<u8>>>,
     events: Mutex<Vec<(u32, u16)>>,
     slot_busy: AtomicBool,
-    /// The guest has no place for messages.
+    /// The guest takes neither messages nor signals.
     sint_off: AtomicBool,
     single_slot: AtomicBool,
     eventfd_supported: AtomicBool,
@@ -66,6 +66,9 @@ impl SynicBackend for Synic {
 
     fn signal_event_flag(&self, vp: u32, sint: u8, flag: u16) -> Result<(), VmmError> {
         assert_eq!(sint, 2);
+        if self.sint_off.load(Ordering::Acquire) {
+            return Err(VmmError::NoDevice);
+        }
         self.events.lock().unwrap().push((vp, flag));
         Ok(())
     }
@@ -451,6 +454,38 @@ fn full_ring_pending_send_recovery_mask_and_padding() {
     assert_eq!(g.synic.events.lock().unwrap().len(), 2);
     channel.notify_guest().unwrap();
     assert_eq!(g.synic.events.lock().unwrap().len(), 3);
+}
+
+/// A guest can have the interrupt masked just when the host is done with a ring. The packet is there all the same,
+/// and the guest hears of it with the next.
+#[test]
+fn a_signal_that_is_not_delivered_breaks_no_ring_and_is_made_up_for() {
+    type Moves = fn(&VmbusChannelHandle) -> Result<bool, VmmError>;
+    let packets: [Moves; 3] = [
+        |channel| channel.send_inband(b"x", 1, false),
+        |channel| channel.send_transfer_pages(1, 7, &[BufferRange { offset: 0, len: 8 }], b"x"),
+        |channel| channel.try_recv_packet().map(|packet| packet.is_some()),
+    ];
+    for moves in packets {
+        let g = Guest::new();
+        let channel = g.opened(0x50003);
+        let signals = || g.synic.events.lock().unwrap().len();
+        g.tx(0, &packet(6, &[], b"request!", 1, 0));
+        // It waits for nearly all of its ring, which is there after this packet.
+        g.mem.write_u32_le(TX + 12, 8184).unwrap();
+
+        g.synic.sint_off.store(true, Ordering::Release);
+        assert_eq!(moves(&channel), Ok(true));
+        assert_eq!(channel.try_recv_packet().map(|_| ()), Ok(()));
+        g.synic.sint_off.store(false, Ordering::Release);
+        assert_eq!(signals(), 0);
+
+        // The guest has read nothing meanwhile, so none of these is a reason for a signal.
+        for _ in 0..2 {
+            assert_eq!(channel.try_recv_packet(), Ok(None));
+            assert_eq!(signals(), 1, "it hears of it once");
+        }
+    }
 }
 
 #[test]

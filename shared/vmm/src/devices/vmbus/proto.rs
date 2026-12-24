@@ -177,6 +177,7 @@ impl Bus {
             open_id: le32(msg, 12),
             gpadl,
             vp,
+            buffers: self.gpadls.ready(),
             user_data: msg[28..148].try_into().unwrap(),
         };
         offer.open = Some(Binding::open(

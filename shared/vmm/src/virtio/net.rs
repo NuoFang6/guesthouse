@@ -18,7 +18,7 @@
 //! net helper's.
 
 #[cfg(any(target_os = "linux", windows))]
-mod helper_card;
+pub(crate) mod helper_card;
 #[cfg(target_os = "macos")]
 mod ipv6;
 #[cfg(target_os = "macos")]

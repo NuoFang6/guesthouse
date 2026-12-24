@@ -3,7 +3,7 @@
 
 use super::{
     BootOrder, DEFAULT_LINUX_PVG_SLOT, DEFAULT_VIRTIO_NET_MTU, DiskController, DiskCowMode, DiskSpec,
-    GuestOs, HypervMode, MachineConfig, SmmMode,
+    GuestOs, HypervMode, MachineConfig, NetCard, SmmMode,
 };
 use crate::virtio::blk::BlockFlushMode;
 use crate::virtio::net::parse_mac;
@@ -151,6 +151,7 @@ impl MachineConfig {
                     let v = next_val("--no-net", &mut iter)?;
                     cfg.no_net = parse_bool_flag("--no-net", &v)?;
                 }
+                "--net-card" => cfg.net_card = NetCard::parse(&next_val("--net-card", &mut iter)?)?,
                 "--mac" => {
                     let v = next_val("--mac", &mut iter)?;
                     cfg.mac = parse_mac(&v)?;
@@ -633,6 +634,8 @@ Options:
   --disk-nocache <0|1>            Use Darwin F_NOCACHE on disk files (default: 0)
   --ram-swap-mb <MiB>             Built-in ram-swap (pv-hswap) size in MiB (default: 0)
   --no-net <0|1>                  Disable networking (omit 00:01.0 virtio-net-pci; default: 0)
+  --net-card <virtio|hyperv>      The guest's network card. Windows brings a driver along for hyperv, which is on
+                                  the VMBus and needs --hyperv (Windows, default: virtio)
   --mac <xx:xx:xx:xx:xx:xx>       Guest MAC address
   --hostfwd <tcp|udp:host:guest>  Forward 127.0.0.1:host -> 10.0.2.15:guest (repeatable)
   --mtu <bytes>                   NIC MTU (default: 32768 with Kosm-Net, else 1500)

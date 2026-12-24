@@ -12,7 +12,7 @@ use crate::os::{EventPoller, PollEvent, WakePipe};
 const KICK: u64 = 0;
 const HELPER: u64 = 1;
 
-pub(super) struct Wake {
+pub(crate) struct Wake {
     kick: WakePipe,
     everything: EventPoller,
     /// For after the helper's end, whose event stays signaled.
@@ -21,12 +21,12 @@ pub(super) struct Wake {
 
 /// Has the helper forget the guest's connections. That takes as long as the helper does, or until the driver
 /// isn't there any more that it is for.
-pub(super) fn reset(bridge: &NetHelperFrameBridge, wanted: impl Fn() -> bool) {
+pub(crate) fn reset(bridge: &NetHelperFrameBridge, wanted: impl Fn() -> bool) {
     bridge.reset(wanted);
 }
 
 impl Wake {
-    pub(super) fn new(bridge: &NetHelperFrameBridge) -> io::Result<Self> {
+    pub(crate) fn new(bridge: &NetHelperFrameBridge) -> io::Result<Self> {
         let kick = WakePipe::new()?;
         let (everything, only_kicks) = (EventPoller::new()?, EventPoller::new()?);
         for poller in [&everything, &only_kicks] {
@@ -41,12 +41,12 @@ impl Wake {
         Ok(Self { kick, everything, only_kicks })
     }
 
-    pub(super) fn kick(&self) {
+    pub(crate) fn kick(&self) {
         self.kick.wake();
     }
 
     /// Sleeps until a kick or the helper, if there still is one. `true` when it was the helper.
-    pub(super) fn wait(&self, helper: Option<&NetHelperFrameBridge>) -> bool {
+    pub(crate) fn wait(&self, helper: Option<&NetHelperFrameBridge>) -> bool {
         let poller = if helper.is_some() { &self.everything } else { &self.only_kicks };
         let mut events = [PollEvent::default(); 3];
         // It has nothing to fail on, as the poller has handles of its own.

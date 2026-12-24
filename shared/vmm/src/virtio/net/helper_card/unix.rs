@@ -9,25 +9,25 @@ use kosm_bus_host::net::NetHelperFrameBridge;
 
 use crate::devices::vmbus::synic::new_eventfd;
 
-pub(super) struct Wake(File);
+pub(crate) struct Wake(File);
 
 /// Has the helper forget the guest's connections.
-pub(super) fn reset(bridge: &NetHelperFrameBridge, _wanted: impl Fn() -> bool) {
+pub(crate) fn reset(bridge: &NetHelperFrameBridge, _wanted: impl Fn() -> bool) {
     bridge.reset();
 }
 
 impl Wake {
-    pub(super) fn new(_bridge: &NetHelperFrameBridge) -> io::Result<Self> {
+    pub(crate) fn new(_bridge: &NetHelperFrameBridge) -> io::Result<Self> {
         new_eventfd().map(Self)
     }
 
-    pub(super) fn kick(&self) {
+    pub(crate) fn kick(&self) {
         // It can only fail with the count full, and then the thread is already due.
         let _ = (&self.0).write(&1u64.to_ne_bytes());
     }
 
     /// Sleeps until a kick or the helper, if there still is one. `true` when it was the helper.
-    pub(super) fn wait(&self, helper: Option<&NetHelperFrameBridge>) -> bool {
+    pub(crate) fn wait(&self, helper: Option<&NetHelperFrameBridge>) -> bool {
         // poll(2) passes over a negative descriptor.
         let helper = helper.and_then(NetHelperFrameBridge::wake_fd).unwrap_or(-1);
         let entry = |fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };

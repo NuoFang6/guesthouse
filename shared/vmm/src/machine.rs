@@ -227,6 +227,26 @@ impl HypervMode {
     }
 }
 
+/// The network card of a guest without Kosm-Net (`--net-card <virtio|hyperv>`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum NetCard {
+    #[default]
+    Virtio,
+    /// The one on Hyper-V's VMBus, which Windows brings a driver along for. On a Windows host alone.
+    HyperV,
+}
+
+impl NetCard {
+    /// Parse a `--net-card` value (`"virtio"` or `"hyperv"`).
+    pub fn parse(v: &str) -> Result<Self, String> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "virtio" => Ok(Self::Virtio),
+            "hyperv" => Ok(Self::HyperV),
+            other => Err(format!("invalid --net-card '{other}' (expected virtio or hyperv)")),
+        }
+    }
+}
+
 /// Resolve whether x86_64 Q35 SMM should be enabled for `cfg` given host KVM SMM support
 /// (`KVM_CAP_X86_SMM` + `KVM_CAP_MULTI_ADDRESS_SPACE >= 2`).
 ///
@@ -299,6 +319,7 @@ pub struct MachineConfig {
     pub disk_nocache: bool,
     pub ram_swap_mb: u64,
     pub no_net: bool,
+    pub net_card: NetCard,
     pub mac: [u8; 6],
     pub hostfwds: Vec<NetHostFwd>,
     pub mtu: u16,
@@ -454,6 +475,7 @@ impl Default for MachineConfig {
             disk_nocache: false,
             ram_swap_mb: 0,
             no_net: false,
+            net_card: NetCard::default(),
             mac: DEFAULT_GUEST_MAC,
             hostfwds: Vec::new(),
             mtu: DEFAULT_VIRTIO_NET_MTU,

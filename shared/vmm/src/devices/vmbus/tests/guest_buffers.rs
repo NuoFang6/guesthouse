@@ -66,6 +66,120 @@ fn aliased_gpadl_payload_and_control_accesses_preserve_whole_words() {
     });
 }
 
+/// The guest's memory for a device's data, by a GPADL of its own: three pages, in no order.
+const LENT: u32 = HANDLE + 7;
+const LENT_PFNS: [u64; 3] = [40, 33, 47];
+
+fn lend(g: &Guest) {
+    let mut msg = header(&LENT_PFNS, 3);
+    msg[12..16].copy_from_slice(&LENT.to_le_bytes());
+    g.post(&msg);
+    assert_eq!(g.reply(10), message(10, &[1, LENT, 0]));
+}
+
+#[test]
+fn a_buffer_is_the_device_s_until_the_guest_takes_it_back() {
+    let g = Guest::new();
+    let channel = g.opened(0x50003);
+    assert!(channel.guest_buffer(LENT).is_none());
+    lend(&g);
+    let buffer = channel.guest_buffer(LENT).unwrap();
+    assert_eq!(buffer.len(), 3 * 4096);
+    assert!(channel.guest_buffer(LENT + 1).is_none());
+
+    // From one page into the next, which is elsewhere.
+    buffer.write(4092, b"over the").unwrap();
+    let mut halves = [[0; 4]; 2];
+    g.mem.read_bytes((40 << 12) + 4092, &mut halves[0]).unwrap();
+    g.mem.read_bytes(33 << 12, &mut halves[1]).unwrap();
+    assert_eq!(halves.concat(), b"over the");
+    let mut back = [0; 8];
+    buffer.read(4092, &mut back).unwrap();
+    assert_eq!(&back, b"over the");
+
+    let mut all = vec![0; 3 * 4096];
+    buffer.read(0, &mut all).unwrap();
+    for (offset, len) in [(3 * 4096, 4), (3 * 4096 - 4, 8), (0, 3 * 4096 + 4), (usize::MAX - 3, 8)] {
+        assert!(buffer.read(offset, &mut vec![0; len]).is_err(), "{len} bytes at {offset}");
+        assert!(buffer.write(offset, &vec![1; len]).is_err(), "{len} bytes at {offset}");
+    }
+    assert!(buffer.write(2, b"word").is_err() && buffer.write(0, b"odd").is_err());
+
+    // The answer that the guest may use its pages again comes after the last access to them.
+    g.post(&message(11, &[1, LENT]));
+    assert_eq!(g.reply(12), message(12, &[LENT]));
+    assert!(channel.guest_buffer(LENT).is_none());
+    assert!(buffer.write(0, b"late").is_err() && buffer.read(0, &mut back).is_err());
+    let mut kept = [0; 4];
+    g.mem.read_bytes(40 << 12, &mut kept).unwrap();
+    assert_eq!(kept, [0; 4]);
+    assert!(channel.is_open());
+}
+
+#[test]
+fn a_buffer_ends_with_the_channel_s_release_an_unload_and_a_reset() {
+    type Ends = fn(&Guest);
+    let ends: [(&str, Ends); 4] = [
+        ("release", |g| g.post(&message(13, &[1]))),
+        ("unload", |g| g.post(&message(16, &[]))),
+        ("reset", |g| g.bridge.reset()),
+        ("shutdown", |g| g.bridge.shutdown()),
+    ];
+    for (what, end) in ends {
+        let g = Guest::new();
+        let channel = g.opened(0x50003);
+        lend(&g);
+        let buffer = channel.guest_buffer(LENT).unwrap();
+        // A closed channel names no buffers, and those it has named stay the device's until it hears of the end.
+        g.post(&message(7, &[1]));
+        assert!(channel.guest_buffer(LENT).is_none());
+        buffer.write(0, b"here").unwrap();
+        end(&g);
+        assert!(buffer.write(0, b"late").is_err(), "{what}");
+        assert_eq!(g.mem.read_u32_le(40 << 12), Some(u32::from_le_bytes(*b"here")), "{what}");
+    }
+}
+
+#[test]
+fn a_list_that_isn_t_of_whole_pages_is_no_buffer() {
+    let g = Guest::new();
+    let channel = g.opened(0x50003);
+    let mut msg = header(&LENT_PFNS, 3);
+    msg[12..16].copy_from_slice(&LENT.to_le_bytes());
+    msg[20..24].copy_from_slice(&(3 * 4096u32 - 8).to_le_bytes());
+    g.post(&msg);
+    assert_eq!(g.reply(10), message(10, &[1, LENT, 0]));
+    assert!(channel.guest_buffer(LENT).is_none());
+}
+
+#[test]
+fn a_transfer_page_packet_names_its_ranges_before_its_payload() {
+    let g = Guest::new();
+    let channel = g.opened(0x50003);
+    let ranges = [BufferRange { offset: 0x1000, len: 60 }, BufferRange { offset: 0x3000, len: 1514 }];
+    // Over the ring's end, so that it wraps within the ranges.
+    let start = 8192 - 32;
+    g.mem.write_u32_le(RX, start as u32).unwrap();
+    g.mem.write_u32_le(RX + 4, start as u32).unwrap();
+    assert!(channel.send_transfer_pages(0x77, 0xcafe, &ranges, b"what it is").unwrap());
+    let mut header = Vec::new();
+    for word in [0xcafeu32, 2, 60, 0x1000, 1514, 0x3000] {
+        header.extend(word.to_le_bytes());
+    }
+    let mut wanted = packet(7, &header, b"what it is", 0x77, start);
+    wanted[6] = 1;
+    assert_eq!(g.rx(start, wanted.len()), wanted);
+    assert_eq!(*g.synic.events.lock().unwrap(), [(0, 1)]);
+
+    assert!(channel.send_transfer_pages(1, 0, &[], b"").is_err());
+    assert!(channel.send_transfer_pages(1, 0, &[ranges[0]; 257], b"").is_err());
+    // Without room, nothing is written, and the guest is asked to say when there is some.
+    g.mem.write_u32_le(RX, 0).unwrap();
+    g.mem.write_u32_le(RX + 4, 48).unwrap();
+    assert!(!channel.send_transfer_pages(1, 0, &ranges[..1], &[0; 32]).unwrap());
+    assert_eq!((g.mem.read_u32_le(RX), g.mem.read_u32_le(RX + 12)), (Some(0), Some(72)));
+}
+
 #[test]
 fn gpadl_malformed_fragments_and_multiple_ranges() {
     let g = Guest::new();

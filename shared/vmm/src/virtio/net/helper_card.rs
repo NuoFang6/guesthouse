@@ -27,7 +27,7 @@ use crate::virtio::queue::{Descriptor, Virtqueue};
 
 #[cfg_attr(target_os = "linux", path = "helper_card/unix.rs")]
 #[cfg_attr(windows, path = "helper_card/windows.rs")]
-mod wake;
+pub(crate) mod wake;
 
 #[cfg(windows)]
 pub use wake::NET_HELPER;
@@ -423,10 +423,10 @@ fn write_frame(mem: &GuestMemory, descs: &[Descriptor], frame: &[u8]) -> Option<
 
 #[cfg(test)]
 #[path = "helper_card/test_guest.rs"]
-mod test_guest;
+pub(crate) mod test_guest;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "helper_card_tests.rs"]
 mod tests;
 #[cfg(all(test, windows))]
 #[path = "helper_card/windows_tests.rs"]
-mod tests;
+pub(crate) mod tests;
