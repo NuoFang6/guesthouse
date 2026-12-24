@@ -12,6 +12,7 @@ mod scm;
 mod security;
 mod session;
 mod shown;
+mod to_helper;
 pub(crate) mod viewer;
 
 use crate::report_parts::{tail_file, without_refusals};

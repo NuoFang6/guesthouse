@@ -126,6 +126,27 @@ fn a_guest_that_writes_more_than_is_read_waits() {
     drop(writes.join().unwrap());
 }
 
+/// The other line goes on meanwhile.
+#[test]
+fn a_line_is_free_again_once_the_guest_has_ended_its_connection() {
+    let (lines, mut ends) = with_vmm(2);
+    let line = Arc::clone(&lines.lock()[0]);
+    let (mut call, number) = dialled(&lines, &ends[0], &mut 0);
+    let mut other = call.try_clone().unwrap();
+    let writes = thread::spawn(move || other.write_all(&[7; 1 << 20]).map_err(|error| error.kind()));
+    let (_second, _) = dialled(&lines, &ends[1], &mut 0);
+    assert!(lines.dial().err().unwrap().to_string().contains("as many as"));
+    assert!(!writes.is_finished());
+    let Ends { from, to } = ends.remove(0);
+    link::write(&to, Kind::Close, number, &[]).unwrap();
+    assert_eq!(call.read(&mut [0; 1]).unwrap(), 0);
+    // The VMM passes over what is for a connection that has ended.
+    thread::spawn(move || while let Ok(Some(_)) = link::read(&from, &mut Vec::new()) {});
+    assert_eq!(writes.join().unwrap(), Err(ErrorKind::BrokenPipe));
+    call.close();
+    assert!(line.lock().now == Now::Free);
+}
+
 #[test]
 fn all_of_it_ends_with_the_vmm_and_the_next_one_has_lines_of_its_own() {
     let (lines, ends) = with_vmm(2);

@@ -1,9 +1,10 @@
-//! SSH to a guest without a network, by the real VMM in its container. The guest listens where its sshd's socket
-//! would.
+//! What this PC calls in a guest, by the real VMM in its container: SSH without a network, and the screen helper. The
+//! guest listens where its sshd's socket would, or the helper.
 
 use super::*;
-use crate::ssh::port_free;
+use crate::ssh::{Dial, port_free};
 use guest::{DATA_AT, calls, program};
+use guesthouse_frames_core::wire::SESSION_PORT;
 use std::io::Write;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 
@@ -12,7 +13,7 @@ const ASKS: &[u8] = b"guesthouse: from this PC\n";
 const ANSWER: &[u8] = b"guesthouse: from the guest";
 
 /// Answers twice, the second time in a connection that the guest ends itself, and restarts.
-fn answers_and_restarts() -> Vec<u8> {
+fn answers_and_restarts(port: u32) -> Vec<u8> {
     let [write, close, socket, accept, receive, bind, listen, pause, reboot] =
         [1, 3, 41, 43, 45, 49, 50, 35, 169];
     let [vsock, stream, any] = [40u64, 1, 0xffff_ffff];
@@ -25,7 +26,7 @@ fn answers_and_restarts() -> Vec<u8> {
         data.extend(bytes);
         at
     };
-    let address = put(&[(vsock | 22 << 32).to_le_bytes(), any.to_le_bytes()].concat());
+    let address = put(&[(vsock | u64::from(port) << 32).to_le_bytes(), any.to_le_bytes()].concat());
     let (listens, answer, room) = (put(LISTENS.as_bytes()), put(ANSWER), put(&[0; ASKS.len()]));
     let second = put(&[1u64.to_le_bytes(), 0u64.to_le_bytes()].concat());
     // 0 to 2 are the console.
@@ -74,8 +75,8 @@ fn a_guest_without_a_network_is_reached_on_this_pcs_port_again_after_a_restart()
     let folder = Folder::new("ssh");
     let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
     let settings = BootSettings { ssh_port: Some(port), ..real_settings(&folder) };
-    let Some(ready) = real_with(&folder, answers_and_restarts(), settings, None, None) else { return };
-    assert!(ready.network.is_none() && ready.calls == Some(port));
+    let Some(ready) = real_with(&folder, answers_and_restarts(22), settings, None, None) else { return };
+    assert!(ready.network.is_none() && ready.calls == Some(Called::Ssh(port)));
     let watched = Watched::default();
     run_for_a_while(&watched, &ready, || {
         for _ in 0..4 {
@@ -97,6 +98,43 @@ fn a_guest_without_a_network_is_reached_on_this_pcs_port_again_after_a_restart()
     assert!(port_free(port), "it's nobody's any more");
 }
 
+/// The guest isn't Windows, but it's said to have it, and listens where Windows' helper does.
+#[test]
+fn a_windows_guests_screen_helper_is_reached_again_after_a_restart() {
+    let folder = Folder::new("helper");
+    tpm::make_state(&folder, Kind::Builtin);
+    let (guest, none) = (answers_and_restarts(SESSION_PORT), folder.path("none"));
+    let Some(ready) = real_with(&folder, guest, real_settings(&folder), None, Some(none)) else { return };
+    assert_eq!(ready.calls, Some(Called::Helper));
+    let watched = Watched::default();
+    run_for_a_while(&watched, &ready, || {
+        let end = Instant::now() + LIMIT;
+        // It stays the same over the restarts.
+        let helper = loop {
+            if let Some(helper) = watched.running.reach(&ready.name).and_then(|reach| reach.helper) {
+                break helper;
+            }
+            assert!(Instant::now() < end, "it doesn't start");
+            thread::sleep(Duration::from_millis(10));
+        };
+        for _ in 0..4 {
+            let mut answer = Vec::new();
+            while answer.is_empty() {
+                assert!(Instant::now() < end, "the guest doesn't answer");
+                let Ok(mut call) = helper.dial() else { continue };
+                let _ = call.write_all(ASKS).and_then(|()| call.read_to_end(&mut answer));
+                call.close();
+            }
+            assert_eq!(answer, ANSWER);
+        }
+        watched.stop.store(true, Ordering::SeqCst);
+        watched.wait_for(&Event::State(State::Stopping));
+        watched.stop.store(true, Ordering::SeqCst);
+    });
+    let said = watched.log();
+    assert!(!said.iter().any(|event| matches!(event, Event::Problem(_))), "{said:?}");
+}
+
 /// The VMM takes no calls for a guest without Hyper-V's sockets, so the machine starts without them.
 #[test]
 fn a_guest_that_may_run_machines_of_its_own_has_no_ssh_without_a_network() {
@@ -110,7 +148,7 @@ fn a_guest_that_may_run_machines_of_its_own_has_no_ssh_without_a_network() {
     let parts = Parts { vmm, sound_helper: None, start: Some(start), ..Parts::in_folder(&folder.0) };
     let running = Running::with(parts);
     let made = ready(&settings, &HeldShares::default(), &running).unwrap();
-    assert!(made.calls == Some(2201) && made.told.is_empty(), "{:?}", made.told);
+    assert!(made.calls == Some(Called::Ssh(2201)) && made.told.is_empty(), "{:?}", made.told);
     drop(made);
     let nested = BootSettings { nested_virtualization: true, ..settings };
     let made = ready(&nested, &HeldShares::default(), &running).unwrap();

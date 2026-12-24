@@ -16,6 +16,8 @@
 //! ([`super::shown`]). The VMM takes the keyboard and the pointer from one of them at a time, first of all
 //! from the window that the person is in. It can let go of a viewer's pipe for these, and a guest that restarts can get
 //! another VMM with pipes and memory of its own. The viewer is given the next one of either ([`follow`]), so it stays.
+//! An MCP client's viewer also gets a way to the screen helper in a Windows guest, through the service
+//! ([`super::to_helper`]).
 
 use std::collections::HashMap;
 use std::io::ErrorKind;
@@ -32,8 +34,10 @@ use guesthouse_hcs::serial::{OpenError, SerialPort, Server};
 use guesthouse_hcs::system::ComputeSystem;
 use guesthouse_host_windows::windows::native_vmm::{Now, Reach, Run, Running};
 
+use super::mcp_screen::MCP_PIPE;
 use super::session::{self, Viewer};
 use super::shown::{Begun, By, Shown};
+use super::to_helper;
 
 #[cfg(test)]
 mod tests;
@@ -130,6 +134,8 @@ pub enum Gets {
     Nothing,
     /// The keyboard and the pointer.
     Input,
+    /// And the way to a Windows guest's screen helper, which is for an MCP client's viewer.
+    InputAndHelper,
     /// And the way to copy and paste, which is for a person's window alone.
     InputAndClipboard,
 }
@@ -138,7 +144,9 @@ impl Gets {
     fn by(args: &[&str], linux: bool) -> Self {
         if args.contains(&SNAPSHOT) {
             Self::Nothing
-        } else if linux && !args.contains(&super::mcp_screen::MCP_PIPE) {
+        } else if args.contains(&MCP_PIPE) {
+            Self::InputAndHelper
+        } else if linux {
             Self::InputAndClipboard
         } else {
             Self::Input
@@ -323,13 +331,25 @@ impl Window for OfMachine {
 
 /// The record for the viewer of the machine `name` that Guesthouse's own VMM runs, which is process `pid`. What
 /// it `gets` is put into that process. A copy of the pipe for the input comes with it, if this opened that.
+///
+/// An MCP client's viewer gets the way to the screen helper too. It leads to each next VMM's guest as well, and the
+/// helper serves one connection at a time, so no later record has another.
 pub fn own_handoff(
     name: &str,
     reach: &Reach,
     pid: u32,
     gets: Gets,
 ) -> Result<(Handoff, Option<SerialPort>), String> {
-    OpenVmm::open(name, reach, gets)?.put_into(name, pid)
+    let (mut handoff, input) = OpenVmm::open(name, reach, gets)?.put_into(name, pid)?;
+    if let Some(OwnVmm::Open { helper: its, .. }) = &mut handoff.own_vmm
+        && let Some(helper) = reach.helper.as_ref().filter(|_| gets == Gets::InputAndHelper)
+    {
+        // Without it, all but the clipboard works.
+        *its = to_helper::start(helper.clone(), pid)
+            .inspect_err(|error| super::log(&format!("{name}'s way to its screen helper: {error}")))
+            .ok();
+    }
+    Ok((handoff, input))
 }
 
 fn own_record(name: &str, own_vmm: OwnVmm) -> Handoff {
@@ -415,6 +435,7 @@ impl OpenVmm {
                 put(pipe.as_handle(), Rights::Same, "clipboard").inspect_err(|error| super::log(error)).ok()
             }),
             machine,
+            helper: None,
         };
         Ok((own_record(name, own_vmm), input))
     }

@@ -98,10 +98,22 @@ fn needs_hyper_vs_devices(guest: Guest) -> bool {
     guest == Guest::Windows
 }
 
-/// The port of this PC that leads to the guest's SSH over a Hyper-V socket. With a network it's one of the network's
-/// forwards instead, and a guest that isn't set up yet has no SSH.
-pub fn call_port(settings: &BootSettings, record: &Record) -> Option<u16> {
-    settings.ssh_port.filter(|_| !settings.network && record.guest == Guest::Linux && record.installed)
+/// What this PC calls in the guest over a Hyper-V socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Called {
+    /// SSH, from this port of this PC.
+    Ssh(u16),
+    /// Guesthouse's screen helper in Windows, from the service alone.
+    Helper,
+}
+
+/// Windows always has the helper. Linux has SSH, but with a network that's one of the network's forwards instead, and
+/// a guest that isn't set up yet has none.
+pub fn called(settings: &BootSettings, record: &Record) -> Option<Called> {
+    match record.guest {
+        Guest::Windows => Some(Called::Helper),
+        Guest::Linux => settings.ssh_port.filter(|_| !settings.network && record.installed).map(Called::Ssh),
+    }
 }
 
 /// Where the guest looks for its shared folders, which is where Hyper-V has them for it.
@@ -549,7 +561,7 @@ pub fn is_setting_up(record: &Record) -> bool {
 
 /// The ports of this PC that lead to one of the guest's. They are listened on for the guest's network. With a
 /// network, a Linux guest's SSH is one of them, and stays on the loopback. Without one it's reached by a Hyper-V
-/// socket: see [`call_port`].
+/// socket: see [`called`].
 fn forwards(settings: &BootSettings, record: &Record) -> Vec<(u16, u16)> {
     let ssh = settings.ssh_port.filter(|_| record.guest == Guest::Linux).map(|port| (port, SSH));
     let others = settings.forwards.iter().map(|forward| (forward.host_port, forward.guest_port));

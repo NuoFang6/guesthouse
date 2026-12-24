@@ -35,6 +35,8 @@ pub mod measure;
 pub mod pill;
 pub mod preview;
 #[cfg(windows)]
+pub mod to_helper;
+#[cfg(windows)]
 pub mod vail;
 #[cfg(windows)]
 pub mod viewer;

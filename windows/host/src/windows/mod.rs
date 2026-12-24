@@ -345,8 +345,8 @@ fn give_remoteman(
 }
 
 /// What Guesthouse's own VMM gives a Windows guest at each start. It refuses a machine with a card, and shows the
-/// screen in the app itself, so the guest needs nothing for those. Other devices view it through remoteman, which it
-/// has as on Hyper-V.
+/// screen in the app itself, so the guest needs nothing for those but the screen's helper. Other devices view it
+/// through remoteman, which it has as on Hyper-V.
 fn refresh_windows_report(
     disk: &Path,
     shares: &[Share],
@@ -360,6 +360,7 @@ fn refresh_windows_report(
         remove_leftovers(windows, sink);
         clock::tell(disk, windows, true)?;
         give_share(windows, shares, sink)?;
+        display::give_helper(windows, sink)?;
     }
     give_report_if_it_can(windows.as_ref(), hosts, sink)?;
     windows.map_or(Ok(()), |windows| give_remoteman(disk, &windows, None, sink))
