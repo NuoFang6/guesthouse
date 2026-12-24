@@ -8,7 +8,7 @@ use crate::failure::{Failure, Result};
 use crate::guest_shell::ShellAnswer;
 use crate::machine::Kind;
 use crate::pause;
-use crate::vm_control::{VmmControl, vm_in_slot};
+use crate::vm_control::{Stop, VmmControl, vm_in_slot};
 use guesthouse_daemon::park::Op;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -121,7 +121,7 @@ fn take(task: &mut Task, steps: &[Step]) -> Result<()> {
 fn one(task: &mut Task, step: Step) -> Result<()> {
     match step {
         Step::Note => Ok(pause::write_note(task.context, &task.machine)?),
-        Step::Hold => vm(task).stop().map(drop).map_err(|_| Failure::new(STOP_REFUSED)),
+        Step::Hold => hold(task),
         Step::Park => park(task),
         Step::Unpark => {
             unpark(task);
@@ -156,6 +156,33 @@ fn undo(task: &mut Task, step: Step) {
         }
         Step::Release | Step::Unnote | Step::Clock => {}
     }
+}
+
+/// Holds the guest. A VMM that paused the vCPUs but could not flush every disk leaves the machine
+/// paused, so the pause note stays and the flush error is shown to the user rather than rolled back.
+fn hold(task: &mut Task) -> Result<()> {
+    match vm(task).stop_with_warning() {
+        Ok((Stop::Held, None)) => Ok(()),
+        Ok((Stop::Held, Some(error))) => {
+            log(task, &format!("the VM paused with a flush error: {error}"));
+            say(task, &held_warning(&error));
+            Ok(())
+        }
+        Ok((Stop::Unconfirmed(error), _)) => {
+            log(task, &format!("the VM pause could not be confirmed: {error}"));
+            if error.kind() != std::io::ErrorKind::NotConnected {
+                say(task, &held_warning(&error));
+            }
+            Ok(())
+        }
+        Err(_) => Err(Failure::new(STOP_REFUSED)),
+    }
+}
+
+fn held_warning(error: &std::io::Error) -> String {
+    let reason = error.to_string();
+    let detail = reason.strip_prefix("VM remains paused: ").unwrap_or(&reason);
+    format!("The machine is paused, but not all writes could be flushed ({detail}).")
 }
 
 /// Parks the daemon. One that doesn't answer in time may still park later, so it is told to unpark,

@@ -21,6 +21,7 @@ use crate::os::{AsRawObject, new_notify_event, signal_event, take_event};
 use crate::pio::{PioDevice, PioRouterBuilder};
 
 mod crowd;
+mod masked;
 
 // The guest's memory, a page for each.
 const HANDLER: u64 = 0x2000;

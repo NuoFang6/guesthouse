@@ -3,11 +3,11 @@
 # Builds libkosm_host.dylib, the Mac's half of Kosmodrom, and puts it in the helpers folder beside
 # guesthouse-pvg-host, which loads it from its own folder (docs/mac-host.md, "Kosmodrom"). It is
 # Mesa's code: src/kosmickrisp/bridge/remote/host/ and the Metal bridge's files it shares with
-# KosmicKrisp. The script fetches ruxnlabs/mesa at the commit below, applies both guest patches
-# and verifies the base and resulting Git trees.
+# KosmicKrisp. The script fetches ruxnlabs/mesa at the commit below, verifies its Git tree
+# and applies the Windows video import extension.
 # It runs Mesa's header generators and compiles the dylib with the Xcode command line tools.
 #
-#   sh mac/build-kosm-host.sh [--helpers FOLDER] [--work FOLDER]
+#   sh mac/build-kosm-host.sh [--helpers FOLDER] [--work FOLDER] [--test-dxva]
 #   sh mac/build-kosm-host.sh --source-tree MESA_REPO  # verified Git tree for guest builds/CI
 #
 # The dylib goes to target/mac-helpers and the work to target/kosm-mac unless told otherwise; the
@@ -44,9 +44,11 @@ if [ "${1:-}" = --source-tree ]; then
 fi
 out=$repo/target/mac-helpers
 work=$repo/target/kosm-mac
+test_dxva=no
 while [ $# -gt 0 ]; do
     case $1 in
         --helpers) out=${2:?--helpers wants a folder}; shift 2 ;;
+        --test-dxva) test_dxva=yes; shift ;;
         --work) work=${2:?--work wants a folder}; shift 2 ;;
         -h | --help) sed -n 3,18p "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "build-kosm-host.sh: unknown argument $1" >&2; exit 2 ;;
@@ -76,6 +78,8 @@ git -C "$src" checkout -q -f --detach "$MESA_COMMIT"
 git -C "$src" clean -q -fdx
 git -C "$src" read-tree --reset -u "$tree"
 echo "Mesa at $MESA_COMMIT, tree $tree checked"
+# The Windows kernel-ring extension is local to this build of the pinned host.
+git -C "$src" apply "$here/kosm-dxva/mesa.patch"
 
 # --- The generated headers --------------------------------------------------------------------
 venv=$work/venv
@@ -109,7 +113,7 @@ bridge=$src/src/kosmickrisp/bridge
 host=$bridge/remote/host
 set -- -arch arm64 -std=c11 -O2 -DNDEBUG -fvisibility=hidden -Wall -Wno-unguarded-availability-new \
     -DHAVE_PTHREAD -DUSE_GCC_ATOMIC_BUILTINS -DHAVE___BUILTIN_FFSLL -DHAVE_STRUCT_TIMESPEC -DVK_ENABLE_BETA_EXTENSIONS \
-    -I"$host" -I"$bridge" -I"$src/src/kosmickrisp/vulkan" -I"$src/include" -I"$src/src" \
+    -I"$here/kosm-dxva" -I"$host" -I"$bridge" -I"$src/src/kosmickrisp/vulkan" -I"$src/include" -I"$src/src" \
     -I"$src/src/vulkan/runtime" -I"$src/src/vulkan/util" -I"$gen/src" -I"$gen/src/vulkan/util" \
     -I"$gen/src/util" -I"$gen/src/util/format" -ffile-prefix-map="$src/=mesa/"
 # The pipeline module is written for ARC; the rest is not.
@@ -129,6 +133,12 @@ xcrun clang -arch arm64 -dynamiclib -install_name @rpath/libkosm_host.dylib \
     -framework Foundation -framework Metal -framework QuartzCore -framework IOSurface \
     "$obj"/*.o -o "$work/libkosm_host.dylib"
 
+if [ "$test_dxva" = yes ]; then
+    xcrun clang "$@" -UNDEBUG -framework Foundation -framework Metal -framework QuartzCore \
+        -framework IOSurface -framework CoreVideo "$repo/tests/kosm/dxva-import.m" "$obj"/*.o -o "$work/dxva-import"
+    "$work/dxva-import"
+fi
+
 # What the graphics process looks up, and nothing it doesn't know.
 for symbol in abi start kick stop stats gpu_busy_percent shown modes own_surface_texture; do
     nm -gU "$work/libkosm_host.dylib" | grep -q " _kosm_host_$symbol\$" \
@@ -144,7 +154,8 @@ cp "$src/docs/license.rst" "$out/Resources/kosm/licences/Mesa-license.rst"
     echo "$MESA_COMMIT of $MESA_URL (tree $tree):"
     echo "the files of src/kosmickrisp/bridge/remote/host/ and src/kosmickrisp/bridge/ that"
     echo "mac/build-kosm-host.sh of Guesthouse names, with headers made by Mesa's own generators from"
-    echo "that commit. Those files are under the MIT licence; licences/Mesa-license.rst is Mesa's page"
+    echo "that commit, with the Windows video import extension in Guesthouse mac/kosm-dxva."
+    echo "Those files are under the MIT licence. licences/Mesa-license.rst is Mesa's page"
     echo "on its licences."
 } >"$out/Resources/kosm/SOURCE.txt"
 echo "done: $out/libkosm_host.dylib"

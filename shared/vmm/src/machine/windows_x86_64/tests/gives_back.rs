@@ -95,7 +95,7 @@ fn what_linux_has_freed_goes_back_to_the_pc() {
         };
         let (mut most, mut least_after) = (0, 0);
         let mut given_back = 0;
-        let ended = run_with(change, &[use_and_free()], |machine, console| {
+        let ended = boot_changed(change, &[use_and_free()], |machine, console| {
             let started = Instant::now();
             while machine.vcpus.status().exit_reason.is_none() {
                 let (now, freed) = (takes(), all_of(console));
@@ -114,7 +114,8 @@ fn what_linux_has_freed_goes_back_to_the_pc() {
                 std::thread::sleep(Duration::from_millis(500));
             }
         });
-        let Some((log, _)) = ended else { return };
+        let Some((log, _, copy)) = ended else { return };
+        check_copy(&copy, &log);
         assert!(given_back >= 2 * USED * 3 / 4, "{} MiB\n{log}", given_back / MIB);
         assert!(most - least_after >= USED * 3 / 4, "{} MiB, then {}", most / MIB, least_after / MIB);
     }

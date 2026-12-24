@@ -18,8 +18,11 @@ const OBJECTIVE_C: [&str; 12] = [
     "shim/output_mixer.m",
 ];
 const C_SOURCES: [&str; 2] = ["../rmframes/rmframes_sub.c", "../rmframes/rmframes_peer.c"];
-const HEADERS: [&str; 11] = [
+const HEADERS: [&str; 14] = [
     "../Resources/Assets.xcassets/AppIcon.appiconset/icon_32x32@2x.png",
+    "shim/apps_menu.h",
+    "shim/apps_view.h",
+    "shim/apps_windows.h",
     "shim/osmose_icon.h",
     "shim/screen_shim.h",
     "shim/screen_objc.h",
