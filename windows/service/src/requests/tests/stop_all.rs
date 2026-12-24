@@ -66,6 +66,7 @@ fn stops_with_its_guest(setup: &Setup, ended: &Mutex<Vec<Ended>>) {
     assert_eq!(*ended.lock().unwrap(), [Ended::ByItsGuest]);
     assert!(setup.service.machines().lock()["win"].idle());
     assert!(setup.service.work.ended.lock().unwrap().is_empty());
+    assert!(setup.service.work.hurried.lock().unwrap().is_empty(), "it had time left");
 }
 
 #[test]
@@ -137,12 +138,15 @@ fn a_machine_that_was_asked_already_and_does_not_go_is_ended_after_the_same_time
     ask(&setup.service, Request::Stop { name: "win".into() });
     wait_for(&setup.service, "win", State::Stopping);
     let service = Arc::clone(&setup.service);
-    let grace = Duration::from_millis(500);
+    let grace = Duration::from_millis(1500);
     let started = Instant::now();
     let stopping = thread::spawn(move || service.stop_all(grace));
+    until(|| !setup.service.work.hurried.lock().unwrap().is_empty());
+    assert!(started.elapsed() >= grace / 3 * 2, "it had most of its time before that");
     until(|| !setup.service.work.ended.lock().unwrap().is_empty());
     assert!(started.elapsed() >= grace, "it had its time");
     assert_eq!(*setup.service.work.ended.lock().unwrap(), ["guesthouse-win"]);
+    assert_eq!(*setup.service.work.hurried.lock().unwrap(), ["guesthouse-win"], "and only once");
     ends.store(true, Ordering::SeqCst);
     stopping.join().unwrap();
 }

@@ -241,3 +241,112 @@ fn only_restarts_right_after_one_another_are_counted() {
     }
     assert!(restarts.again_after(quick).unwrap_err().contains("restarted"));
 }
+
+/// How often a guest was asked, and how often by force.
+#[derive(Default)]
+struct Asked {
+    softly: AtomicUsize,
+    by_force: AtomicUsize,
+}
+
+impl Asked {
+    fn so_far(&self) -> (usize, usize) {
+        (self.softly.load(Ordering::SeqCst), self.by_force.load(Ordering::SeqCst))
+    }
+}
+
+impl VmmControl for Asked {
+    fn is_running(&self) -> std::io::Result<Option<bool>> {
+        Ok(Some(true))
+    }
+
+    fn powerdown(&self) -> std::io::Result<()> {
+        self.softly.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn powerdown_by_force(&self) -> std::io::Result<()> {
+        self.by_force.fetch_add(1, Ordering::SeqCst);
+        Err(ErrorKind::TimedOut.into())
+    }
+}
+
+const SECOND: Duration = Duration::from_secs(1);
+
+/// A stop whose second ask comes after 5 seconds, and which is late after 60.
+fn a_stop(watched: &Watched, vmm: &Vmm) -> Stopping {
+    let mut stopping = Stopping::new(SECOND * 5, SECOND * 60);
+    let control = Asked::default();
+    stopping.go_on(Instant::now(), vmm, &control, watched.kept.as_ref());
+    assert_eq!((control.so_far(), watched.log().len()), ((0, 0), 0), "nobody has asked for it");
+    stopping.wish(true, vmm, watched.kept.as_ref());
+    stopping
+}
+
+#[test]
+fn a_guest_that_takes_long_is_asked_twice_and_the_person_is_told_once() {
+    let (watched, vmm, control) = (Watched::default(), Vmm::new().unwrap(), Asked::default());
+    let sink: &dyn Sink = watched.kept.as_ref();
+    let mut stopping = a_stop(&watched, &vmm);
+    let started = Instant::now();
+    for (after, asked, states) in [(0, 1, 1), (4, 1, 1), (5, 2, 1), (59, 2, 1), (60, 2, 2), (600, 2, 2)] {
+        stopping.go_on(started + SECOND * after, &vmm, &control, sink);
+        assert_eq!(control.so_far(), (asked, 0), "after {after} s");
+        assert_eq!(watched.states().len(), states, "after {after} s");
+    }
+    assert_eq!(watched.states(), [State::Stopping, State::StoppingStalled]);
+    let late = |event: &&Event| matches!(event, Event::Note(text) if text.contains("save their work"));
+    assert_eq!(watched.log().iter().filter(late).count(), 1);
+    assert!(!watched.has_a_problem());
+}
+
+#[test]
+fn a_guest_without_time_is_asked_by_force_once() {
+    let (watched, vmm, control) = (Watched::default(), Vmm::new().unwrap(), Asked::default());
+    let sink: &dyn Sink = watched.kept.as_ref();
+    let mut stopping = a_stop(&watched, &vmm);
+    let started = Instant::now();
+    stopping.go_on(started, &vmm, &control, sink);
+    vmm.hurries.store(true, Ordering::SeqCst);
+    for after in [1, 2, 10] {
+        stopping.go_on(started + SECOND * after, &vmm, &control, sink);
+        assert_eq!(control.so_far(), (1, 1), "it isn't asked for less after that");
+    }
+}
+
+#[test]
+fn a_windows_that_sets_itself_up_is_asked_once_that_is_done() {
+    let (watched, vmm, control) = (Watched::default(), Vmm::new().unwrap(), Asked::default());
+    let sink: &dyn Sink = watched.kept.as_ref();
+    vmm.sets_windows_up.store(true, Ordering::SeqCst);
+    let mut stopping = a_stop(&watched, &vmm);
+    let started = Instant::now();
+    stopping.go_on(started, &vmm, &control, sink);
+    stopping.go_on(started + SECOND * 600, &vmm, &control, sink);
+    assert_eq!(control.so_far(), (0, 0));
+    let waits = |event: &&Event| matches!(event, Event::Note(text) if text.contains("being set up"));
+    assert_eq!(watched.log().iter().filter(waits).count(), 1);
+    vmm.sets_windows_up.store(false, Ordering::SeqCst);
+    stopping.go_on(started + SECOND * 601, &vmm, &control, sink);
+    assert_eq!(control.so_far(), (1, 0));
+    assert_eq!(watched.states(), [State::Stopping], "its time starts only then");
+
+    // When this PC shuts down it would be cut off otherwise.
+    vmm.sets_windows_up.store(true, Ordering::SeqCst);
+    vmm.hurries.store(true, Ordering::SeqCst);
+    let mut stopping = a_stop(&Watched::default(), &vmm);
+    stopping.go_on(started, &vmm, &control, sink);
+    assert_eq!(control.so_far(), (1, 1));
+}
+
+#[test]
+fn only_a_machine_that_runs_can_be_hurried() {
+    let running = Running::default();
+    running.hurry("guesthouse-test");
+    let listed = running.begin("guesthouse-test").unwrap();
+    assert!(!listed.vmm.hurries.load(Ordering::SeqCst));
+    running.hurry("guesthouse-other");
+    assert!(!listed.vmm.hurries.load(Ordering::SeqCst));
+    running.hurry("guesthouse-test");
+    assert!(listed.vmm.hurries.load(Ordering::SeqCst));
+}

@@ -1,0 +1,55 @@
+//! What becomes of the running machines as the service itself stops: this PC shuts down, or Guesthouse is updated.
+
+use super::*;
+
+/// How long a machine that's been ended has to take its port forwards away.
+pub(crate) const UNMAKE_WAIT: Duration = Duration::from_secs(15);
+
+impl<W: Work> Service<W> {
+    /// Asks every running machine's guest to shut down and waits up to `grace` for them. Two thirds into that, those
+    /// that are left are asked not to wait for their programs any more: what isn't saved is lost then, but their disks
+    /// are left as they should be. The rest are stopped at once.
+    pub fn stop_all(&self, grace: Duration) {
+        let started = Instant::now();
+        let mut hurried = false;
+        while self.ask_all_to_stop() && started.elapsed() < grace {
+            if !hurried && started.elapsed() >= grace / 3 * 2 {
+                hurried = true;
+                for name in self.still_on() {
+                    self.work.hurry(&vm_id(&name));
+                }
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+        for name in self.still_on() {
+            self.work.end(&vm_id(&name));
+        }
+        // An ended machine's boot ends, and its forwards are taken away, on their own threads.
+        let until = Instant::now() + UNMAKE_WAIT;
+        while Instant::now() < until && !self.still_on().is_empty() {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn still_on(&self) -> Vec<String> {
+        let machines = self.machines.lock();
+        machines.iter().filter(|(_, entry)| entry.stop.is_some()).map(|(name, _)| name.clone()).collect()
+    }
+
+    /// Asks the guest of each machine that runs to shut down, but for one that is doing so already: asked
+    /// again, that would be ended at once. One that shuts down only to start again, as Windows does on Hyper-V
+    /// for its card, is asked once it has. Says whether any machine still runs.
+    fn ask_all_to_stop(&self) -> bool {
+        let mut any = false;
+        for entry in self.machines.lock().values_mut() {
+            let Some(stop) = &entry.stop else { continue };
+            any = true;
+            let stopping = matches!(entry.state, State::Stopping | State::StoppingStalled);
+            if !entry.asked_to_stop && !stopping {
+                entry.asked_to_stop = true;
+                stop.store(true, Ordering::SeqCst);
+            }
+        }
+        any
+    }
+}

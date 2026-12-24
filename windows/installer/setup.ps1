@@ -23,9 +23,9 @@ $name = 'Guesthouse'
 $data = Join-Path $env:ProgramData 'Guesthouse'
 # Windows 11's first build.
 $firstWindows11 = 22000
-# The service asks each guest to shut down and gives it about a minute (GRACE in
-# windows/service/src/windows/mod.rs); Windows is told to wait a little longer than that
-# when the PC shuts down.
+# The service asks each guest to shut down and gives it 70 s (GRACE in
+# windows/service/src/windows/mod.rs), and takes up to 15 s more to clean up. Windows is told to
+# wait a little longer than that when the PC shuts down.
 $stopWaitSeconds = 90
 $preshutdownMs = 90000
 

@@ -10,6 +10,7 @@ struct Pretend {
     fail_prepare: bool,
     linux_installer: Option<PathBuf>,
     ended: Mutex<Vec<String>>,
+    hurried: Mutex<Vec<String>>,
     /// Each viewer asked for: the machine's ID, and whether it's a Linux guest.
     viewers: Mutex<Vec<(String, bool)>>,
     booted: Mutex<Vec<BootSettings>>,
@@ -234,6 +235,10 @@ impl Work for Pretend {
             CardInfo { name: "Radeon Graphics".into(), memory_mb: Some(512), default: false },
             CardInfo { name: "NVIDIA GeForce RTX 5090".into(), memory_mb: Some(32 * 1024), default: true },
         ]
+    }
+
+    fn hurry(&self, id: &str) {
+        self.hurried.lock().unwrap().push(id.to_owned());
     }
 
     fn end(&self, id: &str) {

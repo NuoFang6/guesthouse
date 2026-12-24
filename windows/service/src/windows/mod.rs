@@ -38,8 +38,10 @@ use viewer::Machine;
 /// How much of the service's log and the installer's a report takes: their ends.
 const LOG_TAIL: u64 = 512 * 1024;
 
-/// How long running guests have to shut down when the service stops, before they're stopped.
-const GRACE: Duration = Duration::from_secs(60);
+/// How long running guests have to shut down when the service stops, before they're stopped. As this PC shuts down,
+/// Windows waits 90 seconds for the service, which the installer asks it for (`windows/installer/setup.ps1`). The
+/// last of them are for taking away what the machines had on this PC.
+const GRACE: Duration = Duration::from_secs(70);
 
 /// The work itself, as `guesthouse-hcs-boot` does it.
 #[derive(Default)]
@@ -223,6 +225,10 @@ impl Work for HostWork {
 
     fn capture_preview(&self, id: &str, name: &str, linux: bool, card: Option<&str>) -> Result<(), String> {
         viewer::capture_preview(Machine { id, name, linux, own_vmm: self.native.reach(id).as_ref() }, card)
+    }
+
+    fn hurry(&self, id: &str) {
+        self.native.hurry(id);
     }
 
     fn end(&self, id: &str) {

@@ -19,6 +19,7 @@ use crate::control::qmp_pipe::{BoundInputPipe, InputPipe};
 use crate::control::{BoundControlServer, ControlServer};
 use crate::devices::AcpiGed;
 use crate::devices::ramfb::{FramePipeRamFbSink, RamFb, RamFbFrameSink, RamFbPublisher};
+use crate::devices::vmbus::{HvShutdown, ShutdownAnswer};
 use crate::machine::disks::pause::flush_disks;
 use crate::machine::input::MachineInputRouter;
 use crate::machine::{DiskController, MachineConfig};
@@ -125,11 +126,37 @@ impl Doors {
     }
 }
 
+#[derive(Clone)]
+struct PowerButton {
+    acpi_ged: Arc<AcpiGed>,
+    ich9_pm: Arc<Ich9PmDevice>,
+}
+
+impl PowerButton {
+    fn press(&self) {
+        // Linux guests listen to the first, and Windows ones to the second.
+        self.acpi_ged.trigger_powerdown();
+        self.ich9_pm.power_button();
+    }
+
+    /// What is done about the guest's answer to Hyper-V's shutdown service. It's said for the machine's log.
+    fn hear(&self, answer: ShutdownAnswer) {
+        let why = match answer {
+            ShutdownAnswer::Agrees => return eprintln!("guesthouse-vmm: the guest says that it shuts down"),
+            ShutdownAnswer::Refuses(status) => format!("refuses to shut down (0x{status:08x})"),
+            ShutdownAnswer::Silent => "doesn't answer that it shuts down".to_string(),
+        };
+        eprintln!("guesthouse-vmm: the guest {why}, so its power button is pressed");
+        self.press();
+    }
+}
+
 /// What the control pipe's requests work on.
 pub(super) struct WindowsControlTarget {
     vcpus: Arc<WhpVcpuManager>,
-    acpi_ged: Arc<AcpiGed>,
-    ich9_pm: Arc<Ich9PmDevice>,
+    power_button: PowerButton,
+    /// Hyper-V's, on a machine with a VMBus.
+    shutdown: Option<Arc<HvShutdown>>,
     nvram: Option<Arc<X86PFlash>>,
     /// The controller the machine's own disk is on. That disk is the first of its kind in the lists below.
     primary_disk: Option<DiskController>,
@@ -153,11 +180,18 @@ impl WindowsControlTarget {
         board: &Q35Board,
         nvram: Option<Arc<X86PFlash>>,
         sound: Option<Arc<HdaPci>>,
+        shutdown: Option<Arc<HvShutdown>>,
     ) -> Self {
+        let power_button =
+            PowerButton { acpi_ged: Arc::clone(&board.acpi_ged), ich9_pm: Arc::clone(&board.ich9_pm) };
+        if let Some(shutdown) = &shutdown {
+            let button = power_button.clone();
+            shutdown.when_answered(Box::new(move |answer| button.hear(answer)));
+        }
         Self {
             vcpus: Arc::clone(vcpus),
-            acpi_ged: Arc::clone(&board.acpi_ged),
-            ich9_pm: Arc::clone(&board.ich9_pm),
+            power_button,
+            shutdown,
             nvram,
             primary_disk: cfg.disks.first().map(|disk| disk.effective_controller(cfg.disk_controller)),
             nvme_primary: board.nvme_primary.clone(),
@@ -171,6 +205,14 @@ impl WindowsControlTarget {
             com1: Arc::clone(&board.com1),
             input: MachineInputRouter::with_com1(None, board.xhci.clone(), Arc::clone(&board.com1)),
             sandbox: Arc::default(),
+        }
+    }
+
+    /// By Hyper-V's service if the guest has it, and else by the power button, which is also the other way for a
+    /// guest that was asked by the first and is still there.
+    fn ask_to_shut_down(&self, force: bool) {
+        if !self.shutdown.as_ref().is_some_and(|shutdown| shutdown.ask(force)) {
+            self.power_button.press();
         }
     }
 
@@ -242,15 +284,22 @@ impl VmControlTarget for WindowsControlTarget {
     }
 
     fn powerdown(&self) -> Result<(), String> {
-        // Linux guests listen to the first, and Windows ones to the second.
-        self.acpi_ged.trigger_powerdown();
-        self.ich9_pm.power_button();
+        self.ask_to_shut_down(false);
+        Ok(())
+    }
+
+    fn powerdown_by_force(&self) -> Result<(), String> {
+        self.ask_to_shut_down(true);
         Ok(())
     }
 
     fn reset(&self) -> Result<(), String> {
         if self.vcpus.status().exit_reason.is_some() {
             return Err("the VM is shutting down".to_string());
+        }
+        // The next system isn't the one that was to shut down.
+        if let Some(shutdown) = &self.shutdown {
+            shutdown.forget();
         }
         self.vcpus.request_reset(WhpResetCause::Host);
         Ok(())

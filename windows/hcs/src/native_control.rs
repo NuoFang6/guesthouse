@@ -108,6 +108,10 @@ impl VmmControl for NativeControl {
         self.ask("powerdown").map(drop)
     }
 
+    fn powerdown_by_force(&self) -> io::Result<()> {
+        self.exchange(&json!({"op": "powerdown", "force": true}), PATIENCE).map(drop)
+    }
+
     fn reset(&self) -> io::Result<()> {
         self.ask("reset").map(drop)
     }
