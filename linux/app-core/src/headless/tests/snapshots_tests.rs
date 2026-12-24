@@ -125,6 +125,8 @@ fn snapshots_are_taken_gone_back_to_and_deleted_by_name_or_tag_with_a_yes() {
     let host = RecordingHost::default();
     let mut task = Task::new(&context, &host, "take_snapshot", machine.clone());
     take_snapshot(&mut task, "Mine").unwrap();
+    // This process is the task here and goes on, so it has to say that it's done.
+    task.finish();
     let tag = crate::snapshots::list_snapshots(&context, &machine)[0].tag.clone();
     assert!(said(&context, "snapshots win").0.contains(&format!(": Mine [{tag}]")));
     assert!(refused(&context, "go-back win Mine").ends_with("Run it again with --yes to go on."));
