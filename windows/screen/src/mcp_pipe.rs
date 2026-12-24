@@ -765,13 +765,17 @@ fn send_resize(state: &mut PumpState, ask: ResizeAsk) -> Result<(u32, u32), RpcE
     Ok((ask.width, ask.height))
 }
 
+/// Only the screen helper of a Windows guest takes it, and Guesthouse's own VMM has no way to that one yet.
+const NO_CLIPBOARD: &str = "setting the clipboard works only for a Windows machine on Hyper-V so far, not for a Linux \
+     machine or one on Guesthouse's own VMM";
+
 fn send_clipboard(state: &mut PumpState, ask: ClipboardAsk) -> Result<(), RpcError> {
     let action = ask.action.trim();
     if !action.is_empty() && !action.eq_ignore_ascii_case("set") {
         return Err(RpcError::unsupported("only clipboard 'set' is supported"));
     }
     if state.linux {
-        return Err(RpcError::unsupported("clipboard is only supported for Windows guests"));
+        return Err(RpcError::unsupported(NO_CLIPBOARD));
     }
     if ask.text.len() > MOST_CLIPBOARD_BYTES {
         return Err(RpcError::invalid(format!("clipboard text exceeds {MOST_CLIPBOARD_BYTES} bytes")));

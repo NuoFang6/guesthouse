@@ -59,7 +59,7 @@ impl HostWork {
         loop {
             match self.native.now(&run) {
                 native_vmm::Now::Runs(reach) => {
-                    return Some(Native { reach, run, running: Arc::clone(&self.native) });
+                    return Some(Native { reach: *reach, run, running: Arc::clone(&self.native) });
                 }
                 native_vmm::Now::Waits if Instant::now() < until => {
                     std::thread::sleep(Duration::from_millis(100));

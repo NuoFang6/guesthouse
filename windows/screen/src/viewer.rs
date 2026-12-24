@@ -5,6 +5,7 @@
 //! ([`crate::cursor`]). The window's messages and the guest's packets are waited on together, so
 //! nothing polls.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use guesthouse_frames_core::guest_view::{Change, GuestView};
@@ -16,6 +17,8 @@ use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerforma
 use windows::Win32::UI::WindowsAndMessaging::{MsgWaitForMultipleObjects, QS_ALLINPUT};
 
 use crate::bar;
+use crate::clipboard::pc::WindowClipboard;
+use crate::clipboard::{self, Clipboard};
 use crate::cursor::Cursor;
 use crate::d3d::Device;
 use crate::display;
@@ -31,12 +34,14 @@ use crate::window::{
     TOLD, active_work_area, capture, client_size, is_fullscreen, is_maximized, is_minimized, make_window,
     make_window_placed, pump, scale, show_cursor, toggle_fullscreen, window_rect, work_area_for,
 };
-use crate::window_input::{Raw, Translate, m_key};
+use crate::window_input::{Raw, Translate, letter, m_key};
 use crate::window_state::{self, SavedWindow};
 
 /// How long a window whose VMM has gone waits for the next one. A guest that restarts often is started again only
 /// after 16 s.
 const NEXT_VMM: Duration = Duration::from_secs(60);
+/// How long the bar says that a text has come from the guest.
+const COPIED_SHOWS: Duration = Duration::from_secs(2);
 
 /// What a viewer saw, for its log.
 pub type Report<'a> = &'a mut dyn FnMut(&str);
@@ -105,6 +110,15 @@ pub fn run(
     TOLD.with(|told| told.kept.set(settings.as_deref().is_some_and(|folder| bar::read_kept(folder, title))));
     let mut laid_out = (0u32, 0.0f32);
     let Connection { screen: mut link, mut helper, later, .. } = connection;
+    // Text is copied and pasted between this PC and a Linux guest on Guesthouse's own VMM, by this machine's
+    // setting.
+    let mut clipboard = None;
+    let mut machine = None;
+    // For a moment after a text has come from the guest, the bar says so in place of the machine's name.
+    let copied_from = format!("Copied from {title}");
+    let mut copied_until: Option<Instant> = None;
+    let mut name = title;
+    take_clipboard(link.as_mut(), &mut clipboard, &mut machine, window, settings.as_deref(), title, report);
     // A Windows guest's session helper: the keyboard, the pointer and the window's size go there,
     // as only the user's session can use them. It's there from the start: a Windows guest's driver
     // sends its first frame only once Windows draws, which the helper has it do when a viewer comes.
@@ -193,6 +207,11 @@ pub fn run(
             let left = if may_come { NEXT_VMM.saturating_sub(since.elapsed()) } else { Duration::ZERO };
             timeout = timeout.min(left.as_millis() as u32 + 1);
         }
+        let next_look = clipboard.as_ref().and_then(Clipboard::next_look);
+        if let Some(at) = [next_look, copied_until].into_iter().flatten().min() {
+            let until = at.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000);
+            timeout = timeout.min(until.min(u128::from(u32::MAX - 1)) as u32);
+        }
         // The bar that says how to let go of the captured pointer.
         if let Some(until) = TOLD.with(|told| told.bar_told_until.get()) {
             timeout = timeout.min(until.saturating_duration_since(Instant::now()).as_millis() as u32 + 1);
@@ -204,6 +223,7 @@ pub fn run(
         let mut events = vec![draw.passed];
         events.extend(link.as_ref().map(Link::arrived));
         events.extend(later.as_ref().map(Later::arrived));
+        events.extend(clipboard.as_ref().map(Clipboard::arrived));
         unsafe { MsgWaitForMultipleObjects(Some(&events), false, timeout, QS_ALLINPUT) };
         if !pump() {
             if !is_measuring
@@ -232,11 +252,41 @@ pub fn run(
             redraw = true;
             capture::follow(window);
         }
+        if let Some(shares) = TOLD.with(|told| told.clipboard.get().filter(|_| told.clipboard_changed.take()))
+        {
+            if let Some(clipboard) = &mut clipboard {
+                clipboard.set_shares(shares);
+            }
+            if let Some(folder) = &settings
+                && let Err(error) = clipboard::write_shared(folder, title, machine, shares)
+            {
+                report(&format!("saving the clipboard's setting: {error}"));
+            }
+        }
+        if let Some(clipboard) = &mut clipboard
+            && clipboard.look(TOLD.with(|told| told.focused.get()), Instant::now())
+        {
+            copied_until = Some(Instant::now() + COPIED_SHOWS);
+        }
+        if let Some((answer, at)) = clipboard.as_mut().and_then(Clipboard::take_answer)
+            && let Some(input) = link.as_ref().and_then(Link::vmm_input)
+        {
+            input.answered(answer, at);
+        }
+        if let Some(clipboard) = clipboard.as_mut().filter(|clipboard| clipboard.is_over())
+            && TOLD.with(|told| told.clipboard.take()).is_some()
+        {
+            report("there is no way to the guest's clipboard any more");
+            clipboard.leave();
+        }
+        copied_until = copied_until.filter(|until| *until > Instant::now());
         let (client_width, _) = client_size(window);
         let window_scale = scale(window);
-        if (client_width, window_scale) != laid_out {
+        let name_now = if copied_until.is_some() { copied_from.as_str() } else { title };
+        if (client_width, window_scale) != laid_out || name != name_now {
+            name = name_now;
             let layout = draw
-                .bar_layout(client_width as f32, window_scale, title)
+                .bar_layout(client_width as f32, window_scale, name)
                 .map_err(|error| format!("the bar: {error}"))?;
             if laid_out.0 == 0 {
                 let pill = layout.pill;
@@ -328,6 +378,8 @@ pub fn run(
                         (link, lost, picture_size) = (Some(next), None, None);
                         view = new_view(asked);
                         forget(&mut pictures, &mut places, &mut current, &mut retiring);
+                        let (folder, link) = (settings.as_deref(), link.as_mut());
+                        take_clipboard(link, &mut clipboard, &mut machine, window, folder, title, report);
                         (redraw, input_is_new) = (true, true);
                     }
                     Err(error) => report(&format!("the machine's next VMM: {error}")),
@@ -345,6 +397,8 @@ pub fn run(
                     (link, lost, picture_size) = (None, Some((Instant::now(), why)), None);
                     view = new_view(asked);
                     forget(&mut pictures, &mut places, &mut current, &mut retiring);
+                    let folder = settings.as_deref();
+                    take_clipboard(None, &mut clipboard, &mut machine, window, folder, title, report);
                     redraw = true;
                     break;
                 }
@@ -379,7 +433,7 @@ pub fn run(
                         draw.sdr_white = sdr_white;
                         let (cw, _) = client_size(window);
                         let ws = scale(window);
-                        if let Ok(layout) = draw.bar_layout(cw as f32, ws, title) {
+                        if let Ok(layout) = draw.bar_layout(cw as f32, ws, name) {
                             TOLD.with(|told| {
                                 *told.layout.borrow_mut() = layout;
                                 told.scale.set(ws);
@@ -433,7 +487,7 @@ pub fn run(
                                     draw.sdr_white = sdr_white;
                                     let (cw, _) = client_size(window);
                                     let ws = scale(window);
-                                    if let Ok(layout) = draw.bar_layout(cw as f32, ws, title) {
+                                    if let Ok(layout) = draw.bar_layout(cw as f32, ws, name) {
                                         TOLD.with(|told| {
                                             *told.layout.borrow_mut() = layout;
                                             told.scale.set(ws);
@@ -540,7 +594,7 @@ pub fn run(
                 }
                 let shown = TOLD.with(|told| told.bar_shown().then(|| told.layout.borrow().clone()));
                 let content = Content {
-                    name: title,
+                    name,
                     hint: hint(),
                     hover: TOLD.with(|told| told.hover.get()),
                     fullscreen: is_fullscreen(),
@@ -633,6 +687,16 @@ pub fn run(
                 }
                 continue;
             }
+            if let (Some(clipboard), Raw::Key { code, down: true }) = (&mut clipboard, raw)
+                && let Some(chord) = clipboard::chord(code, translate.held_keys(), letter)
+                && let Some(pause) = clipboard.pressed(chord, Instant::now())
+            {
+                // The guest gets the text, and only then the key that pastes it.
+                send(&mut view, &mut link, &mut helper, report)?;
+                if let Some(input) = link.as_ref().and_then(Link::vmm_input) {
+                    input.pause(pause.length, pause.answer);
+                }
+            }
             for input in translate.take(raw, place) {
                 view.input(input);
             }
@@ -656,6 +720,37 @@ pub fn run(
             counted = (0, Instant::now());
         }
     }
+}
+
+/// Has the window's `clipboard` go on with the way to the guest that `link` has, or go without one. Through the VMMs of
+/// one `machine` the person's choice stays, and what the guest was given stays known. `folder` and `title` say where
+/// that choice was saved.
+fn take_clipboard(
+    link: Option<&mut Link>,
+    clipboard: &mut Option<Clipboard>,
+    machine: &mut Option<u128>,
+    window: HWND,
+    folder: Option<&Path>,
+    title: &str,
+    report: Report,
+) {
+    let went_on = match (link.and_then(Link::take_clipboard), &mut *clipboard) {
+        (None, last) => {
+            last.iter_mut().for_each(Clipboard::leave);
+            TOLD.with(|told| told.clipboard.set(None));
+            return;
+        }
+        (Some(way), Some(last)) if way.machine == *machine => last.go_on(way.port),
+        (Some(way), last) => {
+            *machine = way.machine;
+            let shares = folder.is_some_and(|folder| clipboard::read_shared(folder, title, way.machine));
+            Clipboard::new(way.port, Box::new(WindowClipboard::new(window)), shares)
+                .map(|made| *last = Some(made))
+        }
+    };
+    let went_on = went_on.map_err(|error| report(&format!("the clipboard: {error}")));
+    let shares = clipboard.as_ref().filter(|_| went_on.is_ok()).map(Clipboard::shares);
+    TOLD.with(|told| told.clipboard.set(shares));
 }
 
 /// Lets go of all that is of a VMM which has gone. Nobody is left to give a frame back to.

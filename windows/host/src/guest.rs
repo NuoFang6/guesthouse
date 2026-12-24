@@ -178,7 +178,7 @@ pub mod linux {
 
     /// Files written to the files disk, by their path on it. The boot menu is in each place
     /// Ubuntu's GRUB may look for it, by the folder it started from or by its own search.
-    pub const FILES: [(&str, &str); 30] = [
+    pub const FILES: [(&str, &str); 33] = [
         (r"EFI\BOOT\grub.cfg", GRUB),
         (r"EFI\ubuntu\grub.cfg", GRUB),
         (r"boot\grub\grub.cfg", GRUB),
@@ -199,6 +199,17 @@ pub mod linux {
         (r"guesthouse\guesthouse-hv_sock.conf", include_str!("../guest/linux/guesthouse-hv_sock.conf")),
         (r"guesthouse\ssh-from.sh", include_str!("../guest/linux/ssh-from.sh")),
         (r"guesthouse\new-identity.sh", include_str!("../guest/linux/new-identity.sh")),
+        // Copy and paste with the viewer: the helper that every Linux guest of a Linux host has, with a unit
+        // and a rule of its own here.
+        (r"guesthouse\clipboard.py", include_str!("../../../guest/linux/setup/guest/clipboard.py")),
+        (
+            r"guesthouse\guesthouse-clipboard.service",
+            include_str!("../guest/linux/guesthouse-clipboard.service"),
+        ),
+        (
+            r"guesthouse\70-guesthouse-clipboard.rules",
+            include_str!("../guest/linux/70-guesthouse-clipboard.rules"),
+        ),
         (r"guesthouse\dxgkrnl\build.sh", include_str!("../guest/linux/dxgkrnl/build.sh")),
         (r"guesthouse\dxgkrnl\Kbuild", include_str!("../guest/linux/dxgkrnl/Kbuild")),
         (

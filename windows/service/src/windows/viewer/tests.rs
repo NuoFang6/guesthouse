@@ -7,11 +7,17 @@ use std::cell::{Cell, RefCell};
 
 /// The VMM that is started with this tag.
 fn reach(tag: &str) -> Reach {
-    Reach { pipes: Pipes::new(r"\\.\pipe\", "guesthouse-test", tag), process: 7, memory: None, view: None }
+    Reach {
+        pipes: Pipes::new(r"\\.\pipe\", "guesthouse-test", tag),
+        process: 7,
+        memory: None,
+        view: None,
+        machine: None,
+    }
 }
 
 fn runs(tag: &str) -> Now {
-    Now::Runs(reach(tag))
+    Now::Runs(Box::new(reach(tag)))
 }
 
 fn tag(reach: &Reach) -> String {
@@ -166,6 +172,16 @@ fn a_window_that_lost_its_input_with_the_vmm_gets_the_next_vmm_and_its_inputs() 
 #[test]
 fn a_vmm_without_a_place_for_a_viewer_is_not_given() {
     let reach = reach(&format!("none-{}", std::process::id()));
-    let refused = own_handoff("win", &reach, std::process::id(), false).err().unwrap();
+    let refused = own_handoff("win", &reach, std::process::id(), Gets::Input).err().unwrap();
     assert!(refused.contains("no place"), "{refused}");
+}
+
+#[test]
+fn only_a_window_of_a_linux_guest_gets_the_clipboard() {
+    let window = ["--card", "a card"];
+    assert_eq!(Gets::by(&window, true), Gets::InputAndClipboard);
+    assert_eq!(Gets::by(&window, false), Gets::Input);
+    let mcp_pipe = super::super::mcp_screen::MCP_PIPE;
+    assert_eq!(Gets::by(&[mcp_pipe, r"\\.\pipe\x", "--linux"], true), Gets::Input);
+    assert_eq!(Gets::by(&[SNAPSHOT], true), Gets::Nothing);
 }

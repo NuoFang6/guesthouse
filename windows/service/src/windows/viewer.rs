@@ -53,6 +53,9 @@ const KEEP_TRYING: Duration = Duration::from_secs(60 * 60);
 const PLACE_PATIENCE: Duration = Duration::from_secs(5);
 /// The pause between those tries, and between two looks at whether a machine has another VMM.
 const A_MOMENT: Duration = Duration::from_millis(200);
+/// How long the clipboard's is tried, which a window can do without. The last window's place there is free
+/// within a second or so.
+const CLIPBOARD_PATIENCE: Duration = Duration::from_secs(3);
 /// The pause between tries, which is also how soon the service notices the viewer has closed.
 const BETWEEN_TRIES: Duration = Duration::from_secs(1);
 /// How long the service keeps its own copies of the sockets: the viewer makes its copies as it
@@ -120,6 +123,29 @@ pub(super) fn push_card_arg<'a>(args: &mut Vec<&'a str>, card: Option<&'a str>) 
     }
 }
 
+/// What a viewer of a machine on Guesthouse's own VMM is given beside the pictures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gets {
+    /// It only looks.
+    Nothing,
+    /// The keyboard and the pointer.
+    Input,
+    /// And the way to copy and paste, which is for a person's window alone.
+    InputAndClipboard,
+}
+
+impl Gets {
+    fn by(args: &[&str], linux: bool) -> Self {
+        if args.contains(&SNAPSHOT) {
+            Self::Nothing
+        } else if linux && !args.contains(&super::mcp_screen::MCP_PIPE) {
+            Self::InputAndClipboard
+        } else {
+            Self::Input
+        }
+    }
+}
+
 /// Starts the viewer, and tells `begun` of it before it runs.
 pub(super) fn open_with_args(machine: Machine, args: &[&str], begun: Option<&Begun>) -> Result<(), String> {
     let program = std::env::current_exe()
@@ -129,18 +155,18 @@ pub(super) fn open_with_args(machine: Machine, args: &[&str], begun: Option<&Beg
         .ok_or_else(|| format!("Guesthouse's viewer ({VIEWER}) isn't beside the service."))?;
     let Machine { id, name, linux, own_vmm } = machine;
     if let Some(Native { reach, run, running }) = own_vmm {
-        let only_looks = args.contains(&SNAPSHOT);
+        let gets = Gets::by(args, linux);
         let mut input = None;
         let viewer = session::start_viewer(&program, args, |pid| {
             begun.map_or(Ok(()), |begun| begun.started(pid))?;
-            let (handoff, port) = own_handoff(name, reach, pid, only_looks)?;
+            let (handoff, port) = own_handoff(name, reach, pid, gets)?;
             input = port;
             Ok(handoff.record())
         })?;
         // For one picture nothing more will come, so its input closes as this returns.
-        if !only_looks {
+        if gets != Gets::Nothing {
             let (run, running, shown) = (run.clone(), Arc::clone(running), reach.pipes.frames.clone());
-            let window = OfMachine { viewer, name: name.to_owned(), run, running };
+            let window = OfMachine { viewer, name: name.to_owned(), gets, run, running };
             std::thread::spawn(move || follow(&window, shown, input));
         }
         return Ok(());
@@ -247,6 +273,7 @@ pub(crate) fn follow<W: Window>(window: &W, mut shown: String, mut input: Option
 struct OfMachine {
     viewer: Viewer,
     name: String,
+    gets: Gets,
     run: Run,
     running: Arc<Running>,
 }
@@ -264,7 +291,7 @@ impl Window for OfMachine {
     }
 
     fn open(&self, reach: &Reach) -> Result<OpenVmm, String> {
-        OpenVmm::open(&self.name, reach, false)
+        OpenVmm::open(&self.name, reach, self.gets)
     }
 
     fn give(&self, vmm: OpenVmm) -> Result<Option<SerialPort>, String> {
@@ -295,15 +322,14 @@ impl Window for OfMachine {
 }
 
 /// The record for the viewer of the machine `name` that Guesthouse's own VMM runs, which is process `pid`. What
-/// it needs is put into that process, and one that `only_looks` gets no way to type. A copy of the pipe for the
-/// input comes with it, if this opened that.
+/// it `gets` is put into that process. A copy of the pipe for the input comes with it, if this opened that.
 pub fn own_handoff(
     name: &str,
     reach: &Reach,
     pid: u32,
-    only_looks: bool,
+    gets: Gets,
 ) -> Result<(Handoff, Option<SerialPort>), String> {
-    OpenVmm::open(name, reach, only_looks)?.put_into(name, pid)
+    OpenVmm::open(name, reach, gets)?.put_into(name, pid)
 }
 
 fn own_record(name: &str, own_vmm: OwnVmm) -> Handoff {
@@ -318,13 +344,15 @@ pub(crate) enum OpenVmm {
         frames: SerialPort,
         input: Option<SerialPort>,
         memory: Arc<OwnedHandle>,
+        clipboard: Option<SerialPort>,
+        machine: Option<u128>,
     },
 }
 
 impl OpenVmm {
     /// Waits up to [`PLACE_PATIENCE`] for the VMM's pipes.
-    pub(crate) fn open(name: &str, reach: &Reach, only_looks: bool) -> Result<Self, String> {
-        let Reach { pipes, process, memory, .. } = reach;
+    pub(crate) fn open(name: &str, reach: &Reach, gets: Gets) -> Result<Self, String> {
+        let Reach { pipes, process, memory, machine, .. } = reach;
         let end = Instant::now() + PLACE_PATIENCE;
         // Its VMM puts the pictures into the process that opened the pipe, and that one doesn't wait for a VMM that
         // has just started.
@@ -348,17 +376,29 @@ impl OpenVmm {
             }
         };
         let frames = open(&pipes.frames, "screen")?;
-        let input = (!only_looks).then(|| open(&pipes.input, "keyboard and pointer")).transpose()?;
-        Ok(Self::Open { frames, input, memory: Arc::clone(memory) })
+        let input =
+            (gets != Gets::Nothing).then(|| open(&pipes.input, "keyboard and pointer")).transpose()?;
+        // Last, as only this may fail and leave a window that works. The VMM makes its pipe after the others.
+        let clipboard = (gets == Gets::InputAndClipboard).then(|| {
+            let end = Instant::now() + CLIPBOARD_PATIENCE;
+            SerialPort::open_once_there(&pipes.clipboard, &[Server::Process(*process)], end)
+        });
+        let clipboard = clipboard.and_then(|opened| {
+            opened.inspect_err(|error| super::log(&format!("{name}'s clipboard: {error}"))).ok()
+        });
+        let machine = machine.map(|machine| machine.0);
+        Ok(Self::Open { frames, input, memory: Arc::clone(memory), clipboard, machine })
     }
 
     /// Puts it into the viewer of process `pid`, where it stays open until that ends. So it's done once for a VMM.
-    /// This side keeps a copy of the input alone: the viewer has the only one of the screen's pipe, so the VMM knows at
-    /// once when it goes.
+    /// This side keeps a copy of the input alone: the viewer has the only ones of the others, so the VMM knows at once
+    /// when it goes.
     pub(crate) fn put_into(self, name: &str, pid: u32) -> Result<(Handoff, Option<SerialPort>), String> {
-        let (frames, input, memory) = match self {
+        let (frames, input, memory, clipboard, machine) = match self {
             Self::Named(named) => return Ok((own_record(name, named), None)),
-            Self::Open { frames, input, memory } => (frames, input, memory),
+            Self::Open { frames, input, memory, clipboard, machine } => {
+                (frames, input, memory, clipboard, machine)
+            }
         };
         let put = |handle: BorrowedHandle, rights, what: &str| {
             give(handle, pid, rights).map_err(|error| format!("{name}'s {what}: {error}"))
@@ -370,6 +410,11 @@ impl OpenVmm {
                 .map(|input| put(input.as_handle(), Rights::Same, "keyboard and pointer"))
                 .transpose()?,
             memory: put(memory.as_handle(), Rights::Read, "pictures")?,
+            // A window works without it too.
+            clipboard: clipboard.and_then(|pipe| {
+                put(pipe.as_handle(), Rights::Same, "clipboard").inspect_err(|error| super::log(error)).ok()
+            }),
+            machine,
         };
         Ok((own_record(name, own_vmm), input))
     }
