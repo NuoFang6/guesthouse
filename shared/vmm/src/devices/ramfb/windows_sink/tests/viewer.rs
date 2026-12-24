@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use guesthouse_frames_core::guest_view::{Change, CursorPicture, GuestView};
 use guesthouse_frames_core::wire::Reassembly;
 use guesthouse_frames_core::{Format, Frame};
+use guesthouse_gpupv::late::function;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL};
 use windows::Win32::Graphics::Direct3D11::*;
@@ -25,7 +26,7 @@ use windows_sys::Wdk::Foundation::{NtQueryObject, ObjectBasicInformation};
 use windows_sys::Win32::Foundation::GetHandleInformation;
 use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 
-use super::super::super::gpu::{Direct3D, function};
+use super::super::super::gpu::Direct3D;
 use super::super::super::test_card;
 use super::memory::Window;
 use super::*;

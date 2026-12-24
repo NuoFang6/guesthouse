@@ -18,6 +18,7 @@ use super::q35::{
 use super::{MachineConfig, SmmMode, validate_or_create_run_dir};
 use crate::arch::x86_64::layout::{X86_HIGH_RAM_BASE, X86_LOW_RAM_BASE, X86_LOW_RAM_MAX};
 use crate::arch::x86_64::{CpuidEntry, X86PFlash, igvm_parameter_areas};
+use crate::devices::gpupv_windows::GpuCard;
 use crate::devices::uefi_vars::UefiVars;
 use crate::error::VmmError;
 use crate::hypervisor::whp::{
@@ -35,6 +36,7 @@ use crate::virtio::VirtioPciDevice;
 use crate::virtio::serial::{self, VirtioSerialDevice};
 
 mod control;
+mod gpu_card;
 mod net_card;
 #[cfg(test)]
 mod net_tests;
@@ -63,13 +65,7 @@ impl Machine {
 
     /// The whole machine, in a process that has confined itself. No processor has run yet.
     fn open(cfg: &MachineConfig) -> Result<WindowsMachine, String> {
-        if cfg.frame_sock.is_some() && cfg.frame_memory.is_none() && jail_wanted() {
-            return Err(
-                "--frame-sock needs --frame-memory too: in its sandbox the VMM can't give a viewer a \
-                        graphics card's textures"
-                    .to_string(),
-            );
-        }
+        refuse_frames_without_memory(cfg, jail_wanted())?;
         let machine = WindowsMachine::new(cfg)?;
         let vcpus = machine.vcpus.remote();
         on_console_end(move || vcpus.request_shutdown(ExitReason::Quit))
@@ -80,6 +76,15 @@ impl Machine {
         let _ = machine.sandbox.set(SandboxReport::from_status(&status));
         Ok(machine)
     }
+}
+
+/// A release build is always jailed, so there it's refused with and without `--gpu-card`.
+fn refuse_frames_without_memory(cfg: &MachineConfig, is_jailed: bool) -> Result<(), String> {
+    if cfg.frame_sock.is_none() || cfg.frame_memory.is_some() || !is_jailed {
+        return Ok(());
+    }
+    Err("--frame-sock needs --frame-memory too: in its sandbox the VMM can't give a viewer a graphics card's textures"
+        .to_string())
 }
 
 fn refuse_what_is_missing(cfg: &MachineConfig) -> Result<(), String> {
@@ -160,6 +165,8 @@ struct WindowsMachine {
     sandbox: Arc<OnceLock<SandboxReport>>,
     _pit: WhpPit,
     vmbus: Option<Vmbus>,
+    // After the bus, whose end closes its channels. The guest's memory has to stay until its programs are gone.
+    gpu_card: Option<GpuCard>,
     board: Q35Board,
     #[cfg_attr(not(test), allow(dead_code))]
     sound: Option<Arc<HdaPci>>,
@@ -209,6 +216,7 @@ impl WindowsMachine {
                 .map_err(|e| format!("--uefi-vars {e}"))?;
             builder.uefi_vars = Some(Arc::new(vars));
         }
+        let gpu_card = gpu_card::add(cfg, &builder, vmbus.as_ref(), &partition, &mem)?;
         let sound = sound::add_card(cfg, &mem, &builder)?;
         let irq_of = |bdf| builder.pci_irqs.for_device(bdf);
         let net_card =
@@ -306,6 +314,7 @@ impl WindowsMachine {
             sandbox,
             _pit: pit,
             vmbus,
+            gpu_card,
             board,
             sound,
             camera,
@@ -322,6 +331,10 @@ impl WindowsMachine {
         // First, as its rings are in the guest's RAM.
         if let Some(vmbus) = &self.vmbus {
             vmbus.reset();
+        }
+        // The driver may still write to the guest's RAM until then.
+        if let Some(card) = &self.gpu_card {
+            card.wait_at_rest(RESET_PHASE_TIMEOUT).map_err(VmmError::hypervisor)?;
         }
         self.board.reset_devices()?;
         self.board.wait_devices_quiet()?;

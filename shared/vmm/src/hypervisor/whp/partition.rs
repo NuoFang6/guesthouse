@@ -2,8 +2,8 @@
 //! One VM as Windows sees it, a partition.
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{OnceLock, Weak};
 
 use windows_sys::Win32::System::Hypervisor::*;
 use windows_sys::core::BOOL;
@@ -13,6 +13,7 @@ use super::cpuid::{
     HYPERV_FEATURES, NESTED_ON_INTEL, host_is_amd, may_say_more, one_socket, without_flushes_for_guests,
 };
 use super::crash::CrashRegisters;
+use super::foreign::LostMemory;
 use super::memory::Mappings;
 use crate::error::VmmError;
 
@@ -77,6 +78,8 @@ pub struct WhpPartition {
     pub(super) mappings: Mappings,
     /// Told when the guest's time stops and when it goes on. It must not hold a reference to the partition.
     pub(super) time_stopped: OnceLock<Box<dyn Fn(bool) + Send + Sync>>,
+    /// Asked when a processor gets to where nothing is.
+    pub(super) lost_memory: OnceLock<Weak<dyn LostMemory>>,
     /// Given back after the partition is deleted.
     _only_one: OnlyOne,
 }
@@ -172,6 +175,7 @@ impl WhpPartition {
             crash: CrashRegisters::default(),
             mappings: Mappings::default(),
             time_stopped: OnceLock::new(),
+            lost_memory: OnceLock::new(),
             _only_one: only_one,
         };
         partition.set_property(WHvPartitionPropertyCodeProcessorCount, &num_vcpus)?;
@@ -214,6 +218,11 @@ impl WhpPartition {
             "a VMBus on this version of Windows, whose Windows Hypervisor Platform has no {}",
             missing.join(" and no ")
         )))
+    }
+
+    /// Who puts something where a processor finds nothing. There is one at most.
+    pub fn set_lost_memory(&self, who: Weak<dyn LostMemory>) {
+        let _ = self.lost_memory.set(who);
     }
 
     #[inline]
