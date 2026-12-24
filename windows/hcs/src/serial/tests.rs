@@ -213,6 +213,26 @@ fn whoever_serves_the_port_may_only_identify_who_opened_it() {
 }
 
 #[test]
+fn a_pipe_that_is_made_later_is_waited_for_and_one_that_never_is_is_not_for_long() {
+    let (name, server) = (pipe_name(), [Server::Process(std::process::id())]);
+    let isnt_there = |opened: Result<SerialPort, OpenError>| matches!(opened, Err(OpenError::Io(error)) if error.kind() == io::ErrorKind::NotFound);
+    let end = || Instant::now() + Duration::from_secs(20);
+    // Whoever waits only for a place doesn't wait for the pipe.
+    let started = Instant::now();
+    assert!(isnt_there(SerialPort::open_by(&name, &server, end())));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(isnt_there(SerialPort::open_once_there(&name, &server, Instant::now() + TAKEN_POLL)));
+    let (opened, served) = thread::scope(|scope| {
+        let opens = scope.spawn(|| SerialPort::open_once_there(&name, &server, end()));
+        thread::sleep(5 * TAKEN_POLL);
+        let served = serve(&name, |_| ());
+        (opens.join().unwrap(), served)
+    });
+    assert!(opened.is_ok(), "{}", opened.err().unwrap());
+    served.join().unwrap();
+}
+
+#[test]
 fn a_read_or_write_gives_up_at_its_end_and_the_port_goes_on() {
     let name = pipe_name();
     let (go, wait) = std::sync::mpsc::channel::<()>();

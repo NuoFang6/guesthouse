@@ -72,6 +72,7 @@ impl Folder {
             told: Vec::new(),
             calls: None,
             jail: false,
+            has_clipboard: true,
             _new: None,
         }
     }

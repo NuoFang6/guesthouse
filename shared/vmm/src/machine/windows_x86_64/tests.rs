@@ -28,6 +28,7 @@ mod gives_back;
 mod input;
 mod nested;
 mod screen;
+mod serial_ports;
 mod shares;
 mod small_reads;
 mod timer;

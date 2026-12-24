@@ -48,6 +48,9 @@ const HELPER_PATIENCE: Duration = Duration::from_millis(500);
 const KEEP_TRYING: Duration = Duration::from_secs(60 * 60);
 /// How long a pipe of the VMM's whose places are all taken is tried.
 const PLACE_PATIENCE: Duration = Duration::from_secs(5);
+/// How long the clipboard's is tried, which a window can do without. The last window's place there is free
+/// within a second or so.
+const CLIPBOARD_PATIENCE: Duration = Duration::from_secs(3);
 /// The pause between tries, which is also how soon the service notices the viewer has closed.
 const BETWEEN_TRIES: Duration = Duration::from_secs(1);
 /// How long the service keeps its own copies of the sockets: the viewer makes its copies as it
@@ -105,6 +108,29 @@ pub(super) fn push_card_arg<'a>(args: &mut Vec<&'a str>, card: Option<&'a str>) 
     }
 }
 
+/// What a viewer of a machine on Guesthouse's own VMM is given beside the pictures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gets {
+    /// It only looks.
+    Nothing,
+    /// The keyboard and the pointer.
+    Input,
+    /// And the way to copy and paste, which is for a person's window alone.
+    InputAndClipboard,
+}
+
+impl Gets {
+    fn by(args: &[&str], linux: bool) -> Self {
+        if args.contains(&SNAPSHOT) {
+            Self::Nothing
+        } else if linux && !args.contains(&super::mcp_screen::MCP_PIPE) {
+            Self::InputAndClipboard
+        } else {
+            Self::Input
+        }
+    }
+}
+
 /// Starts the viewer, and tells `begun` of it before it runs.
 pub(super) fn open_with_args(machine: Machine, args: &[&str], begun: Option<&Begun>) -> Result<(), String> {
     let program = std::env::current_exe()
@@ -114,11 +140,11 @@ pub(super) fn open_with_args(machine: Machine, args: &[&str], begun: Option<&Beg
         .ok_or_else(|| format!("Guesthouse's viewer ({VIEWER}) isn't beside the service."))?;
     let Machine { id, name, linux, own_vmm } = machine;
     if let Some(reach) = own_vmm {
-        let only_looks = args.contains(&SNAPSHOT);
+        let gets = Gets::by(args, linux);
         let mut input = None;
         let viewer = session::start_viewer(&program, args, |pid| {
             begun.map_or(Ok(()), |begun| begun.started(pid))?;
-            let (handoff, port) = own_handoff(name, reach, pid, only_looks)?;
+            let (handoff, port) = own_handoff(name, reach, pid, gets)?;
             input = port;
             Ok(handoff.record())
         })?;
@@ -215,15 +241,14 @@ fn go_on_with_others<P>(
 }
 
 /// The record for the viewer of the machine `name` that Guesthouse's own VMM runs, which is process `pid`. What
-/// it needs is put into that process, and one that `only_looks` gets no way to type. A copy of the pipe for the
-/// input comes with it, if this opened that.
+/// it `gets` is put into that process. A copy of the pipe for the input comes with it, if this opened that.
 pub fn own_handoff(
     name: &str,
     reach: &Reach,
     pid: u32,
-    only_looks: bool,
+    gets: Gets,
 ) -> Result<(Handoff, Option<SerialPort>), String> {
-    let Reach { pipes, process, memory, .. } = reach;
+    let Reach { pipes, process, memory, machine, .. } = reach;
     let mut kept = None;
     let own_vmm = match memory {
         // Its VMM puts the pictures into the process that opened the pipe.
@@ -237,14 +262,25 @@ pub fn own_handoff(
                 |pipe: &str, what: &str| give_pipe(pipe, *process, pid).map_err(|error| failed(what, error));
             // The viewer has the only one of these, so the VMM knows at once when it goes.
             let (_, frames) = open(&pipes.frames, "screen")?;
-            let input = (!only_looks).then(|| open(&pipes.input, "keyboard and pointer")).transpose()?;
+            let input =
+                (gets != Gets::Nothing).then(|| open(&pipes.input, "keyboard and pointer")).transpose()?;
             let input = input.map(|(port, given)| {
                 kept = Some(port);
                 given
             });
             let memory = give(memory.as_handle(), pid, Rights::Read)
                 .map_err(|error| failed("pictures", error.to_string()))?;
-            OwnVmm::Open { frames, input, memory }
+            // Last, as only this may fail and leave a window that works. The VMM makes its pipe after the others.
+            let clipboard = (gets == Gets::InputAndClipboard)
+                .then(|| {
+                    let (server, end) = ([Server::Process(*process)], Instant::now() + CLIPBOARD_PATIENCE);
+                    SerialPort::open_once_there(&pipes.clipboard, &server, end)
+                        .map_err(|error| error.to_string())
+                        .and_then(|port| give(port.as_handle(), pid, Rights::Same).map_err(|e| e.to_string()))
+                        .map_err(|error| failed("clipboard", error))
+                })
+                .and_then(|opened| opened.inspect_err(|error| super::log(error)).ok());
+            OwnVmm::Open { frames, input, memory, clipboard, machine: machine.map(|machine| machine.0) }
         }
     };
     let own_vmm = Some(own_vmm);

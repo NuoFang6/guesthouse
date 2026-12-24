@@ -28,6 +28,10 @@
 //!
 //! `bytes` is checked against `MOST_DATA` before a byte of the body is read, and the body against
 //! `sha256` (lowercase hex) when it is all there.
+//!
+//! A helper that names "took" among the kinds of its hello, of either version, says when a text is
+//! on its clipboard: the host then sends {"text":"...","id":I}, and gets `took` or `refuse`. Neither
+//! end does anything new with one that doesn't say so.
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -54,6 +58,8 @@ pub fn extended_hello() -> String {
 pub const KINDS: [&str; 2] = ["text", PNG];
 /// The most bytes one transfer carries, either way.
 pub const MOST_DATA: u64 = 64 << 20;
+/// Named by a guest that says when a text is on its clipboard.
+pub const TOOK: &str = "took";
 
 /// A rich item contains UTF-8 text, one separator byte and the RTF payload.
 pub fn body_limit(kind: &str) -> u64 {

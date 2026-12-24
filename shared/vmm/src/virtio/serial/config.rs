@@ -8,10 +8,13 @@ use std::path::{Path, PathBuf};
 const MOST_PORTS: usize = 31;
 /// The guest makes a device's name of it.
 const LONGEST_NAME: usize = 127;
+/// Whether this host has the device.
+const SERVED: bool = cfg!(any(target_os = "linux", windows));
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SerialPortSpec {
     pub name: String,
+    /// Its Unix socket, or on Windows its pipe, by its full name.
     pub socket: PathBuf,
 }
 
@@ -53,8 +56,8 @@ impl VirtioSerialConfig {
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
-        if self.enabled() && !cfg!(target_os = "linux") {
-            return Err("--virtio-serial is only served on Linux".to_string());
+        if self.enabled() && !SERVED {
+            return Err("--virtio-serial is only served on Linux and Windows".to_string());
         }
         if self.ports.len() > MOST_PORTS {
             return Err(format!("at most {MOST_PORTS} --virtio-serial-port"));
@@ -101,7 +104,7 @@ mod tests {
         assert!(!parsed(&[]).unwrap().enabled());
         assert!(!parsed(&["--virtio-serial", "0"]).unwrap().enabled());
         assert!(!VirtioSerialConfig::default().take_flag("--serial-sock", &mut std::iter::empty()).unwrap());
-        if cfg!(target_os = "linux") {
+        if SERVED {
             assert!(parsed(&["--virtio-serial", "1"]).unwrap().ports.is_empty());
             let config = parsed(&["--virtio-serial-port", "com.ruxn.x=/run/a=b.sock"]).unwrap();
             assert!(config.enabled());
@@ -128,7 +131,7 @@ mod tests {
                 .map(|at| SerialPortSpec { name: format!("p{at}"), socket: format!("/s{at}").into() })
                 .collect(),
         };
-        assert_eq!(ports(MOST_PORTS).validate().is_ok(), cfg!(target_os = "linux"));
+        assert_eq!(ports(MOST_PORTS).validate().is_ok(), SERVED);
         assert!(ports(MOST_PORTS + 1).validate().is_err());
     }
 }
