@@ -332,6 +332,27 @@ fn a_device_in_an_inner_guest_is_an_error_where_that_was_not_tried() {
     inner.check_outers();
 }
 
+/// Also where an inner guest may use no device: the missing RAM must not be taken for one.
+#[test]
+fn an_inner_guest_gets_ram_where_the_outer_one_has_not_been() {
+    const MORE: u64 = 0x20_0000;
+    const MORE_PAGE: u64 = 0x6000;
+    for serves_inner_guests in [true, false] {
+        let Some(mut inner) = inner(&copies(RAM_PAGE, MORE_PAGE)) else { return };
+        let vm = &inner.guest.vm;
+        let more = Arc::new(GuestMemory::new_shm(MORE, 0x20_0000).unwrap());
+        vm.mapper.map_guest_memory(&more).unwrap();
+        vm.mem.write_u64_le(INNER_TABLES + 0x3000 + MORE_PAGE / 4096 * 8, MORE | 7).unwrap();
+        inner.guest.vcpu.serves_inner_guests = serves_inner_guests;
+        assert_eq!(inner.run(), End::Left(VMMCALL_EXIT), "{serves_inner_guests}");
+        let copied = [0, 4, 8].map(|offset| more.read_u32_le(MORE + offset).unwrap());
+        assert_eq!(copied, [INNERS, INNERS, 0]);
+        // The piece that the outer system is in, and this one.
+        assert_eq!(inner.guest.vm.partition.mappings.given(), 2);
+        inner.check_outers();
+    }
+}
+
 /// The outer guest's own devices aren't in question then.
 #[test]
 fn a_guest_that_may_have_inner_ones_reaches_its_devices_itself() {
