@@ -6,8 +6,8 @@
 //! Windows can't be asked to give a request up, and writes to its buffers until it is over. One whose answer
 //! nobody wants any more, after a reset for example, is kept with the others in [`GivenUp`] until then.
 
-use super::NetEngine;
 use super::tags::{TAG_ICMP_PING, make_tag};
+use super::{ConnectionInstant, NetEngine};
 use crate::fd::{AsRawFd, OwnedFd};
 use crate::net::dhcp_dns::{GW_MAC, build_ipv4_icmp_frame};
 use crate::shm::new_event;
@@ -16,7 +16,7 @@ use std::net::Ipv4Addr;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::ptr::null;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ICMP_ECHO_REPLY, IP_SUCCESS, IcmpCloseHandle, IcmpCreateFile, IcmpParseReplies, IcmpSendEcho2,
@@ -41,7 +41,7 @@ pub(super) struct IcmpPingEntry {
     pub(super) target_ip: Ipv4Addr,
     pub(super) orig_ident: u16,
     sequence: [u8; 2],
-    pub(super) last_used: Instant,
+    pub(super) last_used: ConnectionInstant,
 }
 
 /// A request Windows works on. It writes to `reply` until the event is set, so this may only be dropped
@@ -191,7 +191,7 @@ impl NetEngine {
             target_ip: dst_ip,
             orig_ident: u16::from_be_bytes([header[4], header[5]]),
             sequence: [header[6], header[7]],
-            last_used: Instant::now(),
+            last_used: ConnectionInstant::now(),
         };
         if self.kq.add_read(entry.fd.as_raw_fd(), make_tag(TAG_ICMP_PING, id)).is_ok() {
             self.icmp_by_id.insert(id, entry);

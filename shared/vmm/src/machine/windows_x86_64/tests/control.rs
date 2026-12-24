@@ -64,7 +64,7 @@ fn presses(console: &mut Client) -> u32 {
 #[test]
 fn linux_is_paused_reset_and_ended_by_another_program() {
     let (Ok(()), Some(kernel)) = (WhpPartition::available(), kernel()) else {
-        eprintln!("skipped: no hypervisor, or no kernel to boot");
+        skipped("no hypervisor, or no kernel to boot");
         return;
     };
     let _turn = one_at_a_time();

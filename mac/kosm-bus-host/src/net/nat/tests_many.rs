@@ -55,10 +55,9 @@ fn let_go(nat: &mut Nat, open: u16) {
     }
     nat.answers();
     let long = Duration::from_secs(200);
-    let long_ago = std::time::Instant::now().checked_sub(long).unwrap();
-    let quiet_since = ConnectionInstant::now().checked_sub(long).unwrap();
+    let long_ago = ConnectionInstant::now().checked_sub(long).unwrap();
     nat.engine.tcp_conns.values_mut().for_each(|conn| {
-        conn.last_activity = quiet_since;
+        conn.last_activity = long_ago;
         if let Some(pending) = &mut conn.pending_syn {
             pending.deadline = long_ago;
         }
@@ -72,7 +71,7 @@ fn let_go(nat: &mut Nat, open: u16) {
 
 #[test]
 fn a_guest_with_many_connections_leaves_nothing_behind() {
-    if std::time::Instant::now().checked_sub(Duration::from_secs(200)).is_none() {
+    if ConnectionInstant::now().checked_sub(Duration::from_secs(200)).is_none() {
         return;
     }
     let listener = TcpListener::bind("[::1]:0").unwrap();
@@ -111,7 +110,6 @@ fn a_guest_with_many_connections_leaves_nothing_behind() {
 #[test]
 fn a_held_guest_does_not_lose_what_it_talks_to_without_a_connection() {
     let long = Duration::from_secs(200);
-    let Some(long_ago) = std::time::Instant::now().checked_sub(long) else { return };
     let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
     let to = silent.local_addr().unwrap();
     for held in [true, false] {
@@ -126,8 +124,6 @@ fn a_held_guest_does_not_lose_what_it_talks_to_without_a_connection() {
         let left = |nat: &Nat| (nat.engine.udp_by_id.len(), nat.engine.dns_pending.len());
         assert_eq!(left(&nat), (1, 1));
         nat.hold(held);
-        nat.engine.udp_by_id.values_mut().for_each(|entry| entry.last_used = long_ago);
-        nat.engine.dns_pending.values_mut().for_each(|entry| entry.created = long_ago);
         awake::go_on(long);
         if held {
             nat.engine.reap_expired_dgrams();

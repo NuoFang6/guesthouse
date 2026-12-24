@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! The clock of the connections with the guest, on Windows. `Instant` goes on there while the PC sleeps, and
-//! the first look after two minutes of that would find every guest silent for too long and cut all its
-//! connections. The guest slept as well. On the other systems `Instant` stands still too.
+//! The clock of all that the NAT keeps for the guest, on Windows: its connections, flows, lookups and pings.
+//! `Instant` goes on there while the PC sleeps, and the first look after two minutes of that would find every
+//! guest silent for too long. The guest slept as well, so a sleep counts as nothing. A peer that has gone
+//! meanwhile is found out as at any other time, once the PC is awake. On the other systems `Instant` stands
+//! still too.
 
-use std::ops::{AddAssign, SubAssign};
+use std::ops::{Add, AddAssign, SubAssign};
 use std::time::Duration;
 use windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTimePrecise;
 
@@ -21,7 +23,7 @@ pub(super) fn go_on(by: Duration) {
 }
 
 /// A time, in Windows' ticks of 100 ns that this PC was awake.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Instant(i64);
 
 impl Instant {
@@ -35,7 +37,15 @@ impl Instant {
     }
 
     pub(super) fn elapsed(&self) -> Duration {
-        let ticks = u64::try_from(Self::now().0 - self.0).unwrap_or(0);
+        Self::now().duration_since(*self)
+    }
+
+    pub(super) fn duration_since(&self, earlier: Self) -> Duration {
+        self.saturating_duration_since(earlier)
+    }
+
+    pub(super) fn saturating_duration_since(&self, earlier: Self) -> Duration {
+        let ticks = u64::try_from(self.0 - earlier.0).unwrap_or(0);
         Duration::new(ticks / TICKS_PER_SECOND, (ticks % TICKS_PER_SECOND) as u32 * 100)
     }
 }
@@ -52,6 +62,14 @@ impl Instant {
     pub(super) fn checked_sub(mut self, by: Duration) -> Option<Self> {
         self -= by;
         Some(self)
+    }
+}
+
+impl Add<Duration> for Instant {
+    type Output = Self;
+
+    fn add(self, by: Duration) -> Self {
+        Self(self.0 + (by.as_nanos() / 100) as i64)
     }
 }
 
