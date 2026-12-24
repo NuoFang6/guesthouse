@@ -405,6 +405,7 @@ mod tests {
             sound: true,
             start_with_pc: false,
             memory_give_back: false,
+            nested: false,
             host_swap_mb: None,
             tso: false,
             tso_choice: None,

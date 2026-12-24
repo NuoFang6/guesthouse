@@ -409,6 +409,55 @@ fn the_two_linux_switches_are_written_read_back_and_refused_for_windows() {
 }
 
 #[test]
+fn nested_defaults_to_false_round_trips_and_rejects_non_linux() {
+    let store = scratch();
+    let machines = store.join("Machines");
+    for (id, kind, extra) in [
+        ("lin", "linux", ""),
+        ("on", "linux", r#", "nested": true"#),
+        ("off", "linux", r#", "nested": false"#),
+        ("win", "windows", r#", "nested": true"#),
+    ] {
+        add_machine(
+            &machines,
+            id,
+            &format!(
+                r#"{{"name": "{id}", "kind": "{kind}", "cores": 2, "memory_mb": 2048, "disk": "d",
+                    "firmware_code": "c", "firmware_vars": "v", "sound": false{extra}}}"#
+            ),
+        );
+    }
+    let read_pair = |id: &str| {
+        let m = find(&machines, id).unwrap();
+        let json = serde_json::to_value(&m).unwrap();
+        assert_eq!(json["nested"], m.nested);
+        (m.nested, m.launch.unwrap().nested)
+    };
+    assert_eq!(read_pair("lin"), (false, false));
+    assert_eq!(read_pair("on"), (true, true));
+    assert_eq!(read_pair("off"), (false, false));
+    assert_eq!(read_pair("win"), (false, false));
+
+    set_nested(&machines, "lin", Some(true)).unwrap();
+    assert_eq!(read_pair("lin"), (true, true));
+    set_nested(&machines, "lin", Some(false)).unwrap();
+    assert_eq!(read_pair("lin"), (false, false));
+    let file: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(machines.join("lin").join(MACHINE_FILE)).unwrap()).unwrap();
+    assert_eq!(file["nested"].as_bool(), Some(false));
+    assert_eq!(file["sound"], false);
+
+    set_nested(&machines, "lin", None).unwrap();
+    assert_eq!(read_pair("lin"), (false, false));
+    let raw = fs::read_to_string(machines.join("lin").join(MACHINE_FILE)).unwrap();
+    assert!(!raw.contains("nested"));
+
+    assert!(set_nested(&machines, "win", Some(true)).unwrap_err().contains("Linux"));
+    assert!(set_nested(&machines, "win", None).unwrap_err().contains("Linux"));
+    assert!(set_nested(&machines, "nobody", Some(true)).is_err());
+}
+
+#[test]
 fn host_swap_mb_is_linux_only_persisted_and_clearable() {
     let store = scratch();
     let machines = store.join("Machines");

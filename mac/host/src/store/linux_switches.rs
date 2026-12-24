@@ -18,6 +18,13 @@ pub fn set_memory_give_back(machines: &Path, id: &str, on: bool) -> Result<(), S
     set_linux_switch(machines, id, "memory_give_back", Some(on))
 }
 
+/// Turns a Linux machine's opt-in nested virtualization (`nested`) on or off, or with `None`
+/// clears the setting back to the default (`false`). Read when the machine starts, so it counts
+/// from the next start; a machine of another kind has no such switch.
+pub fn set_nested(machines: &Path, id: &str, on: Option<bool>) -> Result<(), String> {
+    set_linux_switch(machines, id, "nested", on)
+}
+
 /// Sets or clears a Linux machine's paravirtual host-swap size in MiB (`host_swap_mb`). `None` or
 /// `Some(0)` removes the setting. Read when the machine starts, so it counts from the next start;
 /// a machine of another kind has no such setting.

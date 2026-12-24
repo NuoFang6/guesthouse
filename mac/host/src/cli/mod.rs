@@ -50,6 +50,9 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
   set MACHINE tso on|off|auto
                              a Linux VM's processors in x86's memory ordering, for
                              FEX, from its next start (auto is off)
+  set MACHINE nested on|off|default
+                             opt-in nested virtualization for a Linux VM, from its
+                             next start (default is off)
   set MACHINE pause-on-sleep on|off
                              pause on Mac sleep and resume on wake (default off)
   set MACHINE on-close default|keep|pause|shutdown
@@ -933,6 +936,50 @@ mod tests {
         for mode in ["on", "off", "auto"] {
             assert!(matches!(
                 run_str(&machines, &["set", "windows", "tso", mode]),
+                Err(Problem::Failed(msg)) if msg.contains("Linux")
+            ));
+        }
+    }
+
+    #[test]
+    fn nested_setting_round_trips_updates_show_and_command_and_rejects_windows() {
+        let dir = scratch();
+        let machines = dir.0.join("Machines");
+        for kind in ["linux", "windows"] {
+            let folder = machines.join(kind);
+            fs::create_dir_all(&folder).unwrap();
+            let settings = serde_json::json!({
+                "name": kind, "kind": kind, "cores": 4, "memory_mb": 4096,
+                "disk": "main.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd", "future": 17
+            });
+            fs::write(folder.join(store::MACHINE_FILE), settings.to_string()).unwrap();
+        }
+        let file = machines.join("linux").join(store::MACHINE_FILE);
+        let set = |value| run_str(&machines, &["set", "linux", "nested", value]);
+        let check = |saved: Option<bool>| {
+            let json: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            assert_eq!(json["future"], 17);
+            assert_eq!(json.get("nested"), saved.map(serde_json::Value::Bool).as_ref());
+            let enabled = saved == Some(true);
+            let shown = run_str(&machines, &["show", "linux"]).unwrap();
+            assert_eq!(shown.contains("Nested:          on\n"), enabled);
+            let command = run_str(&machines, &["command", "linux"]).unwrap();
+            assert_eq!(command.contains("--nested \\\n  1"), enabled);
+        };
+        check(None);
+        set("on").unwrap();
+        assert!(matches!(set("maybe"), Err(Problem::Usage(_))));
+        check(Some(true));
+        set("off").unwrap();
+        check(Some(false));
+        set("on").unwrap();
+        set("default").unwrap();
+        check(None);
+
+        assert!(!run_str(&machines, &["show", "windows"]).unwrap().contains("Nested:"));
+        for mode in ["on", "off", "default"] {
+            assert!(matches!(
+                run_str(&machines, &["set", "windows", "nested", mode]),
                 Err(Problem::Failed(msg)) if msg.contains("Linux")
             ));
         }

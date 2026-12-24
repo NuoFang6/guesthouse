@@ -137,6 +137,7 @@ fn from_launch_derives_full_eligibility_matrix_for_linux_and_windows() {
         tso: true,
         large_mtu: true,
         memory_give_back: true,
+        nested: false,
         host_swap_mb: 2048,
         kosm_input: false,
         kosm_bus: true,

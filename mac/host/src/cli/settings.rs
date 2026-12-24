@@ -56,6 +56,9 @@ pub fn show(machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
     writeln!(out, "Disk flush:      {}", machine.disk_flush.name())?;
     if machine.kind == crate::launch::LINUX {
         writeln!(out, "TSO:             {}", machine.tso_choice.map_or("auto (off)", on_off))?;
+        if machine.nested {
+            writeln!(out, "Nested:          on")?;
+        }
         writeln!(
             out,
             "System disk:     {}",
@@ -231,6 +234,15 @@ pub fn set(
                 Some(on.map_err(|_| Problem::Usage("tso expects on, off, or auto.".into()))?)
             };
             store::set_tso(machines, id, choice).map_err(fail)?;
+        }
+        "nested" => {
+            let choice = if value.eq_ignore_ascii_case("default") {
+                None
+            } else {
+                let on = parse_bool(value, key);
+                Some(on.map_err(|_| Problem::Usage("nested expects on, off, or default.".into()))?)
+            };
+            store::set_nested(machines, id, choice).map_err(fail)?;
         }
         "system-disk-virtio" => {
             store::set_system_disk_virtio(machines, id, parse_bool(value, key)?).map_err(fail)?;

@@ -197,6 +197,9 @@ struct Settings {
     /// (`set_memory_give_back`).
     #[serde(default)]
     memory_give_back: bool,
+    /// Opt-in nested virtualization for a Linux machine (`set_nested`). Off by default.
+    #[serde(default)]
+    nested: bool,
     /// Paravirtual host-swap size in MiB for a Linux machine (`ram-swap` block device).
     /// Absent or `Some(0)` disables it (`set_host_swap_mb`).
     #[serde(default)]
@@ -300,6 +303,9 @@ pub struct Machine {
     /// Whether a Linux machine gives its guest's free memory back to the Mac (`memory_give_back`):
     /// its start then needs less memory free than its whole size.
     pub memory_give_back: bool,
+    /// Whether opt-in nested virtualization is enabled for a Linux machine (`nested`).
+    #[serde(default)]
+    pub nested: bool,
     /// Paravirtual host-swap size in MiB for a Linux machine (`host_swap_mb`), when configured.
     #[serde(default)]
     pub host_swap_mb: Option<u64>,
@@ -453,6 +459,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         None => (settings.frames, settings.qmp),
     };
     let memory_give_back = settings.kind == crate::launch::LINUX && settings.memory_give_back;
+    let nested = settings.kind == crate::launch::LINUX && settings.nested;
     let host_swap_mb =
         if settings.kind == crate::launch::LINUX { settings.host_swap_mb.filter(|&mb| mb > 0) } else { None };
     let tso_choice = settings.tso.filter(|_| settings.kind == crate::launch::LINUX);
@@ -521,6 +528,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         sound: settings.sound,
         start_with_pc: settings.start_with_pc,
         memory_give_back,
+        nested,
         host_swap_mb,
         tso,
         tso_choice,
@@ -611,7 +619,9 @@ pub fn set_require_confinement(machines: &Path, id: &str, on: bool) -> Result<()
 }
 
 mod linux_switches;
-pub use linux_switches::{set_host_swap_mb, set_memory_give_back, set_system_disk_virtio, set_tso};
+pub use linux_switches::{
+    set_host_swap_mb, set_memory_give_back, set_nested, set_system_disk_virtio, set_tso,
+};
 
 pub fn set_on_close(machines: &Path, id: &str, action: OnClose) -> Result<(), String> {
     update_settings_json(machines, id, |settings| {
@@ -796,6 +806,7 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
             && settings.network.mode == crate::network::NetworkMode::Nat
             && settings.large_mtu,
         memory_give_back: settings.kind == crate::launch::LINUX && settings.memory_give_back,
+        nested: settings.kind == crate::launch::LINUX && settings.nested,
         host_swap_mb: if settings.kind == crate::launch::LINUX {
             crate::launch::host_swap_mb_override().or(settings.host_swap_mb).unwrap_or(0)
         } else {

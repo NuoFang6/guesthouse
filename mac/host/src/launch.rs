@@ -211,6 +211,9 @@ pub struct Launch {
     /// has free back to the Mac, from `machine.json`'s `memory_give_back`. Not passed to other
     /// guests.
     pub memory_give_back: bool,
+    /// Whether opt-in nested virtualization is enabled for a Linux machine, from `machine.json`'s
+    /// `nested`. Always `false` for non-Linux.
+    pub nested: bool,
     /// Paravirtual host-swap size in MiB for a Linux machine (`ram-swap` block device), from
     /// `machine.json`'s `host_swap_mb` or `GUESTHOUSE_HOST_SWAP_MB`. Always `0` for non-Linux.
     pub host_swap_mb: u64,
