@@ -26,6 +26,14 @@ use windows_sys::Win32::System::Threading::{
     STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 
+#[cfg(not(test))]
+use self::{console_session as session_now, start_in as start};
+#[cfg(test)]
+use tests::{session_now, start};
+
+#[cfg(test)]
+mod tests;
+
 /// What follows the session: the helper's own path with this, as the scheduled task starts it.
 pub const FOLLOW_SESSION: &str = "--follow-session";
 /// What serves one viewer from its standard input, in the console session.
@@ -121,8 +129,7 @@ unsafe impl Send for Serving {}
 /// Makes sure a helper runs in the console session as it is now: the one in another session, or
 /// one that has ended, goes, and a new one starts.
 fn keep(serving: &mut Option<Serving>, log: &(dyn Fn(&str) + Sync)) {
-    // SAFETY: a plain query.
-    let session = unsafe { WTSGetActiveConsoleSessionId() };
+    let session = session_now();
     if serving.as_ref().is_some_and(|helper| helper.session != session || helper.ended())
         && let Some(old) = serving.take()
     {
@@ -130,7 +137,7 @@ fn keep(serving: &mut Option<Serving>, log: &(dyn Fn(&str) + Sync)) {
         old.finish();
     }
     if serving.is_none() && session != NO_SESSION {
-        match start_in(session) {
+        match start(session) {
             Ok((process, input)) => {
                 log(&format!("a helper started in session {session}"));
                 *serving = Some(Serving { session, process, input });
@@ -144,9 +151,9 @@ fn keep(serving: &mut Option<Serving>, log: &(dyn Fn(&str) + Sync)) {
 /// one whenever that session changes (a sign-in that joins another session, a switch of user) or
 /// the helper has ended, until the viewer's stream ends. Whole packets only, so a new helper
 /// starts at a packet's start.
-pub fn relay(mut viewer: crate::listen::Stream, log: &(dyn Fn(&str) + Sync)) {
+pub fn relay(mut viewer: impl std::io::Read, log: &(dyn Fn(&str) + Sync)) {
     use guesthouse_frames_core::wire::Reassembly;
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -197,8 +204,15 @@ pub fn relay(mut viewer: crate::listen::Stream, log: &(dyn Fn(&str) + Sync)) {
     log("the viewer went");
 }
 
+#[cfg_attr(test, allow(dead_code))] // the tests have a stand-in
+fn console_session() -> u32 {
+    // SAFETY: a plain query.
+    unsafe { WTSGetActiveConsoleSessionId() }
+}
+
 /// Starts this program with [`SERVE`] as the system in `session` on its interactive desktop, and
 /// gives its process and the writing end of its standard input.
+#[cfg_attr(test, allow(dead_code))] // the tests have a stand-in, as only the system may do this
 fn start_in(session: u32) -> Result<(HANDLE, std::fs::File), String> {
     use std::os::windows::io::FromRawHandle;
 
