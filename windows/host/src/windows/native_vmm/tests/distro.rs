@@ -225,17 +225,18 @@ impl Trial {
         said.into_owned()
     }
 
-    /// Looks at the guest's screen and types at it. The pictures of before and after stay in the folder.
+    /// Looks at the guest's screen and types at it. The pictures of before and after stay in the folder, and what
+    /// `GUESTHOUSE_TRIAL_ASKS` names is run after them, whatever they show.
     fn look(&self) {
         let desktop = Record::load(&self.disk).unwrap().desktop;
-        if desktop.is_some() {
-            // Its program is there well before it has drawn anything, as the processor does the drawing.
-            let up = self.ssh(
-                "for _ in $(seq 60); do if pgrep -l -u \"$(id -u)\" -x 'gnome-shell|plasmashell|sway|Hyprland'; \
-                 then echo 'desktop: up'; break; fi; sleep 5; done; sleep 45; free -m; uptime",
-            );
-            assert!(up.contains("desktop: up"), "no desktop came");
-        }
+        let is_up = desktop.is_none()
+            || self
+                .ssh(
+                    // Its program is there well before it has drawn anything, as the processor does the drawing.
+                    "for _ in $(seq 60); do if pgrep -l -u \"$(id -u)\" -x 'gnome-shell|plasmashell|sway|Hyprland'; \
+                     then echo 'desktop: up'; break; fi; sleep 5; done; sleep 45; free -m; uptime",
+                )
+                .contains("desktop: up");
         let mut viewer = Viewer::open(&self.running.reach(NAME).unwrap());
         let before = viewer.watch(Duration::from_secs(5));
         before.save(&self.folder.join("screen.png"));
@@ -244,6 +245,10 @@ impl Trial {
         after.save(&self.folder.join("typed.png"));
         let (colours, unlike) = (before.colours(), after.unlike(&before));
         self.told.say(&format!("Its screen had {colours} colours, and a key changed {unlike} pixels of it."));
+        if let Some(asks) = named("GUESTHOUSE_TRIAL_ASKS") {
+            self.ssh(&fs::read_to_string(asks).unwrap().replace('\r', ""));
+        }
+        assert!(is_up, "no desktop came");
         // A text console has a few colours, and gets one more line.
         let (least_colours, least_changed) =
             if desktop.is_some() { (100, before.size() / 20) } else { (2, 1) };
@@ -344,9 +349,6 @@ fn a_distribution_that_was_set_up_starts_from_its_own_disk() {
         let clock = said.lines().find_map(|line| line.strip_prefix("clock: ")).expect("no SSH to it");
         assert!(seconds().abs_diff(clock.parse().unwrap()) < 60, "its clock is wrong: {clock}");
         assert!(said.contains("secrets: 0"), "the account's password is still on the files disk");
-        if let Some(asks) = named("GUESTHOUSE_TRIAL_ASKS") {
-            trial.ssh(&fs::read_to_string(asks).unwrap().replace('\r', ""));
-        }
         trial.look();
         // What the installer says that it downloaded, for whoever pays for it.
         trial.ssh("root grep -rhoE 'Fetched [0-9.]+ .?B.*|Total download size: .*' /var/log/installer /var/log/anaconda | sort | uniq -c");
