@@ -7,7 +7,7 @@
 mod guest;
 
 use super::native_vmm_live::needs::{for_every_container, skipped, vmm_and_kernel};
-use super::native_vmm_live::own_name;
+use super::native_vmm_live::{free_ports, own_name};
 use super::network::{log, problems};
 use super::*;
 use guest::{Do, MIB, NOTHING, Piece, Said};
@@ -119,6 +119,9 @@ impl Machine {
         let settings =
             MachineSettings { network: false, vmm_backend: VmmBackend::Native, ..hardware(2048, Card::None) };
         assert_eq!(ask(&service, Request::Change { name: NAME.clone(), settings }), [Answer::Ok]);
+        // Not the one that every first machine gets: another service's test may run on this PC too.
+        let [ssh, _] = free_ports();
+        service.machines().lock().get_mut(NAME.as_str()).unwrap().settings.ssh_port = Some(ssh);
         // What a set-up machine has, in place of what the pretended setup made.
         let disk = service.machines().store.disk(&NAME);
         fs::remove_file(&disk).unwrap();
