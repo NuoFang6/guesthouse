@@ -6,6 +6,7 @@ members = [
     "windows/app",
     "windows/firmware",
     "windows/folders",
+    "windows/gpupv",
     "windows/hcs",
     "windows/host",
     "windows/screen",
@@ -139,6 +140,7 @@ guesthouse-mcp-core = { path = "shared/mcp" }
 guesthouse-card-check = { path = "tools/card-check" }
 guesthouse-control = { path = "shared/control" }
 guesthouse-update-check = { path = "shared/update-check" }
+guesthouse-gpupv = { path = "windows/gpupv" }
 guesthouse-hcs = { path = "windows/hcs" }
 guesthouse-relay = { path = "shared/relay" }
 guesthouse-host-windows = { path = "windows/host" }

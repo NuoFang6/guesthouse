@@ -2600,6 +2600,17 @@ name = "guesthouse-gpu-worker-proto"
 version = "0.24.0"
 
 [[package]]
+name = "guesthouse-gpupv"
+version = "0.24.0"
+dependencies = [
+ "guesthouse-jail",
+ "guesthouse-messages",
+ "guesthouse-surface-data-core",
+ "windows 0.101.0",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "guesthouse-guest"
 version = "0.24.0"
 dependencies = [
