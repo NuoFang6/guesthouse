@@ -1,6 +1,7 @@
 //! The service's rules for a snapshot's label as they are today, held before they move: which labels
 //! it takes and the words of each refusal, which refusal comes first, and the most a machine has.
 
+use super::places::wait_for_event;
 use super::*;
 
 const LABEL: &str = "A snapshot's label is 1 to 60 characters on one line.";
@@ -74,9 +75,8 @@ fn each_label_is_taken_or_refused_in_these_words() {
             "nel"
         ]
     );
-    let (history, _) = service.machines().watch("win").unwrap();
-    assert!(history.contains(&Event::Note("Taking the snapshot padded.".into())), "{history:?}");
-    assert!(history.contains(&Event::Note("Took the snapshot padded.".into())), "{history:?}");
+    wait_for_event(service, "win", "Taking the snapshot padded.");
+    wait_for_event(service, "win", "Took the snapshot padded.");
 }
 
 #[test]
