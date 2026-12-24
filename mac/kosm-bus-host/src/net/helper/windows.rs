@@ -7,6 +7,7 @@
 //! input, with the numbers of handles that were put into it, and its first line of output says how it went.
 //! It ends when that input does, so it never outlives the machine.
 
+use super::helper_client::ForOthers;
 use super::nat::{NetEngine, NetEnvironment, NetStats, PreboundHostFwds};
 use super::reach::Reach;
 use super::ring::NetRingSet;
@@ -206,10 +207,13 @@ fn taken(number: usize) -> OwnedFd {
     OwnedFd::Handle(unsafe { OwnedHandle::from_raw_handle(number as *mut _) })
 }
 
-/// Opens the forwards. If that fails, the message names the port, as a person has to free it.
-pub(super) fn bind_forwards(forwards: &[NetHostFwd]) -> io::Result<PreboundHostFwds> {
-    PreboundHostFwds::bind(forwards).map_err(|err| {
-        let fails = |forward: &&NetHostFwd| PreboundHostFwds::bind(std::slice::from_ref(*forward)).is_err();
+/// Opens the forwards, those `for_others` where other devices reach them. If that fails, the message names the
+/// port, as a person has to free it.
+pub(super) fn bind_forwards(forwards: &[NetHostFwd], for_others: &ForOthers) -> io::Result<PreboundHostFwds> {
+    let ForOthers { at, ports } = for_others;
+    let bind = |forwards: &[NetHostFwd]| PreboundHostFwds::bind_for_others(forwards, *at, ports);
+    bind(forwards).map_err(|err| {
+        let fails = |forward: &&NetHostFwd| bind(std::slice::from_ref(*forward)).is_err();
         match forwards.iter().find(fails) {
             Some(NetHostFwd { host_port, udp, .. }) => {
                 let kind = if *udp { "UDP" } else { "TCP" };
@@ -235,7 +239,7 @@ fn start(setup: &NetHelperSetup, handles: SharedHandles, sockets: &[String]) -> 
     // Windows wouldn't tell its helper either, see `Jail::for_network_with_this_pc`.
     let environment = NetEnvironment::for_helper(reach, setup.host_loopback)?;
     let prebound = match sockets {
-        [] => bind_forwards(&setup.host_fwds)?,
+        [] => bind_forwards(&setup.host_fwds, &ForOthers::default())?,
         sockets => PreboundHostFwds::taken(&setup.host_fwds, sockets)?,
     };
     let ports = prebound.bound_ports().to_vec();

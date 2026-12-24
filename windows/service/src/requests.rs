@@ -66,6 +66,11 @@ pub trait Work: Send + Sync + 'static {
     fn native_vmm(&self) -> NativeVmm {
         NativeVmm::default()
     }
+    /// The ports of this PC that Guesthouse's own VMM forwards to the guest of the machine known by `id` now, and that
+    /// other devices are to reach.
+    fn ports_of_its_vmm(&self, _id: &str) -> Vec<u16> {
+        Vec::new()
+    }
     /// Stops at once the machine known by `id`, if there is one, whatever runs it.
     fn end(&self, id: &str);
     /// The owner of the file or folder at `path`, as a SID.

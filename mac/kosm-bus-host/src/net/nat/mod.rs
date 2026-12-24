@@ -9,7 +9,7 @@ mod dns_tcp;
 mod dns_udp;
 mod fragments;
 #[cfg(windows)]
-mod given;
+pub(super) mod given;
 #[cfg(unix)]
 mod ping;
 #[cfg(windows)]

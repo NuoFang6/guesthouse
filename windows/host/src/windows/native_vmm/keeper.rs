@@ -18,7 +18,9 @@ use guesthouse_hcs::process::Process;
 use guesthouse_jail::windows::{Handles, Jail, Jailed};
 use guesthouse_tpm::windows::{BesideVmm, Started, open_alone};
 use kosm_bus_host::NetHostFwd;
-use kosm_bus_host::net::{NetHelperProgram, NetHelperSetup, StartedNetHelper, start_net_helper};
+use kosm_bus_host::net::{
+    ForOthers, NetHelperProgram, NetHelperSetup, StartedNetHelper, start_net_helper_for_others,
+};
 use std::ffi::OsStr;
 use std::io::{self, PipeReader};
 use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
@@ -237,5 +239,6 @@ fn start_network(program: &Path, network: &GuestNetwork, machine: u128) -> io::R
             .map(|&(host_port, guest_port)| NetHostFwd { host_port, guest_port, udp: false })
             .collect(),
     };
-    start_net_helper(&program, &setup, machine)
+    let for_others = ForOthers { at: network.listens_at, ports: network.for_others.clone() };
+    start_net_helper_for_others(&program, &setup, &for_others, machine)
 }

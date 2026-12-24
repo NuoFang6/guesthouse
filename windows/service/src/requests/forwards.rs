@@ -4,7 +4,7 @@
 //! boot that fails. Everything that touches Windows is [`Network`], so all of it is tested with a
 //! double.
 
-use super::{Service, Work};
+use super::{Service, Work, vm_id};
 use crate::store::Settings;
 use guesthouse_control::{Event, Forward, NetworkMode, VmmBackend};
 use guesthouse_host_windows::network::{Protocol, parse_rule_name, rule_name, usable_guest_address};
@@ -17,16 +17,25 @@ use std::time::Duration;
 /// How often a running machine is looked at for an address to forward to, and for having stopped.
 const POLL: Duration = Duration::from_millis(100);
 
-/// Where a machine's forwards were pointed, and which of them were made.
+/// What a running machine should have made now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Wanted {
+    /// Each of the forwards, to the guest's address.
+    Forwards(Ipv4Addr, Vec<Forward>),
+    /// A rule for each of these ports of this PC, which Guesthouse's own VMM forwards itself.
+    Rules(Vec<u16>),
+}
+
+/// What was made for a machine.
 struct Made {
-    /// What they were made for, so a change of either is known.
-    wanted: (Ipv4Addr, Vec<Forward>),
-    /// The ports of this PC with a rule and an entry now.
+    /// What it was made for, so a change of that is known.
+    wanted: Wanted,
+    /// The ports of this PC with a rule now, and an entry if Windows forwards them.
     ports: Vec<u16>,
 }
 
 /// The forwards that Guesthouse's own VMM is to make itself for a machine with these `settings`. Its start
-/// says which of them it makes.
+/// says which of them it makes, and the firewall gets a rule for each of those here.
 pub(super) fn forwards_of_its_vmm(settings: &Settings) -> Vec<Forward> {
     let makes_them = settings.vmm_backend == VmmBackend::Native
         && settings.network
@@ -52,9 +61,16 @@ impl<W: Work> Service<W> {
                 if let Some(made) = made.take() {
                     self.unmake_forwards(name, &made);
                 }
-                if let Some(wanted) = wanted {
-                    made = Some(self.make_forwards(name, wanted));
-                }
+                made = wanted.map(|wanted| match &wanted {
+                    Wanted::Forwards(address, forwards) => {
+                        let ports = self.make_forwards(name, *address, forwards);
+                        Made { wanted, ports }
+                    }
+                    Wanted::Rules(ports) => {
+                        let ports = self.make_rules(name, ports);
+                        Made { wanted, ports }
+                    }
+                });
             }
             if finished {
                 return;
@@ -63,28 +79,29 @@ impl<W: Work> Service<W> {
         }
     }
 
-    /// The address and forwards `name` should have made now, if any: it runs on the shared network
-    /// and has forwards, and its guest has said an address this run that a forward can lead to.
-    fn wanted_forwards(
-        &self,
-        name: &str,
-        refused_address: &mut Option<String>,
-    ) -> Option<(Ipv4Addr, Vec<Forward>)> {
+    /// What `name` should have made now, if anything: it runs on the shared network and has forwards,
+    /// and its guest has said an address this run that a forward can lead to. Guesthouse's own VMM needs
+    /// no address of its guest's, and listens itself, so only the rules are left to make.
+    fn wanted_forwards(&self, name: &str, refused_address: &mut Option<String>) -> Option<Wanted> {
         let (forwards, said) = {
             let entries = self.machines.lock();
             let entry = entries.get(name)?;
             let settings = &entry.settings;
             if !settings.network
-                || settings.vmm_backend == VmmBackend::Native
                 || settings.network_mode != NetworkMode::Shared
                 || settings.forwards.is_empty()
             {
                 return None;
             }
+            if settings.vmm_backend == VmmBackend::Native {
+                drop(entries);
+                let ports = self.work.ports_of_its_vmm(&vm_id(name));
+                return (!ports.is_empty()).then_some(Wanted::Rules(ports));
+            }
             (settings.forwards.clone(), entry.run_address.clone()?)
         };
         match self.guest_address(name, &said) {
-            Ok(address) => Some((address, forwards)),
+            Ok(address) => Some(Wanted::Forwards(address, forwards)),
             Err(reason) => {
                 if refused_address.as_deref() != Some(said.as_str()) {
                     self.machines.tell(name, Event::Problem(format!("No port forwards are made: {reason}.")));
@@ -95,15 +112,34 @@ impl<W: Work> Service<W> {
         }
     }
 
-    /// Makes each of `wanted`'s forwards that can be made, saying in the machine's log why the others
-    /// can't. A rule is made before its entry, so a rule is there whenever an entry is, which is how
-    /// a crash's leftovers are known as Guesthouse's own.
-    fn make_forwards(&self, name: &str, wanted: (Ipv4Addr, Vec<Forward>)) -> Made {
+    /// Has the firewall let other devices reach `ports`, on which the machine's own VMM listens already.
+    /// Without its rule a port still works from this PC. Gives the ports that have one.
+    fn make_rules(&self, name: &str, ports: &[u16]) -> Vec<u16> {
+        let _one_at_a_time = self.forwarding.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut made = Vec::new();
+        for &port in ports {
+            let event = match self.work.network().add_rule(&rule_name(name, port), port, Protocol::Tcp) {
+                Ok(()) => {
+                    made.push(port);
+                    Event::Note(format!("Other devices on this PC's network reach its port {port} too."))
+                }
+                Err(error) => Event::Problem(format!(
+                    "Only this PC reaches its port {port}, as the firewall rule couldn't be made: {error}"
+                )),
+            };
+            self.machines.tell(name, event);
+        }
+        made
+    }
+
+    /// Makes each of the forwards that can be made, saying in the machine's log why the others can't, and
+    /// gives the ports of those made. A rule is made before its entry, so a rule is there whenever an
+    /// entry is, which is how a crash's leftovers are known as Guesthouse's own.
+    fn make_forwards(&self, name: &str, address: Ipv4Addr, forwards: &[Forward]) -> Vec<u16> {
         let _one_at_a_time = self.forwarding.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let network = self.work.network();
         let ssh = self.machines.lock().get(name).and_then(|entry| entry.settings.ssh_port);
-        let (address, forwards) = (wanted.0, &wanted.1);
-        let mut made = Made { wanted: wanted.clone(), ports: Vec::new() };
+        let mut made = Vec::new();
         if !network.ip_helper_running() {
             self.machines.tell(
                 name,
@@ -166,7 +202,7 @@ impl<W: Work> Service<W> {
                 why_not(format!("the forward couldn't be made: {error}"));
                 continue;
             }
-            made.ports.push(port);
+            made.push(port);
             self.machines.tell(
                 name,
                 Event::Note(format!(
@@ -178,16 +214,17 @@ impl<W: Work> Service<W> {
         made
     }
 
-    /// Takes `made`'s forwards away: each entry, then its rule.
+    /// Takes away what was made: each entry, if Windows forwards the port, then its rule.
     fn unmake_forwards(&self, name: &str, made: &Made) {
         if made.ports.is_empty() {
             return;
         }
         let _one_at_a_time = self.forwarding.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let network = self.work.network();
+        let has_entries = matches!(made.wanted, Wanted::Forwards(..));
         for &port in &made.ports {
             let mut left = false;
-            if let Err(error) = network.delete_proxy(port) {
+            if has_entries && let Err(error) = network.delete_proxy(port) {
                 left = true;
                 self.machines.tell(
                     name,

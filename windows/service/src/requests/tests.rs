@@ -45,6 +45,8 @@ struct Pretend {
     during_check: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Whether this PC has Guesthouse's own VMM. It hasn't, unless a test says.
     native_vmm: NativeVmm,
+    /// The ports that it forwards now.
+    ports_of_its_vmm: Mutex<Vec<u16>>,
     /// Runs its machines for real, where a test says how.
     boots: Option<Box<Boots>>,
 }
@@ -161,6 +163,10 @@ impl LineWriter for Port {
 impl Work for Pretend {
     fn native_vmm(&self) -> NativeVmm {
         self.native_vmm.clone()
+    }
+
+    fn ports_of_its_vmm(&self, _: &str) -> Vec<u16> {
+        self.ports_of_its_vmm.lock().unwrap().clone()
     }
 
     fn drives(&self) -> Vec<guesthouse_control::HostDrive> {

@@ -21,7 +21,7 @@ use crate::native_vmm::{
 use crate::printable::{LINE_LIMIT, printable};
 use crate::record::{Record, files_disk};
 use crate::settings::BootSettings;
-use crate::ssh::{HAS_THE_PORT, port_free};
+use crate::ssh::HAS_THE_PORT;
 use console::{Following, empty, read_guest};
 use guesthouse_control::{Forward, NativeVmm};
 use guesthouse_hcs::control::VmmControl;
@@ -32,11 +32,13 @@ use guesthouse_hcs::process::Process;
 use guesthouse_hcs::{host, serial, whp};
 use guesthouse_jail::windows::Jailed;
 use keeper::{Beside, Child, Keeper};
+use kosm_bus_host::net::can_listen;
 use sound::SoundHelper;
 pub(super) use state::copy_tpm;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, PipeReader, Read};
+use std::net::Ipv4Addr;
 use std::os::windows::io::OwnedHandle;
 use std::os::windows::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -212,6 +214,13 @@ impl Running {
         self.all().get(name).and_then(|vmm| vmm.reach().clone())
     }
 
+    /// The ports of this PC that lead to the guest of the machine called `name` and are meant for other devices too,
+    /// which Windows' firewall has to let in. They are there from the first time that they are listened on until the
+    /// machine has ended, also while its guest restarts.
+    pub fn ports_for_others(&self, name: &str) -> Vec<u16> {
+        self.all().get(name).map(|vmm| vmm.ports_for_others().clone()).unwrap_or_default()
+    }
+
     /// Ends the machine called `name` at once, or says that none of that name runs here.
     pub fn end(&self, name: &str) -> Option<Result<(), String>> {
         let found = self.all().get(name).cloned();
@@ -238,16 +247,28 @@ struct Vmm {
     ended: AtomicBool,
     /// Nothing while no process of it runs.
     reach: Mutex<Option<Reach>>,
+    /// See [`Running::ports_for_others`].
+    ports_for_others: Mutex<Vec<u16>>,
 }
 
 impl Vmm {
     fn new() -> Result<Self, String> {
         let job = Job::new().map_err(|error| error.to_string())?;
-        Ok(Self { job, jailed: Mutex::default(), ended: AtomicBool::new(false), reach: Mutex::default() })
+        Ok(Self {
+            job,
+            jailed: Mutex::default(),
+            ended: AtomicBool::new(false),
+            reach: Mutex::default(),
+            ports_for_others: Mutex::default(),
+        })
     }
 
     fn reach(&self) -> MutexGuard<'_, Option<Reach>> {
         self.reach.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn ports_for_others(&self) -> MutexGuard<'_, Vec<u16>> {
+        self.ports_for_others.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn jailed(&self) -> MutexGuard<'_, Option<Arc<Jailed>>> {
@@ -379,9 +400,12 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
         has_few_rights: keeper.is_a_jail(),
         console_log: settings.disk.with_extension("console.log"),
     };
-    let (forwards, of_forwards) = forwards_to_make(settings, &record);
+    // Windows would ask the user of a test whether its firewall may let others in.
+    let listens_at = if asks_windows { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST };
+    let (forwards, of_forwards) = forwards_to_make(settings, &record, listens_at);
     let settings_now = BootSettings { forwards, ..settings.clone() };
     let Needs { line, files, network, tpm } = needs(&settings_now, &record, &launch)?;
+    let network = network.map(|network| GuestNetwork { listens_at, ..network });
     parts.has_vmm()?;
     let tpm = tpm.map(|state| parts.with_tpm(state)).transpose()?;
     // Now that nothing keeps it from starting. Before that, it could still be Hyper-V that runs it first.
@@ -446,9 +470,13 @@ fn that_may_play(helper: Option<PathBuf>, has_few_rights: bool) -> (Option<PathB
     (None, Some(Event::Problem(why.into())))
 }
 
-/// The forwards that can be made, and what there is to say of each. They are for this PC alone, so nothing of
-/// Windows is changed for them. The machine doesn't start with a port that is taken, so those are left out.
-fn forwards_to_make(settings: &BootSettings, record: &Record) -> (Vec<Forward>, Vec<Event>) {
+/// The forwards that can be made at `address`, and what there is to say of each. The machine doesn't start with a
+/// port that is taken, so those are left out. The service has the firewall let other devices reach them.
+fn forwards_to_make(
+    settings: &BootSettings,
+    record: &Record,
+    address: Ipv4Addr,
+) -> (Vec<Forward>, Vec<Event>) {
     if !settings.network {
         return Default::default();
     }
@@ -459,7 +487,7 @@ fn forwards_to_make(settings: &BootSettings, record: &Record) -> (Vec<Forward>, 
         let why_not = if ssh == Some(*here) {
             Some(HAS_THE_PORT)
         } else {
-            (!port_free(*here)).then_some("another program is using it.")
+            (!can_listen(address, *here)).then_some("another program is using it.")
         };
         told.push(match why_not {
             Some(why) => {
@@ -467,9 +495,7 @@ fn forwards_to_make(settings: &BootSettings, record: &Record) -> (Vec<Forward>, 
             }
             None => {
                 made.push(*forward);
-                Event::Note(format!(
-                    "Port {here} of this PC leads to port {there} of the guest, for this PC alone."
-                ))
+                Event::Note(format!("Port {here} of this PC leads to port {there} of the guest."))
             }
         });
     }
@@ -552,6 +578,9 @@ fn once(
     });
     let tpm = ready.tpm.as_ref().map(|(program, state)| (program.as_path(), state.as_path()));
     let mut beside = ready.keeper.beside(&ready.program, ready.network.as_ref(), tpm)?;
+    if let Some(network) = &ready.network {
+        vmm.ports_for_others().clone_from(&network.for_others);
+    }
     let (child, errors) = start(ready, &its_pipes, vmm, sound.is_some(), &mut beside)?;
     let words = words(errors, sink);
     let control = NativeControl::new(&pipes.control, child.id());

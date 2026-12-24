@@ -4,7 +4,9 @@
 use super::*;
 use crate::net::dhcp_dns::GW_MAC;
 use crate::net::egress::discover_upstream_dns;
-use crate::net::{NetHelperHandles, StartedNetHelper, start_net_helper};
+use crate::net::{
+    ForOthers, NetHelperHandles, StartedNetHelper, can_listen, start_net_helper, start_net_helper_for_others,
+};
 use guesthouse_jail::windows::{Handles, Jail, Jailed};
 use std::ffi::{OsStr, OsString};
 use std::os::windows::io::IntoRawHandle;
@@ -100,6 +102,34 @@ fn a_helper_in_a_container_serves_who_takes_it_over_and_brings_its_forwards() {
     assert!(helper.try_wait().unwrap().is_none());
     drop(bridge);
     assert!(ends_by_itself(&helper), "the helper stays without its VMM");
+}
+
+/// `127.0.0.2` stands for the addresses that others reach this PC by, as Windows asks the user about its firewall
+/// for a test that listens on one of those.
+#[test]
+fn only_the_forwards_for_others_are_listened_for_where_others_come_from() {
+    let for_others = Ipv4Addr::new(127, 0, 0, 2);
+    let free = || TcpListener::bind((for_others, 0)).unwrap().local_addr().unwrap().port();
+    let (open, closed) = (free(), free());
+    let host_fwds = vec![forward(closed, 22, false), forward(open, 80, false), forward(open, 53, true)];
+    let setup = NetHelperSetup { host_fwds, ..setup() };
+    assert!(can_listen(for_others, open));
+    let others = ForOthers { at: for_others, ports: vec![open] };
+    let started = start_net_helper_for_others(&program("helper"), &setup, &others, MACHINE + 4).unwrap();
+    assert_eq!(started.ports, [(closed, false), (open, false), (open, true)]);
+    let bridge = adopted(started.for_vmm);
+    ask_for_an_address(&bridge);
+
+    assert!(!can_listen(for_others, open), "the port has two owners");
+    let _client = TcpStream::connect((for_others, open)).unwrap();
+    next_frame(&bridge, |frame| to_port(frame, 6, 80));
+    assert!(TcpStream::connect((for_others, closed)).is_err(), "SSH is open to others");
+    let _client = TcpStream::connect((Ipv4Addr::LOCALHOST, closed)).unwrap();
+    next_frame(&bridge, |frame| to_port(frame, 6, 22));
+    assert!(
+        can_listen(for_others, 0) && UdpSocket::bind((for_others, open)).is_ok(),
+        "UDP is for this PC alone"
+    );
 }
 
 /// Windows keeps every container from what listens on this PC, so this helper has none.

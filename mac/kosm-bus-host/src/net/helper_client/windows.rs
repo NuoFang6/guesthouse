@@ -20,7 +20,9 @@ use windows_sys::Win32::System::Threading::{
 };
 
 mod for_vmm;
-pub use for_vmm::{NetHelperHandles, StartedNetHelper, start_net_helper};
+pub use for_vmm::{
+    ForOthers, NetHelperHandles, StartedNetHelper, start_net_helper, start_net_helper_for_others,
+};
 
 /// A busy PC takes its time to start a program.
 const START_PATIENCE: Duration = Duration::from_secs(30);

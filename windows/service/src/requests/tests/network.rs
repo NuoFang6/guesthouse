@@ -20,6 +20,8 @@ pub(super) struct NetState {
     pub hide_rules: bool,
     pub bridging: Bridging,
     pub calls: Vec<String>,
+    /// The ports that the firewall makes no rule for.
+    pub refuse_rule: Vec<u16>,
     /// UDP ports another program listens on.
     pub busy_udp: Vec<u16>,
     /// The ports a remote view's relay listens on now.
@@ -91,6 +93,9 @@ impl Network for FakeNet {
             Protocol::Tcp => format!("add_rule {name} {port}"),
             Protocol::Udp => format!("add_rule {name} {port} udp"),
         });
+        if state.refuse_rule.contains(&port) {
+            return Err("netsh said no".into());
+        }
         state.rules.push(name.to_owned());
         Ok(())
     }

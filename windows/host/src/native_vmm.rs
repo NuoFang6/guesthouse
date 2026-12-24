@@ -11,6 +11,7 @@ use crate::settings::{BootSettings, GpuChoice};
 use crate::snapshots;
 use serde_json::json;
 use std::ffi::OsString;
+use std::net::Ipv4Addr;
 use std::path::{Component, Path, PathBuf};
 
 #[cfg(test)]
@@ -184,8 +185,13 @@ pub struct Needs {
 pub struct GuestNetwork {
     /// Its card's address, which the VMM is told too.
     pub mac: [u8; 6],
-    /// The ports of this PC that lead to one of the guest's, for this PC alone.
+    /// The ports of this PC that lead to one of the guest's.
     pub forwards: Vec<(u16, u16)>,
+    /// Which of these ports other devices reach too, once the firewall lets them. The others are for this PC
+    /// alone.
+    pub for_others: Vec<u16>,
+    /// Where those are listened on.
+    pub listens_at: Ipv4Addr,
 }
 
 /// What the VMM needs to run the machine `settings` and `record` describe, or everything that keeps it from
@@ -270,7 +276,12 @@ pub fn needs(settings: &BootSettings, record: &Record, launch: &Launch) -> Resul
         if needs_hyper_vs_devices(record.guest) {
             push("--net-card", "hyperv".into());
         }
-        Some(GuestNetwork { mac, forwards: forwards(settings, record) })
+        Some(GuestNetwork {
+            mac,
+            forwards: forwards(settings, record),
+            for_others: settings.forwards.iter().map(|forward| forward.host_port).collect(),
+            listens_at: Ipv4Addr::UNSPECIFIED,
+        })
     } else {
         push("--no-net", "1".into());
         None
@@ -372,8 +383,8 @@ pub fn is_setting_up(record: &Record) -> bool {
     record.guest == Guest::Linux && !record.installed
 }
 
-/// The ports of this PC that lead to one of the guest's. They are listened on for the guest's network, on the
-/// loopback alone. A Linux guest's SSH is one of them, as there is no Hyper-V socket to reach it on.
+/// The ports of this PC that lead to one of the guest's. They are listened on for the guest's network. A Linux
+/// guest's SSH is one of them, as there is no Hyper-V socket to reach it on, and stays on the loopback.
 fn forwards(settings: &BootSettings, record: &Record) -> Vec<(u16, u16)> {
     let ssh = settings.ssh_port.filter(|_| record.guest == Guest::Linux).map(|port| (port, SSH));
     let others = settings.forwards.iter().map(|forward| (forward.host_port, forward.guest_port));

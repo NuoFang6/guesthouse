@@ -1,4 +1,4 @@
-use super::network::{log, net, problems, start_and_run, stop, wait_net};
+use super::network::{FakeNet, log, net, problems, start_and_run, stop, wait_net};
 use super::places::refused_with;
 use super::remote_view::{info, refused, share, windows_machine};
 use super::*;
@@ -114,7 +114,7 @@ fn a_machine_taken_off_the_own_vmm_is_told_that_hyper_v_will_not_start_it() {
 }
 
 #[test]
-fn its_vmm_makes_its_forwards_and_windows_is_told_of_none() {
+fn its_vmm_makes_its_forwards_and_windows_is_asked_only_to_let_others_in() {
     let setup = setup("native-forwards", has_it());
     let service = &setup.service;
     ask(service, Request::Create { machine: new_machine(&setup, "win") });
@@ -131,7 +131,15 @@ fn its_vmm_makes_its_forwards_and_windows_is_told_of_none() {
     assert_eq!(problems(service, "win"), [""; 0]);
     let told = |event: &Event| matches!(event, Event::Note(said) if said.contains("leads to"));
     assert!(!log(service, "win").iter().any(told));
+
+    // Its VMM left one out, whose port is another program's.
+    *service.work.ports_of_its_vmm.lock().unwrap() = vec![8081];
+    wait_net(service, |net| net.rules == ["Guesthouse win 8081"]);
     stop(service, "win");
+    assert!(net(service).rules.is_empty(), "the port stays open");
+    assert!(net(service).calls.iter().all(|call| !call.contains("proxy")), "{:?}", net(service).calls);
+    assert_eq!(problems(service, "win"), [""; 0]);
+    service.work.ports_of_its_vmm.lock().unwrap().clear();
 
     // It makes none where there is no network, or where the guest has an address of its own on one.
     assert_eq!(change(service, MachineSettings { network: false, ..on_native }), [Answer::Ok]);
@@ -145,6 +153,30 @@ fn its_vmm_makes_its_forwards_and_windows_is_told_of_none() {
     stop(service, "win");
     let booted = service.work.booted.lock().unwrap();
     assert_eq!(booted.iter().map(|boot| boot.forwards.clone()).collect::<Vec<_>>(), [both, vec![], vec![]]);
+}
+
+/// A port without its rule is no reason to stop a machine, as this PC reaches it all the same.
+#[test]
+fn a_port_the_firewall_does_not_open_is_said_and_nothing_is_taken_away_for_it() {
+    let net_of_it = FakeNet::with(|net| net.refuse_rule = vec![8080]);
+    let ports_of_its_vmm = std::sync::Mutex::new(vec![8080]);
+    let setup = setup("native-no-rule", Pretend { net: net_of_it, ports_of_its_vmm, ..has_it() });
+    let service = &setup.service;
+    ask(service, Request::Create { machine: new_machine(&setup, "win") });
+    let forwards = vec![Forward { host_port: 8080, guest_port: 80 }];
+    assert_eq!(change(service, MachineSettings { forwards, ..native() }), [Answer::Ok]);
+    start_and_run(service, "win");
+    let said =
+        || problems(service, "win").iter().any(|said| said.contains("Only this PC reaches its port 8080"));
+    for _ in 0..400 {
+        if said() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(said());
+    stop(service, "win");
+    assert!(net(service).calls.iter().all(|call| !call.starts_with("delete")), "{:?}", net(service).calls);
 }
 
 /// What passes other devices on to a guest looks for it on Hyper-V's network, where this one isn't.

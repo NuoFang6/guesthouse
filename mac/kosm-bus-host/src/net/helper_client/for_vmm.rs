@@ -16,6 +16,7 @@ use crate::{NetConfig, NetHostFwd};
 use guesthouse_jail::windows::{Handles, Jail, Jailed, name_handles, take_named};
 use std::ffi::{OsStr, OsString};
 use std::io;
+use std::net::Ipv4Addr;
 use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
 use std::path::Path;
 use windows_sys::Win32::Foundation::HANDLE;
@@ -32,6 +33,24 @@ pub struct StartedNetHelper {
     /// The ports of this PC that lead to the guest, in the setup's order, and whether each is a UDP one.
     pub ports: Vec<(u16, bool)>,
     pub for_vmm: NetHelperHandles,
+}
+
+/// The forwards that other devices reach too, and not this PC alone. Whoever asks for them sees to the firewall,
+/// which keeps others out of them until it's told not to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForOthers {
+    /// Where they are listened for: every address of this PC's, unless it's a test, for which Windows would ask
+    /// the user about its firewall.
+    pub at: Ipv4Addr,
+    /// This PC's ports of these forwards, TCP ones all of them.
+    pub ports: Vec<u16>,
+}
+
+impl Default for ForOthers {
+    /// None of them.
+    fn default() -> Self {
+        Self { at: Ipv4Addr::UNSPECIFIED, ports: Vec::new() }
+    }
 }
 
 /// The VMM's side of a helper: handles of this process, each good for no more than the VMM needs. The VMM
@@ -84,9 +103,19 @@ pub fn start_net_helper(
     setup: &NetHelperSetup,
     machine: u128,
 ) -> io::Result<StartedNetHelper> {
+    start_net_helper_for_others(program, setup, &ForOthers::default(), machine)
+}
+
+/// The same with forwards that other devices reach too.
+pub fn start_net_helper_for_others(
+    program: &NetHelperProgram,
+    setup: &NetHelperSetup,
+    for_others: &ForOthers,
+    machine: u128,
+) -> io::Result<StartedNetHelper> {
     let config = NetConfig { mac: setup.mac, num_queues: 1, mtu: setup.mtu, ..NetConfig::default() };
     let init = init_net_shm(Path::new(""), &config)?;
-    let forwards = bind_forwards(&setup.host_fwds)?;
+    let forwards = bind_forwards(&setup.host_fwds, for_others)?;
     let bound = setup.host_fwds.iter().zip(forwards.bound_ports());
     let host_fwds = bound.map(|(fwd, (port, _))| NetHostFwd { host_port: *port, ..*fwd }).collect();
     let setup = NetHelperSetup { mac: init.mac, mtu: init.mtu, host_fwds, ..setup.clone() };

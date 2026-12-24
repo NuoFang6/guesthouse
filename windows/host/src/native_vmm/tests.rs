@@ -97,7 +97,12 @@ fn a_machine_the_vmm_can_run_is_put_in_its_words() {
     let web = Forward { host_port: 8080, guest_port: 80 };
     let with = BootSettings { network: true, ssh_port: Some(2201), forwards: vec![web], ..without.clone() };
     let mac = [0x00, 0x15, 0x5d, 0x0a, 0x0b, 0x0c];
-    let network = GuestNetwork { mac, forwards: vec![(2201, 22), (8080, 80)] };
+    let network = GuestNetwork {
+        mac,
+        forwards: vec![(2201, 22), (8080, 80)],
+        for_others: vec![8080],
+        listens_at: Ipv4Addr::UNSPECIFIED,
+    };
     assert_eq!(needed(&with).line, words(&["--mac", "00:15:5D:0A:0B:0C"]));
     assert_eq!(needed(&with).network, Some(network));
     for broken in [None, Some("00-15-5D-0A-0B".into()), Some("00-15-5D-0A-0B-0C-0D".into())] {

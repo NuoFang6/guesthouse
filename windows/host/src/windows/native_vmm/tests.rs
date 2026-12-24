@@ -310,7 +310,9 @@ fn a_forward_that_cannot_be_made_is_left_out() {
     let running =
         Running::with(Parts { vmm, sound_helper: None, tpm: folder.path("none"), start: Some(start) });
     let ready = ready(&settings, &running).unwrap();
-    assert_eq!(ready.network.unwrap().forwards, [(ssh, 22), (free, 80)]);
+    let network = ready.network.unwrap();
+    assert_eq!(network.forwards, [(ssh, 22), (free, 80)]);
+    assert_eq!(network.for_others, [free], "SSH is for this PC alone");
     let [Event::Note(way), Event::Note(leads), Event::Problem(is_busy), Event::Problem(is_ssh)] =
         &ready.told[..]
     else {

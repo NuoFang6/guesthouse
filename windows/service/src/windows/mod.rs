@@ -103,6 +103,10 @@ impl Work for HostWork {
         native_vmm::available()
     }
 
+    fn ports_of_its_vmm(&self, id: &str) -> Vec<u16> {
+        self.native.ports_for_others(id)
+    }
+
     fn cards(&self) -> Vec<CardInfo> {
         match gpu::cards() {
             Ok(cards) => {

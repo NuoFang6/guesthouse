@@ -44,7 +44,11 @@ pub use bridge::{FramePush, NetHelperFrameBridge};
 #[cfg(windows)]
 pub use helper::{NetHelperProgram, NetHelperSetup, run_net_helper};
 #[cfg(windows)]
-pub use helper_client::{NetHelperHandles, StartedNetHelper, start_net_helper};
+pub use helper_client::{
+    ForOthers, NetHelperHandles, StartedNetHelper, start_net_helper, start_net_helper_for_others,
+};
+#[cfg(windows)]
+pub use nat::given::can_listen;
 pub use reach::{OnlyThrough, OutboundInterface, Reach};
 
 #[cfg(all(test, unix))]
