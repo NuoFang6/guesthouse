@@ -13,11 +13,13 @@ mod lock;
 pub(crate) mod look;
 #[cfg(any(target_os = "linux", windows))]
 mod machine_disk;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod nbd;
 pub(crate) mod patience;
 mod reflink;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
+// A made disk takes no part of a sector, and Windows gives a guest no other drive of the host's.
+#[cfg_attr(windows, allow(dead_code))]
 mod sectors;
 #[cfg(windows)]
 mod share;
@@ -48,7 +50,7 @@ pub use cow::{COW_CLUSTER_SIZE, CowOverlayBackend};
 pub use host_drive::{HostDriveBackend, open_handed_drive};
 #[cfg(any(target_os = "linux", windows))]
 pub use machine_disk::open_machine_disk;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub use nbd::NbdBackend;
 pub use reflink::{ThrowawayImageMode, create_unlinked_delta, open_throwaway_backend};
 #[cfg(windows)]

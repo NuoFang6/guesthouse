@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! What whoever started this process had it inherit, and named by number on its command line.
 
+use std::fs::File;
 use std::io;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use guesthouse_tpm::windows::TpmHandles;
 use kosm_bus_host::net::NetHelperHandles;
+use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
 
 use crate::devices::ramfb::FrameMemory;
 
@@ -44,4 +47,23 @@ pub fn frame_memory(number: usize) -> io::Result<FrameMemory> {
     // SAFETY: as above, for this handle.
     let section = unsafe { OwnedHandle::from_raw_handle(number as _) };
     FrameMemory::map(&section)
+}
+
+/// One end of a pipe, by the number that a disk's options give. Each number works once. Anything but a pipe is
+/// refused, so that no file or drive is ever taken for one.
+pub fn pipe_end(number: i32) -> io::Result<File> {
+    static TAKEN: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+    let raw = usize::try_from(number).ok().filter(|&number| number != 0);
+    let raw = raw.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "it is no handle"))?;
+    let mut taken = TAKEN.lock().unwrap_or_else(PoisonError::into_inner);
+    if taken.contains(&number) {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "this process has it already"));
+    }
+    // SAFETY: this only asks, and says so of a number that is no handle.
+    if unsafe { GetFileType(raw as _) } != FILE_TYPE_PIPE {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "it is no pipe"));
+    }
+    taken.push(number);
+    // SAFETY: as above, for this handle, which is open.
+    Ok(unsafe { File::from_raw_handle(raw as _) })
 }

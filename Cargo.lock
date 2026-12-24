@@ -3138,6 +3138,7 @@ version = "0.24.0"
 name = "guesthouse-vmm"
 version = "0.24.0"
 dependencies = [
+ "guesthouse-drive-layout",
  "guesthouse-firmware-store",
  "guesthouse-frame-socket",
  "guesthouse-frames-core",

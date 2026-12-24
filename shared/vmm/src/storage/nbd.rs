@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Some of a host drive's partitions as the guest's disk: a client for the `guesthouse-partitions` at
-//! the other end of a socket the launcher handed over, which serves the disk made around them in NBD.
+//! the other end of a socket the launcher handed over, which serves the disk made around them in NBD. On
+//! Windows it is the service, at the other end of two pipes.
 //! It is the same server QEMU's own NBD client uses, so nothing outside the chosen partitions can be
 //! written from here either.
 //!
-//! One request at a time, as the server does them in order anyway. The socket is the only thing used, so
+//! One request at a time, as the server does them in order anyway. Nothing else is used, so
 //! confinement needs nothing added for it.
 
 use std::io::{self, Read, Write};
-use std::os::unix::net::UnixStream;
+#[cfg(target_os = "linux")]
+use std::os::unix::net::UnixStream as Stream;
+#[cfg(windows)]
+use std::sync::Arc;
 use std::sync::{Mutex, PoisonError};
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
 use guesthouse_nbd_server::protocol::*;
@@ -18,6 +23,7 @@ use super::sectors::{SectorIo, check_sectors, read_bounced, write_bounced, write
 use super::{BlockBackend, check_range, checked_len};
 
 /// How long the server gets for each word of the handshake. Afterwards a slow drive may take its time.
+#[cfg(target_os = "linux")]
 const HANDSHAKE_WAIT: Duration = Duration::from_secs(10);
 /// The answers to `NBD_OPT_GO` are two infos and an ack.
 const MOST_OPTION_REPLIES: usize = 16;
@@ -25,25 +31,79 @@ const MOST_REPLY_BYTES: u32 = 4096;
 const FLAG_READ_ONLY: u16 = 1 << 1;
 const REP_ERR: u32 = 1 << 31;
 
+/// The two pipes to the server. They have no time limits, and need none: it is the service, which started this VMM
+/// and watches it.
+#[cfg(windows)]
+pub struct Stream {
+    answers: std::fs::File,
+    requests: std::fs::File,
+}
+
+#[cfg(windows)]
+impl Read for Stream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.answers.read(buffer)
+    }
+}
+
+#[cfg(windows)]
+impl Write for Stream {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.requests.write(buffer)
+    }
+
+    /// Nothing is kept back. `FlushFileBuffers` on a pipe would wait until the server has read it all.
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Takes over the pipes that the service left open for `handed`.
+#[cfg(windows)]
+pub(super) fn open_handed_drive(
+    handed: crate::machine::HandedDrive,
+    serial: String,
+) -> io::Result<Arc<dyn BlockBackend>> {
+    let crate::machine::HandedDriveKind::NbdPipes { requests } = handed.kind else {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "Windows has drives only over pipes"));
+    };
+    let stream =
+        Stream { answers: crate::os::pipe_end(handed.fd)?, requests: crate::os::pipe_end(requests)? };
+    Ok(Arc::new(NbdBackend::connect(stream, serial)?))
+}
+
+/// What the server's error code says. The protocol's numbers for these are Linux's.
+fn failed(code: u32) -> io::Error {
+    if cfg!(target_os = "linux") {
+        return io::Error::from_raw_os_error(code.min(4095) as i32);
+    }
+    let kind = match code {
+        EPERM => io::ErrorKind::PermissionDenied,
+        EINVAL => io::ErrorKind::InvalidInput,
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(kind, format!("the partitions' server answered with error {code}"))
+}
+
 fn broken(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("the partitions' server broke the protocol: {what}"))
 }
 
-fn read_words<const N: usize>(stream: &mut UnixStream) -> io::Result<[u8; N]> {
+fn read_words<const N: usize>(stream: &mut Stream) -> io::Result<[u8; N]> {
     let mut bytes = [0; N];
     stream.read_exact(&mut bytes)?;
     Ok(bytes)
 }
 
-fn read_u16(stream: &mut UnixStream) -> io::Result<u16> {
+fn read_u16(stream: &mut Stream) -> io::Result<u16> {
     Ok(u16::from_be_bytes(read_words(stream)?))
 }
 
-fn read_u32(stream: &mut UnixStream) -> io::Result<u32> {
+fn read_u32(stream: &mut Stream) -> io::Result<u32> {
     Ok(u32::from_be_bytes(read_words(stream)?))
 }
 
-fn read_u64(stream: &mut UnixStream) -> io::Result<u64> {
+fn read_u64(stream: &mut Stream) -> io::Result<u64> {
     Ok(u64::from_be_bytes(read_words(stream)?))
 }
 
@@ -54,7 +114,7 @@ struct Export {
     preferred: u32,
 }
 
-fn handshake(stream: &mut UnixStream) -> io::Result<Export> {
+fn handshake(stream: &mut Stream) -> io::Result<Export> {
     if read_u64(stream)? != NBDMAGIC || read_u64(stream)? != IHAVEOPT {
         return Err(broken("no greeting"));
     }
@@ -113,19 +173,25 @@ fn handshake(stream: &mut UnixStream) -> io::Result<Export> {
 
 pub struct NbdBackend {
     /// `None` once the server has gone or lost the thread, after which every request fails.
-    stream: Mutex<Option<UnixStream>>,
+    stream: Mutex<Option<Stream>>,
     export: Export,
     serial: String,
 }
 
 impl NbdBackend {
-    pub fn connect(mut stream: UnixStream, serial: String) -> io::Result<Self> {
-        // This also fails on anything that is no socket.
-        stream.set_read_timeout(Some(HANDSHAKE_WAIT))?;
-        stream.set_write_timeout(Some(HANDSHAKE_WAIT))?;
+    pub fn connect(mut stream: Stream, serial: String) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            // This also fails on anything that is no socket.
+            stream.set_read_timeout(Some(HANDSHAKE_WAIT))?;
+            stream.set_write_timeout(Some(HANDSHAKE_WAIT))?;
+        }
         let export = handshake(&mut stream)?;
-        stream.set_read_timeout(None)?;
-        stream.set_write_timeout(None)?;
+        #[cfg(target_os = "linux")]
+        {
+            stream.set_read_timeout(None)?;
+            stream.set_write_timeout(None)?;
+        }
         if !export.block.is_power_of_two() || !(512..=4096).contains(&export.block) {
             return Err(broken("a block size no guest takes"));
         }
@@ -147,8 +213,7 @@ impl NbdBackend {
         })?;
         match exchange(stream, kind, offset, length, out, back) {
             Ok(0) => Ok(()),
-            // The protocol's numbers for these are Linux's.
-            Ok(code) => Err(io::Error::from_raw_os_error(code.min(4095) as i32)),
+            Ok(code) => Err(failed(code)),
             Err(error) => {
                 *held = None;
                 Err(error)
@@ -159,7 +224,7 @@ impl NbdBackend {
 
 /// The server's error code, 0 for none. An `Err` leaves the stream of no use.
 fn exchange(
-    stream: &mut UnixStream,
+    stream: &mut Stream,
     kind: u16,
     offset: u64,
     length: u32,
@@ -190,7 +255,7 @@ fn exchange(
 
 impl Drop for NbdBackend {
     fn drop(&mut self) {
-        // Said for its log's sake: the closed socket ends it too.
+        // Said for its log's sake: the closed stream ends it too.
         if let Some(stream) = self.stream.get_mut().unwrap_or_else(PoisonError::into_inner) {
             let mut request = [0u8; 28];
             request[..4].copy_from_slice(&REQUEST_MAGIC.to_be_bytes());
@@ -279,6 +344,22 @@ mod tests {
     use std::sync::Arc;
     use std::thread::{self, JoinHandle};
 
+    /// Both ends of a stream, the server's as what it reads and what it writes.
+    #[cfg(target_os = "linux")]
+    fn pair() -> (Stream, Stream, Stream) {
+        let (ours, theirs) = Stream::pair().unwrap();
+        (ours, theirs.try_clone().unwrap(), theirs)
+    }
+
+    #[cfg(windows)]
+    fn pair() -> (Stream, io::PipeReader, io::PipeWriter) {
+        use std::os::windows::io::OwnedHandle;
+        let (answers, write) = io::pipe().unwrap();
+        let (read, requests) = io::pipe().unwrap();
+        let [answers, requests] = [OwnedHandle::from(answers), requests.into()].map(Into::into);
+        (Stream { answers, requests }, read, write)
+    }
+
     const BLOCKS: u64 = 1024;
 
     /// A disk whose first eight blocks can't be written, as a made disk's table can't.
@@ -318,13 +399,12 @@ mod tests {
         }
     }
 
-    fn served(block: u32) -> (Arc<Disk>, NbdBackend, JoinHandle<Ended>) {
+    fn served(block: u32) -> (Arc<Disk>, NbdBackend, JoinHandle<io::Result<Ended>>) {
         let bytes = Mutex::new(vec![7; (BLOCKS * u64::from(block)) as usize]);
         let disk = Arc::new(Disk { block, bytes, flushes: Mutex::new(0) });
-        let (ours, theirs) = UnixStream::pair().unwrap();
+        let (ours, read, write) = pair();
         let serving = disk.clone();
-        let server =
-            thread::spawn(move || serve(theirs.try_clone().unwrap(), theirs, serving.as_ref()).unwrap());
+        let server = thread::spawn(move || serve(read, write, serving.as_ref()));
         (disk, NbdBackend::connect(ours, "gh1".into()).unwrap(), server)
     }
 
@@ -353,7 +433,7 @@ mod tests {
             wanted[block as usize..2 * block as usize].fill(0);
             assert!(back == wanted, "{block}-byte blocks");
             drop(drive);
-            assert_eq!(server.join().unwrap(), Ended::Done);
+            assert_eq!(server.join().unwrap().unwrap(), Ended::Done);
         }
     }
 
@@ -363,24 +443,22 @@ mod tests {
         let sector = [1u8; 512];
         // SAFETY: the span is live and readable.
         let refused = unsafe { drive.writev(0, &[(sector.as_ptr(), 512)]) }.unwrap_err();
-        assert_eq!(refused.raw_os_error(), Some(libc::EPERM));
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
         // SAFETY: as above.
         unsafe { drive.writev(8 * 512, &[(sector.as_ptr(), 512)]) }.unwrap();
         // SAFETY: as above, and refused before anything is sent.
         assert!(unsafe { drive.writev(100, &[(sector.as_ptr(), 512)]) }.is_err());
 
-        let held = drive.stream.lock().unwrap();
-        held.as_ref().unwrap().shutdown(std::net::Shutdown::Both).unwrap();
-        drop(held);
-        assert!(drive.flush().is_err());
+        // The server goes at a request that it doesn't know.
+        assert!(drive.ask(99, 0, 0, &[], &mut []).is_err());
+        assert!(server.join().unwrap().is_err());
         assert!(drive.stream.lock().unwrap().is_none());
         assert_eq!(drive.flush().unwrap_err().kind(), io::ErrorKind::BrokenPipe);
-        drop(server);
     }
 
     #[test]
     fn a_stream_that_is_no_nbd_server_is_refused() {
-        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let (ours, _read, mut theirs) = pair();
         theirs.write_all(&[0x41; 64]).unwrap();
         assert!(NbdBackend::connect(ours, "gh1".into()).is_err());
     }

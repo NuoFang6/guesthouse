@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! What serves each of a machine's disks on Linux and Windows: the image itself, a throwaway run's copy of
-//! it, or on Linux a drive of the host's.
+//! it, a drive of the host's on Linux, or some of a drive's partitions.
 
 use std::fs::File;
 use std::io;
@@ -9,6 +9,8 @@ use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
 use super::host_drive::{open_handed_drive, take_handed};
+#[cfg(windows)]
+use super::nbd::open_handed_drive;
 #[cfg(target_os = "linux")]
 use super::reflink::open_kept_throwaway;
 #[cfg(windows)]
@@ -23,7 +25,6 @@ pub fn open_machine_disk(
     disk: &DiskSpec,
     serial: String,
 ) -> Result<Arc<dyn BlockBackend>, String> {
-    #[cfg(target_os = "linux")]
     if let Some(handed) = disk.handed {
         return open_handed_drive(handed, serial.clone())
             .map_err(|e| format!("take the host drive {serial} at fd {}: {e}", handed.fd));
