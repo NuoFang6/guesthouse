@@ -80,47 +80,51 @@ impl VirtioDevice for VirtioRngDevice {
         let Some(st) = guard.as_mut() else {
             return;
         };
-        let old_used = st.queue.next_used;
         let max_batch = st.queue.max_batch_size();
         let mut chunk = [0u8; GETENTROPY_MAX_CHUNK];
 
-        let processed = st.queue.drain_avail_bounded(
-            &st.mem,
-            max_batch,
-            || self.stopping.load(Ordering::Acquire),
-            |q, chain| {
-                let mut total_written = 0usize;
-                'descs: for d in &chain.descs {
-                    if total_written >= MAX_RNG_BYTES_PER_REQ {
-                        break;
-                    }
-                    if !d.write || d.len == 0 {
-                        continue;
-                    }
-                    let rem = MAX_RNG_BYTES_PER_REQ - total_written;
-                    let target = (d.len as usize).min(rem);
-                    let mut offset = 0usize;
-                    while offset < target {
-                        let n = (target - offset).min(GETENTROPY_MAX_CHUNK);
-                        let Some(gpa) = d.addr.checked_add(offset as u64) else {
-                            break;
-                        };
-                        if crate::os::get_random_bytes(&mut chunk[..n]).is_err() {
-                            break 'descs;
-                        }
-                        if st.mem.write_bytes(gpa, &chunk[..n]).is_none() {
+        // The guest tells us of the next request only once it was asked to. One that came before that is seen here.
+        while st.queue.has_avail(&st.mem) && !self.stopping.load(Ordering::Acquire) {
+            let old_used = st.queue.next_used;
+            let processed = st.queue.drain_avail_bounded(
+                &st.mem,
+                max_batch,
+                || self.stopping.load(Ordering::Acquire),
+                |q, chain| {
+                    let mut total_written = 0usize;
+                    'descs: for d in &chain.descs {
+                        if total_written >= MAX_RNG_BYTES_PER_REQ {
                             break;
                         }
-                        offset += n;
-                        total_written += n;
+                        if !d.write || d.len == 0 {
+                            continue;
+                        }
+                        let rem = MAX_RNG_BYTES_PER_REQ - total_written;
+                        let target = (d.len as usize).min(rem);
+                        let mut offset = 0usize;
+                        while offset < target {
+                            let n = (target - offset).min(GETENTROPY_MAX_CHUNK);
+                            let Some(gpa) = d.addr.checked_add(offset as u64) else {
+                                break;
+                            };
+                            if crate::os::get_random_bytes(&mut chunk[..n]).is_err() {
+                                break 'descs;
+                            }
+                            if st.mem.write_bytes(gpa, &chunk[..n]).is_none() {
+                                break;
+                            }
+                            offset += n;
+                            total_written += n;
+                        }
                     }
-                }
-                q.push_used_no_notify(&st.mem, chain.head, total_written as u32);
-            },
-        );
+                    q.push_used_no_notify(&st.mem, chain.head, total_written as u32);
+                },
+            );
 
-        if processed > 0 && st.queue.should_notify_since(&st.mem, old_used) {
-            st.interrupt.notify_queue(0);
+            if processed > 0 && st.queue.should_notify_since(&st.mem, old_used) {
+                st.interrupt.notify_queue(0);
+            }
+            st.queue.arm_notification(&st.mem);
         }
     }
 
@@ -137,8 +141,14 @@ mod tests {
     use crate::layout::{RAM_BASE, host_page_size};
     use crate::pci::bus::{PCI_COMMAND_MEMORY, PciBdf, PciBus};
     use crate::pci::ecam::PciEcamDevice;
+    use crate::virtio::VIRTIO_RING_F_EVENT_IDX;
     use crate::virtio::pci::VirtioPciDevice;
-    use crate::virtio::queue::VRING_DESC_F_WRITE;
+    use crate::virtio::queue::{VRING_DESC_F_WRITE, read_u16_le, write_u16_le};
+    use std::hint::spin_loop;
+    use std::sync::atomic::fence;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn virtio_rng_fills_large_guest_buffer_in_256_byte_chunks() {
@@ -253,5 +263,75 @@ mod tests {
         let mut used_idx_raw = [0u8; 2];
         mem.read_bytes(used + 2, &mut used_idx_raw).unwrap();
         assert_eq!(u16::from_le_bytes(used_idx_raw), 17);
+    }
+
+    /// A driver with `VIRTIO_RING_F_EVENT_IDX`, as Linux' is, notifies the device only when that has asked for it.
+    /// This one does so on another processor, and goes on with the next request meanwhile.
+    #[test]
+    fn no_request_is_lost_whenever_it_comes() {
+        const QUEUE: u16 = 16;
+        const REQUESTS: u16 = 20_000;
+        const DESC: u64 = RAM_BASE;
+        const AVAIL: u64 = RAM_BASE + 0x1000;
+        const USED: u64 = RAM_BASE + 0x2000;
+
+        let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 6 * host_page_size()).unwrap());
+        let bdf = PciBdf::new(0, 6, 0);
+        let rng = Arc::new(VirtioRngDevice::new());
+        let bus = Arc::new(PciBus::new());
+        let irq = Arc::new(FakeIrqSink::new());
+        bus.add_device(Arc::new(VirtioPciDevice::new(bdf, rng, mem.clone(), irq))).unwrap();
+        let command = PciEcamDevice::encode_offset(bdf, 0x04);
+        bus.ecam_device().write(command, 2, u64::from(PCI_COMMAND_MEMORY));
+        let mmio64 = bus.mmio64_device();
+        let rel = bus.mapped_bar_ipa(bdf, 4).unwrap() - crate::layout::PCIE_MMIO64_BASE;
+        for (at, size, value) in [
+            (0x14, 1, 0x03),
+            (0x08, 4, 0),
+            (0x0c, 4, VIRTIO_RING_F_EVENT_IDX),
+            (0x08, 4, 1),
+            (0x0c, 4, 1), // VIRTIO_F_VERSION_1
+            (0x14, 1, 0x0b),
+            (0x16, 2, 0),
+            (0x18, 2, QUEUE.into()),
+            (0x20, 8, DESC),
+            (0x28, 8, AVAIL),
+            (0x30, 8, USED),
+            (0x1c, 2, 1),
+            (0x14, 1, 0x0f),
+        ] {
+            mmio64.write(rel + at, size, value);
+        }
+        let mut raw = [0u8; 16];
+        raw[0..8].copy_from_slice(&(RAM_BASE + 0x3000).to_le_bytes());
+        raw[8..12].copy_from_slice(&64u32.to_le_bytes());
+        raw[12..14].copy_from_slice(&VRING_DESC_F_WRITE.to_le_bytes());
+        // Each entry of the ring offers this one descriptor.
+        mem.write_bytes(DESC, &raw).unwrap();
+
+        let index = |at| read_u16_le(&mem, at).unwrap();
+        let wait_for = |count: u16| {
+            let end = Instant::now() + Duration::from_secs(10);
+            while index(USED + 2) < count {
+                assert!(Instant::now() < end, "only {} of {count} requests were answered", index(USED + 2));
+                spin_loop();
+            }
+        };
+        let (notify, notified) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| notified.into_iter().for_each(|()| mmio64.write(rel + 0x1000, 2, 0)));
+            // Goes with this closure, also with a check that fails, and the other thread with it.
+            let notify = notify;
+            for given in 0..REQUESTS {
+                // At first only one at a time, and later as many as there is room for.
+                wait_for(if given < 100 { given } else { given.saturating_sub(QUEUE - 1) });
+                write_u16_le(&mem, AVAIL + 2, given + 1).unwrap();
+                fence(Ordering::SeqCst);
+                if index(USED + 4 + 8 * u64::from(QUEUE)) == given {
+                    notify.send(()).unwrap();
+                }
+            }
+            wait_for(REQUESTS);
+        });
     }
 }
