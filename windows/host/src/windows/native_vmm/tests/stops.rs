@@ -526,3 +526,78 @@ fn only_a_machine_that_runs_can_be_hurried() {
     running.hurry("guesthouse-test");
     assert!(listed.vmm.hurries.load(Ordering::SeqCst));
 }
+
+#[test]
+fn a_guest_that_restarts_often_waits_longer_each_time_until_it_has_run_for_a_while() {
+    let mut restarts = Restarts::default();
+    let mut pauses =
+        |ran, count| -> Vec<u32> { (0..count).map(|_| restarts.again_after(ran).unwrap()).collect() };
+    let quick = QUICK_RESTART / 2;
+    let first = [1, 1, 1, 1, 1, 2, 4, 8, 16, 16, 16];
+    assert_eq!(pauses(quick, first.len()), first);
+    assert_eq!(pauses(QUICK_RESTART, 1), [1]);
+    assert_eq!(pauses(quick, first.len()), first);
+}
+
+/// As an installer or a big update does.
+#[test]
+fn a_guest_that_restarts_often_and_then_goes_on_is_not_ended() {
+    let folder = Folder::new("often");
+    let watched = Watched::default();
+    let mark = folder.path("start").display().to_string();
+    // Each of the first eight starts leaves a mark and restarts, and the ninth is the last.
+    let script = format!(
+        "for %%i in (1 2 3 4 5 6 7 8) do if not exist {mark}%%i (echo x>{mark}%%i& exit {RESTARTS})\r\nexit 0"
+    );
+    assert_eq!(watched.run_beside(&folder.stand_in(&script), || ()), Ok(()));
+    let said = |text: &str| {
+        watched.log().iter().filter(|event| matches!(event, Event::Note(note) if note.contains(text))).count()
+    };
+    assert_eq!((said("The guest restarts."), said("each pause is longer")), (8, 1));
+    assert!(watched.said(&Event::Note("The machine stopped.".into())));
+}
+
+/// A window on it waits for the next VMM, and closes when none will come.
+#[test]
+fn a_machine_whose_guest_restarts_is_known_to_get_another_vmm() {
+    let folder = Folder::new("now");
+    let watched = Watched::default();
+    let mark = folder.path("mark").display().to_string();
+    let script = format!("if exist {mark} ({WAITS}) else (echo x>{mark}& exit {RESTARTS})");
+    let ready = Ready { restart_pause: Duration::from_secs(3), ..folder.stand_in(&script) };
+    assert!(watched.running.run(&ready.name).is_none());
+    let mut seen = None;
+    let ran = watched.run_beside(&ready, || {
+        watched.wait_for(&Event::Note("The guest restarts.".into()));
+        let run = watched.running.run(&ready.name).unwrap();
+        assert!(matches!(watched.running.now(&run), Now::Waits));
+        until("it never runs again", || matches!(watched.running.now(&run), Now::Runs(_)));
+        watched.running.end(&ready.name);
+        seen = Some(run);
+    });
+    assert_eq!(ran, Ok(()));
+    assert!(matches!(watched.running.now(&seen.unwrap()), Now::Gone));
+}
+
+#[test]
+fn a_run_that_is_over_is_gone_while_the_next_one_of_its_name_runs() {
+    let running = Running::default();
+    let first = running.begin("guesthouse-test").unwrap();
+    let run = running.run("guesthouse-test").unwrap();
+    assert!(matches!(running.now(&run), Now::Waits));
+    drop(first);
+    assert!(matches!(running.now(&run), Now::Gone));
+    let _next = running.begin("guesthouse-test").unwrap();
+    assert!(matches!(running.now(&run), Now::Gone));
+    assert!(matches!(running.now(&running.run("guesthouse-test").unwrap()), Now::Waits));
+}
+
+/// It would be ended in the middle of its last writes otherwise.
+#[test]
+fn a_vmm_that_is_to_end_has_all_the_time_that_it_takes_for_its_last_writes() {
+    let its_own = include_str!("../../../../../../shared/vmm/src/storage/last_saves.rs");
+    let limit =
+        its_own.lines().find_map(|line| line.strip_prefix("const LIMIT: Duration = Duration::from_secs("));
+    let seconds: u64 = limit.unwrap().trim_end_matches(");").parse().unwrap();
+    assert!(QUIT_PATIENCE > Duration::from_secs(seconds));
+}

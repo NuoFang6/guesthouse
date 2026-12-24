@@ -80,6 +80,40 @@ fn a_new_linux_machine_gets_its_own_variables_and_id_once() {
     assert!(!variables(disk).exists() && !of_hyper_v(disk).exists());
 }
 
+/// The installer replaces the firmware and the variables that a new machine begins with.
+#[test]
+fn a_machine_starts_with_a_newer_firmware_and_keeps_its_own_variables_and_tpm() {
+    let folder = Folder::new("newer-firmware");
+    let running = Running::with(parts(&folder));
+    let firmware = folder.path("installed").join(FIRMWARE);
+    let code = firmware.join("OVMF_CODE.fd").display().to_string();
+    for guest in [Guest::Linux, Guest::Windows] {
+        let settings = new_machine(&folder, guest);
+        let disk = &settings.disk;
+        let first = ready(&settings, &running).unwrap();
+        fs::write(variables(disk), "the machine's").unwrap();
+        drop(first);
+        let tpm = fs::read(tpm_state(disk)).ok();
+        assert_eq!(tpm.is_some(), guest == Guest::Windows);
+        for installed in [false, true] {
+            Record { installed, ..Record::load(disk).unwrap() }.save(disk).unwrap();
+            for name in ["CODE", "VARS", "VARS.secboot"] {
+                // Of another size too.
+                fs::write(firmware.join(format!("OVMF_{name}.fd")), format!("newer {installed}")).unwrap();
+            }
+            let again = ready(&settings, &running).unwrap();
+            assert!(again.line.iter().any(|word| word.to_string_lossy().contains(&code)));
+            drop(again);
+            assert_eq!(read(&variables(disk)).unwrap(), "the machine's");
+            assert!(fs::read(tpm_state(disk)).ok() == tpm);
+        }
+        // The next one is a new machine in the same place.
+        for file in [variables(disk), tpm_state(disk)] {
+            let _ = fs::remove_file(file);
+        }
+    }
+}
+
 /// Whether it was turned off on Hyper-V a moment ago or has been there for years.
 #[test]
 fn a_machine_from_hyper_v_is_refused_and_nothing_of_it_is_changed() {

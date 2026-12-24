@@ -45,7 +45,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 use stopping::{LATE_AFTER, Stopping};
@@ -67,6 +67,11 @@ const SOUND_HELPER: &str = "guesthouse-kosm-helper.exe";
 const TPM: &str = "guesthouse-tpm.exe";
 /// The folder beside it with what every machine starts from.
 const FIRMWARE: &str = "firmware";
+/// What the installer writes last, once every file of its version is there, and deletes before it changes one: `WHOLE`
+/// in `windows/setup/src/product/host.rs`.
+const WHOLE: &str = "installed.txt";
+/// Only an installed Guesthouse has it, and no build of the repo.
+const UNINSTALLER: &str = "uninstall.exe";
 /// How it ends when the guest restarts and has to be started again for that.
 const RESTARTS: u32 = 75;
 /// What it puts before all it says.
@@ -78,16 +83,22 @@ const PIPE_PATIENCE: Duration = Duration::from_secs(20);
 /// How long a guest has to shut down before it's asked once more, now by its power button, as on the Mac. The first
 /// press only wakes a Windows whose screen is off. One that is shutting down already takes no notice of the second.
 const SECOND_PRESS_AFTER: Duration = Duration::from_secs(5);
-/// How long it may take to end by itself when it's to stop at once.
-const QUIT_PATIENCE: Duration = Duration::from_secs(5);
+/// How long it may take to end by itself when it's to stop at once. That's more than it takes for its last writes at
+/// most: `LIMIT` in `shared/vmm/src/storage/last_saves.rs`.
+const QUIT_PATIENCE: Duration = Duration::from_secs(16);
 /// How long the last it said may take to be read once it has ended.
 const WORDS_PATIENCE: Duration = Duration::from_secs(2);
 /// How long to wait before it's started again for a guest that restarts.
 const RESTART_PAUSE: Duration = Duration::from_secs(1);
 /// A guest that restarts sooner than this after its start has hardly come up.
 const QUICK_RESTART: Duration = Duration::from_secs(30);
+/// After so many of them in a row each next pause is twice the one before, up to so many times the first. An
+/// installer or a big update can restart often and go on all the same, and one that never comes up leaves this PC
+/// alone for most of the time.
+const QUICK_RESTARTS_WITHOUT_A_WAIT: u32 = 5;
+const LONGEST_PAUSE: u32 = 16;
 /// How many such restarts in a row there may be.
-const MOST_QUICK_RESTARTS: u32 = 5;
+const MOST_QUICK_RESTARTS: u32 = 20;
 const SETS_UP: &str =
     "This start installs Linux from its installer. The machine turns itself off when it's done.";
 
@@ -127,7 +138,9 @@ impl Parts {
             return Err(NOT_YET.into());
         }
         let program = std::env::current_exe().map_err(|error| error.to_string())?;
-        program.parent().map(Self::in_folder).ok_or_else(|| "Guesthouse's own folder isn't known.".into())
+        let folder = program.parent().ok_or("Guesthouse's own folder isn't known.")?;
+        is_whole(folder)?;
+        Ok(Self::in_folder(folder))
     }
 
     /// Those in `folder`, where the installer puts them.
@@ -187,6 +200,21 @@ impl Parts {
     }
 }
 
+/// Whether all that is installed in `folder` is of one version. The VMM, the TPM's program and the firmware are made
+/// for each other, and an install that was cut short can leave some of each version, while the service starts again
+/// with Windows.
+#[allow(clippy::disallowed_methods)] // the host's own files
+fn is_whole(folder: &Path) -> Result<(), String> {
+    // An empty one was never written to the end.
+    let was_ended = || folder.join(WHOLE).metadata().is_ok_and(|file| file.is_file() && file.len() > 0);
+    if !folder.join(UNINSTALLER).exists() || was_ended() {
+        return Ok(());
+    }
+    Err("Guesthouse's last install didn't get to its end, so its files can be of two versions. Install it \
+         again, and the machine starts."
+        .into())
+}
+
 /// Where a machine that runs is seen and asked. A guest that restarts can have a new one.
 #[derive(Debug, Clone)]
 pub struct Reach {
@@ -196,6 +224,24 @@ pub struct Reach {
     /// Where the guest's pictures are (`guesthouse_frames_core::memory`). A VMM that is in no container has none,
     /// and puts them into the process that opened its pipe.
     pub memory: Option<Arc<OwnedHandle>>,
+}
+
+/// How it is with a run of a machine.
+#[derive(Debug, Clone)]
+pub enum Now {
+    Runs(Reach),
+    /// It's about to have a VMM: it starts, or its guest restarts and needs a new one.
+    Waits,
+    /// It's over.
+    Gone,
+}
+
+/// One run of a machine, from its start until it stops, with however many VMMs its guest's restarts take. The next
+/// start of the machine is another one.
+#[derive(Clone)]
+pub struct Run {
+    name: String,
+    vmm: Weak<Vmm>,
 }
 
 /// The machines it runs now, so that one can be ended and seen by others than the thread that watches it.
@@ -215,6 +261,21 @@ impl Running {
     /// Where the machine called `name` is seen and asked, if it runs here now.
     pub fn reach(&self, name: &str) -> Option<Reach> {
         self.all().get(name).and_then(|vmm| vmm.reach().clone())
+    }
+
+    /// The run that the machine called `name` is in, if it runs here now.
+    pub fn run(&self, name: &str) -> Option<Run> {
+        self.all().get(name).map(|vmm| Run { name: name.to_owned(), vmm: Arc::downgrade(vmm) })
+    }
+
+    /// How it is with `run`. It's gone once it's over, whatever runs under its name then.
+    pub fn now(&self, run: &Run) -> Now {
+        match self.all().get(&run.name) {
+            Some(vmm) if Weak::ptr_eq(&run.vmm, &Arc::downgrade(vmm)) => {
+                vmm.reach().clone().map_or(Now::Waits, Now::Runs)
+            }
+            _ => Now::Gone,
+        }
     }
 
     /// Ends the machine called `name` at once, or says that none of that name runs here.
@@ -545,10 +606,13 @@ fn run(
         {
             break;
         }
-        restarts.again_after(started.elapsed())?;
+        let times = restarts.again_after(started.elapsed())?;
         sink.note("The guest restarts.");
-        let paused = Instant::now();
-        while paused.elapsed() < ready.restart_pause && !vmm.was_ended() && !stop.load(Ordering::SeqCst) {
+        if times == 2 {
+            sink.note("It has restarted often in a short time, so from now on each pause is longer.");
+        }
+        let (paused, pause) = (Instant::now(), ready.restart_pause * times);
+        while paused.elapsed() < pause && !vmm.was_ended() && !stop.load(Ordering::SeqCst) {
             thread::sleep(POLL.min(ready.restart_pause));
         }
     }
@@ -564,11 +628,13 @@ struct Restarts {
 }
 
 impl Restarts {
-    /// Counts one after the guest ran for `ran`, or says that it was one too many.
-    fn again_after(&mut self, ran: Duration) -> Result<(), String> {
+    /// Counts one after the guest ran for `ran`, and gives how many times the usual pause comes before the next
+    /// start, or says that it was one too many.
+    fn again_after(&mut self, ran: Duration) -> Result<u32, String> {
         self.quick = if ran < QUICK_RESTART { self.quick + 1 } else { 0 };
         if self.quick <= MOST_QUICK_RESTARTS {
-            return Ok(());
+            let doubled = self.quick.saturating_sub(QUICK_RESTARTS_WITHOUT_A_WAIT);
+            return Ok((1 << doubled).min(LONGEST_PAUSE));
         }
         Err(format!(
             "The guest restarted {} times in a row, each time within {} seconds, so it isn't started again.",

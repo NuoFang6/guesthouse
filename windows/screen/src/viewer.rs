@@ -31,6 +31,10 @@ use crate::window::{
 use crate::window_input::{Raw, Translate};
 use crate::window_state::{self, SavedWindow};
 
+/// How long a window whose VMM has gone waits for the next one. A guest that restarts often is started again only
+/// after 16 s.
+const NEXT_VMM: Duration = Duration::from_secs(60);
+
 /// What a viewer saw, for its log.
 pub type Report<'a> = &'a mut dyn FnMut(&str);
 
@@ -56,9 +60,10 @@ impl Connection {
 }
 
 /// Shows VM `vm`'s screen in a window titled `title` until the window is closed or the guest's
-/// stream ends. `width` and `height` are the window's first client size and the size the guest is
-/// asked for. `measure` logs delays along the way ([`crate::measure`]); it moves the guest's
-/// pointer on its own.
+/// stream ends. On Guesthouse's own VMM a guest that restarts can get another VMM, and the window waits
+/// for that one as long as the service may still hand it over. `width` and `height` are the window's
+/// first client size and the size the guest is asked for. `measure` logs delays along the way
+/// ([`crate::measure`]); it moves the guest's pointer on its own.
 pub fn run(
     vm: u128,
     connection: Connection,
@@ -138,6 +143,8 @@ pub fn run(
     let mut guest_cursor: Option<Cursor> = None;
     // The size of the picture last drawn, which the pointer's place is reckoned in.
     let mut picture_size: Option<(u32, u32)> = None;
+    // Since when the VMM is gone, and what the link said then.
+    let mut lost: Option<(Instant, String)> = None;
     let save_window_state = |last_normal: &mut (i32, i32, u32, u32), last_saved: &mut Option<SavedWindow>| {
         if !remember || is_fullscreen() || is_minimized(window) {
             return;
@@ -177,6 +184,11 @@ pub fn run(
         if let Some(at) = TOLD.with(|told| told.bar.borrow().next_tick()) {
             let until = at.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000);
             timeout = timeout.min(until.min(u128::from(u32::MAX - 1)) as u32);
+        }
+        if let Some((since, _)) = &lost {
+            let may_come = later.as_ref().is_some_and(|later| !later.is_over());
+            let left = if may_come { NEXT_VMM.saturating_sub(since.elapsed()) } else { Duration::ZERO };
+            timeout = timeout.min(left.as_millis() as u32 + 1);
         }
         let mut events = vec![draw.passed];
         events.extend(link.as_ref().map(Link::arrived));
@@ -255,6 +267,8 @@ pub fn run(
         }
         // Sockets that answered since the viewer opened: the guest's screen starts a new view (what
         // was said to no one is said again); a helper takes the keyboard, the pointer and the size.
+        // Asked before the records are taken, as one can come right before the end.
+        let is_over = later.as_ref().is_none_or(Later::is_over);
         for record in later.as_ref().map(Later::take).unwrap_or_default() {
             let record = match record {
                 Ok(record) => record,
@@ -283,9 +297,37 @@ pub fn run(
                     Err(error) => report(&format!("the session helper's socket: {error}")),
                 }
             }
+            if let Some(vmm) = record.own_vmm {
+                match Link::open_vmm(vmm, false) {
+                    // In place of the one before, whose end may not have been read yet.
+                    Ok(next) => {
+                        report("the machine's next VMM shows the screen");
+                        (link, lost, picture_size) = (Some(next), None, None);
+                        view = new_view(asked);
+                        forget(&mut pictures, &mut places, &mut current, &mut retiring);
+                        redraw = true;
+                    }
+                    Err(error) => report(&format!("the machine's next VMM: {error}")),
+                }
+            }
+        }
+        if let Some((_, why)) = lost.take_if(|(since, _)| is_over || since.elapsed() >= NEXT_VMM) {
+            return Err(why);
         }
         for packet in link.as_ref().map(Link::take).unwrap_or_default() {
-            match view.take(packet?) {
+            let packet = match packet {
+                Ok(packet) => packet,
+                Err(why) if later.is_some() && link.as_ref().is_some_and(Link::may_have_a_next) => {
+                    report(&format!("waiting for the machine's next VMM: {why}"));
+                    (link, lost, picture_size) = (None, Some((Instant::now(), why)), None);
+                    view = new_view(asked);
+                    forget(&mut pictures, &mut places, &mut current, &mut retiring);
+                    redraw = true;
+                    break;
+                }
+                Err(why) => return Err(why),
+            };
+            match view.take(packet) {
                 Ok(Change::Buffers { generation, handles }) if has_memory(&link) => {
                     // Each gets a texture of this side's once a picture comes that is in it.
                     pictures = handles.iter().map(|_| None).collect();
@@ -551,6 +593,19 @@ pub fn run(
             counted = (0, Instant::now());
         }
     }
+}
+
+/// Lets go of all that is of a VMM which has gone. Nobody is left to give a frame back to.
+fn forget(
+    pictures: &mut Vec<Option<Picture>>,
+    places: &mut Vec<u64>,
+    current: &mut Option<Frame>,
+    retiring: &mut Vec<(u64, Frame)>,
+) {
+    pictures.clear();
+    places.clear();
+    *current = None;
+    retiring.clear();
 }
 
 /// What the view has to say: the keyboard, the pointer and the window's size to a Windows guest's

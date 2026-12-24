@@ -198,7 +198,9 @@ pub fn run(
     let _ = unsafe { FlushFileBuffers(HANDLE(file.as_raw_handle())) };
     let _ = cmd_tx.send(PumpCmd::Stop);
     let _ = unsafe { SetEvent(wake.0) };
-    let _ = pump.join();
+    if let Ok(Some(why)) = pump.join() {
+        report(&why);
+    }
     res.map_err(|e| format!("mcp-pipe io: {e}"))
 }
 
@@ -213,23 +215,7 @@ pub fn snapshot_once(
 ) -> Result<(), String> {
     let device = card_for(&connection)?;
     report(&format!("snapshot on {}", name_of(&device)));
-    let mut state = PumpState {
-        vm,
-        device,
-        linux: false,
-        link: connection.screen,
-        link_closed: false,
-        helper: connection.helper,
-        later: connection.later,
-        view: new_guest_view(None),
-        asked: None,
-        pictures: Vec::new(),
-        places: Vec::new(),
-        guest_slots: None,
-        current: None,
-        frame_number: 0,
-        pending_shot: None,
-    };
+    let mut state = PumpState::new(vm, device, false, connection);
     if state.link.is_some() {
         let _ = flush_outgoing(&mut state);
     }
@@ -324,6 +310,10 @@ struct PumpState {
     linux: bool,
     link: Option<Link>,
     link_closed: bool,
+    /// Why the last VMM that the service handed over isn't shown. It hands each over once.
+    next_failed: Option<String>,
+    /// Whether the link was to a VMM that has gone, and the service may still hand over the next.
+    awaits_vmm: bool,
     helper: Option<Link>,
     later: Option<Later>,
     view: GuestView,
@@ -337,6 +327,38 @@ struct PumpState {
     pending_shot: Option<PendingShot>,
 }
 
+impl PumpState {
+    fn new(vm: u128, device: Option<Device>, linux: bool, connection: Connection) -> Self {
+        Self {
+            vm,
+            device,
+            linux,
+            link: connection.screen,
+            link_closed: false,
+            next_failed: None,
+            awaits_vmm: false,
+            helper: connection.helper,
+            later: connection.later,
+            view: new_guest_view(None),
+            asked: None,
+            pictures: Vec::new(),
+            places: Vec::new(),
+            guest_slots: None,
+            current: None,
+            frame_number: 0,
+            pending_shot: None,
+        }
+    }
+
+    /// What a client is told that wants a picture when none will come.
+    fn disconnected(&self) -> RpcError {
+        match &self.next_failed {
+            Some(why) => RpcError::transport(format!("guest screen disconnected: {why}")),
+            None => RpcError::transport("guest screen disconnected"),
+        }
+    }
+}
+
 fn new_guest_view(asked: Option<Mode>) -> GuestView {
     let xrgb = Format { fourcc: u32::from_le_bytes(*b"XR24"), modifier: 0 };
     let argb = Format { fourcc: u32::from_le_bytes(*b"AR24"), modifier: 0 };
@@ -344,6 +366,7 @@ fn new_guest_view(asked: Option<Mode>) -> GuestView {
     GuestView::new(vec![xrgb, argb], refresh, asked)
 }
 
+/// Runs until it's told to stop, and says why it showed no VMM last, if it couldn't.
 fn run_pump(
     vm: u128,
     device: Option<Device>,
@@ -351,24 +374,8 @@ fn run_pump(
     linux: bool,
     cmd_rx: Receiver<PumpCmd>,
     wake: std::sync::Arc<Wake>,
-) {
-    let mut state = PumpState {
-        vm,
-        device,
-        linux,
-        link: connection.screen,
-        link_closed: false,
-        helper: connection.helper,
-        later: connection.later,
-        view: new_guest_view(None),
-        asked: None,
-        pictures: Vec::new(),
-        places: Vec::new(),
-        guest_slots: None,
-        current: None,
-        frame_number: 0,
-        pending_shot: None,
-    };
+) -> Option<String> {
+    let mut state = PumpState::new(vm, device, linux, connection);
     if state.link.is_some() {
         let _ = flush_outgoing(&mut state);
     }
@@ -385,11 +392,11 @@ fn run_pump(
                         release_frame(&mut state, cur);
                         let _ = flush_outgoing(&mut state);
                     }
-                    return;
+                    return state.next_failed;
                 }
                 PumpCmd::Screenshot { ask, reply } => {
                     if state.link.is_none() && state.link_closed {
-                        let _ = reply.send(Err(RpcError::transport("guest screen disconnected")));
+                        let _ = reply.send(Err(state.disconnected()));
                     } else if state.current.is_some() {
                         let _ = reply.send(capture_current(&mut state, &ask));
                     } else {
@@ -447,6 +454,8 @@ fn drain_incoming(state: &mut PumpState) {
 }
 
 fn drain_later(state: &mut PumpState) {
+    // Asked before the records are taken, as one can come right before the end.
+    let is_over = state.later.as_ref().is_none_or(Later::is_over);
     for record in state.later.as_ref().map(Later::take).unwrap_or_default() {
         let Ok(record) = record else { continue };
         if let Some(shared) = record.screen.filter(|_| state.link.is_none())
@@ -464,13 +473,42 @@ fn drain_later(state: &mut PumpState) {
                 state.view.resize(mode);
             }
         }
+        // In place of the VMM before, whose end may not have been read yet.
+        if let Some(vmm) = record.own_vmm {
+            forget_vmm(state);
+            let next = Link::open_vmm(vmm, false).map_err(|error| format!("the machine's next VMM: {error}"));
+            (state.link_closed, state.awaits_vmm) = (next.is_err(), false);
+            (state.link, state.next_failed) = match next {
+                Ok(next) => (Some(next), None),
+                Err(why) => (None, Some(why)),
+            };
+        }
     }
+    if state.awaits_vmm && is_over {
+        (state.link_closed, state.awaits_vmm) = (true, false);
+    }
+}
+
+/// Lets go of all that is of a VMM which has gone. Nobody is left to give a frame back to.
+fn forget_vmm(state: &mut PumpState) {
+    state.link = None;
+    state.view = new_guest_view(state.asked);
+    state.current = None;
+    state.pictures.clear();
+    state.places.clear();
 }
 
 fn drain_packets(state: &mut PumpState) {
     let packets = state.link.as_ref().map(Link::take).unwrap_or_default();
     for pkt in packets {
         let Ok(packet) = pkt else {
+            // A screenshot that is asked for meanwhile waits for the next one as it does for the first picture.
+            let may_come = state.later.as_ref().is_some_and(|later| !later.is_over());
+            if may_come && state.link.as_ref().is_some_and(Link::may_have_a_next) {
+                forget_vmm(state);
+                state.awaits_vmm = true;
+                break;
+            }
             state.link = None;
             state.link_closed = true;
             if let Some(prev) = state.current.take() {
@@ -556,7 +594,7 @@ fn try_fulfill_pending_shot(state: &mut PumpState) {
         let res = if ready {
             capture_current(state, &ask)
         } else if disconnected {
-            Err(RpcError::transport("guest screen disconnected"))
+            Err(state.disconnected())
         } else {
             Err(RpcError::timeout("timed out waiting for guest frame"))
         };
@@ -828,6 +866,34 @@ mod tests {
         assert_eq!((encoded.width, encoded.height), (4, 4));
         assert_eq!(encoded.format, "png");
         assert!(encoded.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    /// It draws nothing, so it opens no card.
+    #[test]
+    fn a_next_vmm_that_cannot_be_reached_ends_the_view_and_says_why() {
+        use guesthouse_hcs::hvsock::handoff::{Handoff, OwnVmm};
+        use std::io::Write;
+        let (input, mut service) = std::io::pipe().unwrap();
+        let later = Some(Later::read(input).unwrap());
+        let connection = Connection { screen: None, helper: None, later, card: None };
+        let mut state = PumpState::new(0, None, true, connection);
+        state.awaits_vmm = true;
+        let vmm = OwnVmm::Named {
+            process: std::process::id(),
+            frames: r"\\.\pipe\guesthouse-mcp-test-of-none".into(),
+            input: String::new(),
+        };
+        let next = Handoff { vm: 0, name: "win".into(), screen: None, helper: None, own_vmm: Some(vmm) };
+        service.write_all(&next.record()).unwrap();
+        let started = Instant::now();
+        while !state.link_closed {
+            assert!(started.elapsed() < Duration::from_secs(60), "it waits on");
+            drain_later(&mut state);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(state.link.is_none() && !state.awaits_vmm);
+        let told = state.disconnected().message;
+        assert!(told.contains("disconnected: the machine's next VMM: the VMM's pipe"), "{told}");
     }
 
     #[test]

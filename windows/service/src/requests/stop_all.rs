@@ -14,6 +14,10 @@ pub(crate) const HURRY_AFTER: Duration = Duration::from_secs(40);
 /// How long the machines that are ended have after it: for their VMMs' last writes, and to take away what they had
 /// on this PC, as their port forwards.
 pub(crate) const UNMAKE_WAIT: Duration = Duration::from_secs(25);
+/// How much of that a machine has to end by itself. Guesthouse's own VMM finishes its last writes in it: it's asked to
+/// end, which can take a few seconds, and has 16 seconds for it then (`QUIT_PATIENCE` in
+/// `windows/host/src/windows/native_vmm.rs`).
+pub(crate) const LAST_WRITES: Duration = Duration::from_secs(21);
 
 /// What the service stops with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,12 +41,16 @@ impl Stops {
 impl<W: Work> Service<W> {
     /// Asks every running machine's guest to shut down and waits up to `grace` for them. After [`HURRY_AFTER`], or two
     /// thirds of a shorter `grace`, those that are left are asked not to wait for their programs any more: what isn't
-    /// saved is lost then, but their disks are left as they should be. The rest are stopped at once.
+    /// saved is lost then, but their disks are left as they should be. The rest are asked again, which stops them as
+    /// gently as that goes at once, and ended after [`LAST_WRITES`], or `grace` if that's shorter. No machine starts
+    /// any more from the first ask on.
     pub fn stop_all(&self, grace: Duration, stops: Stops) {
         self.stop_all_by(grace, stops, Instant::now);
     }
 
     pub(crate) fn stop_all_by(&self, grace: Duration, stops: Stops, clock: impl Fn() -> Instant) {
+        // `start` looks at it with the machines locked, so one that didn't see it is among those asked.
+        self.closing.store(true, Ordering::SeqCst);
         let hurry_after = HURRY_AFTER.min(grace / 3 * 2);
         let mut time = stops.time();
         time.look(clock());
@@ -60,6 +68,12 @@ impl<W: Work> Service<W> {
             }
             thread::sleep(Duration::from_millis(250));
         }
+        let mut time = stops.time();
+        time.look(clock());
+        for stop in self.machines.lock().values().filter_map(|entry| entry.stop.as_ref()) {
+            stop.store(true, Ordering::SeqCst);
+        }
+        self.wait_for_all(LAST_WRITES.min(grace), &mut time, &clock);
         for name in self.still_on() {
             // Each on its own thread, as Windows may take any time to end one, and the others are to end too.
             let (work, id) = (Arc::clone(&self.work), vm_id(&name));
@@ -68,8 +82,12 @@ impl<W: Work> Service<W> {
             }
         }
         // An ended machine's boot ends, and its forwards are taken away, on their own threads.
-        let mut time = stops.time();
-        while time.look(clock()) < UNMAKE_WAIT && !self.still_on().is_empty() {
+        self.wait_for_all(UNMAKE_WAIT, &mut time, &clock);
+    }
+
+    /// Waits until no machine runs, or until `time` has come to `until`.
+    fn wait_for_all(&self, until: Duration, time: &mut Awake, clock: &impl Fn() -> Instant) {
+        while time.look(clock()) < until && !self.still_on().is_empty() {
             thread::sleep(Duration::from_millis(50));
         }
     }
