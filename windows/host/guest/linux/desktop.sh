@@ -41,8 +41,8 @@ in_target() {
 
 # On Guesthouse's own VMM there is no ghkms, nothing for the presenter to reach, and no GPU-PV for our
 # Mesa. The desktop is then on the framebuffer that the firmware leaves, by the kernel's simple driver,
-# drawn by the processor with the release's own Mesa. That VMM can have Hyper-V's bus too, for the clock,
-# so its name in the firmware's tables tells the two apart.
+# or on Debian by Xorg, drawn by the processor with the release's own Mesa. That VMM can have Hyper-V's
+# bus too, for the clock, so its name in the firmware's tables tells the two apart.
 if [ -d /sys/bus/vmbus ] && ! grep -qsx Guesthouse /sys/class/dmi/id/sys_vendor; then on_hyper_v=yes; else on_hyper_v=no; fi
 
 distro=$(. "$target/etc/os-release" && echo "$ID")
@@ -81,6 +81,12 @@ arch/plasma) packages="$packages python wl-clipboard xclip" ;;
 arch/*) packages="$packages python wl-clipboard" ;;
 *) packages="$packages wl-clipboard" ;;
 esac
+# Debian's kernel has no simple driver for a display, only the older framebuffer, which only Xorg draws on
+# (seen). gdm falls back to that by itself for GNOME, but Plasma's session on it has another name.
+if [ "$on_hyper_v" = no ] && [ "$distro/$desktop" = debian/plasma ]; then
+    packages="$packages kwin-x11 xserver-xorg"
+    session=plasmax11
+fi
 if [ "$on_hyper_v" = yes ]; then
     [ -f "$payload/guesthouse-presenter" ] && { [ -f "$payload/ghkms-mesa.tar.gz" ] || [ -d "$payload/mesa-patches" ]; } || {
         say "no desktop files at $payload"

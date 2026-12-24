@@ -645,6 +645,9 @@ mod linux_tests {
         ] {
             assert!(on_hyper_v.contains(what) && !elsewhere.contains(what), "{what}");
         }
+        // Debian's kernel has no display there that a Wayland session could draw on.
+        let on_debian = "if [ \"$on_hyper_v\" = no ] && [ \"$distro/$desktop\" = debian/plasma ]; then\n";
+        assert!(desktop.split_once(on_debian).unwrap().1.contains("    session=plasmax11\nfi\n"));
         for what in ["enable --force gdm.service", "AutomaticLogin=$user", "WLR_RENDERER=pixman"] {
             assert!(elsewhere.contains(what) && !on_hyper_v.contains(what), "{what}");
         }
