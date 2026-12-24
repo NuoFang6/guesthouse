@@ -92,6 +92,24 @@ fn a_setup_brings_the_driver_of_a_card_that_is_taken_away() {
     assert_eq!(ask_admin(&setup.service, true, to(Card::Default)), [Answer::Ok]);
 }
 
+/// Looking for a card that isn't there would fail both.
+#[test]
+fn a_setup_without_the_card_that_is_taken_away_and_every_removal_look_for_none() {
+    let gone = setup("drive-setup-card-gone", Pretend { has_no_card: true, ..Pretend::default() });
+    let here = setup("drive-removal-card", Pretend::default());
+    for (setup, card, remove) in
+        [(&gone, Card::None, false), (&gone, Card::Default, true), (&here, Card::Default, true)]
+    {
+        let service = &setup.service;
+        ask_admin(service, true, from_drive(setup, "arch", &[1, 2]));
+        service.machines.lock().get_mut("arch").unwrap().settings.give_card(card);
+        let ready = Request::DriveSetup { name: "arch".into(), remove };
+        assert_eq!(ask_admin(service, true, ready), [Answer::Done { reason: None }]);
+        let readied = service.work.drive_setups.lock().unwrap().pop().unwrap();
+        assert_eq!(readied, (source(&[1, 2]), remove, GpuChoice::None));
+    }
+}
+
 #[test]
 fn a_machine_with_a_disk_of_its_own_or_one_running_isnt_set_up() {
     let setup = setup("drive-setup-refused", Pretend::default());
