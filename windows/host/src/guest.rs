@@ -608,6 +608,11 @@ mod linux_tests {
         let ssh = place("\nif [ -d /sys/bus/vmbus ] && [ -f \"$units/guesthouse-ssh.socket\" ]; then\n");
         assert!(place(theirs) < ssh && ssh < place("\nif [ -f \"$files/guesthouse/share\" ]; then\n"));
         assert_eq!(gpu.matches("modprobe hv_sock").count(), 1);
+        // With its network off a guest never gets an address, and SSH is then the only way in. What needs a network
+        // still comes after the wait.
+        let wait =
+            place("\nwhile [ \"$waited\" -lt 60 ] && [ -z \"$(ip -4 -o address show scope global)\" ]; do\n");
+        assert!(place("systemctl start guesthouse-ssh.socket") < wait && wait < place("\nssh_from="));
     }
 
     /// Guesthouse's own VMM has no GPU-PV: dxgkrnl would never load there, and each start would build it.

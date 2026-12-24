@@ -89,33 +89,11 @@ if command -v netplan > /dev/null && [ ! -f "$netplan" ]; then
     chmod 600 "$netplan"
     netplan apply 2>&1 | say_each netplan
 fi
-# DHCP may still be answering, so the address gets a minute before anything needs the network.
-waited=0
-while [ "$waited" -lt 60 ] && [ -z "$(ip -4 -o address show scope global)" ]; do
-    sleep 2
-    waited=$((waited + 2))
-done
-ip -o link show | say_each link
-ip -o address show | say_each address
-networkctl --no-legend list 2>&1 | say_each networkctl
-journalctl -b -u systemd-networkd --no-pager -n 15 2>&1 | say_each networkd
-resolvectl dns 2>&1 | say_each dns
-
-mkdir -p /usr/lib/wsl
-if [ -d "$files/wsl" ] && ! mountpoint -q /usr/lib/wsl; then
-    mount --bind "$files/wsl" /usr/lib/wsl
-fi
-echo /usr/lib/wsl/lib > /etc/ld.so.conf.d/ld.wsl.conf
-ldconfig 2> /dev/null
-# WSL puts these on everyone's PATH, nvidia-smi among them, and so does this. The single quotes
-# keep $PATH for the login shell to expand.
-# shellcheck disable=SC2016
-printf 'PATH="$PATH:/usr/lib/wsl/lib"\n' > /etc/profile.d/guesthouse-wsl.sh
-
 # SSH over a Hyper-V socket, so the host reaches this guest's sshd with no network: a socket unit on
 # vsock port 22 that hands each connection to sshd on the loopback. install.sh puts the units in
 # a new guest, and this puts them in one installed before they existed, or updates them, as the
-# files disk holds the host's own copies and the host writes them afresh at every start.
+# files disk holds the host's own copies and the host writes them afresh at every start. It's before the
+# wait for an address, which a machine with its network off never gets.
 units=/etc/systemd/system
 changed=no
 for unit in guesthouse-ssh.socket guesthouse-ssh.service; do
@@ -153,6 +131,29 @@ if [ -d /sys/bus/vmbus ] && [ -f "$units/guesthouse-ssh.socket" ]; then
         say "ssh: the socket isn't listening, so the host's SSH port reaches nothing"
     fi
 fi
+
+# DHCP may still be answering, so the address gets a minute before anything needs the network.
+waited=0
+while [ "$waited" -lt 60 ] && [ -z "$(ip -4 -o address show scope global)" ]; do
+    sleep 2
+    waited=$((waited + 2))
+done
+ip -o link show | say_each link
+ip -o address show | say_each address
+networkctl --no-legend list 2>&1 | say_each networkctl
+journalctl -b -u systemd-networkd --no-pager -n 15 2>&1 | say_each networkd
+resolvectl dns 2>&1 | say_each dns
+
+mkdir -p /usr/lib/wsl
+if [ -d "$files/wsl" ] && ! mountpoint -q /usr/lib/wsl; then
+    mount --bind "$files/wsl" /usr/lib/wsl
+fi
+echo /usr/lib/wsl/lib > /etc/ld.so.conf.d/ld.wsl.conf
+ldconfig 2> /dev/null
+# WSL puts these on everyone's PATH, nvidia-smi among them, and so does this. The single quotes
+# keep $PATH for the login shell to expand.
+# shellcheck disable=SC2016
+printf 'PATH="$PATH:/usr/lib/wsl/lib"\n' > /etc/profile.d/guesthouse-wsl.sh
 
 # Who may sign in by SSH with a password: the loopback, where the host's relay arrives, this PC, by
 # the addresses the host wrote, and a bridged guest's own networks (ssh-from.sh). Keys are taken from
