@@ -12,7 +12,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::ptr::null;
 use std::sync::Arc;
 use std::thread;
@@ -37,6 +37,8 @@ use windows_sys::Win32::System::JobObjects::{
 const PLAYER: &str = env!("CARGO_BIN_EXE_guesthouse-kosm-helper");
 /// The option of the stand-in, which is this program again.
 const INSIDE: &str = "GH_TEST_SOUND_INSIDE";
+/// The option of one that asks the mixer, with the ID of the process that it asks about.
+const ASKS: &str = "GH_TEST_SOUND_ASKS";
 /// The option of a program that starts a player where that can't have a job of its own.
 const WITHOUT_A_JOB: &str = "GH_TEST_SOUND_WITHOUT_A_JOB";
 /// The option of one that hangs, with the name of its pipe.
@@ -89,18 +91,25 @@ fn has_a_speaker() -> bool {
 }
 
 /// Whether Windows has a sound of that process's running now, and what the mixer calls it.
-fn heard_as(process: u32) -> Option<String> {
+fn in_the_mixer(process: u32) -> Result<Option<String>> {
     // SAFETY: plain calls on what Windows gave, whose name is copied before it goes.
     unsafe {
-        let device = default(&devices().unwrap(), eRender).unwrap();
-        let sessions = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None).unwrap();
-        let sessions = sessions.GetSessionEnumerator().unwrap();
-        (0..sessions.GetCount().unwrap()).find_map(|at| {
+        let device = default(&devices()?, eRender)?;
+        let sessions = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)?.GetSessionEnumerator()?;
+        Ok((0..sessions.GetCount()?).find_map(|at| {
             let session: IAudioSessionControl2 = sessions.GetSession(at).ok()?.cast().ok()?;
             let is_its = session.GetProcessId().ok()? == process;
             (is_its && session.GetState().ok()? == AudioSessionStateActive)
                 .then(|| session.GetDisplayName().unwrap().to_string().unwrap())
-        })
+        }))
+    }
+}
+
+/// Without its option it's nothing.
+#[test]
+fn the_mixer_is_asked() {
+    if let Some(process) = std::env::var_os(ASKS) {
+        println!("<{:?}>", in_the_mixer(process.to_str().unwrap().parse().unwrap()));
     }
 }
 
@@ -128,6 +137,25 @@ impl Machine {
             self.vmm().send(&SILENCE).unwrap();
             thread::sleep(PERIOD);
         }
+    }
+
+    /// Plays until that player is in the mixer, and gives what it's called there and how long that took. Windows refuses
+    /// the mixer to a process now and then, and that for as long as it runs. So it's a new one that asks each time.
+    fn is_heard_as(&self, player: &Jailed) -> std::result::Result<(String, Duration), String> {
+        let started = Instant::now();
+        let mut said = String::new();
+        while started.elapsed() < LIMIT && player.try_wait().unwrap().is_none() {
+            let mut asks = again("the_mixer_is_asked", ASKS, &player.id().to_string());
+            let mut asks = asks.stdout(Stdio::piped()).spawn().unwrap();
+            while asks.try_wait().unwrap().is_none() {
+                self.plays_silence_for(PERIOD);
+            }
+            said = String::from_utf8(asks.wait_with_output().unwrap().stdout).unwrap();
+            if let Some((_, name)) = said.split_once("<Ok(Some(\"") {
+                return Ok((name.split('"').next().unwrap().to_owned(), started.elapsed()));
+            }
+        }
+        Err(said)
     }
 
     fn player(&self, user: Option<Arc<OwnedHandle>>) -> (Jailed, io::PipeReader) {
@@ -160,18 +188,11 @@ fn the_player_plays_from_its_jail_and_another_one_goes_on_for_it() {
     for user in [None, Some(own_token())] {
         machine.served.forget().unwrap();
         machine.plays_silence_for(Duration::from_millis(50));
-        let started = Instant::now();
         let (player, said) = machine.player(user);
-        let mut heard = None;
-        while heard.is_none() && started.elapsed() < LIMIT {
-            machine.plays_silence_for(PERIOD);
-            heard = heard_as(player.id());
-            if player.try_wait().unwrap().is_some() {
-                panic!("{:?}", ended(&player, said));
-            }
-        }
-        println!("heard {:?} after it was started", started.elapsed());
-        assert_eq!(heard.as_deref(), Some("Guesthouse test"));
+        let (name, after) =
+            machine.is_heard_as(&player).unwrap_or_else(|why| panic!("{why}, {:?}", ended(&player, said)));
+        println!("heard {after:?} after it was started");
+        assert_eq!(name, "Guesthouse test");
         machine.plays_silence_for(Duration::from_secs(1));
         assert_eq!(player.try_wait().unwrap(), None);
         assert!(machine.served.waiting().unwrap() <= 4 * SILENCE.len(), "it doesn't keep up");
@@ -232,14 +253,8 @@ fn a_player_that_windows_refuses_a_job_plays_all_the_same() {
     }
     let mut machine = Machine::new("jobless");
     let (player, said) = machine.player(None);
-    let started = Instant::now();
-    while heard_as(player.id()).is_none() {
-        assert!(
-            started.elapsed() < LIMIT && player.try_wait().unwrap().is_none(),
-            "{:?}",
-            ended(&player, said)
-        );
-        machine.plays_silence_for(PERIOD);
+    if let Err(why) = machine.is_heard_as(&player) {
+        panic!("{why}, {:?}", ended(&player, said));
     }
     machine.vmm = None;
     let (code, words) = ended(&player, said);
