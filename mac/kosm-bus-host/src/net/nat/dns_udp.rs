@@ -2,9 +2,9 @@
 //! The guest's name lookups over UDP. It knows one server, which is us, so asking another one when a server
 //! is silent or can't be reached is up to us as well.
 
-use super::NetEngine;
 use super::sockets::{open_udp_client, recvfrom_addr, sendto_addr};
 use super::tags::{TAG_DNS_UDP, make_tag};
+use super::{ConnectionInstant, NetEngine};
 use crate::fd::{AsRawFd, OwnedFd};
 use crate::net::dhcp_dns::{
     DNS_IPV4, DNS_IPV6_ULA, DNS_PORT, GW_MAC, build_ipv4_udp_frame, build_ipv6_udp_frame,
@@ -47,7 +47,7 @@ pub(super) struct DnsUdpEntry {
     tx_id: u16,
     guest_ip: IpAddr,
     guest_port: u16,
-    pub(super) created: Instant,
+    pub(super) created: ConnectionInstant,
     /// Until it is time for the next server.
     pub(super) to_pass_on: Option<Question>,
 }
@@ -56,7 +56,7 @@ pub(super) struct DnsUdpEntry {
 #[derive(Clone, Copy)]
 pub(super) struct Silence {
     times: u8,
-    last: Instant,
+    last: ConnectionInstant,
 }
 
 impl Silence {
@@ -180,7 +180,7 @@ impl NetEngine {
                 tx_id: question.tx_id,
                 guest_ip: question.guest_ip,
                 guest_port: question.guest_port,
-                created: Instant::now(),
+                created: ConnectionInstant::now(),
                 to_pass_on: Some(question),
             };
             self.dns_pending.insert(id, entry);
@@ -206,7 +206,7 @@ impl NetEngine {
         if due.is_empty() {
             return;
         }
-        let now = Instant::now();
+        let now = ConnectionInstant::now();
         for (server, asked_at, _) in &due {
             let silence = self.dns_silent.entry(*server).or_insert(Silence { times: 1, last: now });
             // Several questions that were lost together count once.
