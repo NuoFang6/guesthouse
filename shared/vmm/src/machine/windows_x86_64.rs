@@ -26,7 +26,7 @@ use crate::hypervisor::whp::{
 };
 use crate::mem::GuestMemory;
 use crate::os::on_console_end;
-use crate::pci::HdaPci;
+use crate::pci::{CameraLink, HdaPci};
 use crate::psci::ExitReason;
 use crate::sandbox::{SandboxReport, jail_wanted};
 use crate::storage::last_saves::LastSaves;
@@ -88,7 +88,6 @@ fn refuse_what_is_missing(cfg: &MachineConfig) -> Result<(), String> {
         ("--ipa-bits", cfg.ipa_bits.is_some()),
         ("--cpu-pin", cfg.cpu_pin.is_some()),
         ("--halt-poll-ns", cfg.halt_poll_ns.is_some()),
-        ("--camera-sock", cfg.camera_sock.is_some()),
         ("--usb-helper-sock", cfg.usb_helper_sock.is_some()),
         ("--tpm-socket", cfg.tpm_socket.is_some()),
         ("--net-helper-sock", cfg.net_helper_sock.is_some()),
@@ -161,6 +160,8 @@ struct WindowsMachine {
     board: Q35Board,
     #[cfg_attr(not(test), allow(dead_code))]
     sound: Option<Arc<HdaPci>>,
+    /// The way to the PC's camera, if the machine was given one (`--camera-sock`).
+    camera: Option<Arc<CameraLink>>,
     boot: Arc<X86Boot>,
     last_saves: Arc<LastSaves>,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -261,7 +262,14 @@ impl WindowsMachine {
         )?;
         vcpus.limit_the_end(Arc::clone(&last_saves));
         let vcpus = Arc::new(vcpus);
-        let target = WindowsControlTarget::new(cfg, &vcpus, &board, nvram, sound.clone());
+        let camera = match (&cfg.camera_sock, &board.xhci) {
+            (Some(path), Some(xhci)) => {
+                let link = CameraLink::connect(path, Arc::clone(xhci));
+                Some(Arc::new(link.map_err(|e| format!("connect --camera-sock: {e}"))?))
+            }
+            _ => None,
+        };
+        let target = WindowsControlTarget::new(cfg, &vcpus, &board, nvram, sound.clone(), camera.clone());
         let sandbox = Arc::clone(&target.sandbox);
         let doors = names.serve(target)?;
         Ok(Self {
@@ -272,6 +280,7 @@ impl WindowsMachine {
             vmbus,
             board,
             sound,
+            camera,
             boot,
             last_saves,
             net_card,
@@ -328,6 +337,9 @@ impl Drop for WindowsMachine {
     fn drop(&mut self) {
         self.vcpus.request_shutdown(ExitReason::Quit);
         self.vcpus.wait();
+        if let Some(camera) = &self.camera {
+            camera.shutdown();
+        }
         self.last_saves.vcpus_have_ended();
         self.doors.close();
         // Nothing before this may wait for a disk.

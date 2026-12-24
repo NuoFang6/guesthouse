@@ -31,6 +31,8 @@ use crate::pci::ahci::media::CdromMedia;
 use crate::pci::bus::{BarDef, BarKind, PCI_COMMAND_INTX_DISABLE, PciBdf, PciDevice};
 use crate::pci::msix::{MSIX_CAP_SIZE, MsixState};
 use crate::traits::{DiscError, IrqSink, VmmInputEvent};
+#[cfg(windows)]
+pub use camera::CameraLink;
 #[cfg(unix)]
 pub use camera::CameraSocketServer;
 use camera::UsbUvcCamera;
@@ -41,6 +43,8 @@ pub use passthrough::AttachedUsbInfo;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use passthrough::{PassthroughWorker, UsbPassthroughDevice};
 use regs::*;
+#[cfg(windows)]
+use ring_exec::has_transfer;
 use ring_exec::{complete_transfer_td, process_command, wake_ep};
 use std::io;
 
@@ -732,6 +736,31 @@ impl XhciPci {
     /// Clear buffered virtual UVC camera state when the viewer disconnects.
     pub fn clear_camera_stream(&self) {
         self.core.state.lock().unwrap_or_else(|e| e.into_inner()).camera.clear_stream();
+    }
+
+    /// Names the thread that is woken when the guest waits for a picture.
+    #[cfg(windows)]
+    pub(crate) fn wakes_for_camera(&self, thread: Option<std::thread::Thread>) {
+        self.core.state.lock().unwrap_or_else(|e| e.into_inner()).camera.wakes(thread);
+    }
+
+    /// Whether the guest took some of a picture since this was asked last.
+    #[cfg(windows)]
+    pub(crate) fn camera_gave_some(&self) -> bool {
+        self.core.state.lock().unwrap_or_else(|e| e.into_inner()).camera.took_some()
+    }
+
+    /// Whether the guest waits for a picture now. While it uses the camera it does so whenever it isn't taking one,
+    /// and never otherwise.
+    #[cfg(windows)]
+    pub(crate) fn camera_is_waited_for(&self) -> bool {
+        let st = self.core.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.usbsts & USBSTS_HCH == 0
+            && st.camera.is_configured()
+            && (0..MAX_SLOTS).any(|slot| {
+                usize::from(st.slots[slot].port_id) == PORT_CAMERA
+                    && has_transfer(&st, &self.core.mem, slot, 3)
+            })
     }
 
     fn emit_initial_port_events(&self, st: &mut XhciState) {

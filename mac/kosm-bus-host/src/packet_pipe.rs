@@ -253,7 +253,12 @@ impl PacketPipe {
 
     /// Sends a packet if there is room for it at once, and says whether there was.
     pub fn send(&self, packet: &[u8]) -> io::Result<bool> {
-        let sent = self.request(&self.sent, Some(Duration::ZERO), |pipe, overlapped| {
+        self.send_within(packet, Duration::ZERO)
+    }
+
+    /// The same for a packet that may wait this long for room.
+    pub fn send_within(&self, packet: &[u8], patience: Duration) -> io::Result<bool> {
+        let sent = self.request(&self.sent, Some(patience), |pipe, overlapped| {
             // SAFETY: `request` sees it to its end before the structure and the packet go.
             unsafe { WriteFile(pipe, Some(packet), None, Some(overlapped)) }
         })?;
