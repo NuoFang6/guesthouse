@@ -95,7 +95,8 @@ pub const PIPES_INSIDE: &str = r"\\.\pipe\LOCAL\";
 /// What a machine's pipes are called there, where no other machine's are.
 const INSIDE: &str = "machine";
 
-/// The pipes of a running machine, by their full names. The VMM serves them all but the sound's.
+/// The pipes of a running machine, by their full names. The VMM serves them all but the sound's
+/// and the camera's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pipes {
     /// Where it's asked how it does, and told what to do.
@@ -106,6 +107,8 @@ pub struct Pipes {
     pub input: String,
     /// Where the guest's sound goes, which the VMM's starter serves.
     pub sound: String,
+    /// Where the camera's does.
+    pub camera: String,
 }
 
 impl Pipes {
@@ -114,13 +117,20 @@ impl Pipes {
     /// container makes them in a place that others know by another name.
     pub fn new(place: &str, name: &str, tag: &str) -> Self {
         let pipe = |what| format!("{place}{name}-{what}-{tag}");
-        Self { control: pipe("vmm"), frames: pipe("frames"), input: pipe("input"), sound: pipe("sound") }
+        Self {
+            control: pipe("vmm"),
+            frames: pipe("frames"),
+            input: pipe("input"),
+            sound: pipe("sound"),
+            camera: pipe("camera"),
+        }
     }
 
-    /// The same for a VMM in a container, whose pipes are at `place`. The sound's isn't the VMM's, so it is
-    /// where it always is.
+    /// The same for a VMM in a container, whose pipes are at `place`. Those of the sound and the camera aren't the
+    /// VMM's, so they are where they always are.
     pub fn in_a_container(place: &str, name: &str, tag: &str) -> Self {
-        Self { sound: Self::new(PIPES, name, tag).sound, ..Self::new(place, INSIDE, tag) }
+        let Self { sound, camera, .. } = Self::new(PIPES, name, tag);
+        Self { sound, camera, ..Self::new(place, INSIDE, tag) }
     }
 
     /// What the VMM's command line has besides for those it serves.
@@ -131,6 +141,11 @@ impl Pipes {
     /// What it has besides once the sound's pipe is there. A machine has no sound card if it isn't.
     pub fn sound_words(&self) -> [&str; 2] {
         ["--sound-sock", &self.sound]
+    }
+
+    /// What the VMM has besides once the camera's pipe is there.
+    pub fn camera_words(&self) -> [&str; 2] {
+        ["--camera-sock", &self.camera]
     }
 }
 

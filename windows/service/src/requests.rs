@@ -532,6 +532,7 @@ impl<W: Work> Service<W> {
             nvapi_wrapper: entry_settings.nvapi_wrapper,
             tpm: entry_settings.tpm,
             nested_virtualization: entry_settings.nested_virtualization,
+            camera: entry_settings.camera,
             vmm_backend: entry_settings.vmm_backend,
             network: entry_settings.network,
             shares,

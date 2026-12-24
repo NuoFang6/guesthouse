@@ -19,6 +19,12 @@ pub const ASK_EVERY: Duration = Duration::from_millis(100);
 /// The helper lets go of the camera when it wasn't asked for so long.
 pub const LINGERS: Duration = Duration::from_millis(500);
 
+/// What the helper is handed by whoever serves the pipe in its place, as its command line names it.
+pub const HANDLES: [&str; 1] = ["camera"];
+/// How the helper ends what it says when it has turned the camera on, and off.
+pub const IS_ON: &str = "the guest uses the PC's camera";
+pub const IS_OFF: &str = "the PC's camera is off again";
+
 const ASK: u8 = 1;
 const PART: u8 = 2;
 /// A kind, three zeros, the use's number and, for a part, its place in the picture.

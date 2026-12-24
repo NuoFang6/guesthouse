@@ -685,6 +685,7 @@ fn settings_change_while_off_are_kept_and_reach_the_next_boot() {
         network_mode: NetworkMode::Shared,
         forwards: Vec::new(),
         nested_virtualization: false,
+        camera: false,
         vmm_backend: VmmBackend::HyperV,
     };
     assert_eq!(change(service, wanted.clone()), [Answer::Ok]);
@@ -717,6 +718,7 @@ fn hardware(memory_mb: u64, card: Card) -> MachineSettings {
         network_mode: NetworkMode::Shared,
         forwards: Vec::new(),
         nested_virtualization: false,
+        camera: false,
         vmm_backend: VmmBackend::HyperV,
     }
 }

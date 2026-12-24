@@ -22,6 +22,7 @@ fn machine(name: &str, system: System, state: State) -> Machine {
         network_mode: NetworkMode::Shared,
         forwards: Vec::new(),
         nested_virtualization: false,
+        camera: false,
         vmm_backend: VmmBackend::HyperV,
         ssh_port: None,
         size_gb: None,

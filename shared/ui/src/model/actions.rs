@@ -84,6 +84,7 @@ pub enum UiAction {
     HardwareToggleTpm,
     HardwareToggleNested,
     HardwareToggleNative,
+    HardwareToggleCamera,
     UndoMachineSettings,
     SaveHardware,
     ToggleNetworkEnabled,

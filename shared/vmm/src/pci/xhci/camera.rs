@@ -21,6 +21,7 @@ use super::device::{
     SetupPacket, TransferResult, UsbDevice, handle_common_standard_control, string_descriptor,
 };
 use super::regs::SPEED_HIGH;
+#[cfg(windows)]
 use std::thread::Thread;
 
 pub(super) const CAMERA_WIDTH: u16 = 640;
@@ -284,8 +285,10 @@ pub(super) struct UsbUvcCamera {
     streaming: bool,
     fid: u8,
     /// Who brings the pictures, to be woken when the guest waits for one.
+    #[cfg(windows)]
     brings: Option<Thread>,
     /// Whether the guest took some of a picture since somebody asked.
+    #[cfg(windows)]
     took: bool,
 }
 
@@ -299,7 +302,9 @@ impl UsbUvcCamera {
             sent: 0,
             streaming: false,
             fid: 0,
+            #[cfg(windows)]
             brings: None,
+            #[cfg(windows)]
             took: false,
         }
     }
@@ -311,11 +316,13 @@ impl UsbUvcCamera {
     }
 
     /// Names the thread that brings the pictures. It outlasts resets of the guest.
+    #[cfg(windows)]
     pub(super) fn wakes(&mut self, thread: Option<Thread>) {
         self.brings = thread;
     }
 
     /// Whether the guest has set it up, without which it means no camera.
+    #[cfg(windows)]
     pub(super) fn is_configured(&self) -> bool {
         self.config_value != 0
     }
@@ -419,6 +426,7 @@ impl UsbDevice for UsbUvcCamera {
         }
         if !self.streaming {
             let Some(frame) = self.latest.take() else {
+                #[cfg(windows)]
                 if let Some(thread) = &self.brings {
                     thread.unpark();
                 }
@@ -442,7 +450,10 @@ impl UsbDevice for UsbUvcCamera {
         out.push(flags);
         out.extend_from_slice(&self.sending[self.sent..self.sent + n]);
         self.sent += n;
-        self.took = true;
+        #[cfg(windows)]
+        {
+            self.took = true;
+        }
         TransferResult::Complete(out)
     }
 }

@@ -396,6 +396,7 @@ fn hardware_vm(main: &Main, m: &Machine) -> HardwareDraftVm {
         show_tpm: m.system == System::Windows,
         tpm: draft.map_or(m.tpm, |d| d.tpm),
         nested_virtualization: draft.map_or(m.nested_virtualization, |d| d.nested_virtualization),
+        camera: draft.map_or(m.camera, |d| d.camera),
         // One that is on it can always be taken off it.
         show_native: can_be_native
             || native_refused.is_some()

@@ -22,6 +22,7 @@ use crate::printable::{LINE_LIMIT, printable};
 use crate::record::{Record, files_disk};
 use crate::settings::BootSettings;
 use crate::ssh::{HAS_THE_PORT, port_free};
+use camera::Films;
 use console::{Following, empty, read_guest};
 use guesthouse_control::{Forward, NativeVmm};
 use guesthouse_hcs::control::VmmControl;
@@ -49,6 +50,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod camera;
 mod console;
 mod keeper;
 mod sound;
@@ -60,6 +62,8 @@ mod tests;
 const VMM: &str = "guesthouse-vmm.exe";
 /// What plays a guest's sound to whoever hears it, beside it too.
 const SOUND_HELPER: &str = "guesthouse-kosm-helper.exe";
+/// What has the PC's camera for a guest, beside it too.
+const CAMERA_HELPER: &str = "guesthouse-camera-helper.exe";
 /// The full TPM of a Windows guest, beside it too.
 const TPM: &str = "guesthouse-tpm.exe";
 /// The folder beside it with what every machine starts from.
@@ -112,6 +116,8 @@ pub struct Parts {
     pub vmm: PathBuf,
     /// Without one the guests have no sound card.
     pub sound_helper: Option<PathBuf>,
+    /// Without one the guests have no camera.
+    pub camera_helper: Option<PathBuf>,
     /// The full TPM's program.
     pub tpm: PathBuf,
     pub start: Option<Start>,
@@ -132,13 +138,15 @@ impl Parts {
         Self {
             vmm: folder.join(VMM),
             sound_helper: Some(folder.join(SOUND_HELPER)),
+            camera_helper: Some(folder.join(CAMERA_HELPER)),
             tpm: folder.join(TPM),
             start: Some(Start::Firmware(Firmware::in_folder(&folder.join(FIRMWARE)))),
         }
     }
 
     /// Whether everything is there that any machine needs, or what isn't, in words for the person. Without the
-    /// sound's helper a machine only has no sound, but it's installed with the others.
+    /// sound's helper a machine only has no sound, and without the camera's no camera, but they're installed with
+    /// the others.
     #[allow(clippy::disallowed_methods)] // the host's own files
     pub fn are_there(&self) -> Result<(), String> {
         let firmware = match &self.start {
@@ -146,7 +154,8 @@ impl Parts {
             Some(Start::Kernel { kernel, initrd, .. }) => vec![kernel, initrd],
             None => return Err("Guesthouse's own VMM has no firmware to start a machine from.".into()),
         };
-        let programs = [&self.vmm, &self.tpm].into_iter().chain(&self.sound_helper);
+        let programs =
+            [&self.vmm, &self.tpm].into_iter().chain(&self.sound_helper).chain(&self.camera_helper);
         // An empty one is what an installer that was cut short can leave.
         let is_there = |part: &Path| part.metadata().is_ok_and(|file| file.is_file() && file.len() > 0);
         let missing: Vec<_> = programs
@@ -342,6 +351,8 @@ struct Ready {
     keeper: Keeper,
     /// What plays its sound, and to whom.
     sound: Option<(PathBuf, HeardBy)>,
+    /// What has this PC's camera for it, and as whom. Only for a machine whose camera is turned on.
+    camera: Option<(PathBuf, HeardBy)>,
     /// All of the VMM's command line but its pipes, and what it's given beside them.
     line: Vec<OsString>,
     network: Option<GuestNetwork>,
@@ -418,14 +429,18 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
         }
     });
     let heard_by = HeardBy::of(settings.owner.as_deref());
+    let wanted = parts.camera_helper.filter(|_| settings.camera);
+    let (camera, of_camera) =
+        camera::that_may_film(wanted, &heard_by, host::has_few_rights(), &camera::windows_folder());
     let sets_up = is_setting_up(&record).then(|| Event::Note(SETS_UP.into()));
-    let told = sets_up.into_iter().chain(ssh.map(Event::Note)).chain(of_forwards).collect();
+    let told = sets_up.into_iter().chain(ssh.map(Event::Note)).chain(of_forwards).chain(of_camera).collect();
     Ok(Ready {
         name: settings.name.clone(),
         to_set_up: (!record.installed).then(|| (settings.disk.clone(), record.guest)),
         program: parts.vmm,
         keeper,
         sound: parts.sound_helper.map(|program| (program, heard_by)),
+        camera,
         line,
         network,
         tpm,
@@ -554,9 +569,14 @@ fn once(
         let started = Sound::start(&pipes.sound, container.as_deref(), || Box::new(ThisPc::new(plays)), sink);
         started.inspect_err(|error| sink.problem(format!("It has no sound this time: {error}."))).ok()
     });
+    let camera = ready.camera.as_ref().and_then(|(program, as_whom)| {
+        let films = Films::new(program.clone(), as_whom.clone(), sink);
+        let started = Sound::start(&pipes.camera, container.as_deref(), move || Box::new(films), sink);
+        started.inspect_err(|error| sink.problem(format!("It has no camera this time: {error}."))).ok()
+    });
     let tpm = ready.tpm.as_ref().map(|(program, state)| (program.as_path(), state.as_path()));
     let mut beside = ready.keeper.beside(&ready.program, ready.network.as_ref(), tpm)?;
-    let (child, errors) = start(ready, &its_pipes, vmm, sound.is_some(), &mut beside)?;
+    let (child, errors) = start(ready, &its_pipes, vmm, (sound.is_some(), camera.is_some()), &mut beside)?;
     let words = words(errors, sink);
     let control = NativeControl::new(&pipes.control, child.id());
     *vmm.reach() = Some(Reach { pipes, process: child.id(), memory: beside.memory.clone() });
@@ -615,11 +635,13 @@ fn start(
     ready: &Ready,
     pipes: &Pipes,
     vmm: &Vmm,
-    has_sound: bool,
+    (has_sound, has_camera): (bool, bool),
     beside: &mut Beside,
 ) -> Result<(Child, PipeReader), String> {
     let sound = has_sound.then(|| pipes.sound_words());
-    let of_pipes = pipes.words().into_iter().chain(sound.into_iter().flatten()).map(OsStr::new);
+    let camera = has_camera.then(|| pipes.camera_words());
+    let of_helpers = sound.into_iter().chain(camera).flatten();
+    let of_pipes = pipes.words().into_iter().chain(of_helpers).map(OsStr::new);
     let given = beside.words.iter().map(OsStr::new);
     let line: Vec<&OsStr> = ready.line.iter().map(OsString::as_os_str).chain(of_pipes).chain(given).collect();
     let handles = std::mem::take(&mut beside.handles);

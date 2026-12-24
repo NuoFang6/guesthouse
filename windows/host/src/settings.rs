@@ -73,6 +73,9 @@ pub struct BootSettings {
     /// `ExposeVirtualizationExtensions`.
     #[serde(default)]
     pub nested_virtualization: bool,
+    /// Whether the guest has a camera that shows what this PC's sees. Hyper-V gives it none.
+    #[serde(default)]
+    pub camera: bool,
     /// What runs it.
     #[serde(
         default,
@@ -156,6 +159,7 @@ impl BootSettings {
             processors: 4,
             tpm: true,
             nested_virtualization: false,
+            camera: false,
             vmm_backend: VmmBackend::HyperV,
             network: true,
             jail: true,

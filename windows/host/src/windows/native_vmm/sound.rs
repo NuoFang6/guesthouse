@@ -53,13 +53,42 @@ pub(super) struct Listener {
     pub(super) token: Option<Arc<OwnedHandle>>,
 }
 
+/// What is said of a program that does something for a machine as a person, and what the VMM says first to it.
+pub(super) struct Kind {
+    /// How long that is. Any question or sound comes after it.
+    hello: usize,
+    is_off: &'static str,
+    program: &'static str,
+    has_none: &'static str,
+}
+
+const SOUND: Kind = Kind {
+    hello: HELLO,
+    is_off: "The machine isn't heard for now",
+    program: "The program that plays the machine's sound",
+    has_none: "The machine has no sound",
+};
+
+/// The camera's helper is started and ended in the same way, for a guest that films ([`super::camera`]).
+pub(super) const CAMERA: Kind = Kind {
+    hello: kosm_bus_host::camera::HELLO.len(),
+    is_off: "The machine's camera gives no pictures for now",
+    program: "The program that has this PC's camera for the machine",
+    has_none: "The machine has no camera",
+};
+
 /// What there is on this PC for a machine's sound. Tests have another.
 pub(super) trait Room {
+    fn kind(&self) -> &'static Kind {
+        &SOUND
+    }
     /// Whoever is to hear it, if they are at this PC now.
     fn listener(&mut self) -> Result<Option<Listener>, String>;
     /// The speaker that it's to be heard on, by its name. That is only to see when it's another one: whether one can
     /// be opened is the player's to say, which is in the listener's own session.
-    fn speaker(&mut self) -> Result<Option<String>, String>;
+    fn speaker(&mut self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
     fn play(&mut self, listener: &Listener, pipe: &PacketPipe) -> Result<Box<dyn Player>, String>;
 }
 
@@ -101,7 +130,7 @@ impl HeardBy {
     }
 
     /// Whether that is who is at the console.
-    fn listener(
+    pub(super) fn listener(
         &self,
         there: impl FnOnce() -> Result<Option<SignedIn>, String>,
     ) -> Result<Option<Listener>, String> {
@@ -309,7 +338,7 @@ impl Watch {
     fn step(&mut self, now: Instant) -> bool {
         let Ok(waiting) = self.pipe.waiting() else { return false };
         self.look_after_the_player(now);
-        let plays = waiting > HELLO;
+        let plays = waiting > self.room.kind().hello;
         // Nobody is asked anything for a guest that plays nothing.
         if (self.playing.is_some() || plays)
             && self.looked.is_none_or(|looked| now.saturating_duration_since(looked) >= LOOK)
@@ -420,13 +449,14 @@ impl Watch {
         self.failures = self.failures.saturating_sub(forgiven.try_into().unwrap_or(u32::MAX)) + 1;
         self.failing_since = Some(now);
         if self.failures == MOST_FAILURES {
+            let Kind { program, has_none, .. } = self.room.kind();
             self.sink.problem(format!(
-                "The program that plays the machine's sound failed {MOST_FAILURES} times, the last time as {why}. \
-                 The machine has no sound until it's started again."
+                "{program} failed {MOST_FAILURES} times, the last time as {why}. {has_none} until it's started \
+                 again."
             ));
             return;
         }
-        self.tell(Silent::Failed, &format!("the program that plays it failed: {why}"));
+        self.tell(Silent::Failed, &format!("its program failed: {why}"));
         self.wait_a_little(now);
     }
 
@@ -438,7 +468,7 @@ impl Watch {
     fn tell(&mut self, silent: Silent, why: &str) {
         if self.told != Some(silent) {
             self.told = Some(silent);
-            let said = format!("The machine isn't heard for now: {why}.");
+            let said = format!("{}: {why}.", self.room.kind().is_off);
             match silent {
                 Silent::NobodyThere | Silent::NoSpeaker => self.sink.note(said),
                 Silent::Unknown | Silent::Failed => self.sink.problem(said),

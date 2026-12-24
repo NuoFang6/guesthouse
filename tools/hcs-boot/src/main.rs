@@ -160,6 +160,7 @@ impl Options {
             tpm: self.tpm,
             // Nesting and Guesthouse's own VMM are settings of the app's, through the service.
             nested_virtualization: false,
+            camera: false,
             vmm_backend: Default::default(),
             network: self.network,
             jail: self.jail,

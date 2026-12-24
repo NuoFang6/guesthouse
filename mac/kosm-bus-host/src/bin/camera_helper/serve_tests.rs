@@ -58,7 +58,7 @@ impl Drop for LitStream {
 struct Helper {
     light: Arc<Light>,
     vmm: PacketPipe,
-    runs: thread::JoinHandle<Result<(), String>>,
+    runs: thread::JoinHandle<Result<End, String>>,
 }
 
 impl Helper {
@@ -142,6 +142,26 @@ fn it_ends_with_the_vmm_and_the_camera_is_off_then() {
     assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
 }
 
+/// One that was handed its pipe goes once nobody films, and leaves the pipe to the next one.
+#[test]
+fn a_helper_that_was_handed_the_pipe_ends_after_a_while_and_the_next_goes_on() {
+    let name = format!(r"\\.\pipe\guesthouse-test-camera-{}-handed", std::process::id());
+    let served = PacketPipe::serve(name.as_ref()).unwrap();
+    let mut vmm = Some(PacketPipe::connect(name.as_ref()).unwrap());
+    assert!(served.accept(SOON).unwrap());
+    for of_use in [1, 2] {
+        let pipe = PacketPipe::handed_down(served.for_a_helper().unwrap()).unwrap();
+        let light = Arc::<Light>::default();
+        let camera = Lit { light: Arc::clone(&light), refuses: 0, pictures: u32::MAX };
+        let runs = thread::spawn(move || serve(&Arc::new(pipe), camera, Some(Duration::from_millis(700))));
+        let helper = Helper { light, vmm: vmm.take().unwrap(), runs };
+        helper.picture(of_use);
+        assert_eq!(helper.runs.join().unwrap(), Ok(End::Silence));
+        assert!(!helper.light.is_on());
+        vmm = Some(helper.vmm);
+    }
+}
+
 #[test]
 fn a_vmm_that_doesnt_read_leaves_nothing_on() {
     let helper = Helper::new(0, u32::MAX);
@@ -184,7 +204,15 @@ fn its_command_line_is_checked() {
     let plain = Arguments { pipe, ..Arguments::default() };
     assert_eq!(parse(r"--sock \\.\pipe\one").unwrap(), plain);
     assert!(parse(r"--sock \\.\pipe\one --made-up 1").unwrap().is_made_up);
-    for wrong in ["", "--sock", "--made-up 1", r"--sock \\.\pipe\one --made-up yes", "--camera 1"] {
+    assert_eq!(parse("--handles camera=8").unwrap().handles.as_deref(), Some("camera=8"));
+    for wrong in [
+        "",
+        "--sock",
+        "--made-up 1",
+        r"--sock \\.\pipe\one --made-up yes",
+        "--camera 1",
+        r"--sock \\.\pipe\one --handles camera=8",
+    ] {
         parse(wrong).unwrap_err();
     }
 }

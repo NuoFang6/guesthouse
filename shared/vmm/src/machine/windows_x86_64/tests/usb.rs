@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! USB devices of ours in a Linux guest, with Linux's own drivers for them. WSL's kernel has none for the USB
 //! controller, so this takes another: the folder in `GUESTHOUSE_TEST_USB_KERNEL` has it as `vmlinuz`, and
-//! in `modules` what it needs for USB, disks and cameras, named in the order in which they are loaded.
+//! in `modules` what it needs for USB, disks and cameras, named in the order in which they are loaded. The camera's
+//! pictures are this test's, or the made up ones of the `guesthouse-camera-helper` that `GUESTHOUSE_TEST_CAMERA_HELPER`
+//! names, which is started once the guest films, as Guesthouse's service does it. The PC's camera has no part in it.
 
 use super::*;
-use kosm_bus_host::camera::{LONGEST_PACKET, PICTURE_BYTES, asked, in_parts, made_up};
+use guesthouse_jail::windows::name_handles;
+use kosm_bus_host::camera::{HANDLES, HELLO, LONGEST_PACKET, PICTURE_BYTES, asked, in_parts, made_up};
 use kosm_bus_host::packet_pipe::PacketPipe;
+use std::ffi::OsStr;
+use std::os::windows::io::AsRawHandle;
+use std::process::Command;
 use std::sync::Mutex;
+use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
 
 const OPEN: u32 = 2;
 const WRITE: u32 = 1;
@@ -154,6 +161,24 @@ fn give_pictures(pipe: &PacketPipe, asks: &Mutex<Vec<Instant>>) {
     }
 }
 
+/// The same by the real helper, which ends with the VMM. It's handed the pipe with the first questions in it.
+fn have_them_given(pipe: &PacketPipe, asks: &Mutex<Vec<Instant>>, program: &OsStr) {
+    while pipe.waiting().unwrap() <= HELLO.len() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    asks.lock().unwrap().push(Instant::now());
+    let handed = [pipe.for_a_helper().unwrap()];
+    // SAFETY: the handle is open, and no memory is passed.
+    let may =
+        unsafe { SetHandleInformation(handed[0].as_raw_handle(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
+    assert_ne!(may, 0);
+    let mut command = Command::new(program);
+    let named = name_handles(HANDLES, &handed);
+    let mut helper = command.args(["--handles", &named, "--made-up", "1"]).spawn().unwrap();
+    drop(handed);
+    assert!(helper.wait().unwrap().success(), "the helper ends with the VMM");
+}
+
 /// When the guest had said this.
 fn once_said(console: &File, what: &str) -> Instant {
     let started = Instant::now();
@@ -180,6 +205,7 @@ fn linux_finds_our_usb_devices_and_films_only_while_a_program_does() {
         let program = copies_and_films(&modules);
         std::fs::write(&files, initrd_with(program.clone(), &modules)).unwrap();
         let name = PathBuf::from(format!(r"\\.\pipe\guesthouse-test-usb-{}", std::process::id()));
+        let helper = std::env::var_os("GUESTHOUSE_TEST_CAMERA_HELPER");
         let pipe = PacketPipe::serve(&name).unwrap();
         let asks = Mutex::new(Vec::new());
         let change = |cfg: &mut MachineConfig| {
@@ -190,7 +216,10 @@ fn linux_finds_our_usb_devices_and_films_only_while_a_program_does() {
         let ended = std::thread::scope(|scope| {
             scope.spawn(|| {
                 assert!(pipe.accept(Duration::from_secs(60)).unwrap());
-                give_pictures(&pipe, &asks);
+                match &helper {
+                    Some(program) => have_them_given(&pipe, &asks, program),
+                    None => give_pictures(&pipe, &asks),
+                }
             });
             boot_in(place, change, &[program], |_, console| {
                 once_said(console, BEFORE);
