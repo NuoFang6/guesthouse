@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! What the NAT promises for TCP over IPv6, frame by frame on an engine that no thread runs.
 
-use super::tcp::{PendingSyn, TCP_CONNECT_TIMEOUT_V6};
+use super::tcp::{PendingSyn, TCP_CONNECT_TIMEOUT_V6, TCP_FORGOTTEN_TIMEOUT};
 use super::*;
 use crate::net::dhcp_dns::{ETH_P_IPV6, GW_IPV6_ULA, IPPROTO_ICMPV6, IPPROTO_TCP};
 use crate::net::tests::{TempDir, prepare_test_engine};
@@ -312,7 +312,7 @@ fn pending_ipv6_syn_defers_syn_ack_handles_dup_rst_and_timeout() {
 }
 
 #[test]
-fn idle_hostfwd_connection_survives_300s_reaper() {
+fn a_quiet_connection_goes_only_when_another_one_needs_its_place() {
     use smoltcp::phy::ChecksumCapabilities;
     use smoltcp::socket::tcp::State as TcpState;
     use smoltcp::wire::{
@@ -450,5 +450,19 @@ fn idle_hostfwd_connection_survives_300s_reaper() {
         nat.engine.sockets.get::<smoltcp::socket::tcp::Socket>(hostfwd_sh).state(),
         TcpState::Established
     );
-    assert!(!nat.engine.tcp_conns.contains_key(&normal_id), "non-hostfwd ESTABLISHED must be reaped at 300s");
+    assert!(nat.engine.tcp_conns.contains_key(&normal_id), "a quiet connection is cut without need");
+
+    // Another one needs its place.
+    nat.engine.budget.max_tcp = 2;
+    nat.engine.reap_closed_tcp();
+    assert!(nat.engine.tcp_conns.contains_key(&hostfwd_id));
+    assert!(!nat.engine.tcp_conns.contains_key(&normal_id), "it keeps a place that another one needs");
+
+    // Nobody remembers it.
+    let mut nat = Nat::new(true);
+    let (id, _) = establish(&mut nat, 8080, 45_001, false);
+    let Some(aged) = Instant::now().checked_sub(TCP_FORGOTTEN_TIMEOUT) else { return };
+    nat.engine.tcp_conns.get_mut(&id).unwrap().last_activity = aged;
+    nat.engine.reap_closed_tcp();
+    assert!(nat.engine.tcp_conns.is_empty());
 }

@@ -411,7 +411,8 @@ fn acks_without_end_cost_nothing_and_keep_no_connection_alive() {
     assert!(answers < 5, "{answers} answers to 20,000 ACKs");
     assert_eq!(connection.nat.engine.tcp_conns.len(), 1);
 
-    // Nothing has moved for longer than a connection may be idle, and the ACKs go on.
+    // Nothing has moved for longer than a connection may keep the last place, and the ACKs go on.
+    connection.nat.engine.budget.max_tcp = 1;
     if let Some(long_ago) = Instant::now().checked_sub(Duration::from_secs(301)) {
         connection.nat.engine.tcp_conns.values_mut().for_each(|conn| conn.last_activity = long_ago);
         connection.ack();

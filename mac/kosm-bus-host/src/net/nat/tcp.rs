@@ -39,7 +39,11 @@ const TCP_PUMP_BURST: usize = 1024 * 1024;
 pub(super) const TCP_HALF_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 /// Shorter outbound IPv6 connect deadline so unreachable host IPv6 fails fast to IPv4.
 pub(super) const TCP_CONNECT_TIMEOUT_V6: Duration = Duration::from_secs(3);
+/// How long nothing may move on a connection before it makes room for another one that needs its place.
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// And before it goes in any case. RFC 5382 asks for two hours and four minutes at least. A shell or a database
+/// that nobody uses for a while would be cut off otherwise. A guest that has gone is noticed much sooner.
+pub(super) const TCP_FORGOTTEN_TIMEOUT: Duration = Duration::from_secs(2 * 3600 + 4 * 60);
 
 pub(super) struct PendingSyn {
     pub(super) frame: Box<[u8]>,
@@ -744,6 +748,8 @@ impl NetEngine {
             return;
         }
         let now = Instant::now();
+        let crowded = self.forwards_paused || !self.has_tcp_slot(TCP_BUF_SMALL);
+        let most_idle = if crowded { TCP_IDLE_TIMEOUT } else { TCP_FORGOTTEN_TIMEOUT };
         let mut to_remove = std::mem::take(&mut self.reap_tcp_scratch);
         to_remove.clear();
         for (&id, conn) in &self.tcp_conns {
@@ -762,7 +768,7 @@ impl NetEngine {
                     && idle >= TCP_HALF_OPEN_TIMEOUT
             };
             let dns_idle_expired = conn.dns_filter.is_some() && idle >= TCP_HALF_OPEN_TIMEOUT;
-            let stale_idle = !conn.is_hostfwd && idle >= TCP_IDLE_TIMEOUT;
+            let stale_idle = !conn.is_hostfwd && idle >= most_idle;
             if clean_done {
                 to_remove.push((id, false));
             } else if half_open_expired || dns_idle_expired || stale_idle {
