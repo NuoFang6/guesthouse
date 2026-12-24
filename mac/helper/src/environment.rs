@@ -40,6 +40,8 @@ const GRAPHICS: &[&str] = &[
 ];
 const JAIL: &[&str] = &["GUESTHOUSE_JAIL"];
 const BROKER: &[&str] = &["GUESTHOUSE_NO_FRAME_SYNC_BROKER"];
+const VMM: &[&str] = &["GUESTHOUSE_NVME_STATS", "GUESTHOUSE_NVME_POLL_US"];
+const VDEC: &[&str] = &["GUESTHOUSE_VDEC_SYNC"];
 pub const SUPPORT: &str = "GUESTHOUSE_SUPPORT_DIR";
 /// A launcher can require a particular development store. This is only a veto:
 /// even a matching value can never enable a release override.
@@ -81,6 +83,8 @@ pub enum Child<'a> {
         program: Option<&'a str>,
     },
     Graphics,
+    /// Native VMM or QEMU process.
+    Vmm,
     /// TPM, video decoder or a graphics keeper.
     Helper,
 }
@@ -119,7 +123,7 @@ impl Child<'_> {
             Self::Tool | Self::Archive => {}
             Self::Agent(support) => {
                 cmd.env(SUPPORT, support);
-                for names in [AGENT, GRAPHICS, JAIL, BROKER] {
+                for names in [AGENT, GRAPHICS, JAIL, BROKER, VMM, VDEC] {
                     copy(cmd, names);
                 }
             }
@@ -136,7 +140,12 @@ impl Child<'_> {
                     copy(cmd, names);
                 }
             }
-            Self::Helper => copy(cmd, JAIL),
+            Self::Vmm => copy(cmd, VMM),
+            Self::Helper => {
+                for names in [JAIL, VDEC] {
+                    copy(cmd, names);
+                }
+            }
         }
     }
 }
@@ -174,6 +183,7 @@ mod tests {
             Child::Tool,
             Child::Agent(dir),
             Child::Graphics,
+            Child::Vmm,
             Child::Helper,
             Child::Viewer { support: dir, socket: true, program: None },
         ] {
@@ -219,6 +229,19 @@ mod tests {
         assert!(has(Child::Graphics, "GUESTHOUSE_KOSM_HOST"));
         assert!(has(Child::Helper, "GUESTHOUSE_JAIL"));
         assert!(!has(Child::Tool, "GUESTHOUSE_JAIL"));
+        assert!(has(Child::Agent(dir), "GUESTHOUSE_NVME_STATS"));
+        assert!(has(Child::Agent(dir), "GUESTHOUSE_NVME_POLL_US"));
+        assert!(has(Child::Agent(dir), "GUESTHOUSE_VDEC_SYNC"));
+        assert!(has(Child::Vmm, "GUESTHOUSE_NVME_STATS"));
+        assert!(has(Child::Vmm, "GUESTHOUSE_NVME_POLL_US"));
+        assert!(!has(Child::Vmm, "GUESTHOUSE_VDEC_SYNC"));
+        assert!(!has(Child::Vmm, REQUIRE_SUPPORT));
+        assert!(!has(Child::Vmm, "GUESTHOUSE_KOSM_HOST"));
+        assert!(!has(Child::Vmm, "SHARE_KEY"));
+        assert!(has(Child::Helper, "GUESTHOUSE_VDEC_SYNC"));
+        assert!(!has(Child::Helper, "GUESTHOUSE_NVME_STATS"));
+        assert!(!has(Child::Tool, "GUESTHOUSE_NVME_STATS"));
+        assert!(!has(Child::Tool, "GUESTHOUSE_VDEC_SYNC"));
         assert!(!has(Child::Agent(dir), "GUESTHOUSE_UNLISTED"));
         assert!(!has(Child::Helper, "SHARE_KEY"));
         assert!(!has(Child::Viewer { support: dir, socket: false, program: None }, OPEN_APP));
