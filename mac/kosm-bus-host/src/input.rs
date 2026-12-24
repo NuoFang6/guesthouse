@@ -771,8 +771,11 @@ mod tests {
         assert!(!svc.guest_ready());
         assert_eq!(hdr.epoch.load(Ordering::Acquire), epoch_before + 1);
 
-        // Releasing the external lock allows push_batch to succeed immediately.
-        drop(ext_fd);
+        // Releasing the external lock allows push_batch to succeed immediately. It is unlocked,
+        // as producers do it, and not only closed: a process that another test is just starting has a copy of
+        // `ext_fd` until its exec, and that would keep the lock.
+        // SAFETY: `ext_fd` is a valid open descriptor on `kosm-input.shm`.
+        assert_eq!(unsafe { libc::flock(ext_fd.as_raw_fd(), libc::LOCK_UN) }, 0);
         assert_eq!(svc.push_batch(&[ev]).unwrap(), 1);
         assert_eq!(hdr.head.load(Ordering::Acquire), 1);
 
