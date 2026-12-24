@@ -2715,6 +2715,7 @@ dependencies = [
  "if-addrs 0.16.0",
  "serde",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

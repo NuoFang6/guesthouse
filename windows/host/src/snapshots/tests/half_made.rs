@@ -70,8 +70,23 @@ fn a_disk_that_could_not_go_back_at_once_goes_back_later() {
         fn merge_into_parent(&self, _: &Path) -> Result<(), String> {
             unreachable!()
         }
+        fn knows(&self, child: &Path, parent: &Path) -> Result<bool, String> {
+            self.0.knows(child, parent)
+        }
+        fn names(&self, child: &Path, parent: &Path) -> Result<bool, String> {
+            self.0.names(child, parent)
+        }
+        fn know_again(&self, child: &Path, parent: &Path) -> Result<(), String> {
+            self.0.know_again(child, parent)
+        }
+        fn names_no_parent(&self, disk: &Path) -> Result<(), String> {
+            self.0.names_no_parent(disk)
+        }
         fn knows_its_parent(&self, child: &Path) -> Result<bool, String> {
             self.0.knows_its_parent(child)
+        }
+        fn is_unreadable(&self, disk: &Path) -> bool {
+            self.0.is_unreadable(disk)
         }
         fn is_damaged(&self, disk: &Path) -> bool {
             self.0.is_damaged(disk)

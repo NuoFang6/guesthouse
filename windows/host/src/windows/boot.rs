@@ -4,7 +4,8 @@
 //! when its last handle closes, or until its time is up.
 
 use super::{
-    absolute, chosen_card, linux, machine, need_elevation, print_guest_report, refresh_windows_disk,
+    absolute, chosen_card, hold_when_released, linux, machine, need_elevation, print_guest_report,
+    refresh_windows_disk,
 };
 use crate::events::{Sink, State};
 use crate::firmware_state::{NewOnHyperV, refusal_on_hyper_v};
@@ -159,6 +160,7 @@ fn run(
     // A machine left from an earlier run still has the disk open, so it goes before the disk is
     // attached for the driver.
     end_earlier(&settings.name, sink.as_ref());
+    hold_when_released(&disk)?;
     // A shared folder that has gone isn't worth not booting for, so the machine boots without it.
     let mut shares: Vec<_> = settings
         .shares

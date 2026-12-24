@@ -7,6 +7,7 @@
 //! It isn't shown what a power cut takes that is only in Windows' cache. So each file is flushed before it takes
 //! another's place.
 
+use super::held::Held;
 use super::*;
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -57,7 +58,7 @@ trait World: Sync {
 }
 
 /// The disks of a world, where the power can be cut in the midst of what Windows does too.
-struct Breaking<'a>(&'a dyn World, Box<dyn Disks>);
+struct Breaking<'a>(&'a dyn World, Held<Box<dyn Disks>>);
 
 impl Disks for Breaking<'_> {
     fn differencing(&self, child: &Path, parent: &Path) -> Result<(), String> {
@@ -76,7 +77,7 @@ impl Disks for Breaking<'_> {
         let changed = || {
             self.0.give_another_identity(&parent);
             may_be_cut_off();
-            self.1.set_parent(child, &parent)
+            self.1.know_again(child, &parent)
         };
         changed()?;
         may_be_cut_off();
@@ -87,8 +88,30 @@ impl Disks for Breaking<'_> {
         Ok(())
     }
 
+    fn knows(&self, child: &Path, parent: &Path) -> Result<bool, String> {
+        self.1.knows(child, parent)
+    }
+
+    fn names(&self, child: &Path, parent: &Path) -> Result<bool, String> {
+        self.1.names(child, parent)
+    }
+
+    fn names_no_parent(&self, disk: &Path) -> Result<(), String> {
+        self.1.names_no_parent(disk)
+    }
+
+    fn know_again(&self, child: &Path, parent: &Path) -> Result<(), String> {
+        self.1.know_again(child, parent)?;
+        may_be_cut_off();
+        Ok(())
+    }
+
     fn knows_its_parent(&self, child: &Path) -> Result<bool, String> {
         self.1.knows_its_parent(child)
+    }
+
+    fn is_unreadable(&self, disk: &Path) -> bool {
+        self.1.is_unreadable(disk)
     }
 
     fn is_damaged(&self, disk: &Path) -> bool {
@@ -177,7 +200,7 @@ struct Life<'a> {
 
 impl Life<'_> {
     fn disks(&self) -> Breaking<'_> {
-        Breaking(self.world, self.world.disks())
+        Breaking(self.world, Held::new(self.world.disks()))
     }
 
     fn has(&self, disk: &Path) -> Has {
@@ -253,7 +276,12 @@ impl Life<'_> {
         let left = match step {
             Write(_) => false,
             Take(label) => self.find(label).is_none(),
-            Back(label) => self.has(&self.m.disk) != before.kept[label].0,
+            // The machine may hold the same as the snapshot already.
+            Back(label) => {
+                let is_there = |snapshot: &Snapshot| snapshot.current && snapshot.label == label;
+                self.has(&self.m.disk) != before.kept[label].0
+                    || !list(&self.m.disk).unwrap().iter().any(is_there)
+            }
             Delete(label) => self.find(label).is_some(),
         };
         if left && let Err(said) = self.act(step) {
@@ -358,7 +386,7 @@ impl World for Model {
 
     fn give_another_identity(&self, disk: &Path) {
         let mut changed = read_file(disk).unwrap();
-        changed["gen"] = json!(changed["gen"].as_u64().unwrap() + 100);
+        changed["gen"] = another_identity();
         fs::write(disk, changed.to_string()).unwrap();
     }
 
@@ -386,7 +414,7 @@ fn nothing_is_lost_wherever_the_power_is_cut() {
     assert!(cuts > 100, "{cuts}");
 }
 
-/// Four steps at a time, as each change is flushed. Says how often the power was cut.
+/// Eight steps at a time, as they mostly wait for the drive. Says how often the power was cut.
 fn cut_off_everywhere(world: &dyn World, name: &str, life: &[Step], repairs_too: bool) -> u32 {
     let (next, cuts) = (AtomicUsize::new(0), AtomicU32::new(0));
     let some = || {
@@ -398,8 +426,37 @@ fn cut_off_everywhere(world: &dyn World, name: &str, life: &[Step], repairs_too:
             cuts.fetch_add(done, Ordering::Relaxed);
         }
     };
-    std::thread::scope(|scope| (0..4).for_each(|_| drop(scope.spawn(some))));
+    std::thread::scope(|scope| (0..8).for_each(|_| drop(scope.spawn(some))));
     cuts.into_inner()
+}
+
+/// Nothing is written between two snapshots, or before going back. A disk has the identity of the one it's made on
+/// until something is written to it, so all of these have the same one, and only their paths tell them apart.
+const THE_SAME: [&[Step]; 5] = [
+    &[Write(1), Take("a"), Take("b"), Back("a"), Delete("b"), Delete("a")],
+    &[Write(1), Take("a"), Take("b"), Back("a"), Delete("a"), Delete("b")],
+    &[Write(1), Take("a"), Take("b"), Back("b"), Delete("a"), Delete("b")],
+    &[Write(1), Take("a"), Take("b"), Delete("b"), Back("a"), Delete("a")],
+    &[
+        Write(1),
+        Take("a"),
+        Take("b"),
+        Take("c"),
+        Back("b"),
+        Take("d"),
+        Delete("c"),
+        Back("a"),
+        Delete("b"),
+        Delete("d"),
+    ],
+];
+
+#[test]
+fn snapshots_that_hold_the_same_are_told_apart() {
+    for (index, life) in THE_SAME.iter().enumerate() {
+        let cuts = cut_off_everywhere(&Model, &format!("model-same-{index}"), life, false);
+        assert!(cuts > 20, "{cuts}");
+    }
 }
 
 /// The same through virtdisk, with one block of the disk written.
@@ -489,5 +546,23 @@ mod real {
     fn nothing_is_lost_on_real_disks_in_a_whole_life() {
         let cuts = cut_off_everywhere(&Real, "real-whole", &LIFE, false);
         assert!(cuts > 100, "{cuts}");
+        for (index, life) in THE_SAME.iter().enumerate() {
+            let cuts = cut_off_everywhere(&Real, &format!("real-same-{index}"), life, false);
+            assert!(cuts > 20, "{cuts}");
+        }
+    }
+
+    #[test]
+    fn real_ones_that_hold_the_same_are_told_apart() {
+        for (index, steps) in THE_SAME.iter().enumerate() {
+            let life = new_life(&Real, &format!("real-told-apart-{index}"));
+            for step in *steps {
+                let before = life.all();
+                life.act(*step).unwrap();
+                if !matches!(step, Write(_)) {
+                    life.check(*step, &before);
+                }
+            }
+        }
     }
 }

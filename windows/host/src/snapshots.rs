@@ -49,18 +49,32 @@ pub trait Disks {
     fn differencing(&self, child: &Path, parent: &Path) -> Result<(), String>;
     /// Writes what `child` holds into its parent.
     fn merge_into_parent(&self, child: &Path) -> Result<(), String>;
+    /// Whether `child`, a differencing disk, was made on `parent` as that is now. This and `names` open no disk
+    /// that `child` names, and it's an error if it can't be read.
+    fn knows(&self, child: &Path, parent: &Path) -> Result<bool, String>;
+    /// Whether `child` says that the disk it's made on is at `parent`, whatever is there now.
+    fn names(&self, child: &Path, parent: &Path) -> Result<bool, String>;
+    /// Has `child`, which names `parent`, know it by the identity it has now.
+    fn know_again(&self, child: &Path, parent: &Path) -> Result<(), String>;
     /// Whether `child`, a differencing disk, opens with those it's made on. It doesn't if its parent has
-    /// another identity than the one it names. It's an error if anything else keeps it from opening.
+    /// another identity than the one it names. It's an error if anything else keeps it from opening. The disks that
+    /// they name are opened, so `hold_to` comes first.
     fn knows_its_parent(&self, child: &Path) -> Result<bool, String>;
-    /// Whether `disk` could be read, and what it holds isn't a whole virtual disk. Not so if it's in use, or for
-    /// what's wrong with those it's made on.
+    /// Whether `disk` could be read, and doesn't say as a whole disk does what it's made on. Not so if it's in use.
+    /// No disk that it names is opened.
+    fn is_unreadable(&self, disk: &Path) -> bool;
+    /// Whether Windows finds that `disk` isn't a whole virtual disk. Not so if it's in use, or for what's wrong with
+    /// those it's made on. The disks that they name are opened, so `hold_to` comes first.
     fn is_damaged(&self, disk: &Path) -> bool;
     /// Makes `child`, a differencing disk, read the rest from `parent` in place of the disk it was
-    /// made on, whatever identity `parent` has. A disk stores where its parent is as a path, so one
-    /// that's been copied still reads from the original until it's told.
+    /// made on. A disk stores where its parent is as a path, so one that's been copied still reads from
+    /// the original until it's told. No disk is opened that `child` named before. One that was made on another
+    /// than `parent`, or before that changed, isn't told and is an error.
     fn set_parent(&self, child: &Path, parent: &Path) -> Result<(), String>;
+    /// Refuses `disk` if it says of itself that it's made on another, and opens none to find out.
+    fn names_no_parent(&self, disk: &Path) -> Result<(), String>;
     /// Where `child`, a differencing disk, reads its parent from, as it finds it now. It's an error
-    /// if it can't.
+    /// if it can't. The disks that they name are opened, so `hold_to` comes first.
     fn parent_of(&self, child: &Path) -> Result<PathBuf, String>;
     /// Copies the file with a TPM's state to `to`, which must not be there yet, and which no other account
     /// may read either, whatever its folder allows. The copy is on the disk then and not only in Windows' cache.
@@ -180,6 +194,30 @@ pub fn set_aside(disk: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(all.filter(|file| !chain.contains(file)).collect())
 }
 
+/// Has each of `disks_on_disks`, a disk and then those it's made on, nearest first, name the next as its parent, and
+/// refuses the last if it names any.
+///
+/// The machine's list of snapshots is what counts, and not what a disk says. So this comes before every time that
+/// Windows opens a disk of the machine's, or makes one on it.
+fn hold_to(disks_on_disks: &[PathBuf], disks: &dyn Disks) -> Result<(), String> {
+    disks_on_disks.last().map_or(Ok(()), |last| disks.names_no_parent(last))?;
+    disks_on_disks.windows(2).try_for_each(|pair| disks.set_parent(&pair[0], &pair[1]))
+}
+
+/// Has the machine's disk and those it's made on name each other as the index does, and nothing else.
+pub fn hold_to_index(disk: &Path, disks: &dyn Disks) -> Result<(), String> {
+    hold_to(&with_chain(&load(disk)?, disk)?, disks)
+}
+
+fn with_chain(index: &Index, disk: &Path) -> Result<Vec<PathBuf>, String> {
+    Ok([vec![disk.to_owned()], chain_in(index, disk)?].concat())
+}
+
+/// A snapshot's disk and those it's made on.
+fn chain_from(id: u64, index: &Index, disk: &Path) -> Result<Vec<PathBuf>, String> {
+    chain_in(&Index { current: Some(id), ..index.clone() }, disk)
+}
+
 /// Every disk of the machine that's made on another, each with the one it's made on: the machine's
 /// own disk, and each snapshot's that has a parent. Deleted snapshots count, as their disks are
 /// there while another is made on them, and those of another line of snapshots do too, which the
@@ -196,12 +234,10 @@ pub fn links(disk: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
 /// old ones are asked first. Nothing else may be using either.
 pub fn relocate(old: &Path, new: &Path, disks: &dyn Disks) -> Result<(), String> {
     for (child, parent) in links(old)? {
-        let reads = disks.parent_of(&child)?;
-        if !is_one_file(&reads, &parent) {
+        if !disks.knows(&child, &parent)? {
             return Err(format!(
-                "{} is made on {}, not on {} as the list of the machine's snapshots says.",
+                "{} is made on another disk than {}, which the list of the machine's snapshots says.",
                 child.display(),
-                reads.display(),
                 parent.display()
             ));
         }
@@ -226,6 +262,12 @@ pub fn relocate(old: &Path, new: &Path, disks: &dyn Disks) -> Result<(), String>
         }
     }
     let links = links(new)?;
+    // Windows opens those too as it's asked below.
+    for file in disk_files.iter().filter(|file| file.exists()) {
+        if !links.iter().any(|(child, _)| child == file) {
+            disks.names_no_parent(file)?;
+        }
+    }
     for (child, parent) in &links {
         disks.set_parent(child, parent)?;
     }
@@ -303,9 +345,20 @@ fn place_beside(new: &Path, disk: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether both are one file, however each is written.
-fn is_one_file(a: &Path, b: &Path) -> bool {
-    same_path(a, b) || matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+/// Whether `child` is made on the snapshot `id`, and that is as it was then. Only the path that it names tells
+/// two apart between which nothing was written, as a new disk has the identity of the one it's made on until it's
+/// written to. One that names none of them, as when somebody moved the folder, is on any that it knows: they
+/// hold the same.
+fn is_made_on(id: u64, child: &Path, disk: &Path, index: &Index, disks: &dyn Disks) -> Result<bool, String> {
+    let file = snapshot_disk(disk, id);
+    if !disks.names(child, &file)? {
+        for other in index.snapshots.iter().filter(|entry| entry.id != id) {
+            if disks.names(child, &snapshot_disk(disk, other.id))? {
+                return Ok(false);
+            }
+        }
+    }
+    disks.knows(child, &file)
 }
 
 /// The snapshot that `child` is made on, as it says itself, if the index says another one. None if it can't be
@@ -317,9 +370,13 @@ fn another_than(
     index: &Index,
     disks: &dyn Disks,
 ) -> Option<u64> {
-    let said = snapshot_disk(disk, said?);
-    let reads = disks.parent_of(child).ok().filter(|reads| !is_one_file(reads, &said))?;
-    index.snapshots.iter().map(|entry| entry.id).find(|id| is_one_file(&reads, &snapshot_disk(disk, *id)))
+    let said = said?;
+    let names = |id: u64| disks.names(child, &snapshot_disk(disk, id));
+    if names(said) != Ok(false) {
+        return None;
+    }
+    let named = index.snapshots.iter().map(|entry| entry.id).find(|id| names(*id) == Ok(true))?;
+    (disks.knows(child, &snapshot_disk(disk, named)) == Ok(true)).then_some(named)
 }
 
 /// Makes sure that no other snapshot is made on `id`, whose file is to be merged into or deleted. Only later
@@ -328,8 +385,10 @@ fn check_none_on(id: u64, disk: &Path, index: &Index, disks: &dyn Disks) -> Resu
     let file = snapshot_disk(disk, id);
     for entry in index.snapshots.iter().filter(|entry| entry.id > id) {
         let child = snapshot_disk(disk, entry.id);
-        let why = match disks.parent_of(&child) {
-            Ok(reads) if is_one_file(&reads, &file) => "it says so itself".to_owned(),
+        // One that names it and doesn't know it is broken, and that isn't made worse.
+        let names = disks.names(&child, &file);
+        let why = match names.and_then(|names| Ok(names || is_made_on(id, &child, disk, index, disks)?)) {
+            Ok(true) => "it says so itself".to_owned(),
             Err(error) if child.exists() => error,
             _ => continue,
         };
@@ -346,15 +405,14 @@ fn check_none_on(id: u64, disk: &Path, index: &Index, disks: &dyn Disks) -> Resu
 /// that is kept would be merged into, or deleted under the disk.
 fn check_current(disk: &Path, index: &Index, disks: &dyn Disks) -> Result<(), String> {
     let Some(id) = index.current else { return Ok(()) };
-    let (reads, said) = (disks.parent_of(disk)?, snapshot_disk(disk, id));
-    if is_one_file(&reads, &said) {
+    let said = snapshot_disk(disk, id);
+    if is_made_on(id, disk, disk, index, disks)? {
         return Ok(());
     }
     Err(format!(
-        "{} is made on {}, not on {} as the list of its snapshots says. So none is taken or deleted, as that could \
-         harm one that you keep. Going back to a snapshot puts it right, without what was written since.",
+        "{} is made on another disk than {}, which the list of its snapshots says. So none is taken or deleted, as \
+         that could harm one that you keep. Going back to a snapshot puts it right, without what was written since.",
         disk.display(),
-        reads.display(),
         said.display()
     ))
 }
@@ -406,7 +464,10 @@ pub fn repair(disk: &Path, disks: &dyn Disks) -> Result<bool, String> {
     }
     // The machine went back, and its new disk is in place. What goes with that comes after it, the index last.
     let new = going_back(disk);
-    if !new.exists() {
+    if new.exists() {
+        // It was never put in place, and neither was what goes with it.
+        let _ = forget(&new);
+    } else {
         place_beside(&new, disk)?;
     }
     if let Some(id) = another_than(index.current, disk, disk, &index, disks) {
@@ -428,10 +489,13 @@ pub fn repair(disk: &Path, disks: &dyn Disks) -> Result<bool, String> {
     }
     let Some(parent) = merging_into(&index, disk) else { return Ok(false) };
     // What else keeps it from opening, such as a machine from an earlier run, is for whoever opens it next.
-    if disks.knows_its_parent(disk) != Ok(false) {
+    // So is one that names another disk than that, which this isn't about.
+    if disks.knows(disk, &parent) != Ok(false) || disks.names(disk, &parent) != Ok(true) {
         return Ok(false);
     }
-    match disks.set_parent(disk, &parent).and_then(|()| disks.knows_its_parent(disk)) {
+    let chain = with_chain(&index, disk)?;
+    let told = disks.know_again(disk, &parent).and_then(|()| hold_to(&chain, disks));
+    match told.and_then(|()| disks.knows_its_parent(disk)) {
         Ok(true) => Ok(true),
         Ok(false) => Err(not_read(disk, &parent, "the one doesn't take the other for its parent")),
         Err(error) => Err(not_read(disk, &parent, &error)),
@@ -442,13 +506,15 @@ pub fn repair(disk: &Path, disks: &dyn Disks) -> Result<bool, String> {
 /// machine's place. Only one that is damaged and has nothing in it, so all of the machine is in the snapshot below.
 fn made_again(index: &Index, disk: &Path, disks: &dyn Disks) -> Result<bool, String> {
     let Some(id) = index.current else { return Ok(false) };
-    if !disks.is_damaged(disk) {
+    let is_held = hold_to(&with_chain(index, disk)?, disks).is_ok();
+    if !(if is_held { disks.is_damaged(disk) } else { disks.is_unreadable(disk) }) {
         return Ok(false);
     }
     let new = new_disk(disk);
     let _ = remove(&new);
     // If this can't be done, there's more wrong than that, and whoever opens the disk next says what.
-    let empty = disks.differencing(&new, &snapshot_disk(disk, id)).is_ok()
+    let empty = chain_from(id, index, disk).and_then(|chain| hold_to(&chain, disks)).is_ok()
+        && disks.differencing(&new, &snapshot_disk(disk, id)).is_ok()
         && flush(&new).is_ok()
         && has_nothing(disk, &new).unwrap_or(false);
     let made = empty && rename(&new, disk).is_ok();
@@ -459,7 +525,8 @@ fn made_again(index: &Index, disk: &Path, disks: &dyn Disks) -> Result<bool, Str
 }
 
 /// Whether `disk` has nothing in it but what a `new` one on the same parent has. It isn't longer, and is empty where
-/// that is. That's so in the list of blocks, which would name each that was written or emptied, and in the log.
+/// that is. That's so in the list of blocks, which would name each that was written or emptied. The start of the log
+/// isn't empty in a new one either, so what's there isn't seen.
 fn has_nothing(disk: &Path, new: &Path) -> std::io::Result<bool> {
     const PAGE: usize = 4096;
     let (mut disk, mut new) = (File::open(disk)?, File::open(new)?);
@@ -491,20 +558,23 @@ pub fn take(disk: &Path, label: &str, now: u64, disks: &dyn Disks) -> Result<u64
     let mut index = load(disk)?;
     check_current(disk, &index, disks)?;
     let id = index.next_id.max(1);
+    let moved = snapshot_disk(disk, id);
+    let made_on = [vec![moved.clone()], chain_in(&index, disk)?].concat();
     let entry = Entry { id, label: label.to_owned(), taken: now, parent: index.current, hidden: false };
     index.next_id = id + 1;
     index.taking = Some(entry.clone());
     save(disk, &index)?;
 
-    let moved = snapshot_disk(disk, id);
     let new = new_disk(disk);
     let made = (|| {
         copy_beside(disk, &moved, disks)?;
         rename(disk, &moved)?;
         // Under another name until it's whole, so that a crash leaves no disk or a whole one.
         let _ = remove(&new);
-        let placed =
-            disks.differencing(&new, &moved).and_then(|()| flush(&new)).and_then(|()| rename(&new, disk));
+        let placed = hold_to(&made_on, disks)
+            .and_then(|()| disks.differencing(&new, &moved))
+            .and_then(|()| flush(&new))
+            .and_then(|()| rename(&new, disk));
         if let Err(error) = placed {
             // The disk goes back where it was, as it is still.
             let _ = remove(&new);
@@ -543,7 +613,8 @@ pub fn revert(disk: &Path, id: u64, disks: &dyn Disks) -> Result<(), String> {
     }
     let mut index = load(disk)?;
     if let Some(parent) = merging_into(&index, disk) {
-        match disks.knows_its_parent(disk) {
+        let chain = with_chain(&index, disk)?;
+        match hold_to(&chain, disks).and_then(|()| disks.knows_its_parent(disk)) {
             Ok(true) => {}
             Ok(false) => return Err(not_read(disk, &parent, "another program had them open until now")),
             Err(error) => return Err(not_read(disk, &parent, &error)),
@@ -556,6 +627,7 @@ pub fn revert(disk: &Path, id: u64, disks: &dyn Disks) -> Result<(), String> {
     let new = going_back(disk);
     let _ = forget(&disk.with_extension("new.vhdx"));
     forget(&new)?;
+    hold_to(&chain_from(id, &index, disk)?, disks)?;
     disks.differencing(&new, &snapshot)?;
     flush(&new)?;
     // The new disk's state and record are put beside it under its own name, then each is renamed over
@@ -621,6 +693,7 @@ fn collect(disk: &Path, index: &mut Index, disks: &dyn Disks) -> Result<(), Stri
             if machine_on {
                 // The machine's disk into the snapshot's, which then takes its place. Nothing else is
                 // made on the snapshot's, so the merge changes no other disk.
+                hold_to(&with_chain(index, disk)?, disks)?;
                 disks.merge_into_parent(disk)?;
                 flush(&file)?;
                 rename(&file, disk)?;
