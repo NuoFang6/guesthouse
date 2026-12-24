@@ -5,7 +5,8 @@
 #[path = "../../../../host/src/windows/native_vmm/tests/guest.rs"]
 #[allow(dead_code)] // the host's tests have the rest
 pub(super) mod build;
-mod guest;
+mod copy;
+pub(super) mod guest;
 #[path = "../../../../host/src/windows/native_vmm/tests/needs.rs"]
 pub(super) mod needs;
 
@@ -32,13 +33,10 @@ use needs::{built, for_every_container, skipped, vmm_and_kernel};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::process::{Command, Stdio};
-use std::sync::LazyLock;
 use std::time::Instant;
 
 /// How long each step may take, which is far more than it does even on a busy PC.
 const LIMIT: Duration = Duration::from_secs(180);
-/// The machine's name, and what the VMM is asked for by.
-static NAME: LazyLock<String> = LazyLock::new(|| own_name("screen"));
 
 /// A name for a test's machine that nobody's own has. A start ends what runs under its machine's name, whoever
 /// started it.
@@ -76,7 +74,7 @@ fn wait_for<T>(what: &str, mut is_there: impl FnMut() -> Option<T>) -> T {
 }
 
 /// The viewer without its window.
-struct Viewer {
+pub(super) struct Viewer {
     link: Link,
     view: GuestView,
     /// Where the VMM's pictures are in its memory.
@@ -85,8 +83,8 @@ struct Viewer {
 
 impl Viewer {
     /// As the service starts one, which gets the hand-over and nothing else.
-    fn open(reach: &Reach) -> Self {
-        let record = own_handoff(&NAME, reach, std::process::id(), false, false).unwrap().record();
+    pub(super) fn open(name: &str, reach: &Reach) -> Self {
+        let record = own_handoff(name, reach, std::process::id(), false, false).unwrap().0.record();
         let handoff = Handoff::read_record(&mut record.as_slice()).unwrap().unwrap();
         let format = Format { fourcc: u32::from_le_bytes(*b"XR24"), modifier: 0 };
         Self {
@@ -110,19 +108,18 @@ impl Viewer {
             let place = self.places[frame.slot as usize];
             let pixels = self.link.memory().unwrap().copy(place, &picture).unwrap();
             self.view.shown(frame);
-            if (picture.width, picture.height) == (guest::WIDTH, guest::HEIGHT) {
-                let rows = pixels.chunks(picture.stride as usize).take(guest::DRAWN as usize);
-                let drawn = rows.flat_map(|row| row[..picture.width as usize * 4].chunks(4));
-                let mut drawn = drawn.map(|pixel| &pixel[..3]);
-                let first = drawn.next().unwrap();
-                colour = drawn.all(|pixel| pixel == first).then(|| first.try_into().unwrap());
-            }
+            // Linux' console draws whole lines of 16.
+            let rows = pixels.chunks(picture.stride as usize).take(picture.height as usize / 16 * 16);
+            let drawn = rows.flat_map(|row| row[..picture.width as usize * 4].chunks(4));
+            let mut drawn = drawn.map(|pixel| &pixel[..3]);
+            let first = drawn.next().unwrap();
+            colour = drawn.all(|pixel| pixel == first).then(|| first.try_into().unwrap());
         }
         self.link.send(self.view.outgoing()).map_err(|error| error.to_string())?;
         Ok(colour)
     }
 
-    fn sees(&mut self, colour: [u8; 3]) {
+    pub(super) fn sees(&mut self, colour: [u8; 3]) {
         wait_for(&format!("the screen never was {colour:?}"), || {
             self.look().unwrap().filter(|seen| *seen == colour)
         });
@@ -141,7 +138,7 @@ impl Viewer {
         });
     }
 
-    fn types(&mut self, key: u32) {
+    pub(super) fn types(&mut self, key: u32) {
         for code in [key, ENTER] {
             for down in [true, false] {
                 self.view.input(Input::Key { code, down });
@@ -164,16 +161,16 @@ fn hears(port: u16, patience: Duration) -> Option<Vec<u8>> {
 }
 
 /// The viewer's own program as the service starts it for the app's small picture of the machine, the one way it
-/// has no window. It keeps that and its log in `folder`.
-fn has_a_preview(reach: &Reach, folder: &Path) {
+/// has no window. It keeps that and its log in `folder`. Returns the picture, a JPEG, if there is that program.
+pub(super) fn has_a_preview(name: &str, reach: &Reach, folder: &Path) -> Option<Vec<u8>> {
     let Some(program) = built("guesthouse-viewer.exe") else {
         skipped("guesthouse-viewer isn't built, so there is no preview");
-        return;
+        return None;
     };
     let mut command = Command::new(program);
     let mut viewer =
         command.arg("--snapshot").env("LOCALAPPDATA", folder).stdin(Stdio::piped()).spawn().unwrap();
-    let given = own_handoff(&NAME, reach, viewer.id(), true, false).unwrap();
+    let (given, _) = own_handoff(name, reach, viewer.id(), true, false).unwrap();
     // With the pictures in memory it opens no graphics card. It would open the PC's own one otherwise, which may
     // draw the screen of whoever runs this.
     if !matches!(given.own_vmm, Some(OwnVmm::Open { .. })) {
@@ -191,11 +188,12 @@ fn has_a_preview(reach: &Reach, folder: &Path) {
     if ended.is_none() {
         let _ = viewer.kill();
     }
-    let said = fs::read_to_string(folder.join(format!(r"Guesthouse\viewer-{}-preview.log", *NAME)));
+    let said = fs::read_to_string(folder.join(format!(r"Guesthouse\viewer-{name}-preview.log")));
     assert!(ended.is_some_and(|status| status.success()), "{ended:?}: {said:?}");
     assert!(said.as_ref().is_ok_and(|said| said.contains("snapshot on no card")), "{said:?}");
-    let picture = fs::read(folder.join(format!(r"Guesthouse\previews\{}.jpg", *NAME))).unwrap();
+    let picture = fs::read(folder.join(format!(r"Guesthouse\previews\{name}.jpg"))).unwrap();
     assert!(picture.starts_with(&[0xff, 0xd8]), "{picture:?}");
+    Some(picture)
 }
 
 /// What the VMM says of its own sandbox.
@@ -232,25 +230,30 @@ fn let_at(folder: &Path) -> Vec<(String, bool)> {
 }
 
 /// Two ports that nothing on this PC has now.
-fn free_ports() -> [u16; 2] {
+pub(super) fn free_ports() -> [u16; 2] {
     let taken = [0, 0].map(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap());
     taken.map(|listener| listener.local_addr().unwrap().port())
 }
 
-#[test]
-fn a_machine_is_seen_and_typed_at_paused_stopped_and_started_again_on_the_own_vmm() {
-    let Some((vmm, kernel)) = vmm_and_kernel() else { return };
+/// A service whose machines run on the real VMM, with this guest.
+fn on_the_own_vmm(test: &str, (vmm, kernel): (PathBuf, PathBuf)) -> (Setup, Arc<Running>) {
     let kernel = fs::read(kernel).unwrap();
-
-    let files = std::env::temp_dir().join(format!("gh-requests-native-live-{}", std::process::id()));
+    let files = std::env::temp_dir().join(format!("gh-requests-{test}-{}", std::process::id()));
     let start = Start::Kernel {
         kernel: files.join("kernel"),
         initrd: files.join("initrd"),
         append: guest::command_line(),
     };
     let sound_helper = built("guesthouse-kosm-helper.exe");
-    let parts =
-        Parts { vmm, sound_helper, tpm: files.join("none"), folders: files.join("none"), start: Some(start) };
+    let parts = Parts {
+        vmm,
+        sound_helper,
+        camera_helper: None,
+        tpm: files.join("none"),
+        folders: files.join("none"),
+        start: Some(start),
+        switch: None,
+    };
     let running = Arc::new(Running::with(parts));
     let boots: Box<Boots> = {
         let running = Arc::clone(&running);
@@ -260,21 +263,27 @@ fn a_machine_is_seen_and_typed_at_paused_stopped_and_started_again_on_the_own_vm
         })
     };
     let work = Pretend {
-        native_vmm: NativeVmm { available: true, reason: None },
+        native_vmm: platform_stands(HyperV::On).into(),
         linux_installer: Some(files.join("image.iso")),
         boots: Some(boots),
+        real_disks: true,
         ..Pretend::default()
     };
-    let setup = setup("native-live", work);
+    let setup = setup(test, work);
     assert_eq!(setup.root, files);
     fs::write(files.join("kernel"), guest::with_a_screen(kernel)).unwrap();
     fs::write(files.join("initrd"), guest::files()).unwrap();
     for installed in ["kernel", "initrd"] {
         for_every_container(&files.join(installed));
     }
+    (setup, running)
+}
 
+/// Makes the machine `name`, which is set up and has never run. Gives its disk, and the ports of this PC that lead
+/// to its guest: SSH's and a forward's.
+fn made(setup: &Setup, name: &str) -> (PathBuf, [u16; 2]) {
     let service = &setup.service;
-    let machine = NewMachine { card: Card::None, ..new_machine(&setup, &NAME) };
+    let machine = NewMachine { card: Some(Card::None), ..new_machine(setup, name) };
     assert_eq!(ask(service, Request::Create { machine }).last(), Some(&Answer::Done { reason: None }));
     let [ssh, web] = free_ports();
     let settings = MachineSettings {
@@ -282,21 +291,49 @@ fn a_machine_is_seen_and_typed_at_paused_stopped_and_started_again_on_the_own_vm
         vmm_backend: VmmBackend::Native,
         ..hardware(2048, Card::None)
     };
-    assert_eq!(ask(service, Request::Change { name: NAME.clone(), settings }), [Answer::Ok]);
-    service.machines().lock().get_mut(NAME.as_str()).unwrap().settings.ssh_port = Some(ssh);
+    assert_eq!(ask(service, Request::Change { name: name.into(), settings }), [Answer::Ok]);
+    service.machines().lock().get_mut(name).unwrap().settings.ssh_port = Some(ssh);
     // What a set-up machine has, in place of what the pretended setup made.
     let store = &service.machines().store;
-    let disk = store.disk(&NAME);
+    let disk = store.disk(name);
     fs::remove_file(&disk).unwrap();
     disk::create_vhdx(&disk, 1 << 30).unwrap();
     Record { guest: Guest::Linux, installed: true, ..Record::default() }.save(&disk).unwrap();
-    let id = vm_id(&NAME);
+    (disk, [ssh, web])
+}
+
+/// What the guest answers: that it's there, and the address that its card has.
+fn answer(disk: &Path) -> Vec<u8> {
+    let card = Record::load(disk).unwrap().mac.unwrap();
+    let card = card.split('-').map(|byte| u8::from_str_radix(byte, 16).unwrap());
+    guest::ANSWER.bytes().chain(card).collect()
+}
+
+/// It doesn't mind being asked to shut down, so it's asked twice.
+fn stop(service: &Arc<Service<Pretend>>, name: &str) {
+    ask(service, Request::Stop { name: name.into() });
+    super::wait_for(service, name, State::Stopping);
+    ask(service, Request::Stop { name: name.into() });
+    wait_for("it never stopped", || {
+        let machines = service.machines().lock();
+        (machines[name].state == State::Off && machines[name].idle()).then_some(())
+    });
+}
+
+#[test]
+fn a_machine_is_seen_and_typed_at_paused_stopped_and_started_again_on_the_own_vmm() {
+    let Some(parts) = vmm_and_kernel() else { return };
+    let name = &*own_name("screen");
+    let (setup, running) = on_the_own_vmm("native-live", parts);
+    let (service, files) = (&setup.service, &setup.root);
+    let (disk, [ssh, web]) = made(&setup, name);
+    let id = vm_id(name);
     let _ends = Ends(Arc::clone(&running), id.clone());
 
     // It starts blue. A forward and SSH's port lead to it, and its card has the machine's address.
-    start_and_run(service, &NAME);
+    start_and_run(service, name);
     let first = running.reach(&id).unwrap();
-    let mut viewer = Viewer::open(&first);
+    let mut viewer = Viewer::open(name, &first);
     viewer.sees(BLUE);
     // By then it has a guest. It's let at that one's files, and at nothing that says what it is to the service.
     assert_eq!(sandbox(&first), "applied");
@@ -305,11 +342,9 @@ fn a_machine_is_seen_and_typed_at_paused_stopped_and_started_again_on_the_own_vm
     let own = [(file("DISK.console.log"), true), (file("DISK.vhdx"), true)];
     assert_eq!(let_at(folder), own);
     wait_for("the guest never listened", || {
-        log(service, &NAME).contains(&Event::Guest(guest::LISTENS.into())).then_some(())
+        log(service, name).contains(&Event::Guest(guest::LISTENS.into())).then_some(())
     });
-    let card = Record::load(&disk).unwrap().mac.unwrap();
-    let card = card.split('-').map(|byte| u8::from_str_radix(byte, 16).unwrap());
-    let answer: Vec<u8> = guest::ANSWER.bytes().chain(card).collect();
+    let answer = answer(&disk);
     for port in [ssh, web] {
         assert_eq!(hears(port, LIMIT).as_ref(), Some(&answer));
     }
@@ -322,8 +357,8 @@ fn a_machine_is_seen_and_typed_at_paused_stopped_and_started_again_on_the_own_vm
     assert_eq!(control.is_running().unwrap(), Some(false));
     assert_eq!(hears(web, Duration::from_millis(500)), None);
     drop(viewer);
-    has_a_preview(&first, &files);
-    let mut viewer = Viewer::open(&first);
+    has_a_preview(name, &first, files);
+    let mut viewer = Viewer::open(name, &first);
     viewer.sees(RED);
     viewer.types(TYPE_GREEN);
     // Time for it to get there, as it would count once the guest goes on.
@@ -336,17 +371,7 @@ fn a_machine_is_seen_and_typed_at_paused_stopped_and_started_again_on_the_own_vm
     assert!(seen.is_none_or(|seen| seen == RED), "{seen:?}");
     viewer.turns(TYPE_GREEN, GREEN);
 
-    // It doesn't mind being asked to shut down, so it's asked twice.
-    let stop = || {
-        ask(service, Request::Stop { name: NAME.clone() });
-        super::wait_for(service, &NAME, State::Stopping);
-        ask(service, Request::Stop { name: NAME.clone() });
-        wait_for("it never stopped", || {
-            let machines = service.machines().lock();
-            (machines[NAME.as_str()].state == State::Off && machines[NAME.as_str()].idle()).then_some(())
-        });
-    };
-    stop();
+    stop(service, name);
     assert!(running.reach(&id).is_none());
     wait_for("the window still waits for a VMM that has gone", || viewer.look().err());
     assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, web)).is_err(), "something still has its port");
@@ -355,10 +380,10 @@ fn a_machine_is_seen_and_typed_at_paused_stopped_and_started_again_on_the_own_vm
     snapshots::take(&disk, "red or green", 1, &RealDisks).unwrap();
     let [parent] = &snapshots::chain(&disk).unwrap()[..] else { panic!("one snapshot") };
     let kept = fs::read(parent).unwrap();
-    start_and_run(service, &NAME);
+    start_and_run(service, name);
     let second = running.reach(&id).unwrap();
     assert!(second.process != first.process && second.pipes != first.pipes);
-    let mut viewer = Viewer::open(&second);
+    let mut viewer = Viewer::open(name, &second);
     viewer.sees(GREEN);
     let mut with_a_snapshot = own.to_vec();
     with_a_snapshot.push((parent.file_name().unwrap().to_str().unwrap().to_owned(), false));
@@ -366,9 +391,9 @@ fn a_machine_is_seen_and_typed_at_paused_stopped_and_started_again_on_the_own_vm
     assert_eq!(let_at(folder), with_a_snapshot);
     viewer.turns(TYPE_RED, RED);
     assert_eq!(hears(ssh, LIMIT).as_ref(), Some(&answer));
-    stop();
+    stop(service, name);
     assert!(fs::read(parent).unwrap() == kept, "the snapshot was written to");
 
-    let problems = network::problems(service, &NAME);
+    let problems = network::problems(service, name);
     assert_eq!(problems, [""; 0]);
 }

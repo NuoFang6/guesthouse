@@ -213,6 +213,7 @@ fn only_a_linux_server_has_no_screen() {
         (Machine { desktop: Some(guesthouse_control::Desktop::Gnome), ..linux.clone() }, false),
         // A system of the person's own, which may have a desktop the app knows nothing of.
         (Machine { drive: Some(drive), ..linux.clone() }, false),
+        (Machine { vmm_backend: VmmBackend::Native, ..linux.clone() }, false),
         (linux, true),
     ] {
         assert_eq!(view_model::build(&test_main(vec![made])).machines[0].no_screen, none);
@@ -358,9 +359,9 @@ fn what_went_wrong_is_old_news_once_the_same_goes_well() {
 fn a_making_or_hyper_v_that_works_the_second_time_leaves_no_word_of_the_first() {
     let now = |main: &Main| said(&view_model::build(main)).map(str::to_owned);
     let mut main = test_main(two());
-    main.update(Message::HyperVDone(Some("DISM failed.".into())));
+    main.update(Message::FeatureDone(Feature::HyperV, Some("DISM failed.".into())));
     assert!(now(&main).is_some_and(|words| words.contains("DISM failed.")));
-    main.update(Message::HyperVDone(None));
+    main.update(Message::FeatureDone(Feature::HyperV, None));
     main.update(Message::NewsDone(main.news_id));
     assert_eq!(now(&main), None);
 
@@ -404,6 +405,76 @@ fn a_machines_own_button_is_about_that_machine() {
     let asked: Vec<Job> = asked.try_iter().collect();
     assert_eq!(asked, [Job::Start(two()), Job::View(two()), Job::Stop(two())]);
     assert_eq!(main.selected.as_deref(), Some("one"), "it stays where it is");
+}
+
+#[test]
+fn only_a_machine_on_hyper_v_has_its_console() {
+    for (vmm_backend, has) in [(VmmBackend::HyperV, true), (VmmBackend::Native, false)] {
+        let main = test_main(vec![Machine { vmm_backend, ..machine() }]);
+        assert_eq!(view_model::build(&main).machines[0].console.is_some(), has, "{vmm_backend:?}");
+    }
+}
+
+#[test]
+fn a_guest_on_the_own_vmm_is_reached_by_its_forwards_alone() {
+    let on_it = Machine {
+        state: State::Running,
+        vmm_backend: VmmBackend::Native,
+        address: Some("10.0.2.15".to_owned()),
+        ..machine()
+    };
+    let shown = |machine| {
+        let shown = view_model::build(&test_main(vec![machine])).machines.remove(0);
+        (shown.can_rdp, shown.rdp_note)
+    };
+    assert_eq!(shown(on_it.clone()), (false, "Needs a forward to 3389".to_owned()));
+    let forwards = vec![Forward { host_port: 13389, guest_port: 3389 }];
+    let with = Machine { forwards, ..on_it.clone() };
+    assert_eq!(shown(with.clone()), (true, "127.0.0.1:13389, needs Pro".to_owned()));
+    // With no network there are no forwards either.
+    let waits = (false, "Once it's on the network".to_owned());
+    assert_eq!(shown(Machine { network: false, address: None, ..with }), waits);
+
+    let linux = Machine { system: System::Linux, ssh_port: Some(2222), ..on_it };
+    let ways = |machine: &Machine| ssh_lines(machine, "me").iter().map(|(way, _)| *way).collect::<Vec<_>>();
+    assert_eq!(ways(&linux), ["SSH"]);
+    let checked_address = Some("172.24.80.12".to_owned());
+    let on_hyper_v = Machine { vmm_backend: VmmBackend::HyperV, checked_address, ..linux };
+    assert_eq!(ways(&on_hyper_v), ["SSH", "SSH by IP"]);
+}
+
+#[test]
+fn a_forward_is_added_as_it_is_typed_and_is_tcp() {
+    let mut main = test_main(vec![machine()]);
+    let typed = |field, value: &str| UiAction::TextChanged { field, value: value.to_owned() };
+    let shown = after(
+        &mut main,
+        [
+            typed(TextFieldId::PortForwardHost, "8080"),
+            typed(TextFieldId::PortForwardGuest, "80"),
+            UiAction::AddPortForward,
+        ],
+    );
+    let forwards = &shown.machines[0].network.forwards;
+    let shown: Vec<_> =
+        forwards.iter().map(|it| [&it.protocol, &it.host_port, &it.guest_port].map(String::as_str)).collect();
+    assert_eq!(shown, [["tcp", "8080", "80"]]);
+    assert_eq!(
+        main.draft.as_ref().unwrap().settings().unwrap().forwards,
+        [Forward { host_port: 8080, guest_port: 80 }]
+    );
+}
+
+#[test]
+fn remote_desktop_is_asked_of_the_service_which_knows_where_it_is() {
+    let mut main = test_main(vec![machine()]);
+    let (jobs, asked) = std::sync::mpsc::channel();
+    main.jobs = jobs;
+    main.live = true;
+    let name = main.selected.clone().unwrap();
+    after(&mut main, [UiAction::OpenRemoteDesktop]);
+    let asked: Vec<Job> = asked.try_iter().collect();
+    assert_eq!(asked, [Job::RemoteDesktop(name.clone()), Job::Account(name)]);
 }
 
 #[test]

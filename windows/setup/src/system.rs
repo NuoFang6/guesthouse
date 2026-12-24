@@ -36,8 +36,8 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Services::{
     CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
-    SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS, SERVICE_STOP,
-    SERVICE_STOPPED,
+    SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_STATUS, SERVICE_STOP,
+    SERVICE_STOPPED, StartServiceW,
 };
 use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows::Win32::System::Threading::{
@@ -351,7 +351,7 @@ pub fn shell_start(exe: &Path, args: &[String], verb: &str, dir: &Path) -> io::R
 pub fn processes_of(exe: &Path) -> Vec<u32> {
     let name = exe.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
     let mut found = Vec::new();
-    // SAFETY: the snapshot and each process handle are closed; the buffers are the sizes given.
+    // SAFETY: the snapshot and each process handle are closed; the entry's size is given.
     unsafe {
         let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return found };
         let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
@@ -362,20 +362,8 @@ pub fn processes_of(exe: &Path) -> Vec<u32> {
                 && let Ok(process) =
                     OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, entry.th32ProcessID)
             {
-                let mut buffer = [0u16; 1024];
-                let mut size = buffer.len() as u32;
-                if QueryFullProcessImageNameW(
-                    process,
-                    PROCESS_NAME_WIN32,
-                    PWSTR(buffer.as_mut_ptr()),
-                    &mut size,
-                )
-                .is_ok()
-                {
-                    let path = PathBuf::from(String::from_utf16_lossy(&buffer[..size as usize]));
-                    if same_path(&path, exe) {
-                        found.push(entry.th32ProcessID);
-                    }
+                if runs(process, exe) {
+                    found.push(entry.th32ProcessID);
                 }
                 let _ = CloseHandle(process);
             }
@@ -386,12 +374,28 @@ pub fn processes_of(exe: &Path) -> Vec<u32> {
     found
 }
 
-/// Ends a process and waits up to five seconds for it to be gone.
-pub fn end_process(pid: u32) -> io::Result<()> {
+/// Whether `process`, which may be asked for its name, runs the program `exe`.
+fn runs(process: HANDLE, exe: &Path) -> bool {
+    let mut buffer = [0u16; 1024];
+    let mut size = buffer.len() as u32;
+    // SAFETY: the buffer is of the size given, and lives for the call.
+    let named = unsafe {
+        QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut size)
+    };
+    named.is_ok() && same_path(&PathBuf::from(String::from_utf16_lossy(&buffer[..size as usize])), exe)
+}
+
+/// Ends the process `pid` that runs `exe`, and waits up to five seconds for it to be gone. If another program has the
+/// number by now, the one that was meant has ended, and that other is left alone.
+pub fn end_process(pid: u32, exe: &Path) -> io::Result<()> {
     // SAFETY: the handle is closed.
     unsafe {
-        let process =
-            OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid).map_err(io::Error::other)?;
+        let rights = PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
+        let process = OpenProcess(rights, false, pid).map_err(io::Error::other)?;
+        if !runs(process, exe) {
+            let _ = CloseHandle(process);
+            return Ok(());
+        }
         let ended = TerminateProcess(process, 1).map_err(io::Error::other);
         let gone = WaitForSingleObject(process, 5000) == WAIT_OBJECT_0;
         let _ = CloseHandle(process);
@@ -470,6 +474,21 @@ pub fn stop_service(name: &str, timeout: Duration) -> io::Result<()> {
         let _ = CloseServiceHandle(service);
         let _ = CloseServiceHandle(scm);
         result
+    }
+}
+
+/// Starts a service that has stopped, not waiting until it runs.
+pub fn start_service(name: &str) -> io::Result<()> {
+    // SAFETY: the handles are closed.
+    unsafe {
+        let scm = OpenSCManagerW(None, None, SC_MANAGER_CONNECT).map_err(io::Error::other)?;
+        let started = OpenServiceW(scm, &HSTRING::from(name), SERVICE_START).and_then(|service| {
+            let started = StartServiceW(service, None);
+            let _ = CloseServiceHandle(service);
+            started
+        });
+        let _ = CloseServiceHandle(scm);
+        started.map_err(io::Error::other)
     }
 }
 

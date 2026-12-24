@@ -65,6 +65,23 @@ fn extended_keys_and_the_odd_ones() {
     assert_eq!(key_from_scan_code(0x45, true), Some(69), "Num Lock");
     assert_eq!(key_from_scan_code(0x45, false), Some(KEY_PAUSE), "Pause");
     assert_eq!(key_from_scan_code(0x1e, true), None);
+    assert_eq!(key_from_scan_code(0x37, true), Some(99), "Print Screen");
+    assert_eq!(key_from_scan_code(0x54, false), Some(99), "Print Screen with Alt");
+}
+
+#[test]
+fn the_keys_past_a_plain_keyboard_have_numbers_too() {
+    let f13_to_f23: Vec<_> = (0x64..=0x6e).map(|scan| key_from_scan_code(scan, false)).collect();
+    assert_eq!(f13_to_f23, (183..=193).map(Some).collect::<Vec<_>>());
+    assert_eq!(key_from_scan_code(0x76, false), Some(194), "F24");
+    for scan in [0x72, 0xf2] {
+        assert_eq!(key_from_scan_code(scan, false), Some(122), "Hangul");
+    }
+    assert_eq!(key_from_scan_code(0x22, true), Some(164), "play/pause");
+    assert_eq!(key_from_scan_code(0x6a, true), Some(158), "back");
+    for power in [0x5e, 0x5f, 0x63] {
+        assert_eq!(key_from_scan_code(power, true), None, "{power:#x} is this PC's");
+    }
 }
 
 #[test]

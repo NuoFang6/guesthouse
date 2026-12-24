@@ -41,6 +41,8 @@ pub use nvfwd::{NvfwdProxyConfig, NvfwdProxyPci};
 pub use nvme::{NvmePci, NvmePciConfig};
 #[cfg(unix)]
 pub use pvg_fwd::{PvgFwdConfig, PvgFwdPci};
+#[cfg(windows)]
+pub use xhci::CameraLink;
 #[cfg(unix)]
 pub use xhci::CameraSocketServer;
 pub use xhci::{XhciConfig, XhciPci};

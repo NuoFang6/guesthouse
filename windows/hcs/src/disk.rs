@@ -187,8 +187,17 @@ impl VirtualDisk {
     /// Attaches the disk to the host until this is dropped. With `letters`, Windows gives its
     /// volumes drive letters as it would any disk's.
     pub fn attach(&mut self, letters: bool) -> Result<()> {
+        self.attach_as(letters, self.kind == Kind::Iso)
+    }
+
+    /// The same without drive letters, and so that nothing on this PC can write to the disk.
+    pub fn attach_to_read(&mut self) -> Result<()> {
+        self.attach_as(false, true)
+    }
+
+    fn attach_as(&mut self, letters: bool, read_only: bool) -> Result<()> {
         let mut flags = ATTACH_VIRTUAL_DISK_FLAG_NONE;
-        if self.kind == Kind::Iso {
+        if read_only {
             flags |= ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY;
         }
         if !letters {

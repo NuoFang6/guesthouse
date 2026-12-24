@@ -5,11 +5,12 @@ use crate::firmware_state::{of_hyper_v, variables};
 use crate::native_vmm::tpm_state;
 use crate::snapshots;
 use crate::windows::RealDisks;
+use crate::windows::native_vmm::restarts::MOST_QUICK_RESTARTS;
 use guesthouse_tpm::windows::open_alone;
 use std::process::Command;
 
 /// Parts that are named as the installer's are and do nothing, but for a VMM that is there.
-fn parts(folder: &Folder) -> Parts {
+pub(super) fn parts(folder: &Folder) -> Parts {
     let vmm = PathBuf::from(std::env::var_os("ComSpec").unwrap());
     let firmware = folder.path("installed").join(FIRMWARE);
     fs::create_dir_all(&firmware).unwrap();
@@ -78,6 +79,40 @@ fn a_new_linux_machine_gets_its_own_variables_and_id_once() {
     assert!(refused.contains("isn't beside its disk"), "{refused}");
     assert!(on_hyper_v(&settings).unwrap_err().contains("aren't all beside its disk"));
     assert!(!variables(disk).exists() && !of_hyper_v(disk).exists());
+}
+
+/// The installer replaces the firmware and the variables that a new machine begins with.
+#[test]
+fn a_machine_starts_with_a_newer_firmware_and_keeps_its_own_variables_and_tpm() {
+    let folder = Folder::new("newer-firmware");
+    let running = Running::with(parts(&folder));
+    let firmware = folder.path("installed").join(FIRMWARE);
+    let code = firmware.join("OVMF_CODE.fd").display().to_string();
+    for guest in [Guest::Linux, Guest::Windows] {
+        let settings = new_machine(&folder, guest);
+        let disk = &settings.disk;
+        let first = ready(&settings, &HeldShares::default(), &running).unwrap();
+        fs::write(variables(disk), "the machine's").unwrap();
+        drop(first);
+        let tpm = fs::read(tpm_state(disk)).ok();
+        assert_eq!(tpm.is_some(), guest == Guest::Windows);
+        for installed in [false, true] {
+            Record { installed, ..Record::load(disk).unwrap() }.save(disk).unwrap();
+            for name in ["CODE", "VARS", "VARS.secboot"] {
+                // Of another size too.
+                fs::write(firmware.join(format!("OVMF_{name}.fd")), format!("newer {installed}")).unwrap();
+            }
+            let again = ready(&settings, &HeldShares::default(), &running).unwrap();
+            assert!(again.line.iter().any(|word| word.to_string_lossy().contains(&code)));
+            drop(again);
+            assert_eq!(read(&variables(disk)).unwrap(), "the machine's");
+            assert!(fs::read(tpm_state(disk)).ok() == tpm);
+        }
+        // The next one is a new machine in the same place.
+        for file in [variables(disk), tpm_state(disk)] {
+            let _ = fs::remove_file(file);
+        }
+    }
 }
 
 /// Whether it was turned off on Hyper-V a moment ago or has been there for years.

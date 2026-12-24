@@ -65,6 +65,34 @@ fn the_hosts_own_partitions_say_through_their_own_handle_what_their_drive_says()
     }
 }
 
+/// A file that goes on past where the partition is said to end stands in for the drive.
+#[test]
+fn nothing_past_a_partitions_end_is_read_or_written() {
+    const LENGTH: u64 = 4096;
+    let path = std::env::temp_dir().join(format!("gh-hcs-locked-{}", std::process::id()));
+    std::fs::write(&path, [7; 2 * LENGTH as usize]).unwrap();
+    let file = File::options().read(true).write(true).open(&path).unwrap();
+    let locked = Locked { file, length: LENGTH };
+    let past = |tried: std::io::Result<()>| tried.unwrap_err().kind() == std::io::ErrorKind::InvalidInput;
+    let mut buffer = [0; 1024];
+    // Across the end, right behind it, and so far that the sum has no room in 64 bits.
+    for offset in [LENGTH - 512, LENGTH, LENGTH + 512, u64::MAX - 511, u64::MAX] {
+        assert!(past(locked.write_at(offset, &[9; 1024])), "{offset}");
+        assert!(past(locked.read_at(offset, &mut buffer)), "{offset}");
+    }
+    assert_eq!(buffer, [0; 1024]);
+    assert!(std::fs::read(&path).unwrap() == [7; 2 * LENGTH as usize]);
+    // Up to the end it's the partition's.
+    locked.write_at(LENGTH - 1024, &[9; 1024]).unwrap();
+    locked.read_at(LENGTH - 1024, &mut buffer).unwrap();
+    assert_eq!(buffer, [9; 1024]);
+    drop(locked);
+    let now = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let (before, after) = now.split_at(LENGTH as usize);
+    assert!(before[..3072] == [7; 3072] && before[3072..] == [9; 1024] && after == [7; LENGTH as usize]);
+}
+
 #[test]
 fn a_partition_is_opened_to_read_with_no_right_to_write_it() {
     let asked = RefCell::new(Vec::new());

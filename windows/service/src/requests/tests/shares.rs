@@ -135,7 +135,7 @@ fn a_share_is_checked_again_as_whoever_starts_the_machine() {
 /// Guesthouse's own VMM has the folders opened as whoever starts the machine. On Hyper-V they are the system's to give.
 #[test]
 fn on_the_own_vmm_only_the_owner_shares_folders() {
-    let has_it = NativeVmm { available: true, reason: None };
+    let has_it = platform_stands(HyperV::On).into();
     let setup = setup("owners-shares", Pretend { native_vmm: has_it, ..Pretend::default() });
     let service = &setup.service;
     let folder = setup.root.join("shared");

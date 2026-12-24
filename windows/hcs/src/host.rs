@@ -2,6 +2,7 @@
 
 use crate::error::{Error, Result, check};
 use crate::text::guid_text;
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -26,6 +27,11 @@ pub fn has_few_rights() -> bool {
     are_few(elevation(unsafe { GetCurrentProcess() }))
 }
 
+/// The same for a program that is started with `token`.
+pub fn gives_few_rights(token: &OwnedHandle) -> bool {
+    are_few(elevation_of(token.as_raw_handle()))
+}
+
 fn are_few(elevation: Result<bool>) -> bool {
     matches!(elevation, Ok(false))
 }
@@ -37,6 +43,14 @@ fn elevation(process: HANDLE) -> Result<bool> {
     if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
         return Err(Error::last("Opening a process's token"));
     }
+    let answer = elevation_of(token);
+    // SAFETY: the token's handle is ours and isn't used after this.
+    unsafe { CloseHandle(token) };
+    answer
+}
+
+/// The same of a token that is open for questions.
+fn elevation_of(token: HANDLE) -> Result<bool> {
     let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
     let mut written = 0;
     // SAFETY: the buffer is a TOKEN_ELEVATION and its size is the one given.
@@ -49,14 +63,7 @@ fn elevation(process: HANDLE) -> Result<bool> {
             &mut written,
         )
     };
-    let answer = if asked == 0 {
-        Err(Error::last("Reading a process's token"))
-    } else {
-        Ok(elevation.TokenIsElevated != 0)
-    };
-    // SAFETY: the token's handle is ours and isn't used after this.
-    unsafe { CloseHandle(token) };
-    answer
+    if asked == 0 { Err(Error::last("Reading a token")) } else { Ok(elevation.TokenIsElevated != 0) }
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);

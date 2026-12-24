@@ -47,7 +47,12 @@ pub fn prepare(settings: &PrepareSettings, sink: &dyn Sink) -> Result<(), String
     let (_iso, wim) = if is_iso {
         let (iso, root) = attach_iso(&image)?;
         if let Some(distro) = guest::linux::Distro::of(&root) {
-            return linux::prepare(settings, &disk, &image, &root, distro, card.as_ref(), sink);
+            let room_for = settings.room_for.as_ref().filter(|_| card.is_none()).and_then(|choice| {
+                // A guest that is made without a card is made all the same if that one has just gone.
+                chosen_card(choice).inspect_err(|why| sink.note(why.clone())).ok().flatten()
+            });
+            let cards = (card.as_ref(), room_for.as_ref());
+            return linux::prepare(settings, &disk, &image, &root, distro, cards, sink);
         }
         if settings.desktop.is_some() {
             return Err(format!(

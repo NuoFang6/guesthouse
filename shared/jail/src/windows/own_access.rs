@@ -36,6 +36,12 @@ fn access_text(user: &str, capability: &str) -> String {
     format!("O:{user}D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GA;;;{capability})")
 }
 
+/// The same for a program that runs as another user than its starter. Windows lets a service name nobody but itself
+/// as the owner, so that user has an entry instead.
+fn access_text_for(user: &str, capability: &str) -> String {
+    format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{user})(A;;GA;;;{capability})")
+}
+
 /// The same for a program that runs as a person for whom another started it: the system, whoever started it, and none
 /// of the person's own programs, though they run as the same user.
 ///
@@ -47,7 +53,12 @@ fn access_text_for_another(starter: &str) -> String {
 
 /// The user that this process runs as.
 pub fn own_user() -> io::Result<String> {
-    let found = token_information(&own_token(TOKEN_QUERY)?, TokenUser)?;
+    user_of(&own_token(TOKEN_QUERY)?)
+}
+
+/// The user of the token.
+fn user_of(token: &OwnedHandle) -> io::Result<String> {
+    let found = token_information(token, TokenUser)?;
     // SAFETY: Windows filled the buffer with this structure, and the SID that it leads to is behind it there.
     machine::text(unsafe { (*found.as_ptr().cast::<TOKEN_USER>()).User.Sid })
 }
@@ -62,6 +73,12 @@ impl OwnAccess {
     pub fn new() -> io::Result<Self> {
         let user = own_user()?;
         Self::with(|capability| access_text(&user, capability))
+    }
+
+    /// The same for a program that runs as the user of `token`.
+    pub fn for_user(token: &OwnedHandle) -> io::Result<Self> {
+        let user = user_of(token)?;
+        Self::with(|capability| access_text_for(&user, capability))
     }
 
     /// For a program that runs as a person for whom `starter`, a SID, starts it.
@@ -153,7 +170,7 @@ mod tests {
     fn what_an_elevated_program_starts_gets_at_what_is_its_own() {
         let own = own_token(TOKEN_QUERY | TOKEN_DUPLICATE).unwrap();
         let token = machine::less_of(&own, WinBuiltinAdministratorsSid).unwrap();
-        let user = own_user().unwrap();
+        let user = user_of(&own).unwrap();
         // The check wants a group too, and access in numbers.
         let list = access_text(&user, "S-1-15-3-1024-1-2-0-0-0-0-0-0");
         let list = list.replace("D:P", "G:SYD:P").replace("GA", "1");

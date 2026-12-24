@@ -8,6 +8,7 @@
 //! being renamed away and replaced, and trusts it only if the service's own check of it passes. A
 //! place that fails the check, or isn't there, is a problem the machine is listed with.
 
+use crate::requests::mcp::MCP_FILE;
 use guesthouse_control::{Card, Forward, NetworkMode, Share, VmmBackend, valid_name};
 use guesthouse_remote_view_core::revoked;
 use guesthouse_remote_view_core::switch::SWITCH_FILE;
@@ -15,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -29,10 +31,16 @@ const IMAGES: &str = "(images)";
 /// A machine's events, a line each, and the log before it when this one grew too long.
 pub const EVENTS: &str = "events.log";
 pub const EVENTS_BEFORE: &str = "events.1.log";
+/// In both folders of a copy that is being made, with one random word. Without settings beside it, the copy
+/// was cut short.
+const COPYING: &str = "copying";
+/// A machine's settings as they're written, before they take the place of those before.
+const SETTINGS_NEW: &str = "machine.new.json";
 /// What stays in a machine's own folder when its disks are somewhere else: the service's own files,
 /// its remote view's switch and its list of removed devices among them, which are never moved or
 /// counted as disks.
-pub const OWN_FILES: [&str; 6] = [SETTINGS, LOCATION, EVENTS, EVENTS_BEFORE, SWITCH_FILE, revoked::FILE];
+pub const OWN_FILES: [&str; 9] =
+    [SETTINGS, SETTINGS_NEW, LOCATION, EVENTS, EVENTS_BEFORE, SWITCH_FILE, revoked::FILE, MCP_FILE, COPYING];
 
 /// Something kept for as long as it's held, such as a folder opened so it can't be moved.
 pub type Held = Box<dyn Any + Send>;
@@ -43,6 +51,10 @@ pub struct Settings {
     pub memory_mb: u64,
     pub processors: u32,
     pub card: Card,
+    /// While it has no card, the one that it can be given: the one it had before, or for a Linux guest that was made
+    /// without one the card that was this PC's default then. Its files disk has room for that one's driver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub had_card: Option<Card>,
     /// The address the guest last reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
@@ -72,6 +84,9 @@ pub struct Settings {
     /// Whether the guest may run virtual machines of its own. A machine from before this has it off.
     #[serde(default)]
     pub nested_virtualization: bool,
+    /// Whether the guest has this PC's camera. A machine without it says nothing of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub camera: bool,
     /// What runs it. A machine on Hyper-V says nothing of it, as every machine did before.
     #[serde(
         default,
@@ -105,12 +120,28 @@ fn is_shared(mode: &NetworkMode) -> bool {
 }
 
 impl Settings {
+    /// Gives it `card` from now on, and keeps which one it had if that's none.
+    pub fn give_card(&mut self, card: Card) {
+        let had = std::mem::replace(&mut self.card, card);
+        if self.card != Card::None {
+            self.had_card = None;
+        } else if had != Card::None {
+            self.had_card = Some(had);
+        }
+    }
+
+    /// The card that a Linux guest's files disk was made for, or none.
+    pub fn made_for_card(&self) -> &Card {
+        self.had_card.as_ref().unwrap_or(&self.card)
+    }
+
     /// A machine's settings with only these, as tests and the oldest machines have them.
     pub fn basic(memory_mb: u64, processors: u32, card: Card) -> Self {
         Settings {
             memory_mb,
             processors,
             card,
+            had_card: None,
             address: None,
             nvapi_wrapper: true,
             tpm: true,
@@ -119,6 +150,7 @@ impl Settings {
             network_mode: NetworkMode::Shared,
             forwards: Vec::new(),
             nested_virtualization: false,
+            camera: false,
             vmm_backend: VmmBackend::HyperV,
             ssh_port: None,
             size_gb: None,
@@ -148,6 +180,8 @@ pub struct Store {
     places: Arc<Mutex<BTreeMap<String, Place>>>,
     /// Held while a place is read, held again or changed, so those don't run over each other.
     changing: Arc<Mutex<()>>,
+    /// Held while settings are written, which a machine's guest, its user and its start may all cause.
+    saving: Arc<Mutex<()>>,
 }
 
 impl std::fmt::Debug for Store {
@@ -164,7 +198,13 @@ struct Location {
 
 impl Store {
     pub fn new(root: PathBuf) -> Self {
-        Store { root, hold: Arc::new(|_| Ok(Box::new(()))), places: Arc::default(), changing: Arc::default() }
+        Store {
+            root,
+            hold: Arc::new(|_| Ok(Box::new(()))),
+            places: Arc::default(),
+            changing: Arc::default(),
+            saving: Arc::default(),
+        }
     }
 
     /// The same, with `hold` to say whether a place is fit to keep a machine in.
@@ -200,6 +240,11 @@ impl Store {
     /// The folder a machine's own folder says its disks are in, whether it can be trusted or not.
     pub fn recorded(&self, name: &str) -> PathBuf {
         self.places().get(name).map_or_else(|| self.folder(name), |place| place.folder.clone())
+    }
+
+    /// Each place that a machine was given, one that can't be used now included.
+    pub fn given_places(&self) -> Vec<PathBuf> {
+        self.places().values().map(|place| place.folder.clone()).collect()
     }
 
     /// Why a machine's place can't be used now, if it can't.
@@ -348,16 +393,143 @@ impl Store {
         machines
     }
 
+    /// Keeps a machine's settings, in one step: those before are there until the new ones are whole.
     pub fn save(&self, name: &str, settings: &Settings) -> Result<(), String> {
-        let path = self.folder(name).join(SETTINGS);
+        let _one = self.saving.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (path, new) = (self.folder(name).join(SETTINGS), self.folder(name).join(SETTINGS_NEW));
         let text = serde_json::to_string_pretty(settings).expect("settings always serialise");
-        fs::write(&path, text + "\n").map_err(|error| format!("{}: {error}", path.display()))
+        write_through(&new, &(text + "\n")).and_then(|()| fs::rename(&new, &path)).map_err(|error| {
+            let _ = fs::remove_file(&new);
+            format!("{}: {error}", path.display())
+        })
     }
 
     /// Makes a new machine's folder, which must not be there yet.
     pub fn make(&self, name: &str) -> Result<(), String> {
         let folder = self.folder(name);
         fs::create_dir(&folder).map_err(|error| format!("{}: {error}", folder.display()))
+    }
+
+    /// Makes the folder of a machine that will be a copy of another, which says so until `finish_copy`.
+    /// `word` is made at random for this copy.
+    pub fn begin_copy(&self, name: &str, word: &str) -> Result<(), String> {
+        self.make(name)?;
+        let marker = self.folder(name).join(COPYING);
+        write_through(&marker, word).map_err(|error| {
+            let _ = fs::remove_file(&marker);
+            let _ = fs::remove_dir(self.folder(name));
+            format!("{}: {error}", marker.display())
+        })
+    }
+
+    /// Makes `place`, which was just made for it, the place of a copy that was begun. It has the copy's
+    /// word before anything names it, so `clear_copies` can tell it from any other folder at that path.
+    pub fn locate_copy(&self, name: &str, place: &Path) -> Result<(), String> {
+        let marker = place.join(COPYING);
+        fs::read_to_string(self.folder(name).join(COPYING))
+            .and_then(|word| write_through(&marker, &word))
+            .map_err(|error| format!("{}: {error}", marker.display()))
+            .and_then(|()| self.locate(name, place))
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&marker);
+                let _ = fs::remove_dir(place);
+            })
+    }
+
+    /// Makes the copy a machine, which it is once its settings are there.
+    pub fn finish_copy(&self, name: &str, settings: &Settings) -> Result<(), String> {
+        self.save(name, settings)?;
+        self.unmark(name);
+        Ok(())
+    }
+
+    /// Takes away what says that a finished copy is being made. If it stays, the service's next start
+    /// does this.
+    fn unmark(&self, name: &str) {
+        for folder in [self.place(name), self.folder(name)] {
+            let _ = fs::remove_file(folder.join(COPYING));
+        }
+    }
+
+    /// Deletes what there is of a copy that isn't finished: first its place, then its own folder, and in
+    /// each the file that says what it is last. So what's left after a failure or a crash still says so.
+    pub fn discard_copy(&self, name: &str) -> Result<(), String> {
+        let _one = self.changing.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let said = |folder: &Path, error: std::io::Error| format!("{}: {error}", folder.display());
+        let place = self.places().remove(name);
+        if let Some(Place { folder, held: Ok(held) }) = place {
+            empty_copy(&folder)?;
+            drop(held);
+            fs::remove_dir(&folder).map_err(|error| said(&folder, error))?;
+        }
+        let folder = self.folder(name);
+        empty_copy(&folder)?;
+        fs::remove_dir(&folder).map_err(|error| {
+            let _ = fs::write(folder.join(COPYING), "");
+            said(&folder, error)
+        })
+    }
+
+    /// Deletes what the service left of copies as it was cut off, and says what it did. It's for its start, when
+    /// nothing is being copied. What's on a drive that is off is left until the drive is back.
+    pub fn clear_copies(&self) -> Vec<String> {
+        let Ok(entries) = fs::read_dir(&self.root) else { return Vec::new() };
+        let folders = entries
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir() && !kind.is_symlink()));
+        let mut said = Vec::new();
+        for name in folders.filter_map(|entry| entry.file_name().into_string().ok()) {
+            if !usable_name(&name) || !self.folder(&name).join(COPYING).is_file() {
+                continue;
+            }
+            self.attach(&name);
+            let cleared = match self.folder(&name).join(SETTINGS).try_exists() {
+                Ok(true) => {
+                    self.unmark(&name);
+                    continue;
+                }
+                Ok(false) => self.let_go_if_gone(&name).and_then(|()| self.discard_copy(&name)),
+                Err(error) => Err(error.to_string()),
+            };
+            self.places().remove(&name);
+            said.push(match cleared {
+                Ok(()) => format!("The copy {name} was cut short, and what there was of it is deleted."),
+                Err(why) => format!("The copy {name} was cut short, and couldn't be deleted yet: {why}"),
+            });
+        }
+        said
+    }
+
+    /// Whether the place that a copy was cut short in can be emptied: it's the folder that was made for
+    /// it, by the word in it. One that is gone or empty already is let go, and only the copy's own
+    /// folder is left to delete.
+    fn let_go_if_gone(&self, name: &str) -> Result<(), String> {
+        if !self.places().contains_key(name) {
+            return Ok(());
+        }
+        let place = self.recorded(name);
+        let gone = match self.problem(name) {
+            Some(problem) => {
+                let gone =
+                    matches!(place.try_exists(), Ok(false)) && place.parent().is_some_and(Path::is_dir);
+                if !gone {
+                    return Err(problem);
+                }
+                true
+            }
+            None => fs::read_dir(&place).is_ok_and(|mut entries| entries.next().is_none()),
+        };
+        if gone {
+            self.places().remove(name);
+            return Ok(());
+        }
+        let word =
+            |folder: &Path| fs::read_to_string(folder.join(COPYING)).ok().filter(|word| !word.is_empty());
+        let own = word(&self.folder(name));
+        if own.is_some() && own == word(&place) {
+            return Ok(());
+        }
+        Err(format!("{} isn't the folder that was made for it, so it's left as it is.", place.display()))
     }
 
     /// The guest's administrator and password, which `prepare` keeps beside its disk.
@@ -392,10 +564,30 @@ impl Store {
     }
 }
 
+/// Writes `path`, and has it on the disk before it returns.
+fn write_through(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut file = fs::File::create(path)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()
+}
+
 /// Deletes what's in `folder`, and not the folder.
 pub fn empty(folder: &Path) -> Result<(), String> {
+    empty_but(folder, None)
+}
+
+/// The same for a folder of a copy that isn't finished, with the file that says so last.
+fn empty_copy(folder: &Path) -> Result<(), String> {
+    empty_but(folder, Some(COPYING))?;
+    empty(folder)
+}
+
+fn empty_but(folder: &Path, kept: Option<&str>) -> Result<(), String> {
     let entries = fs::read_dir(folder).map_err(|error| format!("{}: {error}", folder.display()))?;
     for entry in entries.filter_map(Result::ok) {
+        if kept.is_some_and(|kept| entry.file_name() == kept) {
+            continue;
+        }
         let path = entry.path();
         // A folder that is a link is removed as the link, not followed.
         let gone = match entry.file_type() {
@@ -449,6 +641,41 @@ mod tests {
         assert_eq!(old, settings());
     }
 
+    #[test]
+    fn settings_that_cant_be_written_leave_those_before() {
+        let store = store("whole");
+        store.make("m").unwrap();
+        store.save("m", &settings()).unwrap();
+        // A folder where they're written first, so they can't be.
+        let new = store.folder("m").join(SETTINGS_NEW);
+        fs::create_dir(&new).unwrap();
+        store.save("m", &Settings::basic(4096, 2, Card::Default)).unwrap_err();
+        assert_eq!(store.load(), [("m".to_owned(), settings())]);
+        fs::remove_dir(&new).unwrap();
+        let changed = Settings::basic(4096, 2, Card::Default);
+        store.save("m", &changed).unwrap();
+        assert_eq!(store.load(), [("m".to_owned(), changed)]);
+        assert!(!new.exists());
+        let _ = fs::remove_dir_all(store.root());
+    }
+
+    /// What is left of a copy at each step of its deletion still says that it's one.
+    #[test]
+    fn what_says_that_a_folder_is_a_copys_goes_last() {
+        let store = store("last");
+        store.begin_copy("m", "a word").unwrap();
+        let folder = store.folder("m");
+        for file in ["a file", "m.vhdx", "z file"] {
+            fs::write(folder.join(file), "x").unwrap();
+        }
+        empty_but(&folder, Some(COPYING)).unwrap();
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        assert_eq!(fs::read_to_string(folder.join(COPYING)).unwrap(), "a word");
+        store.discard_copy("m").unwrap();
+        assert!(!folder.exists());
+        let _ = fs::remove_dir_all(store.root());
+    }
+
     /// The file of a machine on Hyper-V is as it was before there was a choice, and what a version
     /// doesn't know in it is passed over, as an older one passes over the choice.
     #[test]
@@ -483,6 +710,26 @@ mod tests {
         let plain = serde_json::to_string(&settings()).unwrap();
         assert!(!plain.contains("network_mode") && !plain.contains("forwards"), "{plain}");
         let _ = fs::remove_dir_all(store.root());
+    }
+
+    #[test]
+    fn the_card_that_a_machine_had_is_kept_while_it_has_none() {
+        let radeon = Card::Named("Radeon Graphics".into());
+        let mut machine = Settings { card: radeon.clone(), ..settings() };
+        assert_eq!(machine.made_for_card(), &radeon);
+        assert!(!serde_json::to_string(&machine).unwrap().contains("had_card"));
+        for _ in 0..2 {
+            machine.give_card(Card::None);
+            assert_eq!((&machine.card, machine.made_for_card()), (&Card::None, &radeon));
+        }
+        let text = serde_json::to_string(&machine).unwrap();
+        assert_eq!(serde_json::from_str::<Settings>(&text).unwrap(), machine);
+        machine.give_card(radeon.clone());
+        assert_eq!((&machine.card, &machine.had_card), (&radeon, &None));
+        // One that was made with none was made for none.
+        let mut machine = Settings { card: Card::None, ..settings() };
+        machine.give_card(Card::None);
+        assert_eq!(machine.made_for_card(), &Card::None);
     }
 
     #[test]

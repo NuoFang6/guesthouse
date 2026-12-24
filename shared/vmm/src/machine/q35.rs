@@ -38,7 +38,9 @@ use crate::devices::vmbus::VMBUS_DEFAULT_IRQ;
 use crate::devices::{AcpiGed, BuiltinTpm2Backend, FwCfg, TpmBackend, TpmCrb};
 use crate::error::VmmError;
 use crate::layout::{INTID_PCIE_INTA, INTID_PCIE_INTD, host_page_size};
-use crate::machine::{BootOrder, DEFAULT_VMBUS_MMIO_BASE, DiskController, MachineConfig, PciSlotPlan};
+use crate::machine::{
+    BootOrder, DEFAULT_VMBUS_MMIO_BASE, DiskController, MachineConfig, PciSlotPlan, VideoCard,
+};
 use crate::mem::GuestMemory;
 use crate::mmio::MmioRouter;
 #[cfg(windows)]

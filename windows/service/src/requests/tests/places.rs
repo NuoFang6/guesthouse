@@ -5,7 +5,7 @@ use super::*;
 use guesthouse_remote_view_core::revoked;
 
 /// A folder of the test's own, in which machines are kept, such as a drive of their own.
-fn drive(setup: &Setup) -> PathBuf {
+pub(super) fn drive(setup: &Setup) -> PathBuf {
     let drive = setup.root.join("drive");
     fs::create_dir_all(&drive).unwrap();
     drive
@@ -22,7 +22,7 @@ fn ask_as(service: &Arc<Service<Pretend>>, request: Request, readable: bool) -> 
 }
 
 /// A machine's events so far.
-fn history(service: &Arc<Service<Pretend>>, name: &str) -> Vec<Event> {
+pub(super) fn history(service: &Arc<Service<Pretend>>, name: &str) -> Vec<Event> {
     service.machines().watch(name).unwrap().0
 }
 
@@ -46,7 +46,7 @@ pub fn refused_with(answers: &[Answer]) -> &str {
 }
 
 /// The names in a folder, sorted.
-fn names(folder: &Path) -> Vec<String> {
+pub(super) fn names(folder: &Path) -> Vec<String> {
     let mut found: Vec<String> = fs::read_dir(folder)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -120,6 +120,12 @@ fn a_folder_the_user_may_not_keep_a_machine_in_makes_no_machine() {
     assert!(refused(drive.join("missing"), true).contains("isn't a folder"));
     assert!(refused(drive.join("a file"), true).contains("isn't a folder"));
     assert!(refused(drive.join("taken"), true).contains("there already"), "not over a folder that's there");
+    ask(&setup.service, Request::Create { machine: placed(&setup, "other", &drive) });
+    for folder in [drive.join("other"), drive.join("other").join("in it")] {
+        fs::create_dir_all(&folder).unwrap();
+        assert!(refused(folder, true).contains("a machine's own folder"), "it would go with that machine");
+    }
+    ask(&setup.service, Request::Delete { name: "other".into() });
     assert!(status(&setup.service).is_empty());
     assert!(names(&setup.root.join("machines")).is_empty(), "nothing was left behind");
     assert_eq!(names(&drive), ["a file", "link", "taken"]);
@@ -140,6 +146,7 @@ fn a_machine_whose_folder_was_made_by_someone_else_is_listed_with_why_and_is_not
         Request::Grow { name: "win".into(), size_gb: 512 },
         Request::Snapshot { name: "win".into(), label: "x".into() },
         Request::Move { name: "win".into(), folder: PathBuf::new() },
+        Request::Duplicate { name: "win".into(), copy: None, folder: None },
     ] {
         assert!(refused_with(&ask(&service, request)).contains("made by a user"));
     }
@@ -175,7 +182,7 @@ fn a_machine_whose_drive_is_gone_is_listed_with_why_and_is_back_with_the_drive()
 }
 
 /// A machine that's set up and has two snapshots, so its disks are a chain, and a file of each kind.
-fn with_snapshots(setup: &Setup, name: &str) {
+pub(super) fn with_snapshots(setup: &Setup, name: &str) {
     set_up(setup, name);
     let service = &setup.service;
     for label in ["one", "two"] {
@@ -465,6 +472,24 @@ fn a_link_in_a_machines_folder_stops_a_move() {
     let answers = ask(service, Request::Move { name: "win".into(), folder: drive.clone() });
     assert!(refused_with(&answers).contains("is a link"), "{answers:?}");
     assert!(names(&drive).is_empty());
+}
+
+/// So is whether MCP clients may use it.
+#[test]
+fn a_moved_machine_keeps_its_mcp_consent_at_home() {
+    let setup = setup("move-mcp", Pretend::default());
+    let service = &setup.service;
+    let drive = drive(&setup);
+    set_up(&setup, "win");
+    ask(service, Request::SetAllowMcp { name: "win".into(), on: true });
+    let home = setup.root.join("machines").join("win");
+    for (folder, there) in [(drive.clone(), drive.join("win")), (PathBuf::new(), home.clone())] {
+        assert_eq!(ask(service, Request::Move { name: "win".into(), folder }), [Answer::Ok]);
+        wait_for_event(service, "win", &format!("Moved its disks to {}", there.display()));
+        assert!(home.join("mcp.json").is_file() && !drive.join("win").join("mcp.json").exists());
+        let again = Service::new(Store::new(setup.root.join("machines")), Pretend::default());
+        assert!(status(&again)[0].allow_mcp);
+    }
 }
 
 /// The remote view's switch and its list of removed devices are the service's, kept at home with

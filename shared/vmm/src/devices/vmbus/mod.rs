@@ -5,10 +5,12 @@ mod channel;
 mod gpadl;
 #[cfg(windows)]
 pub mod hvsock;
+pub mod hvvideo;
 #[cfg(any(target_os = "linux", windows))]
 pub mod netvsp;
 mod proto;
 mod ring;
+pub mod shutdown;
 mod sockets;
 pub mod synic;
 #[cfg(test)]
@@ -33,6 +35,7 @@ pub use proto::{
     VMBUS_VERSION_WIN8_1, VMBUS_VERSION_WIN10, VMBUS_VERSION_WIN10_V4_1, VMBUS_VERSION_WIN10_V5,
     VMBUS_VERSION_WIN10_V5_1, VMBUS_VERSION_WIN10_V5_2, VMBUS_VERSION_WIN10_V5_3,
 };
+pub use shutdown::{HV_SHUTDOWN_CLASS_GUID, HV_SHUTDOWN_INSTANCE_GUID, HvShutdown, ShutdownAnswer};
 pub use synic::{
     HV_EVENT_FLAGS_BYTE_COUNT, HV_MESSAGE_SIZE, HV_MESSAGE_TYPE_NONE, HV_MESSAGE_TYPE_VMBUS,
     HV_STATUS_ACCESS_DENIED, HV_STATUS_INSUFFICIENT_BUFFERS, HV_STATUS_INVALID_ALIGNMENT,

@@ -3,7 +3,7 @@
 
 use super::{
     BootOrder, DEFAULT_LINUX_PVG_SLOT, DEFAULT_VIRTIO_NET_MTU, DiskController, DiskCowMode, DiskSpec,
-    GuestOs, HypervMode, MachineConfig, NetCard, SmmMode,
+    GuestOs, HypervMode, MachineConfig, NetCard, SmmMode, VideoCard,
 };
 use crate::virtio::blk::BlockFlushMode;
 use crate::virtio::net::parse_mac;
@@ -77,6 +77,9 @@ impl MachineConfig {
                 "--cpus" => {
                     let v = next_val("--cpus", &mut iter)?;
                     cfg.cpus = v.parse::<u32>().map_err(|_| format!("invalid --cpus '{v}'"))?;
+                }
+                "--nested" => {
+                    cfg.nested = parse_bool_flag("--nested", &next_val("--nested", &mut iter)?)?;
                 }
                 "--memory-mb" => {
                     let v = next_val("--memory-mb", &mut iter)?;
@@ -208,6 +211,9 @@ impl MachineConfig {
                 }
                 "--console-log" => {
                     cfg.console_log = Some(PathBuf::from(next_val("--console-log", &mut iter)?));
+                }
+                "--console-log-leave-out" => {
+                    cfg.console_log_leave_out = Some(next_val("--console-log-leave-out", &mut iter)?);
                 }
                 "--serial-sock" => {
                     cfg.serial_sock = Some(PathBuf::from(next_val("--serial-sock", &mut iter)?));
@@ -395,6 +401,7 @@ impl MachineConfig {
                     let number = v.parse().map_err(|e| format!("invalid --frame-memory '{v}': {e}"))?;
                     cfg.frame_memory = Some(number);
                 }
+                "--video" => cfg.video = VideoCard::parse(&next_val("--video", &mut iter)?)?,
                 "--kvm-fd" => {
                     let v = next_val("--kvm-fd", &mut iter)?;
                     cfg.kvm_fd = Some(v.parse::<i32>().map_err(|_| format!("invalid --kvm-fd '{v}'"))?);
@@ -634,6 +641,8 @@ Options:
   --smbios-oem <str>              Append SMBIOS Type 11 OEM string, e.g. ds=nocloud (repeatable)
   --run-dir <path>                Runtime directory (default for vmm.sock, vmm.pid, console.log)
   --cpus <N>                      Number of vCPUs (1..=64, default: 4)
+  --nested <0|1>                  Let the guest run virtual machines itself (Windows hosts only, default: 0). It
+                                  can't have --hyperv on then
   --memory-mb <MiB>               Guest RAM size in MiB (default: 2048)
   --ipa-bits <36|40>              Guest IPA width override, macOS only (default: host max up to 40)
   --code <path>                   Read-only UEFI code flash image (edk2-aarch64-code.fd)
@@ -647,7 +656,8 @@ Options:
   --disk <path>                   Raw disk image, or on Windows a .vhdx (repeatable; first is primary boot disk)
   --disk-spec <json>              Structured disk JSON: {\"path\",\"read_only\",\"controller\",\"serial\",\"cow\",\"flush\"} (repeatable);
                                   \"cow\" and \"flush\" are not there on macOS, and {\"fd\",\"kind\":\"block\"|\"nbd\"} for \"path\",
-                                  for a host drive left open, is Linux only
+                                  for a host drive left open, is Linux only. On Windows it is
+                                  {\"fd\",\"requests_fd\",\"kind\":\"nbd\"}, two pipes to whoever serves it
   --cdrom <path>                  Attach USB 3.0 CD-ROM ISO on xHCI port 5 (or AHCI with --xhci 0)
   --answer-disc <path>            Attach secondary answer ISO on xHCI port 6 (or AHCI with --xhci 0)
   --usb-stick <path>              Attach removable RW USB 3.0 stick image on xHCI port 9
@@ -673,7 +683,7 @@ Options:
   --fw-cfg-file <opt/...=path>    Register fw_cfg file loaded pre-jail with O_NOFOLLOW, <= 1 MiB (repeatable)
   --fw-cfg-string <opt/...=val>   Register fw_cfg string entry under opt/ (repeatable)
   --tso <0|1>                     Enable Apple Silicon ACTLR_EL1.EnTSO (default: 1)
-  --balloon <0|1>                 Attach virtio-balloon-pci at 00:05.0 (default: 1, not there on Windows)
+  --balloon <0|1>                 Attach virtio-balloon-pci at 00:05.0 (default: 1, on Windows 0)
   --tpm-socket <path>             Attach TPM 2.0 CRB backed by external swtpm Unix control socket
   --tpm-builtin <0|1>             Attach TPM 2.0 CRB backed by built-in in-process emulator (default: 0)
   --tpm-program <path>            Attach the full TPM 2.0, which Windows guests need: guesthouse-tpm.exe, started
@@ -724,6 +734,8 @@ Options:
   --audio-muted <0|1>             Kosm-Audio initial mute state (default: 0)
   --audio-capture <0|1>           Enable Kosm-Audio capture ring (default: 0)
   --console-log <path>            Serial console log file path (up to 16 MiB; on Linux with its newest end, on a Mac appended to)
+  --console-log-leave-out <text>  Leave each line out of that log from where it has this text (x86_64);
+                                  --serial-sock still gets it
   --serial-sock <path>            Interactive PL011 Unix stream socket path (0600, getpeereid); on Windows COM1
                                   on a pipe, by its full name, \\\\.\\pipe\\...
   --virtio-serial <0|1>           Linux: attach a virtio-serial-pci controller, also without a port (default: 0)
@@ -742,6 +754,9 @@ Options:
   --frame-sock <path>             Linux ramfb guesthouse-frame-socket listener path; on Windows a pipe's full name,
                                   for the firmware's and the boot's picture
   --frame-memory <number>         Handle of the memory that viewers read the picture from (Windows, in a sandbox)
+  --video <firmware|hyperv>       The guest's screen: the firmware's, or beside it one that the guest can change the
+                                  size of. Windows and Linux bring drivers along for hyperv, which is on the VMBus
+                                  and needs --hyperv and --frame-sock (Windows, default: firmware)
   --kvm-fd <fd>                   Pre-opened /dev/kvm file descriptor (>= 3; Linux KVM)
   --ram-fd <fd>                   Pre-opened sealed memfd for guest RAM handover (>= 3; Linux KVM)
   --no-namespaces [0|1]           Skip unprivileged Linux user/net/ipc/uts namespace isolation

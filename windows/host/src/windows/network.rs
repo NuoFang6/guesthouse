@@ -3,12 +3,12 @@
 //! interface table for adapters.
 //! What it says and how it's read is [`crate::network`]'s.
 
-use super::hyper_v::System32Dism;
-use crate::hyper_v;
+use super::hyper_v::KeptFeature;
+use crate::hyper_v::{self, WindowsFeature};
 use crate::network::{self as portable, Netsh, Network, Protocol, Proxy, Run};
+use guesthouse_basics::awake::Patience;
 use guesthouse_control::{Bridging, HyperV};
 use guesthouse_hcs::adapters;
-use guesthouse_hcs::host;
 use guesthouse_hcs::process::start_apart;
 use guesthouse_hcs::services::{self, Standing};
 use std::io::Read;
@@ -16,9 +16,8 @@ use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Run with no window, as the service has none to show it in.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -68,20 +67,23 @@ impl Run for System32Netsh {
         };
         let out = drain(child.stdout.take().map(|stream| Box::new(stream) as Box<dyn Read + Send>));
         let err = drain(child.stderr.take().map(|stream| Box::new(stream) as Box<dyn Read + Send>));
-        let until = Instant::now() + NETSH_LIMIT;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() < until => thread::sleep(POLL),
-                Ok(None) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!(
-                        "netsh {doing} didn't answer in {} s, so it was stopped.",
-                        NETSH_LIMIT.as_secs()
-                    ));
-                }
-                Err(error) => return Err(format!("netsh {doing} couldn't be waited for: {error}")),
+        let ended = Patience::new(NETSH_LIMIT).wait_for(|_| {
+            let ended = child.try_wait().transpose();
+            if ended.is_none() {
+                thread::sleep(POLL);
+            }
+            ended
+        });
+        let status = match ended {
+            Some(Ok(status)) => status,
+            Some(Err(error)) => return Err(format!("netsh {doing} couldn't be waited for: {error}")),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "netsh {doing} didn't answer in {} s, so it was stopped.",
+                    NETSH_LIMIT.as_secs()
+                ));
             }
         };
         let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
@@ -98,13 +100,12 @@ impl Run for System32Netsh {
 /// The real thing: `netsh`, the service list, and the interface table.
 pub struct RealNetwork {
     netsh: Netsh<System32Netsh>,
-    /// The last read of Hyper-V's feature, which is read beside a status, never in it.
-    kept: Arc<Mutex<hyper_v::Kept>>,
+    feature: KeptFeature,
 }
 
 impl RealNetwork {
     pub fn new() -> Self {
-        RealNetwork { netsh: Netsh(System32Netsh), kept: Arc::default() }
+        RealNetwork { netsh: Netsh(System32Netsh), feature: KeptFeature::new(WindowsFeature::HyperV) }
     }
 }
 
@@ -155,40 +156,14 @@ impl Network for RealNetwork {
 
     fn bridging(&self) -> Bridging {
         let service = services::standing(portable::HYPER_V_SERVICE) != Standing::Missing;
-        // The feature is read only when its service isn't there, and on a thread of its own, as
-        // DISM takes seconds: the last read is used meanwhile.
-        let hyper_v = if service {
-            HyperV::On
-        } else {
-            let (feature, begin) =
-                self.kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take(Instant::now());
-            if begin {
-                let kept = Arc::clone(&self.kept);
-                thread::spawn(move || {
-                    let read = hyper_v::read(&System32Dism);
-                    kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).put(Instant::now(), read);
-                });
-            }
-            hyper_v::hyper_v_from(&hyper_v::Reading {
-                service,
-                feature,
-                hypervisor: host::hypervisor_present(),
-                firmware: Some(host::virtualization_in_firmware()),
-            })
-        };
+        // The feature is read only when its service isn't there.
+        let hyper_v = if service { HyperV::On } else { hyper_v::hyper_v_from(&self.feature.reading()) };
         // The adapters are only read when they'll be offered.
         let interfaces = if service { adapters::interfaces() } else { Ok(Vec::new()) };
         portable::bridging_from(hyper_v, interfaces)
     }
 
     fn enable_hyper_v(&self, progress: &mut dyn FnMut(u8)) -> hyper_v::Enabled {
-        self.kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).turning = true;
-        let enabled = hyper_v::enable(&System32Dism, progress);
-        // What it is now, for the next status.
-        let read = hyper_v::read(&System32Dism);
-        let mut kept = self.kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        kept.put(Instant::now(), read);
-        kept.turning = false;
-        enabled
+        self.feature.enable(progress)
     }
 }

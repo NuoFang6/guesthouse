@@ -152,6 +152,11 @@ impl Main {
                     self.stop_machine(&name);
                 }
             }
+            Message::Pause | Message::Continue => {
+                if let Some(name) = self.selected.clone() {
+                    self.pause_machine(&name, matches!(message, Message::Pause));
+                }
+            }
             Message::ForceStopAnswered(confirmed) => self.force_stop_answered(confirmed),
             Message::More(key) => match key.as_deref() {
                 Some(DELETE_KEY) => self.deleting = self.selected.clone(),
@@ -212,7 +217,7 @@ impl Main {
             Message::Size(value) => self.form.type_size(|form| &mut form.size_gb, value),
             Message::Card(Some(index)) => {
                 if let Some(card) = self.card_choices().get(index) {
-                    self.form.card = card.clone();
+                    self.form.card = Some(card.clone());
                 }
             }
             Message::Card(None) => {}
@@ -246,7 +251,7 @@ impl Main {
             Message::SetProcessors(value) => self.edit(|draft| draft.processors = value),
             Message::SetCard(Some(index)) => {
                 if let Some(card) = self.settings_cards().get(index).cloned() {
-                    self.edit(|draft| draft.card = card);
+                    self.edit(|draft| draft.choose_card(card));
                 }
             }
             Message::SetCard(None) => {}
@@ -412,20 +417,20 @@ impl Main {
                     self.tell(words, true);
                 }
             }
-            Message::TurnOnHyperV => self.hyper_v_ask = true,
-            Message::HyperVAnswered(confirmed) => {
-                if std::mem::take(&mut self.hyper_v_ask) && confirmed {
-                    self.turn_on_hyper_v();
+            Message::TurnOnFeature(feature) => self.feature_ask = Some(feature),
+            Message::FeatureAnswered(confirmed) => {
+                if let Some(feature) = self.feature_ask.take().filter(|_| confirmed) {
+                    self.turn_on(feature);
                 }
             }
-            Message::HyperVNote => {}
-            Message::HyperVDone(reason) => {
-                self.hyper_v_asking = false;
-                let (words, bad) = crate::hyper_v::ended_words(reason.as_deref());
+            Message::FeatureNote => {}
+            Message::FeatureDone(feature, reason) => {
+                self.feature_asking = None;
+                let (words, bad) = crate::hyper_v::ended_words(feature, reason.as_deref());
                 if bad {
-                    self.tell_failed(About::HyperV, words);
+                    self.tell_failed(About::Feature(feature), words);
                 } else {
-                    self.went_well(&About::HyperV);
+                    self.went_well(&About::Feature(feature));
                     self.tell(words, false);
                 }
             }

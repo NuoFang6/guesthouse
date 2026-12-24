@@ -2,6 +2,7 @@
 
 use crate::control::{RelayClient, RelayReply, RelayStatus, Request, ShareState};
 use crate::relay::{Config, Relay};
+use crate::upstream::Through;
 use guesthouse_remote_view_core::announce::{Announcement, Announcer};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -29,6 +30,8 @@ pub struct LanSettings {
     /// Whether the relay sends to a loopback upstream from this PC's network address:
     /// [`crate::Config::send_from_network`].
     pub send_from_network: bool,
+    /// How the relay gets to `upstream` where a socket can't: [`crate::Config::through`].
+    pub through: Option<Through>,
 }
 
 impl LanSettings {
@@ -43,6 +46,7 @@ impl LanSettings {
             name: None,
             fingerprint: None,
             send_from_network: false,
+            through: None,
         }
     }
 }
@@ -125,6 +129,7 @@ impl Lan {
             config.max_clients = most;
         }
         config.send_from_network = self.config.send_from_network;
+        config.through = self.config.through.clone();
         match Relay::start(config) {
             Ok(relay) => {
                 self.relay = Some(relay);

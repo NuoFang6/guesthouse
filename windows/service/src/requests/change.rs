@@ -1,14 +1,40 @@
 //! Changing a stopped machine's settings: kept to the service's rules, its shares checked as the
 //! user asking, and given to it from its next start.
 
+use super::own_vmm::not_ready;
 use super::*;
 use guesthouse_host_windows::firmware_state::{refusal_on_hyper_v, refusal_on_the_own};
+
+/// Why Linux machine `name` can't have a card other than the one that there is room for, which it was `made_for`.
+fn other_card_refusal(name: &str, made_for: &Card, from_drive: bool) -> String {
+    let had = match made_for {
+        Card::None => {
+            let why = if from_drive {
+                "one that starts from a drive gets its card's driver as it's set up"
+            } else {
+                "its files disk has no room for a card's driver"
+            };
+            return format!(
+                "{name} was made without a card, and {why}, so it can't be given one yet. Its memory and processors \
+                 can change."
+            );
+        }
+        Card::Default => "Auto",
+        Card::Named(card) => card,
+    };
+    let why = if from_drive {
+        format!("The system on {name}'s drive is set up with the driver of one card")
+    } else {
+        format!("{name}'s files disk was made for the driver of one card")
+    };
+    format!("{why}, so its card can only be {had} or None for now. Its memory and processors can change.")
+}
 
 impl<W: Work> Service<W> {
     /// Gives a stopped machine what `wanted` says from its next start. A Windows guest's disk
     /// isn't touched: each boot puts the driver of the card it's given on it, and picks the screen's
-    /// encoder for that card. An Ubuntu guest's files disk was made only as large as its card's
-    /// driver needed, so its card can't change to another.
+    /// encoder for that card. A Linux guest's files disk was made only as large as its card's driver
+    /// needed, so its card can't change to another, but only to none and back.
     pub(super) fn change(
         &self,
         asked: &str,
@@ -25,24 +51,31 @@ impl<W: Work> Service<W> {
         if let Some(reason) = shares_refusal(&wanted.shares) {
             return Answer::Refused { reason };
         }
-        let (before, shared_before, mode_before, backend_before) = {
+        let (before, made_for, shared_before, mode_before, backend_before, starts_from_a_drive) = {
             let entries = self.machines.lock();
             let Some(entry) = entries.get(&name) else { return no_machine(asked) };
             let settings = &entry.settings;
             let (card, shares) = (settings.card.clone(), settings.shares.clone());
-            (card, shares, settings.network_mode.clone(), settings.vmm_backend)
+            let made_for = settings.made_for_card().clone();
+            // Either VMM runs one that does, whichever ran it before.
+            let starts_from_a_drive = settings.drive.is_some();
+            let mode = settings.network_mode.clone();
+            (card, made_for, shares, mode, settings.vmm_backend, starts_from_a_drive)
         };
         // Asked only when it's turned on, so a machine that has it on a PC that can't run it any more
         // still takes other changes.
         if wanted.vmm_backend == VmmBackend::Native && backend_before != VmmBackend::Native {
-            let native = self.work.native_vmm();
+            let native = self.native_vmm();
             if !native.available {
-                let unsaid = || "Guesthouse's own VMM isn't ready to run machines yet.".into();
-                return Answer::Refused { reason: native.reason.unwrap_or_else(unsaid) };
+                return Answer::Refused { reason: not_ready(native) };
             }
-            if let Err(reason) = refusal_on_the_own(&self.machines.store.disk(&name)) {
+            if !starts_from_a_drive && let Err(reason) = refusal_on_the_own(&self.machines.store.disk(&name))
+            {
                 return Answer::Refused { reason };
             }
+        }
+        if let Err(reason) = self.changed_on_the_own_vmm(&name, &wanted) {
+            return Answer::Refused { reason };
         }
         // A mode is checked only when it changes, as a card is: an adapter that's gone since needn't
         // stop a change of memory.
@@ -80,13 +113,12 @@ impl<W: Work> Service<W> {
                 return Answer::Refused { reason: format!("This PC has no card called {card} to share.") };
             }
             let record = Record::load(&self.machines.store.disk(&name)).unwrap_or_default();
-            if record.guest == Guest::Linux && resolved(&wanted.card, &cards) != resolved(&before, &cards) {
-                return Answer::Refused {
-                    reason: format!(
-                        "{name}'s files disk was made for the driver of the card it had, so an Ubuntu \
-                         guest's card can't change to another yet. Its memory and processors can."
-                    ),
-                };
+            // Without a card its files disk only has room to spare: a start leaves the last driver on it.
+            if record.guest == Guest::Linux
+                && wanted.card != Card::None
+                && (made_for == Card::None || resolved(&wanted.card, &cards) != resolved(&made_for, &cards))
+            {
+                return Answer::Refused { reason: other_card_refusal(&name, &made_for, starts_from_a_drive) };
             }
         }
         let saved = {
@@ -129,10 +161,15 @@ impl<W: Work> Service<W> {
                     reason: format!("{name} is {}. Its settings change while it's off.", busy_words(entry)),
                 };
             }
-            let changed = Settings {
+            // The card was looked at before the machines were held, so it has to be the same one still.
+            if wanted.card != before && *entry.settings.made_for_card() != made_for {
+                return Answer::Refused {
+                    reason: format!("{name}'s card was changed meanwhile. Look at its settings again."),
+                };
+            }
+            let mut changed = Settings {
                 memory_mb: wanted.memory_mb,
                 processors: wanted.processors,
-                card: wanted.card,
                 nvapi_wrapper: wanted.nvapi_wrapper,
                 tpm: wanted.tpm,
                 network: wanted.network,
@@ -146,9 +183,11 @@ impl<W: Work> Service<W> {
                 network_mode: wanted.network_mode,
                 forwards: wanted.forwards,
                 nested_virtualization: wanted.nested_virtualization,
+                camera: wanted.camera,
                 vmm_backend: wanted.vmm_backend,
                 ..entry.settings.clone()
             };
+            changed.give_card(wanted.card);
             if changed == entry.settings {
                 return Answer::Ok;
             }
@@ -193,6 +232,9 @@ impl<W: Work> Service<W> {
         }
         if saved.vmm_backend == VmmBackend::Native {
             words.push_str(", Guesthouse's own VMM in place of Hyper-V");
+            if saved.camera {
+                words.push_str(", this PC's camera while a program in it films");
+            }
         }
         if saved.shares.is_empty() {
             words.push_str(", and no shared folder.");
@@ -212,10 +254,37 @@ impl<W: Work> Service<W> {
         // now, and not only then.
         if saved.vmm_backend == VmmBackend::HyperV
             && backend_before == VmmBackend::Native
+            && !starts_from_a_drive
             && let Err(reason) = refusal_on_hyper_v(&self.machines.store.disk(&name))
         {
             self.machines.tell(&name, Event::Problem(reason));
         }
         Answer::Ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_refusal_names_the_card_and_says_what_holds_for_where_the_machine_starts_from() {
+        let named = Card::Named("Radeon Graphics".into());
+        for (made_for, from_drive, starts, back) in [
+            (&named, false, "u's files disk was made for", "can only be Radeon Graphics or None"),
+            (&Card::Default, false, "u's files disk was made for", "can only be Auto or None"),
+            (&named, true, "The system on u's drive", "can only be Radeon Graphics or None"),
+            (&Card::None, false, "u was made without a card, and its files disk", "can't be given one yet."),
+            (
+                &Card::None,
+                true,
+                "u was made without a card, and one that starts from a drive",
+                "given one yet.",
+            ),
+        ] {
+            let said = other_card_refusal("u", made_for, from_drive);
+            assert!(said.starts_with(starts) && said.contains(back), "{said}");
+            assert_eq!(from_drive, !said.contains("files disk"), "{said}");
+        }
     }
 }

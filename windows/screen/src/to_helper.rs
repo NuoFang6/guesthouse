@@ -101,14 +101,14 @@ impl ToHelper {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use guesthouse_frames_core::wire::Reassembly;
     use std::io::{PipeReader, PipeWriter, pipe};
     use std::os::windows::io::IntoRawHandle;
 
     /// The viewer's side, and the service's ends of the pipes.
-    fn made() -> (ToHelper, PipeWriter, PipeReader) {
+    pub(crate) fn made() -> (ToHelper, PipeWriter, PipeReader) {
         let ((says, tells), (texts, writes)) = (pipe().unwrap(), pipe().unwrap());
         let handles = [says.into_raw_handle() as u64, writes.into_raw_handle() as u64];
         // SAFETY: nothing else has them any more.

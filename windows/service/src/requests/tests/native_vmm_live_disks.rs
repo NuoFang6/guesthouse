@@ -83,9 +83,11 @@ impl Machine {
         let parts = Parts {
             vmm,
             sound_helper: None,
+            camera_helper: None,
             tpm: files.join("none"),
             folders: files.join("none"),
             start: Some(start),
+            switch: None,
         };
         let running = Arc::new(Running::with(parts));
         let ends = Ends(Arc::clone(&running));
@@ -97,7 +99,7 @@ impl Machine {
             })
         };
         let work = Pretend {
-            native_vmm: NativeVmm { available: true, reason: None },
+            native_vmm: platform_stands(HyperV::On).into(),
             linux_installer: Some(files.join("image.iso")),
             boots: Some(boots),
             real_disks: true,
@@ -112,7 +114,7 @@ impl Machine {
         }
 
         let service = Arc::clone(&setup.service);
-        let machine = NewMachine { card: Card::None, size_gb: SIZE_GB, ..new_machine(&setup, &NAME) };
+        let machine = NewMachine { card: Some(Card::None), size_gb: SIZE_GB, ..new_machine(&setup, &NAME) };
         assert_eq!(ask(&service, Request::Create { machine }).last(), Some(&Answer::Done { reason: None }));
         let settings =
             MachineSettings { network: false, vmm_backend: VmmBackend::Native, ..hardware(2048, Card::None) };

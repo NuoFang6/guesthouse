@@ -53,7 +53,7 @@ pub struct Identity {
 }
 
 impl Identity {
-    fn new(id: MachineId, disk: &Path) -> Self {
+    pub(crate) fn new(id: MachineId, disk: &Path) -> Self {
         Self { id, disk: full(disk).to_string_lossy().into_owned() }
     }
 

@@ -4,6 +4,7 @@ use guesthouse_control::report::ProblemKind;
 use guesthouse_ui::{DialogKind, DialogVm, PaletteEntryVm, PaletteVm, ReportVm, SettingsVm};
 
 use super::{Main, Page, ReportStage};
+use crate::hyper_v::Feature;
 use crate::palette::shuts_down_from_inside;
 use crate::preferences::WhenOut;
 use crate::update::{Failure, Phase};
@@ -223,11 +224,15 @@ pub(super) fn dialog_vm(main: &Main) -> Option<DialogVm> {
             kind: DialogKind::RollbackSnapshot { machine: ask.machine.clone(), snapshot: ask.label.clone() },
         });
     }
-    if main.hyper_v_ask {
+    if let Some(feature) = main.feature_ask {
         return Some(DialogVm {
-            title: "Turn on Hyper-V?".into(),
-            body: "Bridged networking uses Windows Hyper-V. Enabling it takes a few minutes and requires a restart.".into(),
-            confirm_label: "Turn On Hyper-V".into(),
+            title: format!("Turn on {}?", feature.name()),
+            body: feature.ask_words().into(),
+            confirm_label: match feature {
+                Feature::HyperV => "Turn On Hyper-V",
+                Feature::HypervisorPlatform => "Turn On",
+            }
+            .into(),
             cancel_label: "Cancel".into(),
             destructive: false,
             confirm_enabled: true,

@@ -16,6 +16,9 @@
 //! Windows guest by way of the service: one to read what the service says of it ([`HelperSays`]), and one for the
 //! texts that the guest's clipboard is to have, each as the packet that the helper takes.
 //!
+//! A VMM that lets go of the viewer's pipe for the input gets another connection, and a record with that number
+//! alone. The numbers for the helper come once, with the first record, as they lead to each next VMM's guest too.
+//!
 //! A VMM without a container puts each picture's handle into the process that opened the pipe, so its viewer
 //! opens them itself. For that one the VMM's process (a u32, 0 for none) and the names of the two pipes (each a
 //! u16 length, UTF-8) come before those numbers.
@@ -62,6 +65,8 @@ pub enum OwnVmm {
     },
     /// By the names of its pipes. One that another process than this serves is let go.
     Named { process: u32, frames: String, input: String },
+    /// Another pipe for the input, in the place of the one that a viewer has had, as a handle too.
+    Input(u64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +99,7 @@ impl Handoff {
                 let [says, texts] = helper.unwrap_or_default();
                 ((0, "", ""), [*frames, input.unwrap_or(0), *memory, says, texts])
             }
+            Some(OwnVmm::Input(input)) => ((0, "", ""), [0, *input, 0, 0, 0]),
         };
         bytes.extend(named.0.to_le_bytes());
         push_text(&mut bytes, named.1);
@@ -160,6 +166,7 @@ impl Handoff {
         let own_vmm = match handles {
             _ if process != 0 => Some(named),
             [0, 0, 0, 0, 0] => None,
+            [0, input, 0, 0, 0] => Some(OwnVmm::Input(input)),
             [frames, input, memory, says, texts]
                 if frames != 0 && memory != 0 && (says == 0) == (texts == 0) =>
             {
@@ -205,7 +212,7 @@ mod tests {
         let only_looks = OwnVmm::Open { frames: 0x1a4, input: None, memory: 0x1a8, helper: None };
         let for_mcp =
             OwnVmm::Open { frames: 0x1a4, input: Some(0x1a8), memory: 0x1ac, helper: Some([0x1b0, 0x1b4]) };
-        for vmm in [named, open, only_looks, for_mcp] {
+        for vmm in [named, open, only_looks, for_mcp, OwnVmm::Input(0x1a8)] {
             let own = Handoff { screen: None, helper: None, own_vmm: Some(vmm), ..handoff.clone() };
             assert_eq!(Handoff::decode(&own.encode()), Ok(own));
         }

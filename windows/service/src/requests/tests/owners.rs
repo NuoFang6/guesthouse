@@ -69,7 +69,10 @@ fn every_request_naming(name: &str, settings: MachineSettings) -> Vec<Request> {
         Request::Start { name: name.clone() },
         Request::Stop { name: name.clone() },
         Request::End { name: name.clone() },
+        Request::Pause { name: name.clone() },
+        Request::Continue { name: name.clone() },
         Request::Screen { name: name.clone() },
+        Request::RemoteDesktop { name: name.clone() },
         Request::View { name: name.clone() },
         Request::Grow { name: name.clone(), size_gb: 200 },
         Request::Snapshot { name: name.clone(), label: "x".into() },
@@ -79,6 +82,7 @@ fn every_request_naming(name: &str, settings: MachineSettings) -> Vec<Request> {
         Request::Watch { name: name.clone() },
         Request::Change { name: name.clone(), settings },
         Request::Move { name: name.clone(), folder: PathBuf::from(r"C:\elsewhere") },
+        Request::Duplicate { name: name.clone(), copy: None, folder: None },
         Request::ReportFiles { machine: Some(name.clone()) },
         Request::Share { name: name.clone(), on: Some(true), pairing: None, pairing_seconds: None },
         Request::RemoteView { name: name.clone() },
@@ -231,6 +235,7 @@ fn a_machine_whose_files_name_no_user_needs_an_owner_and_no_account_takes_it_by_
         address: None,
         remote_view: false,
         remote_port: None,
+        checked_address: None,
         console_pipe: None,
         ..all.clone()
     };
@@ -356,4 +361,25 @@ fn a_pcs_one_user_takes_a_waiting_machine_and_with_two_users_it_waits() {
     let (store, service) = old_machine(&two, |_| Pretend { profiles, ..Pretend::default() });
     assert_eq!(listed(&service, SOMEONE_ELSE, false), [("old".to_owned(), true, false)], "one of two users");
     assert_eq!(store.load()[0].1.owner, None);
+}
+
+#[test]
+fn a_feature_that_waits_for_machines_names_only_the_askers() {
+    let setup = setup("owners-feature", Pretend::default());
+    let service = &setup.service;
+    ask(service, Request::Create { machine: new_machine(&setup, "win") });
+    ask(service, Request::Start { name: "win".into() });
+    wait_for(service, "win", State::Running);
+    for (user, administrator, starts) in [
+        (USER, false, "win is running"),
+        (AN_ADMINISTRATOR, true, "win is running"),
+        (SOMEONE_ELSE, false, "Another machine is running"),
+    ] {
+        match ask_as(service, user, administrator, Request::EnableHyperV).as_slice() {
+            [Answer::Refused { reason }] => assert!(reason.starts_with(starts), "{user}: {reason}"),
+            other => panic!("{user}: {other:?}"),
+        }
+    }
+    ask(service, Request::Stop { name: "win".into() });
+    wait_for(service, "win", State::Off);
 }

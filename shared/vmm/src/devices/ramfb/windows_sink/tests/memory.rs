@@ -127,6 +127,20 @@ fn a_new_ring_leaves_the_picture_alone_that_the_viewer_still_shows() {
 }
 
 #[test]
+fn one_viewer_after_the_other_gets_the_same_three_places() {
+    let (guest, section) = guest();
+    guest.set_mode(&ODD);
+    for seed in 0..3 {
+        let drawn = guest.draw(&ODD, seed);
+        let mut viewer = Viewer::connect_with(&guest.name, Window::of(&section));
+        while viewer.show() != drawn {}
+        assert_eq!(viewer.handles, [0, PLACE as u64, 2 * PLACE as u64]);
+    }
+    let window = Window::of(&section);
+    assert!((3..6).all(|place| window.taken(place * PLACE) == 0), "more memory than one ring takes");
+}
+
+#[test]
 fn a_viewer_in_memory_that_hangs_gets_no_more_than_two_rings() {
     let (guest, section) = guest();
     guest.draw(&ODD, 1);

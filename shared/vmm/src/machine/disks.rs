@@ -67,10 +67,14 @@ pub enum HandedDriveKind {
     Block,
     /// A socket to the NBD server of a disk made around some of a drive's partitions.
     Nbd,
+    /// The same server on Windows, over two pipes: its answers come on the first, and this one is for what it is
+    /// asked.
+    NbdPipes { requests: i32 },
 }
 
 /// A drive of the host's that the launcher opened and left open for the VMM, which could not open it
-/// itself. It is the drive itself: a throwaway mode and a flush mode are for images and leave it alone.
+/// itself. It is the drive itself: a throwaway mode and a flush mode are for images and leave it alone. What is
+/// called a descriptor here is a handle's number on Windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HandedDrive {
     pub fd: i32,
@@ -126,6 +130,7 @@ impl DiskSpec {
             #[serde(default)]
             path: String,
             fd: Option<i32>,
+            requests_fd: Option<i32>,
             kind: Option<String>,
             #[serde(default)]
             read_only: bool,
@@ -138,13 +143,18 @@ impl DiskSpec {
 
         let parsed: DiskSpecJson =
             serde_json::from_str(raw).map_err(|e| format!("invalid --disk-spec JSON: {e}"))?;
-        let handed = match (parsed.fd, parsed.kind.as_deref()) {
-            (None, None) => None,
-            (Some(fd), Some("block")) => Some(HandedDrive { fd, kind: HandedDriveKind::Block }),
-            (Some(fd), Some("nbd")) => Some(HandedDrive { fd, kind: HandedDriveKind::Nbd }),
+        let handed = match (parsed.fd, parsed.requests_fd, parsed.kind.as_deref()) {
+            (None, None, None) => None,
+            (Some(fd), None, Some("block")) => Some(HandedDrive { fd, kind: HandedDriveKind::Block }),
+            (Some(fd), None, Some("nbd")) => Some(HandedDrive { fd, kind: HandedDriveKind::Nbd }),
+            (Some(fd), Some(requests), Some("nbd")) => {
+                Some(HandedDrive { fd, kind: HandedDriveKind::NbdPipes { requests } })
+            }
             _ => {
                 return Err(
-                    "invalid --disk-spec: 'fd' needs a 'kind' of block or nbd, and only it".to_string()
+                    "invalid --disk-spec: 'fd' needs a 'kind' of block or nbd, and only it, and 'requests_fd' \
+                     is for nbd"
+                        .to_string(),
                 );
             }
         };

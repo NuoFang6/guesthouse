@@ -16,11 +16,12 @@ pub struct Picture {
 impl RamFb {
     /// What the guest shows now, or `None` if it shows nothing. It may be drawing meanwhile.
     pub fn picture(&self) -> Option<Picture> {
-        let cfg = self.current_config()?;
+        let (mem, fb) = self.shown()?;
+        let cfg = fb.to_config();
         let row = cfg.width as usize * 4;
         let mut pixels = vec![0; row * cfg.height as usize];
         for (y, line) in pixels.chunks_exact_mut(row).enumerate() {
-            self.mem.read_bytes(cfg.addr + y as u64 * u64::from(cfg.stride), line)?;
+            mem.read_bytes(cfg.addr + y as u64 * u64::from(cfg.stride), line)?;
         }
         if matches!(cfg.fourcc, DRM_FORMAT_XBGR8888 | DRM_FORMAT_ABGR8888) {
             pixels.as_chunks_mut::<4>().0.iter_mut().for_each(|pixel| pixel.swap(0, 2));
