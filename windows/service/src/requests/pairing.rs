@@ -23,7 +23,7 @@
 //! Guesthouse's own window, and the serial channel doesn't carry it.
 
 use super::remote_view::policy;
-use super::{Service, Work, no_machine};
+use super::{Service, Work, no_machine, no_machine_words};
 use guesthouse_control::Answer;
 use guesthouse_host_windows::guest_ctl::GuestCtl;
 use guesthouse_remote_view_core::ctl::Words;
@@ -50,7 +50,7 @@ impl<W: Work> Service<W> {
     pub(super) fn open_pairing(&self, name: &str, seconds: u64) -> Result<(), String> {
         let (on, ctl) = {
             let entries = self.machines.lock();
-            let entry = &entries[name];
+            let Some(entry) = entries.get(name) else { return Err(no_machine_words(name)) };
             (entry.remote_view.allow_remote_view, entry.ctl.clone())
         };
         if !on {

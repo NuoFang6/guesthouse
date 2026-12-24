@@ -927,6 +927,7 @@ fn turning_the_network_off_forgets_the_guests_address() {
 }
 
 mod create;
+mod deleted_meanwhile;
 mod drive;
 mod drive_setup;
 mod fetch;
