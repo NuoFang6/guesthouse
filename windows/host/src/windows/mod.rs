@@ -1,6 +1,7 @@
 //! The work that calls into Windows: making a machine's disks, and running the machine.
 
 pub mod boot;
+mod clock;
 mod display;
 pub mod drive_boot;
 pub mod drive_setup;
@@ -280,6 +281,9 @@ fn refresh_windows_disk(
     // Attached at every boot, even with nothing else to give, as the share's file may have to go.
     let (_attached, windows) = open_windows(disk)?;
     let windows = windows.ok_or_else(|| format!("{} has no volume with Windows on it.", disk.display()))?;
+    // It has something to do only after a start on Guesthouse's own VMM that failed, so it keeps no machine from
+    // starting here.
+    let _ = clock::tell(disk, &windows, false);
     give_report(&windows, has_gpu_this_boot, hosts)?;
     if let Some(card) = card {
         let folder = card.driver_folder.as_ref().ok_or_else(|| {
@@ -307,6 +311,9 @@ fn refresh_windows_report(disk: &Path, hosts: Option<&str>, sink: &dyn Sink) -> 
     // As on Hyper-V, the VMM that had it may only just have ended.
     hold_when_released(disk)?;
     let (_attached, windows) = open_windows(disk)?;
+    if let Some(windows) = &windows {
+        clock::tell(disk, windows, true)?;
+    }
     give_report_if_it_can(windows.as_ref(), hosts, sink)
 }
 
