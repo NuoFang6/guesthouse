@@ -117,7 +117,7 @@ fn a_machine_starts_with_a_newer_firmware_and_keeps_its_own_variables_and_tpm() 
 
 /// It starts, at its first start and at each one after, and says what isn't ready.
 #[test]
-fn a_machine_with_a_desktop_says_that_it_is_not_ready() {
+fn a_machine_with_a_desktop_says_how_it_is_drawn() {
     let folder = Folder::new("desktop");
     let running = Running::with(parts(&folder));
     let settings = new_machine(&folder, Guest::Linux);
@@ -125,7 +125,7 @@ fn a_machine_with_a_desktop_says_that_it_is_not_ready() {
         let told = ready(&settings, &running).unwrap().told;
         // The firmware has run, so the machine keeps what it was given.
         fs::write(variables(&settings.disk), "written").unwrap();
-        told.contains(&Event::Note(NO_DESKTOP_YET.into()))
+        told.contains(&Event::Note(PLAIN_DESKTOP.into()))
     };
     assert!(!says_so(), "it's a server");
     for installed in [false, true] {

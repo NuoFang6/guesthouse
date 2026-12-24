@@ -113,8 +113,8 @@ const WORDS_PATIENCE: Duration = Duration::from_secs(2);
 const RESTART_PAUSE: Duration = Duration::from_secs(1);
 const SETS_UP: &str =
     "This start installs Linux from its installer. The machine turns itself off when it's done.";
-const NO_DESKTOP_YET: &str = "Its desktop isn't ready on Guesthouse's own VMM yet. There is no graphics card for it, so \
-                              the processor draws it on the machine's plain screen, which hasn't been seen working.";
+const PLAIN_DESKTOP: &str = "Its desktop has no graphics card on Guesthouse's own VMM, so the processor draws it, on a \
+                             plain screen of 800 by 600.";
 
 /// Whether a machine of the app's may start on Guesthouse's own VMM. **This is the one place that switches it on.**
 ///
@@ -579,7 +579,7 @@ fn ready(settings: &BootSettings, held_shares: &HeldShares, running: &Running) -
     let (camera, of_camera) =
         camera::that_may_film(wanted, &heard_by, host::has_few_rights(), &camera::windows_folder());
     let sets_up = is_setting_up(&record).then(|| Event::Note(SETS_UP.into()));
-    let desktop = record.desktop.map(|_| Event::Note(NO_DESKTOP_YET.into()));
+    let desktop = record.desktop.map(|_| Event::Note(PLAIN_DESKTOP.into()));
     let told = sets_up
         .into_iter()
         .chain(desktop)
