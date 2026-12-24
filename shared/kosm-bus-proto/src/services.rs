@@ -338,6 +338,13 @@ pub struct KosmNetHeader {
 }
 
 impl KosmNetHeader {
+    /// Not 0 while the guest is held, as the VMM of a paused machine tells its net helper. It's the first of the
+    /// reserved bytes, which guests' drivers leave alone.
+    #[must_use]
+    pub fn held(&self) -> &AtomicU8 {
+        &self._reserved[0]
+    }
+
     #[must_use]
     pub const fn new_zeroed() -> Self {
         Self {

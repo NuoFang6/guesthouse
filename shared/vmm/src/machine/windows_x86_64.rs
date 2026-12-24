@@ -262,7 +262,8 @@ impl WindowsMachine {
         vcpus.limit_the_end(Arc::clone(&last_saves));
         let vcpus = Arc::new(vcpus);
         let shutdown = vmbus.as_ref().map(Vmbus::shutdown_service);
-        let target = WindowsControlTarget::new(cfg, &vcpus, &board, nvram, sound.clone(), shutdown);
+        let mut target = WindowsControlTarget::new(cfg, &vcpus, &board, nvram, sound.clone(), shutdown);
+        target.net_card = net_card.clone();
         let sandbox = Arc::clone(&target.sandbox);
         let doors = names.serve(target)?;
         Ok(Self {

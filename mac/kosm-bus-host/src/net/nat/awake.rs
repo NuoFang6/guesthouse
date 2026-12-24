@@ -3,7 +3,7 @@
 //! the first look after two minutes of that would find every guest silent for too long and cut all its
 //! connections. The guest slept as well. On the other systems `Instant` stands still too.
 
-use std::ops::SubAssign;
+use std::ops::{AddAssign, SubAssign};
 use std::time::Duration;
 use windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTimePrecise;
 
@@ -37,6 +37,12 @@ impl Instant {
     pub(super) fn elapsed(&self) -> Duration {
         let ticks = u64::try_from(Self::now().0 - self.0).unwrap_or(0);
         Duration::new(ticks / TICKS_PER_SECOND, (ticks % TICKS_PER_SECOND) as u32 * 100)
+    }
+}
+
+impl AddAssign<Duration> for Instant {
+    fn add_assign(&mut self, by: Duration) {
+        self.0 += (by.as_nanos() / 100) as i64;
     }
 }
 

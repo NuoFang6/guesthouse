@@ -18,9 +18,9 @@ use guesthouse_kosm_bus_proto::{
     KOSM_BUS_SVC_NET, KOSM_IRQ_ALWAYS, KOSM_NET_ARENA_ALIGN, KOSM_NET_ARENAS_BASE_OFF,
     KOSM_NET_DESC_F_DATA_VALID, KOSM_NET_DESC_F_WRAPPED, KOSM_NET_MAX_MTU, KOSM_NET_MIN_FRAME_LEN,
     KOSM_NET_RING_CTRL_OFF, KOSM_NET_RING_DESC_OFF, KOSM_NET_RING_ENTRIES, KOSM_NET_RING_REGION_SIZE,
-    KosmNetDesc, KosmNetRingCtrl, KosmRingHdr, RingGeometry, dekker_clear_sleeping, dekker_mark_sleeping,
-    dekker_try_wake, doorbell_offset, irq_try_fire, net_rx_queue, net_rx_ring_offset, net_tx_queue,
-    net_tx_ring_offset,
+    KosmNetDesc, KosmNetHeader, KosmNetRingCtrl, KosmRingHdr, RingGeometry, dekker_clear_sleeping,
+    dekker_mark_sleeping, dekker_try_wake, doorbell_offset, irq_try_fire, net_rx_queue, net_rx_ring_offset,
+    net_tx_queue, net_tx_ring_offset,
 };
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -34,6 +34,13 @@ pub(crate) enum NetShm {
 }
 
 impl NetShm {
+    fn net_header(&self) -> &KosmNetHeader {
+        match self {
+            Self::Local(s) => s.net_header(),
+            Self::Mapped(s) => s.net_header(),
+        }
+    }
+
     #[inline]
     fn ptr_at(&self, offset: usize, len: usize) -> Option<*mut u8> {
         match self {
@@ -304,6 +311,11 @@ impl NetTxRings {
         // SAFETY: `desc_base_off` is 64-byte aligned, `KosmNetDesc` is 32 B / 8 B aligned
         // plain-old-data, and volatile read snapshots the guest descriptor without aliasing.
         unsafe { std::ptr::read_volatile(ptr.cast::<KosmNetDesc>()) }
+    }
+
+    /// Whether the guest is held, which then neither sends nor answers.
+    pub(crate) fn guest_is_held(&self) -> bool {
+        self.shm.net_header().held().load(Ordering::Acquire) != 0
     }
 
     /// Clears `cons_sleeping` on all TX rings before draining.

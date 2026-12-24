@@ -3,6 +3,8 @@
 
 use super::*;
 use crate::net::dhcp_dns::{GUEST_IPV4, GW_IPV4, GW_IPV6_ULA, GW_MAC};
+#[cfg(windows)]
+use crate::net::nat::awake;
 use crate::net::nat::tests_v6::{GUEST_V6, Nat};
 use smoltcp::socket::tcp::Socket;
 use std::io::{ErrorKind, Read, Write};
@@ -433,5 +435,31 @@ fn acks_without_end_cost_nothing_and_keep_no_connection_alive() {
         connection.ack();
         connection.turn();
         thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Two minutes of silence end a connection, unless the guest can't say anything.
+#[cfg(windows)]
+#[test]
+fn a_held_guest_keeps_its_connections_and_a_silent_one_does_not() {
+    for (v6, held) in [(false, true), (true, true), (false, false)] {
+        let nat = &mut Connection::new(v6).nat;
+        nat.hold(held);
+        let before = nat.engine.smol_now();
+        awake::go_on(Duration::from_secs(600));
+        nat.answers();
+        if held {
+            assert_eq!(nat.engine.smol_now(), before, "its time went on");
+            assert_eq!(nat.engine.compute_wait_timeout(), None);
+        }
+        nat.hold(false);
+        nat.answers();
+        nat.engine.reap_closed_tcp();
+        assert_eq!(nat.engine.tcp_conns.len(), usize::from(held));
+        // From then on its silence counts again.
+        awake::go_on(Duration::from_secs(600));
+        nat.answers();
+        nat.engine.reap_closed_tcp();
+        assert!(nat.engine.tcp_conns.is_empty());
     }
 }
