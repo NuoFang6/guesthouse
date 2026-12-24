@@ -106,8 +106,11 @@ impl Handed {
     fn waits(&self) -> Started {
         let started = self.start("handed tpm, waits");
         let console = self.folder.path().join("console.log");
+        let log = || String::from_utf8_lossy(&std::fs::read(&console).unwrap()).into_owned();
         started.until("the guest leaves nothing in the TPM", || {
-            String::from_utf8_lossy(&std::fs::read(&console).unwrap()).contains(STORED.trim_end())
+            // It never ends by itself once it has.
+            assert_eq!(started.vmm.try_wait().unwrap(), None, "{}\n{}", started.words(), log());
+            log().contains(STORED.trim_end())
         });
         started
     }
