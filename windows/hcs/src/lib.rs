@@ -85,6 +85,7 @@ pub mod serial;
 pub mod services;
 #[cfg(windows)]
 pub mod signed_in;
+#[cfg(windows)]
 pub mod switch_port;
 #[cfg(windows)]
 pub mod system;
