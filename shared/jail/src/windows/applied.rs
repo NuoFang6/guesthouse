@@ -54,12 +54,16 @@ impl Jailed {
     /// The SID of the container that Windows has the program in, if it's in one, for whoever starts it to
     /// check. It's as [`Jail::sid`](super::Jail::sid) says it.
     pub fn container(&self) -> io::Result<Option<String>> {
-        let token = token_of(self.process.as_raw_handle(), TOKEN_QUERY)?;
-        let found = token_information(&token, TokenAppContainerSid)?;
-        // SAFETY: Windows filled the buffer with this structure, and the SID that it leads to is behind it there.
-        let sid = unsafe { (*found.as_ptr().cast::<TOKEN_APPCONTAINER_INFORMATION>()).TokenAppContainer };
-        if sid.is_null() { Ok(None) } else { machine::text(sid).map(Some) }
+        container_sid(&token_of(self.process.as_raw_handle(), TOKEN_QUERY)?)
     }
+}
+
+/// The SID of the container that the token is in, if it's in one.
+pub(super) fn container_sid(token: &OwnedHandle) -> io::Result<Option<String>> {
+    let found = token_information(token, TokenAppContainerSid)?;
+    // SAFETY: Windows filled the buffer with this structure, and the SID that it leads to is behind it there.
+    let sid = unsafe { (*found.as_ptr().cast::<TOKEN_APPCONTAINER_INFORMATION>()).TokenAppContainer };
+    if sid.is_null() { Ok(None) } else { machine::text(sid).map(Some) }
 }
 
 /// What this process got, for a jailed program to check, or to say. What can't be found out, it didn't get.
@@ -169,7 +173,7 @@ mod tests {
         let of = |capabilities: &[&str]| {
             let container = Container::derive("guesthouse.jail-test.one").unwrap();
             let own_access = OwnAccess::new().unwrap();
-            container_of(&machine::token(&container, capabilities, &own_access).unwrap()).unwrap()
+            container_of(&machine::token(&container, capabilities, &[&own_access]).unwrap()).unwrap()
         };
         // Windows makes a container a less privileged one as it starts a program in it, and not before.
         assert_eq!(of(&machine::CAPABILITIES), (true, false, true));
