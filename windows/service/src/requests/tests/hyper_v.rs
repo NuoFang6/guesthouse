@@ -154,10 +154,15 @@ fn it_waits_for_every_machine_to_stop_and_none_starts_or_is_made_meanwhile() {
 #[test]
 fn a_machine_being_made_holds_it_up() {
     let setup = setup("hyper-v-making", Pretend { net: off(), ..Pretend::default() });
-    *setup.service.making.lock().unwrap() = Some("studio".into());
-    let refused = ask(&setup.service, Request::EnableHyperV);
-    assert!(
-        matches!(refused.as_slice(), [Answer::Refused { reason }] if reason.starts_with("studio is being made")),
-        "{refused:?}"
-    );
+    ask(&setup.service, Request::Create { machine: new_machine(&setup, "studio") });
+    // The second has only just begun, and whose it is isn't known yet.
+    for (making, starts) in [("studio", "studio is being made"), ("new", "Another machine is being made")] {
+        *setup.service.making.lock().unwrap() = Some(making.into());
+        let refused = ask(&setup.service, Request::EnableHyperV);
+        assert!(
+            matches!(refused.as_slice(), [Answer::Refused { reason }] if reason.starts_with(starts)),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(enables(&setup.service), 0);
 }

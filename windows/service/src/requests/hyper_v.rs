@@ -8,7 +8,7 @@
 //! [`Network::enable_hyper_v`]: guesthouse_host_windows::network::Network::enable_hyper_v
 
 use super::own_vmm::not_ready;
-use super::{Connection, Service, Work};
+use super::{Asker, Connection, Service, Work};
 use guesthouse_control::{Answer, Bridging, Event, HyperV, NativeVmm, State};
 use guesthouse_host_windows::hyper_v::{Enabled, WindowsFeature, platform_refusal};
 use guesthouse_host_windows::network::not_offered;
@@ -60,6 +60,29 @@ fn listed(names: &[String]) -> String {
     }
 }
 
+/// Why turning a feature on waits for the machines that are at work: `theirs`, by name, and how many of other users'.
+fn waits_for(theirs: Vec<String>, others: usize, why_stopped: &str) -> String {
+    let one = theirs.len() + others == 1;
+    let mut names = theirs;
+    match others {
+        0 => {}
+        1 => names.push("another machine".into()),
+        _ => names.push("other machines".into()),
+    }
+    let (are, them) = if one { ("is", "it") } else { ("are", "them") };
+    let what_helps = match others {
+        0 => format!("Stop {them} first."),
+        // Only an administrator can stop another user's.
+        _ if one => "It has to be stopped first.".to_owned(),
+        _ => "They have to be stopped first.".to_owned(),
+    };
+    let mut who = listed(&names);
+    if names.len() == 1 && others > 0 {
+        who.replace_range(..1, &who[..1].to_uppercase());
+    }
+    format!("{who} {are} running or being worked on. {why_stopped} {what_helps}")
+}
+
 impl<W: Work> Service<W> {
     /// What bridging offers, with where turning Hyper-V on stands in the service laid over what
     /// Windows says: being turned on now, or failed last time while it's still off.
@@ -94,32 +117,26 @@ impl<W: Work> Service<W> {
     }
 
     /// Why `feature` can't be turned on now for the machines, if it can't: the ones that are running
-    /// or being worked on, or the one being made. Marks it as being turned on otherwise, with the
-    /// machines held, so none starts between the look and the mark.
-    fn hold_for_turning(&self, feature: WindowsFeature) -> Result<(), String> {
+    /// or being worked on, or the one being made, by name where they're `asker`'s. Marks it as being
+    /// turned on otherwise, with the machines held, so none starts between the look and the mark.
+    fn hold_for_turning(&self, feature: WindowsFeature, asker: &Asker) -> Result<(), String> {
         let why_stopped = why_stopped(feature);
-        let entries = self.machines.lock();
-        // Held to the end, as a machine being made checks for this under it.
+        // Held to the end, as a machine being made checks for this under it. It's held before the machines, in the
+        // order that making one holds them.
         let making = self.making.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entries = self.machines.lock();
         if let Some(making) = &*making {
+            let is_theirs = entries.get(making).is_some_and(|entry| asker.may_use(entry));
+            let making = if is_theirs { making } else { "Another machine" };
             return Err(format!("{making} is being made. {why_stopped} Turn it on once it's made."));
         }
-        let busy: Vec<String> = entries
-            .iter()
-            .filter(|(_, entry)| {
-                entry.stop.is_some()
-                    || entry.busy.is_some()
-                    || !matches!(entry.state, State::Off | State::Failed)
-            })
-            .map(|(name, _)| name.clone())
-            .collect();
-        if !busy.is_empty() {
-            let are = if busy.len() == 1 { "is" } else { "are" };
-            return Err(format!(
-                "{} {are} running or being worked on. {why_stopped} Stop {} first.",
-                listed(&busy),
-                if busy.len() == 1 { "it" } else { "them" }
-            ));
+        let busy = entries.iter().filter(|(_, entry)| {
+            entry.stop.is_some() || entry.busy.is_some() || !matches!(entry.state, State::Off | State::Failed)
+        });
+        let (theirs, others): (Vec<_>, Vec<_>) = busy.partition(|(_, entry)| asker.may_use(entry));
+        if theirs.len() + others.len() > 0 {
+            let theirs = theirs.into_iter().map(|(name, _)| name.clone()).collect();
+            return Err(waits_for(theirs, others.len(), &why_stopped));
         }
         let mut turning = self.turning.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         // One at a time, whichever it is, as Windows changes its features one after the other.
@@ -178,7 +195,7 @@ impl<W: Work> Service<W> {
             }
             HyperV::Off | HyperV::Failed { .. } | HyperV::Unknown { .. } | HyperV::Unsaid => {}
         }
-        if let Err(reason) = self.hold_for_turning(feature) {
+        if let Err(reason) = self.hold_for_turning(feature, &connection.asker()) {
             return refuse(connection, reason);
         }
         self.work.log(&format!("Turning on Windows' feature {name}, as the app asked."));
@@ -243,7 +260,7 @@ impl<W: Work> Service<W> {
 
 #[cfg(test)]
 mod tests {
-    use super::listed;
+    use super::{listed, waits_for};
 
     #[test]
     fn names_are_listed_as_words() {
@@ -252,5 +269,25 @@ mod tests {
         assert_eq!(listed(&names(&["win11"])), "win11");
         assert_eq!(listed(&names(&["win11", "ubuntu"])), "win11 and ubuntu");
         assert_eq!(listed(&names(&["a", "b", "c"])), "a, b and c");
+    }
+
+    #[test]
+    fn machines_at_work_are_named_where_they_are_the_askers() {
+        let said = |theirs: &[&str], others| {
+            waits_for(theirs.iter().map(|name| (*name).to_owned()).collect(), others, "Why.")
+        };
+        let at_work = "running or being worked on. Why.";
+        assert_eq!(said(&["win"], 0), format!("win is {at_work} Stop it first."));
+        assert_eq!(said(&["ubuntu", "win"], 0), format!("ubuntu and win are {at_work} Stop them first."));
+        assert_eq!(said(&[], 1), format!("Another machine is {at_work} It has to be stopped first."));
+        assert_eq!(said(&[], 2), format!("Other machines are {at_work} They have to be stopped first."));
+        assert_eq!(
+            said(&["win"], 1),
+            format!("win and another machine are {at_work} They have to be stopped first.")
+        );
+        assert_eq!(
+            said(&["ubuntu", "win"], 3),
+            format!("ubuntu, win and other machines are {at_work} They have to be stopped first.")
+        );
     }
 }
