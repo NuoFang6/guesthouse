@@ -4,7 +4,7 @@
 //!
 //! `windows::native_vmm` starts it. Nothing here does, so it builds and is tested on every system.
 
-use crate::drive_setup::files::setup_disk;
+use crate::drive_setup::files::{knows_hyper_v_alone, setup_disk};
 use crate::firmware_state::{Held, variables};
 use crate::machine::Guest;
 use crate::record::{Record, files_disk};
@@ -316,6 +316,11 @@ fn missing(settings: &BootSettings, record: &Record, launch: &Launch) -> Vec<Str
         (
             settings.drive.is_some() && is_there(&setup_disk(&settings.disk)),
             "its next start sets up the system on this PC's own partitions, which only Hyper-V does",
+        ),
+        (
+            settings.drive.is_some() && knows_hyper_v_alone(&settings.disk),
+            "an older Guesthouse set up its system, which would show no desktop here: set it up once more on \
+             Hyper-V first",
         ),
         (
             launch.held == Held::HyperV,

@@ -300,6 +300,15 @@ fn a_machine_from_a_drive_has_no_disk_among_its_files() {
         assert_eq!(needed.files, files);
     }
 
+    // Its system may have been set up on Hyper-V, and by a Guesthouse that knew nothing else.
+    let old = "# guesthouse drive manifest 1\nadd /usr/local/lib/guesthouse/guest-mode.sh\n";
+    let list = "drive-setup-manifest.txt";
+    folder.file(list, old.as_bytes());
+    let refused = refusal(&settings, &linux(), &launch(&folder));
+    assert!(refused.contains("set it up once more on Hyper-V first"), "{refused}");
+    folder.file(list, format!("{old}{}\n", crate::drive_setup::plan::KNOWS_THE_OWN_VMM).as_bytes());
+    assert!(needs(&settings, &linux(), &launch(&folder)).is_ok());
+
     // What sets up its system starts from another disk of its own, on Hyper-V.
     folder.file("drive-setup.vhdx", b"vhdxfile");
     let refused = refusal(&settings, &linux(), &launch(&folder));
@@ -308,6 +317,7 @@ fn a_machine_from_a_drive_has_no_disk_among_its_files() {
         "{refused}"
     );
     // That is nothing to a machine with a disk of its own.
+    folder.file(list, old.as_bytes());
     let with_a_disk = plain(folder.file("m.vhdx", b"vhdxfile"));
     assert!(needs(&with_a_disk, &linux(), &launch(&folder)).is_ok());
 }

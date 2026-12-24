@@ -24,6 +24,9 @@ GH_STATE=${GH_STATE:-$GH_ROOT/var/lib/guesthouse}
 GH_MANIFEST=$GH_STATE/manifest
 GH_BACKUPS=$GH_STATE/backup
 GH_HEADER='# guesthouse drive manifest 1'
+# Not a change, so the undo and older hosts pass over it. The host starts a system that was set up on
+# Guesthouse's own VMM only if it's there (KNOWS_THE_OWN_VMM in drive_setup/plan.rs).
+GH_KNOWS_OWN_VMM="# its guest mode knows Guesthouse's own VMM"
 
 # Runs a command that changes the system (systemctl, dkms, a package manager), or prints it.
 gh_run() {
