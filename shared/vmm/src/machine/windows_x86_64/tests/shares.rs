@@ -190,7 +190,8 @@ fn linux_reads_and_writes_the_folders_that_are_shared_with_it() {
         handles.into_iter().for_each(std::mem::forget);
         (cfg.share_port, cfg.share_handles) = (Some(PORT), Some(option));
     };
-    let (log, took) = run_with(change, &[fill(), bring_back()], |_, _| ()).unwrap();
+    let (log, took, copy) = boot_changed(change, &[fill(), bring_back()], |_, _| ()).unwrap();
+    check_copy(&copy, &log);
     println!("{took:?}");
 
     let is = |folder: &Path, name: &str, text: &str| {
