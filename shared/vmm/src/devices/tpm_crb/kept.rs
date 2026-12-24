@@ -11,10 +11,12 @@ use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use guesthouse_tpm::state::{Found, Kind, StateFile};
+
 use super::builtin::BuiltinTpm2State;
 use super::nv::{self, NvIndex};
 use super::proto::*;
-use super::state_file::{Found, Kind, StateFile};
+use super::state_file;
 use super::storage::{TpmReader, push_tpm2b};
 
 /// How far the clock may be ahead of the one in the file, in milliseconds: a bit more than an hour, as in
@@ -221,12 +223,12 @@ impl Kept {
 
 /// Makes the file at `path` for a new TPM.
 pub(super) fn make(path: &Path) -> io::Result<()> {
-    StateFile::create(path, Kind::Builtin, &Kept::new()?.encode())
+    state_file::create(path, Kind::Builtin, &Kept::new()?.encode())
 }
 
 impl Keeper {
     pub(super) fn open(path: &Path) -> io::Result<Self> {
-        StateFile::open(path, Kind::Builtin).and_then(Self::with)
+        state_file::open(path, Kind::Builtin).and_then(Self::with)
     }
 
     pub(super) fn with((file, Found { state, is_last }): (StateFile, Found)) -> io::Result<Self> {

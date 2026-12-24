@@ -47,28 +47,7 @@ pub fn open_nofollow(options: &mut OpenOptions, path: &Path) -> io::Result<File>
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
-    on_a_disk(options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?)
-}
-
-/// `file`, if it is one on a disk with all its data in it.
-#[cfg(windows)]
-pub(super) fn on_a_disk(file: File) -> io::Result<File> {
-    use std::os::windows::fs::MetadataExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_TYPE_DISK, GetFileType,
-    };
-
-    // SAFETY: a live handle. Devices such as `CON` and pipes are files by name only.
-    if unsafe { GetFileType(raw_handle(&file)) } != FILE_TYPE_DISK {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file on a disk"));
-    }
-    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "a link, or a file Windows keeps in another form, can't be used here",
-        ));
-    }
-    Ok(file)
+    guesthouse_tpm::windows::on_a_disk(options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?)
 }
 
 /// Have a file that these options make be for this account alone. On Windows a new file takes its access

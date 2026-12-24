@@ -1,0 +1,44 @@
+[package]
+name = "guesthouse-tpm"
+description = "What a machine's TPM and those who start it share: the file with the TPM's state, what goes through the pipes to a TPM in a process of its own, and on Windows how that process is started."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file.workspace = true
+
+[features]
+# For tests: a disk that fails when it's told to, and a guest that writes commands.
+testing = []
+
+[dependencies]
+sha2 = "0.11"
+
+# To start the TPM's process, which may do next to nothing, and to take a container that a machine no longer runs in
+# out of the list of who may open the file.
+[target.'cfg(windows)'.dependencies]
+guesthouse-jail = { path = "../jail" }
+
+# Who may open the file with the state, the handle that the TPM's process gets for it, and a number for its container.
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.61"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+]
+
+[dev-dependencies]
+tempfile = "3"
+
+# It starts itself in the place of a TPM, and has no other arguments then than a TPM's.
+[[test]]
+name = "apart"
+harness = false
+
+[lints]
+workspace = true

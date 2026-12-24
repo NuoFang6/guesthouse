@@ -5,13 +5,17 @@ use super::*;
 
 /// Three sectors with what comes before it, and no two of them alike.
 const SIZE: usize = 1200;
+const KIND: Kind = Kind::Builtin;
+const PLACE: usize = KIND.place();
+const MAX_STATE: usize = KIND.most();
+const ID: Id = [0x1d; 16];
 
 fn state(of: u8) -> Vec<u8> {
     (0..SIZE as u32).map(|n| of ^ (n.wrapping_mul(0x9e37_79b9) >> 24) as u8).collect()
 }
 
 fn over(disk: &Disk) -> io::Result<(StateFile, Found)> {
-    StateFile::over(Box::new(disk.clone()), Kind::Builtin)
+    StateFile::over(Box::new(disk.clone()), KIND)
 }
 
 /// What the next process finds there.
@@ -27,35 +31,50 @@ fn why_not(disk: &Disk) -> String {
     error.to_string()
 }
 
-fn new_file(folder: &Path) -> std::path::PathBuf {
-    let path = folder.join("tpm.state");
-    StateFile::create(&path, Kind::Builtin, &state(0)).unwrap();
+fn at(place: usize) -> usize {
+    offset(KIND, place) as usize
+}
+
+/// As the VMM makes one, but anybody may open it.
+fn new_file(folder: &std::path::Path, kind: Kind) -> std::path::PathBuf {
+    let path = folder.join(format!("{kind:?}"));
+    write_new(&File::create_new(&path).unwrap(), kind, &ID, &state(0)).unwrap();
     path
+}
+
+fn open(path: &std::path::Path, kind: Kind) -> io::Result<(StateFile, Found)> {
+    StateFile::open(File::options().read(true).write(true).open(path).unwrap(), kind)
 }
 
 #[test]
 fn what_was_saved_last_is_there_for_the_next_one() {
     let folder = tempfile::tempdir().unwrap();
-    let path = new_file(folder.path());
-    for round in 1..=5 {
-        let (mut file, before) = StateFile::open(&path, Kind::Builtin).unwrap();
-        assert!(before == Found { state: state(round - 1), is_last: true }, "round {round}");
-        for saved in [state(99), state(round)] {
-            file.save(&saved).unwrap();
+    for kind in [Kind::Builtin, Kind::Full] {
+        let path = new_file(folder.path(), kind);
+        assert_eq!(id(&File::open(&path).unwrap(), kind).unwrap(), ID);
+        for round in 1..=5 {
+            let (mut file, before) = open(&path, kind).unwrap();
+            assert!(before == Found { state: state(round - 1), is_last: true }, "round {round}");
+            for saved in [state(99), state(round)] {
+                file.save(&saved).unwrap();
+            }
         }
+        // None of a longer state stays behind a shorter one.
+        let (mut file, _) = open(&path, kind).unwrap();
+        file.save(b"short").unwrap();
+        file.save(b"short").unwrap();
+        drop(file);
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes.len() as u64, kind.length());
+        assert!(!bytes.windows(16).any(|part| part == &state(5)[1000..1016]));
     }
-    // None of a longer state stays behind a shorter one.
-    let (mut file, _) = StateFile::open(&path, Kind::Builtin).unwrap();
-    file.save(b"short").unwrap();
-    file.save(b"short").unwrap();
-    drop(file);
-    let bytes = std::fs::read(&path).unwrap();
-    assert!(!bytes.windows(16).any(|part| part == &state(5)[1000..1016]));
+    let other = open(&folder.path().join("Full"), Kind::Builtin).err().expect("refused");
+    assert_eq!(other.kind(), io::ErrorKind::InvalidData);
 }
 
 #[test]
 fn a_saved_state_is_on_the_disk_and_not_only_in_the_cache() {
-    let disk = Disk::new(&state(0));
+    let disk = Disk::new(KIND, &state(0));
     let (mut file, _) = over(&disk).unwrap();
     for round in 1..=4 {
         file.save(&state(round)).unwrap();
@@ -65,34 +84,20 @@ fn a_saved_state_is_on_the_disk_and_not_only_in_the_cache() {
     }
 }
 
-/// `sync_file_full` really asks Windows, which only does it for a file that may be written.
+/// The flush really asks Windows, which only does it for a file that may be written.
 #[cfg(windows)]
 #[test]
 fn a_flush_of_the_file_reaches_windows() {
     let folder = tempfile::tempdir().unwrap();
-    let path = new_file(folder.path());
+    let path = new_file(folder.path(), KIND);
     Storage::flush(&File::options().write(true).open(&path).unwrap()).unwrap();
     Storage::flush(&File::open(&path).unwrap()).unwrap_err();
-}
-
-#[test]
-fn a_file_that_is_there_is_never_made_anew() {
-    let folder = tempfile::tempdir().unwrap();
-    let path = new_file(folder.path());
-    let error = StateFile::create(&path, Kind::Builtin, &state(1)).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
-    assert!(StateFile::open(&path, Kind::Builtin).unwrap().1.state == state(0));
-    // Nor does opening one that isn't there make it.
-    let missing = folder.path().join("missing");
-    let error = StateFile::open(&missing, Kind::Builtin).err().unwrap();
-    assert_eq!(error.kind(), io::ErrorKind::NotFound);
-    assert!(!missing.exists());
 }
 
 /// The power fails while a state is written: any of its sectors may be on the disk, and the others not.
 #[test]
 fn a_write_cut_short_anywhere_leaves_the_state_before_it() {
-    let disk = Disk::new(&state(0));
+    let disk = Disk::new(KIND, &state(0));
     // Once into each place.
     for round in 1..=2 {
         let (mut file, before) = over(&disk).unwrap();
@@ -114,7 +119,7 @@ fn a_write_cut_short_anywhere_leaves_the_state_before_it() {
         assert_eq!((cuts, whole), (1 << (STATE + SIZE).div_ceil(512), 1), "only with all of it there");
         // A sector is written whole, but nothing here has to rely on that.
         file.save(&state(round)).unwrap();
-        let (after, place) = (disk.cached(), offset(usize::from(round == 2)) as usize);
+        let (after, place) = (disk.cached(), at(usize::from(round == 2)));
         for end in (place..place + STATE + SIZE).step_by(7) {
             let mut bytes = after.clone();
             bytes[end..place + PLACE].fill(0x77);
@@ -133,7 +138,7 @@ fn two_saves_that_go_wrong_one_after_the_other_never_cost_the_state_before_them(
     for fault in faults {
         for (which, killed) in (0..1 << sectors).flat_map(|which| [(which, false), (which, true)]) {
             let what = format!("{fault:?}, then sectors {which:b}, killed: {killed}");
-            let disk = Disk::new(&state(0));
+            let disk = Disk::new(KIND, &state(0));
             let (mut file, _) = over(&disk).unwrap();
             file.save(&state(1)).unwrap();
             // What gets to the disk by itself does that before the system forgets the rest, or after a save.
@@ -180,7 +185,7 @@ fn two_saves_that_go_wrong_one_after_the_other_never_cost_the_state_before_them(
 
 #[test]
 fn a_file_whose_last_save_cannot_be_flushed_is_not_opened() {
-    let disk = Disk::new(&state(0));
+    let disk = Disk::new(KIND, &state(0));
     let (mut file, _) = over(&disk).unwrap();
     disk.fail(Fault::Flush);
     file.save(&state(1)).unwrap_err();
@@ -194,9 +199,9 @@ fn a_file_whose_last_save_cannot_be_flushed_is_not_opened() {
 fn a_file_cut_short_while_it_was_made_is_refused() {
     // After each step, with any of the sectors that weren't flushed.
     for steps in 0..=5 {
-        let disk = Disk::empty();
+        let disk = Disk::empty(KIND);
         disk.fail(Fault::After(steps));
-        assert_eq!(write_new(&disk, Kind::Builtin, &state(0)).is_ok(), steps == 5);
+        assert_eq!(write_new(&disk, KIND, &ID, &state(0)).is_ok(), steps == 5);
         for cut in disk.power_cuts() {
             match over(&cut) {
                 Ok((_, found)) => assert!(found == Found { state: state(0), is_last: true }),
@@ -208,11 +213,11 @@ fn a_file_cut_short_while_it_was_made_is_refused() {
         }
     }
     let folder = tempfile::tempdir().unwrap();
-    let whole = Disk::new(&state(0)).cached();
+    let whole = Disk::new(KIND, &state(0)).cached();
     for length in [0, 1, HEAD, PLACES as usize, PLACES as usize + PLACE, whole.len() - 1] {
         let path = folder.path().join(format!("cut at {length}"));
-        crate::os::create_secret(&path).unwrap().write_all_at(&whole[..length], 0).unwrap();
-        let error = StateFile::open(&path, Kind::Builtin).err().expect("refused");
+        std::fs::write(&path, &whole[..length]).unwrap();
+        let error = open(&path, KIND).err().expect("refused");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("not all of it"), "{length}: {error}");
     }
@@ -220,7 +225,7 @@ fn a_file_cut_short_while_it_was_made_is_refused() {
 
 #[test]
 fn damaged_and_foreign_files_are_refused_and_stay_as_they_are() {
-    let whole = Disk::new(&state(0)).cached();
+    let whole = Disk::new(KIND, &state(0)).cached();
     let second = PLACES as usize + PLACE;
     let with = |change: &dyn Fn(&mut Vec<u8>)| {
         let mut bytes = whole.clone();
@@ -230,7 +235,7 @@ fn damaged_and_foreign_files_are_refused_and_stay_as_they_are() {
     assert!(why_not(&Disk::of(vec![0x5a; whole.len()])).contains("isn't the state of a TPM"));
     assert!(with(&|bytes| bytes[30] ^= 1).contains("damaged at its beginning"));
     let hashed = |bytes: &mut Vec<u8>| {
-        let hash = super::super::crypto::sha256(&bytes[..HEAD_FIELDS]);
+        let hash = Sha256::digest(&bytes[..HEAD_FIELDS]);
         bytes[HEAD_FIELDS..HEAD].copy_from_slice(&hash);
     };
     let newer = with(&|bytes| {
@@ -252,7 +257,7 @@ fn damaged_and_foreign_files_are_refused_and_stay_as_they_are() {
         assert!(why.contains("neither"), "{at}: {why}");
     }
     // The states of another TPM's file under this one's head, and the two places swapped.
-    let another = Disk::new(&state(0)).cached();
+    let another = Disk::new(KIND, &state(0)).cached();
     assert!(with(&|bytes| bytes[HEAD..].copy_from_slice(&another[HEAD..])).contains("neither"));
     let swapped = with(&|bytes| {
         let (first, rest) = bytes[PLACES as usize..].split_at_mut(PLACE);
@@ -264,11 +269,11 @@ fn damaged_and_foreign_files_are_refused_and_stay_as_they_are() {
 /// The hash is right, but it wasn't this code that wrote it.
 #[test]
 fn a_number_with_no_room_for_the_next_is_refused() {
-    let whole = Disk::new(&state(0)).cached();
+    let whole = Disk::new(KIND, &state(0)).cached();
     let head: [u8; HEAD] = whole[..HEAD].try_into().unwrap();
     let with = |number: u64| {
         let mut bytes = whole.clone();
-        bytes[PLACES as usize..][..PLACE].copy_from_slice(&fill(&head, 0, number, &state(7)).unwrap());
+        bytes[PLACES as usize..][..PLACE].copy_from_slice(&fill(KIND, &head, 0, number, &state(7)).unwrap());
         Disk::of(bytes)
     };
     for number in [LAST_NUMBER + 1, u64::MAX] {
@@ -281,14 +286,15 @@ fn a_number_with_no_room_for_the_next_is_refused() {
 
 #[test]
 fn a_file_with_only_one_whole_state_says_so() {
-    let disk = Disk::new(&state(0));
+    let disk = Disk::new(KIND, &state(0));
     let (mut file, _) = over(&disk).unwrap();
     file.save(&state(1)).unwrap();
     for (place, left) in [(0, 0), (1, 1)] {
         let mut bytes = disk.cached();
-        bytes[offset(place) as usize + 100] ^= 1;
+        bytes[at(place) + 100] ^= 1;
         let (mut file, found) = over(&Disk::of(bytes)).unwrap();
         assert!(found == Found { state: state(left), is_last: false }, "{place}");
+        assert!(found.doubt().is_some_and(|why| why.contains("isn't whole")));
         // The damaged place is the one that is written next.
         file.save(&state(2)).unwrap();
         assert_eq!(file.last, place);
@@ -297,7 +303,7 @@ fn a_file_with_only_one_whole_state_says_so() {
 
 #[test]
 fn a_state_that_does_not_fit_changes_nothing() {
-    let disk = Disk::new(&state(0));
+    let disk = Disk::new(KIND, &state(0));
     let (mut file, _) = over(&disk).unwrap();
     file.save(&vec![7; MAX_STATE + 1]).unwrap_err();
     assert!(found(&disk) == state(0));
@@ -307,45 +313,14 @@ fn a_state_that_does_not_fit_changes_nothing() {
 
 #[test]
 fn a_guest_that_saves_all_the_time_is_slowed_down() {
-    let disk = Disk::new(&state(0));
+    let disk = Disk::new(KIND, &state(0));
     let (mut file, _) = over(&disk).unwrap();
     let start = Instant::now();
     file.save(&state(1)).unwrap();
     assert!(start.elapsed().as_millis() < 200);
-    file.pace.use_up();
+    file.use_up();
     let start = Instant::now();
     file.save(&state(2)).unwrap();
     file.save(&state(3)).unwrap();
     assert!(start.elapsed().as_millis() >= 400, "{:?}", start.elapsed());
-}
-
-#[cfg(windows)]
-#[test]
-fn two_machines_never_have_one_file() {
-    let folder = tempfile::tempdir().unwrap();
-    let path = new_file(folder.path());
-    let open = || StateFile::open(&path, Kind::Builtin);
-    let first = open().unwrap();
-    assert_eq!(open().err().unwrap().kind(), io::ErrorKind::ResourceBusy);
-    drop(first);
-    open().unwrap();
-}
-
-/// As one that was copied to a folder which everybody may read.
-#[cfg(windows)]
-#[test]
-fn a_file_that_others_may_read_is_refused() {
-    let folder = tempfile::tempdir().unwrap();
-    let path = new_file(folder.path());
-    let icacls = |rights: &str| {
-        let list = std::process::Command::new("icacls").arg(&path).args(["/grant", rights]).output().unwrap();
-        assert!(list.status.success(), "{list:?}");
-    };
-    let open = || StateFile::open(&path, Kind::Builtin);
-    icacls("*S-1-5-18:(F)");
-    drop(open().unwrap());
-    icacls("*S-1-5-32-545:(R)");
-    let error = open().err().unwrap();
-    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-    assert!(error.to_string().contains("S-1-5-32-545"), "{error}");
 }

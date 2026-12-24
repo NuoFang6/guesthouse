@@ -575,8 +575,8 @@ impl BuiltinTpm2Backend {
 
     /// The same on a disk of a test's own.
     #[cfg(test)]
-    pub(super) fn over(storage: Box<dyn super::state_file::Storage>) -> io::Result<Self> {
-        use super::state_file::{Kind, StateFile};
+    pub(super) fn over(storage: Box<dyn guesthouse_tpm::state::Storage>) -> io::Result<Self> {
+        use guesthouse_tpm::state::{Kind, StateFile};
         let mut state = BuiltinTpm2State::try_new()?;
         state.keep_in(StateFile::over(storage, Kind::Builtin).and_then(Keeper::with)?);
         Ok(Self { state: Mutex::new(state) })

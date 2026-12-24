@@ -8,7 +8,8 @@ use super::{Jail, Runs};
 
 impl Jail {
     /// A jail for what `does` something for the machine `id`. The word is a short one in small letters, and the
-    /// id the one of [`Jail::for_machine`], or any other that is this machine's alone.
+    /// id the one of [`Jail::for_machine`], or any other that is this machine's alone: two with the same are in one
+    /// container, where each may do all to the other.
     pub fn for_helper(does: &'static str, id: u128) -> Self {
         Jail { runs: Runs::Helper, ..Jail::new(&container_name(does, id)) }
     }

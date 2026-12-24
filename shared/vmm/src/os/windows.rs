@@ -40,7 +40,6 @@ use windows_sys::Win32::System::Threading::{
 
 use super::{PollEvent, RawObject, SUPERPAGE_ALIGN};
 
-mod access;
 mod client;
 mod console;
 mod inherited;
@@ -52,9 +51,9 @@ mod signature;
 #[cfg(test)]
 mod tests;
 
-pub use access::{create_secret, keep_for_us};
 pub use client::ClientProcess;
 pub use console::on_console_end;
+pub use guesthouse_tpm::windows::{create_secret, keep_for_us};
 pub use inherited::{frame_memory, net_helper_handles};
 pub use left_behind::{end_if_thread_was_left_behind, leave_thread_behind};
 #[cfg(test)]

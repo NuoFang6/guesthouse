@@ -860,6 +860,29 @@ fn a_tpm_state_goes_with_the_built_in_tpm_and_is_made_by_a_command_of_its_own() 
 }
 
 #[test]
+fn the_full_tpm_is_a_program_with_a_state_and_no_other_tpm_beside_it() {
+    let firmware = ["--code", "/fw/code.fd", "--vars", "/vm/vars.fd"];
+    let parse = |args: &[&str]| MachineConfig::parse_args([&firmware, args].concat());
+    let full = ["--tpm-program", "tpm.exe", "--tpm-state", "tpm.state"];
+    if cfg!(windows) {
+        let Ok(CliParseOutcome::Run(cfg)) = parse(&full) else { panic!("refused") };
+        assert_eq!(cfg.tpm_program, Some(PathBuf::from("tpm.exe")));
+        assert!(cfg.tpm_enabled() && !cfg.tpm_builtin);
+    } else {
+        assert!(parse(&full).unwrap_err().contains("only there on Windows"));
+    }
+    assert!(parse(&full[..2]).unwrap_err().contains("--new-full-tpm-state"));
+    for other in [["--tpm-builtin", "1"], ["--tpm-socket", "/tmp/tpm.sock"]] {
+        let both = [&full[..], &other].concat();
+        assert!(parse(&both).unwrap_err().contains("a TPM of its own"));
+    }
+    let contained = [&full[..], &["--require-sandbox", "1"]].concat();
+    assert!(parse(&contained).unwrap_err().contains("can start no other program"));
+    let made = MachineConfig::parse_args(["--new-full-tpm-state", "tpm.state"]).unwrap();
+    assert!(matches!(made, CliParseOutcome::NewFullTpmState(path) if path == Path::new("tpm.state")));
+}
+
+#[test]
 fn cli_parser_validates_ipa_bits_override_and_ram_ceiling() {
     let base = ["--code", "/fw/code.fd", "--vars", "/fw/vars.fd"];
     let CliParseOutcome::Run(c36) =

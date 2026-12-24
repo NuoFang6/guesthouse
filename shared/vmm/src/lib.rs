@@ -36,6 +36,7 @@ pub use control::ControlServer;
 pub use devices::SwtpmBackend;
 pub use devices::{
     ACPI_GED_EVT_PWRBTN, AcpiGed, BuiltinTpm2Backend, FwCfg, Ged, Pl011, Pl031, TpmBackend, TpmCrb,
+    make_full_tpm_state,
 };
 pub use dtb::{DtbConfig, FdtBuilder, build_guest_dtb};
 pub use error::VmmError;

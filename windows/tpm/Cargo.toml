@@ -1,0 +1,26 @@
+[package]
+name = "guesthouse-tpm-program"
+description = "The TPM of a native machine on a Windows host: TCG's reference TPM in a process of its own that may do next to nothing else."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file.workspace = true
+
+[[bin]]
+name = "guesthouse-tpm"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+guesthouse-jail = { path = "../../shared/jail" }
+guesthouse-tpm = { path = "../../shared/tpm" }
+
+# What serves the requests is tested on every system.
+[dev-dependencies]
+guesthouse-tpm = { path = "../../shared/tpm", features = ["testing"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

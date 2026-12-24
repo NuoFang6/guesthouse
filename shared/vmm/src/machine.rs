@@ -334,7 +334,9 @@ pub struct MachineConfig {
     pub pid_file: Option<PathBuf>,
     pub tpm_socket: Option<PathBuf>,
     pub tpm_builtin: bool,
-    /// Where the built-in TPM keeps its state. Without it, each start has a new TPM.
+    /// The full TPM, a program that is started for this machine (`windows/tpm`).
+    pub tpm_program: Option<PathBuf>,
+    /// Where the TPM keeps its state. Without it, each start has a new one, which only the built-in one can be.
     pub tpm_state: Option<PathBuf>,
     pub pvg_slot: u8,
     pub pvg_socket: Option<PathBuf>,
@@ -489,6 +491,7 @@ impl Default for MachineConfig {
             pid_file: None,
             tpm_socket: None,
             tpm_builtin: false,
+            tpm_program: None,
             tpm_state: None,
             pvg_slot: DEFAULT_LINUX_PVG_SLOT,
             pvg_socket: None,
@@ -585,9 +588,9 @@ impl MachineConfig {
         (self.kosm_bus_service_mask() & KOSM_BUS_HOST_SVC_NET) != 0
     }
 
-    /// Whether a TPM 2.0 CRB device (`swtpm` socket or built-in emulator) is enabled.
+    /// Whether a TPM 2.0 CRB device (`swtpm` socket, the built-in one or the full one) is enabled.
     pub fn tpm_enabled(&self) -> bool {
-        self.tpm_socket.is_some() || self.tpm_builtin
+        self.tpm_socket.is_some() || self.tpm_builtin || self.tpm_program.is_some()
     }
 
     /// Whether any `--gpupv-*` option has been configured.
