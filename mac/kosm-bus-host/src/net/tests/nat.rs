@@ -417,8 +417,10 @@ fn hostfwd_tcp_loopback_correctness_and_throughput() {
     gdev.rx_queue.push_back(gw_arp.to_vec());
 
     let mut gsockets = SocketSet::new(Vec::new());
+    // smoltcp announces the room in a larger buffer in steps, and takes some of it back when it rounds down. What
+    // was on its way there it drops, and the NAT sends that again after a second. Linux takes none back.
     let mut gsock = tcp::Socket::new(
-        tcp::SocketBuffer::new(vec![0u8; 1024 * 1024]),
+        tcp::SocketBuffer::new(vec![0u8; 65_535]),
         tcp::SocketBuffer::new(vec![0u8; 1024 * 1024]),
     );
     gsock.set_nagle_enabled(false);

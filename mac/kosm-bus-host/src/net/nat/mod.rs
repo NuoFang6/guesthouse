@@ -24,6 +24,7 @@ mod tests_forwards;
 #[cfg(test)]
 mod tests_v6;
 mod udp_icmp;
+mod window;
 
 use self::ping::IcmpPingEntry;
 use self::smol::{SmolShmDevice, build_smoltcp_iface};

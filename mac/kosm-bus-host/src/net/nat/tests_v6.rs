@@ -7,20 +7,21 @@ use crate::net::dhcp_dns::{ETH_P_IPV6, GW_IPV6_ULA, IPPROTO_ICMPV6, IPPROTO_TCP}
 use crate::net::tests::{TempDir, prepare_test_engine};
 use crate::shm::ShmRegion;
 use guesthouse_kosm_bus_proto::{
-    KOSM_NET_ARENAS_BASE_OFF, KOSM_NET_RING_DESC_OFF, KOSM_NET_RING_ENTRIES, KosmNetDesc, net_rx_ring_offset,
+    KOSM_NET_ARENAS_BASE_OFF, KOSM_NET_RING_CTRL_OFF, KOSM_NET_RING_DESC_OFF, KOSM_NET_RING_ENTRIES,
+    KosmNetDesc, net_rx_ring_offset,
 };
 use smoltcp::wire::{IpAddress, IpEndpoint};
 use std::net::TcpListener;
 
-const GUEST_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x10, 0, 2, 0, 0, 0, 0x15);
+pub(super) const GUEST_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x10, 0, 2, 0, 0, 0, 0x15);
 const NEXT_HEADER: usize = ETH_HLEN + 6;
 const TRANSPORT: usize = ETH_HLEN + 40;
 const TCP_FLAGS: usize = TRANSPORT + 13;
 const RST: u8 = 0x04;
 const SYN_ACK: u8 = 0x12;
 
-struct Nat {
-    engine: NetEngine,
+pub(super) struct Nat {
+    pub(super) engine: NetEngine,
     shm: Arc<ShmRegion>,
     stats: Arc<NetStats>,
     arena_size: u32,
@@ -29,7 +30,7 @@ struct Nat {
 }
 
 impl Nat {
-    fn new(host_loopback: bool) -> Self {
+    pub(super) fn new(host_loopback: bool) -> Self {
         let dir = TempDir::new("nat_v6");
         let (shm, stats, mut engine, arena_size) = prepare_test_engine(&dir, 1);
         engine.egress = EgressPolicy::new(host_loopback);
@@ -55,7 +56,7 @@ impl Nat {
     }
 
     /// Lets the NAT send, and gives the frames the guest got since the last time.
-    fn answers(&mut self) -> Vec<Vec<u8>> {
+    pub(super) fn answers(&mut self) -> Vec<Vec<u8>> {
         let now = self.engine.smol_now();
         self.engine.iface.poll(now, &mut self.engine.dev, &mut self.engine.sockets);
         let ring = net_rx_ring_offset(0).unwrap();
@@ -74,11 +75,15 @@ impl Nat {
             // SAFETY: as above.
             frames.push(unsafe { std::slice::from_raw_parts(from, len) }.to_vec());
             self.read += 1;
+            // Its place is free again.
+            let control = self.shm.net_ring_ctrl_at((ring + KOSM_NET_RING_CTRL_OFF) as usize);
+            control.arena_tail.store(desc.arena_next, Ordering::Release);
+            self.shm.ring_hdr_at(ring as usize).tail.store(self.read, Ordering::Release);
         }
         frames
     }
 
-    fn complete_pending(&mut self) {
+    pub(super) fn complete_pending(&mut self) {
         let pending_ids: Vec<usize> = self
             .engine
             .tcp_conns
