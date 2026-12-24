@@ -169,6 +169,7 @@ impl Options {
             // The console is the service's, for the app; from the command line there's the serial
             // port and the report.
             console_access: Vec::new(),
+            owner: None,
             nvapi_wrapper: self.nvapi_wrapper,
             // Sharing a folder or the screen, forwarding a port, and bridging are the app's, through the service.
             shares: Vec::new(),

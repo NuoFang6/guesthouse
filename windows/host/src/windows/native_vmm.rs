@@ -26,16 +26,18 @@ use crate::ssh::{HAS_THE_PORT, port_free};
 use console::{Following, empty, read_guest};
 use guesthouse_control::{Forward, NativeVmm};
 use guesthouse_hcs::control::VmmControl;
+#[cfg(test)]
 use guesthouse_hcs::job::Job;
 use guesthouse_hcs::native_control::NativeControl;
 use guesthouse_hcs::network::mac_from;
+#[cfg(test)]
 use guesthouse_hcs::process::Process;
 use guesthouse_hcs::{host, serial, whp};
 use guesthouse_jail::windows::Jailed;
 use keeper::{Beside, Child, Keeper};
 use partitions::Partitions;
 use pause::Hold;
-use sound::SoundHelper;
+use sound::{HeardBy, Plays, Sound, ThisPc};
 pub(super) use state::copy_tpm;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -63,7 +65,7 @@ mod tests;
 
 /// The VMM, beside this program.
 const VMM: &str = "guesthouse-vmm.exe";
-/// What plays a guest's sound, beside it too.
+/// What plays a guest's sound to whoever hears it, beside it too.
 const SOUND_HELPER: &str = "guesthouse-kosm-helper.exe";
 /// The full TPM of a Windows guest, beside it too.
 const TPM: &str = "guesthouse-tpm.exe";
@@ -256,7 +258,8 @@ impl Running {
 }
 
 struct Vmm {
-    /// The sound helper's.
+    /// That of what stands in for the VMM.
+    #[cfg(test)]
     job: Job,
     /// The VMM's process, which has a job of its own.
     jailed: Mutex<Option<Arc<Jailed>>>,
@@ -277,9 +280,9 @@ struct Vmm {
 
 impl Vmm {
     fn new() -> Result<Self, String> {
-        let job = Job::new().map_err(|error| error.to_string())?;
         Ok(Self {
-            job,
+            #[cfg(test)]
+            job: Job::new().map_err(|error| error.to_string())?,
             jailed: Mutex::default(),
             ended: AtomicBool::new(false),
             hurries: AtomicBool::new(false),
@@ -305,6 +308,7 @@ impl Vmm {
             vmm.kill()
                 .or_else(|error| if matches!(vmm.try_wait(), Ok(Some(_))) { Ok(()) } else { Err(error) })
         });
+        #[cfg(test)]
         self.job.end().map_err(|error| error.to_string())?;
         vmm.map_err(|error| error.to_string())
     }
@@ -378,7 +382,8 @@ struct Ready {
     to_set_up: Option<(PathBuf, Guest)>,
     program: PathBuf,
     keeper: Keeper,
-    sound_helper: Option<PathBuf>,
+    /// What plays its sound, and to whom.
+    sound: Option<(PathBuf, HeardBy)>,
     /// All of the VMM's command line but its pipes, and what it's given beside them.
     line: Vec<OsString>,
     network: Option<GuestNetwork>,
@@ -470,15 +475,15 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
                 .into()
         }
     });
-    let (sound_helper, of_sound) = that_may_play(parts.sound_helper, host::has_few_rights());
+    let heard_by = HeardBy::of(settings.owner.as_deref());
     let sets_up = is_setting_up(&record).then(|| Event::Note(SETS_UP.into()));
-    let told = sets_up.into_iter().chain(ssh.map(Event::Note)).chain(of_forwards).chain(of_sound).collect();
+    let told = sets_up.into_iter().chain(ssh.map(Event::Note)).chain(of_forwards).collect();
     Ok(Ready {
         name: settings.name.clone(),
         to_set_up: (!record.installed).then(|| (settings.disk.clone(), record.guest)),
         program: parts.vmm,
         keeper,
-        sound_helper,
+        sound: parts.sound_helper.map(|program| (program, heard_by)),
         line,
         network,
         tpm,
@@ -497,18 +502,6 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
 fn new_id() -> Result<MachineId, String> {
     let digits = serial::pipe_tag().map_err(|error| error.to_string())?;
     u128::from_str_radix(&digits, 16).map(MachineId).map_err(|error| error.to_string())
-}
-
-/// The sound helper, if it may run, and what there is to say of it. It's in no container, as what plays sound
-/// doesn't start in one, and it reads what the VMM sends it. So a guest that took the VMM over would have only
-/// this one program between it and all the rights of a service.
-fn that_may_play(helper: Option<PathBuf>, has_few_rights: bool) -> (Option<PathBuf>, Option<Event>) {
-    if has_few_rights || helper.is_none() {
-        return (helper, None);
-    }
-    let why = "It has no sound, as the program that plays it would run with all the rights that Guesthouse's \
-               service has on this PC.";
-    (None, Some(Event::Problem(why.into())))
 }
 
 /// The forwards that can be made, and what there is to say of each. They are for this PC alone, so nothing of
@@ -612,9 +605,15 @@ fn once(
     let (its_pipes, pipes) = ready.keeper.pipes(&ready.name, &tag)?;
     let container = ready.keeper.container()?;
     // Both before the VMM, and they go when it has. It finds the sound's pipe or has no sound card.
-    let sound = ready.sound_helper.as_ref().and_then(|program| {
-        let line = pipes.sound_helper_line(&ready.name, container.as_deref());
-        let started = SoundHelper::start(program, &line, &pipes.sound, vmm, sink);
+    let sound = ready.sound.as_ref().and_then(|(program, heard_by)| {
+        let plays = Plays {
+            program: program.clone(),
+            machine: ready.keeper.machine(),
+            name: ready.name.clone(),
+            heard_by: heard_by.clone(),
+            sink: Arc::clone(sink),
+        };
+        let started = Sound::start(&pipes.sound, container.as_deref(), || Box::new(ThisPc::new(plays)), sink);
         started.inspect_err(|error| sink.problem(format!("It has no sound this time: {error}."))).ok()
     });
     let tpm = ready.tpm.as_ref().map(|(program, state)| (program.as_path(), state.as_path()));
@@ -703,6 +702,8 @@ fn start(
     Ok(started)
 }
 
+/// Starts what stands in for the VMM.
+#[cfg(test)]
 fn start_in(vmm: &Vmm, program: &Path, line: &[impl AsRef<OsStr>]) -> Result<(Process, PipeReader), String> {
     let (errors, write) = std::io::pipe().map_err(|error| error.to_string())?;
     let started = vmm.job.start(program, line, write.into());

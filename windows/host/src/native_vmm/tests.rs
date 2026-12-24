@@ -441,13 +441,9 @@ fn a_machine_as_the_app_makes_it_is_told_everything_that_is_missing() {
 }
 
 #[test]
-fn the_sound_helper_waits_where_the_vmm_looks_and_has_no_microphone() {
+fn the_sounds_pipe_is_no_containers_and_nothing_is_said_of_a_microphone() {
     let pipes = pipes();
-    let line = |container| pipes.sound_helper_line("guesthouse-test", container);
     let pipe = r"\\.\pipe\guesthouse-test-sound-7";
-    let alone = ["sound-helper", "--sock", pipe, "--name", "guesthouse-test"];
-    assert_eq!(line(None), alone);
-    assert_eq!(line(Some("S-1-15-2-1")), [&alone[..], &["--container", "S-1-15-2-1"]].concat());
     assert_eq!(pipes.sound_words(), ["--sound-sock", pipe]);
     // Which isn't in the container's place.
     let inside = Pipes::in_a_container(PIPES_INSIDE, "guesthouse-test", "7");

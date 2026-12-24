@@ -39,6 +39,8 @@ mod shm;
 #[cfg(windows)]
 #[path = "shm/windows.rs"]
 mod shm;
+#[cfg(windows)]
+pub mod sound_player;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod stream;
 #[cfg(any(target_os = "macos", target_os = "linux"))]

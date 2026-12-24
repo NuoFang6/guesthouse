@@ -420,7 +420,7 @@ These are beside the service's program, in the install folder. [The installer](#
 |---|---|
 | `guesthouse-vmm.exe` | The VMM. The guest's network is a second process of it. |
 | `guesthouse-tpm.exe` | A Windows guest's TPM ([its README](../windows/tpm/README.md)). |
-| `guesthouse-kosm-helper.exe` | A guest's sound. |
+| `guesthouse-kosm-helper.exe` | A guest's sound, in a container of its own and as the user who hears it. |
 | `firmware\OVMF_CODE.fd` | The firmware ([its README](../windows/firmware/README.md)), which every machine reads and none can change. |
 | `firmware\OVMF_VARS.fd`, `firmware\OVMF_VARS.secboot.fd` | What a new machine's firmware knows: nothing, or Secure Boot's keys. Linux gets a copy of the first and Windows of the second, as on Hyper-V. |
 
@@ -469,7 +469,7 @@ This is as far as tests with a small Linux guest go. In `windows/service/src/req
 - For a Windows guest, the report that Guesthouse has in it, written to its disk again before each start, with who may reach its Remote Desktop. A disk that BitLocker has locked can't be read here. The machine starts all the same and its log says so. That hasn't been tried with a real one.
 - Its screen in Guesthouse's viewer, with the keyboard and the pointer. The service opens the VMM's pipes for the viewer, and only the VMM's own process is taken for the one that serves them. The pictures are in memory that the viewer can only read. The VMM shows the screen to the last viewer that came. So there is no preview while a window or an MCP client has it, an MCP client has to wait until the window is closed, and opening the window ends an MCP client's view.
 - For a Windows guest, the TPM whose state is beside the disk, in a file with the disk's name that ends in `.tpm`. The full one is `guesthouse-tpm.exe`. The service starts it before the VMM, in a jail of its own, and the VMM isn't let at the state. A machine with the state of the small one keeps that one. Where a machine that has run has no state, it's refused, and none is made. A snapshot has a copy of the state, and so does a machine that is moved to another drive, each of which only the system and administrators may open.
-- Sound, through `guesthouse-kosm-helper.exe` beside the service's program. A machine whose helper doesn't start runs without sound and says so, and so does each machine of the installed service: see below. It never gets the microphone.
+- Sound, through `guesthouse-kosm-helper.exe` beside the service's program, which it starts as a player while the guest plays something. The player runs as the user whose machine it is, in their session, and in a container that has no files, no network and no way to open the microphone or to hear what else the PC plays: it's let at the speaker for the moment in which it opens it, before it reads anything of the guest's. Whoever else is signed in at the PC doesn't hear the machine. The VMM's end of the sound is a pipe that the service serves (`windows/host/src/windows/native_vmm/sound.rs`), so the guest has its sound card in any case, and what it plays while its user isn't signed in at the PC, there is no speaker, or the player has failed is dropped. The next player is started when the user signs in, chooses another speaker or plugs one in. After five failures, each within ten minutes of the one before, there is none until the machine's next start, and the machine says so. A user who is signed in over Remote Desktop alone doesn't hear it.
 - Stop, which is kept while the machine is still starting and passed on once the VMM can take it, and restarts of the guest. A guest that restarts more than 5 times in a row, each time within 30 seconds, isn't started again.
 - Pause and Continue: see [Pause](#pause).
 
@@ -483,7 +483,7 @@ Jobs end the VMM and its helpers when the service ends. What the VMM says goes t
 
 What isn't done:
 
-- The program that plays a machine's sound runs in no container. The service runs as the system, and that program would too, so the service doesn't start it and such a machine has no sound. It would have to run as the user who is signed in.
+- A machine's sound was tried with the player started by a user's own program. Started by the installed service, with a user who signs in and out, it wasn't yet.
 - A VMM that the service starts as the system hasn't been tried, only one that a user's own process starts.
 - No Windows machine as the app makes it has been started on it. The Windows that has run there was installed from its own disc, by a script outside the app, whose answer file also says that the clock keeps UTC. With that its time was right from the start. Whether Windows starts from a disk that the service put it on, with the new variables, hasn't been seen.
 - A real distribution's installer hasn't been run on it, only a small program that does what one does: it adds an entry to the firmware's variables, says that it's done and turns the machine off.

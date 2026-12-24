@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The lines on a made-up PC with a made-up clock, and the speaker once on the PC's own, in silence.
 
+mod player;
 mod run;
 
 use super::*;
