@@ -156,7 +156,7 @@ fn a_new_machine_is_made_for_it_if_it_can_run_there() {
     // One that somebody chose a card for, which "Auto" is too.
     for (machine, lacks) in [
         (native("card"), "it has a graphics card. Change that, or have Hyper-V run it."),
-        (NewMachine { card: Some(Card::None), shares: vec![share], ..native("share") }, "shares folders"),
+        (NewMachine { card: Some(Card::None), processors: 65, ..native("many") }, "more than 64 processors"),
     ] {
         let refused = make(machine);
         assert!(refused_with(&refused).contains(lacks), "{refused:?}");
@@ -165,14 +165,35 @@ fn a_new_machine_is_made_for_it_if_it_can_run_there() {
     assert!(service.work.prepared.lock().unwrap().is_empty());
 
     assert_eq!(
-        make(NewMachine { card: Some(Card::None), ..native("own") }).last(),
+        make(NewMachine { card: Some(Card::None), shares: vec![share], ..native("own") }).last(),
         Some(&Answer::Done { reason: None })
     );
     assert_eq!(status(service)[0].vmm_backend, VmmBackend::Native);
     assert_eq!(service.machines().store.load()[0].1.vmm_backend, VmmBackend::Native, "kept on disk");
     start_and_run(service, "own");
     stop(service, "own");
-    assert_eq!(service.work.booted.lock().unwrap().last().unwrap().vmm_backend, VmmBackend::Native);
+    let booted = service.work.booted.lock().unwrap();
+    let booted = booted.last().unwrap();
+    assert_eq!((booted.vmm_backend, booted.shares.len()), (VmmBackend::Native, 1));
+}
+
+#[test]
+fn a_new_machine_with_a_folder_is_not_made_for_it_on_a_windows_too_old_to_share_one() {
+    let setup = setup("new-native-old", Pretend { old_windows: true, ..pc(HyperV::On) });
+    let service = &setup.service;
+    let folder = setup.root.join("shared");
+    fs::create_dir_all(&folder).unwrap();
+    let without = NewMachine {
+        vmm_backend: VmmBackend::Native,
+        card: Some(Card::None),
+        ..new_machine(&setup, "own")
+    };
+    let with = NewMachine { shares: vec![Share { folder, read_only: true }], ..without.clone() };
+    let refused = ask(service, Request::Create { machine: with });
+    assert!(refused_with(&refused).contains("which its shared folders need"), "{refused:?}");
+    assert_eq!(status(service).len(), 0);
+    let made = ask(service, Request::Create { machine: without });
+    assert_eq!(made.last(), Some(&Answer::Done { reason: None }));
 }
 
 /// Its system is on the partitions already, so either VMM starts it. Only Hyper-V sets it up.

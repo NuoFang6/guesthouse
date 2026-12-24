@@ -57,7 +57,8 @@ impl<W: Work> Service<W> {
             ..Settings::basic(machine.memory_mb, machine.processors, machine.given_card())
         };
         // Which system an image holds is only known once it's read, so what Windows alone needs is said later.
-        refused_for(&lacks_for(&as_started(&settings, PathBuf::new()), Guest::Linux, true, false, None))
+        let has_devices = self.work.has_hyper_vs_devices();
+        refused_for(&lacks_for(&as_started(&settings, PathBuf::new()), Guest::Linux, has_devices, false, None))
     }
 
     /// Why machine `name` can't have what is `wanted` on the own VMM, if it's for that one and can't. One that is on it
