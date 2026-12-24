@@ -106,3 +106,22 @@ fn a_guest_with_many_connections_leaves_nothing_behind() {
     let grown = handles().saturating_sub(before);
     assert!(grown < 300, "{grown} handles more than before");
 }
+
+#[cfg(windows)]
+#[test]
+fn a_held_guest_does_not_lose_what_it_talks_to_without_a_connection() {
+    let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let to = silent.local_addr().unwrap();
+    let mut nat = Nat::new(true);
+    nat.engine.apply_test_overrides(Vec::new(), Some(vec![to]));
+    let mac = nat.engine.guest_mac;
+    let frame =
+        build_ipv4_udp_frame(mac, GW_MAC, GUEST_IPV4, GW_IPV4, 20_000, to.port(), 1, b"data").unwrap();
+    nat.engine.process_guest_frame(&frame);
+    let last_used = |nat: &Nat| nat.engine.udp_by_id.values().next().unwrap().last_used;
+    let before = last_used(&nat);
+    nat.hold(true);
+    awake::go_on(Duration::from_secs(600));
+    nat.hold(false);
+    assert!(last_used(&nat) - before >= Duration::from_secs(600));
+}

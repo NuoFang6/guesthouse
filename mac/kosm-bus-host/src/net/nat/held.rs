@@ -30,6 +30,9 @@ impl NetEngine {
                         pending.deadline += stood;
                     }
                 }
+                for entry in self.udp_by_id.values_mut() {
+                    entry.last_used += stood;
+                }
             }
             _ => {}
         }
