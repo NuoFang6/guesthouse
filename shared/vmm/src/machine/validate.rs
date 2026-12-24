@@ -75,6 +75,18 @@ impl MachineConfig {
                 return Err("--vars <vars.fd> is required".to_string());
             }
         }
+        if self.nested {
+            if !cfg!(windows) {
+                return Err("--nested is there on Windows hosts only".to_string());
+            }
+            if self.hyperv_enabled() {
+                return Err(
+                    "--nested 1 and --hyperv on can't be had together, as Windows then keeps the guest's \
+                            messages to the VMBus to itself"
+                        .to_string(),
+                );
+            }
+        }
         if self.uefi_vars.is_some() {
             if !cfg!(windows) {
                 return Err("--uefi-vars is there on Windows hosts only".to_string());
@@ -250,6 +262,18 @@ impl MachineConfig {
         {
             return Err("--frame-sock path must not be empty".to_string());
         }
+        if let Some(ref text) = self.console_log_leave_out {
+            if !cfg!(target_arch = "x86_64") {
+                return Err("--console-log-leave-out is only taken on x86_64".to_string());
+            }
+            if self.console_log.is_none() {
+                return Err("--console-log-leave-out requires --console-log <path>".to_string());
+            }
+            // Each byte that the guest writes is compared with it, and a line has none of these ends.
+            if !(1..=64).contains(&text.len()) || !text.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+                return Err("--console-log-leave-out must be 1 to 64 printable ASCII characters".to_string());
+            }
+        }
         if self.frame_memory.is_some() {
             if !cfg!(windows) {
                 return Err("--frame-memory is only taken on Windows".to_string());
@@ -340,12 +364,39 @@ impl MachineConfig {
                 return Err(format!("--net-helper-handles conflicts with {option}"));
             }
         }
+        let shares = (self.share_port.is_some(), self.share_handles.is_some());
+        let calls = (self.call_port.is_some(), self.call_handles.is_some());
+        for (what, (has_port, has_handles)) in [("share", shares), ("call", calls)] {
+            if !has_port && !has_handles {
+                continue;
+            }
+            if !cfg!(windows) {
+                return Err(format!("--{what}-port and --{what}-handles are only taken on Windows"));
+            }
+            if !has_port || !has_handles {
+                return Err(format!("--{what}-port and --{what}-handles need each other"));
+            }
+            if !self.hyperv_enabled() {
+                return Err(format!("--{what}-port is on Hyper-V's VMBus, and needs --hyperv on"));
+            }
+        }
         if self.net_card == NetCard::HyperV {
             if !cfg!(windows) {
                 return Err("--net-card hyperv is only there on Windows yet".to_string());
             }
             if !self.hyperv_enabled() {
                 return Err("--net-card hyperv is on Hyper-V's VMBus, and needs --hyperv on".to_string());
+            }
+        }
+        if self.video == VideoCard::HyperV {
+            if !cfg!(windows) {
+                return Err("--video hyperv is only there on Windows yet".to_string());
+            }
+            if !self.hyperv_enabled() {
+                return Err("--video hyperv is on Hyper-V's VMBus, and needs --hyperv on".to_string());
+            }
+            if self.frame_sock.is_none() {
+                return Err("--video hyperv requires --frame-sock <path>, where its picture goes".to_string());
             }
         }
         if self.no_net && self.kosm_net_active() {

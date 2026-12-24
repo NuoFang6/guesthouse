@@ -1,11 +1,13 @@
 //! Who shows a machine's screen, or is about to: known before its process starts, so that two that come at
-//! the same time don't both think they are alone. Guesthouse's own VMM shows the picture to whoever came
-//! last, so there a preview or an MCP client would take it from a window, and close that.
+//! the same time don't both think they are alone. Guesthouse's own VMM has as many places for viewers as there
+//! are kinds of them here ([`VIEWERS`]), so each kind has one, and none takes another's.
 
 use std::collections::HashMap;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
+
+use guesthouse_frames_core::memory::VIEWERS;
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
@@ -17,7 +19,9 @@ mod tests;
 /// How long one that makes way may take to be gone.
 const PATIENCE: Duration = Duration::from_secs(5);
 
-/// The later ones make way for the earlier.
+const _: () = assert!(By::Preview as usize + 1 == VIEWERS);
+
+/// Where they share a screen, the later ones aren't started beside the earlier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum By {
     Window,
@@ -47,21 +51,21 @@ impl Shown {
     }
 
     /// Says that `by` is about to show the screen of `machine`, or who does already that it would be in the
-    /// way of. `alone` is for a machine that shows its screen in one place at a time: what makes way for
-    /// `by` there is ended.
-    pub fn begin(&self, machine: &str, by: By, alone: bool) -> Result<Begun<'_>, By> {
+    /// way of. `own_vmm` is for a machine on that, which has a place for one of each: a window that is open
+    /// there is ended for a new one, which the same person asked for.
+    pub fn begin(&self, machine: &str, by: By, own_vmm: bool) -> Result<Begun<'_>, By> {
         let mut machines = self.machines();
         let machines = machines.get_or_insert_default();
         let shown = machines.shown.entry(machine.to_owned()).or_default();
         shown.retain(|one| one.process.as_ref().is_none_or(|process| !process.ended_within(Duration::ZERO)));
-        let is_in_the_way = |one: &&One| one.by < by || (one.by == by && by != By::Window);
+        let is_in_the_way = |one: &&One| (one.by < by && !own_vmm) || (one.by == by && by != By::Window);
         if let Some(other) = shown.iter().find(is_in_the_way) {
             return Err(other.by);
         }
-        if alone {
+        if own_vmm {
             // One that is still starting is ended as it says that it has started.
             shown.retain(|one| {
-                if one.by <= by {
+                if one.by != by {
                     return true;
                 }
                 if let Some(process) = &one.process {

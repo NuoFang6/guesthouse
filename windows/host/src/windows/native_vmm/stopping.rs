@@ -5,8 +5,8 @@
 //! log. So here a guest is only asked to go, asked a second time, and by force in the end.
 
 use super::Vmm;
-use crate::awake::Awake;
 use crate::events::{Sink, State};
+use guesthouse_basics::awake::Awake;
 use guesthouse_hcs::control::VmmControl;
 use std::io::ErrorKind;
 use std::sync::atomic::Ordering;
@@ -84,6 +84,12 @@ impl Stopping {
         } else {
             "Asking the guest to shut down. Asking again stops it at once."
         });
+    }
+
+    /// The machine is ended without its guest, which isn't asked for anything any more. It isn't started again.
+    pub(super) fn is_ended(&mut self, now: Instant) {
+        let now = self.awake.look(now);
+        (self.wished, self.asked, self.asked_again, self.by_force) = (true, Some(now), true, true);
     }
 
     /// Does what is due now, and is called again and again while the VMM answers.

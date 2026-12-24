@@ -75,6 +75,8 @@ pub struct WhpVcpu {
     pio: Arc<PioRouter>,
     mmio: Arc<MmioRouter>,
     vmbus: Option<Arc<dyn VmbusExitHandler>>,
+    /// Whether a guest in the guest may reach a device, see [`Self::is_in_an_inner_guest`].
+    pub(super) serves_inner_guests: bool,
     /// How often Windows refused it RAM since it last got some.
     refused: u32,
     /// A device's panic, which can't unwind through the emulator. [`Self::run`] goes on with it.
@@ -117,8 +119,19 @@ impl WhpVcpu {
             unsafe { (partition.api.WHvEmulatorDestroyEmulator)(emulator) };
             return Err(err);
         }
-        let panicked = Cell::new(None);
-        Ok(Self { partition, index, emulator, irq, mem, pio, mmio, vmbus: None, refused: 0, panicked })
+        Ok(Self {
+            partition,
+            index,
+            emulator,
+            irq,
+            mem,
+            pio,
+            mmio,
+            vmbus: None,
+            serves_inner_guests: host_is_amd(),
+            refused: 0,
+            panicked: Cell::new(None),
+        })
     }
 
     /// Hand the guest's messages for a VMBus to this one.
@@ -179,6 +192,21 @@ impl WhpVcpu {
             Ok(()) => WhpExit::Handled,
             Err(err) => WhpExit::Fatal(format!("processor {}: {err}", self.index)),
         };
+        let for_a_device =
+            [WHvRunVpExitReasonX64IoPortAccess, WHvRunVpExitReasonMemoryAccess].contains(&exit.ExitReason);
+        if for_a_device && !self.serves_inner_guests && self.partition.is_nested() {
+            match self.is_in_an_inner_guest() {
+                Ok(false) => {}
+                Ok(true) => {
+                    return WhpExit::Fatal(format!(
+                        "processor {}: a virtual machine in the guest uses a device of the guest's, which works on \
+                         AMD processors only, RIP=0x{:x}",
+                        self.index, exit.VpContext.Rip
+                    ));
+                }
+                Err(err) => return handled(Err(err)),
+            }
+        }
         let context = std::ptr::from_ref::<Self>(self).cast::<c_void>();
         let api = self.partition.api;
         let mut status = WHV_EMULATOR_STATUS { AsUINT32: 0 };
@@ -273,6 +301,18 @@ impl WhpVcpu {
         WhpExit::Handled
     }
 
+    /// Whether the processor is in a guest that this guest runs.
+    ///
+    /// Ports and a device's memory are there for one on AMD, where the tests see that it works. Intel's wasn't tried.
+    fn is_in_an_inner_guest(&self) -> Result<bool, VmmError> {
+        /// `WHvX64RegisterNestedGuestState`, which the bindings don't have, and NestedGuestMode in it.
+        const NESTED_GUEST_STATE: WHV_REGISTER_NAME = 0x5050;
+        const NESTED_GUEST_MODE: u64 = 1 << 1;
+        let [state] = self.partition.registers(self.index, &[NESTED_GUEST_STATE])?;
+        // SAFETY: every bit pattern is a valid number.
+        Ok(unsafe { state.Reg64 } & NESTED_GUEST_MODE != 0)
+    }
+
     /// Finish a RDMSR or WRMSR that Windows passed on, or answer it with a general protection fault.
     fn access_msr(
         &self,
@@ -285,10 +325,19 @@ impl WhpVcpu {
         let number = |value| WHV_REGISTER_VALUE { Reg64: value };
         let next = number(after(context));
         let (msr, amd) = (access.MsrNumber, host_is_amd());
-        if is_write && msr::ignores_write(msr, amd) {
+        let written = access.Rdx << 32 | access.Rax & 0xffff_ffff;
+        let is_crash = is_write.then(|| self.partition.crash.write(msr, written)).flatten();
+        if let Some(Some(crash)) = &is_crash {
+            let system = self.partition.registers(self.index, &[WHvRegisterGuestOsId]);
+            // SAFETY: every bit pattern is a valid number.
+            let system = system.map_or(0, |[value]| unsafe { value.Reg64 });
+            eprintln!("guesthouse-vmm: {}", crash.of(system));
+        }
+        if is_crash.is_some() || is_write && msr::ignores_write(msr, amd) {
             return self.partition.set_registers(self.index, &[WHvX64RegisterRip], &[next]);
         }
-        if let (false, Some(value)) = (is_write, msr::read(msr, amd)) {
+        let value = self.partition.crash.read(msr).or_else(|| msr::read(msr, amd));
+        if let (false, Some(value)) = (is_write, value) {
             let names = [WHvX64RegisterRax, WHvX64RegisterRdx, WHvX64RegisterRip];
             let values = [number(value & 0xffff_ffff), number(value >> 32), next];
             return self.partition.set_registers(self.index, &names, &values);

@@ -41,13 +41,19 @@ const TABLET: (&str, u64) = ("QEMU HID Tablet", 1);
 const MOUSE: (&str, u64) = ("QEMU HID Mouse", 2);
 
 /// Keys whose PC scan code is not their Linux code: the ones with an `E0` before them, which QEMU's
-/// numbers write as the high bit.
-const EXTENDED_KEYS: [(u64, u16); 22] = [
+/// numbers write as the high bit. F13 to F24 have no number here that isn't another key's, and go by name.
+const EXTENDED_KEYS: [(u64, u16); 37] = [
+    (0x90, 165),
+    (0x99, 163),
     (0x9c, 96),
     (0x9d, 97),
     (0xa0, 113),
+    (0xa1, 140),
+    (0xa2, 164),
+    (0xa4, 166),
     (0xae, 114),
     (0xb0, 115),
+    (0xb2, 172),
     (0xb5, 98),
     (0xb7, 99),
     (0xb8, 100),
@@ -65,14 +71,51 @@ const EXTENDED_KEYS: [(u64, u16); 22] = [
     (0xdb, 125),
     (0xdc, 126),
     (0xdd, 127),
+    (0xe5, 217),
+    (0xe6, 156),
+    (0xe7, 173),
+    (0xe8, 128),
+    (0xe9, 159),
+    (0xea, 158),
+    (0xeb, 157),
+    (0xec, 155),
+    (0xed, 226),
 ];
+
+/// Who has the input when there is more than one client, the last of these first. A client says it with
+/// `qmp_capabilities`, by one of these names in `enable`, as often as it changes. QEMU has no such thing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Turn {
+    /// It leaves the input to any other, as a window that isn't the one the person types in.
+    Later,
+    /// It says nothing.
+    Usual,
+    /// A person types in it. The last to say so has the input.
+    Now,
+}
+
+const TURNS: [(&str, Turn); 2] =
+    [("guesthouse-input-later", Turn::Later), ("guesthouse-input-now", Turn::Now)];
+
+/// The class of the answer to a client without the input. No other refusal here has it.
+const NOT_ITS_TURN: &str = "DeviceNotActive";
 
 /// One client, and what was said so far.
 pub(super) struct Talk {
     /// What came of a line that hasn't ended.
     unread: Vec<u8>,
     unsent: VecDeque<u8>,
-    greeted: bool,
+    pub(super) greeted: bool,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(super) turn: Turn,
+    /// It has said [`Turn::Now`] since this was last looked at.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(super) asked_now: bool,
+    /// Whether it has the input. One that is served alone does.
+    pub(super) has_input: bool,
+    /// It chose the relative mouse.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(super) has_mouse: bool,
     /// What the client has pressed and not let go.
     pub(super) held: Held,
     window: Instant,
@@ -86,6 +129,10 @@ impl Talk {
             unread: Vec::new(),
             unsent: VecDeque::new(),
             greeted: false,
+            turn: Turn::Usual,
+            asked_now: false,
+            has_input: true,
+            has_mouse: false,
             held: Held::default(),
             window: Instant::now(),
             commands: 0,
@@ -157,7 +204,7 @@ impl Talk {
             if stop.load(Ordering::Acquire) {
                 return Ok(());
             }
-            self.pace();
+            self.pace()?;
             let line = done..done + length;
             done += length + 1;
             if !self.unread[line.clone()].trim_ascii().is_empty() {
@@ -175,16 +222,21 @@ impl Talk {
         Ok(())
     }
 
-    /// Holds up a client that sends too much. It waits in its socket, and nobody else for this thread.
-    fn pace(&mut self) {
+    /// Holds up a client that sends too much. It waits in its socket, and nobody else for this thread. One that
+    /// hasn't the input would hold up the one that has, and is let go of.
+    fn pace(&mut self) -> io::Result<()> {
         if self.window.elapsed() >= WINDOW {
             (self.window, self.commands) = (Instant::now(), 0);
         }
         self.commands += 1;
         if self.commands > MOST_COMMANDS {
+            if !self.has_input {
+                return Err(io::Error::other("too much from a client without the input"));
+            }
             thread::sleep(WINDOW.saturating_sub(self.window.elapsed()));
             (self.window, self.commands) = (Instant::now(), 1);
         }
+        Ok(())
     }
 
     fn answer(&mut self, request: &Value, target: &InputTarget<'_>) -> Value {
@@ -203,6 +255,12 @@ impl Talk {
         let given = &request["arguments"];
         if command == "qmp_capabilities" {
             self.greeted = true;
+            let named =
+                |name: &str| given["enable"].as_array().is_some_and(|all| all.iter().any(|one| one == name));
+            if let Some((_, turn)) = TURNS.iter().find(|(name, _)| named(name)) {
+                self.turn = *turn;
+                self.asked_now |= *turn == Turn::Now;
+            }
             return Ok(json!({}));
         }
         if !self.greeted {
@@ -210,6 +268,9 @@ impl Talk {
                 "CommandNotFound",
                 "Expecting capabilities negotiation with 'qmp_capabilities'",
             ));
+        }
+        if !self.has_input && matches!(command, "input-send-event" | "human-monitor-command") {
+            return Err(refusal(NOT_ITS_TURN, "another viewer has the keyboard and the pointer"));
         }
         match command {
             "query-mice" => {
@@ -231,6 +292,7 @@ impl Talk {
                             .vm
                             .select_pointer(index == MOUSE.1)
                             .map_err(|why| refusal("GenericError", &why))?;
+                        self.has_mouse = index == MOUSE.1;
                         Ok(json!(""))
                     }
                     _ => Err(refusal(

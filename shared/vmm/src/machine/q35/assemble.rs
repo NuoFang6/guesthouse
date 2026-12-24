@@ -2,7 +2,17 @@
 //! The machine, put together from its devices. A host calls [`Q35Plan::new`], [`Q35Builder::new`] and
 //! [`Q35Builder::finish`], and puts devices that only it has on the bus before the last one.
 
+use super::high_mmio::Q35HighMmioLayout;
 use super::*;
+
+fn vmbus_acpi(cfg: &MachineConfig, layout: &Q35HighMmioLayout) -> Option<X86VmbusAcpiConfig> {
+    layout.vmbus.map(|(mmio_base, mmio_size)| X86VmbusAcpiConfig {
+        irq: VMBUS_DEFAULT_IRQ,
+        mmio_base,
+        mmio_size,
+        mmio32: cfg.video == VideoCard::HyperV,
+    })
+}
 
 pub(crate) fn build_x86_acpi_config(
     cfg: &MachineConfig,
@@ -13,11 +23,7 @@ pub(crate) fn build_x86_acpi_config(
     let high_ram = mem.high_size() as u64;
     let high_ram_end = X86_HIGH_RAM_BASE.saturating_add(high_ram);
     let layout = resolve_q35_high_mmio_layout(cfg, high_ram_end)?;
-    let vmbus = layout.vmbus.map(|(mmio_base, mmio_size)| X86VmbusAcpiConfig {
-        irq: VMBUS_DEFAULT_IRQ,
-        mmio_base,
-        mmio_size,
-    });
+    let vmbus = vmbus_acpi(cfg, &layout);
     Ok(X86AcpiConfig {
         num_cpus: cfg.cpus,
         low_ram_size: low_ram,
@@ -61,11 +67,7 @@ impl Q35Plan {
             smm_enabled,
             pci_mmio64_base: high_mmio.pci_mmio64_base,
             pci_mmio64_size: high_mmio.pci_mmio64_size,
-            vmbus: high_mmio.vmbus.map(|(mmio_base, mmio_size)| X86VmbusAcpiConfig {
-                irq: VMBUS_DEFAULT_IRQ,
-                mmio_base,
-                mmio_size,
-            }),
+            vmbus: vmbus_acpi(cfg, &high_mmio),
         };
         Ok(Self { slots, acpi, gpupv_arena: high_mmio.gpupv_arena })
     }
@@ -537,6 +539,14 @@ impl<'a> Q35Builder<'a> {
             Com1Serial::new_unstarted(Arc::clone(&irq), console_path.as_deref())
                 .map_err(|e| format!("open console log: {e}"))?,
         );
+        if let Some(text) = &cfg.console_log_leave_out {
+            com1.leave_out_of_log(text);
+        }
+        #[cfg(windows)]
+        if let Some(vars) = &self.uefi_vars {
+            let com1 = Arc::clone(&com1);
+            vars.when_a_system_starts(move || com1.system_has_started());
+        }
         // The RTC keeps UTC for Windows as well, like QEMU's `-rtc base=utc` in the launcher. The answer
         // file for Linux hosts (`guest/windows/autounattend.xml`) sets `RealTimeIsUniversal`, so local
         // time, which Windows expects by default, would put these guests off by the time zone.

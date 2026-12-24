@@ -160,6 +160,8 @@ fn goes_on(called: &str, seconds: [u64; 2]) {
         sound_helper: None,
         camera_helper: None,
         tpm: files_at.join("none"),
+        folders: files_at.join("none"),
+        switch: None,
         start: Some(start),
     };
     let running = Arc::new(Running::with(parts));
@@ -170,7 +172,7 @@ fn goes_on(called: &str, seconds: [u64; 2]) {
         let running = Arc::clone(&running);
         Box::new(move |settings, sink, stop, ctl| {
             let settings = BootSettings { jail: false, ..settings.clone() };
-            native_vmm::boot(&settings, sink, stop, ctl, &running)
+            native_vmm::boot(&settings, &HeldShares::default(), sink, stop, ctl, &running)
         })
     };
     let pauses: Box<Pauses> = {

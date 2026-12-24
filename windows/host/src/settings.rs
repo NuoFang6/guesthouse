@@ -114,14 +114,11 @@ pub struct BootSettings {
     /// while it runs. None has no such port.
     #[serde(default)]
     pub ssh_port: Option<u16>,
-    /// The ports of this PC that Guesthouse's own VMM listens on for the guest. For a machine on Hyper-V
-    /// the service makes them itself, once the guest has an address.
+    /// The ports of this PC that Guesthouse's own VMM listens on for the guest, for which the service has the
+    /// firewall let others in. For a machine on Hyper-V the service makes them itself, once the guest has an
+    /// address.
     #[serde(default)]
     pub forwards: Vec<Forward>,
-    /// Whether other devices may view its screen, which the service passes on to it. It's here for
-    /// Guesthouse's own VMM, which refuses the machine for it.
-    #[serde(default)]
-    pub remote_view: bool,
     /// This PC's own addresses, which a Windows guest lets reach its Remote Desktop and its screen's
     /// port, and no other. With None the guest knows none, and those rules let nobody in.
     #[serde(default)]
@@ -173,7 +170,6 @@ impl BootSettings {
             bridge: None,
             ssh_port: None,
             forwards: Vec::new(),
-            remote_view: false,
             host_addresses: None,
             drive: None,
         }

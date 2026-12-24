@@ -25,7 +25,10 @@ mod control;
 mod firmware;
 mod first_use;
 mod gives_back;
+mod input;
+mod nested;
 mod screen;
+mod shares;
 mod small_reads;
 mod timer;
 mod tpm;
@@ -83,8 +86,9 @@ impl Program {
     }
 
     pub(super) fn call(&mut self, number: u32, arguments: &[u64]) {
-        // mov into rdi, rsi, rdx, r10 and r8
-        const INTO: [[u8; 2]; 5] = [[0x48, 0xbf], [0x48, 0xbe], [0x48, 0xba], [0x49, 0xba], [0x49, 0xb8]];
+        // mov into rdi, rsi, rdx, r10, r8 and r9
+        const INTO: [[u8; 2]; 6] =
+            [[0x48, 0xbf], [0x48, 0xbe], [0x48, 0xba], [0x49, 0xba], [0x49, 0xb8], [0x49, 0xb9]];
         for (into, argument) in INTO.iter().zip(arguments) {
             self.code.extend_from_slice(into);
             self.code.extend_from_slice(&argument.to_le_bytes());
@@ -132,15 +136,25 @@ pub(super) const RESTART: u64 = 0x0123_4567;
 /// Copies `part` of the virtio disk to the NVMe disk, writes [`GREETING`] and turns the machine off or restarts
 /// it.
 fn copy_and(part: Range<usize>, then: u64) -> Vec<u8> {
-    copy_to("/dev/nvme0n1", part, then)
+    copy("/dev/nvme0n1", part, Duration::ZERO, then)
 }
 
 /// The same to the same place of `disk`.
 fn copy_to(disk: &str, part: Range<usize>, then: u64) -> Vec<u8> {
+    copy(disk, part, Duration::ZERO, then)
+}
+
+/// As [`copy_and`], with some sleep by the guest's own clock before the end.
+fn copy_and_sleep(part: Range<usize>, sleep: Duration, then: u64) -> Vec<u8> {
+    copy("/dev/nvme0n1", part, sleep, then)
+}
+
+fn copy(disk: &str, part: Range<usize>, sleep: Duration, then: u64) -> Vec<u8> {
     const WRITE: u32 = 1;
     const OPEN: u32 = 2;
     const SEEK: u32 = 8;
     const SENDFILE: u32 = 40;
+    const NANOSLEEP: u32 = 35;
     const FSYNC: u32 = 74;
     const MOUNT: u32 = 165;
     const REBOOT: u32 = 169;
@@ -159,6 +173,9 @@ fn copy_to(disk: &str, part: Range<usize>, then: u64) -> Vec<u8> {
     program.call(SEEK, &[TO, part.start as u64, 0]);
     program.call(SENDFILE, &[TO, FROM, 0, part.len() as u64]);
     program.call(FSYNC, &[TO]);
+    let time: Vec<u8> = [sleep.as_secs(), sleep.subsec_nanos().into()].map(u64::to_le_bytes).concat();
+    let time = program.bytes(&time);
+    program.call(NANOSLEEP, &[time, 0]);
     program.call(WRITE, &[1, greeting, GREETING.len() as u64]);
     program.call(REBOOT, &[0xfee1_dead, 672_274_793, then]);
     program.elf()
@@ -454,8 +471,10 @@ fn linux_does_not_notice_a_pause() {
 fn pauses_go_unnoticed(place: Place, hyperv: HypervMode, append: &str) {
     const PAUSE: Duration = Duration::from_millis(400);
     const PAUSES: u32 = 5;
+    /// The copy alone can be over before a busy PC gets to the second pause.
+    const SLEEP: Duration = Duration::from_secs(3);
     let mut paused = Duration::ZERO;
-    let (change, program) = (plain(hyperv, append), [copy_and(0..DISK, POWER_OFF)]);
+    let (change, program) = (plain(hyperv, append), [copy_and_sleep(0..DISK, SLEEP, POWER_OFF)]);
     let Some((log, took, copy)) = boot_in(place, change, &program, |machine, console| {
         let cpus = &machine.vcpus;
         // Its clock starts when it has unpacked itself.

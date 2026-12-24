@@ -18,6 +18,9 @@ pub struct X86VmbusAcpiConfig {
     pub irq: u8,
     pub mmio_base: u64,
     pub mmio_size: u64,
+    /// It has [`X86_VMBUS_MMIO32_BASE`] too. Windows looks below 4 GiB for the memory of a device that says how much
+    /// it needs.
+    pub mmio32: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,8 +37,9 @@ pub struct X86AcpiConfig {
 
 impl X86AcpiConfig {
     pub(super) fn validate(&self) -> Result<(), &'static str> {
-        if !(1..=256).contains(&self.num_cpus) {
-            return Err("MADT needs eight-bit local APIC IDs");
+        // The DSDT has three digits for each.
+        if !(1..=0x1000).contains(&self.num_cpus) {
+            return Err("ACPI tables are made for 1 to 4096 processors");
         }
         if !(1..=X86_LOW_RAM_MAX).contains(&self.low_ram_size)
             || X86_HIGH_RAM_BASE.checked_add(self.high_ram_size).is_none_or(|end| end > self.pci_mmio64_base)
@@ -54,6 +58,7 @@ impl X86AcpiConfig {
                 (X86_LOW_RAM_BASE, self.low_ram_size),
                 (X86_HIGH_RAM_BASE, self.high_ram_size),
                 (X86_PCIE_MMIO32_BASE, X86_PCIE_MMIO32_SIZE),
+                (X86_VMBUS_MMIO32_BASE, if bus.mmio32 { X86_VMBUS_MMIO32_SIZE } else { 0 }),
                 (self.pci_mmio64_base, self.pci_mmio64_size),
             ] {
                 if size != 0 && bus.mmio_base < base + size && base < end {
@@ -204,24 +209,19 @@ fn vmbus_device(bus: &X86VmbusAcpiConfig) -> Vec<u8> {
     } else {
         aml_interrupt(true, true, false, false, &[u32::from(bus.irq)])
     };
-    let mmio = aml_qword_memory(
-        false,
-        true,
-        true,
-        MEM_NON_CACHEABLE,
-        true,
-        0,
-        bus.mmio_base,
-        bus.mmio_base + bus.mmio_size - 1,
-        0,
-        bus.mmio_size,
-    );
+    let window = |base, size| {
+        aml_qword_memory(false, true, true, MEM_NON_CACHEABLE, true, 0, base, base + size - 1, 0, size)
+    };
+    let mut windows = vec![window(bus.mmio_base, bus.mmio_size)];
+    if bus.mmio32 {
+        windows.insert(0, window(X86_VMBUS_MMIO32_BASE, X86_VMBUS_MMIO32_SIZE));
+    }
     aml_device(
         "VMOD",
         &[
             aml_name_decl("_HID", &aml_string("ACPI0004")),
             aml_name_decl("_UID", &encode_int(0)),
-            aml_name_decl("_CRS", &aml_resource_template(&[mmio])),
+            aml_name_decl("_CRS", &aml_resource_template(&windows)),
             aml_device(
                 "VMBS",
                 &[
@@ -333,9 +333,18 @@ fn madt(num_cpus: u32) -> Vec<u8> {
     t[36..40].copy_from_slice(&(X86_LAPIC_BASE as u32).to_le_bytes());
     t[40] = 1; // PCAT_COMPAT
     for id in 0..num_cpus {
-        t.extend_from_slice(&[0, 8, id as u8, id as u8, 1, 0, 0, 0]);
+        // 255 is all processors where an ID has eight bits, so from there on they are those of an x2APIC.
+        if id < 255 {
+            t.extend_from_slice(&[0, 8, id as u8, id as u8, 1, 0, 0, 0]);
+        } else {
+            t.extend_from_slice(&[9, 16, 0, 0]);
+            for word in [id, 1, id] {
+                t.extend_from_slice(&word.to_le_bytes()); // ID, enabled, _UID
+            }
+        }
     }
-    t.extend_from_slice(&[1, 12, num_cpus as u8, 0]); // I/O APIC
+    let io_apic = if num_cpus < 255 { num_cpus as u8 } else { 0 };
+    t.extend_from_slice(&[1, 12, io_apic, 0]);
     t.extend_from_slice(&(X86_IOAPIC_BASE as u32).to_le_bytes());
     t.extend_from_slice(&0u32.to_le_bytes());
     for (irq, gsi, flags) in [(0, GSI_PIT, 0u16), (9, GSI_ACPI_SCI, 0x0d)] {
@@ -344,6 +353,9 @@ fn madt(num_cpus: u32) -> Vec<u8> {
         t.extend_from_slice(&flags.to_le_bytes());
     }
     t.extend_from_slice(&[4, 6, 0xff, 0, 0, 1]); // Local APIC NMI on every LINT1
+    if num_cpus > 255 {
+        t.extend_from_slice(&[10, 12, 0, 0, 0xff, 0xff, 0xff, 0xff, 1, 0, 0, 0]); // The same for x2APICs
+    }
     t
 }
 

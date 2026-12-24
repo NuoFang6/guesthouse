@@ -3,11 +3,12 @@
 use super::*;
 
 /// Every file that the installer puts beside the service for it.
-const ALL: [&str; 7] = [
+const ALL: [&str; 8] = [
     VMM,
     SOUND_HELPER,
     CAMERA_HELPER,
     TPM,
+    FOLDERS,
     r"firmware\OVMF_CODE.fd",
     r"firmware\OVMF_VARS.fd",
     r"firmware\OVMF_VARS.secboot.fd",
@@ -31,7 +32,9 @@ fn the_app_starts_no_machine_on_it_yet() {
     };
     let watched = Watched::default();
     let sink: Arc<dyn Sink> = Arc::<Kept>::clone(&watched.kept);
-    let refused = boot(&settings, sink, Arc::default(), GuestCtl::new(), &Running::default()).unwrap_err();
+    let refused =
+        boot(&settings, &HeldShares::default(), sink, Arc::default(), GuestCtl::new(), &Running::default())
+            .unwrap_err();
     assert_eq!(refused, NOT_YET);
     assert_eq!(watched.log(), [Event::State(State::Starting), Event::State(State::Off)]);
     assert_eq!(fs::read(Record::path(&disk)).unwrap(), before);

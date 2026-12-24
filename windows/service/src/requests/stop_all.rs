@@ -1,7 +1,7 @@
 //! What becomes of the running machines as the service itself stops: this PC shuts down, or Guesthouse is updated.
 
 use super::*;
-use guesthouse_host_windows::awake::Awake;
+use guesthouse_basics::awake::Awake;
 
 // The whole plan of the service's stop. As this PC shuts down, Windows waits 90 seconds for the service, which
 // `windows/installer/setup.ps1` asks it for, so all of it has to fit in there. A test adds it up.
@@ -11,8 +11,8 @@ use guesthouse_host_windows::awake::Awake;
 pub(crate) const GRACE: Duration = Duration::from_secs(60);
 /// How far into that the guests that are left are asked not to wait for their programs any more.
 pub(crate) const HURRY_AFTER: Duration = Duration::from_secs(40);
-/// How long the machines that are ended have after it: for their VMMs' last writes, and to take away what they had
-/// on this PC, as their port forwards.
+/// How long the machines that are ended have after it, to take away what they had on this PC, as their port
+/// forwards.
 pub(crate) const UNMAKE_WAIT: Duration = Duration::from_secs(25);
 
 /// What the service stops with.
@@ -67,9 +67,9 @@ impl<W: Work> Service<W> {
                 self.work.end(&vm_id(&name));
             }
         }
-        // An ended machine's boot ends, and its forwards are taken away, on their own threads.
-        let mut time = stops.time();
-        while time.look(clock()) < UNMAKE_WAIT && !self.still_on().is_empty() {
+        // An ended machine's boot ends, and its forwards are taken away, on their own threads. What the guests were
+        // late is taken from this, as Windows waits no longer for it.
+        while time.look(clock()) < grace + UNMAKE_WAIT && !self.still_on().is_empty() {
             thread::sleep(Duration::from_millis(50));
         }
     }

@@ -3,6 +3,7 @@
 //! nonblocking console queue. Only the log's thread waits for the disk, and only
 //! the socket thread touches client sockets.
 
+use self::log::ConsoleLog;
 use super::layout::GSI_COM1;
 use crate::devices::capped_log::CappedLog;
 use crate::devices::log_writer::LogWriter;
@@ -20,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+mod log;
 #[cfg(windows)]
 mod pipe;
 #[cfg(unix)]
@@ -59,7 +61,12 @@ struct Uart {
     stopping: bool,
     thr_irq: bool,
     asserted: bool,
-    log: Option<Arc<LogWriter<CappedLog>>>,
+    /// Whether a system has taken over from the firmware since the last reset. What the firmware's console shows comes
+    /// here too, a boot loader's menu among it.
+    system_runs: bool,
+    /// Whether a system has written something that can be seen. A guest that restarts has still said it.
+    system_said: bool,
+    log: Option<ConsoleLog>,
     socket: Option<Arc<SocketHub>>,
 }
 
@@ -77,6 +84,7 @@ impl Uart {
         self.rx_deadline = None;
         self.rx_timeout = false;
         self.thr_irq = false;
+        self.system_runs = false;
     }
 
     fn receive(&mut self, data: &[u8]) {
@@ -134,8 +142,9 @@ impl Uart {
             self.receive(&[byte]);
             return;
         }
-        if let Some(log) = &self.log {
-            log.say(byte);
+        self.system_said |= self.system_runs && byte.is_ascii_graphic();
+        if let Some(log) = &mut self.log {
+            log.put(byte);
         }
         if let Some(hub) = &self.socket {
             hub.send(byte);
@@ -290,7 +299,9 @@ impl Com1Serial {
             stopping: false,
             thr_irq: false,
             asserted: false,
-            log: log.map(|log| Arc::new(LogWriter::new(log))),
+            system_runs: false,
+            system_said: false,
+            log: log.map(|log| ConsoleLog::new(LogWriter::new(log))),
             socket: None,
         }));
         Ok(Self { irq, uart, timer: Mutex::new(None) })
@@ -299,7 +310,7 @@ impl Com1Serial {
     /// Spawn the thread that writes the log and the quiescent `com1-rx` FIFO timeout thread if they have
     /// not been started yet.
     pub fn start_threads(&self) -> io::Result<()> {
-        let log = self.uart.lock().unwrap().log.clone();
+        let log = self.log_writer();
         if let Some(log) = log {
             log.start()?;
         }
@@ -357,14 +368,36 @@ impl Com1Serial {
         }
     }
 
+    /// The guest's system has taken over from the firmware, which writes nothing more until the guest restarts.
+    pub fn system_has_started(&self) {
+        self.uart.lock().unwrap().system_runs = true;
+    }
+
+    /// Whether the guest's system has written something that can be seen, since the VMM started. Nothing does it
+    /// before [`Self::system_has_started`].
+    pub fn system_said(&self) -> bool {
+        self.uart.lock().unwrap().system_said
+    }
+
     pub fn rx_pending(&self) -> usize {
         self.uart.lock().unwrap().rx.len()
     }
 
+    /// Leaves each line out of the console log from where it has `text`, which is on one line. Attached clients
+    /// still get all of it. With no text, nothing is left out.
+    pub fn leave_out_of_log(&self, text: &str) {
+        if let Some(log) = self.uart.lock().unwrap().log.as_mut() {
+            log.leave_out(text.as_bytes());
+        }
+    }
+
+    /// To wait for it without the UART's lock, as a processor may want that meanwhile.
+    fn log_writer(&self) -> Option<Arc<LogWriter<CappedLog>>> {
+        self.uart.lock().unwrap().log.as_ref().map(ConsoleLog::writer)
+    }
+
     pub fn flush(&self) {
-        // Without the lock, as a processor may want it meanwhile.
-        let log = self.uart.lock().unwrap().log.clone();
-        if log.is_some_and(|log| !log.flush()) {
+        if self.log_writer().is_some_and(|log| !log.flush()) {
             eprintln!("guesthouse-vmm: the end of the console log could not be written");
         }
     }
@@ -407,6 +440,9 @@ impl PioDevice for Com1Serial {
         let mut st = self.uart.lock().unwrap();
         let old_len = st.rx.len();
         st.power_on_registers();
+        if let Some(log) = &mut st.log {
+            log.guest_reset();
+        }
         // Also wakes a client that waits for the old guest to make room.
         self.update(&mut st, old_len);
     }

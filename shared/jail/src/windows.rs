@@ -21,7 +21,8 @@
 //! text gets out.
 //!
 //! A program that runs a guest gets a little more, see [`machine`], and one that helps it a little less, see
-//! [`helper`]. The one that plays its sound runs as whoever hears it, see [`sound`].
+//! [`helper`]. The one that plays its sound runs as whoever hears it, see [`sound`]. One that serves a user's own files
+//! is in no container, see [`users_files`].
 
 use access::Line;
 use std::ffi::{OsStr, OsString};
@@ -75,6 +76,7 @@ mod network;
 mod own_access;
 mod sound;
 mod unjailed;
+mod users_files;
 
 pub use applied::{Applied, applied};
 pub use handed_down::{HandedDown, start_apart};
@@ -82,6 +84,7 @@ pub use named::{name_handles, take_named};
 use own_access::OwnAccess;
 pub use sound::ToPlay;
 pub use unjailed::start_unjailed;
+pub use users_files::{User, make_files_with, token_for_files};
 
 /// Process mitigations, by the bits Windows' SDK gives them in the first word of
 /// `PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY`. Each policy has four bits, and 1 in them is "always on".
@@ -94,6 +97,8 @@ mod mitigation {
     pub const NO_EXTENSION_POINTS: u64 = 1 << 32;
     /// No pages made executable after load, so no code can be written and run.
     pub const NO_DYNAMIC_CODE: u64 = 1 << 36;
+    /// No DLLs but those that Microsoft signed. Not for all, as a program may come with some of its own.
+    pub const ONLY_MICROSOFTS_IMAGES: u64 = 1 << 44;
     /// No fonts but the system's.
     pub const SYSTEM_FONTS_ONLY: u64 = 1 << 48;
     /// No DLLs from a network share.
@@ -163,6 +168,8 @@ enum Runs {
     Helper,
     /// To play a machine's sound, see [`sound`].
     Sound,
+    /// To serve a user's own files, see [`users_files`].
+    UsersFiles,
 }
 
 /// The standard handles a jailed program gets. Each is moved in and closed in the parent once the
@@ -273,9 +280,12 @@ impl Jail {
     fn container(&self) -> io::Result<Container> {
         match self.runs {
             Runs::Reader => Container::open(&self.profile),
-            Runs::Machine | Runs::Helper | Runs::Sound | Runs::Network | Runs::NetworkWithThisPc => {
-                Container::derive(&self.profile)
-            }
+            Runs::Machine
+            | Runs::Helper
+            | Runs::Sound
+            | Runs::Network
+            | Runs::NetworkWithThisPc
+            | Runs::UsersFiles => Container::derive(&self.profile),
         }
     }
 
@@ -300,9 +310,37 @@ impl Jail {
         handles: Handles,
         more: Vec<OwnedHandle>,
     ) -> io::Result<Jailed> {
+        self.start(None, program, arguments, handles, more)
+    }
+
+    /// `user` is the token that the program runs with, for a jail that is a user's.
+    fn start(
+        &self,
+        user: Option<OwnedHandle>,
+        program: &Path,
+        arguments: &[&OsStr],
+        handles: Handles,
+        more: Vec<OwnedHandle>,
+    ) -> io::Result<Jailed> {
+        let own_access = match self.runs {
+            Runs::UsersFiles => OwnAccess::for_another(&own_access::own_user()?)?,
+            _ => self.own_access()?,
+        };
+        self.start_with(own_access, user, program, arguments, handles, more)
+    }
+
+    /// The same with `own_access` for whoever may open the program.
+    fn start_with(
+        &self,
+        own_access: OwnAccess,
+        user: Option<OwnedHandle>,
+        program: &Path,
+        arguments: &[&OsStr],
+        handles: Handles,
+        more: Vec<OwnedHandle>,
+    ) -> io::Result<Jailed> {
         let container = self.container()?;
         self.let_at_files(&container)?;
-        let own_access = self.own_access()?;
         // The program of a machine is one for all of them, installed where Windows lets every container run
         // it. A line for each in its access list would only make that longer.
         let token = match self.runs {
@@ -315,6 +353,10 @@ impl Jail {
             Runs::Network => Some(machine::token(&container, &network::CAPABILITIES, &own_access)?),
             Runs::NetworkWithThisPc => Some(network::token_with_this_pc()?),
             Runs::Helper => Some(machine::token(&container, &[], &own_access)?),
+            Runs::UsersFiles => {
+                let nobody = || io::Error::new(io::ErrorKind::InvalidInput, "this jail is for a user");
+                Some(user.ok_or_else(nobody)?)
+            }
             Runs::Sound => Some(self.sounds_token(&container, &sound::CAPABILITIES, &own_access)?),
         };
         // Windows has the processes of a job in the job's own session. One that is started into another session puts
@@ -337,6 +379,8 @@ impl Jail {
         let mitigations: u64 = match self.runs {
             // Windows' libraries for sound don't load without them.
             Runs::Sound => mitigation::ALL & !mitigation::NO_WIN32K_CALLS,
+            // This one needs none but Windows' own.
+            Runs::UsersFiles => mitigation::ALL | mitigation::ONLY_MICROSOFTS_IMAGES,
             _ => mitigation::ALL,
         };
         let child_policy: u32 = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;

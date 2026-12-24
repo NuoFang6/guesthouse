@@ -33,6 +33,7 @@ fn machine(name: &str, system: System, state: State) -> Machine {
         address: None,
         remote_view: false,
         remote_port: None,
+        checked_address: None,
         console_pipe: None,
         drive: None,
         needs_owner: false,
@@ -96,6 +97,28 @@ fn on_a_running_machines_page_its_own_actions_come_first_then_the_others_then_th
     assert_eq!(list[0].group.heading(), "gaming · Running");
     assert_eq!(list[1].spoken(), "Shut Down, asks its guest, gaming");
     assert_eq!(list[7].spoken(), "Start media, boots it");
+}
+
+#[test]
+fn a_screen_on_the_own_vmm_is_there_for_as_long_as_the_machine_runs() {
+    for system in [System::Windows, System::Linux] {
+        // A server without a desktop, not set up yet, and with no address.
+        let it = |state, vmm_backend| Machine {
+            set_up: false,
+            desktop: None,
+            vmm_backend,
+            ..machine("new", system, state)
+        };
+        for state in [State::Running, State::Paused, State::Stopping, State::StoppingStalled] {
+            assert!(can_open_screen(&it(state, VmmBackend::Native), false), "{system:?} {state:?}");
+            assert!(!can_open_screen(&it(state, VmmBackend::HyperV), false), "{system:?} {state:?}");
+        }
+        for state in [State::Off, State::Starting, State::Installing, State::Failed] {
+            assert!(!can_open_screen(&it(state, VmmBackend::Native), true), "{system:?} {state:?}");
+        }
+        let nobodys = Machine { needs_owner: true, ..it(State::Running, VmmBackend::Native) };
+        assert!(!can_open_screen(&nobodys, true));
+    }
 }
 
 #[test]

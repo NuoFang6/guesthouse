@@ -10,6 +10,7 @@
 //! - `control`: a running machine asked by the trait every host asks its own through.
 //! - `native_control`: the same for one on Guesthouse's own VMM.
 //! - `network`: computenetwork.dll, the network a machine's card is plugged into.
+//! - `switch_port`: vmsif.dll, a card on such a network for a machine that HCS doesn't run.
 //! - `adapters`: the host's network adapters, and which of them a machine can be bridged onto.
 //! - `services`: whether a Windows service is installed and running, and in which process.
 //! - `signed_in`: who is signed in at the console, for what a service starts for them.
@@ -84,6 +85,8 @@ pub mod serial;
 pub mod services;
 #[cfg(windows)]
 pub mod signed_in;
+#[cfg(windows)]
+pub mod switch_port;
 #[cfg(windows)]
 pub mod system;
 #[cfg(windows)]
