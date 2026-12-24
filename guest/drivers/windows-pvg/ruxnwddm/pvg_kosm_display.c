@@ -277,8 +277,5 @@ void kosm_display_dpc(RUXNWDDM_KOSM *kosm)
 	if (shown > kosm->show_done) {
 		kosm->show_done = shown;
 		kosm_count_add(kosm, &kosm->counts.shown, 1);
-		if (kosm->adapter)
-			InterlockedExchange64(&kosm->adapter->flip.last_swap_done_it,
-					      (LONG64)KeQueryInterruptTime());
 	}
 }

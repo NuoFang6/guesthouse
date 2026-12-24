@@ -57,7 +57,7 @@ static void fill_info(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_info *info)
 	info->commits = a->commits;
 	info->power_state = (unsigned int)a->adapter_power;
 	info->irqs = (unsigned long long)a->irqs;
-	info->vsync_enabled = a->flip.vsync_enabled;
+	info->vsync_enabled = !!a->flip.vsync_enabled;
 	info->devices = (unsigned long long)a->counts.devices;
 	info->contexts = (unsigned long long)a->counts.contexts;
 	info->processes = (unsigned long long)a->counts.processes;
