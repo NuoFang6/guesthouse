@@ -101,6 +101,9 @@ pub struct Session {
     /// Pending outbound extended transfers and recent guest delivery acknowledgements.
     pending: VecDeque<u64>,
     delivered: VecDeque<(u64, Result<(), String>)>,
+    /// Pending drop target reservations and recent settled/refused answers.
+    pending_drops: VecDeque<u64>,
+    settled_drops: VecDeque<(u64, Result<String, String>)>,
 }
 
 struct MacOffer {
@@ -190,6 +193,12 @@ impl Session {
             && self.guest_kinds.iter().any(|k| k == kind)
     }
 
+    /// Whether the guest answers a drop's reservation. One that does not takes the window it finds
+    /// when the files come.
+    pub fn settles_drops(&self) -> bool {
+        self.version >= 2 && self.guest_kinds.iter().any(|k| k == wire::DROP_TARGET)
+    }
+
     /// A user explicitly requested this copy. Even identical contents may need sending
     /// again, and nothing should be kept for a future hello.
     pub fn send_once(&mut self, id: u64, kind: &str, body: Arc<Vec<u8>>) -> Option<Out> {
@@ -226,10 +235,61 @@ impl Session {
             self.host_copied();
             self.guest_copied();
             self.texts.forget();
+        } else {
+            self.pending_drops.retain(|&at| at != id);
+            self.settled_drops.retain(|(at, _)| *at != id);
         }
         self.track(id);
         let header = wire::data_line(id, kind, body.len() as u64, &wire::sha256(&body));
         Some(Out::Data { header, body })
+    }
+
+    /// Asks the guest to settle the drop target for `id` before packing starts.
+    pub fn reserve_drop(&mut self, id: u64) -> Option<Out> {
+        if !self.supports(wire::DROP) {
+            return None;
+        }
+        self.settled_drops.retain(|(at, _)| *at != id);
+        self.pending_drops.retain(|&at| at != id);
+        if self.pending_drops.len() >= MAX_DELIVERIES {
+            self.pending_drops.pop_front();
+        }
+        self.pending_drops.push_back(id);
+        Some(Out::Line(wire::drop_line(id)))
+    }
+
+    /// Frees a pending or settled drop reservation on the guest if the guest may still hold one.
+    pub fn cancel_drop(&mut self, id: u64) -> Option<Out> {
+        let was_pending = self.take_pending_drop(id);
+        let was_settled_ok =
+            self.settled_drops.iter().rev().find(|(at, _)| *at == id).is_some_and(|(_, res)| res.is_ok());
+        self.settled_drops.retain(|(at, _)| *at != id);
+        if (was_pending || was_settled_ok) && self.supports(wire::DROP) {
+            Some(Out::Line(wire::cancel_drop_line(id)))
+        } else {
+            None
+        }
+    }
+
+    pub fn drop_settled(&self, id: u64) -> Option<Result<String, String>> {
+        self.settled_drops.iter().rev().find(|(at, _)| *at == id).map(|(_, res)| res.clone())
+    }
+
+    fn take_pending_drop(&mut self, id: u64) -> bool {
+        if let Some(pos) = self.pending_drops.iter().position(|&at| at == id) {
+            self.pending_drops.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn record_drop_settled(&mut self, id: u64, result: Result<String, String>) {
+        self.settled_drops.retain(|(at, _)| *at != id);
+        if self.settled_drops.len() >= MAX_DELIVERIES {
+            self.settled_drops.pop_front();
+        }
+        self.settled_drops.push_back((id, result));
     }
 
     fn track(&mut self, id: u64) {
@@ -351,12 +411,17 @@ impl Session {
                 self.offer_new = true;
             }
             Word::Gone(id) if self.offer.as_ref().is_some_and(|offer| offer.id == id) => self.host_copied(),
+            Word::DropSettled { id, folder } if v2 && self.take_pending_drop(id) => {
+                self.record_drop_settled(id, Ok(folder));
+            }
             Word::Refuse { id, why } if v2 => {
                 if self.take_pending(id) {
                     if self.image.as_ref().is_some_and(|image| image.id == id) {
                         self.shared_image = None;
                     }
                     self.record_delivery(id, Err(why));
+                } else if self.take_pending_drop(id) {
+                    self.record_drop_settled(id, Err(why));
                 } else if self.asked == Some(id) {
                     self.asked = None;
                     self.fetched = Some((id, Err(FetchError::Refused(why))));
@@ -480,6 +545,9 @@ impl Session {
         self.mac_offer = None;
         while let Some(id) = self.pending.pop_front() {
             self.record_delivery(id, Err("Guest clipboard disconnected".into()));
+        }
+        while let Some(id) = self.pending_drops.pop_front() {
+            self.record_drop_settled(id, Err("Guest clipboard disconnected".into()));
         }
         self.reading = None;
         self.late = None;

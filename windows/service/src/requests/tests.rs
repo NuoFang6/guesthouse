@@ -1,4 +1,5 @@
 use super::*;
+use crate::waits::{self, wait_until};
 use guesthouse_control::{Machine, SnapshotInfo, System};
 use guesthouse_host_windows::guest_ctl::LineWriter;
 use guesthouse_remote_view_core::ctl_wire::{answer_lines, read_request};
@@ -519,21 +520,13 @@ fn status(service: &Arc<Service<Pretend>>) -> Vec<Machine> {
     }
 }
 
+#[track_caller]
 fn wait_for(service: &Arc<Service<Pretend>>, name: &str, state: State) {
-    let started = std::time::Instant::now();
-    // Far more than it takes even on a busy PC.
-    while started.elapsed() < Duration::from_secs(120) {
-        if service
-            .machines()
-            .lock()
-            .get(name)
-            .is_some_and(|entry| entry.state == state && (state != State::Off || entry.idle()))
-        {
-            return;
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-    panic!("{name} never became {state:?}: {:?}", network::log(service, name));
+    let is_so = || {
+        let machines = service.machines().lock();
+        machines.get(name).is_some_and(|entry| entry.state == state && (state != State::Off || entry.idle()))
+    };
+    wait_until(&format!("{name} being {state:?}"), || network::log(service, name), is_so);
 }
 
 #[test]
@@ -614,7 +607,7 @@ fn a_watcher_gets_what_happened_and_what_happens_until_it_goes() {
     assert_eq!(received.recv().unwrap(), Answer::Event { event: Event::State(State::Installing) });
     ask(&service, Request::Start { name: "win".into() });
     let running = Answer::Event { event: Event::State(State::Running) };
-    while received.recv_timeout(Duration::from_secs(2)).unwrap() != running {}
+    while received.recv_timeout(waits::LIMIT).unwrap() != running {}
     // The window closes its end: the watch ends with the next event.
     drop(received);
     ask(&service, Request::Stop { name: "win".into() });
@@ -653,7 +646,7 @@ fn machines_left_running_are_ended_when_the_service_starts_and_stops() {
 
     ask(&again, Request::Start { name: "win".into() });
     wait_for(&again, "win", State::Running);
-    again.stop_all(Duration::from_secs(2));
+    again.stop_all(waits::LIMIT);
     assert!(again.machines().lock()["win"].idle(), "asked to shut down, it did");
 }
 

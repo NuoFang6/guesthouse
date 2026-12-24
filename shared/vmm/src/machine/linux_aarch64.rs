@@ -184,7 +184,9 @@ impl Arm64KvmAssembledTopology {
     }
 
     fn flush(&self) -> Result<(), String> {
-        let mut errors = flush_disks(PAUSE_PATIENCE, self.nvme.iter(), &self.blk_devices, &self.sata_disks);
+        let stick = self.xhci.as_ref().and_then(|x| x.stick.as_ref());
+        let mut errors =
+            flush_disks(PAUSE_PATIENCE, self.nvme.iter(), &self.blk_devices, &self.sata_disks, stick);
         if let Some(vars) = &self.pflash1
             && let Err(e) = vars.sync()
         {
@@ -197,7 +199,8 @@ impl Arm64KvmAssembledTopology {
     #[cfg(any(test, target_arch = "aarch64"))]
     fn last_saves(&self) -> Result<Arc<LastSaves>, String> {
         let nvram = self.pflash1.clone().map(|vars| move || vars.sync());
-        last_saves(self.nvme.iter(), &self.blk_devices, &self.sata_disks, nvram, self.tpm_crb.as_ref())
+        let stick = self.xhci.as_ref().and_then(|x| x.stick.as_ref());
+        last_saves(self.nvme.iter(), &self.blk_devices, &self.sata_disks, stick, nvram, self.tpm_crb.as_ref())
     }
 }
 

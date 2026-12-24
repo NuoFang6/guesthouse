@@ -157,14 +157,21 @@ pub(super) fn net(service: &Arc<Service<Pretend>>) -> std::sync::MutexGuard<'_, 
 
 /// Waits for the double's Windows to be as `ready` says, as the forwards are made on a thread of
 /// their own.
+#[track_caller]
 pub(super) fn wait_net(service: &Arc<Service<Pretend>>, ready: impl Fn(&NetState) -> bool) {
-    for _ in 0..400 {
-        if ready(&net(service)) {
-            return;
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-    panic!("Windows never came to be as expected: {:?}", net(service).calls);
+    wait_until("Windows' network being as expected", || net(service).calls.clone(), || ready(&net(service)));
+}
+
+/// Waits for the log of a machine to have a problem that `is_it` knows.
+#[track_caller]
+pub(super) fn wait_for_problem(
+    service: &Arc<Service<Pretend>>,
+    name: &str,
+    what: &str,
+    is_it: impl Fn(&str) -> bool,
+) {
+    let told = || problems(service, name).iter().any(|problem| is_it(problem));
+    wait_until(&format!("{name}'s log saying {what}"), || log(service, name), told);
 }
 
 pub(super) fn log(service: &Arc<Service<Pretend>>, name: &str) -> Vec<Event> {
@@ -273,12 +280,11 @@ fn a_forward_leads_only_to_an_address_where_the_machines_own_card_answers() {
     for said in [THIS_PC, device] {
         service.machines().tell("win", Event::Report(format!("address: {said}")));
         wait_net(service, |net| net.proxies.is_empty() && net.rules.is_empty());
-        thread::sleep(Duration::from_millis(300));
-        assert!(net(service).proxies.is_empty(), "nothing leads to {said}");
-        let said_why = problems(service, "win").iter().any(|problem| {
+        wait_for_problem(service, "win", &format!("why nothing leads to {said}"), |problem| {
             problem.starts_with("No port forwards are made") && problem.contains(&said.to_string())
         });
-        assert!(said_why, "{:?}", problems(service, "win"));
+        thread::sleep(Duration::from_millis(300));
+        assert!(net(service).proxies.is_empty(), "nothing leads to {said}");
     }
     assert!(
         !net(service).calls.iter().any(|call| call.contains("192.168.1.20") || call.contains("10.0.0.5"))
@@ -337,8 +343,8 @@ fn a_forward_that_cant_be_made_is_a_line_in_the_log_and_the_machine_still_runs()
     let wanted = with_forwards(&[forward(80, 80), forward(81, 81), forward(82, 82), forward(83, 83)]);
     assert_eq!(change(service, wanted), [Answer::Ok]);
     start_and_run(service, "win");
-    wait_net(service, |net| net.calls.len() >= 5);
-    thread::sleep(Duration::from_millis(100));
+    // The last one, and told once its rule is gone again.
+    wait_for_problem(service, "win", "that port 83 isn't forwarded", |problem| problem.contains("Port 83"));
     {
         let net = net(service);
         assert_eq!(
@@ -571,7 +577,7 @@ fn forwards_are_taken_away_of_a_machine_the_service_ends_as_it_stops() {
     change(service, with_forwards(&[forward(8080, 80)]));
     start_and_run(service, "win");
     wait_net(service, |net| net.proxies.len() == 1);
-    service.stop_all(Duration::from_secs(5));
+    service.stop_all(waits::LIMIT);
     let net = net(service);
     assert!(net.proxies.is_empty() && net.rules.is_empty());
 }

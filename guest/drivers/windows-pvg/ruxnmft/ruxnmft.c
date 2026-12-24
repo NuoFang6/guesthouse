@@ -8,13 +8,16 @@
 #include <mferror.h>
 #include <stdlib.h>
 #include <string.h>
-#include "vdec_proto.h"
+#include "bitstream.h"
+#include "colour.h"
+#include "nv12.h"
 
 struct vdec_conn;
 typedef BOOL (*vdec_frame_cb)(void *ctx, uint32_t w, uint32_t h, uint64_t pts,
 			      BYTE *nv12, uint32_t nv12_bytes);
 struct vdec_conn *vdec_open(uint32_t codec, uint32_t width, uint32_t height,
 			    const void *extradata, uint32_t extra_len);
+BOOL vdec_probe(struct vdec_conn *c, uint32_t codec);
 BOOL vdec_decode(struct vdec_conn *c, const void *au, uint32_t len, uint64_t pts, uint64_t dur,
 		 vdec_frame_cb on_frame, void *ctx);
 BOOL vdec_drain(struct vdec_conn *c, vdec_frame_cb on_frame, void *ctx);
@@ -34,6 +37,8 @@ struct decoded_frame {
 	uint32_t h;
 	uint64_t pts;
 	LONGLONG duration;
+	struct mf_colour colour;
+	BOOL discontinuity;
 };
 
 /* Input is taken while fewer than MAX_OUT_QUEUE frames wait. One input, or a drain, can bring up
@@ -59,6 +64,11 @@ struct ruxn_mft {
 	UINT32 header_len;
 	IMFMediaType *out_type;
 	UINT64 out_size; /* negotiated MF_MT_FRAME_SIZE, independent of queued changes */
+	struct mf_colour input_colour, colour, out_colour;
+	struct video_sequence sequence;
+	BYTE *unit;
+	size_t capacity;
+	BOOL started, need_clean;
 	uint32_t codec;
 	uint32_t width;
 	uint32_t height;
@@ -121,6 +131,9 @@ static BOOL on_vdec_frame(void *ctx, uint32_t w, uint32_t h, uint64_t pts,
 	m->queue[tail].h = h;
 	m->queue[tail].pts = pts;
 	m->queue[tail].duration = pending_take(m, (LONGLONG)pts);
+	m->queue[tail].colour = m->colour;
+	m->queue[tail].discontinuity = m->discontinuity;
+	m->discontinuity = FALSE;
 	/* A single DECODE can return both sides of a resolution change.
 	 * Advertise only the geometry at the head of the output queue. */
 	if (!m->q_count) {
@@ -156,6 +169,7 @@ static ULONG STDMETHODCALLTYPE mft_release(IMFTransform *This)
 		free_queue(m);
 		if (m->conn) vdec_close(m->conn);
 		free(m->header);
+		free(m->unit);
 		if (m->in_type) IMFMediaType_Release(m->in_type);
 		if (m->out_type) IMFMediaType_Release(m->out_type);
 		DeleteCriticalSection(&m->lock);
@@ -208,7 +222,7 @@ static HRESULT STDMETHODCALLTYPE mft_get_out_info(IMFTransform *T, DWORD id, MFT
 	uint32_t w = m->width ? m->width : 640;
 	uint32_t h = m->height ? m->height : 360;
 	LeaveCriticalSection(&m->lock);
-	info->cbSize = w * h + w * ((h + 1) / 2);
+	info->cbSize = nv12_sample_bytes(w, h);
 	info->cbAlignment = 16;
 	return S_OK;
 }
@@ -219,19 +233,49 @@ static HRESULT STDMETHODCALLTYPE mft_get_out_attrs(IMFTransform *T, DWORD id, IM
 static HRESULT STDMETHODCALLTYPE mft_del_in(IMFTransform *T, DWORD id) { (void)T; (void)id; return E_NOTIMPL; }
 static HRESULT STDMETHODCALLTYPE mft_add_in(IMFTransform *T, DWORD n, DWORD *ids) { (void)T; (void)n; (void)ids; return E_NOTIMPL; }
 
+static BOOL temporal(uint32_t codec)
+{
+	return codec == VDEC_CODEC_VP9 || codec == VDEC_CODEC_AV1;
+}
+
+/* OPEN checks both the hardware and the version of the helper. The port has only one owner. */
+static BOOL available(struct ruxn_mft *m, uint32_t codec)
+{
+	if (m->conn) return m->codec == codec || vdec_probe(m->conn, codec);
+	struct vdec_conn *c = vdec_open(codec, 0, 0, NULL, 0);
+	if (!c) return FALSE;
+	vdec_close(c);
+	return TRUE;
+}
+
 static HRESULT STDMETHODCALLTYPE mft_get_in_avail(IMFTransform *T, DWORD id, DWORD idx, IMFMediaType **type)
 {
-	(void)T;
+	struct ruxn_mft *m = mft_of(T);
 	if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
 	if (!type) return E_POINTER;
-	if (idx > 1) return MF_E_NO_MORE_TYPES;
+	if (idx > 3) return MF_E_NO_MORE_TYPES;
+	const GUID *sub = idx == 0 ? &MFVideoFormat_H264 : &MFVideoFormat_HEVC;
+	if (idx >= 2) {
+		EnterCriticalSection(&m->lock);
+		BOOL vp9 = available(m, VDEC_CODEC_VP9);
+		if (vp9 && idx == 2) sub = &MFVideoFormat_VP90;
+		else if (idx == (vp9 ? 3u : 2u) && available(m, VDEC_CODEC_AV1)) sub = &MFVideoFormat_AV1;
+		else sub = NULL;
+		LeaveCriticalSection(&m->lock);
+		if (!sub) return MF_E_NO_MORE_TYPES;
+	}
 	IMFMediaType *mt = NULL;
 	HRESULT hr = MFCreateMediaType(&mt);
 	if (FAILED(hr)) return hr;
 	IMFMediaType_SetGUID(mt, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
-	IMFMediaType_SetGUID(mt, &MF_MT_SUBTYPE, idx == 0 ? &MFVideoFormat_H264 : &MFVideoFormat_HEVC);
+	IMFMediaType_SetGUID(mt, &MF_MT_SUBTYPE, sub);
 	*type = mt;
 	return S_OK;
+}
+
+static struct mf_colour next_colour(const struct ruxn_mft *m)
+{
+	return m->q_count ? m->queue[m->q_head].colour : m->colour;
 }
 
 static HRESULT STDMETHODCALLTYPE mft_get_out_avail(IMFTransform *T, DWORD id, DWORD idx, IMFMediaType **type)
@@ -246,27 +290,22 @@ static HRESULT STDMETHODCALLTYPE mft_get_out_avail(IMFTransform *T, DWORD id, DW
 	IMFMediaType_SetGUID(mt, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
 	IMFMediaType_SetGUID(mt, &MF_MT_SUBTYPE, &MFVideoFormat_NV12);
 	IMFMediaType_SetUINT32(mt, &MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-	/* VideoToolbox always returns video-range NV12, including for
-	 * full-range sources. Preserve an explicit input matrix. */
-	IMFMediaType_SetUINT32(mt, &MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
 	EnterCriticalSection(&m->lock);
 	if (!m->in_type) {
 		LeaveCriticalSection(&m->lock);
 		IMFMediaType_Release(mt);
 		return MF_E_TRANSFORM_TYPE_NOT_SET;
 	}
-	UINT32 matrix;
-	if (SUCCEEDED(IMFMediaType_GetUINT32(m->in_type, &MF_MT_YUV_MATRIX, &matrix)))
-		IMFMediaType_SetUINT32(mt, &MF_MT_YUV_MATRIX, matrix);
+	set_colour(mt, next_colour(m));
 	UINT32 w = m->width ? m->width : 640, h = m->height ? m->height : 360;
 	LeaveCriticalSection(&m->lock);
 	IMFMediaType_SetUINT64(mt, &MF_MT_FRAME_SIZE, ((UINT64)w << 32) | h);
+	IMFMediaType_SetUINT32(mt, &MF_MT_DEFAULT_STRIDE, nv12_stride(w));
 	*type = mt;
 	return S_OK;
 }
 
-/* The input types take Annex B samples. Their optional sequence header
- * has the same start codes. Bound the copy before asking for the blob. */
+/* H.264 and HEVC use Annex B start codes in both the samples and the media type. */
 static BOOL valid_header(const BYTE *p, UINT32 len, uint32_t codec)
 {
 	unsigned counts[3] = {0};
@@ -289,7 +328,8 @@ static BOOL valid_header(const BYTE *p, UINT32 len, uint32_t codec)
 	return counts[0] || counts[1] || counts[2];
 }
 
-static HRESULT sequence_header(IMFMediaType *type, uint32_t codec, BYTE **header, UINT32 *len)
+static HRESULT sequence_header(IMFMediaType *type, uint32_t codec, BYTE **header, UINT32 *len,
+			       struct video_sequence *seq)
 {
 	UINT32 size = 0;
 	HRESULT hr = IMFMediaType_GetBlobSize(type, &MF_MT_MPEG_SEQUENCE_HEADER, &size);
@@ -299,6 +339,14 @@ static HRESULT sequence_header(IMFMediaType *type, uint32_t codec, BYTE **header
 	BYTE *p = malloc(size);
 	if (!p) return E_OUTOFMEMORY;
 	hr = IMFMediaType_GetBlob(type, &MF_MT_MPEG_SEQUENCE_HEADER, p, size, len);
+	if (temporal(codec)) {
+		/* These codecs have no OPEN payload. The sequence travels with each AV1 unit. */
+		BOOL valid = SUCCEEDED(hr) && *len == size &&
+			(codec == VDEC_CODEC_VP9 ? vp9_config(seq, p, size) : av1_header(seq, p, size));
+		free(p);
+		*len = 0;
+		return valid ? S_OK : MF_E_INVALIDMEDIATYPE;
+	}
 	if (FAILED(hr) || *len != size || !valid_header(p, size, codec)) {
 		free(p);
 		return MF_E_INVALIDMEDIATYPE;
@@ -331,6 +379,8 @@ static HRESULT STDMETHODCALLTYPE mft_set_in(IMFTransform *T, DWORD id, IMFMediaT
 	uint32_t codec = 0;
 	if (IsEqualGUID(&sub, &MFVideoFormat_H264)) codec = VDEC_CODEC_H264;
 	else if (IsEqualGUID(&sub, &MFVideoFormat_HEVC) || IsEqualGUID(&sub, &MFVideoFormat_HEVC_ES)) codec = VDEC_CODEC_HEVC;
+	else if (IsEqualGUID(&sub, &MFVideoFormat_VP90)) codec = VDEC_CODEC_VP9;
+	else if (IsEqualGUID(&sub, &MFVideoFormat_AV1)) codec = VDEC_CODEC_AV1;
 	else return MF_E_INVALIDMEDIATYPE;
 	UINT32 w = 0, h = 0;
 	UINT64 wh = 0;
@@ -341,11 +391,15 @@ static HRESULT STDMETHODCALLTYPE mft_set_in(IMFTransform *T, DWORD id, IMFMediaT
 	}
 	BYTE *header = NULL;
 	UINT32 header_len = 0;
-	HRESULT hr = sequence_header(type, codec, &header, &header_len);
+	struct video_sequence seq = {0};
+	HRESULT hr = sequence_header(type, codec, &header, &header_len, &seq);
 	if (FAILED(hr)) return hr;
 	if (flags & MFT_SET_TYPE_TEST_ONLY) {
 		free(header);
-		return S_OK;
+		EnterCriticalSection(&m->lock);
+		BOOL supported = !temporal(codec) || available(m, codec);
+		LeaveCriticalSection(&m->lock);
+		return supported ? S_OK : MF_E_INVALIDMEDIATYPE;
 	}
 	EnterCriticalSection(&m->lock);
 	/* Only one handle can own the port. Publish the new type only if
@@ -355,8 +409,9 @@ static HRESULT STDMETHODCALLTYPE mft_set_in(IMFTransform *T, DWORD id, IMFMediaT
 	free_queue(m);
 	if (!m->conn) {
 		free(header);
+		m->need_clean = m->discontinuity = TRUE;
 		LeaveCriticalSection(&m->lock);
-		return MF_E_HW_MFT_FAILED_START_STREAMING;
+		return temporal(codec) ? MF_E_INVALIDMEDIATYPE : MF_E_HW_MFT_FAILED_START_STREAMING;
 	}
 	IMFMediaType_AddRef(type);
 	if (m->in_type) IMFMediaType_Release(m->in_type);
@@ -365,9 +420,15 @@ static HRESULT STDMETHODCALLTYPE mft_set_in(IMFTransform *T, DWORD id, IMFMediaT
 	m->header_len = header_len;
 	m->in_type = type;
 	m->discontinuity = FALSE;
+	m->started = FALSE;
+	m->need_clean = FALSE;
+	m->sequence = seq;
+	m->input_colour = input_colour(type);
+	m->colour = output_colour(m->input_colour, codec, seq.colour);
+	if (codec == VDEC_CODEC_VP9) m->input_colour = m->colour; /* vpcC is container colour too */
 	m->codec = codec;
-	m->width = w;
-	m->height = h;
+	m->width = w ? w : seq.width;
+	m->height = h ? h : seq.height;
 	LeaveCriticalSection(&m->lock);
 	return S_OK;
 }
@@ -392,7 +453,10 @@ static HRESULT STDMETHODCALLTYPE mft_set_out(IMFTransform *T, DWORD id, IMFMedia
 	IMFMediaType_GetUINT64(type, &MF_MT_FRAME_SIZE, &size);
 	EnterCriticalSection(&m->lock);
 	UINT64 next = ((UINT64)m->width << 32) | m->height;
-	if (size && next && size != next) {
+	struct mf_colour colour = next_colour(m);
+	UINT32 stride = 0;
+	if (temporal(m->codec)) IMFMediaType_GetUINT32(type, &MF_MT_DEFAULT_STRIDE, &stride);
+	if ((size && next && size != next) || (stride && m->width && stride != nv12_stride(m->width))) {
 		LeaveCriticalSection(&m->lock);
 		return MF_E_INVALIDMEDIATYPE;
 	}
@@ -400,10 +464,27 @@ static HRESULT STDMETHODCALLTYPE mft_set_out(IMFTransform *T, DWORD id, IMFMedia
 		LeaveCriticalSection(&m->lock);
 		return S_OK;
 	}
-	IMFMediaType_AddRef(type);
+	/* A client can supply just NV12 and the size. Report the actual colours even then,
+	 * without changing the caller's media type. */
+	if (temporal(m->codec)) {
+		IMFMediaType *copy = NULL;
+		HRESULT hr = MFCreateMediaType(&copy);
+		if (SUCCEEDED(hr)) hr = IMFMediaType_CopyAllItems(type, (IMFAttributes *)copy);
+		if (FAILED(hr)) {
+			if (copy) IMFMediaType_Release(copy);
+			LeaveCriticalSection(&m->lock);
+			return hr;
+		}
+		set_colour(copy, colour);
+		if (m->width) IMFMediaType_SetUINT32(copy, &MF_MT_DEFAULT_STRIDE, nv12_stride(m->width));
+		type = copy;
+	} else {
+		IMFMediaType_AddRef(type);
+	}
 	if (m->out_type) IMFMediaType_Release(m->out_type);
 	m->out_type = type;
 	m->out_size = size ? size : next;
+	m->out_colour = colour;
 	LeaveCriticalSection(&m->lock);
 	return S_OK;
 }
@@ -464,6 +545,7 @@ static void lose_session(struct ruxn_mft *m)
 	vdec_close(m->conn);
 	m->conn = NULL;
 	m->discontinuity = TRUE;
+	m->need_clean = TRUE;
 }
 
 static HRESULT STDMETHODCALLTYPE mft_proc_msg(IMFTransform *T, MFT_MESSAGE_TYPE msg, ULONG_PTR param)
@@ -474,6 +556,7 @@ static HRESULT STDMETHODCALLTYPE mft_proc_msg(IMFTransform *T, MFT_MESSAGE_TYPE 
 	EnterCriticalSection(&m->lock);
 	if (msg == MFT_MESSAGE_COMMAND_FLUSH) {
 		free_queue(m);
+		if (m->started) m->need_clean = TRUE;
 		if (m->conn && !vdec_flush(m->conn)) hr = MF_E_HW_MFT_FAILED_START_STREAMING;
 	} else if (msg == MFT_MESSAGE_COMMAND_DRAIN) {
 		/* End of stream: the frames still held for display order come out now; ProcessOutput
@@ -508,21 +591,69 @@ static BOOL clean_point(IMFSample *sample, uint32_t codec, const BYTE *p, DWORD 
 	return FALSE;
 }
 
+static HRESULT temporal_unit(struct ruxn_mft *m, IMFSample *sample, const BYTE *ptr, DWORD len, struct video_unit *u)
+{
+	UINT32 gap = 0;
+	if (SUCCEEDED(IMFSample_GetUINT32(sample, &MFSampleExtension_Discontinuity, &gap)) && gap) {
+		m->discontinuity = TRUE;
+		/* The very first sample can carry this flag and use the media type's av1C. */
+		if (m->started) {
+			m->need_clean = TRUE;
+			if (m->conn && !vdec_flush(m->conn)) lose_session(m);
+		}
+	}
+	struct video_sequence seq = m->sequence;
+	if (m->codec == VDEC_CODEC_AV1) {
+		size_t need = len + sizeof(seq.av1) + 4; /* a final OBU without a size */
+		if (need > VDEC_MAX_AU) need = VDEC_MAX_AU;
+		if (m->capacity < need) {
+			BYTE *tmp = realloc(m->unit, need);
+			if (!tmp) return E_OUTOFMEMORY;
+			m->unit = tmp;
+			m->capacity = need;
+		}
+		if (!av1_sample(&seq, ptr, len, u, m->unit, m->capacity)) return MF_E_INVALID_STREAM_DATA;
+	} else if (!vp9_sample(&seq, ptr, len, u)) {
+		return MF_E_INVALID_STREAM_DATA;
+	}
+	m->sequence = seq;
+	m->colour = output_colour(m->input_colour, m->codec, seq.colour);
+	return S_OK;
+}
+
 static HRESULT submit(struct ruxn_mft *m, IMFSample *sample, BYTE *ptr, DWORD len, LONGLONG pts, LONGLONG dur)
 {
-	if (!len || len > VDEC_MAX_AU) return MF_E_INVALID_STREAM_DATA;
+	if (!len || len > VDEC_MAX_AU) {
+		if (temporal(m->codec)) lose_session(m);
+		return MF_E_INVALID_STREAM_DATA;
+	}
+	struct video_unit u = {.data = ptr, .len = len, .show = true};
+	BOOL is_temporal = temporal(m->codec);
+	if (is_temporal) {
+		HRESULT hr = temporal_unit(m, sample, ptr, len, &u);
+		if (FAILED(hr)) {
+			lose_session(m);
+			return hr;
+		}
+		if (!u.len || (m->need_clean && !u.clean)) return S_OK;
+		m->started = TRUE;
+		m->need_clean = FALSE;
+	}
 	/* On a transient loss consume dependent pictures without producing
 	 * output. ProcessOutput asks for more input until a clean point.
 	 * Retry the current AU once if it was itself that clean point. */
 	for (unsigned attempt = 0; attempt < 2; ++attempt) {
 		BOOL opening = !m->conn;
 		if (opening) {
-			if (!clean_point(sample, m->codec, ptr, len)) return S_OK;
+			if (!(is_temporal ? u.clean : clean_point(sample, m->codec, ptr, len))) return S_OK;
 			m->conn = vdec_open(m->codec, m->width, m->height, m->header, m->header_len);
 			if (!m->conn) return MF_E_HW_MFT_FAILED_START_STREAMING;
+			m->need_clean = FALSE;
 		}
-		pending_add(m, pts, dur);
-		if (vdec_decode(m->conn, ptr, len, (uint64_t)pts, (uint64_t)dur, on_vdec_frame, m))
+		uint32_t before = m->q_count;
+		if (u.show) pending_add(m, pts, dur);
+		if (vdec_decode(m->conn, u.data, (uint32_t)u.len, (uint64_t)pts, (uint64_t)dur, on_vdec_frame, m) &&
+		    (!is_temporal || m->q_count == before + u.show))
 			return S_OK;
 		BOOL rejected = vdec_rejected(m->conn);
 		lose_session(m);
@@ -530,6 +661,19 @@ static HRESULT submit(struct ruxn_mft *m, IMFSample *sample, BYTE *ptr, DWORD le
 		if (opening) break;
 	}
 	return MF_E_HW_MFT_FAILED_START_STREAMING;
+}
+
+/* A player can retry a shown sample. Check a copy before touching the decoder,
+ * even when the sample also carries a discontinuity or a new sequence. */
+static HRESULT untimed_sample(const struct ruxn_mft *m, const BYTE *ptr, DWORD len)
+{
+	if (!temporal(m->codec)) return MF_E_NO_SAMPLE_TIMESTAMP;
+	struct video_sequence seq = m->sequence;
+	struct video_unit u;
+	bool valid = m->codec == VDEC_CODEC_AV1 ? av1_sample(&seq, ptr, len, &u, NULL, VDEC_MAX_AU)
+					       : vp9_sample(&seq, ptr, len, &u);
+	if (!valid) return MF_E_INVALID_STREAM_DATA;
+	return u.show ? MF_E_NO_SAMPLE_TIMESTAMP : S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE mft_proc_input(IMFTransform *T, DWORD id, IMFSample *sample, DWORD flags)
@@ -547,7 +691,6 @@ static HRESULT STDMETHODCALLTYPE mft_proc_input(IMFTransform *T, DWORD id, IMFSa
 		LeaveCriticalSection(&m->lock);
 		return MF_E_NOTACCEPTING;
 	}
-	m->draining = FALSE;
 	IMFMediaBuffer *buf = NULL;
 	HRESULT hr = IMFSample_ConvertToContiguousBuffer(sample, &buf);
 	if (FAILED(hr)) { LeaveCriticalSection(&m->lock); return hr; }
@@ -556,14 +699,14 @@ static HRESULT STDMETHODCALLTYPE mft_proc_input(IMFTransform *T, DWORD id, IMFSa
 	if (SUCCEEDED(hr)) {
 		LONGLONG pts = 0, dur = 0;
 		if (FAILED(IMFSample_GetSampleTime(sample, &pts))) {
-			IMFMediaBuffer_Unlock(buf);
-			IMFMediaBuffer_Release(buf);
-			LeaveCriticalSection(&m->lock);
-			return MF_E_NO_SAMPLE_TIMESTAMP;
+			hr = untimed_sample(m, ptr, cur_len);
+			pts = 0;
 		}
-		if (FAILED(IMFSample_GetSampleDuration(sample, &dur)) || dur < 0)
-			dur = 0;
-		hr = submit(m, sample, ptr, cur_len, pts, dur);
+		if (SUCCEEDED(hr)) {
+			m->draining = FALSE;
+			if (FAILED(IMFSample_GetSampleDuration(sample, &dur)) || dur < 0) dur = 0;
+			hr = submit(m, sample, ptr, cur_len, pts, dur);
+		}
 		IMFMediaBuffer_Unlock(buf);
 	}
 	IMFMediaBuffer_Release(buf);
@@ -590,7 +733,8 @@ static HRESULT STDMETHODCALLTYPE mft_proc_output(IMFTransform *T, DWORD flags, D
 		LeaveCriticalSection(&m->lock);
 		return MF_E_TRANSFORM_TYPE_NOT_SET;
 	}
-	if (m->out_size != (((UINT64)f.w << 32) | f.h)) {
+	if (m->out_size != (((UINT64)f.w << 32) | f.h) ||
+	    (temporal(m->codec) && memcmp(&m->out_colour, &f.colour, sizeof(f.colour)))) {
 		/* Keep the first frame of the new format for the retried call,
 		 * including when the old buffer was large enough to hold it. */
 		IMFMediaType_Release(m->out_type);
@@ -609,11 +753,12 @@ static HRESULT STDMETHODCALLTYPE mft_proc_output(IMFTransform *T, DWORD flags, D
 		BYTE *dst = NULL; DWORD max_len = 0;
 		hr = IMFMediaBuffer_Lock(buf, &dst, &max_len, NULL);
 		if (SUCCEEDED(hr)) {
-			if (max_len < f.bytes) {
+			DWORD bytes = nv12_sample_bytes(f.w, f.h);
+			if (max_len < bytes) {
 				hr = MF_E_BUFFERTOOSMALL;
 			} else {
-				memcpy(dst, f.data, f.bytes);
-				hr = IMFMediaBuffer_SetCurrentLength(buf, f.bytes);
+				nv12_copy(dst, f.data, f.w, f.h, f.bytes);
+				hr = IMFMediaBuffer_SetCurrentLength(buf, bytes);
 				if (SUCCEEDED(hr)) hr = IMFSample_SetSampleTime(samples[0].pSample, (LONGLONG)f.pts);
 				if (SUCCEEDED(hr)) hr = IMFSample_SetSampleDuration(samples[0].pSample, f.duration);
 			}
@@ -622,9 +767,8 @@ static HRESULT STDMETHODCALLTYPE mft_proc_output(IMFTransform *T, DWORD flags, D
 		IMFMediaBuffer_Release(buf);
 	}
 	if (SUCCEEDED(hr))
-		hr = IMFSample_SetUINT32(samples[0].pSample, &MFSampleExtension_Discontinuity, m->discontinuity);
+		hr = IMFSample_SetUINT32(samples[0].pSample, &MFSampleExtension_Discontinuity, f.discontinuity);
 	if (SUCCEEDED(hr)) {
-		m->discontinuity = FALSE;
 		free(f.data);
 		m->queue[m->q_head].data = NULL;
 		m->q_head = (m->q_head + 1) % OUT_QUEUE_CAP;
@@ -720,9 +864,12 @@ static HRESULT module_path(WCHAR *path)
 
 HRESULT WINAPI DllRegisterServer(void)
 {
-	MFT_REGISTER_TYPE_INFO in[2] = {
+	/* Setup can run before the port starts. Check the Mac when a player asks for a type. */
+	MFT_REGISTER_TYPE_INFO in[] = {
 		{ MFMediaType_Video, MFVideoFormat_H264 },
 		{ MFMediaType_Video, MFVideoFormat_HEVC },
+		{ MFMediaType_Video, MFVideoFormat_VP90 },
+		{ MFMediaType_Video, MFVideoFormat_AV1 },
 	};
 	MFT_REGISTER_TYPE_INFO out[1] = { { MFMediaType_Video, MFVideoFormat_NV12 } };
 	WCHAR path[MAX_PATH];
@@ -735,7 +882,7 @@ HRESULT WINAPI DllRegisterServer(void)
 			     REG_SZ, path, (lstrlenW(path) + 1) * sizeof(WCHAR));
 	if (rc != ERROR_SUCCESS) return HRESULT_FROM_WIN32(rc);
 	return MFTRegister(CLSID_RuxnVdecMft, MFT_CATEGORY_VIDEO_DECODER, L"Guesthouse VideoToolbox MFT",
-			   MFT_ENUM_FLAG_SYNCMFT, 2, in, 1, out, NULL);
+			   MFT_ENUM_FLAG_SYNCMFT, ARRAYSIZE(in), in, 1, out, NULL);
 }
 
 HRESULT WINAPI DllUnregisterServer(void)

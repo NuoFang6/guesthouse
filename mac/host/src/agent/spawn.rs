@@ -208,6 +208,7 @@ impl Agent {
             // A guest that restarts adds to what it said: an install and a driver update read there
             // what it said just before.
             let _ = fs::remove_file(run_dir.join("serial.log"));
+            crate::rest::sync_note(&run_dir, id, ask.for_apps);
         }
         crate::throwaway::prepare_run(machine, &mut launch, ask.again)?;
         let agent = self.clone();
@@ -280,7 +281,7 @@ impl Agent {
         let webdav = webdav::start(launch)?;
         let kosm_helpers =
             kosm_helpers::KosmHelperGuard::start(binary, launch, run_dir, self.shared.config.signed)?;
-        let mut command = crate::environment::Child::Tool.command(binary);
+        let mut command = crate::environment::Child::Vmm.command(binary);
         command.args(crate::vmm::native::command_args_with_helpers(
             launch,
             run_dir,

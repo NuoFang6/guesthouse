@@ -28,6 +28,7 @@ static void APIENTRY draw(D3D10DDI_HDEVICE h, UINT count, UINT start)
 	if (dev->bound_opened_mask && !dev->sync_read_count)
 		umd_sync_rebind_opened(dev);
 	umd_lock(dev);
+	umd_decoder_bound(dev, FALSE);
 	ID3D11DeviceContext1_Draw(dev->context_inner, count, start);
 	dev->draws++;
 	umd_unlock(dev);
@@ -40,6 +41,7 @@ static void APIENTRY draw_indexed(D3D10DDI_HDEVICE h, UINT count, UINT start, IN
 	if (dev->bound_opened_mask && !dev->sync_read_count)
 		umd_sync_rebind_opened(dev);
 	umd_lock(dev);
+	umd_decoder_bound(dev, FALSE);
 	ID3D11DeviceContext1_DrawIndexed(dev->context_inner, count, start, base);
 	dev->draws++;
 	umd_unlock(dev);
@@ -53,6 +55,7 @@ static void APIENTRY draw_instanced(D3D10DDI_HDEVICE h, UINT count, UINT instanc
 	if (dev->bound_opened_mask && !dev->sync_read_count)
 		umd_sync_rebind_opened(dev);
 	umd_lock(dev);
+	umd_decoder_bound(dev, FALSE);
 	ID3D11DeviceContext1_DrawInstanced(dev->context_inner, count, instances, start, first_instance);
 	dev->draws++;
 	umd_unlock(dev);
@@ -66,6 +69,7 @@ static void APIENTRY draw_indexed_instanced(D3D10DDI_HDEVICE h, UINT count, UINT
 	if (dev->bound_opened_mask && !dev->sync_read_count)
 		umd_sync_rebind_opened(dev);
 	umd_lock(dev);
+	umd_decoder_bound(dev, FALSE);
 	ID3D11DeviceContext1_DrawIndexedInstanced(dev->context_inner, count, instances, start, base,
 						  first_instance);
 	dev->draws++;
@@ -82,6 +86,7 @@ static void APIENTRY draw_instanced_indirect(D3D10DDI_HDEVICE h, D3D10DDI_HRESOU
 	if (dev->stats.id)
 		InterlockedIncrement(&dev->stats.indirect);
 	umd_lock(dev);
+	umd_decoder_bound(dev, FALSE);
 	ID3D11DeviceContext1_DrawInstancedIndirect(dev->context_inner, inner, offset);
 	dev->draws++;
 	umd_unlock(dev);
@@ -97,6 +102,7 @@ static void APIENTRY draw_indexed_instanced_indirect(D3D10DDI_HDEVICE h, D3D10DD
 	if (dev->stats.id)
 		InterlockedIncrement(&dev->stats.indirect);
 	umd_lock(dev);
+	umd_decoder_bound(dev, FALSE);
 	ID3D11DeviceContext1_DrawIndexedInstancedIndirect(dev->context_inner, inner, offset);
 	dev->draws++;
 	umd_unlock(dev);
@@ -117,7 +123,7 @@ static void APIENTRY copy(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, D3D10DDI_H
 		umd_sync_read(dev, sr->surface_token);
 	if (!dr->opened && dr->surface_token)
 		umd_sync_write(dev, dr->surface_token);
-	if (dr->format == DXGI_FORMAT_NV12 || sr->format == DXGI_FORMAT_NV12) {
+	if (umd_is_yuv420(dr->format) || umd_is_yuv420(sr->format)) {
 		umd_nv12_copy(dev, dr, sr);
 		return;
 	}
@@ -142,7 +148,7 @@ static void APIENTRY copy_region(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, UIN
 		umd_sync_read(dev, sr->surface_token);
 	if (!dr->opened && dr->surface_token)
 		umd_sync_write(dev, dr->surface_token);
-	if (dr->format == DXGI_FORMAT_NV12 || sr->format == DXGI_FORMAT_NV12) {
+	if (umd_is_yuv420(dr->format) || umd_is_yuv420(sr->format)) {
 		umd_nv12_copy_region(dev, dr, dst_sub, x, y, sr, src_sub, box, flags);
 		return;
 	}
@@ -164,7 +170,7 @@ static void APIENTRY update(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, UINT sub
 		return;
 	if (dev->stats.id)
 		InterlockedIncrement(&dev->stats.updates);
-	if (dr->format == DXGI_FORMAT_NV12) {
+	if (umd_is_yuv420(dr->format)) {
 		umd_nv12_update(dev, dr, sub, box, data, row_pitch, flags);
 		return;
 	}

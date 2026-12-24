@@ -28,7 +28,7 @@ use crate::store::MACHINE_FILE;
 pub use guesthouse_clipboard_core::image::png_from_guest;
 pub use guesthouse_clipboard_core::policy::{Policy, Switch, ToGuest};
 pub use guesthouse_clipboard_core::wire;
-pub use guesthouse_clipboard_core::wire::{DRAG, DROP, FILES, MOST_DATA, PNG, RICH};
+pub use guesthouse_clipboard_core::wire::{DRAG, DROP, DROP_TARGET, FILES, MOST_DATA, PNG, RICH};
 use guesthouse_clipboard_core::{Arrival, Out, Session, passes, read_line};
 pub use guesthouse_clipboard_core::{FetchError, GuestOffer, ImageRefused};
 #[cfg(test)]
@@ -122,6 +122,8 @@ enum Message {
     /// The `want` line of a fetch.
     Want(u64, Out),
     Announce(Vec<&'static str>, Arc<Transfer>),
+    PrepareDrop(u64, Arc<Transfer>),
+    CancelDrop(u64, u64),
     Send(u64, &'static str, Arc<Vec<u8>>, Arc<Transfer>),
     /// What to write, from the thread that reads connection number `.0`.
     Answer(u64, u64, Vec<Out>),
@@ -147,6 +149,9 @@ pub struct Transfer {
     policy: Policy,
     automatic: Option<Announcement>,
     cancelled: Arc<AtomicBool>,
+    /// The guest is about to have all of it, so it can no longer be taken back. Set and read under the
+    /// session's lock.
+    committed: AtomicBool,
     sent: AtomicU64,
     total: AtomicU64,
 }
@@ -181,8 +186,26 @@ impl Transfer {
         self.shared.changed.notify_all();
     }
 
+    /// Cancels it if the guest does not have all of it yet and `also` agrees. Otherwise it goes its
+    /// way, and `wait` says what became of it.
+    pub fn cancel_in_time(&self, also: impl FnOnce() -> bool) {
+        let _session = locked(&self.shared);
+        if !self.committed.load(Ordering::Acquire) && also() {
+            self.cancelled.store(true, Ordering::Release);
+            self.shared.changed.notify_all();
+        }
+    }
+
     pub fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Before the last bytes go: from here on the guest may have it. Whether they may go.
+    fn commit(&self) -> bool {
+        let _session = locked(&self.shared);
+        let go = !self.cancelled();
+        self.committed.store(go, Ordering::Release);
+        go
     }
 
     pub fn progress(&self) -> (u64, u64) {
@@ -192,14 +215,23 @@ impl Transfer {
     /// Text has no receipt in v1 or v2. For text only, wait for the local write.
     pub fn wait(&self, id: u64, text: bool, wait: Duration) -> Result<(), String> {
         let result = |session: &Session| {
+            let said = if text { None } else { session.delivery(id) };
+            // The guest took it, also when it was cancelled or the connection ended after that.
+            if let Some(Ok(())) = said {
+                return said;
+            }
             if self.epoch != session.epoch() || self.cancelled() {
-                return Some(Err("Clipboard transfer interrupted".into()));
+                return Some(Err(if self.committed.load(Ordering::Acquire) {
+                    "Not confirmed. Windows may have it already.".into()
+                } else {
+                    "Clipboard transfer interrupted".into()
+                }));
             }
             if text {
                 let (sent, total) = self.progress();
                 (total != 0 && sent == total).then_some(Ok(()))
             } else {
-                session.delivery(id)
+                said
             }
         };
         let (session, _) = self
@@ -275,6 +307,10 @@ impl Clipboard {
         locked(&self.shared).supports(kind)
     }
 
+    pub fn settles_drops(&self) -> bool {
+        locked(&self.shared).settles_drops()
+    }
+
     pub fn send_item(&self, kind: &'static str, data: Vec<u8>) -> Result<u64, String> {
         self.send_cancellable(kind, data, Arc::default())
     }
@@ -340,9 +376,58 @@ impl Clipboard {
             policy: policy(&self.settings),
             automatic,
             cancelled,
+            committed: AtomicBool::default(),
             sent: AtomicU64::default(),
             total: AtomicU64::default(),
         }))
+    }
+
+    /// Reserves an outbound drop id and tells the guest to settle the drop target now,
+    /// before packing begins on the Mac.
+    pub fn reserve_drop(&self, transfer: &Arc<Transfer>) -> Result<u64, String> {
+        if transfer.automatic.is_some()
+            || !transfer.policy.sends(DROP)
+            || policy(&self.settings) != transfer.policy
+            || !self.supports(DROP)
+        {
+            return Err("Clipboard sharing unavailable".into());
+        }
+        if !Arc::ptr_eq(&self.shared, &transfer.shared)
+            || transfer.stale()
+            || locked(&self.shared).epoch() != transfer.epoch
+        {
+            return Err("Clipboard transfer interrupted".into());
+        }
+        let id = (1 << 32) + self.next_image.fetch_add(1, Ordering::Relaxed);
+        self.sender.send(Message::PrepareDrop(id, transfer.clone())).map_err(|_| "Disconnected")?;
+        Ok(id)
+    }
+
+    /// Waits up to `wait` for the guest helper to confirm the folder it settled on for `id`,
+    /// or refuse the drop. Refuses on timeout so an older or stalled helper cannot land files
+    /// in a different Explorer tab.
+    pub fn wait_drop(&self, id: u64, transfer: &Arc<Transfer>, wait: Duration) -> Result<String, String> {
+        let result = |session: &Session| {
+            if transfer.cancelled() {
+                return Some(Err("File transfer cancelled".into()));
+            }
+            if transfer.epoch != session.epoch() {
+                return Some(Err("Guest clipboard disconnected".into()));
+            }
+            session.drop_settled(id)
+        };
+        let (session, _) = self
+            .shared
+            .changed
+            .wait_timeout_while(locked(&self.shared), wait, |s| result(s).is_none())
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        result(&session).unwrap_or_else(|| Err("Windows did not confirm the drop folder in time".into()))
+    }
+
+    /// Frees a pending or settled drop reservation on the guest after cancellation, timeout,
+    /// or failed packing.
+    pub fn cancel_drop(&self, id: u64, transfer: &Arc<Transfer>) {
+        let _ = self.sender.send(Message::CancelDrop(id, transfer.epoch));
     }
 
     pub fn send_transfer(
@@ -351,7 +436,22 @@ impl Clipboard {
         data: Vec<u8>,
         transfer: Arc<Transfer>,
     ) -> Result<u64, String> {
-        if transfer.automatic.as_ref().is_some_and(|a| a.granted.get().copied() != Some(kind))
+        // Keep the helper's low offer numbers distinct from outbound file acknowledgements.
+        let id = transfer
+            .automatic
+            .as_ref()
+            .map_or_else(|| (1 << 32) + self.next_image.fetch_add(1, Ordering::Relaxed), |a| a.id);
+        self.send_transfer_with_id(id, kind, data, transfer)
+    }
+
+    pub fn send_transfer_with_id(
+        &self,
+        id: u64,
+        kind: &'static str,
+        data: Vec<u8>,
+        transfer: Arc<Transfer>,
+    ) -> Result<u64, String> {
+        if transfer.automatic.as_ref().is_some_and(|a| a.granted.get().copied() != Some(kind) || a.id != id)
             || !transfer.policy.sends(kind)
             || policy(&self.settings) != transfer.policy
             || (kind != "text" && !self.supports(kind))
@@ -372,11 +472,6 @@ impl Clipboard {
         {
             return Err("Invalid clipboard contents".into());
         }
-        // Keep the helper's low offer numbers distinct from outbound file acknowledgements.
-        let id = transfer
-            .automatic
-            .as_ref()
-            .map_or_else(|| (1 << 32) + self.next_image.fetch_add(1, Ordering::Relaxed), |a| a.id);
         if data.is_empty()
             || transfer
                 .total
@@ -549,6 +644,28 @@ fn run(
                 stop = Some(transfer);
                 line.into_iter().collect()
             }
+            Ok(Message::PrepareDrop(id, transfer)) => {
+                let mut session = locked(shared);
+                if transfer.cancelled()
+                    || session.epoch() != transfer.epoch
+                    || policy(settings) != transfer.policy
+                {
+                    drop(session);
+                    continue;
+                }
+                let out = session.reserve_drop(id);
+                drop(session);
+                stop = Some(transfer);
+                out.into_iter().collect()
+            }
+            Ok(Message::CancelDrop(id, epoch)) => {
+                let mut session = locked(shared);
+                if session.epoch() != epoch {
+                    Vec::new()
+                } else {
+                    session.cancel_drop(id).into_iter().collect()
+                }
+            }
             Ok(Message::Send(id, kind, data, transfer)) => {
                 let mut session = locked(shared);
                 if transfer.cancelled()
@@ -616,7 +733,15 @@ fn write_out(
             || transfer.is_some_and(|t| t.stale() || t.epoch != locked(shared).epoch())
             || transfer.map_or_else(|| !switched_on(settings), |t| policy(settings) != t.policy)
     };
-    if stopped() && !matches!(out, Out::Line(s) if s == &wire::hello_line() || s == &wire::extended_hello()) {
+    if stopped()
+        && !matches!(
+            out,
+            Out::Line(s)
+                if s == &wire::hello_line()
+                    || s == &wire::extended_hello()
+                    || s.starts_with("{\"drop\":{\"cancel\":true,")
+        )
+    {
         return Err(std::io::Error::other("Sharing stopped"));
     }
     match out {
@@ -628,9 +753,12 @@ fn write_out(
                 stream.write_all(chunk)?;
             }
             if let Some(t) = transfer {
-                let _session = locked(shared);
-                t.sent.store(t.total.load(Ordering::Acquire), Ordering::Release);
-                shared.changed.notify_all();
+                let total = t.total.load(Ordering::Acquire);
+                if total != 0 {
+                    let _session = locked(shared);
+                    t.sent.store(total, Ordering::Release);
+                    shared.changed.notify_all();
+                }
             }
             Ok(())
         }
@@ -638,8 +766,9 @@ fn write_out(
             stream.write_all(header.as_bytes())?;
             // Never append another header to a cancelled frame. The receiver
             // publishes only after reading and verifying the entire body.
-            for chunk in body.chunks(256 * 1024) {
-                if stopped() {
+            let mut chunks = body.chunks(256 * 1024).peekable();
+            while let Some(chunk) = chunks.next() {
+                if stopped() || (chunks.peek().is_none() && transfer.is_some_and(|t| !t.commit())) {
                     return Err(std::io::Error::other("Transfer cancelled"));
                 }
                 stream.write_all(chunk)?;

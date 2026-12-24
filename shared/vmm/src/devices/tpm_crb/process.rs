@@ -307,7 +307,7 @@ impl TpmProcess {
 }
 
 impl TpmBackend for TpmProcess {
-    /// Waits for the answer, so this is for tests. It comes in any case, the process is watched.
+    /// Waits for the answer, so never on a guest's processor. It comes in any case, the process is watched.
     fn execute(&self, cmd: &[u8]) -> Vec<u8> {
         let (sender, answer) = mpsc::channel();
         self.execute_then(cmd, Box::new(move |answer| drop(sender.send(answer))));
