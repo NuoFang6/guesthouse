@@ -78,7 +78,8 @@ impl Driver {
     }
 
     /// Waits until the thread is asleep, or about to be, and wants to hear of the next command or of `count`
-    /// completions that are taken.
+    /// completions that are taken. Those have to be there already: each one that comes writes the event as well,
+    /// whether the thread sleeps or not.
     fn falls_asleep(&self, doorbell: u64, count: u16) {
         let old = if doorbell == SQ_TAIL { self.tail } else { self.head };
         soon("the thread does not sleep", || wants(&self.h.mem, doorbell, old, (old + count) % QUEUE));
@@ -272,6 +273,33 @@ fn a_controller_without_room_for_completions_hears_when_the_driver_takes_some() 
     }
 }
 
+/// The driver writes how far it is and then looks at the event. A completion that comes between the two moves the
+/// event on, and the driver tells nobody.
+#[test]
+fn a_thread_that_waits_for_room_goes_on_though_a_command_ends_before_the_driver_looks() {
+    let mut driver = Driver::new(true);
+    for round in 1..=20 {
+        let room = QUEUE - 2;
+        driver.give(room);
+        driver.wait(room);
+        // The disk keeps one of these, and there is no room for the other.
+        let hold = driver.disk.hold();
+        driver.give(2);
+        driver.disk.wait_asked(round * u32::from(QUEUE) - 1);
+        driver.falls_asleep(CQ_HEAD, room);
+        let old = driver.head;
+        driver.took(room);
+        drop(hold);
+        driver.wait(1);
+        // What it found before that doesn't count, as it looks only now.
+        if wants(&driver.h.mem, CQ_HEAD, old, driver.head) {
+            driver.h.reg_write(REG_DOORBELL_BASE + CQ_HEAD, 4, 0);
+        }
+        soon("the thread sleeps though there is room", || driver.written() == round * u32::from(QUEUE));
+        driver.take(2);
+    }
+}
+
 #[test]
 fn a_line_interrupt_goes_when_the_driver_has_taken_everything() {
     let mut driver = Driver::new(false);
@@ -328,9 +356,9 @@ fn a_pause_wakes_a_thread_that_waits_for_room_the_guest_has_made() {
         driver.give(room);
         soon("the writes did not end", || driver.written() == round * u32::from(QUEUE + 1) - 2);
         driver.give(2);
+        driver.wait(room);
         driver.falls_asleep(CQ_HEAD, room);
         // It takes them all, and is stopped before it writes to the register.
-        driver.wait(room);
         assert!(driver.took(room));
         driver.h.nvme.sync(SOON).unwrap();
         assert_eq!(driver.written(), round * u32::from(QUEUE + 1));

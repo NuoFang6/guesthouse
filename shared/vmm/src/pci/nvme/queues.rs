@@ -359,10 +359,6 @@ impl CompletionQueue {
         let head = self.head();
         let used = if st.tail >= head { st.tail - head } else { self.size - head + st.tail };
         let full = used.saturating_add(st.reserved) >= self.max_capacity();
-        if !full && self.shadow.get().is_some() {
-            // The guest was stopped before it said that it has taken some.
-            self.cv_space.notify_all();
-        }
         full && wake.starved.load(Ordering::Relaxed)
     }
 
@@ -371,11 +367,17 @@ impl CompletionQueue {
         self.shadow.get_or_init(|| shadow(self.size, self.head.load(Ordering::SeqCst)));
     }
 
-    /// Up to where the guest has taken completions.
+    /// Up to where the guest has taken completions. With `inner` held if there is a shadow.
+    ///
+    /// Who sees first that it has taken some wakes those who wait for room. The guest may never tell them: it may be
+    /// stopped before it does, or find an event that another completion has moved on since.
     #[inline]
     pub(super) fn head(&self) -> u16 {
-        if let Some(head) = self.shadow.get().and_then(|shadow| shadow.read()) {
-            self.head.store(head, Ordering::SeqCst);
+        if let Some(head) = self.shadow.get().and_then(|shadow| shadow.read())
+            && self.head.swap(head, Ordering::SeqCst) != head
+            && self.blocked_waiters.load(Ordering::SeqCst) != 0
+        {
+            self.cv_space.notify_all();
         }
         self.head.load(Ordering::SeqCst)
     }
