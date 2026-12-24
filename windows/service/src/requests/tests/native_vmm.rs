@@ -147,6 +147,31 @@ fn its_vmm_makes_its_forwards_and_windows_is_told_of_none() {
     assert_eq!(booted.iter().map(|boot| boot.forwards.clone()).collect::<Vec<_>>(), [both, vec![], vec![]]);
 }
 
+/// It shows the picture itself, so a setup that stops to ask something can be seen and answered.
+#[test]
+fn windows_can_be_watched_while_it_sets_itself_up_on_the_own_vmm() {
+    let setup = setup("native-setup", has_it());
+    let service = &setup.service;
+    ask(service, Request::Create { machine: new_machine(&setup, "win") });
+    ask(service, Request::SetAllowMcp { name: "win".into(), on: true });
+    let name = || "win".to_owned();
+    let screens = || {
+        start_and_run(service, "win");
+        let requests = [
+            Request::View { name: name() },
+            Request::McpScreen { name: name() },
+            Request::CapturePreview { name: name() },
+        ];
+        let answers = requests.map(|request| ask(service, request).remove(0));
+        stop(service, "win");
+        answers.map(|answer| !matches!(answer, Answer::Refused { .. }))
+    };
+    assert_eq!(screens(), [false; 3], "on Hyper-V it has no card yet");
+    assert_eq!(change(service, native()), [Answer::Ok]);
+    assert_eq!(screens(), [true; 3]);
+    assert!(!status(service)[0].set_up);
+}
+
 #[test]
 fn remote_desktop_goes_by_a_forward_on_the_own_vmm() {
     let net = FakeNet::with(|net| net.busy = vec![13390]);

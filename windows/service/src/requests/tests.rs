@@ -351,6 +351,10 @@ impl Work for Pretend {
     ) -> Result<String, String> {
         Ok(format!(r"\\.\pipe\guesthouse-mcp-{id}"))
     }
+
+    fn capture_preview(&self, _: &str, _: &str, _: bool, _: Option<&str>) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// A pretend relay, which says in the double's calls when it closes.

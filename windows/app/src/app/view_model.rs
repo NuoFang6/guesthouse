@@ -232,7 +232,8 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         rdp_note,
         ssh_lines,
         credentials,
-        console: Some(console),
+        // It's Hyper-V's. On Guesthouse's own VMM the screen shows the firmware and the setup too.
+        console: (!palette::is_on_own_vmm(m)).then_some(console),
         graphics_summary: gfx_sum,
         graphics_detail: gfx_det,
         specs: crate::specs::of(m),

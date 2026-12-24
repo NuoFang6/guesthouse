@@ -32,8 +32,8 @@ impl<W: Work> Service<W> {
         // session helper to wait for as well.
         let record = Record::load(&self.machines.store.disk(&name)).unwrap_or_default();
         let linux = record.guest == Guest::Linux;
-        // A Windows guest's first boot has no card, and without it nothing can be shown from it.
-        if !linux && !record.installed {
+        // On Hyper-V a Windows guest's first boot has no card, and without it nothing can be shown from it.
+        if !linux && !record.installed && !self.is_on_own_vmm(&name) {
             return Answer::Refused {
                 reason: format!(
                     "{name} is still setting Windows up, which takes a few minutes. It restarts once that's \

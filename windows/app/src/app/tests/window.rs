@@ -213,6 +213,7 @@ fn only_a_linux_server_has_no_screen() {
         (Machine { desktop: Some(guesthouse_control::Desktop::Gnome), ..linux.clone() }, false),
         // A system of the person's own, which may have a desktop the app knows nothing of.
         (Machine { drive: Some(drive), ..linux.clone() }, false),
+        (Machine { vmm_backend: VmmBackend::Native, ..linux.clone() }, false),
         (linux, true),
     ] {
         assert_eq!(view_model::build(&test_main(vec![made])).machines[0].no_screen, none);
@@ -404,6 +405,14 @@ fn a_machines_own_button_is_about_that_machine() {
     let asked: Vec<Job> = asked.try_iter().collect();
     assert_eq!(asked, [Job::Start(two()), Job::View(two()), Job::Stop(two())]);
     assert_eq!(main.selected.as_deref(), Some("one"), "it stays where it is");
+}
+
+#[test]
+fn only_a_machine_on_hyper_v_has_its_console() {
+    for (vmm_backend, has) in [(VmmBackend::HyperV, true), (VmmBackend::Native, false)] {
+        let main = test_main(vec![Machine { vmm_backend, ..machine() }]);
+        assert_eq!(view_model::build(&main).machines[0].console.is_some(), has, "{vmm_backend:?}");
+    }
 }
 
 #[test]

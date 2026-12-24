@@ -98,6 +98,28 @@ fn on_a_running_machines_page_its_own_actions_come_first_then_the_others_then_th
 }
 
 #[test]
+fn a_screen_on_the_own_vmm_is_there_for_as_long_as_the_machine_runs() {
+    for system in [System::Windows, System::Linux] {
+        // A server without a desktop, not set up yet, and with no address.
+        let it = |state, vmm_backend| Machine {
+            set_up: false,
+            desktop: None,
+            vmm_backend,
+            ..machine("new", system, state)
+        };
+        for state in [State::Running, State::Stopping, State::StoppingStalled] {
+            assert!(can_open_screen(&it(state, VmmBackend::Native), false), "{system:?} {state:?}");
+            assert!(!can_open_screen(&it(state, VmmBackend::HyperV), false), "{system:?} {state:?}");
+        }
+        for state in [State::Off, State::Starting, State::Installing, State::Failed] {
+            assert!(!can_open_screen(&it(state, VmmBackend::Native), true), "{system:?} {state:?}");
+        }
+        let nobodys = Machine { needs_owner: true, ..it(State::Running, VmmBackend::Native) };
+        assert!(!can_open_screen(&nobodys, true));
+    }
+}
+
+#[test]
 fn only_what_can_be_done_now_is_offered() {
     let mut machines = machines();
     // Off: Start and no Shut Down; running: Shut Down and no Start; stopping: neither, as Force Stop

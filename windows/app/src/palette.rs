@@ -15,7 +15,7 @@
 
 #![allow(dead_code)]
 
-use guesthouse_control::{Machine, State, System};
+use guesthouse_control::{Machine, State, System, VmmBackend};
 
 use crate::shell::Section;
 
@@ -36,10 +36,16 @@ pub fn can_force_stop(machine: &Machine) -> bool {
     matches!(machine.state, State::Stopping | State::StoppingStalled) && !machine.needs_owner
 }
 
-/// Whether a Linux guest has a screen to open: one made with a desktop, or one started from this PC's
-/// own partitions, which is the user's own system and not a server Guesthouse made.
+/// Whether Guesthouse's own VMM runs it. That one shows the screen itself, from the firmware on, whatever the
+/// guest is and has.
+pub fn is_on_own_vmm(machine: &Machine) -> bool {
+    machine.vmm_backend == VmmBackend::Native
+}
+
+/// Whether a Linux guest has a screen to open: one made with a desktop, one started from this PC's
+/// own partitions, which is the user's own system and not a server Guesthouse made, or one on Guesthouse's own VMM.
 pub fn linux_has_screen(machine: &Machine) -> bool {
-    machine.desktop.is_some() || machine.drive.is_some()
+    machine.desktop.is_some() || machine.drive.is_some() || is_on_own_vmm(machine)
 }
 
 /// Whether only the person can shut a machine's guest down, from inside it: one started from this PC's
@@ -51,8 +57,11 @@ pub fn shuts_down_from_inside(machine: &Machine) -> bool {
 /// Whether a machine's screen can be opened now: running and set up, and a Linux guest with a screen
 /// (`linux_has_screen`). Guesthouse's viewer reaches the guest without the network; a Windows guest
 /// still waits for an address, the sign that it's up. One that has to be shut down from inside keeps
-/// its screen while it is.
+/// its screen while it is. On Guesthouse's own VMM it's there for as long as the machine runs.
 pub fn can_open_screen(machine: &Machine, has_address: bool) -> bool {
+    if is_on_own_vmm(machine) {
+        return (machine.state == State::Running || can_force_stop(machine)) && !machine.needs_owner;
+    }
     (if machine.system == System::Linux { linux_has_screen(machine) } else { has_address })
         && (machine.state == State::Running || (can_force_stop(machine) && shuts_down_from_inside(machine)))
         && machine.set_up
