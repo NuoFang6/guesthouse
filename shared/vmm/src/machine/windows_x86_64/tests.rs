@@ -22,6 +22,7 @@ use guesthouse_jail::windows::from_inside::Part;
 mod confined;
 mod control;
 mod firmware;
+mod first_use;
 mod screen;
 mod small_reads;
 mod timer;
