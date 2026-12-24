@@ -5,7 +5,7 @@ use super::*;
 use crate::devices::vmbus::{HV_STATUS_INVALID_CONNECTION_ID, HVCALL_SIGNAL_EVENT, HypercallInfo};
 use crate::hypervisor::whp::{WhpPartition, WhpResetCause};
 
-const CLOCKS: usize = 40;
+const CLOCKS: usize = 100;
 const BETWEEN: Duration = Duration::from_millis(100);
 
 /// Writes [`GREETING`], then reads the wall clock and the time since the start [`CLOCKS`] times, and leaves what
@@ -125,10 +125,23 @@ fn a_reset_from_outside_closes_the_channels() {
 /// after that we have it set the one on the wall, which takes messages and events in both directions.
 #[test]
 fn linux_finds_our_vmbus_and_sets_its_clock_after_a_pause() {
+    // Sooner than the time sync would find it out by itself.
+    let heard = sets_its_clock_after(|vcpus| vcpus.cont());
+    assert!(heard.is_none_or(|heard| heard < 15), "only at the clock's reading {heard:?}");
+}
+
+/// As when the PC slept: the guest's time stood still, and nobody says so.
+#[test]
+fn linux_sets_its_clock_when_it_stood_still_and_nobody_says_so() {
+    sets_its_clock_after(|vcpus| vcpus.go_on().map(drop));
+}
+
+/// Which reading of its clocks was the last before it set the one on the wall. None if this PC can't run the test.
+fn sets_its_clock_after(go_on: impl FnOnce(&WhpVcpuManager) -> Result<(), VmmError>) -> Option<usize> {
     const PAUSE: Duration = Duration::from_secs(2);
     let mut paused = 0.0;
     let programs = [copy_and(0..DISK / 2, RESTART), read_clocks_and(POWER_OFF)];
-    let Some((log, _, disk)) = boot(HypervMode::On, "", &programs, |machine, console| {
+    let (log, _, disk) = boot(HypervMode::On, "", &programs, |machine, console| {
         while greetings(console) < 2 && machine.vcpus.status().exit_reason.is_none() {
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -136,11 +149,9 @@ fn linux_finds_our_vmbus_and_sets_its_clock_after_a_pause() {
         let stopped = Instant::now();
         machine.vcpus.stop().unwrap();
         std::thread::sleep(PAUSE);
-        machine.vcpus.cont().unwrap();
+        go_on(&machine.vcpus).unwrap();
         paused = stopped.elapsed().as_secs_f64();
-    }) else {
-        return;
-    };
+    })?;
     for driver in ["hv_vmbus: Vmbus version:", "hv_utils: TimeSync IC version"] {
         assert_eq!(log.matches(driver).count(), programs.len(), "{driver}\n{log}");
     }
@@ -150,5 +161,7 @@ fn linux_finds_our_vmbus_and_sets_its_clock_after_a_pause() {
     let step = |at: &usize| offsets[at + 1] - offsets[*at];
     let before = (0..CLOCKS - 1).max_by(|a, b| step(a).total_cmp(&step(b))).unwrap();
     let step = offsets[CLOCKS - 1] - offsets[before];
+    println!("after a pause of {paused} s set at the clock's reading {before}");
     assert!((step - paused).abs() < 0.25, "after a pause of {paused} s: {offsets:?}\n{log}");
+    Some(before)
 }
