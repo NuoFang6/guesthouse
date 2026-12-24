@@ -16,7 +16,10 @@
 # 5. A Direct3D 12 command allocator's GPU heap grows, and running out of
 #    memory fails the list without writing over recorded commands.
 #
-# 6. The frame cap holds a program that draws too fast and leaves alone one
+# 6. The Media Foundation decoder prepares VP9 and AV1 units the Mac accepts,
+#    reports the colour attributes and pads odd NV12 rows.
+#
+# 7. The frame cap holds a program that draws too fast and leaves alone one
 #    that presents once a refresh with some jitter.
 #
 # Usage: check-driver-sources.sh
@@ -28,6 +31,10 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 fail=0
 
+cc -std=c17 -Wall -Wextra -Werror "$root/tests/windows-pvg/bitstream.c" -o "$work/bitstream"
+(cd "$root/mac/vdec/tests" && "$work/bitstream")
+cc -std=c17 -Wall -Wextra -Werror "$root/tests/windows-pvg/video-output.c" -o "$work/video-output"
+"$work/video-output"
 cc -std=c17 -Wall -Wextra -Werror "$root/tests/windows-pvg/frame-turn.c" -o "$work/frame-turn"
 "$work/frame-turn"
 
