@@ -38,6 +38,10 @@ MOST_LINE = 6 * MOST_TEXT + 64
 ECHO_SECONDS = 2.0
 # How long after GNOME has refused a text it's asked once more.
 AGAIN_MILLISECONDS = 300
+REOPEN_MILLISECONDS = 1000
+MOST_REOPEN_MILLISECONDS = 60_000
+# GNOME takes the clipboard over itself just before it ends the session, a few milliseconds as measured.
+TAKEOVER_SECONDS = 0.1
 HELLO = b'{"hello":1,"kinds":["text","took"]}\n'
 TEXT_MIMES = (
     "text/plain;charset=utf-8",
@@ -138,18 +142,12 @@ class PortLink:
         self._path = path
         self._write_lock = threading.Lock()
         self._buf = bytearray()
-        self._is_given_up = False
         self.closed = False
 
     def check(self):
-        """Raises Gone once this user may not open the port any more, as after a switch to another one, or
-        once it's given up."""
-        if self._is_given_up or self._path is not None and not os.access(self._path, os.R_OK | os.W_OK):
+        """Raises Gone once this user may not open the port any more, as after a switch to another one."""
+        if self._path is not None and not os.access(self._path, os.R_OK | os.W_OK):
             raise Gone
-
-    def give_up(self):
-        """Has whoever reads end the link, which nobody else may close under them."""
-        self._is_given_up = True
 
     def send_raw(self, data):
         with self._write_lock:
@@ -256,33 +254,15 @@ class LastText:
             return True
 
 
-class Pauses:
-    """How long the helper waits before its next link: longer each time that one ended as the desktop refused
-    a text, until it takes one."""
-
-    def __init__(self):
-        self._refusals = 0
-        self._was_refused = False
-
-    def refused(self):
-        self._refusals += 1
-        self._was_refused = True
-
-    def took(self):
-        self._refusals = 0
-
-    def next(self):
-        """The seconds to wait after the link that has just ended."""
-        refusals = self._refusals if self._was_refused else 0
-        self._was_refused = False
-        return min(2.0 * 2 ** min(max(refusals - 1, 0), 5), 60.0)
+class Locked(Exception):
+    """GNOME allows no session now, but will."""
 
 
 class MutterBackend:
     """GNOME / Mutter Wayland backend using org.gnome.Mutter.RemoteDesktop.Session."""
 
-    def __init__(self, on_guest_text, last, on_over):
-        """on_over is told once the session is of no more use, and whether that's as it refused a text."""
+    def __init__(self, on_guest_text, last, on_anew):
+        """on_anew is told when there is a new session, and the host's text went with the last one."""
         import gi
 
         gi.require_version("Gio", "2.0")
@@ -291,8 +271,39 @@ class MutterBackend:
         self._Gio = Gio
         self._GLib = GLib
         self._on_guest_text = on_guest_text
-        self._on_over = on_over
+        self._on_anew = on_anew
         self._bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self._owner = None
+        self._session = None
+        self._subs = []
+        self._lock = threading.Lock()
+        self._held = None
+        self._last = last
+        # How often the clipboard's owner has changed, and which of them last brought a marked text.
+        self._changes = self._last_marked = 0
+        self._is_starting = True
+        # Whether the host copied something while there was no session.
+        self._is_waiting = False
+        # Until when the host's text was what lay on the clipboard, and whether a session's end took it away.
+        self._there_until = float("-inf")
+        self._is_lost = False
+        # How many sessions in a row ended as they refused a text.
+        self._refusals = 0
+        self._is_over = False
+        self._out = queue.SimpleQueue()
+        try:
+            self._open_session()
+        except Exception:
+            self._end_session()
+            raise
+        threading.Thread(target=self._send, daemon=True).start()
+        self._loop = GLib.MainLoop()
+        self._thread = threading.Thread(target=self._loop.run, daemon=True)
+        self._thread.start()
+
+    def _open_session(self):
+        GLib = self._GLib
+        Gio = self._Gio
         owner = self._bus.call_sync(
             "org.freedesktop.DBus",
             "/org/freedesktop/DBus",
@@ -305,7 +316,12 @@ class MutterBackend:
             None,
         )
         self._owner = owner.unpack()[0]
-        res = self._bus.call_sync(RD, RD_PATH, RD, "CreateSession", None, None, Gio.DBusCallFlags.NONE, 5000, None)
+        try:
+            res = self._bus.call_sync(RD, RD_PATH, RD, "CreateSession", None, None, Gio.DBusCallFlags.NONE, 5000, None)
+        except Exception as exc:
+            if "inhibited" in str(exc):
+                raise Locked from exc
+            raise
         self._session = res.unpack()[0]
         self._subs = [
             self._bus.signal_subscribe(
@@ -316,11 +332,6 @@ class MutterBackend:
             ),
             self._bus.signal_subscribe(self._owner, RD_SESSION, "Closed", self._session, None, 0, self._on_closed),
         ]
-        self._lock = threading.Lock()
-        self._held = None
-        self._last = last
-        # How often the clipboard's owner has changed, and which of them last brought a marked text.
-        self._changes = self._last_marked = 0
         self._is_starting = True
         self._bus.call_sync(RD, self._session, RD_SESSION, "Start", None, None, Gio.DBusCallFlags.NONE, 5000, None)
         self._bus.call_sync(
@@ -338,11 +349,54 @@ class MutterBackend:
         while GLib.MainContext.default().iteration(False):
             pass
         self._is_starting = False
-        self._out = queue.SimpleQueue()
-        threading.Thread(target=self._send, daemon=True).start()
-        self._loop = GLib.MainLoop()
-        self._thread = threading.Thread(target=self._loop.run, daemon=True)
-        self._thread.start()
+
+    def _on_closed(self, _conn, sender, *_):
+        """GNOME ends the session when the screen is locked, and allows none until it's unlocked."""
+        if sender == self._owner:
+            if time.monotonic() - self._there_until < TAKEOVER_SECONDS:
+                self._is_lost = True
+            self._there_until = float("-inf")
+            self._open_later(REOPEN_MILLISECONDS)
+
+    def _open_later(self, milliseconds):
+        self._end_session()
+        self._GLib.timeout_add(milliseconds, self._reopen)
+
+    def _reopen(self):
+        if self._is_over:
+            return False
+        try:
+            self._open_session()
+        except Exception:
+            self._open_later(REOPEN_MILLISECONDS)
+            return False
+        if self._is_over:
+            self._end_session()
+        # It may have ended again by now.
+        if self._session is None:
+            return False
+        if self._is_lost:
+            self._is_lost = False
+            self._out.put((self._on_anew, None))
+        if self._is_waiting:
+            self._is_waiting = False
+            self._apply_selection(self._held, lambda _: None, False)
+        return False
+
+    def _end_session(self):
+        for sub in self._subs:
+            try:
+                self._bus.signal_unsubscribe(sub)
+            except Exception:
+                pass
+        self._subs = []
+        if self._session is None:
+            return
+        try:
+            self._bus.call_sync(RD, self._session, RD_SESSION, "Stop", None, None, self._Gio.DBusCallFlags.NONE, 2000, None)
+        except Exception:
+            pass
+        self._session = None
 
     def set_text(self, text, was_set):
         data = text.encode("utf-8")
@@ -356,6 +410,10 @@ class MutterBackend:
         with self._lock:
             if self._held is not data:
                 return False
+        if self._session is None:
+            self._is_waiting = True
+            self._out.put((was_set, False))
+            return False
         GLib = self._GLib
         Gio = self._Gio
         opts = {"mime-types": GLib.Variant("as", list(TEXT_MIMES))}
@@ -375,16 +433,15 @@ class MutterBackend:
             print(f"guesthouse-clipboard: SetSelection failed: {exc}", file=sys.stderr, flush=True)
             if is_again:
                 self._out.put((was_set, False))
-                self._out.put((self._on_over, True))
+                # Another session may do better.
+                self._refusals += 1
+                self._open_later(min(REOPEN_MILLISECONDS << min(self._refusals, 6), MOST_REOPEN_MILLISECONDS))
             else:
                 GLib.timeout_add(AGAIN_MILLISECONDS, self._apply_selection, data, was_set, True)
         else:
+            self._refusals = 0
             self._out.put((was_set, True))
         return False
-
-    def _on_closed(self, _conn, sender, *_):
-        if sender == self._owner:
-            self._on_over(False)
 
     def _on_transfer(self, _conn, sender, _path, _iface, _sig, params):
         if sender != self._owner:
@@ -445,7 +502,9 @@ class MutterBackend:
         self._changes += 1
         opts = params.unpack()[0]
         if opts.get("session-is-owner", False):
+            self._there_until = float("inf")
             return
+        self._there_until = min(self._there_until, time.monotonic())
         mimes = opts.get("mime-types", [])
         mime, marked = pick_text_mime(mimes), False
         if mime is None:
@@ -519,23 +578,18 @@ class MutterBackend:
             GLib.idle_add(self._was_read, text, change, marked)
 
     def close(self):
+        self._is_over = True
+        # From here it could come before the loop runs, and be lost.
+        self._GLib.idle_add(self._loop.quit)
+        self._thread.join(timeout=10)
+        self._end_session()
         self._out.put(None)
-        for sub in self._subs:
-            try:
-                self._bus.signal_unsubscribe(sub)
-            except Exception:
-                pass
-        try:
-            self._bus.call_sync(RD, self._session, RD_SESSION, "Stop", None, None, self._Gio.DBusCallFlags.NONE, 2000, None)
-        except Exception:
-            pass
-        self._loop.quit()
 
 
 class WaylandToolsBackend:
     """Fallback for wlroots / KDE Plasma using wl-copy + wl-paste --watch or Klipper D-Bus."""
 
-    def __init__(self, on_guest_text, last, _on_over):
+    def __init__(self, on_guest_text, last, _on_anew):
         if not shutil.which("wl-copy"):
             raise RuntimeError("wl-copy not available")
         self._on_guest_text = on_guest_text
@@ -625,7 +679,7 @@ class WaylandToolsBackend:
 class X11ToolsBackend:
     """Fallback for X11 sessions using xclip or xsel."""
 
-    def __init__(self, on_guest_text, last, _on_over):
+    def __init__(self, on_guest_text, last, _on_anew):
         if not os.environ.get("DISPLAY"):
             raise RuntimeError("no DISPLAY")
         self._types_cmd = None
@@ -699,10 +753,13 @@ class X11ToolsBackend:
         self._stop.set()
 
 
-def open_backend(on_guest_text, last, on_over):
+def open_backend(on_guest_text, last, on_anew):
     for cls in (MutterBackend, WaylandToolsBackend, X11ToolsBackend):
         try:
-            return cls(on_guest_text, last, on_over)
+            return cls(on_guest_text, last, on_anew)
+        except Locked:
+            # The others would do less, and for as long as the link lasts.
+            return None
         except Exception:
             continue
     return None
@@ -720,7 +777,7 @@ def open_link(port_path, socket_path):
     return PortLink(fd, path=port_path)
 
 
-def serve_once(port_path, socket_path, last, pauses):
+def serve_once(port_path, socket_path, last):
     link = open_link(port_path, socket_path)
     backend = None
     greeted = threading.Event()
@@ -733,14 +790,16 @@ def serve_once(port_path, socket_path, last, pauses):
             except (Gone, OSError):
                 pass
 
-        def on_over(is_refusal):
-            # The next link looks for the desktop from the beginning.
-            if is_refusal:
-                pauses.refused()
-            link.give_up()
+        def on_anew(_):
+            # To the host that's another helper, which has none of its texts yet.
+            greeted.wait()
+            try:
+                link.send_raw(HELLO)
+            except (Gone, OSError):
+                pass
 
         for _ in range(30):
-            backend = open_backend(on_guest_text, last, on_over)
+            backend = open_backend(on_guest_text, last, on_anew)
             if backend is not None:
                 break
             time.sleep(1.0)
@@ -752,8 +811,6 @@ def serve_once(port_path, socket_path, last, pauses):
             return
 
         def was_set(number, is_there):
-            if is_there:
-                pauses.took()
             try:
                 if number is not None:
                     link.send_raw(encode_answer(number, is_there))
@@ -781,15 +838,15 @@ def main():
     parser.add_argument("--once", action="store_true", help="Serve one connection and exit")
     args = parser.parse_args()
 
-    last, pauses = LastText(), Pauses()
+    last = LastText()
     while True:
         try:
-            serve_once(args.port, args.socket, last, pauses)
+            serve_once(args.port, args.socket, last)
         except (Gone, OSError):
             pass
         if args.once:
             break
-        time.sleep(pauses.next())
+        time.sleep(2.0)
 
 
 if __name__ == "__main__":

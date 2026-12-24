@@ -4,6 +4,7 @@ import os
 import queue
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -128,49 +129,49 @@ class ClipboardHelpersTest(unittest.TestCase):
         backend = clip.MutterBackend.__new__(clip.MutterBackend)
         backend._owner, backend._last, backend._out = "mutter", clip.LastText(), queue.SimpleQueue()
         backend._changes, backend._last_marked, backend._is_starting = 0, 0, False
+        backend._there_until = float("-inf")
         backend._on_guest_text = None
         return backend
 
     def test_mutter_is_asked_twice_and_what_became_of_a_text_is_told(self):
-        for refusals, told in [(0, [True]), (1, [True]), (2, [False, "over"])]:
-            with self.subTest(refusals):
+        for before, refusals, told, pause in [(0, 0, [True], None), (0, 1, [True], None), (0, 2, [False], 2), (6, 2, [False], 60)]:
+            with self.subTest((before, refusals)):
                 backend, later, said = self.mutter(), [], []
-                backend._lock, backend._held, backend._session = threading.Lock(), None, "session"
-                backend._on_over = lambda is_refusal: said.append("over" if is_refusal else "closed")
+                backend._lock, backend._held, backend._session, backend._subs = threading.Lock(), None, "session", []
+                backend._refusals, backend._is_waiting = before, False
                 backend._bus = mock.Mock()
-                backend._bus.call_sync.side_effect = [RuntimeError("no")] * refusals + [None]
+                backend._bus.call_sync.side_effect = [RuntimeError("no")] * refusals + [None, None]
                 backend._Gio, backend._GLib = mock.Mock(), mock.Mock()
                 backend._GLib.idle_add = lambda *call: later.append(call)
                 backend._GLib.timeout_add = lambda _after, *call: later.append(call)
-                with mock.patch.object(clip.sys, "stderr"):
+                with mock.patch.object(clip.sys, "stderr"), mock.patch.object(backend, "_open_later") as open_later:
                     backend.set_text("a text", said.append)
                     while later:
                         what, *given = later.pop(0)
                         self.assertFalse(what(*given), "it would run for ever")
-                backend._out.put(None)
-                backend._send()
-                self.assertEqual(said, told)
+                self.assertEqual([call.args for call in open_later.call_args_list], [(pause * 1000,)] if pause else [])
+                self.assertEqual(backend._refusals, before + 1 if pause else 0)
                 # A later text is the one to offer by now.
                 calls = backend._bus.call_sync.call_count
                 backend._held = b"a later text"
                 backend._apply_selection(b"a text", said.append, True)
                 self.assertEqual(backend._bus.call_sync.call_count, calls)
-                backend._on_closed(None, "somebody else", None, None, None, None)
+                backend._out.put(None)
+                backend._send()
                 self.assertEqual(said, told)
-                backend._on_closed(None, "mutter", None, None, None, None)
-                self.assertEqual(said, [*told, "closed"])
 
-    def test_a_host_that_numbers_a_text_hears_of_it_and_the_link_ends_with_the_desktops_session(self):
+    def test_a_host_that_numbers_a_text_hears_of_it_and_a_new_session_says_hello(self):
         ours, host = socket.socketpair()
-        pauses, over = clip.Pauses(), []
+        anew = []
 
         def set_text(text, was_set):
             was_set(text != "refused")
             if text == "the last one":
-                over[0](True)
+                anew[0](None)
+                host.shutdown(socket.SHUT_WR)
 
-        def open_backend(_on_guest_text, _last, on_over):
-            over.append(on_over)
+        def open_backend(_on_guest_text, _last, on_anew):
+            anew.append(on_anew)
             return backend
 
         with host:
@@ -184,27 +185,22 @@ class ClipboardHelpersTest(unittest.TestCase):
                 mock.patch.object(clip, "open_backend", open_backend),
                 self.assertRaises(clip.Gone),
             ):
-                clip.serve_once("", "", clip.LastText(), pauses)
+                clip.serve_once("", "", clip.LastText())
             said = b"".join(iter(lambda: host.recv(4096), b"")).splitlines()
-        hello, refused, took = map(json.loads, said)
+        hello, refused, took, again = map(json.loads, said)
         self.assertEqual((hello["hello"], hello["kinds"]), (1, ["text", "took"]))
         self.assertEqual((refused["refuse"]["id"], took), (7, {"took": 8}))
+        self.assertEqual(again, hello)
         backend.close.assert_called_once()
 
-    def test_the_next_link_waits_longer_each_time_in_a_row_that_a_text_was_refused(self):
-        pauses, waited = clip.Pauses(), []
-        for _ in range(7):
-            pauses.refused()
-            waited.append(pauses.next())
-        self.assertEqual(waited, [2, 4, 8, 16, 32, 60, 60])
-        self.assertEqual(pauses.next(), 2, "this one ended by itself")
-        pauses.took()
-        for seconds in [2, 4]:
-            pauses.refused()
-            self.assertEqual(pauses.next(), seconds)
-        self.assertEqual(pauses.next(), 2)
-        pauses.refused()
-        self.assertEqual(pauses.next(), 8)
+    def test_no_other_way_is_taken_while_gnome_is_locked(self):
+        for refusal, opened in [(clip.Locked(), None), (RuntimeError("no such interface"), "the tools")]:
+            with (
+                self.subTest(refusal),
+                mock.patch.object(clip, "MutterBackend", side_effect=refusal),
+                mock.patch.object(clip, "WaylandToolsBackend", return_value="the tools"),
+            ):
+                self.assertEqual(clip.open_backend(None, None, None), opened)
 
     @staticmethod
     def changes(backend, opts):
@@ -259,6 +255,99 @@ class ClipboardHelpersTest(unittest.TestCase):
                 with self.assertRaises(clip.Gone):
                     link.send_text("from the last user")
                 link.close()
+
+    def test_mutters_session_is_opened_again_after_the_lock_screen(self):
+        calls, signals, later, passed_on, told = [], {}, [], [], queue.SimpleQueue()
+        is_locked, refused, owner = True, "Start", "mutter"
+
+        def call(_name, path, _interface, method, *_):
+            calls.append((method, path))
+            if method == "CreateSession" and is_locked:
+                raise RuntimeError("Session creation inhibited")
+            if method == refused:
+                raise RuntimeError("no")
+            sessions = sum(name == "CreateSession" for name, _ in calls)
+            return mock.Mock(unpack=lambda: (owner if method == "GetNameOwner" else f"/session/{sessions}",))
+
+        def subscribe(sender, _interface, signal, path, _arg, _flags, told):
+            self.assertEqual(sender, owner)
+            signals[signal, path] = told
+            return signal, path
+
+        repository = mock.Mock()
+        glib, bus = repository.GLib, repository.Gio.bus_get_sync.return_value
+        bus.call_sync.side_effect = call
+        bus.signal_subscribe.side_effect = subscribe
+        bus.signal_unsubscribe.side_effect = signals.pop
+        glib.MainContext.default.return_value.iteration.return_value = False
+        glib.idle_add.side_effect = lambda what, *given: what(*given)
+        glib.timeout_add.side_effect = lambda _after, what: later.append(what)
+        with mock.patch.dict(sys.modules, {"gi": mock.Mock(), "gi.repository": repository}):
+            with self.assertRaises(clip.Locked):
+                clip.MutterBackend(passed_on.append, clip.LastText(), None)
+            is_locked = False
+            calls.clear()
+            with self.assertRaises(RuntimeError):
+                clip.MutterBackend(passed_on.append, clip.LastText(), lambda _: told.put("anew"))
+            self.assertEqual((calls[-1], signals), (("Stop", "/session/1"), {}), "nothing stays of a failed start")
+            refused = None
+            backend = clip.MutterBackend(passed_on.append, clip.LastText(), lambda _: told.put("anew"))
+        self.assertIn(("Closed", "/session/2"), signals)
+        signals["Closed", "/session/2"](None, "somebody else", None, None, None, None)
+        self.assertEqual(later, [])
+
+        is_locked = True
+        signals["Closed", "/session/2"](None, "mutter", None, None, None, None)
+        self.assertEqual(signals, {})
+        self.assertFalse(later.pop()())
+        reopen = later.pop()  # it's tried again until the screen is unlocked
+        backend.set_text("copied on the host meanwhile", told.put)
+        self.assertNotIn("SetSelection", dict(calls))
+
+        is_locked, owner = False, "another mutter"
+        self.assertFalse(reopen())
+        self.assertEqual(calls[-1][0], "SetSelection")
+        session = calls[-1][1]
+        self.assertIn(("EnableClipboard", session), calls)
+        self.assertIn(("SelectionOwnerChanged", session), signals)
+        self.assertIn(("SelectionTransfer", session), signals)
+
+        # What it took before the screen was locked isn't offered again: somebody may have emptied the clipboard.
+        signals["Closed", session](None, owner, None, None, None, None)
+        self.assertFalse(later.pop()())
+        self.assertEqual(calls[-1][0], "EnableClipboard")
+        self.assertEqual(told.get(timeout=10), False)
+
+        # The host hears of it if that's what lay there, but not if something else was copied since.
+        host, guest, nothing = {"session-is-owner": True}, {"mime-types": (["image/png"],)}, {}
+        for what, owners, lost in [
+            ("the host's", [(0, host)], True),
+            ("GNOME takes over", [(0, host), (5, guest)], True),
+            ("the guest's", [(0, host), (3, guest)], False),
+            ("the guest's, as GNOME takes over", [(0, host), (3, guest), (5, guest)], False),
+            ("emptied", [(0, host), (3, nothing)], False),
+            ("the host's again", [(0, guest), (3, host)], True),
+        ]:
+            with self.subTest(what), mock.patch.object(clip.time, "monotonic") as now:
+                session = calls[-1][1]
+                for at, opts in owners:
+                    now.return_value = 100.0 + at
+                    signals["SelectionOwnerChanged", session](
+                        None, owner, None, None, None, mock.Mock(unpack=lambda opts=opts: (opts,))
+                    )
+                now.return_value = 105.005
+                signals["Closed", session](None, owner, None, None, None, None)
+                self.assertFalse(later.pop()())
+                backend._out.put((told.put, "next"))
+                self.assertEqual(told.get(timeout=10), "anew" if lost else "next")
+                if lost:
+                    self.assertEqual(told.get(timeout=10), "next")
+        session = calls[-1][1]
+
+        backend.close()
+        self.assertEqual((calls[-1], signals), (("Stop", session), {}))
+        self.assertFalse(reopen())
+        self.assertEqual(calls[-1], ("Stop", session))
 
     def test_parse_and_encode_round_trip(self):
         line = clip.encode_text_line("line1\nline2")
