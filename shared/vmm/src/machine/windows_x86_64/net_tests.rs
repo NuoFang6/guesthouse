@@ -523,7 +523,7 @@ fn a_guest_works_with_a_net_helper_that_was_started_for_its_vmm_in_a_container()
     let host_fwds = vec![NetHostFwd { host_port: 0, guest_port: PORT, udp: false }];
     let setup = NetHelperSetup { mac, mtu: mtu.into(), host_loopback: false, host_only: false, host_fwds };
     let program = HelperNetCard::this_program().unwrap();
-    let StartedNetHelper { helper, ports, for_vmm } =
+    let StartedNetHelper { helper, ports, for_vmm, .. } =
         start_net_helper(&program, &setup, u128::from_be_bytes(*b"gh_vmm_test_net1")).unwrap();
     let (handles, option) = for_vmm.into_parts();
     let given = |cfg: &mut MachineConfig| {

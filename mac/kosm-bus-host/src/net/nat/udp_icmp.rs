@@ -412,6 +412,10 @@ impl NetEngine {
     }
 
     pub(super) fn reap_expired_dgrams(&mut self) {
+        #[cfg(windows)]
+        if let Some(carried) = &mut self.carried {
+            carried.forget_idle(Instant::now());
+        }
         if self.dns_pending.is_empty()
             && self.udp_by_id.is_empty()
             && self.icmp_by_id.is_empty()

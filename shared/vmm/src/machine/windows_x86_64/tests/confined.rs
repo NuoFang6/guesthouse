@@ -297,7 +297,7 @@ fn a_confined_guest_has_hyper_v_s_network_card_over_a_helper_that_its_vmm_was_gi
     for name in FILES {
         std::fs::write(folder.path().join(name), "").unwrap();
     }
-    let StartedNetHelper { helper, ports, for_vmm } = a_helper();
+    let StartedNetHelper { helper, ports, for_vmm, .. } = a_helper();
     let (handles, numbers) = for_vmm.into_parts();
     let (case, console) =
         (format!("{NETWORK}{numbers}"), File::open(folder.path().join("console.log")).unwrap());

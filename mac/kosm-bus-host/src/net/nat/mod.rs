@@ -2,6 +2,8 @@
 //! `smoltcp 0.14` TCP transparent proxy, nonblocking socket NAT engine,
 //! `hostfwd`/`guestfwd` bridges, UDP NAT, DNS proxy, and ICMP ping for Kosm-Net.
 
+#[cfg(windows)]
+mod carried;
 mod dispatch;
 mod dns_tcp;
 #[cfg(windows)]
@@ -229,6 +231,8 @@ pub(crate) struct NetEngine {
 
     hostfwd_tcp: Vec<HostFwdTcpListener>,
     hostfwd_udp: Vec<HostFwdUdpSocket>,
+    #[cfg(windows)]
+    carried: Option<carried::Carried>,
     /// The TCP forwards wait for a slot, see `pause_forwards`.
     forwards_paused: bool,
     hostfwd_bound_ports: Vec<(u16, bool)>,
@@ -388,6 +392,8 @@ impl NetEngine {
             sockets: SocketSet::new(Vec::new()),
             hostfwd_tcp,
             hostfwd_udp,
+            #[cfg(windows)]
+            carried: None,
             forwards_paused: false,
             hostfwd_bound_ports,
             tcp_conns: HashMap::new(),
@@ -537,6 +543,8 @@ impl NetEngine {
 
             // 1. Flush any deferred RX frames before processing new work.
             self.dev.tx_sink.drain_deferred();
+            #[cfg(windows)]
+            self.deliver_carried();
 
             // 2. Drain guest TX rings directly into engine dispatch (clear cons_sleeping first).
             self.tx_rings.as_ref().expect("tx_rings present").clear_tx_sleeping();
@@ -756,6 +764,10 @@ impl NetEngine {
 
         for u in &mut self.hostfwd_udp {
             u.sessions.clear();
+        }
+        #[cfg(windows)]
+        if let Some(carried) = &mut self.carried {
+            carried.forget_all();
         }
     }
 }
