@@ -561,7 +561,7 @@ What isn't done:
 - A VMM that the service starts as the system hasn't been tried, only one that a user's own process starts. Neither have the shared folders' two processes, one of which such a service starts for another user.
 - No Windows machine as the app makes it has been started on it. The Windows that has run there was installed from its own disc, by a script outside the app, whose answer file also says that the clock keeps UTC. With that its time was right from the start. Whether Windows starts from a disk that the service put it on, with the new variables, hasn't been seen.
 - A real distribution's installer hasn't been run on it, only a small program that does what one does: it adds an entry to the firmware's variables, says that it's done and turns the machine off.
-- The firmware and the TPM are built by hand. CI has none of the tools and sources for them, so a release built there has neither until one build of both is published and pinned, which is written and not decided: see [RELEASING.md](../RELEASING.md#guesthouses-own-vmm).
+- The firmware and the TPM are built by hand. CI has none of the tools and sources for them, so a release built there has neither until one build of both is published and pinned, which hasn't happened yet: see [RELEASING.md](../RELEASING.md#guesthouses-own-vmm).
 
 ### Pause
 
