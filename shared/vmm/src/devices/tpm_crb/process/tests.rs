@@ -20,6 +20,7 @@ use crate::devices::tpm_crb::{
     REG_CTRL_CANCEL, REG_CTRL_START, REG_DATA_BUFFER, TpmCrb, make_full_tpm_state,
 };
 use crate::devices::{BuiltinTpm2Backend, TpmBackend};
+use crate::skipped::skipped;
 use crate::traits::MmioDevice;
 
 const SHORT: Limits = Limits {
@@ -380,7 +381,7 @@ fn a_process_that_doesnt_start_says_why() {
 fn program() -> Option<PathBuf> {
     let program = std::env::var_os("GUESTHOUSE_TEST_TPM_PROGRAM").map(PathBuf::from);
     if program.is_none() {
-        eprintln!("skipped: GUESTHOUSE_TEST_TPM_PROGRAM isn't set");
+        skipped("GUESTHOUSE_TEST_TPM_PROGRAM isn't set");
     }
     program
 }

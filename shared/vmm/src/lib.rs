@@ -26,6 +26,8 @@ pub mod psci;
 #[cfg(all(test, any(target_os = "linux", windows)))]
 mod random;
 pub mod sandbox;
+#[cfg(all(test, any(windows, all(target_os = "linux", target_arch = "x86_64"))))]
+mod skipped;
 pub mod smbios;
 pub mod storage;
 pub mod traits;
