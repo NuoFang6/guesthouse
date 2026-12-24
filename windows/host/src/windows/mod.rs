@@ -10,6 +10,7 @@ pub mod linux;
 mod linux_boot;
 pub mod native_vmm;
 pub mod network;
+mod own_drive;
 pub mod partition_disk;
 pub mod prepare;
 pub mod ssh;

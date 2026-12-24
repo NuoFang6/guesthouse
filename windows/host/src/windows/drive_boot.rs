@@ -84,7 +84,7 @@ pub fn boot(settings: &DriveBootSettings, sink: Arc<dyn Sink>, stop: Arc<AtomicB
         Some(_) => super::drive_setup::setup_choice(&settings.choice)?,
         None => settings.choice.clone(),
     };
-    let disk = partition_disk::serve(&served, &settings.name, &move |text| note_sink.note(text))?;
+    let mut disk = partition_disk::serve(&served, &settings.name, &move |text| note_sink.note(text))?;
     let (_endpoint, adapter) = if settings.network {
         if record.mac.is_none() {
             record.mac = Some(network::mac_from(&host::new_guid().map_err(|error| error.to_string())?));
@@ -117,10 +117,11 @@ pub fn boot(settings: &DriveBootSettings, sink: Arc<dyn Sink>, stop: Arc<AtomicB
         shares: Vec::new(),
     };
     let mut document = machine.document();
+    let path = disk.path()?;
     for controller in document.virtual_machine.devices.scsi.values_mut() {
         controller.attachments.insert(
             "0".to_owned(),
-            Attachment { r#type: AttachmentType::PassThru, path: disk.path.clone(), read_only: None },
+            Attachment { r#type: AttachmentType::PassThru, path: path.clone(), read_only: None },
         );
     }
     // The setup's disk, for the one start `drive_setup::arm` readied, booted first.
@@ -134,14 +135,23 @@ pub fn boot(settings: &DriveBootSettings, sink: Arc<dyn Sink>, stop: Arc<AtomicB
         system::grant_vm_access(&machine.name, path).map_err(|error| error.to_string())?;
     }
     // The machine's worker opens the disk itself, as its own account.
-    system::grant_vm_access(&machine.name, std::path::Path::new(&disk.path))
-        .map_err(|error| format!("The machine couldn't be let open {}: {error}", disk.path))?;
+    system::grant_vm_access(&machine.name, std::path::Path::new(&disk.path()?))
+        .map_err(|error| format!("The machine couldn't be let open {path}: {error}"))?;
+    disk.path()?;
     let running = ComputeSystem::create(&machine.name, &document).map_err(|error| {
         let sent = serde_json::to_string_pretty(&document).unwrap_or_default();
         format!("{error}\n\nThe document sent:\n{sent}")
     })?;
+    // Making it took a while, and the guest writes to the disk from here on.
+    if let Err(reason) = disk.check() {
+        if let Err(error) = running.terminate() {
+            sink.problem(error.to_string());
+        }
+        drop(running);
+        return Err(disk.refuse(&reason));
+    }
     running.start().map_err(|error| error.to_string())?;
-    sink.note(format!("{} started from {}.", machine.name, disk.path));
+    sink.note(format!("{} started from {path}.", machine.name));
     // HCS gives a GPU only to a running machine.
     if let Some(card) = &card {
         match running.modify(&ModifySettingRequest::gpu(&Gpu::list([card.interface_path.as_str()]))) {

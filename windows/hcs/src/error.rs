@@ -50,6 +50,11 @@ impl Error {
         self.code == E_ACCESSDENIED || self.code == hresult_from_win32(ERROR_ACCESS_DENIED)
     }
 
+    /// Whether it's Win32's `error`.
+    pub(crate) fn is_win32(&self, error: WIN32_ERROR) -> bool {
+        self.code == hresult_from_win32(error)
+    }
+
     /// Whether a file was read and what it holds is damaged, or isn't what it should be.
     pub fn is_damaged(&self) -> bool {
         self.code == hresult_from_win32(ERROR_FILE_CORRUPT)

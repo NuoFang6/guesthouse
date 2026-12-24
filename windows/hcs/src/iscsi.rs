@@ -1,7 +1,7 @@
 //! Windows' own iSCSI initiator, logged in to Guesthouse's target on this host, so a disk made in
 //! Guesthouse becomes a disk Windows has, which HCS can pass through to a guest. The session is
-//! never persistent: nothing logs in again after a restart. Also the disk's offline switch, and
-//! who holds a connection to the target, which only Windows' kernel may.
+//! never persistent: nothing logs in again after a restart. Also who holds a connection to the
+//! target, which only Windows' kernel may.
 
 use crate::error::{Error, Result, check_win32};
 use crate::text::wide;
@@ -9,24 +9,16 @@ use std::net::SocketAddrV4;
 use std::ptr::{null, null_mut};
 use std::thread;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{
-    ERROR_INSUFFICIENT_BUFFER, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
-};
+use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_CONNECTIONS,
 };
 use windows_sys::Win32::Networking::WinSock::AF_INET;
-use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_DEVICE_DISK, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-};
+use windows_sys::Win32::Storage::FileSystem::FILE_DEVICE_DISK;
 use windows_sys::Win32::Storage::IscsiDisc::{
     AddIScsiStaticTargetW, GetDevicesForIScsiSessionW, ISCSI_CHAP_AUTH_TYPE, ISCSI_DEVICE_ON_SESSIONW,
     ISCSI_LOGIN_OPTIONS, ISCSI_TARGET_PORTAL_GROUPW, ISCSI_TARGET_PORTALW, ISCSI_UNIQUE_SESSION_ID,
     LoginIScsiTargetW, LogoutIScsiTarget, RemoveIScsiStaticTargetW,
-};
-use windows_sys::Win32::System::IO::DeviceIoControl;
-use windows_sys::Win32::System::Ioctl::{
-    DISK_ATTRIBUTE_OFFLINE, IOCTL_DISK_SET_DISK_ATTRIBUTES, SET_DISK_ATTRIBUTES,
 };
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
@@ -242,7 +234,9 @@ pub fn log_in(target: &str, port: u16, user: &str, secret: &[u8]) -> Result<Sess
 }
 
 impl Session {
-    /// The number of the disk the session brought, as in `\\.\PhysicalDrive3`, once Windows has it.
+    /// The number of the disk the session brought, as in `\\.\PhysicalDrive3`, once Windows has it. It
+    /// may be another drive's a moment later, so whoever uses it asks the drive first what it is
+    /// ([`crate::host_drive`]). A session with more than one disk isn't one with our target.
     pub fn disk_number(&mut self, wait: Duration) -> Result<u32> {
         let since = Instant::now();
         loop {
@@ -251,12 +245,17 @@ impl Session {
             // SAFETY: the array holds as many devices as the count says.
             let error = unsafe { GetDevicesForIScsiSessionW(&mut self.id, &mut count, devices.as_mut_ptr()) };
             if error == 0 || error == ERROR_INSUFFICIENT_BUFFER {
-                let found = devices
+                let disks: Vec<u32> = devices
                     .iter()
                     .take((count as usize).min(DEVICE_ROOM))
-                    .find(|device| device.StorageDeviceNumber.DeviceType == FILE_DEVICE_DISK);
-                if let Some(device) = found {
-                    return Ok(device.StorageDeviceNumber.DeviceNumber);
+                    .map(|device| device.StorageDeviceNumber)
+                    .filter(|device| device.DeviceType == FILE_DEVICE_DISK && device.DeviceNumber != u32::MAX)
+                    .map(|device| device.DeviceNumber)
+                    .collect();
+                match disks[..] {
+                    [] => {}
+                    [number] => return Ok(number),
+                    _ => return Err(Error::new("The iSCSI session has more than one disk", -1, None)),
                 }
             }
             if since.elapsed() > wait {
@@ -282,54 +281,6 @@ impl Drop for Session {
         }
         forget_target(&self.target);
     }
-}
-
-/// Sets the host's disk `number` offline, so Windows leaves it to whoever passes it through, or
-/// online again. Not kept over a restart.
-pub fn set_offline(number: u32, offline: bool) -> Result<()> {
-    let path = wide(format!(r"\\.\PhysicalDrive{number}"));
-    // SAFETY: the path ends in a zero; the handle is closed below.
-    let handle = unsafe {
-        CreateFileW(
-            path.as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            null(),
-            OPEN_EXISTING,
-            0,
-            null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(Error::last(format!("Opening disk {number}")));
-    }
-    let attributes = SET_DISK_ATTRIBUTES {
-        Version: size_of::<SET_DISK_ATTRIBUTES>() as u32,
-        Persist: false,
-        Attributes: if offline { DISK_ATTRIBUTE_OFFLINE } else { 0 },
-        AttributesMask: DISK_ATTRIBUTE_OFFLINE,
-        ..Default::default()
-    };
-    let mut written = 0;
-    // SAFETY: the input is a SET_DISK_ATTRIBUTES of the size given; nothing comes back.
-    let asked = unsafe {
-        DeviceIoControl(
-            handle,
-            IOCTL_DISK_SET_DISK_ATTRIBUTES,
-            (&raw const attributes).cast(),
-            size_of::<SET_DISK_ATTRIBUTES>() as u32,
-            null_mut(),
-            0,
-            &mut written,
-            null_mut(),
-        )
-    };
-    let error = (asked == 0).then(|| {
-        Error::last(format!("Setting disk {number} {}", if offline { "offline" } else { "online" }))
-    });
-    // SAFETY: the handle is ours and isn't used after this.
-    unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
-    error.map_or(Ok(()), Err)
 }
 
 /// The process holding the IPv4 TCP connection from `local` to `remote`, as its owner sees it.

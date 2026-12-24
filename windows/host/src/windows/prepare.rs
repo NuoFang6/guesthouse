@@ -121,11 +121,11 @@ fn fill(
     driver: Option<&Path>,
     sink: &dyn Sink,
 ) -> Result<(), String> {
-    let (_attached, number) = attach_new(disk_path)?;
+    let attached = attach_new(disk_path)?;
     let [system, windows] = free_letters()?;
     let _letters = HeldLetters(vec![system, windows]);
     diskpart(
-        number,
+        &attached,
         &format!(
             "create partition efi size={SYSTEM_PARTITION_MB}\n\
              format quick fs=fat32 label=\"System\"\n\
@@ -170,17 +170,30 @@ fn fill(
     Ok(())
 }
 
-/// Attaches a disk just made, and gives its number once it's certain to be that disk: diskpart
-/// wipes the disk it's given, so only a disk backed by a file, with nothing on it yet, may go to it.
-pub(super) fn attach_new(path: &Path) -> Result<(VirtualDisk, u32), String> {
+/// Attaches a disk just made, for `diskpart`.
+pub(super) fn attach_new(path: &Path) -> Result<VirtualDisk, String> {
     let mut attached = VirtualDisk::open(path, Kind::Vhdx).map_err(|error| error.to_string())?;
     attached.attach(false).map_err(|error| error.to_string())?;
+    Ok(attached)
+}
+
+/// The number that an attached file has now as a disk, once it's certain to be a file's.
+pub(super) fn file_disk_number(attached: &VirtualDisk) -> Result<u32, String> {
     let number = attached.device_number().map_err(|error| error.to_string())?;
-    let file_backed = disk::is_file_backed(number).map_err(|error| error.to_string())?;
-    if !file_backed || !attached.volumes().map_err(|error| error.to_string())?.is_empty() {
+    if !disk::is_file_backed(number).map_err(|error| error.to_string())? {
+        return Err(format!("Disk {number} is not a file. Nothing was written to it."));
+    }
+    Ok(number)
+}
+
+/// The same for a disk just made: diskpart wipes the disk it's given, so only a disk backed by a file,
+/// with nothing on it yet, may go to it.
+fn new_disk_number(attached: &VirtualDisk) -> Result<u32, String> {
+    let number = file_disk_number(attached)?;
+    if !attached.volumes().map_err(|error| error.to_string())?.is_empty() {
         return Err(format!("Disk {number} is not the new, empty file. Nothing was written to it."));
     }
-    Ok((attached, number))
+    Ok(number)
 }
 
 /// A new password for a guest's administrator: 32 hex digits from a new GUID.
@@ -224,10 +237,11 @@ pub(super) fn free_letters<const N: usize>() -> Result<[char; N], String> {
     })
 }
 
-/// Wipes disk `number`, makes it GPT, and runs `steps` on it, which must give the partitions these
-/// `letters`. Only ever called on a disk `attach_new` vouched for.
+/// Wipes a disk just made, makes it GPT, and runs `steps` on it, which must give the partitions these
+/// `letters`. Its number is asked for here, as it could have changed since the disk was attached.
 #[allow(clippy::disallowed_methods)] // the host's own files, not a guest's disk
-pub(super) fn diskpart(number: u32, steps: &str, letters: &[char]) -> Result<(), String> {
+pub(super) fn diskpart(attached: &VirtualDisk, steps: &str, letters: &[char]) -> Result<(), String> {
+    let number = new_disk_number(attached)?;
     // diskpart's list of disks can lag behind a disk attached a moment ago, most of all while
     // another diskpart is busy, and then it refuses the number. A rescan brings it up to date.
     let script = format!(

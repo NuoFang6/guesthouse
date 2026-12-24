@@ -4,7 +4,7 @@
 //! small FAT disk (GHSETUP) the setup's one boot starts from, with copies of the system's boot files
 //! and the setup's files. The EFI partition is only read. Not yet run against a real drive.
 
-use super::prepare::{BYTES_PER_GB, attach_new, diskpart, write};
+use super::prepare::{BYTES_PER_GB, attach_new, diskpart, file_disk_number, write};
 use super::{partition_disk, volumes};
 use crate::drive_setup::check::{self, EspTree, Found, HEAD_BYTES, PartFacts};
 use crate::drive_setup::entry::Boot;
@@ -241,8 +241,12 @@ fn make_setup_disk(
 ) -> Result<(), String> {
     let _ = std::fs::remove_file(path);
     disk::create_vhdx(path, SETUP_DISK_GB * BYTES_PER_GB).map_err(|error| error.to_string())?;
-    let (attached, number) = attach_new(path)?;
-    diskpart(number, &format!("create partition efi\nformat quick fs=fat32 label=\"{SETUP_LABEL}\"\n"), &[])?;
+    let attached = attach_new(path)?;
+    diskpart(
+        &attached,
+        &format!("create partition efi\nformat quick fs=fat32 label=\"{SETUP_LABEL}\"\n"),
+        &[],
+    )?;
     let found = volumes(&attached)?;
     let [volume] = found.as_slice() else {
         return Err(format!("{} has no single volume.", path.display()));
@@ -278,18 +282,19 @@ fn make_setup_disk(
         gpu_files(&volume, card, sink)?;
     }
     drop(volume);
-    give_serial(number, setup.serial)?;
+    give_serial(&attached, setup.serial)?;
     drop(attached);
     Ok(())
 }
 
-/// Gives the setup's disk (attached as disk `number`, its one partition FAT32) the volume serial
+/// Gives the setup's disk (`attached`, its one partition FAT32) the volume serial
 /// `serial`: its partition is locked and dismounted, its boot sectors rewritten, and Windows mounts
 /// it again when it's next opened. Only the setup's own new disk is written.
-fn give_serial(number: u32, serial: u32) -> Result<(), String> {
+fn give_serial(attached: &VirtualDisk, serial: u32) -> Result<(), String> {
     /// Sectors are read past the system's cache, into memory aligned as the disk needs.
     #[repr(C, align(4096))]
     struct Sectors([u8; 64 * 1024]);
+    let number = file_disk_number(attached)?;
     let drive = partitions::drive(number).map_err(|error| error.to_string())?;
     let [partition] = drive.partitions.as_slice() else {
         return Err(format!("Disk {number} isn't the setup's disk, with one partition."));
