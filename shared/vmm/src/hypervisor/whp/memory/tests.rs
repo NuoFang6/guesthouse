@@ -256,23 +256,45 @@ fn nothing_else_gets_a_place_in_ram_where_the_guest_has_not_been() {
     let Some(guest) = guest(1, &STAY, END, 0x8000) else { return };
     let (partition, mappings) = (&guest.partition, &guest.partition.mappings);
     let bar = Arc::new(GuestMemory::new_shm(0, MIB as usize).unwrap());
-    let reserve = |at| WhpReservation::new(Arc::clone(partition), at, MIB);
+    let reserve = |at, size| WhpReservation::new(Arc::clone(partition), at, size);
     // SAFETY: `bar` owns the pages it is passed along with.
     let map = |at| unsafe {
         guest.mapper.map_shared_slice(bar.host_ptr(), at, MIB as usize, true, Arc::clone(&bar) as _)
     };
-    // In a whole piece, and in the short one at the end.
-    for at in [2 * MIB, 4 * MIB] {
-        assert_eq!(reserve(at).err(), Some(VmmError::Exists));
+    // In a whole piece, in the short one at the end, and over the end.
+    for (at, size) in [(2 * MIB, MIB), (2 * MIB, 2 * MIB), (4 * MIB, MIB), (4 * MIB, 2 * MIB)] {
+        assert_eq!(reserve(at, size).err(), Some(VmmError::Exists), "0x{size:x} at 0x{at:x}");
         assert_eq!(map(at), Err(VmmError::Exists));
     }
     assert_eq!(guest.there(), []);
-    // What follows the RAM stays another's when the guest gets the piece before it.
-    let _kept = reserve(END).unwrap();
+    // What follows the RAM stays another's when the guest gets the piece before it, also for more RAM.
+    let _kept = reserve(END, MIB).unwrap();
     assert_eq!(mappings.access(partition, END - 4, 0), Access::Again);
     assert_eq!(guest.there(), std::slice::from_ref(&(4 * MIB..END)));
     assert_eq!(mappings.access(partition, END, 0), Access::ToDo);
     assert_eq!(map(END), Err(VmmError::Exists));
+    let more = Arc::new(GuestMemory::new_shm(END, 4 * MIB as usize).unwrap());
+    assert_eq!(guest.mapper.map_guest_memory(&more), Err(VmmError::Exists));
+    assert_eq!(mappings.access(partition, END + 2 * MIB, 0), Access::ToDo);
+}
+
+#[test]
+fn the_last_piece_of_ram_leaves_what_a_device_has_after_it() {
+    const END: u64 = 5 * MIB;
+    let code = [load(END - 4), load(END), STAY.to_vec()].concat();
+    let Some(mut guest) = guest(1, &code, END, 0x8000) else { return };
+    let bar = Arc::new(GuestMemory::new_shm(0, MIB as usize).unwrap());
+    // SAFETY: `bar` owns the pages it is passed along with.
+    unsafe {
+        guest
+            .mapper
+            .map_shared_slice(bar.host_ptr(), END, MIB as usize, true, Arc::clone(&bar) as _)
+            .unwrap();
+    }
+    guest.mem.write_u32_le(END - 4, 7).unwrap();
+    bar.write_u32_le(0, 9).unwrap();
+    let seen: Vec<_> = guest.run(2).iter().map(|(_, _, value)| *value).collect();
+    assert_eq!(seen, [7, 9]);
 }
 
 #[test]
