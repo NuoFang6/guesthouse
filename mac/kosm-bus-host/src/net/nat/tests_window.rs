@@ -413,11 +413,13 @@ fn acks_without_end_cost_nothing_and_keep_no_connection_alive() {
 
     // Nothing has moved for longer than a connection may keep the last place, and the ACKs go on.
     connection.nat.engine.budget.max_tcp = 1;
-    if let Some(long_ago) = Instant::now().checked_sub(Duration::from_secs(301)) {
+    let other = TcpListener::bind("[::1]:0").unwrap();
+    let quiet = *connection.nat.engine.tcp_conns.keys().next().unwrap();
+    if let Some(long_ago) = super::super::ConnectionInstant::now().checked_sub(Duration::from_secs(301)) {
         connection.nat.engine.tcp_conns.values_mut().for_each(|conn| conn.last_activity = long_ago);
         connection.ack();
-        connection.nat.engine.reap_closed_tcp();
-        assert!(connection.nat.engine.tcp_conns.is_empty(), "it is kept");
+        connection.nat.tcp_pkt(GW_IPV6_ULA, other.local_addr().unwrap().port(), 45_100, 100, 0x02);
+        assert!(!connection.nat.engine.tcp_conns.contains_key(&quiet), "it is kept");
     }
 
     // The program ends without having read.

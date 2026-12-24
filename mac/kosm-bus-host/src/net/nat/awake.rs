@@ -9,6 +9,17 @@ use windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTimePr
 
 const TICKS_PER_SECOND: u64 = 10_000_000;
 
+#[cfg(test)]
+thread_local! {
+    static AHEAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Lets this clock go on, and no other one, for the rest of a test.
+#[cfg(test)]
+pub(super) fn go_on(by: Duration) {
+    AHEAD.set(AHEAD.get() + (by.as_nanos() / 100) as u64);
+}
+
 /// A time, in Windows' ticks of 100 ns that this PC was awake.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Instant(i64);
@@ -18,12 +29,23 @@ impl Instant {
         let mut ticks = 0;
         // SAFETY: `ticks` is writable.
         unsafe { QueryUnbiasedInterruptTimePrecise(&raw mut ticks) };
+        #[cfg(test)]
+        let ticks = ticks + AHEAD.get();
         Self(ticks as i64)
     }
 
     pub(super) fn elapsed(&self) -> Duration {
         let ticks = u64::try_from(Self::now().0 - self.0).unwrap_or(0);
         Duration::new(ticks / TICKS_PER_SECOND, (ticks % TICKS_PER_SECOND) as u32 * 100)
+    }
+}
+
+#[cfg(test)]
+impl Instant {
+    /// It may be before the PC's start, unlike with the other clock.
+    pub(super) fn checked_sub(mut self, by: Duration) -> Option<Self> {
+        self -= by;
+        Some(self)
     }
 }
 

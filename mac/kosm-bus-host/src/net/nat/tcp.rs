@@ -2,7 +2,6 @@
 //! TCP transparent proxy, wire-validated DNS-over-TCP proxy, `hostfwd` TCP accept,
 //! `guestfwd` Unix bridge, and zero-copy pumping.
 
-use super::NetEngine;
 use super::dns_tcp::DnsTcpFilter;
 use super::smol::{ip_addr_to_smol, new_smoltcp_tcp_socket};
 use super::sockets::{
@@ -10,6 +9,7 @@ use super::sockets::{
     own_uid, recv_some, send_some, verify_peer_uid,
 };
 use super::tags::{TAG_HOSTFWD_TCP, TAG_TCP_CONN, make_tag};
+use super::{ConnectionInstant, NetEngine};
 use crate::fd::{AsRawFd, OwnedFd};
 use crate::net::dhcp_dns::{GUEST_IPV4, GW_IPV4};
 use smoltcp::iface::{PollIngressSingleResult, SocketHandle, SocketSet};
@@ -39,7 +39,8 @@ const TCP_PUMP_BURST: usize = 1024 * 1024;
 pub(super) const TCP_HALF_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 /// Shorter outbound IPv6 connect deadline so unreachable host IPv6 fails fast to IPv4.
 pub(super) const TCP_CONNECT_TIMEOUT_V6: Duration = Duration::from_secs(3);
-/// How long nothing may move on a connection before it makes room for another one that needs its place.
+/// How long nothing has to have moved on a connection before it goes for another one that needs its place. Only the
+/// one that was quiet for longest does.
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// And before it goes in any case. RFC 5382 asks for two hours and four minutes at least. A shell or a database
 /// that nobody uses for a while would be cut off otherwise. A guest that has gone is noticed much sooner.
@@ -74,7 +75,8 @@ pub(super) struct TcpConn {
     pub(super) guest_eof: bool,
     pub(super) in_ready_queue: bool,
     pub(super) dns_filter: Option<DnsTcpFilter>,
-    pub(super) last_activity: Instant,
+    /// The guest is as silent as the PC while that sleeps, which doesn't count.
+    pub(super) last_activity: ConnectionInstant,
 }
 
 impl TcpConn {
@@ -129,7 +131,21 @@ impl NetEngine {
         }
         self.reap_closed_tcp();
         self.reap_expired_dgrams();
+        if !self.has_tcp_slot(per_dir_buf) {
+            self.cut_the_quietest_tcp();
+        }
         self.has_tcp_slot(per_dir_buf)
+    }
+
+    /// Makes one place. A forward's connection keeps its own.
+    fn cut_the_quietest_tcp(&mut self) {
+        let others = self.tcp_conns.iter().filter(|(_, conn)| !conn.is_hostfwd);
+        let quietest = others.map(|(&id, conn)| (conn.last_activity.elapsed(), id)).max();
+        if let Some((idle, id)) = quietest
+            && idle >= TCP_IDLE_TIMEOUT
+        {
+            self.abort_and_remove_tcp_conn(id);
+        }
     }
 
     /// Leaves new connections to the forwards in their listeners' backlogs. Nothing can be done for them
@@ -242,7 +258,7 @@ impl NetEngine {
                 guest_eof: false,
                 in_ready_queue: false,
                 dns_filter: Some(DnsTcpFilter::new(upstream)),
-                last_activity: Instant::now(),
+                last_activity: ConnectionInstant::now(),
             },
         );
         self.stats.tcp_conns_opened.fetch_add(1, Ordering::Relaxed);
@@ -374,7 +390,7 @@ impl NetEngine {
                 guest_eof: false,
                 in_ready_queue: false,
                 dns_filter: None,
-                last_activity: now,
+                last_activity: ConnectionInstant::now(),
             },
         );
         self.stats.tcp_conns_opened.fetch_add(1, Ordering::Relaxed);
@@ -459,7 +475,7 @@ impl NetEngine {
                     guest_eof: false,
                     in_ready_queue: false,
                     dns_filter: None,
-                    last_activity: Instant::now(),
+                    last_activity: ConnectionInstant::now(),
                 },
             );
             self.stats.tcp_conns_opened.fetch_add(1, Ordering::Relaxed);
@@ -526,7 +542,7 @@ impl NetEngine {
                     && let Some(c) = self.tcp_conns.get_mut(&id)
                 {
                     c.read_armed = true;
-                    c.last_activity = Instant::now();
+                    c.last_activity = ConnectionInstant::now();
                 }
                 if matches!(tuple.guest_ip, IpAddr::V4(_)) {
                     self.refresh_guest_neighbor(false);
@@ -611,7 +627,7 @@ impl NetEngine {
             if wrote > 0 {
                 sent_to_host += wrote;
                 progress = true;
-                conn.last_activity = Instant::now();
+                conn.last_activity = ConnectionInstant::now();
             }
             if would_block {
                 if !conn.write_armed && self.kq.add_write(fd, tag).is_ok() {
@@ -676,7 +692,7 @@ impl NetEngine {
                     if got > 0 {
                         read_from_host += got;
                         progress = true;
-                        conn.last_activity = Instant::now();
+                        conn.last_activity = ConnectionInstant::now();
                     }
                     if eof {
                         conn.host_eof = true;
@@ -748,14 +764,12 @@ impl NetEngine {
             return;
         }
         let now = Instant::now();
-        let crowded = self.forwards_paused || !self.has_tcp_slot(TCP_BUF_SMALL);
-        let most_idle = if crowded { TCP_IDLE_TIMEOUT } else { TCP_FORGOTTEN_TIMEOUT };
         let mut to_remove = std::mem::take(&mut self.reap_tcp_scratch);
         to_remove.clear();
         for (&id, conn) in &self.tcp_conns {
             let sock = self.sockets.get::<tcp::Socket>(conn.smol_handle);
             let state = sock.state();
-            let idle = now.saturating_duration_since(conn.last_activity);
+            let idle = conn.last_activity.elapsed();
             let is_pending = conn.pending_syn.is_some();
             let clean_done = !is_pending
                 && (state == TcpState::Closed
@@ -768,7 +782,7 @@ impl NetEngine {
                     && idle >= TCP_HALF_OPEN_TIMEOUT
             };
             let dns_idle_expired = conn.dns_filter.is_some() && idle >= TCP_HALF_OPEN_TIMEOUT;
-            let stale_idle = !conn.is_hostfwd && idle >= most_idle;
+            let stale_idle = !conn.is_hostfwd && idle >= TCP_FORGOTTEN_TIMEOUT;
             if clean_done {
                 to_remove.push((id, false));
             } else if half_open_expired || dns_idle_expired || stale_idle {
@@ -790,6 +804,10 @@ impl NetEngine {
         }
         to_remove.clear();
         self.reap_tcp_scratch = to_remove;
+        // A connection waits in a forward's backlog.
+        if self.forwards_paused && !self.has_tcp_slot(self.tcp_buffer_size()) {
+            self.cut_the_quietest_tcp();
+        }
     }
 
     pub(super) fn abort_and_remove_tcp_conn(&mut self, id: usize) {
@@ -922,7 +940,7 @@ mod tests {
                 guest_eof: false,
                 in_ready_queue: false,
                 dns_filter: None,
-                last_activity: Instant::now(),
+                last_activity: ConnectionInstant::now(),
             },
         );
 

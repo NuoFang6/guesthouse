@@ -706,7 +706,7 @@ impl NetEngine {
                 let rem = p.deadline.saturating_duration_since(now_std);
                 timeout = Some(timeout.map_or(rem, |cur| cur.min(rem)));
             } else if conn.needs_half_open_timer(&self.sockets) {
-                let rem = TCP_HALF_OPEN_TIMEOUT.saturating_sub(now_std.duration_since(conn.last_activity));
+                let rem = TCP_HALF_OPEN_TIMEOUT.saturating_sub(conn.last_activity.elapsed());
                 timeout = Some(timeout.map_or(rem, |cur| cur.min(rem)));
             }
         }

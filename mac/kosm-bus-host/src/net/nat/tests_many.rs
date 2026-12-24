@@ -54,9 +54,11 @@ fn let_go(nat: &mut Nat, open: u16) {
         nat.tcp_pkt(GW_IPV6_ULA, open, *port, 101, RST);
     }
     nat.answers();
-    let Some(long_ago) = std::time::Instant::now().checked_sub(Duration::from_secs(200)) else { return };
+    let long = Duration::from_secs(200);
+    let long_ago = std::time::Instant::now().checked_sub(long).unwrap();
+    let quiet_since = ConnectionInstant::now().checked_sub(long).unwrap();
     nat.engine.tcp_conns.values_mut().for_each(|conn| {
-        conn.last_activity = long_ago;
+        conn.last_activity = quiet_since;
         if let Some(pending) = &mut conn.pending_syn {
             pending.deadline = long_ago;
         }
@@ -74,6 +76,7 @@ fn a_guest_with_many_connections_leaves_nothing_behind() {
         return;
     }
     let listener = TcpListener::bind("[::1]:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let open = listener.local_addr().unwrap().port();
     let refused = TcpListener::bind("[::1]:0").unwrap().local_addr().unwrap().port();
     let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -84,8 +87,12 @@ fn a_guest_with_many_connections_leaves_nothing_behind() {
     for round in 0..ROUNDS {
         open_many(&mut nat, round, open, refused, &silent);
         let engine = &nat.engine;
-        assert!(engine.total_nat_sockets() >= 2 * usize::from(EACH), "it opened few");
+        // Where a program may have few files open, the guest has fewer places.
+        let many = (2 * usize::from(EACH)).min(engine.budget.total_sockets / 2);
+        assert!(engine.total_nat_sockets() >= many, "it opened few");
         assert!(engine.total_nat_sockets() <= engine.budget.total_sockets);
+        // The next ones need the places in its backlog.
+        while listener.accept().is_ok() {}
         let_go(&mut nat, open);
         let engine = &nat.engine;
         assert_eq!(engine.total_nat_sockets(), 0, "in round {round}");
