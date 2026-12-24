@@ -20,8 +20,10 @@ struct Queue<W> {
     waiting: Vec<u8>,
     /// How many bytes came after `waiting` was full.
     left_out: u64,
-    /// `waiting` has something to be written without waiting for the rest of the line.
+    /// `waiting` has something to be written: a whole line, a long one, or what a flush asked for.
     due: bool,
+    /// A flush asked for all of it, also for a line that isn't whole.
+    all: bool,
     /// With the thread while that writes, and gone for good after an error.
     log: Option<W>,
     writing: bool,
@@ -38,17 +40,25 @@ impl<W: Write> Shared<W> {
         self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Writes what waits, without the lock. `taken` is the room for it, used again each time.
+    /// Writes what is due, without the lock. `taken` is the room for it, used again each time.
     fn write_out<'a>(
         &'a self,
         mut queue: MutexGuard<'a, Queue<W>>,
         taken: &mut Vec<u8>,
     ) -> MutexGuard<'a, Queue<W>> {
         queue.due = false;
+        let all = std::mem::take(&mut queue.all);
         let Some(mut log) = queue.log.take() else { return queue };
         taken.clear();
         std::mem::swap(taken, &mut queue.waiting);
         let left_out = std::mem::take(&mut queue.left_out);
+        // The log may cut between two writes, so the start of a line waits for its end. Not if something was left
+        // out after it, as the log says that at this place.
+        let whole = taken.iter().rposition(|&byte| byte == b'\n').map_or(0, |end| end + 1);
+        if !all && left_out == 0 && taken.len() - whole < LONG_LINE {
+            queue.waiting.extend_from_slice(&taken[whole..]);
+            taken.truncate(whole);
+        }
         queue.writing = true;
         drop(queue);
         // Line by line, as the log may have to leave out older ones for each.
@@ -66,7 +76,7 @@ impl<W: Write> Shared<W> {
             queue.log = Some(log);
         } else {
             queue.waiting = Vec::new();
-            queue.due = false;
+            (queue.due, queue.all) = (false, false);
         }
         self.changed.notify_all();
         queue
@@ -99,6 +109,7 @@ impl<W: Write + Send + 'static> LogWriter<W> {
             waiting: Vec::new(),
             left_out: 0,
             due: false,
+            all: false,
             log: Some(log),
             writing: false,
             ending: false,
@@ -147,10 +158,11 @@ impl<W: Write + Send + 'static> LogWriter<W> {
         let started = self.thread.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         let mut queue = self.shared.lock();
         if !started {
+            queue.all = true;
             return self.shared.write_out(queue, &mut Vec::new()).log.is_some();
         }
         if !queue.waiting.is_empty() {
-            queue.due = true;
+            (queue.due, queue.all) = (true, true);
             self.shared.changed.notify_all();
         }
         let deadline = Instant::now() + patience;

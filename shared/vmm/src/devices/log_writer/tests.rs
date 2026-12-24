@@ -8,6 +8,8 @@ struct Disk(Arc<(Mutex<State>, Condvar)>);
 #[derive(Default)]
 struct State {
     written: Vec<u8>,
+    /// The same, as it came.
+    writes: Vec<Vec<u8>>,
     held: bool,
     /// Somebody is waiting for it.
     asked: bool,
@@ -44,6 +46,7 @@ impl Write for Disk {
             return Err(io::ErrorKind::StorageFull.into());
         }
         state.written.extend(bytes);
+        state.writes.push(bytes.to_vec());
         Ok(bytes.len())
     }
 
@@ -54,6 +57,20 @@ impl Write for Disk {
 
 fn say(log: &LogWriter<Disk>, text: &[u8]) {
     text.iter().for_each(|&byte| log.say(byte));
+}
+
+/// Waits until the thread has nothing more to do, without asking it for anything.
+fn wait_until_idle(log: &LogWriter<Disk>) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let queue = log.shared.lock();
+        if !queue.due && !queue.writing {
+            return;
+        }
+        drop(queue);
+        assert!(Instant::now() < deadline, "the thread is still at it");
+        thread::sleep(Duration::from_millis(1));
+    }
 }
 
 fn started(disk: &Disk) -> LogWriter<Disk> {
@@ -122,6 +139,57 @@ fn a_disk_that_stands_still_holds_nobody_up_and_the_log_says_what_is_left_out() 
             "\n[Guesthouse: the disk was too slow for this log, {left_out} bytes were left out here.]\nlast\n"
         )
     );
+}
+
+/// The thread finds the next line begun here each time, as it is held until then.
+#[test]
+fn a_line_that_has_only_begun_waits_for_its_end() {
+    let disk = Disk::default();
+    disk.set(|state| state.held = true);
+    let log = started(&disk);
+    say(&log, b"first\n");
+    disk.wait_until_asked();
+    say(&log, b"second\nthi");
+    disk.set(|state| state.held = false);
+    wait_until_idle(&log);
+    assert_eq!(disk.written(), b"first\nsecond\n");
+    say(&log, b"rd\n");
+    wait_until_idle(&log);
+    let writes = disk.0.0.lock().unwrap().writes.clone();
+    assert_eq!(writes, [&b"first\n"[..], b"second\n", b"third\n"]);
+}
+
+#[test]
+fn a_long_line_is_written_before_its_end() {
+    let disk = Disk::default();
+    let log = started(&disk);
+    say(&log, &[b'x'; LONG_LINE - 1]);
+    wait_until_idle(&log);
+    assert!(disk.written().is_empty());
+    say(&log, b"x");
+    wait_until_idle(&log);
+    assert_eq!(disk.written(), [b'x'; LONG_LINE]);
+}
+
+/// The queue ends in the middle of a short line here, and nobody asks for a flush.
+#[test]
+fn what_was_left_out_is_said_after_the_last_that_was_kept() {
+    let disk = Disk::default();
+    disk.set(|state| state.held = true);
+    let log = started(&disk);
+    say(&log, b"first\n");
+    disk.wait_until_asked();
+    let line = [&[b'x'; 99][..], b"\n"].concat();
+    let said = line.repeat(2 * MOST_WAITING / line.len());
+    assert_ne!(MOST_WAITING % line.len(), 0);
+    say(&log, &said);
+    disk.set(|state| state.held = false);
+    wait_until_idle(&log);
+    let left_out = said.len() - MOST_WAITING;
+    let note =
+        format!("\n[Guesthouse: the disk was too slow for this log, {left_out} bytes were left out here.]\n");
+    let expected = [b"first\n", &said[..MOST_WAITING], note.as_bytes()].concat();
+    assert!(disk.written() == expected);
 }
 
 #[test]
