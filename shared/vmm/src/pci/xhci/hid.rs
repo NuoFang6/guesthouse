@@ -202,7 +202,7 @@ fn build_hid_config_desc(subclass: u8, protocol: u8, report_len: u16, max_pkt: u
         0x03,
         (max_pkt & 0xff) as u8,
         (max_pkt >> 8) as u8,
-        10, // bInterval
+        4, // bInterval (2^(4-1) * 125 us = 1 ms at USB 2.0 High-Speed)
     ]
 }
 
@@ -910,5 +910,42 @@ mod tests {
         let reports: Vec<[u8; 4]> = std::iter::from_fn(|| mouse.next_report()).collect();
         assert_eq!(reports.iter().map(|report| i32::from(report[1] as i8)).sum::<i32>(), 1000);
         assert_eq!(reports.last().unwrap()[0], 0, "no button is held at the end");
+    }
+
+    #[test]
+    fn hid_config_descriptors_use_1khz_high_speed_polling_interval() {
+        let get_config = SetupPacket {
+            bm_request_type: 0x80,
+            b_request: REQ_GET_DESCRIPTOR,
+            w_value: u16::from(DESC_CONFIG) << 8,
+            w_index: 0,
+            w_length: 64,
+        };
+        let mut keyboard = UsbHidKeyboard::new();
+        let mut tablet = UsbHidTablet::new();
+        let mut mouse = UsbHidMouse::new();
+        let devices: [(&str, &mut dyn UsbDevice); 3] =
+            [("keyboard", &mut keyboard), ("tablet", &mut tablet), ("mouse", &mut mouse)];
+
+        for (name, dev) in devices {
+            let desc = match dev.handle_control(get_config, &[]) {
+                ControlResult::DataIn(bytes) => bytes,
+                other => panic!("{name}: expected config descriptor DataIn, got {other:?}"),
+            };
+            let mut offset = 0usize;
+            let mut found_interval = None;
+            while offset + 2 <= desc.len() {
+                let len = usize::from(desc[offset]);
+                assert!(len >= 2 && offset + len <= desc.len(), "{name}: malformed descriptor at {offset}");
+                if desc[offset + 1] == DESC_ENDPOINT {
+                    assert_eq!(len, 7, "{name}: endpoint descriptor length");
+                    assert_eq!(desc[offset + 2], 0x81, "{name}: interrupt IN endpoint address");
+                    assert_eq!(desc[offset + 3], 0x03, "{name}: interrupt transfer type");
+                    found_interval = Some(desc[offset + 6]);
+                }
+                offset += len;
+            }
+            assert_eq!(found_interval, Some(4), "{name}: expected bInterval = 4 (1 kHz at High-Speed)");
+        }
     }
 }
