@@ -5,7 +5,7 @@
 //! meanwhile is found out as at any other time, once the PC is awake. On the other systems `Instant` stands
 //! still too.
 
-use std::ops::{Add, SubAssign};
+use std::ops::{Add, AddAssign, SubAssign};
 use std::time::Duration;
 use windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTimePrecise;
 
@@ -47,6 +47,12 @@ impl Instant {
     pub(super) fn saturating_duration_since(&self, earlier: Self) -> Duration {
         let ticks = u64::try_from(self.0 - earlier.0).unwrap_or(0);
         Duration::new(ticks / TICKS_PER_SECOND, (ticks % TICKS_PER_SECOND) as u32 * 100)
+    }
+}
+
+impl AddAssign<Duration> for Instant {
+    fn add_assign(&mut self, by: Duration) {
+        self.0 += (by.as_nanos() / 100) as i64;
     }
 }
 

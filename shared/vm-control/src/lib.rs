@@ -9,7 +9,8 @@ use std::io;
 #[derive(Debug)]
 pub enum Stop {
     Held,
-    /// The command reached the socket but we could not establish whether the VMM stopped.
+    /// The command reached the socket but we could not establish whether the VMM stopped, or that everything its
+    /// disks had to write was written. The error says which. `is_running` tells whether the guest is held.
     Unconfirmed(io::Error),
 }
 

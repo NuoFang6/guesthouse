@@ -56,6 +56,13 @@ impl Nat {
         frame
     }
 
+    /// The VMM says that the guest is held, or goes on.
+    #[cfg(windows)]
+    pub(super) fn hold(&mut self, held: bool) {
+        self.shm.net_header().held().store(u8::from(held), Ordering::Release);
+        self.engine.look_whether_the_guest_is_held();
+    }
+
     /// Lets the NAT send, and gives the frames the guest got since the last time.
     pub(super) fn answers(&mut self) -> Vec<Vec<u8>> {
         // Like NetEngine::run, give the frames left from last time the first turn.

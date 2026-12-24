@@ -12,6 +12,9 @@ use guesthouse_host_windows::native_vmm::Start;
 use guesthouse_host_windows::record::Record;
 use guesthouse_host_windows::windows::native_vmm::{self, Parts, Running};
 
+/// A guest that finds none of Hyper-V's devices can't be asked by the shutdown service.
+const NO_SERVICE: &str = " initcall_blacklist=hv_acpi_init";
+
 /// Ends the machine when the test fails too.
 struct Ends(Arc<Running>, String);
 
@@ -24,8 +27,15 @@ impl Drop for Ends {
 #[test]
 #[ignore = "it takes a minute, as the service's stop does"]
 fn a_guest_that_does_not_go_is_asked_hurried_and_ended_in_time() {
-    // One that finds none of Hyper-V's devices can't be asked by the shutdown service.
-    let Some((ended, whole)) = stops("stop-live", " initcall_blacklist=hv_acpi_init") else { return };
+    let Some((ended, whole)) = stops("stop-live", NO_SERVICE, false) else { return };
+    assert!(ended.is_some_and(|ended| is_around(ended, GRACE)), "{ended:?}");
+    assert!(whole < GRACE + UNMAKE_WAIT, "{whole:?}");
+}
+
+#[test]
+#[ignore = "it takes a minute, as the service's stop does"]
+fn a_paused_guest_goes_on_and_is_asked_hurried_and_ended_in_time() {
+    let Some((ended, whole)) = stops("stop-paused-live", NO_SERVICE, true) else { return };
     assert!(ended.is_some_and(|ended| is_around(ended, GRACE)), "{ended:?}");
     assert!(whole < GRACE + UNMAKE_WAIT, "{whole:?}");
 }
@@ -33,7 +43,7 @@ fn a_guest_that_does_not_go_is_asked_hurried_and_ended_in_time() {
 #[test]
 #[ignore = "it takes most of a minute, as the service's stop does"]
 fn a_guest_that_ignores_its_button_goes_when_hyper_vs_service_asks_it() {
-    let Some((ended, whole)) = stops("goes-live", "") else { return };
+    let Some((ended, whole)) = stops("goes-live", "", false) else { return };
     assert!(ended.is_none() && is_around(whole, HURRY_AFTER), "{ended:?}, {whole:?}");
 }
 
@@ -42,7 +52,7 @@ fn is_around(at: Duration, plan: Duration) -> bool {
 }
 
 /// When the service ended the machine, if it had to, and how long all of its stop took.
-fn stops(test: &str, append: &str) -> Option<(Option<Duration>, Duration)> {
+fn stops(test: &str, append: &str, paused: bool) -> Option<(Option<Duration>, Duration)> {
     let (vmm, kernel) = vmm_and_kernel()?;
     let files = std::env::temp_dir().join(format!("gh-requests-{test}-{}", std::process::id()));
     let start = Start::Kernel {
@@ -62,10 +72,15 @@ fn stops(test: &str, append: &str) -> Option<(Option<Duration>, Duration)> {
             native_vmm::boot(&settings, sink, stop, ctl, &running)
         })
     };
+    let pauses: Box<Pauses> = {
+        let running = Arc::clone(&running);
+        Box::new(move |id, on, sink| running.pause(id, on, sink))
+    };
     let work = Pretend {
         native_vmm: NativeVmm { available: true, reason: None },
         linux_installer: Some(files.join("image.iso")),
         boots: Some(boots),
+        pauses: Some(pauses),
         ..Pretend::default()
     };
     let setup = setup(test, work);
@@ -98,6 +113,10 @@ fn stops(test: &str, append: &str) -> Option<(Option<Duration>, Duration)> {
     // What the service ends as it starts is no part of this.
     service.work.ended.lock().unwrap().clear();
 
+    if paused {
+        assert_eq!(ask(service, Request::Pause { name: name.clone() }), [Answer::Ok]);
+        assert_eq!(status(service)[0].state, State::Paused);
+    }
     let started = Instant::now();
     let stopping = {
         let service = Arc::clone(service);

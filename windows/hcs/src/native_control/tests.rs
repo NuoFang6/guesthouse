@@ -96,6 +96,17 @@ fn a_refusal_and_an_answer_that_is_none_are_errors() {
 }
 
 #[test]
+fn a_guest_whose_disks_were_not_written_out_may_be_held_and_the_vmms_words_are_kept() {
+    let held = "{\"ok\":false,\"error\":\"VM remains paused: disk\",\"paused\":true}\n";
+    match asked(held, NativeControl::stop).1 {
+        Ok(Stop::Unconfirmed(why)) => assert_eq!(why.to_string(), "VM remains paused: disk"),
+        other => panic!("{other:?}"),
+    }
+    let runs = "{\"ok\":false,\"error\":\"a processor is busy\",\"paused\":false}\n";
+    assert_eq!(asked(runs, NativeControl::stop).1.unwrap_err().to_string(), "a processor is busy");
+}
+
+#[test]
 fn an_answer_that_never_ends_is_given_up() {
     let name = pipe_name();
     let server = serve(&name, |pipe| {

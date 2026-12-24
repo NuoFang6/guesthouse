@@ -266,17 +266,21 @@ fn the_buttons_and_the_palette_agree_on_what_can_be_done() {
         State::Installing,
         State::Starting,
         State::Running,
+        State::Paused,
         State::Stopping,
         State::StoppingStalled,
         State::Failed,
     ] {
+        let on = matches!(state, State::Running | State::Paused);
         let windows = machine("m", System::Windows, state);
         assert_eq!(can_start(&windows), matches!(state, State::Off | State::Failed), "{state:?}");
-        assert_eq!(can_ask_to_stop(&windows), matches!(state, State::Starting | State::Running), "{state:?}");
+        assert_eq!(can_ask_to_stop(&windows), on || state == State::Starting, "{state:?}");
+        assert!(!can_pause(&windows), "it's on Hyper-V");
+        assert_eq!(can_continue(&windows), state == State::Paused, "{state:?}");
         let stopping = matches!(state, State::Stopping | State::StoppingStalled);
         assert_eq!(can_force_stop(&windows), stopping, "{state:?}");
         // A program in it may ask whether to save something, so its screen is there while it stops too.
-        let screen = state == State::Running || stopping;
+        let screen = on || stopping;
         assert_eq!(can_open_screen(&windows, true), screen, "{state:?}");
         assert!(!can_open_screen(&windows, false));
         // A Linux guest's screen is Guesthouse's viewer's alone, which needs no address.
@@ -293,10 +297,43 @@ fn the_buttons_and_the_palette_agree_on_what_can_be_done() {
         for (machine, how) in [(own, "from inside it"), (linux, "asks its guest")] {
             let list = offered(Here::Elsewhere, Some(&[machine]), false);
             let stop = list.iter().find(|entry| entry.key.starts_with("stop:"));
-            let said = matches!(state, State::Starting | State::Running).then_some(how);
+            let said = (on || state == State::Starting).then_some(how);
             assert_eq!(stop.map(|entry| entry.hint.as_str()), said, "{state:?}");
         }
     }
+}
+
+#[test]
+fn pause_and_continue_are_offered_only_where_the_service_takes_them() {
+    let own = Machine {
+        vmm_backend: VmmBackend::Native,
+        chosen_card: Card::None,
+        ..machine("own", System::Linux, State::Running)
+    };
+    let paused = Machine { state: State::Paused, ..own.clone() };
+    let of_it = |machine: &Machine, here| {
+        let list = offered(here, Some(std::slice::from_ref(machine)), false);
+        let is_it = |entry: &&Entry| entry.key.starts_with("pause:") || entry.key.starts_with("continue:");
+        list.iter().filter(is_it).map(|entry| (entry.name.clone(), entry.steps.clone())).collect::<Vec<_>>()
+    };
+    let page = || Here::Machine("own".into(), Section::Overview);
+    let open = || Step::Open("own".into());
+    assert_eq!(of_it(&own, page()), [("Pause".into(), vec![Step::Pause])]);
+    assert_eq!(of_it(&own, Here::Elsewhere), [("Pause own".into(), vec![open(), Step::Pause])]);
+    assert_eq!(of_it(&paused, page()), [("Continue".into(), vec![Step::Continue])]);
+    assert_eq!(of_it(&paused, Here::Elsewhere), [("Continue own".into(), vec![open(), Step::Continue])]);
+    for not in [
+        Machine { vmm_backend: VmmBackend::HyperV, ..own.clone() },
+        Machine { chosen_card: Card::Default, ..own.clone() },
+        Machine { set_up: false, ..own.clone() },
+        Machine { needs_owner: true, ..own.clone() },
+        Machine { state: State::Stopping, ..own.clone() },
+        Machine { needs_owner: true, ..paused.clone() },
+    ] {
+        assert_eq!(of_it(&not, page()), [], "{not:?}");
+    }
+    let list = offered(page(), Some(&[paused]), false);
+    assert_eq!(keys(&matching(&list, "resume")), ["continue:own"]);
 }
 
 #[test]

@@ -87,6 +87,18 @@ fn a_machine_that_is_shutting_down_already_is_waited_for_and_not_asked_again() {
     stops_with_its_guest(&setup, &ended);
 }
 
+/// Its VMM has it go on first, so that its guest hears it.
+#[test]
+fn a_paused_machine_is_asked_like_a_running_one() {
+    let (setup, ended) = with_a_machine("all-paused", |sink, stop| {
+        sink.state(State::Running);
+        sink.state(State::Paused);
+        shuts_down(sink, stop)
+    });
+    wait_for(&setup.service, "win", State::Paused);
+    stops_with_its_guest(&setup, &ended);
+}
+
 /// Guesthouse's own VMM takes the wish before its guest can be asked, and says that it's stopping only then.
 #[test]
 fn a_machine_that_was_asked_while_it_started_is_not_asked_again() {

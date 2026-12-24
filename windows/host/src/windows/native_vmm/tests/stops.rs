@@ -199,7 +199,7 @@ fn a_sleep_of_this_pc_does_not_keep_the_vmm_from_writing_the_last_of_its_disks()
     }
 }
 
-struct EndsVmm<'a>(&'a Vmm);
+pub(super) struct EndsVmm<'a>(pub(super) &'a Vmm);
 
 impl Drop for EndsVmm<'_> {
     fn drop(&mut self) {
@@ -208,7 +208,7 @@ impl Drop for EndsVmm<'_> {
 }
 
 impl Watched {
-    fn states(&self) -> Vec<State> {
+    pub(super) fn states(&self) -> Vec<State> {
         self.log()
             .into_iter()
             .filter_map(|event| if let Event::State(state) = event { Some(state) } else { None })
@@ -311,10 +311,10 @@ impl VmmControl for Asked {
     }
 }
 
-const SECOND: Duration = Duration::from_secs(1);
+pub(super) const SECOND: Duration = Duration::from_secs(1);
 
 /// Looks after `stopping` every second, as the VMM's run does more often, from `from` to `to` seconds after `started`.
-fn go_on_through(
+pub(super) fn go_on_through(
     stopping: &mut Stopping,
     (started, from, to): (Instant, u32, u32),
     vmm: &Vmm,
@@ -328,6 +328,7 @@ fn go_on_through(
 
 /// A stop whose second ask comes after 5 seconds, and which is late after 60.
 fn a_stop(watched: &Watched, vmm: &Vmm) -> Stopping {
+    vmm.hold.is_up(&Kept::default());
     let mut stopping = Stopping::new(SECOND * 5, SECOND * 60);
     let control = Asked::default();
     stopping.go_on(Instant::now(), vmm, &control, watched.kept.as_ref());
