@@ -29,7 +29,8 @@ fn a_guest_that_does_not_go_is_asked_hurried_and_ended_in_time() {
     let start = Start::Kernel {
         kernel: files.join("kernel"),
         initrd: files.join("initrd"),
-        append: "console=ttyS0 panic=-1 quiet".into(),
+        // Without Linux's driver for the VMBus, by whose shutdown service it would go at once.
+        append: "console=ttyS0 panic=-1 quiet initcall_blacklist=hv_acpi_init".into(),
     };
     let parts = Parts { vmm, sound_helper: None, tpm: files.join("none"), start: Some(start) };
     let running = Arc::new(Running::with(parts));
