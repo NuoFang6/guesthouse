@@ -55,10 +55,9 @@ fn let_go(nat: &mut Nat, open: u16) {
     }
     nat.answers();
     let long = Duration::from_secs(200);
-    let long_ago = std::time::Instant::now().checked_sub(long).unwrap();
-    let quiet_since = ConnectionInstant::now().checked_sub(long).unwrap();
+    let long_ago = ConnectionInstant::now().checked_sub(long).unwrap();
     nat.engine.tcp_conns.values_mut().for_each(|conn| {
-        conn.last_activity = quiet_since;
+        conn.last_activity = long_ago;
         if let Some(pending) = &mut conn.pending_syn {
             pending.deadline = long_ago;
         }
@@ -72,7 +71,7 @@ fn let_go(nat: &mut Nat, open: u16) {
 
 #[test]
 fn a_guest_with_many_connections_leaves_nothing_behind() {
-    if std::time::Instant::now().checked_sub(Duration::from_secs(200)).is_none() {
+    if ConnectionInstant::now().checked_sub(Duration::from_secs(200)).is_none() {
         return;
     }
     let listener = TcpListener::bind("[::1]:0").unwrap();
@@ -105,6 +104,34 @@ fn a_guest_with_many_connections_leaves_nothing_behind() {
     // One for each connection would be more than a thousand.
     let grown = handles().saturating_sub(before);
     assert!(grown < 300, "{grown} handles more than before");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_held_guest_does_not_lose_what_it_talks_to_without_a_connection() {
+    let long = Duration::from_secs(200);
+    let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let to = silent.local_addr().unwrap();
+    for held in [true, false] {
+        let mut nat = Nat::new(true);
+        nat.engine.apply_test_overrides(Vec::new(), Some(vec![to]));
+        let mac = nat.engine.guest_mac;
+        for (address, port) in [(GW_IPV4, to.port()), (DNS_IPV4, 53)] {
+            let frame =
+                build_ipv4_udp_frame(mac, GW_MAC, GUEST_IPV4, address, 20_000, port, 1, QUERY).unwrap();
+            nat.engine.process_guest_frame(&frame);
+        }
+        let left = |nat: &Nat| (nat.engine.udp_by_id.len(), nat.engine.dns_pending.len());
+        assert_eq!(left(&nat), (1, 1));
+        nat.hold(held);
+        awake::go_on(long);
+        if held {
+            nat.engine.reap_expired_dgrams();
+        }
+        nat.hold(false);
+        nat.engine.reap_expired_dgrams();
+        assert_eq!(left(&nat), if held { (1, 1) } else { (0, 0) });
+    }
 }
 
 #[test]

@@ -2701,12 +2701,14 @@ dependencies = [
  "guesthouse-answers-core",
  "guesthouse-control",
  "guesthouse-drive-layout",
+ "guesthouse-firmware-store",
  "guesthouse-frames-core",
  "guesthouse-guest-names-core",
  "guesthouse-hcs",
  "guesthouse-iscsi-target",
  "guesthouse-jail",
  "guesthouse-kosm-bus-host",
+ "guesthouse-nbd-server",
  "guesthouse-remote-view-core",
  "guesthouse-serial-words-core",
  "guesthouse-snapshot-core",
@@ -2820,6 +2822,9 @@ version = "0.24.0"
 [[package]]
 name = "guesthouse-nbd-server"
 version = "0.24.0"
+dependencies = [
+ "guesthouse-drive-layout",
+]
 
 [[package]]
 name = "guesthouse-nvapi-shim"
@@ -3138,6 +3143,7 @@ version = "0.24.0"
 name = "guesthouse-vmm"
 version = "0.24.0"
 dependencies = [
+ "guesthouse-drive-layout",
  "guesthouse-firmware-store",
  "guesthouse-frame-socket",
  "guesthouse-frames-core",

@@ -16,12 +16,15 @@ use crate::arch::x86_64::layout::{PORT_COM1_BASE, PORT_PM_BASE};
 use crate::hypervisor::whp::tests::one_at_a_time;
 use crate::machine::{DiskController, DiskCowMode, DiskSpec, HypervMode, NetGuestFwd};
 use crate::sandbox::SandboxStatus;
+use crate::skipped::skipped;
 use guesthouse_jail::windows::applied;
 use guesthouse_jail::windows::from_inside::Part;
 
 mod confined;
 mod control;
 mod firmware;
+mod first_use;
+mod gives_back;
 mod screen;
 mod small_reads;
 mod timer;
@@ -129,6 +132,11 @@ pub(super) const RESTART: u64 = 0x0123_4567;
 /// Copies `part` of the virtio disk to the NVMe disk, writes [`GREETING`] and turns the machine off or restarts
 /// it.
 fn copy_and(part: Range<usize>, then: u64) -> Vec<u8> {
+    copy_to("/dev/nvme0n1", part, then)
+}
+
+/// The same to the same place of `disk`.
+fn copy_to(disk: &str, part: Range<usize>, then: u64) -> Vec<u8> {
     const WRITE: u32 = 1;
     const OPEN: u32 = 2;
     const SEEK: u32 = 8;
@@ -142,7 +150,7 @@ fn copy_and(part: Range<usize>, then: u64) -> Vec<u8> {
     const TO: u64 = 4;
     let mut program = Program::default();
     let (devices, folder) = (program.text("devtmpfs"), program.text("/dev"));
-    let (from, to) = (program.text("/dev/vda"), program.text("/dev/nvme0n1"));
+    let (from, to) = (program.text("/dev/vda"), program.text(disk));
     let greeting = program.text(GREETING);
     program.call(MOUNT, &[devices, folder, devices, 0, 0]);
     program.call(OPEN, &[from, 0]);
@@ -189,13 +197,6 @@ fn initrd_with(program: Vec<u8>, files: &[(String, Vec<u8>)]) -> Vec<u8> {
     archive
 }
 
-/// Say that this test doesn't run. The test runner keeps what a good test prints to itself, but not this.
-fn skipped(why: &str) {
-    use std::io::Write as _;
-    let thread = std::thread::current();
-    let _ = writeln!(std::io::stderr(), "skipped: {}: {why}", thread.name().unwrap_or_default());
-}
-
 /// A guest that hangs must fail its test, not hang it.
 fn end_after(machine: &WindowsMachine, limit: Duration) {
     let late = machine.vcpus.remote();
@@ -237,7 +238,7 @@ fn can_run() -> bool {
 /// Where a test's guest has its files, and whether the process confines itself before it runs. That is for a
 /// process that does nothing else, as it is so for good.
 #[derive(Clone, Copy)]
-struct Place<'a> {
+pub(super) struct Place<'a> {
     folder: &'a Path,
     confined: bool,
 }
@@ -281,13 +282,14 @@ fn plain(hyperv: HypervMode, append: &str) -> impl FnOnce(&mut MachineConfig) {
     }
 }
 
-/// [`run`] with a machine that `change` can give more than two disks.
+/// [`run`] with a machine that `change` can give more than two disks, for a test that has its [`Place`] already.
 pub(super) fn run_with(
+    place: Place,
     change: impl FnOnce(&mut MachineConfig),
     programs: &[Vec<u8>],
     meanwhile: impl FnOnce(&WindowsMachine, &File),
 ) -> Option<(String, Duration)> {
-    let (log, took, copy) = boot_changed(change, programs, meanwhile)?;
+    let (log, took, copy) = boot_in(place, change, programs, meanwhile)?;
     check_copy(&copy, &log);
     Some((log, took))
 }
@@ -309,7 +311,10 @@ fn boot_in(
     programs: &[Vec<u8>],
     meanwhile: impl FnOnce(&WindowsMachine, &File),
 ) -> Option<(String, Duration, Vec<u8>)> {
-    let kernel = kernel().filter(|_| can_run())?;
+    if !can_run() {
+        return None;
+    }
+    let kernel = kernel()?;
     let file = |name: &str| place.folder.join(name);
     let (console, from, to) = (file("console.log"), file("from.img"), file("to.img"));
     // One after the other. The machine reads it again at each restart.
@@ -385,8 +390,9 @@ fn confine() {
     }
 }
 
-/// Runs `test` in a folder of its own.
-fn in_a_folder(test: impl FnOnce(Place)) {
+/// Runs `test` in a folder of its own, once no other test has a guest. What listens for the guest is opened in
+/// there: the wait can take minutes, and any program on this PC could connect meanwhile.
+pub(super) fn in_a_folder(test: impl FnOnce(Place)) {
     let (_turn, folder) = (one_at_a_time(), tempfile::tempdir().unwrap());
     test(Place { folder: folder.path(), confined: false });
 }
@@ -567,6 +573,10 @@ fn what_windows_lacks_is_refused_by_its_name() {
     // What a Windows guest gets without a word about it.
     let hyperv = MachineConfig { hyperv: HypervMode::On, ..plain.clone() };
     refuse_what_is_missing(&hyperv).unwrap();
+    let balloon = MachineConfig { balloon: true, ..plain.clone() };
+    refuse_what_is_missing(&balloon).unwrap();
+    let with_a_card = MachineConfig { gpupv_vgpu_sock: Some("vgpu.sock".into()), ..balloon };
+    assert!(refuse_what_is_missing(&with_a_card).unwrap_err().contains("--balloon 1 together"));
     let asked = MachineConfig {
         gpupv_global_sock: Some("global.sock".into()),
         gpupv_vgpu_sock: Some("vgpu.sock".into()),

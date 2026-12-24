@@ -36,6 +36,8 @@ pub(super) struct EgressSink {
     pub(super) deferred: VecDeque<Vec<u8>>,
     deferred_pool: Vec<Vec<u8>>,
     direct_left: usize,
+    /// Whether smoltcp had more to send in its last turn than the guest has room for.
+    pub(super) kept_back: bool,
 }
 
 impl EgressSink {
@@ -48,6 +50,7 @@ impl EgressSink {
             deferred: VecDeque::with_capacity(DEFERRED_EGRESS_CAP),
             deferred_pool: Vec::with_capacity(DEFERRED_EGRESS_CAP),
             direct_left: 0,
+            kept_back: false,
         }
     }
 
@@ -236,10 +239,12 @@ impl Device for SmolShmDevice {
         let sink = &mut self.tx_sink;
         if sink.deferred.len() >= DEFERRED_BATCH {
             sink.direct_left = DIRECT_FRAMES;
+            sink.kept_back = true;
             return None;
         }
         if sink.direct_left > 0 {
             if !sink.has_space_for(self.mtu + ETH_HLEN) {
+                sink.kept_back = true;
                 return None;
             }
             sink.direct_left -= 1;

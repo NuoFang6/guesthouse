@@ -64,6 +64,8 @@ fn every_request_naming(name: &str, settings: MachineSettings) -> Vec<Request> {
         Request::Start { name: name.clone() },
         Request::Stop { name: name.clone() },
         Request::End { name: name.clone() },
+        Request::Pause { name: name.clone() },
+        Request::Continue { name: name.clone() },
         Request::Screen { name: name.clone() },
         Request::View { name: name.clone() },
         Request::Grow { name: name.clone(), size_gb: 200 },

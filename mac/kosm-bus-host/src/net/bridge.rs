@@ -432,6 +432,13 @@ impl NetHelperFrameBridge {
         self.start_over(&mut tx);
     }
 
+    /// Tells the helper that the guest is held, or goes on. The time of its connections stands still meanwhile, so
+    /// none is given up because a paused guest doesn't answer.
+    pub fn hold_guest(&self, held: bool) {
+        self.shm.net_header().held().store(u8::from(held), Ordering::Release);
+        kick_doorbell_fd(self.tx_db_wr.as_raw_fd());
+    }
+
     /// This side's part of a reset, with both rings locked.
     fn start_over(&self, tx: &mut TxProducerState) {
         let tx_hdr = self.shm.ring_hdr_at(self.tx_ring_off);

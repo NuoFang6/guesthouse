@@ -9,8 +9,9 @@
 use super::boot::{end_earlier, keep_set_up, says_set_up};
 use super::linux::refresh_disk;
 use super::refresh_windows_report;
+use crate::awake::Awake;
 use crate::events::{Event, Sink, State};
-use crate::firmware_state::{Held, held};
+use crate::firmware_state::{Held, held, held_beside_a_drive};
 use crate::guest::hosts_file;
 use crate::guest_ctl::GuestCtl;
 use crate::identity::MachineId;
@@ -35,11 +36,13 @@ use guesthouse_hcs::process::Process;
 use guesthouse_hcs::{host, serial, whp};
 use guesthouse_jail::windows::Jailed;
 use keeper::{Beside, Child, Keeper};
+use partitions::Partitions;
+use pause::Hold;
 use sound::{HeardBy, Plays, Sound, ThisPc};
 pub(super) use state::copy_tpm;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::io::{BufRead, BufReader, PipeReader, Read};
+use std::io::{BufRead, BufReader, ErrorKind, PipeReader, Read};
 use std::os::windows::io::OwnedHandle;
 use std::os::windows::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -49,12 +52,16 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
+use stopping::{LATE_AFTER, Stopping};
 
 mod camera;
 mod console;
 mod keeper;
+mod partitions;
+mod pause;
 mod sound;
 mod state;
+mod stopping;
 #[cfg(test)]
 mod tests;
 
@@ -76,7 +83,7 @@ const PREFIX: &str = "guesthouse-vmm: ";
 const POLL: Duration = Duration::from_millis(200);
 /// How long its control pipe may take to answer once it has started, for which it makes the whole machine.
 const PIPE_PATIENCE: Duration = Duration::from_secs(20);
-/// How long a guest has to shut down before its power button is pressed once more, as on the Mac. The first
+/// How long a guest has to shut down before it's asked once more, now by its power button, as on the Mac. The first
 /// press only wakes a Windows whose screen is off. One that is shutting down already takes no notice of the second.
 const SECOND_PRESS_AFTER: Duration = Duration::from_secs(5);
 /// How long it may take to end by itself when it's to stop at once.
@@ -229,6 +236,25 @@ impl Running {
         found.map(|vmm| vmm.end())
     }
 
+    /// Has the machine called `name`, whose guest was asked to shut down, do so without waiting for its programs or
+    /// for anybody in front of it.
+    pub fn hurry(&self, name: &str) {
+        if let Some(vmm) = self.all().get(name) {
+            vmm.hurries.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Pauses the machine called `name`, or has it go on, and tells `sink` where it stands then. The answer is
+    /// there once it's done, as the VMM writes out what the guest's disks still have for a pause. An error is what
+    /// follows the machine's name.
+    pub fn pause(&self, name: &str, on: bool, sink: &dyn Sink) -> Result<(), String> {
+        let vmm = self.all().get(name).cloned();
+        let vmm = vmm.ok_or("isn't running on Guesthouse's own VMM.")?;
+        let reach = vmm.reach().clone().ok_or("is still starting.")?;
+        let control = NativeControl::new(&reach.pipes.control, reach.process);
+        if on { vmm.hold.pause(&control, sink) } else { vmm.hold.go_on(&control, sink) }
+    }
+
     fn all(&self) -> MutexGuard<'_, HashMap<String, Arc<Vmm>>> {
         self.machines.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -248,8 +274,17 @@ struct Vmm {
     jailed: Mutex<Option<Arc<Jailed>>>,
     /// Whether it was ended from here, so how it went is no fault of its own.
     ended: AtomicBool,
+    /// Whether the guest is to go without waiting for its programs, until it's told so.
+    hurries: AtomicBool,
+    /// Whether this is the run in which Windows sets itself up, until the guest says that it's done.
+    sets_windows_up: AtomicBool,
+    /// Whether the VMM presses the guest's power button at first and has Hyper-V's shutdown service to ask it by
+    /// force, as for Linux.
+    button_first: AtomicBool,
     /// Nothing while no process of it runs.
     reach: Mutex<Option<Reach>>,
+    /// Whether its guest is paused.
+    hold: Hold,
 }
 
 impl Vmm {
@@ -259,7 +294,11 @@ impl Vmm {
             job: Job::new().map_err(|error| error.to_string())?,
             jailed: Mutex::default(),
             ended: AtomicBool::new(false),
+            hurries: AtomicBool::new(false),
+            sets_windows_up: AtomicBool::new(false),
+            button_first: AtomicBool::new(false),
             reach: Mutex::default(),
+            hold: Hold::default(),
         })
     }
 
@@ -311,11 +350,14 @@ pub fn boot(
     running: &Running,
 ) -> Result<(), String> {
     sink.state(State::Starting);
-    let ran = ready(settings, running).and_then(|ready| {
+    let ran = ready(settings, running).and_then(|mut ready| {
         // One left on Hyper-V would still have the disk open.
         end_earlier(&settings.name, sink.as_ref());
-        // Those of a test are files that Windows takes for no disk.
-        if running.parts.is_none() {
+        if let Some(choice) = &settings.drive {
+            // Locked until the machine has ended, also while its guest restarts.
+            ready.partitions = Some(Partitions::lock(choice, sink.as_ref())?);
+        } else if running.parts.is_none() {
+            // Those of a test are files that Windows takes for no disk.
             refresh(settings, sink.as_ref())?;
         }
         for event in &ready.told {
@@ -358,10 +400,14 @@ struct Ready {
     network: Option<GuestNetwork>,
     /// The full TPM's program and its state, if the machine has that one.
     tpm: Option<(PathBuf, PathBuf)>,
+    /// The disk of a machine that starts from a drive's partitions, once they are locked.
+    partitions: Option<Partitions>,
     console_log: PathBuf,
     /// How long the VMM's control pipe may take to answer once it has started.
     patience: Duration,
     second_press_after: Duration,
+    /// As in [`Vmm`].
+    button_first: bool,
     restart_pause: Duration,
     /// How the guest is reached from this PC, said once nothing keeps the machine from starting.
     told: Vec<Event>,
@@ -376,6 +422,10 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
     crate::snapshots::repair(&settings.disk, &super::RealDisks)?;
     let mut record = Record::load(&settings.disk)?;
     let before = record.clone();
+    if settings.drive.is_some() {
+        // As on Hyper-V, whatever is on the partitions.
+        (record.guest, record.installed) = (Guest::Linux, true);
+    }
     if settings.network && record.mac.is_none() {
         record.mac = Some(mac_from(&host::new_guid().map_err(|error| error.to_string())?));
     }
@@ -386,7 +436,10 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
     if asks_windows {
         whp::available()?;
     }
-    let held = held(&settings.disk, &before)?;
+    let held = match settings.drive {
+        Some(_) => held_beside_a_drive(&settings.disk)?,
+        None => held(&settings.disk, &before)?,
+    };
     let launch = Launch {
         start: parts.start.clone(),
         held,
@@ -412,6 +465,11 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
                 state::make(&settings.disk, record.guest, firmware)?;
             }
             Some(state::New::of(&settings.disk, record.guest, firmware))
+        }
+        // Its system is there already, and only the firmware is new to it.
+        Some(Start::Firmware(firmware)) if settings.drive.is_some() && held == Held::Nobody => {
+            state::make(&settings.disk, record.guest, firmware)?;
+            None
         }
         _ => None,
     };
@@ -444,9 +502,11 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
         line,
         network,
         tpm,
+        partitions: None,
         console_log: launch.console_log,
         patience: PIPE_PATIENCE,
         second_press_after: SECOND_PRESS_AFTER,
+        button_first: record.guest == Guest::Linux && launch.can_have_hyper_vs_devices,
         restart_pause: RESTART_PAUSE,
         told,
         jail: settings.jail,
@@ -498,6 +558,8 @@ fn run(
 ) -> Result<(), String> {
     let listed = running.begin(&ready.name)?;
     let (vmm, mut restarts) = (&listed.vmm, Restarts::default());
+    vmm.sets_windows_up.store(matches!(ready.to_set_up, Some((_, Guest::Windows))), Ordering::SeqCst);
+    vmm.button_first.store(ready.button_first, Ordering::SeqCst);
     // A stop asked for while no VMM runs has nothing to stop but the next one's start.
     while !vmm.was_ended() && !stop.swap(false, Ordering::SeqCst) {
         let started = Instant::now();
@@ -547,7 +609,7 @@ impl Restarts {
 /// One process of the VMM, from its start to its end. True if the guest restarts in another one.
 fn once(
     ready: &Ready,
-    vmm: &Vmm,
+    vmm: &Arc<Vmm>,
     sink: &Arc<dyn Sink>,
     stop: &AtomicBool,
     ctl: &GuestCtl,
@@ -575,19 +637,27 @@ fn once(
         started.inspect_err(|error| sink.problem(format!("It has no camera this time: {error}."))).ok()
     });
     let tpm = ready.tpm.as_ref().map(|(program, state)| (program.as_path(), state.as_path()));
+    // Before the VMM too, and it's over with this function: the next process of the VMM has another.
+    let disk = ready.partitions.as_ref().map(|partitions| partitions.serve(sink)).transpose()?;
+    let (_serving, of_disk) = disk.unzip();
     let mut beside = ready.keeper.beside(&ready.program, ready.network.as_ref(), tpm)?;
+    if let Some((handles, words)) = of_disk {
+        beside.handles.extend(handles);
+        beside.words.extend(words);
+    }
     let (child, errors) = start(ready, &its_pipes, vmm, (sound.is_some(), camera.is_some()), &mut beside)?;
     let words = words(errors, sink);
     let control = NativeControl::new(&pipes.control, child.id());
     *vmm.reach() = Some(Reach { pipes, process: child.id(), memory: beside.memory.clone() });
     let over = Arc::new(AtomicBool::new(false));
     let guest = {
-        let (sink, ctl, jail) = (Arc::clone(sink), ctl.clone(), ready.jail);
+        let (sink, ctl, jail, vmm) = (Arc::clone(sink), ctl.clone(), ready.jail, Arc::clone(vmm));
         let console = Following { file: console, over: Arc::clone(&over) };
         let mut to_set_up = ready.to_set_up.clone();
         thread::spawn(move || {
             let mut on_line = |line: &str| {
                 if let Some((disk, _)) = to_set_up.take_if(|(_, guest)| says_set_up(*guest, line)) {
+                    vmm.sets_windows_up.store(false, Ordering::SeqCst);
                     match keep_set_up(&disk) {
                         Ok(()) => sink.note("The guest is set up."),
                         Err(error) => sink.problem(error),
@@ -600,6 +670,7 @@ fn once(
     let waits = (ready.patience, ready.second_press_after);
     let watched = watch(&child, vmm, &control, sink.as_ref(), stop, waits);
     *vmm.reach() = None;
+    vmm.hold.over();
     if watched.is_err() {
         // Not left to run with nobody watching it.
         let _ = vmm.end();
@@ -672,12 +743,10 @@ fn watch(
     (patience, second_press_after): (Duration, Duration),
 ) -> Result<(u32, bool), String> {
     let started = Instant::now();
-    // `asked` is what is wanted of the guest, and `pressed` when the VMM took the first press of its power button.
-    let (mut up, mut asked, mut failed) = (false, false, false);
-    let (mut pressed, mut pressed_again) = (None::<Instant>, false);
+    let (mut up, mut stopping) = (false, Stopping::new(second_press_after, LATE_AFTER));
     loop {
         if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
-            return Ok((status, asked));
+            return Ok((status, stopping.wished()));
         }
         if !up {
             up = match control.is_running() {
@@ -689,56 +758,36 @@ fn watch(
                 }
             };
             if up {
-                sink.state(State::Running);
-                if asked {
-                    sink.state(State::Stopping);
-                }
+                vmm.hold.is_up(sink);
             }
         }
         if stop.swap(false, Ordering::SeqCst) {
-            if asked {
+            if stopping.wished() {
                 sink.note("Stopping it now.");
-                stop_at_once(child, vmm, control)?;
+                stop_at_once(child, vmm, control, Instant::now)?;
                 continue;
             }
-            asked = true;
-            if up {
-                sink.state(State::Stopping);
-                sink.note("Asking the guest to shut down. Asking again stops it at once.");
-            } else {
-                sink.note(
-                    "The guest is asked to shut down once it has started. Asking again stops it at once.",
-                );
-            }
+            stopping.wish(up, vmm, sink);
         }
-        if up && asked && pressed.is_none() {
-            match control.powerdown() {
-                Ok(()) => pressed = Some(Instant::now()),
-                // Tried again until the VMM takes it, and said once.
-                Err(error) if !failed => {
-                    failed = true;
-                    sink.problem(format!("The guest couldn't be asked to shut down yet: {error}"));
-                }
-                Err(_) => {}
-            }
-        }
-        if !pressed_again && pressed.is_some_and(|at| at.elapsed() >= second_press_after) {
-            // One try, whatever comes of it: a VMM that didn't answer may still have pressed it, and one that
-            // is ending takes no press.
-            pressed_again = true;
-            if let Err(error) = control.powerdown() {
-                sink.note(format!("The guest couldn't be asked to shut down a second time: {error}"));
-            }
+        if up {
+            stopping.go_on(Instant::now(), vmm, control, sink);
         }
         thread::sleep(POLL);
     }
 }
 
-/// Asks the VMM to end, which lets it finish what it's writing, and ends it if it doesn't.
-fn stop_at_once(child: &Child, vmm: &Vmm, control: &dyn VmmControl) -> Result<(), String> {
-    if control.quit().is_ok() {
-        let started = Instant::now();
-        while started.elapsed() < QUIT_PATIENCE {
+/// Asks the VMM to end, which lets it finish what it's writing, and ends it if it doesn't. A sleep of this PC takes
+/// none of its time.
+fn stop_at_once(
+    child: &Child,
+    vmm: &Vmm,
+    control: &dyn VmmControl,
+    clock: impl Fn() -> Instant,
+) -> Result<(), String> {
+    // One that didn't answer in time may have heard it all the same.
+    if control.quit().err().is_none_or(|error| error.kind() == ErrorKind::TimedOut) {
+        let mut awake = Awake::default();
+        while awake.look(clock()) < QUIT_PATIENCE {
             if child.try_wait().map_err(|error| error.to_string())?.is_some() {
                 return Ok(());
             }

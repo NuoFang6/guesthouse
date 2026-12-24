@@ -10,6 +10,7 @@ mod dns_udp;
 mod fragments;
 #[cfg(windows)]
 mod given;
+mod held;
 #[cfg(unix)]
 mod ping;
 #[cfg(windows)]
@@ -27,8 +28,11 @@ mod tcp;
 mod tests_forwards;
 #[cfg(test)]
 mod tests_many;
+#[cfg(all(test, windows))]
+mod tests_sleep;
 #[cfg(test)]
 mod tests_v6;
+mod thrown;
 mod udp_icmp;
 mod window;
 
@@ -226,6 +230,8 @@ pub(crate) struct NetEngine {
 
     /// Of the clock that the connections with the guest go by.
     start_time: ConnectionInstant,
+    /// While the guest is held.
+    held: Option<held::Held>,
     ip_id: u16,
     next_id: usize,
     next_ephemeral_port: u16,
@@ -386,6 +392,7 @@ impl NetEngine {
             guest_fwds: cfg.guest_fwds.clone(),
             guest_fwd_ips,
             start_time: ConnectionInstant::now(),
+            held: None,
             ip_id: 1,
             next_id: 1,
             next_ephemeral_port: 49_152,
@@ -483,7 +490,10 @@ impl NetEngine {
 
     #[inline]
     fn smol_now(&self) -> SmolInstant {
-        SmolInstant::from_micros(self.start_time.elapsed().as_micros() as i64)
+        match &self.held {
+            Some(held) => held.time,
+            None => SmolInstant::from_micros(self.start_time.elapsed().as_micros() as i64),
+        }
     }
 
     #[inline]
@@ -552,6 +562,7 @@ impl NetEngine {
             if self.reset_flag.swap(false, Ordering::AcqRel) {
                 self.perform_reset();
             }
+            self.look_whether_the_guest_is_held();
 
             // 1. Flush any deferred RX frames before processing new work.
             self.dev.tx_sink.drain_deferred();
@@ -562,6 +573,7 @@ impl NetEngine {
 
             // 3. Single batched smoltcp ingress + egress poll for the entire drained batch.
             let now = self.smol_now();
+            self.dev.tx_sink.kept_back = false;
             let poll_res = self.iface.poll(now, &mut self.dev, &mut self.sockets);
             self.stats.smol_polls.fetch_add(1, Ordering::Relaxed);
             if poll_res == PollResult::SocketStateChanged && drained_tx == 0 && self.ready_tcp_ids.is_empty()
@@ -576,6 +588,7 @@ impl NetEngine {
             if pumped || drained_tx > 0 {
                 let now2 = self.smol_now();
                 for _ in 0..64 {
+                    self.dev.tx_sink.kept_back = false;
                     if self.iface.poll_egress(now2, &mut self.dev, &mut self.sockets) == PollResult::None {
                         break;
                     }
@@ -585,11 +598,13 @@ impl NetEngine {
             // 6. Demand-driven / 250 ms throttled zero-alloc reaping (no per-loop O(N) scans).
             let now_std = Instant::now();
             let reap_due = now_std.duration_since(self.last_reap) >= REAP_INTERVAL;
-            if self.tcp_reap_needed || self.force_reap || reap_due {
-                self.reap_closed_tcp();
+            // Nothing is late while the guest is held, as it can't answer.
+            let may_reap = self.held.is_none();
+            if may_reap && (self.tcp_reap_needed || self.force_reap || reap_due) {
                 self.tcp_reap_needed = false;
+                self.reap_closed_tcp();
             }
-            if self.force_reap || reap_due {
+            if may_reap && (self.force_reap || reap_due) {
                 self.reap_expired_dgrams();
                 self.pass_on_dns();
                 self.last_reap = now_std;
@@ -683,6 +698,10 @@ impl NetEngine {
     }
 
     fn compute_wait_timeout(&mut self) -> Option<Duration> {
+        if self.held.is_some() {
+            // The VMM rings when the guest goes on.
+            return None;
+        }
         let mut timeout: Option<Duration> = None;
 
         // smoltcp TCP timers (retransmit, keepalive, close, etc.)
@@ -698,10 +717,10 @@ impl NetEngine {
         }
 
         // Schedule timeout for pending/half-open TCP connections so they are reaped promptly.
-        let now_std = Instant::now();
+        let now_awake = ConnectionInstant::now();
         for conn in self.tcp_conns.values() {
             if let Some(ref p) = conn.pending_syn {
-                let rem = p.deadline.saturating_duration_since(now_std);
+                let rem = p.deadline.saturating_duration_since(now_awake);
                 timeout = Some(timeout.map_or(rem, |cur| cur.min(rem)));
             } else if conn.needs_half_open_timer(&self.sockets) {
                 let rem = TCP_HALF_OPEN_TIMEOUT.saturating_sub(conn.last_activity.elapsed());
@@ -712,15 +731,15 @@ impl NetEngine {
         // Only schedule periodic timeout if transient UDP/DNS/ICMP NAT entries exist.
         for entry in self.dns_pending.values() {
             let patience = if entry.to_pass_on.is_some() { DNS_PATIENCE } else { DNS_IDLE_TIMEOUT };
-            let rem = patience.saturating_sub(now_std.duration_since(entry.created));
+            let rem = patience.saturating_sub(now_awake.duration_since(entry.created));
             timeout = Some(timeout.map_or(rem, |cur| cur.min(rem)));
         }
         for entry in self.udp_by_id.values() {
-            let rem = UDP_IDLE_TIMEOUT.saturating_sub(now_std.duration_since(entry.last_used));
+            let rem = UDP_IDLE_TIMEOUT.saturating_sub(now_awake.duration_since(entry.last_used));
             timeout = Some(timeout.map_or(rem, |cur| cur.min(rem)));
         }
         for entry in self.icmp_by_id.values() {
-            let rem = ICMP_IDLE_TIMEOUT.saturating_sub(now_std.duration_since(entry.last_used));
+            let rem = ICMP_IDLE_TIMEOUT.saturating_sub(now_awake.duration_since(entry.last_used));
             timeout = Some(timeout.map_or(rem, |cur| cur.min(rem)));
         }
 

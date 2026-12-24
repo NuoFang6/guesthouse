@@ -11,7 +11,7 @@ use crate::os::pipe_tests::{Client, new_name};
 
 const ALIVE: &str = "guesthouse: alive";
 
-/// Says that it is alive and how many interrupts there were, again and again.
+/// Writes [`GREETING`], and then that it is alive and how many interrupts there were, again and again.
 fn heartbeat() -> Vec<u8> {
     const WRITE: u32 = 1;
     const OPEN: u32 = 2;
@@ -31,6 +31,8 @@ fn heartbeat() -> Vec<u8> {
     let while_asleep = program.text("\0\0\0\0\0\0\0\0\0\0\0\n\0\0\0\0");
     program.call(MKDIR, &[folder, 0o755]);
     program.call(MOUNT, &[proc, folder, proc, 0, 0]);
+    let greeting = program.text(GREETING);
+    program.call(WRITE, &[1, greeting, GREETING.len() as u64]);
     let start = program.code.len();
     program.call(WRITE, &[1, alive, line.len() as u64]);
     program.call(OPEN, &[interrupts, 0]);
@@ -43,8 +45,12 @@ fn heartbeat() -> Vec<u8> {
 
 /// Ask on a connection of its own, as an idle one is ended after a while.
 fn ask(pipe: &OsStr, op: &str) -> Value {
+    request(pipe, &json!({"op": op}))
+}
+
+fn request(pipe: &OsStr, request: &Value) -> Value {
     let mut control = Client::connect(pipe);
-    control.say(&format!("{}\n", json!({"op": op})));
+    control.say(&format!("{request}\n"));
     serde_json::from_str(&control.line().expect("an answer")).unwrap()
 }
 
@@ -58,7 +64,7 @@ fn presses(console: &mut Client) -> u32 {
 #[test]
 fn linux_is_paused_reset_and_ended_by_another_program() {
     let (Ok(()), Some(kernel)) = (WhpPartition::available(), kernel()) else {
-        eprintln!("skipped: no hypervisor, or no kernel to boot");
+        skipped("no hypervisor, or no kernel to boot");
         return;
     };
     let _turn = one_at_a_time();
@@ -140,4 +146,41 @@ fn linux_is_paused_reset_and_ended_by_another_program() {
     drop(machine);
     assert!(!pid_file.exists());
     assert!(Client::try_connect(&vmm_sock).is_err() && Client::try_connect(&serial_sock).is_err());
+}
+
+/// At its power button a Linux desktop may ask whether to save something, and by Hyper-V's service nobody is asked.
+#[test]
+fn linux_hears_its_power_button_first_and_hyper_vs_service_by_force() {
+    let vmm_sock = new_name();
+    let change = |cfg: &mut MachineConfig| {
+        plain(HypervMode::On, "")(cfg);
+        cfg.vmm_sock = Some(vmm_sock.clone().into());
+    };
+    let ran = boot_changed(change, &[heartbeat()], |machine, console| {
+        let log = || String::from_utf8_lossy(&all_of(console)).into_owned();
+        let wait_for = |what: &str, is_there: &dyn Fn(&str) -> bool| {
+            let started = Instant::now();
+            while !is_there(&log()) {
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", log());
+                assert!(machine.vcpus.status().exit_reason.is_none(), "it ended before {what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let presses = |log: &str| {
+            let line = log.lines().rfind(|line| line.contains("ACPI:Ged") && line.len() > 40);
+            let counts = line.into_iter().flat_map(|line| line.split_whitespace().skip(1).take(2));
+            counts.map(|count| count.parse::<u32>().unwrap_or(0)).sum::<u32>()
+        };
+        wait_for("its service", &|log| log.contains("Shutdown IC version") && log.contains(ALIVE));
+        assert_eq!(ask(&vmm_sock, "powerdown"), json!({"ok": true}));
+        wait_for("the press", &|log| presses(log) > 0);
+        // It would be off by now if the service had asked it.
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(machine.vcpus.status().exit_reason.is_none() && !log().contains("Power down"), "{}", log());
+        let by_force = json!({"op": "powerdown", "force": true});
+        assert_eq!(request(&vmm_sock, &by_force), json!({"ok": true}));
+    });
+    if let Some((log, ..)) = ran {
+        assert!(log.contains("Power down") || log.contains("Power off"), "{log}");
+    }
 }

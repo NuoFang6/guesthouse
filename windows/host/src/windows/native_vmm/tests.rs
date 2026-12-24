@@ -19,7 +19,9 @@ mod guest;
 mod keeper;
 mod kept;
 pub(super) mod needs;
+mod partitions;
 mod parts;
+mod pausing;
 mod plays;
 mod stops;
 mod tpm;
@@ -51,11 +53,13 @@ impl Folder {
             camera: None,
             network: None,
             tpm: None,
+            partitions: None,
             line: vec!["/d".into(), "/c".into(), batch.into()],
             console_log: self.path("console.log"),
             // It has no pipe to answer on.
             patience: Duration::ZERO,
             second_press_after: LIMIT,
+            button_first: false,
             restart_pause: Duration::from_millis(10),
             told: Vec::new(),
             jail: false,

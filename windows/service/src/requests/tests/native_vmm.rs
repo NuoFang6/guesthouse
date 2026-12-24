@@ -1,3 +1,4 @@
+use super::drive::{ask_admin, from_drive};
 use super::network::{log, net, problems, start_and_run, stop, wait_net};
 use super::places::refused_with;
 use super::remote_view::{info, refused, share, windows_machine};
@@ -7,11 +8,11 @@ use guesthouse_host_windows::firmware_state::{of_hyper_v, variables};
 use guesthouse_host_windows::native_vmm::tpm_state;
 use guesthouse_remote_view_core::share::ShareState;
 
-fn native() -> MachineSettings {
+pub(super) fn native() -> MachineSettings {
     MachineSettings { vmm_backend: VmmBackend::Native, ..hardware(8192, Card::Default) }
 }
 
-fn has_it() -> Pretend {
+pub(super) fn has_it() -> Pretend {
     Pretend { native_vmm: NativeVmm { available: true, reason: None }, ..Pretend::default() }
 }
 
@@ -113,6 +114,26 @@ fn a_machine_taken_off_the_own_vmm_is_told_that_hyper_v_will_not_start_it() {
     // And back again, as nothing has run it since.
     assert_eq!(change(service, native()), [Answer::Ok]);
     assert_eq!(problems(service, "win").len(), 1);
+}
+
+/// How its system starts is on its partitions, so nothing is lost on either.
+#[test]
+fn a_machine_from_a_drive_goes_from_one_to_the_other_and_back() {
+    let setup = setup("native-drive", has_it());
+    let service = &setup.service;
+    ask_admin(service, true, from_drive(&setup, "win", &[1, 2]));
+    let disk = service.machines().store.disk("win");
+    // As a start on each leaves it.
+    fs::write(of_hyper_v(&disk), "Hyper-V's").unwrap();
+    fs::write(variables(&disk), "variables").unwrap();
+    assert_eq!(change(service, native()), [Answer::Ok]);
+    assert_eq!(status(service)[0].vmm_backend, VmmBackend::Native);
+    assert_eq!(change(service, hardware(8192, Card::Default)), [Answer::Ok]);
+    assert_eq!(status(service)[0].vmm_backend, VmmBackend::HyperV);
+    fs::remove_file(of_hyper_v(&disk)).unwrap();
+    assert_eq!(change(service, native()), [Answer::Ok]);
+    assert_eq!(change(service, hardware(8192, Card::Default)), [Answer::Ok]);
+    assert_eq!(problems(service, "win"), [""; 0]);
 }
 
 #[test]

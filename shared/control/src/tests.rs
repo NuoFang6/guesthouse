@@ -482,6 +482,18 @@ fn a_drive_check_is_asked_for_by_its_partitions_and_answered_in_a_line() {
 }
 
 #[test]
+fn pause_and_continue_are_asked_by_the_machines_name() {
+    for (request, ask) in [
+        (Request::Pause { name: "win".into() }, "pause"),
+        (Request::Continue { name: "win".into() }, "continue"),
+    ] {
+        let sent = serde_json::to_value(&request).unwrap();
+        assert_eq!(sent, json!({"ask": ask, "name": "win"}));
+        assert_eq!(serde_json::from_value::<Request>(sent).unwrap(), request);
+    }
+}
+
+#[test]
 fn mcp_requests_and_machine_flag_round_trip_with_backward_compat() {
     let older = json!({
         "name": "win", "system": "windows", "state": "off", "set_up": true, "memory_mb": 8192,

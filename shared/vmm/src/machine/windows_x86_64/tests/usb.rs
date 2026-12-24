@@ -51,11 +51,6 @@ fn usb_kernel() -> Option<(PathBuf, Vec<Named>)> {
 }
 
 impl Program {
-    fn say(&mut self, text: &str) {
-        let at = self.text(text);
-        self.call(WRITE, &[1, at, text.len() as u64]);
-    }
-
     fn sleep(&mut self, time: Duration) {
         let time = self.space(&[time.as_secs(), time.subsec_nanos().into()]);
         self.call(SLEEP, &[time, 0]);

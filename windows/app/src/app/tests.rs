@@ -4,6 +4,7 @@ use guesthouse_control::{Forward, MachineSettings, NativeVmm, Share, SnapshotInf
 mod drives;
 mod news;
 mod pages;
+mod pausing;
 mod stopping;
 mod window;
 
