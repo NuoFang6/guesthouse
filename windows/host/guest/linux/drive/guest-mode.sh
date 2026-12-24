@@ -22,6 +22,9 @@ say() {
 has_gpu_pv() {
     [ "$(systemd-detect-virt --vm)" = microsoft ] || return 1
     grep -qsx Guesthouse "$root/sys/class/dmi/id/sys_vendor" || return 0
+    # The bus may be a module that isn't loaded yet.
+    modprobe hv_vmbus 2> /dev/null
+    udevadm settle -t 10
     cat "$root/sys/bus/vmbus/devices/"*/class_id 2> /dev/null | grep -qi 6e382d18-3336-4f4b-acc4-2b7703d4df4a
 }
 
