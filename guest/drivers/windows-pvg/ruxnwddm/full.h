@@ -46,6 +46,7 @@ typedef struct _RUXNWDDM_ALLOCATION {
 struct _RUXNWDDM_DEVICE {
 	RUXNWDDM_ADAPTER *adapter;
 	HANDLE runtime_handle;
+	BOOLEAN video_used;
 	// Its client, made at its first surface control (pvg_client.c).
 	struct _RUXNWDDM_CLIENT *volatile client;
 	RUXNWDDM_LOCK kosm_ctx_lock;

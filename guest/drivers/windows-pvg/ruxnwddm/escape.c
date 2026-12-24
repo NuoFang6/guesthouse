@@ -264,6 +264,9 @@ NTSTATUS ruxnwddm_escape(RUXNWDDM_ADAPTER *a, const DXGKARG_ESCAPE *args)
 		status = STATUS_SUCCESS;
 		break;
 	}
+	case RUXNWDDM_ESCAPE_VIDEO:
+		status = ruxnwddm_video_escape(a, args->hDevice, header, size);
+		break;
 	case RUXNWDDM_ESCAPE_KOSM_INFO:
 	case RUXNWDDM_ESCAPE_KOSM_OPEN:
 	case RUXNWDDM_ESCAPE_KOSM_REGION:
