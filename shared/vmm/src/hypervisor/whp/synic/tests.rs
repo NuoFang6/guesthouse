@@ -665,17 +665,20 @@ fn a_storm_of_signals_that_nobody_takes_ends_like_one() {
     println!("the end after {count} signals took {took:?}");
 }
 
+/// The instruction for a hypercall without the page, which is vmmcall or vmcall.
+fn instruction() -> [u8; 3] {
+    [0x0f, 0x01, if host_is_amd() { 0xd9 } else { 0xc1 }]
+}
+
 /// The instruction alone is no call. A guest has to turn them on, as it does to get the page.
 #[test]
 fn there_are_no_hypercalls_before_the_guest_turns_them_on() {
-    // vmmcall or vmcall
-    let instruction = [0x0f, 0x01, if host_is_amd() { 0xd9 } else { 0xc1 }];
     for (on, call) in [(false, POST), (false, FAST_SIGNAL), (true, POST), (true, FAST_SIGNAL)] {
         let mut code = Code::default();
         if on {
             code.set_hypercalls_up();
         }
-        code.load(call, INPUT).raw(&instruction);
+        code.load(call, INPUT).raw(&instruction());
         code.raw(&[0xe7, 0x10 + RESULT as u8, 0xeb, 0xfe]); // out RESULT, eax; jmp to itself
         let Some(guest) = guest(&code.0) else { return };
         catch_invalid_opcodes(&guest.vm.mem);
@@ -683,6 +686,70 @@ fn there_are_no_hypercalls_before_the_guest_turns_them_on() {
         guest.wait_until("a fault or an answer", || !guest.vm.ports.seen().is_empty());
         assert_eq!((guest.wrote(ROOM).len(), guest.wrote(RESULT).len()), if on { (0, 1) } else { (1, 0) });
         assert_eq!(lock(&guest.bus.calls).len(), usize::from(on));
+    }
+}
+
+/// That they were on is remembered, but not past a reset.
+#[test]
+fn a_reset_turns_hypercalls_off_also_for_who_has_made_some() {
+    for vp in [0, 1] {
+        let call = |on: bool| {
+            let mut code = Code::default();
+            if on {
+                code.set_hypercalls_up();
+            }
+            code.load(FAST_SIGNAL, INPUT).raw(&instruction());
+            code.raw(&[0xe7, 0x10 + RESULT as u8, 0xeb, 0xfe]); // out RESULT, eax; jmp to itself
+            code.0
+        };
+        let Some(guest) = guest_in(true, vp, &call(true)) else { return };
+        catch_invalid_opcodes(&guest.vm.mem);
+        guest.cpus.start();
+        guest.wait_until("an answer", || !guest.wrote(RESULT).is_empty());
+        for (on, all) in [(false, (1, 1)), (true, (2, 1))] {
+            guest.cpus.stop().unwrap();
+            for processor in 0..=vp {
+                let register = guest.vm.partition.registers(processor, &[WHvX64RegisterHypercall]);
+                // SAFETY: every bit pattern is a valid number.
+                let is_on = unsafe { register.unwrap()[0].Reg64 } & 1 != 0;
+                assert_eq!(is_on, !on, "all processors share it");
+            }
+            guest.vm.mem.write_bytes(CODE, &call(on)).unwrap();
+            guest.cpus.request_reset(WhpResetCause::Host);
+            assert_eq!(guest.cpus.wait_for_reset(), Some(WhpResetCause::Host));
+            guest.cpus.perform_reset(Duration::from_secs(5), || Ok(())).unwrap();
+            let before = guest.vm.ports.seen().len();
+            guest.cpus.cont().unwrap();
+            guest.wait_until("a fault or an answer", || guest.vm.ports.seen().len() > before);
+            assert_eq!((guest.wrote(RESULT).len(), guest.wrote(ROOM).len()), all);
+            assert_eq!(lock(&guest.bus.calls).len(), all.0);
+        }
+    }
+}
+
+/// Windows doesn't say when a guest turns them off, so that only counts as long as it hasn't made a call.
+#[test]
+fn hypercalls_that_are_turned_off_again_are_gone_unless_there_was_one() {
+    for called in [false, true] {
+        let mut code = Code::default();
+        code.set_hypercalls_up();
+        if called {
+            code.load(FAST_SIGNAL, INPUT).raw(&instruction());
+        }
+        code.write_msr(0x4000_0001, 0).load(FAST_SIGNAL, INPUT).raw(&instruction());
+        code.raw(&[0xe7, 0x10 + RESULT as u8, 0xeb, 0xfe]); // out RESULT, eax; jmp to itself
+        let Some(guest) = guest(&code.0) else { return };
+        catch_invalid_opcodes(&guest.vm.mem);
+        guest.cpus.start();
+        guest.wait_until("a fault or an answer", || !guest.vm.ports.seen().is_empty());
+        let register = guest.vm.partition.registers(0, &[WHvX64RegisterHypercall]);
+        // SAFETY: every bit pattern is a valid number.
+        assert_eq!(unsafe { register.unwrap()[0].Reg64 } & 1, 0, "they are off");
+        assert_eq!(
+            (guest.wrote(ROOM).len(), guest.wrote(RESULT).len()),
+            if called { (0, 1) } else { (1, 0) }
+        );
+        assert_eq!(lock(&guest.bus.calls).len(), if called { 2 } else { 0 });
     }
 }
 
