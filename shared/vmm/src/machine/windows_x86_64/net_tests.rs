@@ -4,7 +4,7 @@
 
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::windows::io::IntoRawHandle;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -423,6 +423,39 @@ fn a_disk_goes_both_ways(card: NetCard) {
         pause_midway(machine, &connect(forwarded_port(machine)), &data);
     });
     assert!(left.is_none_or(|card| card.upgrade().is_none()), "the card is still there without its machine");
+}
+
+/// The guest's kernel cuts these up for its card, and the ones for it come cut up too.
+#[test]
+fn linux_sends_and_gets_datagrams_that_are_longer_than_its_card_takes() {
+    const LEN: usize = 8000;
+    for card in [NetCard::Virtio, NetCard::HyperV] {
+        let data = disk_contents();
+        let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        server.set_read_timeout(Some(PATIENCE)).unwrap();
+        let mut guest = Guest::new();
+        guest.copy_the_disk();
+        let address = guest.0.bytes(&ipv4(server.local_addr().unwrap().port(), Ipv4Addr::new(10, 0, 2, 2)));
+        let back = Program::ROOM + PART as u64;
+        guest.0.call(SEEK, &[FROM, 0, 0]);
+        guest.0.call(READ, &[FROM, Program::ROOM, LEN as u64]);
+        guest.0.call(SOCKET, &[INET, DATAGRAM, 0]);
+        guest.0.call(CONNECT, &[FIRST, address, 16]);
+        guest.0.call(WRITE, &[FIRST, Program::ROOM, LEN as u64]);
+        // What the guest got is what it sends the second time.
+        guest.0.call(READ, &[FIRST, back, LEN as u64]);
+        guest.0.call(WRITE, &[FIRST, back, LEN as u64]);
+        // Before the machine is switched off, this has to be out of the card.
+        guest.sleep(Duration::from_millis(500));
+        run_with(forward_and(card, true), &[guest.end(POWER_OFF)], |_, _| {
+            for again in [false, true] {
+                let mut got = vec![0u8; 2 * LEN];
+                let (len, from) = server.recv_from(&mut got).expect("a datagram");
+                assert!(got[..len] == data[..LEN], "{len} bytes came changed, again {again}");
+                server.send_to(&got[..len], from).unwrap();
+            }
+        });
+    }
 }
 
 /// The host resets the machine while frames come in, and the guest had no chance to close anything. None of them
