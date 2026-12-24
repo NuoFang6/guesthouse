@@ -69,6 +69,9 @@ const PREFIX: &str = "guesthouse-vmm: ";
 const POLL: Duration = Duration::from_millis(200);
 /// How long its control pipe may take to answer once it has started, for which it makes the whole machine.
 const PIPE_PATIENCE: Duration = Duration::from_secs(20);
+/// How long a guest has to shut down before its power button is pressed once more, as on the Mac. The first
+/// press only wakes a Windows whose screen is off. One that is shutting down already takes no notice of the second.
+const SECOND_PRESS_AFTER: Duration = Duration::from_secs(5);
 /// How long it may take to end by itself when it's to stop at once.
 const QUIT_PATIENCE: Duration = Duration::from_secs(5);
 /// How long the last it said may take to be read once it has ended.
@@ -334,6 +337,7 @@ struct Ready {
     console_log: PathBuf,
     /// How long the VMM's control pipe may take to answer once it has started.
     patience: Duration,
+    second_press_after: Duration,
     restart_pause: Duration,
     /// How the guest is reached from this PC, said once nothing keeps the machine from starting.
     told: Vec<Event>,
@@ -408,6 +412,7 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
         tpm,
         console_log: launch.console_log,
         patience: PIPE_PATIENCE,
+        second_press_after: SECOND_PRESS_AFTER,
         restart_pause: RESTART_PAUSE,
         told,
         jail: settings.jail,
@@ -559,7 +564,8 @@ fn once(
             read_guest(console, jail, &mut on_line, sink.as_ref(), &ctl)
         })
     };
-    let watched = watch(&child, vmm, &control, sink.as_ref(), stop, ready.patience);
+    let waits = (ready.patience, ready.second_press_after);
+    let watched = watch(&child, vmm, &control, sink.as_ref(), stop, waits);
     *vmm.reach() = None;
     if watched.is_err() {
         // Not left to run with nobody watching it.
@@ -626,11 +632,12 @@ fn watch(
     control: &dyn VmmControl,
     sink: &dyn Sink,
     stop: &AtomicBool,
-    patience: Duration,
+    (patience, second_press_after): (Duration, Duration),
 ) -> Result<(u32, bool), String> {
     let started = Instant::now();
-    // `asked` is what is wanted of the guest, and `told` whether the VMM has taken it.
-    let (mut up, mut asked, mut told, mut failed) = (false, false, false, false);
+    // `asked` is what is wanted of the guest, and `pressed` when the VMM took the first press of its power button.
+    let (mut up, mut asked, mut failed) = (false, false, false);
+    let (mut pressed, mut pressed_again) = (None::<Instant>, false);
     loop {
         if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
             return Ok((status, asked));
@@ -667,15 +674,23 @@ fn watch(
                 );
             }
         }
-        if up && asked && !told {
+        if up && asked && pressed.is_none() {
             match control.powerdown() {
-                Ok(()) => told = true,
+                Ok(()) => pressed = Some(Instant::now()),
                 // Tried again until the VMM takes it, and said once.
                 Err(error) if !failed => {
                     failed = true;
                     sink.problem(format!("The guest couldn't be asked to shut down yet: {error}"));
                 }
                 Err(_) => {}
+            }
+        }
+        if !pressed_again && pressed.is_some_and(|at| at.elapsed() >= second_press_after) {
+            // One try, whatever comes of it: a VMM that didn't answer may still have pressed it, and one that
+            // is ending takes no press.
+            pressed_again = true;
+            if let Err(error) = control.powerdown() {
+                sink.note(format!("The guest couldn't be asked to shut down a second time: {error}"));
             }
         }
         thread::sleep(POLL);
