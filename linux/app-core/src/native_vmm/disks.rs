@@ -172,10 +172,12 @@ pub(super) fn disk_arguments(
     words.extend(drives.map(|spec| ("--disk-spec", spec)));
     // An install cut short starts over on a new disk, and has no other.
     let installs = matches!(plan.boot, Boot::Install { .. } | Boot::UbuntuInstall(_));
+    // OVMF creates two NVMe I/O queue pairs before the guest OS can negotiate its own count.
+    let minimum = if controller == "nvme" { 2 } else { 1 };
     words.extend([
         ("--disk-controller", controller.to_owned()),
         ("--disk-serial", "win0".to_owned()),
-        ("--disk-queues", plan.cores.clamp(1, 4).to_string()),
+        ("--disk-queues", plan.cores.clamp(minimum, 4).to_string()),
         ("--disk-flush", if installs { "none" } else { "barrier" }.to_owned()),
     ]);
     words
@@ -202,6 +204,24 @@ mod tests {
     use crate::machine::{ExtraDisk, Kind, Machine};
     use crate::slots;
     use crate::testing::{Scratch, scratch_context};
+
+    #[test]
+    fn one_cpu_still_leaves_room_for_both_nvme_queues_that_ovmf_creates() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let bins = fake_binaries(&scratch);
+        for (nvme, cores, queues) in [(true, 1, "2"), (true, 3, "3"), (true, 8, "4"), (false, 1, "1")] {
+            let machine = Machine {
+                kind: Kind::Plain,
+                nvme,
+                cores,
+                ..Machine::new("one", "One", "/vm/disk.raw", "/vm/vars.fd")
+            };
+            let plan = VmPlan::new(&context, &machine, Boot::Plain { iso: String::new() }, slots::first(), 0);
+            let args = NativeVmmLaunchPlan::build(&plan, &machine, &bins).unwrap().args;
+            assert_eq!(flag_value(&args, "--disk-queues"), Some(queues));
+        }
+    }
 
     #[test]
     fn a_raw_disk_that_begins_as_a_qcow2_is_never_sent_to_qemu() {

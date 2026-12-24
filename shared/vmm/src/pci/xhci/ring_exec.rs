@@ -354,6 +354,19 @@ pub(super) fn complete_transfer_td(st: &mut XhciState, mem: &GuestMemory, slot_i
     drain(st, mem, slot_i, dci, MAX_RING_STEPS)
 }
 
+/// Whether a transfer that isn't given up stands in the endpoint's ring. What Linux gives up it makes a No-Op.
+#[cfg(windows)]
+pub(super) fn has_transfer(st: &XhciState, mem: &GuestMemory, slot_i: usize, dci: usize) -> bool {
+    let slot = &st.slots[slot_i];
+    let mut cursor = slot.eps[dci].cursor;
+    slot.enabled
+        && slot.eps[dci].state == EP_STATE_RUNNING
+        && (0..MAX_RING_STEPS)
+            .map_while(|_| cursor.next(mem))
+            .find(|(_, trb)| trb.trb_type() != TRB_NOOP)
+            .is_some_and(|(_, trb)| trb.trb_type() == TRB_NORMAL)
+}
+
 #[derive(PartialEq, Eq)]
 struct ControlStages {
     setup: (u64, Trb),

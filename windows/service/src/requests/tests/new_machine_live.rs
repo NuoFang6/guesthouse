@@ -140,7 +140,13 @@ fn a_new_machine_is_set_up_and_started_from_its_own_disk_on_the_own_vmm() {
     };
     let files = std::env::temp_dir().join(format!("gh-requests-new-live-{}", std::process::id()));
     let installed = files.join("installed");
-    let parts = Parts { vmm, sound_helper: None, tpm: files.join("none"), ..Parts::in_folder(&installed) };
+    let parts = Parts {
+        vmm,
+        sound_helper: None,
+        camera_helper: None,
+        tpm: files.join("none"),
+        ..Parts::in_folder(&installed)
+    };
     let running = Arc::new(Running::with(parts));
     let _ends = Ends(Arc::clone(&running));
     let boots: Box<Boots> = Box::new(move |settings, sink, stop, ctl| {

@@ -210,7 +210,45 @@ fn the_manifest_reads_back_and_its_undo_is_said_last_first() {
             "Puts back /etc/apt/sources.list.d/ubuntu.sources as it was",
         ]
     );
+    let marked = format!("{text}{}\n", plan::KNOWS_THE_OWN_VMM);
+    assert_eq!(plan::parse_manifest(&marked).unwrap(), changes, "what isn't a change isn't undone");
     assert!(plan::parse_manifest("# guesthouse drive manifest 2\n").is_err(), "another version");
     assert!(plan::parse_manifest("# guesthouse drive manifest 1\nadd etc/x\n").is_err(), "not a whole path");
     assert!(plan::parse_manifest("# guesthouse drive manifest 1\nchmod /etc/x\n").is_err(), "unknown");
+}
+
+#[test]
+fn the_setup_marks_its_list_once_guest_mode_is_in() {
+    let script = |name| super::SCRIPTS.iter().find(|(found, _)| *found == name).unwrap().1.replace('\r', "");
+    let line = format!("GH_KNOWS_OWN_VMM=\"{}\"\n", plan::KNOWS_THE_OWN_VMM);
+    assert!(script("drive-manifest.sh").contains(&line));
+    let setup = script("drive-setup.sh");
+    let marks = setup.find("\ngh_line \"$GH_KNOWS_OWN_VMM\"\n").unwrap();
+    assert!(setup.find("\nput \"$here/guest-mode.sh\"").unwrap() < marks);
+    assert!(setup.find("\nput \"$here/guesthouse-drive-presenter.service\"").unwrap() < marks);
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own files
+fn the_kept_list_says_whether_guest_mode_knows_the_own_vmm_and_goes_with_the_setup() {
+    use super::files::{keep_manifest, kept_manifest, knows_hyper_v_alone};
+    let folder = std::env::temp_dir().join(format!("guesthouse-kept-list-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let disk = folder.join("m.vhdx");
+    assert!(!knows_hyper_v_alone(&disk), "it was never set up");
+
+    let old = format!("{}\nadd /usr/local/lib/guesthouse/guest-mode.sh\n", plan::MANIFEST_HEADER);
+    keep_manifest(&disk, Some(&old), true).unwrap();
+    assert!(knows_hyper_v_alone(&disk));
+    let new = format!("{old}{}\n", plan::KNOWS_THE_OWN_VMM);
+    keep_manifest(&disk, Some(&new), true).unwrap();
+    assert!(!knows_hyper_v_alone(&disk));
+    std::fs::write(kept_manifest(&disk), [0xff, 0xfe]).unwrap();
+    assert!(knows_hyper_v_alone(&disk), "nobody can tell");
+
+    keep_manifest(&disk, None, false).unwrap();
+    assert!(kept_manifest(&disk).is_file(), "a start that went wrong undid nothing");
+    keep_manifest(&disk, None, true).unwrap();
+    assert!(!kept_manifest(&disk).exists());
+    std::fs::remove_dir(&folder).unwrap();
 }

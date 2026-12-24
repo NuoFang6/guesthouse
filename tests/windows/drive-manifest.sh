@@ -41,7 +41,16 @@ echo "mesa" > "$root/opt/ghkms-mesa/libgallium.so"
 gh_tree /usr/lib/wsl
 echo "host's" > "$root/usr/lib/wsl/libdxcore.so"
 gh_unit guesthouse-guest-mode.service > /dev/null
-gh_dkms dxgkrnl/1.4ee82e228f38
+module=dxgkrnl/1.4ee82e228f38
+check "a new module is added to DKMS" "run: dkms add $module" "$(gh_dkms "$module")"
+# DKMS keeps a link to the source of each module that it has.
+mkdir -p "$root/var/lib/dkms/$module/source"
+check "a second setup doesn't add it again" "" "$(gh_dkms "$module")"
+rm -r "$root/var/lib/dkms"
+check "one that DKMS doesn't take isn't recorded" "refused" "$(
+    gh_run() { return 3; }
+    gh_dkms ghkms/1.1 && echo taken || echo refused
+)"
 gh_package dkms
 gh_rebuild ldconfig
 check "a path with a space is refused" "refused" "$(gh_file '/etc/a b' 2> /dev/null && echo taken || echo refused)"

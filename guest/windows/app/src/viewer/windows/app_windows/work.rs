@@ -1,8 +1,28 @@
 //! The work pass: one coalesced pass over the cells, and the fast pass inside it.
 
+use super::link::{NEW_SIZE_MOST_MS, NEW_SIZE_STILL_MS};
 use super::native::*;
-use super::place::{NEWCOMER_WAIT_MS, waiting};
+use super::place::overflow_at;
 use super::state::*;
+
+// Still starts its clock only once the window qualifies for the layout.
+pub fn first_check(c: &Cell, now: i64, screen_grows: bool, resizing: &[Hwnd]) -> Option<i64> {
+    if !c.active || c.popup || c.iconic {
+        return None;
+    }
+    if !c.ever_placed
+        && let Some(at) = overflow_at(c, screen_grows, resizing)
+    {
+        return (at > now).then_some(at - now);
+    }
+    if c.told_at.is_some() || c.still_w == 0 || !c.id_settled || !c.in_done {
+        return None;
+    }
+    let limit = c.born_at + NEW_SIZE_MOST_MS;
+    let stable = c.still_at + NEW_SIZE_STILL_MS;
+    let due = if stable > now { stable.min(limit) } else { limit };
+    (due > now).then_some(due - now)
+}
 
 impl Helper {
     // ================================================================ Work: one coalesced pass
@@ -46,13 +66,20 @@ impl Helper {
             self.keep_scale();
             self.hold(now + SCALE_SETTLE_MS);
         }
+        let scanned = self.scan_due;
+        if scanned {
+            self.scan_due = false;
+            self.scan(now);
+        }
+        let mut next = self.fast_pass(now, scanned);
         if self.scan_due {
             self.scan_due = false;
             self.scan(now);
         }
-        let mut next = self.fast_pass(now);
         self.settle(now);
-        self.place_all();
+        let resizing = self.pending.resizing();
+        self.place_all(now, &resizing);
+        self.park_all(now);
         self.update_hidden();
         self.apply_thumbs();
         self.measure_insets(now);
@@ -63,7 +90,6 @@ impl Helper {
             }
         }
         self.compute_parents();
-        self.park_all(now);
         self.layout_step();
         self.release_held(now);
         if self.held_back {
@@ -90,18 +116,14 @@ impl Helper {
             if c.park_after > now {
                 next = next.min(c.park_after - now);
             }
-            if c.active && !c.placed && waiting(c, now) {
-                next = next.min((c.born_at + NEWCOMER_WAIT_MS - now).max(1));
-            }
-            // Only as long as Still waits at the most: a window the host is not told of for another reason is not looked at a hundred times a second.
-            if c.active && !c.popup && !c.told && now - c.born_at <= super::link::NEW_SIZE_MOST_MS {
-                next = next.min((c.still_at + super::link::NEW_SIZE_STILL_MS - now).max(10));
+            if let Some(delay) = first_check(c, now, self.screen_grows, &resizing) {
+                next = next.min(delay);
             }
             if c.pre != 0 && c.in_done {
                 next = next.min((c.pre_until - now).max(10));
             }
             // never a timer of 1 ms for a popup that has no place
-            if !c.in_done && c.active && c.popup && c.placed && c.thumb != 0 {
+            if !c.in_done && c.popup && c.shown() && c.thumb != 0 {
                 next = next.min((c.in_at - now).max(10));
             }
         }
@@ -111,7 +133,7 @@ impl Helper {
     }
 
     // Handles cells flagged by location and name events without a full scan. Returns ms until a deferred title is due.
-    fn fast_pass(&mut self, now: i64) -> i64 {
+    fn fast_pass(&mut self, now: i64, scanned: bool) -> i64 {
         let mut next = i64::from(i32::MAX);
         let fg = foreground_window();
         for h in self.cells.keys() {
@@ -128,13 +150,23 @@ impl Helper {
                 }
                 c.loc_dirty = true;
             }
+            let check_park = c.take_park_check(now);
             // maximized: out of it before it is placed
             if c.loc_dirty {
                 c.loc_dirty = false;
                 self.read_state(h, now);
-                if !self.cells[h].popup {
+                let c = &self.cells[h];
+                // F11 can change both the style and the size without changing focus.
+                if !scanned
+                    && !self.screen_grows
+                    && (c.full_screen || super::scan::fills_monitor(c.frame, self.ov_w, self.ov_h))
+                {
+                    self.scan_due = true;
+                } else if !c.popup && !c.full_screen {
                     self.unzoom(h);
                 }
+            } else if !scanned && check_park {
+                self.read_state(h, now);
             }
             let c = &mut self.cells[h];
             if c.name_dirty {
@@ -152,17 +184,16 @@ impl Helper {
         next
     }
 
+    pub fn owners(&self, c: &Cell) -> impl Iterator<Item = Hwnd> + '_ {
+        std::iter::successors((c.owner != 0).then_some(c.owner), |&h| {
+            let owner = self.cells.get(h).map_or_else(|| get_window(h, GW_OWNER), |o| o.owner);
+            (owner != 0).then_some(owner)
+        })
+        .take(8)
+    }
+
     // The nearest owner of a window that is an app window here: the host keeps a dialog over its program's window.
     pub fn owner_cell_of(&self, c: &Cell) -> Hwnd {
-        let mut o = c.owner;
-        let mut depth = 0;
-        while o != 0 && depth < 8 {
-            if self.cells.get(o).is_some_and(|oc| oc.active && !oc.popup) {
-                return o;
-            }
-            o = get_window(o, GW_OWNER);
-            depth += 1;
-        }
-        0
+        self.owners(c).find(|&h| self.cells.get(h).is_some_and(|o| o.active && !o.popup)).unwrap_or(0)
     }
 }

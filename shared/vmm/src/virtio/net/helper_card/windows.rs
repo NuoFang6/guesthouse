@@ -70,6 +70,11 @@ impl HelperNetCard {
         Self::spawn_as(&Self::this_program()?, setup)
     }
 
+    /// The machine is paused, or goes on.
+    pub fn set_paused(&self, paused: bool) {
+        self.shared.bridge.hold_guest(paused);
+    }
+
     /// This program as a net helper.
     pub(crate) fn this_program() -> io::Result<NetHelperProgram> {
         #[cfg(test)]

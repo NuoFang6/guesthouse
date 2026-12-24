@@ -210,12 +210,12 @@ fn express_refuses_to_report_success_with_missing_driver_or_update_task() {
 fn express_takes_a_helper_whose_port_was_closed_as_it_went_in_and_tells_of_one_that_stays_closed() {
     use driver_update::clipboard_parts::{record, words};
     for (answers, said, version, failure) in [
-        (true, "clipboard-helper failed 0xportclosed-v8", 8, None),
-        (false, "clipboard-helper failed 0xportclosed-v8", 8, None),
+        (true, "clipboard-helper failed 0xportclosed-v12", 12, None),
+        (false, "clipboard-helper failed 0xportclosed-v12", 12, None),
         // From a stick an older app made: which version it is stays unknown, whatever answers.
         (true, "clipboard-helper failed 0xportclosed", 0, None),
         // In as well, and an answer on the port does not settle what is left to check.
-        (true, "clipboard-helper failed 0xoldpolicy-v8", 8, None),
+        (true, "clipboard-helper failed 0xoldpolicy-v12", 12, None),
         // One that is not in is no closed port, whatever answers.
         (true, "clipboard-helper failed exit-1", 0, Some("tools_setup")),
     ] {

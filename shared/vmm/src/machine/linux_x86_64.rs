@@ -721,12 +721,12 @@ impl Machine {
             platform.shutdown_hyperv_devices();
             return Err(format!("start kosm-bus and network workers: {e}"));
         }
-        if let Err(e) = platform.com1.start_rx_timer() {
+        if let Err(e) = platform.com1.start_threads() {
             drop(start_guard);
             let _ = vcpus.wait();
             platform.shutdown_gpu_devices();
             platform.shutdown_hyperv_devices();
-            return Err(format!("start COM1 RX timer: {e}"));
+            return Err(format!("start the threads of COM1: {e}"));
         }
         let serial_sock_guard = match bound_serial {
             Some(bound) => match bound.start() {

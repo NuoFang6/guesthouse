@@ -39,6 +39,7 @@ pub fn move_over(settings: &BootSettings, is_ready: bool, now: u64) -> Result<u6
         held: Held::Own,
         tpm: Some(Tpm::Full),
         can_have_hyper_vs_devices: whp::has_hyper_vs_devices(),
+        no_nesting: whp::can_nest().err(),
         has_few_rights: true,
         console_log: disk.with_extension("console.log"),
     };

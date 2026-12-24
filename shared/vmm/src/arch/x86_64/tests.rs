@@ -7,6 +7,7 @@ mod clocks;
 mod direct_linux;
 mod pflash;
 mod pit;
+mod serial_log;
 #[cfg(unix)]
 mod serial_socket;
 mod uart;

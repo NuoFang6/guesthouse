@@ -13,6 +13,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{DuplicateHandle, HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::Storage::FileSystem::{FILE_READ_DATA, FILE_WRITE_DATA};
 use windows_sys::Win32::System::Memory::{SECTION_MAP_READ, SECTION_MAP_WRITE};
 use windows_sys::Win32::System::Threading::{
     EVENT_MODIFY_STATE, GetCurrentProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
@@ -35,6 +36,8 @@ pub(super) struct Shared {
     pub(super) wake: RawFd,
     pub(super) tx_doorbell: RawFd,
     pub(super) rx_doorbell: RawFd,
+    /// The helper's ends of the pipes for datagrams, if it is to have any: the one it reads, and the other.
+    pub(super) datagrams: Option<[RawFd; 2]>,
 }
 
 /// A running net helper, which ends when this is dropped.
@@ -119,12 +122,21 @@ fn introduce(
     let reset = OwnedFd::Handle(new_event()?);
     let give = |fd: RawFd, rights| Ok::<_, io::Error>(duplicate(fd.handle(), process, rights)? as usize);
     const LISTEN: u32 = SYNCHRONIZATION_SYNCHRONIZE | EVENT_MODIFY_STATE;
+    let [for_guest, from_guest] = match shared.datagrams {
+        Some([from, to]) => [
+            give(from, FILE_READ_DATA | SYNCHRONIZATION_SYNCHRONIZE)?,
+            give(to, FILE_WRITE_DATA | SYNCHRONIZATION_SYNCHRONIZE)?,
+        ],
+        None => [0, 0],
+    };
     let handles = SharedHandles {
         section: give(shared.section, SECTION_MAP_READ | SECTION_MAP_WRITE)?,
         wake: give(shared.wake, EVENT_MODIFY_STATE)?,
         tx_doorbell: give(shared.tx_doorbell, LISTEN)?,
         rx_doorbell: give(shared.rx_doorbell, LISTEN)?,
         reset: give(reset.as_raw_fd(), LISTEN)?,
+        for_guest,
+        from_guest,
     };
 
     // On a thread of its own, as neither pipe has a time limit. If time runs out, the helper is ended,

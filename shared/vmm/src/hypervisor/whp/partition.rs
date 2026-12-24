@@ -9,7 +9,9 @@ use windows_sys::Win32::System::Hypervisor::*;
 use windows_sys::core::BOOL;
 
 use super::api::{Aligned, Api, api, check};
-use super::cpuid::{HYPERV_FEATURES, host_is_amd, may_post_messages, one_socket};
+use super::cpuid::{
+    HYPERV_FEATURES, NESTED_ON_INTEL, host_is_amd, may_post_messages, one_socket, without_flushes_for_guests,
+};
 use super::memory::Mappings;
 use crate::error::VmmError;
 
@@ -62,6 +64,8 @@ pub struct WhpPartition {
     pub(super) api: &'static Api,
     pub(super) handle: WHV_PARTITION_HANDLE,
     num_vcpus: u32,
+    /// Whether the guest may run VMs of its own.
+    nested: bool,
     /// What Windows hands on to us, in `WHV_EXTENDED_VM_EXITS`.
     exits: u64,
     /// For each processor, whether hypercalls were seen turned on since the last reset, see [`Self::has_hypercalls`].
@@ -86,13 +90,38 @@ impl WhpPartition {
         Ok(())
     }
 
-    /// Those of [`HYPERV_FEATURES`] that this PC's Windows has.
-    fn hyperv_features(api: &Api) -> Result<WHV_SYNTHETIC_PROCESSOR_FEATURES_BANKS, VmmError> {
+    /// Whether this PC's Windows lets a guest run VMs of its own, and if not, by which answer.
+    ///
+    /// Only the capability says so. On a processor or a Windows without it the property is an error that tells
+    /// nobody why.
+    pub fn can_nest() -> Result<(), VmmError> {
+        /// NestedVirtSupport, in the second bank of `WHV_PROCESSOR_FEATURES_BANKS`.
+        const NESTED_VIRT_SUPPORT: u64 = 1 << 6;
+        let banks: Result<WHV_PROCESSOR_FEATURES_BANKS, _> =
+            capability(api()?, WHvCapabilityCodeProcessorFeaturesBanks);
+        let refused = |answer: String| {
+            Err(VmmError::unsupported(format!(
+                "a guest with virtual machines of its own on this PC, whose Windows Hypervisor Platform {answer}"
+            )))
+        };
+        match banks {
+            // SAFETY: every bit pattern is a valid number.
+            Ok(banks) => match unsafe { banks.Anonymous.AsUINT64 } {
+                [_, second] if second & NESTED_VIRT_SUPPORT != 0 => Ok(()),
+                [_, second] => refused(format!("has no NestedVirtSupport (0x{second:x})")),
+            },
+            Err(err) => refused(format!("doesn't say whether it has NestedVirtSupport ({err})")),
+        }
+    }
+
+    /// Those of [`HYPERV_FEATURES`] that this PC's Windows has, and for a guest with VMs what they use.
+    fn hyperv_features(api: &Api, nested: bool) -> Result<WHV_SYNTHETIC_PROCESSOR_FEATURES_BANKS, VmmError> {
         let mut banks: WHV_SYNTHETIC_PROCESSOR_FEATURES_BANKS =
             capability(api, WHvCapabilityCodeSyntheticProcessorFeaturesBanks)?;
         // SAFETY: every bit pattern is a valid number.
         let [there] = unsafe { banks.Anonymous.AsUINT64 };
-        banks.Anonymous.AsUINT64 = [there & HYPERV_FEATURES];
+        let for_vms = if nested && !host_is_amd() { NESTED_ON_INTEL } else { 0 };
+        banks.Anonymous.AsUINT64 = [there & (HYPERV_FEATURES | for_vms)];
         Ok(banks)
     }
 
@@ -102,8 +131,21 @@ impl WhpPartition {
         Self::with_exits(num_vcpus, capability(api()?, WHvCapabilityCodeExtendedVmExits)?)
     }
 
+    /// As [`Self::new`], for a guest that may run VMs of its own. It can't have a VMBus.
+    pub fn new_nested(num_vcpus: u32) -> Result<Self, VmmError> {
+        Self::available()?;
+        Self::can_nest()?;
+        // WHvSetupPartition fails with 0xc0350005 for this and an exit at every hypercall together.
+        let offered: u64 = capability(api()?, WHvCapabilityCodeExtendedVmExits)?;
+        Self::make(num_vcpus, offered & !HYPERCALL_EXIT, true)
+    }
+
     /// `offered` is what this PC's Windows can hand on. A test may take away from that.
     pub(crate) fn with_exits(num_vcpus: u32, offered: u64) -> Result<Self, VmmError> {
+        Self::make(num_vcpus, offered, false)
+    }
+
+    fn make(num_vcpus: u32, offered: u64, nested: bool) -> Result<Self, VmmError> {
         if num_vcpus == 0 {
             return Err(VmmError::bad_argument("a VM needs at least one processor"));
         }
@@ -121,6 +163,7 @@ impl WhpPartition {
             api,
             handle,
             num_vcpus,
+            nested,
             exits,
             hypercalls: (0..num_vcpus).map(|_| AtomicBool::new(false)).collect(),
             mappings: Mappings::default(),
@@ -128,6 +171,9 @@ impl WhpPartition {
             _only_one: only_one,
         };
         partition.set_property(WHvPartitionPropertyCodeProcessorCount, &num_vcpus)?;
+        if nested {
+            partition.set_property(WHvPartitionPropertyCodeNestedVirtualization, &BOOL::from(true))?;
+        }
         partition.set_property(
             WHvPartitionPropertyCodeLocalApicEmulationMode,
             &WHvX64LocalApicEmulationModeX2Apic,
@@ -136,15 +182,25 @@ impl WhpPartition {
         partition.set_property(WHvPartitionPropertyCodeX64MsrExitBitmap, &UNHANDLED_MSRS)?;
         partition.set_property(
             WHvPartitionPropertyCodeSyntheticProcessorFeaturesBanks,
-            &Self::hyperv_features(api)?,
+            &Self::hyperv_features(api, nested)?,
         )?;
         // SAFETY: the handle is live, and its properties are set before this as Windows asks.
         check("WHvSetupPartition", unsafe { (api.WHvSetupPartition)(handle) })?;
         Ok(partition)
     }
 
+    pub(super) fn is_nested(&self) -> bool {
+        self.nested
+    }
+
     /// Whether Windows hands on what the guest says to a VMBus, and if not, what it lacks.
     pub fn can_have_vmbus(&self) -> Result<(), VmmError> {
+        if self.nested {
+            return Err(VmmError::unsupported(
+                "a VMBus in a guest with virtual machines of its own, as Windows Hypervisor Platform then keeps \
+                 the guest's messages to itself",
+            ));
+        }
         let missing = VMBUS_EXITS.iter().filter(|(exit, _)| self.exits & exit == 0);
         let missing: Vec<_> = missing.map(|(_, name)| *name).collect();
         if missing.is_empty() {
@@ -280,6 +336,7 @@ impl WhpPartition {
     pub(super) fn describe_processors(&self, vmbus: bool) -> Result<(), VmmError> {
         let mut leaves = one_socket(self.num_vcpus, host_is_amd());
         leaves.extend(vmbus.then(may_post_messages));
+        leaves.extend(self.nested.then(without_flushes_for_guests));
         self.set_property_list(WHvPartitionPropertyCodeCpuidResultList2, &leaves)
     }
 

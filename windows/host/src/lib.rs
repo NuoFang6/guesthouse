@@ -12,6 +12,7 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 pub mod announce;
+pub mod awake;
 pub mod drive_setup;
 pub mod events;
 pub mod firmware_state;

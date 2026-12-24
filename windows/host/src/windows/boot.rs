@@ -4,6 +4,7 @@
 //! when its last handle closes, or until its time is up.
 
 use super::reader::{GRACE, read_to_the_end};
+use super::silence::Silence;
 use super::{
     absolute, chosen_card, hold_when_released, linux, machine, need_elevation, print_guest_report,
     refresh_windows_disk,
@@ -427,7 +428,7 @@ fn bridged_network(adapter: &str, sink: &dyn Sink) -> Result<GUID, String> {
 }
 
 /// The serial port's writing end, as `ctl` writes to it.
-struct Writing(Arc<SerialPort>);
+pub(super) struct Writing(pub(super) Arc<SerialPort>);
 
 impl LineWriter for Writing {
     fn write_line(&self, line: &[u8]) -> std::io::Result<()> {
@@ -441,7 +442,7 @@ fn ask_on_port(ctl: &GuestCtl) -> bool {
 }
 
 /// The serial port read as a stream.
-struct Reading(Arc<SerialPort>);
+pub(super) struct Reading(pub(super) Arc<SerialPort>);
 
 impl Read for Reading {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
@@ -462,6 +463,7 @@ fn wait(
     sink: &Arc<dyn Sink>,
 ) -> Result<bool, String> {
     let started = Instant::now();
+    let mut silent = Silence::from(started);
     let mut asked = false;
     // The shutdown was asked for the card, and nobody has asked for a stop since.
     let mut again = false;
@@ -480,7 +482,7 @@ fn wait(
         }
         if let Some((quiet, heard)) = &silence
             && !heard.load(Ordering::SeqCst)
-            && started.elapsed() >= *quiet
+            && silent.lasts(Instant::now()) >= *quiet
         {
             sink.note(
                 "The installer has said nothing on the serial port, which it does only when the files \

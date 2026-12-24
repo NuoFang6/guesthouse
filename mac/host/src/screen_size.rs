@@ -13,9 +13,10 @@
 
 use guesthouse_basics::capped_line::read_capped_line;
 use std::collections::HashMap;
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -167,6 +168,95 @@ pub fn tell(machine: &crate::store::Machine, wanted: Wanted) -> Result<Told, Str
     Ok(told)
 }
 
+/// The mode Osmose gives a guest: the largest one, at the refresh rate the screen has.
+fn roomy_mode(modes: &[String]) -> String {
+    let hz = modes.first().and_then(|mode| guesthouse_helper_mac::modes::parse(mode));
+    let hz = hz.map_or(DEFAULT_REFRESH_HZ, |(_, _, hz)| hz);
+    format!("{}x{}@{hz}", MOST_PIXELS.0, MOST_PIXELS.1)
+}
+
+/// Osmose's screen size for one machine, held by whoever changes it: the viewer while it has the
+/// guest's large screen, or the agent while it gives the former size back. A file lock, so it ends
+/// with its process however that ends, and nobody shrinks the screen under another viewer.
+#[derive(Debug)]
+pub struct Room {
+    left: PathBuf,
+    _lock: File,
+}
+
+/// In a machine's run folder while its guest has Osmose's screen size. Without a `Room` held too,
+/// the viewer went without giving the size back.
+pub(crate) const LEFT_FILE: &str = "osmose-size";
+/// What `Room` locks. It stays, as a lock on a file that was replaced holds nobody off.
+const LOCK_FILE: &str = "osmose-size.lock";
+
+impl Room {
+    /// Takes the machine's `Room`, waiting up to `wait` for another process to be done with it.
+    /// `None` when that one still has it then.
+    pub fn take(run_dir: &Path, wait: Duration) -> std::io::Result<Option<Room>> {
+        let lock = OpenOptions::new().create(true).append(true).open(run_dir.join(LOCK_FILE))?;
+        let until = Instant::now() + wait;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => return Ok(Some(Room { left: run_dir.join(LEFT_FILE), _lock: lock })),
+                Err(TryLockError::WouldBlock) if Instant::now() < until => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
+        }
+    }
+
+    /// Whether the guest still has the large screen.
+    pub fn is_large(&self) -> bool {
+        self.left.exists()
+    }
+
+    /// Gives the running guest the largest screen. Osmose shows every window from this one screen,
+    /// side by side, and squeezes them when it is small. Not kept for the next start.
+    pub fn make_large(&self, machine: &crate::store::Machine) -> Result<Told, String> {
+        let Some(launch) = &machine.launch else {
+            return Ok(Told::NotSent("the machine is not started by the app, so nothing is sent".into()));
+        };
+        let mode = roomy_mode(&launch.modes);
+        let modes = crate::store::modes_for_window(Path::new(&machine.folder), &mode);
+        // First, so that a viewer that ends anywhere after this leaves word of it.
+        std::fs::write(&self.left, b"").map_err(|error| format!("could not note the size: {error}"))?;
+        send(&machine.id, &launch.host_control, &modes)
+    }
+
+    /// Gives the guest back the size its screen's window had last, also when the machine names its
+    /// modes. `machine` has to be read anew: that size may have changed since the viewer began.
+    pub fn put_back(&self, machine: &crate::store::Machine) -> Result<Told, String> {
+        let Some(launch) = &machine.launch else {
+            return Ok(Told::NotSent("the machine is not started by the app, so nothing is sent".into()));
+        };
+        let folder = Path::new(&machine.folder);
+        loop {
+            let last = crate::store::last_screen_mode(folder);
+            let modes = match &last {
+                Some(mode) => crate::store::modes_for_window(folder, mode),
+                None => launch.modes.clone(),
+            };
+            let told = send(&machine.id, &launch.host_control, &modes)?;
+            if !matches!(told, Told::Applied(_)) {
+                return Ok(told);
+            }
+            // The screen's window, open again meanwhile, may have been given another size.
+            if crate::store::last_screen_mode(folder) == last {
+                let _ = std::fs::remove_file(&self.left);
+                return Ok(told);
+            }
+        }
+    }
+}
+
+/// Whether the guest has Osmose's screen size, or was left with it.
+pub fn is_large(run_dir: &Path) -> bool {
+    run_dir.join(LEFT_FILE).exists()
+}
+
 /// The longest answer taken from the graphics process. Its answers are a few numbers.
 const LONGEST_ANSWER: usize = 64 * 1024;
 
@@ -192,6 +282,13 @@ mod tests {
         record("screen-size-test", first).unwrap();
         record("screen-size-test", second).unwrap();
         assert_eq!(last("screen-size-test"), Some(second));
+    }
+
+    #[test]
+    fn osmose_gets_the_largest_screen_at_the_rate_the_guest_has() {
+        assert_eq!(roomy_mode(&["1920x1080@120".into(), "640x480@60".into()]), "5120x2880@120");
+        assert_eq!(roomy_mode(&["nonsense".into()]), "5120x2880@60");
+        assert_eq!(roomy_mode(&[]), "5120x2880@60");
     }
 
     #[test]
@@ -338,6 +435,56 @@ mod tests {
         let _heard = graphics_at(&control, "error the device refused the modes");
         assert!(tell(&machine, sized(1440)).is_err());
         assert!(!file.exists(), "a refused size is not the next start's");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_large_screen_belongs_to_one_viewer_until_it_gives_it_back_or_ends() {
+        use crate::store;
+        let (root, machines) = a_machine("room");
+        let machine = store::find(&machines, "room").unwrap();
+        let launch = machine.launch.as_ref().unwrap();
+        let run = &launch.run_dir;
+        std::fs::create_dir_all(run).unwrap();
+        std::fs::create_dir_all(launch.host_control.parent().unwrap()).unwrap();
+        store::remember_screen_mode(Path::new(&machine.folder), &machine.kind, "1440x800@60").unwrap();
+        let heard = graphics_at(&launch.host_control, "ok 1 modes");
+
+        let first = Room::take(run, Duration::ZERO).unwrap().unwrap();
+        assert!(!is_large(run));
+        assert!(
+            matches!(first.make_large(&machine), Ok(Told::Applied(mode)) if mode.starts_with("5120x2880@"))
+        );
+        assert!(heard.recv().unwrap().starts_with("modes 5120x2880@"));
+        assert!(is_large(run));
+        assert!(Room::take(run, Duration::from_millis(60)).unwrap().is_none(), "one viewer has it");
+
+        // It ends without a word: the next one gets the lock and sees what was left.
+        drop(first);
+        let next = Room::take(run, Duration::ZERO).unwrap().unwrap();
+        assert!(next.is_large());
+        assert_eq!(next.put_back(&machine), Ok(Told::Applied("1440x800@60".into())));
+        assert!(heard.recv().unwrap().starts_with("modes 1440x800@60"));
+        assert!(!is_large(run));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_size_nobody_took_back_is_still_noted() {
+        use crate::store;
+        let (root, machines) = a_machine("nobody");
+        let machine = store::find(&machines, "nobody").unwrap();
+        let launch = machine.launch.as_ref().unwrap();
+        std::fs::create_dir_all(&launch.run_dir).unwrap();
+        std::fs::create_dir_all(launch.host_control.parent().unwrap()).unwrap();
+        std::fs::write(launch.run_dir.join(LEFT_FILE), b"").unwrap();
+        let room = Room::take(&launch.run_dir, Duration::ZERO).unwrap().unwrap();
+        // No graphics process, then one that refuses.
+        assert!(matches!(room.put_back(&machine), Ok(Told::NotSent(_))));
+        assert!(room.is_large());
+        let _heard = graphics_at(&launch.host_control, "error the device refused the modes");
+        assert!(room.put_back(&machine).is_err());
+        assert!(room.is_large());
         let _ = std::fs::remove_dir_all(root);
     }
 

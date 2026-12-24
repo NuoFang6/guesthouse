@@ -3,6 +3,7 @@
 use std::sync::atomic::Ordering;
 
 use guesthouse_control::{Card, NetworkMode, VmmBackend};
+use guesthouse_ui::areas::dialogs::{DialogsAction, MacUiAction};
 use guesthouse_ui::{TextFieldId, UiAction};
 
 use super::*;
@@ -149,6 +150,7 @@ impl Main {
             UiAction::HardwareToggleNested => {
                 self.edit(|d| d.nested_virtualization = !d.nested_virtualization)
             }
+            UiAction::HardwareToggleCamera => self.edit(|d| d.camera = !d.camera),
             UiAction::HardwareToggleNative => self.edit(|d| {
                 d.vmm_backend = match d.vmm_backend {
                     VmmBackend::HyperV => VmmBackend::Native,
@@ -297,7 +299,8 @@ impl Main {
             UiAction::PathsChosen { .. } => {}
             UiAction::PathsFailed { .. } => {}
             UiAction::ActivationToken(_) => {}
-            // The areas' actions: this app shows none of the areas.
+            UiAction::Dialogs(DialogsAction::Mac(MacUiAction::Power(name, ask))) => self.power(&name, ask),
+            // The areas' other actions: this app shows none of the areas.
             UiAction::Display(_)
             | UiAction::Storage(_)
             | UiAction::Network(_)

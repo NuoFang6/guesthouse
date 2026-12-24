@@ -145,7 +145,8 @@ static bool picture_put_slice(struct bs_writer *au, struct kosm_va_context *c, c
 		 : !hevc_slice_look(nal, len, &c->pic.hevc, &fix))
 		return false;
 	if (h264)
-		synth_h264_sps_pps(&sps, &pps, c->profile, &c->pic.h264, c->has_iq ? &c->iq.h264 : NULL, fix.pps_id);
+		synth_h264_sps_pps(&sps, &pps, c->profile, &c->pic.h264, c->has_iq ? &c->iq.h264 : NULL,
+				   fix.pps_id, 0, 0);
 	else
 		synth_hevc_vps_sps_pps(&sps, &pps, c->profile, &c->pic.hevc, c->has_iq ? &c->iq.hevc : NULL,
 				       fix.pps_id);

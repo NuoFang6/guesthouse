@@ -30,6 +30,8 @@ impl NetHelperFrameBridge {
             wake: wake.as_raw_fd(),
             tx_doorbell: tx_doorbell.as_raw_fd(),
             rx_doorbell: rx_doorbell.as_raw_fd(),
+            // The one with the guest has nobody to pass on.
+            datagrams: None,
         };
         let setup = NetHelperSetup { mac: init.mac, mtu: init.mtu, ..setup.clone() };
         let client = NetHelperClient::spawn(program, &setup, &shared)?;

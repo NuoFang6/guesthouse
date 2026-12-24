@@ -12,6 +12,7 @@
 //! - `sound-helper` (Linux): connects to the user's PipeWire, enters the same seccomp filter, and plays and
 //!   records for the VMM's sound card.
 //!   On Windows it does the same on a named pipe, through WASAPI.
+//! - `sound-player` (Windows): only plays, in a jail that its starter put it in, for a machine of the service's.
 //! - `net-helper`: pre-binds `net-sup.sock` (+ hostfwds or TAP/bridge FD), enters strict OS
 //!   confinement (`plans::net_helper` on macOS; Landlock + `kosm_net_helper` seccomp on Linux),
 //!   and runs `smoltcp` NAT or raw L2 bridged packet relay over `SCM_RIGHTS`.
@@ -32,6 +33,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.split_first() {
         Some((mode, args)) if mode == "sound-helper" => sound_windows::run(args),
+        // Only Guesthouse itself starts this one.
+        Some((mode, args)) if mode == kosm_bus_host::sound_player::MODE => {
+            sound_windows::player::run(args).map(|end| std::process::exit(end as i32))
+        }
         _ => Err(USAGE.to_owned()),
     };
     if let Err(error) = result {

@@ -1,17 +1,18 @@
+use super::drive::{ask_admin, from_drive};
 use super::network::{log, net, problems, start_and_run, stop, wait_net};
 use super::places::refused_with;
-use super::remote_view::{info, refused, share, windows_machine};
+use super::remote_view::{info, share, wait_view, windows_machine};
 use super::*;
 use guesthouse_control::Forward;
 use guesthouse_host_windows::firmware_state::{of_hyper_v, variables};
-use guesthouse_host_windows::native_vmm::tpm_state;
+use guesthouse_host_windows::native_vmm::{GUEST, tpm_state};
 use guesthouse_remote_view_core::share::ShareState;
 
-fn native() -> MachineSettings {
+pub(super) fn native() -> MachineSettings {
     MachineSettings { vmm_backend: VmmBackend::Native, ..hardware(8192, Card::Default) }
 }
 
-fn has_it() -> Pretend {
+pub(super) fn has_it() -> Pretend {
     Pretend { native_vmm: NativeVmm { available: true, reason: None }, ..Pretend::default() }
 }
 
@@ -38,6 +39,8 @@ fn a_machine_is_on_hyper_v_until_the_other_is_chosen_and_boots_on_what_it_has() 
     assert_eq!(status(service)[0].vmm_backend, VmmBackend::HyperV);
     let before = run();
     assert_eq!(before.vmm_backend, VmmBackend::HyperV);
+    assert_eq!(before.owner, service.machines().store.load()[0].1.owner, "who hears it");
+    assert!(before.owner.is_some());
 
     assert_eq!(change(service, native()), [Answer::Ok]);
     assert_eq!(status(service)[0].vmm_backend, VmmBackend::Native);
@@ -113,6 +116,26 @@ fn a_machine_taken_off_the_own_vmm_is_told_that_hyper_v_will_not_start_it() {
     assert_eq!(problems(service, "win").len(), 1);
 }
 
+/// How its system starts is on its partitions, so nothing is lost on either.
+#[test]
+fn a_machine_from_a_drive_goes_from_one_to_the_other_and_back() {
+    let setup = setup("native-drive", has_it());
+    let service = &setup.service;
+    ask_admin(service, true, from_drive(&setup, "win", &[1, 2]));
+    let disk = service.machines().store.disk("win");
+    // As a start on each leaves it.
+    fs::write(of_hyper_v(&disk), "Hyper-V's").unwrap();
+    fs::write(variables(&disk), "variables").unwrap();
+    assert_eq!(change(service, native()), [Answer::Ok]);
+    assert_eq!(status(service)[0].vmm_backend, VmmBackend::Native);
+    assert_eq!(change(service, hardware(8192, Card::Default)), [Answer::Ok]);
+    assert_eq!(status(service)[0].vmm_backend, VmmBackend::HyperV);
+    fs::remove_file(of_hyper_v(&disk)).unwrap();
+    assert_eq!(change(service, native()), [Answer::Ok]);
+    assert_eq!(change(service, hardware(8192, Card::Default)), [Answer::Ok]);
+    assert_eq!(problems(service, "win"), [""; 0]);
+}
+
 #[test]
 fn its_vmm_makes_its_forwards_and_windows_is_told_of_none() {
     let setup = setup("native-forwards", has_it());
@@ -147,25 +170,79 @@ fn its_vmm_makes_its_forwards_and_windows_is_told_of_none() {
     assert_eq!(booted.iter().map(|boot| boot.forwards.clone()).collect::<Vec<_>>(), [both, vec![], vec![]]);
 }
 
-/// What passes other devices on to a guest looks for it on Hyper-V's network, where this one isn't.
+/// Its guest has no address on this PC, so the relay goes through the program that is its network, which is another
+/// one whenever the VMM is.
 #[test]
-fn other_devices_do_not_view_a_machine_on_the_own_vmm() {
-    let setup = setup("native-view", has_it());
+fn other_devices_view_a_machine_on_the_own_vmm_through_the_guests_network() {
+    let way: Arc<Mutex<Option<Through>>> = Arc::default();
+    let ways = {
+        let way = Arc::clone(&way);
+        move |id: &str| (id == vm_id("win")).then(|| way.lock().unwrap().clone()).flatten()
+    };
+    let a_way = || Some(Through::new(|| Err(io::ErrorKind::NotConnected.into())));
+    let setup = setup("native-view", Pretend { ways: Some(Box::new(ways)), ..has_it() });
     let service = &setup.service;
     windows_machine(&setup, "win");
     assert_eq!(change(service, native()), [Answer::Ok]);
-    let reason = refused(share(service, "win", Some(true)));
-    assert!(reason.contains("Native Backend"), "{reason}");
-    assert_eq!(change(service, hardware(8192, Card::Default)), [Answer::Ok]);
     assert_eq!(info(share(service, "win", Some(true))).state, ShareState::Starting, "on, once it runs");
+    service.work.silent.store(true, Ordering::SeqCst);
+    // Whoever has the address on this PC's own network is somebody else.
+    net(service).elsewhere = vec![GUEST];
+    start_and_run(service, "win");
 
-    // It can be on from before, and then the machine's start is told, and it can still be turned off.
-    assert_eq!(change(service, native()), [Answer::Ok]);
-    start_and_run(service, "win");
-    assert!(service.work.booted.lock().unwrap().last().unwrap().remote_view);
-    stop(service, "win");
+    let rule = "Guesthouse remote view win 7792";
+    let (add, open) =
+        (format!("add_rule {rule} 7792 udp"), "open_view 7792 10.0.2.15:7791 through".to_owned());
+    let (close, delete) = ("close_view 7792".to_owned(), format!("delete_rule {rule}"));
+    // Neither the guest's word nor its network is enough alone.
+    let nothing_opens = || {
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(service.machines().lock()["win"].view.state, ShareState::Starting);
+    };
+    *way.lock().unwrap() = a_way();
+    nothing_opens();
+    *way.lock().unwrap() = None;
+    service.machines().tell("win", Event::Guest("guesthouse: address: 10.0.2.15".into()));
+    nothing_opens();
+    assert_eq!(net(service).calls, [""; 0]);
+    *way.lock().unwrap() = a_way();
+    wait_view(service, "win", ShareState::Listening);
+    assert_eq!(net(service).calls, [add.clone(), open.clone()]);
+
+    // The guest gets a new VMM for a restart, and with it a new network, at once or after a while.
+    *way.lock().unwrap() = a_way();
+    let again = [close.clone(), delete.clone(), add.clone(), open.clone()];
+    wait_net(service, |net| net.calls.len() == 6);
+    assert_eq!(net(service).calls[2..], again);
+    *way.lock().unwrap() = None;
+    wait_view(service, "win", ShareState::Starting);
+    assert_eq!(net(service).calls[6..], again[..2]);
+    *way.lock().unwrap() = a_way();
+    wait_view(service, "win", ShareState::Listening);
+    assert_eq!(net(service).calls[8..], again[2..]);
+
+    // An address that its network doesn't know leads nowhere.
+    service.machines().tell("win", Event::Guest("guesthouse: address: 10.0.2.77".into()));
+    wait_view(service, "win", ShareState::Failed);
+    let reason = service.machines().lock()["win"].view.reason.clone().unwrap();
+    assert!(reason.contains("10.0.2.77") && reason.contains("10.0.2.15"), "{reason}");
+    assert!(net(service).views.is_empty() && net(service).rules.is_empty());
+    service.machines().tell("win", Event::Guest("guesthouse: address: 10.0.2.15".into()));
+    wait_view(service, "win", ShareState::Listening);
+
     share(service, "win", Some(false));
+    wait_net(service, |net| net.views.is_empty() && net.rules.is_empty());
+    share(service, "win", Some(true));
+    wait_view(service, "win", ShareState::Listening);
+    stop(service, "win");
+    assert!(net(service).views.is_empty() && net(service).rules.is_empty());
+    assert_eq!(problems(service, "win"), [""; 0]);
+
+    // On Hyper-V it's the guest's address again.
+    assert_eq!(change(service, hardware(8192, Card::Default)), [Answer::Ok]);
     start_and_run(service, "win");
-    assert!(!service.work.booted.lock().unwrap().last().unwrap().remote_view);
+    service.machines().tell("win", Event::Guest("guesthouse: address: 172.29.1.2".into()));
+    wait_view(service, "win", ShareState::Listening);
+    assert_eq!(net(service).calls.last().unwrap(), "open_view 7792 172.29.1.2:7791");
     stop(service, "win");
 }

@@ -101,7 +101,15 @@ fn ask_for_an_address(bridge: &NetHelperFrameBridge) -> Vec<u8> {
 
 #[test]
 fn a_setup_and_an_answer_arrive_as_they_were_sent() {
-    let handles = SharedHandles { section: 4, wake: 8, tx_doorbell: 12, rx_doorbell: 16, reset: 1 << 40 };
+    let handles = SharedHandles {
+        section: 4,
+        wake: 8,
+        tx_doorbell: 12,
+        rx_doorbell: 16,
+        reset: 1 << 40,
+        for_guest: 20,
+        from_guest: 24,
+    };
     let setup = NetHelperSetup {
         host_loopback: true,
         host_only: true,

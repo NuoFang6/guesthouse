@@ -525,7 +525,10 @@ pub(super) fn io_sq_worker(
             {
                 head = next_head;
                 sq_head_atomic.store(head, Ordering::Release);
-                let vwc = vwc_enabled.load(Ordering::Acquire);
+                // Pair registration and this load with the admin's store and queue scan.
+                // Either the scan sees us or we see write-through, even on a weakly ordered host.
+                let write = (first_cmd.opcode == IO_WRITE).then(|| wake.direct_writes.begin());
+                let vwc = vwc_enabled.load(Ordering::SeqCst);
                 stats.record_inline_dispatch();
                 stats.enter_op();
                 let (dw0, status, rd_add, wr_add) = execute_io_cmd_inner(
@@ -538,6 +541,7 @@ pub(super) fn io_sq_worker(
                     None,
                     Some(stats),
                 );
+                drop(write); // A full completion queue must not hold up the flush.
                 stats.leave_op();
                 counters.add_rd(rd_add);
                 counters.add_wr(wr_add);

@@ -529,3 +529,87 @@ fn a_native_vm_is_held_and_let_go_over_its_own_socket() {
     assert!(!paused_on_purpose(&context, &vm));
     assert_eq!(qemu.names(), [""; 0]);
 }
+
+#[test]
+fn a_native_vm_that_stays_paused_after_a_flush_error_warns_and_can_still_continue() {
+    use crate::vmm_control::VMM_CONTROL_SOCKET;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let scratch = Scratch::new();
+    let (mut context, vm, qemu) = running(&scratch, windows_on(GpuMaker::Amd), "running", "");
+    vm.save(&context).unwrap();
+    context.agent = Arc::new(ScriptedAgent::answering(&["clock set\r\n"]));
+    crate::agent::make_token(&context, &vm).unwrap();
+    let sock = context.run_folder(None).join(VMM_CONTROL_SOCKET);
+    let listener = UnixListener::bind(&sock).unwrap();
+    let stop_server = Arc::new(AtomicBool::new(false));
+    let stop_t = stop_server.clone();
+    let server = std::thread::spawn(move || {
+        let mut paused = false;
+        for stream in listener.incoming().flatten() {
+            if stop_t.load(Ordering::SeqCst) {
+                break;
+            }
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let req: Value = serde_json::from_str(line.trim()).unwrap();
+                let reply = match req["op"].as_str() {
+                    Some("stop") => {
+                        paused = true;
+                        json!({
+                            "ok": false,
+                            "error": "VM remains paused: flush NVMe 0 failed: Input/output error",
+                            "paused": true,
+                        })
+                    }
+                    Some("cont") => {
+                        paused = false;
+                        json!({"ok": true})
+                    }
+                    Some("status") => json!({
+                        "ok": true,
+                        "running": !paused,
+                        "paused": paused,
+                        "online_vcpus": 4,
+                        "total_vcpus": 4,
+                    }),
+                    _ => json!({"ok": true}),
+                };
+                if writeln!(writer, "{reply}").is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let host = RecordingHost::default();
+    super::super::run_task(&context, &host, PAUSE_TASK, &vm.id, &[]).unwrap();
+    let found = status(&context, &vm);
+    assert!(paused_on_purpose(&context, &vm), "pause note stays when vCPUs are held");
+    assert!(parked(&context), "GPU daemon is still parked while held");
+    assert_eq!(found.state, State::Paused);
+    assert!(
+        found.error.contains("flush NVMe 0 failed: Input/output error"),
+        "flush error must reach the user via status: {:?}",
+        found.error
+    );
+    assert!(crate::log::read_log(&context).contains("flush NVMe 0 failed: Input/output error"));
+    assert_eq!(qemu.names(), ["park"]);
+
+    // Continue still works from this held state.
+    super::super::run_task(&context, &host, CONTINUE_TASK, &vm.id, &[]).unwrap();
+    assert!(!paused_on_purpose(&context, &vm));
+    assert!(!parked(&context));
+    assert_eq!(status(&context, &vm).state, State::Running);
+
+    stop_server.store(true, Ordering::SeqCst);
+    let _ = std::os::unix::net::UnixStream::connect(&sock);
+    server.join().unwrap();
+}

@@ -16,6 +16,8 @@ use crate::traits::VmmInputEvent;
 use std::io::Write;
 use std::sync::Arc;
 
+#[cfg(windows)]
+mod camera_link;
 #[cfg(target_os = "linux")]
 mod usb_devices;
 

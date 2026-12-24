@@ -5,8 +5,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// Said past the test harness, which keeps what a test that passes says to itself.
+/// Said past the test harness, which keeps what a test that passes says to itself. With `GUESTHOUSE_TEST_ALL=1` the
+/// test fails instead, as the VMM's do.
 pub fn skipped(why: &str) {
+    let all = std::env::var_os("GUESTHOUSE_TEST_ALL").is_some_and(|all| all == "1");
+    assert!(!all, "can't be skipped with GUESTHOUSE_TEST_ALL=1: {why}");
     let test = std::thread::current().name().unwrap_or("a test").to_owned();
     let _ = writeln!(std::io::stderr(), "{test} is skipped: {why}");
 }
