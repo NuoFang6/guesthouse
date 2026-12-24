@@ -30,9 +30,9 @@ impl VmmControl for Late {
     }
 }
 
-/// For a guest that keeps its network.
+/// For a guest that may be silent and keeps its network.
 fn waits<'a>(patience: Duration, second_press_after: Duration) -> Waits<'a> {
-    Waits { patience, second_press_after, network_is_gone: &|| false }
+    Waits { patience, second_press_after, silence: None, network_is_gone: &|| false }
 }
 
 #[test]
@@ -223,10 +223,13 @@ fn a_stop_asked_for_between_two_starts_of_the_vmm_is_not_lost() {
     assert!(!watched.has_a_problem());
 }
 
-/// A VMM that runs.
-struct Up;
+/// A VMM whose guest's system has said something or not, and where somebody last typed at a time from now.
+struct Quiet {
+    system_said: Option<bool>,
+    typed: Result<Option<Instant>, ErrorKind>,
+}
 
-impl VmmControl for Up {
+impl VmmControl for Quiet {
     fn is_running(&self) -> std::io::Result<Option<bool>> {
         Ok(Some(true))
     }
@@ -234,6 +237,59 @@ impl VmmControl for Up {
     fn powerdown(&self) -> std::io::Result<()> {
         Ok(())
     }
+
+    fn last_key(&self) -> std::io::Result<Option<Duration>> {
+        Ok(self.typed?.map(|typed| typed.elapsed()))
+    }
+
+    fn system_said(&self) -> std::io::Result<Option<bool>> {
+        Ok(self.system_said)
+    }
+}
+
+const QUIET: Duration = Duration::from_millis(600);
+
+/// Whether `control`'s guest is stopped for its silence, and not left to run until somebody ends it.
+fn is_stopped(control: &Quiet) -> bool {
+    let watched = Watched::default();
+    let listed = watched.running.begin("guesthouse-test").unwrap();
+    let cmd = PathBuf::from(std::env::var_os("ComSpec").unwrap());
+    let (child, _errors) = start_in(&listed.vmm, &cmd, &["/d", "/c", WAITS]).unwrap();
+    let child = Child::Free(child);
+    let sink = watched.kept.as_ref() as &dyn Sink;
+    let asked = thread::scope(|scope| {
+        let ran = scope.spawn(|| {
+            let limits = Waits { silence: Some(QUIET), ..waits(LIMIT, LIMIT) };
+            watch(&child, &listed.vmm, control, sink, &watched.stop, limits)
+        });
+        let started = Instant::now();
+        while !ran.is_finished() && started.elapsed() < QUIET * 8 {
+            thread::sleep(POLL);
+        }
+        listed.vmm.end().unwrap();
+        ran.join().unwrap().unwrap().1
+    });
+    let said = watched.log();
+    let problems = said.iter().filter(|event| matches!(event, Event::Problem(_))).count();
+    assert_eq!(problems, usize::from(asked), "{said:?}");
+    asked
+}
+
+#[test]
+fn an_installer_that_says_nothing_is_stopped_and_one_that_speaks_is_not() {
+    // Of a VMM that can't tell, nothing is known.
+    for (system_said, is_quiet) in [(Some(false), true), (Some(true), false), (None, false)] {
+        assert_eq!(is_stopped(&Quiet { system_said, typed: Ok(None) }), is_quiet, "{system_said:?}");
+    }
+}
+
+#[test]
+fn an_installer_that_says_nothing_has_its_time_again_from_the_last_key() {
+    let last = Instant::now() + QUIET * 3;
+    assert!(is_stopped(&Quiet { system_said: Some(false), typed: Ok(Some(last)) }));
+    assert!(last.elapsed() >= QUIET);
+    // Somebody may be typing when the VMM doesn't say.
+    assert!(!is_stopped(&Quiet { system_said: Some(false), typed: Err(ErrorKind::TimedOut) }));
 }
 
 /// Keeps what is said of the ports that lead to the guest.
@@ -280,7 +336,7 @@ fn no_forward_is_left_once_the_network_has_ended_before_the_vmm() {
     thread::scope(|scope| {
         let ran = scope.spawn(|| {
             let waits = Waits { network_is_gone: &|| gone.load(Ordering::SeqCst), ..waits(LIMIT, LIMIT) };
-            watch(&child, vmm, &Up, &ports, &watched.stop, waits)
+            watch(&child, vmm, &Quiet { system_said: None, typed: Ok(None) }, &ports, &watched.stop, waits)
         });
         let _ended = EndsVmm(vmm);
         thread::sleep(POLL * 3);

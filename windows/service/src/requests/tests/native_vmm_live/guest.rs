@@ -6,8 +6,6 @@ use std::net::Ipv4Addr;
 
 pub const WIDTH: u32 = 800;
 pub const HEIGHT: u32 = 600;
-/// What of the picture the console draws on: whole lines of 16.
-pub const DRAWN: u32 = HEIGHT / 16 * 16;
 /// Memory that Linux leaves alone, for the picture. The kernel is far below it, and its files are above.
 const PICTURE: u32 = 0x1000_0000;
 const COMMAND_LINE: &str = "console=ttyS0 panic=-1 quiet nokaslr memmap=16M$0x10000000";

@@ -41,6 +41,24 @@ fn uart_divisor_irq_priority_and_fifo_overrun() {
 }
 
 #[test]
+fn what_the_system_writes_is_told_apart_from_what_its_firmware_did() {
+    let uart = Com1Serial::new(Arc::new(Lines::default()), None).unwrap();
+    let write = |text: &str| text.bytes().for_each(|byte| uart.pio_write(0, 1, u32::from(byte)));
+    write("GNU GRUB");
+    assert!(!uart.system_said());
+    uart.system_has_started();
+    write("\r\n ");
+    assert!(!uart.system_said(), "nothing that can be seen");
+    write("L");
+    assert!(uart.system_said());
+    uart.system_has_started();
+    assert!(uart.system_said(), "it can't start twice");
+    PioDevice::reset(&uart);
+    write("BdsDxe: loading");
+    assert!(!uart.system_said());
+}
+
+#[test]
 fn uart_below_trigger_timeout_wakes_a_halted_guest() {
     let irq = Arc::new(Lines::default());
     let uart = Com1Serial::new(irq.clone(), None).unwrap();

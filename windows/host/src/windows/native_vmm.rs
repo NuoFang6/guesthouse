@@ -6,7 +6,7 @@
 //! What keeps the VMM from the rest of this PC is [`keeper`]'s. The command line, the files that it's let at,
 //! and what is refused before anything starts, are `crate::native_vmm`'s.
 
-use super::boot::{end_earlier, keep_set_up, says_set_up};
+use super::boot::{INSTALL_SILENCE, NEVER_SPOKE, end_earlier, keep_set_up, says_set_up};
 use super::linux::refresh_disk;
 use super::{print_guest_report, refresh_windows_report};
 use crate::events::{Event, Sink, State};
@@ -348,6 +348,9 @@ struct Ready {
     /// How long the VMM's control pipe may take to answer once it has started.
     patience: Duration,
     second_press_after: Duration,
+    /// How long an installer may say nothing on the serial port, from its start or the last key. There is no limit for
+    /// a guest that installs nothing.
+    silence: Option<Duration>,
     restart_pause: Duration,
     /// How the guest is reached from this PC, said once nothing keeps the machine from starting.
     told: Vec<Event>,
@@ -429,6 +432,7 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
         console_log: launch.console_log,
         patience: PIPE_PATIENCE,
         second_press_after: SECOND_PRESS_AFTER,
+        silence: is_setting_up(&record).then_some(INSTALL_SILENCE),
         restart_pause: RESTART_PAUSE,
         told,
         jail: settings.jail,
@@ -593,6 +597,7 @@ fn once(
     let waits = Waits {
         patience: ready.patience,
         second_press_after: ready.second_press_after,
+        silence: ready.silence,
         network_is_gone: &|| beside.network_is_gone(),
     };
     let watched = watch(&child, vmm, &control, sink.as_ref(), stop, waits);
@@ -658,9 +663,10 @@ fn start_in(vmm: &Vmm, program: &Path, line: &[impl AsRef<OsStr>]) -> Result<(Pr
 
 /// What is waited for beside the VMM's end, and for how long.
 struct Waits<'a> {
-    /// See [`Ready`] for these two.
+    /// See [`Ready`] for these three.
     patience: Duration,
     second_press_after: Duration,
+    silence: Option<Duration>,
     /// The guest goes on without its network if that ends first, and no port leads to it then.
     network_is_gone: &'a dyn Fn() -> bool,
 }
@@ -674,9 +680,11 @@ fn watch(
     stop: &AtomicBool,
     waits: Waits<'_>,
 ) -> Result<(u32, bool), String> {
-    let Waits { patience, second_press_after, network_is_gone } = waits;
+    let Waits { patience, second_press_after, mut silence, network_is_gone } = waits;
     let mut has_network = true;
     let started = Instant::now();
+    // Or the last key since then.
+    let mut quiet_since = started;
     // `asked` is what is wanted of the guest, and `pressed` when the VMM took the first press of its power button.
     let (mut up, mut asked, mut failed) = (false, false, false);
     let (mut pressed, mut pressed_again) = (None::<Instant>, false);
@@ -703,6 +711,27 @@ fn watch(
                 if asked {
                     sink.state(State::Stopping);
                 }
+            }
+        }
+        // The VMM knows whether the installer has said something, as what the firmware or GRUB shows comes to the serial
+        // port too. If it doesn't answer it's asked again, and nothing is stopped for that.
+        if let Some(most) = silence
+            && quiet_since.elapsed() >= most
+            && let (Ok(said), Ok(typed)) = (control.system_said(), control.last_key())
+        {
+            if said != Some(false) {
+                silence = None;
+                continue;
+            }
+            // Somebody who works in the firmware's menu gets the whole time again with each key.
+            let typed = typed.filter(|ago| *ago < most);
+            if let Some(at) = typed.and_then(|ago| Instant::now().checked_sub(ago)) {
+                quiet_since = at;
+            } else {
+                sink.problem(NEVER_SPOKE);
+                (silence, asked) = (None, true);
+                stop_at_once(child, vmm, control)?;
+                continue;
             }
         }
         if stop.swap(false, Ordering::SeqCst) {

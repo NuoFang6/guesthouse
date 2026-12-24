@@ -120,6 +120,14 @@ impl VmmControl for NativeControl {
         self.exchange(&json!({"op": "send_key", "qcode": qcode}), PATIENCE).map(drop)
     }
 
+    fn last_key(&self) -> io::Result<Option<Duration>> {
+        Ok(self.ask("status")?["last_key_ms"].as_u64().map(Duration::from_millis))
+    }
+
+    fn system_said(&self) -> io::Result<Option<bool>> {
+        Ok(self.ask("status")?["system_said"].as_bool())
+    }
+
     fn bytes_written(&self) -> io::Result<Option<u64>> {
         self.count("hd_wr_bytes")
     }
