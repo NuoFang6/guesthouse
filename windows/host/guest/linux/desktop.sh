@@ -69,6 +69,9 @@ case $distro/$desktop in
 ubuntu/gnome | debian/gnome) packages="$packages python3-gi" ;;
 fedora/gnome) packages="$packages python3-gobject" ;;
 arch/gnome) packages="$packages python-gobject" ;;
+# Plasma may also run on X11.
+arch/plasma) packages="$packages python wl-clipboard xclip" ;;
+*/plasma) packages="$packages wl-clipboard xclip" ;;
 arch/*) packages="$packages python wl-clipboard" ;;
 *) packages="$packages wl-clipboard" ;;
 esac
