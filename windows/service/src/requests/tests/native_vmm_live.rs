@@ -5,6 +5,7 @@
 #[path = "../../../../host/src/windows/native_vmm/tests/guest.rs"]
 #[allow(dead_code)] // the host's tests have the rest
 pub(super) mod build;
+mod copy;
 mod guest;
 #[path = "../../../../host/src/windows/native_vmm/tests/needs.rs"]
 pub(super) mod needs;
@@ -237,12 +238,10 @@ fn free_ports() -> [u16; 2] {
     taken.map(|listener| listener.local_addr().unwrap().port())
 }
 
-#[test]
-fn a_machine_is_seen_and_typed_at_paused_stopped_and_started_again_on_the_own_vmm() {
-    let Some((vmm, kernel)) = vmm_and_kernel() else { return };
+/// A service whose machines run on the real VMM, with this guest.
+fn on_the_own_vmm(test: &str, (vmm, kernel): (PathBuf, PathBuf)) -> (Setup, Arc<Running>) {
     let kernel = fs::read(kernel).unwrap();
-
-    let files = std::env::temp_dir().join(format!("gh-requests-native-live-{}", std::process::id()));
+    let files = std::env::temp_dir().join(format!("gh-requests-{test}-{}", std::process::id()));
     let start = Start::Kernel {
         kernel: files.join("kernel"),
         initrd: files.join("initrd"),
@@ -262,18 +261,24 @@ fn a_machine_is_seen_and_typed_at_paused_stopped_and_started_again_on_the_own_vm
         native_vmm: NativeVmm { available: true, reason: None },
         linux_installer: Some(files.join("image.iso")),
         boots: Some(boots),
+        real_disks: true,
         ..Pretend::default()
     };
-    let setup = setup("native-live", work);
+    let setup = setup(test, work);
     assert_eq!(setup.root, files);
     fs::write(files.join("kernel"), guest::with_a_screen(kernel)).unwrap();
     fs::write(files.join("initrd"), guest::files()).unwrap();
     for installed in ["kernel", "initrd"] {
         for_every_container(&files.join(installed));
     }
+    (setup, running)
+}
 
+/// Makes the machine [`NAME`], which is set up and has never run. Gives its disk, and the ports of this PC that lead
+/// to its guest: SSH's and a forward's.
+fn made(setup: &Setup) -> (PathBuf, [u16; 2]) {
     let service = &setup.service;
-    let machine = NewMachine { card: Card::None, ..new_machine(&setup, &NAME) };
+    let machine = NewMachine { card: Card::None, ..new_machine(setup, &NAME) };
     assert_eq!(ask(service, Request::Create { machine }).last(), Some(&Answer::Done { reason: None }));
     let [ssh, web] = free_ports();
     let settings = MachineSettings {
@@ -289,6 +294,33 @@ fn a_machine_is_seen_and_typed_at_paused_stopped_and_started_again_on_the_own_vm
     fs::remove_file(&disk).unwrap();
     disk::create_vhdx(&disk, 1 << 30).unwrap();
     Record { guest: Guest::Linux, installed: true, ..Record::default() }.save(&disk).unwrap();
+    (disk, [ssh, web])
+}
+
+/// What the guest answers: that it's there, and the address that its card has.
+fn answer(disk: &Path) -> Vec<u8> {
+    let card = Record::load(disk).unwrap().mac.unwrap();
+    let card = card.split('-').map(|byte| u8::from_str_radix(byte, 16).unwrap());
+    guest::ANSWER.bytes().chain(card).collect()
+}
+
+/// It doesn't mind being asked to shut down, so it's asked twice.
+fn stop(service: &Arc<Service<Pretend>>, name: &str) {
+    ask(service, Request::Stop { name: name.into() });
+    super::wait_for(service, name, State::Stopping);
+    ask(service, Request::Stop { name: name.into() });
+    wait_for("it never stopped", || {
+        let machines = service.machines().lock();
+        (machines[name].state == State::Off && machines[name].idle()).then_some(())
+    });
+}
+
+#[test]
+fn a_machine_is_seen_and_typed_at_paused_stopped_and_started_again_on_the_own_vmm() {
+    let Some(parts) = vmm_and_kernel() else { return };
+    let (setup, running) = on_the_own_vmm("native-live", parts);
+    let (service, files) = (&setup.service, &setup.root);
+    let (disk, [ssh, web]) = made(&setup);
     let id = vm_id(&NAME);
     let _ends = Ends(Arc::clone(&running), id.clone());
 
@@ -306,9 +338,7 @@ fn a_machine_is_seen_and_typed_at_paused_stopped_and_started_again_on_the_own_vm
     wait_for("the guest never listened", || {
         log(service, &NAME).contains(&Event::Guest(guest::LISTENS.into())).then_some(())
     });
-    let card = Record::load(&disk).unwrap().mac.unwrap();
-    let card = card.split('-').map(|byte| u8::from_str_radix(byte, 16).unwrap());
-    let answer: Vec<u8> = guest::ANSWER.bytes().chain(card).collect();
+    let answer = answer(&disk);
     for port in [ssh, web] {
         assert_eq!(hears(port, LIMIT).as_ref(), Some(&answer));
     }
@@ -321,7 +351,7 @@ fn a_machine_is_seen_and_typed_at_paused_stopped_and_started_again_on_the_own_vm
     assert_eq!(control.is_running().unwrap(), Some(false));
     assert_eq!(hears(web, Duration::from_millis(500)), None);
     drop(viewer);
-    has_a_preview(&first, &files);
+    has_a_preview(&first, files);
     let mut viewer = Viewer::open(&first);
     viewer.sees(RED);
     viewer.types(TYPE_GREEN);
@@ -335,17 +365,7 @@ fn a_machine_is_seen_and_typed_at_paused_stopped_and_started_again_on_the_own_vm
     assert!(seen.is_none_or(|seen| seen == RED), "{seen:?}");
     viewer.turns(TYPE_GREEN, GREEN);
 
-    // It doesn't mind being asked to shut down, so it's asked twice.
-    let stop = || {
-        ask(service, Request::Stop { name: NAME.clone() });
-        super::wait_for(service, &NAME, State::Stopping);
-        ask(service, Request::Stop { name: NAME.clone() });
-        wait_for("it never stopped", || {
-            let machines = service.machines().lock();
-            (machines[NAME.as_str()].state == State::Off && machines[NAME.as_str()].idle()).then_some(())
-        });
-    };
-    stop();
+    stop(service, &NAME);
     assert!(running.reach(&id).is_none());
     wait_for("the window still waits for a VMM that has gone", || viewer.look().err());
     assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, web)).is_err(), "something still has its port");
@@ -365,7 +385,7 @@ fn a_machine_is_seen_and_typed_at_paused_stopped_and_started_again_on_the_own_vm
     assert_eq!(let_at(folder), with_a_snapshot);
     viewer.turns(TYPE_RED, RED);
     assert_eq!(hears(ssh, LIMIT).as_ref(), Some(&answer));
-    stop();
+    stop(service, &NAME);
     assert!(fs::read(parent).unwrap() == kept, "the snapshot was written to");
 
     let problems = network::problems(service, &NAME);
