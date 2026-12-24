@@ -208,6 +208,7 @@ impl Agent {
             // A guest that restarts adds to what it said: an install and a driver update read there
             // what it said just before.
             let _ = fs::remove_file(run_dir.join("serial.log"));
+            crate::rest::sync_note(&run_dir, id, ask.for_apps);
         }
         crate::throwaway::prepare_run(machine, &mut launch, ask.again)?;
         let agent = self.clone();

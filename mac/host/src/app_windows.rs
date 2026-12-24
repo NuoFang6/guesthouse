@@ -10,6 +10,8 @@ pub const CONTROL: &str = "apps.ctl";
 pub const PINS: &str = "apps-dock.json";
 pub use crate::environment::OPEN_APP as INITIAL;
 pub const MAX_PINS: usize = 64;
+/// The longest record of all, a list of programs.
+const MOST_LEFT: usize = 4 << 20;
 const MAX_PIN_BYTES: u64 = 256 * 1024;
 
 // The serial helper always terminates a record, including the last one before a disconnect.
@@ -20,6 +22,20 @@ pub fn record(reader: &mut impl BufRead, max: usize) -> io::Result<String> {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
     String::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
+/// Reads up to the helper's "ready". A viewer that crashed leaves the rest of its session before it:
+/// whole records, "stopped", and pieces of one, not always UTF-8. Only its own end stops this, so
+/// the caller sets a limit on the time.
+pub fn wait_ready(reader: &mut impl BufRead) -> io::Result<()> {
+    loop {
+        let line = guesthouse_basics::capped_line::read_capped_bytes(reader, MOST_LEFT)?
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        // A piece without an end stands right before it. No other record ends like this.
+        if line.ends_with(b"ready\n") {
+            return Ok(());
+        }
+    }
 }
 
 fn separator(c: char) -> bool {
@@ -52,14 +68,24 @@ pub fn label(text: &str) -> String {
     line.trim().to_owned()
 }
 
-// Keep the helper's exact shortcut ID. Shortening it could select a different program.
-pub fn menu_id(id: &str) -> bool {
+/// A Windows packaged (Store) program id: `aumid:` + `<PackageName>_<PublisherId>!<AppId>`.
+/// Accepts only the ASCII characters and bounds Windows allows; never a path, argument or URL.
+pub fn packaged_id(id: &str) -> bool {
+    guesthouse_basics::aumid::is_packaged_id(id)
+}
+
+fn shortcut_menu_id(id: &str) -> bool {
     id.len() <= 2048
         && !id.contains("..")
         && !id.contains(['\\', ':', '"', '<', '>', '|', '*', '?'])
         && !id.chars().any(separator)
         && id.split('/').count() <= 6
         && id.split('/').all(|part| !part.trim().is_empty() && part != ".")
+}
+
+// Keep the helper's exact shortcut ID or packaged AUMID. Shortening it could select a different program.
+pub fn menu_id(id: &str) -> bool {
+    packaged_id(id) || shortcut_menu_id(id)
 }
 
 pub fn program_key(key: &str) -> bool {
@@ -218,6 +244,44 @@ mod tests {
     }
 
     #[test]
+    fn app_windows_packaged_ids_allow_only_windows_aumid_form() {
+        for id in [
+            "aumid:Contoso.Editor_8wekyb3d8bbwe!App",
+            "aumid:Contoso..Editor_8wekyb3d8bbwe!App",
+            "aumid:Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+            "aumid:5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App",
+            "aumid:windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel",
+            "aumid:My-App.1_0123456789abc!App1.Main2",
+        ] {
+            assert!(packaged_id(id), "{id}");
+            assert!(menu_id(id), "{id}");
+            assert!(program_key(&format!("menu:{id}")), "{id}");
+            assert!(!program_key(id), "bare aumid without menu: prefix must be refused: {id}");
+        }
+        for bad in [
+            "aumid:",
+            "AUMID:Contoso.Editor_8wekyb3d8bbwe!App",
+            "Tools/aumid:Contoso.Editor_8wekyb3d8bbwe!App",
+            "aumid:NUL_8wekyb3d8bbwe!App",
+            "aumid:Contoso.NUL_8wekyb3d8bbwe!App",
+            "aumid:Contoso.Editor_8wekyb3d8bbwe!A.123",
+            "aumid:Contoso.Editor_8wekyb3d8bbwe!App_1",
+            "aumid:Contoso.Editor_8wekyb3d8bbwe!App-1",
+            "aumid:Contoso.Editor_8wekyb3d8bbwe!NUL",
+            "aumid:Contoso.Editor_8wekyb3d8bbwe!App /c calc",
+            "aumid:Contoso.Editor_8wekyb3d8bbwe!App\\evil",
+            "aumid:Contoso.Editor_8wekyb3d8bbwe!App/evil",
+            "aumid:Contoso.Editor_8wekyb3d8bbwe!App:extra",
+            "aumid:http://evil.example_8wekyb3d8bbwe!App",
+            "aumid:C:\\Windows\\cmd.exe",
+        ] {
+            assert!(!packaged_id(bad), "{bad}");
+            assert!(!menu_id(bad), "{bad}");
+            assert!(!program_key(&format!("menu:{bad}")), "{bad}");
+        }
+    }
+
+    #[test]
     fn app_windows_labels_are_never_only_invisible_characters() {
         for text in
             ["\u{200b}", "\u{2060}\u{feff}\u{00ad}", "\u{2800}\u{3164} \u{a0}", "\u{200d}\u{fe0f}\u{200c}"]
@@ -248,10 +312,17 @@ mod tests {
     fn app_windows_pins_keep_program_keys_and_single_line_names() {
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join(PINS);
-        std::fs::write(&file, r#"{"menu:Werkzeuge/Öffnen":"Öffnen\nHeute","desktop":"Screen"}"#).unwrap();
+        std::fs::write(
+            &file,
+            r#"{"menu:Werkzeuge/Öffnen":"Öffnen\nHeute","menu:aumid:Contoso.Editor_8wekyb3d8bbwe!App":"Contoso Editor","menu:aumid:bad":"Bad","desktop":"Screen"}"#,
+        )
+        .unwrap();
         assert_eq!(
             pins(temp.path()),
-            BTreeMap::from([("menu:Werkzeuge/Öffnen".into(), "Öffnen Heute".into())])
+            BTreeMap::from([
+                ("menu:Werkzeuge/Öffnen".into(), "Öffnen Heute".into()),
+                ("menu:aumid:Contoso.Editor_8wekyb3d8bbwe!App".into(), "Contoso Editor".into()),
+            ])
         );
     }
     #[test]
@@ -270,5 +341,17 @@ mod tests {
         assert_eq!(recent_icon(run, r"C:\A\EDITOR.EXE", "Editor").unwrap(), b"d");
         assert!(remember_icon(run, 2, "", "x", "y", "abc\n").is_err());
         assert!(remember_icon(run, 2, "", "x", "y", &"A".repeat(128 * 1024)).is_err());
+        // Packaged apps match by exact case-insensitive AUMID without colliding on ApplicationFrameHost.exe.
+        remember_icon(
+            run,
+            4,
+            "aumid:Contoso.Editor_8wekyb3d8bbwe!App",
+            "ApplicationFrameHost.exe",
+            "Contoso Editor",
+            "Zg==",
+        )
+        .unwrap();
+        assert_eq!(recent_icon(run, "aumid:CONTOSO.EDITOR_8WEKYB3D8BBWE!APP", "Unseen App").unwrap(), b"f");
+        assert_eq!(recent_icon(run, "aumid:Other.App_8wekyb3d8bbwe!App", "Unseen App"), None);
     }
 }
