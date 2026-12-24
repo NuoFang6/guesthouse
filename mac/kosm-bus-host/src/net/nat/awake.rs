@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
+//! The clock of the connections with the guest, on Windows. `Instant` goes on there while the PC sleeps, and
+//! the first look after two minutes of that would find every guest silent for too long and cut all its
+//! connections. The guest slept as well. On the other systems `Instant` stands still too.
+
+use std::ops::SubAssign;
+use std::time::Duration;
+use windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTimePrecise;
+
+const TICKS_PER_SECOND: u64 = 10_000_000;
+
+/// A time, in Windows' ticks of 100 ns that this PC was awake.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Instant(i64);
+
+impl Instant {
+    pub(super) fn now() -> Self {
+        let mut ticks = 0;
+        // SAFETY: `ticks` is writable.
+        unsafe { QueryUnbiasedInterruptTimePrecise(&raw mut ticks) };
+        Self(ticks as i64)
+    }
+
+    pub(super) fn elapsed(&self) -> Duration {
+        let ticks = u64::try_from(Self::now().0 - self.0).unwrap_or(0);
+        Duration::new(ticks / TICKS_PER_SECOND, (ticks % TICKS_PER_SECOND) as u32 * 100)
+    }
+}
+
+/// It may be before the PC's start.
+impl SubAssign<Duration> for Instant {
+    fn sub_assign(&mut self, by: Duration) {
+        self.0 -= (by.as_nanos() / 100) as i64;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn while_the_pc_is_awake_it_goes_like_any_other() {
+        let (mut ours, theirs) = (Instant::now(), std::time::Instant::now());
+        std::thread::sleep(Duration::from_millis(300));
+        let (ours_went, theirs_went) = (ours.elapsed(), theirs.elapsed());
+        // The limit is for a busy PC, which may stop this thread between the two.
+        assert!(
+            ours_went.abs_diff(theirs_went) < Duration::from_millis(200),
+            "{ours_went:?}, {theirs_went:?}"
+        );
+        ours -= Duration::from_secs(100_000_000);
+        assert!(ours.elapsed() >= Duration::from_secs(100_000_000));
+    }
+}

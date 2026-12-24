@@ -95,7 +95,7 @@ impl Nat {
         }
     }
 
-    fn tcp_pkt(&mut self, to: Ipv6Addr, port: u16, from_port: u16, seq: u32, flags: u8) {
+    pub(super) fn tcp_pkt(&mut self, to: Ipv6Addr, port: u16, from_port: u16, seq: u32, flags: u8) {
         let mut frame = vec![0u8; TRANSPORT + 20];
         frame[..6].copy_from_slice(&GW_MAC.0);
         frame[6..12].copy_from_slice(&self.engine.guest_mac.0);

@@ -2,6 +2,8 @@
 //! `smoltcp 0.14` TCP transparent proxy, nonblocking socket NAT engine,
 //! `hostfwd`/`guestfwd` bridges, UDP NAT, DNS proxy, and ICMP ping for Kosm-Net.
 
+#[cfg(windows)]
+mod awake;
 mod dispatch;
 mod dns_tcp;
 mod dns_udp;
@@ -23,6 +25,8 @@ mod tags;
 mod tcp;
 #[cfg(test)]
 mod tests_forwards;
+#[cfg(test)]
+mod tests_many;
 #[cfg(test)]
 mod tests_v6;
 mod udp_icmp;
@@ -66,6 +70,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use self::awake::Instant as ConnectionInstant;
+#[cfg(unix)]
+use std::time::Instant as ConnectionInstant;
 
 const NEIGHBOR_REFRESH_INTERVAL: Duration = Duration::from_secs(25);
 /// Cadence for background idle/timeout reaping (closed sockets & timer expirations reap immediately).
@@ -213,7 +222,8 @@ pub(crate) struct NetEngine {
     guest_fwds: Vec<NetGuestFwd>,
     guest_fwd_ips: Vec<Ipv4Addr>,
 
-    start_time: Instant,
+    /// Of the clock that the connections with the guest go by.
+    start_time: ConnectionInstant,
     ip_id: u16,
     next_id: usize,
     next_ephemeral_port: u16,
@@ -339,7 +349,7 @@ impl NetEngine {
         let hostfwd_udp = prebound.udp;
         let hostfwd_bound_ports = prebound.bound_ports;
 
-        let start_time = Instant::now();
+        let now = Instant::now();
         let (tx_rings, rx_rings) = rings.into_parts();
         let mut dev = SmolShmDevice::new(mtu as usize, rx_rings, tcp_tx_csum);
         let iface = build_smoltcp_iface(&mut dev, SmolInstant::from_micros(0));
@@ -373,12 +383,12 @@ impl NetEngine {
             guest_ipv6: None,
             guest_fwds: cfg.guest_fwds.clone(),
             guest_fwd_ips,
-            start_time,
+            start_time: ConnectionInstant::now(),
             ip_id: 1,
             next_id: 1,
             next_ephemeral_port: 49_152,
             last_neighbor_refresh: None,
-            last_dns_refresh: environment.refresh.then_some(start_time),
+            last_dns_refresh: environment.refresh.then_some(now),
             dns_in_file: if environment.refresh {
                 dns_in_file(&environment.upstream_dns)
             } else {
@@ -401,7 +411,7 @@ impl NetEngine {
             pump_scratch_ids: Vec::with_capacity(64),
             reap_tcp_scratch: Vec::with_capacity(32),
             reap_id_scratch: Vec::with_capacity(32),
-            last_reap: start_time,
+            last_reap: now,
             tcp_reap_needed: false,
             force_reap: false,
             udp_by_id: HashMap::new(),
