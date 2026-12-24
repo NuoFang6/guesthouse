@@ -75,7 +75,7 @@ function Read-OwnVmmPart([string]$Firmware, [string]$TpmLibrary) {
 
 # Builds the programs, and stops if the TPM's lacks one of the compiler's protections.
 function Build-OwnVmm($Parts, [string]$Release) {
-    Invoke-Native "the own VMM's build" { cargo build --release --locked -p guesthouse-vmm -p guesthouse-kosm-bus-host }
+    Invoke-Native "the own VMM's build" { cargo build --release --locked -p guesthouse-vmm -p guesthouse-kosm-bus-host -p guesthouse-folders }
     $before = $env:GUESTHOUSE_TPM_LIB
     $env:GUESTHOUSE_TPM_LIB = (Resolve-Path -LiteralPath $Parts.TpmLibrary).ProviderPath
     try {
@@ -99,7 +99,8 @@ function Copy-Built([string]$Folder, $Sums, [string]$Name, [string]$To) {
 
 # Puts all of it where the service looks for it: the programs beside its own, and the firmware in a folder there.
 function Add-OwnVmm($Parts, [string]$Release, [string]$Payload) {
-    foreach ($exe in 'guesthouse-vmm.exe', 'guesthouse-kosm-helper.exe', 'guesthouse-camera-helper.exe', 'guesthouse-tpm.exe') {
+    foreach ($exe in 'guesthouse-vmm.exe', 'guesthouse-kosm-helper.exe', 'guesthouse-camera-helper.exe', 'guesthouse-tpm.exe',
+        'guesthouse-folders.exe') {
         Copy-Item -LiteralPath (Join-Path $Release $exe) $Payload
     }
     $firmware = Join-Path $Payload 'firmware'
@@ -122,7 +123,8 @@ function Add-OwnVmm($Parts, [string]$Release, [string]$Payload) {
     )
     Add-Content -Path (Join-Path $Payload 'THIRD-PARTY.md') -Value $lines -Encoding UTF8
     $bytes = (Get-ChildItem -File -Recurse -LiteralPath $firmware, $licences | Measure-Object -Sum Length).Sum
-    foreach ($exe in 'guesthouse-vmm.exe', 'guesthouse-kosm-helper.exe', 'guesthouse-camera-helper.exe', 'guesthouse-tpm.exe') {
+    foreach ($exe in 'guesthouse-vmm.exe', 'guesthouse-kosm-helper.exe', 'guesthouse-camera-helper.exe', 'guesthouse-tpm.exe',
+        'guesthouse-folders.exe') {
         $bytes += (Get-Item -LiteralPath (Join-Path $Payload $exe)).Length
     }
     Write-Output ("Guesthouse's own VMM is in it, with its firmware from {0} and its TPM from {1}: {2:N1} MB before packing." -f $Parts.Firmware, $Parts.TpmLibrary, ($bytes / 1MB))

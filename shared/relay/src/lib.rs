@@ -27,6 +27,7 @@ mod lan;
 mod relay;
 mod sockets;
 mod stats;
+mod upstream;
 
 #[cfg(unix)]
 pub mod signal;
@@ -36,3 +37,4 @@ pub use control::{RelayClient, RelayReply, RelayStatus, Request, ShareState};
 pub use lan::{Lan, LanSettings};
 pub use relay::{Config, Relay};
 pub use stats::{ClientInfo, Counters};
+pub use upstream::{Through, Way};

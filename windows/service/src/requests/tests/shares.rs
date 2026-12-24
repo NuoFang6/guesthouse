@@ -1,5 +1,6 @@
 //! A machine's shared folders, and its disk's size, as changes and starts check them.
 
+use super::owners::{AN_ADMINISTRATOR, ask_as};
 use super::*;
 
 #[test]
@@ -129,4 +130,42 @@ fn a_share_is_checked_again_as_whoever_starts_the_machine() {
     );
     ask(service, Request::Stop { name: "win".into() });
     wait_for(service, "win", State::Off);
+}
+
+/// Guesthouse's own VMM has the folders opened as whoever starts the machine. On Hyper-V they are the system's to give.
+#[test]
+fn on_the_own_vmm_only_the_owner_shares_folders() {
+    let has_it = NativeVmm { available: true, reason: None };
+    let setup = setup("owners-shares", Pretend { native_vmm: has_it, ..Pretend::default() });
+    let service = &setup.service;
+    let folder = setup.root.join("shared");
+    fs::create_dir_all(&folder).unwrap();
+    let shares = vec![Share { folder, read_only: true }];
+    ask(
+        service,
+        Request::Create { machine: NewMachine { shares: shares.clone(), ..new_machine(&setup, "win") } },
+    );
+    // What the start shared, and whether it said that it shares nothing.
+    let started = |user: &str, administrator| {
+        assert_eq!(
+            ask_as(service, user, administrator, Request::Start { name: "win".into() }),
+            [Answer::Ok],
+            "it starts all the same"
+        );
+        wait_for(service, "win", State::Running);
+        let (history, _) = service.machines().watch("win").unwrap();
+        ask(service, Request::Stop { name: "win".into() });
+        wait_for(service, "win", State::Off);
+        let booted = service.work.booted.lock().unwrap().pop().unwrap();
+        let told =
+            |event: &Event| matches!(event, Event::Problem(words) if words.contains("shares no folders"));
+        (booted.shares.len(), history.iter().filter(|event| told(event)).count())
+    };
+    assert_eq!(started(AN_ADMINISTRATOR, true), (1, 0));
+    let own = MachineSettings { vmm_backend: VmmBackend::Native, shares, ..hardware(8192, Card::Default) };
+    assert_eq!(ask(service, Request::Change { name: "win".into(), settings: own }), [Answer::Ok]);
+    assert_eq!(started(USER, false), (1, 0));
+    assert_eq!(started(USER, true), (1, 0), "elevated too");
+    let (shares, told) = started(AN_ADMINISTRATOR, true);
+    assert_eq!((shares, told > 0), (0, true));
 }

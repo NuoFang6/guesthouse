@@ -53,6 +53,16 @@ fn each_question_is_a_line_the_vmm_knows() {
     let status = "{\"ok\":true,\"running\":true,\"paused\":false,\"online_vcpus\":2,\"total_vcpus\":2}\n";
     let (question, running) = asked(status, NativeControl::is_running);
     assert_eq!((question.as_str(), running.unwrap()), ("{\"op\":\"status\"}\n", Some(true)));
+    assert_eq!(asked(status, NativeControl::last_key).1.unwrap(), None);
+    let typed = "{\"ok\":true,\"running\":true,\"last_key_ms\":1500}\n";
+    let (question, ago) = asked(typed, NativeControl::last_key);
+    assert_eq!(
+        (question.as_str(), ago.unwrap()),
+        ("{\"op\":\"status\"}\n", Some(Duration::from_millis(1500)))
+    );
+    assert_eq!(asked(typed, NativeControl::system_said).1.unwrap(), None);
+    let spoke = "{\"ok\":true,\"running\":true,\"system_said\":true}\n";
+    assert_eq!(asked(spoke, NativeControl::system_said).1.unwrap(), Some(true));
     let counts = "{\"ok\":true,\"hd_wr_bytes\":4096,\"hd_rd_bytes\":1,\"cd_rd_bytes\":512}\n";
     let (question, written) = asked(counts, NativeControl::bytes_written);
     assert_eq!((question.as_str(), written.unwrap()), ("{\"op\":\"blockstats\"}\n", Some(4096)));

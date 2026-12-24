@@ -6,6 +6,7 @@
 use super::hyper_v::System32Dism;
 use crate::hyper_v;
 use crate::network::{self as portable, Netsh, Network, Protocol, Proxy, Run};
+use guesthouse_basics::awake::Patience;
 use guesthouse_control::{Bridging, HyperV};
 use guesthouse_hcs::adapters;
 use guesthouse_hcs::host;
@@ -68,20 +69,23 @@ impl Run for System32Netsh {
         };
         let out = drain(child.stdout.take().map(|stream| Box::new(stream) as Box<dyn Read + Send>));
         let err = drain(child.stderr.take().map(|stream| Box::new(stream) as Box<dyn Read + Send>));
-        let until = Instant::now() + NETSH_LIMIT;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() < until => thread::sleep(POLL),
-                Ok(None) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!(
-                        "netsh {doing} didn't answer in {} s, so it was stopped.",
-                        NETSH_LIMIT.as_secs()
-                    ));
-                }
-                Err(error) => return Err(format!("netsh {doing} couldn't be waited for: {error}")),
+        let ended = Patience::new(NETSH_LIMIT).wait_for(|_| {
+            let ended = child.try_wait().transpose();
+            if ended.is_none() {
+                thread::sleep(POLL);
+            }
+            ended
+        });
+        let status = match ended {
+            Some(Ok(status)) => status,
+            Some(Err(error)) => return Err(format!("netsh {doing} couldn't be waited for: {error}")),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "netsh {doing} didn't answer in {} s, so it was stopped.",
+                    NETSH_LIMIT.as_secs()
+                ));
             }
         };
         let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());

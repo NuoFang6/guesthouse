@@ -42,6 +42,20 @@ fn access_text_for(user: &str, capability: &str) -> String {
     format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{user})(A;;GA;;;{capability})")
 }
 
+/// The same for a program that runs as a person for whom another started it: the system, whoever started it, and none
+/// of the person's own programs, though they run as the same user.
+///
+/// The person is the owner of the threads that it makes, and Windows would let an owner change the list. The entry for
+/// the owner is there to say that they may only read it.
+fn access_text_for_another(starter: &str) -> String {
+    format!("D:P(A;;GA;;;SY)(A;;GA;;;{starter})(A;;RC;;;OW)")
+}
+
+/// The user that this process runs as.
+pub fn own_user() -> io::Result<String> {
+    user_of(&own_token(TOKEN_QUERY)?)
+}
+
 /// The user of the token.
 fn user_of(token: &OwnedHandle) -> io::Result<String> {
     let found = token_information(token, TokenUser)?;
@@ -57,25 +71,33 @@ pub struct OwnAccess {
 
 impl OwnAccess {
     pub fn new() -> io::Result<Self> {
-        Self::with(&own_token(TOKEN_QUERY)?, access_text)
+        let user = own_user()?;
+        Self::with(|capability| access_text(&user, capability))
     }
 
     /// The same for a program that runs as the user of `token`.
     pub fn for_user(token: &OwnedHandle) -> io::Result<Self> {
-        Self::with(token, access_text_for)
+        let user = user_of(token)?;
+        Self::with(|capability| access_text_for(&user, capability))
     }
 
-    fn with(user: &OwnedHandle, access_text: fn(&str, &str) -> String) -> io::Result<Self> {
+    /// For a program that runs as a person for whom `starter`, a SID, starts it.
+    pub fn for_another(starter: &str) -> io::Result<Self> {
+        Self::with(|_| access_text_for_another(starter))
+    }
+
+    /// `text` makes the list, for the capability that it's given.
+    fn with(text: impl FnOnce(&str) -> String) -> io::Result<Self> {
         let mut number = LUID::default();
         // SAFETY: `number` is a place for the answer, which Windows gives once until this PC restarts.
         check(unsafe { AllocateLocallyUniqueId(&mut number) })?;
         // In the form of the capabilities that Windows makes of a name, of which it has none like this one.
         let capability = format!("S-1-15-3-1024-{}-{}-0-0-0-0-0-0", number.LowPart, number.HighPart as u32);
         let mut own = OwnAccess { capability: null_mut(), descriptor: null_mut() };
-        let text = wide(OsStr::new(&capability))?;
+        let sid = wide(OsStr::new(&capability))?;
         // SAFETY: the text ends in a zero, and `own` has a place for the SID.
-        check(unsafe { ConvertStringSidToSidW(text.as_ptr(), &mut own.capability) })?;
-        let list = wide(OsStr::new(&access_text(&user_of(user)?, &capability)))?;
+        check(unsafe { ConvertStringSidToSidW(sid.as_ptr(), &mut own.capability) })?;
+        let list = wide(OsStr::new(&text(&capability)))?;
         // SAFETY: the text ends in a zero, `own` has a place for the descriptor, and its size isn't asked for.
         check(unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(

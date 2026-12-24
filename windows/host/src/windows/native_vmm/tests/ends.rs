@@ -2,6 +2,7 @@
 //! service. Nothing of it may stay behind, or the machine wouldn't start again.
 
 use super::*;
+use crate::ssh::port_free;
 use std::io::Write;
 use std::net::{Ipv4Addr, TcpListener};
 use std::process::{Command, Stdio};
@@ -40,6 +41,7 @@ fn pipes_of(watched: &Watched, port: u16) -> Pipes {
     watched.wait_for(&Event::Guest(guest::WAITING.trim_end().into()));
     let pipes = watched.running.reach(NAME).unwrap().pipes;
     assert!(!port_free(port), "nothing forwards its port");
+    assert_eq!(watched.running.ports_for_others(NAME), [port]);
     assert!([&pipes.control, &pipes.sound].into_iter().all(|pipe| is_there(pipe)), "{pipes:?}");
     pipes
 }

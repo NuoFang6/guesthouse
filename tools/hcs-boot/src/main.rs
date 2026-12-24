@@ -175,7 +175,6 @@ impl Options {
             // Sharing a folder or the screen, forwarding a port, and bridging are the app's, through the service.
             shares: Vec::new(),
             forwards: Vec::new(),
-            remote_view: false,
             bridge: None,
             // The loopback's port for SSH is the service's, as it keeps each machine's.
             ssh_port: self.ssh_port,

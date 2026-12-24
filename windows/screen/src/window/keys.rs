@@ -69,6 +69,12 @@ pub(crate) fn keep_for_the_guest() {
     HOOK.with(|kept| kept.set(hook));
 }
 
+/// The window has the keyboard again. What was held when it lost it may have been let go where no hook sees it,
+/// as on the screen of Ctrl+Alt+Del or Win+L, and a Windows key that counts as held takes every other key along.
+pub(super) fn forget() {
+    KEPT.with(|kept| kept.borrow_mut().clear());
+}
+
 unsafe extern "system" fn procedure(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         // SAFETY: with HC_ACTION Windows gives a KBDLLHOOKSTRUCT that lives for the call.

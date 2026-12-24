@@ -643,9 +643,9 @@ pub fn local_time(seconds: u64) -> String {
 }
 
 /// Opens Remote Desktop on `address`. Returns words for the person when it couldn't.
-pub fn remote_desktop(address: &str) -> Result<(), String> {
+pub fn remote_desktop(address: &str, port: u16) -> Result<(), String> {
     Command::new("mstsc")
-        .arg(format!("/v:{address}"))
+        .arg(format!("/v:{address}:{port}"))
         .spawn()
         .map(drop)
         .map_err(|error| format!("Remote Desktop didn't open: {error}"))

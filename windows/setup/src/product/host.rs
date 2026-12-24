@@ -40,6 +40,7 @@ pub const OWN_PROGRAMS: &[&str] = &[
     "guesthouse-kosm-helper.exe",
     "guesthouse-camera-helper.exe",
     "guesthouse-tpm.exe",
+    "guesthouse-folders.exe",
 ];
 
 /// It keeps machines in `C:\ProgramData`, which removing it may delete if the person asks.

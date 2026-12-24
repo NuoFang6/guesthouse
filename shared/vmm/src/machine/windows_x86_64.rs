@@ -25,7 +25,7 @@ use crate::hypervisor::whp::{
     WhpVcpuRemote, enter_firmware, enter_linux,
 };
 use crate::mem::GuestMemory;
-use crate::os::on_console_end;
+use crate::os::{call_handles, on_console_end, share_handles};
 use crate::pci::{CameraLink, HdaPci};
 use crate::psci::ExitReason;
 use crate::sandbox::{SandboxReport, jail_wanted};
@@ -39,6 +39,7 @@ mod net_tests;
 mod sound;
 #[cfg(test)]
 mod tests;
+mod video;
 mod vmbus;
 
 use net_card::NetCard;
@@ -167,7 +168,7 @@ struct WindowsMachine {
     last_saves: Arc<LastSaves>,
     #[cfg_attr(not(test), allow(dead_code))]
     net_card: Option<NetCard>,
-    _mapper: WhpStage2Mapper,
+    _mapper: Arc<WhpStage2Mapper>,
     mem: Arc<GuestMemory>,
 }
 
@@ -179,13 +180,14 @@ impl WindowsMachine {
         validate_or_create_run_dir(&cfg.run_dir)?;
         let names = Names::take(cfg)?;
 
-        let partition = WhpPartition::new(cfg.cpus).map_err(|e| format!("make a VM: {e}"))?;
+        let make = if cfg.nested { WhpPartition::new_nested } else { WhpPartition::new };
+        let partition = make(cfg.cpus).map_err(|e| format!("make a VM: {e}"))?;
         let partition = Arc::new(partition);
         let size =
             usize::try_from(cfg.memory_mb << 20).map_err(|_| "RAM size overflows usize".to_string())?;
         let mem = GuestMemory::new_split(X86_LOW_RAM_BASE, X86_LOW_RAM_MAX as usize, X86_HIGH_RAM_BASE, size);
         let mem = Arc::new(mem.map_err(|e| format!("guest RAM ({} MiB): {e}", cfg.memory_mb))?);
-        let mapper = WhpStage2Mapper::new(Arc::clone(&partition));
+        let mapper = Arc::new(WhpStage2Mapper::new(Arc::clone(&partition)));
         mapper.map_guest_memory(&mem).map_err(|e| format!("map guest memory: {e}"))?;
         let (boot, ovmf_vars) = payload(cfg, &mem, &mapper)?;
         let boot = Arc::new(boot);
@@ -209,6 +211,16 @@ impl WindowsMachine {
         let irq_of = |bdf| builder.pci_irqs.for_device(bdf);
         let net_card =
             net_card::add(cfg, &builder.plan.slots, &builder.pci_bus, &mem, irq_of, vmbus.as_ref())?;
+        if let (Some(port), Some(option)) = (cfg.share_port, &cfg.share_handles) {
+            let vmbus = vmbus.as_ref().ok_or("--share-port needs --hyperv on")?;
+            let ends = share_handles(option).map_err(|e| format!("--share-handles: {e}"))?;
+            vmbus.add_sockets(port, ends).map_err(|e| format!("put the shared folders on the VMBus: {e}"))?;
+        }
+        if let (Some(port), Some(option)) = (cfg.call_port, &cfg.call_handles) {
+            let vmbus = vmbus.as_ref().ok_or("--call-port needs --hyperv on")?;
+            let ends = call_handles(option).map_err(|e| format!("--call-handles: {e}"))?;
+            vmbus.add_calls(port, ends).map_err(|e| format!("put the calls on the VMBus: {e}"))?;
+        }
         let board = builder.finish(Q35Host {
             vm_clock: Arc::new(WhpClock::new(Arc::clone(&partition))),
             on_poweroff: Arc::new(move || {
@@ -227,6 +239,7 @@ impl WindowsMachine {
             pit: Some(pit.ports()),
             io_apic: Some(irq.io_apic()),
         })?;
+        video::add(cfg, &mem, &mapper, vmbus.as_ref(), board.ramfb.as_ref())?;
         board.com1.start_threads().map_err(|e| format!("start the threads of COM1: {e}"))?;
         if let Some(card) = &net_card {
             card.start_worker().map_err(|e| format!("start the network card: {e}"))?;

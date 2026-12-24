@@ -92,6 +92,8 @@ pub enum Request {
     Continue { name: String },
     /// What the remoteman viewer needs to show a Windows guest's screen.
     Screen { name: String },
+    /// Where Remote Desktop reaches a running Windows guest, answered with `RemoteDesktop`.
+    RemoteDesktop { name: String },
     /// Shows a running machine's screen in Guesthouse's own viewer, which the service starts in the
     /// user's session. Refused when the guest has no screen for it (no presenter or display driver).
     View { name: String },
@@ -121,6 +123,18 @@ pub enum Request {
     /// `Machine::working` says it's going on, and `Watch` has its progress and how it ended. The
     /// machine stays where it was until the copy has been checked.
     Move { name: String, folder: PathBuf },
+    /// Makes the machine `copy` out of a stopped one: its disks with their snapshots, its firmware's settings, its
+    /// TPM's state and its settings, with a network card, forwards and an SSH port of its own. `folder` is as
+    /// `Create`'s, but if none is given the copy goes beside the original. It's begun as `Move` is, and told of
+    /// in the original's events. The copy is a machine once all of it is made and checked, and not before.
+    /// Without `copy` it's called `NAME-copy`, or `NAME-copy-2` and on, whichever is free.
+    Duplicate {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        copy: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<PathBuf>,
+    },
     /// The files a bug report is made from that only the service can read: its own log, facts about
     /// this PC and, for `machine` if one is named, that machine's record and events. Each comes as
     /// `ReportPart` lines, or `ReportMissing` if it couldn't be read, then `Done`. The service only
@@ -403,6 +417,15 @@ pub struct AdapterInfo {
     pub wifi: bool,
 }
 
+/// The port that Remote Desktop listens on in a guest.
+pub const DESKTOP_PORT: u16 = 3389;
+
+/// The port of this PC that one of `forwards` leads from to a guest's Remote Desktop. A guest on Guesthouse's own
+/// VMM is reached by that alone, as this PC isn't on its network.
+pub fn desktop_forward(forwards: &[Forward]) -> Option<u16> {
+    forwards.iter().find(|forward| forward.guest_port == DESKTOP_PORT).map(|forward| forward.host_port)
+}
+
 /// The guest's administrator when none is named.
 pub const DEFAULT_USER: &str = "guesthouse";
 
@@ -551,6 +574,11 @@ pub enum Answer {
         viewer_certificate: String,
         viewer_key: String,
     },
+    /// Where Remote Desktop reaches a guest from this PC.
+    RemoteDesktop {
+        address: String,
+        port: u16,
+    },
     /// Where a machine's viewing from other devices stands, for `Share` and `RemoteView`. The
     /// address a device types in is this PC's on its network with `info.port`; the app finds it
     /// itself with `guesthouse_relay::lan_address`, as the user, since it's the same PC's.
@@ -637,6 +665,10 @@ pub struct Machine {
     pub working: Option<String>,
     /// The address the guest last reported, for Remote Desktop or SSH.
     pub address: Option<String>,
+    /// The address where the machine's own network card answers this PC, while it runs. Nothing before the
+    /// service has looked, or from a service from before this.
+    #[serde(default)]
+    pub checked_address: Option<String>,
     /// Whether it may be viewed from other devices while it runs. A service from before this says
     /// nothing, which reads as off.
     #[serde(default)]

@@ -261,13 +261,13 @@ fn a_machine_from_a_drive_keeps_variables_of_its_own_whoever_ran_it() {
     // As its start on Hyper-V leaves it.
     fs::write(of_hyper_v(&disk), "Hyper-V's").unwrap();
     Record { guest: Guest::Linux, installed: true, ..Record::default() }.save(&disk).unwrap();
-    let first = ready(&settings, &running).unwrap();
+    let first = ready(&settings, &HeldShares::default(), &running).unwrap();
     assert_eq!((&first.to_set_up, first.partitions.is_none()), (&None, true));
     assert!(!first.line.iter().any(|word| word == "--disk-spec"), "{:?}", first.line);
     drop(first);
     assert_eq!(fs::read(variables(&disk)).unwrap(), b"no keys");
     fs::write(variables(&disk), "written").unwrap();
-    drop(ready(&settings, &running).unwrap());
+    drop(ready(&settings, &HeldShares::default(), &running).unwrap());
     assert_eq!(fs::read(variables(&disk)).unwrap(), b"written");
     assert_eq!(fs::read(of_hyper_v(&disk)).unwrap(), b"Hyper-V's");
     assert!(!disk.exists());
@@ -301,7 +301,7 @@ fn the_firmware_starts_the_system_on_the_efi_partition() {
 
         let parts = Parts { vmm: vmm.clone(), sound_helper: None, ..Parts::in_folder(&installed) };
         let settings = from_a_drive(real_settings(&folder));
-        let mut ready = ready(&settings, &Running::with(parts)).unwrap();
+        let mut ready = ready(&settings, &HeldShares::default(), &Running::with(parts)).unwrap();
         let (drive, watched) = (InMemory::holding([system.clone(), guest::disk()]), Watched::default());
         ready.partitions = Some(around(&drive, block));
         run_for_a_while(&watched, &ready, || ());

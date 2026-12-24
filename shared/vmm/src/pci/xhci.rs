@@ -3,7 +3,8 @@
 //! - Ports 1–2: USB 2.0 HID Boot Keyboard and Absolute Tablet (pre-OS, WinPE, pre-`0.4.0` Windows)
 //! - Ports 5–6: USB 3.0 BOT Mass Storage CD-ROM (`--cdrom` and `--answer-disc`)
 //! - Port 9: Removable USB 3.0 BOT read-write disk (`--usb-stick`)
-//! - Port 10, on Linux hosts: a relative USB 2.0 HID mouse, for a pointer a window has captured
+//! - Port 10, on Linux and x86-64 Windows hosts: a relative USB 2.0 HID mouse, for a pointer that a window
+//!   has captured
 //! - Ports 4 and 7–8, and 11–16 on Linux hosts: devices of the PC (`hotplug.rs`)
 //!
 //! Enables stock EDK2 `edk2-aarch64-code.fd` and Windows 11 ARM64 WinPE to boot ISOs directly

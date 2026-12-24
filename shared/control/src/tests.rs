@@ -169,6 +169,14 @@ fn a_machines_place_is_asked_for_and_moved_to_and_an_older_service_says_none() {
         serde_json::to_value(&moved).unwrap(),
         json!({"ask": "move", "name": "u", "folder": "E:\\vms"})
     );
+    for (copy, text) in [
+        (Some("v".to_owned()), json!({"ask": "duplicate", "name": "u", "copy": "v"})),
+        (None, json!({"ask": "duplicate", "name": "u"})),
+    ] {
+        let copied = Request::Duplicate { name: "u".into(), copy, folder: None };
+        assert_eq!(serde_json::to_value(&copied).unwrap(), text);
+        assert_eq!(serde_json::from_value::<Request>(text).unwrap(), copied);
+    }
     assert_eq!(serde_json::from_value::<Request>(serde_json::to_value(&moved).unwrap()).unwrap(), moved);
     let older: Machine = serde_json::from_value(json!({
         "name": "u", "system": "windows", "state": "off", "set_up": true, "memory_mb": 8192,

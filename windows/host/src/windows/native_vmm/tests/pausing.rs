@@ -1,7 +1,7 @@
 //! Pause and Continue, and what a wish to stop does to a guest that is paused, or is about to be.
 
 use super::super::stopping::{BY_SERVICE_AFTER, LATE_AFTER, Stopping};
-use super::stops::{EndsVmm, SECOND, go_on_through};
+use super::stops::{EndsVmm, SECOND, go_on_through, waits};
 use super::*;
 use guesthouse_hcs::control::Stop;
 use std::io::{Error, ErrorKind};
@@ -142,7 +142,7 @@ fn watched_beside(set: impl FnOnce(&Guest), meanwhile: impl FnOnce(&Guest, &Vmm,
     set(&guest);
     thread::scope(|scope| {
         let sink: &dyn Sink = watched.kept.as_ref();
-        let ran = scope.spawn(|| watch(&child, vmm, &guest, sink, &watched.stop, (LIMIT, LIMIT)));
+        let ran = scope.spawn(|| watch(&child, vmm, &guest, sink, &watched.stop, waits(LIMIT, LIMIT)));
         // Ended here too when one of these fails.
         let _ended = EndsVmm(vmm);
         watched.wait_for(&Event::State(State::Running));

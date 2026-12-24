@@ -25,7 +25,7 @@ impl Drop for Viewer {
 }
 
 impl Shown {
-    /// What stands in the way of `by`, if anything does. Nothing is started.
+    /// What stands in the way of `by` on Hyper-V, if anything does. Nothing is started.
     fn in_the_way(&self, by: By) -> Option<By> {
         self.begin("win", by, false).err()
     }
@@ -34,15 +34,15 @@ impl Shown {
 #[test]
 fn a_window_counts_from_before_its_process_is_there() {
     let shown = Shown::new();
-    let window = shown.begin("win", By::Window, true).unwrap();
+    let window = shown.begin("win", By::Window, false).unwrap();
     assert_eq!(shown.in_the_way(By::Preview), Some(By::Window));
     assert_eq!(shown.in_the_way(By::Mcp), Some(By::Window));
-    assert!(shown.begin("other", By::Preview, true).is_ok(), "that is another machine's");
+    assert!(shown.begin("other", By::Preview, false).is_ok(), "that is another machine's");
     // One that couldn't be started isn't there.
     drop(window);
     assert_eq!(shown.in_the_way(By::Preview), None);
 
-    let window = shown.begin("win", By::Window, true).unwrap();
+    let window = shown.begin("win", By::Window, false).unwrap();
     let mut viewer = Viewer::new();
     window.started(viewer.0.id()).unwrap();
     drop(window);
@@ -54,42 +54,52 @@ fn a_window_counts_from_before_its_process_is_there() {
 }
 
 #[test]
-fn previews_and_mcp_clients_make_way_where_the_screen_is_in_one_place() {
-    for by in [By::Preview, By::Mcp] {
-        for alone in [true, false] {
-            let shown = Shown::new();
-            let first = shown.begin("win", by, alone).unwrap();
-            let mut viewer = Viewer::new();
-            first.started(viewer.0.id()).unwrap();
-            assert_eq!(shown.in_the_way(by), Some(by), "there is one already");
-            let window = shown.begin("win", By::Window, alone).unwrap();
-            assert_eq!(viewer.runs(), !alone, "{by:?}");
-            // A second window is the same person's, who asked for it.
-            assert!(shown.begin("win", By::Window, alone).is_ok());
-            drop(window);
+fn the_own_vmm_has_a_place_for_one_of_each_kind_whatever_came_first() {
+    let all = [By::Window, By::Mcp, By::Preview];
+    for order in [all, [By::Preview, By::Mcp, By::Window], [By::Mcp, By::Window, By::Preview]] {
+        let shown = Shown::new();
+        let mut viewers = order.map(|by| {
+            let viewer = Viewer::new();
+            shown.begin("win", by, true).unwrap().started(viewer.0.id()).unwrap();
+            viewer
+        });
+        for by in [By::Mcp, By::Preview] {
+            assert_eq!(shown.begin("win", by, true).err(), Some(by), "there is one already");
         }
+        assert!(viewers.iter_mut().all(Viewer::runs), "{order:?}");
     }
 }
 
 #[test]
-fn a_preview_that_was_still_starting_as_a_window_came_does_not_run() {
+fn a_new_window_ends_the_one_before_it_and_no_other_viewer() {
     let shown = Shown::new();
-    let preview = shown.begin("win", By::Preview, true).unwrap();
-    let window = shown.begin("win", By::Window, true).unwrap();
-    let viewer = Viewer::new();
-    assert!(preview.started(viewer.0.id()).is_err());
-    drop(preview);
-    window.started(viewer.0.id()).unwrap();
+    let mut viewers = [By::Mcp, By::Window].map(|by| {
+        let viewer = Viewer::new();
+        shown.begin("win", by, true).unwrap().started(viewer.0.id()).unwrap();
+        viewer
+    });
+    let _window = shown.begin("win", By::Window, true).unwrap();
+    assert_eq!(viewers.each_mut().map(Viewer::runs), [true, false]);
 }
 
 #[test]
-fn an_mcp_client_ends_a_preview_and_not_a_window() {
+fn on_hyper_v_a_window_ends_nothing() {
+    for by in [By::Window, By::Mcp, By::Preview] {
+        let shown = Shown::new();
+        let mut viewer = Viewer::new();
+        shown.begin("win", by, false).unwrap().started(viewer.0.id()).unwrap();
+        assert!(shown.begin("win", By::Window, false).is_ok());
+        assert!(viewer.runs(), "{by:?}");
+    }
+}
+
+#[test]
+fn a_window_that_was_still_starting_as_another_came_does_not_run() {
     let shown = Shown::new();
-    let preview = shown.begin("win", By::Preview, true).unwrap();
-    let mut viewer = Viewer::new();
-    preview.started(viewer.0.id()).unwrap();
-    let client = shown.begin("win", By::Mcp, true).unwrap();
-    assert!(!viewer.runs());
-    assert_eq!(shown.in_the_way(By::Preview), Some(By::Mcp));
-    drop(client);
+    let first = shown.begin("win", By::Window, true).unwrap();
+    let second = shown.begin("win", By::Window, true).unwrap();
+    let viewer = Viewer::new();
+    assert!(first.started(viewer.0.id()).is_err());
+    drop(first);
+    second.started(viewer.0.id()).unwrap();
 }
