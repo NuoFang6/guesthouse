@@ -44,14 +44,27 @@ struct SwtpmConn {
     max_buffer_size: usize,
     io_timeout: Duration,
     current_locality: Option<u8>,
-    shut_down: bool,
+    /// None while connected. A broken connection can never confirm shutdown later.
+    shutdown_ok: Option<bool>,
 }
 
 impl SwtpmConn {
     fn disconnect(&mut self) {
-        self.shut_down = true;
+        self.shutdown_ok = Some(false);
         let _ = self.data.shutdown(Shutdown::Both);
         let _ = self.ctrl.shutdown(Shutdown::Both);
+    }
+
+    fn request_shutdown(&mut self) -> io::Result<()> {
+        let timeout = self.io_timeout.min(Duration::from_secs(1));
+        self.ctrl.set_read_timeout(Some(timeout))?;
+        self.ctrl.set_write_timeout(Some(timeout))?;
+        swtpm_ctrl_write(&mut self.ctrl, CMD_SHUTDOWN, &[])?;
+        let result = swtpm_read_u32_be(&mut self.ctrl)?;
+        if result != 0 {
+            return Err(io::Error::other(format!("swtpm CMD_SHUTDOWN failed with ptm_res=0x{result:08x}")));
+        }
+        Ok(())
     }
 }
 
@@ -238,7 +251,7 @@ impl SwtpmBackend {
                 max_buffer_size,
                 io_timeout,
                 current_locality: None,
-                shut_down: false,
+                shutdown_ok: None,
             }),
         })
     }
@@ -257,7 +270,7 @@ impl TpmBackend for SwtpmBackend {
         let Ok(mut conn) = self.conn.lock() else {
             return tpm2_simple_response(TPM_RC_FAILURE);
         };
-        if conn.shut_down {
+        if conn.shutdown_ok.is_some() {
             return tpm2_simple_response(TPM_RC_FAILURE);
         }
         if declared_len > conn.max_buffer_size {
@@ -302,7 +315,7 @@ impl TpmBackend for SwtpmBackend {
             return;
         }
         if let Ok(mut conn) = self.conn.lock() {
-            if conn.shut_down {
+            if conn.shutdown_ok.is_some() {
                 return;
             }
             if swtpm_send_set_locality(&mut conn, locality).is_err() {
@@ -313,7 +326,7 @@ impl TpmBackend for SwtpmBackend {
 
     fn reset(&self) -> io::Result<()> {
         let mut conn = self.conn.lock().map_err(|_| io::Error::other("swtpm client poisoned"))?;
-        if conn.shut_down {
+        if conn.shutdown_ok.is_some() {
             return Err(io::ErrorKind::NotConnected.into());
         }
         let result = swtpm_init(&mut conn.ctrl);
@@ -326,20 +339,21 @@ impl TpmBackend for SwtpmBackend {
     }
 
     fn shutdown(&self) {
-        if let Ok(mut conn) = self.conn.lock() {
-            if conn.shut_down {
-                return;
-            }
-            conn.shut_down = true;
-            let shut_timeout = conn.io_timeout.min(Duration::from_secs(1));
-            let _ = conn.ctrl.set_read_timeout(Some(shut_timeout));
-            let _ = conn.ctrl.set_write_timeout(Some(shut_timeout));
-            if swtpm_ctrl_write(&mut conn.ctrl, CMD_SHUTDOWN, &[]).is_ok() {
-                let _ = swtpm_read_u32_be(&mut conn.ctrl);
-            }
-            let _ = conn.data.shutdown(Shutdown::Both);
-            let _ = conn.ctrl.shutdown(Shutdown::Both);
+        let Ok(mut conn) = self.conn.lock() else { return };
+        if conn.shutdown_ok.is_some() {
+            return;
         }
+        let result = conn.request_shutdown();
+        conn.disconnect();
+        match result {
+            Ok(()) => conn.shutdown_ok = Some(true),
+            Err(err) => eprintln!("guesthouse-vmm: swtpm shutdown failed: {err}"),
+        }
+    }
+
+    /// `swtpm` keeps the state itself, and only its answer to the shutdown says that it's written.
+    fn saved(&self) -> bool {
+        self.conn.lock().is_ok_and(|conn| conn.shutdown_ok == Some(true))
     }
 
     fn backend_name(&self) -> &'static str {
@@ -362,6 +376,48 @@ mod tests {
     use super::*;
     use std::thread;
 
+    fn shutdown_pair() -> (super::super::TpmCrb, UnixStream) {
+        let (ctrl, peer) = UnixStream::pair().unwrap();
+        let (data, _) = UnixStream::pair().unwrap();
+        let backend = SwtpmBackend {
+            conn: Mutex::new(SwtpmConn {
+                ctrl,
+                data,
+                max_buffer_size: TPM_CRB_DATA_BUFFER_SIZE,
+                io_timeout: Duration::from_secs(1),
+                current_locality: None,
+                shutdown_ok: None,
+            }),
+        };
+        (super::super::TpmCrb::new(std::sync::Arc::new(backend)), peer)
+    }
+
+    #[test]
+    fn shutdown_requires_a_success_reply_and_remembers_it() {
+        for reply in [Some(0u32), Some(1), None] {
+            let (tpm, mut peer) = shutdown_pair();
+            let server = thread::spawn(move || {
+                assert_eq!(swtpm_read_u32_be(&mut peer).unwrap(), CMD_SHUTDOWN);
+                if let Some(code) = reply {
+                    peer.write_all(&code.to_be_bytes()).unwrap();
+                }
+            });
+            let ok = tpm.shutdown();
+            server.join().unwrap();
+            assert_eq!(ok, reply == Some(0), "{reply:?}");
+            assert_eq!(tpm.shutdown(), ok);
+        }
+    }
+
+    #[test]
+    fn losing_the_peer_before_shutdown_never_counts_as_a_save() {
+        let (tpm, peer) = shutdown_pair();
+        drop(peer);
+        assert!(tpm.backend.reset().is_err());
+        assert!(!tpm.shutdown());
+        assert!(!tpm.shutdown());
+    }
+
     #[test]
     fn execute_rejects_command_exceeding_max_buffer_size_without_desync() {
         let (ctrl_client, ctrl_server) = UnixStream::pair().unwrap();
@@ -380,7 +436,7 @@ mod tests {
                 max_buffer_size: 64,
                 io_timeout: Duration::from_secs(1),
                 current_locality: Some(0),
-                shut_down: false,
+                shutdown_ok: None,
             }),
         };
 
@@ -400,7 +456,7 @@ mod tests {
         let err = data_server.read(&mut probe).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "oversized cmd must not write to data socket");
         data_server.set_nonblocking(false).unwrap();
-        assert!(!backend.conn.lock().unwrap().shut_down);
+        assert!(backend.conn.lock().unwrap().shutdown_ok.is_none());
 
         // 2. Subsequent valid command (<= 64 bytes) still frames cleanly with zero desync.
         let mut valid_cmd = vec![0u8; 12];

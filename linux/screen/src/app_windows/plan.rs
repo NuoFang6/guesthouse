@@ -323,10 +323,11 @@ pub struct BetweenModes {
     agreed: Option<Instant>,
     /// Frames are shown although they still disagree, as that has lasted for `MODE_MOST`.
     gave_up: bool,
-    /// The layout the host had when it asked Windows for another scale with windows open. Until
-    /// another comes the cells are those of the old scale, and the frames already of the new one:
-    /// each window showed a part of some other for two seconds (measured, 125 to 150 %).
-    scaling: Option<Option<u64>>,
+    /// The scale request number and the layout the host had when it asked Windows for another
+    /// scale with windows open. Until another layout comes the cells are those of the old scale,
+    /// and the frames already of the new one: each window showed a part of some other for two
+    /// seconds (measured, 125 to 150 %).
+    scaling: Option<(u64, Option<u64>)>,
     /// The newest frame and those before it of the same size.
     same: Option<SameSize>,
 }
@@ -359,22 +360,24 @@ impl BetweenModes {
     }
 
     /// Windows was asked for another scale while the host had this layout and windows to show.
-    pub fn scale_asked(&mut self, layout: Option<u64>, now: Instant) {
-        self.scaling = Some(layout);
+    pub fn scale_asked(&mut self, request: u64, layout: Option<u64>, now: Instant) {
+        self.scaling = Some((request, layout));
         self.since.get_or_insert(now);
         self.agreed = None;
     }
 
     /// The layout the host has now: another than at the ask is the one for the new scale.
     pub fn layout_is(&mut self, layout: Option<u64>) {
-        if self.scaling.is_some_and(|asked| asked != layout) {
+        if self.scaling.is_some_and(|(_, asked)| asked != layout) {
             self.scaling = None;
         }
     }
 
-    /// Windows did not take the scale, so no layout comes for it.
-    pub fn scale_refused(&mut self) {
-        self.scaling = None;
+    /// A request failed or was refused; end the scale wait only if it was the outstanding scale ask.
+    pub fn scale_refused(&mut self, request: u64) {
+        if self.scaling.is_some_and(|(asked, _)| asked == request) {
+            self.scaling = None;
+        }
     }
 
     /// The helper named another screen. The frames of it may all come after this, with none of the

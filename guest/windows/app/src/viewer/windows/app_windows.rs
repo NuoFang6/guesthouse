@@ -33,6 +33,7 @@ pub(super) mod serial;
 mod state;
 #[cfg(test)]
 mod tests;
+mod wheel;
 mod work;
 mod xml;
 

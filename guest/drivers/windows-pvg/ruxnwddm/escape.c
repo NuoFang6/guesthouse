@@ -57,7 +57,7 @@ static void fill_info(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_info *info)
 	info->commits = a->commits;
 	info->power_state = (unsigned int)a->adapter_power;
 	info->irqs = (unsigned long long)a->irqs;
-	info->vsync_enabled = a->flip.vsync_enabled;
+	info->vsync_enabled = !!a->flip.vsync_enabled;
 	info->devices = (unsigned long long)a->counts.devices;
 	info->contexts = (unsigned long long)a->counts.contexts;
 	info->processes = (unsigned long long)a->counts.processes;
@@ -264,6 +264,9 @@ NTSTATUS ruxnwddm_escape(RUXNWDDM_ADAPTER *a, const DXGKARG_ESCAPE *args)
 		status = STATUS_SUCCESS;
 		break;
 	}
+	case RUXNWDDM_ESCAPE_VIDEO:
+		status = ruxnwddm_video_escape(a, args->hDevice, header, size);
+		break;
 	case RUXNWDDM_ESCAPE_KOSM_INFO:
 	case RUXNWDDM_ESCAPE_KOSM_OPEN:
 	case RUXNWDDM_ESCAPE_KOSM_REGION:

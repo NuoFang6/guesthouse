@@ -30,8 +30,7 @@ fn a_vmm_that_is_killed_in_the_middle_of_traffic_on_a_vmbus_is_gone_at_once() {
         let console = File::open(folder.path().join("console.log")).unwrap();
         let StartedNetHelper { helper, ports, for_vmm } = a_helper();
         let (handles, numbers) = for_vmm.into_parts();
-        let said = tempfile::tempfile().unwrap();
-        let both = [said.try_clone().unwrap(), said.try_clone().unwrap()];
+        let (said, both) = for_its_words();
         let vmm = in_a_container(machine(), handles, &format!("{BUSY}{numbers}"), folder.path(), both);
         let runs = || {
             let ended = vmm.try_wait().unwrap();

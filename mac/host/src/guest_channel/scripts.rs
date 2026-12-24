@@ -115,6 +115,8 @@ do {
 
 /// Sent through `report`, which every Windows helper has, so an installed one needs no update.
 pub const WIN_LOCK_SCRIPT: &str = include_str!("Get-GuesthouseLock.ps1");
+/// Sent through `report` when a Windows helper's `idle` reply has no network rate of its own.
+pub const WIN_NETWORK_SCRIPT: &str = include_str!("Get-GuesthouseNetwork.ps1");
 
 /// Sent to helper 1 through apply_lean. A separate SYSTEM task owns both swap and rollback.
 pub const WIN_HELPER_UPDATE_SCRIPT: &str = include_str!("Update-GuesthouseHelper.ps1");
@@ -778,6 +780,17 @@ mod tests {
         assert!(!WIN_LOCK_SCRIPT.contains("LogonUI"));
         for word in ["shutdown", "Stop-", "Set-", "Remove-", "logoff"] {
             assert!(!WIN_LOCK_SCRIPT.contains(word), "{word}");
+        }
+    }
+
+    #[test]
+    fn the_network_script_only_reads_non_loopback_up_interfaces() {
+        assert!(WIN_NETWORK_SCRIPT.contains("NetworkInterfaceType -eq 'Loopback'"));
+        assert!(WIN_NETWORK_SCRIPT.contains("OperationalStatus -ne 'Up'"));
+        assert!(WIN_NETWORK_SCRIPT.contains("guesthouse-net: $rate"));
+        assert!(WIN_NETWORK_SCRIPT.contains("guesthouse-net: failed"));
+        for word in ["shutdown", "Stop-", "Set-", "Remove-", "Disable-"] {
+            assert!(!WIN_NETWORK_SCRIPT.contains(word), "{word}");
         }
     }
 }

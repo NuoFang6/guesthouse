@@ -41,11 +41,25 @@ void *memset(void *p, int c, size_t n)
 	return p;
 }
 
+typedef SIZE_T UMD_COPY_WORD __attribute__((may_alias));
+typedef SIZE_T UMD_COPY_UNALIGNED __attribute__((may_alias, aligned(1)));
+
 void umd_copy(void *to, const void *from, SIZE_T bytes)
 {
-	UCHAR *t = to;
+	volatile UCHAR *t = to;
 	const UCHAR *f = from;
 
+#pragma clang loop unroll(disable)
+	while (bytes && !__builtin_is_aligned(t, sizeof(UMD_COPY_WORD))) {
+		*t++ = *f++;
+		bytes--;
+	}
+	while (bytes >= sizeof(UMD_COPY_WORD)) {
+		*(volatile UMD_COPY_WORD *)t = *(const UMD_COPY_UNALIGNED *)f;
+		t += sizeof(UMD_COPY_WORD);
+		f += sizeof(UMD_COPY_WORD);
+		bytes -= sizeof(UMD_COPY_WORD);
+	}
 	while (bytes--)
 		*t++ = *f++;
 }
@@ -73,4 +87,12 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 	UNREFERENCED_PARAMETER(reason);
 	UNREFERENCED_PARAMETER(reserved);
 	return TRUE;
+}
+
+int memcmp(const void *left, const void *right, size_t n)
+{
+	const BYTE *a = left, *b = right;
+	for (size_t i = 0; i < n; i++)
+		if (a[i] != b[i]) return a[i] - b[i];
+	return 0;
 }
