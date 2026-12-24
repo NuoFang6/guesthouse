@@ -84,6 +84,12 @@ pub enum Request {
     Stop { name: String },
     /// Stops a running machine at once, as pulling its power would, with no shutdown in the guest.
     End { name: String },
+    /// Pauses a running machine: its guest stands still, and stays in memory. Only one on Guesthouse's
+    /// own VMM can be. The answer comes once it's paused. A service from before this answers it with
+    /// `protocol::NOT_A_REQUEST`.
+    Pause { name: String },
+    /// Lets a paused machine go on. `Stop` does so too, as the guest has to hear it.
+    Continue { name: String },
     /// What the remoteman viewer needs to show a Windows guest's screen.
     Screen { name: String },
     /// Shows a running machine's screen in Guesthouse's own viewer, which the service starts in the

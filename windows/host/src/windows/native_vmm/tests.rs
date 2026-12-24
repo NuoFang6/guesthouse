@@ -19,6 +19,7 @@ mod keeper;
 mod kept;
 mod needs;
 mod parts;
+mod pausing;
 mod sound;
 mod stops;
 mod tpm;

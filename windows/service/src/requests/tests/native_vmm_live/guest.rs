@@ -26,12 +26,12 @@ pub const PORT: u16 = 22;
 const COLOUR: &[u8] = b"\x1b[?25l\x1b[44m\x1b[2J\x1b[H";
 const NUMBER_AT: u64 = 9;
 
-fn jump(opcode: &[u8], distance: i64) -> Vec<u8> {
+pub fn jump(opcode: &[u8], distance: i64) -> Vec<u8> {
     [opcode, &i32::try_from(distance).unwrap().to_le_bytes()].concat()
 }
 
 /// `code` again and again.
-fn forever(mut code: Vec<u8>) -> Vec<u8> {
+pub fn forever(mut code: Vec<u8>) -> Vec<u8> {
     const JUMP: usize = 5;
     let back = -((code.len() + JUMP) as i64);
     code.extend(jump(&[0xe9], back));

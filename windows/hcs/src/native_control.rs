@@ -41,18 +41,15 @@ impl NativeControl {
 
     /// The answer to `request`. A refusal is an error with the VMM's words.
     fn exchange(&self, request: &Value, patience: Duration) -> io::Result<Value> {
+        self.answer(request, patience).and_then(done)
+    }
+
+    /// The answer to `request`, be it a refusal.
+    fn answer(&self, request: &Value, patience: Duration) -> io::Result<Value> {
         let end = Instant::now() + patience;
         let port = self.open(end)?;
         port.write_all_until(format!("{request}\n").as_bytes(), end)?;
-        let answer: Value = serde_json::from_slice(&line(&port, end)?)?;
-        match answer["ok"].as_bool() {
-            Some(true) => Ok(answer),
-            Some(false) => {
-                let why = answer["error"].as_str().unwrap_or("the VMM refused, and didn't say why");
-                Err(io::Error::other(why.to_owned()))
-            }
-            None => Err(io::Error::new(ErrorKind::InvalidData, "the VMM's answer is neither yes nor no")),
-        }
+        Ok(serde_json::from_slice(&line(&port, end)?)?)
     }
 
     fn open(&self, end: Instant) -> io::Result<SerialPort> {
@@ -64,6 +61,18 @@ impl NativeControl {
 
     fn count(&self, name: &str) -> io::Result<Option<u64>> {
         Ok(self.ask("blockstats")?[name].as_u64())
+    }
+}
+
+/// `answer`, if it says that the VMM did as asked.
+fn done(answer: Value) -> io::Result<Value> {
+    match answer["ok"].as_bool() {
+        Some(true) => Ok(answer),
+        Some(false) => {
+            let why = answer["error"].as_str().unwrap_or("the VMM refused, and didn't say why");
+            Err(io::Error::other(why.to_owned()))
+        }
+        None => Err(io::Error::new(ErrorKind::InvalidData, "the VMM's answer is neither yes nor no")),
     }
 }
 
@@ -92,8 +101,16 @@ impl VmmControl for NativeControl {
     }
 
     fn stop(&self) -> io::Result<Stop> {
-        match self.exchange(&json!({"op": "stop"}), STOP_PATIENCE) {
-            Ok(_) => Ok(Stop::Held),
+        match self.answer(&json!({"op": "stop"}), STOP_PATIENCE) {
+            Ok(answer) => {
+                let held = answer["paused"] == true;
+                match done(answer) {
+                    Ok(_) => Ok(Stop::Held),
+                    // A disk that couldn't be written out is a refusal, and leaves the guest held.
+                    Err(error) if held => Ok(Stop::Unconfirmed(error)),
+                    Err(error) => Err(error),
+                }
+            }
             // It was asked, and may be held all the same.
             Err(error) if error.kind() == ErrorKind::TimedOut => Ok(Stop::Unconfirmed(error)),
             Err(error) => Err(error),

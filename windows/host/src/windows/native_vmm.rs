@@ -32,6 +32,7 @@ use guesthouse_hcs::process::Process;
 use guesthouse_hcs::{host, serial, whp};
 use guesthouse_jail::windows::Jailed;
 use keeper::{Beside, Child, Keeper};
+use pause::Hold;
 use sound::SoundHelper;
 pub(super) use state::copy_tpm;
 use std::collections::HashMap;
@@ -50,6 +51,7 @@ use stopping::{LATE_AFTER, Stopping};
 
 mod console;
 mod keeper;
+mod pause;
 mod sound;
 mod state;
 mod stopping;
@@ -228,6 +230,17 @@ impl Running {
         }
     }
 
+    /// Pauses the machine called `name`, or has it go on, and tells `sink` where it stands then. The answer is
+    /// there once it's done, as the VMM writes out what the guest's disks still have for a pause. An error is what
+    /// follows the machine's name.
+    pub fn pause(&self, name: &str, on: bool, sink: &dyn Sink) -> Result<(), String> {
+        let vmm = self.all().get(name).cloned();
+        let vmm = vmm.ok_or("isn't running on Guesthouse's own VMM.")?;
+        let reach = vmm.reach().clone().ok_or("is still starting.")?;
+        let control = NativeControl::new(&reach.pipes.control, reach.process);
+        if on { vmm.hold.pause(&control, sink) } else { vmm.hold.go_on(&control, sink) }
+    }
+
     fn all(&self) -> MutexGuard<'_, HashMap<String, Arc<Vmm>>> {
         self.machines.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -252,6 +265,8 @@ struct Vmm {
     sets_windows_up: AtomicBool,
     /// Nothing while no process of it runs.
     reach: Mutex<Option<Reach>>,
+    /// Whether its guest is paused.
+    hold: Hold,
 }
 
 impl Vmm {
@@ -264,6 +279,7 @@ impl Vmm {
             hurries: AtomicBool::new(false),
             sets_windows_up: AtomicBool::new(false),
             reach: Mutex::default(),
+            hold: Hold::default(),
         })
     }
 
@@ -599,6 +615,7 @@ fn once(
     let waits = (ready.patience, ready.second_press_after);
     let watched = watch(&child, vmm, &control, sink.as_ref(), stop, waits);
     *vmm.reach() = None;
+    vmm.hold.over();
     if watched.is_err() {
         // Not left to run with nobody watching it.
         let _ = vmm.end();
@@ -682,10 +699,7 @@ fn watch(
                 }
             };
             if up {
-                sink.state(State::Running);
-                if stopping.wished() {
-                    sink.state(State::Stopping);
-                }
+                vmm.hold.is_up(sink);
             }
         }
         if stop.swap(false, Ordering::SeqCst) {
