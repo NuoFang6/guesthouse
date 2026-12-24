@@ -29,6 +29,7 @@ mod screen;
 mod small_reads;
 mod timer;
 mod tpm;
+mod usb;
 mod vmbus;
 
 pub(super) const DISK: usize = 16 << 20;
@@ -175,8 +176,15 @@ fn disk(path: &Path, contents: &[u8], controller: DiskController) -> DiskSpec {
 
 /// An initial file system with `/init` in it.
 fn initrd(program: Vec<u8>) -> Vec<u8> {
+    initrd_with(program, &[])
+}
+
+/// The same with more files beside it.
+fn initrd_with(program: Vec<u8>, files: &[(String, Vec<u8>)]) -> Vec<u8> {
     let mut archive = Vec::new();
-    for (name, mode, data) in [("init", 0o100_755, program), ("TRAILER!!!", 0, Vec::new())] {
+    let files = files.iter().map(|(name, data)| (name.as_str(), 0o100_644, data.as_slice()));
+    let all = [("init", 0o100_755, program.as_slice())].into_iter().chain(files);
+    for (name, mode, data) in all.chain([("TRAILER!!!", 0, &[][..])]) {
         let fields = [1, mode, 0, 0, 1, 0, data.len(), 0, 0, 0, 0, name.len() + 1, 0];
         archive.extend_from_slice(b"070701");
         archive.extend(fields.iter().flat_map(|field| format!("{field:08x}").into_bytes()));

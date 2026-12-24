@@ -23,7 +23,7 @@ impl Program {
         self.call(MUNMAP, &[AT, USED]);
     }
 
-    fn say(&mut self, what: &str) {
+    pub(super) fn say(&mut self, what: &str) {
         let text = self.text(what);
         self.call(WRITE, &[1, text, what.len() as u64]);
     }

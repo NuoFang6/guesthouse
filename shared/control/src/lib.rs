@@ -210,6 +210,10 @@ pub struct MachineSettings {
     /// which reads as off.
     #[serde(default)]
     pub nested_virtualization: bool,
+    /// Whether the guest has a camera that shows what this PC's sees, which only Guesthouse's own VMM gives it. An
+    /// app from before this sends none, which reads as off.
+    #[serde(default)]
+    pub camera: bool,
     /// What runs it. An app from before there was more than one sends none, which reads as Hyper-V.
     #[serde(
         default,
@@ -597,6 +601,9 @@ pub struct Machine {
     /// Whether the guest may run virtual machines of its own, which is off unless turned on.
     #[serde(default)]
     pub nested_virtualization: bool,
+    /// Whether the guest has this PC's camera, which is off unless turned on.
+    #[serde(default)]
+    pub camera: bool,
     /// What runs it. A service from before there was more than one says none, which reads as Hyper-V.
     #[serde(
         default,

@@ -426,6 +426,9 @@ impl MachineConfig {
                 return Err(format!("{flag} path must not be empty"));
             }
         }
+        if self.camera_sock.is_some() && !self.xhci_active() {
+            return Err("--camera-sock requires xHCI (cannot be combined with --xhci 0)".to_string());
+        }
         if self.sound_microphone && self.sound_sock.is_none() {
             return Err("--sound-microphone 1 requires --sound-sock <path>".to_string());
         }

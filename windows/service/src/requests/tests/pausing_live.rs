@@ -155,7 +155,13 @@ fn goes_on(called: &str, seconds: [u64; 2]) {
         initrd: files_at.join("initrd"),
         append: "console=ttyS0 panic=-1 quiet".into(),
     };
-    let parts = Parts { vmm, sound_helper: None, tpm: files_at.join("none"), start: Some(start) };
+    let parts = Parts {
+        vmm,
+        sound_helper: None,
+        camera_helper: None,
+        tpm: files_at.join("none"),
+        start: Some(start),
+    };
     let running = Arc::new(Running::with(parts));
     let name = &own_name(called);
     let id = vm_id(name);

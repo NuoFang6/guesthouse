@@ -25,7 +25,7 @@ use crate::machine::disks::pause::flush_disks;
 use crate::machine::input::MachineInputRouter;
 use crate::machine::{DiskController, GuestOs, MachineConfig};
 use crate::os::{OwnedObject, PipeEnd, frame_memory, leave_thread_behind, open_nofollow, serve_pipe};
-use crate::pci::{AhciPci, HdaPci, NvmePci, XhciPci};
+use crate::pci::{AhciPci, CameraLink, HdaPci, NvmePci, XhciPci};
 use crate::psci::ExitReason;
 use crate::sandbox::SandboxReport;
 use crate::storage::patience::PAUSE_PATIENCE;
@@ -171,6 +171,7 @@ pub(super) struct WindowsControlTarget {
     ahci: Option<Arc<AhciPci>>,
     xhci: Option<Arc<XhciPci>>,
     sound: Option<Arc<HdaPci>>,
+    camera: Option<Arc<CameraLink>>,
     ramfb: Option<Arc<RamFb>>,
     com1: Arc<crate::arch::x86_64::Com1Serial>,
     pub(super) net_card: Option<NetCard>,
@@ -185,6 +186,7 @@ impl WindowsControlTarget {
         board: &Q35Board,
         nvram: Option<Arc<X86PFlash>>,
         sound: Option<Arc<HdaPci>>,
+        camera: Option<Arc<CameraLink>>,
         shutdown: Option<Arc<HvShutdown>>,
     ) -> Self {
         let power_button =
@@ -207,6 +209,7 @@ impl WindowsControlTarget {
             ahci: board.ahci.clone(),
             xhci: board.xhci.clone(),
             sound,
+            camera,
             ramfb: board.ramfb.clone(),
             com1: Arc::clone(&board.com1),
             net_card: None,
@@ -277,6 +280,9 @@ impl VmControlTarget for WindowsControlTarget {
         if let Some(sound) = &self.sound {
             sound.set_paused(true);
         }
+        if let Some(camera) = &self.camera {
+            camera.set_paused(true);
+        }
         self.pause_picture(true);
         let nvme = self.nvme_primary.iter().chain(&self.nvme_extras);
         let stick = self.xhci.as_ref().and_then(|x| x.stick.as_ref());
@@ -294,6 +300,9 @@ impl VmControlTarget for WindowsControlTarget {
         }
         if let Some(sound) = &self.sound {
             sound.set_paused(false);
+        }
+        if let Some(camera) = &self.camera {
+            camera.set_paused(false);
         }
         self.pause_picture(false);
         Ok(())

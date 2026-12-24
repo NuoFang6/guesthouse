@@ -60,7 +60,8 @@ fn stops(test: &str, append: &str, paused: bool) -> Option<(Option<Duration>, Du
         initrd: files.join("initrd"),
         append: format!("console=ttyS0 panic=-1 quiet{append}"),
     };
-    let parts = Parts { vmm, sound_helper: None, tpm: files.join("none"), start: Some(start) };
+    let parts =
+        Parts { vmm, sound_helper: None, camera_helper: None, tpm: files.join("none"), start: Some(start) };
     let running = Arc::new(Running::with(parts));
     let name = &own_name(test);
     let id = vm_id(name);

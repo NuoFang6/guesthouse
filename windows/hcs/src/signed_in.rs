@@ -9,13 +9,16 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
-    GetTokenInformation, TOKEN_QUERY, TOKEN_STATISTICS, TOKEN_USER, TokenStatistics, TokenUser,
+    GetTokenInformation, TOKEN_ACCESS_MASK, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
+    TOKEN_STATISTICS, TOKEN_USER, TokenStatistics, TokenUser,
 };
 use windows_sys::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 /// The account that Windows' services run as.
 const SYSTEM: &str = "S-1-5-18";
+/// What it takes to start a program with a token.
+const RIGHTS: TOKEN_ACCESS_MASK = TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY;
 /// What Windows says for the console's session while there is none.
 const NO_SESSION: u32 = u32::MAX;
 
@@ -62,10 +65,15 @@ pub fn is_the_system() -> Result<bool> {
     Ok(user_of(&own_token()?)? == SYSTEM)
 }
 
+/// Whoever runs this process, for a program that is started for them in the way that a service does it.
+pub fn of_this_process() -> Result<SignedIn> {
+    of(own_token()?)
+}
+
 fn own_token() -> Result<OwnedHandle> {
     let mut token: HANDLE = null_mut();
     // SAFETY: the pseudo-handle for this process needs no closing, and `token` is a place for the handle.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+    if unsafe { OpenProcessToken(GetCurrentProcess(), RIGHTS, &mut token) } == 0 {
         return Err(Error::last("Opening this process's token"));
     }
     // SAFETY: a new handle that nothing else owns.

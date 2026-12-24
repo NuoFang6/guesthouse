@@ -210,7 +210,7 @@ fn the_vmm_reads_from_the_words_what_was_meant() {
         let needs = needs(settings, record, launch).unwrap();
         let words = needs.line.into_iter().map(|word| word.into_string().unwrap());
         let pipes = pipes();
-        let of_pipes = pipes.words().into_iter().chain(pipes.sound_words());
+        let of_pipes = pipes.words().into_iter().chain(pipes.sound_words()).chain(pipes.camera_words());
         // By its keeper, with made up numbers.
         let network = needs.network.iter().flat_map(|_| ["--net-helper-handles", "section=4"]);
         let tpm = needs.tpm.iter().flat_map(|_| ["--tpm-handles", "requests=12"]);
@@ -235,6 +235,7 @@ fn the_vmm_reads_from_the_words_what_was_meant() {
         frames: pipe(config.frame_sock),
         input: pipe(config.input_sock),
         sound: pipe(config.sound_sock),
+        camera: pipe(config.camera_sock),
     };
     assert_eq!(read_pipes, pipes());
     assert_eq!(config.xhci, Some(true));
@@ -438,6 +439,13 @@ fn a_machine_as_the_app_makes_it_is_told_everything_that_is_missing() {
         assert!(refused.contains(said), "{refused}");
     }
     assert_eq!(refused.matches("; ").count(), 3, "{refused}");
+}
+
+#[test]
+fn the_cameras_pipe_is_no_containers_either() {
+    let pipe = r"\\.\pipe\guesthouse-test-camera-7";
+    assert_eq!(pipes().camera_words(), ["--camera-sock", pipe]);
+    assert_eq!(Pipes::in_a_container(PIPES_INSIDE, "guesthouse-test", "7").camera, pipe);
 }
 
 #[test]

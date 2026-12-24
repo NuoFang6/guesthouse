@@ -150,6 +150,7 @@ impl Main {
             UiAction::HardwareToggleNested => {
                 self.edit(|d| d.nested_virtualization = !d.nested_virtualization)
             }
+            UiAction::HardwareToggleCamera => self.edit(|d| d.camera = !d.camera),
             UiAction::HardwareToggleNative => self.edit(|d| {
                 d.vmm_backend = match d.vmm_backend {
                     VmmBackend::HyperV => VmmBackend::Native,

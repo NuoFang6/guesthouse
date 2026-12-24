@@ -52,6 +52,8 @@ features = [
     "Win32_System_Diagnostics_Debug",
     # The process list, to find winlogon, whose token an administrator reads a worker's account with.
     "Win32_System_Diagnostics_ToolHelp",
+    # The variables of the user whom a program is started for.
+    "Win32_System_Environment",
     "Win32_System_HostComputeNetwork",
     "Win32_System_HostComputeSystem",
     "Win32_System_Hypervisor",

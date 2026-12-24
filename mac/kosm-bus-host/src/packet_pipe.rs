@@ -30,8 +30,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::Storage::FileSystem::{
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, PIPE_ACCESS_DUPLEX, ReadFile,
-    SECURITY_ANONYMOUS, WriteFile,
+    FILE_ACCESS_RIGHTS, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_ANONYMOUS, WriteFile,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
@@ -142,18 +142,27 @@ impl PacketPipe {
 
     /// The served end once more, for a program that is to read the packets in this one's place and can't send any.
     pub fn for_a_reader(&self) -> io::Result<OwnedHandle> {
+        self.once_more(FILE_GENERIC_READ)
+    }
+
+    /// The same for a program that answers too.
+    pub fn for_a_helper(&self) -> io::Result<OwnedHandle> {
+        self.once_more(FILE_GENERIC_READ | FILE_GENERIC_WRITE)
+    }
+
+    fn once_more(&self, rights: FILE_ACCESS_RIGHTS) -> io::Result<OwnedHandle> {
         let mut copy = HANDLE::default();
         // SAFETY: our own pipe, a pseudo-handle that needs no closing, and a place for the copy, which is owned at
         // once.
         unsafe {
             let this = GetCurrentProcess();
-            let (rights, options) = (FILE_GENERIC_READ.0, DUPLICATE_HANDLE_OPTIONS(0));
+            let (rights, options) = (rights.0, DUPLICATE_HANDLE_OPTIONS(0));
             DuplicateHandle(this, raw(&self.pipe), this, &raw mut copy, rights, false, options)?;
             Ok(OwnedHandle::from_raw_handle(copy.0))
         }
     }
 
-    /// The end that was made by [`Self::for_a_reader`], in the program that it was handed to.
+    /// The end that was made by [`Self::for_a_reader`] or [`Self::for_a_helper`], in the program that it was handed to.
     pub fn handed_down(pipe: OwnedHandle) -> io::Result<Self> {
         Self::over(pipe)
     }
@@ -253,7 +262,12 @@ impl PacketPipe {
 
     /// Sends a packet if there is room for it at once, and says whether there was.
     pub fn send(&self, packet: &[u8]) -> io::Result<bool> {
-        let sent = self.request(&self.sent, Some(Duration::ZERO), |pipe, overlapped| {
+        self.send_within(packet, Duration::ZERO)
+    }
+
+    /// The same for a packet that may wait this long for room.
+    pub fn send_within(&self, packet: &[u8], patience: Duration) -> io::Result<bool> {
+        let sent = self.request(&self.sent, Some(patience), |pipe, overlapped| {
             // SAFETY: `request` sees it to its end before the structure and the packet go.
             unsafe { WriteFile(pipe, Some(packet), None, Some(overlapped)) }
         })?;

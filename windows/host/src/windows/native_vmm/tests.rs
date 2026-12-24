@@ -12,6 +12,7 @@ use needs::{built, for_every_container, skipped, vmm_and_kernel};
 use std::fs;
 use std::sync::mpsc::RecvTimeoutError;
 
+mod camera;
 mod console;
 mod ends;
 mod guest;
@@ -49,6 +50,7 @@ impl Folder {
             program: PathBuf::from(std::env::var_os("ComSpec").unwrap()),
             keeper: Keeper::Nothing,
             sound: None,
+            camera: None,
             network: None,
             tpm: None,
             partitions: None,
@@ -299,8 +301,13 @@ fn a_forward_that_cannot_be_made_is_left_out() {
     let start =
         Start::Kernel { kernel: folder.path("kernel"), initrd: folder.path("initrd"), append: "".into() };
     let vmm = PathBuf::from(std::env::var_os("ComSpec").unwrap());
-    let running =
-        Running::with(Parts { vmm, sound_helper: None, tpm: folder.path("none"), start: Some(start) });
+    let running = Running::with(Parts {
+        vmm,
+        sound_helper: None,
+        camera_helper: None,
+        tpm: folder.path("none"),
+        start: Some(start),
+    });
     let ready = ready(&settings, &running).unwrap();
     assert_eq!(ready.network.unwrap().forwards, [(ssh, 22), (free, 80)]);
     let [Event::Note(way), Event::Note(leads), Event::Problem(is_busy), Event::Problem(is_ssh)] =
@@ -359,7 +366,13 @@ fn real_with(
     let record = Record { guest, installed: true, ..Record::load(&settings.disk).unwrap() };
     record.save(&settings.disk).unwrap();
     let tpm = tpm.unwrap_or_else(|| folder.path("none"));
-    Some(ready(&settings, &Running::with(Parts { vmm, sound_helper, tpm, start })).unwrap())
+    Some(
+        ready(
+            &settings,
+            &Running::with(Parts { vmm, sound_helper, camera_helper: built(CAMERA_HELPER), tpm, start }),
+        )
+        .unwrap(),
+    )
 }
 
 struct Ends<'a>(&'a Watched, &'a str);
