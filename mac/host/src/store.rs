@@ -691,6 +691,12 @@ fn default_modes(folder: &Path) -> Vec<String> {
         .unwrap_or_else(|| DEFAULT_MODES.iter().rev().map(|mode| mode.to_string()).collect())
 }
 
+/// The mode kept by `remember_screen_mode`, if there is one.
+pub(crate) fn last_screen_mode(folder: &Path) -> Option<String> {
+    let mode = fs::read_to_string(folder.join(SCREEN_MODE_FILE)).ok()?.trim().to_string();
+    mode_size(&mode).is_some().then_some(mode)
+}
+
 /// The mode `first` with the standard sizes no larger behind it: a guest's driver or compositor
 /// may take the largest whatever the order, as pvg-host's own window knows. They have `first`'s
 /// refresh rate, since the Windows driver holds a full-screen program to its mode's rate. `None`

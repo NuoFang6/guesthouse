@@ -91,10 +91,17 @@ impl VmmControl for QmpControl<'_> {
     /// say is taken at its word, as a stop that went through and is then rolled back would leave a
     /// held guest with nothing offering Continue.
     fn stop(&self) -> io::Result<Stop> {
+        self.stop_with_warning().map(|(stop, _)| stop)
+    }
+
+    fn stop_with_warning(&self) -> io::Result<(Stop, Option<io::Error>)> {
         let asked = self.ask(&Qmp::bare("stop"));
         match self.state() {
-            Some(state) if is_paused(&state) => Ok(Stop::Held),
-            None => asked.map(|_| Stop::Unconfirmed(silent())),
+            Some(state) if is_paused(&state) => {
+                let warning = asked.err().filter(|err| err.kind() != io::ErrorKind::NotConnected);
+                Ok((Stop::Held, warning))
+            }
+            None => asked.map(|_| (Stop::Unconfirmed(silent()), None)),
             Some(state) => {
                 Err(asked.err().unwrap_or_else(|| io::Error::other(format!("QEMU says {state}."))))
             }

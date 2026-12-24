@@ -4,6 +4,7 @@
 //! apartment as a .NET pool thread is in.
 
 use super::native::wide;
+use crate::viewer::com_dispatch::{OwnedDispatch, Variant};
 use std::ffi::c_void;
 use windows_sys::Win32::Foundation::{SysAllocString, SysFreeString};
 use windows_sys::Win32::System::Com::{
@@ -18,16 +19,6 @@ const DISPATCH_METHOD: u16 = 1;
 const DISPATCH_PROPERTYGET: u16 = 2;
 const VT_I4: u16 = 3;
 const VT_BSTR: u16 = 8;
-const VT_DISPATCH: u16 = 9;
-
-/// A VARIANT as COM lays it out: its type, three reserved words, and two pointers' worth of value.
-#[repr(C)]
-struct Variant {
-    vt: u16,
-    reserved: [u16; 3],
-    value: usize,
-    extra: usize,
-}
 
 #[repr(C)]
 struct DispParams {
@@ -71,48 +62,32 @@ enum Arg<'a> {
 }
 
 /// An IDispatch, released when dropped.
-struct Dispatch(*mut c_void);
-
-impl Drop for Dispatch {
-    fn drop(&mut self) {
-        // SAFETY: a reference this program holds.
-        unsafe { (self.calls().release)(self.0) };
-    }
-}
+struct Dispatch(OwnedDispatch);
 
 impl Dispatch {
     fn calls(&self) -> &DispatchCalls {
         // SAFETY: a COM object starts with its table of methods.
-        unsafe { &**(self.0 as *mut *const DispatchCalls) }
+        unsafe { &**(self.0.as_ptr() as *mut *const DispatchCalls) }
     }
 
     /// A new object of the class that goes by this name.
     fn create(class: &str) -> Option<Self> {
         let mut clsid = GUID::from_u128(0);
         let mut object = std::ptr::null_mut();
-        // SAFETY: the reference Windows gives is the Dispatch's.
+        // SAFETY: the reference Windows gives is the Dispatch's when both calls succeed.
         unsafe {
-            (CLSIDFromProgID(wide(class).as_ptr(), &mut clsid) >= 0
+            let ok = CLSIDFromProgID(wide(class).as_ptr(), &mut clsid) >= 0
                 && CoCreateInstance(&clsid, std::ptr::null_mut(), CLSCTX_SERVER, &IID_IDISPATCH, &mut object)
-                    >= 0
-                && !object.is_null())
-            .then_some(Self(object))
+                    >= 0;
+            OwnedDispatch::from_created(ok, object).map(Self)
         }
     }
 
     /// The object a member gives.
     fn object(&self, name: &str, flags: u16, args: &[Arg]) -> Option<Self> {
-        let mut result = self.call(name, flags, args)?;
-        let object = result.value as *mut c_void;
-        let given = result.vt == VT_DISPATCH && !object.is_null();
-        // SAFETY: the object is the variant's, which is cleared here: it gets a reference of its own first.
-        unsafe {
-            if given {
-                ((**(object as *mut *const DispatchCalls)).add_ref)(object);
-            }
-            VariantClear(&mut result);
-        }
-        given.then_some(Self(object))
+        let result = self.call(name, flags, args)?;
+        // SAFETY: result is an owned VARIANT from Invoke; VariantClear releases its reference.
+        unsafe { OwnedDispatch::from_variant(result, VariantClear) }.map(Self)
     }
 
     /// The text of a property, "" when it has none.
@@ -151,7 +126,7 @@ impl Dispatch {
         // SAFETY: the names, arguments and result live through the calls; the strings made are freed here.
         unsafe {
             if (self.calls().get_ids_of_names)(
-                self.0,
+                self.0.as_ptr(),
                 &IID_NULL,
                 names.as_ptr(),
                 1,
@@ -181,7 +156,7 @@ impl Dispatch {
             };
             let mut result = Variant { vt: 0, reserved: [0; 3], value: 0, extra: 0 };
             let status = (self.calls().invoke)(
-                self.0,
+                self.0.as_ptr(),
                 id,
                 &IID_NULL,
                 LOCALE_USER_DEFAULT,

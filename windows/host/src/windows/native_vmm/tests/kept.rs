@@ -29,11 +29,9 @@ fn new_machine(folder: &Folder, guest: Guest) -> BootSettings {
     }
     let installer = (guest == Guest::Linux).then_some(installer);
     Record { guest, installer, ..Record::default() }.save(&disk).unwrap();
-    BootSettings {
-        gpu: GpuChoice::None,
-        vmm_backend: VmmBackend::Native,
-        ..BootSettings::new("guesthouse-test-state", disk)
-    }
+    // Nobody's own machine has this name, as a start ends what runs under it.
+    let name = format!("guesthouse-test-state-{}", std::process::id());
+    BootSettings { gpu: GpuChoice::None, vmm_backend: VmmBackend::Native, ..BootSettings::new(&name, disk) }
 }
 
 fn read(file: &Path) -> Option<String> {

@@ -95,17 +95,26 @@ impl VmmControl for NativeControl {
     /// says. One from before it did, and no answer, have it asked where the guest stands. If it doesn't
     /// say that either, the guest may well be held. A VM on its way out doesn't run, and isn't held.
     fn stop(&self) -> io::Result<Stop> {
+        self.stop_with_warning().map(|(stop, _)| stop)
+    }
+
+    fn stop_with_warning(&self) -> io::Result<(Stop, Option<io::Error>)> {
         let answer = self.put(&json!({"op": "stop"}), STOP_TIMEOUT)?;
         let held = answer.as_ref().ok().and_then(|reply| reply["paused"].as_bool());
-        let Err(why) = answer.and_then(parse_ok) else { return Ok(Stop::Held) };
+        let Err(why) = answer.and_then(parse_ok) else {
+            return Ok((Stop::Held, None));
+        };
         if held == Some(true) {
-            return Ok(Stop::Held);
+            return Ok((Stop::Held, Some(said(why))));
         }
         match self.client.status() {
-            Ok(status) if status.paused => Ok(Stop::Held),
+            Ok(status) if status.paused => {
+                let warning = matches!(why, RpcError::Refused(_)).then(|| said(why));
+                Ok((Stop::Held, warning))
+            }
             Ok(_) => Err(said(why)),
             Err(silent) if held == Some(false) || has_ended(&silent) || self.is_gone() => Err(said(why)),
-            Err(_) => Ok(Stop::Unconfirmed(said(why))),
+            Err(_) => Ok((Stop::Unconfirmed(said(why)), None)),
         }
     }
 

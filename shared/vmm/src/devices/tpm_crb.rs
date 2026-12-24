@@ -242,6 +242,9 @@ impl CrbState {
     }
 }
 
+/// `TPM2_Startup(TPM_SU_CLEAR)`.
+const STARTUP_CLEAR: [u8; 12] = [0x80, 1, 0, 0, 0, 12, 0, 0, 1, 0x44, 0, 0];
+
 enum DeferredAction {
     None,
     SetLocality(u8),
@@ -284,6 +287,20 @@ impl TpmCrb {
     pub fn shutdown(&self) -> bool {
         self.backend.shutdown();
         self.backend.saved()
+    }
+
+    /// Starts the TPM as firmware does, for a machine that has none, and returns when it has. The guest must not run
+    /// yet. If this fails, the guest can still try it by itself.
+    pub fn start_up(&self) {
+        let answer = self.backend.execute(&STARTUP_CLEAR);
+        // Only the code, as an answer can be long.
+        let code = answer.get(6..10);
+        if code != Some(&proto::TPM_RC_SUCCESS.to_be_bytes()[..]) {
+            eprintln!(
+                "guesthouse-vmm: {} didn't start: its answer is {code:02x?}",
+                self.backend.backend_name()
+            );
+        }
     }
 
     /// Short name of the active TPM backend (`"swtpm"`, `"builtin-tpm2"` or `"TPM"`).

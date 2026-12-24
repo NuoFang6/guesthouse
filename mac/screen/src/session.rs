@@ -21,6 +21,7 @@ use crate::ffi::{
 };
 use crate::input_bridge::{FastInputPath, InputConn, InputState};
 mod apps;
+pub(crate) use apps::{FineWheel, fine_wheel, turn_wheel};
 mod callbacks;
 use crate::pipeline::metal::MetalState;
 use crate::pipeline::pacing::{Intervals, Presentations, write_display_jsonl};
@@ -36,7 +37,7 @@ use crate::status::{
 use callbacks::*;
 use guesthouse_core::store;
 use libc::{c_char, c_double, c_int, c_void};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -95,6 +96,7 @@ pub struct ScreenSession {
     frames: Mutex<FrameState>,
     layer_idle: Condvar,
     visible: AtomicBool,
+    apps_visible: AtomicBool,
     fullscreen: AtomicBool,
     apps: AtomicBool,
     route_override: RouteOverride,
@@ -103,6 +105,7 @@ pub struct ScreenSession {
     // Keep ownership of the displayed GPU slot on one route after switching back.
     use_metal: AtomicBool,
     cells: Mutex<guesthouse_window_cells_core::Model>,
+    explorer_cells: Mutex<HashSet<String>>,
     metal: Arc<(Mutex<MetalState>, Condvar)>,
     ticker_stop: Arc<(Mutex<bool>, Condvar)>,
     present_thread: Mutex<Option<thread::JoinHandle<()>>>,
@@ -194,6 +197,7 @@ impl ScreenSession {
                 on_output_retry: Some(cb_output_retry),
                 on_will_terminate: Some(cb_will_terminate),
                 app_pins: Some(apps::pins),
+                on_app_targets: Some(apps::targets),
             };
             let suite = ScreenPrefs::shared_suite().map(cstr);
             let ui = unsafe {
@@ -226,6 +230,7 @@ impl ScreenSession {
                 sub: Mutex::new(0),
                 layer_idle: Condvar::new(),
                 visible: AtomicBool::new(false),
+                apps_visible: AtomicBool::new(false),
                 fullscreen: AtomicBool::new(false),
                 route_override,
                 metal_cursor_env: metal_cfg.metal_cursor,
@@ -233,6 +238,7 @@ impl ScreenSession {
                 use_metal: AtomicBool::new(initial_app.is_some() || force_metal),
                 apps: AtomicBool::new(initial_app.is_some()),
                 cells: Mutex::default(),
+                explorer_cells: Mutex::default(),
                 frames: Mutex::new(FrameState {
                     slots: Vec::new(),
                     generation: 0,
@@ -299,9 +305,9 @@ impl ScreenSession {
         }
     }
 
-    /// Nobody can see the machine's window. App windows are other windows, so with them it draws.
+    /// The desktop and its app windows report occlusion independently.
     fn covered(&self) -> bool {
-        !self.visible.load(Ordering::Acquire) && !self.apps.load(Ordering::Acquire)
+        !self.visible.load(Ordering::Acquire) && !self.apps_visible.load(Ordering::Acquire)
     }
 
     fn present_loop(self: &Arc<Self>) {
@@ -354,6 +360,10 @@ impl ScreenSession {
                 }
                 for r in done {
                     self.release_slot(r.generation, r.slot);
+                }
+                if !ok && replay && !m.stop && m.retry_replay(step) {
+                    // A hidden or resizing layer can refuse immediately. A new frame wakes us sooner.
+                    drop(cv.wait_timeout(m, Duration::from_millis(50)).unwrap());
                 }
             }
             if replay {
@@ -586,6 +596,7 @@ impl ScreenSession {
         let mut inp = self.input.lock().unwrap();
         let active = self.metal_cursor_env
             && (fs || inp.pointer_taken)
+            && !inp.apps_active
             && self.route_override != RouteOverride::ForceLayer;
         inp.fullscreen = fs;
         inp.metal_cursor_active = active;
@@ -918,6 +929,7 @@ impl AgentEvents for SessionAgentEvents {
         }
         *s.status.lock().unwrap() = st;
         *s.share.lock().unwrap() = shares.get(&s.machine.id).cloned().unwrap_or_default();
+        apps::notify_connected(&s);
         s.refresh_ui();
     }
 
@@ -932,6 +944,7 @@ impl AgentEvents for SessionAgentEvents {
             unsafe { gh_screen_app_terminate() };
         }
         let before = std::mem::replace(&mut *s.status.lock().unwrap(), status.clone());
+        apps::notify_state();
         if let Some(why) = status.held_up(&before) {
             unsafe { gh_screen_ui_alert(s.ui, cstr("May Not Shut Down").as_ptr(), cstr(why).as_ptr()) };
         }

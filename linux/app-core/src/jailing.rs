@@ -19,6 +19,9 @@ use std::process::{Command, Stdio};
 pub const LAUNCHER: &str = "guesthouse-jail";
 /// The row's line about the jail, in the run folder. Empty or missing is a whole jail.
 pub(crate) const NOTE_FILE: &str = "jail-note";
+/// What the row says when Landlock and seccomp are on, without namespaces around the VM.
+pub(crate) const WITHOUT_NAMESPACES: &str =
+    "Jailed, without namespaces: bubblewrap can't make them on this PC.";
 const CHECK_SECONDS: &str = "10";
 /// QEMU only knows `-sandbox` if it was built with seccomp, and it stops at `-version` either way.
 const SANDBOX_QUESTION: [&str; 3] = ["-sandbox", "on", "-version"];
@@ -39,6 +42,7 @@ const ALLOW_HINT: &str = "To start this machine anyway, turn on \"Start without 
 pub struct Offer {
     pub support: Support,
     pub namespaces: bool,
+    pub direct_namespaces: bool,
     pub qemu_sandbox: bool,
     pub sound_socket: Option<PathBuf>,
 }
@@ -49,6 +53,7 @@ impl Offer {
         Self {
             support: Support { landlock_abi: 0, seccomp: false },
             namespaces: false,
+            direct_namespaces: false,
             qemu_sandbox: false,
             sound_socket: None,
         }
@@ -59,6 +64,7 @@ impl Offer {
         Self {
             support: Support::probe(),
             namespaces: sandbox_runs(),
+            direct_namespaces: guesthouse_jail::unprivileged_namespaces(),
             qemu_sandbox: has_sandbox(&plan.qemu),
             sound_socket: plan.sound.as_ref().and_then(|_| sound_socket()),
         }
@@ -89,7 +95,7 @@ pub struct Choice {
 }
 
 fn without_namespaces(plan: &VmPlan, landlock_abi: u32) -> String {
-    let mut note = "Jailed, without namespaces: bubblewrap can't make them on this PC.".to_owned();
+    let mut note = WITHOUT_NAMESPACES.to_owned();
     // Namespaces hide the session bus and the rest. Without them, only a newer Landlock can, or
     // QEMU getting its sockets from the launcher, which it can't with sound.
     if landlock_abi < SOCKETS_BY_PATH_ABI && !plan.can_pass_unix_sockets() {
@@ -108,7 +114,7 @@ fn short_of(plan: &VmPlan, landlock_abi: u32) -> Vec<&'static str> {
     parts.iter().filter(|(short, _)| *short).map(|(_, words)| *words).collect()
 }
 
-fn with_what_it_lacks(note: String, plan: &VmPlan, landlock_abi: u32) -> String {
+pub(crate) fn with_what_it_lacks(note: String, plan: &VmPlan, landlock_abi: u32) -> String {
     let short = short_of(plan, landlock_abi);
     if short.is_empty() {
         return note;
@@ -191,7 +197,7 @@ mod tests {
             support: Support { landlock_abi, seccomp: true },
             namespaces,
             qemu_sandbox: true,
-            sound_socket: None,
+            ..Offer::nothing()
         }
     }
 

@@ -25,7 +25,7 @@ It's early. It's test signed, so the guest runs with test signing on, and it has
 - B4G4R4A4 textures, which 11.1 also asks for, aren't offered. `CheckFormatSupport` says so.
 - Direct3D 12 stops at feature level 12_1. See [Feature levels](#feature-levels).
 - Multisampling is 4x only. 2x, 8x and 16x aren't offered.
-- The driver offers no video decoder, so video is decoded on the CPU.
+- Direct3D 11 video decode offers progressive H.264, HEVC Main and Main10, VP9 profiles 0 and 2 and AV1 profile 0 (NV12, and P010 for 10 bits) when the Mac accepts them. There is no tone mapping for HDR. [Testing DXVA](DXVA.md) covers the host check, limits and guest test. The separate Media Foundation transform takes H.264, HEVC, VP9 and AV1.
 - A process can hold about 1 GiB of GPU memory and 16,384 objects. A program that wants more gets out-of-memory.
 - Some programs fail to make a swap chain with "Failed to find an output". I'm looking at that now.
 - No Direct3D 9 driver of its own. Direct3D 9 goes through Windows' Direct3D 9 on 12. The package also carries a Direct3D 12 runtime (`ruxnd3d12.dll`), a Vulkan 1.4 driver (`ruxnvk.dll`) and an OpenGL 4.6 driver (`ruxngl.dll`), which [BUILDING.md](BUILDING.md) says how to build. Browsers get OpenGL ES through ANGLE on Direct3D 11.

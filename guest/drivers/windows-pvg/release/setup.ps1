@@ -296,7 +296,7 @@ function Install {
 
     try { Start-DisplayResize } catch { Fail 0xe0000004 "The display helper could not be set up: $($_.Exception.Message)" }
     try { & (Join-Path $app 'media.ps1') install } catch { Fail 0xe0000005 "Video decoder setup failed: $($_.Exception.Message)" }
-    Say 'Media Foundation has the Guesthouse H.264 and HEVC decoder'
+    Say 'Media Foundation has the Guesthouse video decoder'
     Remove-EarlierCopies
 
     Tell-Host 'guesthouse: driver installed'

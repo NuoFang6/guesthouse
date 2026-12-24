@@ -222,7 +222,7 @@ pub fn launch(app: &mut App, machine: String, program: String) {
     };
     app.show_machine(id);
     app.tab = TabId::Apps;
-    if entry.is_busy() && !entry.is_running() && entry.state != "starting" {
+    if entry.is_busy() && !entry.is_running() && !matches!(entry.state.as_str(), "starting" | "paused") {
         app.set_toast("Wait until Windows is running or resume the machine, then try again.", true);
         return;
     }

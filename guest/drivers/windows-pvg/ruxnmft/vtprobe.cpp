@@ -1,22 +1,25 @@
 // SPDX-License-Identifier: MIT
 //
-// vtprobe: decodes H.264 and HEVC Annex-B streams through ruxnmft.dll (IMFTransform
+// vtprobe: decodes H.264, HEVC, VP9 and AV1 streams through ruxnmft.dll (IMFTransform
 // backed by Mac VideoToolbox hardware decoding over com.ruxn.guesthouse.vdec),
 // checks NV12 pixels, then converts NV12 -> BGRA8 on the GPU via Track 7a's
 // ID3D11VideoProcessor::VideoProcessorBlt and checks final RGB quadrant accuracy.
 //
 //   vtprobe.exe [H264_FILE HEVC_FILE]           one picture each, as above
 //   vtprobe.exe --cadence [N]                   N numbered 1080p frames without decoder input (default 60)
-//   vtprobe.exe --play STREAM h264|hevc W H [N]  registered COM, draw presentation frames 0..N-1 in a numbered GDI window
-//   vtprobe.exe --order STREAM h264|hevc W H    a stream of many access units (STREAM.idx: offset, size and
+//   vtprobe.exe --registered [CODEC]            check registration, report current support separately
+//   vtprobe.exe --seek-av1 hidden.av1           start, seek and resume with the sequence header outside the key sample
+//   vtprobe.exe --fallback FILE                 check that the source reader can use another VP9 or AV1 decoder
+//   vtprobe.exe --play STREAM CODEC W H [N]     registered COM, draw presentation frames 0..N-1 in a numbered GDI window
+//   vtprobe.exe --order STREAM CODEC W H        a stream of many access units (STREAM.idx: offset, size and
 //                                                presentation time in 1/60 s per line, as tools/mac-cost/vdec-bench
 //                                                writes them) fed one at a time with times and durations, output
 //                                                taken after each, drained at the end: every frame once, in
 //                                                presentation order, with its duration
-//   vtprobe.exe --restart STREAM h264|hevc W H KEY   pause before input 15 for a helper restart,
+//   vtprobe.exe --restart STREAM CODEC W H KEY  pause before input 15 for a helper restart,
 //                                                expect one discontinuity at presentation index KEY
 //   vtprobe.exe --sets STREAM h264|hevc W H BYTES   as --order with this prefix only in the media type
-//   vtprobe.exe --resize STREAM h264|hevc W H NEW_W NEW_H   as --order, expect one format change
+//   vtprobe.exe --resize STREAM CODEC W H NEW_W NEW_H   as --order, expect one size change
 
 #include <windows.h>
 #include <dwmapi.h>
@@ -42,6 +45,12 @@
 DEFINE_GUID(CLSID_RuxnVdecMft, 0x9d7a2f10, 0x6b22, 0x4c11, 0x88, 0x10, 0x52, 0x55, 0x58, 0x4e, 0x56, 0x01);
 
 typedef HRESULT (WINAPI *PFN_DLL_GET_CLASS_OBJECT)(REFCLSID, REFIID, void **);
+
+struct Codec { const char *name; const GUID *sub; };
+static const Codec codecs[] = {
+	{"h264", &MFVideoFormat_H264}, {"hevc", &MFVideoFormat_HEVC},
+	{"vp9", &MFVideoFormat_VP90}, {"av1", &MFVideoFormat_AV1}
+};
 
 static int near_u8(unsigned got, unsigned want, int tol)
 {
@@ -256,26 +265,47 @@ static void nv12_bgrx(const BYTE *nv, DWORD *pixels, UINT w, UINT h, UINT column
 }
 #endif
 
-static void convert_frame(const BYTE *nv, UINT w, UINT h, DWORD *pixels, UINT width, UINT height)
+struct Colour {
+	UINT32 range = MFNominalRange_16_235, matrix = MFVideoTransferMatrix_BT709;
+	void read(IMFMediaType *mt) {
+		range = MFGetAttributeUINT32(mt, MF_MT_VIDEO_NOMINAL_RANGE, 0);
+		matrix = MFGetAttributeUINT32(mt, MF_MT_YUV_MATRIX, 0);
+		printf("  range=%u matrix=%u primaries=%u transfer=%u\n", range, matrix,
+		       MFGetAttributeUINT32(mt, MF_MT_VIDEO_PRIMARIES, 0),
+		       MFGetAttributeUINT32(mt, MF_MT_TRANSFER_FUNCTION, 0));
+	}
+};
+
+static void convert_frame(const BYTE *nv, UINT w, UINT h, DWORD *pixels, UINT width, UINT height, Colour c)
 {
 	UINT first = 0;
+	bool full = c.range == MFNominalRange_0_255;
+	bool sd = c.matrix == MFVideoTransferMatrix_BT601;
+	bool wide = c.matrix == MFVideoTransferMatrix_BT2020_10;
 #if defined(__aarch64__)
-	if (w == width && h == height) {
+	if (!full && !sd && !wide && w == width && h == height) {
 		first = w & ~7u;
 		nv12_bgrx(nv, pixels, w, h, first);
 		if (first == w) return;
 	}
 #endif
 	// Scaled windows, non-ARM64 builds and any remaining columns.
+	struct Coefficients { int rv, gu, gv, bu; };
+	static const Coefficients rgb[][2] = {
+		{{459, 55, 136, 541}, {403, 48, 120, 475}}, // BT.709, limited and full
+		{{409, 100, 208, 516}, {359, 88, 183, 454}}, // BT.601
+		{{430, 48, 167, 548}, {377, 42, 146, 482}}, // BT.2020
+	};
+	const auto &k = rgb[sd ? 1 : wide ? 2 : 0][full];
 	for (UINT y = 0; y < height; ++y) {
 		UINT row = y * h / height;
 		const BYTE *uv = nv + w * h + (row / 2) * w;
 		for (UINT x = first; x < width; ++x) {
 			UINT col = x * w / width;
-			int l = 298 * (nv[row * w + col] - 16) + 128;
+			int l = (full ? 256 : 298) * (nv[row * w + col] - (full ? 0 : 16)) + 128;
 			int u = uv[col & ~1u] - 128, v = uv[col | 1u] - 128;
-			pixels[y * width + x] = (clip((l + 459 * v) >> 8) << 16) |
-				(clip((l - 55 * u - 136 * v) >> 8) << 8) | clip((l + 541 * u) >> 8);
+			pixels[y * width + x] = (clip((l + k.rv * v) >> 8) << 16) |
+				(clip((l - k.gu * u - k.gv * v) >> 8) << 8) | clip((l + k.bu * u) >> 8);
 		}
 	}
 }
@@ -384,9 +414,9 @@ public:
 		if (composed && hz >= 90) min_spacing = 0.75 / 60;
 		return true;
 	}
-	void prepare(const BYTE *nv, UINT w, UINT h, unsigned id) {
+	void prepare(const BYTE *nv, UINT w, UINT h, unsigned id, Colour colour) {
 		pump_messages();
-		convert_frame(nv, w, h, pixels, width, height);
+		convert_frame(nv, w, h, pixels, width, height, colour);
 		// Keep the original clip and low byte on top. A second signature
 		// carries the high byte so long runs have unique desktop markers.
 		for (int y = 0; y < 48; ++y) {
@@ -456,6 +486,7 @@ class Presenter {
 		std::vector<BYTE> bytes;
 		unsigned id;
 		LONGLONG pts;
+		Colour colour;
 	};
 	Frame ring[6];
 	unsigned capacity = 6;
@@ -480,7 +511,7 @@ public:
 				if (!count) break;
 				Frame &f = ring[head];
 				lock.unlock();
-				view.prepare(f.bytes.data(), w, h, f.id);
+				view.prepare(f.bytes.data(), w, h, f.id, f.colour);
 				ok = view.show(f.pts, deadline);
 				lock.lock();
 				head = (head + 1) % capacity;
@@ -496,7 +527,7 @@ public:
 			if (submitted) Sleep(100);
 		});
 	}
-	bool push(const BYTE *data, size_t bytes, unsigned id, LONGLONG pts) {
+	bool push(const BYTE *data, size_t bytes, unsigned id, LONGLONG pts, Colour colour = {}) {
 		std::unique_lock<std::mutex> lock(mutex);
 		changed.wait(lock, [&]{ return failed || count < capacity; });
 		if (failed) return false;
@@ -507,6 +538,7 @@ public:
 		f.bytes.assign(data, data + bytes);
 		f.id = id;
 		f.pts = pts;
+		f.colour = colour;
 		lock.lock();
 		if (failed) return false;
 		count++;
@@ -543,7 +575,10 @@ static int run_order(PFN_DLL_GET_CLASS_OBJECT get_co, const char *path, const ch
 		     bool display, int limit = 0, UINT new_w = 0, UINT new_h = 0, UINT header = 0, int restart = -1)
 {
 	printf("=== order %s (%s %ux%u) ===\n", path, codec, W, H);
-	const GUID *subtype = !strcmp(codec, "hevc") ? &MFVideoFormat_HEVC : &MFVideoFormat_H264;
+	const GUID *subtype = nullptr;
+	for (const auto &c : codecs) if (!strcmp(codec, c.name)) subtype = c.sub;
+	if (!subtype) { printf("  expected h264, hevc, vp9 or av1\n"); return 1; }
+	bool temporal = subtype == &MFVideoFormat_VP90 || subtype == &MFVideoFormat_AV1;
 	DWORD bs_len = 0;
 	BYTE *bs = read_file(path, &bs_len);
 	char idx_path[MAX_PATH];
@@ -552,16 +587,20 @@ static int run_order(PFN_DLL_GET_CLASS_OBJECT get_co, const char *path, const ch
 	if (!bs || !idx) { printf("  cannot read %s or %s\n", path, idx_path); return 1; }
 	static unsigned long off[MAX_AU], len[MAX_AU], pts[MAX_AU];
 	static int seen[MAX_AU];
-	int n = 0, needed = limit;
+	int n = 0, needed = limit, pictures = 0;
+	constexpr unsigned long hidden = ~0ul; // -1 in the index for a unit with no shown picture
 	// B-frames in the requested interval can depend on a later presentation time.
 	// Keep the reference input but do not count it towards the display deadline.
 	bool indexed[MAX_AU] = {};
 	DWORD largest = 0;
 	while (n < MAX_AU && fscanf(idx, "%lu %lu %lu", &off[n], &len[n], &pts[n]) == 3) {
-		if (off[n] > bs_len || len[n] > bs_len - off[n] || pts[n] >= MAX_AU) { printf("  bad index line %d\n", n); return 1; }
+		if (off[n] > bs_len || !len[n] || len[n] > bs_len - off[n] ||
+		    (pts[n] >= MAX_AU && !(temporal && pts[n] == hidden))) { printf("  bad index line %d\n", n); return 1; }
 		if (len[n] > largest) largest = len[n];
+		if (pts[n] == hidden) { n++; continue; }
 		if (indexed[pts[n]]) { printf("  duplicate presentation index\n"); return 1; }
 		indexed[pts[n]] = true;
+		pictures++;
 		if (limit && pts[n] < (unsigned)limit) needed--;
 		n++;
 		if (limit && !needed) break;
@@ -569,7 +608,7 @@ static int run_order(PFN_DLL_GET_CLASS_OBJECT get_co, const char *path, const ch
 	fclose(idx);
 	if (needed) { printf("  incomplete presentation interval\n"); return 1; }
 
-	if (!n || !W || !H || (W | H) & 1 || W > 8192 || H > 8192) return 1;
+	if (!pictures || !W || !H || (display && ((W | H) & 1)) || W > 8192 || H > 8192) return 1;
 	Presenter playback;
 	IClassFactory *cf = NULL; IMFTransform *mft = NULL;
 	HRESULT hr = get_co ? get_co(CLSID_RuxnVdecMft, IID_IClassFactory, (void **)&cf) :
@@ -578,9 +617,14 @@ static int run_order(PFN_DLL_GET_CLASS_OBJECT get_co, const char *path, const ch
 	hr = cf->CreateInstance(NULL, __uuidof(IMFTransform), (void **)&mft);
 	cf->Release();
 	if (FAILED(hr) || !mft) { printf("  CreateInstance failed: 0x%08lx\n", (unsigned long)hr); return 1; }
+	Colour colour;
 	for (int i = 0; i < 2; i++) {
 		IMFMediaType *mt = NULL;
-		MFCreateMediaType(&mt);
+		if (i && temporal) {
+			hr = mft->GetOutputAvailableType(0, 0, &mt);
+			if (FAILED(hr)) { mft->Release(); free(bs); return 1; }
+			colour.read(mt);
+		} else MFCreateMediaType(&mt);
 		mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
 		mt->SetGUID(MF_MT_SUBTYPE, i ? MFVideoFormat_NV12 : *subtype);
 		if (!i && header) {
@@ -597,16 +641,19 @@ static int run_order(PFN_DLL_GET_CLASS_OBJECT get_co, const char *path, const ch
 		if (FAILED(hr)) { printf("  Set%sType failed: 0x%08lx\n", i ? "Output" : "Input", (unsigned long)hr); mft->Release(); return 1; }
 	}
 	const LONGLONG step = 10000000LL / 60;
-	DWORD out_bytes = W * H + W * ((H + 1) / 2);
+	DWORD out_bytes = ((W + 1) & ~1u) * (H + (H + 1) / 2);
 	bool resized = false;
+	int last_change = -1;
 	IMFSample *in_samp = NULL, *out_samp = NULL;
 	IMFMediaBuffer *in_buf = NULL, *out_buf = NULL;
+	IMFSample *untimed = NULL;
 	MFCreateSample(&in_samp); MFCreateMemoryBuffer(largest, &in_buf); in_samp->AddBuffer(in_buf);
+	MFCreateSample(&untimed); untimed->AddBuffer(in_buf);
 	MFCreateSample(&out_samp); MFCreateMemoryBuffer(out_bytes, &out_buf); out_samp->AddBuffer(out_buf);
 
 
 	int ready = 0;
-	double deadline = (limit ? limit : n) / 60.0;
+	double deadline = (limit ? limit : pictures) / 60.0;
 	if (display) playback.start(W, H, deadline);
 	else playback.clock.start_clock();
 	int gaps = 0, resumed = -1;
@@ -620,8 +667,9 @@ static int run_order(PFN_DLL_GET_CLASS_OBJECT get_co, const char *path, const ch
 			DWORD status = 0;
 			HRESULT h = mft->ProcessOutput(0, 1, &odb, &status);
 			if (h == MF_E_TRANSFORM_NEED_MORE_INPUT) return;
-			if (h == MF_E_TRANSFORM_STREAM_CHANGE && new_w && !resized && got &&
+			if (h == MF_E_TRANSFORM_STREAM_CHANGE && last_change != got && (temporal || new_w) &&
 			    odb.dwStatus == MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE) {
+				last_change = got;
 				DWORD input = 0, output = 0;
 				if (FAILED(mft->GetInputStatus(0, &input)) || input ||
 				    FAILED(mft->GetOutputStatus(&output)) || output) {
@@ -632,9 +680,12 @@ static int run_order(PFN_DLL_GET_CLASS_OBJECT get_co, const char *path, const ch
 				err = mft->GetOutputAvailableType(0, 0, &mt);
 				if (FAILED(err)) return;
 				err = MFGetAttributeSize(mt, MF_MT_FRAME_SIZE, &w, &hgt);
-				if (w != new_w || hgt != new_h) err = MF_E_INVALIDMEDIATYPE;
-				if (MFGetAttributeUINT32(mt, MF_MT_VIDEO_NOMINAL_RANGE, 0) != MFNominalRange_16_235 ||
-				    MFGetAttributeUINT32(mt, MF_MT_YUV_MATRIX, 0) != MFVideoTransferMatrix_BT709)
+				if (w != (resized ? new_w : W) || hgt != (resized ? new_h : H)) {
+					if (resized || !got || !new_w || w != new_w || hgt != new_h) err = MF_E_INVALIDMEDIATYPE;
+					resized = true;
+				} else if (!temporal) err = MF_E_INVALIDMEDIATYPE;
+				colour.read(mt);
+				if (!temporal && (colour.range != MFNominalRange_16_235 || colour.matrix != MFVideoTransferMatrix_BT709))
 					err = MF_E_INVALIDMEDIATYPE;
 				if (SUCCEEDED(err)) err = mft->SetOutputType(0, mt, MFT_SET_TYPE_TEST_ONLY);
 				if (SUCCEEDED(err)) err = mft->SetOutputType(0, mt, 0);
@@ -644,7 +695,7 @@ static int run_order(PFN_DLL_GET_CLASS_OBJECT get_co, const char *path, const ch
 					err = E_FAIL; return;
 				}
 				MFT_OUTPUT_STREAM_INFO info = {};
-				out_bytes = w * hgt * 3 / 2;
+				out_bytes = ((w + 1) & ~1u) * (hgt + (hgt + 1) / 2);
 				if (FAILED(mft->GetOutputStreamInfo(0, &info)) || info.cbSize != out_bytes) {
 					err = E_FAIL; return;
 				}
@@ -656,7 +707,6 @@ static int run_order(PFN_DLL_GET_CLASS_OBJECT get_co, const char *path, const ch
 				err = out_samp->RemoveAllBuffers();
 				if (SUCCEEDED(err)) err = out_samp->AddBuffer(next);
 				if (FAILED(err)) return;
-				resized = true;
 				printf("  format change after %d frames to %ux%u\n", got, w, hgt);
 				continue;
 			}
@@ -687,10 +737,11 @@ static int run_order(PFN_DLL_GET_CLASS_OBJECT get_co, const char *path, const ch
 			if (display) {
 				BYTE *nv = NULL;
 				if (FAILED(out_buf->Lock(&nv, NULL, NULL))) { err = E_FAIL; return; }
-				unsigned base = (H > 1080 ? 512 : 0) + (!strcmp(codec, "hevc") ? 256 : 0);
+				unsigned base = (H > 1080 ? 512 : 0) + (temporal ? 1024 : 0) +
+					(subtype == &MFVideoFormat_HEVC || subtype == &MFVideoFormat_AV1 ? 256 : 0);
 				unsigned ordinal = limit ? (unsigned)k + 1 : (unsigned)got;
 				unsigned mark = base | (ordinal & 255) | ((ordinal >> 8) << 16);
-				bool ok = playback.push(nv, used, mark, t);
+				bool ok = playback.push(nv, used, mark, t, colour);
 				out_buf->Unlock();
 				if (!ok) { err = E_FAIL; return; }
 			}
@@ -702,19 +753,22 @@ static int run_order(PFN_DLL_GET_CLASS_OBJECT get_co, const char *path, const ch
 		memcpy(p, bs + off[i], len[i]);
 		in_buf->Unlock();
 		in_buf->SetCurrentLength(len[i]);
-		in_samp->SetSampleTime((LONGLONG)pts[i] * 10000000LL / 60);
-		in_samp->SetSampleDuration(step);
+		IMFSample *sample = pts[i] == hidden ? untimed : in_samp;
+		if (pts[i] != hidden) {
+			sample->SetSampleTime((LONGLONG)pts[i] * 10000000LL / 60);
+			sample->SetSampleDuration(step);
+		}
 		if (restart >= 0 && i == 15) {
 			printf("  restart the lane decoder now (10 seconds)\n");
 			fflush(stdout);
 			Sleep(10000);
 		}
 		ULONGLONG start = restart >= 0 ? GetTickCount64() : 0;
-		hr = mft->ProcessInput(0, in_samp, 0);
+		hr = mft->ProcessInput(0, sample, 0);
 		if (hr == MF_E_NOTACCEPTING) {
 			pull();
 			if (FAILED(err)) break;
-			hr = mft->ProcessInput(0, in_samp, 0);
+			hr = mft->ProcessInput(0, sample, 0);
 		}
 		ULONGLONG elapsed_ms = restart >= 0 ? GetTickCount64() - start : 0;
 		if (elapsed_ms > longest) longest = elapsed_ms;
@@ -736,50 +790,72 @@ static int run_order(PFN_DLL_GET_CLASS_OBJECT get_co, const char *path, const ch
 
 	int missing = 0;
 	for (int i = 0; i < n; i++)
-		if (!seen[pts[i]]) missing++;
-	in_buf->Release(); in_samp->Release(); out_buf->Release(); out_samp->Release(); mft->Release(); free(bs);
-	bool pass = err == S_OK && got == n && !backwards && !missing && !doubled && !foreign && !bad_duration && !bad_size;
+		if (pts[i] != hidden && !seen[pts[i]]) missing++;
+	untimed->Release(); in_buf->Release(); in_samp->Release(); out_buf->Release(); out_samp->Release(); mft->Release(); free(bs);
+	bool pass = err == S_OK && got == pictures && !backwards && !missing && !doubled && !foreign && !bad_duration && !bad_size;
 	if (restart >= 0) {
 		printf("  discontinuities=%d resumed=%d longest_input_ms=%llu\n", gaps, resumed, longest);
 		// Frames in the old decoder and the dependent pictures are lost.
 		pass = err == S_OK && gaps == 1 && resumed == restart && missing && seen[0] &&
 		       !backwards && !doubled && !foreign && !bad_duration && !bad_size && longest < 11000;
 		for (int i = 0; i < n; ++i)
-			if (pts[i] >= (unsigned)restart && !seen[pts[i]]) pass = false;
+			if (pts[i] != hidden && pts[i] >= (unsigned)restart && !seen[pts[i]]) pass = false;
 	}
 	if (new_w && !resized) pass = false;
-	if (display && playback.submitted != (limit ? limit : n)) pass = false;
+	if (display && playback.submitted != (limit ? limit : pictures)) pass = false;
 	printf("  frames %d/%d, after drain %d, backwards %d, missing %d, doubled %d, foreign %d, wrong duration %d, "
 	       "wrong size %d, lag max %d access units, error 0x%08lx\n",
-	       got, n, got - before_drain, backwards, missing, doubled, foreign, bad_duration, bad_size, lag_max,
+	       got, pictures, got - before_drain, backwards, missing, doubled, foreign, bad_duration, bad_size, lag_max,
 	       (unsigned long)err);
 	printf("  order: %s\n", pass ? "PASS" : "FAIL");
 	return pass ? 0 : 1;
 }
 
-// Require both codec registrations and a creatable COM server in this process.
-static int registered(bool expected)
+// A player can hold the port or the Mac can lack a decoder while the class stays registered.
+static int registered(bool expected, const char *only)
 {
-	for (const GUID *sub : { &MFVideoFormat_H264, &MFVideoFormat_HEVC }) {
-		MFT_REGISTER_TYPE_INFO in = { MFMediaType_Video, *sub }, out = { MFMediaType_Video, MFVideoFormat_NV12 };
+	IMFTransform *mft = NULL;
+	HRESULT hr = CoCreateInstance(CLSID_RuxnVdecMft, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&mft));
+	printf("CoCreateInstance=%08lx\n", (unsigned long)hr);
+	if (expected ? FAILED(hr) : hr != REGDB_E_CLASSNOTREG) {
+		if (mft) mft->Release();
+		return 1;
+	}
+	bool checked = false, pass = true;
+	for (const auto &codec : codecs) {
+		if (only && strcmp(only, codec.name)) continue;
+		checked = true;
+		MFT_REGISTER_TYPE_INFO in = { MFMediaType_Video, *codec.sub }, out = { MFMediaType_Video, MFVideoFormat_NV12 };
 		CLSID *ids = NULL;
 		UINT32 n = 0;
-		HRESULT hr = MFTEnum(MFT_CATEGORY_VIDEO_DECODER, 0, &in, &out, NULL, &ids, &n);
+		hr = MFTEnum(MFT_CATEGORY_VIDEO_DECODER, 0, &in, &out, NULL, &ids, &n);
 		bool found = false;
 		if (SUCCEEDED(hr)) for (UINT32 i = 0; i < n; ++i)
 			if (IsEqualGUID(ids[i], CLSID_RuxnVdecMft)) found = true;
 		CoTaskMemFree(ids);
-		printf("codec=%08lx enumerated=%d hr=%08lx\n", sub->Data1, found, (unsigned long)hr);
-		if (FAILED(hr) || found != expected) return 1;
+		bool supported = false;
+		if (mft) {
+			IMFMediaType *mt = NULL;
+			if (FAILED(MFCreateMediaType(&mt))) { pass = false; break; }
+			mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+			mt->SetGUID(MF_MT_SUBTYPE, *codec.sub);
+			HRESULT test = mft->SetInputType(0, mt, MFT_SET_TYPE_TEST_ONLY);
+			mt->Release();
+			supported = SUCCEEDED(test);
+			if (!supported && (test != MF_E_INVALIDMEDIATYPE ||
+			    codec.sub == &MFVideoFormat_H264 || codec.sub == &MFVideoFormat_HEVC)) pass = false;
+		}
+		printf("%s codec=%08lx enumerated=%d supported=%d hr=%08lx\n",
+		       codec.name, codec.sub->Data1, found, supported, (unsigned long)hr);
+		if (FAILED(hr) || found != expected) pass = false;
 	}
-	IMFTransform *mft = NULL;
-	HRESULT hr = CoCreateInstance(CLSID_RuxnVdecMft, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&mft));
-	printf("CoCreateInstance=%08lx\n", (unsigned long)hr);
 	if (mft) mft->Release();
-	return expected ? FAILED(hr) : hr != REGDB_E_CLASSNOTREG;
+	return !checked || !pass;
 }
 
 int synthetic();
+int fallback(const char *path);
+int seek_av1(IClassFactory *factory, const BYTE *clip, DWORD size);
 
 int main(int argc, char **argv)
 {
@@ -791,9 +867,12 @@ int main(int argc, char **argv)
 		return frames > 0 && frames <= 255 ? cadence(frames) : 1;
 	}
 	if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET))) return 1;
-	if (argc == 2 && (!strcmp(argv[1], "--synthetic") || !strcmp(argv[1], "--registered") || !strcmp(argv[1], "--unregistered"))) {
+	bool check_fallback = argc == 3 && !strcmp(argv[1], "--fallback");
+	if (check_fallback || (argc == 2 && !strcmp(argv[1], "--synthetic")) ||
+	    ((argc == 2 || argc == 3) && (!strcmp(argv[1], "--registered") || !strcmp(argv[1], "--unregistered")))) {
 		if (FAILED(CoInitializeEx(NULL, COINIT_MULTITHREADED))) return 1;
-		int rc = !strcmp(argv[1], "--synthetic") ? synthetic() : registered(!strcmp(argv[1], "--registered"));
+		int rc = check_fallback ? fallback(argv[2]) : !strcmp(argv[1], "--synthetic") ? synthetic() :
+			registered(!strcmp(argv[1], "--registered"), argc == 3 ? argv[2] : NULL);
 		MFShutdown();
 		CoUninitialize();
 		return rc;
@@ -810,6 +889,17 @@ int main(int argc, char **argv)
 	HMODULE dll = LoadLibraryExW(L"ruxnmft.dll", NULL, LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
 	PFN_DLL_GET_CLASS_OBJECT get_co = dll ? (PFN_DLL_GET_CLASS_OBJECT)(void *)GetProcAddress(dll, "DllGetClassObject") : NULL;
 	if (!get_co) { printf("FAIL: cannot load ruxnmft.dll\n"); return 1; }
+	if (argc == 3 && !strcmp(argv[1], "--seek-av1")) {
+		IClassFactory *factory = NULL;
+		if (FAILED(get_co(CLSID_RuxnVdecMft, IID_PPV_ARGS(&factory)))) return 1;
+		DWORD size = 0;
+		BYTE *clip = read_file(argv[2], &size);
+		int rc = seek_av1(factory, clip, size);
+		free(clip);
+		factory->Release();
+		MFShutdown();
+		return rc;
+	}
 	if (argc == 7 && !strcmp(argv[1], "--restart")) {
 		int key = atoi(argv[6]);
 		if (key <= 15 || key >= MAX_AU) return 1;
@@ -826,7 +916,7 @@ int main(int argc, char **argv)
 	}
 	if (argc == 8 && !strcmp(argv[1], "--resize")) {
 		UINT w = (UINT)atoi(argv[6]), h = (UINT)atoi(argv[7]);
-		if (!w || !h || (w | h) & 1 || w > 8192 || h > 8192) return 1;
+		if (!w || !h || w > 8192 || h > 8192) return 1;
 		int rc = run_order(get_co, argv[2], argv[3], (UINT)atoi(argv[4]), (UINT)atoi(argv[5]), false, 0, w, h);
 		MFShutdown();
 		return rc;

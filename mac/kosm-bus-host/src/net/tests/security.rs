@@ -170,10 +170,12 @@ fn t_net_2_gso_small_mss_256_descriptors_dropped_fast_and_bounded() {
         shm.ring_hdr_at(tx_ring as usize).head.store(TX_BATCH_LIMIT as u64, Ordering::Release);
     }
 
+    ShmRegion::take_copy_counts();
     let t0 = Instant::now();
     let drained = engine.drain_guest_tx_batch();
     let elapsed = t0.elapsed();
 
+    assert_eq!(ShmRegion::take_copy_counts().0, 0, "the descriptor alone rules out this MSS");
     assert_eq!(drained, 256);
     assert_eq!(stats.gso_drops.load(Ordering::Acquire), 256);
     assert!(

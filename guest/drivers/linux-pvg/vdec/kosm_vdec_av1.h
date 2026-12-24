@@ -446,13 +446,14 @@ static bool av1_put_motion(struct bs_writer *w, bool translation, bool high_prec
 	}
 	const int shift = 16 - precision;
 	const int32_t round = k % 3 == 2 ? 1 << 16 : 0, sub = k % 3 == 2 ? 1 << precision : 0;
+	if (value < INT32_MIN + round) return false;
 	const int32_t mx = 1 << abs_bits, v = (value - round) >> shift;
 	if ((value - round) & ((1 << shift) - 1) || v < -mx || v > mx) return false;
 	/* Below `count`, near `r`, and coded from the nearer end. */
 	const uint32_t count = 2u * (uint32_t)mx + 1u;
-	int32_t near = (before >> shift) - sub + mx;
-	if (near < 0 || near >= (int32_t)count) return false;
-	const uint32_t r = (uint32_t)near, x = (uint32_t)(v + mx);
+	int32_t previous = (before >> shift) - sub + mx;
+	if (previous < 0 || previous >= (int32_t)count) return false;
+	const uint32_t r = (uint32_t)previous, x = (uint32_t)(v + mx);
 	av1_put_subexp(w, count, r << 1 <= count ? av1_recenter(r, x) : av1_recenter(count - 1u - r, count - 1u - x));
 	return true;
 }
@@ -738,7 +739,7 @@ static bool av1_build(struct bs_writer *au, struct kosm_av1 *a, const VADecPictu
 		if (slot != AV1_NO_SLOT && !key_shown) av1_set_slots(&frame, slots_at, 1u << slot);
 		const size_t from = au->len;
 		av1_put_obu(au, 6, &frame);
-		if (slot == AV1_NO_SLOT) {
+		if (slot == AV1_NO_SLOT && !au->oom) {
 			bs_put_raw_bytes(&a->waiting, au->buf + from, au->len - from);
 			a->waiting_slots_at = slots_at + 8u * (au->len - from - frame.len);
 			a->waiting_picture = next;

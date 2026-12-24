@@ -13,6 +13,7 @@ pub(super) fn build_audio_helper(
     let mut args = vec![
         NativeHelperKind::Audio.subcommand().to_owned(),
         "--detached".to_owned(),
+        "--one-session".to_owned(),
         "--socket".to_owned(),
         socket.display().to_string(),
         "--name".to_owned(),

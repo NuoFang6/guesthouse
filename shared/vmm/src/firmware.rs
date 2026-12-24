@@ -55,6 +55,10 @@ fn write_uniform_file_range(file: &File, mut offset: u64, end: u64, byte: u8) ->
     while offset < end {
         let take = ((end - offset) as usize).min(chunk.len());
         file.write_all_at(&chunk[..take], offset)?;
+        #[cfg(test)]
+        if tests::STOP_AFTER_CHUNK.replace(false) {
+            return Err(io::Error::other("interrupted flash extension"));
+        }
         offset += take as u64;
     }
     Ok(())
@@ -514,6 +518,8 @@ pub struct PFlashNvram {
 struct PFlashNvramInner {
     storage: SparseFlashStorage,
     file: Option<File>,
+    /// Clearing CFI status does not put missing bytes back into the file.
+    retry: Option<std::ops::Range<usize>>,
     wcycle: u8,
     cmd: u8,
     status: u8,
@@ -545,8 +551,7 @@ impl PFlashNvram {
         }
         let storage = SparseFlashStorage::load_from_file(&file, PFLASH1_SIZE as usize, cur_len as usize)?;
         if cur_len < PFLASH1_SIZE {
-            file.set_len(PFLASH1_SIZE)?;
-            // Initialize newly extended NVRAM tail to 0xFF (erased NOR flash state).
+            // Grow only as the erased bytes reach the file. A later open resumes at EOF.
             write_uniform_file_range(&file, cur_len, PFLASH1_SIZE, 0xff)?;
         }
         Ok(Self::new_inner(storage, Some(file), PFLASH_SECTOR_SIZE))
@@ -563,7 +568,6 @@ impl PFlashNvram {
             let to_read = cur_len.min(size);
             let s = SparseFlashStorage::load_from_file(f, size, to_read)?;
             if cur_len < size {
-                f.set_len(size as u64)?;
                 write_uniform_file_range(f, cur_len as u64, size as u64, 0xff)?;
             }
             s
@@ -581,6 +585,7 @@ impl PFlashNvram {
             inner: Mutex::new(PFlashNvramInner {
                 storage,
                 file,
+                retry: None,
                 wcycle: 0,
                 cmd: 0x00,
                 status: STATUS_READY,
@@ -598,9 +603,17 @@ impl PFlashNvram {
 
     /// Flush backing `vars.fd` to stable storage.
     pub fn sync(&self) -> io::Result<()> {
-        let inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
         if let Some(ref f) = inner.file {
-            f.sync_data()?;
+            if let Some(range) = &inner.retry {
+                inner.storage.persist_range(f, range.start, range.end)?;
+            }
+            if let Err(err) = f.sync_data() {
+                // A writeback error need not recur and does not identify the lost bytes.
+                inner.retry = Some(0..inner.storage.len());
+                return Err(err);
+            }
+            inner.retry = None;
         }
         Ok(())
     }
@@ -620,6 +633,9 @@ impl PFlashNvramInner {
         if let Some(ref f) = self.file {
             let end = offset.saturating_add(len).min(self.storage.len());
             if offset < end && self.storage.persist_range(f, offset, end).is_err() {
+                let retry = self.retry.get_or_insert(offset..end);
+                retry.start = retry.start.min(offset);
+                retry.end = retry.end.max(end);
                 self.status |= STATUS_PROG_ERR;
             }
         }

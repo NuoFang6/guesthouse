@@ -44,6 +44,7 @@ NTSTATUS ruxnwddm_destroy_device(RUXNWDDM_DEVICE *dev)
 {
 	if (!dev)
 		return STATUS_SUCCESS;
+	ruxnwddm_video_exit(dev);
 	kosm_device_close(dev);
 	if (dev->client)
 		pvg_client_close(dev->client);
