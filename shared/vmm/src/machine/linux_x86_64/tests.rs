@@ -21,6 +21,7 @@ use crate::machine::q35::{
 use crate::machine::{CliParseOutcome, DiskController, DiskCowMode, DiskSpec, PciSlotPlan};
 use crate::mem::FakeStage2Mapper;
 use crate::pci::ecam::PciEcamDevice;
+use crate::skipped::skipped;
 use crate::traits::{FakeIoeventRegistry, MsiMessage};
 
 #[derive(Default)]
@@ -588,7 +589,7 @@ fn pre_jail_bind_splits_and_ovmf_flash_loader_work_cleanly() {
 #[test]
 fn live_kvm_end_to_end_q35_platform_boots_minimal_guest_when_kvm_available() {
     if !Path::new("/dev/kvm").exists() {
-        return;
+        return skipped("no /dev/kvm");
     }
     let Ok(vm) = KvmVm::new(KvmVmConfig {
         create_irqchip: true,
@@ -597,7 +598,7 @@ fn live_kvm_end_to_end_q35_platform_boots_minimal_guest_when_kvm_available() {
         identity_map_addr: Some(X86_KVM_IDENTITY_MAP_ADDR),
         ..Default::default()
     }) else {
-        return;
+        return skipped("/dev/kvm can't be used");
     };
 
     let dir = tempfile::tempdir_in("/tmp").unwrap();

@@ -170,3 +170,14 @@ fn the_free_pages_between_those_that_are_kept_are_found() {
     assert_eq!(find(&[range(0, 100)], 10, 50), None);
     assert_eq!(find(&[range(0, 10), range(50, 60)], 10, 50), Some((10, 50)));
 }
+
+#[test]
+fn who_has_to_stop_leaves_the_rest_alone() {
+    let mem = Arc::new(GuestMemory::new_shm(0, 256 * MIB as usize).unwrap());
+    let guest = Arc::new(Guest::default());
+    *guest.mem.lock().unwrap() = Arc::downgrade(&mem);
+    mem.set_guest_side(Arc::clone(&guest) as _);
+    let stopped = || guest.asked.lock().unwrap().len() == 2;
+    assert_eq!(mem.discard_range_until(2 * MIB, 250 * MIB as usize, stopped), Some(128 * MIB as usize));
+    assert_eq!(*guest.asked.lock().unwrap(), [(2 * MIB, 64 * MIB), (66 * MIB, 64 * MIB)]);
+}

@@ -16,12 +16,14 @@ use crate::arch::x86_64::layout::{PORT_COM1_BASE, PORT_PM_BASE};
 use crate::hypervisor::whp::tests::one_at_a_time;
 use crate::machine::{DiskController, DiskCowMode, DiskSpec, HypervMode, NetGuestFwd};
 use crate::sandbox::SandboxStatus;
+use crate::skipped::skipped;
 use guesthouse_jail::windows::applied;
 use guesthouse_jail::windows::from_inside::Part;
 
 mod confined;
 mod control;
 mod firmware;
+mod first_use;
 mod gives_back;
 mod screen;
 mod small_reads;
@@ -182,13 +184,6 @@ fn initrd(program: Vec<u8>) -> Vec<u8> {
     archive
 }
 
-/// Say that this test doesn't run. The test runner keeps what a good test prints to itself, but not this.
-fn skipped(why: &str) {
-    use std::io::Write as _;
-    let thread = std::thread::current();
-    let _ = writeln!(std::io::stderr(), "skipped: {}: {why}", thread.name().unwrap_or_default());
-}
-
 /// A guest that hangs must fail its test, not hang it.
 fn end_after(machine: &WindowsMachine, limit: Duration) {
     let late = machine.vcpus.remote();
@@ -303,7 +298,10 @@ fn boot_in(
     programs: &[Vec<u8>],
     meanwhile: impl FnOnce(&WindowsMachine, &File),
 ) -> Option<(String, Duration, Vec<u8>)> {
-    let kernel = kernel().filter(|_| can_run())?;
+    if !can_run() {
+        return None;
+    }
+    let kernel = kernel()?;
     let file = |name: &str| place.folder.join(name);
     let (console, from, to) = (file("console.log"), file("from.img"), file("to.img"));
     // One after the other. The machine reads it again at each restart.

@@ -8,6 +8,7 @@ use crate::net::tests::{TempDir, prepare_test_engine};
 use crate::os_poll::Event;
 use guesthouse_kosm_bus_proto::net_rx_ring_offset;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
