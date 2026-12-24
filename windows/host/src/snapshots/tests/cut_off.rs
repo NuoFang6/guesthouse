@@ -122,11 +122,11 @@ fn a_disk_that_is_in_use_does_not_keep_the_machine_from_starting() {
     assert_eq!(repair(&m.disk, &fake), Ok(false));
 }
 
-/// A disk that isn't being merged isn't even opened.
+/// A disk that isn't being merged is only asked what it's made on.
 #[test]
-fn no_other_disk_is_looked_at() {
-    struct Nothing;
-    impl Disks for Nothing {
+fn no_other_disk_is_changed() {
+    struct Asked;
+    impl Disks for Asked {
         fn differencing(&self, _: &Path, _: &Path) -> Result<(), String> {
             unreachable!()
         }
@@ -139,19 +139,19 @@ fn no_other_disk_is_looked_at() {
         fn set_parent(&self, _: &Path, _: &Path) -> Result<(), String> {
             unreachable!()
         }
-        fn parent_of(&self, _: &Path) -> Result<PathBuf, String> {
-            unreachable!()
+        fn parent_of(&self, child: &Path) -> Result<PathBuf, String> {
+            Fake::default().parent_of(child)
         }
     }
     let m = machine("cut-off-others");
     let fake = Fake::default();
-    assert_eq!(repair(&m.disk, &Nothing), Ok(false), "without a snapshot");
+    assert_eq!(repair(&m.disk, &Asked), Ok(false), "without a snapshot");
     let first = take(&m.disk, "one", 1, &fake).unwrap();
-    assert_eq!(repair(&m.disk, &Nothing), Ok(false), "on a snapshot that is there for the user");
+    assert_eq!(repair(&m.disk, &Asked), Ok(false), "on a snapshot that is there for the user");
     take(&m.disk, "two", 2, &fake).unwrap();
     revert(&m.disk, first, &fake).unwrap();
     delete(&m.disk, first, &fake).unwrap();
-    assert_eq!(repair(&m.disk, &Nothing), Ok(false), "on a deleted one that another is made on too");
+    assert_eq!(repair(&m.disk, &Asked), Ok(false), "on a deleted one that another is made on too");
 }
 
 /// The same on real disks through virtdisk, with a block written into the files, as attaching a disk to write to

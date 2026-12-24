@@ -5,6 +5,7 @@ use serde_json::json;
 use std::cell::Cell;
 
 mod cut_off;
+mod went_back;
 
 /// Disks as files of JSON: a disk's own writes, and its parent by path with the parent's generation
 /// when it was made. A merge changes the parent's generation, so a disk made on it before no longer
@@ -96,6 +97,7 @@ impl Disks for Fake {
     }
 
     fn parent_of(&self, child: &Path) -> Result<PathBuf, String> {
+        self.not_in_use()?;
         let disk = read_file(child)?;
         disk["parent"].as_str().map(PathBuf::from).ok_or_else(|| "it has no parent".into())
     }

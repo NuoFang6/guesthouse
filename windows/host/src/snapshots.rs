@@ -13,6 +13,11 @@
 //! one can be made on it, so what it's doing is written in the index first, and `repair` finishes or
 //! undoes it after a crash. The index is written last, through a file of its own renamed over it.
 //!
+//! After a crash as the machine went back, the index still names the snapshot from before, and older versions
+//! went on with that. A merge by such an index would write into a snapshot that is kept, and a file that another
+//! disk needs would be deleted. So the disks themselves are asked what they're made on, by `repair` and again
+//! before a file is merged into or deleted.
+//!
 //! A merge gives both disks a new identity, the parent first, twice on its way. If the power fails in the
 //! few milliseconds between, the machine's disk names a parent that isn't there any more and doesn't open.
 //! All that the machine wrote is still in the two files, in the second case only in the deleted snapshot's. So
@@ -94,6 +99,12 @@ fn copy_if_there(from: &Path, to: &Path) -> Result<(), String> {
     }
 }
 
+fn remove_if_there(file: &Path) -> Result<(), String> {
+    fs::remove_file(file).or_else(|error| {
+        if error.kind() == ErrorKind::NotFound { Ok(()) } else { Err(format!("{}: {error}", file.display())) }
+    })
+}
+
 fn rename(from: &Path, to: &Path) -> Result<(), String> {
     fs::rename(from, to).map_err(|error| format!("Moving {} to {}: {error}", from.display(), to.display()))
 }
@@ -130,8 +141,20 @@ pub fn links(disk: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
 /// has been copied from `old` to `new`, which are the machine's disks. The machine's id is its id there
 /// too, the installer a record names is the copy in the folder, and each differencing disk is told its
 /// parent's new place, then asked where it reads its parent from, as one still reading the old copy would
-/// read as the new until the old one is deleted. Nothing else may be using either.
+/// read as the new until the old one is deleted. Told by a wrong index, one would read as another disk, so the
+/// old ones are asked first. Nothing else may be using either.
 pub fn relocate(old: &Path, new: &Path, disks: &dyn Disks) -> Result<(), String> {
+    for (child, parent) in links(old)? {
+        let reads = disks.parent_of(&child)?;
+        if !is_one_file(&reads, &parent) {
+            return Err(format!(
+                "{} is made on {}, not on {} as the list of the machine's snapshots says.",
+                child.display(),
+                reads.display(),
+                parent.display()
+            ));
+        }
+    }
     let old_folder = old.parent().unwrap_or(Path::new("."));
     let new_folder = new.parent().unwrap_or(Path::new("."));
     let index = load(new)?;
@@ -193,6 +216,85 @@ fn not_read(disk: &Path, parent: &Path, error: &str) -> String {
     )
 }
 
+/// The name that the disk of a machine that goes back is made under, with its state and its record beside it.
+/// Older versions used `new.vhdx`. What a crash of theirs left may be older than what the machine has written
+/// since, so it's never put in place.
+fn going_back(disk: &Path) -> PathBuf {
+    disk.with_extension("back.vhdx")
+}
+
+/// The disk goes last, and stays if one of those beside it can't be deleted. They are only ever made with it there,
+/// so without it they belong to a disk that has been put in place, and `repair` puts them there too.
+fn forget(new: &Path) -> Result<(), String> {
+    [state_file(new), Record::path(new), new.to_owned()].iter().try_for_each(|file| remove_if_there(file))
+}
+
+/// Puts the state and the record of a disk that has been renamed over the machine's in place too.
+fn place_beside(new: &Path, disk: &Path) -> Result<(), String> {
+    for (from, to) in [(state_file(new), state_file(disk)), (Record::path(new), Record::path(disk))] {
+        if from.exists() {
+            rename(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether both are one file, however each is written.
+fn is_one_file(a: &Path, b: &Path) -> bool {
+    same_path(a, b) || matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// The snapshot that `child` is made on, as it says itself, if the index says another one. None if it can't be
+/// asked, or is made on none of them.
+fn another_than(
+    said: Option<u64>,
+    child: &Path,
+    disk: &Path,
+    index: &Index,
+    disks: &dyn Disks,
+) -> Option<u64> {
+    let said = snapshot_disk(disk, said?);
+    let reads = disks.parent_of(child).ok().filter(|reads| !is_one_file(reads, &said))?;
+    index.snapshots.iter().map(|entry| entry.id).find(|id| is_one_file(&reads, &snapshot_disk(disk, *id)))
+}
+
+/// Makes sure that no other snapshot is made on `id`, whose file is to be merged into or deleted. Only later
+/// ones can be. So two whose disks don't open can't keep each other from being deleted.
+fn check_none_on(id: u64, disk: &Path, index: &Index, disks: &dyn Disks) -> Result<(), String> {
+    let file = snapshot_disk(disk, id);
+    for entry in index.snapshots.iter().filter(|entry| entry.id > id) {
+        let child = snapshot_disk(disk, entry.id);
+        let why = match disks.parent_of(&child) {
+            Ok(reads) if is_one_file(&reads, &file) => "it says so itself".to_owned(),
+            Err(error) if child.exists() => error,
+            _ => continue,
+        };
+        return Err(format!(
+            "The deleted snapshot's disk {} is kept for now, as {} may be made on it: {why}.",
+            file.display(),
+            child.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Makes sure that the machine's disk is made on the snapshot that the index says. By a wrong one, a snapshot
+/// that is kept would be merged into, or deleted under the disk.
+fn check_current(disk: &Path, index: &Index, disks: &dyn Disks) -> Result<(), String> {
+    let Some(id) = index.current else { return Ok(()) };
+    let (reads, said) = (disks.parent_of(disk)?, snapshot_disk(disk, id));
+    if is_one_file(&reads, &said) {
+        return Ok(());
+    }
+    Err(format!(
+        "{} is made on {}, not on {} as the list of its snapshots says. So none is taken or deleted, as that could \
+         harm one that you keep. Going back to a snapshot puts it right, without what was written since.",
+        disk.display(),
+        reads.display(),
+        said.display()
+    ))
+}
+
 /// Finishes or undoes what a crash left half done, but for a merge, which goes on when a snapshot is next
 /// deleted or gone back to. Says whether the machine's disk didn't open and does now. Nothing else may be
 /// using the machine's disks.
@@ -226,6 +328,22 @@ pub fn repair(disk: &Path, disks: &dyn Disks) -> Result<bool, String> {
         index.current = index.snapshots.remove(at).parent;
         changed = true;
     }
+    // The machine went back, and its new disk is in place. What goes with that comes after it, the index last.
+    let new = going_back(disk);
+    if !new.exists() {
+        place_beside(&new, disk)?;
+    }
+    if let Some(id) = another_than(index.current, disk, disk, &index, disks) {
+        index.current = Some(id);
+        changed = true;
+    }
+    for at in 0..index.snapshots.len() {
+        let entry = &index.snapshots[at];
+        if let Some(id) = another_than(entry.parent, &snapshot_disk(disk, entry.id), disk, &index, disks) {
+            index.snapshots[at].parent = Some(id);
+            changed = true;
+        }
+    }
     if changed {
         save(disk, &index)?;
     }
@@ -245,6 +363,7 @@ pub fn repair(disk: &Path, disks: &dyn Disks) -> Result<bool, String> {
 pub fn take(disk: &Path, label: &str, now: u64, disks: &dyn Disks) -> Result<u64, String> {
     repair(disk, disks)?;
     let mut index = load(disk)?;
+    check_current(disk, &index, disks)?;
     let id = index.next_id.max(1);
     let entry = Entry { id, label: label.to_owned(), taken: now, parent: index.current, hidden: false };
     index.next_id = id + 1;
@@ -302,8 +421,9 @@ pub fn revert(disk: &Path, id: u64, disks: &dyn Disks) -> Result<(), String> {
         return Err(format!("There's no snapshot {id}."));
     }
     let snapshot = snapshot_disk(disk, id);
-    let new = disk.with_extension("new.vhdx");
-    let _ = fs::remove_file(&new);
+    let new = going_back(disk);
+    let _ = forget(&disk.with_extension("new.vhdx"));
+    forget(&new)?;
     disks.differencing(&new, &snapshot)?;
     // The new disk's state and record are put beside it under its own name, then each is renamed over
     // the machine's.
@@ -317,18 +437,13 @@ pub fn revert(disk: &Path, id: u64, disks: &dyn Disks) -> Result<(), String> {
             Record { identity: Some(identity), ..Record::load(&new)? }.save(&new)?;
         }
         rename(&new, disk)?;
-        if state_file(&new).exists() {
-            rename(&state_file(&new), &state_file(disk))?;
-        }
-        if Record::path(&new).exists() {
-            rename(&Record::path(&new), &Record::path(disk))?;
-        }
-        Ok(())
+        place_beside(&new, disk)
     })();
     if let Err(error) = placed {
-        let _ = fs::remove_file(&new);
-        let _ = fs::remove_file(state_file(&new));
-        let _ = fs::remove_file(Record::path(&new));
+        // With the disk in place already, `repair` does the rest.
+        if new.exists() {
+            let _ = forget(&new);
+        }
         return Err(error);
     }
     index.current = Some(id);
@@ -340,6 +455,7 @@ pub fn revert(disk: &Path, id: u64, disks: &dyn Disks) -> Result<(), String> {
 pub fn delete(disk: &Path, id: u64, disks: &dyn Disks) -> Result<(), String> {
     repair(disk, disks)?;
     let mut index = load(disk)?;
+    check_current(disk, &index, disks)?;
     let Some(entry) = index.snapshots.iter_mut().find(|entry| entry.id == id && !entry.hidden) else {
         return Err(format!("There's no snapshot {id}."));
     };
@@ -349,16 +465,23 @@ pub fn delete(disk: &Path, id: u64, disks: &dyn Disks) -> Result<(), String> {
 }
 
 /// Takes away each deleted snapshot nothing is made on, and merges the machine's disk into a deleted
-/// one only it is made on. Each can free another, so it goes on until neither does.
+/// one only it is made on. Each can free another, so it goes on until neither does. One that can't go for now
+/// stays, and is an error once the others have gone.
 fn collect(disk: &Path, index: &mut Index, disks: &dyn Disks) -> Result<(), String> {
     loop {
         let mut changed = false;
+        let mut stays = Ok(());
         let hidden: Vec<Entry> = index.snapshots.iter().filter(|entry| entry.hidden).cloned().collect();
         for entry in hidden {
             let snapshots_on = index.snapshots.iter().any(|other| other.parent == Some(entry.id));
             let machine_on = index.current == Some(entry.id);
             let file = snapshot_disk(disk, entry.id);
             if snapshots_on {
+                continue;
+            }
+            check_current(disk, index, disks)?;
+            if let Err(error) = check_none_on(entry.id, disk, index, disks) {
+                stays = stays.and(Err(error));
                 continue;
             }
             if machine_on {
@@ -368,13 +491,7 @@ fn collect(disk: &Path, index: &mut Index, disks: &dyn Disks) -> Result<(), Stri
                 rename(&file, disk)?;
                 index.current = entry.parent;
             } else {
-                fs::remove_file(&file).or_else(|error| {
-                    if error.kind() == ErrorKind::NotFound {
-                        Ok(())
-                    } else {
-                        Err(format!("{}: {error}", file.display()))
-                    }
-                })?;
+                remove_if_there(&file)?;
             }
             let _ = fs::remove_file(state_file(&file));
             let _ = fs::remove_file(Record::path(&file));
@@ -383,7 +500,7 @@ fn collect(disk: &Path, index: &mut Index, disks: &dyn Disks) -> Result<(), Stri
             changed = true;
         }
         if !changed {
-            return Ok(());
+            return stays;
         }
     }
 }

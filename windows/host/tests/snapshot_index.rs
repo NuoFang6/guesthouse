@@ -63,7 +63,13 @@ impl Disks for Files {
     fn parent_of(&self, child: &Path) -> Result<PathBuf, String> {
         let text = fs::read_to_string(child).map_err(|error| error.to_string())?;
         let name = text.strip_prefix("on ").ok_or("it has no parent")?;
-        Ok(child.parent().unwrap().join(name))
+        let folder = child.parent().unwrap();
+        // The machine's own disk is beside the snapshots' folder.
+        Ok(if folder.ends_with("snapshots") {
+            folder.join(name)
+        } else {
+            folder.join("snapshots").join(name)
+        })
     }
 }
 
@@ -171,6 +177,7 @@ fn older_and_odd_indexes_read_so() {
     fs::write(index_path(disk), older).unwrap();
     assert_eq!(list(disk).unwrap(), [shown(1, "old", 5, true)]);
     fs::write(disk.parent().unwrap().join("snapshots").join("1.vhdx"), "installed").unwrap();
+    fs::write(disk, "on 1.vhdx").unwrap();
     assert_eq!(snapshots::take(disk, "next", 6, &disks), Ok(1), "with no next_id the first ID is 1 again");
     golden("08-older-then-taken.json", &index(disk));
 

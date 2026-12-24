@@ -101,12 +101,12 @@ fn a_machine_the_vmm_can_run_is_put_in_its_words() {
     assert_eq!(needed(&BootSettings { network: false, ..with }), needed(&without));
 }
 
-/// Snapshots' disks that are there and hold nothing.
+/// Snapshots' disks that are there and hold only which one they're made on.
 struct Empty;
 
 impl Disks for Empty {
-    fn differencing(&self, child: &Path, _: &Path) -> Result<(), String> {
-        fs::write(child, "").map_err(|error| error.to_string())
+    fn differencing(&self, child: &Path, parent: &Path) -> Result<(), String> {
+        fs::write(child, parent.to_str().unwrap()).map_err(|error| error.to_string())
     }
 
     fn merge_into_parent(&self, _: &Path) -> Result<(), String> {
@@ -121,8 +121,8 @@ impl Disks for Empty {
         unreachable!()
     }
 
-    fn parent_of(&self, _: &Path) -> Result<PathBuf, String> {
-        unreachable!()
+    fn parent_of(&self, child: &Path) -> Result<PathBuf, String> {
+        fs::read_to_string(child).map(PathBuf::from).map_err(|error| error.to_string())
     }
 }
 
