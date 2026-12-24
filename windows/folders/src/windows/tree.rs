@@ -33,8 +33,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, SYNCHRONIZE,
 };
-use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
-use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 use super::errno::{self, Refused, nt};
 use super::held::{Seen, list, look, set, set_raw};
@@ -234,26 +233,6 @@ impl Folder {
             // Why it wasn't renamed is what the guest has to know.
             let _ = self.make_folder(to);
         })
-    }
-
-    /// Lets the file at `path` have holes, which take no room and don't have to be filled with zeros.
-    pub fn let_have_holes(&self, path: &[u16]) -> Result<(), Refused> {
-        let file = self.file(path, false, true)?;
-        let mut returned = 0;
-        // SAFETY: the file is open for synchronous use, and nothing is given or asked back but the count.
-        let done = unsafe {
-            DeviceIoControl(
-                file.as_raw_handle(),
-                FSCTL_SET_SPARSE,
-                null(),
-                0,
-                null_mut(),
-                0,
-                &mut returned,
-                null_mut(),
-            )
-        };
-        if done == 0 { Err(std::io::Error::last_os_error().into()) } else { Ok(()) }
     }
 
     /// Changes the times of what is at `path`, each if it's given, and whether it is read-only.

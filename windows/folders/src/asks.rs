@@ -29,8 +29,6 @@ pub enum What {
     Rename = 7,
     /// To change its times and whether it's read-only.
     Change = 8,
-    /// To let the file have holes.
-    Holes = 9,
 }
 
 /// What an ask may say beside that.
@@ -47,7 +45,7 @@ pub mod flag {
 }
 
 impl What {
-    const ALL: [What; 9] = [
+    const ALL: [What; 8] = [
         What::Look,
         What::File,
         What::MakeFile,
@@ -56,7 +54,6 @@ impl What {
         What::Remove,
         What::Rename,
         What::Change,
-        What::Holes,
     ];
 
     fn flags(self) -> u8 {
@@ -65,7 +62,7 @@ impl What {
             What::MakeFile => flag::READ | flag::WRITE | flag::ANEW | flag::READ_ONLY,
             What::Remove => flag::FOLDER,
             What::Change => flag::READ_ONLY | flag::CHANGES_READ_ONLY,
-            What::Look | What::Folder | What::MakeFolder | What::Rename | What::Holes => 0,
+            What::Look | What::Folder | What::MakeFolder | What::Rename => 0,
         }
     }
 
@@ -143,7 +140,7 @@ impl Ask {
         let mut units = |count: usize| -> io::Result<Vec<u16>> {
             let mut bytes = vec![0; 2 * count];
             from.read_exact(&mut bytes)?;
-            Ok(bytes.chunks_exact(2).map(|unit| u16::from_le_bytes([unit[0], unit[1]])).collect())
+            Ok(bytes.as_chunks().0.iter().map(|unit| u16::from_le_bytes(*unit)).collect())
         };
         let (path, to) = (units(path)?, units(to)?);
         let ask = Ask {
@@ -172,8 +169,8 @@ pub struct Answer(pub [u64; ANSWER / 8]);
 impl Answer {
     pub fn write(&self, mut to: impl Write) -> io::Result<()> {
         let mut answer = [0; ANSWER];
-        for (bytes, number) in answer.chunks_exact_mut(8).zip(self.0) {
-            bytes.copy_from_slice(&number.to_le_bytes());
+        for (bytes, number) in answer.as_chunks_mut().0.iter_mut().zip(self.0) {
+            *bytes = number.to_le_bytes();
         }
         to.write_all(&answer)
     }
@@ -208,7 +205,6 @@ mod tests {
             Ask { flags: flag::FOLDER, ..ask(What::Remove, "a") },
             Ask { to: units(r"b\c"), ..ask(What::Rename, "a") },
             Ask { flags: flag::CHANGES_READ_ONLY, accessed: 1, written: i64::MAX, ..ask(What::Change, "") },
-            ask(What::Holes, "a"),
         ];
         let mut pipe = Vec::new();
         asks.iter().for_each(|ask| ask.write(&mut pipe).unwrap());
@@ -262,7 +258,6 @@ mod tests {
             ask(What::File, ""),
             ask(What::MakeFile, ""),
             ask(What::MakeFolder, ""),
-            ask(What::Holes, ""),
         ] {
             assert_eq!(
                 Ask::read(&bytes(&wrong)[..]).unwrap_err().kind(),
@@ -272,7 +267,7 @@ mod tests {
             assert!(wrong.write(Vec::new()).is_err(), "{wrong:?}");
         }
         let mut unknown = bytes(&ask(What::Look, "a"));
-        for what in [0, 10, 255] {
+        for what in [0, 9, 255] {
             unknown[0] = what;
             assert_eq!(Ask::read(&unknown[..]).unwrap_err().kind(), ErrorKind::InvalidData);
         }

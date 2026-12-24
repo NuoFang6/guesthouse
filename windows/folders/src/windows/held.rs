@@ -57,7 +57,7 @@ pub struct Seen {
 }
 
 impl Seen {
-    /// Whether it may have holes, see [`super::tree::Folder::let_have_holes`].
+    /// Whether it may have holes, where nothing is on the disk.
     pub fn may_have_holes(&self) -> bool {
         self.attributes & FILE_ATTRIBUTE_SPARSE_FILE != 0
     }

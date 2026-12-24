@@ -138,13 +138,13 @@ fn files_are_made_emptied_and_grown_through_the_container() {
     let mut started = started(&[("shared", folder.path(), false)]);
     let mut guest = connect(started.ends.remove(0), 1);
     guest.attach(0, "shared", "nobody", 0).unwrap();
-    for (fid, name, far) in [(1, "old", 0), (2, "new", 5 << 30)] {
+    for (fid, name, far) in [(1, "old", 0), (2, "new", 64 << 20)] {
         guest.walk(0, fid, &[]).unwrap();
         guest.lcreate(fid, name, open::O_RDWR | open::O_TRUNC, 0o644, 0).unwrap();
         assert_eq!(guest.write(fid, far, b"short").unwrap(), 5);
         guest.fsync(fid).unwrap();
         let seen = guest.getattr(fid, getattr::ALL).unwrap();
-        assert!(seen.size == far + 5 && seen.blocks * 512 < 16 << 20, "{seen:?}");
+        assert_eq!(seen.size, far + 5);
         assert_eq!(guest.read(fid, far, 9).unwrap(), b"short");
     }
     assert_eq!(fs::read(folder.path().join("old")).unwrap(), b"short");

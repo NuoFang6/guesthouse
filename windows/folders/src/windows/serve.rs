@@ -31,11 +31,9 @@ const MOST_MESSAGE: u32 = 128 << 10;
 /// What a guest may have open at once on one connection: names and files.
 const MOST_FIDS: usize = 16 << 10;
 const MOST_FILES: usize = 8 << 10;
-/// Windows fills what a file grows by with zeros as something is written behind it, all in one go. This much of that
-/// is nothing, and beyond it the file gets a hole there instead.
-const MOST_GAP: u64 = 1 << 20;
-/// The same for one that can have no holes, as on a memory card.
-const MOST_FILLED: u64 = 256 << 20;
+/// How far behind a file's end a guest may write. Windows fills what is between with zeros first, all in one go, and
+/// the connection waits for that.
+const MOST_GAP: u64 = 256 << 20;
 /// What a reply's own fields take before its data.
 const READ_HEADER: usize = HEADER + 4;
 /// The type of file system that Linux knows 9P by.
@@ -387,28 +385,10 @@ impl Session {
             }
         };
         let seen = held::look(file)?;
-        let gap = size.saturating_sub(seen.size);
-        // Not only a great gap, as many small ones add up to one.
-        if gap == 0 || size <= MOST_GAP || self.may_have_a_hole(fid, file, &seen, gap)? {
-            return held::resize(file, size);
+        if size > seen.allocated && !seen.may_have_holes() {
+            held::has_room(file, size - seen.allocated)?;
         }
-        held::has_room(file, gap)?;
-        held::resize(file, size)?;
-        // Now, or it would add up all the same.
-        held::write(file, Some(size - 1), &[0]).map(|_| ())
-    }
-
-    /// Whether `file`, which `fid` has open, can have a hole at its end instead of `gap` zeros. If it can't, that
-    /// many mustn't be too many.
-    fn may_have_a_hole(&self, fid: u32, file: &File, seen: &Seen, gap: u64) -> Result<bool, Refused> {
-        if seen.may_have_holes() {
-            return Ok(true);
-        }
-        let (folder, path) = self.place(fid)?;
-        // Whatever comes of that, as the file may have no name any more, or its volume no holes: it says so itself.
-        let _ = folder.let_have_holes(path);
-        let may = held::look(file)?.may_have_holes();
-        if may || gap <= MOST_FILLED { Ok(may) } else { Err(Refused(errno::EFBIG)) }
+        held::resize(file, size)
     }
 
     fn open(&mut self, body: &mut Decoder, reply: &mut Encoder) -> Result<(), Refused> {
@@ -510,11 +490,14 @@ impl Session {
         // Numbers after that mean other places to Windows.
         let end = start.checked_add(u64::from(count)).filter(|end| i64::try_from(*end).is_ok());
         let end = end.ok_or(Refused(Errno::EINVAL))?;
-        let gap = start.saturating_sub(seen.size);
-        let hole = seen.may_have_holes() || gap > MOST_GAP && self.may_have_a_hole(fid, file, &seen, gap)?;
+        // One with holes gets another there.
+        let gap = if seen.may_have_holes() { 0 } else { start.saturating_sub(seen.size) };
+        if gap > MOST_GAP {
+            return Err(Refused(errno::EFBIG));
+        }
         // What is there already can be written over even if the volume is full.
         if end > seen.allocated {
-            held::has_room(file, u64::from(count) + if hole { 0 } else { gap })?;
+            held::has_room(file, u64::from(count) + gap)?;
         }
         reply.u32(held::write(file, (!append).then_some(offset), data)? as u32);
         Ok(())

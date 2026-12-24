@@ -9,8 +9,8 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FILE_CASE_SENSITIVE_INFORMATION, FileCaseSensitiveInformation, NtSetInformationFile,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SPARSE_FILE,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -92,39 +92,26 @@ fn an_empty_folder_is_there_again_if_another_does_not_get_its_place() {
 }
 
 #[test]
-fn a_file_that_grows_by_much_gets_a_hole_and_not_zeros() {
-    const FAR: u64 = 64 << 30;
+fn a_write_may_lie_only_so_far_behind_the_end() {
     let shared = Shared::new();
     let mut guest = shared.mounted("shared");
-    for name in ["written", "resized"] {
-        write(&mut guest, "", name, "start").unwrap();
-        let fid = opened(&mut guest, name, open::O_RDWR).unwrap();
-        if name == "resized" {
-            grown(&mut guest, fid, FAR).unwrap();
-        }
-        assert_eq!(guest.write(fid, FAR, b"end").unwrap(), 3);
-        let seen = guest.getattr(fid, getattr::ALL).unwrap();
-        assert_eq!(seen.size, FAR + 3);
-        assert!(seen.blocks * 512 < 16 << 20, "{name} takes {} blocks", seen.blocks);
-        assert_eq!(guest.read(fid, 0, 8).unwrap(), b"start\0\0\0");
-        assert_eq!(guest.read(fid, FAR - 2, 9).unwrap(), b"\0\0end");
-        guest.clunk(fid).unwrap();
-        guest.unlinkat(0, name, 0).unwrap();
+    write(&mut guest, "", "f", "start").unwrap();
+    let fid = opened(&mut guest, "f", open::O_RDWR).unwrap();
+    assert_eq!(errno(guest.write(fid, 5 + MOST_GAP + 1, b"x")), errno::EFBIG);
+    for offset in [u64::MAX, i64::MAX as u64] {
+        assert_eq!(errno(guest.write(fid, offset, b"x")), Errno::EINVAL);
     }
-    // A small gap is filled, and the file is as any other.
-    write(&mut guest, "", "w", "start").unwrap();
-    let fid = opened(&mut guest, "w", open::O_RDWR).unwrap();
-    assert_eq!(guest.write(fid, 70_000, b"end").unwrap(), 3);
-    grown(&mut guest, fid, 100_000).unwrap();
-    assert_eq!(
-        (guest.read(fid, 69_999, 4).unwrap(), guest.read(fid, 99_999, 9).unwrap().len()),
-        (b"\0end".to_vec(), 1)
-    );
-    let attributes = fs::metadata(shared.inside.join("w")).unwrap().file_attributes();
-    assert_eq!(attributes & FILE_ATTRIBUTE_SPARSE_FILE, 0);
-    for (offset, refused) in [(u64::MAX, Errno::EINVAL), (i64::MAX as u64, Errno::EINVAL)] {
-        assert_eq!(errno(guest.write(fid, offset, b"x")), refused);
-    }
+    assert_eq!(guest.getattr(fid, getattr::BASIC).unwrap().size, 5);
+    assert_eq!(guest.write(fid, 1 << 20, b"end").unwrap(), 3);
+    assert_eq!(guest.read(fid, 0, 8).unwrap(), b"start\0\0\0");
+    assert_eq!(guest.read(fid, (1 << 20) - 2, 9).unwrap(), b"\0\0end");
+    // As programs do that copy a large file: its size first. What comes next isn't behind the end then.
+    grown(&mut guest, fid, 1 << 30).unwrap();
+    assert_eq!(guest.write(fid, 1 << 20, b"END").unwrap(), 3);
+    assert_eq!(guest.read(fid, (1 << 30) - 1, 9).unwrap(), b"\0");
+    // More than there is room for.
+    assert_eq!(errno(grown(&mut guest, fid, 1 << 60)), Errno::ENOSPC);
+    assert_eq!(guest.getattr(fid, getattr::BASIC).unwrap().size, 1 << 30);
 }
 
 #[test]

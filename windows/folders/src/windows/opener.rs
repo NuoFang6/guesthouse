@@ -138,10 +138,6 @@ impl Shared<'_> {
         self.opener.ask(&ask).map(|_| ())
     }
 
-    pub fn let_have_holes(&self, path: &[u16]) -> Result<(), Refused> {
-        self.opener.ask(&Ask::new(What::Holes, self.share, path)).map(|_| ())
-    }
-
     /// What is in the folder at `path`, see [`held::entries`].
     pub fn entries(
         &self,
@@ -220,7 +216,7 @@ fn done(ask: &Ask, folders: &[Folder], server: BorrowedHandle<'_>) -> Result<Ans
     let changes = match ask.what {
         What::Look | What::Folder => false,
         What::File => ask.has(flag::WRITE),
-        What::MakeFile | What::MakeFolder | What::Remove | What::Rename | What::Change | What::Holes => true,
+        What::MakeFile | What::MakeFolder | What::Remove | What::Rename | What::Change => true,
     };
     if changes && folder.read_only {
         return Err(Refused(Errno::EROFS));
@@ -247,7 +243,6 @@ fn done(ask: &Ask, folders: &[Folder], server: BorrowedHandle<'_>) -> Result<Ans
             let read_only = ask.has(flag::CHANGES_READ_ONLY).then(|| ask.has(flag::READ_ONLY));
             folder.change(&ask.path, ask.accessed, ask.written, read_only).map(|()| Answer::default())
         }
-        What::Holes => folder.let_have_holes(&ask.path).map(|()| Answer::default()),
     }
 }
 

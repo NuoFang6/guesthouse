@@ -54,7 +54,7 @@ impl Kept {
     pub fn more(&mut self, bytes: usize) -> Result<(), Refused> {
         let most = self.memory.most;
         let add = |used: usize| used.checked_add(bytes).filter(|used| *used <= most);
-        match self.memory.used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, add) {
+        match self.memory.used.try_update(Ordering::Relaxed, Ordering::Relaxed, add) {
             Ok(_) => {
                 self.bytes += bytes;
                 Ok(())

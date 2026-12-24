@@ -68,7 +68,6 @@ fn a_folder_to_be_read_is_changed_by_no_ask() {
         Ask { to, ..ask(What::Rename, 1, "f") },
         Ask { written: 1, ..ask(What::Change, 1, "f") },
         Ask { flags: flag::READ_ONLY | flag::CHANGES_READ_ONLY, ..ask(What::Change, 1, "f") },
-        ask(What::Holes, 1, "f"),
     ] {
         assert_eq!(asking.ask(&ask).0, Errno::EROFS, "{ask:?}");
     }
@@ -129,6 +128,6 @@ fn a_server_without_its_opener_opens_nothing() {
     assert_eq!(opener.shared(0).look(&[]).unwrap_err(), Refused(Errno::EIO));
     assert_eq!(opener.shared(0).file(&[1], true, false).unwrap_err(), Refused(Errno::EIO));
     // Never even asked.
-    let up = [b'.', b'.'].map(u16::from);
+    let up = b"..".map(u16::from);
     assert_eq!(opener.shared(0).look(&up).unwrap_err(), Refused(Errno::EIO));
 }
