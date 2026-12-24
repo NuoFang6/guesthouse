@@ -54,8 +54,9 @@ pub fn start(program: &Path, file: File) -> io::Result<Started> {
     Ok(Started { process, requests, replies, log })
 }
 
-/// An id for the container of one start. Whatever is in a container may open all other processes there, and take their
-/// handles. The state's own id won't do: a copied machine's state has the same, and either TPM could change both.
+/// An id for the container of one start, so that no two TPMs share one. The jail keeps the processes in one container
+/// from opening each other, but what is opened to a container is open to all in it. The state's own id won't do, as a
+/// copied machine's state has the same.
 fn new_id() -> io::Result<u128> {
     let mut id = [0; 16];
     // SAFETY: `id` can be written for the length given.
