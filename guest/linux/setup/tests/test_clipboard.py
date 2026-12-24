@@ -1,3 +1,4 @@
+import contextlib
 import importlib.util
 import json
 import os
@@ -199,8 +200,33 @@ class ClipboardHelpersTest(unittest.TestCase):
                 self.subTest(refusal),
                 mock.patch.object(clip, "MutterBackend", side_effect=refusal),
                 mock.patch.object(clip, "WaylandToolsBackend", return_value="the tools"),
+                mock.patch.object(clip, "has_wayland", return_value=True),
             ):
                 self.assertEqual(clip.open_backend(None, None, None), opened)
+
+    def test_the_tools_are_those_of_the_session_that_runs(self):
+        with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as compositor:
+            answers = os.path.join(tmp, "wayland-0")
+            compositor.bind(answers)
+            compositor.listen()
+            left_over = os.path.join(tmp, "wayland-7")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as gone:
+                gone.bind(left_over)
+            for display, x11, opened in [
+                ("", "x11", "wayland"),
+                (answers, "x11", "wayland"),
+                ("wayland-7", "x11", "x11"),
+                ("wayland-8", "x11", "x11"),
+                ("wayland-8", RuntimeError("neither xclip nor xsel available"), "wayland"),
+            ]:
+                with (
+                    self.subTest((display, x11)),
+                    mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": tmp, "WAYLAND_DISPLAY": display}),
+                    mock.patch.object(clip, "MutterBackend", side_effect=RuntimeError("no GNOME")),
+                    mock.patch.object(clip, "WaylandToolsBackend", return_value="wayland"),
+                    mock.patch.object(clip, "X11ToolsBackend", side_effect=[x11]),
+                ):
+                    self.assertEqual(clip.open_backend(None, None, None), opened)
 
     @staticmethod
     def changes(backend, opts):
@@ -209,33 +235,114 @@ class ClipboardHelpersTest(unittest.TestCase):
             backend._on_owner_changed(None, "mutter", None, None, None, mock.Mock(unpack=lambda: (opts,)))
         return thread.call_args.kwargs["args"] if thread.called else None
 
-    def test_x11_passes_on_a_text_that_is_copied_again_after_one_of_the_hosts(self):
-        there, got = ["at the start"], []
+    @contextlib.contextmanager
+    def on_x11(self):
+        """The X11 way, what is there as (text, types), what the host got, and what stands in for running xclip."""
+        there, got = [("at the start", "STRING")], []
         with (
             mock.patch.dict(os.environ, {"DISPLAY": ":0"}),
             mock.patch.object(clip.shutil, "which", return_value="xclip"),
             mock.patch.object(clip.threading, "Thread"),
-            mock.patch.object(clip.subprocess, "run"),
-            mock.patch.object(clip.X11ToolsBackend, "_read_now", lambda _: there[0]),
-            mock.patch.object(clip.X11ToolsBackend, "_is_secret", lambda _: there[0] == "a password"),
+            mock.patch.object(clip.subprocess, "run") as run,
         ):
-            backend = clip.X11ToolsBackend(got.append, clip.LastText(), None)
 
-            def looks():
-                backend._stop = mock.Mock(wait=mock.Mock(side_effect=[False, True]))
-                backend._poll_loop()
+            def xclip(command, input=None, **_):
+                if "-i" in command:
+                    there[0] = (input.decode(), "STRING")
+                    return mock.Mock(returncode=0)
+                said = there[0]["TARGETS" in command]
+                return mock.Mock(returncode=int(said is None), stdout=(said or "").encode())
 
-            looks()
-            for text in ["a", "a password"]:
-                there[0] = text
-                looks()
+            run.side_effect = xclip
+            yield clip.X11ToolsBackend(got.append, clip.LastText(), None), there, got, run
+
+    def test_x11_passes_on_a_text_that_is_copied_again_after_one_of_the_hosts(self):
+        with self.on_x11() as (backend, there, got, _):
+            backend._look()
+            for text, types in [("a", "STRING"), ("a password", clip.SECRET)]:
+                there[0] = (text, types)
+                backend._look()
             backend.set_text("from the host", mock.Mock())
-            there[0] = "from the host"
-            looks()
-            for text in ["a password", "a"]:
-                there[0] = text
-                looks()
+            backend._look()
+            for text, types in [("a password", clip.SECRET), ("a", "STRING")]:
+                there[0] = (text, types)
+                backend._look()
         self.assertEqual(got, ["a", "a"])
+
+    def test_x11_does_not_pass_on_what_nobody_copied(self):
+        with self.on_x11() as (backend, there, got, _):
+            for said in [("put back", "STRING " + clip.KEPT), ("its program has ended", None), ("its program has ended", "STRING")]:
+                there[0] = said
+                backend._look()
+            self.assertEqual(got, [])
+            there[0] = ("a copy", "STRING")
+            backend._look()
+        self.assertEqual(got, ["a copy"])
+
+    def test_x11_does_not_take_what_was_there_before_the_hosts_text_for_a_copy(self):
+        for when in ["-o", "TARGETS", "-i"]:
+            with self.subTest(when), self.on_x11() as (backend, there, got, run):
+                there[0] = ("old", "STRING")
+                xclip, is_first = run.side_effect, [True]
+
+                def meanwhile(command, **options):
+                    said = xclip(command, **options) if when != "-i" else None
+                    if when in command and is_first[0]:
+                        is_first[0] = False
+                        if when == "-i":
+                            backend._look()
+                        else:
+                            backend.set_text("from the host", mock.Mock())
+                    return said or xclip(command, **options)
+
+                run.side_effect = meanwhile
+                if when == "-i":
+                    backend.set_text("from the host", mock.Mock())
+                else:
+                    backend._look()
+                self.assertFalse(is_first[0])
+                for _ in range(2):
+                    backend._look()
+                self.assertEqual((got, there[0][0]), ([], "from the host"))
+
+    def test_x11_offers_the_hosts_text_once_more_if_the_old_one_is_put_back_over_it(self):
+        kept = "STRING " + clip.KEPT
+        for between, back, later, left in [
+            ([], "old", 0, "from the host"),
+            ([], "old", clip.ECHO_SECONDS, "old"),
+            ([], "copied and gone between two looks", 0, "copied and gone between two looks"),
+            ([("a copy", "STRING")], "old", 0, "old"),
+        ]:
+            with (
+                self.subTest((between, back, later)),
+                self.on_x11() as (backend, there, got, _),
+                mock.patch.object(clip.time, "monotonic", return_value=100.0) as now,
+            ):
+                there[0] = ("old", "STRING")
+                backend._look()
+                backend.set_text("from the host", mock.Mock())
+                for there[0] in between:
+                    backend._look()
+                now.return_value += later
+                there[0] = (back, kept)
+                backend._look()
+                self.assertEqual(there[0][0], left)
+                there[0] = (back, kept)
+                backend._look()
+                self.assertEqual(there[0][0], back)
+                self.assertEqual(got, ["old"] + [text for text, _ in between])
+
+    def test_x11_knows_what_is_there_when_the_hosts_text_was_refused(self):
+        with self.on_x11() as (backend, there, got, run):
+            there[0] = ("old", "STRING")
+            backend._look()
+            xclip = run.side_effect
+            run.side_effect = lambda command, **options: mock.Mock(returncode=1) if "-i" in command else xclip(command, **options)
+            was_set = mock.Mock()
+            backend.set_text("from the host", was_set)
+            backend._look()
+        was_set.assert_called_once_with(False)
+        self.assertEqual(got, ["old"])
 
     def test_port_link_ends_once_the_port_is_not_this_users(self):
         with tempfile.TemporaryDirectory() as tmp:
