@@ -65,6 +65,12 @@ pub fn held(disk: &Path, record: &Record) -> Result<Held, String> {
     })
 }
 
+/// The same for a machine that starts from a drive's own partitions. How its system starts is on them too, where both
+/// VMMs find it, so each keeps variables of its own for it and nothing is lost with the other's.
+pub fn held_beside_a_drive(disk: &Path) -> Result<Held, String> {
+    Ok(if there(variables(disk))? { Held::Own } else { Held::Nobody })
+}
+
 /// Hyper-V's file while a machine that had none is started on it. The file goes again if the machine doesn't get to
 /// run, as it's still nobody's then.
 pub struct NewOnHyperV(Option<PathBuf>);

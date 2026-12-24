@@ -58,6 +58,11 @@ pub fn program(code: &[u8], data: &[u8]) -> Vec<u8> {
 
 /// Says what is at the start of the disk, writes something behind that, and turns the machine off.
 pub fn reads_and_writes() -> Vec<u8> {
+    reads_and_writes_to("/dev/vda")
+}
+
+/// The same with this disk, or one of its partitions.
+pub fn reads_and_writes_to(disk: &str) -> Vec<u8> {
     let [read, write, open, seek, sync, mount, reboot] = [0, 1, 2, 8, 74, 165, 169];
     const POWER_OFF: u64 = 0x4321_fedc;
     // 0 to 2 are the console.
@@ -70,7 +75,7 @@ pub fn reads_and_writes() -> Vec<u8> {
         data.push(0);
         at
     };
-    let (devices, folder, disk) = (name("devtmpfs"), name("/dev"), name("/dev/vda"));
+    let (devices, folder, disk) = (name("devtmpfs"), name("/dev"), name(disk));
     // As long as what is read into it.
     let (room, written) = (name(&" ".repeat(ON_THE_DISK.len())), name(WRITTEN));
     let code = calls(&[
