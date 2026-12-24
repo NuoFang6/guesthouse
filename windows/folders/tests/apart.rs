@@ -2,6 +2,7 @@
 //! The programs themselves, started as the service starts them, with this process in the place of the VMM.
 #![cfg(windows)]
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
@@ -18,10 +19,12 @@ use guesthouse_jail::windows::{Jailed, User};
 use guesthouse_p9::{Client, getattr, open};
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertSecurityDescriptorToStringSecurityDescriptorW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    DACL_SECURITY_INFORMATION, GetFileSecurityW, ImpersonateLoggedOnUser, TOKEN_DUPLICATE, TOKEN_QUERY,
+    DACL_SECURITY_INFORMATION, GetFileSecurityW, ImpersonateLoggedOnUser, SetFileSecurityW, TOKEN_DUPLICATE,
+    TOKEN_QUERY,
 };
 use windows_sys::Win32::System::Threading::{
     GetProcessMitigationPolicy, OpenProcess, OpenProcessToken, PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE,
@@ -186,23 +189,51 @@ fn access_list(path: &Path) -> String {
     }
 }
 
+/// Gives what is at `path` this list in place of the one that it has, whatever that says.
+fn give_list(path: &Path, list: &str) {
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let list: Vec<u16> = list.encode_utf16().chain([0]).collect();
+    let mut descriptor = null_mut();
+    // SAFETY: both texts end in a zero, there is a place for the descriptor, and it's freed as Windows says.
+    unsafe {
+        let (into, text) = (&mut descriptor, list.as_ptr());
+        let made =
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(text, SDDL_REVISION_1, into, null_mut());
+        assert!(made != 0, "{}", io::Error::last_os_error());
+        let given = SetFileSecurityW(path.as_ptr(), DACL_SECURITY_INFORMATION, descriptor);
+        assert!(given != 0, "{}", io::Error::last_os_error());
+        LocalFree(descriptor);
+    }
+}
+
+fn run(program: &str, arguments: &[&OsStr]) -> String {
+    let program = Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32").join(program);
+    let done = std::process::Command::new(program).args(arguments).output().unwrap();
+    assert!(done.status.success(), "{done:?}");
+    String::from_utf8_lossy(&done.stdout).into_owned()
+}
+
 /// The opener's own things are for whoever started it, and what it makes in the folder isn't one of them.
 #[test]
 fn what_a_guest_makes_is_the_users_as_if_the_user_had_made_it() {
     let folder = tempfile::tempdir().unwrap();
+    // The user by number, as an administrator's files may be the group's, which the opener isn't in.
+    let user = run("whoami.exe", &["/user", "/fo", "csv", "/nh"].map(OsStr::new));
+    let user = user.trim().trim_matches('"').rsplit('"').next().unwrap();
     let mut lists = Vec::new();
-    for (name, how) in [
-        ("as it's made", &[][..]),
-        // With each entry marked as one from the folder that it is in, as in a user's own folders.
-        ("marked", &["/inheritance:e"]),
-        // The owner alone, for this folder alone.
-        ("hands nothing down", &["/inheritance:r", "/grant:r", "*S-1-3-4:F"]),
-    ] {
+    for name in ["as it's made", "marked", "hands nothing down"] {
         let path = &folder.path().join(name);
         fs::create_dir(path).unwrap();
-        if !how.is_empty() {
-            let done = std::process::Command::new("icacls").arg(path).args(how).output().unwrap();
-            assert!(done.status.success(), "{done:?}");
+        match name {
+            // With each entry marked as one from the folder that it is in, as in a user's own folders.
+            "marked" => drop(run("icacls.exe", &[path.as_os_str(), "/inheritance:e".as_ref()])),
+            // For the user alone, and for this folder alone, wherever it is.
+            "hands nothing down" => {
+                give_list(path, &format!("D:P(A;;FA;;;{user})"));
+                let has = access_list(path);
+                assert!(has.starts_with("D:P(A;;FA;;;") && has.matches('(').count() == 1, "{has}");
+            }
+            _ => {}
         }
         fs::write(path.join("the user's"), "").unwrap();
         fs::create_dir(path.join("the user's too")).unwrap();

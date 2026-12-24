@@ -118,6 +118,9 @@ struct _RUXNWDDM_ADAPTER {
 	DXGKRNL_INTERFACE dxgk;
 	DXGK_DEVICE_INFO device_info;
 	BOOLEAN started;
+	KEVENT video_gate, video_wake;
+	volatile BOOLEAN video_online;
+	struct video_port *video;
 
 	// BAR 4 as assigned: the doorbell's page, then the registers'.
 	PHYSICAL_ADDRESS kosm_phys;
@@ -170,6 +173,13 @@ BOOLEAN kosm_fp16_scanout(const RUXNWDDM_ADAPTER *a);
 BOOLEAN kosm_fp16_mode(const RUXNWDDM_ADAPTER *a, ULONG width, ULONG height);
 ULONG64 kosm_recommended_vram_bytes(const RUXNWDDM_ADAPTER *a);
 void kosm_helper_caps(const RUXNWDDM_ADAPTER *a, unsigned int *version, unsigned int *features);
+
+// vdec.c
+PDEVICE_OBJECT ruxnwddm_reference_display(RUXNWDDM_ADAPTER *a);
+NTSTATUS ruxnwddm_video_escape(RUXNWDDM_ADAPTER *a, RUXNWDDM_DEVICE *dev,
+			       struct ruxnwddm_escape_header *header, UINT size);
+void ruxnwddm_video_exit(RUXNWDDM_DEVICE *dev);
+void ruxnwddm_video_stop(RUXNWDDM_ADAPTER *a, BOOLEAN removing);
 
 // adapter.c: start, stop, power, adapter and child queries.
 BOOLEAN ruxnwddm_show_boot_frame(RUXNWDDM_ADAPTER *a);

@@ -78,6 +78,8 @@ enum Look {
 impl Agent {
     pub(crate) fn check_for_wake(&self) {
         self.wake(false, slept_ms());
+        self.tick_rest(Instant::now());
+        self.tick_room(Instant::now());
     }
 
     /// Check all running guests on wake, or one after an external continue.

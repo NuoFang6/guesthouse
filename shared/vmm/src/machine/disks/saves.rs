@@ -5,6 +5,7 @@ use std::io;
 use std::sync::Arc;
 
 use crate::devices::TpmCrb;
+use crate::pci::xhci::StickImage;
 use crate::pci::{AhciPci, NvmePci};
 use crate::storage::last_saves::{LastSaves, Save};
 use crate::virtio::VirtioBlkDevice;
@@ -13,6 +14,7 @@ pub(in crate::machine) fn last_saves<'a>(
     nvme: impl Iterator<Item = &'a Arc<NvmePci>>,
     virtio: &[Arc<VirtioBlkDevice>],
     sata: &[Arc<AhciPci>],
+    stick: Option<&Arc<StickImage>>,
     nvram: Option<impl FnOnce() -> io::Result<()> + Send + 'static>,
     tpm: Option<&Arc<TpmCrb>>,
 ) -> Result<Arc<LastSaves>, String> {
@@ -28,6 +30,9 @@ pub(in crate::machine) fn last_saves<'a>(
     for (index, disk) in sata.iter().enumerate() {
         let disk = Arc::clone(disk);
         saves.push((format!("SATA disk {index}"), Box::new(move || disk.shutdown_disk())));
+    }
+    if let Some(stick) = stick.cloned() {
+        saves.push(("USB stick".into(), Box::new(move || stick.save())));
     }
     if let Some(flush) = nvram {
         let flush = move || {

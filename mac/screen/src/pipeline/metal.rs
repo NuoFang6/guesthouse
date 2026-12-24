@@ -55,6 +55,15 @@ impl MetalState {
         self.redraw = on_metal;
     }
 
+    /// A replay owns no new slot. Keep the request while that picture is still current.
+    pub fn retry_replay(&mut self, frame: PendingMetalFrame) -> bool {
+        if self.mailbox.has_pending() || self.gpu_slots.shown != Some(frame.token) {
+            return false;
+        }
+        self.redraw = true;
+        true
+    }
+
     /// `frame` got no drawable, as happens while the window is being covered. Keeps it for the
     /// next draw, unless a newer one waits or its slots have gone. Call before `finish_presenting`.
     pub fn keep_undrawn(&mut self, frame: PendingMetalFrame, covered: bool) -> bool {
@@ -124,6 +133,23 @@ mod tests {
         m.redraw = true;
         m.uncover(false);
         assert_eq!(m.next_frame(false), None);
+    }
+
+    #[test]
+    fn a_replay_without_a_drawable_tries_again_unless_replaced() {
+        let mut m = showing();
+        m.uncover(true);
+        let (f, replay) = m.next_frame(false).unwrap();
+        assert!(replay);
+        assert_eq!(m.gpu_slots.finish_gpu_read(f.token), None);
+        assert!(m.gpu_slots.finish_presenting(f.token, false).is_empty());
+        assert!(m.retry_replay(f));
+        assert_eq!(m.next_frame(false), Some((f, true)));
+        m.mailbox.enqueue(frame(1));
+        assert!(!m.retry_replay(f));
+        m.mailbox.clear_pending();
+        m.gpu_slots.reset_for_new_generation();
+        assert!(!m.retry_replay(f));
     }
 
     #[test]

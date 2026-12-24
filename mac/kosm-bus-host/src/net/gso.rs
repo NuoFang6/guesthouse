@@ -24,6 +24,13 @@ pub(crate) enum GsoError {
     MalformedFrame,
 }
 
+impl TxFrameMeta {
+    pub(super) fn small_mss(self) -> bool {
+        self.flags & (KOSM_NET_DESC_F_GSO_TCPV4 | KOSM_NET_DESC_F_GSO_TCPV6) != 0
+            && usize::from(self.gso_size) < MIN_GSO_MSS
+    }
+}
+
 /// Validates a GSO/TSO descriptor and computes the exact number of Ethernet segments it
 /// will produce, without performing any allocations.
 pub(crate) fn validate_gso_segment_count(frame: &[u8], meta: TxFrameMeta) -> Result<usize, GsoError> {
@@ -35,8 +42,7 @@ pub(crate) fn validate_gso_segment_count(frame: &[u8], meta: TxFrameMeta) -> Res
     if is_v4 && is_v6 {
         return Err(GsoError::MalformedFrame);
     }
-    let mss = usize::from(meta.gso_size);
-    if mss < MIN_GSO_MSS {
+    if meta.small_mss() {
         return Err(GsoError::SmallMss);
     }
     if frame.len() < 14 {
@@ -72,6 +78,7 @@ pub(crate) fn validate_gso_segment_count(frame: &[u8], meta: TxFrameMeta) -> Res
         tcp_off + tcp_hdr_len
     };
 
+    let mss = usize::from(meta.gso_size);
     let payload_len = frame.len() - hdr_len;
     if payload_len <= mss {
         return Ok(1);

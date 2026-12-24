@@ -81,8 +81,7 @@ impl Handed {
                 jail = jail.variable(name, value);
             }
         }
-        let said = tempfile::tempfile().unwrap();
-        let [out, err] = [said.try_clone().unwrap(), said.try_clone().unwrap()];
+        let (said, [out, err]) = for_its_words();
         let standard = Handles { stdin: None, stdout: Some(out.into()), stderr: Some(err.into()) };
         let arguments = for_child(case, self.folder.path());
         let program = std::env::current_exe().unwrap();
@@ -107,8 +106,11 @@ impl Handed {
     fn waits(&self) -> Started {
         let started = self.start("handed tpm, waits");
         let console = self.folder.path().join("console.log");
+        let log = || String::from_utf8_lossy(&std::fs::read(&console).unwrap()).into_owned();
         started.until("the guest leaves nothing in the TPM", || {
-            String::from_utf8_lossy(&std::fs::read(&console).unwrap()).contains(STORED.trim_end())
+            // It never ends by itself once it has.
+            assert_eq!(started.vmm.try_wait().unwrap(), None, "{}\n{}", started.words(), log());
+            log().contains(STORED.trim_end())
         });
         started
     }
