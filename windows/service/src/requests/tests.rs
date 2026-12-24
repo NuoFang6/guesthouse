@@ -967,4 +967,6 @@ mod viewer;
 use snapshots::{set_up, wait_idle};
 mod start_refusals;
 mod stop_all;
+#[cfg(windows)]
+mod stop_all_live;
 use network::FakeNet;
