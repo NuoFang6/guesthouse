@@ -23,15 +23,20 @@ impl NetEngine {
                 let stood = held.since.elapsed();
                 self.held = None;
                 self.start_time += stood;
+                // What came meanwhile was just now.
                 for conn in self.tcp_conns.values_mut() {
-                    // Of one that something came for meanwhile this is ahead, which counts as just now.
-                    conn.last_activity += stood;
+                    conn.last_activity += stood.min(conn.last_activity.elapsed());
                     if let Some(pending) = &mut conn.pending_syn {
                         pending.deadline += stood;
                     }
                 }
-                for entry in self.udp_by_id.values_mut() {
-                    entry.last_used += stood;
+                let sessions = self.hostfwd_udp.iter_mut().flat_map(|forward| forward.sessions.values_mut());
+                let others = (self.udp_by_id.values_mut().map(|entry| &mut entry.last_used))
+                    .chain(self.icmp_by_id.values_mut().map(|entry| &mut entry.last_used))
+                    .chain(self.dns_pending.values_mut().map(|entry| &mut entry.created))
+                    .chain(sessions.map(|(_, last)| last));
+                for time in others {
+                    *time += stood.min(time.elapsed());
                 }
             }
             _ => {}

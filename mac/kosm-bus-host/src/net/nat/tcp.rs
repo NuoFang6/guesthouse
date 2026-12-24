@@ -129,6 +129,10 @@ impl NetEngine {
         if self.has_tcp_slot(per_dir_buf) {
             return true;
         }
+        if self.held.is_some() {
+            // Nothing can be told to be over while the guest can't say anything.
+            return false;
+        }
         self.reap_closed_tcp();
         self.reap_expired_dgrams();
         if !self.has_tcp_slot(per_dir_buf) {

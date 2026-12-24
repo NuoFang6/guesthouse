@@ -443,14 +443,20 @@ fn acks_without_end_cost_nothing_and_keep_no_connection_alive() {
 #[test]
 fn a_held_guest_keeps_its_connections_and_a_silent_one_does_not() {
     for (v6, held) in [(false, true), (true, true), (false, false)] {
-        let nat = &mut Connection::new(v6).nat;
+        let connection = Connection::new(v6);
+        let (mut nat, port) = (connection.nat, connection.port);
         nat.hold(held);
         let before = nat.engine.smol_now();
-        awake::go_on(Duration::from_secs(600));
+        awake::go_on(Duration::from_secs(3 * 3600));
         nat.answers();
         if held {
             assert_eq!(nat.engine.smol_now(), before, "its time went on");
             assert_eq!(nat.engine.compute_wait_timeout(), None);
+            // One more has no place, and doesn't take the place of the one that is there.
+            let places = std::mem::replace(&mut nat.engine.budget.max_tcp, 1);
+            nat.tcp_pkt(GW_IPV6_ULA, port, 45_000, 100, SYN);
+            assert!(nat.engine.tcp_tuples.keys().map(|tuple| tuple.guest_port).eq([GUEST_PORT]));
+            nat.engine.budget.max_tcp = places;
         }
         nat.hold(false);
         nat.answers();

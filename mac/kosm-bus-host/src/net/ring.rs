@@ -313,9 +313,10 @@ impl NetTxRings {
         unsafe { std::ptr::read_volatile(ptr.cast::<KosmNetDesc>()) }
     }
 
-    /// Whether the guest is held, which then neither sends nor answers.
+    /// Whether the guest is held, which then neither sends nor answers. Only Windows' VMM says so. On the other
+    /// hosts a guest can write to this memory, and it isn't for the guest to stop this clock.
     pub(crate) fn guest_is_held(&self) -> bool {
-        self.shm.net_header().held().load(Ordering::Acquire) != 0
+        cfg!(windows) && self.shm.net_header().held().load(Ordering::Acquire) != 0
     }
 
     /// Clears `cons_sleeping` on all TX rings before draining.

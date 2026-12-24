@@ -110,18 +110,30 @@ fn a_guest_with_many_connections_leaves_nothing_behind() {
 #[cfg(windows)]
 #[test]
 fn a_held_guest_does_not_lose_what_it_talks_to_without_a_connection() {
+    let long = Duration::from_secs(200);
+    let Some(long_ago) = std::time::Instant::now().checked_sub(long) else { return };
     let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
     let to = silent.local_addr().unwrap();
-    let mut nat = Nat::new(true);
-    nat.engine.apply_test_overrides(Vec::new(), Some(vec![to]));
-    let mac = nat.engine.guest_mac;
-    let frame =
-        build_ipv4_udp_frame(mac, GW_MAC, GUEST_IPV4, GW_IPV4, 20_000, to.port(), 1, b"data").unwrap();
-    nat.engine.process_guest_frame(&frame);
-    let last_used = |nat: &Nat| nat.engine.udp_by_id.values().next().unwrap().last_used;
-    let before = last_used(&nat);
-    nat.hold(true);
-    awake::go_on(Duration::from_secs(600));
-    nat.hold(false);
-    assert!(last_used(&nat) - before >= Duration::from_secs(600));
+    for held in [true, false] {
+        let mut nat = Nat::new(true);
+        nat.engine.apply_test_overrides(Vec::new(), Some(vec![to]));
+        let mac = nat.engine.guest_mac;
+        for (address, port) in [(GW_IPV4, to.port()), (DNS_IPV4, 53)] {
+            let frame =
+                build_ipv4_udp_frame(mac, GW_MAC, GUEST_IPV4, address, 20_000, port, 1, QUERY).unwrap();
+            nat.engine.process_guest_frame(&frame);
+        }
+        let left = |nat: &Nat| (nat.engine.udp_by_id.len(), nat.engine.dns_pending.len());
+        assert_eq!(left(&nat), (1, 1));
+        nat.hold(held);
+        nat.engine.udp_by_id.values_mut().for_each(|entry| entry.last_used = long_ago);
+        nat.engine.dns_pending.values_mut().for_each(|entry| entry.created = long_ago);
+        awake::go_on(long);
+        if held {
+            nat.engine.reap_expired_dgrams();
+        }
+        nat.hold(false);
+        nat.engine.reap_expired_dgrams();
+        assert_eq!(left(&nat), if held { (1, 1) } else { (0, 0) });
+    }
 }
