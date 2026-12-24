@@ -399,7 +399,8 @@ pub fn is_setting_up(record: &Record) -> bool {
 }
 
 /// The ports of this PC that lead to one of the guest's. They are listened on for the guest's network, on the
-/// loopback alone. A Linux guest's SSH is one of them, as there is no Hyper-V socket to reach it on.
+/// loopback alone. With a network, a Linux guest's SSH is one of them. Without one it's reached by a Hyper-V
+/// socket: see [`call_port`].
 fn forwards(settings: &BootSettings, record: &Record) -> Vec<(u16, u16)> {
     let ssh = settings.ssh_port.filter(|_| record.guest == Guest::Linux).map(|port| (port, SSH));
     let others = settings.forwards.iter().map(|forward| (forward.host_port, forward.guest_port));
