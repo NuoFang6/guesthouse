@@ -123,6 +123,8 @@ fn a_machine_with_a_desktop_says_that_it_is_not_ready() {
     let settings = new_machine(&folder, Guest::Linux);
     let says_so = || {
         let told = ready(&settings, &running).unwrap().told;
+        // The firmware has run, so the machine keeps what it was given.
+        fs::write(variables(&settings.disk), "written").unwrap();
         told.contains(&Event::Note(NO_DESKTOP_YET.into()))
     };
     assert!(!says_so(), "it's a server");
