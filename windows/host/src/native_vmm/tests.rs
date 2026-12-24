@@ -438,10 +438,11 @@ fn what_its_settings_lack_the_vmm_for_is_known_before_a_start() {
     }
     let share = Share { folder: folder.0.clone(), read_only: true, slot: 0 };
     let much = BootSettings { gpu: GpuChoice::Default, shares: vec![share], ..plain.clone() };
-    assert_eq!(
-        lacks_for(&much, Guest::Linux, true, false, None),
-        ["it has a graphics card", "it shares folders of this PC's"]
-    );
+    assert_eq!(lacks_for(&much, Guest::Linux, true, false, None), ["it has a graphics card"]);
+    let on_an_old_windows = lacks_for(&much, Guest::Linux, false, false, None);
+    let [card, folders] = &on_an_old_windows[..] else { panic!("{on_an_old_windows:?}") };
+    assert_eq!(card, "it has a graphics card");
+    assert!(folders.contains("too old") && folders.ends_with("which its shared folders need"), "{folders}");
     assert!(lacks_for(&plain, Guest::Windows, false, false, None)[0].contains("Windows is too old"));
     let nested = BootSettings { nested_virtualization: true, ..plain };
     assert_eq!(lacks_for(&nested, Guest::Linux, true, false, None), [""; 0]);

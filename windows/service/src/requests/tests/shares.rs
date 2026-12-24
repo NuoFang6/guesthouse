@@ -162,7 +162,8 @@ fn on_the_own_vmm_only_the_owner_shares_folders() {
         (booted.shares.len(), history.iter().filter(|event| told(event)).count())
     };
     assert_eq!(started(AN_ADMINISTRATOR, true), (1, 0));
-    let own = MachineSettings { vmm_backend: VmmBackend::Native, shares, ..hardware(8192, Card::Default) };
+    // That one has no graphics card for a machine.
+    let own = MachineSettings { vmm_backend: VmmBackend::Native, shares, ..hardware(8192, Card::None) };
     assert_eq!(ask(service, Request::Change { name: "win".into(), settings: own }), [Answer::Ok]);
     assert_eq!(started(USER, false), (1, 0));
     assert_eq!(started(USER, true), (1, 0), "elevated too");

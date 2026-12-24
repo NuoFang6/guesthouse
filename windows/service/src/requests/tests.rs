@@ -53,6 +53,8 @@ struct Pretend {
     during_check: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Whether this PC has Guesthouse's own VMM. It hasn't, unless a test says.
     native_vmm: Mutex<NativeVmm>,
+    /// A Windows that is too old to give its guests Hyper-V's own devices.
+    old_windows: bool,
     /// The ports that it forwards now.
     ports_of_its_vmm: Mutex<Vec<u16>>,
     /// Runs its machines for real, where a test says how.
@@ -191,6 +193,10 @@ impl Work for Pretend {
             *self.native_vmm.lock().unwrap() = platform_stands(HyperV::RestartPending);
         }
         enabled
+    }
+
+    fn has_hyper_vs_devices(&self) -> bool {
+        !self.old_windows
     }
 
     fn ports_of_its_vmm(&self, _: &str) -> Vec<u16> {
