@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Peer-pinned outbound UDP NAT, and bounded `hostfwd` UDP sessions.
 
-use super::NetEngine;
 use super::dns_udp::DNS_IDLE_TIMEOUT;
 use super::sockets::{open_udp_client, recvfrom_addr, sendto_addr};
 use super::tags::{TAG_UDP_NAT, make_tag};
+use super::{ConnectionInstant, NetEngine};
 use crate::fd::{AsRawFd, OwnedFd};
 use crate::net::dhcp_dns::{GUEST_IPV4, GW_IPV4, GW_MAC, build_ipv4_udp_frame, build_ipv6_udp_frame};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const MAX_HOSTFWD_UDP_SESSIONS: usize = 256;
 
@@ -22,7 +22,7 @@ pub(super) struct HostFwdUdpSocket {
     pub(super) fd: OwnedFd,
     pub(super) guest_port: u16,
     /// Maps ephemeral virtual gateway source port -> remote host SocketAddr + last activity.
-    pub(super) sessions: HashMap<u16, (SocketAddr, Instant)>,
+    pub(super) sessions: HashMap<u16, (SocketAddr, ConnectionInstant)>,
 }
 
 /// Strictly peer-pinned UDP NAT flow key `(guest_ip, guest_port, target_peer)`.
@@ -39,7 +39,7 @@ pub(super) struct UdpNatEntry {
     orig_dst_ip: IpAddr,
     pub(super) fd: OwnedFd,
     is_ipv6: bool,
-    pub(super) last_used: Instant,
+    pub(super) last_used: ConnectionInstant,
 }
 
 impl NetEngine {
@@ -58,7 +58,7 @@ impl NetEngine {
         let key = UdpNatKey { guest_ip, guest_port, target };
         let fd = if let Some(&id) = self.udp_by_key.get(&key) {
             if let Some(entry) = self.udp_by_id.get_mut(&id) {
-                entry.last_used = Instant::now();
+                entry.last_used = ConnectionInstant::now();
                 entry.fd.as_raw_fd()
             } else {
                 return;
@@ -93,7 +93,14 @@ impl NetEngine {
             self.udp_by_key.insert(key, id);
             self.udp_by_id.insert(
                 id,
-                UdpNatEntry { id, key, orig_dst_ip, fd: sock_fd, is_ipv6, last_used: Instant::now() },
+                UdpNatEntry {
+                    id,
+                    key,
+                    orig_dst_ip,
+                    fd: sock_fd,
+                    is_ipv6,
+                    last_used: ConnectionInstant::now(),
+                },
             );
             raw
         };
@@ -108,7 +115,7 @@ impl NetEngine {
 
     pub(super) fn read_udp_nat(&mut self, id: usize) {
         let Some((fd, key, orig_dst_ip, is_ipv6)) = self.udp_by_id.get_mut(&id).map(|e| {
-            e.last_used = Instant::now();
+            e.last_used = ConnectionInstant::now();
             (e.fd.as_raw_fd(), e.key, e.orig_dst_ip, e.is_ipv6)
         }) else {
             return;
@@ -169,7 +176,7 @@ impl NetEngine {
                 let u = &mut self.hostfwd_udp[idx];
                 if let Some((&existing_port, _)) = u.sessions.iter().find(|(_, (sa, _))| *sa == peer) {
                     if let Some(entry) = u.sessions.get_mut(&existing_port) {
-                        entry.1 = Instant::now();
+                        entry.1 = ConnectionInstant::now();
                     }
                     existing_port
                 } else {
@@ -192,7 +199,7 @@ impl NetEngine {
                     let Some(port) = chosen else {
                         continue;
                     };
-                    u.sessions.insert(port, (peer, Instant::now()));
+                    u.sessions.insert(port, (peer, ConnectionInstant::now()));
                     port
                 }
             };
@@ -216,7 +223,7 @@ impl NetEngine {
     pub(super) fn try_send_hostfwd_udp_reply(&mut self, dst_port: u16, payload: &[u8]) -> bool {
         for u in &mut self.hostfwd_udp {
             if let Some((peer, last)) = u.sessions.get_mut(&dst_port) {
-                *last = Instant::now();
+                *last = ConnectionInstant::now();
                 let _ = sendto_addr(u.fd.as_raw_fd(), payload, *peer);
                 return true;
             }
@@ -235,7 +242,7 @@ impl NetEngine {
         {
             return;
         }
-        let now = Instant::now();
+        let now = ConnectionInstant::now();
         let mut expired = std::mem::take(&mut self.reap_id_scratch);
 
         if !self.dns_pending.is_empty() {

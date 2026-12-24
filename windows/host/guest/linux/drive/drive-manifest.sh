@@ -126,7 +126,12 @@ gh_unit() {
     gh_run systemctl enable "$1" && gh_line "unit $1"
 }
 
-gh_dkms() { gh_line "dkms $1"; }
+# Adds NAME/VERSION to DKMS and records it. An earlier setup may have added it already, which DKMS says no to,
+# and its source is then the folder that this setup has just filled again.
+gh_dkms() {
+    [ -e "$GH_ROOT/var/lib/dkms/$1/source" ] || gh_run dkms add "$1" || return 1
+    gh_line "dkms $1"
+}
 gh_package() { gh_line "package $1"; }
 gh_rebuild() { gh_line "rebuild $1"; }
 
