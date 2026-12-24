@@ -373,7 +373,9 @@ fn a_guest_uses_ram_again_that_was_given_back() {
 
 #[test]
 fn ram_that_was_not_taken_stays_or_is_kept_for_good() {
-    let Some(mut guest) = guest(1, &[load(4 * MIB), STAY.to_vec()].concat(), 16 * MIB, 0x8000) else { return };
+    let Some(mut guest) = guest(1, &[load(4 * MIB), STAY.to_vec()].concat(), 16 * MIB, 0x8000) else {
+        return;
+    };
     let piece = 4 * MIB..6 * MIB;
     guest.mem.write_u32_le(piece.start, 7).unwrap();
     let mappings = &guest.partition.mappings;
