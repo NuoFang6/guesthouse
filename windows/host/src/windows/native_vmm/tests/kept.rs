@@ -115,6 +115,25 @@ fn a_machine_starts_with_a_newer_firmware_and_keeps_its_own_variables_and_tpm() 
     }
 }
 
+/// It starts, at its first start and at each one after, and says what isn't ready.
+#[test]
+fn a_machine_with_a_desktop_says_that_it_is_not_ready() {
+    let folder = Folder::new("desktop");
+    let running = Running::with(parts(&folder));
+    let settings = new_machine(&folder, Guest::Linux);
+    let says_so = || {
+        let told = ready(&settings, &running).unwrap().told;
+        told.contains(&Event::Note(NO_DESKTOP_YET.into()))
+    };
+    assert!(!says_so(), "it's a server");
+    for installed in [false, true] {
+        let desktop = Some(crate::machine::Desktop::Gnome);
+        let record = Record::load(&settings.disk).unwrap();
+        Record { installed, desktop, ..record }.save(&settings.disk).unwrap();
+        assert!(says_so());
+    }
+}
+
 /// Whether it was turned off on Hyper-V a moment ago or has been there for years.
 #[test]
 fn a_machine_from_hyper_v_is_refused_and_nothing_of_it_is_changed() {

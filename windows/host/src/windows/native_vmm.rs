@@ -113,6 +113,8 @@ const WORDS_PATIENCE: Duration = Duration::from_secs(2);
 const RESTART_PAUSE: Duration = Duration::from_secs(1);
 const SETS_UP: &str =
     "This start installs Linux from its installer. The machine turns itself off when it's done.";
+const NO_DESKTOP_YET: &str = "Its desktop isn't ready on Guesthouse's own VMM yet. There is no graphics card for it, so \
+                              the processor draws it on the machine's plain screen, which hasn't been seen working.";
 
 /// Whether a machine of the app's may start on Guesthouse's own VMM. **This is the one place that switches it on.**
 ///
@@ -577,8 +579,10 @@ fn ready(settings: &BootSettings, held_shares: &HeldShares, running: &Running) -
     let (camera, of_camera) =
         camera::that_may_film(wanted, &heard_by, host::has_few_rights(), &camera::windows_folder());
     let sets_up = is_setting_up(&record).then(|| Event::Note(SETS_UP.into()));
+    let desktop = record.desktop.map(|_| Event::Note(NO_DESKTOP_YET.into()));
     let told = sets_up
         .into_iter()
+        .chain(desktop)
         .chain(ssh.map(Event::Note))
         .chain(of_calls)
         .chain(of_forwards)

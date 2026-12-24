@@ -7,7 +7,8 @@
 #   IMAGES   a folder that has DISTRO/ with the installer and its publisher's lists, downloaded by hand
 #   TRIAL    a new folder, where the machine and trial.log go. They stay there.
 #   MINUTES  how long setting it up may take, 60 if it isn't said
-# GUESTHOUSE_TEST_FIRMWARE names the folder with the built firmware.
+# GUESTHOUSE_TEST_FIRMWARE names the folder with the built firmware. GUESTHOUSE_TRIAL_DESKTOP is gnome, plasma, sway or
+# hyprland for a machine with a desktop, and GUESTHOUSE_TRIAL_ASKS a script to run in the guest that was set up.
 #
 # The guest downloads its packages from its distribution's servers. It has 2 GB of memory and 2 processors.
 set -eu

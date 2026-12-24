@@ -8,6 +8,7 @@
 use super::files_disk::pack;
 use super::*;
 use crate::guest::linux::Distro;
+use crate::machine::Desktop;
 use crate::settings::PrepareSettings;
 use crate::windows::linux::{bring_up_to_date, fill, second_stage};
 use guesthouse_hcs::guest_volume::GuestVolume;
@@ -227,6 +228,16 @@ impl Drop for EndsIfItFails<'_> {
     }
 }
 
+/// What a desktop on Hyper-V needs of Guesthouse's is only put in there, so here it's nothing but its names.
+fn put_desktop_files_beside() {
+    let test = std::env::current_exe().unwrap();
+    let source = test.with_file_name("guest").join("linux-desktop").join("source");
+    fs::create_dir_all(source.join("mesa-patches")).unwrap();
+    for name in ["guesthouse-presenter", "build.sh"] {
+        fs::write(source.join(name), "exit 1\n").unwrap();
+    }
+}
+
 fn seconds() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
 }
@@ -251,7 +262,13 @@ fn a_distribution_is_set_up_on_the_own_vmm() {
     let files = trial.folder.join("files");
     fs::create_dir_all(&files).unwrap();
     let guest = GuestVolume::open(&files).unwrap();
+    let desktop = std::env::var("GUESTHOUSE_TRIAL_DESKTOP").ok().map(|desktop| {
+        put_desktop_files_beside();
+        let all = [Desktop::Gnome, Desktop::Plasma, Desktop::Sway, Desktop::Hyprland];
+        all.into_iter().find(|known| known.word() == desktop).expect("GUESTHOUSE_TRIAL_DESKTOP is none")
+    });
     let settings = PrepareSettings {
+        desktop,
         gpu: GpuChoice::None,
         ..PrepareSettings::new(trial.disk.clone(), installer.clone())
     };
@@ -295,6 +312,9 @@ fn a_distribution_that_was_set_up_starts_from_its_own_disk() {
         let clock = said.lines().find_map(|line| line.strip_prefix("clock: ")).expect("no SSH to it");
         assert!(seconds().abs_diff(clock.parse().unwrap()) < 60, "its clock is wrong: {clock}");
         assert!(said.contains("secrets: 0"), "the account's password is still on the files disk");
+        if let Some(asks) = named("GUESTHOUSE_TRIAL_ASKS") {
+            trial.ssh(&fs::read_to_string(asks).unwrap().replace('\r', ""));
+        }
         // What the installer says that it downloaded, for whoever pays for it.
         trial.ssh("root grep -rhoE 'Fetched [0-9.]+ .?B.*|Total download size: .*' /var/log/installer /var/log/anaconda | sort | uniq -c");
         let packages = trial.ssh(

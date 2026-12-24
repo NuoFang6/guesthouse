@@ -612,6 +612,40 @@ mod linux_tests {
         assert!(!gpu[..elsewhere].contains("modprobe dxgkrnl"));
     }
 
+    /// There the desktop is on the kernel's simple display, and what is ghkms's would keep it from that.
+    #[test]
+    fn desktop_sh_puts_ghkms_and_its_mesa_in_only_on_hyper_v() {
+        let desktop = file("desktop.sh");
+        let asked = "if [ -d /sys/bus/vmbus ]; then on_hyper_v=yes; else on_hyper_v=no; fi\n";
+        assert!(desktop.contains(asked));
+        let (mut on_hyper_v, mut elsewhere, mut there) = (String::new(), String::new(), false);
+        for line in desktop.lines().filter(|line| !line.trim_start().starts_with('#')) {
+            match line {
+                "if [ \"$on_hyper_v\" = yes ]; then" => there = true,
+                "fi" => there = false,
+                _ if line.starts_with("elif ") => there = false,
+                _ => {}
+            }
+            let part = if there { &mut on_hyper_v } else { &mut elsewhere };
+            part.push_str(line);
+            part.push('\n');
+        }
+        for what in [
+            "etc/ld.so.conf.d/",
+            "vulkan/icd.d",
+            "modules-load.d/ghkms.conf",
+            "mutter-device-ignore",
+            "KWIN_DRM_DEVICES",
+            "WLR_DRM_DEVICES",
+            "enable guesthouse-presenter.service",
+        ] {
+            assert!(on_hyper_v.contains(what) && !elsewhere.contains(what), "{what}");
+        }
+        for what in ["enable --force gdm.service", "AutomaticLogin=$user", "WLR_RENDERER=pixman"] {
+            assert!(elsewhere.contains(what) && !on_hyper_v.contains(what), "{what}");
+        }
+    }
+
     #[test]
     fn gpu_sh_gives_a_copys_guest_its_own_identity_before_the_network_and_anything_slow() {
         let gpu = file("gpu.sh");
