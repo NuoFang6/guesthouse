@@ -440,7 +440,7 @@ Hyper-V keeps the firmware's variables and the TPM's state in one file, `NAME.vm
 - It can be turned off for a machine that the own VMM has run, and the machine's log says at once that Hyper-V won't start it. Turned on again, it runs as before.
 - If the variables of such a machine have gone, neither starts it, and no new ones are made. A snapshot from after its first start has them, and going back to it brings them back.
 
-A machine that starts from this PC's own partitions is the exception. How its system starts is on them, where both find it, so each keeps variables of its own for it and either runs it. It has no disk to move, so asking for a move says that Native Backend alone is enough.
+A machine that starts from this PC's own partitions is the exception. How its system starts is on them, where both find it, so each keeps variables of its own for it and either runs it. It has no disk to move, so asking for a move says that, and that Native Backend is what switches it.
 
 That goes by the files beside the disk and by the machine's record, and not by the switch. So it also holds for a machine whose files were copied or renamed, and for one that went back to a snapshot from before its first start: what the snapshot doesn't have stays as it is. A disk that was copied without its record is taken for one that has run. The own VMM refuses it, and Hyper-V starts it with an empty TPM, as it always has.
 
