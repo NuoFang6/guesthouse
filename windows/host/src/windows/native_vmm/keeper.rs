@@ -7,8 +7,10 @@
 //! Neither can it open what it's given by name, so it inherits all of this.
 
 use super::Vmm;
+use super::bridge::{Plugged, Switch};
 #[cfg(test)]
 use super::start_in;
+use crate::events::Sink;
 use crate::identity::MachineId;
 use crate::native_vmm::{GuestNetwork, PIPES_INSIDE, Pipes, Use};
 use guesthouse_frames_core::memory;
@@ -19,7 +21,8 @@ use guesthouse_jail::windows::{Handles, Jail, Jailed};
 use guesthouse_tpm::windows::{BesideVmm, Started, open_alone};
 use kosm_bus_host::NetHostFwd;
 use kosm_bus_host::net::{
-    ForOthers, NetHelperProgram, NetHelperSetup, StartedNetHelper, start_net_helper_for_others,
+    ForOthers, NetHelperProgram, NetHelperSetup, StartedNetHelper, start_bridged_helper,
+    start_net_helper_for_others,
 };
 use std::ffi::OsStr;
 use std::io::{self, PipeReader};
@@ -107,10 +110,12 @@ impl Keeper {
         &self,
         program: &Path,
         network: Option<&GuestNetwork>,
+        switch: Option<&dyn Switch>,
         tpm: Option<(&Path, &Path)>,
+        sink: &dyn Sink,
     ) -> Result<Beside, String> {
         match self {
-            Keeper::Jail { machine, .. } => Beside::start(program, network, tpm, *machine),
+            Keeper::Jail { machine, .. } => Beside::start(program, network, switch, tpm, *machine, sink),
             #[cfg(test)]
             Keeper::Nothing => Ok(Beside::default()),
         }
@@ -179,6 +184,8 @@ impl Child {
 #[derive(Default)]
 pub(super) struct Beside {
     network: Option<Jailed>,
+    /// A bridged machine's card, which that program has the frames of.
+    _plugged: Option<Box<dyn Plugged>>,
     /// Where the VMM puts the guest's pictures, for each viewer to read.
     pub(super) memory: Option<Arc<OwnedHandle>>,
     /// What the VMM inherits, and what its command line says of that.
@@ -190,11 +197,13 @@ pub(super) struct Beside {
 }
 
 impl Beside {
-    fn start(
+    pub(super) fn start(
         program: &Path,
         network: Option<&GuestNetwork>,
+        switch: Option<&dyn Switch>,
         tpm: Option<(&Path, &Path)>,
         machine: u128,
+        sink: &dyn Sink,
     ) -> Result<Self, String> {
         let mut beside = Self::default();
         if let Some((program, state)) = tpm {
@@ -209,8 +218,18 @@ impl Beside {
             beside.words.extend(["--tpm-handles".to_owned(), option]);
         }
         if let Some(network) = network {
-            let started = start_network(program, network, machine)
-                .map_err(|error| format!("The guest's network didn't start: {error}"))?;
+            let program = NetHelperProgram { path: program.to_owned(), arguments: vec![NET_HELPER.into()] };
+            let started = match &network.bridge {
+                None => start_network(&program, network, machine),
+                Some(adapter) => {
+                    let switch = switch.ok_or("This PC has no switch to bridge the machine with.")?;
+                    let plugged = switch.plug(adapter, MachineId(machine), network.mac, sink)?;
+                    let started = start_bridged_helper(&program, network.mac, MTU, plugged.card(), machine);
+                    beside._plugged = Some(plugged);
+                    started
+                }
+            };
+            let started = started.map_err(|error| format!("The guest's network didn't start: {error}"))?;
             beside.network = Some(started.helper);
             let (handles, option) = started.for_vmm.into_parts();
             beside.handles.extend(handles);
@@ -227,8 +246,11 @@ impl Beside {
 }
 
 /// The guest gets to other computers and not to this PC, whose own services it could reach otherwise.
-fn start_network(program: &Path, network: &GuestNetwork, machine: u128) -> io::Result<StartedNetHelper> {
-    let program = NetHelperProgram { path: program.to_owned(), arguments: vec![NET_HELPER.into()] };
+fn start_network(
+    program: &NetHelperProgram,
+    network: &GuestNetwork,
+    machine: u128,
+) -> io::Result<StartedNetHelper> {
     let forwards = network.forwards.iter();
     let setup = NetHelperSetup {
         mac: network.mac,
@@ -240,5 +262,5 @@ fn start_network(program: &Path, network: &GuestNetwork, machine: u128) -> io::R
             .collect(),
     };
     let for_others = ForOthers { at: network.listens_at, ports: network.for_others.clone() };
-    start_net_helper_for_others(&program, &setup, &for_others, machine)
+    start_net_helper_for_others(program, &setup, &for_others, machine)
 }

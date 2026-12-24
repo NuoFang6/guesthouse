@@ -161,7 +161,8 @@ fn a_tpm_that_cannot_be_the_machines_is_never_replaced_by_a_new_one() {
     let refusal = || {
         let vmm = PathBuf::from(std::env::var_os("ComSpec").unwrap());
         let start = Start::Kernel { kernel: folder.path("k"), initrd: folder.path("i"), append: "".into() };
-        let parts = Parts { vmm, sound_helper: None, tpm: folder.path("none"), start: Some(start) };
+        let parts =
+            Parts { vmm, sound_helper: None, tpm: folder.path("none"), start: Some(start), switch: None };
         ready(&settings, &Running::with(parts)).err().expect("refused")
     };
     let refused = refusal();

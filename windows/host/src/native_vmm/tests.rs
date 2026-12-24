@@ -57,6 +57,7 @@ fn launch(folder: &Folder) -> Launch {
         held: Held::Own,
         tpm: None,
         can_have_hyper_vs_devices: true,
+        can_bridge: false,
         has_few_rights: true,
         console_log: folder.0.join("console.log"),
     }
@@ -99,6 +100,7 @@ fn a_machine_the_vmm_can_run_is_put_in_its_words() {
     let mac = [0x00, 0x15, 0x5d, 0x0a, 0x0b, 0x0c];
     let network = GuestNetwork {
         mac,
+        bridge: None,
         forwards: vec![(2201, 22), (8080, 80)],
         for_others: vec![8080],
         listens_at: Ipv4Addr::UNSPECIFIED,

@@ -12,6 +12,7 @@ use needs::{built, for_every_container, skipped, vmm_and_kernel};
 use std::fs;
 use std::sync::mpsc::RecvTimeoutError;
 
+mod bridge;
 mod console;
 mod ends;
 mod guest;
@@ -48,6 +49,7 @@ impl Folder {
             keeper: Keeper::Nothing,
             sound_helper: None,
             network: None,
+            switch: None,
             tpm: None,
             line: vec!["/d".into(), "/c".into(), batch.into()],
             console_log: self.path("console.log"),
@@ -123,7 +125,7 @@ const GUEST_LIMIT: Duration = Duration::from_secs(300);
 const WAITS: &str = "ping -n 900 127.0.0.1 >nul";
 
 /// Waits for what is said to be so, for as long as a busy PC may take.
-fn until(what: &str, is_so: impl Fn() -> bool) {
+fn until(what: &str, mut is_so: impl FnMut() -> bool) {
     let started = Instant::now();
     while !is_so() {
         assert!(started.elapsed() < LIMIT, "{what}");
@@ -307,8 +309,13 @@ fn a_forward_that_cannot_be_made_is_left_out() {
     let start =
         Start::Kernel { kernel: folder.path("kernel"), initrd: folder.path("initrd"), append: "".into() };
     let vmm = PathBuf::from(std::env::var_os("ComSpec").unwrap());
-    let running =
-        Running::with(Parts { vmm, sound_helper: None, tpm: folder.path("none"), start: Some(start) });
+    let running = Running::with(Parts {
+        vmm,
+        sound_helper: None,
+        tpm: folder.path("none"),
+        start: Some(start),
+        switch: None,
+    });
     let ready = ready(&settings, &running).unwrap();
     let network = ready.network.unwrap();
     assert_eq!(network.forwards, [(ssh, 22), (free, 80)]);
@@ -369,7 +376,7 @@ fn real_with(
     let record = Record { guest, installed: true, ..Record::load(&settings.disk).unwrap() };
     record.save(&settings.disk).unwrap();
     let tpm = tpm.unwrap_or_else(|| folder.path("none"));
-    Some(ready(&settings, &Running::with(Parts { vmm, sound_helper, tpm, start })).unwrap())
+    Some(ready(&settings, &Running::with(Parts { vmm, sound_helper, tpm, start, switch: None })).unwrap())
 }
 
 struct Ends<'a>(&'a Watched, &'a str);

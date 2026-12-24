@@ -153,6 +153,8 @@ pub struct Launch {
     pub tpm: Option<Tpm>,
     /// Whether this PC's Windows can give a guest Hyper-V's own devices.
     pub can_have_hyper_vs_devices: bool,
+    /// Whether this PC can put a guest on a network of its own.
+    pub can_bridge: bool,
     /// Whether it's started in a jail, where it gets at the machine's files and nothing else.
     pub has_few_rights: bool,
     /// Where the VMM keeps what the guest writes on its serial port.
@@ -185,6 +187,9 @@ pub struct Needs {
 pub struct GuestNetwork {
     /// Its card's address, which the VMM is told too.
     pub mac: [u8; 6],
+    /// The adapter of this PC's that it's bridged onto. It has an address of its own there then, and no ports of
+    /// this PC's.
+    pub bridge: Option<String>,
     /// The ports of this PC that lead to one of the guest's.
     pub forwards: Vec<(u16, u16)>,
     /// Which of these ports other devices reach too, once the firewall lets them. The others are for this PC
@@ -276,10 +281,13 @@ pub fn needs(settings: &BootSettings, record: &Record, launch: &Launch) -> Resul
         if needs_hyper_vs_devices(record.guest) {
             push("--net-card", "hyperv".into());
         }
+        let is_shared = settings.bridge.is_none();
+        let for_others = settings.forwards.iter().filter(|_| is_shared).map(|forward| forward.host_port);
         Some(GuestNetwork {
             mac,
-            forwards: forwards(settings, record),
-            for_others: settings.forwards.iter().map(|forward| forward.host_port).collect(),
+            bridge: settings.bridge.clone(),
+            forwards: if is_shared { forwards(settings, record) } else { Vec::new() },
+            for_others: for_others.collect(),
             listens_at: Ipv4Addr::UNSPECIFIED,
         })
     } else {
@@ -333,7 +341,7 @@ fn missing(settings: &BootSettings, record: &Record, launch: &Launch) -> Vec<Str
             "it isn't set up yet, and its installer isn't there",
         ),
         (settings.gpu != GpuChoice::None, "it has a graphics card"),
-        (settings.bridge.is_some(), "it's bridged onto a network of this PC's"),
+        (settings.bridge.is_some() && !launch.can_bridge, "it's bridged onto a network of this PC's"),
         (!settings.shares.is_empty(), "it shares folders of this PC's"),
         (settings.remote_view, "other devices may view its screen"),
         // No new one takes the place of the one with Windows' keys. That of Hyper-V is named above.

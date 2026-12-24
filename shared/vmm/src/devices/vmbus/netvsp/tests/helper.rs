@@ -7,7 +7,7 @@ use std::thread;
 
 use kosm_bus_host::NetHostFwd;
 use kosm_bus_host::fd::RawFd;
-use kosm_bus_host::net::NetHelperSetup;
+use kosm_bus_host::net::{NetHelperSetup, StartedNetHelper};
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Threading::TerminateProcess;
 
@@ -15,7 +15,7 @@ use super::super::card::HyperVNetCard;
 use super::*;
 use crate::devices::vmbus::{VmbusChannelTransport, VmbusPacket, VmbusPacketKind};
 use crate::virtio::net::helper_card::test_guest::thread_time;
-use crate::virtio::net::helper_card::tests::{helper, log_of, run_without_a_log};
+use crate::virtio::net::helper_card::tests::{helper, log_of, on_a_switch, run_without_a_log};
 
 const GUEST_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
 const GATEWAY_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
@@ -150,6 +150,33 @@ fn frames_go_both_ways_whole_and_so_they_do_for_the_next_driver() {
             lan.guest.bridge.reset();
             lan.guest.find_card();
         }
+        lan.guest.open();
+    }
+}
+
+/// On the network itself, where the guest is heard as its own card and as no other.
+#[test]
+fn a_bridged_guest_s_frames_go_both_ways_whole() {
+    let (StartedNetHelper { helper: _helper, for_vmm, .. }, network) = on_a_switch(MAC);
+    let mem = Guest::memory();
+    let card = Arc::new(HyperVNetCard::adopt(for_vmm, mem.clone(), MAC, 1500).unwrap());
+    let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let lan = Lan { guest: on_the_bus(&card, mem), card, peer };
+    let another = [2, 0, 0, 0, 0, 9];
+    let frame = |to: [u8; 6], from: [u8; 6], data: &[u8]| [&to[..], &from, &[8, 0], data].concat();
+    for round in 1..=3u8 {
+        lan.guest.negotiate(NEWEST, 1514);
+        lan.guest.start();
+        let data: Vec<u8> = (0..1500u32).map(|n| (n as u8) ^ round).collect();
+        lan.send(&frame(another, another, &data));
+        let mine = frame(another, MAC, &data);
+        lan.send(&mine);
+        assert!(network.next(|_| true) == mine, "it came out changed, or as another card's");
+        let for_it = frame(MAC, another, &data);
+        network.send(&[&frame(another, another, b"not for it"), &for_it]);
+        assert!(lan.next_frame(|_| true) == for_it);
+        lan.sleeps("a card with nothing to do");
+        lan.driver_gone();
         lan.guest.open();
     }
 }

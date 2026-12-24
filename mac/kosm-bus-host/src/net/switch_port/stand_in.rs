@@ -23,6 +23,7 @@ use windows_sys::Win32::System::Pipes::{
 const ROOM: u32 = 1 << 20;
 
 /// The network behind the port.
+#[derive(Debug)]
 pub struct StandIn {
     network: File,
 }

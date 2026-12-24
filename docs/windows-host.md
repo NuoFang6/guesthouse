@@ -468,13 +468,39 @@ This is as far as tests with a small Linux guest go. In `windows/service/src/req
 - Sound, through `guesthouse-kosm-helper.exe` beside the service's program. A machine whose helper doesn't start runs without sound and says so, and so does each machine of the installed service: see below. It never gets the microphone.
 - Stop, which is kept while the machine is still starting and passed on once the VMM can take it, and restarts of the guest. A guest that restarts more than 5 times in a row, each time within 30 seconds, isn't started again.
 
-What is refused by name: a graphics card, a bridged network, shared folders, viewing from other devices, nested virtualization, more than 64 processors, and starting from this PC's own partitions.
+What is refused by name: a graphics card, a bridged network until it has been tried on a real one ([below](#bridged-on-the-own-vmm)), shared folders, viewing from other devices, nested virtualization, more than 64 processors, and starting from this PC's own partitions.
 
 The setting is `vmm_backend` in the machine's `machine.json`, and is only written there once it's on. A version from before it passes it over and runs the machine on Hyper-V, and drops it when it next saves the machine's settings.
 
 The VMM runs jailed, with `guesthouse-jail` as the serial relay does ([The jail](#the-jail)), in a less privileged AppContainer of the machine's own. It can open the machine's disk, the console log and, with firmware, the machine's copy of its variables; it can read the snapshots the disk is made on and the disk with the host's files; and nothing else of the user's or of another machine's. The list is made from the service's own record of the machine, never from what a disk says it's made on. It has no network, starts no program, and isn't an administrator. The service checks with Windows that the VMM is in its container and ends it if it isn't, and the VMM checks every part of its jail itself before the guest's first instruction. The guest's network is a second process of the same program, in a jail of its own that can open no file and reaches other computers but not this PC. Direct3D doesn't start in the VMM's container, so each picture is copied once, by the viewer, from memory that the VMM shares. The container is known by a random number in the machine's record, so a new machine of an old one's name can't open what the old one left, nor a copy its original's disk.
 
 Jobs end the VMM and its helpers when the service ends. What the VMM says goes to the machine's log. Stopping the machine asks the guest to shut down, over the VMM's control pipe, and Force Stop ends the process. An exit code of 0 is a machine that turned off, 75 a guest that restarts, for which the VMM is started again, and anything else a failure, with the last the VMM said for its reason.
+
+#### Bridged, on the own VMM
+
+A machine there can be on this PC's own network, with an address of its own from the router, as one on Hyper-V can. It's written and is off: `MAY_BRIDGE` in `windows/host/src/windows/native_vmm/bridge.rs` is the one place that switches it on, and until then such a machine is refused.
+
+It uses the same switch as [Hyper-V's machines](#bridged-where-hyper-v-is-on), the HCN network `guesthouse-bridged-<adapter>`, with the same needs: Windows 11 Pro, Education or Enterprise with Hyper-V on, which takes one restart, and an adapter that can be bridged, which a Wi-Fi one often can't. Making the switch cuts this PC's own connection for a few seconds. HCN gives an endpoint only to a machine that HCS runs, so the service plugs the card in through `vmsif.dll`, which comes with Hyper-V (`windows/hcs/src/switch_port.rs`). That gives a handle that frames are read from and written to. Microsoft documents none of this. How it's called follows OpenVMM, their own VMM in the open, and another version of Windows may have it otherwise.
+
+Only the service can plug a card in. The guest's network is a program beside the VMM here too, in a jail that lets it at no network at all, and it gets that one handle. It passes frames between the switch and the guest's card, Linux' or Hyper-V's, and nothing else:
+
+- The guest speaks as its own card alone, in its frames and in its ARP messages. It sends nothing to the network's switches and no VLAN tags.
+- It sends at most 2000 frames a second to more than one receiver. What comes on top is dropped.
+- It hears what is for its own card and what is for everybody or a group.
+
+No port of this PC leads to such a guest, so its forwards aren't made and a Linux guest's SSH is at its own address. If Windows takes the port away, the guest's card has no link until the machine starts again.
+
+A small Linux guest has answered at its own address with a stand-in for the switch, which is a named pipe that behaves as OpenVMM reads and writes a port. Not tried: a real switch, whether it takes a handle that another process uses, an address from a router, Wi-Fi, and a Windows guest.
+
+The other ways that Windows 11 has don't do it without a driver of Guesthouse's own:
+
+| Way | Why not |
+| --- | --- |
+| An HCN endpoint alone | It's documented, but a program can't read or write its frames |
+| Packet Monitor (`pktmon`) | It only listens |
+| `ndisuio.sys` | It sends and hears raw frames, but is documented only for Windows CE and Embedded. On Wi-Fi an access point drops what comes from another card's address |
+| Raw sockets | They have no frames, so a guest would have no card or address of its own |
+| XDP, Npcap, TAP and Wintun | They are drivers that Windows doesn't bring |
 
 What isn't done:
 

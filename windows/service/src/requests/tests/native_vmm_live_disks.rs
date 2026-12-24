@@ -80,7 +80,8 @@ impl Machine {
             initrd: initrd.clone(),
             append: guest::COMMAND_LINE.into(),
         };
-        let parts = Parts { vmm, sound_helper: None, tpm: files.join("none"), start: Some(start) };
+        let parts =
+            Parts { vmm, sound_helper: None, tpm: files.join("none"), start: Some(start), switch: None };
         let running = Arc::new(Running::with(parts));
         let ends = Ends(Arc::clone(&running));
         let boots: Box<Boots> = {

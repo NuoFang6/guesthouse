@@ -405,7 +405,7 @@ pub(super) fn plug_in(
 /// The network bridged onto the physical adapter `adapter`, made if HCN doesn't have it: one per
 /// adapter, which HCN keeps until the host restarts. A boot that can't have it fails, as a machine
 /// meant for the host's network that's put on another one is worse than one that doesn't start.
-fn bridged_network(adapter: &str, sink: &dyn Sink) -> Result<GUID, String> {
+pub(super) fn bridged_network(adapter: &str, sink: &dyn Sink) -> Result<GUID, String> {
     let id = GUID::from_u128(bridged_network_id(adapter));
     let wanted = Network::transparent(&bridged_network_name(adapter), adapter);
     sink.note(format!("Bridging the machine onto {adapter}, so it takes an address from the router."));

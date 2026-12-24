@@ -22,6 +22,7 @@ use crate::printable::{LINE_LIMIT, printable};
 use crate::record::{Record, files_disk};
 use crate::settings::BootSettings;
 use crate::ssh::HAS_THE_PORT;
+pub use bridge::{Plugged, Switch};
 use console::{Following, empty, read_guest};
 use guesthouse_control::{Forward, NativeVmm};
 use guesthouse_hcs::control::VmmControl;
@@ -49,6 +50,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod bridge;
 mod console;
 mod keeper;
 mod sound;
@@ -115,6 +117,8 @@ pub struct Parts {
     /// The full TPM's program.
     pub tpm: PathBuf,
     pub start: Option<Start>,
+    /// Without one no machine is bridged.
+    pub switch: Option<Arc<dyn Switch>>,
 }
 
 impl Parts {
@@ -134,6 +138,7 @@ impl Parts {
             sound_helper: Some(folder.join(SOUND_HELPER)),
             tpm: folder.join(TPM),
             start: Some(Start::Firmware(Firmware::in_folder(&folder.join(FIRMWARE)))),
+            switch: bridge::installed(),
         }
     }
 
@@ -336,7 +341,8 @@ pub fn boot(
 /// the guest is set up, and Windows on its own.
 fn refresh(settings: &BootSettings, sink: &dyn Sink) -> Result<(), String> {
     let record = Record::load(&settings.disk)?;
-    let hosts = settings.host_addresses.as_ref().map(|addresses| hosts_file(false, addresses));
+    let bridged = settings.bridge.is_some();
+    let hosts = settings.host_addresses.as_ref().map(|addresses| hosts_file(bridged, addresses));
     let hosts = hosts.as_deref();
     match record.guest {
         Guest::Windows => refresh_windows_report(&settings.disk, hosts, sink),
@@ -356,6 +362,8 @@ struct Ready {
     /// All of the VMM's command line but its pipes, and what it's given beside them.
     line: Vec<OsString>,
     network: Option<GuestNetwork>,
+    /// What a bridged machine's card is plugged into.
+    switch: Option<Arc<dyn Switch>>,
     /// The full TPM's program and its state, if the machine has that one.
     tpm: Option<(PathBuf, PathBuf)>,
     console_log: PathBuf,
@@ -397,6 +405,7 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
             _ => state::tpm_of(&settings.disk)?,
         },
         can_have_hyper_vs_devices: !asks_windows || whp::has_hyper_vs_devices(),
+        can_bridge: parts.switch.is_some(),
         has_few_rights: keeper.is_a_jail(),
         console_log: settings.disk.with_extension("console.log"),
     };
@@ -424,7 +433,9 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
     }
     let keeper = keeper.with(&files, &crate::snapshots::set_aside(&settings.disk)?)?;
     let ssh = settings.ssh_port.filter(|_| record.guest == Guest::Linux).map(|port| {
-        if settings.network {
+        if settings.network && settings.bridge.is_some() {
+            "SSH to it is at its own address, which it has from the network that it's bridged onto.".into()
+        } else if settings.network {
             format!("SSH to it: {}, once the guest is up.", guesthouse_control::ssh_line(port, "USER"))
         } else {
             "There is no SSH to it, as Guesthouse's own VMM has that only for a machine with a network."
@@ -442,6 +453,7 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
         sound_helper,
         line,
         network,
+        switch: parts.switch,
         tpm,
         console_log: launch.console_log,
         patience: PIPE_PATIENCE,
@@ -477,7 +489,7 @@ fn forwards_to_make(
     record: &Record,
     address: Ipv4Addr,
 ) -> (Vec<Forward>, Vec<Event>) {
-    if !settings.network {
+    if !settings.network || settings.bridge.is_some() {
         return Default::default();
     }
     let ssh = settings.ssh_port.filter(|_| record.guest == Guest::Linux);
@@ -577,7 +589,8 @@ fn once(
         started.inspect_err(|error| sink.problem(format!("It has no sound this time: {error}."))).ok()
     });
     let tpm = ready.tpm.as_ref().map(|(program, state)| (program.as_path(), state.as_path()));
-    let mut beside = ready.keeper.beside(&ready.program, ready.network.as_ref(), tpm)?;
+    let (network, switch) = (ready.network.as_ref(), ready.switch.as_deref());
+    let mut beside = ready.keeper.beside(&ready.program, network, switch, tpm, sink.as_ref())?;
     if let Some(network) = &ready.network {
         vmm.ports_for_others().clone_from(&network.for_others);
     }
