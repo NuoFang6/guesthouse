@@ -15,14 +15,12 @@ name = "guesthouse-vmm"
 path = "src/main.rs"
 
 [dependencies]
+guesthouse-jail = { path = "../jail" }
 guesthouse-kosm-bus-host = { path = "../../mac/kosm-bus-host" }
 guesthouse-kosm-bus-proto = { path = "../kosm-bus-proto" }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-
-[target.'cfg(unix)'.dependencies]
-guesthouse-jail = { path = "../jail" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 guesthouse-frame-socket = { path = "../../linux/frame-socket" }
@@ -45,6 +43,7 @@ windows = { version = "0.101", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Security",
+    "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Threading",
 ] }

@@ -308,6 +308,9 @@ impl MachineConfig {
                     let v = next_val("--net-restrict", &mut iter)?;
                     cfg.net_restrict = parse_bool_flag("--net-restrict", &v)?;
                 }
+                "--net-helper-handles" => {
+                    cfg.net_helper_handles = Some(next_val("--net-helper-handles", &mut iter)?);
+                }
                 "--net-guestfwd" => {
                     let v = next_val("--net-guestfwd", &mut iter)?;
                     cfg.net_guestfwds.push(parse_net_guestfwd(&v)?);
@@ -359,6 +362,11 @@ impl MachineConfig {
                 }
                 "--frame-sock" => {
                     cfg.frame_sock = Some(PathBuf::from(next_val("--frame-sock", &mut iter)?));
+                }
+                "--frame-memory" => {
+                    let v = next_val("--frame-memory", &mut iter)?;
+                    let number = v.parse().map_err(|e| format!("invalid --frame-memory '{v}': {e}"))?;
+                    cfg.frame_memory = Some(number);
                 }
                 "--kvm-fd" => {
                     let v = next_val("--kvm-fd", &mut iter)?;
@@ -663,6 +671,7 @@ Options:
   --net-queues <N>                Kosm-Net queue pairs (1..=4, default: 2)
   --net-host-loopback <0|1>       Allow guest access to host loopback (default: 0)
   --net-restrict <0|1>            Let the guest reach nothing and only answer forwards (Windows, default: 0)
+  --net-helper-handles <list>     Handles of a net helper that is running already, by number (Windows)
   --net-guestfwd <ip:port:sock>   Forward guest TCP IP:port to host Unix socket (repeatable)
   --audio-rate <hz>               Kosm-Audio sample rate in Hz (default: 48000)
   --audio-channels <N>            Kosm-Audio channel count (1 or 2, default: 2)
@@ -677,7 +686,8 @@ Options:
   --vmm-sock <path>               Control Unix socket path (default: <run-dir>/vmm.sock); on Windows a pipe's
                                   full name, and no default
   --pid-file <path>               PID file path (default: <run-dir>/vmm.pid)
-  --require-sandbox <0|1>         Fail startup if strict OS sandbox cannot be entered (default: 0)
+  --require-sandbox <0|1>         Fail startup if strict OS sandbox cannot be entered (default: 0);
+                                  on Windows it also has to be started in a container of its own
   --cpu-pin <spec>                Pin vCPUs to host CPUs, e.g. 0-3 or 2,3,6,7 (Linux KVM)
   --halt-poll-ns <ns>             Per-VM KVM halt-poll cap in nanoseconds (0 disables; Linux KVM)
   --disk-cow <mode>               Throwaway disk CoW mode, not on macOS: off | auto | reflink | overlay (default: off).
@@ -686,6 +696,7 @@ Options:
                                   a pipe's full name
   --frame-sock <path>             Linux ramfb guesthouse-frame-socket listener path; on Windows a pipe's full name,
                                   for the firmware's and the boot's picture
+  --frame-memory <number>         Handle of the memory that viewers read the picture from (Windows, in a sandbox)
   --kvm-fd <fd>                   Pre-opened /dev/kvm file descriptor (>= 3; Linux KVM)
   --ram-fd <fd>                   Pre-opened sealed memfd for guest RAM handover (>= 3; Linux KVM)
   --no-namespaces [0|1]           Skip unprivileged Linux user/net/ipc/uts namespace isolation

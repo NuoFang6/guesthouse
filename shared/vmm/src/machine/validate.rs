@@ -245,6 +245,14 @@ impl MachineConfig {
         {
             return Err("--frame-sock path must not be empty".to_string());
         }
+        if self.frame_memory.is_some() {
+            if !cfg!(windows) {
+                return Err("--frame-memory is only taken on Windows".to_string());
+            }
+            if self.frame_sock.is_none() {
+                return Err("--frame-memory requires --frame-sock <path>".to_string());
+            }
+        }
         if let Some(ref p) = self.input_sock {
             if p.as_os_str().is_empty() {
                 return Err("--input-sock path must not be empty".to_string());
@@ -276,6 +284,22 @@ impl MachineConfig {
             return Err("--tpm-state is only there on Windows: nothing keeps a second VM off the file \
                  elsewhere"
                 .to_string());
+        }
+        if self.net_helper_handles.is_some() {
+            if !cfg!(windows) {
+                return Err("--net-helper-handles is only taken on Windows".to_string());
+            }
+            // Its helper was told these when it was started.
+            let told = [
+                ("--hostfwd", !self.hostfwds.is_empty()),
+                ("--net-restrict 1", self.net_restrict),
+                ("--net-host-loopback 1", self.net_host_loopback),
+                ("--no-net 1", self.no_net),
+                ("--kosm-bus containing 'net'", self.kosm_net_active()),
+            ];
+            if let Some((option, _)) = told.iter().find(|(_, there)| *there) {
+                return Err(format!("--net-helper-handles conflicts with {option}"));
+            }
         }
         if self.no_net && self.kosm_net_active() {
             return Err("--no-net 1 conflicts with --kosm-bus containing 'net'".to_string());

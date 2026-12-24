@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
+//! A helper in a jail, started by one process for another one.
+
+use super::*;
+use crate::net::dhcp_dns::GW_MAC;
+use crate::net::{NetHelperHandles, StartedNetHelper, start_net_helper};
+use guesthouse_jail::windows::{Handles, Jail, Jailed};
+use std::ffi::{OsStr, OsString};
+use std::os::windows::io::IntoRawHandle;
+
+const MACHINE: u128 = u128::from_be_bytes(*b"gh_net_test_helm");
+/// Where the VMM's side finds its option.
+const OPTION: &str = "GH_NET_TEST_HANDLES";
+const PATIENCE: Duration = Duration::from_millis(PATIENCE_MS as u64);
+
+/// The handles as numbers, which is all that is left of them here.
+fn numbers(handles: NetHelperHandles) -> String {
+    let (handles, option) = handles.into_parts();
+    handles.into_iter().for_each(|handle| _ = handle.into_raw_handle());
+    option
+}
+
+/// The VMM's side in this same process.
+fn adopted(handles: NetHelperHandles) -> NetHelperFrameBridge {
+    // SAFETY: nothing else has the handles any more.
+    let handles = unsafe { NetHelperHandles::from_option(&numbers(handles)) }.unwrap();
+    NetHelperFrameBridge::adopt(handles, MAC, 1500).unwrap()
+}
+
+/// The process that takes a helper over. It asks for an address twice, and goes as if it had crashed.
+pub(super) fn the_vmm_itself() -> ! {
+    // SAFETY: the test that started this process gave it the handles for this.
+    let handles = unsafe { NetHelperHandles::from_option(&std::env::var(OPTION).unwrap()) }.unwrap();
+    let bridge = NetHelperFrameBridge::adopt(handles, MAC, 1500).unwrap();
+    ask_for_an_address(&bridge);
+    assert!(bridge.reset(|| true));
+    ask_for_an_address(&bridge);
+    std::process::exit(7)
+}
+
+fn ends_by_itself(helper: &Jailed) -> bool {
+    let end = Instant::now() + PATIENCE;
+    while helper.try_wait().unwrap().is_none() {
+        if Instant::now() > end {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+fn to_port(frame: &[u8], protocol: u8, port: u16) -> bool {
+    frame.len() > 40 && frame[23] == protocol && frame[36..38] == port.to_be_bytes()
+}
+
+/// A datagram of the guest's.
+fn datagram(to: Ipv4Addr, from_port: u16, to_port: u16, data: &[u8]) -> Vec<u8> {
+    let guest = EthernetAddress(MAC);
+    build_ipv4_udp_frame(guest, GW_MAC, GUEST_IPV4, to, from_port, to_port, 1, data).unwrap()
+}
+
+#[test]
+fn a_helper_in_a_container_serves_who_takes_it_over_and_brings_its_forwards() {
+    let host_fwds = vec![forward(0, 53, true), forward(0, 80, false)];
+    let setup = NetHelperSetup { host_fwds, ..setup() };
+    let StartedNetHelper { helper, ports, for_vmm } =
+        start_net_helper(&program("helper"), &setup, MACHINE).unwrap();
+    let [(udp, true), (tcp, false)] = ports[..] else { panic!("{ports:?}") };
+    assert!(udp != 0 && tcp != 0);
+    let bridge = adopted(for_vmm);
+    ask_for_an_address(&bridge);
+
+    let _client = TcpStream::connect(("127.0.0.1", tcp)).unwrap();
+    next_frame(&bridge, |frame| to_port(frame, 6, 80));
+    let sender = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+    sender.set_read_timeout(Some(PATIENCE)).unwrap();
+    sender.send_to(b"question", ("127.0.0.1", udp)).unwrap();
+    let question = next_frame(&bridge, |frame| to_port(frame, 17, 53));
+    assert_eq!(question[42..], *b"question");
+    let from = Ipv4Addr::new(question[26], question[27], question[28], question[29]);
+    let answer = datagram(from, 53, u16::from_be_bytes([question[34], question[35]]), b"answer");
+    assert_eq!(bridge.push_frame(&answer), FramePush::Sent);
+    let mut heard = [0; 16];
+    let (len, _) = sender.recv_from(&mut heard).unwrap();
+    assert_eq!(heard[..len], *b"answer");
+
+    assert!(bridge.reset(|| true));
+    ask_for_an_address(&bridge);
+    assert!(helper.try_wait().unwrap().is_none());
+    drop(bridge);
+    assert!(ends_by_itself(&helper), "the helper stays without its VMM");
+}
+
+/// Windows keeps every container from what listens on this PC, so this helper has none.
+#[test]
+fn a_guest_that_may_reach_this_pc_does_so_with_a_jailed_helper_too() {
+    let service = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+    service.set_read_timeout(Some(PATIENCE)).unwrap();
+    let port = service.local_addr().unwrap().port();
+    let setup = NetHelperSetup { host_loopback: true, ..setup() };
+    let started = start_net_helper(&program("helper"), &setup, MACHINE + 1).unwrap();
+    let bridge = adopted(started.for_vmm);
+    let gateway = Ipv4Addr::new(10, 0, 2, 2);
+    assert_eq!(bridge.push_frame(&datagram(gateway, 4000, port, b"question")), FramePush::Sent);
+    let mut heard = [0; 16];
+    let (len, from) = service.recv_from(&mut heard).unwrap();
+    assert_eq!(heard[..len], *b"question");
+    service.send_to(b"answer", from).unwrap();
+    assert_eq!(next_frame(&bridge, |frame| to_port(frame, 17, 4000))[42..], *b"answer");
+}
+
+/// As the service does it: neither of the two processes could have started the other.
+#[test]
+fn a_vmm_in_its_container_takes_a_helper_over_by_the_numbers_of_its_handles() {
+    let started = start_net_helper(&program("helper"), &setup(), MACHINE + 2).unwrap();
+    let (handles, option) = started.for_vmm.into_parts();
+    let vmm = program("vmm");
+    let arguments: Vec<&OsStr> = vmm.arguments.iter().map(OsString::as_os_str).collect();
+    let (mut said, output) = io::pipe().unwrap();
+    let standard = Handles {
+        stdin: None,
+        stdout: Some(output.try_clone().unwrap().into()),
+        stderr: Some(output.into()),
+    };
+    let vmm = Jail::for_machine(MACHINE + 2, 1 << 30)
+        .variable(OPTION, option)
+        .spawn_with(&vmm.path, &arguments, standard, handles)
+        .unwrap();
+    let mut heard = String::new();
+    said.read_to_string(&mut heard).unwrap();
+    assert_eq!(vmm.wait().unwrap(), 7, "{heard}");
+    assert!(ends_by_itself(&started.helper), "the helper stays without its VMM");
+}
+
+#[test]
+fn handles_that_make_no_helper_are_refused_and_so_is_another_card() {
+    let started = start_net_helper(&program("helper"), &setup(), MACHINE + 3).unwrap();
+    let option = numbers(started.for_vmm);
+    let words: Vec<&str> = option.split(',').collect();
+    let refused = |option: &str| {
+        // SAFETY: none of these is one that takes any handle.
+        unsafe { NetHelperHandles::from_option(option) }.unwrap_err().to_string()
+    };
+    assert!(refused(&words[1..].join(",")).contains("section is missing"));
+    assert!(refused(&format!("{option},{}", words[2])).contains("is there twice"));
+    assert!(refused(&option.replace("reset=", "again=")).contains("names no handle"));
+    assert!(refused(&option.replace(words[0], "section=0")).contains("names no handle"));
+    assert!(refused("").contains("names no handle"));
+
+    // SAFETY: the first to take them.
+    let handles = unsafe { NetHelperHandles::from_option(&option) }.unwrap();
+    let another = NetHelperFrameBridge::adopt(handles, [2, 0, 0, 0, 0, 1], 1500).err().unwrap();
+    assert!(another.to_string().contains("another MAC address"), "{another}");
+    assert!(ends_by_itself(&started.helper), "nobody has the helper any more");
+}

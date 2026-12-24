@@ -4,7 +4,7 @@
 use std::io;
 
 use kosm_bus_host::fd::RawFd;
-use kosm_bus_host::net::{NetHelperFrameBridge, NetHelperProgram, NetHelperSetup};
+use kosm_bus_host::net::{NetHelperFrameBridge, NetHelperHandles, NetHelperProgram, NetHelperSetup};
 
 use super::HelperNetCard;
 use crate::os::{EventPoller, PollEvent, WakePipe};
@@ -67,11 +67,15 @@ impl HelperNetCard {
     /// program has to call [`run_net_helper`](kosm_bus_host::net::run_net_helper) when its first argument is
     /// [`NET_HELPER`]. No thread runs here before [`Self::start_worker`].
     pub fn spawn(setup: &NetHelperSetup) -> io::Result<Self> {
+        Self::spawn_as(&Self::this_program()?, setup)
+    }
+
+    /// This program as a net helper.
+    pub(crate) fn this_program() -> io::Result<NetHelperProgram> {
         #[cfg(test)]
-        let program = super::tests::helper("helper");
+        return Ok(super::tests::helper("helper"));
         #[cfg(not(test))]
-        let program = NetHelperProgram { path: std::env::current_exe()?, arguments: vec![NET_HELPER.into()] };
-        Self::spawn_as(&program, setup)
+        Ok(NetHelperProgram { path: std::env::current_exe()?, arguments: vec![NET_HELPER.into()] })
     }
 
     pub(super) fn spawn_as(program: &NetHelperProgram, setup: &NetHelperSetup) -> io::Result<Self> {
@@ -80,8 +84,14 @@ impl HelperNetCard {
         Self::over(NetHelperFrameBridge::spawn(program, setup)?, setup.mac, mtu)
     }
 
+    /// The card of a helper that is running already, which whoever started this process started for it with
+    /// this address and MTU.
+    pub fn adopt(handles: NetHelperHandles, mac: [u8; 6], mtu: u16) -> io::Result<Self> {
+        Self::over(NetHelperFrameBridge::adopt(handles, mac, mtu.into())?, mac, mtu)
+    }
+
     /// The ports of this PC that lead to the guest, in the order they were asked for, and whether each is a
-    /// UDP one.
+    /// UDP one. There are none here if somebody else started the helper, who has them.
     pub fn bound_ports(&self) -> Vec<(u16, bool)> {
         self.shared.bridge.bound_ports()
     }

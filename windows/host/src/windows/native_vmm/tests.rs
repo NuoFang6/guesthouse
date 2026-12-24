@@ -3,15 +3,18 @@
 
 use super::*;
 use crate::events::{Event, Kept};
+use crate::native_vmm::PIPES;
 use crate::settings::GpuChoice;
 use guesthouse_control::VmmBackend;
 use guesthouse_hcs::named_pipe;
-use needs::{built, skipped, vmm_and_kernel};
+use needs::{built, for_every_container, skipped, vmm_and_kernel};
 use std::fs;
 use std::sync::mpsc::RecvTimeoutError;
 
 mod console;
+mod ends;
 mod guest;
+mod keeper;
 mod needs;
 mod sound;
 mod stops;
@@ -37,7 +40,9 @@ impl Folder {
         Ready {
             name: "guesthouse-test".into(),
             program: PathBuf::from(std::env::var_os("ComSpec").unwrap()),
+            keeper: Keeper::Nothing,
             sound_helper: None,
+            network: None,
             line: vec!["/d".into(), "/c".into(), batch.into()],
             console_log: self.path("console.log"),
             // It has no pipe to answer on.
@@ -222,7 +227,7 @@ fn a_running_machine_is_stopped_when_asked_twice_and_ended_at_once() {
         let ran = scope.spawn(move || watched.run(&ready));
         watched.wait_for(&Event::State(State::Running));
         assert!(watched.running.reach("guesthouse-test").is_some());
-        assert_eq!(watched.running.reach("guesthouse-other"), None);
+        assert!(watched.running.reach("guesthouse-other").is_none());
         watched.stop.store(true, Ordering::SeqCst);
         watched.wait_for(&Event::State(State::Stopping));
         // This one has no pipe to be asked on, which is told, and it goes on.
@@ -268,13 +273,9 @@ fn a_machine_the_vmm_cannot_run_is_refused_before_anything_starts() {
     assert!(!folder.path("win.console.log").exists());
 }
 
-/// The VMM listens on them itself, and doesn't start with a port that it can't have.
+/// The machine doesn't start with a port that it can't have.
 #[test]
 fn a_forward_that_cannot_be_made_is_left_out() {
-    if !host::has_few_rights() {
-        skipped("this process has an administrator's rights, with which no machine is run");
-        return;
-    }
     let folder = Folder::new("forwards");
     let disk = folder.path("linux.vhdx");
     fs::write(&disk, b"vhdxfile").unwrap();
@@ -299,9 +300,7 @@ fn a_forward_that_cannot_be_made_is_left_out() {
     let vmm = PathBuf::from(std::env::var_os("ComSpec").unwrap());
     let running = Running::with(Parts { vmm, sound_helper: None, start: Some(start) });
     let ready = ready(&settings, &running).unwrap();
-    let line = ready.line.iter().map(|word| word.to_str().unwrap());
-    let made: Vec<_> = line.filter(|word| word.starts_with("tcp:")).collect();
-    assert_eq!(made, [format!("tcp:{ssh}:22"), format!("tcp:{free}:80")]);
+    assert_eq!(ready.network.unwrap().forwards, [(ssh, 22), (free, 80)]);
     let [Event::Note(way), Event::Note(leads), Event::Problem(is_busy), Event::Problem(is_ssh)] =
         &ready.told[..]
     else {
@@ -323,25 +322,46 @@ fn a_pc_without_the_program_does_not_have_the_vmm() {
 }
 
 /// The real VMM with a Linux guest that has a raw disk and runs `program`. Nothing where this PC has not
-/// all it takes, or this process more rights than a machine may run with.
+/// all it takes.
 fn real(folder: &Folder, program: Vec<u8>) -> Option<Ready> {
-    let (vmm, kernel) = vmm_and_kernel()?;
-    let (disk, initrd) = (folder.path("m.raw"), folder.path("initrd"));
-    fs::write(&disk, guest::disk()).unwrap();
-    fs::write(&initrd, guest::initrd(program)).unwrap();
-    let settings = BootSettings {
+    real_with(folder, program, real_settings(folder), None)
+}
+
+fn real_settings(folder: &Folder) -> BootSettings {
+    BootSettings {
         memory_mb: 512,
         processors: 2,
         gpu: GpuChoice::None,
         network: false,
         jail: false,
         vmm_backend: VmmBackend::Native,
-        ..BootSettings::new("guesthouse-test-real", disk)
-    };
+        ..BootSettings::new("guesthouse-test-real", folder.path("m.raw"))
+    }
+}
+
+/// The same machine again, if it was there before.
+fn real_with(
+    folder: &Folder,
+    program: Vec<u8>,
+    settings: BootSettings,
+    sound_helper: Option<PathBuf>,
+) -> Option<Ready> {
+    let (vmm, kernel) = vmm_and_kernel()?;
+    let initrd = folder.path("initrd");
+    if !settings.disk.exists() {
+        fs::write(&settings.disk, guest::disk()).unwrap();
+    }
+    fs::write(&initrd, guest::initrd(program)).unwrap();
+    let own_kernel = folder.path("kernel");
+    fs::write(&own_kernel, fs::read(kernel).unwrap()).unwrap();
+    let kernel = own_kernel;
+    for installed in [&kernel, &initrd] {
+        for_every_container(installed);
+    }
     let start = Some(Start::Kernel { kernel, initrd, append: "console=ttyS0 panic=-1".into() });
-    let record = Record { guest: Guest::Linux, installed: true, ..Record::default() };
+    let record = Record { guest: Guest::Linux, installed: true, ..Record::load(&settings.disk).unwrap() };
     record.save(&settings.disk).unwrap();
-    Some(ready(&settings, &Running::with(Parts { vmm, sound_helper: None, start })).unwrap())
+    Some(ready(&settings, &Running::with(Parts { vmm, sound_helper, start })).unwrap())
 }
 
 struct Ends<'a>(&'a Watched, &'a str);

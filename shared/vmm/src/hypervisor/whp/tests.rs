@@ -566,3 +566,13 @@ fn an_msi_is_read_as_a_local_apic_reads_it() {
     assert!(decode_msi(MsiMessage::new(0, 0x1000, 0x41)).is_err());
     assert!(matches!(decode_msi(MsiMessage::new(0, 0xfee0_0000, 0x700)), Err(VmmError::Unsupported(_))));
 }
+
+/// Windows doesn't let a process give up win32k calls once it has this library.
+pub(crate) fn load_the_window_system() {
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+
+    let name = windows_sys::core::w!("user32.dll");
+    // SAFETY: a nul-terminated literal, and one of Windows' own libraries.
+    let library = unsafe { LoadLibraryExW(name, std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    assert!(!library.is_null());
+}

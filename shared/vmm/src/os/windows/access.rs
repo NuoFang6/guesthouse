@@ -31,6 +31,7 @@ use windows_sys::Win32::System::SystemServices::{
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use crate::os::file::on_a_disk;
+use guesthouse_jail::windows::close_to_containers;
 
 const SYSTEM: &str = "S-1-5-18";
 const ADMINISTRATORS: &str = "S-1-5-32-544";
@@ -110,10 +111,30 @@ fn full(path: &Path) -> io::Result<Vec<u16>> {
     Ok(wide)
 }
 
-/// Refuses a file that anybody else may read or change than the system, the administrators, the account this
-/// runs as and the container it runs in. One made by [`create_secret`] passes, and a copy of it has the list
-/// of the folder it was copied to, which on most drives lets every account read it.
-pub fn only_for_us(file: &File) -> io::Result<()> {
+/// Refuses a file at `path`, just opened as `file`, that anybody else may read or change than the system, the
+/// administrators, the account this runs as and the container it runs in. One made by [`create_secret`] passes,
+/// and a copy of it has the list of the folder it was copied to, which on most drives lets every account read
+/// it.
+///
+/// A container's line stays in the list after its machine has ended, and after the machine has another ID. So a
+/// machine that starts without one takes such lines out, and isn't refused for where it ran before. Whoever
+/// starts one in a container has to do the same, as it can't from in there.
+pub fn keep_for_us(file: &File, path: &Path) -> io::Result<()> {
+    only_for(file, true)?;
+    let checked = only_for(file, false);
+    if checked.is_ok() || who_we_are()?.1.is_some() {
+        return checked;
+    }
+    // The way there may lead through a link, as it may for whoever opened the file. Should it lead to another
+    // file by now, this one still has its lines, and is refused.
+    path.canonicalize().and_then(|path| close_to_containers(&path)).map_err(|error| {
+        io::Error::new(error.kind(), format!("a container may open it, which can't be changed: {error}"))
+    })?;
+    only_for(file, false)
+}
+
+/// Refuses it if others may open it. With `or_containers` it passes if those are single containers.
+fn only_for(file: &File, or_containers: bool) -> io::Result<()> {
     let mut room = security_of(file)?;
     let descriptor: PSECURITY_DESCRIPTOR = room.as_mut_ptr().cast();
     let (mut owner, mut list): (PSID, *mut ACL) = (null_mut(), null_mut());
@@ -168,12 +189,20 @@ pub fn only_for_us(file: &File) -> io::Result<()> {
         let (rights, who) = unsafe { ((*entry).Mask, text((&raw mut (*entry).SidStart).cast())?) };
         // To see that it is there and who may open it is no harm.
         let harmless = SYNCHRONIZE | READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_READ_EA;
-        let known = ours.contains(&who.as_str()) || who == OWNER_RIGHTS || container.as_ref() == Some(&who);
+        let known = ours.contains(&who.as_str())
+            || who == OWNER_RIGHTS
+            || container.as_ref() == Some(&who)
+            || or_containers && is_one_container(&who);
         if rights & !harmless != 0 && !known {
             others.push(who);
         }
     }
     if others.is_empty() { Ok(()) } else { refuse(format!("others may open it ({})", others.join(", "))) }
+}
+
+/// Whether this is the SID of a single container, and not that of all of them.
+fn is_one_container(sid: &str) -> bool {
+    sid.strip_prefix("S-1-15-2-").is_some_and(|numbers| numbers.split('-').count() == 7)
 }
 
 /// The owner and the access list of `file`, in room that is aligned for the structures in them. This asks the
@@ -286,7 +315,7 @@ mod tests {
         let path = folder.path().join("secret");
         let secret = create_secret(&path).unwrap();
         assert_eq!(access_list(&secret), "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)");
-        only_for_us(&secret).unwrap();
+        only_for(&secret, false).unwrap();
         // Not even its owner, as long as it is being written.
         let busy = File::open(&path).unwrap_err().raw_os_error();
         assert_eq!(busy, Some(ERROR_SHARING_VIOLATION as i32));
@@ -311,11 +340,34 @@ mod tests {
     }
 
     #[test]
+    fn a_container_that_a_machine_no_longer_runs_in_is_let_at_its_secret_no_more() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("secret");
+        const OWN: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)";
+        let containers = "(A;;FA;;;S-1-15-2-1-2-3-4-5-6-7)(A;;FR;;;S-1-15-2-7-6-5-4-3-2-1)";
+        let file = create_for(&path, &format!("{OWN}{containers}")).unwrap();
+        let refused = only_for(&file, false).unwrap_err().to_string();
+        assert!(refused.contains("(S-1-15-2-1-2-3-4-5-6-7, S-1-15-2-7-6-5-4-3-2-1)"), "{refused}");
+        // If its path leads to another file by now, this one isn't taken for it.
+        let other = folder.path().join("other");
+        create_secret(&other).unwrap();
+        keep_for_us(&file, &other).unwrap_err();
+        for _ in 0..2 {
+            keep_for_us(&file, &path).unwrap();
+            assert_eq!(access_list(&file), OWN);
+        }
+    }
+
+    #[test]
     fn a_file_that_others_may_open_is_not_for_us_alone() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("file");
         let checked = |list: &str| {
-            let checked = only_for_us(&create_for(&path, list).unwrap());
+            let file = create_for(&path, list).unwrap();
+            let before = access_list(&file);
+            let checked = keep_for_us(&file, &path);
+            assert_eq!(access_list(&file), before);
+            drop(file);
             std::fs::remove_file(&path).unwrap();
             checked.map_err(|error| {
                 assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
@@ -330,7 +382,7 @@ mod tests {
         for fine in ["(D;;FA;;;BG)", "(A;;0x120088;;;WD)"] {
             checked(&format!("{OWN}{fine}")).unwrap();
         }
-        // Users, everybody, all containers, and a container that isn't this process's.
+        // Users, everybody and all containers.
         for (rights, who, sid) in [
             ("FR", "BU", "S-1-5-32-545"),
             ("FW", "BU", "S-1-5-32-545"),
@@ -338,14 +390,15 @@ mod tests {
             ("WD", "WD", "S-1-1-0"),
             ("GR", "AU", "S-1-5-11"),
             ("FR", "AC", "S-1-15-2-1"),
-            ("FA", "S-1-15-2-1-2-3-4-5-6-7", "S-1-15-2-1-2-3-4-5-6-7"),
         ] {
             let why = checked(&format!("{OWN}(A;;{rights};;;{who})")).unwrap_err();
             assert!(why.contains(&format!("others may open it ({sid})")), "{rights} {who}: {why}");
         }
+        // With somebody else's, a container's line stays there too.
+        checked(&format!("{OWN}(A;;FR;;;BU)(A;;FA;;;S-1-15-2-1-2-3-4-5-6-7)")).unwrap_err();
         assert!(checked("D:NO_ACCESS_CONTROL").unwrap_err().contains("everybody"));
         let windows = std::env::var_os("SystemRoot").unwrap();
         let kernel = File::open(Path::new(&windows).join(r"System32\kernel32.dll")).unwrap();
-        assert!(only_for_us(&kernel).unwrap_err().to_string().contains("belongs to another account"));
+        assert!(only_for(&kernel, true).unwrap_err().to_string().contains("belongs to another account"));
     }
 }

@@ -6,23 +6,27 @@
 //! view stays in here, and a viewer gets the textures alone.
 //!
 //! On a PC with no card Windows has a program in its place, which does copy with the processor.
+//!
+//! Direct3D brings the window system along, which a process has to be without to confine itself. So this
+//! program isn't linked to it, and loads it when the first viewer comes.
 
 use std::cmp::Reverse;
+use std::ffi::c_void;
 use std::io;
-use std::mem::ManuallyDrop;
+use std::mem::{ManuallyDrop, transmute};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::ptr::null_mut;
 
 use windows::Win32::Foundation::{GENERIC_ALL, HANDLE};
-use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN,
     DXGI_SAMPLE_DESC,
 };
-use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIFactory1,
-};
-use windows::core::Interface;
+use windows::Win32::Graphics::Dxgi::{DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIFactory1};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+use windows::core::{GUID, HRESULT, Interface, PCSTR, PCWSTR, s, w};
 
 use super::cards::{Card, Cards, Progress};
 use super::view::View;
@@ -46,7 +50,7 @@ impl Cards for Direct3D {
     fn list(&self) -> io::Result<Vec<(String, IDXGIAdapter1)>> {
         // SAFETY: Windows makes each of these and counts who uses it.
         let mut cards = unsafe {
-            let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+            let factory = new_factory()?;
             let cards = (0..).map_while(|index| factory.EnumAdapters1(index).ok());
             cards.map(|card| Ok((card.GetDesc1()?, card))).collect::<io::Result<Vec<_>>>()?
         };
@@ -58,6 +62,38 @@ impl Cards for Direct3D {
 
     fn open(&self, card: &IDXGIAdapter1) -> io::Result<Gpu> {
         Gpu::on(card)
+    }
+}
+
+/// A function of one of Windows' own libraries, which stays loaded.
+pub(super) fn function(library: PCWSTR, name: PCSTR) -> io::Result<unsafe extern "system" fn() -> isize> {
+    // SAFETY: both are literals that end in a zero.
+    unsafe {
+        let library = LoadLibraryExW(library, None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;
+        GetProcAddress(library, name).ok_or_else(io::Error::last_os_error)
+    }
+}
+
+fn new_factory() -> io::Result<IDXGIFactory1> {
+    type Create = unsafe extern "system" fn(*const GUID, *mut *mut c_void) -> HRESULT;
+    let mut factory = null_mut();
+    // SAFETY: the function is of this type in Windows' SDK, and gives an object of the interface asked for.
+    unsafe {
+        let create: Create = transmute(function(w!("dxgi.dll"), s!("CreateDXGIFactory1"))?);
+        create(&IDXGIFactory1::IID, &mut factory).ok()?;
+        Ok(IDXGIFactory1::from_raw(factory))
+    }
+}
+
+fn new_device(card: &IDXGIAdapter1, device: &mut Option<ID3D12Device3>) -> io::Result<()> {
+    type Create =
+        unsafe extern "system" fn(*mut c_void, D3D_FEATURE_LEVEL, *const GUID, *mut *mut c_void) -> HRESULT;
+    let place = std::ptr::from_mut(device).cast();
+    // SAFETY: the function is of this type in Windows' SDK, and puts an object of the interface asked for in
+    // the place, which is empty and as large as a pointer to one.
+    unsafe {
+        let create: Create = transmute(function(w!("d3d12.dll"), s!("D3D12CreateDevice"))?);
+        Ok(create(card.as_raw(), D3D_FEATURE_LEVEL_11_0, &ID3D12Device3::IID, place).ok()?)
     }
 }
 
@@ -78,7 +114,7 @@ impl Gpu {
         // SAFETY: Windows makes each of these and counts who uses it. Nothing here points to memory of ours.
         unsafe {
             let mut device: Option<ID3D12Device3> = None;
-            D3D12CreateDevice(card, D3D_FEATURE_LEVEL_11_0, &mut device)?;
+            new_device(card, &mut device)?;
             let device = made(device)?;
             let kind = D3D12_COMMAND_LIST_TYPE_COPY;
             let queue =

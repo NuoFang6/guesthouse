@@ -67,6 +67,7 @@ pub fn main() {
     );
 }
 
+#[allow(clippy::disallowed_methods)] // the line is the test's own
 fn inside(folder: &Path, port: u16) {
     let mut line = String::new();
     io::stdin().lock().read_line(&mut line).unwrap();

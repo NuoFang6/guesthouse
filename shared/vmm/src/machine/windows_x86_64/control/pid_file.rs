@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::os::{keep_private, make_private};
+use crate::os::{keep_private, make_private, make_removable, remove_opened};
 use crate::storage::open_own;
 
 /// Windows refuses everybody a file that is just being removed, as the last machine's may be. That is over in
@@ -17,10 +17,9 @@ const REMOVAL: Duration = Duration::from_secs(1);
 /// It stays open for as long as the machine runs, and Windows lets nobody else write to or remove a file that
 /// is open like this. It closes it when the process ends, whichever way. So one that is still there after a
 /// crash, or after a Ctrl-C while the machine was being made, is in nobody's way: the next VMM takes it over.
-pub(super) struct PidFile {
-    path: PathBuf,
-    file: Option<File>,
-}
+///
+/// It's opened with the right to remove it, as the VMM has confined itself by the machine's end.
+pub(super) struct PidFile(Option<File>);
 
 impl PidFile {
     /// Fails while another VMM has it. One that is just ending gets a moment to let go.
@@ -30,7 +29,7 @@ impl PidFile {
             fs::create_dir_all(parent).map_err(failed)?;
         }
         let mut options = OpenOptions::new();
-        make_private(options.create(true).write(true).truncate(false));
+        make_removable(make_private(options.create(true).write(true).truncate(false)));
         let started = Instant::now();
         let mut file = loop {
             match open_own(&mut options, &path) {
@@ -46,16 +45,16 @@ impl PidFile {
         keep_private(&file).map_err(failed)?;
         file.set_len(0).map_err(failed)?;
         writeln!(file, "{}", std::process::id()).map_err(failed)?;
-        Ok(Self { path, file: Some(file) })
+        Ok(Self(Some(file)))
     }
 }
 
 impl Drop for PidFile {
     fn drop(&mut self) {
-        // Nobody can remove it before it is closed, and another VMM may take it right after that. Then Windows
-        // refuses this, and the file stays, as it is the other's.
-        self.file = None;
-        let _ = fs::remove_file(&self.path);
+        // Before it's closed, so a file that another VMM makes in its place right after is never the one to go.
+        if let Some(file) = self.0.take() {
+            let _ = remove_opened(file);
+        }
     }
 }
 

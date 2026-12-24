@@ -4,8 +4,8 @@
 //! the service connects the guest's sockets and hands them over on standard input
 //! (`guesthouse_hcs::hvsock::handoff`), those not up yet as they answer. For a Linux guest it
 //! registers as the VM's display process, which its token allows, so the guest's buffers arrive in
-//! it. For a machine on Guesthouse's own VMM it's handed the names of the VMM's pipes, which it opens
-//! itself. It logs to
+//! it. For a machine on Guesthouse's own VMM it's handed the VMM's pipes and the memory with its pictures,
+//! or the pipes' names, and opens those itself. It logs to
 //! `%LOCALAPPDATA%\Guesthouse\viewer-NAME.log`.
 
 // No console: the guest's window is the only one.
@@ -24,7 +24,7 @@ fn main() -> std::process::ExitCode {
     // The first hand-over comes before the viewer runs; more may follow as the guest's sockets
     // answer, until the service closes the input.
     let mut input = std::io::stdin();
-    let handoff = match Handoff::read_record(&mut input) {
+    let mut handoff = match Handoff::read_record(&mut input) {
         Ok(Some(handoff)) => handoff,
         _ => return std::process::ExitCode::FAILURE,
     };
@@ -66,7 +66,7 @@ fn main() -> std::process::ExitCode {
         report("preview snapshot skipped: live viewer window is already open");
         return std::process::ExitCode::SUCCESS;
     }
-    let screen = if let Some(vmm) = &handoff.own_vmm {
+    let screen = if let Some(vmm) = handoff.own_vmm.take() {
         Link::open_vmm(vmm, snapshot_only).map(Some)
     } else {
         // A Linux guest's buffers arrive in the registered process; a Windows guest needs none.

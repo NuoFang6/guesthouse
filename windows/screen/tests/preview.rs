@@ -41,7 +41,7 @@ fn a_preview_lets_a_window_that_is_open_alone() {
 
     // Nobody serves these, so the viewer says so if it looks for them.
     let pipe = |what: &str| format!(r"\\.\pipe\{name}-{what}");
-    let vmm = OwnVmm { process: std::process::id(), frames: pipe("frames"), input: pipe("input") };
+    let vmm = OwnVmm::Named { process: std::process::id(), frames: pipe("frames"), input: pipe("input") };
     let handoff = Handoff { vm: 0, name: name.clone(), screen: None, helper: None, own_vmm: Some(vmm) };
     let mut viewer = Command::new(env!("CARGO_BIN_EXE_guesthouse-viewer"))
         .arg("--snapshot")

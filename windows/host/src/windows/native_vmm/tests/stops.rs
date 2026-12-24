@@ -35,6 +35,7 @@ fn a_stop_asked_for_while_the_vmm_starts_is_kept_until_the_vmm_takes_it() {
     let listed = watched.running.begin("guesthouse-test").unwrap();
     let cmd = PathBuf::from(std::env::var_os("ComSpec").unwrap());
     let (child, _errors) = start_in(&listed.vmm, &cmd, &["/d", "/c", WAITS]).unwrap();
+    let child = Child::Free(child);
     watched.stop.store(true, Ordering::SeqCst);
     thread::scope(|scope| {
         let sink: &dyn Sink = watched.kept.as_ref();

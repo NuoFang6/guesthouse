@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, FILETIME, HANDLE,
-    INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0,
+    DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED,
+    FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -43,20 +43,24 @@ use super::{PollEvent, RawObject, SUPERPAGE_ALIGN};
 mod access;
 mod client;
 mod console;
+mod inherited;
 mod left_behind;
 mod pipe;
+mod remove;
 pub mod security;
 mod signature;
 #[cfg(test)]
 mod tests;
 
-pub use access::{create_secret, only_for_us};
+pub use access::{create_secret, keep_for_us};
 pub use client::ClientProcess;
 pub use console::on_console_end;
+pub use inherited::{frame_memory, net_helper_handles};
 pub use left_behind::{end_if_thread_was_left_behind, leave_thread_behind};
 #[cfg(test)]
 pub(crate) use pipe::tests as pipe_tests;
 pub use pipe::{PipeEnd, serve_pipe, serve_unbuffered_pipe};
+pub use remove::{make_removable, remove_opened};
 pub use signature::is_signed_by;
 
 /// `WaitForMultipleObjects` takes 64 objects, and the poller's own is one of them.
@@ -506,9 +510,10 @@ pub(super) fn punch_hole_file(raw: RawObject, offset: u64, len: u64) -> io::Resu
         return Ok(true);
     }
     let err = io::Error::last_os_error();
-    // Some network shares make a file sparse and then know nothing of holes.
+    // Some network shares make a file sparse and then know nothing of holes. In a less privileged container
+    // Windows refuses this whatever the file lets the VMM do.
     match err.raw_os_error().map(|code| code as u32) {
-        Some(ERROR_NOT_SUPPORTED | ERROR_INVALID_FUNCTION) => Ok(false),
+        Some(ERROR_NOT_SUPPORTED | ERROR_INVALID_FUNCTION | ERROR_ACCESS_DENIED) => Ok(false),
         _ => Err(err),
     }
 }

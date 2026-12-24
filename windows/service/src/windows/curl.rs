@@ -5,11 +5,12 @@
 
 use crate::fetch::Net;
 use guesthouse_download_core::windows_host as rules;
-use std::io::Read;
+use guesthouse_hcs::process::start_apart;
+use std::io::{self, Read};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::Duration;
 
@@ -27,6 +28,12 @@ fn curl() -> Command {
     command
 }
 
+/// Runs `command` to its end, and gives what it said.
+fn output(command: &mut Command) -> io::Result<Output> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    start_apart(|| command.spawn()).and_then(Child::wait_with_output)
+}
+
 fn said(errors: &[u8]) -> String {
     let text = String::from_utf8_lossy(errors).trim().to_owned();
     if text.is_empty() { "curl gave no reason".to_owned() } else { text }
@@ -34,22 +41,19 @@ fn said(errors: &[u8]) -> String {
 
 impl Net for Curl {
     fn small(&self, url: &str) -> Result<Vec<u8>, String> {
-        let output = curl().args(rules::small_words(url)).output().map_err(rules::not_started)?;
+        let output = output(curl().args(rules::small_words(url))).map_err(rules::not_started)?;
         if output.status.success() { Ok(output.stdout) } else { Err(said(&output.stderr)) }
     }
 
     fn size(&self, url: &str) -> Option<u64> {
-        let output = curl().args(rules::head_words(url)).output().ok()?;
+        let output = output(curl().args(rules::head_words(url))).ok()?;
         output.status.success().then(|| rules::content_length(&output.stdout)).flatten()
     }
 
     fn download(&self, url: &str, part: &Path, seen: &mut dyn FnMut()) -> Result<(), String> {
-        let mut child = curl()
-            .args(rules::download_words(url, part))
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(rules::not_started)?;
+        let mut command = curl();
+        command.args(rules::download_words(url, part)).stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut child = start_apart(|| command.spawn()).map_err(rules::not_started)?;
         end_with_the_service(&child);
         // What curl says is a line or two, read on a thread of its own so it never waits on it.
         let errors = child.stderr.take();

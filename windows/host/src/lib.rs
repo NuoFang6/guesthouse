@@ -17,6 +17,7 @@ pub mod events;
 pub mod guest;
 pub mod guest_ctl;
 pub mod hyper_v;
+pub mod identity;
 pub mod machine;
 pub mod native_vmm;
 pub mod network;

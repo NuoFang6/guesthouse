@@ -11,13 +11,14 @@ use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 use windows_sys::Win32::Networking::WinSock::{
-    AF_INET, AF_INET6, FIONBIO, INVALID_SOCKET, IPPROTO_TCP, IPPROTO_UDP, SD_SEND, SIO_TCP_INITIAL_RTO,
-    SIO_UDP_CONNRESET, SO_ERROR, SO_EXCLUSIVEADDRUSE, SO_RCVBUF, SO_SNDBUF, SOCK_DGRAM, SOCK_STREAM,
-    SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET, SOCKET, SOCKET_ERROR, SOL_SOCKET,
+    AF_INET, AF_INET6, FIONBIO, FROM_PROTOCOL_INFO, INVALID_SOCKET, IPPROTO_TCP, IPPROTO_UDP, SD_SEND,
+    SIO_TCP_INITIAL_RTO, SIO_UDP_CONNRESET, SO_ERROR, SO_EXCLUSIVEADDRUSE, SO_RCVBUF, SO_SNDBUF, SOCK_DGRAM,
+    SOCK_STREAM, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET, SOCKET, SOCKET_ERROR, SOL_SOCKET,
     TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS, TCP_INITIAL_RTO_PARAMETERS, TCP_NODELAY,
-    WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED, WSADATA, WSAECONNRESET, WSAENETRESET, WSAEWOULDBLOCK,
-    WSAGetLastError, WSAIoctl, WSASocketW, WSAStartup, accept, bind, connect, getsockname, getsockopt,
-    ioctlsocket, listen, recv, recvfrom, send, sendto, setsockopt, shutdown,
+    WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED, WSADATA, WSADuplicateSocketW, WSAECONNRESET,
+    WSAENETRESET, WSAEWOULDBLOCK, WSAGetLastError, WSAIoctl, WSAPROTOCOL_INFOW, WSASocketW, WSAStartup,
+    accept, bind, connect, getsockname, getsockopt, ioctlsocket, listen, recv, recvfrom, send, sendto,
+    setsockopt, shutdown,
 };
 
 /// As on the other hosts (1 MiB).
@@ -76,6 +77,40 @@ fn open(family: u16, kind: i32, protocol: i32) -> io::Result<OwnedFd> {
     let flags = WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT;
     // SAFETY: no provider is asked for by name, so there is no memory to read.
     let fd = owned(unsafe { WSASocketW(family.into(), kind, protocol, null(), 0, flags) })?;
+    set_nonblocking(fd.as_raw_fd())?;
+    Ok(fd)
+}
+
+/// The length of what Winsock says of a socket for another process, which is numbers and text.
+const SHARED: usize = size_of::<WSAPROTOCOL_INFOW>();
+
+/// What the process with this id gets the socket with, once, in hexadecimal digits.
+pub(super) fn shared_with(fd: RawFd, process: u32) -> io::Result<String> {
+    // SAFETY: a structure of numbers and text, filled in by the call.
+    let mut info: WSAPROTOCOL_INFOW = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is writable, and Winsock checks the socket and the process.
+    counted(unsafe { WSADuplicateSocketW(raw(fd), process, &raw mut info) })?;
+    // SAFETY: the structure has no gaps, and was all zeros before the call.
+    let bytes = unsafe { std::slice::from_raw_parts((&raw const info).cast::<u8>(), SHARED) };
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Takes a socket that another process shared with this one.
+pub(super) fn take_shared(digits: &str) -> io::Result<OwnedFd> {
+    let wrong = || io::Error::new(io::ErrorKind::InvalidData, "this describes no socket");
+    let byte = |pair: &[u8]| u8::from_str_radix(str::from_utf8(pair).ok()?, 16).ok();
+    let bytes: Vec<u8> = digits.as_bytes().chunks(2).map(byte).collect::<Option<_>>().ok_or_else(wrong)?;
+    if bytes.len() != SHARED {
+        return Err(wrong());
+    }
+    // SAFETY: as many bytes as the structure has, and every value of its numbers is a valid one.
+    let info = unsafe { bytes.as_ptr().cast::<WSAPROTOCOL_INFOW>().read_unaligned() };
+    started()?;
+    let flags = WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT;
+    // SAFETY: `info` is readable, and Winsock takes it only from the process that shared the socket.
+    let fd = owned(unsafe {
+        WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &raw const info, 0, flags)
+    })?;
     set_nonblocking(fd.as_raw_fd())?;
     Ok(fd)
 }

@@ -2,25 +2,28 @@
 //! The network of a real Linux guest: its first program asks for an address, takes the one it is given, and
 //! moves a disk's contents to and from this test on `127.0.0.1` and `::1`. Nothing leaves this PC.
 
+use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
+use std::os::windows::io::IntoRawHandle;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use kosm_bus_host::NetHostFwd;
+use kosm_bus_host::net::{NetHelperSetup, StartedNetHelper, start_net_helper};
 
 use super::WindowsMachine;
-use super::tests::{DISK, GREETING, POWER_OFF, Program, RESTART, disk_contents, run_with};
+use super::tests::{DISK, GREETING, POWER_OFF, Program, RESTART, all_of, disk_contents, run_with};
 use crate::machine::MachineConfig;
+use crate::virtio::HelperNetCard;
 
 const PATIENCE: Duration = Duration::from_secs(80);
 /// Where the guest listens.
-const PORT: u16 = 5201;
-const LISTENS: &str = "guesthouse: the guest listens\n";
+pub(super) const PORT: u16 = 5201;
+pub(super) const LISTENS: &str = "guesthouse: the guest listens\n";
 const MIB: usize = 1 << 20;
 /// How much of the disk goes over IPv6, and over the connection that a restart cuts off.
-const PART: usize = MIB;
+pub(super) const PART: usize = MIB;
 
 const READ: u32 = 0;
 const WRITE: u32 = 1;
@@ -67,11 +70,11 @@ fn ipv4(port: u16, address: Ipv4Addr) -> [u8; 16] {
 
 /// The program of a guest, in steps.
 #[derive(Default)]
-struct Guest(Program);
+pub(super) struct Guest(Program);
 
 impl Guest {
     /// With both disks open and an address from the network.
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let mut guest = Self::default();
         let program = &mut guest.0;
         let (devices, folder) = (program.text("devtmpfs"), program.text("/dev"));
@@ -195,8 +198,14 @@ impl Guest {
         self.0.call(CLOSE, &[FIRST]);
     }
 
+    /// Copies the first disk to the second.
+    pub(super) fn copy_the_disk(&mut self) {
+        self.0.call(SENDFILE, &[TO, FROM, 0, DISK as u64]);
+        self.0.call(FSYNC, &[TO]);
+    }
+
     /// Listens on [`PORT`] with [`FIRST`].
-    fn listen(&mut self) {
+    pub(super) fn listen(&mut self) {
         let here = self.0.bytes(&ipv4(PORT, Ipv4Addr::UNSPECIFIED));
         self.0.call(SOCKET, &[INET, STREAM, 0]);
         self.0.call(BIND, &[FIRST, here, 16]);
@@ -205,19 +214,19 @@ impl Guest {
     }
 
     /// Takes a connection, all of `size` from it, and sends that back.
-    fn answer(&mut self, size: usize) {
+    pub(super) fn answer(&mut self, size: usize) {
         self.0.call(ACCEPT, &[FIRST, 0, 0]);
         self.0.call(RECVFROM, &[SECOND, Program::ROOM, size as u64, WAIT_FOR_ALL, 0]);
         self.0.call(WRITE, &[SECOND, Program::ROOM, size as u64]);
     }
 
     /// Lets the other side close the connection first.
-    fn hang_up(&mut self) {
+    pub(super) fn hang_up(&mut self) {
         self.0.call(READ, &[SECOND, Program::ROOM, 1]);
         self.0.call(CLOSE, &[SECOND]);
     }
 
-    fn end(mut self, how: u64) -> Vec<u8> {
+    pub(super) fn end(mut self, how: u64) -> Vec<u8> {
         self.say(GREETING);
         self.0.call(REBOOT, &[0xfee1_dead, 672_274_793, how]);
         self.0.elf()
@@ -225,10 +234,10 @@ impl Guest {
 }
 
 /// Waits until the guest has said `text` as many times as `count`.
-fn hear(machine: &WindowsMachine, console: &Path, text: &str, count: usize) {
+fn hear(machine: &WindowsMachine, console: &File, text: &str, count: usize) {
     let end = Instant::now() + PATIENCE;
     loop {
-        let log = std::fs::read(console).unwrap_or_default();
+        let log = all_of(console);
         let log = String::from_utf8_lossy(&log);
         if log.matches(text.trim_end()).count() >= count {
             return;
@@ -264,7 +273,7 @@ fn accept(listener: &TcpListener) -> TcpStream {
     }
 }
 
-fn connect(port: u16) -> TcpStream {
+pub(super) fn connect(port: u16) -> TcpStream {
     let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
     stream.set_read_timeout(Some(PATIENCE)).unwrap();
     stream.set_write_timeout(Some(PATIENCE)).unwrap();
@@ -287,7 +296,7 @@ fn forwarded_port(machine: &WindowsMachine) -> u16 {
 }
 
 /// Sends `data` and reads as much again, on two threads. Says how long each way took.
-fn there_and_back(stream: &TcpStream, data: &[u8]) -> (Duration, Duration) {
+pub(super) fn there_and_back(stream: &TcpStream, data: &[u8]) -> (Duration, Duration) {
     let mut back = vec![0u8; data.len()];
     let started = Instant::now();
     let there = thread::scope(|scope| {
@@ -398,7 +407,40 @@ fn a_guest_that_is_restricted_reaches_nothing_and_answers_forwards() {
     });
 }
 
+/// As the service has it, whose VMM runs in a container and can't start a helper. This test has both ends.
+#[test]
+fn a_guest_works_with_a_net_helper_that_was_started_for_its_vmm_in_a_container() {
+    let MachineConfig { mac, mtu, .. } = MachineConfig::default();
+    let host_fwds = vec![NetHostFwd { host_port: 0, guest_port: PORT, udp: false }];
+    let setup = NetHelperSetup { mac, mtu: mtu.into(), host_loopback: false, host_only: false, host_fwds };
+    let program = HelperNetCard::this_program().unwrap();
+    let StartedNetHelper { helper, ports, for_vmm } =
+        start_net_helper(&program, &setup, u128::from_be_bytes(*b"gh_vmm_test_net1")).unwrap();
+    let (handles, option) = for_vmm.into_parts();
+    let given = |cfg: &mut MachineConfig| {
+        // They are the machine's from here on.
+        handles.into_iter().for_each(|handle| _ = handle.into_raw_handle());
+        cfg.net_helper_handles = Some(option);
+    };
+    if !only_forwards_work_at(given, |_| ports[0].0) {
+        return;
+    }
+    let gone = (0..500).any(|_| {
+        thread::sleep(Duration::from_millis(10));
+        helper.try_wait().unwrap().is_some()
+    });
+    assert!(gone, "the helper stays without its machine");
+}
+
 fn only_forwards_work(change: impl FnOnce(&mut MachineConfig)) {
+    only_forwards_work_at(change, forwarded_port);
+}
+
+/// Says whether there was a hypervisor and a kernel to try it with.
+fn only_forwards_work_at(
+    change: impl FnOnce(&mut MachineConfig),
+    port_to_guest: impl FnOnce(&WindowsMachine) -> u16,
+) -> bool {
     let data = disk_contents();
     let (server, port) = listener((Ipv4Addr::LOCALHOST, 0).into());
     server.set_nonblocking(true).unwrap();
@@ -409,15 +451,15 @@ fn only_forwards_work(change: impl FnOnce(&mut MachineConfig)) {
     guest.0.call(CONNECT, &[FIRST, address, 16]);
     guest.sleep(Duration::from_millis(500));
     guest.0.call(CLOSE, &[FIRST]);
-    guest.0.call(SENDFILE, &[TO, FROM, 0, DISK as u64]);
-    guest.0.call(FSYNC, &[TO]);
+    guest.copy_the_disk();
     // The network itself works.
     guest.listen();
     guest.answer(PART);
     guest.hang_up();
     run_with(change, &[guest.end(POWER_OFF)], |machine, console| {
         hear(machine, console, LISTENS, 1);
-        there_and_back(&connect(forwarded_port(machine)), &data[..PART]);
+        there_and_back(&connect(port_to_guest(machine)), &data[..PART]);
         assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock, "the guest came through");
-    });
+    })
+    .is_some()
 }

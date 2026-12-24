@@ -28,6 +28,7 @@ use crate::mem::GuestMemory;
 use crate::os::on_console_end;
 use crate::pci::HdaPci;
 use crate::psci::ExitReason;
+use crate::sandbox::{SandboxReport, jail_wanted};
 use crate::storage::last_saves::LastSaves;
 use crate::traits::IrqChip;
 use crate::virtio::HelperNetCard;
@@ -49,22 +50,36 @@ pub struct Machine;
 impl Machine {
     /// Run until the guest's end. It restarts inside of this.
     pub fn run(cfg: MachineConfig) -> Result<ExitReason, String> {
-        let machine = WindowsMachine::new(&cfg)?;
-        let vcpus = machine.vcpus.remote();
-        on_console_end(move || vcpus.request_shutdown(ExitReason::Quit))
-            .map_err(|e| format!("watch the console: {e}"))?;
-        eprintln!("guesthouse-vmm: sandbox=none (there is none on Windows yet)");
+        let machine = Self::open(&cfg)?;
         let reason = machine.run();
         log_exit(&reason);
         // Saves what is left to save.
         drop(machine);
         Ok(reason)
     }
+
+    /// The whole machine, in a process that has confined itself. No processor has run yet.
+    fn open(cfg: &MachineConfig) -> Result<WindowsMachine, String> {
+        if cfg.frame_sock.is_some() && cfg.frame_memory.is_none() && jail_wanted() {
+            return Err(
+                "--frame-sock needs --frame-memory too: in its sandbox the VMM can't give a viewer a \
+                        graphics card's textures"
+                    .to_string(),
+            );
+        }
+        let machine = WindowsMachine::new(cfg)?;
+        let vcpus = machine.vcpus.remote();
+        on_console_end(move || vcpus.request_shutdown(ExitReason::Quit))
+            .map_err(|e| format!("watch the console: {e}"))?;
+        // All it works with is open.
+        let status = crate::sandbox::windows::enter(cfg.require_sandbox)?;
+        let _ = machine.sandbox.set(SandboxReport::from_status(&status));
+        Ok(machine)
+    }
 }
 
 fn refuse_what_is_missing(cfg: &MachineConfig) -> Result<(), String> {
     let missing = [
-        ("--require-sandbox", cfg.require_sandbox),
         ("--gpupv-* options", cfg.has_any_gpupv_option()),
         ("--smm on", cfg.smm == SmmMode::On),
         ("--balloon 1", cfg.balloon),
@@ -138,6 +153,8 @@ struct WindowsMachine {
     // Before all they run on.
     vcpus: Arc<WhpVcpuManager>,
     doors: Doors,
+    /// What the process took from itself, for who asks on the control pipe. Nothing until it has.
+    sandbox: Arc<OnceLock<SandboxReport>>,
     _pit: WhpPit,
     vmbus: Option<Vmbus>,
     board: Q35Board,
@@ -242,10 +259,13 @@ impl WindowsMachine {
         )?;
         vcpus.limit_the_end(Arc::clone(&last_saves));
         let vcpus = Arc::new(vcpus);
-        let doors = names.serve(WindowsControlTarget::new(cfg, &vcpus, &board, nvram, sound.clone()))?;
+        let target = WindowsControlTarget::new(cfg, &vcpus, &board, nvram, sound.clone());
+        let sandbox = Arc::clone(&target.sandbox);
+        let doors = names.serve(target)?;
         Ok(Self {
             vcpus,
             doors,
+            sandbox,
             _pit: pit,
             vmbus,
             board,

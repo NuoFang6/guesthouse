@@ -7,6 +7,7 @@ use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::thread;
+use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
 
 const LIMIT: Duration = Duration::from_secs(60);
 
@@ -67,6 +68,29 @@ fn a_program_does_not_get_what_another_is_to_inherit() {
     assert_eq!(process.try_wait().unwrap(), None, "it runs on");
     assert!(before.is_err(), "nothing held the pipe open");
     assert_eq!(after, Ok(Ok(String::new())), "it holds what it wasn't given");
+}
+
+/// As curl or dism, started by the service while it starts a viewer or a VMM.
+#[test]
+fn a_program_of_the_standard_librarys_waits_until_anothers_handles_are_its_own_again() {
+    let (others, write) = io::pipe().unwrap();
+    let write = OwnedHandle::from(write);
+    let given = Given::new(&[write.as_handle()], None).unwrap();
+    let mut command = Command::new(system("ping.exe"));
+    command.args(["-n", "600", "127.0.0.1"]).creation_flags(CREATE_NO_WINDOW);
+    command.stdin(Stdio::null()).stdout(Stdio::null());
+    let (send, started) = channel();
+    thread::spawn(move || send.send(start_apart(|| command.spawn().unwrap())));
+    assert!(started.recv_timeout(Duration::from_millis(300)).is_err(), "it didn't wait");
+    drop(given);
+    let mut program = started.recv_timeout(LIMIT).unwrap();
+    drop(write);
+    let closed = all_of(others, Duration::from_secs(10));
+    let runs = program.try_wait().unwrap().is_none();
+    program.kill().unwrap();
+    program.wait().unwrap();
+    assert!(runs, "it had ended already");
+    assert_eq!(closed, Ok(String::new()), "it holds what it wasn't given");
 }
 
 #[test]

@@ -18,6 +18,7 @@ use crate::cursor::Cursor;
 use crate::d3d::Device;
 use crate::display;
 use crate::draw::{Draw, Picture};
+use crate::frame_memory::FrameMemory;
 use crate::guest_slots::GuestSlots;
 use crate::handed::{self, Later};
 use crate::link::Link;
@@ -113,6 +114,9 @@ pub fn run(
     let new_view = |asked: Mode| GuestView::new(vec![xrgb, argb], refresh.max(1), Some(asked));
     let mut view = new_view(asked);
     let mut pictures: Vec<Option<Picture>> = Vec::new();
+    // Where the own VMM puts them, when that's in memory, and what was wrong there last.
+    let mut places: Vec<u64> = Vec::new();
+    let mut not_loaded: Option<String> = None;
     // A Windows guest's ring, which this side makes, and the one before it while its frames are
     // still out; and whether the frame to draw waits for the guest to let go of its slot.
     let mut guest_slots: Option<GuestSlots> = None;
@@ -282,6 +286,13 @@ pub fn run(
         }
         for packet in link.as_ref().map(Link::take).unwrap_or_default() {
             match view.take(packet?) {
+                Ok(Change::Buffers { generation, handles }) if has_memory(&link) => {
+                    // Each gets a texture of this side's once a picture comes that is in it.
+                    pictures = handles.iter().map(|_| None).collect();
+                    report(&format!("ring {generation}: {} places in memory", handles.len()));
+                    places = handles;
+                    retiring.extend(current.take().map(|frame| (draw.last_value(), frame)));
+                }
                 Ok(Change::Buffers { generation, handles }) => {
                     pictures = handles.iter().map(|handle| open(&draw, &device, *handle, report)).collect();
                     // None opened here, and nothing of this card's is held yet: the guest's card is
@@ -417,6 +428,18 @@ pub fn run(
         let mut replaced = None;
         let mut arrived = None;
         if let Some(frame) = view.next_frame() {
+            if let Some(memory) = link.as_ref().and_then(Link::memory) {
+                let slot = frame.slot as usize;
+                let loaded = load(&draw, &device, memory, &places, &mut pictures, &frame);
+                if let Err(error) = loaded {
+                    // Nothing is shown of it. A VMM that goes on so is written down once.
+                    pictures.get_mut(slot).map(Option::take);
+                    if not_loaded.as_ref() != Some(&error) {
+                        report(&error);
+                        not_loaded = Some(error);
+                    }
+                }
+            }
             replaced = current.replace(frame);
             counted.0 += 1;
             redraw = true;
@@ -587,6 +610,31 @@ fn drawing_failed(draw: &Draw, error: windows::core::Error) -> String {
         Some(reason) => format!("drawing: {error}; the device was removed: {reason}"),
         None => format!("drawing: {error}"),
     }
+}
+
+fn has_memory(link: &Option<Link>) -> bool {
+    link.as_ref().is_some_and(|link| link.memory().is_some())
+}
+
+/// Copies a frame out of the own VMM's memory into its slot's texture, which is made for the first of its size.
+fn load(
+    draw: &Draw,
+    device: &Device,
+    memory: &FrameMemory,
+    places: &[u64],
+    pictures: &mut [Option<Picture>],
+    frame: &Frame,
+) -> Result<(), String> {
+    let slot = frame.slot as usize;
+    let (Some(&place), Some(picture)) = (places.get(slot), pictures.get_mut(slot)) else {
+        return Err(format!("a picture in slot {slot}, which there isn't"));
+    };
+    let old = picture.as_ref().map(|picture| &picture.texture);
+    let texture = memory.load(device, place, &frame.descriptor, old)?;
+    if old != Some(&texture) {
+        *picture = Some(draw.picture_of(texture).map_err(|error| format!("a picture: {error}"))?);
+    }
+    Ok(())
 }
 
 fn open(draw: &Draw, device: &Device, handle: u64, report: Report) -> Option<Picture> {

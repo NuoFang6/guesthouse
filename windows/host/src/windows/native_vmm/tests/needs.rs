@@ -1,8 +1,9 @@
 //! What a test with a real guest needs of this PC. The service's tests ask here too.
 
-use guesthouse_hcs::{host, whp};
+use guesthouse_hcs::whp;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 /// Said past the test harness, which keeps what a test that passes says to itself.
 pub fn skipped(why: &str) {
@@ -14,6 +15,13 @@ pub fn skipped(why: &str) {
 pub fn built(program: &str) -> Option<PathBuf> {
     let test = std::env::current_exe().unwrap();
     test.ancestors().map(|folder| folder.join(program)).find(|program| program.is_file())
+}
+
+/// Lets every container read a file of the test's own, as Windows does with a program that is installed.
+pub fn for_every_container(file: &Path) {
+    let mut icacls = Command::new("icacls");
+    let let_in = icacls.arg(file).args(["/grant", "*S-1-15-2-2:(R)"]).stdout(Stdio::null()).status();
+    assert!(let_in.unwrap().success(), "{}", file.display());
 }
 
 /// Where the VMM and a kernel for its guest are: those built here and WSL's, or those that
@@ -29,8 +37,6 @@ pub fn vmm_and_kernel() -> Option<(PathBuf, PathBuf)> {
         vmm.is_none().then(|| "guesthouse-vmm isn't built, and GUESTHOUSE_TEST_VMM names no program".into()),
         kernel.is_none().then(|| "WSL has no kernel here, and GUESTHOUSE_TEST_KERNEL names none".into()),
         platform.map(|why| format!("Windows can't run it: {why}")),
-        host::is_elevated()
-            .then(|| "this process has an administrator's rights, with which no machine is run".into()),
     ]
     .into_iter()
     .flatten()

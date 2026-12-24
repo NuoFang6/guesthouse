@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Strict OS confinement for `guesthouse-vmm` (macOS Seatbelt `Plan::nothing()` + exact unlink
 //! paths; Linux `PR_SET_NO_NEW_PRIVS` + zero-grant Landlock + strict `vmm_strict` seccomp-BPF
-//! allow-list + optional unprivileged namespaces).
+//! allow-list + optional unprivileged namespaces). Windows has less to offer, see `windows`.
 //!
 //! Apple Silicon `Hypervisor.framework` operates cleanly inside `(deny default)` once initial
 //! setup (image opens, socket binds, `FsdSupervisor` connection, and weak HVF symbol resolution)
@@ -14,6 +14,9 @@ use std::path::Path;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::path::PathBuf;
 
+#[cfg(windows)]
+pub mod windows;
+
 /// Outcome of attempting to enter strict OS confinement for `guesthouse-vmm`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SandboxStatus {
@@ -21,6 +24,8 @@ pub enum SandboxStatus {
     /// literals on macOS; `PR_SET_NO_NEW_PRIVS` + zero-grant Landlock + `vmm_strict` seccomp-BPF
     /// allow-list on Linux) is active for the lifetime of this process.
     Applied { unlink_rules: usize },
+    /// The process is confined, but can still do these things. Windows only.
+    Partial { missing: Vec<&'static str> },
     /// Sandbox was skipped via `GUESTHOUSE_JAIL=off` in a debug build.
     DisabledByEnv,
     /// Strict confinement could not be entered yet because one or more in-process subsystems
@@ -54,6 +59,7 @@ impl SandboxReport {
     pub fn from_status(status: &SandboxStatus) -> Self {
         match status {
             SandboxStatus::Applied { .. } => Self { state: "applied", reasons: Vec::new() },
+            SandboxStatus::Partial { missing } => Self { state: "partial", reasons: missing.clone() },
             SandboxStatus::DisabledByEnv => Self { state: "disabled_dev", reasons: Vec::new() },
             SandboxStatus::Deferred { reasons } => Self { state: "deferred", reasons: reasons.clone() },
         }
@@ -135,10 +141,10 @@ pub fn check_strict_eligibility(
     )
 }
 
-#[cfg(all(target_os = "linux", debug_assertions))]
+#[cfg(all(any(target_os = "linux", windows), debug_assertions))]
 const JAIL_ENV_VAR: &str = "GUESTHOUSE_JAIL";
 
-#[cfg(all(target_os = "linux", debug_assertions))]
+#[cfg(all(any(target_os = "linux", windows), debug_assertions))]
 const JAIL_ENV_OFF: &str = "off";
 
 /// Returns whether OS confinement should be applied for this build.
@@ -158,7 +164,7 @@ pub(crate) fn jail_wanted() -> bool {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "macos"))]
 #[inline]
 pub(crate) fn jail_wanted() -> bool {
     #[cfg(debug_assertions)]
@@ -169,12 +175,6 @@ pub(crate) fn jail_wanted() -> bool {
     {
         true
     }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-#[inline]
-pub(crate) fn jail_wanted() -> bool {
-    true
 }
 
 /// Eagerly resolves direct and weak-linked `Hypervisor.framework` symbols so no lazy `dlopen`
@@ -419,10 +419,8 @@ pub fn enter_strict_with_drives(unlink_paths: &[&Path], whole_drives: bool) -> R
     Ok(SandboxStatus::Applied { unlink_rules: 0 })
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub fn enter_strict(_unlink_paths: &[&Path]) -> Result<SandboxStatus, String> {
-    Err("strict VMM sandbox is not supported on this operating system".to_string())
-}
+#[cfg(windows)]
+pub use windows::enter_strict;
 
 /// Enforces `--require-sandbox 1` against a resolved [`SandboxStatus`].
 ///
@@ -445,6 +443,9 @@ fn enforce_require_sandbox_inner(
     }
     match status {
         SandboxStatus::Applied { .. } => Ok(status),
+        SandboxStatus::Partial { missing } => {
+            Err(format!("--require-sandbox 1 refused startup: it can still {}", missing.join(", ")))
+        }
         SandboxStatus::DisabledByEnv if is_debug_build => Ok(status),
         SandboxStatus::DisabledByEnv => {
             Err("--require-sandbox 1 refused startup: sandbox disabled in release build".to_string())

@@ -28,7 +28,8 @@ struct Parcel {
 
 pub(super) struct Viewer {
     pub(super) place: usize,
-    process: ClientProcess,
+    /// Where its handles are put. Nothing for one that needs none.
+    process: Option<ClientProcess>,
     incoming: Reassembly,
     /// What it has not read yet.
     unread: VecDeque<Parcel>,
@@ -48,7 +49,7 @@ pub(super) struct Viewer {
 }
 
 impl Viewer {
-    pub(super) fn new(place: usize, process: ClientProcess) -> Self {
+    pub(super) fn new(place: usize, process: Option<ClientProcess>) -> Self {
         Self {
             place,
             process,
@@ -152,7 +153,7 @@ impl Viewer {
         }
     }
 
-    /// Put a new ring's textures in its process, and tell it.
+    /// Put a new ring's textures in its process, if they are handles, and tell it.
     pub(super) fn give_ring(
         &mut self,
         generation: u32,
@@ -161,7 +162,11 @@ impl Viewer {
     ) -> io::Result<()> {
         let mut handles = Vec::new();
         for &texture in textures {
-            match self.process.give(texture, ONLY_READ) {
+            let given = match &self.process {
+                Some(process) => process.give(texture, ONLY_READ),
+                None => Ok(texture as u64),
+            };
+            match given {
                 Ok(handle) => handles.push(handle),
                 Err(e) => {
                     self.take_back(&handles);
@@ -181,7 +186,9 @@ impl Viewer {
     }
 
     fn take_back(&self, handles: &[u64]) {
-        handles.iter().for_each(|&handle| self.process.take_back(handle));
+        if let Some(process) = &self.process {
+            handles.iter().for_each(|&handle| process.take_back(handle));
+        }
     }
 
     /// It was sent away, and `all_read` says whether it had read all that was written.

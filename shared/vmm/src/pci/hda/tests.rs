@@ -6,11 +6,12 @@ use crate::gic::{FakeIrqSink, IrqEvent};
 use crate::layout::{INTID_PCIE_INTA, RAM_BASE};
 
 const LINE: u32 = INTID_PCIE_INTA + 1;
-const COMMANDS: u64 = RAM_BASE + 0x1000;
-const RESPONSES: u64 = RAM_BASE + 0x2000;
-const LIST: u64 = RAM_BASE + 0x3000;
-const POSITIONS: u64 = RAM_BASE + 0x4000;
-const SAMPLES: u64 = RAM_BASE + 0x1_0000;
+/// Where the driver has these in its part of the memory.
+const COMMANDS: u64 = 0x1000;
+const RESPONSES: u64 = 0x2000;
+const LIST: u64 = 0x3000;
+const POSITIONS: u64 = 0x4000;
+const SAMPLES: u64 = 0x1_0000;
 /// 10 ms at 48 kHz.
 const PART: u32 = 1920;
 const FIRST_OUTPUT: u64 = STREAM_REGISTERS + INPUTS as u64 * STREAM_BYTES;
@@ -32,9 +33,15 @@ impl SoundEnd for Recorder {
     }
 }
 
+/// A guest's driver of the card. It has 128 KiB of the memory to itself, from `base` on.
+pub(crate) struct Driver {
+    pub(crate) card: Arc<HdaPci>,
+    pub(crate) mem: Arc<GuestMemory>,
+    pub(crate) base: u64,
+}
+
 struct Guest {
-    card: HdaPci,
-    mem: Arc<GuestMemory>,
+    driver: Driver,
     irq: Arc<FakeIrqSink>,
     sound: Arc<Recorder>,
 }
@@ -44,9 +51,45 @@ impl Guest {
         let mem = Arc::new(GuestMemory::new(4 << 20).unwrap());
         let (irq, sound) = (Arc::new(FakeIrqSink::new()), Arc::new(Recorder::default()));
         let cfg = HdaConfig { bdf: PciBdf::new(0, 5, 0), intx_intid: LINE, has_microphone };
-        let card = HdaPci::new(&cfg, mem.clone(), irq.clone(), sound.clone());
+        let card = Arc::new(HdaPci::new(&cfg, mem.clone(), irq.clone(), sound.clone()));
         card.start_worker().unwrap();
-        Self { card, mem, irq, sound }
+        Self { driver: Driver { card, mem, base: RAM_BASE }, irq, sound }
+    }
+}
+
+impl std::ops::Deref for Guest {
+    type Target = Driver;
+
+    fn deref(&self) -> &Driver {
+        &self.driver
+    }
+}
+
+impl Driver {
+    fn at(&self, place: u64) -> u64 {
+        self.base + place
+    }
+
+    /// Have `samples` played over and over, as a system's driver does, until it is told to stop.
+    #[cfg(windows)]
+    pub(crate) fn play(&self, samples: &[u8]) {
+        assert_eq!(samples.len(), 4 * PART as usize);
+        // The card may take what it needs from memory.
+        let command = self.card.config_read(4, 2);
+        self.card.config_write(4, 2, command | 6);
+        self.start();
+        self.mem.write_bytes(self.at(SAMPLES), samples).unwrap();
+        self.set_ring(FIRST_OUTPUT, 1);
+        // Nobody in the guest would take them.
+        self.write(0x20, 4, 0);
+        self.command(0x0022_0011);
+        self.command(0x0027_0610);
+        self.write(FIRST_OUTPUT, 1, 0x06);
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn stop(&self) {
+        self.write(FIRST_OUTPUT, 1, 0);
     }
 
     fn read(&self, register: u64, size: usize) -> u32 {
@@ -63,15 +106,15 @@ impl Guest {
         assert_eq!((self.read(0x08, 4), self.read(0x0e, 2)), (1, 1), "the codec is there");
         self.write(0x0e, 2, 1);
         assert_eq!(self.read(0x0e, 2), 0);
-        self.write(0x40, 4, COMMANDS as u32);
-        self.write(0x44, 4, (COMMANDS >> 32) as u32);
+        self.write(0x40, 4, self.at(COMMANDS) as u32);
+        self.write(0x44, 4, (self.at(COMMANDS) >> 32) as u32);
         self.write(0x4a, 2, 0x8000);
         assert_eq!(self.read(0x4a, 2), 0x8000);
         self.write(0x4a, 2, 0);
         assert_eq!(self.read(0x4a, 2), 0);
         self.write(0x4c, 1, 2);
-        self.write(0x50, 4, RESPONSES as u32);
-        self.write(0x54, 4, (RESPONSES >> 32) as u32);
+        self.write(0x50, 4, self.at(RESPONSES) as u32);
+        self.write(0x54, 4, (self.at(RESPONSES) >> 32) as u32);
         self.write(0x58, 2, 0x8000);
         self.write(0x5a, 2, 1);
         self.write(0x5c, 1, 3);
@@ -79,22 +122,22 @@ impl Guest {
 
     fn command(&self, command: u32) -> u32 {
         let at = (self.read(0x48, 2) + 1) & 0xff;
-        self.mem.write_u32_le(COMMANDS + u64::from(at) * 4, command).unwrap();
+        self.mem.write_u32_le(self.at(COMMANDS) + u64::from(at) * 4, command).unwrap();
         self.write(0x48, 2, at);
         assert_eq!(self.read(0x4a, 2), at, "it was taken");
-        let place = RESPONSES + u64::from(self.read(0x58, 2)) * 8;
+        let place = self.at(RESPONSES) + u64::from(self.read(0x58, 2)) * 8;
         self.mem.read_u32_le(place).unwrap()
     }
 
     /// Four parts of 10 ms each, with an interrupt after each.
     fn set_ring(&self, stream: u64, tag: u32) {
         for at in 0..4u32 {
-            let entry = LIST + u64::from(at) * 16;
-            self.mem.write_u64_le(entry, SAMPLES + u64::from(at * PART)).unwrap();
+            let entry = self.at(LIST) + u64::from(at) * 16;
+            self.mem.write_u64_le(entry, self.at(SAMPLES) + u64::from(at * PART)).unwrap();
             self.mem.write_u64_le(entry + 8, u64::from(PART) | 1 << 32).unwrap();
         }
-        self.write(stream + 0x18, 4, LIST as u32);
-        self.write(stream + 0x1c, 4, (LIST >> 32) as u32);
+        self.write(stream + 0x18, 4, self.at(LIST) as u32);
+        self.write(stream + 0x1c, 4, (self.at(LIST) >> 32) as u32);
         self.write(stream + 0x08, 4, 4 * PART);
         self.write(stream + 0x0c, 2, 3);
         self.write(stream + 0x12, 2, 0x0011);
@@ -111,7 +154,7 @@ impl Guest {
     }
 }
 
-fn pattern() -> Vec<u8> {
+pub(crate) fn pattern() -> Vec<u8> {
     (0..4 * PART).map(|at| (at / 7 % 251) as u8).collect()
 }
 
@@ -148,10 +191,10 @@ fn commands_are_answered_in_the_ring_and_at_once() {
 fn a_stream_is_played_in_order_and_at_its_pace_with_an_interrupt_for_each_part() {
     let guest = Guest::new(false);
     guest.start();
-    guest.mem.write_bytes(SAMPLES, &pattern()).unwrap();
+    guest.mem.write_bytes(guest.at(SAMPLES), &pattern()).unwrap();
     guest.set_ring(FIRST_OUTPUT, 1);
-    guest.write(0x70, 4, POSITIONS as u32 | 1);
-    guest.write(0x74, 4, (POSITIONS >> 32) as u32);
+    guest.write(0x70, 4, guest.at(POSITIONS) as u32 | 1);
+    guest.write(0x74, 4, (guest.at(POSITIONS) >> 32) as u32);
     guest.command(0x0022_0011);
     guest.command(0x0027_0610);
     guest.write(0x5d, 1, 1);
@@ -177,7 +220,7 @@ fn a_stream_is_played_in_order_and_at_its_pace_with_an_interrupt_for_each_part()
     let position = guest.read(FIRST_OUTPUT + 4, 4);
     assert_eq!(position as usize, played.len() % (4 * PART as usize));
     assert_eq!(guest.read(FIRST_OUTPUT + 0x2004, 4), position, "the second place it is read at");
-    assert!(guest.mem.read_u32_le(POSITIONS + 8 * INPUTS as u64).unwrap() < 4 * PART);
+    assert!(guest.mem.read_u32_le(guest.at(POSITIONS) + 8 * INPUTS as u64).unwrap() < 4 * PART);
     let events = guest.irq.take_events();
     let raised = events.iter().filter(|event| **event == IrqEvent::Spi { intid: LINE, level: true }).count();
     assert_eq!((raised, events.len()), (10, 20), "up and down for each");
@@ -230,13 +273,13 @@ fn a_microphone_is_written_to_the_guest_only_where_there_is_one() {
     for has_microphone in [true, false] {
         let guest = Guest::new(has_microphone);
         guest.start();
-        guest.mem.write_bytes(SAMPLES, &pattern()).unwrap();
+        guest.mem.write_bytes(guest.at(SAMPLES), &pattern()).unwrap();
         guest.set_ring(STREAM_REGISTERS, 3);
         guest.command(0x0047_0630);
         guest.write(STREAM_REGISTERS, 1, 0x06);
         guest.wait_for("a part", || guest.read(0x24, 4) & 1 != 0);
         let mut heard = vec![0; PART as usize];
-        guest.mem.read_bytes(SAMPLES, &mut heard).unwrap();
+        guest.mem.read_bytes(guest.at(SAMPLES), &mut heard).unwrap();
         let expected = if has_microphone { 0x5a } else { 0 };
         assert!(heard.iter().all(|byte| *byte == expected), "{has_microphone}");
     }

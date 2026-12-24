@@ -13,7 +13,7 @@ use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
@@ -190,6 +190,11 @@ impl SerialPort {
         }
     }
 
+    /// A pipe that somebody this program trusts opened as [`SerialPort::open`] does, and gave it.
+    pub fn from_opened(pipe: OwnedHandle) -> SerialPort {
+        SerialPort { pipe: pipe.into() }
+    }
+
     /// Ends each read and write that waits now on another thread, as an error there. One that starts right
     /// after isn't, so whoever wants a thread to stop calls this until it has.
     pub fn cancel(&self) {
@@ -283,6 +288,13 @@ impl SerialPort {
             Err(ERROR_OPERATION_ABORTED) if end.is_some() => Err(io::ErrorKind::TimedOut.into()),
             Err(error) => Err(io::Error::from_raw_os_error(error as i32)),
         }
+    }
+}
+
+/// To give it to another process, which goes on with [`SerialPort::from_opened`].
+impl AsHandle for SerialPort {
+    fn as_handle(&self) -> BorrowedHandle<'_> {
+        self.pipe.as_handle()
     }
 }
 

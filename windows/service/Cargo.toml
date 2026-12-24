@@ -75,11 +75,10 @@ features = [
     "Win32_System_Threading",
 ]
 
-# A test sees a machine as the viewer does: its pictures, which are the graphics card's.
+# A test sees a machine as the viewer does.
 [target.'cfg(windows)'.dev-dependencies]
 guesthouse-screen-windows = { path = "../screen" }
 guesthouse-vm-control-core.workspace = true
-windows = { version = "0.101", features = ["Win32_Graphics_Direct3D11"] }
 
 [lints]
 workspace = true

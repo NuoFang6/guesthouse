@@ -2,6 +2,7 @@
 //! read are [`crate::hyper_v`]'s.
 
 use crate::hyper_v::{Dism, Ran};
+use guesthouse_hcs::process::start_apart;
 use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -34,14 +35,15 @@ pub struct System32Dism;
 impl Dism for System32Dism {
     fn run(&self, args: &[String], seen: &mut dyn FnMut(&str)) -> Result<Ran, String> {
         let reading = !args.iter().any(|arg| arg.eq_ignore_ascii_case("/Enable-Feature"));
-        let mut child = Command::new(system_root().join("System32").join("dism.exe"))
+        let mut command = Command::new(system_root().join("System32").join("dism.exe"));
+        command
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|error| format!("dism.exe couldn't start: {error}"))?;
+            .creation_flags(CREATE_NO_WINDOW);
+        let mut child =
+            start_apart(|| command.spawn()).map_err(|error| format!("dism.exe couldn't start: {error}"))?;
         // What it prints comes to this thread piece by piece, so its progress is passed on as it goes.
         let (pieces, inbox) = mpsc::channel::<Vec<u8>>();
         let stdout = child.stdout.take();

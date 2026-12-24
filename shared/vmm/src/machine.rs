@@ -344,6 +344,9 @@ pub struct MachineConfig {
     /// The guest reaches nothing by itself, not even its host, and only answers what the forwards bring it. A
     /// Windows host only, as elsewhere the net helper is told.
     pub net_restrict: bool,
+    /// The net helper that whoever started this process started for it, as `StartedNetHelper` says it. The VMM
+    /// starts none then, which it couldn't in a container. A Windows host only.
+    pub net_helper_handles: Option<String>,
     pub net_guestfwds: Vec<NetGuestFwd>,
     pub audio_rate: u32,
     pub audio_channels: u16,
@@ -360,6 +363,10 @@ pub struct MachineConfig {
     pub disk_cow: DiskCowMode,
     /// Optional Linux `guesthouse-frame-socket` path for `ramfb` boot display (`--frame-sock <path>`).
     pub frame_sock: Option<PathBuf>,
+    /// The memory that whoever started this process made for the guest's pictures, by the number of its handle.
+    /// Without it a viewer gets a graphics card's textures, which a VMM in a sandbox can't make. A Windows host
+    /// only.
+    pub frame_memory: Option<usize>,
     /// Where the VM's window sends its keyboard and pointer, in QMP's words (`--input-sock <path>`, Linux).
     pub input_sock: Option<PathBuf>,
     /// Optional pre-opened `/dev/kvm` descriptor passed by a launcher (`--kvm-fd <fd>`).
@@ -484,6 +491,7 @@ impl Default for MachineConfig {
             net_queues: DEFAULT_NET_QUEUES,
             net_host_loopback: false,
             net_restrict: false,
+            net_helper_handles: None,
             net_guestfwds: Vec::new(),
             audio_rate: DEFAULT_AUDIO_RATE,
             audio_channels: DEFAULT_AUDIO_CHANNELS,
@@ -497,6 +505,7 @@ impl Default for MachineConfig {
             halt_poll_ns: None,
             disk_cow: DiskCowMode::Off,
             frame_sock: None,
+            frame_memory: None,
             input_sock: None,
             kvm_fd: None,
             no_namespaces: false,

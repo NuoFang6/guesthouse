@@ -5,7 +5,7 @@
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -22,9 +22,10 @@ use crate::devices::ramfb::{FramePipeRamFbSink, RamFb, RamFbFrameSink, RamFbPubl
 use crate::machine::disks::pause::flush_disks;
 use crate::machine::input::MachineInputRouter;
 use crate::machine::{DiskController, MachineConfig};
-use crate::os::{OwnedObject, PipeEnd, leave_thread_behind, open_nofollow, serve_pipe};
+use crate::os::{OwnedObject, PipeEnd, frame_memory, leave_thread_behind, open_nofollow, serve_pipe};
 use crate::pci::{AhciPci, HdaPci, NvmePci, XhciPci};
 use crate::psci::ExitReason;
+use crate::sandbox::SandboxReport;
 use crate::storage::patience::PAUSE_PATIENCE;
 use crate::traits::{AccelStats, BlockStats, VmControlTarget, VmStatus, VmmInputEvent};
 use crate::virtio::VirtioBlkDevice;
@@ -45,7 +46,7 @@ pub(super) struct Names {
     control: Option<BoundControlServer>,
     serial: Option<Vec<PipeEnd>>,
     input: Option<BoundInputPipe>,
-    frames: Option<Arc<FramePipeRamFbSink>>,
+    frames: Option<Arc<dyn RamFbFrameSink>>,
 }
 
 impl Names {
@@ -57,15 +58,14 @@ impl Names {
         let serial = serial.transpose().map_err(|e| format!("--serial-sock: {e}"))?;
         let input = cfg.input_sock.as_deref().map(|name| BoundInputPipe::bind(name.as_os_str()));
         let input = input.transpose().map_err(|e| format!("--input-sock: {e}"))?;
-        let frames = cfg.frame_sock.as_deref().map(|name| FramePipeRamFbSink::bind(name.as_os_str()));
-        let frames = frames.transpose().map_err(|e| format!("--frame-sock: {e}"))?.map(Arc::new);
+        let frames = cfg.frame_sock.as_deref().map(|name| frame_sink(name, cfg.frame_memory)).transpose()?;
         let pid_file = cfg.resolved_pid_file().map(PidFile::take).transpose()?;
         Ok(Self { pid_file, control, serial, input, frames })
     }
 
     /// Whom the guest's picture goes to, if anybody.
     pub(super) fn frames(&self) -> Option<Arc<dyn RamFbFrameSink>> {
-        self.frames.clone().map(|frames| frames as _)
+        self.frames.clone()
     }
 
     /// Let clients in.
@@ -81,6 +81,15 @@ impl Names {
         let input = input.transpose().map_err(|e| format!("serve --input-sock: {e}"))?;
         Ok(Doors { _pid_file: self.pid_file, _control: control, _serial: serial, input, publisher })
     }
+}
+
+/// The pipe that viewers come to, with the pictures in memory if there is some for them.
+fn frame_sink(name: &Path, memory: Option<usize>) -> Result<Arc<dyn RamFbFrameSink>, String> {
+    let name = name.as_os_str();
+    let failed = |e| format!("--frame-sock: {e}");
+    let Some(memory) = memory else { return Ok(Arc::new(FramePipeRamFbSink::bind(name).map_err(failed)?)) };
+    let memory = frame_memory(memory).map_err(|e| format!("--frame-memory: {e}"))?;
+    Ok(Arc::new(FramePipeRamFbSink::bind_in_memory(name, memory).map_err(failed)?))
 }
 
 /// Dropping it takes the PID file away and closes the pipes, in the order of [`Names`], and waits for the graphics
@@ -134,6 +143,7 @@ pub(super) struct WindowsControlTarget {
     ramfb: Option<Arc<RamFb>>,
     com1: Arc<crate::arch::x86_64::Com1Serial>,
     input: MachineInputRouter,
+    pub(super) sandbox: Arc<OnceLock<SandboxReport>>,
 }
 
 impl WindowsControlTarget {
@@ -160,6 +170,7 @@ impl WindowsControlTarget {
             ramfb: board.ramfb.clone(),
             com1: Arc::clone(&board.com1),
             input: MachineInputRouter::with_com1(None, board.xhci.clone(), Arc::clone(&board.com1)),
+            sandbox: Arc::default(),
         }
     }
 
@@ -177,6 +188,11 @@ impl WindowsControlTarget {
     fn sata_disc(&self) -> Result<&AhciPci, String> {
         self.ahci.as_deref().ok_or_else(|| "disc drive is not attached".to_string())
     }
+
+    /// Whether the process has confined itself in a container, where it finds its way to no file any more.
+    fn is_contained(&self) -> bool {
+        self.sandbox.get().is_some() && guesthouse_jail::windows::applied().contained()
+    }
 }
 
 impl VmControlTarget for WindowsControlTarget {
@@ -193,6 +209,10 @@ impl VmControlTarget for WindowsControlTarget {
             }
             "disc_change" if req["use_fd"] == true => {
                 Some("use_fd is not there on Windows, name the disc's path")
+            }
+            // It can still be taken out.
+            "disc_change" if req["path"].is_string() && self.is_contained() => {
+                Some("the VMM opens no more files in its sandbox, so another disc needs a new start")
             }
             _ => None,
         }
@@ -290,7 +310,10 @@ impl VmControlTarget for WindowsControlTarget {
     }
 
     fn sandbox_status(&self) -> (&'static str, Vec<String>) {
-        ("none", vec!["there is none on Windows yet".to_string()])
+        match self.sandbox.get() {
+            Some(report) => (report.state, report.reasons.iter().map(|reason| reason.to_string()).collect()),
+            None => ("unknown", Vec::new()),
+        }
     }
 
     fn change_disc(&self, path: Option<&str>, force: bool) -> Result<(), String> {

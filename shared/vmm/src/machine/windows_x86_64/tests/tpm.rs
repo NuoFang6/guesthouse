@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! A Linux guest leaves something in the TPM through its own driver, and finds it again after a restart, in
-//! another VM, and after the VMM was killed.
+//! another VM, after the VMM was killed, and in a container or out of it.
 
 use std::process::{Command, Stdio};
 
@@ -103,7 +103,8 @@ fn keeper(then_restart: bool) -> Vec<u8> {
 }
 
 /// Runs the guest to its end with many short pauses, and returns that end with what it wrote.
-fn run_in(folder: &Path, kernel: PathBuf, then_restart: bool) -> (ExitReason, String) {
+pub(super) fn run_in(place: Place, kernel: PathBuf, then_restart: bool) -> (ExitReason, String) {
+    let folder = place.folder;
     let console = folder.join("console.log");
     std::fs::write(folder.join("initrd"), initrd(keeper(then_restart))).unwrap();
     let cfg = MachineConfig {
@@ -115,10 +116,16 @@ fn run_in(folder: &Path, kernel: PathBuf, then_restart: bool) -> (ExitReason, St
         console_log: Some(console.clone()),
         tpm_builtin: true,
         tpm_state: Some(folder.join("tpm.state")),
+        // In a container it could start no helper for one.
+        no_net: true,
         ..MachineConfig::default()
     };
     let machine = WindowsMachine::new(&cfg).unwrap();
     end_after(&machine, LONG);
+    let console = File::open(console).unwrap();
+    if place.confined {
+        confine();
+    }
     let end = std::thread::scope(|scope| {
         let guest = scope.spawn(|| machine.run());
         while !guest.is_finished() {
@@ -132,19 +139,26 @@ fn run_in(folder: &Path, kernel: PathBuf, then_restart: bool) -> (ExitReason, St
         guest.join().unwrap()
     });
     drop(machine);
-    (end, String::from_utf8_lossy(&std::fs::read(&console).unwrap()).into_owned())
+    (end, String::from_utf8_lossy(&all_of(&console)).into_owned())
 }
 
 /// How often the TPM was started, this time included, and whether the last to use it took its leave.
-fn starts(folder: &Path) -> (u32, bool) {
+pub(super) fn starts(folder: &Path) -> (u32, bool) {
     let tpm = BuiltinTpm2Backend::open(&folder.join("tpm.state")).unwrap();
     tpm.execute(&[0x80, 1, 0, 0, 0, 12, 0, 0, 1, 0x44, 0, 0]);
     let clock = tpm.execute(&[0x80, 1, 0, 0, 0, 10, 0, 0, 1, 0x81]);
     (u32::from_be_bytes(clock[26..30].try_into().unwrap()), clock[34] == 1)
 }
 
-fn found(log: &str) -> usize {
-    log.matches(std::str::from_utf8(LEFT).unwrap()).count()
+/// How often the guest left something in the TPM, and how often it found it there.
+pub(super) fn left_and_found(log: &str) -> (usize, usize) {
+    let count = |text: &str| log.matches(text).count();
+    (count(STORED.trim_end()), count(std::str::from_utf8(LEFT).unwrap()))
+}
+
+/// Where a process has it that isn't confined.
+fn open_in(folder: &Path) -> Place<'_> {
+    Place { folder, confined: false }
 }
 
 #[test]
@@ -156,12 +170,12 @@ fn linux_finds_what_it_left_in_the_tpm_after_a_restart_and_in_another_vm() {
     let _turn = one_at_a_time();
     let folder = tempfile::tempdir().unwrap();
     BuiltinTpm2Backend::make_state(&folder.path().join("tpm.state")).unwrap();
-    let (end, log) = run_in(folder.path(), kernel.clone(), true);
+    let (end, log) = run_in(open_in(folder.path()), kernel.clone(), true);
     assert_eq!(end, ExitReason::PowerOff, "{log}");
-    assert_eq!((log.matches(STORED.trim_end()).count(), found(&log)), (1, 1), "{log}");
-    let (end, log) = run_in(folder.path(), kernel, true);
+    assert_eq!(left_and_found(&log), (1, 1), "{log}");
+    let (end, log) = run_in(open_in(folder.path()), kernel, true);
     assert_eq!(end, ExitReason::PowerOff, "{log}");
-    assert_eq!((log.matches(STORED.trim_end()).count(), found(&log)), (0, 1), "{log}");
+    assert_eq!(left_and_found(&log), (0, 1), "{log}");
     // Linux itself told the TPM each time that it goes.
     assert_eq!(starts(folder.path()), (4, true));
 }
@@ -173,7 +187,7 @@ fn a_killed_vmm_takes_nothing_from_the_tpm_that_the_guest_was_told_is_there() {
         return;
     };
     if let Some(folder) = std::env::var_os(TO_BE_KILLED) {
-        run_in(Path::new(&folder), kernel, false);
+        run_in(open_in(Path::new(&folder)), kernel, false);
         return;
     }
     let _turn = one_at_a_time();
@@ -204,7 +218,7 @@ fn a_killed_vmm_takes_nothing_from_the_tpm_that_the_guest_was_told_is_there() {
     assert!(before.contains(STORED.trim_end()), "{before}");
     assert_eq!(taken, Some(std::io::ErrorKind::ResourceBusy));
 
-    let (end, log) = run_in(folder.path(), kernel, false);
+    let (end, log) = run_in(open_in(folder.path()), kernel, false);
     assert_eq!(end, ExitReason::PowerOff, "{log}");
-    assert_eq!((log.matches(STORED.trim_end()).count(), found(&log)), (0, 1), "{log}");
+    assert_eq!(left_and_found(&log), (0, 1), "{log}");
 }

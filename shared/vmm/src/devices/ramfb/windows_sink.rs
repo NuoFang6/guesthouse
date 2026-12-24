@@ -4,6 +4,7 @@
 //!
 //! A viewer gets a ring of textures of its own, put in its process as handles. It gets nothing of the guest's
 //! RAM. The graphics card fills one of them for each picture that differs from the last, see [`super::gpu`].
+//! Where there is no Direct3D the ring is in memory instead, see [`super::memory`].
 //!
 //! Nothing here waits for a viewer or for the card. A viewer that is slow gets the newest picture once it gives
 //! a texture back, and one that hangs has at most two rings and one packet waiting for it. A new viewer takes
@@ -25,6 +26,7 @@ use self::painter::{Begun, End, Studio, Wanted};
 use self::viewer::Viewer;
 use super::cards::Cards;
 use super::gpu::Direct3D;
+use super::memory::{FrameMemory, Processor};
 use super::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888, RamFbConfig,
     RamFbFrameSink,
@@ -119,7 +121,8 @@ impl<C: Cards> Sink<C> {
                     continue;
                 }
             }
-            match end.client_process() {
+            // Nobody is asked who they are when they are only told places in memory that they were given or not.
+            match C::GIVES_HANDLES.then(|| end.client_process()).transpose() {
                 Ok(process) => {
                     self.send_away();
                     self.complaints.said.clear();
@@ -270,6 +273,13 @@ impl FramePipeRamFbSink {
     /// Take `name`, the full name of a pipe, `\\.\pipe\...`.
     pub fn bind(name: &OsStr) -> io::Result<Self> {
         Self::with_cards(name, Direct3D)
+    }
+}
+
+impl FramePipeRamFbSink<Processor> {
+    /// The same for a VMM that has no Direct3D, with its pictures in `memory`.
+    pub fn bind_in_memory(name: &OsStr, memory: FrameMemory) -> io::Result<Self> {
+        Self::with_cards(name, Processor::new(memory)?)
     }
 }
 

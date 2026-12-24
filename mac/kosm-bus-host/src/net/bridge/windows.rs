@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! [`NetHelperFrameBridge`] to a helper this process starts itself, see `helper/windows.rs`.
 
+use super::super::InitializedNetShm;
 use super::super::helper::{NetHelperProgram, NetHelperSetup};
-use super::super::helper_client::{NetHelperClient, Shared, over_within};
+use super::super::helper_client::{NetHelperClient, NetHelperHandles, Shared, over_within};
 use super::{NetHelperFrameBridge, TxProducerState, init_net_shm};
 use crate::NetConfig;
 use crate::fd::{AsRawFd, OwnedFd, RawFd};
-use crate::shm::{drain_doorbell_fd, new_event};
+use crate::shm::{ShmRegion, drain_doorbell_fd, new_event};
+use guesthouse_kosm_bus_proto::{KOSM_BUS_BAR4_NET_SIZE, net_arena_size_for_queues};
 use std::io;
 use std::path::Path;
-use std::sync::MutexGuard;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, MutexGuard};
 
 /// The longest sleep between two looks at the rings during a reset.
 const RESET_LOOK_MS: u32 = 32;
@@ -31,6 +33,27 @@ impl NetHelperFrameBridge {
         };
         let setup = NetHelperSetup { mac: init.mac, mtu: init.mtu, ..setup.clone() };
         let client = NetHelperClient::spawn(program, &setup, &shared)?;
+        let mut bridge = Self::over(init, client, tx_doorbell, rx_doorbell)?;
+        bridge.wake_rd = Some(wake);
+        Ok(bridge)
+    }
+
+    /// Takes over a helper that another process started for this one with [`start_net_helper`], for a card with
+    /// this address and MTU.
+    ///
+    /// [`start_net_helper`]: crate::net::start_net_helper
+    pub fn adopt(handles: NetHelperHandles, mac: [u8; 6], mtu: u32) -> io::Result<Self> {
+        let NetHelperHandles { section, wake, tx_doorbell, rx_doorbell, reset, helper, lifeline } = handles;
+        let shm = Arc::new(ShmRegion::map_fd(OwnedFd::Handle(section), KOSM_BUS_BAR4_NET_SIZE as usize)?);
+        let header = shm.net_header();
+        if (header.mac_bytes(), header.mtu.load(Ordering::Relaxed)) != (mac, mtu) {
+            let why = "the net helper was started for a card with another MAC address or MTU";
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+        }
+        let arena_size = net_arena_size_for_queues(1).expect("one queue has an arena");
+        let init = InitializedNetShm { shm, num_queues: 1, mtu, mac, arena_size };
+        let client = NetHelperClient::adopted(helper, lifeline, reset);
+        let [tx_doorbell, rx_doorbell, wake] = [tx_doorbell, rx_doorbell, wake].map(OwnedFd::Handle);
         let mut bridge = Self::over(init, client, tx_doorbell, rx_doorbell)?;
         bridge.wake_rd = Some(wake);
         Ok(bridge)

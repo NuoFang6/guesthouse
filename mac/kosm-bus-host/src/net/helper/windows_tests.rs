@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The net helper as a process of its own: this test program started again, with one test to run.
 
+#[path = "for_vmm.rs"]
+mod for_vmm;
+
 use super::*;
 use crate::net::dhcp_dns::{DHCP_CLIENT_PORT, DHCP_SERVER_PORT, GUEST_IPV4, build_ipv4_udp_frame};
 use crate::net::{FramePush, NetHelperFrameBridge};
@@ -24,6 +27,7 @@ fn the_helper_itself() {
             std::process::exit(run_net_helper().is_err().into())
         }
         Some("silent") => std::process::exit(3),
+        Some("vmm") => for_vmm::the_vmm_itself(),
         // It says that it is ready, and then never does anything.
         Some("idle") => {
             print!("\n{}", answer_of(&Ok(Vec::new())));
@@ -104,8 +108,9 @@ fn a_setup_and_an_answer_arrive_as_they_were_sent() {
         ..setup()
     };
     let mut bytes = Vec::new();
-    write_setup(&mut bytes, &setup, handles).unwrap();
-    assert_eq!(read_setup(&mut bytes.as_slice()).unwrap(), (setup, handles));
+    let sockets = ["00ff".to_owned(), "01".to_owned()];
+    write_setup(&mut bytes, &setup, handles, &sockets).unwrap();
+    assert_eq!(read_setup(&mut bytes.as_slice()).unwrap(), (setup, handles, sockets.into()));
     assert!(read_setup(&mut &bytes[..bytes.len() - 1]).is_err());
     let read = |text: &str| {
         let bytes = [&(text.len() as u32).to_le_bytes(), text.as_bytes()].concat();

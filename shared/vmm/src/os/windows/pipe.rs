@@ -30,7 +30,7 @@ use windows_sys::Win32::System::Pipes::{
 };
 use windows_sys::core::BOOL;
 
-use super::security::{Descriptor, own_user, wide};
+use super::security::{Descriptor, own_container, own_user, wide};
 use super::{RawObject, new_event, signal_event};
 
 #[cfg(test)]
@@ -47,8 +47,15 @@ const CHUNK: usize = 4096;
 ///
 /// It asks for the trust every ordinary program has (`ME`), also when this one runs elevated. The user's
 /// programs that aren't can then still reach the machine, so to elevate the VMM doesn't guard it from them.
-fn access_text(user: &str) -> String {
-    format!("O:{user}D:P(A;;FA;;;{user})S:(ML;;NWNR;;;ME)")
+///
+/// In a `container` this process has little trust itself (`LW`), and can't ask for more than it has. The
+/// container has to be let at the pipe too, or its own program could make only the first of the instances.
+/// What keeps a browser's sandbox out then is that the service starts such a VMM, as a user of Windows' own.
+fn access_text(user: &str, container: Option<&str>) -> String {
+    match container {
+        None => format!("O:{user}D:P(A;;FA;;;{user})S:(ML;;NWNR;;;ME)"),
+        Some(container) => format!("O:{user}D:P(A;;FA;;;{user})(A;;FA;;;{container})S:(ML;;NWNR;;;LW)"),
+    }
 }
 
 /// Make the pipe with this full name, `\\.\pipe\...`, for `clients` programs of this user at a time. Each of
@@ -72,7 +79,7 @@ fn serve(name: &OsStr, clients: usize, kept: u32) -> io::Result<Vec<PipeEnd>> {
         return Err(io::Error::new(ErrorKind::InvalidInput, err));
     }
     let wide = wide(name)?;
-    let access = Descriptor::from_text(&access_text(&own_user()?))?;
+    let access = Descriptor::from_text(&access_text(&own_user()?, own_container()?.as_deref()))?;
     let make = |index| {
         PipeEnd::new(&wide, &access, clients, kept, index == 0).map_err(|e| {
             let err = format!("make the pipe {}: {e} Another program may have its name.", name.display());
