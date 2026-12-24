@@ -20,6 +20,7 @@ use crate::devices::tpm_crb::{
     REG_CTRL_CANCEL, REG_CTRL_START, REG_DATA_BUFFER, TpmCrb, make_full_tpm_state,
 };
 use crate::devices::{BuiltinTpm2Backend, TpmBackend};
+use crate::skipped::skipped;
 use crate::traits::MmioDevice;
 
 const SHORT: Limits = Limits {
@@ -151,6 +152,27 @@ fn a_guests_processor_goes_on_while_the_tpm_works() {
         assert_eq!(guest.response(), response(last));
     }
     inside.end();
+}
+
+#[test]
+fn a_tpm_is_started_before_the_guest_and_the_guest_may_try_after_a_failure() {
+    let (tpm, mut inside) = ready(LIMITS);
+    let guest = Registers::over(&tpm);
+    for (number, failed) in [(1, false), (2, true)] {
+        std::thread::scope(|scope| {
+            let starts = scope.spawn(|| guest.0.start_up());
+            assert_eq!(inside.asked(), Request::Command { number, locality: 0, command: a_command(0) });
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(!starts.is_finished(), "nothing has answered yet");
+            let answer = if failed { FAILURE.to_vec() } else { response(0) };
+            inside.say(Reply::Answer { number, saved: true, answer });
+        });
+        assert!(!guest.runs());
+    }
+    guest.start(&a_command(0));
+    assert_eq!(inside.asked(), Request::Command { number: 3, locality: 0, command: a_command(0) });
+    inside.answer(3, 7);
+    assert_eq!(guest.response(), response(7));
 }
 
 #[test]
@@ -380,7 +402,7 @@ fn a_process_that_doesnt_start_says_why() {
 fn program() -> Option<PathBuf> {
     let program = std::env::var_os("GUESTHOUSE_TEST_TPM_PROGRAM").map(PathBuf::from);
     if program.is_none() {
-        eprintln!("skipped: GUESTHOUSE_TEST_TPM_PROGRAM isn't set");
+        skipped("GUESTHOUSE_TEST_TPM_PROGRAM isn't set");
     }
     program
 }

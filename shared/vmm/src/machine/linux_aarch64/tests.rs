@@ -223,11 +223,13 @@ fn firmware_platform_exposes_its_tables_mmio_pci_storage_and_ramfb_dma() {
     let dir = temp.path();
     let first = dir.join("nvme.raw");
     let second = dir.join("virtio.raw");
-    for disk in [&first, &second] {
+    let stick = dir.join("stick.raw");
+    for disk in [&first, &second, &stick] {
         fs::File::create(disk).unwrap().set_len(4 << 20).unwrap();
     }
     let cfg = MachineConfig {
         xhci: Some(true),
+        usb_stick: Some(stick),
         tpm_builtin: true,
         disk_cow: DiskCowMode::Overlay,
         disks: vec![
@@ -298,7 +300,10 @@ fn firmware_platform_exposes_its_tables_mmio_pci_storage_and_ramfb_dma() {
     let disk = Arc::new(HeldDisk::default());
     platform.blk_devices.push(Arc::new(VirtioBlkDevice::new(disk.clone(), 1)));
     let saves = platform.last_saves().unwrap();
-    assert_eq!(saves.left(), ["NVMe disk 0", "virtio disk 0", "virtio disk 1", "OVMF NVRAM", "TPM"]);
+    assert_eq!(
+        saves.left(),
+        ["NVMe disk 0", "virtio disk 0", "virtio disk 1", "USB stick", "OVMF NVRAM", "TPM"]
+    );
     saves.vcpus_have_ended();
     saves.wait();
     assert!(saves.left().is_empty());

@@ -225,7 +225,7 @@ static HRESULT submit_present(UMD_DEVICE *dev, UMD_RESOURCE *src, UMD_RESOURCE *
 				  flip_interval);
 		// After the kernel took the picture: the frame is shown as
 		// soon as it is done, and the next one starts on its turn.
-		umd_frame_cap_wait(&dev->frame_cap, flip_interval);
+		umd_frame_cap_wait(&dev->frame_cap, src ? &src->frame_turn : NULL, flip_interval);
 	}
 	if (hr == S_OK && src && !dst)
 		umd_compose_presented(source_token);

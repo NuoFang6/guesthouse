@@ -4,6 +4,7 @@ use guesthouse_firmware_store::{Guid, SECURITY_DATABASE};
 
 use super::*;
 use crate::random::{Random, setting};
+use crate::skipped::skipped;
 
 const CONTENT: &[u8] = b"what is signed";
 
@@ -163,6 +164,6 @@ fn the_changes_windows_sends_are_signed_by_microsoft_s_key() {
         seen += 1;
     }
     if seen == 0 {
-        eprintln!("skipped: {} has none of the files", folder.display());
+        skipped(&format!("{} has none of the files", folder.display()));
     }
 }

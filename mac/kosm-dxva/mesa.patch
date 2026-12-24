@@ -1,0 +1,56 @@
+--- a/src/kosmickrisp/bridge/remote/host/kosm_host_ring.c
++++ b/src/kosmickrisp/bridge/remote/host/kosm_host_ring.c
+@@ -13,2 +13,3 @@
+ #include "kosm_host_priv.h"
++#include "dxva_import.h"
+ #include "kosm_host_dump.h"
+@@ -1436,2 +1437,5 @@
+       switch (op) {
++      case KOSM_OP_VDEC_IMPORT:
++         kh_dxva_import(h, arg, rec, words);
++         break;
+       case KOSM_OP_K_CTX_OPEN:
+--- a/src/kosmickrisp/bridge/remote/host/kosm_host_priv.h
++++ b/src/kosmickrisp/bridge/remote/host/kosm_host_priv.h
+@@ -437,2 +437,3 @@
+    _Atomic uint32_t callbacks;
++   _Atomic uint32_t dxva_pending;
+    uint64_t close_begin;              /* when the ring thread let go of it */
+--- a/src/kosmickrisp/bridge/remote/host/kosm_host_close.h
++++ b/src/kosmickrisp/bridge/remote/host/kosm_host_close.h
+@@ -30,3 +30,3 @@
+ {
+-   uint64_t n = 0;
++   uint64_t n = atomic_load_explicit(&c->dxva_pending, memory_order_acquire);
+    for (uint32_t i = 0; i < c->queues; i++) {
+@@ -105,3 +105,3 @@
+       return false;
+-   c->close_keep = stop;
++   c->close_keep = stop || atomic_load(&c->dxva_pending);
+    return true;
+--- a/src/kosmickrisp/bridge/remote/host/kosm_host_vdec.m
++++ b/src/kosmickrisp/bridge/remote/host/kosm_host_vdec.m
+@@ -50,2 +50,3 @@
+
++static bool g_dxva_private;
+ static pthread_mutex_t g_vdec_lock = PTHREAD_MUTEX_INITIALIZER;
+@@ -177,3 +178,3 @@
+    const struct kh_vdec_entry *e = &g_vdec_slots[idx];
+-   if (e->live && e->iosurface) {
++   if (!g_dxva_private && e->live && e->iosurface) {
+       out = (IOSurfaceRef)CFRetain(e->iosurface);
+@@ -196,3 +197,3 @@
+    const struct kh_vdec_entry *e = &g_vdec_slots[idx];
+-   ok = e->live && e->width == width && e->height == height;
++   ok = !g_dxva_private && e->live && e->width == width && e->height == height;
+    pthread_mutex_unlock(&g_vdec_lock);
+@@ -261,3 +262,3 @@
+    struct kh_vdec_entry *e = &g_vdec_slots[idx];
+-   if (e->live) {
++   if (!g_dxva_private && e->live) {
+       const bool p010 = (e->fourcc == KOSM_VDEC_FMT_P010);
+@@ -439,2 +440,4 @@
+
++#include "dxva_import.m"
++
+ __attribute__((visibility("default"))) uint32_t

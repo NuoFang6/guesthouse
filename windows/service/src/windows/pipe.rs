@@ -628,10 +628,12 @@ mod folder_tests {
 mod tests {
     use super::*;
     use crate::store::Store;
+    use crate::waits::{self, wait, wait_until};
     use guesthouse_control::protocol::{OTHER_VERSION, PROTOCOL, request_line};
     use guesthouse_control::{CardInfo, Request, read_line};
     use guesthouse_host_windows::events::Sink;
     use guesthouse_host_windows::settings::{BootSettings, PrepareSettings};
+    use std::cell::RefCell;
     use std::fs::OpenOptions;
     use std::os::windows::fs::OpenOptionsExt;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -797,31 +799,31 @@ mod tests {
     /// A connection to the pipe, waiting a moment while the service makes its next instance.
     fn connect(name: &str) -> File {
         const ERROR_PIPE_BUSY: i32 = 231;
-        for _ in 0..200 {
-            match OpenOptions::new().access_mode(0x0012_008b).open(name) {
-                Ok(pipe) => return pipe,
-                Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
-                    thread::sleep(Duration::from_millis(10))
-                }
+        wait(
+            "a free instance of the pipe",
+            || "a busy one",
+            || match OpenOptions::new().access_mode(0x0012_008b).open(name) {
+                Ok(pipe) => Some(pipe),
+                Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => None,
                 Err(error) => panic!("{error}"),
-            }
-        }
-        panic!("the pipe stayed busy");
+            },
+        )
     }
 
-    /// What a connection that asks for the status gets within a few seconds: an answer, the end
-    /// with none (`Some(None)`), or nothing yet (`None`).
-    fn status_within(name: &'static str) -> Option<Option<Answer>> {
+    /// What a connection that asks for the status gets: an answer, the end with none (`Some(None)`), or
+    /// nothing in all the time that a test waits (`None`).
+    fn status_of(name: &'static str) -> Option<Option<Answer>> {
         let (said, heard) = channel();
         thread::spawn(move || {
             let pipe = connect(name);
             let _ = write_line(&mut &pipe, &request_line(&Request::Status));
             let _ = said.send(read_line::<Answer>(&mut BufReader::new(&pipe)).ok().flatten());
         });
-        heard.recv_timeout(Duration::from_secs(5)).ok()
+        heard.recv_timeout(waits::LIMIT).ok()
     }
 
-    /// Whether the service closes `pipe`, which has asked nothing, within `seconds`.
+    /// Whether the service closes `pipe`, which has asked nothing, within `seconds`. How soon is
+    /// a promise here, so they're fewer than [`LIMITS`] gives a silent connection, which is closed after that anyway.
     fn closed_within(pipe: &File, seconds: u64) -> bool {
         let until = std::time::Instant::now() + Duration::from_secs(seconds);
         while std::time::Instant::now() < until {
@@ -838,17 +840,17 @@ mod tests {
     }
 
     /// Asks for the status until it's answered, as a connection that has just closed gives its
-    /// place back a moment later. What the last try got, if none was answered.
-    fn answered_soon(name: &'static str) -> Result<(), String> {
-        let mut last = None;
-        for _ in 0..50 {
-            match status_within(name) {
-                Some(Some(Answer::Status { .. })) => return Ok(()),
-                other => last = Some(other),
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-        Err(format!("the last try got {last:?}"))
+    /// place back a moment later.
+    #[track_caller]
+    fn is_answered(name: &'static str, when: &str) {
+        let last = RefCell::new(None);
+        let is_so = || {
+            let got = status_of(name);
+            let answered = matches!(got, Some(Some(Answer::Status { .. })));
+            *last.borrow_mut() = got;
+            answered
+        };
+        wait_until(&format!("an answer {when}"), || format!("{last:?}"), is_so);
     }
 
     /// A user's connections that ask nothing hold no more than their share, the one past it is
@@ -864,11 +866,10 @@ mod tests {
             assert!(!closed_within(&held[0], 1), "{test}: a connection within the limit is kept");
             let past = connect(name);
             assert!(closed_within(&past, 5), "{test}: the connection past the limit is closed");
-            assert_eq!(status_within(name), Some(None), "{test}: and so is the next, while the limit holds");
+            assert_eq!(status_of(name), Some(None), "{test}: and so is the next, while the limit holds");
             let [first, _second] = held;
             drop(first);
-            answered_soon(name)
-                .unwrap_or_else(|why| panic!("{test}: once one goes, the pipe answers again, but {why}"));
+            is_answered(name, &format!("again once one goes, {test}"));
         }
     }
 
@@ -882,8 +883,8 @@ mod tests {
                 Err(io::Error::other("no thread this time"))
             }
         });
-        assert_eq!(status_within(name), Some(None), "the first is closed unanswered");
-        answered_soon(name).unwrap_or_else(|why| panic!("the next is answered, but {why}"));
+        assert_eq!(status_of(name), Some(None), "the first is closed unanswered");
+        is_answered(name, "for the next one");
     }
 
     /// A connection that sends nothing is closed once its time is up, and gives its place back;
@@ -894,6 +895,6 @@ mod tests {
         let name = serving("first-line", limits, on_new_thread);
         let silent = connect(name);
         assert!(closed_within(&silent, 5), "a connection that sends nothing is closed");
-        answered_soon(name).unwrap_or_else(|why| panic!("its place is free for one that asks, but {why}"));
+        is_answered(name, "in the place of the silent one");
     }
 }

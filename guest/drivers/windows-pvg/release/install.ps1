@@ -8,7 +8,8 @@
 #   1. refuses a folder with a private key in it,
 #   2. trusts the public certificate, when it is for signing code and nothing else, in the machine's Root and TrustedPublisher stores,
 #   3. turns test signing on if it is not on,
-#   4. installs the driver with pnputil,
+#   4. installs the driver with pnputil and turns hibernation off, after which the screen would stay
+#      black (Stop-Hibernation in setup.ps1),
 #   5. installs the Kosmodrom panel in Program Files and the common Start menu when supplied,
 #   6. installs the display resize helper that applies live mode requests in the signed-in session,
 #   7. says how it went on the first serial port, in the words the Mac app waits for,
@@ -181,6 +182,7 @@ if ($current -notmatch 'testsigning\s+Yes') {
 pnputil /add-driver $Inf /install
 $code = $LASTEXITCODE
 if ($code -ne 0 -and $code -ne $RebootNeeded) { Stop-With $code }
+powercfg.exe /hibernate off
 
 # 5. Older driver packages predate the panel.
 $panel = Join-Path $Here 'guesthouse-kosm-panel.exe'

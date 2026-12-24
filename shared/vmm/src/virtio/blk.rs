@@ -45,7 +45,6 @@ const VIRTIO_BLK_F_RO: u64 = 1 << 5;
 const VIRTIO_BLK_F_BLK_SIZE: u64 = 1 << 6;
 const VIRTIO_BLK_F_FLUSH: u64 = 1 << 9;
 const VIRTIO_BLK_F_TOPOLOGY: u64 = 1 << 10;
-const VIRTIO_BLK_F_CONFIG_WCE: u64 = 1 << 11;
 const VIRTIO_BLK_F_MQ: u64 = 1 << 12;
 const VIRTIO_BLK_F_DISCARD: u64 = 1 << 13;
 const VIRTIO_BLK_F_WRITE_ZEROES: u64 = 1 << 14;
@@ -352,13 +351,13 @@ impl VirtioDevice for VirtioBlkDevice {
     }
 
     fn device_features(&self) -> u64 {
+        // The backend fixes the cache mode. CONFIG_WCE would let a driver request write-through.
         let mut feats = VIRTIO_COMMON_FEATURES
             | VIRTIO_BLK_F_SIZE_MAX
             | VIRTIO_BLK_F_SEG_MAX
             | VIRTIO_BLK_F_BLK_SIZE
             | VIRTIO_BLK_F_FLUSH
             | VIRTIO_BLK_F_TOPOLOGY
-            | VIRTIO_BLK_F_CONFIG_WCE
             | VIRTIO_BLK_F_MQ
             | VIRTIO_BLK_F_DISCARD
             | VIRTIO_BLK_F_WRITE_ZEROES;

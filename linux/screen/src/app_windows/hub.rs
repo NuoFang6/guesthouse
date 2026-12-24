@@ -379,8 +379,8 @@ impl AppWindowsHub {
         let _ = write_log(&self.context, text);
     }
 
-    pub fn send_request(&mut self, req: Request) {
-        self.link.client.request(req);
+    pub fn send_request(&mut self, req: Request) -> u64 {
+        self.link.client.request(req)
     }
 
     fn poll_helper(&mut self) {
@@ -406,11 +406,11 @@ impl AppWindowsHub {
                 }
                 Update::Answered { n, result: Ok(answer) } if !answer.ok => {
                     self.log(&format!("app windows: request {n} was refused: {}", answer.error));
-                    // Whatever was refused: if it was a scale, no layout comes for it.
-                    self.between.scale_refused();
+                    self.between.scale_refused(n);
                 }
                 Update::Answered { n, result: Err(failure) } => {
                     self.log(&format!("app windows: request {n} failed: {failure:?}"));
+                    self.between.scale_refused(n);
                 }
                 Update::Answered { .. } => {}
             }

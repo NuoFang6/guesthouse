@@ -27,19 +27,15 @@ pub(super) fn history(service: &Arc<Service<Pretend>>, name: &str) -> Vec<Event>
 }
 
 /// Waits for a machine's events to say `text`, which is what a background job ends with.
+#[track_caller]
 pub(super) fn wait_for_event(service: &Arc<Service<Pretend>>, name: &str, text: &str) {
-    // Far more than it takes even on a busy PC.
-    for _ in 0..4000 {
-        if history(service, name).iter().any(|event| match event {
-            Event::Note(said) | Event::Problem(said) => said.contains(text),
-            _ => false,
-        }) {
-            wait_idle(service, name);
-            return;
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-    panic!("{name} never said {text}: {:?}", history(service, name));
+    let said = |event: &Event| match event {
+        Event::Note(said) | Event::Problem(said) => said.contains(text),
+        _ => false,
+    };
+    let told = || history(service, name).iter().any(said);
+    wait_until(&format!("{name}'s log saying \"{text}\""), || history(service, name), told);
+    wait_idle(service, name);
 }
 
 pub fn refused_with(answers: &[Answer]) -> &str {

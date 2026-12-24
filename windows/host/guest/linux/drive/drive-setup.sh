@@ -168,7 +168,7 @@ for module in "dxgkrnl $dxg_version $dxg" "ghkms $ghkms_version $ghkms"; do
     set -- $module
     printf 'PACKAGE_NAME="%s"\nPACKAGE_VERSION="%s"\nBUILT_MODULE_NAME[0]="%s"\nDEST_MODULE_LOCATION[0]="/updates"\nAUTOINSTALL="yes"\n' \
         "$1" "$2" "$1" > "$3/dkms.conf"
-    step dkms add "$1/$2" && gh_dkms "$1/$2" || finish "failed: DKMS didn't take $1"
+    step gh_dkms "$1/$2" || finish "failed: DKMS didn't take $1"
     for k in $kernels; do
         [ -d "/lib/modules/$k/build" ] || {
             say "kernel $k has no headers: $1 isn't built for it"

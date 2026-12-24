@@ -16,6 +16,15 @@
 # 5. A Direct3D 12 command allocator's GPU heap grows, and running out of
 #    memory fails the list without writing over recorded commands.
 #
+# 6. The Media Foundation decoder prepares VP9 and AV1 units the Mac accepts,
+#    reports the colour attributes and pads odd NV12 rows.
+#
+# 7. The frame cap holds a program that draws too fast and leaves alone one
+#    that presents once a refresh with some jitter.
+#
+# 8. Decoder jobs come back in order, and one that fails takes the pictures
+#    after it along.
+#
 # Usage: check-driver-sources.sh
 set -eu
 
@@ -24,6 +33,19 @@ drv=$root/guest/drivers/windows-pvg
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 fail=0
+
+cc -std=c17 -Wall -Wextra -Werror "$root/tests/windows-pvg/vdec-mux.c" -o "$work/vdec-mux"
+"$work/vdec-mux"
+cc -std=c17 -Wall -Wextra -Werror "$root/tests/windows-pvg/bitstream.c" -o "$work/bitstream"
+(cd "$root/mac/vdec/tests" && "$work/bitstream")
+cc -std=c17 -Wall -Wextra -Werror "$root/tests/windows-pvg/video-output.c" -o "$work/video-output"
+"$work/video-output"
+cc -std=c17 -Wall -Wextra -Werror "$root/tests/windows-pvg/frame-turn.c" -o "$work/frame-turn"
+"$work/frame-turn"
+cc -std=c17 -Wall -Wextra -Werror "$root/tests/windows-pvg/video-queue.c" -o "$work/video-queue"
+"$work/video-queue"
+cc -std=c17 -Wall -Wextra -Werror "$root/tests/windows-pvg/video-colorspace.c" -lm -o "$work/video-colorspace"
+"$work/video-colorspace"
 
 # Exercise the driver's actual allocator, object lifetime and buffer offsets.
 # Omit Windows-only dependencies and supply the platform calls in shared-heaps.c.
@@ -57,6 +79,7 @@ headers=$(find "$drv/ruxnwddm" "$drv/dxmt-win" -name '*.h' | sort)
 grep -h '^[[:space:]]*#[[:space:]]*include' $sources $headers |
 	sed 's/^[^<"]*[<"]\([^>"]*\)[>"].*/\1/' | sort -u | while read -r header; do
 	[ -n "$header" ] || continue
+	case "$header" in ../*) continue ;; esac
 	mkdir -p "$work/stubs/$(dirname "$header")"
 	[ -e "$work/stubs/$header" ] || : > "$work/stubs/$header"
 done

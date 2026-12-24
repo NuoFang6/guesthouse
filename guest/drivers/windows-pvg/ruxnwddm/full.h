@@ -46,6 +46,7 @@ typedef struct _RUXNWDDM_ALLOCATION {
 struct _RUXNWDDM_DEVICE {
 	RUXNWDDM_ADAPTER *adapter;
 	HANDLE runtime_handle;
+	BOOLEAN video_used;
 	// Its client, made at its first surface control (pvg_client.c).
 	struct _RUXNWDDM_CLIENT *volatile client;
 	RUXNWDDM_LOCK kosm_ctx_lock;
@@ -75,7 +76,7 @@ typedef struct _RUXNWDDM_FENCE {
 typedef struct _RUXNWDDM_FLIP {
 	BOOLEAN running;
 	volatile BOOLEAN stopping;
-	volatile BOOLEAN vsync_enabled;
+	volatile UCHAR vsync_enabled;	// one bit per ControlInterrupt type
 	KSPIN_LOCK vsync_lock;		// serializes arming, ControlInterrupt and teardown
 	BOOLEAN vsync_armed;		// includes a callback in progress
 	BOOLEAN vsync_after_idle;	// exclude the deliberate pause from frame gaps
@@ -122,7 +123,6 @@ typedef struct _RUXNWDDM_FLIP {
 	ULONG64 vsyncs;
 	volatile LONG64 flips;
 	volatile LONG immediate_pending;	// FlipImmediate asked for a show from DIRQL
-	volatile LONG64 last_swap_done_it;	// KeQueryInterruptTime when the helper last answered a show
 } RUXNWDDM_FLIP;
 
 // GPU virtual page to guest page, for the few pages that hold fences.

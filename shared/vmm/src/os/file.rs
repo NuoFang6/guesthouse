@@ -281,7 +281,7 @@ pub(crate) fn test_link(target: &Path, link: &Path) -> bool {
     #[cfg(windows)]
     if let Err(e) = std::os::windows::fs::symlink_file(target, link) {
         assert_eq!(e.raw_os_error(), Some(windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD as i32));
-        eprintln!("not tested: this account may not make symbolic links");
+        crate::skipped::skipped("this account may not make symbolic links");
         return false;
     }
     true

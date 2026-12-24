@@ -536,6 +536,8 @@ fn net_helper_nat_mode_enters_jail_and_enforces_egress_isolation() {
     let loopback_port = loopback_listener.local_addr().unwrap().port();
     let host_iface = find_bindable_non_loopback_host_listener();
 
+    let (mut ready, notify) = UnixStream::pair().unwrap();
+    ready.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut helper = ChildGuard::new(
         Command::new(HELPER_BIN)
             .args([
@@ -552,13 +554,19 @@ fn net_helper_nat_mode_enters_jail_and_enforces_egress_isolation() {
                 "0",
             ])
             .env_remove("GUESTHOUSE_JAIL")
+            .env("GUESTHOUSE_READY_ON_STDIN", "1")
+            .stdin(Stdio::from(std::os::fd::OwnedFd::from(notify)))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn guesthouse-kosm-helper net-helper in NAT mode"),
     );
 
-    wait_for_socket(&mut helper, &sock, Duration::from_secs(5));
+    let mut byte = [0];
+    ready.read_exact(&mut byte).unwrap();
+    assert_eq!(byte, *b"\n");
+    assert_eq!(proc_status_field(helper.pid(), "Seccomp:").as_deref(), Some("2"));
+    assert_eq!(proc_status_field(helper.pid(), "NoNewPrivs:").as_deref(), Some("1"));
     assert_eq!(fs::symlink_metadata(&sock).unwrap().permissions().mode() & 0o777, 0o600);
     wait_for_jail_status(&mut helper, true, Duration::from_secs(2));
 

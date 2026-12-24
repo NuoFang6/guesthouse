@@ -11,64 +11,7 @@
  * Annex-B / RBSP bitstream writer (with 0x00 0x00 0x03 emulation prevention)
  * ========================================================================= */
 
-struct bs_writer {
-	uint8_t *buf;
-	size_t len;
-	size_t cap;
-	uint8_t cur_byte;
-	int bit_pos; /* 0..7 bits currently placed in cur_byte */
-	bool oom;
-};
-
-static void bs_init(struct bs_writer *w) {
-	memset(w, 0, sizeof(*w));
-}
-
-static void bs_free(struct bs_writer *w) {
-	free(w->buf);
-	memset(w, 0, sizeof(*w));
-}
-
-static bool bs_reserve(struct bs_writer *w, size_t extra) {
-	if (w->oom) return false;
-	if (w->len + extra <= w->cap) return true;
-	size_t next = w->cap ? w->cap * 2 : 1024;
-	while (next < w->len + extra) next *= 2;
-	uint8_t *p = realloc(w->buf, next);
-	if (!p) {
-		w->oom = true;
-		return false;
-	}
-	w->buf = p;
-	w->cap = next;
-	return true;
-}
-
-static void bs_put_raw_bytes(struct bs_writer *w, const uint8_t *data, size_t n) {
-	if (!n || !bs_reserve(w, n)) return;
-	memcpy(w->buf + w->len, data, n);
-	w->len += n;
-}
-
-static void bs_put_bit(struct bs_writer *w, uint32_t bit) {
-	w->cur_byte = (uint8_t)((w->cur_byte << 1) | (bit & 1u));
-	w->bit_pos++;
-	if (w->bit_pos == 8) {
-		if (bs_reserve(w, 1)) w->buf[w->len++] = w->cur_byte;
-		w->cur_byte = 0;
-		w->bit_pos = 0;
-	}
-}
-
-static void bs_put_bits(struct bs_writer *w, int nbits, uint32_t val) {
-	for (int i = nbits - 1; i >= 0; i--)
-		bs_put_bit(w, (val >> i) & 1u);
-}
-
-static void bs_put_byte(struct bs_writer *w, uint8_t byte) {
-	if (w->bit_pos == 0) bs_put_raw_bytes(w, &byte, 1);
-	else bs_put_bits(w, 8, byte);
-}
+#include "kosm_vdec_writer.h"
 
 static void bs_put_ue(struct bs_writer *w, uint32_t val) {
 	uint32_t code = val + 1u;
@@ -82,11 +25,6 @@ static void bs_put_ue(struct bs_writer *w, uint32_t val) {
 static void bs_put_se(struct bs_writer *w, int32_t val) {
 	uint32_t mapped = val <= 0 ? (uint32_t)(-2 * val) : (uint32_t)(2 * val - 1);
 	bs_put_ue(w, mapped);
-}
-
-static void bs_put_rbsp_trailing(struct bs_writer *w) {
-	bs_put_bit(w, 1);
-	while (w->bit_pos != 0) bs_put_bit(w, 0);
 }
 
 /* Appends a 4-byte Annex-B start code + NAL header + emulation-prevented RBSP. */
@@ -145,7 +83,8 @@ static bool bytes_are(const uint8_t *p, size_t n, uint8_t value) {
 
 static void synth_h264_sps_pps(struct bs_writer *sps, struct bs_writer *pps, VAProfile profile,
 			       const VAPictureParameterBufferH264 *p,
-			       const VAIQMatrixBufferH264 *iq, uint32_t pps_id) {
+			       const VAIQMatrixBufferH264 *iq, uint32_t pps_id,
+			       uint32_t l0_minus1, uint32_t l1_minus1) {
 	uint8_t profile_idc = 100; /* High */
 	uint8_t constraint = 0;
 	if (profile == VAProfileH264ConstrainedBaseline) {
@@ -200,6 +139,7 @@ static void synth_h264_sps_pps(struct bs_writer *sps, struct bs_writer *pps, VAP
 	bs_put_bit(&rbsp, 0); /* vui_parameters_present_flag */
 	bs_put_rbsp_trailing(&rbsp);
 	uint8_t sps_hdr = 0x67; /* nal_ref_idc=3, type=7 */
+	if (rbsp.oom) sps->oom = true;
 	bs_emit_nal(sps, &sps_hdr, 1, rbsp.buf, rbsp.len);
 	bs_free(&rbsp);
 
@@ -210,9 +150,9 @@ static void synth_h264_sps_pps(struct bs_writer *sps, struct bs_writer *pps, VAP
 	bs_put_bit(&rbsp, p->pic_fields.bits.entropy_coding_mode_flag);
 	bs_put_bit(&rbsp, p->pic_fields.bits.pic_order_present_flag);
 	bs_put_ue(&rbsp, 0); /* num_slice_groups_minus1 */
-	/* One each: a slice that relied on more is rewritten (kosm_vdec_slice.h). */
-	bs_put_ue(&rbsp, 0); /* num_ref_idx_l0_default_active_minus1 */
-	bs_put_ue(&rbsp, 0); /* num_ref_idx_l1_default_active_minus1 */
+	/* DXVA supplies the defaults. VA-API writes one each and adjusts slices. */
+	bs_put_ue(&rbsp, l0_minus1);
+	bs_put_ue(&rbsp, l1_minus1);
 	bs_put_bit(&rbsp, p->pic_fields.bits.weighted_pred_flag);
 	bs_put_bits(&rbsp, 2, p->pic_fields.bits.weighted_bipred_idc);
 	bs_put_se(&rbsp, p->pic_init_qp_minus26);
@@ -242,6 +182,7 @@ static void synth_h264_sps_pps(struct bs_writer *sps, struct bs_writer *pps, VAP
 	}
 	bs_put_rbsp_trailing(&rbsp);
 	uint8_t pps_hdr = 0x68; /* nal_ref_idc=3, type=8 */
+	if (rbsp.oom) pps->oom = true;
 	bs_emit_nal(pps, &pps_hdr, 1, rbsp.buf, rbsp.len);
 	bs_free(&rbsp);
 }
@@ -292,7 +233,7 @@ static void synth_hevc_scaling_lists(struct bs_writer *w, const VAIQMatrixBuffer
 }
 
 /* sets gets VPS and SPS, pps the PPS under the id the slices name. */
-static void synth_hevc_vps_sps_pps(struct bs_writer *sets, struct bs_writer *pps, VAProfile profile,
+static inline void synth_hevc_vps_sps_pps(struct bs_writer *sets, struct bs_writer *pps, VAProfile profile,
 				   const VAPictureParameterBufferHEVC *p,
 				   const VAIQMatrixBufferHEVC *iq, uint32_t pps_id) {
 	/* Level 5.1 covers up to 4096x2176, 6.2 every size there is. */
@@ -322,6 +263,7 @@ static void synth_hevc_vps_sps_pps(struct bs_writer *sets, struct bs_writer *pps
 	bs_put_bit(&rbsp, 0);
 	bs_put_rbsp_trailing(&rbsp);
 	uint8_t vps_hdr[2] = { (uint8_t)(32u << 1), 0x01 };
+	if (rbsp.oom) sets->oom = true;
 	bs_emit_nal(sets, vps_hdr, 2, rbsp.buf, rbsp.len);
 	bs_free(&rbsp);
 
@@ -373,6 +315,7 @@ static void synth_hevc_vps_sps_pps(struct bs_writer *sets, struct bs_writer *pps
 	bs_put_bit(&rbsp, 0); /* sps_extension_present_flag */
 	bs_put_rbsp_trailing(&rbsp);
 	uint8_t sps_hdr[2] = { (uint8_t)(33u << 1), 0x01 };
+	if (rbsp.oom) sets->oom = true;
 	bs_emit_nal(sets, sps_hdr, 2, rbsp.buf, rbsp.len);
 	bs_free(&rbsp);
 
@@ -434,6 +377,7 @@ static void synth_hevc_vps_sps_pps(struct bs_writer *sets, struct bs_writer *pps
 	bs_put_bit(&rbsp, 0); /* pps_extension_present_flag */
 	bs_put_rbsp_trailing(&rbsp);
 	uint8_t pps_hdr[2] = { (uint8_t)(34u << 1), 0x01 };
+	if (rbsp.oom) pps->oom = true;
 	bs_emit_nal(pps, pps_hdr, 2, rbsp.buf, rbsp.len);
 	bs_free(&rbsp);
 }

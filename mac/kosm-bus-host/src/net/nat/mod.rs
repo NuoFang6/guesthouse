@@ -27,6 +27,8 @@ mod tcp;
 mod tests_forwards;
 #[cfg(test)]
 mod tests_many;
+#[cfg(all(test, windows))]
+mod tests_sleep;
 #[cfg(test)]
 mod tests_v6;
 mod udp_icmp;
@@ -79,6 +81,8 @@ use std::time::Instant as ConnectionInstant;
 const NEIGHBOR_REFRESH_INTERVAL: Duration = Duration::from_secs(25);
 /// Cadence for background idle/timeout reaping (closed sockets & timer expirations reap immediately).
 const REAP_INTERVAL: Duration = Duration::from_millis(250);
+/// How long a guest that always has more to send can keep the host waiting between batches.
+const BUSY_POLL_INTERVAL: Duration = Duration::from_millis(1);
 /// What a socket held to an interface gets once that has gone. Windows holds none to one.
 #[cfg(unix)]
 const INTERFACE_GONE: i32 = libc::ENODEV;
@@ -544,6 +548,7 @@ impl NetEngine {
     /// can retain them across sessions or drop them cleanly.
     pub(crate) fn run(mut self) -> PreboundHostFwds {
         let mut events = [crate::os_poll::Event::default(); 64];
+        let mut next_poll = Instant::now();
 
         loop {
             if self.reset_flag.swap(false, Ordering::AcqRel) {
@@ -559,6 +564,7 @@ impl NetEngine {
 
             // 3. Single batched smoltcp ingress + egress poll for the entire drained batch.
             let now = self.smol_now();
+            self.dev.tx_sink.kept_back = false;
             let poll_res = self.iface.poll(now, &mut self.dev, &mut self.sockets);
             self.stats.smol_polls.fetch_add(1, Ordering::Relaxed);
             if poll_res == PollResult::SocketStateChanged && drained_tx == 0 && self.ready_tcp_ids.is_empty()
@@ -573,6 +579,7 @@ impl NetEngine {
             if pumped || drained_tx > 0 {
                 let now2 = self.smol_now();
                 for _ in 0..64 {
+                    self.dev.tx_sink.kept_back = false;
                     if self.iface.poll_egress(now2, &mut self.dev, &mut self.sockets) == PollResult::None {
                         break;
                     }
@@ -583,8 +590,8 @@ impl NetEngine {
             let now_std = Instant::now();
             let reap_due = now_std.duration_since(self.last_reap) >= REAP_INTERVAL;
             if self.tcp_reap_needed || self.force_reap || reap_due {
-                self.reap_closed_tcp();
                 self.tcp_reap_needed = false;
+                self.reap_closed_tcp();
             }
             if self.force_reap || reap_due {
                 self.reap_expired_dgrams();
@@ -596,27 +603,22 @@ impl NetEngine {
             // 7. Coalesced RX MSI-X raise for all frames pushed in this turn.
             self.dev.tx_sink.rings.flush_rx_irqs();
 
-            // If a full TX batch was drained or progress was made and more TX work is waiting,
-            // keep spinning without blocking to sustain multi-Gbit/s streaming.
-            if (drained_tx > 0 || pumped) && self.has_immediate_tx_work() {
-                continue;
-            }
-
-            // 8. Dekker sleep protocol: arm cons_sleeping = 1 and re-check TX rings before sleep.
-            if self.tx_rings.as_ref().expect("tx_rings present").prepare_sleep_check_tx() {
+            // A download can keep the guest busy indefinitely. Look for answers, new connections
+            // and a stop request even when there is no reason to sleep.
+            let busy = ((drained_tx > 0 || pumped) && self.has_immediate_tx_work())
+                || self.tx_rings.as_ref().expect("tx_rings present").prepare_sleep_check_tx();
+            if busy && now_std < next_poll {
                 continue;
             }
 
             self.resume_forwards();
-
-            // 9. Compute the poll timeout (None = 0 idle wakeups/s when idle!).
-            let timeout = self.compute_wait_timeout();
-
+            next_poll = now_std + BUSY_POLL_INTERVAL;
+            let timeout = if busy { Some(Duration::ZERO) } else { self.compute_wait_timeout() };
             let n = match self.kq.wait(&mut events, timeout) {
                 Ok(n) => n,
                 Err(_) => break,
             };
-            if n == 0 {
+            if n == 0 && !busy {
                 // Timer expired: ensure expired TCP/UDP/DNS/ICMP entries reap on the next turn.
                 self.force_reap = true;
             }
@@ -700,10 +702,10 @@ impl NetEngine {
         }
 
         // Schedule timeout for pending/half-open TCP connections so they are reaped promptly.
-        let now_std = Instant::now();
+        let now_awake = ConnectionInstant::now();
         for conn in self.tcp_conns.values() {
             if let Some(ref p) = conn.pending_syn {
-                let rem = p.deadline.saturating_duration_since(now_std);
+                let rem = p.deadline.saturating_duration_since(now_awake);
                 timeout = Some(timeout.map_or(rem, |cur| cur.min(rem)));
             } else if conn.needs_half_open_timer(&self.sockets) {
                 let rem = TCP_HALF_OPEN_TIMEOUT.saturating_sub(conn.last_activity.elapsed());
@@ -714,15 +716,15 @@ impl NetEngine {
         // Only schedule periodic timeout if transient UDP/DNS/ICMP NAT entries exist.
         for entry in self.dns_pending.values() {
             let patience = if entry.to_pass_on.is_some() { DNS_PATIENCE } else { DNS_IDLE_TIMEOUT };
-            let rem = patience.saturating_sub(now_std.duration_since(entry.created));
+            let rem = patience.saturating_sub(now_awake.duration_since(entry.created));
             timeout = Some(timeout.map_or(rem, |cur| cur.min(rem)));
         }
         for entry in self.udp_by_id.values() {
-            let rem = UDP_IDLE_TIMEOUT.saturating_sub(now_std.duration_since(entry.last_used));
+            let rem = UDP_IDLE_TIMEOUT.saturating_sub(now_awake.duration_since(entry.last_used));
             timeout = Some(timeout.map_or(rem, |cur| cur.min(rem)));
         }
         for entry in self.icmp_by_id.values() {
-            let rem = ICMP_IDLE_TIMEOUT.saturating_sub(now_std.duration_since(entry.last_used));
+            let rem = ICMP_IDLE_TIMEOUT.saturating_sub(now_awake.duration_since(entry.last_used));
             timeout = Some(timeout.map_or(rem, |cur| cur.min(rem)));
         }
 

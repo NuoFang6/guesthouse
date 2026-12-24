@@ -38,6 +38,12 @@ pub trait VmmControl: Send + Sync {
         Err(unsupported("hold a running VM"))
     }
 
+    /// Pauses the guest CPUs and drains outstanding disk I/O, keeping any error reported alongside a
+    /// held guest (such as a disk that failed to flush while the vCPUs stayed paused).
+    fn stop_with_warning(&self) -> io::Result<(Stop, Option<io::Error>)> {
+        self.stop().map(|stop| (stop, None))
+    }
+
     /// Resumes a paused guest.
     fn cont(&self) -> io::Result<()> {
         Err(unsupported("let a held VM go on"))

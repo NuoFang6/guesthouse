@@ -5,6 +5,28 @@ use super::*;
 use crate::net::ring::NetRingSet;
 use guesthouse_kosm_bus_proto::KOSM_NET_RING_ENTRIES;
 
+/// The guest's own TCP, which knows the gateway.
+fn guest(cfg: &NetConfig) -> (GuestSmolDevice, Interface) {
+    let mut dev =
+        GuestSmolDevice { mtu: cfg.mtu as usize, rx_queue: VecDeque::new(), tx_queue: VecDeque::new() };
+    let mac = EthernetAddress(cfg.mac);
+    let config = IfaceConfig::new(HardwareAddress::Ethernet(mac));
+    let mut iface = Interface::new(config, &mut dev, SmolInstant::from_micros(0));
+    iface.update_ip_addrs(|addrs| addrs.push(IpCidr::new(IpAddress::Ipv4(GUEST_IPV4), 24)).unwrap());
+    dev.rx_queue.push_back(build_arp_reply(GW_MAC, GW_IPV4, mac, GUEST_IPV4).to_vec());
+    (dev, iface)
+}
+
+fn waits_for_a_connection() -> tcp::Socket<'static> {
+    let mut socket = tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0u8; 4 * 1024 * 1024]),
+        tcp::SocketBuffer::new(vec![0u8; 65_536]),
+    );
+    socket.set_ack_delay(None);
+    socket.listen(5201).unwrap();
+    socket
+}
+
 /// A guest that takes no frames, as a paused machine, while downloads go on. The NAT has more for it than
 /// the ring holds, and must neither turn in circles until there is room nor miss it when there is.
 #[test]
@@ -31,24 +53,10 @@ fn a_guest_that_stands_still_costs_nothing_and_loses_nothing() {
     };
     let senders: Vec<_> = (0..CONNECTIONS).map(|_| thread::spawn(send)).collect();
 
-    let mut dev =
-        GuestSmolDevice { mtu: cfg.mtu as usize, rx_queue: VecDeque::new(), tx_queue: VecDeque::new() };
-    let mac = EthernetAddress(cfg.mac);
-    let config = IfaceConfig::new(HardwareAddress::Ethernet(mac));
-    let mut iface = Interface::new(config, &mut dev, SmolInstant::from_micros(0));
-    iface.update_ip_addrs(|addrs| addrs.push(IpCidr::new(IpAddress::Ipv4(GUEST_IPV4), 24)).unwrap());
-    dev.rx_queue.push_back(build_arp_reply(GW_MAC, GW_IPV4, mac, GUEST_IPV4).to_vec());
+    let (mut dev, mut iface) = guest(&cfg);
     let mut sockets = SocketSet::new(Vec::new());
-    let mut downloads = Vec::new();
-    for _ in 0..CONNECTIONS {
-        let mut socket = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0u8; 4 * 1024 * 1024]),
-            tcp::SocketBuffer::new(vec![0u8; 65_536]),
-        );
-        socket.set_ack_delay(None);
-        socket.listen(5201).unwrap();
-        downloads.push((sockets.add(socket), 0usize));
-    }
+    let mut downloads: Vec<_> =
+        (0..CONNECTIONS).map(|_| (sockets.add(waits_for_a_connection()), 0usize)).collect();
 
     let started = Instant::now();
     let mut stood_still = 0;
@@ -119,6 +127,81 @@ fn a_guest_that_stands_still_costs_nothing_and_loses_nothing() {
     assert!(downloads.iter().all(|(_, got)| *got == SIZE), "{downloads:?}");
     assert_eq!(stood_still, 3);
     senders.into_iter().for_each(|sender| sender.join().unwrap());
+}
+
+/// Its FIN comes while downloads have filled the ring, so the answer has to wait for room. The guest's clock stands
+/// still here, so it doesn't ask again.
+#[test]
+fn a_connection_that_ends_while_the_ring_is_full_ends_in_the_guest_too() {
+    const DOWNLOADS: usize = 4;
+    const SIZE: usize = 3 * 1024 * 1024;
+    let dir = TempDir::new("last_answer");
+    let cfg = NetConfig {
+        num_queues: 1,
+        mtu: 1500,
+        host_fwds: vec![NetHostFwd { host_port: 0, guest_port: 5201, udp: false }],
+        ..NetConfig::default()
+    };
+    let svc = NetService::start(dir.path(), &cfg, Arc::new(HostCallbacks::default())).unwrap();
+    let mut shm = GuestShm::map(svc.shm_fd());
+    let port = svc.bound_hostfwd_ports()[0].0;
+    let (mut dev, mut iface) = guest(&cfg);
+    let mut sockets = SocketSet::new(Vec::new());
+    let handles: Vec<_> = (0..=DOWNLOADS).map(|_| sockets.add(waits_for_a_connection())).collect();
+    let (ends, downloads) = handles.split_first().unwrap();
+    let started = Instant::now();
+    let in_time = |what: &str| assert!(started.elapsed() < Duration::from_secs(60), "{what}");
+    let mut turn = |sockets: &mut SocketSet<'static>, takes_frames: bool| {
+        while takes_frames && let Some((_, frame, _)) = shm.try_recv_rx(&svc) {
+            dev.rx_queue.push_back(frame);
+        }
+        iface.poll(SmolInstant::from_micros(0), &mut dev, sockets);
+        while let Some(frame) = dev.tx_queue.front()
+            && shm.send_tx(&svc, 0, frame, 0, 0)
+        {
+            dev.tx_queue.pop_front();
+        }
+        let ring = shm.ring_hdr(shm.hdr().rx_ring_off[0].load(Ordering::Relaxed));
+        let waiting = ring.head.load(Ordering::Acquire) - ring.tail.load(Ordering::Acquire);
+        thread::yield_now();
+        (dev.tx_queue.is_empty(), waiting == u64::from(KOSM_NET_RING_ENTRIES))
+    };
+
+    // The host has nothing to say on this one, and the guest has yet to close its own side.
+    let mut quiet = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    quiet.shutdown(std::net::Shutdown::Write).unwrap();
+    while sockets.get::<tcp::Socket>(*ends).state() != TcpState::CloseWait {
+        in_time("the host's end never came");
+        turn(&mut sockets, true);
+    }
+    let send = move || TcpStream::connect(("127.0.0.1", port)).unwrap().write_all(&vec![7; SIZE]).unwrap();
+    let senders: Vec<_> = (0..DOWNLOADS).map(|_| thread::spawn(send)).collect();
+    while !downloads.iter().all(|&handle| sockets.get::<tcp::Socket>(handle).can_recv()) {
+        in_time("not all downloads began");
+        turn(&mut sockets, true);
+    }
+    while turn(&mut sockets, false) != (true, true) {
+        in_time("the ring never got full");
+    }
+    // Then the NAT has filled its own queue behind the ring too.
+    thread::sleep(Duration::from_millis(300));
+
+    sockets.get_mut::<tcp::Socket>(*ends).close();
+    turn(&mut sockets, false);
+    assert_eq!(sockets.get::<tcp::Socket>(*ends).state(), TcpState::LastAck);
+    quiet.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    assert_eq!(quiet.read(&mut [0; 1]).unwrap(), 0, "the guest's end came to the host");
+    thread::sleep(Duration::from_millis(300));
+
+    while sockets.get::<tcp::Socket>(*ends).state() != TcpState::Closed {
+        in_time("the guest waits for the answer to its FIN");
+        turn(&mut sockets, true);
+        for &handle in downloads {
+            let _ = sockets.get_mut::<tcp::Socket>(handle).recv(|data| (data.len(), ()));
+        }
+    }
+    drop(svc);
+    senders.into_iter().for_each(|sender| _ = sender.join());
 }
 
 /// The guest only rings when it was asked to, and nothing else may come from it for a long time.
