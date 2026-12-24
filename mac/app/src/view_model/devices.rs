@@ -167,7 +167,7 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DevicesArea) {
                 key: DevicesChoice::OnClose,
                 title: "When Closing the Screen or Quitting".into(),
                 subtitle: "Pause keeps memory in use. Choose Continue to resume.".into(),
-                info: "Default keeps the machine running when its screen closes and uses the app setting on quit. Shut Down asks the guest to turn off. Installations and paused machines stay as they are.".into(),
+                info: "Default pauses a machine started for Osmose after the last app window closes, keeps it running when its screen closes, and uses the app setting on quit. Pause and Shut Down also apply after the last Osmose window closes. Installations and paused machines stay as they are.".into(),
                 labels: ["Default", "Keep Running", "Pause", "Shut Down"].map(String::from).to_vec(),
                 chosen: guesthouse_core::store::OnClose::ALL.iter().position(|a| *a == m.on_close).unwrap_or_default(),
                 can_edit: !entry.is_installing() && working.is_none(),

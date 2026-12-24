@@ -716,3 +716,190 @@ fn app_windows_only_the_selected_machine_can_export_a_catalog_entry() {
     rig.checked();
     assert!(!apps::page(&rig.app, rig.app.current().unwrap()).unwrap().programs.iter().any(|p| p.id == key));
 }
+
+#[test]
+fn app_windows_packaged_store_app_can_be_listed_pinned_shortcutted_and_opened() {
+    use crate::actions::apps;
+    use guesthouse_core::app_windows::{CONTROL, pins, remember_icon, shortcut_id};
+    use guesthouse_ui::areas::devices::{DevicesAction as A, DevicesSwitch};
+    use guesthouse_window_cells_core::App as Program;
+    use std::os::unix::net::UnixDatagram;
+    const RED: &str = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAlElEQVR4nO3QMREAMBDDsPAn/YWhoR60+7zb7mfTAVoDdIDWAB2gNUAHaA3QAVoDdIDWAB2gNUAHaA3QAVoDdIDWAB2gNUAHaA3QAVoDdIDWAB2gNUAHaA3QAVoDdIDWAB2gNUAHaA3QAVoDdIDWAB2gNUAHaA3QAVoDdIDWAB2gNUAHaA3QAVoDdIDWAB2gNUAHaA9DiOHSbdjxEgAAAABJRU5ErkJggg==";
+
+    let tmp = tempfile::tempdir().unwrap();
+    let support = tmp.path();
+    machine(support, "work", "Office", "windows", 4096, false);
+    let mut rig = Rig::new(support, roomy());
+    rig.act(UiAction::SelectMachine("work".into()));
+    rig.act(UiAction::Devices(A::Toggle(DevicesSwitch::AppWindows)));
+    rig.act(UiAction::SelectTab(TabId::Apps));
+
+    let aumid = "aumid:Contoso.Editor_8wekyb3d8bbwe!App";
+    let key = format!("menu:{aumid}");
+    let run = support.join("Run/work");
+    std::fs::create_dir_all(&run).unwrap();
+    remember_icon(&run, 0, aumid, "ApplicationFrameHost.exe", "Contoso Editor", RED).unwrap();
+
+    rig.act(UiAction::Devices(A::ShowAllApps));
+    apps::found(
+        &mut rig.app,
+        "work".into(),
+        Ok(vec![Program {
+            id: aumid.into(),
+            name: "Contoso: Editor!".into(),
+            target: aumid.into(),
+            icon: String::new(),
+            minor: false,
+        }]),
+    );
+
+    // Appears in the Mac list and can be pinned to the Dock menu.
+    let page = apps::page(&rig.app, rig.app.current().unwrap()).unwrap();
+    assert!(page.programs.iter().any(|p| p.id == key && p.mac_shortcut == Some(("work".into(), false))));
+    rig.act(UiAction::Devices(A::Launcher(key.clone(), true)));
+    assert_eq!(pins(&support.join("Machines/work")).get(&key).map(String::as_str), Some("Contoso: Editor!"));
+
+    // Adding a Mac shortcut creates an opaque signed bundle with the cached AUMID icon and no raw AUMID in file or plist.
+    rig.act(UiAction::Devices(A::MacShortcut("work".into(), key.clone(), true)));
+    rig.checked();
+    assert_eq!(rig.app.toast.as_ref().unwrap().0, "Added to Mac Applications.");
+    let apps_dir = support.join("Applications/Guesthouse");
+    let machine_dir = std::fs::read_dir(&apps_dir).unwrap().next().unwrap().unwrap().path();
+    let bundle = machine_dir.join("Contoso Editor.app");
+    assert!(bundle.is_dir(), "expected sanitized bundle name without colon/bang");
+    let plist = std::fs::read_to_string(bundle.join("Contents/Info.plist")).unwrap();
+    assert!(plist.contains(&shortcut_id("work")) && plist.contains(&shortcut_id(&key)));
+    assert!(!plist.contains("aumid") && !plist.contains("8wekyb3d8bbwe") && !plist.contains('!'));
+
+    // Both shortcut second-launch and direct Open forward the exact opaque menu key to the viewer socket.
+    let socket = UnixDatagram::bind(run.join(CONTROL)).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    rig.agent_says("work", "running");
+    let ask = AppMsg::SecondLaunch(SecondLaunchAsk::Osmose(shortcut_id("work"), shortcut_id(&key)));
+    rig.app.handle_message(ask);
+    let mut buf = [0; 256];
+    let n = socket.recv(&mut buf).unwrap();
+    assert_eq!(&buf[..n], key.as_bytes());
+    rig.act(UiAction::Devices(A::OpenApp(key.clone())));
+    let n = socket.recv(&mut buf).unwrap();
+    assert_eq!(&buf[..n], key.as_bytes());
+
+    // Cleanup removes the shortcut cleanly.
+    rig.act(UiAction::Devices(A::MacShortcut("work".into(), key, false)));
+    rig.checked();
+    assert!(!bundle.exists());
+}
+
+#[test]
+fn app_windows_rest_start_continue_show_screen_and_older_agent_compat() {
+    use crate::actions::apps;
+    use guesthouse_core::app_windows::{CONTROL, shortcut_id};
+    use guesthouse_ui::areas::devices::{DevicesAction as A, DevicesSwitch};
+    use std::os::unix::net::UnixDatagram;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let support = tmp.path();
+    machine(support, "work", "Office", "windows", 4096, false);
+    let mut rig = Rig::new(support, roomy());
+    rig.act(UiAction::SelectMachine("work".into()));
+    rig.act(UiAction::Devices(A::Toggle(DevicesSwitch::AppWindows)));
+    rig.act(UiAction::SelectTab(TabId::Apps));
+
+    let sent_ops = |rig: &Rig| -> Vec<serde_json::Value> {
+        rig.app
+            .agent
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect()
+    };
+
+    // 1. Opening a program when off sends Op::Start with for_apps=true (preserved past Start Anyway).
+    rig.app.areas.start.facts = Some(HostFacts { available_mb: Some(3000), ..roomy() });
+    rig.act(UiAction::Devices(A::OpenApp("notepad.exe".into())));
+    rig.checked();
+    assert_eq!(rig.dialog().unwrap().3, "Start Anyway");
+    rig.act(UiAction::ConfirmDialog);
+    rig.checked();
+    let ops = sent_ops(&rig);
+    let app_start = ops.iter().find(|v| v["op"] == "start").expect("start sent");
+    assert_eq!(app_start["for_apps"], true);
+
+    // Normal user Start sends Op::Start without for_apps=true.
+    rig.app.agent.sent.lock().unwrap().clear();
+    rig.app.areas.start.facts = Some(roomy());
+    rig.act(UiAction::StartMachine("work".into()));
+    rig.checked();
+    let ops = sent_ops(&rig);
+    let user_start = ops.iter().find(|v| v["op"] == "start").expect("user start sent");
+    assert!(user_start.get("for_apps").is_none() || user_start["for_apps"] == false);
+
+    // 2. When paused with apps.sock, Osmose page allows Open and clicking Open sends Op::Continue(open_app).
+    let run = support.join("Run/work");
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::write(run.join("apps.sock"), b"").unwrap();
+    let socket = UnixDatagram::bind(run.join(CONTROL)).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+
+    rig.agent_says("work", "paused");
+    let vm = apps::page(&rig.app, rig.app.current().unwrap()).unwrap();
+    assert!(vm.programs.iter().all(|p| p.can_open), "paused with apps.sock allows Open");
+    assert!(vm.message.as_deref().is_some_and(|m| m.contains("paused")));
+
+    rig.app.agent.sent.lock().unwrap().clear();
+    rig.act(UiAction::Devices(A::OpenApp("calc.exe".into())));
+    let ops = sent_ops(&rig);
+    assert!(
+        ops.iter().any(|v| v["op"] == "continue" && v["machine"] == "work" && v["for_apps"] == "open_app"),
+        "expected continue for open_app, got {ops:?}"
+    );
+    // Once agent reports running, the pending program key goes to the viewer.
+    rig.agent_says("work", "running");
+    let mut buf = [0; 128];
+    let n = socket.recv(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"calc.exe");
+
+    // 3. Mac shortcut also continues a paused machine.
+    rig.act(UiAction::Devices(A::MacShortcut("work".into(), "notepad.exe".into(), true)));
+    rig.checked();
+    rig.agent_says("work", "paused");
+    rig.app.agent.sent.lock().unwrap().clear();
+    let ask = AppMsg::SecondLaunch(SecondLaunchAsk::Osmose(shortcut_id("work"), shortcut_id("notepad.exe")));
+    rig.app.handle_message(ask);
+    let ops = sent_ops(&rig);
+    assert!(
+        ops.iter().any(|v| v["op"] == "continue" && v["machine"] == "work" && v["for_apps"] == "open_app"),
+        "shortcut should continue paused machine: {ops:?}"
+    );
+    rig.agent_says("work", "running");
+    let n = socket.recv(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"notepad.exe");
+
+    // 4. Opening while running tells the agent Opening (cancelling any rest countdown) and forwards to viewer.
+    rig.app.agent.sent.lock().unwrap().clear();
+    rig.act(UiAction::Devices(A::OpenApp("explorer.exe".into())));
+    let ops = sent_ops(&rig);
+    let opening =
+        ops.iter().find(|v| v["op"] == "app_windows" && v["state"] == "opening").expect("opening op");
+    let opening_id = opening["id"].as_u64().unwrap();
+    let n = socket.recv(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"explorer.exe");
+
+    // Older agent returning unknown variant for app_windows produces no error toast.
+    rig.app.toast = None;
+    let unknown = Response::error(opening_id, "not a request: unknown variant `app_windows`");
+    rig.app
+        .handle_message(AppMsg::Agent(AgentEvent::Packet(Box::new(AgentPacket::Reply(Arc::new(unknown))))));
+    assert!(rig.app.toast.is_none(), "unknown variant must not show a toast: {:?}", rig.app.toast);
+
+    // 5. Show Screen tells the agent Screen so the machine stays on.
+    rig.app.agent.sent.lock().unwrap().clear();
+    rig.app.open_screen("work");
+    let ops = sent_ops(&rig);
+    assert!(
+        ops.iter().any(|v| v["op"] == "app_windows" && v["machine"] == "work" && v["state"] == "screen"),
+        "open_screen should report screen state: {ops:?}"
+    );
+}
