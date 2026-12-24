@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 
 const MAX_HOSTFWD_UDP_SESSIONS: usize = 256;
 
-pub(super) const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// RFC 4787 asks for two minutes at least.
+pub(super) const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 pub(super) const ICMP_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(super) struct HostFwdUdpSocket {

@@ -18,7 +18,7 @@ fn piece(from_mac: EthernetAddress, place: u16, data: &[u8]) -> Vec<u8> {
 }
 
 /// The first piece's datagram isn't whole, and where the others would have their ports is what the guest
-/// sends.
+/// sends. It arrives once, whole, and where the first piece says.
 #[test]
 fn a_piece_of_a_datagram_is_not_taken_for_a_whole_one() {
     let dir = TempDir::new("fragments");
@@ -47,11 +47,13 @@ fn a_piece_of_a_datagram_is_not_taken_for_a_whole_one() {
     assert!(shm.send_tx(&svc, 0, &piece(mac, MORE_TO_COME, first), 0, 0));
     assert!(shm.send_tx(&svc, 0, &piece(mac, cut as u16 / 8, second), 0, 0));
 
+    let mut data = [0u8; 2048];
+    let (len, _) = meant.recv_from(&mut data).expect("the datagram");
+    assert!(data[..len] == datagram[8..], "{len} bytes that the guest never sent like that");
     for server in [&meant, &other] {
         let to = server.local_addr().unwrap().port();
         let whole = build_ipv4_udp_frame(mac, GW_MAC, GUEST_IPV4, GW_IPV4, 5000, to, 8, b"whole").unwrap();
         assert!(shm.send_tx(&svc, 0, &whole, 0, 0));
-        let mut data = [0u8; 2048];
         let (len, _) = server.recv_from(&mut data).expect("a datagram");
         assert!(&data[..len] == b"whole", "{len} bytes that the guest never sent like that");
     }

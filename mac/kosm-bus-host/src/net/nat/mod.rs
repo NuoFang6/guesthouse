@@ -5,6 +5,7 @@
 mod dispatch;
 mod dns_tcp;
 mod dns_udp;
+mod fragments;
 #[cfg(windows)]
 mod given;
 #[cfg(unix)]
@@ -28,6 +29,7 @@ mod udp_icmp;
 mod window;
 
 use self::dns_udp::{DNS_IDLE_TIMEOUT, DNS_PATIENCE, DnsUdpEntry, Silence, dns_in_file};
+use self::fragments::Fragments;
 use self::ping::IcmpPingEntry;
 use self::smol::{SmolShmDevice, build_smoltcp_iface};
 use self::sockets::{open_tcp_listener, open_udp_bound};
@@ -248,6 +250,7 @@ pub(crate) struct NetEngine {
     udp_by_key: HashMap<UdpNatKey, usize>,
 
     dns_pending: HashMap<usize, DnsUdpEntry>,
+    fragments: Fragments,
     icmp_by_id: HashMap<usize, IcmpPingEntry>,
     icmp_by_key: HashMap<(Ipv4Addr, Ipv4Addr, u16), usize>,
     #[cfg(windows)]
@@ -404,6 +407,7 @@ impl NetEngine {
             udp_by_id: HashMap::new(),
             udp_by_key: HashMap::new(),
             dns_pending: HashMap::new(),
+            fragments: Fragments::default(),
             icmp_by_id: HashMap::new(),
             icmp_by_key: HashMap::new(),
             #[cfg(windows)]
@@ -719,6 +723,7 @@ impl NetEngine {
         self.shutdown_all_sockets();
         self.dev.clear_ingress();
         self.dev.tx_sink.clear_deferred();
+        self.fragments.clear();
         self.tx_rings.as_mut().expect("tx_rings present").reset_all();
         self.dev.tx_sink.rings.reset_all();
         let now = self.smol_now();

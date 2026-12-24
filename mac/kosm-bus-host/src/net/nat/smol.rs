@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! `smoltcp 0.14` device adapter backed by BAR 4 SHM rings and interface/socket builders.
 
+use super::fragments::send_in_pieces;
 use super::window::keep_a_step_back;
 use crate::net::dhcp_dns::{ETH_HLEN, GW_IPV4, GW_IPV6_LL, GW_IPV6_ULA, GW_MAC};
 use crate::net::ring::NetRxRings;
@@ -23,6 +24,9 @@ const DEFERRED_EGRESS_CAP: usize = 64;
 // ---------------------------------------------------------------------------
 
 pub(super) struct EgressSink {
+    mtu: usize,
+    /// The number that the pieces of the last long datagram share.
+    pieces_id: u32,
     pub(super) rings: NetRxRings,
     scratch: Vec<u8>,
     pub(super) deferred: VecDeque<Vec<u8>>,
@@ -30,8 +34,10 @@ pub(super) struct EgressSink {
 }
 
 impl EgressSink {
-    fn new(rings: NetRxRings) -> Self {
+    fn new(mtu: usize, rings: NetRxRings) -> Self {
         Self {
+            mtu,
+            pieces_id: crate::net::egress::random_u64() as u32,
             rings,
             scratch: vec![0u8; 65_568],
             deferred: VecDeque::with_capacity(DEFERRED_EGRESS_CAP),
@@ -91,6 +97,17 @@ impl EgressSink {
     }
 
     pub(super) fn send_frame(&mut self, frame: &[u8]) {
+        let mut id = self.pieces_id;
+        send_in_pieces(frame, self.mtu, &mut id, |piece| self.send_piece(piece));
+        self.pieces_id = id;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_mtu(&mut self, mtu: usize) {
+        self.mtu = mtu;
+    }
+
+    fn send_piece(&mut self, frame: &[u8]) {
         if !self.deferred.is_empty() {
             self.drain_deferred();
         }
@@ -121,7 +138,7 @@ impl SmolShmDevice {
             current_rx: Vec::new(),
             ingress: VecDeque::with_capacity(BUF_POOL_CAP),
             buf_pool: Vec::with_capacity(BUF_POOL_CAP),
-            tx_sink: EgressSink::new(rx_rings),
+            tx_sink: EgressSink::new(mtu, rx_rings),
         }
     }
 

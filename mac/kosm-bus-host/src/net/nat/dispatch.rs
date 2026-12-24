@@ -2,6 +2,7 @@
 //! Guest TX ring batch draining and L2/IPv4/IPv6 frame classification & dispatch.
 
 use super::NetEngine;
+use super::fragments::IPPROTO_FRAGMENT;
 use super::sockets::TcpTarget;
 use super::tcp::TcpFourTuple;
 use crate::net::dhcp_dns::{
@@ -94,13 +95,17 @@ impl NetEngine {
         if ihl < 20 || ip_len < ihl || ip_len > ip.len() {
             return;
         }
-        // Only the first piece of a packet has the ports, and its datagram isn't whole. Nobody puts them
-        // together here.
+        let src_ip = Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]);
+        // Only the first piece of a packet has the ports, so it goes on once it is whole.
         if u16::from_be_bytes([ip[6], ip[7]]) & 0x3fff != 0 {
+            if src_ip == GUEST_IPV4
+                && let Some(whole) = self.fragments.take(frame)
+            {
+                self.process_guest_ipv4(&whole);
+            }
             return;
         }
         let ip_proto = ip[9];
-        let src_ip = Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]);
         let dst_ip = Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]);
         let l4 = &ip[ihl..ip_len];
 
@@ -320,6 +325,13 @@ impl NetEngine {
             return;
         }
 
+        if next_hdr == IPPROTO_FRAGMENT {
+            if let Some(whole) = self.fragments.take(frame) {
+                self.process_guest_ipv6(&whole);
+            }
+            return;
+        }
+
         // smoltcp forgets a guest that has sent nothing for a minute, and asks for it before it sends
         // more. This is the answer, without which a quiet connection gets nothing until the guest
         // happens to send.
@@ -375,7 +387,12 @@ impl NetEngine {
                 }
                 let target_ip =
                     if dst_ip == GW_IPV6_ULA || dst_ip == GW_IPV6_LL { Ipv6Addr::LOCALHOST } else { dst_ip };
-                self.handle_guest_tcp_frame(frame, l4, tuple, TcpTarget::V6(SocketAddrV6::new(target_ip, dst_port, 0, 0)));
+                self.handle_guest_tcp_frame(
+                    frame,
+                    l4,
+                    tuple,
+                    TcpTarget::V6(SocketAddrV6::new(target_ip, dst_port, 0, 0)),
+                );
             }
             IPPROTO_UDP if l4.len() >= 8 => {
                 let src_port = u16::from_be_bytes([l4[0], l4[1]]);
