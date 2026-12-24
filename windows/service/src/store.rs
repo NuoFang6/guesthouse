@@ -43,6 +43,10 @@ pub struct Settings {
     pub memory_mb: u64,
     pub processors: u32,
     pub card: Card,
+    /// The card that it had before it was given none. A Linux guest's files disk was made with room for that one's
+    /// driver, so it can have it back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub had_card: Option<Card>,
     /// The address the guest last reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
@@ -105,12 +109,28 @@ fn is_shared(mode: &NetworkMode) -> bool {
 }
 
 impl Settings {
+    /// Gives it `card` from now on, and keeps which one it had if that's none.
+    pub fn give_card(&mut self, card: Card) {
+        let had = std::mem::replace(&mut self.card, card);
+        if self.card != Card::None {
+            self.had_card = None;
+        } else if had != Card::None {
+            self.had_card = Some(had);
+        }
+    }
+
+    /// The card that a Linux guest's files disk was made for, or none.
+    pub fn made_for_card(&self) -> &Card {
+        self.had_card.as_ref().unwrap_or(&self.card)
+    }
+
     /// A machine's settings with only these, as tests and the oldest machines have them.
     pub fn basic(memory_mb: u64, processors: u32, card: Card) -> Self {
         Settings {
             memory_mb,
             processors,
             card,
+            had_card: None,
             address: None,
             nvapi_wrapper: true,
             tpm: true,
@@ -483,6 +503,26 @@ mod tests {
         let plain = serde_json::to_string(&settings()).unwrap();
         assert!(!plain.contains("network_mode") && !plain.contains("forwards"), "{plain}");
         let _ = fs::remove_dir_all(store.root());
+    }
+
+    #[test]
+    fn the_card_that_a_machine_had_is_kept_while_it_has_none() {
+        let radeon = Card::Named("Radeon Graphics".into());
+        let mut machine = Settings { card: radeon.clone(), ..settings() };
+        assert_eq!(machine.made_for_card(), &radeon);
+        assert!(!serde_json::to_string(&machine).unwrap().contains("had_card"));
+        for _ in 0..2 {
+            machine.give_card(Card::None);
+            assert_eq!((&machine.card, machine.made_for_card()), (&Card::None, &radeon));
+        }
+        let text = serde_json::to_string(&machine).unwrap();
+        assert_eq!(serde_json::from_str::<Settings>(&text).unwrap(), machine);
+        machine.give_card(radeon.clone());
+        assert_eq!((&machine.card, &machine.had_card), (&radeon, &None));
+        // One that was made with none was made for none.
+        let mut machine = Settings { card: Card::None, ..settings() };
+        machine.give_card(Card::None);
+        assert_eq!(machine.made_for_card(), &Card::None);
     }
 
     #[test]

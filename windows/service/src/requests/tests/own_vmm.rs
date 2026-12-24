@@ -21,7 +21,7 @@ fn hyper_v(service: &Arc<Service<Pretend>>) -> HyperV {
 }
 
 /// A PC that has all of the VMM, and where Windows' feature stands so. Hyper-V is off.
-fn pc(platform: HyperV) -> Pretend {
+pub(super) fn pc(platform: HyperV) -> Pretend {
     let off = FakeNet::with(|net: &mut NetState| net.bridging = bridging_from(HyperV::Off, Ok(Vec::new())));
     Pretend { net: off, native_vmm: platform_stands(platform).into(), ..Pretend::default() }
 }

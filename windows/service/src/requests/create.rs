@@ -168,6 +168,7 @@ impl<W: Work> Service<W> {
             memory_mb: machine.memory_mb,
             processors: machine.processors,
             card: machine.card.clone(),
+            had_card: None,
             address: None,
             nvapi_wrapper: true,
             tpm: machine.tpm,

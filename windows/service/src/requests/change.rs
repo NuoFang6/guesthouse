@@ -8,8 +8,8 @@ use guesthouse_host_windows::firmware_state::{refusal_on_hyper_v, refusal_on_the
 impl<W: Work> Service<W> {
     /// Gives a stopped machine what `wanted` says from its next start. A Windows guest's disk
     /// isn't touched: each boot puts the driver of the card it's given on it, and picks the screen's
-    /// encoder for that card. An Ubuntu guest's files disk was made only as large as its card's
-    /// driver needed, so its card can't change to another.
+    /// encoder for that card. A Linux guest's files disk was made only as large as its card's driver
+    /// needed, so its card can't change to another, but only to none and back.
     pub(super) fn change(
         &self,
         asked: &str,
@@ -26,12 +26,13 @@ impl<W: Work> Service<W> {
         if let Some(reason) = shares_refusal(&wanted.shares) {
             return Answer::Refused { reason };
         }
-        let (before, shared_before, mode_before, backend_before) = {
+        let (before, made_for, shared_before, mode_before, backend_before) = {
             let entries = self.machines.lock();
             let Some(entry) = entries.get(&name) else { return no_machine(asked) };
             let settings = &entry.settings;
             let (card, shares) = (settings.card.clone(), settings.shares.clone());
-            (card, shares, settings.network_mode.clone(), settings.vmm_backend)
+            let made_for = settings.made_for_card().clone();
+            (card, made_for, shares, settings.network_mode.clone(), settings.vmm_backend)
         };
         // Asked only when it's turned on, so a machine that has it on a PC that can't run it any more
         // still takes other changes.
@@ -83,13 +84,23 @@ impl<W: Work> Service<W> {
                 return Answer::Refused { reason: format!("This PC has no card called {card} to share.") };
             }
             let record = Record::load(&self.machines.store.disk(&name)).unwrap_or_default();
-            if record.guest == Guest::Linux && resolved(&wanted.card, &cards) != resolved(&before, &cards) {
-                return Answer::Refused {
-                    reason: format!(
-                        "{name}'s files disk was made for the driver of the card it had, so an Ubuntu \
-                         guest's card can't change to another yet. Its memory and processors can."
-                    ),
+            // Without a card its files disk only has room to spare: a start leaves the last driver on it.
+            if record.guest == Guest::Linux
+                && wanted.card != Card::None
+                && resolved(&wanted.card, &cards) != resolved(&made_for, &cards)
+            {
+                let reason = if made_for == Card::None {
+                    format!(
+                        "{name} was made without a card, and its files disk has no room for a card's driver, so it \
+                         can't be given one yet. Its memory and processors can change."
+                    )
+                } else {
+                    format!(
+                        "{name}'s files disk was made for the driver of the card it had, so a Linux guest's card \
+                         can't change to another yet, only to None and back. Its memory and processors can change."
+                    )
                 };
+                return Answer::Refused { reason };
             }
         }
         let saved = {
@@ -132,10 +143,9 @@ impl<W: Work> Service<W> {
                     reason: format!("{name} is {}. Its settings change while it's off.", busy_words(entry)),
                 };
             }
-            let changed = Settings {
+            let mut changed = Settings {
                 memory_mb: wanted.memory_mb,
                 processors: wanted.processors,
-                card: wanted.card,
                 nvapi_wrapper: wanted.nvapi_wrapper,
                 tpm: wanted.tpm,
                 network: wanted.network,
@@ -152,6 +162,7 @@ impl<W: Work> Service<W> {
                 vmm_backend: wanted.vmm_backend,
                 ..entry.settings.clone()
             };
+            changed.give_card(wanted.card);
             if changed == entry.settings {
                 return Answer::Ok;
             }

@@ -826,7 +826,6 @@ fn an_ubuntu_guest_keeps_its_card_but_not_its_size() {
     ask(service, Request::Create { machine: new_machine(&setup, "ubuntu") });
     let change = |hardware| ask(service, Request::Change { name: "ubuntu".into(), settings: hardware });
 
-    assert!(matches!(change(hardware(8192, Card::None)).as_slice(), [Answer::Refused { .. }]));
     assert!(matches!(
         change(hardware(8192, Card::Named("Radeon Graphics".into()))).as_slice(),
         [Answer::Refused { .. }]
@@ -950,6 +949,7 @@ mod drive_setup;
 mod fetch;
 mod hyper_v;
 mod image;
+mod linux_card;
 mod mcp;
 mod native_vmm;
 #[cfg(windows)]
