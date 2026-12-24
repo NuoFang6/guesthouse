@@ -5,6 +5,7 @@ use super::json::{Value, num, parse_object, text};
 use super::native::*;
 use super::state::*;
 use crate::viewer::answer_to_caller;
+use crate::viewer::control_queue::{Platform, Reply, Timings};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -13,7 +14,9 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{BringWindowToTop, SetForegroundWindow};
 
 // A window is told of once its size has stood for a moment and its cell holds all of it. The dialog that opens a file
@@ -53,15 +56,29 @@ fn b(value: bool) -> &'static str {
 pub fn state_of(c: &Cell) -> &'static str {
     if c.iconic {
         "minimized"
-    } else if c.hidden || (!c.popup && !c.placed) {
+    } else if !c.shown() {
         "covered"
     } else {
         "shown"
     }
 }
 
+// A player can keep the keyboard on its covered owner. The Mac needs
+// the focus on the visible video to pass Space and Escape to Windows.
+pub fn layout_focus(cells: &Cells) -> Option<Hwnd> {
+    let front = cells.values().find(|c| c.active && c.fg)?;
+    if front.hidden
+        && !front.iconic
+        && !front.popup
+        && let Some(video) = cells.values().find(|c| c.full_screen && c.shown() && c.owner == front.src)
+    {
+        return Some(video.src);
+    }
+    Some(front.src)
+}
+
 /// One cell as the layout gives it, with the radius of its corners (CornerOf) and the overlay's origin.
-pub fn cell_json(out: &mut String, c: &Cell, vx: i32, vy: i32, corner: i32) {
+pub fn cell_json(out: &mut String, c: &Cell, vx: i32, vy: i32, corner: i32, focus: Option<Hwnd>) {
     out.push_str(&format!("{{\"id\":\"{}\"", c.src));
     out.push_str(&format!(",\"pid\":{}", c.pid));
     out.push_str(",\"exe\":");
@@ -75,18 +92,21 @@ pub fn cell_json(out: &mut String, c: &Cell, vx: i32, vy: i32, corner: i32) {
     out.push_str(",\"title\":");
     js(out, &c.title);
     // cell: screen coordinates of the picture's top-left; w,h = size shown, 0 when not placed
-    let w = if c.placed { c.cell_w.min(c.src_w - c.in_l - c.in_r) } else { 0 };
-    let h = if c.placed { c.cell_h.min(c.src_h - c.in_t - c.in_b) } else { 0 };
+    let (w, h) = if c.placed { c.picture_size() } else { (0, 0) };
     rc(out, "cell", if c.placed { vx + c.x } else { 0 }, if c.placed { vy + c.y } else { 0 }, w, h);
     // where the window really is: where input goes
-    rc(
-        out,
-        "frame",
-        c.frame.l + c.in_l,
-        c.frame.t + c.in_t,
-        c.frame.r - c.frame.l - c.in_l - c.in_r,
-        c.frame.b - c.frame.t - c.in_t - c.in_b,
-    );
+    if c.full_screen && c.placed {
+        rc(out, "frame", 0, 0, w, h);
+    } else {
+        rc(
+            out,
+            "frame",
+            c.frame.l + c.in_l,
+            c.frame.t + c.in_t,
+            c.frame.r - c.frame.l - c.in_l - c.in_r,
+            c.frame.b - c.frame.t - c.in_t - c.in_b,
+        );
+    }
     out.push_str(&format!(",\"popup\":{}", b(c.popup)));
     let parent = if c.parent == 0 { String::new() } else { c.parent.to_string() };
     out.push_str(&format!(",\"parent\":\"{parent}\""));
@@ -96,9 +116,12 @@ pub fn cell_json(out: &mut String, c: &Cell, vx: i32, vy: i32, corner: i32) {
     out.push_str(&format!(",\"rel\":{{\"x\":{rel_x},\"y\":{rel_y}}}"));
     out.push_str(&format!(",\"state\":\"{}\"", state_of(c)));
     out.push_str(&format!(",\"overflow\":{}", b(c.overflow)));
-    out.push_str(&format!(",\"focus\":{}", b(c.fg)));
+    out.push_str(&format!(",\"focus\":{}", b(focus == Some(c.src))));
     out.push_str(&format!(",\"caption\":{{\"h\":{},\"buttons_w\":{}}}", c.caption_h, c.buttons_w));
-    out.push_str(&format!(",\"resizable\":{}", b(!c.popup && (c.style & WS_THICKFRAME) != 0)));
+    out.push_str(&format!(
+        ",\"resizable\":{}",
+        b(!c.popup && !c.full_screen && (c.style & WS_THICKFRAME) != 0)
+    ));
     out.push_str(&format!(",\"corner\":{corner}"));
     out.push_str(&format!(",\"maximized\":{}}}", c.maximized));
 }
@@ -106,6 +129,9 @@ pub fn cell_json(out: &mut String, c: &Cell, vx: i32, vy: i32, corner: i32) {
 // The radius of the rounded corners Windows 11 draws on a window, in pixels: 8 at 100 %, scaled with the window's dpi,
 // 4 for the small preference, none when maximized, when the program opts out, for a popup, or on a system that does not round.
 fn corner_of(c: &Cell) -> i32 {
+    if c.full_screen {
+        return 0;
+    }
     if c.popup || c.iconic {
         return if c.popup { 0 } else { 8 };
     }
@@ -147,12 +173,26 @@ pub fn answer_line(n: i64, ok: bool, error: &str) -> String {
     line
 }
 
+pub fn answer_with_target_line(n: i64, ok: bool, error: &str, target: Option<Hwnd>) -> String {
+    if ok && let Some(target) = target {
+        return format!("{{\"t\":\"answer\",\"re\":{n},\"ok\":true,\"target\":\"{target}\"}}");
+    }
+    answer_line(n, ok, error)
+}
+
 pub fn answer(link: &Link, n: i64, ok: bool, error: &str) {
     link.send(answer_line(n, ok, error));
 }
 
+fn send_replies(replies: Vec<Reply<Arc<Link>>>) {
+    for reply in replies {
+        reply.link.send(answer_with_target_line(reply.n, reply.ok, reply.error, reply.target));
+    }
+}
+
 pub fn still(c: &mut Cell, now: i64, ov_w: i32, ov_h: i32) -> bool {
-    if c.told {
+    if c.told_at.is_some() || c.full_screen {
+        c.told_at.get_or_insert(now);
         return true;
     }
     if c.src_w != c.still_w || c.src_h != c.still_h {
@@ -166,34 +206,53 @@ pub fn still(c: &mut Cell, now: i64, ov_w: i32, ov_h: i32) -> bool {
     if (now - c.still_at < NEW_SIZE_STILL_MS || !whole) && now - c.born_at < NEW_SIZE_MOST_MS {
         return false;
     }
-    c.told = true;
+    c.told_at = Some(now);
     true
 }
 
 /// The cells the layout tells of, in their order of coming.
-// A popup waits until its margins are known, and a window until it has had a place (see Waiting): one the host heard of
-// first with no place opened as a 1x1 host window, and stayed so (measured with Word).
-pub fn layout_cells(cells: &mut Cells, now: i64, ov_w: i32, ov_h: i32) -> Vec<Hwnd> {
+// Linux needs a first spot or it can open a 1x1 window. The Mac can already fit a
+// covered window by its frame, while the other pictures are still in place.
+pub fn layout_cells(cells: &mut Cells, now: i64, ov_w: i32, ov_h: i32, screen_grows: bool) -> Vec<Hwnd> {
     let mut list: Vec<(i32, Hwnd)> = Vec::new();
     for c in cells.values_mut() {
-        if c.active && c.in_done && c.id_settled && (c.popup || (c.ever_placed && still(c, now, ov_w, ov_h)))
+        if c.active
+            && c.in_done
+            && c.id_settled
+            && (c.popup || ((c.ever_placed || !screen_grows) && still(c, now, ov_w, ov_h)))
         {
             list.push((c.order, c.src));
         }
     }
-    // A popup goes only with the window it belongs to, directly or through other popups: one of a program with no
-    // app window here (the shell's own tips and menus) would be a host popup with no window to hang on.
-    loop {
-        let ids: std::collections::HashSet<Hwnd> = list.iter().map(|&(_, h)| h).collect();
-        let before = list.len();
-        list.retain(|&(_, h)| {
-            let c = &cells[h];
-            !(c.popup && (c.parent == 0 || !ids.contains(&c.parent)))
-        });
-        if list.len() == before {
-            break;
+    // A menu can lose its spot after its margins were measured. Its children
+    // must wait too, even when they come before it in this snapshot.
+    let ids: std::collections::HashSet<Hwnd> = list.iter().map(|&(_, h)| h).collect();
+    list.retain(|&(_, h)| {
+        let mut c = &cells[h];
+        if !c.popup {
+            return true;
         }
-    }
+        for _ in 0..8 {
+            let (w, height) = c.picture_size();
+            if !c.shown() || w <= 0 || height <= 0 || !ids.contains(&c.parent) {
+                return false;
+            }
+            // The serial viewer can only send input to the primary monitor.
+            if !screen_grows
+                && (c.frame.l + c.in_l >= ov_w
+                    || c.frame.t + c.in_t >= ov_h
+                    || c.frame.r <= c.in_r
+                    || c.frame.b <= c.in_b)
+            {
+                return false;
+            }
+            c = &cells[c.parent];
+            if !c.popup {
+                return c.shown();
+            }
+        }
+        false
+    });
     list.sort_by_key(|&(order, _)| order);
     list.into_iter().map(|(_, h)| h).collect()
 }
@@ -205,14 +264,15 @@ impl Helper {
 
     // Builds the layout from the current cells and, when something in it changed, sends the whole of it again.
     pub fn layout_step(&mut self) {
-        let list = layout_cells(&mut self.cells, now(), self.ov_w, self.ov_h);
+        let list = layout_cells(&mut self.cells, now(), self.ov_w, self.ov_h, self.screen_grows);
+        let focus = layout_focus(&self.cells);
         let mut core = format!("\"screen\":{},\"cells\":[", screen_json(self.ov_w, self.ov_h));
         for (i, &h) in list.iter().enumerate() {
             if i > 0 {
                 core.push(',');
             }
             let c = &self.cells[h];
-            cell_json(&mut core, c, self.vx, self.vy, corner_of(c));
+            cell_json(&mut core, c, self.vx, self.vy, corner_of(c), focus);
         }
         core.push(']');
         if core != self.last_core || self.seq == 0 {
@@ -278,12 +338,21 @@ impl Helper {
         if !self.held_back || self.held(now) {
             return;
         }
-        self.held_back = false;
+        self.layout_released(now);
         self.greeting = false;
         self.scale_settled = true;
         let Some(link) = self.current().filter(|link| link.greeted()) else { return };
         self.display_step(false);
         link.send_layout(self.last_layout.clone());
+    }
+
+    pub fn layout_released(&mut self, now: i64) {
+        self.held_back = false;
+        if !self.screen_grows {
+            for c in self.cells.values_mut().filter(|c| !c.ever_placed && c.told_at.is_some()) {
+                c.told_at = Some(now);
+            }
+        }
     }
 
     // On the UI thread, so that what the host is told first is what the helper is in.
@@ -338,8 +407,11 @@ impl Helper {
         let kind = text(r, "t");
         // A side connection looks and starts programs. What changes a window belongs to the driving connection.
         if link.side
-            && ["focus", "blur", "minimize", "restore", "resize", "close", "scale", "screen", "can"]
-                .contains(&kind.as_str())
+            && [
+                "focus", "blur", "text", "wheel", "minimize", "restore", "resize", "close", "scale",
+                "screen", "can",
+            ]
+            .contains(&kind.as_str())
         {
             answer(link, n, false, &format!("a side connection cannot {kind} a window"));
             return;
@@ -359,6 +431,8 @@ impl Helper {
                 self.blur();
                 answer(link, n, true, "");
             }
+            "text" => self.type_text(link, n, r),
+            "wheel" => self.turn_wheel(link, n, r),
             "minimize" => self.wait(link, n, "minimize", r),
             "restore" => self.wait(link, n, "restore", r),
             "resize" => self.wait(link, n, "resize", r),
@@ -379,10 +453,69 @@ impl Helper {
     // The host's focus went to something that is not a window of this guest. Windows' own desktop takes it here, as after
     // a click on it: an open menu closes, and the window that had the focus is drawn as one that has not.
     fn blur(&mut self) {
-        self.pending.retain(|p| p.kind != "focus");
+        send_replies(self.pending.blur());
+        if self.pending.is_empty() {
+            self.stop_pending_timer();
+        }
         let desktop = shell_window();
         if desktop != 0 && self.cells.contains(foreground_window()) {
             give_focus(desktop);
+        }
+    }
+
+    // Types Unicode characters into the foreground Osmose window via KEYEVENTF_UNICODE, so Option
+    // characters, dead keys and input methods work regardless of Windows' keyboard layout.
+    fn type_text(&mut self, link: &Arc<Link>, n: i64, r: &Value) {
+        if self.desktop_kind != "normal" {
+            answer(link, n, false, "no app window has the focus");
+            return;
+        }
+        let target_id = text(r, "id");
+        let target = if target_id.is_empty() {
+            None
+        } else {
+            let Some(h) = self.cell_of(&target_id).filter(|&h| is_window(h)) else {
+                answer(link, n, false, "no window has that id");
+                return;
+            };
+            Some(h)
+        };
+        let target_has_focus = |fg: Hwnd| match target {
+            Some(h) => fg == h,
+            None => self.cells.contains(fg),
+        };
+        if !target_has_focus(foreground_window()) {
+            answer(link, n, false, "target window does not have the focus");
+            return;
+        }
+        let value = text(r, "text");
+        let units: Vec<u16> = value.encode_utf16().collect();
+        if units.is_empty() || units.len() > 128 || value.chars().any(char::is_control) {
+            answer(link, n, false, "invalid text");
+            return;
+        }
+        let mut events = Vec::with_capacity(units.len() * 2);
+        for unit in units {
+            let key = |flags| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT { wVk: 0, wScan: unit, dwFlags: flags, time: 0, dwExtraInfo: 0 },
+                },
+            };
+            events.push(key(KEYEVENTF_UNICODE));
+            events.push(key(KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+        }
+        // Re-check right before SendInput so text committed for A never lands in B.
+        if !target_has_focus(foreground_window()) {
+            answer(link, n, false, "target window does not have the focus");
+            return;
+        }
+        // SAFETY: `events` is a contiguous array of initialized Win32 INPUT structs.
+        let sent = unsafe { SendInput(events.len() as u32, events.as_ptr(), size_of::<INPUT>() as i32) };
+        if sent == events.len() as u32 {
+            answer(link, n, true, "");
+        } else {
+            answer(link, n, false, "Windows did not take the text");
         }
     }
 
@@ -392,30 +525,32 @@ impl Helper {
             answer(link, n, false, "no window has that id");
             return;
         };
-        let mut p = Pending { link: link.clone(), n, kind, win: h, deadline: 0, next_try: 0, w: 0, h: 0 };
         let now = now();
-        match kind {
-            "minimize" => p.deadline = now + MINIMIZE_WAIT_MS,
-            "restore" => p.deadline = now + RESTORE_WAIT_MS,
+        let superseded = match kind {
+            "minimize" => self.pending.push_minimize(link.clone(), n, h, now, MINIMIZE_WAIT_MS),
+            "restore" => {
+                let target = focus_target(h);
+                self.pending.push_restore(link.clone(), n, h, target, now, RESTORE_WAIT_MS)
+            }
             "focus" => {
                 if self.cells[h].popup {
                     answer(link, n, false, "a popup takes no focus");
                     return;
                 }
-                p.win = focus_target(h);
-                p.deadline = now + FOCUS_WAIT_MS;
+                let target = focus_target(h);
                 // The host window got the focus, so an overflow cell lying under others comes to the top.
                 self.order_counter += 1;
                 let c = &mut self.cells[h];
                 c.stamp = self.order_counter;
                 c.thumb_dirty = true;
                 self.kick();
+                self.pending.push_focus(link.clone(), n, h, target, now, FOCUS_WAIT_MS)
             }
             "resize" => {
-                p.w = num(r, "w", 0) as i32;
-                p.h = num(r, "h", 0) as i32;
+                let mut w = num(r, "w", 0) as i32;
+                let mut height = num(r, "h", 0) as i32;
                 let c = &self.cells[h];
-                if c.popup || (c.style & WS_THICKFRAME) == 0 {
+                if c.popup || c.full_screen || (c.style & WS_THICKFRAME) == 0 {
                     answer(link, n, false, "this window cannot be resized");
                     return;
                 }
@@ -423,43 +558,45 @@ impl Helper {
                     answer(link, n, false, "a minimized window cannot be resized");
                     return;
                 }
-                if p.w < MIN_CELL_SIDE || p.h < MIN_CELL_SIDE {
+                if w < MIN_CELL_SIDE || height < MIN_CELL_SIDE {
                     answer(link, n, false, "the size is too small");
                     return;
                 }
-                p.w = p.w.min(self.ov_w);
-                p.h = p.h.min(self.ov_h);
-                p.deadline = now + RESIZE_WAIT_MS;
+                w = w.min(self.ov_w);
+                height = height.min(self.ov_h);
                 // Windows' size includes the invisible border around the frame.
-                let outer_w = p.w + (c.win.r - c.win.l) - (c.frame.r - c.frame.l);
-                let outer_h = p.h + (c.win.b - c.win.t) - (c.frame.b - c.frame.t);
+                let outer_w = w + (c.win.r - c.win.l) - (c.frame.r - c.frame.l);
+                let outer_h = height + (c.win.b - c.win.t) - (c.frame.b - c.frame.t);
                 // A maximized window takes no size: it comes out of that at the size asked for. A tiling desktop asks for one at once.
                 if is_zoomed(h) {
                     if !self.unmaximize(h, outer_w, outer_h) {
                         answer(link, n, false, "the maximized window could not be restored");
                         return;
                     }
-                } else {
-                    set_window_pos(
-                        h,
-                        0,
-                        0,
-                        0,
-                        outer_w,
-                        outer_h,
-                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-                    );
+                } else if !set_window_pos(
+                    h,
+                    0,
+                    0,
+                    0,
+                    outer_w,
+                    outer_h,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                ) {
+                    answer(link, n, false, "the window did not take the size");
+                    return;
                 }
                 let c = &mut self.cells[h];
                 // the host's size stands, not one owed from before the screen changed
                 c.away_w = 0;
                 c.away_h = 0;
-                // Its cell is placed anew at once, not after the wait a user's drag gets.
+                c.loc_dirty = true;
                 c.move_at = now + 1;
+                self.kick();
+                self.pending.push_resize(link.clone(), n, h, (w, height), now, RESIZE_WAIT_MS)
             }
-            _ => {}
-        }
-        self.pending.push(p);
+            _ => return,
+        };
+        send_replies(superseded);
         self.check_pending();
         if !self.pending.is_empty() {
             self.start_pending_timer();
@@ -468,73 +605,28 @@ impl Helper {
 
     pub fn check_pending(&mut self) {
         let now = now();
-        let all = std::mem::take(&mut self.pending);
-        let mut left = Vec::new();
-        for mut p in all {
-            let (mut done, mut ok) = (false, false);
-            let mut failure = "";
-            let h = p.win;
-            if !is_window(h) {
-                done = true;
-                failure = "the window is gone";
-            } else {
-                match p.kind {
-                    "minimize" => {
-                        if is_iconic(h) {
-                            done = true;
-                            ok = true;
-                        } else if now >= p.next_try {
-                            show_window_async(h, SW_MINIMIZE);
-                            p.next_try = now + RESTORE_RETRY_MS * 2;
-                        }
-                        failure = "Windows did not minimize the window";
-                    }
-                    "restore" => {
-                        // A restore asked for during the minimize animation is ignored, so it is asked again until the window is up.
-                        if !is_iconic(h) {
-                            done = true;
-                            ok = true;
-                            give_focus(h);
-                        } else if now >= p.next_try {
-                            show_window_async(h, SW_RESTORE);
-                            p.next_try = now + RESTORE_RETRY_MS;
-                        }
-                        failure = "Windows did not restore the window";
-                    }
-                    "focus" => {
-                        if foreground_window() == h {
-                            done = true;
-                            ok = true;
-                        } else if now >= p.next_try {
-                            give_focus(h);
-                            p.next_try = now + FOCUS_RETRY_MS;
-                        }
-                        failure = "Windows kept the focus elsewhere";
-                    }
-                    "resize" => {
-                        if dwm_rect(h, DWMWA_EXTENDED_FRAME_BOUNDS)
-                            .is_some_and(|f| f.r - f.l == p.w && f.b - f.t == p.h)
-                        {
-                            done = true;
-                            ok = true;
-                        }
-                        failure = "the window did not take the size";
-                    }
-                    _ => {}
-                }
-            }
-            if !done && now >= p.deadline {
-                done = true;
-            }
-            if done {
-                answer(&p.link, p.n, ok, failure);
-            } else {
-                left.push(p);
+        let resizing = self.pending.resizing();
+        let mut platform = Win32Platform;
+        let timings = Timings {
+            restore_retry_ms: RESTORE_RETRY_MS,
+            focus_retry_ms: FOCUS_RETRY_MS,
+            focus_settle_ms: FOCUS_SETTLE_MS,
+        };
+        let replies = self.pending.tick(now, timings, &mut platform);
+        let any_ok = replies.iter().any(|r| r.ok);
+        send_replies(replies);
+        if any_ok {
+            self.kick();
+        }
+        // Taken or refused, the window has the size it will have: its cell follows at once.
+        let left = self.pending.resizing();
+        for h in resizing.into_iter().filter(|h| !left.contains(h)) {
+            if let Some(c) = self.cells.get_mut(h) {
+                c.loc_dirty = true;
+                c.move_at = now + 1;
+                self.kick();
             }
         }
-        // Requests that came while these were looked at go after them.
-        left.append(&mut self.pending);
-        self.pending = left;
         if self.pending.is_empty() {
             self.stop_pending_timer();
         }
@@ -555,11 +647,18 @@ impl Helper {
 
     // Starts a program the way Explorer would, from a thread of its own, as that can take a moment.
     fn launch(&mut self, link: &Arc<Link>, n: i64, r: &Value) {
-        let (mut path, args, app) = (text(r, "path"), text(r, "args"), text(r, "app"));
+        let (mut path, mut args, app) = (text(r, "path"), text(r, "args"), text(r, "app"));
         if path.is_empty() && !app.is_empty() {
-            let packaged = super::apps::packaged_path(&app);
-            match packaged.map_or_else(|| super::apps::shortcut_of(&app), |path| Ok(Some(path))) {
-                Ok(Some(found)) => path = found,
+            let resolved = if crate::viewer::package_id::has_aumid_prefix(&app) {
+                Ok(super::apps::packaged_path(&app))
+            } else {
+                super::apps::shortcut_of(&app)
+            };
+            match resolved {
+                Ok(Some(found)) => {
+                    path = found;
+                    args.clear();
+                }
                 Ok(None) => {
                     answer(link, n, false, "no program in the Start menu has that id");
                     return;
@@ -590,6 +689,36 @@ impl Helper {
             self.launch_by = now() + LAUNCH_WAIT_MS;
         }
         self.kick();
+    }
+}
+
+struct Win32Platform;
+
+impl Platform for Win32Platform {
+    fn is_window(&mut self, h: Hwnd) -> bool {
+        is_window(h)
+    }
+    fn is_iconic(&mut self, h: Hwnd) -> bool {
+        is_iconic(h)
+    }
+    fn foreground_window(&mut self) -> Hwnd {
+        foreground_window()
+    }
+    fn focus_target(&mut self, h: Hwnd) -> Hwnd {
+        focus_target(h)
+    }
+    fn show_minimize(&mut self, h: Hwnd) {
+        show_window_async(h, SW_MINIMIZE);
+    }
+    fn show_restore(&mut self, h: Hwnd) {
+        // Restore without activating; ControlQueue calls give_focus only if h is still the focus intent.
+        show_window_async(h, SW_SHOWNOACTIVATE);
+    }
+    fn give_focus(&mut self, h: Hwnd) -> bool {
+        give_focus(h)
+    }
+    fn frame_size(&mut self, h: Hwnd) -> Option<(i32, i32)> {
+        dwm_rect(h, DWMWA_EXTENDED_FRAME_BOUNDS).map(|f| (f.r - f.l, f.b - f.t))
     }
 }
 

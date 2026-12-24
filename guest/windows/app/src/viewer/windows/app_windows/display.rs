@@ -229,7 +229,7 @@ impl Helper {
     pub fn note_sizes(&mut self) {
         let read_percent = self.read_percent;
         for c in self.cells.values_mut() {
-            if c.away_w > 0 || c.popup || !c.active || c.iconic || is_zoomed(c.src) {
+            if c.away_w > 0 || c.popup || c.full_screen || !c.active || c.iconic || is_zoomed(c.src) {
                 continue;
             }
             c.away_w = c.win.r - c.win.l;
@@ -269,7 +269,7 @@ impl Helper {
                 && !is_hung(h)
                 && window_rect(h).is_some_and(|w| w.r - w.l != c.away_w || w.b - w.t != c.away_h);
             if !owed {
-                if guard && c.told {
+                if guard && c.told_at.is_some() {
                     c.away_until = guard_until;
                 } else {
                     c.away_w = 0;
