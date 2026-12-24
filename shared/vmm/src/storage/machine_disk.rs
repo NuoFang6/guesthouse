@@ -25,6 +25,7 @@ pub fn open_machine_disk(
     disk: &DiskSpec,
     serial: String,
 ) -> Result<Arc<dyn BlockBackend>, String> {
+    #[cfg(any(target_os = "linux", windows))]
     if let Some(handed) = disk.handed {
         return open_handed_drive(handed, serial.clone())
             .map_err(|e| format!("take the host drive {serial} at fd {}: {e}", handed.fd));

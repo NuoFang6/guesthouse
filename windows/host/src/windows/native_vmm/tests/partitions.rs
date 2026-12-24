@@ -1,5 +1,9 @@
 //! A machine that starts from a drive's partitions, with files or memory in place of those. No drive is asked for here.
 
+#[path = "../../../../../../shared/vmm/src/machine/windows_x86_64/tests/firmware/efi.rs"]
+#[allow(dead_code)] // the VMM's tests have the rest
+mod efi;
+
 use super::*;
 use crate::firmware_state::{of_hyper_v, variables};
 use crate::settings::DriveChoice;
@@ -13,9 +17,11 @@ use std::os::windows::io::IntoRawHandle;
 use std::sync::atomic::AtomicU32;
 
 const MIB: usize = 1 << 20;
-const STARTS: [usize; 2] = [MIB, 4 * MIB];
+/// Where the first starts, and what is between the two.
+const FIRST: usize = MIB;
+const GAP: usize = 2 * MIB;
 
-/// Two partitions of a MiB in memory.
+/// Two partitions in memory, of a MiB each if a test doesn't say what is on them.
 struct InMemory {
     parts: [Mutex<Vec<u8>>; 2],
     flushes: AtomicU32,
@@ -27,8 +33,13 @@ struct InMemory {
 
 impl InMemory {
     fn new() -> Arc<Self> {
+        assert_eq!(guest::disk().len(), MIB);
+        Self::holding([vec![0x11; MIB], guest::disk()])
+    }
+
+    fn holding(parts: [Vec<u8>; 2]) -> Arc<Self> {
         Arc::new(Self {
-            parts: [vec![0x11; MIB], [guest::disk(), vec![0; MIB]].concat()[..MIB].to_vec()].map(Mutex::new),
+            parts: parts.map(Mutex::new),
             flushes: AtomicU32::new(0),
             is_gone: AtomicBool::new(false),
             is_let_go: AtomicBool::new(false),
@@ -69,11 +80,24 @@ impl PartIo for Lock {
     }
 }
 
+/// A GUID as a GPT stores it, with its first three numbers turned around.
+fn as_on_disk(guid: u128) -> [u8; 16] {
+    let mut bytes = guid.to_be_bytes();
+    bytes[..4].reverse();
+    bytes[4..6].reverse();
+    bytes[6..8].reverse();
+    bytes
+}
+
 fn around(drive: &Arc<InMemory>, block: u32) -> Partitions {
+    let lengths = drive.parts.each_ref().map(|part| part.lock().unwrap().len());
+    let starts = [FIRST, FIRST + lengths[0] + GAP];
+    // An EFI partition and one for Linux.
+    let types = [0xc12a_7328_f81f_11d2_ba4b_00a0_c93e_c93b, 0x0fc6_3daf_8483_4772_8e79_3d69_d847_7de4];
     let partition = |index: usize| Partition {
-        start: STARTS[index] as u64 / u64::from(block),
-        blocks: MIB as u64 / u64::from(block),
-        type_guid: [0xaf; 16],
+        start: starts[index] as u64 / u64::from(block),
+        blocks: lengths[index] as u64 / u64::from(block),
+        type_guid: as_on_disk(types[index]),
         guid: [index as u8 + 1; 16],
         attributes: 0,
         name: String::new(),
@@ -122,12 +146,12 @@ fn the_vmm_reads_and_writes_the_partitions_in_the_drives_own_blocks() {
         let one = block as usize;
         assert_eq!((disk.logical_block_size(), disk.physical_block_size()), (block, 4096));
         assert_eq!(&read(&*disk, one, one).unwrap()[..8], b"EFI PART");
-        assert_eq!(read(&*disk, STARTS[0], one).unwrap(), vec![0x11; one]);
-        write(&*disk, STARTS[0] + one, &vec![0x22; one]).unwrap();
+        assert_eq!(read(&*disk, FIRST, one).unwrap(), vec![0x11; one]);
+        write(&*disk, FIRST + one, &vec![0x22; one]).unwrap();
         disk.flush().unwrap();
         assert_eq!(drive.flushes.load(Ordering::SeqCst), 1);
         // The table, and what is between the partitions, also where a write begins in one.
-        for outside in [0, one, STARTS[0] - one, STARTS[0] + MIB - one, STARTS[0] + MIB] {
+        for outside in [0, one, FIRST - one, FIRST + MIB - one, FIRST + MIB] {
             let refused = write(&*disk, outside, &vec![0x33; 2 * one]).unwrap_err();
             assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "at {outside}");
         }
@@ -147,8 +171,8 @@ fn a_drive_that_goes_away_fails_each_time_and_is_told_once() {
     let disk = opened(for_vmm);
     drive.is_gone.store(true, Ordering::SeqCst);
     for _ in 0..3 {
-        assert!(read(&*disk, STARTS[0], 512).is_err());
-        assert!(write(&*disk, STARTS[0], &[0; 512]).is_err());
+        assert!(read(&*disk, FIRST, 512).is_err());
+        assert!(write(&*disk, FIRST, &[0; 512]).is_err());
         assert!(disk.flush().is_err());
     }
     let told = watched.log();
@@ -164,15 +188,15 @@ fn a_vmm_that_is_over_gets_nothing_more_and_the_partitions_are_let_go() {
     let partitions = around(&drive, 512);
     let (serving, for_vmm) = partitions.serve(&sink).unwrap();
     let earlier = opened(for_vmm);
-    write(&*earlier, STARTS[0], &[0x22; 512]).unwrap();
+    write(&*earlier, FIRST, &[0x22; 512]).unwrap();
     drop(serving);
-    assert!(write(&*earlier, STARTS[0], &[0x33; 512]).is_err());
+    assert!(write(&*earlier, FIRST, &[0x33; 512]).is_err());
     // The next one, after a restart, finds what the first wrote.
     let (serving, for_vmm) = partitions.serve(&sink).unwrap();
     let later = opened(for_vmm);
-    assert_eq!(read(&*later, STARTS[0], 512).unwrap(), [0x22; 512]);
-    assert!(write(&*earlier, STARTS[0], &[0x33; 512]).is_err());
-    assert_eq!(read(&*later, STARTS[0], 512).unwrap(), [0x22; 512]);
+    assert_eq!(read(&*later, FIRST, 512).unwrap(), [0x22; 512]);
+    assert!(write(&*earlier, FIRST, &[0x33; 512]).is_err());
+    assert_eq!(read(&*later, FIRST, 512).unwrap(), [0x22; 512]);
     drop(serving);
     assert!(!drive.is_let_go.load(Ordering::SeqCst));
     drop(partitions);
@@ -225,6 +249,54 @@ fn a_machine_from_a_drive_keeps_variables_of_its_own_whoever_ran_it() {
     assert_eq!(fs::read(variables(&disk)).unwrap(), b"written");
     assert_eq!(fs::read(of_hyper_v(&disk)).unwrap(), b"Hyper-V's");
     assert!(!disk.exists());
+}
+
+/// The firmware finds the EFI partition on the made disk and starts what is on it, as it does with an installed system.
+/// `GUESTHOUSE_TEST_FIRMWARE` names the folder that `windows/firmware/build.ps1` wrote. Without it this is skipped.
+#[test]
+fn the_firmware_starts_the_system_on_the_efi_partition() {
+    const GREETING: &str = "guesthouse: started from the EFI partition";
+    let Some((vmm, _)) = vmm_and_kernel() else { return };
+    let Some(firmware) = std::env::var_os("GUESTHOUSE_TEST_FIRMWARE").map(PathBuf::from) else {
+        skipped("GUESTHOUSE_TEST_FIRMWARE doesn't name a built firmware");
+        return;
+    };
+    for block in [512, 4096] {
+        let folder = Folder::new(&format!("partitions-firmware-{block}"));
+        let installed = folder.path("installed");
+        fs::create_dir_all(installed.join(FIRMWARE)).unwrap();
+        for name in ["OVMF_CODE.fd", "OVMF_VARS.fd", "OVMF_VARS.secboot.fd"] {
+            let to = installed.join(FIRMWARE).join(name);
+            fs::copy(firmware.join(name), &to).unwrap();
+            for_every_container(&to);
+        }
+        let mut program = efi::EfiProgram::new();
+        let off = program.put(&[1]);
+        program.say(&format!("\r\n{GREETING}\r\n"));
+        program.reset_until(off, 1);
+        let mut system = efi::fat_in(block as usize, &[(efi::PROGRAM, &program.file())]);
+        system.resize(system.len().next_multiple_of(MIB), 0);
+
+        let parts = Parts { vmm: vmm.clone(), sound_helper: None, ..Parts::in_folder(&installed) };
+        let settings = from_a_drive(real_settings(&folder));
+        let mut ready = ready(&settings, &Running::with(parts)).unwrap();
+        let (drive, watched) = (InMemory::holding([system.clone(), guest::disk()]), Watched::default());
+        ready.partitions = Some(around(&drive, block));
+        run_for_a_while(&watched, &ready, || ());
+        let said = watched.log();
+        assert!(
+            said.iter().any(|event| matches!(event, Event::Guest(line) if line.contains(GREETING))),
+            "{said:?}"
+        );
+        assert!(
+            *drive.parts[0].lock().unwrap() == system && *drive.parts[1].lock().unwrap() == guest::disk()
+        );
+        // Its firmware keeps what it finds in the machine's own variables.
+        assert_ne!(
+            fs::read(variables(&settings.disk)).unwrap(),
+            fs::read(firmware.join("OVMF_VARS.fd")).unwrap()
+        );
+    }
 }
 
 /// The VMM in its jail, with a Linux guest that reads and writes the second partition.

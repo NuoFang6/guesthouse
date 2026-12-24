@@ -2701,6 +2701,7 @@ dependencies = [
  "guesthouse-answers-core",
  "guesthouse-control",
  "guesthouse-drive-layout",
+ "guesthouse-firmware-store",
  "guesthouse-frames-core",
  "guesthouse-guest-names-core",
  "guesthouse-hcs",

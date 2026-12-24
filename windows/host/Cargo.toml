@@ -53,6 +53,7 @@ guesthouse-frames-core.workspace = true
 # The VMM's own reading of a command line, which the tests hold the one made here to.
 [target.'cfg(windows)'.dev-dependencies]
 guesthouse-vmm = { path = "../../shared/vmm" }
+guesthouse-firmware-store = { path = "../firmware" }
 
 # Whether anybody opens a file or a pipe while a test runs.
 [target.'cfg(windows)'.dev-dependencies.windows-sys]

@@ -456,6 +456,32 @@ mod tests {
         assert_eq!(drive.flush().unwrap_err().kind(), io::ErrorKind::BrokenPipe);
     }
 
+    /// So that a file or a drive is never read and written by mistake for one.
+    #[cfg(windows)]
+    #[test]
+    fn only_the_ends_of_pipes_are_taken_and_each_once() {
+        use crate::machine::{HandedDrive, HandedDriveKind};
+        use std::os::windows::io::{AsRawHandle, IntoRawHandle};
+
+        let refused = |fd: i32, requests: i32| {
+            let handed = HandedDrive { fd, kind: HandedDriveKind::NbdPipes { requests } };
+            open_handed_drive(handed, "gh1".into()).err().unwrap().to_string()
+        };
+        let file = tempfile::tempfile().unwrap();
+        let number = file.as_raw_handle() as usize as i32;
+        assert_eq!(refused(number, number), "it is no pipe");
+        file.metadata().unwrap();
+        for none in [0, -1, i32::MIN] {
+            assert_eq!(refused(none, none), "it is no handle");
+        }
+        // The first is taken, and the second is the file.
+        let (answers, _write) = io::pipe().unwrap();
+        let answers = answers.into_raw_handle() as usize as i32;
+        assert_eq!(refused(answers, number), "it is no pipe");
+        assert_eq!(refused(answers, number), "this process has it already");
+        file.metadata().unwrap();
+    }
+
     #[test]
     fn a_stream_that_is_no_nbd_server_is_refused() {
         let (ours, _read, mut theirs) = pair();
