@@ -80,21 +80,7 @@ pub fn prepare(
     if let Some(problem) = linux_name_problem(&settings.user) {
         return Err(problem);
     }
-    for needed in linux_boot::needed(distro) {
-        if !iso_root.join(needed).is_file() {
-            return Err(format!("{} has no {needed}, which the install starts from.", iso.display()));
-        }
-    }
-    // Fedora's installer finds its second stage as the ISO's own menu says.
-    let stage2 = match distro {
-        Distro::Ubuntu | Distro::Debian | Distro::Arch => None,
-        Distro::Fedora => Some(
-            fs::read_to_string(iso_root.join(fedora::ISO_MENU))
-                .ok()
-                .and_then(|menu| fedora::stage2(&menu))
-                .ok_or_else(|| format!("{}'s menu doesn't say where its installer is.", iso.display()))?,
-        ),
-    };
+    let stage2 = second_stage(iso, iso_root, distro)?;
     let files = files_disk(disk_path);
     if files.exists() {
         return Err(format!("{} is there already, and prepare never writes over a disk.", files.display()));
@@ -116,21 +102,40 @@ pub fn prepare(
     made
 }
 
+/// Where Fedora's installer finds its second stage, as the ISO's own menu says. The others need none. An ISO
+/// without what the install starts from is refused.
+#[allow(clippy::disallowed_methods)] // the host's own ISO, not a guest's disk
+pub(super) fn second_stage(iso: &Path, iso_root: &Path, distro: Distro) -> Result<Option<String>, String> {
+    for needed in linux_boot::needed(distro) {
+        if !iso_root.join(needed).is_file() {
+            return Err(format!("{} has no {needed}, which the install starts from.", iso.display()));
+        }
+    }
+    match distro {
+        Distro::Ubuntu | Distro::Debian | Distro::Arch => Ok(None),
+        Distro::Fedora => fs::read_to_string(iso_root.join(fedora::ISO_MENU))
+            .ok()
+            .and_then(|menu| fedora::stage2(&menu))
+            .map(Some)
+            .ok_or_else(|| format!("{}'s menu doesn't say where its installer is.", iso.display())),
+    }
+}
+
 #[allow(clippy::disallowed_methods)] // the host's own files, not a guest's disk
 fn make(
     settings: &PrepareSettings,
     disk_path: &Path,
     files: &Path,
-    (iso, iso_root): (&Path, &Path),
+    iso: (&Path, &Path),
     (distro, stage2): (Distro, Option<&str>),
     (card, room_for): (Option<&Card>, Option<&Card>),
     sink: &dyn Sink,
 ) -> Result<(), String> {
-    let name = distro.name();
     sink.note(format!(
-        "Making {} ({} GB at most), for {name}'s installer to fill.",
+        "Making {} ({} GB at most), for {}'s installer to fill.",
         disk_path.display(),
-        settings.size_gb
+        settings.size_gb,
+        distro.name()
     ));
     disk::create_vhdx(disk_path, settings.size_gb * BYTES_PER_GB).map_err(|error| error.to_string())?;
 
@@ -152,15 +157,27 @@ fn make(
     };
     let root = volume.root.clone();
     let guest = GuestVolume::open(&root).map_err(|error| format!("{}: {error}", root.display()))?;
+    fill(&guest, settings, disk_path, iso, (distro, stage2), card, sink)
+}
 
-    let release = linux_boot::installer_files(&guest, distro, iso_root, stage2)?;
+/// All that a new machine has on its files disk, whose volume is `guest`, and beside its own disk.
+pub(super) fn fill(
+    guest: &GuestVolume,
+    settings: &PrepareSettings,
+    disk_path: &Path,
+    (iso, iso_root): (&Path, &Path),
+    (distro, stage2): (Distro, Option<&str>),
+    card: Option<&Card>,
+    sink: &dyn Sink,
+) -> Result<(), String> {
+    let name = distro.name();
+    let release = linux_boot::installer_files(guest, distro, iso_root, stage2)?;
     if let Some(desktop) = settings.desktop {
-        desktop_files(&guest, desktop, distro, release, sink)?;
+        desktop_files(guest, desktop, distro, release, sink)?;
     }
     let password = new_password()?;
-    write(&guest, ACCOUNT, &account(&settings.user, &password))?;
-    refresh(&guest, card, &[], sink)?;
-    drop(guest);
+    write(guest, ACCOUNT, &account(&settings.user, &password))?;
+    refresh(guest, card, &[], sink)?;
 
     Record {
         guest: Guest::Linux,
@@ -278,24 +295,36 @@ pub fn refresh_disk(
             made.label
         ));
     }
+    bring_up_to_date(&guest, card, shares, record, hosts, sink)
+}
+
+/// What [`refresh_disk`] does once it's certain of the volume.
+pub(super) fn bring_up_to_date(
+    guest: &GuestVolume,
+    card: Option<&Card>,
+    shares: &[Share],
+    record: &Record,
+    hosts: Option<&str>,
+    sink: &dyn Sink,
+) -> Result<(), String> {
     if record.installed {
-        take_off_the_installers(&guest)?;
+        take_off_the_installers(guest)?;
     }
     // Who may sign in by SSH besides the loopback. With nothing to tell, the file goes, and only the
     // loopback may.
     match hosts {
-        Some(text) => write(&guest, HOSTS, text)?,
+        Some(text) => write(guest, HOSTS, text)?,
         None => {
             let _ = guest.remove_file(HOSTS);
         }
     }
     match &record.copy {
-        Some(number) => write(&guest, COPY, &format!("{number}\n"))?,
+        Some(number) => write(guest, COPY, &format!("{number}\n"))?,
         None => {
             let _ = guest.remove_file(COPY);
         }
     }
-    refresh(&guest, card, shares, sink)
+    refresh(guest, card, shares, sink)
 }
 
 /// Takes off the files disk what was for the installer alone. What starts the installer is part of that: a firmware

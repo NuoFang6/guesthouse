@@ -12,6 +12,11 @@ say_each() {
     while IFS= read -r line; do say "$1: $line"; done
 }
 
+# Hyper-V has its network card, its sockets and GPU-PV on its bus. Guesthouse's own VMM can have the bus
+# too, with the clock and the sockets on it, but its network card is virtio's and it has no GPU-PV. Its name
+# in the firmware's tables tells the two apart.
+if [ -d /sys/bus/vmbus ] && ! grep -qsx Guesthouse /sys/class/dmi/id/sys_vendor; then on_hyper_v=yes; else on_hyper_v=no; fi
+
 # The listener for the host's request to shut down is a service of its own, so it outlives this
 # script. A guest installed before it existed has none, and this script comes from the files disk at
 # every start, so it puts the listener in place and starts it here, before anything slow. A guest
@@ -75,11 +80,12 @@ fi
 printf 'kernel.printk = 3 4 1 3\n' > /etc/sysctl.d/90-guesthouse-console.conf
 sysctl -q -p /etc/sysctl.d/90-guesthouse-console.conf
 
-# Hyper-V's network card, by its driver, so it asks for an address whatever its MAC, which the
+# The machine's network card, by its driver, so it asks for an address whatever its MAC, which the
 # installer's own settings may be tied to. Fedora's NetworkManager asks on every card as it is.
 netplan=/etc/netplan/90-guesthouse.yaml
 if command -v netplan > /dev/null && [ ! -f "$netplan" ]; then
-    printf 'network:\n  version: 2\n  ethernets:\n    guesthouse:\n      match:\n        driver: hv_netvsc\n      dhcp4: true\n' > "$netplan"
+    if [ "$on_hyper_v" = yes ]; then driver=hv_netvsc; else driver=virtio_net; fi
+    printf 'network:\n  version: 2\n  ethernets:\n    guesthouse:\n      match:\n        driver: %s\n      dhcp4: true\n' "$driver" > "$netplan"
     chmod 600 "$netplan"
     netplan apply 2>&1 | say_each netplan
 fi
@@ -117,12 +123,23 @@ for unit in guesthouse-ssh.socket guesthouse-ssh.service; do
         install -m 644 "$files/guesthouse/$unit" "$units/$unit" && changed=yes
     fi
 done
-if [ -f "$files/guesthouse/guesthouse-hv_sock.conf" ] &&
+if [ "$on_hyper_v" = no ]; then
+    # Virtio's module may have the sockets by then, and systemd would say at each start that hv_sock failed.
+    rm -f /etc/modules-load.d/guesthouse-hv_sock.conf
+elif [ -f "$files/guesthouse/guesthouse-hv_sock.conf" ] &&
     ! cmp -s "$files/guesthouse/guesthouse-hv_sock.conf" /etc/modules-load.d/guesthouse-hv_sock.conf; then
     install -m 644 "$files/guesthouse/guesthouse-hv_sock.conf" /etc/modules-load.d/guesthouse-hv_sock.conf
 fi
-if [ -f "$units/guesthouse-ssh.socket" ]; then
-    modprobe hv_sock 2> /dev/null
+# The host's calls to this guest, for SSH, and this guest's to the host, for its shared folders, are both on
+# hv_sock. Only one module can have a guest's sockets, and on Guesthouse's own VMM virtio's often has them
+# first, though that VMM has no such device. It goes, then.
+if [ -d /sys/bus/vmbus ] && [ ! -d /sys/module/hv_sock ]; then
+    if [ "$on_hyper_v" = no ] && [ -d /sys/module/vmw_vsock_virtio_transport ]; then
+        modprobe -r vmw_vsock_virtio_transport 2>&1 | say_each sockets
+    fi
+    modprobe hv_sock 2>&1 | say_each sockets
+fi
+if [ -d /sys/bus/vmbus ] && [ -f "$units/guesthouse-ssh.socket" ]; then
     if [ "$changed" = yes ]; then
         systemctl daemon-reload
     fi
@@ -167,7 +184,11 @@ if [ -f "$here/ssh-from.sh" ] && [ -d /etc/ssh/sshd_config.d ]; then
     fi
 fi
 
-if ! modprobe dxgkrnl 2> /dev/null; then
+# Without GPU-PV dxgkrnl never loads, so building it would only fetch its compiler and its
+# source again at every start.
+if [ "$on_hyper_v" = no ]; then
+    say "dxgkrnl: not built, as this machine isn't on Hyper-V"
+elif ! modprobe dxgkrnl 2> /dev/null; then
     say "dxgkrnl: building it for $(uname -r)"
     log=/var/log/guesthouse-dxgkrnl.log
     if sh "$here/dxgkrnl/build.sh" > "$log" 2>&1 && modprobe dxgkrnl; then
@@ -180,7 +201,7 @@ fi
 
 # A machine made with a desktop draws it on ghkms, built for each kernel like dxgkrnl, and after
 # it, which brings the compiler. The display manager and the presenter wait for this script.
-if [ -f /etc/guesthouse/desktop ] && ! modprobe ghkms 2> /dev/null; then
+if [ "$on_hyper_v" = yes ] && [ -f /etc/guesthouse/desktop ] && ! modprobe ghkms 2> /dev/null; then
     say "ghkms: building it for $(uname -r)"
     log=/var/log/guesthouse-ghkms.log
     if sh "$here/ghkms/build.sh" > "$log" 2>&1 && modprobe ghkms; then
@@ -211,7 +232,6 @@ fi
 # when the machine has no share, and a folder of these the file doesn't name is unmounted.
 wanted=" "
 if [ -f "$files/guesthouse/share" ]; then
-    modprobe hv_sock 2> /dev/null
     while read -r share_name share_port share_mode; do
         case "$share_name" in shared | shared[0-9]*) ;; *) continue ;; esac
         case "$share_port" in '' | *[!0-9]*) continue ;; esac
@@ -248,7 +268,7 @@ if [ -e /dev/dxg ]; then say "dxg: present"; else say "dxg: missing"; fi
 for driver in /usr/lib/wsl/drivers/*; do
     [ -d "$driver" ] && say "host driver: ${driver##*/}"
 done
-if [ -x /usr/lib/wsl/lib/nvidia-smi ]; then
+if [ "$on_hyper_v" = yes ] && [ -x /usr/lib/wsl/lib/nvidia-smi ]; then
     /usr/lib/wsl/lib/nvidia-smi -L 2>&1 | say_each nvidia-smi
 fi
 say "report done"

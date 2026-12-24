@@ -331,3 +331,36 @@ fn a_disc_that_isnt_the_one_debian_signed_is_deleted() {
     assert!(unreached.contains("could not be read: curl: (6)"), "{unreached}");
     let _ = fs::remove_dir_all(&cache);
 }
+
+/// Files that were downloaded by hand, by the names their addresses end in.
+struct Here(PathBuf);
+
+impl Net for Here {
+    fn small(&self, url: &str) -> Result<Vec<u8>, String> {
+        let name = url.rsplit('/').next().unwrap();
+        fs::read(self.0.join(name)).map_err(|error| format!("{name}: {error}"))
+    }
+
+    fn size(&self, _: &str) -> Option<u64> {
+        None
+    }
+
+    fn download(&self, url: &str, _: &Path, _: &mut dyn FnMut()) -> Result<(), String> {
+        Err(format!("{url} isn't downloaded here."))
+    }
+}
+
+/// `GUESTHOUSE_TEST_IMAGES` names a folder with an installer and its publisher's own lists. They're only read.
+#[test]
+#[ignore = "needs an installer that was downloaded by hand"]
+fn an_installer_downloaded_by_hand_is_the_one_its_publisher_signed() {
+    let folder = PathBuf::from(std::env::var_os("GUESTHOUSE_TEST_IMAGES").expect("GUESTHOUSE_TEST_IMAGES"));
+    let named = folder.file_name().unwrap().to_owned();
+    let distro = [Distro::Ubuntu, Distro::Fedora, Distro::Debian, Distro::Arch]
+        .into_iter()
+        .find(|distro| named == folder_of(*distro))
+        .expect("the folder is named as in the service's cache");
+    let wanted = wanted(distro, &Here(folder.clone())).unwrap();
+    check(&folder.join(&wanted.name), &wanted, &rules::label(&wanted.name)).unwrap();
+    println!("{} is signed, and its SHA-256 is {}", wanted.name, wanted.sha256);
+}

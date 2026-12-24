@@ -39,6 +39,12 @@ in_target() {
     fi
 }
 
+# On Guesthouse's own VMM there is no ghkms, nothing for the presenter to reach, and no GPU-PV for our
+# Mesa. The desktop is then on the framebuffer that the firmware leaves, by the kernel's simple driver,
+# or on Debian by Xorg, drawn by the processor with the release's own Mesa. That VMM can have Hyper-V's
+# bus too, for the clock, so its name in the firmware's tables tells the two apart.
+if [ -d /sys/bus/vmbus ] && ! grep -qsx Guesthouse /sys/class/dmi/id/sys_vendor; then on_hyper_v=yes; else on_hyper_v=no; fi
+
 distro=$(. "$target/etc/os-release" && echo "$ID")
 # gdm is the display manager for every desktop: it's the one seen working on ghkms (sddm isn't yet),
 # and it starts GNOME, Plasma, Sway and Hyprland sessions alike.
@@ -50,7 +56,7 @@ case $distro/$desktop in
 ubuntu/gnome) packages="ubuntu-desktop-minimal" session=ubuntu ;;
 debian/gnome) packages="gnome-core" session=gnome ;;
 fedora/gnome) packages="@gnome-desktop" session=gnome ;;
-arch/gnome) packages="gnome-shell gnome-session gnome-control-center gnome-console nautilus" session=gnome ;;
+arch/gnome) packages="gnome-shell evolution-data-server gnome-session gnome-control-center gnome-console nautilus" session=gnome ;;
 ubuntu/plasma | debian/plasma) packages="kde-plasma-desktop" session=plasma ;;
 fedora/plasma) packages="@kde-desktop" session=plasma ;;
 arch/plasma) packages="plasma-desktop konsole dolphin" session=plasma ;;
@@ -75,10 +81,26 @@ arch/plasma) packages="$packages python wl-clipboard xclip" ;;
 arch/*) packages="$packages python wl-clipboard" ;;
 *) packages="$packages wl-clipboard" ;;
 esac
-[ -f "$payload/guesthouse-presenter" ] && { [ -f "$payload/ghkms-mesa.tar.gz" ] || [ -d "$payload/mesa-patches" ]; } || {
-    say "no desktop files at $payload"
-    exit 1
-}
+# Debian's kernel has no simple driver for a display, only the older framebuffer, which only Xorg draws on
+# (seen). gdm falls back to that by itself for GNOME, but Plasma's session on it has another name.
+if [ "$on_hyper_v" = no ] && [ "$distro" = debian ]; then
+    case $desktop in
+    plasma)
+        packages="$packages kwin-x11 xserver-xorg"
+        session=plasmax11
+        ;;
+    sway | hyprland)
+        say "$desktop needs a display that Debian's kernel doesn't have on Guesthouse's own VMM: choose GNOME, Plasma or another distribution"
+        exit 1
+        ;;
+    esac
+fi
+if [ "$on_hyper_v" = yes ]; then
+    [ -f "$payload/guesthouse-presenter" ] && { [ -f "$payload/ghkms-mesa.tar.gz" ] || [ -d "$payload/mesa-patches" ]; } || {
+        say "no desktop files at $payload"
+        exit 1
+    }
+fi
 
 # What Guesthouse's Mesa links to, as a desktop may not bring all of it (ldd of its libraries on each
 # release), and what gpu.sh builds ghkms and dxgkrnl with.
@@ -115,70 +137,78 @@ arch)
     ;;
 esac
 
-say "Guesthouse's Mesa into /opt/ghkms-mesa"
-rm -rf "$target/opt/ghkms-mesa"
-mkdir -p "$target/opt"
-if [ -f "$payload/ghkms-mesa.tar.gz" ]; then
-    tar -xzf "$payload/ghkms-mesa.tar.gz" -C "$target/opt"
-else
-    # No build of it for this release beside the service (Debian and Arch, a rolling release, have
-    # none): it's built here from upstream Mesa and Guesthouse's patches, as the release builds are.
-    say "building Guesthouse's Mesa on $distro (this takes a while)"
-    mkdir -p "$target/var/tmp/guesthouse-mesa"
-    cp -r "$payload/mesa-patches" "$payload/build.sh" "$target/var/tmp/guesthouse-mesa/"
-    # Its output goes to the build's log; on a failure the end of it goes to the serial port too, as
-    # an installer may keep what its commands print out of sight (subiquity: the journal).
-    if ! in_target bash /var/tmp/guesthouse-mesa/build.sh /var/tmp/guesthouse-mesa/mesa-patches \
-        /var/tmp/guesthouse-mesa/out > "$target/var/tmp/guesthouse-mesa/build.log" 2>&1; then
-        say "the Mesa build failed; its log ends:"
-        tail -n 40 "$target/var/tmp/guesthouse-mesa/build.log" | sed 's/^/guesthouse: mesa: /' > /dev/ttyS0
-        tail -n 40 "$target/var/tmp/guesthouse-mesa/build.log"
-        exit 1
+if [ "$on_hyper_v" = yes ]; then
+    say "Guesthouse's Mesa into /opt/ghkms-mesa"
+    rm -rf "$target/opt/ghkms-mesa"
+    mkdir -p "$target/opt"
+    if [ -f "$payload/ghkms-mesa.tar.gz" ]; then
+        tar -xzf "$payload/ghkms-mesa.tar.gz" -C "$target/opt"
+    else
+        # No build of it for this release beside the service (Debian and Arch, a rolling release, have
+        # none): it's built here from upstream Mesa and Guesthouse's patches, as the release builds are.
+        say "building Guesthouse's Mesa on $distro (this takes a while)"
+        mkdir -p "$target/var/tmp/guesthouse-mesa"
+        cp -r "$payload/mesa-patches" "$payload/build.sh" "$target/var/tmp/guesthouse-mesa/"
+        # Its output goes to the build's log; on a failure the end of it goes to the serial port too, as
+        # an installer may keep what its commands print out of sight (subiquity: the journal).
+        if ! in_target bash /var/tmp/guesthouse-mesa/build.sh /var/tmp/guesthouse-mesa/mesa-patches \
+            /var/tmp/guesthouse-mesa/out > "$target/var/tmp/guesthouse-mesa/build.log" 2>&1; then
+            say "the Mesa build failed; its log ends:"
+            tail -n 40 "$target/var/tmp/guesthouse-mesa/build.log" | sed 's/^/guesthouse: mesa: /' > /dev/ttyS0
+            tail -n 40 "$target/var/tmp/guesthouse-mesa/build.log"
+            exit 1
+        fi
+        tar -xzf "$target"/var/tmp/guesthouse-mesa/out/*/ghkms-mesa.tar.gz -C "$target/opt"
+        rm -rf "$target/var/tmp/guesthouse-mesa" "$target/opt/src/ghkms-mesa" "$target/opt/src/libdrm"
     fi
-    tar -xzf "$target"/var/tmp/guesthouse-mesa/out/*/ghkms-mesa.tar.gz -C "$target/opt"
-    rm -rf "$target/var/tmp/guesthouse-mesa" "$target/opt/src/ghkms-mesa" "$target/opt/src/libdrm"
-fi
-# First in the loader's cache, so every program (kwin_wayland included, which ignores
-# LD_LIBRARY_PATH) gets it, and Vulkan programs Dozen. Debian's and Ubuntu's is lib/x86_64-linux-gnu,
-# Fedora's lib64, Arch's lib: the first, in that order, that holds Mesa (ls sorts, so lib came first
-# on Debian, which holds only the folder; seen).
-for libdir in lib/x86_64-linux-gnu lib64 lib; do
-    [ -e "$target/opt/ghkms-mesa/$libdir/libgbm.so.1" ] && break
-done
-echo "/opt/ghkms-mesa/$libdir" > "$target/etc/ld.so.conf.d/00-ghkms-mesa.conf"
-in_target ldconfig
-mkdir -p "$target/etc/vulkan/icd.d"
-cp "$target/opt/ghkms-mesa/share/vulkan/icd.d/dzn_icd.x86_64.json" "$target/etc/vulkan/icd.d/"
+    # First in the loader's cache, so every program (kwin_wayland included, which ignores
+    # LD_LIBRARY_PATH) gets it, and Vulkan programs Dozen. Debian's and Ubuntu's is lib/x86_64-linux-gnu,
+    # Fedora's lib64, Arch's lib: the first, in that order, that holds Mesa (ls sorts, so lib came first
+    # on Debian, which holds only the folder; seen).
+    for libdir in lib/x86_64-linux-gnu lib64 lib; do
+        [ -e "$target/opt/ghkms-mesa/$libdir/libgbm.so.1" ] && break
+    done
+    echo "/opt/ghkms-mesa/$libdir" > "$target/etc/ld.so.conf.d/00-ghkms-mesa.conf"
+    in_target ldconfig
+    mkdir -p "$target/etc/vulkan/icd.d"
+    cp "$target/opt/ghkms-mesa/share/vulkan/icd.d/dzn_icd.x86_64.json" "$target/etc/vulkan/icd.d/"
 
-say "ghkms as the desktop's display"
-echo ghkms > "$target/etc/modules-load.d/ghkms.conf"
-cat > "$target/etc/udev/rules.d/70-ghkms.rules" << 'EOF'
+    say "ghkms as the desktop's display"
+    echo ghkms > "$target/etc/modules-load.d/ghkms.conf"
+    cat > "$target/etc/udev/rules.d/70-ghkms.rules" << 'EOF'
 # ghkms is the desktop's display; Hyper-V's own stays for the console only.
 SUBSYSTEM=="drm", KERNEL=="card*", KERNELS=="ghkms", SYMLINK+="dri/ghkms"
 SUBSYSTEM=="drm", KERNEL=="card*", DRIVERS=="hyperv_drm", TAG+="mutter-device-ignore"
 EOF
-mkdir -p "$target/etc/environment.d"
-echo KWIN_DRM_DEVICES=/dev/dri/ghkms > "$target/etc/environment.d/90-ghkms.conf"
-# Sway (wlroots) takes its display from WLR_DRM_DEVICES, Hyprland (aquamarine) from AQ_DRM_DEVICES.
-# gdm starts them with pam_env, which reads /etc/environment and not environment.d (guess), so it
-# goes in both.
-case $desktop in
-sway) display_variable=WLR_DRM_DEVICES ;;
-hyprland) display_variable=AQ_DRM_DEVICES ;;
-*) display_variable= ;;
-esac
-if [ -n "$display_variable" ]; then
-    echo "$display_variable=/dev/dri/ghkms" >> "$target/etc/environment.d/90-ghkms.conf"
-    grep -q "^$display_variable=" "$target/etc/environment" 2> /dev/null ||
-        echo "$display_variable=/dev/dri/ghkms" >> "$target/etc/environment"
+    mkdir -p "$target/etc/environment.d"
+    echo KWIN_DRM_DEVICES=/dev/dri/ghkms > "$target/etc/environment.d/90-ghkms.conf"
+    # Sway (wlroots) takes its display from WLR_DRM_DEVICES, Hyprland (aquamarine) from AQ_DRM_DEVICES.
+    # gdm starts them with pam_env, which reads /etc/environment and not environment.d (guess), so it
+    # goes in both.
+    case $desktop in
+    sway) display_variable=WLR_DRM_DEVICES ;;
+    hyprland) display_variable=AQ_DRM_DEVICES ;;
+    *) display_variable= ;;
+    esac
+    if [ -n "$display_variable" ]; then
+        echo "$display_variable=/dev/dri/ghkms" >> "$target/etc/environment.d/90-ghkms.conf"
+        grep -q "^$display_variable=" "$target/etc/environment" 2> /dev/null ||
+            echo "$display_variable=/dev/dri/ghkms" >> "$target/etc/environment"
+    fi
+elif [ "$desktop" = sway ]; then
+    # wlroots draws with no graphics card only if it is told to.
+    grep -q "^WLR_RENDERER=" "$target/etc/environment" 2> /dev/null ||
+        echo WLR_RENDERER=pixman >> "$target/etc/environment"
 fi
 mkdir -p "$target/etc/guesthouse"
 echo "$desktop" > "$target/etc/guesthouse/desktop"
 
-say "the presenter, for the host's viewer"
-install -D -m 0755 "$payload/guesthouse-presenter" "$target/usr/lib/guesthouse/guesthouse-presenter"
-cp "$target/usr/lib/guesthouse/guesthouse-presenter.service" "$target/etc/systemd/system/"
-in_target systemctl enable guesthouse-presenter.service
+if [ "$on_hyper_v" = yes ]; then
+    say "the presenter, for the host's viewer"
+    install -D -m 0755 "$payload/guesthouse-presenter" "$target/usr/lib/guesthouse/guesthouse-presenter"
+    cp "$target/usr/lib/guesthouse/guesthouse-presenter.service" "$target/etc/systemd/system/"
+    in_target systemctl enable guesthouse-presenter.service
+fi
 
 # gdm is the display manager. A package's own enabling doesn't take inside the installer (seen: gdm
 # installed, disabled, no display-manager.service), so it's enabled here, which makes that alias too.

@@ -591,6 +591,100 @@ mod linux_tests {
         assert!(gpu.contains("if said=$(sshd -t 2>&1); then"), "settings sshd won't read are never kept");
     }
 
+    /// How both scripts ask for Hyper-V. Guesthouse's own VMM can have its bus too, and says its name.
+    const ASKS_FOR_HYPER_V: &str = "if [ -d /sys/bus/vmbus ] && ! grep -qsx Guesthouse /sys/class/dmi/id/sys_vendor; \
+         then on_hyper_v=yes; else on_hyper_v=no; fi\n";
+
+    /// SSH without a network and the shared folders are on Hyper-V's sockets, on Guesthouse's own VMM too. Virtio's
+    /// module, which may have them there, goes first, and stays on Hyper-V.
+    #[test]
+    fn gpu_sh_has_the_sockets_wherever_hyper_vs_bus_is() {
+        let gpu = file("gpu.sh");
+        let place = |text: &str| gpu.find(text).unwrap_or_else(|| panic!("gpu.sh has no {text}"));
+        let sockets = place("\nif [ -d /sys/bus/vmbus ] && [ ! -d /sys/module/hv_sock ]; then\n");
+        let theirs = "    if [ \"$on_hyper_v\" = no ] && [ -d /sys/module/vmw_vsock_virtio_transport ]; then\n        \
+                      modprobe -r vmw_vsock_virtio_transport 2>&1 | say_each sockets\n    fi\n    modprobe hv_sock ";
+        assert!(sockets < place(theirs));
+        let ssh = place("\nif [ -d /sys/bus/vmbus ] && [ -f \"$units/guesthouse-ssh.socket\" ]; then\n");
+        assert!(place(theirs) < ssh && ssh < place("\nif [ -f \"$files/guesthouse/share\" ]; then\n"));
+        assert_eq!(gpu.matches("modprobe hv_sock").count(), 1);
+    }
+
+    /// Guesthouse's own VMM has no GPU-PV: dxgkrnl would never load there, and each start would build it.
+    #[test]
+    fn gpu_sh_takes_what_is_hyper_vs_only_on_hyper_v() {
+        let gpu = file("gpu.sh");
+        let place = |text: &str| gpu.find(text).unwrap_or_else(|| panic!("gpu.sh has no {text}"));
+        let asked = place(ASKS_FOR_HYPER_V);
+        assert!(
+            asked
+                < place("if [ \"$on_hyper_v\" = yes ]; then driver=hv_netvsc; else driver=virtio_net; fi\n")
+        );
+        assert!(gpu.contains("driver: %s\\n      dhcp4: true\\n' \"$driver\" > \"$netplan\"\n"));
+        assert!(gpu.contains("if [ \"$on_hyper_v\" = yes ] && [ -f /etc/guesthouse/desktop ] && ! modprobe"));
+        assert!(gpu.contains("if [ \"$on_hyper_v\" = yes ] && [ -x /usr/lib/wsl/lib/nvidia-smi ]; then\n"));
+        // systemd would say that hv_sock failed if virtio's module came first, so it is not asked for it there.
+        let list = "/etc/modules-load.d/guesthouse-hv_sock.conf";
+        let taken_away = gpu.split_once("if [ \"$on_hyper_v\" = no ]; then\n").unwrap().1;
+        let taken_away = taken_away.split_once("\nelif [ -f ").unwrap().0;
+        assert!(taken_away.ends_with(&format!("rm -f {list}")), "{taken_away}");
+        let install = file("install.sh");
+        let guarded = "if ! grep -qsx Guesthouse /sys/class/dmi/id/sys_vendor; then\n    cp ";
+        assert!(
+            install
+                .split_once(guarded)
+                .unwrap()
+                .1
+                .starts_with("\"$files/guesthouse/guesthouse-hv_sock.conf\"")
+        );
+        assert_eq!(install.matches("guesthouse-hv_sock.conf\" \"$target").count(), 1);
+        let elsewhere = place("\nif [ \"$on_hyper_v\" = no ]; then\n    say ");
+        assert!(elsewhere < place("\nelif ! modprobe dxgkrnl"));
+        assert!(!gpu[..elsewhere].contains("modprobe dxgkrnl"));
+    }
+
+    /// There the desktop is on the kernel's simple display, and what is ghkms's would keep it from that.
+    #[test]
+    fn desktop_sh_puts_ghkms_and_its_mesa_in_only_on_hyper_v() {
+        let desktop = file("desktop.sh");
+        assert!(desktop.contains(ASKS_FOR_HYPER_V));
+        let (mut on_hyper_v, mut elsewhere, mut there) = (String::new(), String::new(), false);
+        for line in desktop.lines().filter(|line| !line.trim_start().starts_with('#')) {
+            match line {
+                "if [ \"$on_hyper_v\" = yes ]; then" => there = true,
+                "fi" => there = false,
+                _ if line.starts_with("elif ") => there = false,
+                _ => {}
+            }
+            let part = if there { &mut on_hyper_v } else { &mut elsewhere };
+            part.push_str(line);
+            part.push('\n');
+        }
+        for what in [
+            "no desktop files at",
+            "etc/ld.so.conf.d/",
+            "vulkan/icd.d",
+            "modules-load.d/ghkms.conf",
+            "mutter-device-ignore",
+            "KWIN_DRM_DEVICES",
+            "WLR_DRM_DEVICES",
+            "enable guesthouse-presenter.service",
+        ] {
+            assert!(on_hyper_v.contains(what) && !elsewhere.contains(what), "{what}");
+        }
+        // Debian's kernel has no display there that a Wayland session could draw on.
+        let on_debian = "if [ \"$on_hyper_v\" = no ] && [ \"$distro\" = debian ]; then\n";
+        let (before, on_debian) = desktop.split_once(on_debian).unwrap();
+        let on_debian = on_debian.split_once("\nfi\n").unwrap().0;
+        assert!(on_debian.contains("    plasma)\n") && on_debian.contains("session=plasmax11\n"));
+        let refused = on_debian.split_once("    sway | hyprland)\n").unwrap().1;
+        assert!(refused.contains("choose GNOME, Plasma or another distribution\"\n        exit 1\n"));
+        assert!(!before.contains("apt-get install"), "it says so before it fetches anything");
+        for what in ["enable --force gdm.service", "AutomaticLogin=$user", "WLR_RENDERER=pixman"] {
+            assert!(elsewhere.contains(what) && !on_hyper_v.contains(what), "{what}");
+        }
+    }
+
     #[test]
     fn gpu_sh_gives_a_copys_guest_its_own_identity_before_the_network_and_anything_slow() {
         let gpu = file("gpu.sh");

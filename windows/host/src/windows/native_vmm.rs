@@ -117,6 +117,8 @@ const WORDS_PATIENCE: Duration = Duration::from_secs(2);
 const RESTART_PAUSE: Duration = Duration::from_secs(1);
 const SETS_UP: &str =
     "This start installs Linux from its installer. The machine turns itself off when it's done.";
+const PLAIN_DESKTOP: &str = "Its desktop has no graphics card on Guesthouse's own VMM, so the processor draws it, on a \
+                             plain screen of 800 by 600.";
 
 /// What machines are run with.
 #[derive(Debug, Clone)]
@@ -566,8 +568,10 @@ fn ready(settings: &BootSettings, held_shares: &HeldShares, running: &Running) -
     let (camera, of_camera) =
         camera::that_may_film(wanted, &heard_by, host::has_few_rights(), &camera::windows_folder());
     let sets_up = is_setting_up(&record).then(|| Event::Note(SETS_UP.into()));
+    let desktop = record.desktop.map(|_| Event::Note(PLAIN_DESKTOP.into()));
     let told = sets_up
         .into_iter()
+        .chain(desktop)
         .chain(ssh.map(Event::Note))
         .chain(of_calls)
         .chain(of_forwards)
