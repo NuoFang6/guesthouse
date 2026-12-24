@@ -31,17 +31,30 @@ if [ "$free" -lt $((least_free + 20 * 1000 * 1000 * 1000)) ]; then
     exit 1
 fi
 
-run() {
+# The tests run from copies in the trial's folder, so that one can go on building meanwhile and all steps are of one
+# version.
+program() {
     package=$1
-    name=$2
-    echo "== $name"
-    cargo test --locked -j 4 -p "$package" --lib -- --ignored --exact --nocapture "$name" 2>&1 | tee -a "$trial/test.log"
+    said=$(cargo test --locked -j 4 -p "$package" --lib --no-run 2>&1) || {
+        echo "$said"
+        exit 1
+    }
+    built=$(echo "$said" | sed -n 's/.*Executable unittests src.lib\.rs (\(.*\))$/\1/p' | tr '\\' /)
+    cp "$built" "$trial/programs/$package.exe"
+}
+
+run() {
+    echo "== $2"
+    "$trial/programs/$1.exe" --ignored --exact --nocapture "$2" 2>&1 | tee -a "$trial/test.log"
     # The test's own word, as the pipe has only what tee says.
     tail -n 5 "$trial/test.log" | grep -q "1 passed"
 }
 
+mkdir -p "$trial/iso" "$trial/programs"
 cargo build --locked -j 4 -p guesthouse-vmm --bin guesthouse-vmm
-mkdir -p "$trial/iso"
+cp target/debug/guesthouse-vmm.exe "$trial/programs/"
+program guesthouse-service
+program guesthouse-host-windows
 # Nothing reads the image before its checksum and its publisher's signature are checked, by the service's own code.
 GUESTHOUSE_TEST_IMAGES=$images
 export GUESTHOUSE_TEST_IMAGES
@@ -60,7 +73,7 @@ esac
 "$tar" -xf "$image" -C "$trial/iso" $parts
 
 export GUESTHOUSE_TRIAL="$trial" GUESTHOUSE_TRIAL_IMAGE="$image" GUESTHOUSE_TRIAL_ISO="$trial/iso" \
-    GUESTHOUSE_TRIAL_MINUTES="$minutes"
+    GUESTHOUSE_TRIAL_MINUTES="$minutes" GUESTHOUSE_TEST_VMM="$trial/programs/guesthouse-vmm.exe"
 tests=windows::native_vmm::tests::distro
 run guesthouse-host-windows $tests::a_distribution_is_set_up_on_the_own_vmm
 run guesthouse-host-windows $tests::a_distribution_that_was_set_up_starts_from_its_own_disk

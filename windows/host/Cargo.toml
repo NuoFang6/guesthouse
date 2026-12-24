@@ -57,6 +57,8 @@ guesthouse-basics.workspace = true
 
 # The VMM's own reading of a command line, which the tests hold the one made here to.
 [target.'cfg(windows)'.dev-dependencies]
+guesthouse-mcp-core.workspace = true
+guesthouse-screen-windows = { path = "../screen" }
 guesthouse-vmm = { path = "../../shared/vmm" }
 guesthouse-firmware-store = { path = "../firmware" }
 

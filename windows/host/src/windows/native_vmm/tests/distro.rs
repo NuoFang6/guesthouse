@@ -3,9 +3,11 @@
 //!
 //! The service's own code makes the machine, starts it and stops it. Two things are the test's: the files disk is
 //! packed by [`files_disk`](super::files_disk), as only an administrator may attach a disk, and the guest's serial port
-//! is read here and not in a jail. Nobody looks at the guest's screen, so no picture of it is drawn.
+//! is read here and not in a jail. The guest's screen is looked at in the VMM's memory, with no window and no
+//! graphics card.
 
 use super::files_disk::pack;
+use super::pictures::Viewer;
 use super::*;
 use crate::guest::linux::Distro;
 use crate::machine::Desktop;
@@ -25,6 +27,10 @@ const PROCESSORS: u32 = 2;
 const START: Duration = Duration::from_secs(600);
 const SHUT_DOWN: Duration = Duration::from_secs(150);
 const REPORTED: &str = "guesthouse: report done";
+const NAME: &str = "guesthouse-trial";
+/// Linux' numbers of the key that each desktop opens its menu or its windows with, and of Enter.
+const SUPER: u32 = 125;
+const ENTER: u32 = 28;
 
 /// Writes all that happens to a file at once, with the time, so that a run can be followed.
 struct Told {
@@ -85,7 +91,7 @@ impl Trial {
             vmm_backend: VmmBackend::Native,
             ssh_port: Some(self.port),
             host_addresses: Some(Vec::new()),
-            ..BootSettings::new("guesthouse-trial", self.disk.clone())
+            ..BootSettings::new(NAME, self.disk.clone())
         }
     }
 
@@ -133,7 +139,7 @@ impl Trial {
                 while !over.load(Ordering::SeqCst) {
                     if started.elapsed() > limit + SHUT_DOWN {
                         self.told.say("It took too long, so it's ended.");
-                        self.running.end("guesthouse-trial");
+                        self.running.end(NAME);
                     }
                     thread::sleep(POLL);
                 }
@@ -218,13 +224,39 @@ impl Trial {
         }
         said.into_owned()
     }
+
+    /// Looks at the guest's screen and types at it. The pictures of before and after stay in the folder.
+    fn look(&self) {
+        let desktop = Record::load(&self.disk).unwrap().desktop;
+        if desktop.is_some() {
+            // Its program is there well before it has drawn anything, as the processor does the drawing.
+            let up = self.ssh(
+                "for _ in $(seq 60); do if pgrep -l -u \"$(id -u)\" -x 'gnome-shell|plasmashell|sway|Hyprland'; \
+                 then echo 'desktop: up'; break; fi; sleep 5; done; sleep 45; free -m; uptime",
+            );
+            assert!(up.contains("desktop: up"), "no desktop came");
+        }
+        let mut viewer = Viewer::open(&self.running.reach(NAME).unwrap());
+        let before = viewer.watch(Duration::from_secs(5));
+        before.save(&self.folder.join("screen.png"));
+        viewer.types(&[if desktop.is_some() { SUPER } else { ENTER }]);
+        let after = viewer.watch(Duration::from_secs(20));
+        after.save(&self.folder.join("typed.png"));
+        let (colours, unlike) = (before.colours(), after.unlike(&before));
+        self.told.say(&format!("Its screen had {colours} colours, and a key changed {unlike} pixels of it."));
+        // A text console has a few colours, and gets one more line.
+        let (least_colours, least_changed) =
+            if desktop.is_some() { (100, before.size() / 20) } else { (2, 1) };
+        assert!(colours >= least_colours, "there is nothing on its screen");
+        assert!(unlike >= least_changed, "its screen took no key");
+    }
 }
 
 struct EndsIfItFails<'a>(&'a Running);
 
 impl Drop for EndsIfItFails<'_> {
     fn drop(&mut self) {
-        self.0.end("guesthouse-trial");
+        self.0.end(NAME);
     }
 }
 
@@ -315,6 +347,7 @@ fn a_distribution_that_was_set_up_starts_from_its_own_disk() {
         if let Some(asks) = named("GUESTHOUSE_TRIAL_ASKS") {
             trial.ssh(&fs::read_to_string(asks).unwrap().replace('\r', ""));
         }
+        trial.look();
         // What the installer says that it downloaded, for whoever pays for it.
         trial.ssh("root grep -rhoE 'Fetched [0-9.]+ .?B.*|Total download size: .*' /var/log/installer /var/log/anaconda | sort | uniq -c");
         let packages = trial.ssh(

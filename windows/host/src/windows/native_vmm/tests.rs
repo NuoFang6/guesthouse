@@ -25,6 +25,7 @@ pub(super) mod needs;
 mod partitions;
 mod parts;
 mod pausing;
+mod pictures;
 mod plays;
 mod shares;
 mod ssh;
