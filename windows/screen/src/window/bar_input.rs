@@ -245,9 +245,11 @@ fn more(window: HWND) {
     const FULLSCREEN: usize = 2;
     const CAPTURE: usize = 3;
     const CTRL_ALT_DEL: usize = 4;
-    let (kept, button) = TOLD.with(|told| {
+    const CLIPBOARD: usize = 5;
+    let (kept, clipboard, button) = TOLD.with(|told| {
         let layout = told.layout.borrow();
-        (told.kept.get(), layout.buttons.iter().find(|(hit, _)| *hit == Hit::More).map(|(_, rect)| *rect))
+        let button = layout.buttons.iter().find(|(hit, _)| *hit == Hit::More).map(|(_, rect)| *rect);
+        (told.kept.get(), told.clipboard.get(), button)
     });
     let Some(button) = button else { return };
     // The menu gets the keys from here on, also the end of those that are held.
@@ -257,6 +259,10 @@ fn more(window: HWND) {
         let Ok(menu) = CreatePopupMenu() else { return };
         let check = if kept { MF_CHECKED } else { MF_UNCHECKED };
         let _ = AppendMenuW(menu, MF_STRING | check, KEEP, w!("Keep the Bar Shown"));
+        if let Some(shares) = clipboard {
+            let check = if shares { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(menu, MF_STRING | check, CLIPBOARD, w!("Share the Clipboard"));
+        }
         let fullscreen = if frame::is_fullscreen() {
             w!("Leave Fullscreen\tCtrl+Alt+Enter")
         } else {
@@ -297,6 +303,10 @@ fn more(window: HWND) {
         CAPTURE => TOLD.with(|told| told.capture_asked.set(true)),
         // Windows keeps the keys themselves for this PC.
         CTRL_ALT_DEL => TOLD.with(|told| told.input.borrow_mut().extend(ctrl_alt_del())),
+        CLIPBOARD => TOLD.with(|told| {
+            told.clipboard.set(clipboard.map(|shares| !shares));
+            told.clipboard_changed.set(true);
+        }),
         _ => {}
     }
     look_again(window);

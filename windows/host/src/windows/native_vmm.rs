@@ -225,6 +225,8 @@ pub struct Reach {
     /// How other devices' datagrams get to remoteman in the guest, if that has a network. It's another one each
     /// time the VMM starts, and leads nowhere once that has ended.
     pub view: Option<Through>,
+    /// The machine's own ID, which stays the same however often it starts.
+    pub machine: Option<MachineId>,
 }
 
 /// The machines it runs now, so that one can be ended and seen by others than the thread that watches it.
@@ -464,6 +466,8 @@ struct Ready {
     calls: Option<Called>,
     /// Whether what the guest writes is read in the jail.
     jail: bool,
+    /// Whether the guest has a use for the clipboard's port ([`Pipes::clipboard_words`]).
+    has_clipboard: bool,
     /// Kept until the machine has ended.
     _new: Option<state::New>,
 }
@@ -595,6 +599,7 @@ fn ready(settings: &BootSettings, held_shares: &HeldShares, running: &Running) -
         told,
         calls,
         jail: settings.jail,
+        has_clipboard: record.guest == Guest::Linux,
         _new: new,
     })
 }
@@ -743,9 +748,9 @@ fn once(
         let (over, ctl, sink) = (Arc::clone(&over), ctl.clone(), Arc::clone(sink));
         thread::spawn(move || lets_ask(&pipe, process, how, &ctl, sink.as_ref(), &over))
     };
-    let (memory, helper) = (beside.memory.clone(), calls.and_then(Calls::helper));
-    let view = beside.view.clone();
-    *vmm.reach() = Some(Reach { pipes, process: child.id(), memory, helper, view });
+    let (memory, view, machine) = (beside.memory.clone(), beside.view.clone(), Some(ready.keeper.machine()));
+    let helper = calls.and_then(Calls::helper);
+    *vmm.reach() = Some(Reach { pipes, process: child.id(), memory, helper, view, machine });
     let guest = {
         let (sink, ctl, jail, vmm) = (Arc::clone(sink), ctl.clone(), ready.jail, Arc::clone(vmm));
         let console = Following { file: console, over: Arc::clone(&over) };
@@ -825,10 +830,8 @@ fn start(
     (has_sound, has_camera): (bool, bool),
     beside: &mut Beside,
 ) -> Result<(Child, PipeReader), String> {
-    let sound = has_sound.then(|| pipes.sound_words());
-    let camera = has_camera.then(|| pipes.camera_words());
-    let of_helpers = sound.into_iter().chain(camera).flatten();
-    let of_pipes = pipes.words().into_iter().chain(of_helpers).map(OsStr::new);
+    let of_pipes = pipes.all_words(has_sound, has_camera, ready.has_clipboard);
+    let of_pipes = of_pipes.iter().map(OsStr::new);
     let given = beside.words.iter().map(OsStr::new);
     let line: Vec<&OsStr> = ready.line.iter().map(OsString::as_os_str).chain(of_pipes).chain(given).collect();
     let handles = std::mem::take(&mut beside.handles);

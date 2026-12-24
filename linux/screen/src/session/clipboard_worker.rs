@@ -310,7 +310,8 @@ mod tests {
         let line = guesthouse_clipboard_core::read_line(&mut reader).unwrap().unwrap();
         assert_eq!(parse_guest_text(line.as_bytes()).as_deref(), Some("hello from host"));
 
-        // Guest -> host.
+        // Guest -> host. What this end doesn't know is passed over.
+        guest.write_all(b"{\"hello\":1,\"kinds\":[\"text\",\"took\"]}\n{\"took\":1}\n").unwrap();
         guest.write_all(b"{\"text\":\"hello from ubuntu\"}\n").unwrap();
         let mut event_loop: calloop::EventLoop<Option<String>> = calloop::EventLoop::try_new().unwrap();
         let mut got = None;

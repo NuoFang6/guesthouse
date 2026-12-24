@@ -4,7 +4,10 @@
 use windows_sys::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
 
 use super::shown::By;
-use super::viewer::{MCP_PIPE, Machine, SHOWN, open_with_args, push_card_arg};
+use super::viewer::{Machine, SHOWN, open_with_args, push_card_arg};
+
+/// Has the viewer serve an MCP client on a pipe, and show no window.
+pub(super) const MCP_PIPE: &str = "--mcp-pipe";
 
 /// Generates a unique per-session pipe name and starts `guesthouse-viewer.exe --mcp-pipe <PIPE>`.
 pub fn open(machine: Machine, card: Option<&str>) -> Result<String, String> {

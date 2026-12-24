@@ -1,0 +1,17 @@
+# Copy and paste of text with the host's viewer, on a machine whose VMM has a port for it. It runs in the user's
+# own session, as the clipboard is that one's.
+[Unit]
+Description=Guesthouse shared clipboard
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionPathExists=/dev/virtio-ports/com.ruxn.guesthouse.clipboard
+# Not for the sign-in screen, which has a session of its own.
+ConditionUser=!@system
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/lib/guesthouse/clipboard.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

@@ -10,6 +10,8 @@
 // No Windows in it: the bar's rules and layout, tested anywhere.
 pub mod bar;
 #[cfg(windows)]
+mod clipboard;
+#[cfg(windows)]
 pub mod cursor;
 #[cfg(windows)]
 pub mod d3d;

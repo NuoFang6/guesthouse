@@ -94,11 +94,17 @@ impl Worker {
         }
         for (at, socket) in self.sockets.iter_mut().enumerate() {
             let had_client = socket.has_client();
-            if let Some(guest) = guest.as_mut() {
+            let has_old_input = guest.as_ref().is_none_or(|guest| guest.has_old_input(at));
+            if has_old_input && !socket.drop_input(&mut self.chunk) {
+                // Before that is over the client hears nothing either, or what it answers would go the same way.
+                more = true;
+            } else if let Some(guest) = guest.as_mut() {
+                guest.old_input_is_gone(at);
                 more |= guest.exchange(at, socket, &mut self.chunk);
             }
             // Its last words are for a program that has the port open now, and not for a later one.
-            if socket.client_is_gone() && !guest.as_ref().is_some_and(|guest| guest.is_open(at)) {
+            let is_open = guest.as_ref().is_some_and(|guest| guest.is_open(at));
+            if socket.client_is_gone() && (!is_open || socket.is_overdue()) {
                 socket.hang_up(&self.poller);
             }
             if had_client

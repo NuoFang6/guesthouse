@@ -136,6 +136,8 @@ pub const PIPES: &str = r"\\.\pipe\";
 pub const PIPES_INSIDE: &str = r"\\.\pipe\LOCAL\";
 /// What a machine's pipes are called there, where no other machine's are.
 const INSIDE: &str = "machine";
+/// The guest's name for the port that its clipboard helper opens, the same with every VMM and host.
+const CLIPBOARD_PORT: &str = "com.ruxn.guesthouse.clipboard";
 
 /// The pipes of a running machine, by their full names. The VMM serves them all but the sound's
 /// and the camera's.
@@ -154,6 +156,8 @@ pub struct Pipes {
     pub sound: String,
     /// Where the camera's does.
     pub camera: String,
+    /// The text that's copied and pasted between the viewer and a Linux guest ([`Self::clipboard_words`]).
+    pub clipboard: String,
 }
 
 impl Pipes {
@@ -169,6 +173,7 @@ impl Pipes {
             serial: pipe("serial"),
             sound: pipe("sound"),
             camera: pipe("camera"),
+            clipboard: pipe("clipboard"),
         }
     }
 
@@ -193,9 +198,25 @@ impl Pipes {
         ]
     }
 
+    /// Those, and what it has besides for each of the others that there is.
+    pub fn all_words(&self, sound: bool, camera: bool, clipboard: bool) -> Vec<String> {
+        let sound = sound.then(|| self.sound_words());
+        let camera = camera.then(|| self.camera_words());
+        let clipboard = clipboard.then(|| self.clipboard_words());
+        let others = sound.into_iter().chain(camera).flatten();
+        let named = self.words().into_iter().chain(others).map(str::to_owned);
+        named.chain(clipboard.into_iter().flatten()).collect()
+    }
+
     /// What it has besides once the sound's pipe is there. A machine has no sound card if it isn't.
     pub fn sound_words(&self) -> [&str; 2] {
         ["--sound-sock", &self.sound]
+    }
+
+    /// What it has besides for a Linux guest: a port of the name that the guest's clipboard helper looks for,
+    /// as on a Linux host. Windows has no driver of its own for the device, so a Windows guest gets none.
+    pub fn clipboard_words(&self) -> [String; 2] {
+        ["--virtio-serial-port".into(), format!("{CLIPBOARD_PORT}={}", self.clipboard)]
     }
 
     /// What the VMM has besides once the camera's pipe is there.

@@ -286,3 +286,111 @@ fn every_key_a_window_has_gets_a_number_of_its_own_that_the_vmm_knows_it_by() {
     assert_eq!(name_of(194), Some(json!({"type": "qcode", "data": "f24"})));
     assert_eq!((number(164), number(158)), (Some(0xa2), Some(0xea)), "play/pause, and back");
 }
+
+#[test]
+fn a_pause_holds_back_what_comes_after_it_and_nothing_else() {
+    const LENGTH: Duration = Duration::from_millis(300);
+    let (input, pipe) = started();
+    let (sender, commands) = channel();
+    let serving = thread::spawn(move || answer_all(pipe, &sender));
+    wait_until(|| input.shared.queue().open);
+    assert_eq!(commands.recv_timeout(LIMIT).unwrap()["execute"], "qmp_capabilities");
+    assert_eq!(commands.recv_timeout(LIMIT).unwrap()["execute"], "query-mice");
+    let started = Instant::now();
+    let ctrl = Input::Key { code: 29, down: true };
+    input.send(ctrl, None);
+    input.pause(LENGTH, None);
+    input.send(key(true), None);
+    input.send(key(false), None);
+    assert_eq!(next(&commands), words_of(ctrl));
+    // The key and its release may come in one command or two.
+    let mut later = next(&commands);
+    assert!(started.elapsed() >= LENGTH, "it didn't wait");
+    if later.len() == 1 {
+        later.extend(next(&commands));
+    }
+    assert_eq!(later, [words_of(key(true)), words_of(key(false))].concat());
+
+    // Two that are asked for while the VMM is busy with neither are both kept.
+    let started = Instant::now();
+    for _ in 0..2 {
+        input.send(ctrl, None);
+        input.pause(LENGTH, None);
+    }
+    input.send(key(true), None);
+    let mut told = Vec::new();
+    while told.len() < 3 {
+        told.extend(next(&commands));
+        assert!(told.len() < 2 || started.elapsed() >= LENGTH, "the first one is lost");
+    }
+    assert!(started.elapsed() >= 2 * LENGTH, "one of them is lost");
+    assert_eq!(told, [words_of(ctrl), words_of(ctrl), words_of(key(true))].concat());
+
+    // A viewer that closes doesn't wait for it.
+    let started = Instant::now();
+    input.pause(LIMIT, None);
+    drop(input);
+    assert!(started.elapsed() < LIMIT / 2, "it waited");
+    serving.join().unwrap();
+}
+
+#[test]
+fn a_key_that_waits_for_an_answer_goes_once_it_is_here_and_the_later_ones_behind_it() {
+    const REST: Duration = Duration::from_millis(100);
+    let (input, pipe) = started();
+    let (sender, commands) = channel();
+    let serving = thread::spawn(move || answer_all(pipe, &sender));
+    wait_until(|| input.shared.queue().open);
+    assert_eq!(commands.recv_timeout(LIMIT).unwrap()["execute"], "qmp_capabilities");
+    assert_eq!(commands.recv_timeout(LIMIT).unwrap()["execute"], "query-mice");
+    let other = Input::Key { code: 48, down: true };
+    let started = Instant::now();
+    input.pause(LIMIT, Some(2));
+    input.send(key(true), None);
+    input.send(other, None);
+    wait_until(|| input.shared.queue().waits.is_some());
+    // An earlier text's isn't the one.
+    input.answered(1, started);
+    assert!(commands.recv_timeout(REST).is_err(), "it didn't wait");
+    let answered = Instant::now();
+    input.answered(2, answered + REST);
+    let mut told = next(&commands);
+    assert!(answered.elapsed() >= REST, "it had no rest");
+    if told.len() == 1 {
+        told.extend(next(&commands));
+    }
+    assert_eq!(told, [words_of(key(true)), words_of(other)].concat());
+
+    // The answer to a later text, while the key isn't even next.
+    input.pause(REST, None);
+    input.send(other, None);
+    input.pause(LIMIT, Some(3));
+    input.send(key(true), None);
+    input.answered(4, started);
+    assert_eq!([next(&commands), next(&commands)].concat(), [words_of(other), words_of(key(true))].concat());
+    assert!(started.elapsed() < LIMIT, "it waited for nothing");
+    drop(input);
+    serving.join().unwrap();
+}
+
+/// Another window may have the input meanwhile, but not before the key that waits is sent.
+#[test]
+fn whose_turn_it_is_waits_only_for_a_key_that_waits() {
+    let (input, pipe) = started();
+    let (sender, commands) = channel();
+    let serving = thread::spawn(move || answer_all(pipe, &sender));
+    wait_until(|| input.shared.queue().open);
+    let started = Instant::now();
+    input.pause(LIMIT, Some(1));
+    input.typed_in(true);
+    assert_eq!(next_command(&commands), turn(true));
+    input.send(key(true), None);
+    input.typed_in(false);
+    assert!(commands.recv_timeout(Duration::from_millis(100)).is_err(), "it left before the key");
+    input.answered(1, Instant::now());
+    assert_eq!(next(&commands), words_of(key(true)));
+    assert_eq!(next_command(&commands), turn(false));
+    assert!(started.elapsed() < LIMIT, "it waited for nothing");
+    drop(input);
+    serving.join().unwrap();
+}
