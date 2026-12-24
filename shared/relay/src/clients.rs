@@ -158,7 +158,15 @@ fn answer_allowed(config: &crate::Config, from: SocketAddr) -> bool {
 /// leaving the table can be lost. That takes the device having been silent for the whole idle time.
 fn carry_out(shared: &Arc<Shared>, client: &Arc<Client>) {
     let mut buffer = vec![0u8; 65_535];
-    loop {
+    // Both are looked at in every round, also while datagrams keep coming.
+    while !shared.stop.load(Acquire) {
+        let since_start = shared.started.elapsed();
+        if client.idle(since_start) >= shared.config.idle_timeout
+            || client.unanswered(since_start, shared.config.unanswered_timeout)
+        {
+            expire(shared, client);
+            return;
+        }
         match client.upstream.recv_from(&mut buffer) {
             Ok((_, from)) if !answer_allowed(&shared.config, from) => {
                 shared.stats.stranger();
@@ -170,19 +178,11 @@ fn carry_out(shared: &Arc<Shared>, client: &Arc<Client>) {
                 }
                 Err(_) => shared.stats.error(),
             },
-            Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
-                if shared.stop.load(Acquire) {
-                    return;
-                }
-                let since_start = shared.started.elapsed();
-                if client.idle(since_start) >= shared.config.idle_timeout
-                    || client.unanswered(since_start, shared.config.unanswered_timeout)
-                {
-                    expire(shared, client);
-                    return;
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+                ) => {}
             // Windows says here that an earlier send was refused, as `ConnectionReset`, when nothing
             // listens on the guest's port. The socket still works, and the next datagram may find it.
             Err(_) => shared.stats.error(),

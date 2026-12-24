@@ -4,6 +4,7 @@
 use super::native_vmm_live::build::{DATA_AT, calls, initrd, program};
 use super::native_vmm_live::guest::{forever, jump};
 use super::native_vmm_live::needs::{for_every_container, vmm_and_kernel};
+use super::native_vmm_live::own_name;
 use super::network::{log, problems, start_and_run};
 use super::*;
 use guesthouse_control::Forward;
@@ -12,9 +13,10 @@ use guesthouse_host_windows::record::Record;
 use guesthouse_host_windows::windows::native_vmm::{self, Parts, Running};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const NAME: &str = "win";
+static NAME: LazyLock<String> = LazyLock::new(|| own_name("pause"));
 const LIMIT: Duration = Duration::from_secs(120);
 const LISTENS: &str = "guesthouse: the guest listens";
 /// Each connection to the first port gets one record. One connection to the second gets one for each byte.
@@ -112,7 +114,8 @@ impl Clocks {
 
 fn connect(port: u16) -> TcpStream {
     let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
-    stream.set_read_timeout(Some(LIMIT)).unwrap();
+    // A pause may come before the answer.
+    stream.set_read_timeout(Some(2 * LIMIT)).unwrap();
     stream
 }
 
@@ -130,14 +133,25 @@ struct Ends(Arc<Running>);
 
 impl Drop for Ends {
     fn drop(&mut self) {
-        self.0.end(&vm_id(NAME));
+        self.0.end(&vm_id(&NAME));
     }
 }
 
 #[test]
 fn a_guest_goes_on_where_it_was_with_its_network_its_disk_and_its_time() {
+    goes_on("pause-live", [1, 8]);
+}
+
+/// Longer than the guest's network waits for an answer of its.
+#[test]
+#[ignore = "it takes four minutes"]
+fn a_guest_goes_on_after_minutes_too() {
+    goes_on("pause-long-live", [60, 150]);
+}
+
+fn goes_on(called: &str, seconds: [u64; 2]) {
     let Some((vmm, kernel)) = vmm_and_kernel() else { return };
-    let files_at = std::env::temp_dir().join(format!("gh-requests-pause-live-{}", std::process::id()));
+    let files_at = std::env::temp_dir().join(format!("gh-requests-{called}-{}", std::process::id()));
     let start = Start::Kernel {
         kernel: files_at.join("kernel"),
         initrd: files_at.join("initrd"),
@@ -164,7 +178,7 @@ fn a_guest_goes_on_where_it_was_with_its_network_its_disk_and_its_time() {
         pauses: Some(pauses),
         ..Pretend::default()
     };
-    let setup = setup("pause-live", work);
+    let setup = setup(called, work);
     assert_eq!(setup.root, files_at);
     fs::copy(kernel, files_at.join("kernel")).unwrap();
     fs::write(files_at.join("initrd"), files()).unwrap();
@@ -173,7 +187,7 @@ fn a_guest_goes_on_where_it_was_with_its_network_its_disk_and_its_time() {
     }
 
     let service = &setup.service;
-    let machine = NewMachine { card: Card::None, ..new_machine(&setup, NAME) };
+    let machine = NewMachine { card: Card::None, ..new_machine(&setup, &NAME) };
     assert_eq!(ask(service, Request::Create { machine }).last(), Some(&Answer::Done { reason: None }));
     let free = PORTS.map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
     let ports = free.map(|listener| listener.local_addr().unwrap().port());
@@ -182,28 +196,28 @@ fn a_guest_goes_on_where_it_was_with_its_network_its_disk_and_its_time() {
         vmm_backend: VmmBackend::Native,
         ..hardware(2048, Card::None)
     };
-    assert_eq!(change(service, settings), [Answer::Ok]);
+    assert_eq!(ask(service, Request::Change { name: NAME.clone(), settings }), [Answer::Ok]);
     // The first is SSH's, which leads there anyway. The port that the service chose for it may be another program's.
-    service.machines().lock().get_mut(NAME).unwrap().settings.ssh_port = Some(ports[0]);
+    service.machines().lock().get_mut(NAME.as_str()).unwrap().settings.ssh_port = Some(ports[0]);
     // What a set-up machine has, in place of what the pretended setup made.
-    let disk = service.machines().store.disk(NAME);
+    let disk = service.machines().store.disk(&NAME);
     fs::remove_file(&disk).unwrap();
     guesthouse_hcs::disk::create_vhdx(&disk, 1 << 30).unwrap();
     Record { guest: Guest::Linux, installed: true, ..Record::default() }.save(&disk).unwrap();
 
     let begin = || {
         let heard =
-            || log(service, NAME).iter().filter(|said| **said == Event::Guest(LISTENS.into())).count();
+            || log(service, &NAME).iter().filter(|said| **said == Event::Guest(LISTENS.into())).count();
         let before = heard();
-        start_and_run(service, NAME);
+        start_and_run(service, &NAME);
         let waited = Instant::now();
         while heard() == before {
-            assert!(waited.elapsed() < LIMIT, "{:?}", log(service, NAME));
+            assert!(waited.elapsed() < LIMIT, "{:?}", log(service, &NAME));
             thread::sleep(Duration::from_millis(20));
         }
     };
     let pause = || {
-        assert_eq!(ask(service, Request::Pause { name: NAME.into() }), [Answer::Ok]);
+        assert_eq!(ask(service, Request::Pause { name: NAME.clone() }), [Answer::Ok]);
         assert_eq!(status(service)[0].state, State::Paused);
     };
     begin();
@@ -235,14 +249,13 @@ fn a_guest_goes_on_where_it_was_with_its_network_its_disk_and_its_time() {
         }
         let _over = Over(&over);
         let mut before = asks();
-        for length in [Duration::from_secs(1), Duration::from_secs(8)] {
-            let behind = before.behind();
+        for length in seconds.map(Duration::from_secs) {
             let took = Instant::now();
             pause();
             println!("paused after {:?}", took.elapsed());
             let held = Instant::now();
             thread::sleep(length);
-            assert_eq!(ask(service, Request::Continue { name: NAME.into() }), [Answer::Ok]);
+            assert_eq!(ask(service, Request::Continue { name: NAME.clone() }), [Answer::Ok]);
             let held = held.elapsed().as_secs_f64();
             let went_on = Instant::now();
             assert_eq!(status(service)[0].state, State::Running);
@@ -256,9 +269,14 @@ fn a_guest_goes_on_where_it_was_with_its_network_its_disk_and_its_time() {
             // It didn't notice: its own time stood still.
             let passed = after.start - before.start;
             assert!(passed < took.elapsed().as_secs_f64() - held + 0.25, "{passed} s of {held}");
-            // Its wall clock did too, unless something in the guest is told the time.
-            let lost = after.behind() - behind;
-            assert!((-1.0..held + 1.0).contains(&lost), "{lost} s for {held}");
+            // Its wall clock did too, until the VMM told it the time.
+            let mut now = after;
+            while now.behind().abs() > 1.0 {
+                assert!(went_on.elapsed() < Duration::from_secs(15), "{:.3} s behind", now.behind());
+                thread::sleep(Duration::from_millis(20));
+                now = asks();
+            }
+            println!("its clock is right {:?} later, {:.3} s behind", went_on.elapsed(), now.behind());
             before = asks();
         }
         // Paused, it hears nothing, and answers what it was asked once it goes on.
@@ -268,27 +286,29 @@ fn a_guest_goes_on_where_it_was_with_its_network_its_disk_and_its_time() {
         let error = next(&mut late).unwrap_err();
         assert!(matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock), "{error}");
         late.set_read_timeout(Some(LIMIT)).unwrap();
-        assert_eq!(ask(service, Request::Continue { name: NAME.into() }), [Answer::Ok]);
+        assert_eq!(ask(service, Request::Continue { name: NAME.clone() }), [Answer::Ok]);
         Clocks::of(&next(&mut late).unwrap());
         over.store(true, Ordering::SeqCst);
         println!("{} visits", visits.join().unwrap());
 
-        // Asked to shut down, a paused one goes on. This guest does nothing about it, so it's stopped at once then.
+        // Asked to shut down, a paused one goes on, and then turns itself off. It has nobody who hears its power
+        // button, so it's also asked by force, which its kernel hears.
+        let last = asks();
         pause();
-        ask(service, Request::Stop { name: NAME.into() });
-        wait_for(service, NAME, State::Stopping);
-        asks()
+        ask(service, Request::Stop { name: NAME.clone() });
+        running.hurry(&vm_id(&NAME));
+        last
     });
-    let ends_now = || {
-        ask(service, Request::Stop { name: NAME.into() });
+    let is_off_within = |limit| {
         let waited = Instant::now();
-        while !service.machines().lock()[NAME].idle() {
-            assert!(waited.elapsed() < LIMIT, "{:?}", log(service, NAME));
+        while !service.machines().lock()[NAME.as_str()].idle() {
+            assert!(waited.elapsed() < limit, "{:?}", log(service, &NAME));
             thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(status(service)[0].state, State::Off);
+        waited.elapsed()
     };
-    ends_now();
+    println!("off {:?} after it was asked to", is_off_within(Duration::from_secs(20)));
     // What it said last is on its disk.
     let kept = fs::read(&disk).unwrap();
     let mut records = kept.windows(16).enumerate().filter(|(_, bytes)| bytes == MARK).map(|(at, _)| at);
@@ -298,13 +318,8 @@ fn a_guest_goes_on_where_it_was_with_its_network_its_disk_and_its_time() {
     begin();
     visit(ports[0]);
     pause();
-    running.end(&vm_id(NAME)).unwrap().unwrap();
-    let waited = Instant::now();
-    while !service.machines().lock()[NAME].idle() {
-        assert!(waited.elapsed() < LIMIT, "{:?}", log(service, NAME));
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert_eq!(status(service)[0].state, State::Off);
-    assert_eq!(problems(service, NAME), [""; 0]);
+    running.end(&vm_id(&NAME)).unwrap().unwrap();
+    is_off_within(LIMIT);
+    assert_eq!(problems(service, &NAME), [""; 0]);
     drop(ends);
 }

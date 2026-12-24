@@ -1,8 +1,8 @@
 //! What a machine is wished to do, and asking its guest for it, from the wish until the guest has gone.
 //!
-//! The VMM asks by Hyper-V's shutdown service, which Windows has, and presses the power button of a guest that has
-//! none, refuses or doesn't answer. It says which in the machine's log. So here a guest is only asked to go, and
-//! asked a second time.
+//! The VMM asks by Hyper-V's shutdown service, which Windows and Linux have, and presses the power button of a guest
+//! that has none, refuses or doesn't answer. It says which in the machine's log. So here a guest is only asked to go,
+//! and asked a second time.
 
 use super::Vmm;
 use crate::events::{Sink, State};

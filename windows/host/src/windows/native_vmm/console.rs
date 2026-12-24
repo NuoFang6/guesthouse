@@ -3,6 +3,7 @@
 use crate::events::Sink;
 use crate::guest_ctl::{GuestCtl, read_lines};
 use crate::windows::boot::relay;
+use crate::windows::reader::{GRACE, read_to_the_end};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -29,10 +30,10 @@ pub(super) fn read_guest(
     if !jail {
         return read_lines(console, on_line, sink, ctl);
     }
+    let over = Arc::clone(&console.over);
     match relay(console) {
         Ok((jailed, lines)) => {
-            read_lines(lines, on_line, sink, ctl);
-            let _ = jailed.wait();
+            read_to_the_end(&jailed, &over, GRACE, || read_lines(lines, on_line, sink, ctl));
         }
         Err(error) => sink.problem(format!(
             "What the guest writes on its serial port isn't shown, as its reader couldn't be jailed: {error}"

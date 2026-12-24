@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use crate::error::VmmError;
 use crate::mem::GuestMemory;
 
-use channel::{Binding, Offer, Worker};
+use channel::{Binding, Late, Offer, Worker};
 use gpadl::Gpadls;
 pub use gpadl::GuestBuffer;
 use proto::{Contact, MAX_PENDING};
@@ -442,6 +442,7 @@ struct Bus {
     gpadls: Gpadls,
     pending: VecDeque<(u32, Vec<u8>)>,
     worker: Option<Worker>,
+    late: Arc<Late>,
     stopped: bool,
 }
 
@@ -524,15 +525,31 @@ impl VmbusBridge {
             return Err(io::Error::other("VMBus is shut down"));
         }
         if bus.worker.is_none() {
-            bus.worker = Some(Worker::start(Arc::downgrade(&self.bus), self.synic.clone(), &bus.offers)?);
+            let (weak, late) = (Arc::downgrade(&self.bus), bus.late.clone());
+            bus.worker = Some(Worker::start(weak, self.synic.clone(), &bus.offers, late)?);
         }
         Ok(())
     }
 
     // Keep only a weak bus reference on the worker so the bridge can always
     // shut it down and join it when the last owner drops the bridge.
-    fn retry_pending(bus: &Mutex<Bus>, synic: &dyn SynicBackend) {
-        bus.lock().unwrap().drain(synic);
+    fn retry_pending(bus: &Mutex<Bus>, synic: &dyn SynicBackend, late: &Late) {
+        if bus.lock().unwrap().drain(synic) {
+            late.ask();
+        }
+    }
+
+    /// Give the guest what it didn't take before. Says whether it still doesn't take all of it.
+    fn give_again(bus: &Mutex<Bus>, synic: &dyn SynicBackend) -> bool {
+        let mut bus = bus.lock().unwrap();
+        let mut owes = bus.drain(synic);
+        let open: Vec<_> = bus.offers.iter().filter_map(|offer| offer.open.clone()).collect();
+        // A device can hold a channel's rings for a while, and the guest's calls need the bus meanwhile.
+        drop(bus);
+        for binding in open {
+            owes |= binding.signal_again();
+        }
+        owes
     }
 
     /// Close every channel and forget the guest's contact, keeping devices, worker and offers.
@@ -583,8 +600,8 @@ impl VmbusExitHandler for VmbusBridge {
         self.synic.on_synic_msr(update);
         let mut bus = self.bus.lock().unwrap();
         bus.observe_vp(update.vcpu_idx);
-        if update.msr == HV_X64_MSR_EOM {
-            bus.drain(self.synic.as_ref());
+        if update.msr == HV_X64_MSR_EOM && bus.drain(self.synic.as_ref()) {
+            bus.late.ask();
         }
     }
 

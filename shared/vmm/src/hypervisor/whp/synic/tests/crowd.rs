@@ -11,20 +11,20 @@ use crate::devices::vmbus::{HvTimeSync, VmbusChannelConfig, VmbusChannelHandle, 
 const CPUS: u32 = 4;
 // More of the guest's memory.
 const RINGS: u64 = 0x1_0000; // Four pages.
-const POSTS: u64 = 0x1_4000; // 256 bytes for each message.
+pub(super) const POSTS: u64 = 0x1_4000; // 256 bytes for each message.
 const PAGES: u64 = 0x1_8000; // Two for each processor, for its messages and events.
 const PROGRAMS: u64 = 0x2_0000; // Four for each.
 
 // The messages, at their place in `POSTS`.
-const CONTACT: u64 = 0;
-const REQUEST_OFFERS: u64 = 1;
-const GIVE_RINGS: u64 = 2;
-const OPEN: u64 = 3;
+pub(super) const CONTACT: u64 = 0;
+pub(super) const REQUEST_OFFERS: u64 = 1;
+pub(super) const GIVE_RINGS: u64 = 2;
+pub(super) const OPEN: u64 = 3;
 const CLOSE: u64 = 4;
 const TAKE_RINGS_BACK: u64 = 5;
 const UNLOAD: u64 = 6;
 
-fn write_messages(mem: &GuestMemory) {
+pub(super) fn write_messages(mem: &GuestMemory) {
     let page = |n| (RINGS / 4096) as u32 + n;
     let mut open = vec![0; 35];
     open[..5].copy_from_slice(&[1, 1, 1, 0, 2]);
