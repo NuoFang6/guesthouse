@@ -783,7 +783,11 @@ impl NetEngine {
             };
             let dns_idle_expired = conn.dns_filter.is_some() && idle >= TCP_HALF_OPEN_TIMEOUT;
             let stale_idle = !conn.is_hostfwd && idle >= TCP_FORGOTTEN_TIMEOUT;
-            if clean_done {
+            if clean_done && state == TcpState::TimeWait && self.dev.tx_sink.kept_back {
+                // The answer to the guest's FIN may be among what had no room yet, and it would go with the
+                // connection. The guest would then ask for it again and again.
+                self.tcp_reap_needed = true;
+            } else if clean_done {
                 to_remove.push((id, false));
             } else if half_open_expired || dns_idle_expired || stale_idle {
                 to_remove.push((id, true));
