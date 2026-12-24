@@ -18,6 +18,7 @@ mod keeper;
 mod needs;
 mod sound;
 mod stops;
+mod tpm;
 
 /// A folder of the test's own, gone with it.
 struct Folder(PathBuf);
@@ -43,6 +44,7 @@ impl Folder {
             keeper: Keeper::Nothing,
             sound_helper: None,
             network: None,
+            tpm: None,
             line: vec!["/d".into(), "/c".into(), batch.into()],
             console_log: self.path("console.log"),
             // It has no pipe to answer on.
@@ -298,7 +300,8 @@ fn a_forward_that_cannot_be_made_is_left_out() {
     let start =
         Start::Kernel { kernel: folder.path("kernel"), initrd: folder.path("initrd"), append: "".into() };
     let vmm = PathBuf::from(std::env::var_os("ComSpec").unwrap());
-    let running = Running::with(Parts { vmm, sound_helper: None, start: Some(start) });
+    let running =
+        Running::with(Parts { vmm, sound_helper: None, tpm: folder.path("none"), start: Some(start) });
     let ready = ready(&settings, &running).unwrap();
     assert_eq!(ready.network.unwrap().forwards, [(ssh, 22), (free, 80)]);
     let [Event::Note(way), Event::Note(leads), Event::Problem(is_busy), Event::Problem(is_ssh)] =
@@ -324,7 +327,7 @@ fn a_pc_without_the_program_does_not_have_the_vmm() {
 /// The real VMM with a Linux guest that has a raw disk and runs `program`. Nothing where this PC has not
 /// all it takes.
 fn real(folder: &Folder, program: Vec<u8>) -> Option<Ready> {
-    real_with(folder, program, real_settings(folder), None)
+    real_with(folder, program, real_settings(folder), None, None)
 }
 
 fn real_settings(folder: &Folder) -> BootSettings {
@@ -339,12 +342,14 @@ fn real_settings(folder: &Folder) -> BootSettings {
     }
 }
 
-/// The same machine again, if it was there before.
+/// The same machine again, if it was there before. With the program of a TPM it's one with that, as only a
+/// machine is that is said to have Windows.
 fn real_with(
     folder: &Folder,
     program: Vec<u8>,
     settings: BootSettings,
     sound_helper: Option<PathBuf>,
+    tpm: Option<PathBuf>,
 ) -> Option<Ready> {
     let (vmm, kernel) = vmm_and_kernel()?;
     let initrd = folder.path("initrd");
@@ -359,9 +364,11 @@ fn real_with(
         for_every_container(installed);
     }
     let start = Some(Start::Kernel { kernel, initrd, append: "console=ttyS0 panic=-1".into() });
-    let record = Record { guest: Guest::Linux, installed: true, ..Record::load(&settings.disk).unwrap() };
+    let guest = if tpm.is_some() { Guest::Windows } else { Guest::Linux };
+    let record = Record { guest, installed: true, ..Record::load(&settings.disk).unwrap() };
     record.save(&settings.disk).unwrap();
-    Some(ready(&settings, &Running::with(Parts { vmm, sound_helper, start })).unwrap())
+    let tpm = tpm.unwrap_or_else(|| folder.path("none"));
+    Some(ready(&settings, &Running::with(Parts { vmm, sound_helper, tpm, start })).unwrap())
 }
 
 struct Ends<'a>(&'a Watched, &'a str);

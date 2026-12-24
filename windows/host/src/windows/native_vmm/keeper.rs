@@ -2,6 +2,7 @@
 //!
 //! Each machine's VMM is in a jail of its own, which lets it at the machine's files and at nothing else of the
 //! user's. It can connect to nothing in there, so the guest's network is another program in another jail.
+//! It can start nothing either, so a Windows guest's TPM is started beside it, in a jail of its own.
 //! Direct3D doesn't start in there, so the VMM puts the guest's picture in memory that it shares with the viewers.
 //! Neither can it open what it's given by name, so it inherits all of this.
 
@@ -15,6 +16,7 @@ use guesthouse_hcs::handles::{Rights, copy, shared_memory};
 #[cfg(test)]
 use guesthouse_hcs::process::Process;
 use guesthouse_jail::windows::{Handles, Jail, Jailed};
+use guesthouse_tpm::windows::{BesideVmm, Started, open_alone};
 use kosm_bus_host::NetHostFwd;
 use kosm_bus_host::net::{NetHelperProgram, NetHelperSetup, StartedNetHelper, start_net_helper};
 use std::ffi::OsStr;
@@ -98,10 +100,15 @@ impl Keeper {
         }
     }
 
-    /// Starts what the VMM needs beside it. `program` is the VMM's.
-    pub(super) fn beside(&self, program: &Path, network: Option<&GuestNetwork>) -> Result<Beside, String> {
+    /// Starts what the VMM needs beside it. `program` is the VMM's, and `tpm` the full TPM's with its state.
+    pub(super) fn beside(
+        &self,
+        program: &Path,
+        network: Option<&GuestNetwork>,
+        tpm: Option<(&Path, &Path)>,
+    ) -> Result<Beside, String> {
         match self {
-            Keeper::Jail { machine, .. } => Beside::start(program, network, *machine),
+            Keeper::Jail { machine, .. } => Beside::start(program, network, tpm, *machine),
             #[cfg(test)]
             Keeper::Nothing => Ok(Beside::default()),
         }
@@ -175,11 +182,30 @@ pub(super) struct Beside {
     /// What the VMM inherits, and what its command line says of that.
     pub(super) handles: Vec<OwnedHandle>,
     pub(super) words: Vec<String>,
+    /// The last to go, as it waits for the end of all who have a handle from above. Its state is free then, for the
+    /// machine's next start.
+    tpm: Option<BesideVmm>,
 }
 
 impl Beside {
-    fn start(program: &Path, network: Option<&GuestNetwork>, machine: u128) -> Result<Self, String> {
+    fn start(
+        program: &Path,
+        network: Option<&GuestNetwork>,
+        tpm: Option<(&Path, &Path)>,
+        machine: u128,
+    ) -> Result<Self, String> {
         let mut beside = Self::default();
+        if let Some((program, state)) = tpm {
+            // The VMM isn't let at the state, and isn't told where it is.
+            let (tpm, for_vmm) = open_alone(state)
+                .and_then(|state| guesthouse_tpm::windows::start(program, state))
+                .and_then(Started::for_vmm)
+                .map_err(|error| format!("The machine's TPM didn't start: {error}"))?;
+            beside.tpm = Some(tpm);
+            let (handles, option) = for_vmm.into_parts();
+            beside.handles.extend(handles);
+            beside.words.extend(["--tpm-handles".to_owned(), option]);
+        }
         if let Some(network) = network {
             let started = start_network(program, network, machine)
                 .map_err(|error| format!("The guest's network didn't start: {error}"))?;

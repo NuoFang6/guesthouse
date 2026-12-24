@@ -13,7 +13,8 @@ const PORT: &str = "GH_TEST_ENDS_PORT";
 /// What it says before the names of the pipes, once the guest runs.
 const RUNS: &str = "it runs with ";
 
-/// A machine with all that is started beside a VMM. Its port has to be free, or it would be left out.
+/// A machine with all that is started beside a VMM, with the full TPM too if there is one here. Its port has to be
+/// free, or it would be left out.
 fn machine(folder: &Folder, program: Vec<u8>, port: u16) -> Option<Ready> {
     let settings = BootSettings {
         name: NAME.into(),
@@ -21,7 +22,11 @@ fn machine(folder: &Folder, program: Vec<u8>, port: u16) -> Option<Ready> {
         forwards: vec![Forward { host_port: port, guest_port: 80 }],
         ..real_settings(folder)
     };
-    let ready = real_with(folder, program, settings, built(SOUND_HELPER))?;
+    let tpm = tpm::program();
+    if tpm.is_some() && !tpm::state_in(folder).exists() {
+        tpm::make_state(folder, Kind::Full);
+    }
+    let ready = real_with(folder, program, settings, built(SOUND_HELPER), tpm)?;
     assert_eq!(ready.network.as_ref().unwrap().forwards, [(port, 80)], "something still has the port");
     Some(ready)
 }
@@ -45,11 +50,12 @@ fn is_there(pipe: &str) -> bool {
     fs::read_dir(PIPES).unwrap().any(|there| there.unwrap().file_name() == pipe)
 }
 
-/// Waits until the VMM, the network and the sound helper have gone, by what each of them has.
-fn wait_until_all_is_gone(control: &str, sound: &str, port: u16) {
+/// Waits until the VMM, the network, the sound helper and the TPM have gone, by what each of them has.
+fn wait_until_all_is_gone(folder: &Folder, control: &str, sound: &str, port: u16) {
     until("the VMM goes on", || !is_there(control));
     until("the sound helper goes on", || !is_there(sound));
     until("the network goes on", || port_free(port));
+    until("the TPM goes on", || tpm::is_free(folder));
 }
 
 /// The same machine again, with the disk that it had, to its guest's own end.
@@ -84,7 +90,7 @@ fn a_machine_whose_vmm_is_killed_leaves_nothing_behind_and_starts_again() {
         assert_eq!(ran.is_err(), crashes, "{ran:?}");
         // Without a wait: whoever hears that it has ended may start it.
         starts_again(&folder, port);
-        wait_until_all_is_gone(&pipes.control, &pipes.sound, port);
+        wait_until_all_is_gone(&folder, &pipes.control, &pipes.sound, port);
     }
 }
 
@@ -129,6 +135,6 @@ fn a_machine_whose_service_is_killed_leaves_nothing_behind_and_starts_again() {
     service.wait().unwrap();
     let pipes = pipes.expect("its guest never ran");
     let (control, sound) = pipes.split_once(' ').unwrap();
-    wait_until_all_is_gone(control, sound, port);
+    wait_until_all_is_gone(&folder, control, sound, port);
     starts_again(&folder, port);
 }

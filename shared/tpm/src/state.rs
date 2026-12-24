@@ -2,7 +2,7 @@
 //! The file in which a TPM keeps its state from one start of the machine to the next.
 //!
 //! Somebody's disk is locked with what is in it. So a file that can't be read is refused, and a new TPM never
-//! takes the place of an old one by itself: making one is a step of its own, [`write_new`].
+//! takes the place of an old one by itself: making one is a step of its own, [`make`].
 //!
 //! The file begins with a head that never changes. After it are two places for a state, and a new state goes
 //! to the one that doesn't have the last. If the power fails in the middle of that, the last one is still
@@ -20,6 +20,7 @@ mod pace;
 
 use std::fs::File;
 use std::io;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
@@ -238,6 +239,25 @@ pub fn write_new(storage: &dyn Storage, kind: Kind, id: &Id, state: &[u8]) -> io
     // Last, so that a file that was never finished doesn't look like one that was.
     storage.write(&head, 0)?;
     storage.flush()
+}
+
+/// Makes the file at `path` for a new TPM with `state`, which for a new full one is empty. `create` makes the file, for
+/// its owner alone, and leaves one that is there as it is. The `id` is random.
+pub fn make(
+    path: &Path,
+    kind: Kind,
+    id: &Id,
+    state: &[u8],
+    create: impl FnOnce(&Path) -> io::Result<File>,
+) -> io::Result<()> {
+    let file = create(path)?;
+    let written = write_new(&file, kind, id, state);
+    drop(file);
+    if written.is_err() {
+        // It was made just now, by this call, and nothing has used it.
+        let _ = std::fs::remove_file(path);
+    }
+    written
 }
 
 /// The state in a place and its number, if it is whole.

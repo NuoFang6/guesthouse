@@ -40,11 +40,12 @@ serde_json = "1"
 # This PC's addresses, which a guest lets reach its screen's port.
 if-addrs = "0.16"
 
-# The jail that the serial relay, Guesthouse's own VMM and a guest's network run in, how that network is
+# The jail that the serial relay, Guesthouse's own VMM, a guest's network and its TPM run in, how those two are
 # started, and the memory with a guest's pictures.
 [target.'cfg(windows)'.dependencies]
 guesthouse-jail.workspace = true
 guesthouse-kosm-bus-host = { path = "../../mac/kosm-bus-host" }
+guesthouse-tpm = { path = "../../shared/tpm" }
 guesthouse-frames-core.workspace = true
 
 # The VMM's own reading of a command line, which the tests hold the one made here to.

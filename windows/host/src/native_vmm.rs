@@ -23,6 +23,20 @@ const HYPER_V: &str = "off";
 /// Where a Linux guest's sshd listens on its network.
 const SSH: u16 = 22;
 
+/// Which TPM a Windows guest has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tpm {
+    /// The small one that is built into the VMM. Windows makes no keys in it.
+    BuiltIn,
+    /// The full one, which is a program of its own.
+    Full,
+}
+
+/// Where the TPM of the machine with this disk keeps its state. That of its Hyper-V one is with the firmware's.
+pub fn tpm_state(disk: &Path) -> PathBuf {
+    disk.with_extension("tpm")
+}
+
 /// What a guest starts from. All but the firmware's variables is the same for every machine, and is where
 /// Windows lets every container read it, as the VMM's own program has to be.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +105,8 @@ impl Pipes {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
     pub start: Option<Start>,
+    /// The one that made the state beside the machine's disk, if there is a state.
+    pub tpm: Option<Tpm>,
     /// Whether it's started in a jail, where it gets at the machine's files and nothing else.
     pub has_few_rights: bool,
     /// Where the VMM keeps what the guest writes on its serial port.
@@ -113,6 +129,9 @@ pub struct Needs {
     /// machine's folder, as it's the service that lets a guest's program at them, which may change any file.
     pub files: Vec<(PathBuf, Use)>,
     pub network: Option<GuestNetwork>,
+    /// The state of the full TPM, which is another program beside the VMM. It's for that one alone, and so isn't
+    /// among the files.
+    pub tpm: Option<PathBuf>,
 }
 
 /// The guest's network, which another program beside the VMM is.
@@ -169,6 +188,13 @@ pub fn needs(settings: &BootSettings, record: &Record, launch: &Launch) -> Resul
         let path = disk.to_str().ok_or_else(|| format!("{} isn't written in Unicode.", disk.display()))?;
         push("--disk-spec", json!({"path": path, "read_only": read_only}).to_string().into());
     }
+    let tpm = launch.tpm.filter(|_| has_a_tpm(settings, record)).map(|tpm| (tpm, tpm_state(&settings.disk)));
+    if let Some((Tpm::BuiltIn, state)) = &tpm {
+        push("--tpm-builtin", "1".into());
+        push("--tpm-state", state.into());
+        lets_at(state, Use::Changes);
+    }
+    let tpm = tpm.and_then(|(tpm, state)| (tpm == Tpm::Full).then_some(state));
     let network = if settings.network {
         let written = record.mac.as_deref().unwrap_or_default();
         let mac = address(written)
@@ -186,7 +212,12 @@ pub fn needs(settings: &BootSettings, record: &Record, launch: &Launch) -> Resul
     if let Some((file, _)) = files.iter().find(|(file, _)| !is_beside(file, &settings.disk)) {
         return Err(format!("{} isn't in the machine's folder, so the VMM isn't let at it.", file.display()));
     }
-    Ok(Needs { line, files, network })
+    Ok(Needs { line, files, network, tpm })
+}
+
+/// A Linux guest has none on Hyper-V either, whatever its settings say.
+pub fn has_a_tpm(settings: &BootSettings, record: &Record) -> bool {
+    record.guest == Guest::Windows && settings.tpm
 }
 
 /// Whether `file` is in the folder that `disk` is in, or in one there.
@@ -211,9 +242,9 @@ fn missing(settings: &BootSettings, record: &Record, launch: &Launch) -> Vec<Str
         (settings.bridge.is_some(), "it's bridged onto a network of this PC's"),
         (!settings.shares.is_empty(), "it shares folders of this PC's"),
         (settings.remote_view, "other devices may view its screen"),
-        // A Linux guest has none on Hyper-V either, whatever its settings say.
+        // It was set up on Hyper-V, which has the TPM with Windows' keys. No new one takes that one's place.
         (
-            record.guest == Guest::Windows && settings.tpm,
+            has_a_tpm(settings, record) && launch.tpm.is_none(),
             "it has a TPM, which would forget the keys that Windows keeps in it",
         ),
         (settings.nested_virtualization, "it may run virtual machines of its own"),

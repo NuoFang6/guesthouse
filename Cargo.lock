@@ -2710,6 +2710,7 @@ dependencies = [
  "guesthouse-remote-view-core",
  "guesthouse-serial-words-core",
  "guesthouse-snapshot-core",
+ "guesthouse-tpm",
  "guesthouse-vmm",
  "if-addrs 0.16.0",
  "serde",

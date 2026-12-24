@@ -4,20 +4,13 @@
 use std::io;
 use std::path::Path;
 
-use guesthouse_tpm::state::{Found, Kind, StateFile, write_new};
+use guesthouse_tpm::state::{self, Found, Kind, StateFile};
 
 /// Makes the file at `path` for a new TPM with `state`. One that is there already is left alone.
 pub(super) fn create(path: &Path, kind: Kind, state: &[u8]) -> io::Result<()> {
     let mut id = [0; 16];
     crate::os::get_random_bytes(&mut id)?;
-    let file = crate::os::create_secret(path)?;
-    let written = write_new(&file, kind, &id, state);
-    drop(file);
-    if written.is_err() {
-        // It was made just now, by this call, and nothing has used it.
-        let _ = std::fs::remove_file(path);
-    }
-    written
+    state::make(path, kind, &id, state, crate::os::create_secret)
 }
 
 /// Opens the file, which nobody else can write to until it is closed.

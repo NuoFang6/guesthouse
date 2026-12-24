@@ -11,7 +11,7 @@ use crate::events::{Event, Sink, State};
 use crate::guest_ctl::GuestCtl;
 use crate::identity::MachineId;
 use crate::machine::Guest;
-use crate::native_vmm::{GuestNetwork, Launch, Needs, Pipes, Start, needs};
+use crate::native_vmm::{GuestNetwork, Launch, Needs, Pipes, Start, Tpm, has_a_tpm, needs, tpm_state};
 use crate::printable::{LINE_LIMIT, printable};
 use crate::record::Record;
 use crate::settings::BootSettings;
@@ -25,6 +25,7 @@ use guesthouse_hcs::network::mac_from;
 use guesthouse_hcs::process::Process;
 use guesthouse_hcs::{host, serial, whp};
 use guesthouse_jail::windows::Jailed;
+use guesthouse_tpm::state::{self, Kind};
 use keeper::{Beside, Child, Keeper};
 use sound::SoundHelper;
 use std::collections::HashMap;
@@ -50,6 +51,8 @@ mod tests;
 const VMM: &str = "guesthouse-vmm.exe";
 /// What plays a guest's sound, beside it too.
 const SOUND_HELPER: &str = "guesthouse-kosm-helper.exe";
+/// The full TPM of a Windows guest, beside it too.
+const TPM: &str = "guesthouse-tpm.exe";
 /// How it ends when the guest restarts and has to be started again for that.
 const RESTARTS: u32 = 75;
 /// What it puts before all it says.
@@ -81,6 +84,8 @@ pub struct Parts {
     pub vmm: PathBuf,
     /// Without one the guests have no sound card.
     pub sound_helper: Option<PathBuf>,
+    /// The full TPM's program.
+    pub tpm: PathBuf,
     pub start: Option<Start>,
 }
 
@@ -89,7 +94,18 @@ impl Parts {
     fn installed() -> Result<Self, String> {
         let program = std::env::current_exe().map_err(|error| error.to_string())?;
         let sound_helper = Some(program.with_file_name(SOUND_HELPER));
-        Ok(Self { vmm: program.with_file_name(VMM), sound_helper, start: None })
+        let tpm = program.with_file_name(TPM);
+        Ok(Self { vmm: program.with_file_name(VMM), sound_helper, tpm, start: None })
+    }
+
+    /// The full TPM's program, for the machine with this state.
+    #[allow(clippy::disallowed_methods)] // the host's own program
+    fn with_tpm(&self, state: PathBuf) -> Result<(PathBuf, PathBuf), String> {
+        if self.tpm.is_file() {
+            Ok((self.tpm.clone(), state))
+        } else {
+            Err(format!("The machine's TPM isn't installed: there is no {}.", self.tpm.display()))
+        }
     }
 
     #[allow(clippy::disallowed_methods)] // the host's own program
@@ -236,6 +252,8 @@ struct Ready {
     /// All of the VMM's command line but its pipes, and what it's given beside them.
     line: Vec<OsString>,
     network: Option<GuestNetwork>,
+    /// The full TPM's program and its state, if the machine has that one.
+    tpm: Option<(PathBuf, PathBuf)>,
     console_log: PathBuf,
     /// How long the VMM's control pipe may take to answer once it has started.
     patience: Duration,
@@ -258,13 +276,15 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
     let parts = running.parts.clone().map_or_else(Parts::installed, Ok)?;
     let launch = Launch {
         start: parts.start.clone(),
+        tpm: if has_a_tpm(settings, &record) { tpm_of(&settings.disk)? } else { None },
         has_few_rights: keeper.is_a_jail(),
         console_log: settings.disk.with_extension("console.log"),
     };
     let (forwards, of_forwards) = forwards_to_make(settings, &record);
     let settings_now = BootSettings { forwards, ..settings.clone() };
-    let Needs { line, files, network } = needs(&settings_now, &record, &launch)?;
+    let Needs { line, files, network, tpm } = needs(&settings_now, &record, &launch)?;
     parts.has_vmm()?;
+    let tpm = tpm.map(|state| parts.with_tpm(state)).transpose()?;
     // Before a file is let to the machine by the ID.
     if record != before {
         record.save(&settings.disk)?;
@@ -287,12 +307,27 @@ fn ready(settings: &BootSettings, running: &Running) -> Result<Ready, String> {
         sound_helper,
         line,
         network,
+        tpm,
         console_log: launch.console_log,
         patience: PIPE_PATIENCE,
         restart_pause: RESTART_PAUSE,
         told,
         jail: settings.jail,
     })
+}
+
+/// Which TPM made the state beside the machine's disk. If there is none, none is made: Windows would find a TPM
+/// without its keys.
+fn tpm_of(disk: &Path) -> Result<Option<Tpm>, String> {
+    let path = tpm_state(disk);
+    match guesthouse_tpm::windows::open_alone(&path).and_then(|file| state::kind(&file)) {
+        Ok(Kind::Builtin) => Ok(Some(Tpm::BuiltIn)),
+        Ok(Kind::Full) => Ok(Some(Tpm::Full)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => {
+            Err(format!("The state of the machine's TPM can't be used ({}): {error}", path.display()))
+        }
+    }
 }
 
 fn new_id() -> Result<MachineId, String> {
@@ -409,7 +444,8 @@ fn once(
         let started = SoundHelper::start(program, &line, &pipes.sound, vmm, sink);
         started.inspect_err(|error| sink.problem(format!("It has no sound this time: {error}."))).ok()
     });
-    let mut beside = ready.keeper.beside(&ready.program, ready.network.as_ref())?;
+    let tpm = ready.tpm.as_ref().map(|(program, state)| (program.as_path(), state.as_path()));
+    let mut beside = ready.keeper.beside(&ready.program, ready.network.as_ref(), tpm)?;
     let (child, errors) = start(ready, &its_pipes, vmm, sound.is_some(), &mut beside)?;
     let words = words(errors, sink);
     let control = NativeControl::new(&pipes.control, child.id());
