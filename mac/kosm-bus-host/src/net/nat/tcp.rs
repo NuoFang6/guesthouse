@@ -135,13 +135,29 @@ impl NetEngine {
         }
         self.reap_closed_tcp();
         self.reap_expired_dgrams();
-        if !self.has_tcp_slot(per_dir_buf) {
-            self.cut_the_quietest_tcp();
-        }
+        self.make_a_tcp_slot(per_dir_buf);
         self.has_tcp_slot(per_dir_buf)
     }
 
-    /// Makes one place. A forward's connection keeps its own.
+    /// Both sides have closed it, and at most the answer to the guest's FIN is still to be sent.
+    fn has_ended(&self, conn: &TcpConn) -> bool {
+        let state = self.sockets.get::<tcp::Socket>(conn.smol_handle).state();
+        conn.pending_syn.is_none()
+            && (state == TcpState::Closed || (state == TcpState::TimeWait && conn.guest_eof && conn.host_eof))
+    }
+
+    /// Connections that have ended go first, though the guest may miss a last answer: a new one needs the place
+    /// more. If there are none, one that was quiet for long goes. A forward's keeps its place until it ends.
+    fn make_a_tcp_slot(&mut self, per_dir_buf: usize) {
+        while !self.has_tcp_slot(per_dir_buf) {
+            let ended = self.tcp_conns.iter().filter(|(_, conn)| self.has_ended(conn));
+            let Some((_, id)) = ended.map(|(&id, conn)| (conn.last_activity.elapsed(), id)).max() else {
+                return self.cut_the_quietest_tcp();
+            };
+            self.remove_tcp_conn(id);
+        }
+    }
+
     fn cut_the_quietest_tcp(&mut self) {
         let others = self.tcp_conns.iter().filter(|(_, conn)| !conn.is_hostfwd);
         let quietest = others.map(|(&id, conn)| (conn.last_activity.elapsed(), id)).max();
@@ -774,10 +790,7 @@ impl NetEngine {
             let sock = self.sockets.get::<tcp::Socket>(conn.smol_handle);
             let state = sock.state();
             let idle = conn.last_activity.elapsed();
-            let is_pending = conn.pending_syn.is_some();
-            let clean_done = !is_pending
-                && (state == TcpState::Closed
-                    || (state == TcpState::TimeWait && conn.guest_eof && conn.host_eof));
+            let clean_done = self.has_ended(conn);
             let half_open_expired = if let Some(ref p) = conn.pending_syn {
                 now >= p.deadline
             } else {
@@ -787,7 +800,11 @@ impl NetEngine {
             };
             let dns_idle_expired = conn.dns_filter.is_some() && idle >= TCP_HALF_OPEN_TIMEOUT;
             let stale_idle = !conn.is_hostfwd && idle >= TCP_FORGOTTEN_TIMEOUT;
-            if clean_done {
+            if clean_done && state == TcpState::TimeWait && self.dev.tx_sink.kept_back {
+                // The answer to the guest's FIN may be among what had no room yet, and it would go with the
+                // connection. The guest would then ask for it again and again.
+                self.tcp_reap_needed = true;
+            } else if clean_done {
                 to_remove.push((id, false));
             } else if half_open_expired || dns_idle_expired || stale_idle {
                 to_remove.push((id, true));
@@ -809,8 +826,8 @@ impl NetEngine {
         to_remove.clear();
         self.reap_tcp_scratch = to_remove;
         // A connection waits in a forward's backlog.
-        if self.forwards_paused && !self.has_tcp_slot(self.tcp_buffer_size()) {
-            self.cut_the_quietest_tcp();
+        if self.forwards_paused {
+            self.make_a_tcp_slot(self.tcp_buffer_size());
         }
     }
 

@@ -570,6 +570,7 @@ impl NetEngine {
 
             // 3. Single batched smoltcp ingress + egress poll for the entire drained batch.
             let now = self.smol_now();
+            self.dev.tx_sink.kept_back = false;
             let poll_res = self.iface.poll(now, &mut self.dev, &mut self.sockets);
             self.stats.smol_polls.fetch_add(1, Ordering::Relaxed);
             if poll_res == PollResult::SocketStateChanged && drained_tx == 0 && self.ready_tcp_ids.is_empty()
@@ -584,6 +585,7 @@ impl NetEngine {
             if pumped || drained_tx > 0 {
                 let now2 = self.smol_now();
                 for _ in 0..64 {
+                    self.dev.tx_sink.kept_back = false;
                     if self.iface.poll_egress(now2, &mut self.dev, &mut self.sockets) == PollResult::None {
                         break;
                     }
@@ -596,8 +598,8 @@ impl NetEngine {
             // Nothing is late while the guest is held, as it can't answer.
             let may_reap = self.held.is_none();
             if may_reap && (self.tcp_reap_needed || self.force_reap || reap_due) {
-                self.reap_closed_tcp();
                 self.tcp_reap_needed = false;
+                self.reap_closed_tcp();
             }
             if may_reap && (self.force_reap || reap_due) {
                 self.reap_expired_dgrams();

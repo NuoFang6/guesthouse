@@ -6,13 +6,14 @@ use crate::net::dhcp_dns::{GUEST_IPV4, GW_IPV4, GW_IPV6_ULA, GW_MAC};
 #[cfg(windows)]
 use crate::net::nat::awake;
 use crate::net::nat::tests_v6::{GUEST_V6, Nat};
-use smoltcp::socket::tcp::Socket;
+use smoltcp::socket::tcp::{Socket, State};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+const FIN: u8 = 0x01;
 const SYN: u8 = 0x02;
 const RST: u8 = 0x04;
 const ACK: u8 = 0x10;
@@ -467,5 +468,42 @@ fn a_held_guest_keeps_its_connections_and_a_silent_one_does_not() {
         nat.answers();
         nat.engine.reap_closed_tcp();
         assert!(nat.engine.tcp_conns.is_empty());
+    }
+}
+
+/// The guest is slow, so there is always something that waits for room, here of others.
+#[test]
+fn a_connection_that_has_ended_waits_for_its_last_answer_only_while_nobody_needs_its_place() {
+    let other = TcpListener::bind("[::1]:0").unwrap();
+    for forward_waits in [false, true] {
+        let mut connection = Connection::new(false);
+        connection.program = TcpStream::connect(other.local_addr().unwrap()).unwrap();
+        let late = Instant::now() + Duration::from_secs(30);
+        while connection.socket().state() != State::FinWait1 {
+            assert!(Instant::now() < late, "the end of the program never came");
+            connection.turn();
+            thread::sleep(Duration::from_millis(1));
+        }
+        connection.got = connection.got.wrapping_add(1);
+        let fin = Tcp { seq: connection.sent, ack: connection.got, flags: FIN | ACK, ..PLAIN };
+        connection.nat.engine.process_guest_frame(&frame(false, true, connection.port, fin));
+        connection.turn();
+        assert_eq!(connection.socket().state(), State::TimeWait);
+
+        let engine = &mut connection.nat.engine;
+        let ended = *engine.tcp_conns.keys().next().unwrap();
+        engine.dev.tx_sink.kept_back = true;
+        engine.reap_closed_tcp();
+        assert!(engine.tcp_conns.contains_key(&ended), "its last answer may be lost");
+        engine.budget.max_tcp = 1;
+        if forward_waits {
+            engine.forwards_paused = true;
+            engine.reap_closed_tcp();
+        } else {
+            let port = other.local_addr().unwrap().port();
+            connection.nat.tcp_pkt(GW_IPV6_ULA, port, 45_100, 100, SYN);
+            assert_eq!(connection.nat.engine.tcp_conns.len(), 1, "the new one has no place");
+        }
+        assert!(!connection.nat.engine.tcp_conns.contains_key(&ended), "it is kept");
     }
 }
