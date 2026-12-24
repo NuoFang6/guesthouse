@@ -57,6 +57,7 @@ fn a_windows_that_keeps_the_guests_calls_to_itself_is_told_by_name() {
     const HYPERCALL_EXIT: u64 = 1 << 5;
     const UNKNOWN_SYNIC_CONNECTION: u64 = 1 << 10;
     if WhpPartition::available().is_err() {
+        skipped("no hypervisor");
         return;
     }
     let _turn = one_at_a_time();
