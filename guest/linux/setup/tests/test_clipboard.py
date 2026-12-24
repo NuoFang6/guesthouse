@@ -114,7 +114,7 @@ class ClipboardHelpersTest(unittest.TestCase):
                     else:
                         copies.append((step[0], self.changes(backend, step[1])))
                 while not backend._out.empty():
-                    passed_on.append(backend._out.get())
+                    passed_on.append(backend._out.get()[1])
                 self.assertEqual(passed_on, passed)
 
     def test_mutter_does_not_pass_on_what_was_there_before(self):
@@ -128,7 +128,83 @@ class ClipboardHelpersTest(unittest.TestCase):
         backend = clip.MutterBackend.__new__(clip.MutterBackend)
         backend._owner, backend._last, backend._out = "mutter", clip.LastText(), queue.SimpleQueue()
         backend._changes, backend._last_marked, backend._is_starting = 0, 0, False
+        backend._on_guest_text = None
         return backend
+
+    def test_mutter_is_asked_twice_and_what_became_of_a_text_is_told(self):
+        for refusals, told in [(0, [True]), (1, [True]), (2, [False, "over"])]:
+            with self.subTest(refusals):
+                backend, later, said = self.mutter(), [], []
+                backend._lock, backend._held, backend._session = threading.Lock(), None, "session"
+                backend._on_over = lambda is_refusal: said.append("over" if is_refusal else "closed")
+                backend._bus = mock.Mock()
+                backend._bus.call_sync.side_effect = [RuntimeError("no")] * refusals + [None]
+                backend._Gio, backend._GLib = mock.Mock(), mock.Mock()
+                backend._GLib.idle_add = lambda *call: later.append(call)
+                backend._GLib.timeout_add = lambda _after, *call: later.append(call)
+                with mock.patch.object(clip.sys, "stderr"):
+                    backend.set_text("a text", said.append)
+                    while later:
+                        what, *given = later.pop(0)
+                        self.assertFalse(what(*given), "it would run for ever")
+                backend._out.put(None)
+                backend._send()
+                self.assertEqual(said, told)
+                # A later text is the one to offer by now.
+                calls = backend._bus.call_sync.call_count
+                backend._held = b"a later text"
+                backend._apply_selection(b"a text", said.append, True)
+                self.assertEqual(backend._bus.call_sync.call_count, calls)
+                backend._on_closed(None, "somebody else", None, None, None, None)
+                self.assertEqual(said, told)
+                backend._on_closed(None, "mutter", None, None, None, None)
+                self.assertEqual(said, [*told, "closed"])
+
+    def test_a_host_that_numbers_a_text_hears_of_it_and_the_link_ends_with_the_desktops_session(self):
+        ours, host = socket.socketpair()
+        pauses, over = clip.Pauses(), []
+
+        def set_text(text, was_set):
+            was_set(text != "refused")
+            if text == "the last one":
+                over[0](True)
+
+        def open_backend(_on_guest_text, _last, on_over):
+            over.append(on_over)
+            return backend
+
+        with host:
+            host.settimeout(10)
+            backend = mock.Mock(set_text=set_text)
+            lines = [b'{"text":"by an older host"}', b'{"text":"refused","id":7}', b'{"text":"the last one","id":8}']
+            host.sendall(b"\n".join([b'{"hello":1}', *lines, b""]))
+            link = clip.PortLink(ours.fileno(), sock=ours)
+            with (
+                mock.patch.object(clip, "open_link", return_value=link),
+                mock.patch.object(clip, "open_backend", open_backend),
+                self.assertRaises(clip.Gone),
+            ):
+                clip.serve_once("", "", clip.LastText(), pauses)
+            said = b"".join(iter(lambda: host.recv(4096), b"")).splitlines()
+        hello, refused, took = map(json.loads, said)
+        self.assertEqual((hello["hello"], hello["kinds"]), (1, ["text", "took"]))
+        self.assertEqual((refused["refuse"]["id"], took), (7, {"took": 8}))
+        backend.close.assert_called_once()
+
+    def test_the_next_link_waits_longer_each_time_in_a_row_that_a_text_was_refused(self):
+        pauses, waited = clip.Pauses(), []
+        for _ in range(7):
+            pauses.refused()
+            waited.append(pauses.next())
+        self.assertEqual(waited, [2, 4, 8, 16, 32, 60, 60])
+        self.assertEqual(pauses.next(), 2, "this one ended by itself")
+        pauses.took()
+        for seconds in [2, 4]:
+            pauses.refused()
+            self.assertEqual(pauses.next(), seconds)
+        self.assertEqual(pauses.next(), 2)
+        pauses.refused()
+        self.assertEqual(pauses.next(), 8)
 
     @staticmethod
     def changes(backend, opts):
@@ -147,7 +223,7 @@ class ClipboardHelpersTest(unittest.TestCase):
             mock.patch.object(clip.X11ToolsBackend, "_read_now", lambda _: there[0]),
             mock.patch.object(clip.X11ToolsBackend, "_is_secret", lambda _: there[0] == "a password"),
         ):
-            backend = clip.X11ToolsBackend(got.append, clip.LastText())
+            backend = clip.X11ToolsBackend(got.append, clip.LastText(), None)
 
             def looks():
                 backend._stop = mock.Mock(wait=mock.Mock(side_effect=[False, True]))
@@ -157,7 +233,7 @@ class ClipboardHelpersTest(unittest.TestCase):
             for text in ["a", "a password"]:
                 there[0] = text
                 looks()
-            backend.set_text("from the host")
+            backend.set_text("from the host", mock.Mock())
             there[0] = "from the host"
             looks()
             for text in ["a password", "a"]:
@@ -175,7 +251,7 @@ class ClipboardHelpersTest(unittest.TestCase):
                 link = clip.PortLink(ours.fileno(), sock=ours, path=str(port))
                 lines = link.read_lines()
                 host.sendall(clip.encode_text_line("first"))
-                self.assertEqual(clip.parse_host_line(next(lines)), "first")
+                self.assertEqual(clip.parse_host_line(next(lines)), ("first", None))
                 host.sendall(clip.encode_text_line("for the next user"))
                 port.unlink()
                 with self.assertRaises(clip.Gone):
@@ -187,9 +263,12 @@ class ClipboardHelpersTest(unittest.TestCase):
     def test_parse_and_encode_round_trip(self):
         line = clip.encode_text_line("line1\nline2")
         self.assertTrue(line.endswith(b"\n"))
-        self.assertEqual(clip.parse_host_line(line), "line1\nline2")
-        self.assertIsNone(clip.parse_host_line(b'{"hello":1}\n'))
-        self.assertIsNone(clip.parse_host_line(b'not json\n'))
+        self.assertEqual(clip.parse_host_line(line), ("line1\nline2", None))
+        for number, known in [("7", 7), ("-1", None), ("true", None), ('"7"', None), ("7.5", None)]:
+            line = b'{"text":"a","id":%s}' % number.encode()
+            self.assertEqual(clip.parse_host_line(line), ("a", known))
+        for line in [b'{"hello":1}\n', b'not json\n', b'[1]\n', b'{"text":7,"id":1}\n']:
+            self.assertEqual(clip.parse_host_line(line), (None, None))
 
     def test_port_link_round_trip_over_unix_socket(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -214,11 +293,11 @@ class ClipboardHelpersTest(unittest.TestCase):
             link = clip.open_link("", sock_path)
             lines = iter(link.read_lines())
             first = next(lines)
-            self.assertEqual(clip.parse_host_line(first), "from-host")
+            self.assertEqual(clip.parse_host_line(first)[0], "from-host")
             link.send_text("from-guest")
             link.close()
             t.join(timeout=3)
-            self.assertEqual(clip.parse_host_line(received_by_host[0]), "from-guest")
+            self.assertEqual(clip.parse_host_line(received_by_host[0])[0], "from-guest")
 
 
 if __name__ == "__main__":

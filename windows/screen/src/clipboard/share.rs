@@ -77,6 +77,8 @@ pub(crate) struct Share {
     known: Option<(u32, u64)>,
     /// The last text that the guest was given.
     given: Option<String>,
+    /// Whether something was copied there since.
+    has_later: bool,
     /// When the person pressed the keys that copy, until a text has come for them.
     copied_at: Option<Instant>,
     /// When a text of the guest's last got here.
@@ -86,7 +88,15 @@ pub(crate) struct Share {
 
 impl Share {
     pub(crate) fn new(shares: bool) -> Self {
-        Self { shares, known: None, given: None, copied_at: None, written_at: None, waiting: None }
+        Self {
+            shares,
+            known: None,
+            given: None,
+            has_later: false,
+            copied_at: None,
+            written_at: None,
+            waiting: None,
+        }
     }
 
     pub(crate) fn shares(&self) -> bool {
@@ -107,6 +117,14 @@ impl Share {
     /// The guest wasn't told of the last text after all.
     pub(crate) fn was_not_given(&mut self) {
         (self.known, self.given) = (None, None);
+    }
+
+    /// The guest couldn't take the last text. It gets that at the next paste, if nothing was copied there
+    /// since.
+    pub(crate) fn was_refused(&mut self) {
+        if !self.has_later {
+            self.was_not_given();
+        }
     }
 
     /// When [`Share::look_again`] has something to do.
@@ -149,7 +167,7 @@ impl Share {
         if !passes(&text) || text.contains('\0') {
             return None;
         }
-        self.given = Some(text.clone());
+        (self.given, self.has_later) = (Some(text.clone()), false);
         Some(text)
     }
 
@@ -167,6 +185,7 @@ impl Share {
         if is_known && self.given.as_ref() == Some(&copied.text) {
             return false;
         }
+        self.has_later = true;
         let helper = copied.helper;
         let next = self.written_at.map(|at| at + BETWEEN_TEXTS).filter(|next| *next > now);
         let mut is_here = false;

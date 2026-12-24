@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use guesthouse_frames_core::input::{
     AXIS_VERTICAL, BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, Input, KEY_PAUSE,
@@ -39,6 +39,8 @@ struct Queue {
     events: VecDeque<Input>,
     /// In their order. No two have the same place, so their number has the events' limit.
     pauses: VecDeque<Pause>,
+    /// Until when nothing is sent, and the answer that ends it.
+    waits: Option<(Instant, Option<u64>)>,
 }
 
 /// A wait between two events.
@@ -47,6 +49,8 @@ struct Pause {
     /// How many of those that wait go before it.
     after: usize,
     length: Duration,
+    /// The number of the answer that ends it earlier. A later one does too.
+    answer: Option<u64>,
 }
 
 #[derive(Default)]
@@ -104,8 +108,9 @@ impl VmmInput {
         }
     }
 
-    /// Has what is sent after this wait for `length`, once what was sent before is with the VMM.
-    pub(crate) fn pause(&self, length: Duration) {
+    /// Has what is sent after this wait for `length`, once what was sent before is with the VMM, or until
+    /// [`VmmInput::answered`] is told of this `answer`.
+    pub(crate) fn pause(&self, length: Duration, answer: Option<u64>) {
         let mut queue = self.shared.queue();
         // Nothing is kept before the VMM answers, so there is nothing to wait either.
         if !queue.open {
@@ -113,8 +118,22 @@ impl VmmInput {
         }
         let after = queue.events.len();
         match queue.pauses.back_mut().filter(|last| last.after == after) {
-            Some(last) => last.length = last.length.max(length),
-            None => queue.pauses.push_back(Pause { after, length }),
+            Some(last) => (last.length, last.answer) = (last.length.max(length), answer.or(last.answer)),
+            None => queue.pauses.push_back(Pause { after, length, answer }),
+        }
+        self.shared.came.notify_one();
+    }
+
+    /// The `answer` is here, so what waits for it or for an earlier one goes at that time.
+    pub(crate) fn answered(&self, answer: u64, at: Instant) {
+        let rest = at.saturating_duration_since(Instant::now());
+        let mut queue = self.shared.queue();
+        let is_it = |waits_for: Option<u64>| waits_for.is_some_and(|number| number <= answer);
+        for pause in queue.pauses.iter_mut().filter(|pause| is_it(pause.answer)) {
+            pause.length = pause.length.min(rest);
+        }
+        if let Some((until, _)) = queue.waits.as_mut().filter(|(_, waits_for)| is_it(*waits_for)) {
+            *until = (*until).min(at);
         }
         self.shared.came.notify_one();
     }
@@ -154,11 +173,17 @@ fn talk(port: &SerialPort, shared: &Shared) -> io::Result<()> {
                     return Ok(());
                 }
                 let first = queue.pauses.front().copied();
-                if let Some(Pause { length, .. }) = first.filter(|pause| pause.after == 0) {
+                if let Some((until, _)) = queue.waits {
+                    let left = until.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        queue.waits = None;
+                    } else {
+                        let waited = shared.came.wait_timeout(queue, left);
+                        queue = waited.unwrap_or_else(PoisonError::into_inner).0;
+                    }
+                } else if let Some(Pause { length, answer, .. }) = first.filter(|pause| pause.after == 0) {
                     queue.pauses.pop_front();
-                    let waits = |queue: &mut Queue| !queue.over;
-                    let waited = shared.came.wait_timeout_while(queue, length, waits);
-                    queue = waited.unwrap_or_else(PoisonError::into_inner).0;
+                    queue.waits = Some((Instant::now() + length, answer));
                 } else if queue.events.is_empty() {
                     queue = shared.came.wait(queue).unwrap_or_else(PoisonError::into_inner);
                 } else {

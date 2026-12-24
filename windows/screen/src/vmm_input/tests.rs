@@ -123,7 +123,7 @@ fn a_pause_holds_back_what_comes_after_it_and_nothing_else() {
     let started = Instant::now();
     let ctrl = Input::Key { code: 29, down: true };
     input.send(ctrl, None);
-    input.pause(LENGTH);
+    input.pause(LENGTH, None);
     input.send(key(true), None);
     input.send(key(false), None);
     assert_eq!(next(&commands), words(ctrl));
@@ -139,7 +139,7 @@ fn a_pause_holds_back_what_comes_after_it_and_nothing_else() {
     let started = Instant::now();
     for _ in 0..2 {
         input.send(ctrl, None);
-        input.pause(LENGTH);
+        input.pause(LENGTH, None);
     }
     input.send(key(true), None);
     let mut told = Vec::new();
@@ -152,8 +152,46 @@ fn a_pause_holds_back_what_comes_after_it_and_nothing_else() {
 
     // A viewer that closes doesn't wait for it.
     let started = Instant::now();
-    input.pause(LIMIT);
+    input.pause(LIMIT, None);
     drop(input);
     assert!(started.elapsed() < LIMIT / 2, "it waited");
+    serving.join().unwrap();
+}
+
+#[test]
+fn a_key_that_waits_for_an_answer_goes_once_it_is_here_and_the_later_ones_behind_it() {
+    const REST: Duration = Duration::from_millis(100);
+    let (input, pipe) = started();
+    let (sender, commands) = channel();
+    let serving = thread::spawn(move || answer_all(pipe, &sender));
+    wait_until(|| input.shared.queue().open);
+    assert_eq!(commands.recv_timeout(LIMIT).unwrap()["execute"], "qmp_capabilities");
+    let other = Input::Key { code: 48, down: true };
+    let started = Instant::now();
+    input.pause(LIMIT, Some(2));
+    input.send(key(true), None);
+    input.send(other, None);
+    wait_until(|| input.shared.queue().waits.is_some());
+    // An earlier text's isn't the one.
+    input.answered(1, started);
+    assert!(commands.recv_timeout(REST).is_err(), "it didn't wait");
+    let answered = Instant::now();
+    input.answered(2, answered + REST);
+    let mut told = next(&commands);
+    assert!(answered.elapsed() >= REST, "it had no rest");
+    if told.len() == 1 {
+        told.extend(next(&commands));
+    }
+    assert_eq!(told, [words(key(true)), words(other)].concat());
+
+    // The answer to a later text, while the key isn't even next.
+    input.pause(REST, None);
+    input.send(other, None);
+    input.pause(LIMIT, Some(3));
+    input.send(key(true), None);
+    input.answered(4, started);
+    assert_eq!([next(&commands), next(&commands)].concat(), [words(other), words(key(true))].concat());
+    assert!(started.elapsed() < LIMIT, "it waited for nothing");
+    drop(input);
     serving.join().unwrap();
 }

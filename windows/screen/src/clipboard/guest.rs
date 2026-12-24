@@ -8,8 +8,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use guesthouse_basics::capped_line::read_capped_bytes;
-use guesthouse_clipboard_core::wire::{Word, word};
-use guesthouse_clipboard_core::{MOST_LINE, passes, text_line};
+use guesthouse_clipboard_core::wire::{TOOK, Word, word};
+use guesthouse_clipboard_core::{MOST_LINE, numbered_text_line, passes, text_line};
 use guesthouse_hcs::serial::SerialPort;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Threading::{CreateEventW, SetEvent};
@@ -32,8 +32,44 @@ struct Slots {
     /// gone.
     helper: u64,
     hello_at: Option<Instant>,
+    /// Whether it says when a text is on the guest's clipboard.
+    answers: bool,
+    /// How many texts were given.
+    given: u64,
     to_guest: Option<String>,
     copied: Option<Copied>,
+    answer: Option<Answer>,
+}
+
+/// What the guest's helper says of a text that it was given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Answer {
+    /// Which text it was. An earlier one that has no answer yet gets none any more.
+    pub(super) number: u64,
+    /// Whether it's on the guest's clipboard.
+    pub(super) is_there: bool,
+}
+
+/// What becomes of a text for the guest.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Given {
+    /// The helper gets it, and says so under this number.
+    Answered(u64),
+    /// The helper gets it, and is one that never says so.
+    Unanswered,
+    /// That helper has gone.
+    Not,
+}
+
+impl Slots {
+    /// The helper has said this of the text with that `number`, if it was given one.
+    fn answered(&mut self, number: u64, is_there: bool, shared: &Shared) {
+        let is_later = self.answer.is_none_or(|last| last.number < number);
+        if self.answers && (1..=self.given).contains(&number) && is_later {
+            self.answer = Some(Answer { number, is_there });
+            shared.wake_the_window();
+        }
+    }
 }
 
 struct Shared {
@@ -65,6 +101,8 @@ pub(super) struct Heard {
     /// The number of the helper that is there, 0 for none yet.
     pub(super) helper: u64,
     pub(super) copied: Option<Copied>,
+    /// The last one.
+    pub(super) answer: Option<Answer>,
 }
 
 pub(super) struct Guest {
@@ -115,21 +153,25 @@ impl Guest {
 
     pub(super) fn take(&self) -> Heard {
         let mut slots = self.shared.slots();
-        Heard { helper: slots.helper, copied: slots.copied.take() }
+        Heard { helper: slots.helper, copied: slots.copied.take(), answer: slots.answer.take() }
     }
 
     /// Has the guest's `helper` told of `text`, in place of an earlier one that it hasn't been told of yet.
-    /// Whether that one is still there.
-    pub(super) fn give(&self, helper: u64, text: &str) -> bool {
-        let line = text_line(text);
+    pub(super) fn give(&self, helper: u64, text: &str) -> Given {
         let mut slots = self.shared.slots();
         if slots.helper != helper {
-            return false;
+            return Given::Not;
         }
+        slots.given += 1;
+        let (line, given) = if slots.answers {
+            (numbered_text_line(text, slots.given), Given::Answered(slots.given))
+        } else {
+            (text_line(text), Given::Unanswered)
+        };
         slots.to_guest = Some(line);
         drop(slots);
         self.shared.came.notify_all();
-        true
+        given
     }
 
     /// Takes back what the guest hasn't been told of yet. Whether there was something.
@@ -172,12 +214,13 @@ fn read(port: &Arc<SerialPort>, shared: &Shared) -> io::Result<()> {
         let word = str::from_utf8(&line).map_or(Word::Other, word);
         let mut slots = shared.slots();
         match word {
-            Word::Hello { .. } => {
+            Word::Hello { kinds, .. } => {
                 slots.helper += 1;
+                slots.answers = kinds.iter().any(|kind| kind == TOOK);
                 slots.hello_at = Some(Instant::now());
                 // What came before is of one that has gone, and what waits was for that one, which may have been
                 // another user's.
-                (slots.copied, slots.to_guest) = (None, None);
+                (slots.copied, slots.to_guest, slots.answer) = (None, None, None);
                 shared.wake_the_window();
             }
             Word::Text(text) if slots.helper != 0 && passes(&text) && !text.contains('\0') => {
@@ -185,6 +228,8 @@ fn read(port: &Arc<SerialPort>, shared: &Shared) -> io::Result<()> {
                 slots.copied = Some(Copied { text, helper: slots.helper, is_old });
                 shared.wake_the_window();
             }
+            Word::Took(number) => slots.answered(number, true, shared),
+            Word::Refuse { id, .. } => slots.answered(id, false, shared),
             // A number of bytes would follow, which nobody asked for.
             Word::Data { .. } | Word::BadData { .. } => return Ok(()),
             _ => {}

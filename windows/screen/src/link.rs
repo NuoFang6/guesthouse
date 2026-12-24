@@ -137,10 +137,11 @@ impl Link {
         }
     }
 
-    /// Has the input that is sent after this wait for `length`, once what was sent before is with the VMM.
-    pub(crate) fn pause_input(&self, length: Duration) {
-        if let Stream::Vmm(VmmPipes { input: Some(input), .. }) = &self.stream {
-            input.pause(length);
+    /// The keyboard and the pointer of a guest on Guesthouse's own VMM.
+    pub(crate) fn vmm_input(&self) -> Option<&VmmInput> {
+        match &self.stream {
+            Stream::Guest(_) => None,
+            Stream::Vmm(pipes) => pipes.input.as_ref(),
         }
     }
 

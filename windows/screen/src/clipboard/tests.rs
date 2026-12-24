@@ -360,7 +360,8 @@ fn a_paste_tells_the_guest_first_and_a_copy_comes_back() {
     pc.copy_text("from this PC");
     let (mut helper, mut clipboard) = Helper::with(&pc, false);
     assert_eq!(pc.reads(), 0, "nobody pasted yet");
-    assert_eq!(clipboard.pressed(Chord::Paste, Instant::now()), Some(PASTE_PAUSE));
+    let wait = Wait { length: PASTE_PAUSE, answer: None };
+    assert_eq!(clipboard.pressed(Chord::Paste, Instant::now()), Some(wait), "it's an older helper");
     assert_eq!(helper.hears(), json!({"text": "from this PC"}));
     assert_eq!(clipboard.pressed(Chord::Paste, Instant::now()), None, "it has that");
 
@@ -370,6 +371,96 @@ fn a_paste_tells_the_guest_first_and_a_copy_comes_back() {
         clipboard.look(true, Instant::now());
         pc.holds("from the guest")
     });
+}
+
+#[test]
+fn a_paste_waits_until_the_guest_has_the_text() {
+    let pc = Pc::new();
+    let (mut helper, mut clipboard) = Helper::with(&pc, false);
+    let first = clipboard.guest.helper();
+    helper.says("{\"hello\":1,\"kinds\":[\"text\",\"took\"]}\n");
+    wait_until(|| clipboard.guest.helper() != first);
+    let now = Instant::now();
+    let after = |milliseconds| now + Duration::from_millis(milliseconds);
+    let answer = |clipboard: &mut Clipboard, helper: &mut Helper, line: &str, at| {
+        helper.says(&format!("{line}\n"));
+        let mut answer = None;
+        wait_until(|| {
+            clipboard.look(true, at);
+            answer = clipboard.take_answer();
+            answer.is_some()
+        });
+        answer
+    };
+    pc.copy_text("one");
+    let wait = |length, answer| Some(Wait { length, answer: Some(answer) });
+    assert_eq!(clipboard.pressed(Chord::Paste, now), wait(ANSWER_PATIENCE, 1));
+    assert_eq!(helper.hears(), json!({"text": "one", "id": 1}));
+    assert_eq!(clipboard.pressed(Chord::Paste, now), None, "it's behind the one that waits");
+    // One that was never given says nothing.
+    let took = "{\"took\":9}\n{\"took\":1}";
+    assert_eq!(
+        answer(&mut clipboard, &mut helper, took, after(20)),
+        Some((1, now + PASTE_PAUSE)),
+        "never earlier"
+    );
+    assert_eq!(clipboard.pressed(Chord::Paste, after(20)), None, "it has that");
+
+    // The guest couldn't take it, so it's given once more.
+    pc.copy_text("two");
+    assert_eq!(clipboard.pressed(Chord::Paste, now), wait(ANSWER_PATIENCE, 2));
+    assert_eq!(helper.hears(), json!({"text": "two", "id": 2}));
+    let refused = r#"{"refuse":{"id":2,"why":"no"}}"#;
+    assert_eq!(answer(&mut clipboard, &mut helper, refused, after(20)), Some((2, after(20))));
+    assert_eq!(clipboard.pressed(Chord::Paste, now), wait(ANSWER_PATIENCE, 3));
+    assert_eq!(helper.hears(), json!({"text": "two", "id": 3}));
+    // A guest that is slow to answer is slow to do the rest too.
+    let took = |number| format!("{{\"took\":{number}}}");
+    assert_eq!(answer(&mut clipboard, &mut helper, &took(3), after(400)), Some((3, after(800))));
+
+    // Given as the window got the keyboard, with the keys pressed right after.
+    clipboard.set_shares(true);
+    clipboard.look(false, now);
+    pc.copy_text("three");
+    clipboard.look(true, now);
+    assert_eq!(helper.hears(), json!({"text": "three", "id": 4}));
+    let half = ANSWER_PATIENCE / 2;
+    assert_eq!(clipboard.pressed(Chord::Paste, now + half), wait(half, 4));
+    clipboard.look(false, now);
+    pc.copy_text("four");
+    clipboard.look(true, now);
+    assert_eq!(clipboard.pressed(Chord::Paste, now + 2 * ANSWER_PATIENCE), None, "it won't come any more");
+    assert_eq!(helper.hears(), json!({"text": "four", "id": 5}));
+    assert_eq!(
+        answer(&mut clipboard, &mut helper, &took(5), after(1900)),
+        Some((5, after(2400))),
+        "not for ever"
+    );
+
+    // The answer is here, and the keys are pressed before it's time.
+    clipboard.look(false, now);
+    pc.copy_text("five");
+    clipboard.look(true, now);
+    assert_eq!(helper.hears(), json!({"text": "five", "id": 6}));
+    answer(&mut clipboard, &mut helper, &took(6), after(100));
+    let rest = Some(Wait { length: PASTE_PAUSE - Duration::from_millis(100), answer: None });
+    assert_eq!(clipboard.pressed(Chord::Paste, after(100)), rest);
+}
+
+#[test]
+fn a_text_that_was_refused_does_not_replace_what_was_copied_there_since() {
+    let pc = Pc::new();
+    let now = Instant::now();
+    let mut share = Share::new(false);
+    pc.copy_text("refused");
+    for copies in [false, true] {
+        assert_eq!(share.for_guest(1, &mut pc.clone()).as_deref(), Some("refused"));
+        if copies {
+            share.guest_copied(copied("with the mouse"), &mut pc.clone(), now);
+        }
+        share.was_refused();
+    }
+    assert_eq!(share.for_guest(1, &mut pc.clone()), None);
 }
 
 #[test]
@@ -460,7 +551,7 @@ fn a_text_that_waits_is_not_for_the_next_helper() {
     helper.says("{\"hello\":1}\n");
     wait_until(|| clipboard.guest.helper() != Some(first));
     assert!(clipboard.guest.is_idle());
-    assert!(!clipboard.guest.give(first, "too late"));
+    assert_eq!(clipboard.guest.give(first, "too late"), Given::Not);
     assert!(clipboard.guest.is_idle());
     clipboard.look(true, Instant::now());
     assert_eq!(helper.hears(), json!({"text": long}));
@@ -477,7 +568,7 @@ fn a_guest_that_does_not_read_holds_up_nobody_and_gets_the_last_text() {
     let long = "x".repeat(MOST_CLIPBOARD_TEXT);
     let started = Instant::now();
     pc.copy_text(&long);
-    assert!(clipboard.pressed(Chord::Paste, Instant::now()) > Some(PASTE_PAUSE));
+    assert!(clipboard.pressed(Chord::Paste, Instant::now()).unwrap().length > PASTE_PAUSE);
     // Until that one is under way.
     wait_until(|| clipboard.guest.is_idle());
     for text in ["skipped", "last"] {

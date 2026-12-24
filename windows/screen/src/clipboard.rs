@@ -16,18 +16,42 @@ use std::time::{Duration, Instant};
 use guesthouse_hcs::serial::SerialPort;
 use windows::Win32::Foundation::HANDLE;
 
-use guest::Guest;
+use guest::{Given, Guest};
 use pc::PcClipboard;
 use share::Share;
 pub(crate) use share::{Chord, chord};
 
-/// How long the key that pastes waits for the text before it, which the guest's helper has to put on the
-/// guest's clipboard first and doesn't say when it has.
+/// How long the key that pastes waits at most for the guest's helper to say that the text before it is on the
+/// guest's clipboard.
+const ANSWER_PATIENCE: Duration = Duration::from_secs(2);
+/// How long it waits once the helper has, as the guest's programs have to hear of it too. That's as long as
+/// the answer took, within these.
+const AFTER_ANSWER: (Duration, Duration) = (Duration::from_millis(50), Duration::from_millis(500));
+/// How long it waits at least, and for an older helper, which doesn't say so.
 const PASTE_PAUSE: Duration = Duration::from_millis(250);
 /// As much text takes a millisecond more.
 const PER_MILLISECOND: usize = 4096;
 /// How often a helper that says hello while the window has the keyboard is given a text at most.
 const BETWEEN_HELPERS: Duration = Duration::from_secs(1);
+
+/// What the key that pastes has to wait for.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Wait {
+    pub(crate) length: Duration,
+    /// The number of the answer that ends it ([`Clipboard::take_answer`]).
+    pub(crate) answer: Option<u64>,
+}
+
+/// The last text that the guest was given.
+struct Last {
+    /// Until the helper has said something of it. An older one never does.
+    number: Option<u64>,
+    given_at: Instant,
+    /// When a key may paste it, as far as is known by now.
+    ready_at: Instant,
+    /// Whether a key waits for it. Those behind that one needn't.
+    is_waited_for: bool,
+}
 
 pub(crate) struct Clipboard {
     guest: Guest,
@@ -41,6 +65,8 @@ pub(crate) struct Clipboard {
     shared_copy: Option<u32>,
     /// When a helper was last given a text for its hello.
     greeted_at: Option<Instant>,
+    last: Option<Last>,
+    answer: Option<(u64, Instant)>,
 }
 
 impl Clipboard {
@@ -54,6 +80,8 @@ impl Clipboard {
             has_focus: false,
             shared_copy: None,
             greeted_at: None,
+            last: None,
+            answer: None,
         })
     }
 
@@ -80,6 +108,22 @@ impl Clipboard {
         if let Some(copied) = heard.copied {
             is_here |= self.share.guest_copied(copied, &mut *self.pc, now);
         }
+        if let Some(answer) = heard.answer {
+            // Of a text before the last one, it's not known when that was given.
+            let mut ready_at = now + PASTE_PAUSE;
+            if let Some(last) = self.last.as_mut().filter(|last| last.number == Some(answer.number)) {
+                let took = now.saturating_duration_since(last.given_at);
+                last.number = None;
+                last.ready_at = last.ready_at.max(now + took.clamp(AFTER_ANSWER.0, AFTER_ANSWER.1));
+                ready_at = last.ready_at;
+                if !answer.is_there {
+                    ready_at = now;
+                    self.last = None;
+                    self.share.was_refused();
+                }
+            }
+            self.answer = Some((answer.number, ready_at));
+        }
         let gets_focus = has_focus && !self.has_focus;
         if !has_focus && self.has_focus {
             // What it hasn't read by now isn't for later.
@@ -92,9 +136,15 @@ impl Clipboard {
             self.shared_copy = Some(self.pc.sequence());
         }
         if has_focus && self.share.shares() && (gets_focus || is_new_helper && self.may_greet(now)) {
-            self.offer();
+            self.offer(now);
         }
         is_here
+    }
+
+    /// The guest's helper has said that it's done with the text of this number, and with any earlier one. When a
+    /// key may paste it.
+    pub(crate) fn take_answer(&mut self) -> Option<(u64, Instant)> {
+        self.answer.take()
     }
 
     /// Whether a helper that has just said hello is given this PC's text for it: the one that was shared already,
@@ -112,20 +162,27 @@ impl Clipboard {
     fn take_back(&mut self) {
         if self.guest.withdraw() {
             self.share.was_not_given();
+            self.last = None;
         }
     }
 
-    /// The person pressed keys that copy or paste in the guest. How long the last of them has to wait, if the
-    /// guest was given something for it.
-    pub(crate) fn pressed(&mut self, chord: Chord, now: Instant) -> Option<Duration> {
+    /// The person pressed keys that copy or paste in the guest. What the last of them has to wait for, if the
+    /// guest was given something that it may not have yet.
+    pub(crate) fn pressed(&mut self, chord: Chord, now: Instant) -> Option<Wait> {
         match chord {
             Chord::Copy => {
                 self.share.copies(now);
                 None
             }
             Chord::Paste => {
-                let length = self.offer()?;
-                Some(PASTE_PAUSE + Duration::from_millis((length / PER_MILLISECOND) as u64))
+                self.offer(now);
+                // It may also have been given before, as with a window that has just got the keyboard.
+                let last = self.last.as_mut().filter(|last| !last.is_waited_for)?;
+                last.is_waited_for = true;
+                let answered_by = last.number.map(|_| last.given_at + ANSWER_PATIENCE);
+                let until = answered_by.map_or(last.ready_at, |by| by.max(last.ready_at));
+                let length = until.saturating_duration_since(now);
+                (!length.is_zero()).then_some(Wait { length, answer: last.number })
             }
         }
     }
@@ -135,23 +192,29 @@ impl Clipboard {
         self.share.set_shares(shares);
         if shares {
             self.shared_copy = Some(self.pc.sequence());
-            self.offer();
+            self.offer(Instant::now());
         } else {
             self.take_back();
         }
     }
 
-    /// Gives the guest this PC's text if it's a new one for it, and says how long that is.
-    fn offer(&mut self) -> Option<usize> {
+    /// Gives the guest this PC's text if it's a new one for it.
+    fn offer(&mut self, now: Instant) {
         // Nobody would hear it. It isn't even read then.
-        let helper = self.guest.helper()?;
-        let text = self.share.for_guest(helper, &mut *self.pc)?;
-        if !self.guest.give(helper, &text) {
-            // Another one has come meanwhile.
-            self.share.was_not_given();
-            return None;
-        }
-        Some(text.len())
+        let Some(helper) = self.guest.helper() else { return };
+        let Some(text) = self.share.for_guest(helper, &mut *self.pc) else { return };
+        let number = match self.guest.give(helper, &text) {
+            Given::Answered(number) => Some(number),
+            Given::Unanswered => None,
+            Given::Not => {
+                // Another one has come meanwhile.
+                self.share.was_not_given();
+                self.last = None;
+                return;
+            }
+        };
+        let ready_at = now + PASTE_PAUSE + Duration::from_millis((text.len() / PER_MILLISECOND) as u64);
+        self.last = Some(Last { number, given_at: now, ready_at, is_waited_for: false });
     }
 }
 

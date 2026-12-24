@@ -254,6 +254,11 @@ pub fn run(
         {
             copied_until = Some(Instant::now() + COPIED_SHOWS);
         }
+        if let Some((answer, at)) = clipboard.as_mut().and_then(Clipboard::take_answer)
+            && let Some(input) = link.as_ref().and_then(Link::vmm_input)
+        {
+            input.answered(answer, at);
+        }
         if clipboard.as_ref().is_some_and(Clipboard::is_over) {
             report("there is no way to the guest's clipboard any more");
             clipboard = None;
@@ -600,8 +605,8 @@ pub fn run(
             {
                 // The guest gets the text, and only then the key that pastes it.
                 send(&mut view, &mut link, &mut helper, report)?;
-                if let Some(link) = &link {
-                    link.pause_input(pause);
+                if let Some(input) = link.as_ref().and_then(Link::vmm_input) {
+                    input.pause(pause.length, pause.answer);
                 }
             }
             for input in translate.take(raw, place) {
