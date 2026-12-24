@@ -131,6 +131,9 @@ impl Trial {
             let ran = scope.spawn(|| {
                 let sink = Arc::<Told>::clone(&self.told);
                 let ran = boot(&self.settings(), sink, Arc::clone(&stop), GuestCtl::new(), &self.running);
+                if let Err(error) = &ran {
+                    self.told.say(error);
+                }
                 over.store(true, Ordering::SeqCst);
                 ran
             });
@@ -329,12 +332,18 @@ fn a_distribution_is_set_up_on_the_own_vmm() {
     assert_eq!(held(&trial.disk, &record), Ok(Held::Own));
 }
 
-/// The machine that the test above set up. It starts twice, and restarts itself in between.
+/// The machine that the test above set up. It starts twice, and restarts itself in between. With
+/// `GUESTHOUSE_TRIAL_SNAPSHOT` a snapshot is taken first, so that it can be had again as it was.
 #[test]
 #[ignore = "needs the machine of the test above"]
 fn a_distribution_that_was_set_up_starts_from_its_own_disk() {
     let trial = Trial::new();
     assert!(Record::load(&trial.disk).unwrap().installed);
+    // The VMM may be a newer one than the one that set it up.
+    trial.install_parts();
+    if named("GUESTHOUSE_TRIAL_SNAPSHOT").is_some() {
+        crate::snapshots::take(&trial.disk, "as it was", 1, &crate::windows::RealDisks).unwrap();
+    }
     trial.run(START * 4, |is_off, stop| {
         trial.wait_for("its report", is_off, || trial.said(REPORTED));
         assert!(trial.said("guesthouse: address: "));
