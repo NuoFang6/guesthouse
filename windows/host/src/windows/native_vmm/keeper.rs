@@ -3,7 +3,8 @@
 //! Each machine's VMM is in a jail of its own, which lets it at the machine's files and at nothing else of the
 //! user's. It can connect to nothing in there, so the guest's network is another program in another jail.
 //! It can start nothing either, so a Windows guest's TPM is started beside it, in a jail of its own.
-//! What serves the folders that the machine shares is started there too, with the rights of the user who shares them.
+//! What serves the folders that the machine shares is started there too, and what opens them for that, with the rights
+//! of the user who shares them.
 //! Direct3D doesn't start in there, so the VMM puts the guest's picture in memory that it shares with the viewers.
 //! Neither can it open what it's given by name, so it inherits all of this.
 
@@ -14,6 +15,7 @@ use super::start_in;
 use crate::events::Sink;
 use crate::identity::MachineId;
 use crate::native_vmm::{GuestNetwork, PIPES_INSIDE, Pipes, Use};
+use guesthouse_folders::windows::start::Programs;
 use guesthouse_frames_core::memory;
 use guesthouse_hcs::handles::{Rights, copy, shared_memory};
 #[cfg(test)]
@@ -117,7 +119,7 @@ impl Keeper {
             Keeper::Jail { machine, .. } => {
                 let mut beside = Beside::start(program, network, tpm, *machine)?;
                 if let Some(shares) = shares {
-                    beside.share(shares, sink)?;
+                    beside.share(shares, *machine, sink)?;
                 }
                 Ok(beside)
             }
@@ -190,7 +192,7 @@ impl Child {
 pub(super) struct Beside {
     network: Option<Jailed>,
     /// What serves the machine's shared folders. A guest that took it over loses them with this too.
-    folders: Option<Jailed>,
+    folders: Option<Programs>,
     /// Where the VMM puts the guest's pictures, for each viewer to read.
     pub(super) memory: Option<Arc<OwnedHandle>>,
     /// What the VMM inherits, and what its command line says of that.
@@ -237,11 +239,11 @@ impl Beside {
         Ok(beside)
     }
 
-    fn share(&mut self, shares: &Shares, sink: &Arc<dyn Sink>) -> Result<(), String> {
-        let (server, handles, words) = shares
-            .start(sink)
+    fn share(&mut self, shares: &Shares, machine: u128, sink: &Arc<dyn Sink>) -> Result<(), String> {
+        let (programs, handles, words) = shares
+            .start(machine, sink)
             .map_err(|error| format!("The machine's shared folders didn't start: {error}"))?;
-        self.folders = Some(server);
+        self.folders = Some(programs);
         self.handles.extend(handles);
         self.words.extend(words);
         Ok(())

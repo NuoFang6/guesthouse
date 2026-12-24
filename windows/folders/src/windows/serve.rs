@@ -2,8 +2,8 @@
 //! Serves folders to a guest by 9P2000.L.
 //!
 //! The guest is taken to be hostile. A message is as long as was agreed on and no longer, and there is a most of
-//! everything that a guest can have this program keep. What it does with a folder's files is what the program's
-//! user may do with them, and in a folder that is shared read-only nothing is even opened for writing.
+//! everything that a guest can have this program keep. It opens nothing itself: the opener does, by its own rules
+//! and with the rights of the user who shares the folders ([`super::opener`]).
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -15,19 +15,27 @@ use guesthouse_p9::{AT_REMOVEDIR, Errno, NOFID, Qid, Timespec, VERSION, getattr,
 
 use super::ends::Ends;
 use super::errno::{self, Refused};
-use super::tree::{self, Entry, Folder, Make, Seen, same};
+use super::held::{self, Entry, Seen};
+use super::opener::{Opener, Shared};
+use super::tree::{Folder, Make, same};
 use crate::link::{self, Kind};
-use crate::names;
+use crate::names::{self, LONGEST_PATH};
+use kept::Kept;
+pub use kept::Memory;
+
+mod kept;
 
 /// The least and the most of a message. Linux asks for 64 KB here, and takes no less than the least.
 const LEAST_MESSAGE: u32 = 4096;
 const MOST_MESSAGE: u32 = 128 << 10;
-/// What a guest may have open at once on one connection: names, files, and bytes of listings.
+/// What a guest may have open at once on one connection: names and files.
 const MOST_FIDS: usize = 16 << 10;
 const MOST_FILES: usize = 8 << 10;
-const MOST_LISTED: usize = 64 << 20;
-/// The longest path in a folder, in units of UTF-16.
-const LONGEST_PATH: usize = 4096;
+/// Windows fills what a file grows by with zeros as something is written behind it, all in one go. This much of that
+/// is nothing, and beyond it the file gets a hole there instead.
+const MOST_GAP: u64 = 1 << 20;
+/// The same for one that can have no holes, as on a memory card.
+const MOST_FILLED: u64 = 256 << 20;
 /// What a reply's own fields take before its data.
 const READ_HEADER: usize = HEADER + 4;
 /// The type of file system that Linux knows 9P by.
@@ -55,12 +63,14 @@ struct Fid {
     /// From the shared folder on. It's looked up anew each time.
     path: Vec<u16>,
     open: Open,
+    /// For the path.
+    _kept: Kept,
 }
 
 enum Open {
     Not,
     File { file: File, read: bool, write: bool, append: bool },
-    Folder { entries: Vec<Entry>, bytes: usize },
+    Folder { entries: Vec<Entry>, _kept: Kept },
 }
 
 /// The body of a reply.
@@ -68,14 +78,14 @@ type Reply = Result<Encoder, Refused>;
 
 /// One connection of a guest.
 pub struct Session {
-    folders: Arc<[Folder]>,
+    opener: Arc<Opener>,
+    memory: Arc<Memory>,
     /// None until the guest and this have agreed on it.
     message: Option<usize>,
     /// What has come of the next message.
     pending: Vec<u8>,
     fids: HashMap<u32, Fid>,
     files: usize,
-    listed: usize,
 }
 
 /// The connection can't go on, as what comes is no 9P.
@@ -83,8 +93,8 @@ pub struct Session {
 pub struct Broken;
 
 impl Session {
-    pub fn new(folders: Arc<[Folder]>) -> Self {
-        Session { folders, message: None, pending: Vec::new(), fids: HashMap::new(), files: 0, listed: 0 }
+    pub fn new(opener: Arc<Opener>, memory: Arc<Memory>) -> Self {
+        Session { opener, memory, message: None, pending: Vec::new(), fids: HashMap::new(), files: 0 }
     }
 
     /// Takes what the guest sent, and gives `reply` the answer to each message that is whole.
@@ -194,33 +204,38 @@ impl Session {
     }
 
     /// Of `fid`, the folder that it is in, and its path there.
-    fn place(&self, fid: u32) -> Result<(&Folder, &[u16]), Refused> {
+    fn place(&self, fid: u32) -> Result<(Shared<'_>, &[u16]), Refused> {
         let fid = self.fid(fid)?;
-        Ok((&self.folders[fid.folder], &fid.path))
+        Ok((self.opener.shared(fid.folder), &fid.path))
     }
 
     /// The same for something that is to be changed.
-    fn place_to_change(&self, fid: u32) -> Result<(&Folder, &[u16]), Refused> {
+    fn place_to_change(&self, fid: u32) -> Result<(Shared<'_>, &[u16]), Refused> {
         let (folder, path) = self.place(fid)?;
-        if folder.read_only { Err(Refused(Errno::EROFS)) } else { Ok((folder, path)) }
+        if folder.read_only() { Err(Refused(Errno::EROFS)) } else { Ok((folder, path)) }
     }
 
-    fn keep(&mut self, fid: u32, folder: usize, path: Vec<u16>) -> Result<(), Refused> {
-        if fid == NOFID || self.fids.contains_key(&fid) {
+    /// One that isn't the guest's yet, for what is at `path`, if there is room to keep that.
+    fn new_fid(&self, folder: usize, path: Vec<u16>) -> Result<Fid, Refused> {
+        // The table may have room for as many again, as it grows.
+        let bytes = 2 * size_of::<Fid>() + size_of_val(&path[..]);
+        Ok(Fid { folder, path, open: Open::Not, _kept: Kept::some(&self.memory, bytes)? })
+    }
+
+    fn keep(&mut self, number: u32, fid: Fid) -> Result<(), Refused> {
+        if number == NOFID || self.fids.contains_key(&number) {
             return Err(Refused(Errno::EINVAL));
         }
         if self.fids.len() >= MOST_FIDS {
             return Err(Refused(errno::EMFILE));
         }
-        self.fids.insert(fid, Fid { folder, path, open: Open::Not });
+        self.fids.insert(number, fid);
         Ok(())
     }
 
     fn forget(&mut self, fid: u32) -> Option<()> {
-        match self.fids.remove(&fid)?.open {
-            Open::Not => {}
-            Open::File { .. } => self.files -= 1,
-            Open::Folder { bytes, .. } => self.listed -= bytes,
+        if let Open::File { .. } = self.fids.remove(&fid)?.open {
+            self.files -= 1;
         }
         Some(())
     }
@@ -229,7 +244,7 @@ impl Session {
         let (most, version) = (body.u32()?, body.str()?);
         // It starts everything over, whatever was there.
         self.fids.clear();
-        (self.files, self.listed) = (0, 0);
+        self.files = 0;
         self.message = None;
         if most < LEAST_MESSAGE {
             return Err(Refused(Errno::EINVAL));
@@ -245,10 +260,10 @@ impl Session {
 
     fn attach(&mut self, body: &mut Decoder, reply: &mut Encoder) -> Result<(), Refused> {
         let (fid, _authentication, _user, name) = (body.u32()?, body.u32()?, body.str()?, body.str()?);
-        let folder =
-            self.folders.iter().position(|folder| folder.name == name).ok_or(Refused(Errno::ENOENT))?;
-        let seen = self.folders[folder].look(&[])?;
-        self.keep(fid, folder, Vec::new())?;
+        let shares = &self.opener.shares;
+        let folder = shares.iter().position(|share| share.name == name).ok_or(Refused(Errno::ENOENT))?;
+        let seen = self.opener.shared(folder).look(&[])?;
+        self.keep(fid, self.new_fid(folder, Vec::new())?)?;
         seen.qid().put(reply);
         Ok(())
     }
@@ -263,7 +278,7 @@ impl Session {
             return Err(Refused(Errno::EINVAL));
         }
         let (index, mut path) = (from.folder, from.path.clone());
-        let folder = &self.folders[index];
+        let folder = self.opener.shared(index);
         let mut found = Vec::new();
         let mut stopped = None;
         for step in 0..count {
@@ -296,10 +311,11 @@ impl Session {
             Some(refused) if found.is_empty() => return Err(refused),
             Some(_) => {}
             None => {
+                let made = self.new_fid(index, path)?;
                 if new == fid {
                     self.forget(fid);
                 }
-                self.keep(new, index, path)?;
+                self.keep(new, made)?;
             }
         }
         reply.u16(found.len() as u16);
@@ -310,7 +326,7 @@ impl Session {
     /// What `fid` is now. A file that is open is asked itself, as it may have no name any more.
     fn seen(&self, fid: u32) -> Result<Seen, Refused> {
         match &self.fid(fid)?.open {
-            Open::File { file, .. } => tree::look(file),
+            Open::File { file, .. } => held::look(file),
             _ => {
                 let (folder, path) = self.place(fid)?;
                 folder.look(path)
@@ -326,7 +342,7 @@ impl Session {
         reply.u32(seen.mode()).u32(0).u32(0).u64(if seen.is_dir() { 1 } else { u64::from(seen.links) });
         reply.u64(0).u64(seen.size).u64(4096).u64(seen.allocated.div_ceil(512));
         for time in [seen.accessed, seen.written, seen.changed, seen.created] {
-            let time = tree::from_file_time(time);
+            let time = held::from_file_time(time);
             reply.u64(time.sec).u64(time.nsec);
         }
         // Neither a generation nor a version of the data.
@@ -342,18 +358,15 @@ impl Session {
         let (folder, path) = self.place_to_change(fid)?;
         let has = |bits: u32| valid & bits != 0;
         if has(setattr::SIZE) {
-            match &self.fid(fid)?.open {
-                Open::File { file, write: true, .. } => tree::resize(file, size)?,
-                _ => folder.resize(path, size)?,
-            }
+            self.resize(fid, size)?;
         }
         // Who owns it is Windows' business. A guest that sets that is told that all is well, as `cp -a` and `tar`
         // would stop otherwise.
         if has(setattr::MODE | TIMES) {
             let time = |set: u32, exact: u32, time: Timespec| match (has(set), has(exact)) {
                 (false, _) => Ok(0),
-                (true, false) => tree::now(),
-                (true, true) => tree::to_file_time(time).ok_or(Refused(Errno::EINVAL)),
+                (true, false) => held::now(),
+                (true, true) => held::to_file_time(time).ok_or(Refused(Errno::EINVAL)),
             };
             let accessed = time(setattr::ATIME, setattr::ATIME_SET, accessed)?;
             let written = time(setattr::MTIME, setattr::MTIME_SET, written)?;
@@ -361,6 +374,41 @@ impl Session {
             folder.change(path, accessed, written, read_only)?;
         }
         Ok(())
+    }
+
+    fn resize(&self, fid: u32, size: u64) -> Result<(), Refused> {
+        let opened;
+        let file = match &self.fid(fid)?.open {
+            Open::File { file, write: true, .. } => file,
+            _ => {
+                let (folder, path) = self.place(fid)?;
+                opened = folder.file(path, false, true)?;
+                &opened
+            }
+        };
+        let seen = held::look(file)?;
+        let gap = size.saturating_sub(seen.size);
+        // Not only a great gap, as many small ones add up to one.
+        if gap == 0 || size <= MOST_GAP || self.may_have_a_hole(fid, file, &seen, gap)? {
+            return held::resize(file, size);
+        }
+        held::has_room(file, gap)?;
+        held::resize(file, size)?;
+        // Now, or it would add up all the same.
+        held::write(file, Some(size - 1), &[0]).map(|_| ())
+    }
+
+    /// Whether `file`, which `fid` has open, can have a hole at its end instead of `gap` zeros. If it can't, that
+    /// many mustn't be too many.
+    fn may_have_a_hole(&self, fid: u32, file: &File, seen: &Seen, gap: u64) -> Result<bool, Refused> {
+        if seen.may_have_holes() {
+            return Ok(true);
+        }
+        let (folder, path) = self.place(fid)?;
+        // Whatever comes of that, as the file may have no name any more, or its volume no holes: it says so itself.
+        let _ = folder.let_have_holes(path);
+        let may = held::look(file)?.may_have_holes();
+        if may || gap <= MOST_FILLED { Ok(may) } else { Err(Refused(errno::EFBIG)) }
     }
 
     fn open(&mut self, body: &mut Decoder, reply: &mut Encoder) -> Result<(), Refused> {
@@ -377,7 +425,7 @@ impl Session {
                 return Err(Refused(Errno::EISDIR));
             }
             // It's read when the guest reads it.
-            Open::Folder { entries: Vec::new(), bytes: 0 }
+            Open::Folder { entries: Vec::new(), _kept: Kept::none(&self.memory) }
         } else if seen.link {
             return Err(Refused(Errno::EACCES));
         } else if flags & open::O_DIRECTORY != 0 {
@@ -386,7 +434,7 @@ impl Session {
             self.room_for_a_file()?;
             let file = folder.file(path, read, write || empty)?;
             if empty {
-                tree::resize(&file, 0)?;
+                held::resize(&file, 0)?;
             }
             Open::File { file, read, write, append: flags & open::O_APPEND != 0 }
         };
@@ -402,7 +450,8 @@ impl Session {
         let (read, write) = access(flags)?;
         self.room_for_a_file()?;
         let (folder, path) = self.place_to_change(fid)?;
-        let path = below(path, &name)?;
+        // From here on the guest means the file by it, and not the folder any more.
+        let made = self.new_fid(self.fid(fid)?.folder, below(path, &name)?)?;
         let empty = flags & open::O_TRUNC != 0;
         let how = Make {
             read,
@@ -410,13 +459,12 @@ impl Session {
             anew: flags & open::O_EXCL != 0,
             read_only: mode & 0o222 == 0,
         };
-        let file = folder.make_file(&path, how)?;
+        let file = folder.make_file(&made.path, how)?;
         if empty {
-            tree::resize(&file, 0)?;
+            held::resize(&file, 0)?;
         }
-        let qid = tree::look(&file)?.qid();
-        // From here on the guest means the file by it, and not the folder any more.
-        self.fids.get_mut(&fid).ok_or(Refused(errno::EBADF))?.path = path;
+        let qid = held::look(&file)?.qid();
+        self.fids.insert(fid, made);
         self.opened(fid, Open::File { file, read, write, append: flags & open::O_APPEND != 0 }, qid, reply);
         Ok(())
     }
@@ -446,7 +494,7 @@ impl Session {
             return Err(Refused(errno::EBADF));
         };
         let mut data = vec![0; self.most(count)];
-        let read = tree::read(file, offset, &mut data)?;
+        let read = held::read(file, offset, &mut data)?;
         reply.u32(read as u32).bytes(&data[..read]);
         Ok(())
     }
@@ -457,25 +505,34 @@ impl Session {
         let Open::File { file, write: true, append, .. } = &self.fid(fid)?.open else {
             return Err(Refused(errno::EBADF));
         };
-        reply.u32(tree::write(file, (!append).then_some(offset), data)? as u32);
+        let seen = held::look(file)?;
+        let start = if *append { seen.size } else { offset };
+        // Numbers after that mean other places to Windows.
+        let end = start.checked_add(u64::from(count)).filter(|end| i64::try_from(*end).is_ok());
+        let end = end.ok_or(Refused(Errno::EINVAL))?;
+        let gap = start.saturating_sub(seen.size);
+        let hole = seen.may_have_holes() || gap > MOST_GAP && self.may_have_a_hole(fid, file, &seen, gap)?;
+        // What is there already can be written over even if the volume is full.
+        if end > seen.allocated {
+            held::has_room(file, u64::from(count) + if hole { 0 } else { gap })?;
+        }
+        reply.u32(held::write(file, (!append).then_some(offset), data)? as u32);
         Ok(())
     }
 
     fn list(&mut self, body: &mut Decoder, reply: &mut Encoder) -> Result<(), Refused> {
         let (fid, offset, count) = (body.u32()?, body.u64()?, body.u32()?);
-        let Open::Folder { bytes, .. } = self.fid(fid)?.open else {
+        if !matches!(self.fid(fid)?.open, Open::Folder { .. }) {
             return Err(Refused(Errno::ENOTDIR));
-        };
+        }
         // From the start it's what is there now, and from then on the rest of that, whatever changes meanwhile.
         if offset == 0 {
+            // The last one goes first, so that there is room for this one.
+            self.listed(fid, Vec::new(), Kept::none(&self.memory));
+            let mut kept = Kept::none(&self.memory);
             let (folder, path) = self.place(fid)?;
-            let others = self.listed - bytes;
-            let entries = folder.entries(path, MOST_LISTED - others)?;
-            let bytes = entries.iter().map(|entry| size_of::<Entry>() + entry.name.len()).sum();
-            self.listed = others + bytes;
-            if let Some(fid) = self.fids.get_mut(&fid) {
-                fid.open = Open::Folder { entries, bytes };
-            }
+            let entries = folder.entries(path, &mut |bytes| kept.more(bytes))?;
+            self.listed(fid, entries, kept);
         }
         let Open::Folder { entries, .. } = &self.fid(fid)?.open else {
             return Err(Refused(Errno::ENOTDIR));
@@ -501,6 +558,12 @@ impl Session {
         Ok(())
     }
 
+    fn listed(&mut self, fid: u32, entries: Vec<Entry>, kept: Kept) {
+        if let Some(fid) = self.fids.get_mut(&fid) {
+            fid.open = Open::Folder { entries, _kept: kept };
+        }
+    }
+
     fn make_folder(&self, body: &mut Decoder, reply: &mut Encoder) -> Result<(), Refused> {
         let (fid, name) = (body.u32()?, body.str()?);
         let (folder, path) = self.place_to_change(fid)?;
@@ -523,15 +586,44 @@ impl Session {
         let (folder, path) = self.place_to_change(from)?;
         let old = below(path, &old)?;
         let new = below(self.place(to)?.1, &new)?;
+        let moved = self.moved(index, &old, &new)?;
         folder.rename(&old, &new)?;
-        // The guest goes on using what it has for it and for what is in it.
-        for fid in self.fids.values_mut().filter(|fid| fid.folder == index) {
-            let ends = matches!(fid.path.get(old.len()), None | Some(&SEPARATOR));
-            if ends && fid.path.get(..old.len()).is_some_and(|start| same(start, &old)) {
-                fid.path.splice(..old.len(), new.iter().copied());
+        for (number, moved) in moved {
+            if let Some(fid) = self.fids.get_mut(&number) {
+                (fid.path, fid._kept) = (moved.path, moved._kept);
             }
         }
         Ok(())
+    }
+
+    /// The guest goes on using what it has for something that is renamed, and for what is in it. So this is what
+    /// changes with that, and each has to have a path then that isn't too long.
+    fn moved(&self, index: usize, old: &[u16], new: &[u16]) -> Result<Vec<(u32, Fid)>, Refused> {
+        let folder = self.opener.shared(index);
+        let what = folder.look(old)?;
+        // Windows can keep a folder in which capitals matter. So one that is written in another way is the same only
+        // if it leads to the same.
+        let mut others = HashMap::new();
+        let mut is_it = |start: &[u16]| {
+            start == old
+                || *others
+                    .entry(start.to_vec())
+                    .or_insert_with(|| folder.look(start).is_ok_and(|seen| seen.id == what.id))
+        };
+        let mut moved = Vec::new();
+        for (&number, fid) in self.fids.iter().filter(|(_, fid)| fid.folder == index) {
+            let ends = matches!(fid.path.get(old.len()), None | Some(&SEPARATOR));
+            let start = fid.path.get(..old.len()).filter(|start| ends && same(start, old));
+            if !start.is_some_and(&mut is_it) {
+                continue;
+            }
+            let path = [new, &fid.path[old.len()..]].concat();
+            if path.len() > LONGEST_PATH {
+                return Err(Refused(errno::ENAMETOOLONG));
+            }
+            moved.push((number, self.new_fid(index, path)?));
+        }
+        Ok(moved)
     }
 
     fn room(&self, body: &mut Decoder, reply: &mut Encoder) -> Result<(), Refused> {
@@ -573,15 +665,24 @@ fn access(flags: u32) -> Result<(bool, bool), Refused> {
     }
 }
 
-/// Serves the connections that come through one pair of pipes, one after another, until the VMM closes it.
-pub fn serve(ends: Ends, folders: &Arc<[Folder]>) -> io::Result<()> {
+/// Serves folders without any other program, for a test.
+pub fn serve_here(ends: Ends, folders: &Arc<[Folder]>) -> io::Result<()> {
+    serve(ends, Opener::in_this_process(Arc::clone(folders))?, &Arc::default())
+}
+
+/// Serves the connections that come through one pair of pipes, one after another, until the VMM closes it. What they
+/// ask for is opened by `opener`, and `memory` is for all that are served at once.
+pub fn serve(ends: Ends, opener: Opener, memory: &Arc<Memory>) -> io::Result<()> {
+    let opener = Arc::new(opener);
     let Ends { from, to } = ends;
     let (mut from, mut data) = (io::BufReader::with_capacity(link::MOST, from), Vec::new());
     let mut open: Option<(u32, Session)> = None;
     while let Some(frame) = link::read(&mut from, &mut data)? {
         let number = frame.connection;
         match (frame.kind, &mut open) {
-            (Kind::Open, _) => open = Some((number, Session::new(Arc::clone(folders)))),
+            (Kind::Open, _) => {
+                open = Some((number, Session::new(Arc::clone(&opener), Arc::clone(memory))));
+            }
             (Kind::Close, _) => open = None,
             (Kind::Data, Some((current, session))) if *current == number => {
                 let mut failed = None;

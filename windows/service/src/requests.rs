@@ -22,6 +22,7 @@ use guesthouse_host_windows::settings::{self as host_settings, BootSettings, Gpu
 use guesthouse_host_windows::snapshots::{self, Disks};
 use guesthouse_remote_view_core::pairing::Event as PairingEvent;
 use guesthouse_remote_view_core::session::Sessions;
+use shares::share_refusal;
 use ssh_port::keep_port;
 use std::fs;
 use std::io;
@@ -496,31 +497,7 @@ impl<W: Work> Service<W> {
             let entries = self.machines.lock();
             (entries[&name].settings.clone(), entries[&name].remote_view.allow_remote_view)
         };
-        // Each share is checked again at every start, as whoever is starting the machine, and held
-        // open while it runs: what was checked when it was chosen could have been put in a link's
-        // place since, and the boot gives the folder to the machine as the system. One refused
-        // leaves only itself out, and its slot empty, so the others keep their names in the guest.
-        let mut held = HeldShares::default();
-        let mut shares = Vec::new();
-        for (slot, share) in entry_settings.shares.iter().enumerate() {
-            match share_refusal(share, connection) {
-                Ok(folder) => {
-                    held.folders.push(folder);
-                    shares.push(host_settings::Share {
-                        folder: share.folder.clone(),
-                        read_only: share.read_only,
-                        slot,
-                    });
-                }
-                Err(reason) => self.machines.tell(
-                    &name,
-                    Event::Problem(format!("This boot doesn't share {}: {reason}", share.folder.display())),
-                ),
-            }
-        }
-        if !shares.is_empty() {
-            held.user = connection.user();
-        }
+        let (held, shares) = self.hold_shares(&name, &entry_settings, connection);
         let host_addresses = self.work.this_pcs_addresses();
         if let Some(entry) = self.machines.lock().get_mut(&name) {
             entry.boot_addresses = host_addresses.clone();
@@ -846,21 +823,6 @@ fn gpu_choice(card: &Card) -> GpuChoice {
     }
 }
 
-/// Why `share` can't be shared, if it can't: a folder on this PC's own drives, which the user asking
-/// may read, write unless it's read-only, and give others into.
-fn share_refusal(share: &Share, connection: &mut dyn Connection) -> Result<Held, String> {
-    let folder = &share.folder;
-    if !folder.is_absolute() || folder.to_string_lossy().starts_with(r"\\") {
-        return Err(format!("{} isn't a folder on this PC's own drives.", folder.display()));
-    }
-    // Asked as the user first, as for an image.
-    let held = connection.may_share(folder, share.read_only)?;
-    if !folder.is_dir() {
-        return Err(format!("{} isn't a folder.", folder.display()));
-    }
-    Ok(held)
-}
-
 /// The name of the card `card` means on this PC now, if any.
 fn resolved<'a>(card: &'a Card, cards: &'a [CardInfo]) -> Option<&'a str> {
     match card {
@@ -985,6 +947,7 @@ mod owners;
 mod pairing;
 mod remote_view;
 mod screens;
+mod shares;
 mod ssh_port;
 mod status;
 

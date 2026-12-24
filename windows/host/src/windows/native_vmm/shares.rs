@@ -1,15 +1,16 @@
 //! The folders of this PC that a machine shares. The VMM opens no file of a user's, so another program serves them
-//! to the guest through it (`guesthouse-folders`), with the rights of the user who starts the machine and in a jail of
-//! its own. It's never given the system's rights.
+//! to the guest through it (`guesthouse-folders`). It's there twice, each in a jail of its own: one that the guest
+//! talks to, in a container, and one that opens the files for it, with the rights of the user who starts the machine
+//! and never with the system's.
 
 use crate::events::{Event, Sink};
 use crate::machine::Guest;
 use crate::native_vmm::{HeldShares, share_port};
 use crate::settings::{BootSettings, Share};
 use guesthouse_folders::windows::name_ends;
-use guesthouse_folders::windows::start::{Started, start};
+use guesthouse_folders::windows::start::{Programs, Started, start};
 use guesthouse_folders::windows::tree::Folder;
-use guesthouse_jail::windows::{Jailed, User};
+use guesthouse_jail::windows::User;
 use guesthouse_tpm::log::pass_on;
 use std::fs::File;
 use std::io;
@@ -77,18 +78,23 @@ impl Shares {
         }
     }
 
-    /// Starts the program for one start of the VMM, which inherits the handles and is told the words.
-    pub(super) fn start(&self, sink: &Arc<dyn Sink>) -> io::Result<(Jailed, Vec<OwnedHandle>, [String; 4])> {
+    /// Starts both for one start of the VMM of `machine`, which inherits the handles and is told the words.
+    pub(super) fn start(
+        &self,
+        machine: u128,
+        sink: &Arc<dyn Sink>,
+    ) -> io::Result<(Programs, Vec<OwnedHandle>, [String; 4])> {
         let folders = self.folders.iter().map(|(share, root)| {
             Ok(Folder { name: share.name(), read_only: share.read_only, root: root.try_clone()? })
         });
         // Without a token that is whoever runs this, whom the jail refuses if it's one of the system's accounts.
         let user = self.user.as_ref().map_or(User::Own, |token| User::Of(token.as_handle()));
-        let Started { process, ends, log } = start(&self.program, user, folders.collect::<io::Result<_>>()?)?;
+        let folders = folders.collect::<io::Result<_>>()?;
+        let Started { programs, ends, log } = start(&self.program, user, machine, folders)?;
         let sink = Arc::clone(sink);
         thread::spawn(move || pass_on(log, |line| sink.note(line)));
         let (option, handles) = name_ends(ends);
         let words = ["--share-port".to_owned(), self.port.to_string(), "--share-handles".to_owned(), option];
-        Ok((process, handles, words))
+        Ok((programs, handles, words))
     }
 }

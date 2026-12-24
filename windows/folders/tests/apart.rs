@@ -1,25 +1,30 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! The program itself, started as the service starts it, with this process in the place of the VMM.
+//! The programs themselves, started as the service starts them, with this process in the place of the VMM.
 #![cfg(windows)]
 
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::windows::io::{AsHandle, AsRawHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
+use std::ptr::null_mut;
 use std::time::{Duration, Instant};
 
 use guesthouse_folders::link::{self, Kind};
 use guesthouse_folders::windows::Ends;
-use guesthouse_folders::windows::start::{Started, open_folder, start};
+use guesthouse_folders::windows::start::{Programs, Started, open_folder, start};
 use guesthouse_folders::windows::tree::Folder;
-use guesthouse_jail::windows::User;
-use guesthouse_p9::{Client, open};
+use guesthouse_jail::windows::{Jailed, User};
+use guesthouse_p9::{Client, getattr, open};
+use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+use windows_sys::Win32::Security::{ImpersonateLoggedOnUser, TOKEN_DUPLICATE, TOKEN_QUERY};
 use windows_sys::Win32::System::Threading::{
-    GetProcessMitigationPolicy, ProcessChildProcessPolicy, ProcessDynamicCodePolicy,
-    ProcessSystemCallDisablePolicy,
+    GetProcessMitigationPolicy, OpenProcess, OpenProcessToken, PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE,
+    PROCESS_VM_WRITE, ProcessChildProcessPolicy, ProcessDynamicCodePolicy, ProcessSystemCallDisablePolicy,
 };
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_guesthouse-folders");
+/// Any that no machine of this PC has.
+const MACHINE: u128 = 0x7e57_f01d_e200;
 
 /// A guest's connection, through the pipes as the VMM has them.
 struct Connection {
@@ -67,13 +72,13 @@ fn started(folders: &[(&str, &Path, bool)]) -> Started {
         read_only,
         root: open_folder(path).unwrap(),
     };
-    start(Path::new(PROGRAM), User::Own, folders.iter().map(open).collect()).unwrap()
+    start(Path::new(PROGRAM), User::Own, MACHINE, folders.iter().map(open).collect()).unwrap()
 }
 
-fn ends_soon(started: &Started) -> u32 {
+fn ends_soon(process: &Jailed) -> u32 {
     let end = Instant::now() + Duration::from_secs(30);
     while Instant::now() < end {
-        if let Some(code) = started.process.try_wait().unwrap() {
+        if let Some(code) = process.try_wait().unwrap() {
             return code;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -115,28 +120,113 @@ fn it_serves_several_folders_at_once_and_ends_with_the_vmm() {
     assert!(fs::rename(&first, folder.path().join("third")).is_err());
 
     drop(guests);
-    assert_eq!(started.process.try_wait().unwrap(), None, "two may still come");
+    let Programs { server, opener } = &started.programs;
+    assert_eq!([server, opener].map(|one| one.try_wait().unwrap()), [None; 2], "two may still come");
     started.ends.clear();
-    assert_eq!(ends_soon(&started), 0);
+    assert_eq!([server, opener].map(ends_soon), [0; 2]);
     let mut said = String::new();
     started.log.read_to_string(&mut said).unwrap();
     assert_eq!(said, "");
     fs::rename(&first, folder.path().join("third")).unwrap();
 }
 
+/// What the server does in its container by handles alone, where Windows forbids more than it does outside.
 #[test]
-fn it_can_do_little_else() {
+fn files_are_made_emptied_and_grown_through_the_container() {
+    let folder = tempfile::tempdir().unwrap();
+    fs::write(folder.path().join("old"), "longer than what comes").unwrap();
+    let mut started = started(&[("shared", folder.path(), false)]);
+    let mut guest = connect(started.ends.remove(0), 1);
+    guest.attach(0, "shared", "nobody", 0).unwrap();
+    for (fid, name, far) in [(1, "old", 0), (2, "new", 5 << 30)] {
+        guest.walk(0, fid, &[]).unwrap();
+        guest.lcreate(fid, name, open::O_RDWR | open::O_TRUNC, 0o644, 0).unwrap();
+        assert_eq!(guest.write(fid, far, b"short").unwrap(), 5);
+        guest.fsync(fid).unwrap();
+        let seen = guest.getattr(fid, getattr::ALL).unwrap();
+        assert!(seen.size == far + 5 && seen.blocks * 512 < 16 << 20, "{seen:?}");
+        assert_eq!(guest.read(fid, far, 9).unwrap(), b"short");
+    }
+    assert_eq!(fs::read(folder.path().join("old")).unwrap(), b"short");
+    guest.walk(0, 3, &[]).unwrap();
+    guest.lopen(3, open::O_DIRECTORY).unwrap();
+    assert_eq!(guest.readdir(3, 0, 4096).unwrap().len(), 4);
+    assert!(guest.statfs(0).unwrap().blocks > 0);
+    guest.renameat(0, "old", 0, "older").unwrap();
+    guest.unlinkat(0, "new", 0).unwrap();
+    assert!(folder.path().join("older").exists() && !folder.path().join("new").exists());
+}
+
+#[test]
+fn neither_can_do_much_else() {
     let folder = tempfile::tempdir().unwrap();
     let started = started(&[("shared", folder.path(), false)]);
-    for policy in [ProcessSystemCallDisablePolicy, ProcessDynamicCodePolicy, ProcessChildProcessPolicy] {
+    let Programs { server, opener } = &started.programs;
+    for (process, policy) in [server, opener].into_iter().flat_map(|process| {
+        [ProcessSystemCallDisablePolicy, ProcessDynamicCodePolicy, ProcessChildProcessPolicy]
+            .map(|policy| (process, policy))
+    }) {
         let mut flags = 0u32;
         // SAFETY: the process is open, and each of these policies is one 32-bit word of flags.
         let read = unsafe {
-            let process = started.process.as_handle().as_raw_handle();
+            let process = process.as_handle().as_raw_handle();
             GetProcessMitigationPolicy(process, policy, (&raw mut flags).cast(), size_of::<u32>())
         };
         assert!(read != 0 && flags & 1 != 0, "{policy}");
     }
+}
+
+/// Runs `does` with the rights of `process`, as far as Windows looks at those of a thread.
+fn with_the_rights_of<T: Send>(process: &Jailed, does: impl FnOnce() -> T + Send) -> T {
+    let mut token = null_mut();
+    // SAFETY: the process is open, and there is a place for the token.
+    let opened = unsafe {
+        OpenProcessToken(process.as_handle().as_raw_handle(), TOKEN_QUERY | TOKEN_DUPLICATE, &mut token)
+    };
+    assert!(opened != 0, "{}", io::Error::last_os_error());
+    // SAFETY: a new handle that nothing else owns.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let as_it = || {
+        // SAFETY: the token is open. Only this thread has its rights, and it ends with this.
+        assert!(unsafe { ImpersonateLoggedOnUser(token.as_raw_handle()) } != 0);
+        does()
+    };
+    std::thread::scope(|scope| scope.spawn(as_it).join().unwrap())
+}
+
+/// The server is what a guest may take over. It can open neither the user's files, those that are shared among them,
+/// nor any of the user's other programs, such as this one.
+#[test]
+fn the_server_has_nothing_of_the_users() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("f");
+    fs::write(&file, "the user's").unwrap();
+    let started = started(&[("shared", folder.path(), false)]);
+    let this = std::process::id();
+    // What Windows says to each, or nothing where it lets them.
+    let tries = || {
+        let program = |rights: u32| {
+            // SAFETY: this passes no memory.
+            let process = unsafe { OpenProcess(rights, 0, this) };
+            if process.is_null() {
+                return io::Error::last_os_error().raw_os_error();
+            }
+            // SAFETY: a new handle that nothing else owns.
+            drop(unsafe { OwnedHandle::from_raw_handle(process) });
+            None
+        };
+        let [write, copy, thread] =
+            [PROCESS_VM_WRITE, PROCESS_DUP_HANDLE, PROCESS_CREATE_THREAD].map(program);
+        let refused = |done: io::Result<()>| done.err().and_then(|error| error.raw_os_error());
+        let read = refused(fs::read(&file).map(drop));
+        [read, refused(fs::write(folder.path().join("new"), "x")), write, copy, thread]
+    };
+    assert_eq!(tries(), [None; 5], "this process can");
+    fs::remove_file(folder.path().join("new")).unwrap();
+    let denied = Some(ERROR_ACCESS_DENIED as i32);
+    assert_eq!(with_the_rights_of(&started.programs.server, tries), [denied; 5]);
+    // The opener is there for the user's files.
+    assert_eq!(with_the_rights_of(&started.programs.opener, tries)[..2], [None; 2]);
 }
 
 #[test]
@@ -150,4 +240,6 @@ fn it_ends_with_a_word_where_it_has_nothing_to_do() {
     assert!(told(&["--pipes", "from=4"]).contains("to is missing"));
     assert!(told(&["--folder", "shared:rx:handle=4"]).contains("is no folder"));
     assert!(told(&["--other", "x"]).contains("is no option"));
+    assert!(told(&["--share"]).contains("is no option"));
+    assert!(told(&["--share", "shared:ro"]).contains("nothing to serve"));
 }

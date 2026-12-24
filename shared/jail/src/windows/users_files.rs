@@ -1,12 +1,15 @@
-//! What a jail gives a program that serves a user's own files to a guest, such as the folders that the user shares.
+//! What a jail gives a program that opens a user's own files for another, such as those in the folders that the user
+//! shares with a guest. What the guest says is for that other one to read, in a container.
 //!
 //! No container can hold it: a file lets a container in only if its access list names it, and these are the user's
 //! files, whose lists are nobody's to change. So it runs as the user, and Windows refuses it what it refuses the
 //! user. It's less of the user than that: it has no privileges but the one to pass through folders, it's in the
 //! Administrators group only for what that group is denied, and it's of no higher integrity than a program that
-//! wasn't elevated. The rest of a jail it has whole: no other program, no windows, and no code but its own.
+//! wasn't elevated. It starts nothing itself, has no windows, and runs no code but its own. Beside that Windows
+//! takes it for the user, so it should be small and be told little.
 //!
-//! It's never the system. Whoever starts it for a user has that user's token.
+//! It's never the system. Whoever starts it for a user has that user's token, and it runs in the session of whoever
+//! starts it: all that is in one job has to be in one session.
 
 use super::{Handles, Jail, Jailed, Runs, check, machine, token_information};
 use std::ffi::OsStr;
@@ -19,9 +22,10 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Security::{
     CreateWellKnownSid, DuplicateTokenEx, GetSidSubAuthority, GetSidSubAuthorityCount, IsWellKnownSid,
     SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SecurityImpersonation, SetTokenInformation,
-    TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
-    TOKEN_USER, TokenIntegrityLevel, TokenPrimary, TokenUser, WinBuiltinAdministratorsSid,
-    WinLocalServiceSid, WinLocalSystemSid, WinMediumLabelSid, WinNetworkServiceSid,
+    TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel, TokenPrimary, TokenSessionId,
+    TokenUser, WinBuiltinAdministratorsSid, WinLocalServiceSid, WinLocalSystemSid, WinMediumLabelSid,
+    WinNetworkServiceSid,
 };
 
 /// The integrity of a program that wasn't elevated, as in Windows' SDK.
@@ -65,7 +69,8 @@ impl Jail {
 
 /// The user's token with as little left of the user as their files need.
 fn token(user: User<'_>) -> io::Result<OwnedHandle> {
-    const RIGHTS: u32 = TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT;
+    const RIGHTS: u32 =
+        TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID;
     let whole = match user {
         // Windows lets one that isn't a service start a program with a token made of its own in a single step.
         User::Own => super::own_token(RIGHTS)?,
@@ -87,7 +92,21 @@ fn token(user: User<'_>) -> io::Result<OwnedHandle> {
     if integrity(&less)? > MEDIUM {
         lower(&less)?;
     }
+    let here = session(&super::own_token(TOKEN_QUERY)?)?;
+    // Only the system may change it, and only for the system is it ever another.
+    if session(&less)? != here {
+        // SAFETY: the token is open, and what it's given is a session's number.
+        check(unsafe {
+            let size = size_of::<u32>() as u32;
+            SetTokenInformation(less.as_raw_handle(), TokenSessionId, (&raw const here).cast(), size)
+        })?;
+    }
     Ok(less)
+}
+
+fn session(token: &OwnedHandle) -> io::Result<u32> {
+    // The buffer is of longer numbers, and this one comes first in it.
+    Ok(token_information(token, TokenSessionId)?[0] as u32)
 }
 
 fn is_a_service(token: &OwnedHandle) -> io::Result<bool> {
@@ -137,6 +156,7 @@ mod tests {
     /// `SE_GROUP_USE_FOR_DENY_ONLY`, as in Windows' SDK.
     const FOR_DENY_ONLY: u32 = 0x10;
 
+    /// Both ways the user is the one who runs this. Another one's token takes the system's rights to get.
     #[test]
     fn it_is_the_user_with_nothing_of_an_administrator() {
         let own = super::super::own_token(TOKEN_QUERY | TOKEN_DUPLICATE).unwrap();
@@ -152,6 +172,7 @@ mod tests {
             let administrators = groups.iter().find(|(group, _)| group == ADMINISTRATORS);
             assert!(administrators.is_none_or(|(_, good_for)| good_for & FOR_DENY_ONLY != 0));
             assert!(integrity(&less).unwrap() <= MEDIUM);
+            assert_eq!(session(&less).unwrap(), session(&own).unwrap());
             // The one is that to pass through folders. The count comes first.
             assert_eq!(token_information(&less, TokenPrivileges).unwrap()[0] as u32, 1);
         }

@@ -17,10 +17,10 @@ use windows_sys::Win32::Foundation::{
 
 pub const EPERM: u32 = 1;
 pub const EBADF: u32 = 9;
-pub const ENOMEM: u32 = 12;
 pub const EBUSY: u32 = 16;
 pub const EXDEV: u32 = 18;
 pub const EMFILE: u32 = 24;
+pub const EFBIG: u32 = 27;
 pub const ENAMETOOLONG: u32 = 36;
 pub const EOPNOTSUPP: u32 = 95;
 

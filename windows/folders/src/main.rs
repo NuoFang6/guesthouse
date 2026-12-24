@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Serves the folders that a user shares with one machine on Guesthouse's own VMM, as that user. The service starts
-//! it, with the folders open and the pipes to the VMM (`guesthouse_folders::windows::start`). It ends when the VMM
-//! does.
+//! Serves the folders that a user shares with one machine on Guesthouse's own VMM. The service starts it twice, once
+//! as what the guest talks to and once as what opens the files for that, with the rights of the user
+//! (`guesthouse_folders::windows::start`). Both end when the VMM does.
 
 use std::fmt::Display;
 use std::io::Write;

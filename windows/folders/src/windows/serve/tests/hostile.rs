@@ -36,7 +36,7 @@ fn error_in(reply: &[u8]) -> Option<u32> {
 #[test]
 fn a_message_is_as_long_as_agreed_and_no_longer() {
     let shared = Shared::new();
-    let start = || Session::new(Arc::clone(&shared.folders));
+    let start = || shared.session();
     for length in [0u32, 1, 6, LEAST_MESSAGE + 1, u32::MAX] {
         assert!(told(&mut start(), &[&length.to_le_bytes()[..], &[0; 3]].concat()).is_err(), "{length}");
     }
@@ -64,14 +64,14 @@ fn a_message_is_as_long_as_agreed_and_no_longer() {
 #[test]
 fn nothing_goes_before_the_version() {
     let shared = Shared::new();
-    let mut session = Session::new(Arc::clone(&shared.folders));
+    let mut session = shared.session();
     assert!(told(&mut session, &message(msg::TSTATFS, &[0; 4])).is_err());
-    let mut session = Session::new(Arc::clone(&shared.folders));
+    let mut session = shared.session();
     // One that isn't known leaves everything as it is.
     let reply = &told(&mut session, &version(65536, "9P2000.u")).unwrap()[0];
     assert!(reply.ends_with(b"unknown"));
     assert!(told(&mut session, &message(msg::TSTATFS, &[0; 4])).is_err());
-    let mut session = Session::new(Arc::clone(&shared.folders));
+    let mut session = shared.session();
     assert_eq!(error_in(&told(&mut session, &version(100, VERSION)).unwrap()[0]), Some(Errno::EINVAL));
 }
 
@@ -82,10 +82,10 @@ fn messages_come_in_any_pieces() {
     let mut attach = Encoder::new(msg::TATTACH, 1);
     attach.u32(0).u32(NOFID).str("nobody").unwrap().str("shared").unwrap().u32(0);
     let all = [version(65536, VERSION), attach.finish().unwrap(), message(msg::TSTATFS, &[0; 4])].concat();
-    let whole = told(&mut Session::new(Arc::clone(&shared.folders)), &all).unwrap();
+    let whole = told(&mut shared.session(), &all).unwrap();
     assert_eq!(whole.iter().map(|reply| reply[4]).collect::<Vec<_>>(), [101, 105, 9]);
     for size in [1, 3, 5, 30] {
-        let mut session = Session::new(Arc::clone(&shared.folders));
+        let mut session = shared.session();
         let replies: Vec<_> = all.chunks(size).flat_map(|piece| told(&mut session, piece).unwrap()).collect();
         assert_eq!(replies[..2], whole[..2], "{size}");
         assert_eq!(replies.len(), 3);
@@ -149,8 +149,9 @@ fn a_listing_is_kept_only_for_as_long_as_it_is_open() {
     assert_eq!(guest.readdir(fid, u64::MAX, 4096).unwrap(), []);
     assert_eq!(errno(guest.readdir(fid, 0, 10)), Errno::EINVAL, "not even one fits");
     guest.clunk(fid).unwrap();
-    assert_eq!(guest.into_inner().session.listed, 0);
-    assert_eq!(shared.folders[0].entries(&[], 10).unwrap_err(), Refused(errno::ENOMEM));
+    let session = guest.into_inner().session;
+    let of_the_root = 2 * size_of::<Fid>();
+    assert_eq!(session.memory.used(), of_the_root);
 }
 
 #[test]
@@ -230,7 +231,7 @@ fn a_connection_ends_and_the_next_starts_anew() {
     let shared = Shared::new();
     let (vmm, own) = pair().unwrap();
     let folders = Arc::clone(&shared.folders);
-    let serving = thread::spawn(move || serve(own, &folders));
+    let serving = thread::spawn(move || serve_here(own, &folders));
     let mut data = Vec::new();
     let mut next = || {
         link::read(&vmm.from, &mut data).unwrap().map(|frame| (frame.kind, frame.connection, data.clone()))

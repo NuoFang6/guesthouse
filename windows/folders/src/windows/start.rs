@@ -1,123 +1,211 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Starts the program for a machine, with the folders open and its ends of the pipes.
+//! Starts the two programs for a machine, with the folders open and all of the pipes. They're one file, which is
+//! told by its command line which of the two it is.
+//!
+//! The server is what the guest talks to. It's in a container of the machine's, without a network, any file, or
+//! anything of the user's. The opener has the user's rights and the folders, and hears nothing but what the server
+//! asks it ([`crate::asks`]).
 
 use std::ffi::OsStr;
 use std::io::{self, PipeReader};
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
 use std::path::Path;
-use std::ptr::null_mut;
 use std::sync::Arc;
 use std::thread;
 
 use guesthouse_jail::windows::{Handles, Jail, Jailed, User, take_named};
-use windows_sys::Win32::Foundation::{DuplicateHandle, HANDLE};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_TRAVERSE, SYNCHRONIZE,
 };
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::System::Threading::PROCESS_DUP_HANDLE;
 
 use super::ends::{Ends, MOST_ENDS, name_ends, pair, take_ends};
-use super::serve;
+use super::opener::{self, Opener, Share, with_only};
+use super::serve::{self, Memory};
 use super::tree::Folder;
 
-/// For all of a machine's connections together. What is kept for one is bounded, see [`serve`].
-const MEMORY: usize = 1 << 30;
+/// For all of a machine's connections together. What is kept for them is bounded, see [`serve`].
+const SERVER_MEMORY: usize = 512 << 20;
+/// It keeps nothing from one ask to the next.
+const OPENER_MEMORY: usize = 128 << 20;
 /// More connections than the machine shares folders, as one that has ended takes a moment to be given back.
 const SPARE: usize = 2;
 const FOLDER_RIGHTS: u32 = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+/// The server's: its pipes to the VMM, those to the opener, and the name of each folder.
 const PIPES: &str = "--pipes";
+const OPENER: &str = "--opener";
+const SHARE: &str = "--share";
+/// The opener's: its pipes to the server, the server's process, and each folder.
+const ASKS: &str = "--asks";
+const SERVER: &str = "--server";
 const FOLDER: &str = "--folder";
 
-/// The program, and the VMM's ends of its pipes. It ends when those are closed, and at once when `process` is
-/// dropped.
+/// The programs, and the VMM's ends of the server's pipes. They end when those are closed.
 #[derive(Debug)]
 pub struct Started {
-    pub process: Jailed,
+    pub programs: Programs,
     pub ends: Vec<Ends>,
-    /// What it says to its user. A guest may have taken it over, and then these are the guest's words.
+    /// What they say to their user. A guest may have taken the server over, and then these are the guest's words.
     pub log: PipeReader,
 }
 
-/// Starts `program` as `user`, to serve `folders`. Each has to be opened as that user, and so that nobody moves it
-/// while it's open.
-pub fn start(program: &Path, user: User<'_>, folders: Vec<Folder>) -> io::Result<Started> {
+/// Both end at once when this is dropped.
+#[derive(Debug)]
+pub struct Programs {
+    pub server: Jailed,
+    pub opener: Jailed,
+}
+
+/// Starts `program` twice to serve `folders` to the guest of the machine `machine`, which has the ID of
+/// [`Jail::for_machine`]. `user` is the opener's. Each folder has to be opened as that user, and so that nobody moves
+/// it while it's open.
+pub fn start(program: &Path, user: User<'_>, machine: u128, folders: Vec<Folder>) -> io::Result<Started> {
+    let failed = |error: io::Error| io::Error::new(error.kind(), format!("{}: {error}", program.display()));
     let count = (folders.len() + SPARE).min(MOST_ENDS);
-    let pairs = (0..count).map(|_| pair()).collect::<io::Result<Vec<_>>>()?;
-    let (ends, theirs) = pairs.into_iter().unzip();
-    let (pipes, mut more) = name_ends(theirs);
-    let mut arguments = vec![PIPES.to_owned(), pipes];
-    for mut folder in folders {
-        folder.root = with_few_rights(&folder.root)?;
-        let may = if folder.read_only { "ro" } else { "rw" };
-        let handle = folder.root.as_raw_handle() as usize;
-        arguments.extend([FOLDER.to_owned(), format!("{}:{may}:handle={handle}", folder.name)]);
-        more.push(folder.root);
+    let pairs = || (0..count).map(|_| pair()).collect::<io::Result<Vec<_>>>();
+    let (ends, servers): (Vec<_>, Vec<_>) = pairs()?.into_iter().unzip();
+    let (asks, openers): (Vec<_>, Vec<_>) = pairs()?.into_iter().unzip();
+    let (log, stderr) = io::pipe()?;
+    let says = |to: OwnedHandle| Handles { stderr: Some(to), ..Handles::default() };
+
+    let (pipes, mut more) = name_ends(servers);
+    let (to_opener, handles) = name_ends(asks);
+    more.extend(handles);
+    let mut arguments = vec![PIPES.to_owned(), pipes, OPENER.to_owned(), to_opener];
+    for Folder { name, read_only, .. } in &folders {
+        arguments.extend([SHARE.to_owned(), format!("{name}:{}", may(*read_only))]);
     }
     let arguments: Vec<&OsStr> = arguments.iter().map(OsStr::new).collect();
-    let (log, stderr) = io::pipe()?;
-    let handles = Handles { stderr: Some(stderr.into()), ..Handles::default() };
-    let process = Jail::for_users_files(MEMORY)
-        .spawn_as(user, program, &arguments, handles, more)
-        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", program.display())))?;
-    Ok(Started { process, ends, log })
-}
+    let server = Jail::for_helper("folders", machine)
+        .memory_limit(SERVER_MEMORY)
+        .spawn_with(program, &arguments, says(stderr.try_clone()?.into()), more)
+        .map_err(failed)?;
 
-/// The folder as the program has it: to find what is in it, whose own access lists say the rest. Whoever opened it
-/// may have asked for more, such as to change who else may open it.
-fn with_few_rights(folder: &OwnedHandle) -> io::Result<OwnedHandle> {
-    let mut less: HANDLE = null_mut();
-    // SAFETY: both processes are this one, the folder is open, and `less` is a place for a handle.
-    let copied = unsafe {
-        let this = GetCurrentProcess();
-        DuplicateHandle(this, folder.as_raw_handle(), this, &mut less, FOLDER_RIGHTS, 0, 0)
-    };
-    if copied == 0 {
-        return Err(io::Error::last_os_error());
+    let (asks, mut more) = name_ends(openers);
+    // To put into it what was opened. The server has nothing of the opener but the pipes.
+    let process = with_only(&server, PROCESS_DUP_HANDLE)?;
+    let number = |handle: &OwnedHandle| format!("handle={}", handle.as_raw_handle() as usize);
+    let mut arguments = vec![ASKS.to_owned(), asks, SERVER.to_owned(), number(&process)];
+    more.push(process);
+    for Folder { name, read_only, root } in folders {
+        // To find what is in it, whose own access lists say the rest. Whoever opened it may have asked for more,
+        // such as to change who else may open it.
+        let root = with_only(&root, FOLDER_RIGHTS)?;
+        arguments.extend([FOLDER.to_owned(), format!("{name}:{}:{}", may(read_only), number(&root))]);
+        more.push(root);
     }
-    // SAFETY: a new handle that nothing else owns.
-    Ok(unsafe { OwnedHandle::from_raw_handle(less) })
+    let arguments: Vec<&OsStr> = arguments.iter().map(OsStr::new).collect();
+    let opener = Jail::for_users_files(OPENER_MEMORY)
+        .spawn_as(user, program, &arguments, says(stderr.into()), more)
+        .map_err(failed)?;
+    Ok(Started { programs: Programs { server, opener }, ends, log })
 }
 
-/// The program itself, with its arguments. It ends when the VMM has closed all of the pipes.
+fn may(read_only: bool) -> &'static str {
+    if read_only { "ro" } else { "rw" }
+}
+
+fn invalid(why: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, why)
+}
+
+/// What the command line gives one of the two.
+#[derive(Default)]
+struct Given {
+    pipes: Vec<Ends>,
+    opener: Vec<Ends>,
+    shares: Vec<Share>,
+    asks: Vec<Ends>,
+    server: Option<OwnedHandle>,
+    folders: Vec<Folder>,
+}
+
+impl Given {
+    /// # Safety
+    /// As for [`run`].
+    unsafe fn take(arguments: &[String]) -> io::Result<Self> {
+        let mut given = Given::default();
+        for option in arguments.chunks(2) {
+            let [name, value] = option else { return Err(invalid(format!("{option:?} is no option"))) };
+            // SAFETY: the caller says that all of these handles are for this, and each option is taken once.
+            unsafe {
+                match name.as_str() {
+                    PIPES if given.pipes.is_empty() => given.pipes = take_ends(value)?,
+                    OPENER if given.opener.is_empty() => given.opener = take_ends(value)?,
+                    ASKS if given.asks.is_empty() => given.asks = take_ends(value)?,
+                    SERVER if given.server.is_none() => {
+                        let [server] = take_named("folder server", ["handle"], value)?;
+                        given.server = Some(server);
+                    }
+                    SHARE => {
+                        let (name, read_only) = name_of(value)?;
+                        given.shares.push(Share { name, read_only });
+                    }
+                    FOLDER => {
+                        let (share, handle) = value.rsplit_once(':').unwrap_or((value, ""));
+                        let (name, read_only) = name_of(share)?;
+                        let [root] = take_named("shared folder", ["handle"], handle)?;
+                        given.folders.push(Folder { name, read_only, root });
+                    }
+                    _ => return Err(invalid(format!("{option:?} is no option"))),
+                }
+            }
+        }
+        Ok(given)
+    }
+}
+
+/// A folder's name, and whether it's only to be read.
+fn name_of(share: &str) -> io::Result<(String, bool)> {
+    match share.split_once(':') {
+        Some((name, may @ ("ro" | "rw"))) => Ok((name.to_owned(), may == "ro")),
+        _ => Err(invalid(format!("{share:?} is no folder"))),
+    }
+}
+
+/// The program itself, with its arguments. The server ends when the VMM has closed all of the pipes, and the opener
+/// when the server has.
 ///
 /// # Safety
 /// They have to be what [`start`] gave this process, and this may be done only once.
 pub unsafe fn run(arguments: &[String]) -> io::Result<()> {
-    let invalid = |why: String| io::Error::new(io::ErrorKind::InvalidInput, why);
-    let (mut ends, mut folders) = (Vec::new(), Vec::new());
-    for option in arguments.chunks(2) {
-        match option {
-            [name, pipes] if name == PIPES && ends.is_empty() => {
-                // SAFETY: the caller says so.
-                ends = unsafe { take_ends(pipes) }?;
-            }
-            [name, folder] if name == FOLDER => {
-                let mut parts = folder.splitn(3, ':');
-                let (Some(name), Some(may @ ("ro" | "rw")), Some(handle)) =
-                    (parts.next(), parts.next(), parts.next())
-                else {
-                    return Err(invalid(format!("{folder:?} is no folder")));
-                };
-                // SAFETY: the caller says so.
-                let [root] = unsafe { take_named("shared folder", ["handle"], handle) }?;
-                folders.push(Folder { name: name.to_owned(), read_only: may == "ro", root });
-            }
-            _ => return Err(invalid(format!("{option:?} is no option"))),
+    // SAFETY: the caller says so.
+    match unsafe { Given::take(arguments) }? {
+        Given { pipes, opener, shares, asks, server: None, folders }
+            if !pipes.is_empty()
+                && pipes.len() == opener.len()
+                && !shares.is_empty()
+                && asks.is_empty()
+                && folders.is_empty() =>
+        {
+            let (shares, memory) = (Arc::<[Share]>::from(shares), Arc::<Memory>::default());
+            all_of(pipes.into_iter().zip(opener).map(|(ends, opener)| {
+                let (opener, memory) = (Opener::new(opener, Arc::clone(&shares)), Arc::clone(&memory));
+                move || serve::serve(ends, opener, &memory)
+            }))
         }
+        Given { pipes, opener, shares, asks, server: Some(server), folders }
+            if !asks.is_empty()
+                && !folders.is_empty()
+                && pipes.is_empty()
+                && opener.is_empty()
+                && shares.is_empty() =>
+        {
+            let (server, folders) = (Arc::new(server), Arc::<[Folder]>::from(folders));
+            all_of(asks.into_iter().map(|ends| {
+                let (server, folders) = (Arc::clone(&server), Arc::clone(&folders));
+                move || opener::answer(&ends, &folders, server.as_handle())
+            }))
+        }
+        _ => Err(invalid("there is nothing to serve".to_owned())),
     }
-    if ends.is_empty() || folders.is_empty() {
-        return Err(invalid("there is nothing to serve".to_owned()));
-    }
-    let folders: Arc<[Folder]> = folders.into();
-    let serving: Vec<_> = ends
-        .into_iter()
-        .map(|ends| {
-            let folders = Arc::clone(&folders);
-            thread::spawn(move || serve::serve(ends, &folders))
-        })
-        .collect();
+}
+
+/// Does all of them at once, and waits for the last to end.
+fn all_of<T: FnOnce() -> io::Result<()> + Send + 'static>(parts: impl Iterator<Item = T>) -> io::Result<()> {
+    let threads: Vec<_> = parts.map(thread::spawn).collect();
     let mut result = Ok(());
-    for thread in serving {
+    for thread in threads {
         // One that has panicked has said so, and its pipes are closed. The others go on.
         if let Ok(Err(error)) = thread.join()
             && error.kind() != io::ErrorKind::BrokenPipe
@@ -140,7 +228,7 @@ pub fn open_folder(path: &Path) -> io::Result<OwnedHandle> {
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
-    let seen = super::tree::look(&folder).map_err(|_| io::Error::other("it can't be looked at"))?;
+    let seen = super::held::look(&folder).map_err(|_| io::Error::other("it can't be looked at"))?;
     if !seen.is_dir() {
         return Err(io::Error::new(io::ErrorKind::NotADirectory, format!("{} is no folder", path.display())));
     }

@@ -9,7 +9,7 @@ const ADMINISTRATORS: &str = "S-1-5-32-544";
 /// A standard user, and an administrator's account asking elevated. `USER` is an administrator's
 /// account too, whose app asks as itself, unelevated.
 const SOMEONE_ELSE: &str = "S-1-5-21-1-2-3-1002";
-const AN_ADMINISTRATOR: &str = "S-1-5-21-1-2-3-500";
+pub(super) const AN_ADMINISTRATOR: &str = "S-1-5-21-1-2-3-500";
 
 /// A window of someone's in particular, which keeps every answer.
 struct As {
@@ -43,7 +43,12 @@ impl Connection for As {
     }
 }
 
-fn ask_as(service: &Arc<Service<Pretend>>, user: &str, administrator: bool, request: Request) -> Vec<Answer> {
+pub(super) fn ask_as(
+    service: &Arc<Service<Pretend>>,
+    user: &str,
+    administrator: bool,
+    request: Request,
+) -> Vec<Answer> {
     let (answers, received) = channel();
     let asker = Asker { user: user.into(), administrator };
     service.answer(request, &mut As { asker, answers });

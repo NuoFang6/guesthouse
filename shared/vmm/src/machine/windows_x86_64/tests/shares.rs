@@ -6,7 +6,7 @@ use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::Arc;
 
-use guesthouse_folders::windows::serve::serve;
+use guesthouse_folders::windows::serve::serve_here;
 use guesthouse_folders::windows::start::open_folder;
 use guesthouse_folders::windows::tree::Folder;
 use guesthouse_folders::windows::{name_ends, pair};
@@ -180,7 +180,7 @@ fn linux_reads_and_writes_the_folders_that_are_shared_with_it() {
         .into_iter()
         .map(|ends| {
             let folders = Arc::clone(&folders);
-            std::thread::spawn(move || serve(ends, &folders))
+            std::thread::spawn(move || serve_here(ends, &folders))
         })
         .collect();
     let change = |cfg: &mut MachineConfig| {

@@ -3,6 +3,7 @@
 
 mod escapes;
 mod hostile;
+mod kept;
 
 use std::fs;
 use std::io::{Read, Write};
@@ -74,10 +75,17 @@ impl Shared {
         Shared { _all: all, inside, outside, folders }
     }
 
+    fn opener(&self) -> Arc<Opener> {
+        Arc::new(Opener::in_this_process(Arc::clone(&self.folders)).unwrap())
+    }
+
+    fn session(&self) -> Session {
+        Session::new(self.opener(), Arc::default())
+    }
+
     /// A guest that has mounted the folder by that name, as its fid 0.
     fn mounted(&self, name: &str) -> Guest {
-        let session = Session::new(Arc::clone(&self.folders));
-        let mut guest = Client::new(Wire { session, replies: Vec::new() });
+        let mut guest = Client::new(Wire { session: self.session(), replies: Vec::new() });
         guest.version(65536).unwrap();
         let root = guest.new_fid();
         assert!(guest.attach(root, name, "nobody", 0).unwrap().is_dir());

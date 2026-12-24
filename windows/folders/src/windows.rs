@@ -3,6 +3,8 @@
 
 mod ends;
 mod errno;
+pub mod held;
+pub mod opener;
 pub mod serve;
 pub mod start;
 pub mod tree;

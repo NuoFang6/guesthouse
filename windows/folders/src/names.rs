@@ -4,6 +4,8 @@
 
 /// The most of a name that Windows' file systems hold, in units of UTF-16.
 pub const LONGEST: usize = 255;
+/// The longest path in a shared folder, in the same units.
+pub const LONGEST_PATH: usize = 4096;
 
 /// Why a name is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +22,16 @@ pub fn plain(name: &str) -> Result<Vec<u16>, Refused> {
         return Err(Refused::TooLong);
     }
     if is_plain(name) { Ok(units) } else { Err(Refused::NotPlain) }
+}
+
+/// Whether `path` is one in a shared folder: plain names with a `\` between each two, or nothing for the folder
+/// itself.
+pub fn is_path(path: &[u16]) -> bool {
+    path.is_empty()
+        || path.len() <= LONGEST_PATH
+            && path
+                .split(|&unit| unit == u16::from(b'\\'))
+                .all(|name| String::from_utf16(name).is_ok_and(|name| plain(&name).is_ok()))
 }
 
 /// Neither `.` nor `..`, with no separator, no colon as before an alternate stream, no wildcard, and nothing at its
@@ -140,6 +152,32 @@ mod tests {
         ] {
             assert_eq!(plain(name), Err(Refused::NotPlain), "{name:?}");
         }
+    }
+
+    #[test]
+    fn a_path_is_of_plain_names_and_no_longer_than_it_may_be() {
+        let is_path = |path: &str| is_path(&path.encode_utf16().collect::<Vec<_>>());
+        for path in ["", "a", r"a\b", r"a b\.git\日本", &format!("a{}", r"\b".repeat(1000))] {
+            assert!(is_path(path), "{path:?}");
+        }
+        for path in [
+            r"\",
+            r"\a",
+            r"a\",
+            r"a\\b",
+            r"a\..\b",
+            r"..\a",
+            r"a\.",
+            r"a\NUL",
+            r"a\b:c",
+            "a/b",
+            r"\??\C:\a",
+            &"n".repeat(LONGEST + 1),
+            &format!("a{}", r"\b".repeat(LONGEST_PATH / 2)),
+        ] {
+            assert!(!is_path(path), "{path:?}");
+        }
+        assert!(!super::is_path(&[0x61, 0xd800]), "half a character");
     }
 
     #[test]
