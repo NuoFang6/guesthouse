@@ -116,13 +116,30 @@ fn open_machine_disk(disk: &Path) -> Result<VirtualDisk, String> {
 /// Has a machine's disk name the ones it's made on, before Hyper-V opens it. The machine may only just have
 /// stopped.
 fn hold_when_released(disk: &Path) -> Result<(), String> {
+    when_released(|| crate::snapshots::hold_to_index(disk, &RealDisks))
+}
+
+/// Refuses a disk of ours that is in no snapshot if it's made on another one. `advice` is for the user, if it's
+/// the disk that is at fault.
+fn is_on_nothing(disk: &Path, advice: &str) -> Result<(), String> {
+    disk::names_no_parent(disk).map_err(|error| {
+        let said = error.to_string();
+        match said.strip_suffix(disk::GO_BACK) {
+            Some(what) => format!("{what}. {advice}"),
+            None => said,
+        }
+    })
+}
+
+/// Tries `look` until it succeeds, for as long as the last run may still have the disk open.
+fn when_released(look: impl Fn() -> Result<(), String>) -> Result<(), String> {
     let started = Instant::now();
     loop {
-        match crate::snapshots::hold_to_index(disk, &RealDisks) {
+        match look() {
             Err(_) if started.elapsed() < Duration::from_secs(RELEASE_SECONDS) => {
                 thread::sleep(Duration::from_millis(500));
             }
-            held => return held,
+            done => return done,
         }
     }
 }
@@ -667,5 +684,31 @@ mod tests {
             GUEST_FOLDER_GRANTS.contains(&("OW", "RC")),
             "an owner gets no more than reading permissions"
         );
+    }
+
+    #[test]
+    fn a_setups_disk_that_is_made_on_another_is_refused_and_can_be_made_anew() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (disk, _, root) = scratch("setup");
+        let files = drive_setup::setup_disk(&disk);
+        disk::create_vhdx(&files, prepare::BYTES_PER_GB).unwrap();
+        drive_setup::is_on_nothing(&files).unwrap();
+        let other = root.join("other.vhdx");
+        std::fs::rename(&files, &other).unwrap();
+        disk::create_differencing_vhdx(&files, &other).unwrap();
+        let refused = drive_setup::is_on_nothing(&files).unwrap_err();
+        let end = "and it isn't. Setting the system up for Guesthouse again makes this disk anew.";
+        assert!(refused.ends_with(end) && !refused.contains("snapshot"), "{refused}");
+
+        // Nothing is wrong with one that another program has open.
+        std::fs::remove_file(&files).unwrap();
+        disk::create_vhdx(&files, prepare::BYTES_PER_GB).unwrap();
+        let open = std::fs::OpenOptions::new().read(true).share_mode(0).open(&files).unwrap();
+        let refused = drive_setup::is_on_nothing(&files).unwrap_err();
+        assert!(refused.contains("(os error 32)"), "{refused}");
+        assert!(!refused.contains("again") && !refused.contains("snapshot"), "{refused}");
+        drop(open);
+        drive_setup::is_on_nothing(&files).unwrap();
+        let _ = std::fs::remove_dir_all(disk.parent().unwrap());
     }
 }

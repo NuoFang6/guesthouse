@@ -3,7 +3,7 @@
 
 mod parent;
 
-pub use parent::{is_unreadable, know_again, knows, name_parent, names, names_no_parent};
+pub use parent::{GO_BACK, is_unreadable, know_again, knows, name_parent, names, names_no_parent};
 
 use crate::error::{Error, Result, check_win32};
 use crate::text::{from_wide, wide};
