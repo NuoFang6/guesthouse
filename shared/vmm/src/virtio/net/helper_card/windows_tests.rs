@@ -4,6 +4,7 @@
 
 use std::cell::Cell;
 use std::net::{Ipv4Addr, UdpSocket};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use kosm_bus_host::NetHostFwd;
@@ -15,6 +16,8 @@ use windows_sys::Win32::System::Threading::TerminateProcess;
 
 use super::test_guest::*;
 use super::*;
+use crate::error::VmmError;
+use crate::traits::{IrqChip, MsiMessage};
 use crate::virtio::queue::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
 
 /// Stands before what the child is to be, where the harness sees only the name of a test to leave out.
@@ -263,6 +266,93 @@ fn a_helper_that_ends_during_a_reset_is_missed_at_once() {
         assert!(begin.elapsed() < Duration::from_secs(1), "nobody noticed");
         thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// An interrupt controller that fails the card's thread, and nobody else.
+struct Fails;
+
+impl IrqChip for Fails {
+    fn set_irq_line(&self, _: u32, _: bool) -> Result<(), VmmError> {
+        assert_ne!(thread::current().name(), Some("virtio-net"), "as the test wants it");
+        Ok(())
+    }
+
+    fn send_msi_message(&self, _: MsiMessage) -> Result<(), VmmError> {
+        Ok(())
+    }
+}
+
+/// The program itself ends with a panic. Without that, nobody may wait for a thread that is no more.
+#[test]
+fn a_thread_that_panicked_holds_up_neither_a_reset_nor_the_end() {
+    let guest = Guest::with_irq(HelperNetCard::spawn(&setup()).unwrap(), Arc::new(Fails));
+    guest.driver_up();
+    guest.send(1, &[1; 60]);
+    let end = Instant::now() + PATIENCE;
+    while !guest.card.thread.lock().unwrap().as_ref().unwrap().is_finished() {
+        assert!(Instant::now() < end, "the thread is still there");
+        thread::sleep(Duration::from_millis(1));
+    }
+    let (done, is_done) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        guest.driver_up();
+        drop(guest);
+        done.send(())
+    });
+    is_done.recv_timeout(PATIENCE).expect("the reset still waits");
+}
+
+/// Runs one of this program's ignored tests in a process of its own, whose log nobody reads.
+// The other process is this very program.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn run_without_a_log(test: &str) {
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--ignored", "--nocapture", "--test-threads=1"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stderr.take());
+    let end = Instant::now() + 6 * PATIENCE;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > end {
+            child.kill().unwrap();
+            break child.wait().unwrap();
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert!(status.success(), "{test}: {status}");
+}
+
+#[test]
+fn a_card_whose_complaints_nobody_reads_goes_on() {
+    run_without_a_log("virtio::net::helper_card::tests::complaints_that_nobody_reads");
+}
+
+/// Not a test of its own: the process that the one above starts.
+#[test]
+#[ignore = "for another test, which starts it without a log"]
+fn complaints_that_nobody_reads() {
+    let rig = Rig::new();
+    for (_, break_it) in WAYS_TO_BREAK_A_RING {
+        rig.driver_up_and_heard();
+        rig.guest.driver_up();
+        break_it(&rig.guest, BUFFERS + 0x8000);
+        thread::sleep(Duration::from_millis(50));
+    }
+    rig.driver_up_and_heard();
+    end_the_helper(&rig.guest.card);
+    let end = Instant::now() + PATIENCE;
+    while rig.guest.link() != 0 {
+        assert!(Instant::now() < end, "the link stays up");
+        thread::sleep(Duration::from_millis(1));
+    }
+    rig.guest.driver_up();
+    rig.guest.send(1, &[1; 60]);
+    rig.guest.wait_used(TX_QUEUE, 1);
 }
 
 /// Ends it as a crash would.

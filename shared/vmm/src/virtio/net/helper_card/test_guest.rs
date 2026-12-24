@@ -8,7 +8,7 @@ use crate::gic::FakeIrqSink;
 use crate::layout::{PCIE_MMIO64_BASE, RAM_BASE, host_page_size};
 use crate::pci::bus::{PCI_COMMAND_MEMORY, PciBdf, PciBus};
 use crate::pci::ecam::PciEcamDevice;
-use crate::traits::MmioDevice;
+use crate::traits::{IrqChip, MmioDevice};
 use crate::virtio::pci::VirtioPciDevice;
 use crate::virtio::queue::{VRING_DESC_F_INDIRECT, VRING_DESC_F_NEXT};
 
@@ -38,12 +38,16 @@ pub(super) struct Guest {
 
 impl Guest {
     pub(super) fn new(card: HelperNetCard) -> Self {
+        Self::with_irq(card, Arc::new(FakeIrqSink::new()))
+    }
+
+    pub(super) fn with_irq(card: HelperNetCard, irq: Arc<dyn IrqChip>) -> Self {
         let card = Arc::new(card);
         card.start_worker().unwrap();
 
         let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, RAM.next_multiple_of(host_page_size())).unwrap());
         let bdf = PciBdf::new(0, 1, 0);
-        let device = VirtioPciDevice::new(bdf, card.clone(), mem.clone(), Arc::new(FakeIrqSink::new()));
+        let device = VirtioPciDevice::new(bdf, card.clone(), mem.clone(), irq);
         let bus = Arc::new(PciBus::new());
         bus.add_device(Arc::new(device)).unwrap();
         bus.ecam_device().write(PciEcamDevice::encode_offset(bdf, 0x04), 2, u64::from(PCI_COMMAND_MEMORY));
