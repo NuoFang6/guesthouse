@@ -120,6 +120,34 @@ try {
     Test-Refused 'a folder without it' "isn't there" { Get-Parts $pin $out $work }
     $script:serves = $made.File
 
+    # Pinned, and with other files than it should have.
+    function Get-PartsOf([string]$Tar, [string]$Out) {
+        $sha = Get-Sha256 $Tar
+        $script:serves = $Tar
+        try {
+            Get-Parts @{ file = "guesthouse-vmm-parts-$($sha.Substring(0, 12)).tar"; url = 'made up'; bytes = (Get-Item -LiteralPath $Tar).Length; sha256 = $sha } $Out
+        } finally { $script:serves = $made.File }
+    }
+    $some = [System.Text.Encoding]::ASCII.GetBytes('made up')
+    foreach ($odd in 'firmware/../../beside', 'beside', 'other/file') {
+        $tar = Join-Path $work 'odd.tar'
+        Write-Tar $tar @{ 'firmware/OVMF_CODE.fd' = $some; $odd = $some }
+        $out = New-Folder "odd-$([guid]::NewGuid())"
+        Test-Refused "a file with $odd in it" 'other files than it should' { Get-PartsOf $tar $out }
+        Test-That 'nothing of it is unpacked' {
+            -not (Get-ChildItem -Directory -Force -LiteralPath $out) -and -not (Test-Path -LiteralPath (Join-Path $work 'beside'))
+        }
+    }
+    Test-Refused 'a file that has one of its files twice' "isn't what" {
+        $once = Join-Path $work 'once.tar'
+        Write-Tar $once @{ 'firmware/OVMF_CODE.fd' = $some }
+        $bytes = [System.IO.File]::ReadAllBytes($once)
+        $twice = Join-Path $work 'twice.tar'
+        # Without the end that the first has.
+        [System.IO.File]::WriteAllBytes($twice, [byte[]]($bytes[0..($bytes.Length - 1025)] + $bytes))
+        Get-PartsOf $twice (New-Folder 'twice')
+    }
+
     # What was right when it was published, and isn't by this checkout any more.
     function Test-Older([string]$What, [string]$Because, [string]$Firmware, [string]$Library) {
         $real = ${function:Read-OwnVmmPart}
@@ -165,7 +193,8 @@ try {
     # Keys made here for this, in each form. They have no name, so Windows never keeps them.
     $rsa = [System.Security.Cryptography.RSACng]::new(2048)
     $ec = [System.Security.Cryptography.ECDsaCng]::new(256)
-    if (-not $rsa.Key.IsEphemeral -or -not $ec.Key.IsEphemeral) { throw 'Windows keeps the keys of this test.' }
+    $others = 1024, 1536, 3072, 4096 | ForEach-Object { [System.Security.Cryptography.RSACng]::new($_) }
+    if (@($rsa, $ec) + $others | Where-Object { -not $_.Key.IsEphemeral }) { throw 'Windows keeps the keys of this test.' }
     $pkcs8 = [System.Security.Cryptography.CngKeyBlobFormat]::Pkcs8PrivateBlob
     $forms = [ordered]@{
         'RSA, PKCS #8'  = $rsa.Key.Export($pkcs8)
@@ -175,6 +204,12 @@ try {
     }
     # An RSA key in PKCS #8 has PKCS #1 in it, after 26 bytes.
     $forms['RSA, PKCS #1'] = [byte[]]$forms['RSA, PKCS #8'][26..($forms['RSA, PKCS #8'].Length - 1)]
+    foreach ($key in $others) {
+        $whole = $key.Key.Export($pkcs8)
+        $forms["RSA of $($key.KeySize) bits, PKCS #8"] = $whole
+        $forms["RSA of $($key.KeySize) bits, Windows'"] = $key.Key.Export([System.Security.Cryptography.CngKeyBlobFormat]::GenericPrivateBlob)
+        if ($key.KeySize -gt 2048) { $forms["RSA of $($key.KeySize) bits, PKCS #1"] = [byte[]]$whole[26..($whole.Length - 1)] }
+    }
     # And an EC key SEC 1, after 29.
     $forms['EC, SEC 1'] = [byte[]]$forms['EC, PKCS #8'][29..($forms['EC, PKCS #8'].Length - 1)]
     $forms['PEM'] = [System.Text.Encoding]::ASCII.GetBytes("-----BEGIN PRIVATE KEY-----`n$([Convert]::ToBase64String($forms['EC, PKCS #8'], 'InsertLineBreaks'))`n-----END PRIVATE KEY-----`n")
