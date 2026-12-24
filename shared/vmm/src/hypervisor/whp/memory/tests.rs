@@ -101,7 +101,7 @@ impl Guest {
     }
 
     fn there(&self) -> Vec<Range<u64>> {
-        self.partition.mappings.lock()[0].there()
+        self.partition.mappings.lock().mapped[0].there()
     }
 }
 
@@ -251,6 +251,31 @@ fn pieces_begin_at_multiples_of_their_size() {
 }
 
 #[test]
+fn nothing_else_gets_a_place_in_ram_where_the_guest_has_not_been() {
+    const END: u64 = 5 * MIB;
+    let Some(guest) = guest(1, &STAY, END, 0x8000) else { return };
+    let (partition, mappings) = (&guest.partition, &guest.partition.mappings);
+    let bar = Arc::new(GuestMemory::new_shm(0, MIB as usize).unwrap());
+    let reserve = |at| WhpReservation::new(Arc::clone(partition), at, MIB);
+    // SAFETY: `bar` owns the pages it is passed along with.
+    let map = |at| unsafe {
+        guest.mapper.map_shared_slice(bar.host_ptr(), at, MIB as usize, true, Arc::clone(&bar) as _)
+    };
+    // In a whole piece, and in the short one at the end.
+    for at in [2 * MIB, 4 * MIB] {
+        assert_eq!(reserve(at).err(), Some(VmmError::Exists));
+        assert_eq!(map(at), Err(VmmError::Exists));
+    }
+    assert_eq!(guest.there(), []);
+    // What follows the RAM stays another's when the guest gets the piece before it.
+    let _kept = reserve(END).unwrap();
+    assert_eq!(mappings.access(partition, END - 4, 0), Access::Again);
+    assert_eq!(guest.there(), std::slice::from_ref(&(4 * MIB..END)));
+    assert_eq!(mappings.access(partition, END, 0), Access::ToDo);
+    assert_eq!(map(END), Err(VmmError::Exists));
+}
+
+#[test]
 fn a_guest_can_be_given_all_that_is_missing() {
     const FIRST: u64 = 5 * MIB;
     const SECOND: u64 = 9 * MIB;
@@ -269,7 +294,7 @@ fn a_guest_can_be_given_all_that_is_missing() {
 
 /// Windows maps nothing that doesn't begin with a page.
 fn have_ram_refused(guest: &Guest, refused: bool) {
-    let host = &mut guest.partition.mappings.lock()[0].host;
+    let host = &mut guest.partition.mappings.lock().mapped[0].host;
     *host = if refused { *host + 1 } else { *host - 1 };
 }
 
