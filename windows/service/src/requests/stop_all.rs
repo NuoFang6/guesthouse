@@ -15,22 +15,40 @@ pub(crate) const HURRY_AFTER: Duration = Duration::from_secs(40);
 /// on this PC, as their port forwards.
 pub(crate) const UNMAKE_WAIT: Duration = Duration::from_secs(25);
 
+/// What the service stops with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stops {
+    /// This PC shuts down. Windows ends the service after its time by the clock, so all of it is counted.
+    WithThisPc,
+    /// Somebody stops only the service, as when Guesthouse is updated. This PC may sleep meanwhile, and the guests
+    /// stand still then.
+    Alone,
+}
+
+impl Stops {
+    fn time(self) -> Awake {
+        match self {
+            Self::WithThisPc => Awake::by_the_clock(),
+            Self::Alone => Awake::default(),
+        }
+    }
+}
+
 impl<W: Work> Service<W> {
     /// Asks every running machine's guest to shut down and waits up to `grace` for them. After [`HURRY_AFTER`], or two
     /// thirds of a shorter `grace`, those that are left are asked not to wait for their programs any more: what isn't
     /// saved is lost then, but their disks are left as they should be. The rest are stopped at once.
-    pub fn stop_all(&self, grace: Duration) {
-        self.stop_all_by(grace, Instant::now);
+    pub fn stop_all(&self, grace: Duration, stops: Stops) {
+        self.stop_all_by(grace, stops, Instant::now);
     }
 
-    /// The same by another clock. This PC may sleep meanwhile, as when Guesthouse is updated, and the guests stand
-    /// still then.
-    pub(crate) fn stop_all_by(&self, grace: Duration, clock: impl Fn() -> Instant) {
+    pub(crate) fn stop_all_by(&self, grace: Duration, stops: Stops, clock: impl Fn() -> Instant) {
         let hurry_after = HURRY_AFTER.min(grace / 3 * 2);
-        let mut awake = Awake::default();
+        let mut time = stops.time();
+        time.look(clock());
         let mut hurried = false;
         while self.ask_all_to_stop() {
-            let gone = awake.look(clock());
+            let gone = time.look(clock());
             if gone >= grace {
                 break;
             }
@@ -50,8 +68,8 @@ impl<W: Work> Service<W> {
             }
         }
         // An ended machine's boot ends, and its forwards are taken away, on their own threads.
-        let mut awake = Awake::default();
-        while awake.look(clock()) < UNMAKE_WAIT && !self.still_on().is_empty() {
+        let mut time = stops.time();
+        while time.look(clock()) < UNMAKE_WAIT && !self.still_on().is_empty() {
             thread::sleep(Duration::from_millis(50));
         }
     }

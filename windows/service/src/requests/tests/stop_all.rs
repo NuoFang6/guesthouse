@@ -1,6 +1,7 @@
 //! What the service does with its machines as it stops itself, or as this PC shuts down.
 
 use super::*;
+use crate::requests::stop_all::{GRACE, Stops, UNMAKE_WAIT};
 
 const LONG: Duration = Duration::from_secs(120);
 
@@ -62,7 +63,7 @@ fn with_a_machine(
 
 /// The service stops, and nothing of it ends the machine but its guest.
 fn stops_with_its_guest(setup: &Setup, ended: &Mutex<Vec<Ended>>) {
-    setup.service.stop_all(LONG);
+    setup.service.stop_all(LONG, Stops::Alone);
     assert_eq!(*ended.lock().unwrap(), [Ended::ByItsGuest]);
     assert!(setup.service.machines().lock()["win"].idle());
     assert!(setup.service.work.ended.lock().unwrap().is_empty());
@@ -140,7 +141,7 @@ fn a_machine_that_was_asked_already_and_does_not_go_is_ended_after_the_same_time
     let service = Arc::clone(&setup.service);
     let grace = Duration::from_millis(1500);
     let started = Instant::now();
-    let stopping = thread::spawn(move || service.stop_all(grace));
+    let stopping = thread::spawn(move || service.stop_all(grace, Stops::Alone));
     until(|| !setup.service.work.hurried.lock().unwrap().is_empty());
     assert!(started.elapsed() >= grace / 3 * 2, "it had most of its time before that");
     until(|| !setup.service.work.ended.lock().unwrap().is_empty());
@@ -160,7 +161,7 @@ fn a_sleep_of_this_pc_takes_no_time_from_the_guests() {
     });
     wait_for(&setup.service, "win", State::Running);
     let (started, looks) = (Instant::now(), std::cell::Cell::new(0));
-    setup.service.stop_all_by(LONG, || {
+    setup.service.stop_all_by(LONG, Stops::Alone, || {
         looks.set(looks.get() + 1);
         started + Duration::from_secs(3600) * looks.get()
     });
@@ -168,6 +169,32 @@ fn a_sleep_of_this_pc_takes_no_time_from_the_guests() {
     assert_eq!(*ended.lock().unwrap(), [Ended::ByItsGuest]);
     assert!(setup.service.work.ended.lock().unwrap().is_empty());
     assert!(setup.service.work.hurried.lock().unwrap().is_empty(), "it had time left");
+}
+
+/// Windows ends the service by the clock as this PC shuts down, however seldom a busy one lets it look.
+#[test]
+fn a_stop_with_this_pc_goes_by_the_clock() {
+    let ends = Arc::new(AtomicBool::new(false));
+    let hangs = Arc::clone(&ends);
+    let (setup, _) = with_a_machine("all-clock", move |sink, _| {
+        sink.state(State::Running);
+        until(|| hangs.load(Ordering::SeqCst));
+        Ended::AtOnce
+    });
+    wait_for(&setup.service, "win", State::Running);
+    setup.service.work.ended.lock().unwrap().clear();
+    let (started, looks) = (Instant::now(), std::cell::Cell::new(0));
+    let gap = Duration::from_secs(9);
+    setup.service.stop_all_by(GRACE, Stops::WithThisPc, || {
+        looks.set(looks.get() + 1);
+        started + gap * looks.get()
+    });
+    assert_eq!(*setup.service.work.hurried.lock().unwrap(), ["guesthouse-win"]);
+    assert_eq!(*setup.service.work.ended.lock().unwrap(), ["guesthouse-win"]);
+    // Each of its two waits may be a look late.
+    assert!(gap * looks.get() <= GRACE + UNMAKE_WAIT + gap * 4, "{} looks", looks.get());
+    ends.store(true, Ordering::SeqCst);
+    until(|| setup.service.machines().lock()["win"].idle());
 }
 
 #[test]
@@ -186,7 +213,7 @@ fn a_machine_that_cannot_be_ended_does_not_keep_the_others_from_being_ended() {
     setup.service.work.ended.lock().unwrap().clear();
     setup.service.work.ends_hang.store(true, Ordering::SeqCst);
     let service = Arc::clone(&setup.service);
-    let stopping = thread::spawn(move || service.stop_all(Duration::ZERO));
+    let stopping = thread::spawn(move || service.stop_all(Duration::ZERO, Stops::Alone));
     until(|| setup.service.work.ended.lock().unwrap().len() == 2);
     ends.store(true, Ordering::SeqCst);
     stopping.join().unwrap();
@@ -196,7 +223,7 @@ fn a_machine_that_cannot_be_ended_does_not_keep_the_others_from_being_ended() {
 /// Windows ends the service once the time it was asked to wait is over, whatever its machines do then.
 #[test]
 fn the_whole_stop_fits_in_the_time_that_windows_waits() {
-    use crate::requests::stop_all::{GRACE, HURRY_AFTER, UNMAKE_WAIT};
+    use crate::requests::stop_all::HURRY_AFTER;
     let setup = include_str!("../../../../installer/setup.ps1");
     let number = |name: &str| -> u64 {
         let line = setup.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(" = "));

@@ -571,7 +571,7 @@ fn forwards_are_taken_away_of_a_machine_the_service_ends_as_it_stops() {
     change(service, with_forwards(&[forward(8080, 80)]));
     start_and_run(service, "win");
     wait_net(service, |net| net.proxies.len() == 1);
-    service.stop_all(Duration::from_secs(5));
+    service.stop_all(Duration::from_secs(5), Stops::Alone);
     let net = net(service);
     assert!(net.proxies.is_empty() && net.rules.is_empty());
 }

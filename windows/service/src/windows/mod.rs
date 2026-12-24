@@ -15,7 +15,7 @@ mod shown;
 pub(crate) mod viewer;
 
 use crate::report_parts::{tail_file, without_refusals};
-use crate::requests::{GRACE, Opened, Service, ViewSettings, Work, open_relay};
+use crate::requests::{GRACE, Opened, Service, Stops, ViewSettings, Work, open_relay};
 use crate::store::Store;
 use guesthouse_control::{CardInfo, NativeVmm, PIPE, VmmBackend};
 use guesthouse_hcs::gpu;
@@ -344,7 +344,7 @@ fn run_here(root: Option<PathBuf>) -> ExitCode {
         "Stopping. Running guests are asked to shut down, and stopped if they haven't in {} s.",
         GRACE.as_secs()
     );
-    service.stop_all(GRACE);
+    service.stop_all(GRACE, Stops::Alone);
     ExitCode::SUCCESS
 }
 

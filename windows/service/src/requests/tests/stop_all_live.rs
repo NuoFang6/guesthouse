@@ -7,7 +7,7 @@ use super::native_vmm_live::needs::{for_every_container, vmm_and_kernel};
 use super::native_vmm_live::own_name;
 use super::network::{log, problems};
 use super::*;
-use crate::requests::stop_all::{GRACE, HURRY_AFTER, UNMAKE_WAIT};
+use crate::requests::stop_all::{GRACE, HURRY_AFTER, Stops, UNMAKE_WAIT};
 use guesthouse_host_windows::native_vmm::Start;
 use guesthouse_host_windows::record::Record;
 use guesthouse_host_windows::windows::native_vmm::{self, Parts, Running};
@@ -101,7 +101,7 @@ fn stops(test: &str, append: &str) -> Option<(Option<Duration>, Duration)> {
     let started = Instant::now();
     let stopping = {
         let service = Arc::clone(service);
-        thread::spawn(move || service.stop_all(GRACE))
+        thread::spawn(move || service.stop_all(GRACE, Stops::WithThisPc))
     };
     // The pretended work only writes down what it's told to do with a machine, so it's done here.
     let (mut hurried, mut ended) = (None, None);

@@ -2,7 +2,6 @@
 
 use super::super::stopping::{BY_SERVICE_AFTER, SETS_UP_WITHIN};
 use super::*;
-use std::io::ErrorKind;
 use std::sync::atomic::AtomicUsize;
 
 /// A VMM's control pipe that isn't there until it's said to be.
@@ -158,6 +157,46 @@ fn the_next_stop_ends_a_guest_without_waiting_for_the_second_press() {
         stop.store(true, Ordering::SeqCst);
     });
     assert_eq!(pressed, 1);
+}
+
+/// A VMM that is asked to end at once, and answers so.
+struct Quits(Option<ErrorKind>);
+
+impl VmmControl for Quits {
+    fn is_running(&self) -> std::io::Result<Option<bool>> {
+        Ok(Some(true))
+    }
+
+    fn powerdown(&self) -> std::io::Result<()> {
+        panic!("it's to end at once")
+    }
+
+    fn quit(&self) -> std::io::Result<()> {
+        self.0.map_or(Ok(()), |kind| Err(kind.into()))
+    }
+}
+
+/// Without the answer it may have heard it all the same, as when the PC sleeps before that comes.
+#[test]
+fn a_sleep_of_this_pc_does_not_keep_the_vmm_from_writing_the_last_of_its_disks() {
+    for answer in [None, Some(ErrorKind::TimedOut)] {
+        let running = Running::default();
+        let listed = running.begin("guesthouse-test").unwrap();
+        let cmd = PathBuf::from(std::env::var_os("ComSpec").unwrap());
+        // It takes two seconds to end.
+        let line = ["/d", "/c", "ping -n 3 127.0.0.1 >nul& exit 7"];
+        let (child, _errors) = start_in(&listed.vmm, &cmd, &line).unwrap();
+        let child = Child::Free(child);
+        let looks = std::cell::Cell::new(0);
+        let clock = || {
+            looks.set(looks.get() + 1);
+            // The PC sleeps for an hour after the second look.
+            Instant::now() + if looks.get() > 2 { SECOND * 3600 } else { Duration::ZERO }
+        };
+        stop_at_once(&child, &listed.vmm, &Quits(answer), clock).unwrap();
+        assert!(looks.get() > 2, "it slept");
+        assert_eq!(child.try_wait().unwrap(), Some(7), "it ended by itself, {answer:?}");
+    }
 }
 
 struct EndsVmm<'a>(&'a Vmm);

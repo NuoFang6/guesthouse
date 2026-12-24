@@ -9,6 +9,7 @@
 use super::boot::{end_earlier, keep_set_up, says_set_up};
 use super::linux::refresh_disk;
 use super::refresh_windows_report;
+use crate::awake::Awake;
 use crate::events::{Event, Sink, State};
 use crate::firmware_state::{Held, held};
 use crate::guest::hosts_file;
@@ -36,7 +37,7 @@ use sound::SoundHelper;
 pub(super) use state::copy_tpm;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::io::{BufRead, BufReader, PipeReader, Read};
+use std::io::{BufRead, BufReader, ErrorKind, PipeReader, Read};
 use std::os::windows::io::OwnedHandle;
 use std::os::windows::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -699,7 +700,7 @@ fn watch(
         if stop.swap(false, Ordering::SeqCst) {
             if stopping.wished() {
                 sink.note("Stopping it now.");
-                stop_at_once(child, vmm, control)?;
+                stop_at_once(child, vmm, control, Instant::now)?;
                 continue;
             }
             stopping.wish(up, vmm, sink);
@@ -711,11 +712,18 @@ fn watch(
     }
 }
 
-/// Asks the VMM to end, which lets it finish what it's writing, and ends it if it doesn't.
-fn stop_at_once(child: &Child, vmm: &Vmm, control: &dyn VmmControl) -> Result<(), String> {
-    if control.quit().is_ok() {
-        let started = Instant::now();
-        while started.elapsed() < QUIT_PATIENCE {
+/// Asks the VMM to end, which lets it finish what it's writing, and ends it if it doesn't. A sleep of this PC takes
+/// none of its time.
+fn stop_at_once(
+    child: &Child,
+    vmm: &Vmm,
+    control: &dyn VmmControl,
+    clock: impl Fn() -> Instant,
+) -> Result<(), String> {
+    // One that didn't answer in time may have heard it all the same.
+    if control.quit().err().is_none_or(|error| error.kind() == ErrorKind::TimedOut) {
+        let mut awake = Awake::default();
+        while awake.look(clock()) < QUIT_PATIENCE {
             if child.try_wait().map_err(|error| error.to_string())?.is_some() {
                 return Ok(());
             }
