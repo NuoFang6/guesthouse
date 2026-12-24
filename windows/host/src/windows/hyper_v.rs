@@ -8,6 +8,7 @@ use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -24,6 +25,26 @@ const TAIL: usize = 200;
 const POLL: Duration = Duration::from_millis(100);
 /// The most of its answer that's kept.
 const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
+
+/// Whether one of the features is being turned on. It's one mark for them all, as DISM is one program and is busy for
+/// each of them then.
+static TURNING: AtomicBool = AtomicBool::new(false);
+
+/// Holds [`TURNING`] until it's dropped, whatever ends the turning on.
+struct Turning;
+
+impl Turning {
+    fn begin() -> Self {
+        TURNING.store(true, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for Turning {
+    fn drop(&mut self) {
+        TURNING.store(false, Ordering::SeqCst);
+    }
+}
 
 fn system_root() -> PathBuf {
     std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
@@ -42,7 +63,9 @@ impl KeptFeature {
 
     /// The last read, if there is one yet. One that's due is begun, on a thread of its own.
     fn read(&self) -> Option<FeatureRead> {
-        let (read, begin) = self.kept.lock().unwrap_or_else(PoisonError::into_inner).take(Instant::now());
+        let turning = TURNING.load(Ordering::SeqCst);
+        let (read, begin) =
+            self.kept.lock().unwrap_or_else(PoisonError::into_inner).take(Instant::now(), turning);
         if begin {
             let (kept, which) = (Arc::clone(&self.kept), self.which);
             thread::spawn(move || {
@@ -63,15 +86,13 @@ impl KeptFeature {
         }
     }
 
-    /// Turns it on, as [`hyper_v::enable`] does.
+    /// Turns it on, as [`hyper_v::enable`] does. The service has one turned on at a time.
     pub fn enable(&self, progress: &mut dyn FnMut(u8)) -> Enabled {
-        self.kept.lock().unwrap_or_else(PoisonError::into_inner).turning = true;
+        let _turning = Turning::begin();
         let enabled = hyper_v::enable(&System32Dism, self.which, progress);
         // What it is now, for the next status.
         let read = hyper_v::read(&System32Dism, self.which);
-        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-        kept.put(Instant::now(), read);
-        kept.turning = false;
+        self.kept.lock().unwrap_or_else(PoisonError::into_inner).put(Instant::now(), read);
         enabled
     }
 }
@@ -150,5 +171,27 @@ impl Dism for System32Dism {
 
     fn log(&self) -> String {
         system_root().join(r"Logs\DISM\dism.log").display().to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No DISM runs here: none is begun while the mark is held, and it's let go of only after the last look.
+    #[test]
+    fn no_read_of_either_feature_begins_while_one_is_turned_on() {
+        let features = [WindowsFeature::HyperV, WindowsFeature::HypervisorPlatform].map(KeptFeature::new);
+        let turning = Turning::begin();
+        for feature in &features {
+            assert_eq!(feature.read(), None);
+        }
+        drop(turning);
+        assert!(!TURNING.load(Ordering::SeqCst));
+        for feature in &features {
+            // The first read is still to be begun, so none was.
+            let mut kept = feature.kept.lock().unwrap();
+            assert_eq!(kept.take(Instant::now(), false), (None, true), "{:?}", feature.which);
+        }
     }
 }

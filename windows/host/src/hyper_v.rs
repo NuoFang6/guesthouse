@@ -297,21 +297,20 @@ fn off_as(reading: &Reading, on_already: &str) -> HyperV {
 pub const READ_KEPT: Duration = Duration::from_secs(10 * 60);
 
 /// The last read of the feature, kept so a status never waits on DISM: a read that's due is begun
-/// beside it, and the one before is used until it's done. None is begun while the feature is being
-/// turned on, as DISM is busy then.
+/// beside it, and the one before is used until it's done. None is begun while a feature is being
+/// turned on, this one or another, as DISM is busy then.
 #[derive(Debug, Default)]
 pub struct Kept {
     read: Option<(Instant, Read)>,
     reading: bool,
-    pub turning: bool,
 }
 
 impl Kept {
     /// The read to use at `now`, if there's one yet, and whether a new one is to be begun, which
-    /// it's then marked as.
-    pub fn take(&mut self, now: Instant) -> (Option<Read>, bool) {
+    /// it's then marked as. `turning` is whether any feature is being turned on.
+    pub fn take(&mut self, now: Instant, turning: bool) -> (Option<Read>, bool) {
         let due = self.read.as_ref().is_none_or(|(at, _)| now.saturating_duration_since(*at) >= READ_KEPT);
-        let begin = due && !self.reading && !self.turning;
+        let begin = due && !self.reading && !turning;
         if begin {
             self.reading = true;
         }

@@ -289,18 +289,20 @@ fn the_log_is_where_dism_says_it_is() {
 fn a_read_is_kept_begun_once_when_due_and_never_while_it_is_turned_on() {
     let start = Instant::now();
     let mut kept = Kept::default();
-    assert_eq!(kept.take(start), (None, true), "the first is begun");
-    assert_eq!(kept.take(start), (None, false), "and not again while it goes on");
+    assert_eq!(kept.take(start, false), (None, true), "the first is begun");
+    assert_eq!(kept.take(start, false), (None, false), "and not again while it goes on");
     kept.put(start, Read::Feature(Feature::Disabled));
     let off = Some(Read::Feature(Feature::Disabled));
-    assert_eq!(kept.take(start + READ_KEPT / 2), (off.clone(), false));
-    assert_eq!(kept.take(start + READ_KEPT), (off.clone(), true), "due again, with the old one meanwhile");
+    assert_eq!(kept.take(start + READ_KEPT / 2, false), (off.clone(), false));
+    assert_eq!(
+        kept.take(start + READ_KEPT, false),
+        (off.clone(), true),
+        "due again, with the old one meanwhile"
+    );
     kept.put(start + READ_KEPT, Read::Feature(Feature::EnablePending));
-    kept.turning = true;
     let later = start + READ_KEPT * 3;
-    assert_eq!(kept.take(later), (Some(Read::Feature(Feature::EnablePending)), false), "DISM is busy");
-    kept.turning = false;
-    assert!(kept.take(later).1);
+    assert_eq!(kept.take(later, true), (Some(Read::Feature(Feature::EnablePending)), false), "DISM is busy");
+    assert!(kept.take(later, false).1);
 }
 
 /// The same way for the one that Guesthouse's own VMM runs on, by its own name.
