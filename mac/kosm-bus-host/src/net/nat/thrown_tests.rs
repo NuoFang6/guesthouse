@@ -63,21 +63,23 @@ fn an_ack_is_kept_until_its_segment_goes_out() {
         };
         let mut repeats = Repeats::default();
         let expect = |repeats: &mut Repeats, id, tcp: &[u8]| {
-            repeats.expect(id, &tcp_frame(kind, header, tcp), tcp);
+            repeats.expect(id, &tcp_frame(kind, header, tcp), tcp, id == 1);
         };
         expect(&mut repeats, 1, &ack(7, 8, 5));
         expect(&mut repeats, 1, &ack(7, 9, 5));
         expect(&mut repeats, 2, &ack(6, 9, 5));
         assert_eq!(repeats.all.len(), 2, "one for each connection");
         for (other, why) in [(data(7, 8, 1), "an older one"), (data(5, 9, 1), "another connection's")] {
-            repeats.goes_out(&other);
+            assert!(!repeats.goes_out(&other), "{why}");
             assert_eq!(repeats.all.len(), 2, "{why}");
         }
         for len in 0..=ETH_HLEN + header + 20 {
-            repeats.goes_out(&data(7, 9, 1)[..len]);
+            assert!(!repeats.goes_out(&data(7, 9, 1)[..len]), "{len} bytes");
             assert_eq!(repeats.all.len(), 2, "{len} bytes");
         }
-        repeats.goes_out(&data(7, 9, 1));
+        repeats.expect(1, &tcp_frame(kind, header, &ack(7, 9, 5)), &ack(7, 9, 5), false);
+        assert!(repeats.goes_out(&data(7, 9, 1)), "it is still to go out twice");
+        assert!(!repeats.goes_out(&data(7, 9, 1)), "a third time");
         assert!(repeats.all.iter().map(|one| one.id).eq([2]));
 
         // The guest's newest window counts, and one that got on misses something else.
@@ -125,7 +127,7 @@ fn an_ack_that_comes_again_is_counted_as_smoltcp_does() {
     let count = |all: &[(u16, &[u8], bool)]| -> Vec<bool> {
         let mut window = GuestWindow::default();
         all.iter()
-            .map(|(wide, data, sent)| window.is_repeated(&segment(ACK, 9, *wide, data), *sent))
+            .map(|(wide, data, sent)| window.is_repeated(&segment(ACK, 9, *wide, data), None, *sent))
             .collect()
     };
     let same = (5, &b""[..], true);
@@ -139,6 +141,31 @@ fn an_ack_that_comes_again_is_counted_as_smoltcp_does() {
     assert_eq!(count(&[same, other, wider, wider, wider]), [false, false, false, false, true]);
 }
 
+/// Until the guest has what it missed, smoltcp sees the same window however much the guest's own one grows.
+#[test]
+fn an_ack_counts_with_the_window_that_smoltcp_sees() {
+    let mut window = GuestWindow::of_syn(&segment(SYN, 0, 0xffff, &[1, 3, 3, 6]));
+    let mut see = |ack, wide, rest: &[u8]| {
+        let tcp = segment(ACK, ack, wide, rest);
+        window.look_at(&tcp, || 5000);
+        let narrower = window.narrower(&tcp);
+        (narrower, window.is_repeated(&tcp, narrower, true))
+    };
+    assert_eq!(see(100, 0, &[]), (None, false));
+    assert_eq!(see(0, 200, &[]), (None, false));
+    assert_eq!(see(100, 0, &[]), (None, false));
+    let narrow = Some(78);
+    assert_eq!(see(100, 200, &[]), (narrow, false));
+    assert_eq!(see(100, 200, b"data"), (narrow, false));
+    for (wide, is_repeated) in [(201, false), (300, false), (400, true), (500, true)] {
+        assert_eq!(see(100, wide, &[]), (narrow, is_repeated), "{wide}");
+    }
+    // It has all, so its own window counts.
+    for wide in 501..510 {
+        assert_eq!(see(5100, wide, &[]), (None, false), "{wide}");
+    }
+}
+
 /// Whatever a guest sends, no more than this is kept for it beside its queue.
 #[test]
 fn the_kept_acks_have_a_limit() {
@@ -149,7 +176,7 @@ fn the_kept_acks_have_a_limit() {
             // As long a header as there can be, and much behind it.
             let mut tcp = segment(ACK, n as u32, 5, &[7; 1400]);
             tcp[12] = 15 << 4;
-            repeats.expect(n % all, &tcp_frame(kind, header, &tcp), &tcp);
+            repeats.expect(n % all, &tcp_frame(kind, header, &tcp), &tcp, true);
         }
         let bytes: usize = repeats.all.iter().map(|one| one.ack.capacity()).sum();
         assert_eq!(repeats.all.len(), all);
@@ -157,8 +184,60 @@ fn the_kept_acks_have_a_limit() {
     }
     for frame in [&[][..], &[0x45; 13], &[0x45; 14], &[0x4f; 60]] {
         let mut repeats = Repeats::default();
-        repeats.expect(1, frame, &segment(ACK, 1, 5, &[]));
+        repeats.expect(1, frame, &segment(ACK, 1, 5, &[]), true);
         assert!(repeats.all.is_empty(), "{} bytes", frame.len());
+    }
+}
+
+#[test]
+fn the_window_of_a_guest_counts_again_once_it_has_what_it_missed() {
+    let before_0 = 0u32.wrapping_sub(1000);
+    for (first, last) in [(1000, &b""[..]), (before_0, b""), (before_0, b"data")] {
+        let mut window = GuestWindow::of_syn(&segment(SYN, 0, 0xffff, &[1, 3, 3, 6]));
+        let mut see = |ack, wide, rest: &[u8]| {
+            let tcp = segment(ACK, first.wrapping_add(ack), wide, rest);
+            window.look_at(&tcp, || 1_000_000);
+            window.narrower(&tcp)
+        };
+        assert_eq!(see(0, 100, &[]), None);
+        // Two losses, one after the other. The second one comes before the first is made good.
+        for (ack, wide, seen) in [(100, 0, None), (100, 500, Some(98)), (164, 500, Some(97)), (164, 0, None)]
+        {
+            assert_eq!(see(ack, wide, &[]), seen, "{ack}, {wide}");
+        }
+        // It had let the host send up to 164 + 500 * 64 meanwhile, at most.
+        assert_eq!(see(164, 1000, &[]), Some(500));
+        assert_eq!(see(164, 1000, b"data"), Some(500), "one with data");
+        assert_eq!(see(164, 20, &[]), None, "it has less room than that");
+        assert_eq!(see(32_163, 1000, &[]), Some(1), "never 0");
+        assert_eq!(see(32_164, 1000, last), None);
+        // From there on it is its own, also once the numbers have gone round.
+        for ack in (0..).map(|n| 32_164u32.wrapping_add(1_000_000u32.wrapping_mul(n))).take(4300) {
+            assert_eq!(see(ack, 1000, last), None, "{ack}");
+        }
+    }
+}
+
+/// It says again and again that it misses the same, as it throws that away each time.
+#[test]
+fn only_a_guest_that_gets_on_is_sent_something_twice() {
+    for first in [1000, 0u32.wrapping_sub(200)] {
+        let mut window = GuestWindow::of_syn(&segment(SYN, 0, 0xffff, &[1, 3, 3, 6]));
+        let mut see = |ack, wide| {
+            let again = window.look_at(&segment(ACK, first.wrapping_add(ack), wide, &[]), || 1_000_000);
+            (again, again && window.is_first_time())
+        };
+        assert_eq!(see(0, 500), (false, false));
+        assert_eq!(see(100, 0), (false, false));
+        assert_eq!(see(100, 500), (true, true));
+        for _ in 0..1000 {
+            assert_eq!(see(100, 0), (false, false));
+            assert_eq!(see(100, 500), (true, false));
+        }
+        assert_eq!(see(300, 500), (true, true), "it got on");
+        assert_eq!(see(300, 500), (false, false));
+        assert_eq!(see(300, 0), (false, false));
+        assert_eq!(see(300, 500), (true, false));
     }
 }
 

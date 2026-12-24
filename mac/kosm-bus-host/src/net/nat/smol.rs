@@ -198,7 +198,7 @@ impl TxToken for SmolTxToken<'_> {
         }
         let res = f(&mut self.sink.scratch[..len]);
         keep_a_step_back(&mut self.sink.scratch[..len]);
-        self.sink.repeats.goes_out(&self.sink.scratch[..len]);
+        let goes_twice = self.sink.repeats.goes_out(&self.sink.scratch[..len]);
         let q = self.sink.rings.select_rx_queue(&self.sink.scratch[..len]);
         if !self.sink.deferred.is_empty() {
             self.sink.drain_deferred();
@@ -213,6 +213,11 @@ impl TxToken for SmolTxToken<'_> {
             buf.clear();
             buf.extend_from_slice(&self.sink.scratch[..len]);
             self.sink.deferred.push_back(buf);
+        }
+        if goes_twice {
+            let frame = std::mem::take(&mut self.sink.scratch);
+            self.sink.send_piece(&frame[..len]);
+            self.sink.scratch = frame;
         }
         res
     }
