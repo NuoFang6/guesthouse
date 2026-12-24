@@ -49,12 +49,14 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
+use stopping::{LATE_AFTER, Stopping};
 
 mod console;
 mod keeper;
 mod partitions;
 mod sound;
 mod state;
+mod stopping;
 #[cfg(test)]
 mod tests;
 
@@ -74,7 +76,7 @@ const PREFIX: &str = "guesthouse-vmm: ";
 const POLL: Duration = Duration::from_millis(200);
 /// How long its control pipe may take to answer once it has started, for which it makes the whole machine.
 const PIPE_PATIENCE: Duration = Duration::from_secs(20);
-/// How long a guest has to shut down before its power button is pressed once more, as on the Mac. The first
+/// How long a guest has to shut down before it's asked once more, now by its power button, as on the Mac. The first
 /// press only wakes a Windows whose screen is off. One that is shutting down already takes no notice of the second.
 const SECOND_PRESS_AFTER: Duration = Duration::from_secs(5);
 /// How long it may take to end by itself when it's to stop at once.
@@ -233,6 +235,14 @@ impl Running {
         found.map(|vmm| vmm.end())
     }
 
+    /// Has the machine called `name`, whose guest was asked to shut down, do so without waiting for its programs or
+    /// for anybody in front of it.
+    pub fn hurry(&self, name: &str) {
+        if let Some(vmm) = self.all().get(name) {
+            vmm.hurries.store(true, Ordering::SeqCst);
+        }
+    }
+
     fn all(&self) -> MutexGuard<'_, HashMap<String, Arc<Vmm>>> {
         self.machines.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -251,6 +261,10 @@ struct Vmm {
     jailed: Mutex<Option<Arc<Jailed>>>,
     /// Whether it was ended from here, so how it went is no fault of its own.
     ended: AtomicBool,
+    /// Whether the guest is to go without waiting for its programs, until it's told so.
+    hurries: AtomicBool,
+    /// Whether this is the run in which Windows sets itself up, until the guest says that it's done.
+    sets_windows_up: AtomicBool,
     /// Nothing while no process of it runs.
     reach: Mutex<Option<Reach>>,
 }
@@ -258,7 +272,14 @@ struct Vmm {
 impl Vmm {
     fn new() -> Result<Self, String> {
         let job = Job::new().map_err(|error| error.to_string())?;
-        Ok(Self { job, jailed: Mutex::default(), ended: AtomicBool::new(false), reach: Mutex::default() })
+        Ok(Self {
+            job,
+            jailed: Mutex::default(),
+            ended: AtomicBool::new(false),
+            hurries: AtomicBool::new(false),
+            sets_windows_up: AtomicBool::new(false),
+            reach: Mutex::default(),
+        })
     }
 
     fn reach(&self) -> MutexGuard<'_, Option<Reach>> {
@@ -518,6 +539,7 @@ fn run(
 ) -> Result<(), String> {
     let listed = running.begin(&ready.name)?;
     let (vmm, mut restarts) = (&listed.vmm, Restarts::default());
+    vmm.sets_windows_up.store(matches!(ready.to_set_up, Some((_, Guest::Windows))), Ordering::SeqCst);
     // A stop asked for while no VMM runs has nothing to stop but the next one's start.
     while !vmm.was_ended() && !stop.swap(false, Ordering::SeqCst) {
         let started = Instant::now();
@@ -567,7 +589,7 @@ impl Restarts {
 /// One process of the VMM, from its start to its end. True if the guest restarts in another one.
 fn once(
     ready: &Ready,
-    vmm: &Vmm,
+    vmm: &Arc<Vmm>,
     sink: &Arc<dyn Sink>,
     stop: &AtomicBool,
     ctl: &GuestCtl,
@@ -598,12 +620,13 @@ fn once(
     *vmm.reach() = Some(Reach { pipes, process: child.id(), memory: beside.memory.clone() });
     let over = Arc::new(AtomicBool::new(false));
     let guest = {
-        let (sink, ctl, jail) = (Arc::clone(sink), ctl.clone(), ready.jail);
+        let (sink, ctl, jail, vmm) = (Arc::clone(sink), ctl.clone(), ready.jail, Arc::clone(vmm));
         let console = Following { file: console, over: Arc::clone(&over) };
         let mut to_set_up = ready.to_set_up.clone();
         thread::spawn(move || {
             let mut on_line = |line: &str| {
                 if let Some((disk, _)) = to_set_up.take_if(|(_, guest)| says_set_up(*guest, line)) {
+                    vmm.sets_windows_up.store(false, Ordering::SeqCst);
                     match keep_set_up(&disk) {
                         Ok(()) => sink.note("The guest is set up."),
                         Err(error) => sink.problem(error),
@@ -684,12 +707,10 @@ fn watch(
     (patience, second_press_after): (Duration, Duration),
 ) -> Result<(u32, bool), String> {
     let started = Instant::now();
-    // `asked` is what is wanted of the guest, and `pressed` when the VMM took the first press of its power button.
-    let (mut up, mut asked, mut failed) = (false, false, false);
-    let (mut pressed, mut pressed_again) = (None::<Instant>, false);
+    let (mut up, mut stopping) = (false, Stopping::new(second_press_after, LATE_AFTER));
     loop {
         if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
-            return Ok((status, asked));
+            return Ok((status, stopping.wished()));
         }
         if !up {
             up = match control.is_running() {
@@ -702,45 +723,21 @@ fn watch(
             };
             if up {
                 sink.state(State::Running);
-                if asked {
+                if stopping.wished() {
                     sink.state(State::Stopping);
                 }
             }
         }
         if stop.swap(false, Ordering::SeqCst) {
-            if asked {
+            if stopping.wished() {
                 sink.note("Stopping it now.");
                 stop_at_once(child, vmm, control)?;
                 continue;
             }
-            asked = true;
-            if up {
-                sink.state(State::Stopping);
-                sink.note("Asking the guest to shut down. Asking again stops it at once.");
-            } else {
-                sink.note(
-                    "The guest is asked to shut down once it has started. Asking again stops it at once.",
-                );
-            }
+            stopping.wish(up, vmm, sink);
         }
-        if up && asked && pressed.is_none() {
-            match control.powerdown() {
-                Ok(()) => pressed = Some(Instant::now()),
-                // Tried again until the VMM takes it, and said once.
-                Err(error) if !failed => {
-                    failed = true;
-                    sink.problem(format!("The guest couldn't be asked to shut down yet: {error}"));
-                }
-                Err(_) => {}
-            }
-        }
-        if !pressed_again && pressed.is_some_and(|at| at.elapsed() >= second_press_after) {
-            // One try, whatever comes of it: a VMM that didn't answer may still have pressed it, and one that
-            // is ending takes no press.
-            pressed_again = true;
-            if let Err(error) = control.powerdown() {
-                sink.note(format!("The guest couldn't be asked to shut down a second time: {error}"));
-            }
+        if up {
+            stopping.go_on(Instant::now(), vmm, control, sink);
         }
         thread::sleep(POLL);
     }

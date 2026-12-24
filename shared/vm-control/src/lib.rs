@@ -46,6 +46,12 @@ pub trait VmmControl: Send + Sync {
     /// Sends an ACPI power-button press so the guest can shut down cleanly.
     fn powerdown(&self) -> io::Result<()>;
 
+    /// Asks the guest to shut down and to end programs that don't want to go, with what isn't saved in them. A
+    /// host that can't say that to a guest only asks it once more.
+    fn powerdown_by_force(&self) -> io::Result<()> {
+        self.powerdown()
+    }
+
     /// Immediately resets the virtual machine hardware.
     fn reset(&self) -> io::Result<()> {
         Err(unsupported("reset a running VM"))

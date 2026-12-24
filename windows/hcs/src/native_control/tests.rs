@@ -74,6 +74,9 @@ fn each_question_is_a_line_the_vmm_knows() {
     let (question, _) = asked(DONE, |control| control.send_key("spc"));
     let question: Value = serde_json::from_str(&question).unwrap();
     assert_eq!(question, json!({"op": "send_key", "qcode": "spc"}));
+    let (question, _) = asked(DONE, NativeControl::powerdown_by_force);
+    let question: Value = serde_json::from_str(&question).unwrap();
+    assert_eq!(question, json!({"op": "powerdown", "force": true}));
 }
 
 #[test]

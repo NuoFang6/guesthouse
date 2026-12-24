@@ -4,7 +4,8 @@
 //! guest needs more than the few seconds of the last one.
 
 use super::security::wide;
-use super::{GRACE, log, start};
+use super::{log, start};
+use crate::requests::{GRACE, UNMAKE_WAIT};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -107,7 +108,7 @@ unsafe extern "system" fn service_main(_count: u32, _arguments: *mut PWSTR) {
         std::thread::sleep(Duration::from_millis(250));
     }
     log("The service stops. Running guests are asked to shut down.");
-    report(SERVICE_STOP_PENDING, NO_ERROR, GRACE + Duration::from_secs(15));
+    report(SERVICE_STOP_PENDING, NO_ERROR, GRACE + UNMAKE_WAIT);
     service.stop_all(GRACE);
     log("The service has stopped.");
     report(SERVICE_STOPPED, NO_ERROR, Duration::ZERO);

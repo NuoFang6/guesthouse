@@ -66,6 +66,7 @@ fn stops_with_its_guest(setup: &Setup, ended: &Mutex<Vec<Ended>>) {
     assert_eq!(*ended.lock().unwrap(), [Ended::ByItsGuest]);
     assert!(setup.service.machines().lock()["win"].idle());
     assert!(setup.service.work.ended.lock().unwrap().is_empty());
+    assert!(setup.service.work.hurried.lock().unwrap().is_empty(), "it had time left");
 }
 
 #[test]
@@ -137,12 +138,57 @@ fn a_machine_that_was_asked_already_and_does_not_go_is_ended_after_the_same_time
     ask(&setup.service, Request::Stop { name: "win".into() });
     wait_for(&setup.service, "win", State::Stopping);
     let service = Arc::clone(&setup.service);
-    let grace = Duration::from_millis(500);
+    let grace = Duration::from_millis(1500);
     let started = Instant::now();
     let stopping = thread::spawn(move || service.stop_all(grace));
+    until(|| !setup.service.work.hurried.lock().unwrap().is_empty());
+    assert!(started.elapsed() >= grace / 3 * 2, "it had most of its time before that");
     until(|| !setup.service.work.ended.lock().unwrap().is_empty());
     assert!(started.elapsed() >= grace, "it had its time");
     assert_eq!(*setup.service.work.ended.lock().unwrap(), ["guesthouse-win"]);
+    assert_eq!(*setup.service.work.hurried.lock().unwrap(), ["guesthouse-win"], "and only once");
     ends.store(true, Ordering::SeqCst);
     stopping.join().unwrap();
+}
+
+#[test]
+fn a_machine_that_cannot_be_ended_does_not_keep_the_others_from_being_ended() {
+    let ends = Arc::new(AtomicBool::new(false));
+    let hangs = Arc::clone(&ends);
+    let (setup, _) = with_a_machine("all-end", move |sink, _| {
+        sink.state(State::Running);
+        until(|| hangs.load(Ordering::SeqCst));
+        Ended::AtOnce
+    });
+    ask(&setup.service, Request::Create { machine: new_machine(&setup, "two") });
+    assert_eq!(ask(&setup.service, Request::Start { name: "two".into() }), [Answer::Ok]);
+    wait_for(&setup.service, "win", State::Running);
+    wait_for(&setup.service, "two", State::Running);
+    setup.service.work.ended.lock().unwrap().clear();
+    setup.service.work.ends_hang.store(true, Ordering::SeqCst);
+    let service = Arc::clone(&setup.service);
+    let stopping = thread::spawn(move || service.stop_all(Duration::ZERO));
+    until(|| setup.service.work.ended.lock().unwrap().len() == 2);
+    ends.store(true, Ordering::SeqCst);
+    stopping.join().unwrap();
+    setup.service.work.ends_hang.store(false, Ordering::SeqCst);
+}
+
+/// Windows ends the service once the time it was asked to wait is over, whatever its machines do then.
+#[test]
+fn the_whole_stop_fits_in_the_time_that_windows_waits() {
+    use crate::requests::stop_all::{GRACE, HURRY_AFTER, UNMAKE_WAIT};
+    let setup = include_str!("../../../../installer/setup.ps1");
+    let number = |name: &str| -> u64 {
+        let line = setup.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(" = "));
+        line.expect("the installer sets it").trim().parse().unwrap()
+    };
+    let whole = GRACE + UNMAKE_WAIT;
+    assert_eq!(whole, Duration::from_secs(85));
+    // The service looks at its machines a few times a second, and says that it has stopped.
+    let spare = Duration::from_secs(5);
+    assert!(whole + spare <= Duration::from_millis(number("$preshutdownMs")));
+    assert!(whole + spare <= Duration::from_secs(number("$stopWaitSeconds")));
+    // A guest that is asked by force needs a while to shut down.
+    assert_eq!(GRACE - HURRY_AFTER, Duration::from_secs(20));
 }
