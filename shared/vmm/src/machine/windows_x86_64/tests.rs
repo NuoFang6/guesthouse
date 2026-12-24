@@ -24,6 +24,7 @@ mod confined;
 mod control;
 mod firmware;
 mod first_use;
+mod gives_back;
 mod screen;
 mod small_reads;
 mod timer;
@@ -130,6 +131,11 @@ pub(super) const RESTART: u64 = 0x0123_4567;
 /// Copies `part` of the virtio disk to the NVMe disk, writes [`GREETING`] and turns the machine off or restarts
 /// it.
 fn copy_and(part: Range<usize>, then: u64) -> Vec<u8> {
+    copy_to("/dev/nvme0n1", part, then)
+}
+
+/// The same to the same place of `disk`.
+fn copy_to(disk: &str, part: Range<usize>, then: u64) -> Vec<u8> {
     const WRITE: u32 = 1;
     const OPEN: u32 = 2;
     const SEEK: u32 = 8;
@@ -143,7 +149,7 @@ fn copy_and(part: Range<usize>, then: u64) -> Vec<u8> {
     const TO: u64 = 4;
     let mut program = Program::default();
     let (devices, folder) = (program.text("devtmpfs"), program.text("/dev"));
-    let (from, to) = (program.text("/dev/vda"), program.text("/dev/nvme0n1"));
+    let (from, to) = (program.text("/dev/vda"), program.text(disk));
     let greeting = program.text(GREETING);
     program.call(MOUNT, &[devices, folder, devices, 0, 0]);
     program.call(OPEN, &[from, 0]);
@@ -559,6 +565,10 @@ fn what_windows_lacks_is_refused_by_its_name() {
     // What a Windows guest gets without a word about it.
     let hyperv = MachineConfig { hyperv: HypervMode::On, ..plain.clone() };
     refuse_what_is_missing(&hyperv).unwrap();
+    let balloon = MachineConfig { balloon: true, ..plain.clone() };
+    refuse_what_is_missing(&balloon).unwrap();
+    let with_a_card = MachineConfig { gpupv_vgpu_sock: Some("vgpu.sock".into()), ..balloon };
+    assert!(refuse_what_is_missing(&with_a_card).unwrap_err().contains("--balloon 1 together"));
     let asked = MachineConfig {
         gpupv_global_sock: Some("global.sock".into()),
         gpupv_vgpu_sock: Some("vgpu.sock".into()),

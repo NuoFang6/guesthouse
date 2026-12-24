@@ -193,8 +193,7 @@ impl NetEngine {
                 if let Some(&id) = self.tcp_tuples.get(&tuple)
                     && self.tcp_conns.get(&id).is_some_and(|c| c.pending_syn.is_none())
                 {
-                    self.mark_tcp_ready(id);
-                    self.enqueue_tcp_ingress(frame);
+                    self.pass_on_segment(id, frame, l4);
                     return;
                 }
 
@@ -378,8 +377,7 @@ impl NetEngine {
                 if let Some(&id) = self.tcp_tuples.get(&tuple)
                     && self.tcp_conns.get(&id).is_some_and(|c| c.pending_syn.is_none())
                 {
-                    self.mark_tcp_ready(id);
-                    self.enqueue_tcp_ingress(frame);
+                    self.pass_on_segment(id, frame, l4);
                     return;
                 }
                 if dst_ip == DNS_IPV6_ULA && dst_port == DNS_PORT {

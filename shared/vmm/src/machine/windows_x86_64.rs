@@ -83,7 +83,8 @@ fn refuse_what_is_missing(cfg: &MachineConfig) -> Result<(), String> {
     let missing = [
         ("--gpupv-* options", cfg.has_any_gpupv_option()),
         ("--smm on", cfg.smm == SmmMode::On),
-        ("--balloon 1", cfg.balloon),
+        // A graphics card uses guest RAM without a word to the VMM.
+        ("--balloon 1 together with --gpupv-* options", cfg.balloon && cfg.has_any_gpupv_option()),
         ("--disk-nocache 1", cfg.disk_nocache),
         ("--ipa-bits", cfg.ipa_bits.is_some()),
         ("--cpu-pin", cfg.cpu_pin.is_some()),
@@ -225,7 +226,7 @@ impl WindowsMachine {
             pit: Some(pit.ports()),
             io_apic: Some(irq.io_apic()),
         })?;
-        board.com1.start_rx_timer().map_err(|e| format!("start COM1 RX timer: {e}"))?;
+        board.com1.start_threads().map_err(|e| format!("start the threads of COM1: {e}"))?;
         if let Some(card) = &net_card {
             card.start_worker().map_err(|e| format!("start the network card: {e}"))?;
         }
