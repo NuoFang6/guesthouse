@@ -22,7 +22,7 @@ use crate::devices::ramfb::{FramePipeRamFbSink, RamFb, RamFbFrameSink, RamFbPubl
 use crate::devices::vmbus::{HvShutdown, ShutdownAnswer};
 use crate::machine::disks::pause::flush_disks;
 use crate::machine::input::MachineInputRouter;
-use crate::machine::{DiskController, MachineConfig};
+use crate::machine::{DiskController, GuestOs, MachineConfig};
 use crate::os::{OwnedObject, PipeEnd, frame_memory, leave_thread_behind, open_nofollow, serve_pipe};
 use crate::pci::{AhciPci, HdaPci, NvmePci, XhciPci};
 use crate::psci::ExitReason;
@@ -155,6 +155,9 @@ impl PowerButton {
 pub(super) struct WindowsControlTarget {
     vcpus: Arc<WhpVcpuManager>,
     power_button: PowerButton,
+    /// Whether that comes before Hyper-V's service, as for Linux. By the service Linux runs `poweroff`, which asks
+    /// nobody. At its power button a desktop may ask whether to save something.
+    button_first: bool,
     /// Hyper-V's, on a machine with a VMBus.
     shutdown: Option<Arc<HvShutdown>>,
     nvram: Option<Arc<X86PFlash>>,
@@ -191,6 +194,7 @@ impl WindowsControlTarget {
         Self {
             vcpus: Arc::clone(vcpus),
             power_button,
+            button_first: cfg.guest == GuestOs::Linux,
             shutdown,
             nvram,
             primary_disk: cfg.disks.first().map(|disk| disk.effective_controller(cfg.disk_controller)),
@@ -209,9 +213,11 @@ impl WindowsControlTarget {
     }
 
     /// By Hyper-V's service if the guest has it, and else by the power button, which is also the other way for a
-    /// guest that was asked by the first and is still there.
+    /// guest that was asked by the first and is still there. One that hears its button first gets the service only
+    /// by force.
     fn ask_to_shut_down(&self, force: bool) {
-        if !self.shutdown.as_ref().is_some_and(|shutdown| shutdown.ask(force)) {
+        let by_service = force || !self.button_first;
+        if !(by_service && self.shutdown.as_ref().is_some_and(|shutdown| shutdown.ask(force))) {
             self.power_button.press();
         }
     }

@@ -1,6 +1,6 @@
 //! What happens to a wish to stop, and to a guest that never stops restarting.
 
-use super::super::stopping::SETS_UP_WITHIN;
+use super::super::stopping::{BY_SERVICE_AFTER, SETS_UP_WITHIN};
 use super::*;
 use std::io::ErrorKind;
 use std::sync::atomic::AtomicUsize;
@@ -313,6 +313,35 @@ fn a_guest_without_time_is_asked_by_force_once() {
         stopping.go_on(started + SECOND * after, &vmm, &control, sink);
         assert_eq!(control.so_far(), (1, 1), "it isn't asked for less after that");
     }
+}
+
+#[test]
+fn a_guest_that_hears_its_button_first_is_asked_by_force_in_the_end() {
+    let (watched, vmm, control) = (Watched::default(), Vmm::new().unwrap(), Asked::default());
+    let sink: &dyn Sink = watched.kept.as_ref();
+    vmm.button_first.store(true, Ordering::SeqCst);
+    let mut stopping = a_stop(&watched, &vmm);
+    let started = Instant::now();
+    let its_time = BY_SERVICE_AFTER.as_secs() as u32;
+    for (after, asked) in [
+        (0, (1, 0)),
+        (5, (2, 0)),
+        (60, (2, 0)),
+        (its_time - 1, (2, 0)),
+        (its_time, (2, 1)),
+        (its_time * 5, (2, 1)),
+    ] {
+        stopping.go_on(started + SECOND * after, &vmm, &control, sink);
+        assert_eq!(control.so_far(), asked, "after {after} s");
+    }
+    for words in ["In another minute", "is still there, so"] {
+        let is_it = |event: &&Event| matches!(event, Event::Note(text) if text.contains(words));
+        assert_eq!(watched.log().iter().filter(is_it).count(), 1, "{words}");
+    }
+    // This PC may still shut down after that.
+    vmm.hurries.store(true, Ordering::SeqCst);
+    stopping.go_on(started + SECOND * its_time * 6, &vmm, &control, sink);
+    assert_eq!(control.so_far(), (2, 2));
 }
 
 /// A VMM that refuses what it's asked by force, until it takes it.
