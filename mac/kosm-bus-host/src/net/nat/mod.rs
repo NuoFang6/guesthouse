@@ -4,6 +4,7 @@
 
 mod dispatch;
 mod dns_tcp;
+mod dns_udp;
 #[cfg(windows)]
 mod given;
 #[cfg(unix)]
@@ -26,6 +27,7 @@ mod tests_v6;
 mod udp_icmp;
 mod window;
 
+use self::dns_udp::{DNS_IDLE_TIMEOUT, DNS_PATIENCE, DnsUdpEntry, Silence, dns_in_file};
 use self::ping::IcmpPingEntry;
 use self::smol::{SmolShmDevice, build_smoltcp_iface};
 use self::sockets::{open_tcp_listener, open_udp_bound};
@@ -34,10 +36,7 @@ use self::tags::{
     TAG_UDP_NAT, make_tag, split_tag,
 };
 use self::tcp::{HostFwdTcpListener, TCP_HALF_OPEN_TIMEOUT, TcpConn, TcpFourTuple};
-use self::udp_icmp::{
-    DNS_IDLE_TIMEOUT, DnsUdpEntry, HostFwdUdpSocket, ICMP_IDLE_TIMEOUT, UDP_IDLE_TIMEOUT, UdpNatEntry,
-    UdpNatKey, dns_in_file,
-};
+use self::udp_icmp::{HostFwdUdpSocket, ICMP_IDLE_TIMEOUT, UDP_IDLE_TIMEOUT, UdpNatEntry, UdpNatKey};
 use crate::fd::AsRawFd;
 #[cfg(unix)]
 use crate::fd::OwnedFd;
@@ -221,6 +220,7 @@ pub(crate) struct NetEngine {
     upstream_dns: Vec<SocketAddr>,
     /// What the resolver file said last. The servers above may come from the system itself.
     dns_in_file: Vec<SocketAddr>,
+    dns_silent: HashMap<SocketAddr, Silence>,
 
     tx_rings: Option<NetTxRings>,
     dev: SmolShmDevice,
@@ -382,6 +382,7 @@ impl NetEngine {
                 Vec::new()
             },
             upstream_dns: environment.upstream_dns,
+            dns_silent: HashMap::new(),
             tx_rings: Some(tx_rings),
             dev,
             iface,
@@ -573,6 +574,7 @@ impl NetEngine {
             }
             if self.force_reap || reap_due {
                 self.reap_expired_dgrams();
+                self.pass_on_dns();
                 self.last_reap = now_std;
                 self.force_reap = false;
             }
@@ -697,7 +699,8 @@ impl NetEngine {
 
         // Only schedule periodic timeout if transient UDP/DNS/ICMP NAT entries exist.
         for entry in self.dns_pending.values() {
-            let rem = DNS_IDLE_TIMEOUT.saturating_sub(now_std.duration_since(entry.created));
+            let patience = if entry.to_pass_on.is_some() { DNS_PATIENCE } else { DNS_IDLE_TIMEOUT };
+            let rem = patience.saturating_sub(now_std.duration_since(entry.created));
             timeout = Some(timeout.map_or(rem, |cur| cur.min(rem)));
         }
         for entry in self.udp_by_id.values() {

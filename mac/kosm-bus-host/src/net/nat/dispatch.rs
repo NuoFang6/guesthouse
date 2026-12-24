@@ -12,7 +12,7 @@ use crate::net::dhcp_dns::{
 };
 use crate::net::ring::{MAX_BATCH_SEGMENTS, TxDrainAction, segment_gso_frame, validate_gso_segment_count};
 use smoltcp::wire::EthernetAddress;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::atomic::Ordering;
 
 const NEIGHBOR_ADVERTISEMENT: u8 = 136;
@@ -141,7 +141,7 @@ impl NetEngine {
             if dst_ip == DNS_IPV4 && dst_port == DNS_PORT {
                 let udp_len = usize::from(u16::from_be_bytes([l4[4], l4[5]])).min(l4.len());
                 if udp_len > 8 {
-                    self.handle_dns_udp_query(IpAddr::V4(src_ip), src_port, &l4[8..udp_len], false);
+                    self.handle_dns_udp_query(IpAddr::V4(src_ip), src_port, &l4[8..udp_len]);
                 }
                 return;
             }
@@ -342,7 +342,7 @@ impl NetEngine {
             if dst_ip == DNS_IPV6_ULA && dst_port == DNS_PORT {
                 let udp_len = usize::from(u16::from_be_bytes([l4[4], l4[5]])).min(l4.len());
                 if udp_len > 8 {
-                    self.handle_dns_udp_query(IpAddr::V6(src_ip), src_port, &l4[8..udp_len], true);
+                    self.handle_dns_udp_query(IpAddr::V6(src_ip), src_port, &l4[8..udp_len]);
                 }
                 return;
             }
@@ -375,7 +375,7 @@ impl NetEngine {
                 }
                 let target_ip =
                     if dst_ip == GW_IPV6_ULA || dst_ip == GW_IPV6_LL { Ipv6Addr::LOCALHOST } else { dst_ip };
-                self.handle_guest_tcp_frame(frame, l4, tuple, TcpTarget::V6(target_ip, dst_port));
+                self.handle_guest_tcp_frame(frame, l4, tuple, TcpTarget::V6(SocketAddrV6::new(target_ip, dst_port, 0, 0)));
             }
             IPPROTO_UDP if l4.len() >= 8 => {
                 let src_port = u16::from_be_bytes([l4[0], l4[1]]);

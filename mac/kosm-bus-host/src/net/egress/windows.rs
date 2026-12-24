@@ -2,9 +2,9 @@
 //! What the egress policy asks of Windows: this PC's addresses and its name servers. Nothing here sends
 //! anything or needs elevation.
 
-use super::{HostIpSnapshot, add_dns_server, directed_broadcast_v4, subnet_router_anycast_v6};
+use super::{DNS_PORT, HostIpSnapshot, add_dns_server, directed_broadcast_v4, subnet_router_anycast_v6};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -188,18 +188,28 @@ pub(super) fn dns_servers() -> Vec<SocketAddr> {
             server = entry.Next;
             let Some(ip) = ip_at(&entry.Address) else { continue };
             let metric = if ip.is_ipv4() { adapter.Ipv4Metric } else { adapter.Ipv6Metric };
-            ranked.push(((!is_way_out, metric), ip));
+            ranked.push(((!is_way_out, metric), ip, adapter.Ipv6IfIndex));
         }
     }
     // It keeps the order of an adapter's own servers.
-    ranked.sort_by_key(|(rank, _)| *rank);
+    ranked.sort_by_key(|(rank, ..)| *rank);
+    usable(ranked.into_iter().map(|(_, ip, interface)| (ip, interface)))
+}
 
+/// The servers that can be asked, from their addresses and the numbers of their adapters.
+fn usable(found: impl IntoIterator<Item = (IpAddr, u32)>) -> Vec<SocketAddr> {
     let mut servers = Vec::new();
-    for (_, ip) in ranked {
-        let is_placeholder =
-            matches!(ip, IpAddr::V6(v6) if v6.segments()[..7] == NO_DNS_SERVERS.segments()[..7]);
-        if !is_placeholder {
-            add_dns_server(&mut servers, ip);
+    for (ip, interface) in found {
+        match ip {
+            IpAddr::V6(v6) if v6.segments()[..7] == NO_DNS_SERVERS.segments()[..7] => {}
+            // Many a router names itself so, and only on its own network does the address say who it is.
+            IpAddr::V6(v6) if v6.is_unicast_link_local() => {
+                let server = SocketAddrV6::new(v6, DNS_PORT, 0, interface).into();
+                if interface != 0 && !servers.contains(&server) {
+                    servers.push(server);
+                }
+            }
+            ip => add_dns_server(&mut servers, ip),
         }
     }
     servers
@@ -214,6 +224,17 @@ mod tests {
         let found = read_host_ips().unwrap();
         assert!(found.v4.contains(&Ipv4Addr::LOCALHOST), "{:?}", found.v4);
         assert!(found.bcast_v4.contains(&Ipv4Addr::new(127, 255, 255, 255)), "{:?}", found.bcast_v4);
+    }
+
+    #[test]
+    fn a_router_that_names_only_its_link_local_address_is_asked_on_its_own_network() {
+        let router: IpAddr = "fe80::1".parse().unwrap();
+        let placeholder = "fec0:0:0:ffff::1".parse().unwrap();
+        let expected: Vec<SocketAddr> =
+            vec!["[fe80::1%7]:53".parse().unwrap(), "[fe80::1%9]:53".parse().unwrap()];
+        assert_eq!(usable([(placeholder, 7), (router, 7), (router, 7), (router, 9), (router, 0)]), expected);
+        // Without any, no other server is made up.
+        assert_eq!(usable([(placeholder, 7)]), []);
     }
 
     #[test]

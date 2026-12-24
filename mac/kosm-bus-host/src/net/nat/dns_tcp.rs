@@ -113,7 +113,7 @@ impl NetEngine {
         if conn.host_fd.is_none() && !filter.c2s_out.is_empty() {
             let target = match filter.upstream {
                 SocketAddr::V4(v4) => TcpTarget::V4(*v4.ip(), v4.port()),
-                SocketAddr::V6(v6) => TcpTarget::V6(*v6.ip(), v6.port()),
+                SocketAddr::V6(v6) => TcpTarget::V6(v6),
             };
             match open_tcp_client(target, self.reach.interface()) {
                 Ok((host_fd, connecting)) => {
