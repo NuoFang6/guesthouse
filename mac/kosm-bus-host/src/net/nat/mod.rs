@@ -705,7 +705,7 @@ impl NetEngine {
         let now_awake = ConnectionInstant::now();
         for conn in self.tcp_conns.values() {
             if let Some(ref p) = conn.pending_syn {
-                let rem = p.deadline.duration_since(now_awake);
+                let rem = p.deadline.saturating_duration_since(now_awake);
                 timeout = Some(timeout.map_or(rem, |cur| cur.min(rem)));
             } else if conn.needs_half_open_timer(&self.sockets) {
                 let rem = TCP_HALF_OPEN_TIMEOUT.saturating_sub(conn.last_activity.elapsed());

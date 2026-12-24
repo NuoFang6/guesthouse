@@ -41,6 +41,10 @@ impl Instant {
     }
 
     pub(super) fn duration_since(&self, earlier: Self) -> Duration {
+        self.saturating_duration_since(earlier)
+    }
+
+    pub(super) fn saturating_duration_since(&self, earlier: Self) -> Duration {
         let ticks = u64::try_from(self.0 - earlier.0).unwrap_or(0);
         Duration::new(ticks / TICKS_PER_SECOND, (ticks % TICKS_PER_SECOND) as u32 * 100)
     }
