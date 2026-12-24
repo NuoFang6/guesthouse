@@ -407,6 +407,18 @@ fn a_machines_own_button_is_about_that_machine() {
 }
 
 #[test]
+fn remote_desktop_is_asked_of_the_service_which_knows_where_it_is() {
+    let mut main = test_main(vec![machine()]);
+    let (jobs, asked) = std::sync::mpsc::channel();
+    main.jobs = jobs;
+    main.live = true;
+    let name = main.selected.clone().unwrap();
+    after(&mut main, [UiAction::OpenRemoteDesktop]);
+    let asked: Vec<Job> = asked.try_iter().collect();
+    assert_eq!(asked, [Job::RemoteDesktop(name.clone()), Job::Account(name)]);
+}
+
+#[test]
 fn a_report_starts_about_the_machine_whose_page_shows() {
     let mut main = test_main(two());
     let model = after(&mut main, [UiAction::OpenReport]);

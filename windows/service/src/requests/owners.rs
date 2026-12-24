@@ -79,6 +79,7 @@ pub fn named(request: &Request) -> Option<&str> {
         | Request::Stop { name }
         | Request::End { name }
         | Request::Screen { name }
+        | Request::RemoteDesktop { name }
         | Request::View { name }
         | Request::Delete { name }
         | Request::Grow { name, .. }

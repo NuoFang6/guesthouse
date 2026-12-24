@@ -8,8 +8,8 @@ use crate::store::{Settings, Store, empty, usable_name};
 use disk_tree::{copy_tree, remove_disks, tree};
 use guesthouse_control::report::pieces;
 use guesthouse_control::{
-    Answer, Bridging, Card, CardInfo, DEFAULT_USER, Distro, Event, HyperV, MachineSettings, NativeVmm,
-    NetworkMode, NewMachine, Request, Share, State, VmmBackend, forwards_refusal, shares_refusal,
+    Answer, Bridging, Card, CardInfo, DEFAULT_USER, DESKTOP_PORT, Distro, Event, HyperV, MachineSettings,
+    NativeVmm, NetworkMode, NewMachine, Request, Share, State, VmmBackend, forwards_refusal, shares_refusal,
     user_problem, valid_edition,
 };
 use guesthouse_host_windows::events::Sink;
@@ -326,6 +326,7 @@ impl<W: Work> Service<W> {
             Request::Stop { name } => self.stop(&name),
             Request::End { name } => self.end(&name),
             Request::Screen { name } => self.screen(&name),
+            Request::RemoteDesktop { name } => self.remote_desktop(&name),
             Request::View { name } => self.view(&name),
             Request::Delete { name } => self.delete(&name),
             Request::Change { name, settings } => self.change(&name, settings, connection),

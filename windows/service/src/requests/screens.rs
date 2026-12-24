@@ -1,5 +1,5 @@
 //! A machine's screen: Guesthouse's own viewer (`View`), and remoteman's for a Windows guest
-//! (`Screen`).
+//! (`Screen`), and where Remote Desktop reaches one.
 
 use super::*;
 
@@ -42,6 +42,26 @@ impl<W: Work> Service<W> {
         }
     }
 
+    /// Where Remote Desktop reaches the guest, by the address that it said in this run.
+    pub(super) fn remote_desktop(&self, asked: &str) -> Answer {
+        let Some(name) = self.machines.find(asked) else { return no_machine(asked) };
+        let said =
+            self.machines.lock().get(&name).map(|entry| (entry.stop.is_some(), entry.run_address.clone()));
+        let Some((running, said)) = said else { return no_machine(asked) };
+        if !running {
+            return Answer::Refused { reason: format!("{name} isn't running.") };
+        }
+        let Some(said) = said else {
+            return Answer::Refused { reason: format!("{name} hasn't said its address yet.") };
+        };
+        match self.guest_address(&name, &said) {
+            Ok(address) => Answer::RemoteDesktop { address: address.to_string(), port: DESKTOP_PORT },
+            Err(reason) => {
+                Answer::Refused { reason: format!("Remote Desktop can't reach {name}: {reason}.") }
+            }
+        }
+    }
+
     pub(super) fn screen(&self, asked: &str) -> Answer {
         let Some(name) = self.machines.find(asked) else { return no_machine(asked) };
         if let Some(refused) = self.unusable(&name) {
@@ -60,6 +80,12 @@ impl<W: Work> Service<W> {
         let Some(address) = address else { return no_machine(asked) };
         let Some(address) = address else {
             return Answer::Refused { reason: format!("{name} hasn't said its address yet.") };
+        };
+        let address = match self.guest_address(&name, &address) {
+            Ok(address) => address.to_string(),
+            Err(reason) => {
+                return Answer::Refused { reason: format!("{name}'s screen can't be reached: {reason}.") };
+            }
         };
         let client = guesthouse_host_windows::screen::state_beside(&disk).join("client");
         let read =

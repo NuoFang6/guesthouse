@@ -65,6 +65,7 @@ fn every_request_naming(name: &str, settings: MachineSettings) -> Vec<Request> {
         Request::Stop { name: name.clone() },
         Request::End { name: name.clone() },
         Request::Screen { name: name.clone() },
+        Request::RemoteDesktop { name: name.clone() },
         Request::View { name: name.clone() },
         Request::Grow { name: name.clone(), size_gb: 200 },
         Request::Snapshot { name: name.clone(), label: "x".into() },

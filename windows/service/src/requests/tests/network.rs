@@ -258,6 +258,32 @@ fn forwards_follow_the_guests_address_when_it_changes() {
 }
 
 #[test]
+fn remote_desktop_opens_at_the_address_of_the_machines_own_card() {
+    let device = Ipv4Addr::new(10, 0, 0, 5);
+    // It says no address of its own accord, so what this test says is the last one.
+    let silent = AtomicBool::new(true);
+    let net = FakeNet::with(|net| net.elsewhere = vec![device]);
+    let setup = setup("desktop", Pretend { net, silent, ..Pretend::default() });
+    let service = &setup.service;
+    ask(service, Request::Create { machine: new_machine(&setup, "win") });
+    let desktop = || ask(service, Request::RemoteDesktop { name: "win".into() }).remove(0);
+    let refused = |answer| match answer {
+        Answer::Refused { reason } => reason,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(refused(desktop()), "win isn't running.");
+
+    start_and_run(service, "win");
+    assert_eq!(refused(desktop()), "win hasn't said its address yet.");
+    service.machines().tell("win", Event::Report("address: 172.29.1.9".into()));
+    assert_eq!(desktop(), Answer::RemoteDesktop { address: "172.29.1.9".into(), port: DESKTOP_PORT });
+    service.machines().tell("win", Event::Report(format!("address: {device}")));
+    assert!(refused(desktop()).contains("not the machine's"));
+    stop(service, "win");
+    assert_eq!(refused(desktop()), "win isn't running.");
+}
+
+#[test]
 fn a_forward_leads_only_to_an_address_where_the_machines_own_card_answers() {
     let device = Ipv4Addr::new(10, 0, 0, 5);
     let work =

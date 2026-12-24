@@ -56,6 +56,8 @@ pub enum Job {
     Stop(String),
     Delete(String),
     Account(String),
+    /// Where Remote Desktop reaches the machine.
+    RemoteDesktop(String),
     /// The machine's screen in Guesthouse's own viewer, which the service starts.
     View(String),
     /// What a stopped machine is given at each boot from now on.
@@ -83,6 +85,7 @@ impl Job {
             | Job::Stop(name)
             | Job::Delete(name)
             | Job::Account(name)
+            | Job::RemoteDesktop(name)
             | Job::View(name)
             | Job::Change(name, _)
             | Job::Grow(name, _)
@@ -102,6 +105,7 @@ impl Job {
             Job::Stop(name) => Request::Stop { name },
             Job::Delete(name) => Request::Delete { name },
             Job::Account(name) => Request::Account { name },
+            Job::RemoteDesktop(name) => Request::RemoteDesktop { name },
             Job::View(name) => Request::View { name },
             Job::Grow(name, size_gb) => Request::Grow { name, size_gb },
             Job::Snapshot(name, label) => Request::Snapshot { name, label },

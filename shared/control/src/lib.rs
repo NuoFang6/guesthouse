@@ -86,6 +86,8 @@ pub enum Request {
     End { name: String },
     /// What the remoteman viewer needs to show a Windows guest's screen.
     Screen { name: String },
+    /// Where Remote Desktop reaches a running Windows guest, answered with `RemoteDesktop`.
+    RemoteDesktop { name: String },
     /// Shows a running machine's screen in Guesthouse's own viewer, which the service starts in the
     /// user's session. Refused when the guest has no screen for it (no presenter or display driver).
     View { name: String },
@@ -393,6 +395,9 @@ pub struct AdapterInfo {
     pub wifi: bool,
 }
 
+/// The port that Remote Desktop listens on in a guest.
+pub const DESKTOP_PORT: u16 = 3389;
+
 /// The guest's administrator when none is named.
 pub const DEFAULT_USER: &str = "guesthouse";
 
@@ -540,6 +545,11 @@ pub enum Answer {
         host_fingerprint: String,
         viewer_certificate: String,
         viewer_key: String,
+    },
+    /// Where Remote Desktop reaches a guest from this PC.
+    RemoteDesktop {
+        address: String,
+        port: u16,
     },
     /// Where a machine's viewing from other devices stands, for `Share` and `RemoteView`. The
     /// address a device types in is this PC's on its network with `info.port`; the app finds it
