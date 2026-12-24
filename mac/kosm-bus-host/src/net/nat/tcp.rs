@@ -344,7 +344,8 @@ impl NetEngine {
 
         let expected_unix_uid = matches!(target, TcpTarget::Unix(_)).then(own_uid);
 
-        let (host_fd, connecting) = match open_tcp_client(target, self.reach.interface()) {
+        let among_the_first = self.tcp_conns.len() < TCP_BUF_LARGE_THRESHOLD;
+        let (host_fd, connecting) = match open_tcp_client(target, self.reach.interface(), among_the_first) {
             Ok(pair) => pair,
             Err(err) => {
                 self.note_if_cut(&err);
