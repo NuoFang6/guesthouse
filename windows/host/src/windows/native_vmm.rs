@@ -8,6 +8,7 @@
 
 use super::boot::{end_earlier, keep_set_up, says_set_up};
 use super::linux::refresh_disk;
+use super::refresh_windows_report;
 use crate::events::{Event, Sink, State};
 use crate::firmware_state::{Held, held};
 use crate::guest::hosts_file;
@@ -306,15 +307,17 @@ pub fn boot(
     ran
 }
 
-/// What the host gives a Linux guest at each start on its files disk, as on Hyper-V: who may sign in with a password.
-/// It also takes the account's password off there once the guest is set up. Windows has none.
+/// What the host gives a guest at each start, as on Hyper-V: who may sign in with a password or reach its Remote
+/// Desktop, and to Windows its report too. Linux has it on its files disk, which also loses the account's password once
+/// the guest is set up, and Windows on its own.
 fn refresh(settings: &BootSettings, sink: &dyn Sink) -> Result<(), String> {
     let record = Record::load(&settings.disk)?;
-    if record.guest != Guest::Linux {
-        return Ok(());
-    }
     let hosts = settings.host_addresses.as_ref().map(|addresses| hosts_file(false, addresses));
-    refresh_disk(&files_disk(&settings.disk), None, &[], record.installed, hosts.as_deref(), sink)
+    let hosts = hosts.as_deref();
+    match record.guest {
+        Guest::Windows => refresh_windows_report(&settings.disk, hosts, sink),
+        Guest::Linux => refresh_disk(&files_disk(&settings.disk), None, &[], record.installed, hosts, sink),
+    }
 }
 
 /// All it takes to start the VMM.
