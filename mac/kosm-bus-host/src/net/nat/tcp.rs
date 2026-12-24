@@ -849,6 +849,7 @@ impl NetEngine {
     }
 
     pub(super) fn remove_tcp_conn(&mut self, id: usize) {
+        self.dev.tx_sink.repeats.forget(id);
         if let Some(conn) = self.tcp_conns.remove(&id) {
             self.tcp_buf_bytes = self.tcp_buf_bytes.saturating_sub(conn.buf_bytes);
             if let Some(fd) = conn.host_fd.as_ref() {

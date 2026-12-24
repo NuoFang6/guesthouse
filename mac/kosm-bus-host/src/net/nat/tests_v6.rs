@@ -67,6 +67,7 @@ impl Nat {
     pub(super) fn answers(&mut self) -> Vec<Vec<u8>> {
         // Like NetEngine::run, give the frames left from last time the first turn.
         self.engine.dev.tx_sink.drain_deferred();
+        self.engine.repeat_what_was_refused();
         let now = self.engine.smol_now();
         self.engine.iface.poll(now, &mut self.engine.dev, &mut self.engine.sockets);
         let ring = net_rx_ring_offset(0).unwrap();
