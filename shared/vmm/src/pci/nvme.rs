@@ -115,6 +115,9 @@ struct NvmeCore {
     /// How many doorbells of I/O queues came as writes to the registers.
     #[cfg(test)]
     register_doorbells: AtomicUsize,
+    /// Runs once, when a command has just found no room for its completion in the admin queue.
+    #[cfg(test)]
+    admin_full_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Multi-Queue NVMe 1.4 PCIe Controller (`1b36:0010`, class `01:08:02`).
@@ -196,6 +199,8 @@ impl NvmePci {
             shadow_pages: Mutex::default(),
             #[cfg(test)]
             register_doorbells: AtomicUsize::new(0),
+            #[cfg(test)]
+            admin_full_hook: Mutex::default(),
         });
 
         Self { core, bars, pci_cfg: Mutex::new(PciConfigRegs::default()), resetting: Aside::default() }
@@ -707,8 +712,16 @@ impl NvmeCore {
             // slots before consuming the SQE so neither CQE is dropped on a nearly-full ACQ.
             let needed_slots = if cmd.opcode == ADM_ABORT { 2u16.min(admin_cq.max_capacity()) } else { 1 };
             if admin_cq.free_slots() < needed_slots {
+                #[cfg(test)]
+                if let Some(hook) = self.admin_full_hook.lock().unwrap().take() {
+                    hook();
+                }
                 self.admin_sq_pending.store(true, Ordering::Release);
-                return AdminDrainStatus::CqFull;
+                // Another processor of the guest may have made room since, and gone on because nothing was pending.
+                // Both take the queue's lock, so either it sees the flag now or this sees the room.
+                if admin_cq.free_slots() < needed_slots {
+                    return AdminDrainStatus::CqFull;
+                }
             }
 
             let new_head = {

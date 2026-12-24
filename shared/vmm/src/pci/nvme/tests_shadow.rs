@@ -285,8 +285,9 @@ fn a_thread_that_waits_for_room_goes_on_though_a_command_ends_before_the_driver_
         // The disk keeps one of these, and there is no room for the other.
         let hold = driver.disk.hold();
         driver.give(2);
-        driver.disk.wait_asked(round * u32::from(QUEUE) - 1);
+        driver.disk.wait_asked(round * u32::from(QUEUE + 1) - 2);
         driver.falls_asleep(CQ_HEAD, room);
+        driver.h.irq.take_events();
         let old = driver.head;
         driver.took(room);
         drop(hold);
@@ -295,8 +296,14 @@ fn a_thread_that_waits_for_room_goes_on_though_a_command_ends_before_the_driver_
         if wants(&driver.h.mem, CQ_HEAD, old, driver.head) {
             driver.h.reg_write(REG_DOORBELL_BASE + CQ_HEAD, 4, 0);
         }
-        soon("the thread sleeps though there is room", || driver.written() == round * u32::from(QUEUE));
+        let all = round * u32::from(QUEUE + 1) - 1;
+        soon("the thread sleeps though there is room", || driver.written() == all);
+        // This driver looks for completions all the time. A guest waits for an interrupt.
+        soon("no interrupt for what came last", || !driver.h.irq.take_events().is_empty());
         driver.take(2);
+        // One more, so that the next round begins at another place of the queue.
+        driver.give(1);
+        driver.take(1);
     }
 }
 

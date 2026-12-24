@@ -7,7 +7,9 @@ use std::thread;
 use std::time::Duration;
 
 use super::regs::*;
-use super::tests::{ACQ_GPA, IO_SQ1_GPA, NvmeTestHarness, RD_DATA_BASE, WR_DATA_BASE};
+use super::tests::{
+    ACQ_GPA, ASQ_GPA, IDENT_BUF_GPA, IO_SQ1_GPA, NvmeTestHarness, RD_DATA_BASE, WR_DATA_BASE,
+};
 use super::tests_perf::create_io_q1;
 use crate::pci::bus::PciDevice;
 use crate::storage::held_disk::{HeldDisk, SOON, until};
@@ -129,4 +131,25 @@ fn a_pause_does_not_wait_for_a_queue_whose_commands_cannot_be_read_any_more() {
     give(&h, 0, IO_WRITE, WR_DATA_BASE);
     h.nvme.sync(SOON).unwrap();
     assert_eq!(*disk.flushes.lock().unwrap(), [1, 2]);
+}
+
+#[test]
+fn an_admin_command_does_not_miss_the_room_that_another_processor_makes_as_it_finds_none() {
+    const COMPLETIONS: u16 = 2;
+    let mut h = NvmeTestHarness::new(4);
+    // There is room for one completion at a time.
+    (h.asq_size, h.acq_size) = (4, COMPLETIONS);
+    h.enable_controller(0);
+    let (bus, doorbells) = (Arc::clone(&h.bus), h.bus.mapped_bar_ipa(h.bdf, 0).unwrap() + REG_DOORBELL_BASE);
+    let takes_the_first = move || thread::spawn(move || bus.mmio_write(doorbells + 4, 4, 1)).join().unwrap();
+    *h.nvme.core.admin_full_hook.lock().unwrap() = Some(Box::new(takes_the_first));
+    for cid in 0..2 {
+        h.write_sqe(ASQ_GPA, cid, ADM_IDENTIFY, cid, 0, IDENT_BUF_GPA, 0, 1, 0, 0, 0);
+    }
+    h.reg_write(REG_DOORBELL_BASE, 4, 2);
+    assert!(h.nvme.core.admin_full_hook.lock().unwrap().is_none(), "there was room all the time");
+    let (mut head, mut phase) = (0, 1);
+    for cid in 0..2 {
+        assert_eq!(h.reap_cqe(ACQ_GPA, 0, &mut head, &mut phase, COMPLETIONS), (cid, 0, NVME_SUCCESS));
+    }
 }
