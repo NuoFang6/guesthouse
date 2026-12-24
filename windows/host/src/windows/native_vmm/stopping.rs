@@ -1,8 +1,8 @@
 //! What a machine is wished to do, and asking its guest for it, from the wish until the guest has gone.
 //!
-//! The VMM asks by Hyper-V's shutdown service, which Windows and Linux have, and presses the power button of a guest
-//! that has none, refuses or doesn't answer. It says which in the machine's log. So here a guest is only asked to go,
-//! and asked a second time.
+//! The VMM asks Windows by Hyper-V's shutdown service, and presses the power button of a guest that has none, refuses
+//! or doesn't answer. For Linux the button comes first, and the service only by force. It says which in the machine's
+//! log. So here a guest is only asked to go, asked a second time, and by force in the end.
 
 use super::Vmm;
 use crate::events::{Sink, State};
@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 
 /// How long a guest may take before the person is told that it's still there.
 pub(super) const LATE_AFTER: Duration = Duration::from_secs(60);
+/// How long a guest that hears its power button first has, before Hyper-V's service asks it without waiting for its
+/// programs. GNOME's question at the power button goes away by itself after a minute, and then it shuts down.
+pub(super) const BY_SERVICE_AFTER: Duration = Duration::from_secs(120);
 /// How long a Windows that is being set up is waited for. One whose setup failed never says that it's done.
 pub(super) const SETS_UP_WITHIN: Duration = Duration::from_secs(30 * 60);
 const SETS_UP_FIRST: &str = "Windows is still being set up, so it's asked to shut down once that's done, or in half \
@@ -32,8 +35,9 @@ pub(super) struct Stopping {
     asked: Option<Instant>,
     asked_again: bool,
     failed: bool,
-    /// Whether it was said that there's no more time.
+    /// Whether it was said why the guest is asked by force, and whether it has been.
     told_to_hurry: bool,
+    by_force: bool,
     told_late: bool,
 }
 
@@ -49,6 +53,7 @@ impl Stopping {
             asked_again: false,
             failed: false,
             told_to_hurry: false,
+            by_force: false,
             told_late: false,
         }
     }
@@ -78,7 +83,10 @@ impl Stopping {
         if !self.wished {
             return;
         }
-        if vmm.hurries.load(Ordering::SeqCst) {
+        let button_first = vmm.button_first.load(Ordering::SeqCst);
+        let had_its_time =
+            self.asked.is_some_and(|asked| now.saturating_duration_since(asked) >= BY_SERVICE_AFTER);
+        if vmm.hurries.load(Ordering::SeqCst) || (button_first && had_its_time && !self.by_force) {
             self.hurry(now, vmm, control, sink);
         }
         let Some(asked) = self.asked else { return self.ask(now, vmm, control, sink) };
@@ -98,6 +106,9 @@ impl Stopping {
                 "The guest is still shutting down. It may be installing updates, or a program in it may wait for \
                  somebody to save their work. Stopping it at once loses what isn't saved.",
             );
+            if button_first && !self.by_force {
+                sink.note("In another minute it's asked to shut down without waiting for its programs.");
+            }
         }
     }
 
@@ -105,9 +116,11 @@ impl Stopping {
     fn hurry(&mut self, now: Instant, vmm: &Vmm, control: &dyn VmmControl, sink: &dyn Sink) {
         let first = !std::mem::replace(&mut self.told_to_hurry, true);
         if first {
-            sink.note(
-                "There is no more time, so the guest is asked to shut down without waiting for its programs.",
-            );
+            sink.note(if vmm.hurries.load(Ordering::SeqCst) {
+                "There is no more time, so the guest is asked to shut down without waiting for its programs."
+            } else {
+                "The guest is still there, so it's asked to shut down without waiting for its programs."
+            });
         }
         let answer = control.powerdown_by_force();
         let taken = answer.as_ref().err().is_none_or(|error| error.kind() == ErrorKind::TimedOut);
@@ -120,6 +133,7 @@ impl Stopping {
             vmm.hurries.store(false, Ordering::SeqCst);
             // Nothing is left to ask it.
             (self.asked, self.asked_again) = (self.asked.or(Some(now)), true);
+            self.by_force = true;
         }
     }
 
