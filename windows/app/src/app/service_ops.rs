@@ -61,7 +61,17 @@ impl Main {
         self.status().map(|status| status.native_vmm.platform.clone()).unwrap_or_default()
     }
 
-    /// Has the service turn `feature` on. It does one at a time, and so does the app.
+    /// The feature that is being turned on now, as this window asked or as the service says of another's.
+    pub(super) fn turning_on(&self) -> Option<Feature> {
+        self.feature_asking.or_else(|| {
+            [(Feature::HyperV, self.hyper_v()), (Feature::HypervisorPlatform, self.platform())]
+                .into_iter()
+                .find(|(_, stands)| matches!(stands, HyperV::TurningOn { .. }))
+                .map(|(feature, _)| feature)
+        })
+    }
+
+    /// Has the service turn `feature` on. It does one at a time, and so does the app, whose buttons wait meanwhile.
     pub(super) fn turn_on(&mut self, feature: Feature) {
         if self.feature_asking.is_some() {
             return;

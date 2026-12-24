@@ -45,9 +45,14 @@ impl Feature {
     }
 }
 
-/// What the Hardware page shows of Windows Hypervisor Platform while something can be done about it, with `asking`
-/// whether the app is turning it on now. Where nothing can, the switch for the own VMM says why.
-pub fn platform_shown(platform: &HyperV, asking: bool) -> Option<PlatformVm> {
+/// Why `feature` can't be turned on while `other` is, as Windows changes its features one after the other.
+pub fn waits_words(feature: Feature, other: Feature) -> String {
+    format!("{} is being turned on now. {} can be turned on after that.", other.name(), feature.name())
+}
+
+/// What the Hardware page shows of Windows Hypervisor Platform while something can be done about it, with the feature
+/// that is being turned on now, if one is. Where nothing can, the switch for the own VMM says why.
+pub fn platform_shown(platform: &HyperV, turning_on: Option<Feature>) -> Option<PlatformVm> {
     let row = |about: String, button: &str, can_press, action| {
         Some(PlatformVm { about, button: button.to_owned(), can_press, action })
     };
@@ -58,12 +63,15 @@ pub fn platform_shown(platform: &HyperV, asking: bool) -> Option<PlatformVm> {
             let about = format!("Being turned on{done}. No machine can start until it's done.");
             row(about, "Turning On…", false, enable)
         }
-        HyperV::Off | HyperV::Failed { .. } if asking => row(
+        HyperV::Off | HyperV::Failed { .. } if turning_on == Some(Feature::HypervisorPlatform) => row(
             "Being turned on. No machine can start until it's done.".to_owned(),
             "Turning On…",
             false,
             enable,
         ),
+        HyperV::Off | HyperV::Failed { .. } if turning_on.is_some() => {
+            row(waits_words(Feature::HypervisorPlatform, Feature::HyperV), "Turn On…", false, enable)
+        }
         HyperV::Off => {
             let about = "Guesthouse's own VMM runs on this feature of Windows, which is off. Turning it on takes a few \
                          minutes, and then Windows has to restart.";

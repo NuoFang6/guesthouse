@@ -85,7 +85,8 @@ fn hyper_v(net: &NetworkDraftVm, cx: &PageCx) -> Option<Div> {
     } else if net.hyper_v_needed {
         let label = if net.hyper_v_busy { "Turning On Hyper-V…" } else { "Turn On Hyper-V…" };
         let turn_on = cx.on(UiAction::EnableHyperV);
-        (HYPER_V_OFF, clickable_btn("net-enable-hv", label, BtnKind::Primary, !net.hyper_v_busy, p, turn_on))
+        let can_press = !net.hyper_v_busy && !net.hyper_v_waits;
+        (HYPER_V_OFF, clickable_btn("net-enable-hv", label, BtnKind::Primary, can_press, p, turn_on))
     } else {
         return None;
     };

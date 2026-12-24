@@ -83,10 +83,40 @@ fn while_it_is_asked_for_the_button_waits_and_how_it_ended_is_said() {
     let toast = model.toast.clone().unwrap();
     assert!(toast.message.contains("Windows Hypervisor Platform wasn't turned on. win is running"));
     assert!(platform(&model).unwrap().can_press);
-    // Hyper-V, turned on meanwhile, is not what that was about.
-    main.update(Message::FeatureDone(Feature::HyperV, None));
+}
+
+/// The Network page's button for Hyper-V: its words, and whether it can be pressed.
+fn hyper_v_button(main: &Main) -> (String, bool) {
+    let network = view_model::build(main).machines[0].network.clone();
+    assert!(network.hyper_v_needed);
+    (network.hyper_v_note.unwrap_or_default(), !network.hyper_v_busy && !network.hyper_v_waits)
+}
+
+#[test]
+fn each_features_button_waits_while_the_other_is_turned_on_and_says_so() {
+    let mut main = app(off());
+    let hyper_v = |main: &mut Main, stands: HyperV| {
+        main.seen.as_mut().unwrap().bridging.hyper_v = stands;
+    };
+    hyper_v(&mut main, HyperV::Off);
+    assert!(row(&main).unwrap().can_press && hyper_v_button(&main).1);
+
     main.feature_asking = Some(Feature::HyperV);
-    assert!(row(&main).unwrap().can_press);
+    let waits = row(&main).unwrap();
+    assert_eq!((waits.button.as_str(), waits.can_press), ("Turn On…", false));
+    assert!(waits.about.starts_with("Hyper-V is being turned on now."), "{}", waits.about);
+
+    main.feature_asking = Some(Feature::HypervisorPlatform);
+    let (note, can_press) = hyper_v_button(&main);
+    assert!(!can_press && note.starts_with("Windows Hypervisor Platform is being turned on now."), "{note}");
+
+    // The same where another window asked for it.
+    main.feature_asking = None;
+    main.seen.as_mut().unwrap().native_vmm = stands(HyperV::TurningOn { percent: Some(40) });
+    assert!(!hyper_v_button(&main).1);
+    main.seen.as_mut().unwrap().native_vmm = off();
+    hyper_v(&mut main, HyperV::TurningOn { percent: Some(40) });
+    assert!(!row(&main).unwrap().can_press);
 }
 
 fn new_machine(main: &mut Main, choice: Choice) -> NewMachineVm {

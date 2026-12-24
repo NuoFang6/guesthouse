@@ -12,7 +12,7 @@ use guesthouse_ui::{
 use super::app_modals_vm::{dialog_vm, palette_vm, report_vm, settings_vm, update_news};
 use super::ui_actions::tab_for_section;
 use super::{ConsoleState, Kind, Main, now_ms};
-use crate::hyper_v::Feature;
+use crate::hyper_v::{Feature, waits_words};
 use crate::palette;
 use crate::remote_view::{PairingShown, pairing_left, proposed, waiting_left};
 
@@ -409,10 +409,7 @@ fn hardware_vm(main: &Main, m: &Machine) -> HardwareDraftVm {
         // One whose switch was only just turned off is on it until that's saved, so it can be turned on again.
         can_change_native: can_edit && (native || is_on_it || native_refused.is_none()),
         native_refused,
-        platform: crate::hyper_v::platform_shown(
-            &main.platform(),
-            main.feature_asking == Some(Feature::HypervisorPlatform),
-        ),
+        platform: crate::hyper_v::platform_shown(&main.platform(), main.turning_on()),
         dirty: draft.is_some_and(|d| d.changed(m)),
         saving: draft.is_some_and(|d| d.saving),
         can_edit,
@@ -459,6 +456,9 @@ fn network_vm(main: &Main, m: &Machine) -> NetworkDraftVm {
             .collect()
     };
 
+    let waits = main.turning_on() == Some(Feature::HypervisorPlatform);
+    let waits_note = waits.then(|| waits_words(Feature::HyperV, Feature::HypervisorPlatform));
+
     NetworkDraftVm {
         enabled: draft.map_or(m.network, |d| d.network),
         selected_mode,
@@ -469,9 +469,9 @@ fn network_vm(main: &Main, m: &Machine) -> NetworkDraftVm {
         new_protocol: main.pending_fwd_proto.clone(),
         hyper_v_needed: matches!(main.hyper_v(), HyperV::Off),
         restart_pending: matches!(main.hyper_v(), HyperV::RestartPending),
-        hyper_v_note: main.bridging().and_then(|b| b.reason.clone()),
-        hyper_v_busy: main.feature_asking == Some(Feature::HyperV)
-            || matches!(main.hyper_v(), HyperV::TurningOn { .. }),
+        hyper_v_note: waits_note.or_else(|| main.bridging().and_then(|b| b.reason.clone())),
+        hyper_v_busy: main.turning_on() == Some(Feature::HyperV),
+        hyper_v_waits: waits,
         forwards_problem: draft
             .and_then(|d| (!d.forwards.is_empty()).then(|| d.forwards_problem()).flatten()),
         dirty: draft.is_some_and(|d| d.changed(m)),
