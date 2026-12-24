@@ -5,6 +5,7 @@
 //! hands the commands on, another takes the answers, and a third ends the process when it takes too long. After that
 //! the guest's commands fail, and everything else of the machine goes on.
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -30,6 +31,9 @@ struct Limits {
 
 const LIMITS: Limits =
     Limits { start: Duration::from_secs(30), command: Duration::from_secs(60), end: Duration::from_secs(5) };
+
+/// So many requests wait for a process that doesn't read them. One that works reads them at once, whatever it is at.
+const UNREAD: usize = 64;
 
 /// The process, or what a test has in its place.
 trait Program: Send + Sync {
@@ -73,9 +77,14 @@ impl Program for TpmsProcess {
 
 struct Running {
     number: u32,
-    since: Instant,
     cancelled: bool,
     answer: Answer,
+}
+
+/// A command that the process hasn't answered.
+struct Owed {
+    number: u32,
+    since: Instant,
 }
 
 #[derive(Default)]
@@ -86,8 +95,12 @@ struct State {
     /// Since when it is to end.
     ending: Option<Instant>,
     /// To the thread that writes them. Without it that closes the pipe, and the process ends.
-    requests: Option<mpsc::Sender<Request>>,
+    requests: Option<mpsc::SyncSender<Request>>,
+    /// The command whose answer the guest waits for.
     running: Option<Running>,
+    /// The oldest first. A reset takes the command from the guest and not from here: the process answers that one too,
+    /// and a guest that is reset again and again can't keep one that hangs.
+    owed: VecDeque<Owed>,
     /// The number of the last command.
     last: u32,
     /// The TPM couldn't put its state on the disk.
@@ -101,6 +114,17 @@ struct Desk {
     changed: Condvar,
     started: Instant,
     limits: Limits,
+}
+
+impl State {
+    /// Never waits, as this is a guest's processor. False if the process reads nothing any more.
+    fn ask(&self, request: Request) -> bool {
+        // A closed channel is for the one who reads the answers: the process has ended.
+        let full = |requests: &mpsc::SyncSender<_>| {
+            matches!(requests.try_send(request), Err(mpsc::TrySendError::Full(_)))
+        };
+        !self.requests.as_ref().is_some_and(full)
+    }
 }
 
 impl Desk {
@@ -149,6 +173,8 @@ impl Desk {
                         return NONSENSE;
                     }
                     state.unsaved = !saved;
+                    // It takes the commands in their order.
+                    state.owed.retain(|owed| owed.number.wrapping_sub(number).cast_signed() > 0);
                     // Any other was lost in a reset.
                     let running = state.running.take_if(|running| running.number == number);
                     drop(state);
@@ -172,8 +198,8 @@ impl Desk {
                 (since, self.limits.end, "didn't end by itself")
             } else if !state.ready {
                 (self.started, self.limits.start, "wasn't ready in time")
-            } else if let Some(running) = &state.running {
-                (running.since, self.limits.command, "took too long with a command")
+            } else if let Some(owed) = state.owed.front() {
+                (owed.since, self.limits.command, "took too long with a command")
             } else {
                 state = self.wait(state);
                 continue;
@@ -218,7 +244,7 @@ impl TpmProcess {
         log: impl Read + Send + 'static,
         limits: Limits,
     ) -> io::Result<Self> {
-        let (sender, to_write) = mpsc::channel::<Request>();
+        let (sender, to_write) = mpsc::sync_channel::<Request>(UNREAD);
         let state = Mutex::new(State { requests: Some(sender), ..State::default() });
         let desk = Arc::new(Desk { state, changed: Condvar::new(), started: Instant::now(), limits });
         // From here on dropping it ends the process.
@@ -273,6 +299,11 @@ impl TpmProcess {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         Err(io::Error::other(format!("the TPM's process {why}. {}", state.words.join(". "))))
     }
+
+    fn end_deaf(&self) {
+        self.program.kill();
+        self.desk.give_up("reads nothing any more");
+    }
 }
 
 impl TpmBackend for TpmProcess {
@@ -286,17 +317,18 @@ impl TpmBackend for TpmProcess {
     fn execute_then(&self, cmd: &[u8], answer: Answer) {
         let mut state = self.desk.state();
         // The registers take one command at a time.
-        if state.running.is_none()
-            && let Some(requests) = &state.requests
-        {
+        if state.running.is_none() && state.requests.is_some() {
             let number = state.last.wrapping_add(1);
             let locality = self.locality.load(Ordering::Relaxed);
-            // It only fails once the process is gone, which the one who reads finds out.
-            let _ = requests.send(Request::Command { number, locality, command: cmd.to_vec() });
+            let asked = state.ask(Request::Command { number, locality, command: cmd.to_vec() });
             state.last = number;
-            state.running = Some(Running { number, since: Instant::now(), cancelled: false, answer });
+            state.running = Some(Running { number, cancelled: false, answer });
+            state.owed.push_back(Owed { number, since: Instant::now() });
             drop(state);
             self.desk.changed.notify_all();
+            if !asked {
+                self.end_deaf();
+            }
             return;
         }
         drop(state);
@@ -304,12 +336,16 @@ impl TpmBackend for TpmProcess {
     }
 
     fn cancel(&self) {
-        let mut guard = self.desk.state();
-        let state = &mut *guard;
-        if let (Some(running), Some(requests)) = (&mut state.running, &state.requests)
-            && !std::mem::replace(&mut running.cancelled, true)
-        {
-            let _ = requests.send(Request::Cancel { number: running.number });
+        let mut state = self.desk.state();
+        let Some(running) = &mut state.running else { return };
+        if std::mem::replace(&mut running.cancelled, true) {
+            return;
+        }
+        let number = running.number;
+        let asked = state.ask(Request::Cancel { number });
+        drop(state);
+        if !asked {
+            self.end_deaf();
         }
     }
 
@@ -347,15 +383,19 @@ impl TpmBackend for TpmProcess {
 
     fn reset(&self) -> io::Result<()> {
         let mut state = self.desk.state();
-        // Its answer may still come, and is nobody's then.
+        // Its answer still comes, and is nobody's then.
         let lost = state.running.take();
-        let sent = state.requests.as_ref().map(|requests| requests.send(Request::Reset));
-        let why = state.gone;
+        let asked = state.ask(Request::Reset);
         drop(state);
         drop(lost);
-        match (sent, why) {
-            (Some(Ok(())), _) => Ok(()),
-            (_, why) => Err(io::Error::other(why.unwrap_or("has ended"))),
+        if !asked {
+            self.end_deaf();
+        }
+        let state = self.desk.state();
+        if state.requests.is_some() {
+            Ok(())
+        } else {
+            Err(io::Error::other(state.gone.unwrap_or("has ended")))
         }
     }
 

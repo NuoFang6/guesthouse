@@ -214,6 +214,60 @@ fn a_process_that_reads_nothing_holds_up_nobody() {
     assert!(inside.program.killed.load(Ordering::SeqCst));
 }
 
+/// Each reset takes the command from the guest, but the process still owes the first one its answer.
+#[test]
+fn a_guest_that_is_reset_again_and_again_keeps_no_process_that_hangs() {
+    let (tpm, inside) = ready(SHORT);
+    let guest = Registers::over(&tpm);
+    let begun = Instant::now();
+    while !inside.program.killed.load(Ordering::SeqCst) {
+        assert!(begun.elapsed() < Duration::from_secs(5), "it hangs, and nobody ends it");
+        guest.start(&a_command(1));
+        std::thread::sleep(Duration::from_millis(20));
+        guest.0.reset();
+    }
+    assert!(begun.elapsed() >= SHORT.command);
+    guest.start(&a_command(2));
+    assert_eq!(guest.response(), FAILURE);
+}
+
+/// Long before its time is up.
+#[test]
+fn what_waits_for_a_process_that_reads_nothing_has_a_bound() {
+    let (tpm, inside) = ready(LIMITS);
+    let guest = Registers::over(&tpm);
+    let mut long = a_command(0);
+    long.resize(guesthouse_tpm::wire::MOST, 0);
+    long[2..6].copy_from_slice(&(guesthouse_tpm::wire::MOST as u32).to_be_bytes());
+    let mut rounds = 0;
+    while !inside.program.killed.load(Ordering::SeqCst) {
+        rounds += 1;
+        assert!(rounds <= UNREAD, "{rounds} commands and as many resets wait");
+        guest.start(&long);
+        guest.0.reset();
+    }
+    guest.start(&a_command(2));
+    assert_eq!(guest.response(), FAILURE);
+}
+
+#[test]
+fn a_process_that_answers_what_a_reset_took_has_all_its_time_again() {
+    let (tpm, mut inside) = ready(SHORT);
+    let guest = Registers::over(&tpm);
+    guest.start(&a_command(1));
+    inside.asked();
+    guest.0.reset();
+    assert_eq!(inside.asked(), Request::Reset);
+    inside.answer(1, 1);
+    std::thread::sleep(SHORT.command * 2);
+    guest.start(&a_command(2));
+    inside.asked();
+    inside.answer(2, 2);
+    assert_eq!(guest.response(), response(2));
+    assert!(!inside.program.killed.load(Ordering::SeqCst));
+    inside.end();
+}
+
 #[test]
 fn what_comes_after_a_reset_is_not_for_the_command_before_it() {
     let (tpm, mut inside) = ready(LIMITS);

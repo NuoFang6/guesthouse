@@ -4,12 +4,13 @@
 //! One thread reads and one runs the TPM, so that a command which takes long can be cancelled, and the process
 //! ends soon after the VMM does.
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
-use guesthouse_tpm::wire::{Reply, Request};
+use guesthouse_tpm::wire::{FAILURE, Reply, Request};
 
 /// How long a command may go on when nobody waits for its answer any more. One that is being saved gets
 /// through, which spares the next start a doubtful state.
@@ -31,6 +32,8 @@ struct Command {
 
 #[derive(Default)]
 struct Waiting {
+    /// The commands that a reset came before. They are still to be answered, before anything else is done.
+    lost: VecDeque<u32>,
     /// Comes before the command.
     reset: bool,
     command: Option<Command>,
@@ -50,6 +53,7 @@ struct Desk {
 }
 
 enum Work {
+    Lost(u32),
     Reset,
     Command(Command),
     Nothing,
@@ -80,7 +84,9 @@ impl Desk {
             }
             Request::Reset => {
                 waiting.reset = true;
-                waiting.command = None;
+                if let Some(lost) = waiting.command.take() {
+                    waiting.lost.push_back(lost.number);
+                }
                 if waiting.running.is_some() {
                     self.cancel.store(true, Ordering::Release);
                 }
@@ -95,6 +101,9 @@ impl Desk {
         loop {
             if waiting.over {
                 return Work::Nothing;
+            }
+            if let Some(number) = waiting.lost.pop_front() {
+                return Work::Lost(number);
             }
             if std::mem::take(&mut waiting.reset) {
                 return Work::Reset;
@@ -144,6 +153,9 @@ pub fn serve(
     Reply::Ready.write(&mut replies)?;
     loop {
         match desk.next() {
+            Work::Lost(number) => {
+                Reply::Answer { number, saved: tpm.saved(), answer: FAILURE.to_vec() }.write(&mut replies)?;
+            }
             Work::Reset => tpm.reset(),
             Work::Command(Command { number, locality, command }) => {
                 let answer = tpm.run(locality, &command);
