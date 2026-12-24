@@ -389,7 +389,7 @@ impl Machine {
                         cdrom: cfg.cdrom.clone(),
                         answer_disc: cfg.answer_disc.clone(),
                         usb_stick: cfg.usb_stick.clone(),
-                        relative_mouse: false,
+                        relative_mouse: true,
                     },
                     Arc::clone(&mem),
                     Arc::clone(&gic),
