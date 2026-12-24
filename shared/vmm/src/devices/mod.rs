@@ -9,6 +9,7 @@ pub mod fw_cfg;
 pub mod ged;
 #[cfg(target_os = "linux")]
 pub mod gpupv;
+pub mod log_writer;
 pub mod pl011;
 pub mod pl031;
 pub mod ramfb;

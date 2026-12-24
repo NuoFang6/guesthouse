@@ -563,13 +563,13 @@ fn pre_jail_bind_splits_and_ovmf_flash_loader_work_cleanly() {
     drop(client);
     srv.shutdown();
 
-    // 3. Com1Serial::new_unstarted + bind_socket -> start_rx_timer + start().
+    // 3. Com1Serial::new_unstarted + bind_socket -> start_threads + start().
     let irq = Arc::new(RecordingIrqChip::default());
     let com1 = Arc::new(Com1Serial::new_unstarted(irq, None).unwrap());
     let serial_sock = dir.path().join("serial.sock");
     let bound_serial = com1.bind_socket(&serial_sock).unwrap();
     assert!(serial_sock.exists());
-    com1.start_rx_timer().unwrap();
+    com1.start_threads().unwrap();
     let mut serial_guard = bound_serial.start().unwrap();
     let mut s_client = UnixStream::connect(&serial_sock).unwrap();
     s_client.write_all(b"Q").unwrap();
