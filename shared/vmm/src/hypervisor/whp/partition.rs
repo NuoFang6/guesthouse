@@ -189,6 +189,10 @@ impl WhpPartition {
         Ok(partition)
     }
 
+    pub(super) fn is_nested(&self) -> bool {
+        self.nested
+    }
+
     /// Whether Windows hands on what the guest says to a VMBus, and if not, what it lacks.
     pub fn can_have_vmbus(&self) -> Result<(), VmmError> {
         if self.nested {

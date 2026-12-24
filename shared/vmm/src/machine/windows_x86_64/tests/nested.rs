@@ -21,7 +21,7 @@ fn modules() -> Option<(PathBuf, String)> {
 }
 
 /// The last page below 4 GiB, where a processor starts, 16 bytes before its end. It writes [`INNER`] to a port, a
-/// letter at a time, and then does nothing for as long as it's let.
+/// letter at a time, and then dots for as long as it's let.
 fn inner_guest() -> Vec<u8> {
     #[rustfmt::skip]
     let code = [
@@ -31,7 +31,12 @@ fn inner_guest() -> Vec<u8> {
         0x2e, 0xac,                 // next: lodsb al, cs:[si]
         0xee,                       // out dx, al
         0xe2, 0xfb,                 // loop next
-        0xeb, 0xfe,                 // jump to itself
+        0xb0, b'.',                 // mov al, '.'
+        0x66, 0xb9, 0, 0, 0, 4,     // again: mov ecx, 1 << 26
+        0x66, 0x49,                 // wait: dec ecx
+        0x75, 0xfc,                 // jnz wait
+        0xee,                       // out dx, al
+        0xeb, 0xf3,                 // jmp again
     ];
     let mut page = vec![0xf4; 4096];
     page[..code.len()].copy_from_slice(&code);
@@ -92,14 +97,21 @@ fn runs_a_guest_and(release: &str, then: Option<u64>) -> Vec<u8> {
     program.call(IOCTL, &[VM, KVM_SET_USER_MEMORY_REGION, region]);
     program.call(IOCTL, &[VM, KVM_CREATE_VCPU, 0]);
     program.call(MMAP, &[EXIT, 0x3000, 3, SHARED_AND_FIXED, PROCESSOR, 0]);
-    for _ in 0..INNER.len() {
+    let next_letter = |program: &mut Program| {
         program.call(IOCTL, &[PROCESSOR, KVM_RUN, 0]);
         program.call(WRITE, &[1, EXIT + 0x1000, 1]);
+    };
+    for _ in 0..INNER.len() {
+        next_letter(&mut program);
     }
     program.call(WRITE, &[1, greeting, GREETING.len() as u64]);
     match then {
         Some(then) => program.call(REBOOT, &[0xfee1_dead, 672_274_793, then]),
-        None => program.call(IOCTL, &[PROCESSOR, KVM_RUN, 0]),
+        None => {
+            let again = program.here();
+            next_letter(&mut program);
+            program.jump(again);
+        }
     }
     program.elf()
 }
@@ -153,33 +165,53 @@ fn is_in_the_inner_guest(machine: &WindowsMachine) -> bool {
     })
 }
 
-/// Nobody in either guest has a chance to put anything away then.
+/// Pauses the machine while one of its processors is in the inner guest.
+fn pause_in_the_inner_guest(machine: &WindowsMachine) {
+    // It is there nearly all the time, and in between Linux has something to do.
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(50));
+        machine.vcpus.stop().unwrap();
+        if is_in_the_inner_guest(machine) {
+            return;
+        }
+        machine.vcpus.cont().unwrap();
+    }
+    panic!("no processor was in the inner guest");
+}
+
+/// The dots that the inner guest has written, which nothing else ends a line with.
+fn dots(console: &File) -> usize {
+    let log = String::from_utf8_lossy(&all_of(console)).into_owned();
+    log.rsplit(GREETING.trim_end()).next().unwrap().matches('.').count()
+}
+
+/// Nobody in either guest has a chance to put anything away before the reset.
 #[test]
-fn a_reset_from_outside_ends_a_guest_in_a_guest() {
+fn a_guest_in_a_guest_goes_on_after_a_pause_and_ends_at_a_reset() {
     if !can_nest() {
         return;
     }
-    let mut was_in = false;
     let log = boot_with_kvm(true, &[None, Some(POWER_OFF)], |machine, console| {
         while !String::from_utf8_lossy(&all_of(console)).contains(GREETING.trim_end()) {
             assert!(machine.vcpus.status().exit_reason.is_none());
             std::thread::sleep(Duration::from_millis(5));
         }
-        // It is there nearly all the time, and in between Linux has something to do.
-        for _ in 0..20 {
-            std::thread::sleep(Duration::from_millis(50));
-            machine.vcpus.stop().unwrap();
-            was_in = is_in_the_inner_guest(machine);
-            if was_in {
-                break;
-            }
-            machine.vcpus.cont().unwrap();
+        pause_in_the_inner_guest(machine);
+        // What it wrote just before may still be on its way.
+        std::thread::sleep(Duration::from_millis(100));
+        let before = dots(console);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(dots(console), before, "it is paused");
+        machine.vcpus.cont().unwrap();
+        while dots(console) < before + 5 {
+            assert!(machine.vcpus.status().exit_reason.is_none(), "it doesn't go on");
+            std::thread::sleep(Duration::from_millis(5));
         }
+        pause_in_the_inner_guest(machine);
         machine.vcpus.request_reset(WhpResetCause::Host);
         machine.vcpus.cont().unwrap();
     });
     let Some(log) = log else { return };
-    assert!(was_in, "no processor was in the inner guest\n{log}");
     assert_eq!(log.matches(INNER.trim_end()).count(), 2, "{log}");
 }
 

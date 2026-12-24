@@ -4,6 +4,8 @@
 use super::super::cpuid::host_is_amd;
 use super::*;
 
+mod inner;
+
 const EFER: u32 = 0xc000_0080;
 const SVME: u32 = 1 << 12;
 /// Only a processor with AMD's virtualization, or with Intel's, has these.
@@ -35,7 +37,7 @@ fn asked(nested: bool) -> Option<Asked> {
 
 impl Asked {
     /// Run `instruction` with these registers. `eax` to `edx` after it, or `None` for a fault.
-    fn run(&mut self, instruction: [u8; 2], [eax, ecx, edx]: [u32; 3]) -> Option<[u32; 4]> {
+    fn run(&mut self, instruction: &[u8], [eax, ecx, edx]: [u32; 3]) -> Option<[u32; 4]> {
         let mut code = instruction.to_vec();
         code.extend_from_slice(&[0xe6, 0x10]); // out 0x10, al
         self.vm.mem.write_bytes(CODE, &code).unwrap();
@@ -55,15 +57,20 @@ impl Asked {
     }
 
     fn cpuid(&mut self, leaf: u32) -> [u32; 4] {
-        self.run([0x0f, 0xa2], [leaf, 0, 0]).unwrap()
+        self.run(&[0x0f, 0xa2], [leaf, 0, 0]).unwrap()
     }
 
     fn read_msr(&mut self, msr: u32) -> Option<u64> {
-        self.run([0x0f, 0x32], [0, msr, 0]).map(|after| u64::from(after[3]) << 32 | u64::from(after[0]))
+        self.run(&[0x0f, 0x32], [0, msr, 0]).map(|after| u64::from(after[3]) << 32 | u64::from(after[0]))
     }
 
     fn write_msr(&mut self, msr: u32, value: u32) -> bool {
-        self.run([0x0f, 0x30], [value, msr, 0]).is_some()
+        self.run(&[0x0f, 0x30], [value, msr, 0]).is_some()
+    }
+
+    /// Whether it can turn Intel's virtualization on, by CR4.VMXE.
+    fn can_turn_intels_on(&mut self) -> bool {
+        self.run(&[0x0f, 0x22, 0xe0], [1 << 13, 0, 0]).is_some() // mov cr4, eax
     }
 
     /// Whether CPUID says that the processor has AMD's virtualization, and Intel's.
@@ -86,6 +93,7 @@ fn a_guest_without_the_switch_finds_no_virtualization() {
         assert_eq!(read.unwrap_or(0), 0, "0x{msr:x}");
     }
     assert!(!guest.write_msr(EFER, SVME), "it could turn AMD's on");
+    assert!(!guest.can_turn_intels_on());
 }
 
 #[test]
@@ -97,6 +105,7 @@ fn a_guest_with_the_switch_finds_that_of_its_processor() {
     let Some(mut guest) = asked(true) else { return };
     let amd = host_is_amd();
     assert_eq!(guest.has(), [amd, !amd]);
+    assert_eq!(guest.can_turn_intels_on(), !amd);
     if amd {
         let [_, asids, _, features] = guest.cpuid(0x8000_000a);
         println!("{asids} address spaces, features 0x{features:x}");
@@ -112,7 +121,7 @@ fn a_guest_with_the_switch_finds_that_of_its_processor() {
     // Hyper-V may offer it help for its VMs, but not the calls that Windows would refuse.
     let help = guest.cpuid(0x4000_000a)[0];
     println!("Hyper-V's help: 0x{help:x}");
-    assert_eq!(help & (1 << 18 | 1 << 22), 0);
+    assert_eq!(help & (1 << 17 | 1 << 18 | 1 << 22), 0);
     assert!(matches!(guest.vm.partition.can_have_vmbus(), Err(VmmError::Unsupported(_))));
 
     // It's off again after a reset, and still there to be turned on.

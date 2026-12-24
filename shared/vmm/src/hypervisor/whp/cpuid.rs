@@ -113,9 +113,12 @@ pub(super) fn may_post_messages() -> WHV_X64_CPUID_RESULT2 {
 /// their memory. Windows names them there, but fails the calls of a partition like ours. OpenVMM found that. Without
 /// them the guest has its processor do it.
 pub(super) fn without_flushes_for_guests() -> WHV_X64_CPUID_RESULT2 {
+    /// Has Windows answer such calls of the inner guests itself, which nobody has tried here.
+    const FLUSH_FOR_INNER_GUESTS: u32 = 1 << 17;
     const FLUSH_ON_INTEL: u32 = 1 << 18;
     const FLUSH_ON_AMD: u32 = 1 << 22;
-    Change { eax: (0, FLUSH_ON_INTEL | FLUSH_ON_AMD), ..Default::default() }.of(0x4000_000a, None, None)
+    let flushes = FLUSH_FOR_INNER_GUESTS | FLUSH_ON_INTEL | FLUSH_ON_AMD;
+    Change { eax: (0, flushes), ..Default::default() }.of(0x4000_000a, None, None)
 }
 
 /// `leaf` in which processor `vcpu` finds its place among `count`.
