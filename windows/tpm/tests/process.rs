@@ -180,6 +180,24 @@ fn two_never_have_one_file() {
     started(&path).end();
 }
 
+/// As a guest leaves it that has taken over the process. The next one cuts it back with the little it may do.
+#[test]
+fn a_file_that_has_become_longer_costs_no_secret() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = new_state(folder.path());
+    let mut machine = started(&path);
+    let parent = machine.storage_key();
+    let sealed = machine.seal(parent, b"secret", b"", b"");
+    machine.end();
+    open(&path).unwrap().set_len(50 << 20).unwrap();
+    let mut machine = started(&path);
+    let parent = machine.storage_key();
+    let object = machine.load(parent, &sealed).unwrap();
+    assert_eq!(machine.unseal(object, ANYBODY).unwrap(), b"secret");
+    machine.end();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), Kind::Full.length());
+}
+
 #[test]
 fn a_damaged_file_never_gives_a_new_tpm() {
     let folder = tempfile::tempdir().unwrap();

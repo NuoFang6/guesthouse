@@ -305,7 +305,8 @@ pub fn id(file: &File, kind: Kind) -> io::Result<Id> {
         file.read(&mut head, 0)?;
         check_head(&head, kind)?;
     }
-    if !about.is_file() || about.len() != kind.length() {
+    // One that is longer has all of it, see [`StateFile::open`].
+    if !about.is_file() || about.len() < kind.length() {
         return Err(refuse(format!(
             "it isn't the state of a TPM that Guesthouse made, or not all of it: it has {} bytes, not {}",
             about.len(),
@@ -319,8 +320,14 @@ pub fn id(file: &File, kind: Kind) -> io::Result<Id> {
 
 impl StateFile {
     /// The state in `file`, which has to be open for this process alone to write to.
+    ///
+    /// A file that has become longer is cut back. A guest that has taken over its TPM's process can write behind the
+    /// places, up to a full disk, and nothing of a state is ever there.
     pub fn open(file: File, kind: Kind) -> io::Result<(Self, Found)> {
         id(&file, kind)?;
+        if file.metadata()?.len() > kind.length() {
+            file.set_len(kind.length())?;
+        }
         Self::over(Box::new(file), kind)
     }
 
