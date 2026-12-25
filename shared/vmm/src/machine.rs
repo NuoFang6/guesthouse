@@ -205,7 +205,7 @@ impl Default for SecureBoot {
 /// x86_64 Hyper-V enlightenments and VMBus policy (`--hyperv [auto|on|off]`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum HypervMode {
-    /// Automatically enable Hyper-V and VMBus for `--guest windows` or whenever any `--gpupv-*`
+    /// Automatically enable Hyper-V and VMBus for `--guest windows`, with `--gpu-card`, or whenever any `--gpupv-*`
     /// option is configured; disabled for `--guest linux` otherwise.
     #[default]
     Auto,
@@ -225,6 +225,41 @@ impl HypervMode {
             other => Err(format!("invalid --hyperv '{other}' (expected auto, on, or off)")),
         }
     }
+}
+
+/// Whose graphics card the guest gets to use, on a Windows host (`--gpu-card`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GpuCardChoice {
+    Amd,
+    /// **Doesn't work yet.**
+    Nvidia,
+    /// None. The tests' stand-in for Windows' graphics kernel answers, which draws and computes nothing.
+    StandIn,
+}
+
+impl GpuCardChoice {
+    pub fn parse(v: &str) -> Result<Self, String> {
+        match v {
+            "amd" => Ok(Self::Amd),
+            "nvidia" => Ok(Self::Nvidia),
+            "standin" => Ok(Self::StandIn),
+            other => Err(format!("invalid --gpu-card '{other}' (expected amd, nvidia, or standin)")),
+        }
+    }
+}
+
+/// A place on the PC's PCI bus, as `BUS:DEVICE.FUNCTION` in hex.
+fn parse_pci_place(option: &str, v: &str) -> Result<PciBdf, String> {
+    let number = |digits: &str, most: u8| {
+        let is_hex = !digits.is_empty() && digits.bytes().all(|digit| digit.is_ascii_hexdigit());
+        let number = u8::from_str_radix(digits, 16).ok().filter(|_| is_hex);
+        number.filter(|number| *number <= most)
+    };
+    let place = v.split_once(':').and_then(|(bus, rest)| {
+        let (device, function) = rest.split_once('.')?;
+        Some(PciBdf::new(number(bus, 0xff)?, number(device, 31)?, number(function, 7)?))
+    });
+    place.ok_or_else(|| format!("invalid {option} '{v}' (expected a place on the PCI bus such as 0b:00.0)"))
 }
 
 /// The network card of a guest without Kosm-Net (`--net-card <virtio|hyperv>`).
@@ -459,6 +494,18 @@ pub struct MachineConfig {
     pub gpupv_render_hostcaps: Option<u32>,
     /// Optional vGPU instance GUID override shared by `gpupv-vgpu` and `gpupv-render` (`--gpupv-vgpu-guid <uuid>`).
     pub gpupv_vgpu_guid: Option<String>,
+    /// The PC's graphics card, for the guest to use too (`--gpu-card <amd|nvidia|standin>`; Windows hosts).
+    pub gpu_card: Option<GpuCardChoice>,
+    /// Where that card is on the PC's PCI bus (`--gpu-card-at <bus:device.function>`). Without it, the PC may have only
+    /// one of this maker's.
+    pub gpu_card_at: Option<PciBdf>,
+    /// The process that starts those of the guest's programs, which whoever started this one has started for it, as
+    /// `VmmsStarter` says it. The VMM starts none then, which it couldn't in a container (`--gpu-starter-handles`).
+    pub gpu_starter_handles: Option<String>,
+    /// The guest's work for the card is recorded in this folder and not done (`--gpu-hold-submissions <path>`).
+    pub gpu_hold_submissions: Option<PathBuf>,
+    /// A value for sharing the card out between machines (`--gpu-memory-mb <MiB>`). Without it, it depends on the card.
+    pub gpu_memory_mb: Option<u64>,
     /// Guest physical base address of the VMBus MMIO window (`--vmbus-mmio-base <hex-or-dec>`).
     pub vmbus_mmio_base: u64,
     /// Guest physical size of the VMBus MMIO window (`--vmbus-mmio-size <hex-or-dec>`).
@@ -593,6 +640,11 @@ impl Default for MachineConfig {
             gpupv_render_version: None,
             gpupv_render_hostcaps: None,
             gpupv_vgpu_guid: None,
+            gpu_card: None,
+            gpu_card_at: None,
+            gpu_starter_handles: None,
+            gpu_hold_submissions: None,
+            gpu_memory_mb: None,
             vmbus_mmio_base: DEFAULT_VMBUS_MMIO_BASE,
             vmbus_mmio_size: DEFAULT_VMBUS_MMIO_SIZE,
             vmbus_mmio_base_explicit: false,
@@ -673,7 +725,11 @@ impl MachineConfig {
         match self.hyperv {
             HypervMode::On => true,
             HypervMode::Off => false,
-            HypervMode::Auto => matches!(self.guest, GuestOs::Windows) || self.has_any_gpupv_option(),
+            HypervMode::Auto => {
+                matches!(self.guest, GuestOs::Windows)
+                    || self.has_any_gpupv_option()
+                    || self.gpu_card.is_some()
+            }
         }
     }
 

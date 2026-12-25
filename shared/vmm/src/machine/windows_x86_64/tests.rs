@@ -25,6 +25,8 @@ mod control;
 mod firmware;
 mod first_use;
 mod gives_back;
+mod gpu_card;
+mod gpu_card_gone;
 mod input;
 mod nested;
 mod screen;
@@ -84,6 +86,12 @@ impl Program {
         let at = Self::BASE + Self::TEXTS + self.texts.len() as u64;
         self.texts.extend_from_slice(bytes);
         at
+    }
+
+    /// Writes over some of them.
+    fn put(&mut self, address: u64, bytes: &[u8]) {
+        let at = (address - Self::BASE - Self::TEXTS) as usize;
+        self.texts[at..at + bytes.len()].copy_from_slice(bytes);
     }
 
     pub(super) fn call(&mut self, number: u32, arguments: &[u64]) {

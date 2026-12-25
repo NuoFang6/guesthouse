@@ -192,7 +192,7 @@ fn took(is_so: bool) -> io::Result<()> {
 /// its starter's: it starts no program, gets at no clipboard and no other program's windows, and may allocate no more
 /// than `memory` bytes.
 pub fn limit_itself(memory: usize) -> io::Result<()> {
-    enter(&super::job(memory, 0)?)
+    enter(&super::job(memory, 1, 0)?)
 }
 
 /// Puts this process in `job`, for as long as it runs.

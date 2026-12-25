@@ -69,7 +69,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: windows-2025-clippy
-      - run: cargo clippy --locked -p guesthouse-hcs -p guesthouse-host-windows -p guesthouse-service -p guesthouse-app-windows -p guesthouse-screen-windows -p guesthouse-vmm -p guesthouse-kosm-bus-host -p guesthouse-firmware-store -p guesthouse-tpm -p guesthouse-tpm-program -p guesthouse-folders --all-targets -- -D warnings
+      - run: cargo clippy --locked -p guesthouse-hcs -p guesthouse-host-windows -p guesthouse-service -p guesthouse-app-windows -p guesthouse-screen-windows -p guesthouse-vmm -p guesthouse-kosm-bus-host -p guesthouse-firmware-store -p guesthouse-tpm -p guesthouse-tpm-program -p guesthouse-folders -p guesthouse-gpupv -p guesthouse-jail -p guesthouse-surface-data-core --all-targets -- -D warnings
       # The pipe between the VMM and the sound helper, and the helper with a made-up speaker and microphone.
       # What needs a real one is ignored.
       - run: cargo test --locked -p guesthouse-kosm-bus-host
@@ -83,6 +83,11 @@ jobs:
       - run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\windows\own-vmm-parts.ps1
       # The folders that a machine shares: every way out of one that a guest could try, and the process that serves them.
       - run: cargo test --locked -p guesthouse-folders
+      # The jail, and what a card's driver keeps with a surface.
+      - run: cargo test --locked -p guesthouse-jail -p guesthouse-surface-data-core
+      # A guest's graphics messages, with a stand-in for the card. What draws with Direct3D is left out, as this
+      # Windows may not have all of it.
+      - run: cargo test --locked -p guesthouse-gpupv --lib -- --skip copier::measure --skip picture::direct3d --skip driver::software --skip standin::drawn --skip windows_sets_the_event_of_such_an_object_each_time
 
   tests:
     name: tests

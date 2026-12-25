@@ -8,7 +8,7 @@ use std::ffi::{CStr, c_void};
 use std::io;
 use std::sync::OnceLock;
 
-use windows_sys::Win32::Foundation::HMODULE;
+use windows_sys::Win32::Foundation::{HANDLE, HMODULE};
 use windows_sys::Win32::System::Hypervisor::*;
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
@@ -118,6 +118,41 @@ functions! {
             *mut WHV_EMULATOR_STATUS,
         );
     }
+}
+
+type MapFrom =
+    unsafe extern "system" fn(WHV_PARTITION_HANDLE, HANDLE, *const c_void, u64, u64, i32) -> HRESULT;
+type Advise = unsafe extern "system" fn(
+    WHV_PARTITION_HANDLE,
+    *const WHV_MEMORY_RANGE_ENTRY,
+    u32,
+    WHV_ADVISE_GPA_RANGE_CODE,
+    *const c_void,
+    u32,
+) -> HRESULT;
+
+/// What only a graphics card's memory needs. Older versions of Windows lack it, and run every other guest.
+pub(super) struct CardApi {
+    pub(super) map_from: MapFrom,
+    pub(super) advise: Advise,
+}
+
+pub(super) fn card_api() -> Result<&'static CardApi, VmmError> {
+    static API: OnceLock<Result<CardApi, VmmError>> = OnceLock::new();
+    let load = || {
+        let platform = load(w_name::platform())?;
+        // SAFETY: the signatures are those in Windows' own header for these names.
+        unsafe {
+            Ok(CardApi {
+                map_from: std::mem::transmute::<*const c_void, MapFrom>(symbol(
+                    platform,
+                    c"WHvMapGpaRange2",
+                )?),
+                advise: std::mem::transmute::<*const c_void, Advise>(symbol(platform, c"WHvAdviseGpaRange")?),
+            })
+        }
+    };
+    API.get_or_init(load).as_ref().map_err(Clone::clone)
 }
 
 /// The loaded functions, or why this PC has none.

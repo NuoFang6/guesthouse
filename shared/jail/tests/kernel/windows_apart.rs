@@ -16,8 +16,9 @@ use windows_sys::Win32::System::Threading::{
     THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_CONTEXT, THREAD_SUSPEND_RESUME,
 };
 
-/// The first argument of the one that others try to get at, and of the one that tries.
+/// The first argument of the one that others try to get at, of the one that tries, and of one that only stays.
 pub const WAITS: &str = "--waits-in-the-jail";
+pub const STAYS: &str = "--stays-in-the-jail";
 pub const TRIES: &str = "--tries-from-the-jail";
 const PROFILE: &str = "guesthouse.jail-test";
 /// The rights to read an access list and to write it, which an owner has unless the list says otherwise.
@@ -64,8 +65,7 @@ pub fn main() {
 
 fn try_two(jail: &Jail, container: Option<String>) {
     let (waiting, input, mut output) = start(jail, &[WAITS]);
-    let line = output.by_ref().bytes().map(Result::unwrap).take_while(|&byte| byte != b'\n').collect();
-    let numbers = String::from_utf8(line).unwrap();
+    let numbers = line(&mut output);
     let numbers: Vec<&str> = numbers.split_whitespace().collect();
     if numbers.len() != 3 {
         panic!("the one that waits said: {numbers:?}{}", io::read_to_string(output).unwrap());
@@ -84,12 +84,16 @@ fn try_two(jail: &Jail, container: Option<String>) {
     assert_eq!(waiting.wait().unwrap(), 0);
 }
 
-/// The two jailed ones.
+/// The jailed ones.
 pub fn inside(arguments: &[String]) {
-    if arguments[0] == WAITS { wait_for_the_other() } else { try_the_other(&arguments[1..]) }
+    match arguments[0].as_str() {
+        WAITS => wait_for_the_other(),
+        STAYS => drop(io::stdin().read_to_end(&mut Vec::new())),
+        _ => try_the_other(&arguments[1..]),
+    }
 }
 
-fn start(jail: &Jail, arguments: &[&str]) -> (Jailed, io::PipeWriter, BufReader<File>) {
+pub fn start(jail: &Jail, arguments: &[&str]) -> (Jailed, io::PipeWriter, BufReader<File>) {
     let (stdin, input) = io::pipe().unwrap();
     let (output, stdout) = io::pipe().unwrap();
     let stderr = Some(OwnedHandle::from(stdout.try_clone().unwrap()));
@@ -98,6 +102,12 @@ fn start(jail: &Jail, arguments: &[&str]) -> (Jailed, io::PipeWriter, BufReader<
     let program = std::env::current_exe().unwrap();
     let jailed = jail.spawn(&program, &arguments, handles).unwrap();
     (jailed, input, BufReader::new(OwnedHandle::from(output).into()))
+}
+
+/// The next line that a jailed one says.
+pub fn line(output: &mut BufReader<File>) -> String {
+    let line = output.bytes().map(Result::unwrap).take_while(|&byte| byte != b'\n').collect();
+    String::from_utf8(line).unwrap()
 }
 
 /// Says its own number, its first thread's and a later one's, and stays until its input ends.
@@ -124,12 +134,13 @@ fn wait_for_the_other() {
     io::stdin().read_to_end(&mut Vec::new()).unwrap();
 }
 
+/// The numbers of its process and, where they are known, of two of its threads.
 fn try_the_other(numbers: &[String]) {
     let numbers: Vec<u32> = numbers.iter().map(|number| number.parse().unwrap()).collect();
     for rights in PROCESS_RIGHTS {
         assert_refused(open_process(numbers[0], rights), "process", rights);
     }
-    for (name, number) in [("first thread", numbers[1]), ("later thread", numbers[2])] {
+    for (name, &number) in ["first thread", "later thread"].iter().zip(&numbers[1..]) {
         for rights in THREAD_RIGHTS {
             assert_refused(open_thread(number, rights), name, rights);
         }
@@ -148,7 +159,7 @@ fn this_thread() -> u32 {
     unsafe { GetCurrentThreadId() }
 }
 
-fn open_process(number: u32, rights: u32) -> io::Result<OwnedHandle> {
+pub fn open_process(number: u32, rights: u32) -> io::Result<OwnedHandle> {
     // SAFETY: a plain call.
     owned(unsafe { OpenProcess(rights, 0, number) })
 }

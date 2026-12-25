@@ -67,8 +67,8 @@ impl Jail {
         own_access: &OwnAccess,
     ) -> io::Result<OwnedHandle> {
         match &self.user {
-            Some(user) => machine::token_of(user, container, capabilities, own_access),
-            None => machine::token(container, capabilities, own_access),
+            Some(user) => machine::token_of(user, container, capabilities, &[own_access]),
+            None => machine::token(container, capabilities, &[own_access]),
         }
     }
 }

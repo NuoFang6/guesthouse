@@ -2,7 +2,7 @@
 
 Host GPU requirements, tested hardware, caveats, and troubleshooting environment variables for Guesthouse.
 
-Windows hosts share the GPU through GPU-PV. Linux hosts expose the GPU-PV interface to Windows guests and kernel paravirtual devices to Linux guests. A guest cannot migrate between GPU vendors after creation (for example, NVIDIA to AMD).
+Windows hosts share the GPU through GPU-PV, on Hyper-V or on [Guesthouse's own VMM](windows-host.md#the-pcs-graphics-card). Linux hosts expose the GPU-PV interface to Windows guests and kernel paravirtual devices to Linux guests. A guest cannot migrate between GPU vendors after creation (for example, NVIDIA to AMD).
 
 > [!NOTE]
 > If a card within these ranges fails, please open a [bug report](https://github.com/ruxnlabs/guesthouse/issues/new/choose).
@@ -18,6 +18,8 @@ Windows hosts share the GPU through GPU-PV. Linux hosts expose the GPU-PV interf
 Target Windows guest driver: `617.42`. Linux guests use the host driver through `nvfwd` (see [`guest/linux/README.md`](../guest/linux/README.md)).
 
 Linux hosts need `/dev/nvidiactl`, `nvidia-smi` on `PATH`, and host driver branch 615 (`615.78.08` or later) or branch 620 (`620.70.06` or later). Turing (`GTX 1650`) and newer desktop, workstation, and mobile GPUs are supported; older architectures unsupported by `nvidia-open` are not targeted.
+
+On a Windows host's own VMM (`--gpu-card nvidia`) NVIDIA cards don't work yet.
 
 ### NVIDIA Caveats
 
@@ -82,6 +84,8 @@ Reported working cards: RTX 5090, RTX 5080, RTX 5060 Ti, RTX 4090, RTX 4080, RTX
 Target Windows guest driver: Adrenalin 26.10.2 (`32.0.32015.12012`; `32.0.21045.20006` is also accepted). Linux guests use `virtio-gpu`. Linux hosts should have read/write access to `/dev/udmabuf` (typically via the `kvm` group).
 
 RDNA1 through RDNA4 discrete GPUs (RX 5000-9000) and modern integrated graphics (Phoenix, Strix, etc.) are targeted. Polaris and older GPUs are not supported. Integrated GPUs assign part of host hardware-reserved memory as guest VRAM.
+
+On a Windows host's own VMM (`--gpu-card amd`) the guest takes the files of the driver the PC has instead. It has been tried with Windows 11 guests on the AMD graphics in a processor ([details](windows-host.md#the-pcs-graphics-card)).
 
 ### AMD Caveats
 

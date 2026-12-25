@@ -107,3 +107,6 @@ impl Drop for VideoMemory {
         }
     }
 }
+
+#[cfg(all(test, windows))]
+mod tests;
