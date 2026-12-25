@@ -1,1 +1,1 @@
-- Yird, @Yi3d, 2026-01-31, version 1
+- Yird, @Yi3d, 2026-12-24, version 2
