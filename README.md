@@ -99,6 +99,10 @@ Choose **Send Report** in the app's **•••** menu (or run `guesthouse-repor
 
 No proprietary NVIDIA, AMD, Intel, or Microsoft binaries live in this repository. You bring your own OS images and vendor GPU drivers. See [THIRD-PARTY.md](THIRD-PARTY.md) for bundled components. macOS guests run Apple's OS under Apple's license; Android images are built from LineageOS, not Google Android.
 
+## Thanks
+
+Thank you to everyone whose work has gone into Guesthouse: [@a17t](https://github.com/a17t), [@alcgabriel](https://github.com/alcgabriel), [@fproverbio](https://github.com/fproverbio), [@galactopus799](https://github.com/galactopus799), [@oowl](https://github.com/oowl), [@Petru101](https://github.com/Petru101), [@pharra](https://github.com/pharra), [@player131007](https://github.com/player131007), [@s3k000](https://github.com/s3k000), [@StayBlue](https://github.com/StayBlue), [@Stereo8](https://github.com/Stereo8), [@svgop](https://github.com/svgop), [@the-cave-dweller](https://github.com/the-cave-dweller), [@TheDiamondSquidy](https://github.com/TheDiamondSquidy) and [@Yi3d](https://github.com/Yi3d).
+
 ## Commercial support
 
 Teams running Guesthouse on workstations, CI runners or GPU servers can arrange paid pilots, support contracts, custom engineering and commercial licensing through [RUXN LLC Enterprise](https://ruxn.com/enterprise/). Reach us at [x@ruxn.com](mailto:x@ruxn.com).
