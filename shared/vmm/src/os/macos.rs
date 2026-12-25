@@ -2,7 +2,7 @@
 //! macOS OS-primitive implementations (`kqueue`, `getpeereid`, POSIX SHM, Mach residency discard,
 //! `F_BARRIERFSYNC`/`F_FULLFSYNC`/`F_PUNCHHOLE`, `mach_absolute_time`, Mach latency QoS).
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -430,6 +430,7 @@ struct ThreadPrecedencePolicyData {
     importance: i32,
 }
 
+const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
 const THREAD_PRECEDENCE_POLICY: u32 = 3;
 const THREAD_LATENCY_QOS_POLICY: u32 = 7;
 const LATENCY_QOS_TIER_0: i32 = (0xFF << 16) | 1;
@@ -439,6 +440,7 @@ unsafe extern "C" {
     fn mach_absolute_time() -> u64;
     fn mach_timebase_info(info: *mut MachTimebaseInfo) -> libc::kern_return_t;
     fn pthread_mach_thread_np(thread: libc::pthread_t) -> libc::mach_port_t;
+    fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
     fn thread_policy_set(
         thread: libc::mach_port_t,
         flavor: u32,
@@ -471,7 +473,19 @@ pub(super) fn counter_ticks_to_ns(ticks: u64) -> u64 {
 }
 
 pub(super) fn apply_vcpu_thread_qos() -> bool {
+    static QOS_CLASS_WARNED: AtomicBool = AtomicBool::new(false);
     static WARNED: AtomicBool = AtomicBool::new(false);
+
+    // Promote the calling vCPU thread to `QOS_CLASS_USER_INTERACTIVE` before the Mach policy
+    // calls so Apple Silicon's 3-tier CLPC scheduler targets Super/Performance cores.
+    // SAFETY: `pthread_set_qos_class_self_np` operates on the calling thread with no pointers.
+    let qos_rc = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+    if qos_rc != 0 && !QOS_CLASS_WARNED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "guesthouse-vmm: pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE) failed (rc={qos_rc})"
+        );
+    }
+
     // SAFETY: `pthread_self` and `pthread_mach_thread_np` query the current thread's port.
     let mach_thread = unsafe { pthread_mach_thread_np(libc::pthread_self()) };
 
@@ -512,4 +526,80 @@ pub(super) fn apply_vcpu_thread_qos() -> bool {
         );
     }
     ok
+}
+
+fn sysctl_u64(name: &CStr) -> Option<u64> {
+    let mut buf = [0u8; 8];
+    let mut len = buf.len();
+    // SAFETY: `name` is a valid NUL-terminated C string; `buf` has `len` writable bytes.
+    let rc = unsafe {
+        libc::sysctlbyname(name.as_ptr(), buf.as_mut_ptr().cast(), &mut len, core::ptr::null_mut(), 0)
+    };
+    if rc != 0 {
+        return None;
+    }
+    match len {
+        4 => {
+            let val = i32::from_ne_bytes(buf[..4].try_into().ok()?);
+            u64::try_from(val).ok()
+        }
+        8 => {
+            let val = i64::from_ne_bytes(buf);
+            u64::try_from(val).ok()
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn host_cache_geometry() -> crate::acpi::AcpiCacheGeometry {
+    let defaults = crate::acpi::AcpiCacheGeometry::default();
+    let line_size = sysctl_u64(c"hw.cachelinesize")
+        .and_then(|v| u16::try_from(v).ok())
+        .filter(|&v| (32..=256).contains(&v) && v.is_power_of_two())
+        .unwrap_or(defaults.line_size);
+    let line_u32 = u32::from(line_size);
+    let valid_size = |raw: Option<u64>| -> Option<u32> {
+        let bytes = u32::try_from(raw?).ok()?;
+        (bytes > 0 && bytes.is_multiple_of(line_u32)).then_some(bytes)
+    };
+
+    let l1d_bytes = valid_size(sysctl_u64(c"hw.perflevel0.l1dcachesize"))
+        .or_else(|| valid_size(sysctl_u64(c"hw.l1dcachesize")))
+        .unwrap_or(defaults.l1d_bytes);
+    let l1i_bytes = valid_size(sysctl_u64(c"hw.perflevel0.l1icachesize"))
+        .or_else(|| valid_size(sysctl_u64(c"hw.l1icachesize")))
+        .unwrap_or(defaults.l1i_bytes);
+    let l2_bytes = valid_size(sysctl_u64(c"hw.perflevel0.l2cachesize"))
+        .or_else(|| valid_size(sysctl_u64(c"hw.l2cachesize")))
+        .unwrap_or(defaults.l2_bytes);
+
+    crate::acpi::AcpiCacheGeometry { line_size, l1d_bytes, l1i_bytes, l2_bytes }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_cache_geometry_reports_valid_cache_sizes() {
+        let geom = host_cache_geometry();
+        assert!(geom.line_size.is_power_of_two(), "line_size {} not power of two", geom.line_size);
+        assert!((64..=256).contains(&geom.line_size), "unexpected line_size {}", geom.line_size);
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(geom.line_size, 128, "Apple Silicon cache line size must be 128 B");
+
+        let line = u32::from(geom.line_size);
+        for (label, bytes) in [("l1d", geom.l1d_bytes), ("l1i", geom.l1i_bytes), ("l2", geom.l2_bytes)] {
+            assert!(bytes > 0, "{label} cache size must be non-zero");
+            assert!(bytes.is_multiple_of(line), "{label} cache size {bytes} not divisible by {line}");
+        }
+        assert!(geom.l2_bytes >= geom.l1d_bytes);
+        assert!(geom.l2_bytes >= geom.l1i_bytes);
+    }
+
+    #[test]
+    fn apply_vcpu_thread_qos_succeeds_on_spawned_thread() {
+        let ok = std::thread::spawn(apply_vcpu_thread_qos).join().expect("vcpu qos test thread panicked");
+        assert!(ok, "apply_vcpu_thread_qos should succeed on macOS");
+    }
 }

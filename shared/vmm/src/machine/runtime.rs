@@ -203,6 +203,7 @@ impl Machine {
                 ram_size: ram_size as u64,
                 tpm_enabled,
                 ipa_layout,
+                cache: crate::os::host_cache_geometry(),
                 ..AcpiConfig::default()
             });
             acpi::install_fw_cfg(&fw_cfg, &acpi_blobs);
