@@ -64,15 +64,20 @@ pub enum Button {
     Left,
     Right,
     Middle,
+    Side,
+    Extra,
 }
 
 impl Button {
-    /// The window's button number (`NSEvent.buttonNumber`): 0 left, 1 right, 2 middle.
+    /// The window's button number (`NSEvent.buttonNumber`): 0 left, 1 right, 2 middle, 3 side,
+    /// 4 extra.
     pub fn from_number(number: u32) -> Option<Button> {
         match number {
             0 => Some(Button::Left),
             1 => Some(Button::Right),
             2 => Some(Button::Middle),
+            3 => Some(Button::Side),
+            4 => Some(Button::Extra),
             _ => None,
         }
     }
@@ -82,6 +87,8 @@ impl Button {
             Button::Left => "left",
             Button::Right => "right",
             Button::Middle => "middle",
+            Button::Side => "side",
+            Button::Extra => "extra",
         }
     }
 
@@ -91,6 +98,8 @@ impl Button {
             Button::Left => crate::input_ring::BTN_LEFT,
             Button::Middle => crate::input_ring::BTN_MIDDLE,
             Button::Right => crate::input_ring::BTN_RIGHT,
+            Button::Side => crate::input_ring::BTN_SIDE,
+            Button::Extra => crate::input_ring::BTN_EXTRA,
         }
     }
 }
@@ -644,6 +653,27 @@ mod tests {
         let cleared = input.sync_modifiers_raw(0);
         assert_eq!(cleared.len(), 2);
         assert!(cleared.iter().all(|&(_, _, d)| !d));
+        assert!(input.release_all().is_empty());
+    }
+
+    #[test]
+    fn side_and_extra_buttons_map_and_forward() {
+        assert_eq!(Button::from_number(3), Some(Button::Side));
+        assert_eq!(Button::from_number(4), Some(Button::Extra));
+        assert_eq!(Button::from_number(5), None);
+
+        assert_eq!(Button::Side.name(), "side");
+        assert_eq!(Button::Extra.name(), "extra");
+        assert_eq!(Button::Side.ring_code(), crate::input_ring::BTN_SIDE);
+        assert_eq!(Button::Extra.ring_code(), crate::input_ring::BTN_EXTRA);
+
+        let mut input = Input::default();
+        assert_eq!(input.button(Button::Side, true), [button_event("side", true)]);
+        assert!(input.button(Button::Side, true).is_empty());
+        assert_eq!(input.button(Button::Extra, true), [button_event("extra", true)]);
+        assert_eq!(input.button(Button::Side, false), [button_event("side", false)]);
+        assert!(input.button(Button::Side, false).is_empty());
+        assert_eq!(input.release_all(), [button_event("extra", false)]);
         assert!(input.release_all().is_empty());
     }
 

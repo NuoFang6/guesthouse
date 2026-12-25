@@ -60,12 +60,14 @@ impl Agent {
         let now = crate::auto_snapshot::unix_now();
         match status {
             Status::Stopped | Status::Failed { .. } => {
+                let _sleep_guard = super::power::SleepInhibit::acquire("Guesthouse snapshot");
                 snapshots::take(machines, id, name, now).map(|id| Taken { id, running: None })
             }
             Status::Unresponsive => Err("the machine is not responding".into()),
             Status::Starting => Err("the machine is still starting; take the snapshot once it runs".into()),
             Status::ShuttingDown { .. } => Err("the machine is shutting down".into()),
             Status::Running | Status::Paused => {
+                let _sleep_guard = super::power::SleepInhibit::acquire("Guesthouse snapshot");
                 let run_state = self.run_state(id);
                 let mut hold = AgentHold {
                     run_state: &run_state,

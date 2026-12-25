@@ -9,6 +9,15 @@ fn unknown_commands_are_not_supported() {
 }
 
 #[test]
+fn a_list_lent_over_vmbus_is_as_unknown_as_any_other_command() {
+    let mut session = session();
+    let unknown = send(&mut session, &message(Command::Unknown(69), HEADER_SIZE));
+    let list = message(Command::SetGuestPageList, HEADER_SIZE + 16);
+    assert_eq!(send(&mut session, &list), unknown);
+    assert!(session.unknown_commands.contains(&45), "and the log says so");
+}
+
+#[test]
 fn a_feature_question_is_answered_with_the_first_os_feature_on() {
     let mut asked = message(Command::IsFeatureEnabledGlobal, HEADER_SIZE + 8);
     set_u32(&mut asked, HEADER_SIZE, 0x1000_0000);

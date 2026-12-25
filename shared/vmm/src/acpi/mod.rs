@@ -44,6 +44,25 @@ pub struct Arm64HypervAcpiConfig {
     pub mmio_size: u64,
 }
 
+/// Host CPU cache geometry exposed in the ACPI `PPTT` table.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AcpiCacheGeometry {
+    /// Cache line size in bytes (power of two, typically `64` or `128`).
+    pub line_size: u16,
+    /// Per-core L1 data cache size in bytes.
+    pub l1d_bytes: u32,
+    /// Per-core L1 instruction cache size in bytes.
+    pub l1i_bytes: u32,
+    /// Shared L2 unified cache size in bytes.
+    pub l2_bytes: u32,
+}
+
+impl Default for AcpiCacheGeometry {
+    fn default() -> Self {
+        Self { line_size: 64, l1d_bytes: 64 * 1024, l1i_bytes: 64 * 1024, l2_bytes: 2 * 1024 * 1024 }
+    }
+}
+
 /// Guest hardware configuration used to generate ACPI tables.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcpiConfig {
@@ -61,6 +80,8 @@ pub struct AcpiConfig {
     pub hyperv: Option<Arm64HypervAcpiConfig>,
     /// Whether guest vCPUs boot at EL2 (nested virtualization): uses SMC PSCI and advertises VGIC maintenance IRQ.
     pub el2: bool,
+    /// CPU cache hierarchy geometry emitted in `PPTT`.
+    pub cache: AcpiCacheGeometry,
 }
 
 impl Default for AcpiConfig {
@@ -73,6 +94,7 @@ impl Default for AcpiConfig {
             ipa_layout: crate::layout::IpaLayout::IPA40,
             hyperv: None,
             el2: false,
+            cache: AcpiCacheGeometry::default(),
         }
     }
 }

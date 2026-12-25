@@ -124,7 +124,7 @@ impl PciDevice for XhciPci {
                     _ => 0,
                 }
             }
-            RT_MFINDEX => 0,
+            RT_MFINDEX => u64::from(st.mfindex_at(Instant::now())),
             x if (RT_IR0_BASE..RT_IR0_BASE + 0x20).contains(&x) => match x - RT_IR0_BASE {
                 IR_IMAN => u64::from(st.event_ring.iman),
                 IR_IMOD => u64::from(st.event_ring.imod),
@@ -183,6 +183,7 @@ impl PciDevice for XhciPci {
                     if (st.usbcmd & USBCMD_RS) != 0 {
                         st.usbsts &= !USBSTS_HCH;
                         if !was_running {
+                            st.start_mfindex(Instant::now());
                             self.emit_initial_port_events(&mut st);
                         }
                     } else {

@@ -2409,6 +2409,7 @@ version = "0.24.0"
 dependencies = [
  "guesthouse-backend",
  "guesthouse-messages",
+ "guesthouse-surface-data-core",
  "libc",
  "log",
 ]
@@ -2438,6 +2439,7 @@ dependencies = [
  "guesthouse-core",
  "guesthouse-messages",
  "guesthouse-sensors",
+ "guesthouse-surface-data-core",
  "libc",
  "log",
 ]
@@ -2596,6 +2598,17 @@ version = "0.24.0"
 [[package]]
 name = "guesthouse-gpu-worker-proto"
 version = "0.24.0"
+
+[[package]]
+name = "guesthouse-gpupv"
+version = "0.24.0"
+dependencies = [
+ "guesthouse-jail",
+ "guesthouse-messages",
+ "guesthouse-surface-data-core",
+ "windows 0.101.0",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "guesthouse-guest"
@@ -3075,6 +3088,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "guesthouse-surface-data-core"
+version = "0.24.0"
+dependencies = [
+ "guesthouse-messages",
+]
+
+[[package]]
 name = "guesthouse-tpm"
 version = "0.24.0"
 dependencies = [
@@ -3166,11 +3186,14 @@ dependencies = [
  "guesthouse-frame-socket",
  "guesthouse-frames-core",
  "guesthouse-gpu-worker-proto",
+ "guesthouse-gpupv",
  "guesthouse-hvf-sys",
  "guesthouse-jail",
  "guesthouse-kosm-bus-host",
  "guesthouse-kosm-bus-proto",
+ "guesthouse-messages",
  "guesthouse-nbd-server",
+ "guesthouse-surface-data-core",
  "guesthouse-tpm",
  "guesthouse-transport",
  "io-uring",

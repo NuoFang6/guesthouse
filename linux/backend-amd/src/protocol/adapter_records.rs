@@ -5,9 +5,8 @@
 
 use super::bytes::{index_xor_sum, put_dword};
 use crate::info::CardDetails;
+pub use guesthouse_surface_data_core::amd::adapter::{ADAPTER_RECORD_SIZE, DIRECTORY_SIZE};
 
-/// The per-adapter record.
-pub const ADAPTER_RECORD_SIZE: usize = 0x260;
 /// The record's own size, at its start.
 const RECORD_SIZE: usize = 0x00;
 /// The sum the guest checks the record against. See [`index_xor_sum`].
@@ -26,8 +25,6 @@ const RECORD_ADAPTER_USABLE: u32 = 1 << 7;
 const RECORD_RENDER_BACKENDS: usize = 0x250;
 const RECORD_ACTIVE_RENDER_BACKENDS: usize = 0x254;
 
-/// The directory of the blocks the kernel driver offers.
-pub const DIRECTORY_SIZE: usize = 0x200;
 /// The two entries the user-mode driver requires. The second reads as the adapter block's size,
 /// [`super::adapter_info::BLOCK_SIZE`], with the low bit set; what the first stands for wasn't
 /// found. The two entries after them are optional and left out.

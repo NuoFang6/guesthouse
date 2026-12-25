@@ -62,6 +62,17 @@ impl<'a> CreateAllocation<'a> {
         Ok(Self { message, count, flags, first_private })
     }
 
+    /// What the guest's Direct3D keeps with the resource, and then what its driver does. Unlike the private
+    /// data of an entry these have to be there whole.
+    pub fn resource_data(&self) -> Result<(&'a [u8], &'a [u8]), Malformed> {
+        let runtime = u32_at(self.message, RUNTIME_DATA_SIZE)? as usize;
+        let driver = u32_at(self.message, DRIVER_DATA_SIZE)? as usize;
+        let start = ENTRIES + self.count * ENTRY_SIZE;
+        let blocks = self.message.get(start..).ok_or(Malformed)?;
+        let (runtime, rest) = blocks.split_at_checked(runtime).ok_or(Malformed)?;
+        Ok((runtime, rest.get(..driver).ok_or(Malformed)?))
+    }
+
     pub fn guest_backed(&self) -> bool {
         self.flags & GUEST_BACKED != 0
     }
@@ -386,6 +397,31 @@ impl<'a> SetGuestPages<'a> {
     }
 }
 
+/// How Windows says the same, for all pages at once: by a list that it has lent the host over VMBus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetGuestPageList {
+    /// The handle of the list. Only who has the channel can look it up.
+    pub list: u32,
+}
+
+impl SetGuestPageList {
+    pub fn parse(message: &[u8]) -> Result<Self, Malformed> {
+        Ok(Self { list: u32_at(message, HEADER_SIZE + 8)? })
+    }
+
+    /// The message with the pages' numbers in the place of the list, as [`SetGuestPages`] has them.
+    pub fn with_pages(message: &[u8], numbers: &[u64]) -> Result<Vec<u8>, Malformed> {
+        let count = u32::try_from(numbers.len()).map_err(|_| Malformed)?;
+        let mut whole = message.get(..SetGuestPages::COUNT).ok_or(Malformed)?.to_vec();
+        whole.reserve(SetGuestPages::PAGES - SetGuestPages::COUNT + size_of_val(numbers));
+        put_u32(&mut whole, count);
+        put_u32(&mut whole, 0);
+        pad_to(&mut whole, SetGuestPages::PAGES);
+        numbers.iter().for_each(|&number| put_u64(&mut whole, number));
+        Ok(whole)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,6 +431,24 @@ mod tests {
         message.extend_from_slice(header_fields);
         handles.iter().for_each(|&handle| put_u32(&mut message, handle));
         message
+    }
+
+    #[test]
+    fn a_lent_list_becomes_the_pages_that_are_in_it() {
+        let message = handles_message(&[], &[7, 0x40, 0x99, 0xAAAA_AAAA]);
+        assert_eq!(SetGuestPageList::parse(&message).unwrap().list, 0x99);
+        let whole = SetGuestPageList::with_pages(&message, &[5, 0x1_0000_0001]).unwrap();
+        let ask = SetGuestPages::parse(&whole).unwrap();
+        assert_eq!((ask.allocation, ask.first, ask.count), (0x40, 0, 2));
+        assert_eq!(ask.pages().unwrap().iter().collect::<Vec<_>>(), [5, 0x1_0000_0001]);
+        assert_eq!(
+            whole[..HEADER_SIZE + 8],
+            message[..HEADER_SIZE + 8],
+            "it's still the same guest's message"
+        );
+
+        assert!(SetGuestPageList::parse(&message[..HEADER_SIZE + 8]).is_err());
+        assert!(SetGuestPageList::with_pages(&message[..HEADER_SIZE + 4], &[5]).is_err());
     }
 
     #[test]
@@ -425,6 +479,20 @@ mod tests {
         ReclaimAllocations::parse(&quiet).unwrap().answer(&mut out);
         assert_eq!(out, [0; 16]);
         assert!(ReclaimAllocations::parse(&message[..message.len() - 4]).is_err());
+    }
+
+    #[test]
+    fn a_resources_own_data_stands_after_the_list_and_is_whole_or_refused() {
+        let mut fields = vec![];
+        [7u32, 0, 3, 2, 1, 1, 0, 0, 0, 0, 0, 1, 0].iter().for_each(|&word| put_u32(&mut fields, word));
+        let mut message = handles_message(&fields, &[]);
+        message.extend_from_slice(b"rundrP");
+        let create = CreateAllocation::parse(&message).unwrap();
+        assert_eq!(create.resource_data(), Ok((&b"run"[..], &b"dr"[..])));
+        let short = &message[..message.len() - 2];
+        assert_eq!(CreateAllocation::parse(short).unwrap().resource_data(), Err(Malformed));
+        set_u32(&mut message, HEADER_SIZE + 8, u32::MAX);
+        assert_eq!(CreateAllocation::parse(&message).unwrap().resource_data(), Err(Malformed));
     }
 
     #[test]

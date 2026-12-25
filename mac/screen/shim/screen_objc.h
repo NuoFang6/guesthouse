@@ -64,6 +64,7 @@ static inline NSPasteboard *GHSessionBoard(void) { return NSPasteboard.generalPa
 void GHToggleFullscreen(NSWindow *window, NSString * _Nullable monitor);
 
 @interface GHResourceCard : NSGlassEffectView
+@property (nonatomic) CGFloat topInset;
 - (instancetype)initWithClose:(void (^)(void))close;
 - (void)layoutInScreen;
 - (void)setReadings:(NSArray<NSString *> *)values fps:(int)fps;

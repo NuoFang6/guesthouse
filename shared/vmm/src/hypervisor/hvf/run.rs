@@ -27,6 +27,7 @@ pub(super) struct VcpuLocalShadow {
     pub(super) mpidr: u64,
     pub(super) has_wfi_time: bool,
     pub(super) has_tlbi: bool,
+    pub(super) has_sme: bool,
     pub(super) exits: VcpuExitCounts,
     pub(super) last_sampled_gen: u64,
 }
@@ -467,6 +468,8 @@ fn init_hvf_vcpu(
         super::el2::sanitize_el2_feature_regs(&mut vcpu);
     }
 
+    sys::pre_resolve_optional_symbols();
+
     let mut shadow = VcpuLocalShadow {
         oslsr_el1: 0,
         tso_enabled: false,
@@ -474,6 +477,7 @@ fn init_hvf_vcpu(
         mpidr: effective_mpidr,
         has_wfi_time: sys::has_wfi_time_symbol(),
         has_tlbi: sys::has_invalidate_tlb_symbol(),
+        has_sme: sys::has_sme_symbols(),
         exits: VcpuExitCounts::default(),
         last_sampled_gen: 0,
     };
@@ -494,6 +498,12 @@ fn reset_vcpu_for_entry(
     require_tso: bool,
     shadow: &mut VcpuLocalShadow,
 ) -> Result<(), String> {
+    // Disable SME streaming SVE mode and ZA storage before clearing FPSR/SIMD registers:
+    // exiting streaming SVE mode sets all FPSR flags and zeros Z/P per hv_vcpu.h.
+    if shadow.has_sme {
+        let _ = vcpu.set_sme_state(&sys::hv_vcpu_sme_state_t::default());
+    }
+
     // Clear GP registers X1..=X30 and set X0 = context_id, PC = entry_pc, CPSR = EL1h+DAIF.
     vcpu.set_reg(sys::HV_REG_X0, context_id).map_err(|e| format!("set X0: {e}"))?;
     for reg in (sys::HV_REG_X1)..=(sys::HV_REG_X30) {
@@ -542,6 +552,30 @@ fn reset_vcpu_for_entry(
 
     if shadow.el2 {
         super::el2::reset_el2_sys_regs(vcpu, shadow.mpidr)?;
+    }
+
+    // Best-effort reset of SME/context (macOS 15.2+) and Pointer Authentication key registers
+    // so secondary vCPUs and rebooted vCPUs start with clean SME and PAC state without failing
+    // on older macOS versions or hardware where optional registers return an error.
+    const OPTIONAL_ZERO_SYS_REGS: [sys::hv_sys_reg_t; 15] = [
+        sys::HV_SYS_REG_SMCR_EL1,
+        sys::HV_SYS_REG_SMPRI_EL1,
+        sys::HV_SYS_REG_TPIDR2_EL0,
+        sys::HV_SYS_REG_SCXTNUM_EL0,
+        sys::HV_SYS_REG_SCXTNUM_EL1,
+        sys::HV_SYS_REG_APIAKEYLO_EL1,
+        sys::HV_SYS_REG_APIAKEYHI_EL1,
+        sys::HV_SYS_REG_APIBKEYLO_EL1,
+        sys::HV_SYS_REG_APIBKEYHI_EL1,
+        sys::HV_SYS_REG_APDAKEYLO_EL1,
+        sys::HV_SYS_REG_APDAKEYHI_EL1,
+        sys::HV_SYS_REG_APDBKEYLO_EL1,
+        sys::HV_SYS_REG_APDBKEYHI_EL1,
+        sys::HV_SYS_REG_APGAKEYLO_EL1,
+        sys::HV_SYS_REG_APGAKEYHI_EL1,
+    ];
+    for reg in OPTIONAL_ZERO_SYS_REGS {
+        let _ = vcpu.set_sys_reg(reg, 0);
     }
 
     // With Apple's in-kernel GICv3 (`hv_gic`), the framework owns vTimer masking and injects

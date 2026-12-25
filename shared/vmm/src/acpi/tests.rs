@@ -848,3 +848,56 @@ fn acpi_el2_sets_fadt_smc_and_madt_vgic_maintenance_irq() {
         assert_eq!(gicc_count, 4);
     }
 }
+
+#[test]
+fn pptt_encodes_m6_cache_geometry_with_exact_sets_assoc_line_product() {
+    let m6 = AcpiCacheGeometry {
+        line_size: 128,
+        l1d_bytes: 128 * 1024,
+        l1i_bytes: 192 * 1024,
+        l2_bytes: 20 * 1024 * 1024,
+    };
+    let cfg = AcpiConfig { num_cpus: 4, cache: m6, ..AcpiConfig::default() };
+    verify_full_acpi_image(&cfg);
+
+    let image = execute_linker_loader(&build_acpi_tables(&cfg));
+    let tables = linked_tables(&image);
+    let pptt = tables[b"PPTT"];
+    assert_eq!(pptt[8], 2);
+
+    let mut pos = 36;
+    let mut l2_nodes = Vec::new();
+    let mut l1d_nodes = Vec::new();
+    let mut l1i_nodes = Vec::new();
+    while pos < pptt.len() {
+        let ntype = pptt[pos];
+        let nlen = usize::from(pptt[pos + 1]);
+        let node = &pptt[pos..pos + nlen];
+        if ntype == 1 {
+            assert_eq!(nlen, 24);
+            let size = u32::from_le_bytes(node[12..16].try_into().unwrap());
+            let sets = u32::from_le_bytes(node[16..20].try_into().unwrap());
+            let assoc = u32::from(node[20]);
+            let attr = node[21];
+            let line = u32::from(u16::from_le_bytes(node[22..24].try_into().unwrap()));
+            assert!(sets > 0 && assoc > 0);
+            assert!(sets.is_power_of_two(), "PPTT sets {sets} must be a power of two for attr 0x{attr:02x}");
+            assert_eq!(line, u32::from(m6.line_size));
+            assert_eq!(size, sets * assoc * line, "PPTT cache invariant violated for attr 0x{attr:02x}");
+            match attr {
+                0x0F => l2_nodes.push((pos as u32, size)),
+                0x03 => l1d_nodes.push((pos as u32, size)),
+                0x07 => l1i_nodes.push((pos as u32, size)),
+                other => panic!("unexpected PPTT cache attributes 0x{other:02x}"),
+            }
+        }
+        pos += nlen;
+    }
+    assert_eq!(pos, pptt.len());
+    assert_eq!(l2_nodes.len(), 1);
+    assert_eq!(l2_nodes[0].1, m6.l2_bytes);
+    assert_eq!(l1d_nodes.len(), cfg.num_cpus as usize);
+    assert!(l1d_nodes.iter().all(|&(_, sz)| sz == m6.l1d_bytes));
+    assert_eq!(l1i_nodes.len(), cfg.num_cpus as usize);
+    assert!(l1i_nodes.iter().all(|&(_, sz)| sz == m6.l1i_bytes));
+}

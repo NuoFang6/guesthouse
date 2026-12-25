@@ -215,6 +215,7 @@ impl Machine {
                 tpm_enabled,
                 ipa_layout,
                 el2: cfg.nested,
+                cache: crate::os::host_cache_geometry(),
                 ..AcpiConfig::default()
             });
             acpi::install_fw_cfg(&fw_cfg, &acpi_blobs);
@@ -401,7 +402,7 @@ impl Machine {
                         cdrom: cfg.cdrom.clone(),
                         answer_disc: cfg.answer_disc.clone(),
                         usb_stick: cfg.usb_stick.clone(),
-                        relative_mouse: false,
+                        relative_mouse: true,
                     },
                     Arc::clone(&mem),
                     Arc::clone(&gic),

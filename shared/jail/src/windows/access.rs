@@ -4,7 +4,7 @@
 //! are. Windows' own calls for this work out what comes from the folder anew, which changes who may open a
 //! file that was moved.
 
-use super::{Container, check, wide};
+use super::{check, wide};
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind};
@@ -62,6 +62,8 @@ const ALLOWED: u8 = 0;
 const DENIED: u8 = 1;
 const INHERITED: u8 = 0x10;
 const FILE_PERSISTENT_ACLS: u32 = 8;
+/// Access in Windows' general words, which stand for others that depend on the object.
+const ANY_GENERIC: u32 = 0xf000_0000;
 /// What comes before the SID in both kinds of entry: a header of four bytes and the access.
 const BEFORE_SID: usize = 8;
 /// A list is at most 64 KiB long, and little comes before it.
@@ -76,6 +78,8 @@ pub(super) enum Line<'a> {
     OnlyOf(&'a [u8], u32),
     /// No container has any.
     OfNone,
+    /// A group that isn't ours has at least this access, and whatever the list says of it stays.
+    AlsoOf(&'a [u8], u32),
 }
 
 impl Line<'_> {
@@ -83,7 +87,7 @@ impl Line<'_> {
     fn wanted(&self) -> Option<(&[u8], u32)> {
         match self {
             Self::Of(container, access) => Some((container, (*access)?)),
-            Self::OnlyOf(container, access) => Some((container, *access)),
+            Self::OnlyOf(container, access) | Self::AlsoOf(container, access) => Some((container, *access)),
             Self::OfNone => None,
         }
     }
@@ -94,6 +98,7 @@ impl Line<'_> {
             Self::Of(container, _) => sid == *container,
             Self::OnlyOf(container, _) => sid == *container || is_one_container(sid),
             Self::OfNone => is_one_container(sid),
+            Self::AlsoOf(..) => false,
         }
     }
 }
@@ -121,9 +126,9 @@ pub(super) fn set(path: &Path, line: Line) -> io::Result<()> {
 
 /// The same for a program of ours, wherever the links on the way to it lead. Windows starts it by them too,
 /// and a program just built has a second name.
-pub(super) fn set_for_program(path: &Path, container: &Container, access: u32) -> io::Result<()> {
+pub(super) fn set_for_program(path: &Path, line: Line) -> io::Result<()> {
     let file = OpenOptions::new().access_mode(READ_CONTROL | WRITE_DAC).open(path)?;
-    set_line(&file, Line::Of(container.bytes(), Some(access)), keeps_lists(&file)?)
+    set_line(&file, line, keeps_lists(&file)?)
 }
 
 /// Opens the file `path` to change its list, by the thread's own rights and in one go. It is refused if any
@@ -275,6 +280,21 @@ fn with_line(list: &[u8], line: Line) -> io::Result<Vec<u8>> {
     let mut entries =
         entries(list).ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "its access list is broken"))?;
     let inherited = |entry: &[u8]| entry[1] & INHERITED != 0;
+    if let Line::AlsoOf(group, access) = line {
+        // What this kind of entry says of the group, as far as it matters here.
+        let has = |entry: &&[u8], kind| {
+            let sid = entry.get(BEFORE_SID..).is_some_and(|sid| sid.starts_with(group));
+            let mask = entry.get(4..8).map_or(0, |mask| u32::from_le_bytes(mask.try_into().unwrap()));
+            if entry[0] == kind && sid { mask } else { 0 }
+        };
+        // Ours would come before what the folder denies, and so undo that too.
+        if entries.iter().any(|entry| has(entry, DENIED) & (access | ANY_GENERIC) != 0) {
+            return Err(io::Error::other("its access list denies it to programs in a container"));
+        }
+        if entries.iter().any(|entry| has(entry, ALLOWED) & access == access) {
+            return Ok(list.to_vec());
+        }
+    }
     entries.retain(|entry| {
         inherited(entry)
             || !matches!(entry[0], ALLOWED | DENIED)

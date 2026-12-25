@@ -256,6 +256,7 @@ mod tests {
     }
 
     /// This process is the user's too, so it's one of those that are to be kept out where the system is the starter.
+    /// It tries with nothing of an administrator, whose right to debug any program would let it in.
     #[test]
     fn the_users_other_programs_get_at_none_of_its_threads() {
         let program = env::current_exe().unwrap();
@@ -295,6 +296,7 @@ mod tests {
                 drop(unsafe { OwnedHandle::from_raw_handle(handle) });
                 true
             };
+            make_files_with(&token_for_files(User::Own).unwrap()).unwrap();
             for right in [THREAD_SET_CONTEXT, WRITE_DAC] {
                 for &thread in &threads {
                     // SAFETY: this passes no memory.
@@ -309,6 +311,8 @@ mod tests {
                     "{starter} {right:#x}"
                 );
             }
+            // SAFETY: no thread is named, which means this one, and no token takes off what it has.
+            check(unsafe { SetThreadToken(null(), null_mut()) }).unwrap();
             drop(goes_on);
             assert_eq!(started.wait().unwrap(), 0, "it can't use what is its own");
         }

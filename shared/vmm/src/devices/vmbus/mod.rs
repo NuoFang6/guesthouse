@@ -19,7 +19,7 @@ mod tests;
 pub(crate) use tests::check_resampled_offers;
 pub mod timesync;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -340,6 +340,7 @@ pub struct InMemoryVmbusChannel {
     host_to_guest: Mutex<VecDeque<VmbusPacket>>,
     host_to_guest_bytes: Mutex<usize>,
     guest_notifies: Mutex<u64>,
+    buffers: Mutex<HashMap<u32, GuestBuffer>>,
 }
 
 impl InMemoryVmbusChannel {
@@ -355,7 +356,13 @@ impl InMemoryVmbusChannel {
             host_to_guest: Mutex::new(VecDeque::new()),
             host_to_guest_bytes: Mutex::new(0),
             guest_notifies: Mutex::new(0),
+            buffers: Mutex::default(),
         })
+    }
+
+    /// The guest lends the device this by that handle.
+    pub fn lend(&self, handle: u32, buffer: GuestBuffer) {
+        self.buffers.lock().unwrap().insert(handle, buffer);
     }
 
     pub fn handle(self: &Arc<Self>) -> VmbusChannelHandle {
@@ -383,6 +390,10 @@ impl InMemoryVmbusChannel {
 }
 
 impl VmbusChannelTransport for InMemoryVmbusChannel {
+    fn guest_buffer(&self, handle: u32) -> Option<GuestBuffer> {
+        self.buffers.lock().unwrap().get(&handle).cloned()
+    }
+
     fn channel_id(&self) -> u32 {
         self.channel_id
     }

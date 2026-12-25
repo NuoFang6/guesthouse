@@ -89,7 +89,7 @@ impl Vm {
     }
 }
 
-struct Guest {
+pub(super) struct Guest {
     vcpu: WhpVcpu,
     vm: Vm,
 }
@@ -102,7 +102,7 @@ impl std::ops::Deref for Guest {
     }
 }
 
-fn segment(base: u64, limit: u32, attributes: u16) -> WHV_REGISTER_VALUE {
+pub(super) fn segment(base: u64, limit: u32, attributes: u16) -> WHV_REGISTER_VALUE {
     WHV_REGISTER_VALUE {
         Segment: WHV_X64_SEGMENT_REGISTER {
             Base: base,
@@ -179,7 +179,7 @@ fn vm_made_by(
 }
 
 /// A one-processor VM that starts `code` in real mode, with its data segment at `data_base`.
-fn guest(code: &[u8], data_base: u64) -> Option<Guest> {
+pub(super) fn guest(code: &[u8], data_base: u64) -> Option<Guest> {
     let vm = vm(1, code)?;
     let mut pio = PioRouterBuilder::new();
     pio.register(0x10, 4, Arc::clone(&vm.ports) as Arc<dyn PioDevice>);
@@ -192,7 +192,7 @@ fn guest(code: &[u8], data_base: u64) -> Option<Guest> {
 
 impl Guest {
     /// Run until the guest has written to a port `writes` times.
-    fn run_until_port_writes(&mut self, writes: usize) {
+    pub(super) fn run_until_port_writes(&mut self, writes: usize) {
         let canceller = self.vcpu.canceller();
         let (done, waiting) = mpsc::channel::<()>();
         // A guest that never gets there must fail the test, not hang it.

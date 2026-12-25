@@ -123,9 +123,8 @@ const TABLET_REPORT_DESC: &[u8] = &[
     0xc0, // End Collection
 ];
 
-/// The window of a Linux or Windows host sends the side buttons, the keypad and whole clicks through these
-/// devices. Guests on a Mac keep the devices they had.
-pub(super) const WINDOW_INPUT: bool = cfg!(any(target_os = "linux", windows));
+/// Host windows send the side buttons, keypad, ISO key 86, and whole clicks through these devices.
+pub(super) const WINDOW_INPUT: bool = true;
 const TABLET_BUTTONS: u8 = if WINDOW_INPUT { 5 } else { 3 };
 
 /// Relative USB HID mouse, as QEMU's `usb-mouse` (4 bytes: buttons, x i8, y i8, wheel i8).
@@ -202,7 +201,7 @@ fn build_hid_config_desc(subclass: u8, protocol: u8, report_len: u16, max_pkt: u
         0x03,
         (max_pkt & 0xff) as u8,
         (max_pkt >> 8) as u8,
-        10, // bInterval
+        4, // bInterval (2^(4-1) * 125 us = 1 ms at USB 2.0 High-Speed)
     ]
 }
 
@@ -815,7 +814,6 @@ mod tests {
         tablet.set_button(99, true);
         assert_eq!(next_buttons(&mut tablet), 0);
     }
-    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn each_button_has_its_own_bit_by_either_numbering() {
         // Left, right, middle, back, forward: the order of the bits.
@@ -830,7 +828,6 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn the_keys_of_a_whole_keyboard_have_usages_and_no_two_the_same() {
         // F1 to F12, the letters and digits, the keypad, and the 105th key, which German has < and > on.
@@ -910,5 +907,42 @@ mod tests {
         let reports: Vec<[u8; 4]> = std::iter::from_fn(|| mouse.next_report()).collect();
         assert_eq!(reports.iter().map(|report| i32::from(report[1] as i8)).sum::<i32>(), 1000);
         assert_eq!(reports.last().unwrap()[0], 0, "no button is held at the end");
+    }
+
+    #[test]
+    fn hid_config_descriptors_use_1khz_high_speed_polling_interval() {
+        let get_config = SetupPacket {
+            bm_request_type: 0x80,
+            b_request: REQ_GET_DESCRIPTOR,
+            w_value: u16::from(DESC_CONFIG) << 8,
+            w_index: 0,
+            w_length: 64,
+        };
+        let mut keyboard = UsbHidKeyboard::new();
+        let mut tablet = UsbHidTablet::new();
+        let mut mouse = UsbHidMouse::new();
+        let devices: [(&str, &mut dyn UsbDevice); 3] =
+            [("keyboard", &mut keyboard), ("tablet", &mut tablet), ("mouse", &mut mouse)];
+
+        for (name, dev) in devices {
+            let desc = match dev.handle_control(get_config, &[]) {
+                ControlResult::DataIn(bytes) => bytes,
+                other => panic!("{name}: expected config descriptor DataIn, got {other:?}"),
+            };
+            let mut offset = 0usize;
+            let mut found_interval = None;
+            while offset + 2 <= desc.len() {
+                let len = usize::from(desc[offset]);
+                assert!(len >= 2 && offset + len <= desc.len(), "{name}: malformed descriptor at {offset}");
+                if desc[offset + 1] == DESC_ENDPOINT {
+                    assert_eq!(len, 7, "{name}: endpoint descriptor length");
+                    assert_eq!(desc[offset + 2], 0x81, "{name}: interrupt IN endpoint address");
+                    assert_eq!(desc[offset + 3], 0x03, "{name}: interrupt transfer type");
+                    found_interval = Some(desc[offset + 6]);
+                }
+                offset += len;
+            }
+            assert_eq!(found_interval, Some(4), "{name}: expected bInterval = 4 (1 kHz at High-Speed)");
+        }
     }
 }

@@ -3,6 +3,7 @@
 //! exposing config-space offsets `192..224` (vGPU GUID, version, host LUID, hostcaps) to Windows.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::devices::vmbus::VmbusGuid;
 use crate::pci::bus::{
@@ -55,18 +56,39 @@ const VERSION: usize = 0xd0;
 const LUID: usize = 0xd4;
 const HOSTCAPS: usize = 0xdc;
 const END: usize = 0xe0;
+/// An entry of the capability list with nothing in it, not even a kind.
+const CAPABILITY: u8 = 0x40;
+const HAS_CAPABILITIES: u8 = 0x10;
+/// What a guest writes in the place of the host's number for the card. Windows writes nothing there.
+const GUEST_IS_LINUX: u32 = 1;
 const COMMAND_MASK: u16 = PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER | PCI_COMMAND_INTX_DISABLE;
 
 /// Synthetic PCIe Display 3D (`0x0302`) function paired with the GPU-PV VMBus vGPU channel.
 pub struct GpupvRenderPci {
     cfg: GpupvRenderConfig,
+    power_on: [u8; END],
     config: Mutex<[u8; END]>,
+    guest_abilities: AtomicU32,
 }
 
 impl GpupvRenderPci {
     pub fn new(cfg: GpupvRenderConfig) -> Self {
-        let config = Mutex::new(Self::power_on_config(&cfg));
-        Self { cfg, config }
+        let power_on = Self::power_on_config(&cfg);
+        Self { cfg, power_on, config: Mutex::new(power_on), guest_abilities: AtomicU32::new(0) }
+    }
+
+    /// The same with a capability list, which has one empty entry. On some hosts Windows drops a card without.
+    pub fn with_capability_list(cfg: GpupvRenderConfig) -> Self {
+        let mut card = Self::new(cfg);
+        card.power_on[0x06] |= HAS_CAPABILITIES;
+        card.power_on[0x34] = CAPABILITY;
+        card.config = Mutex::new(card.power_on);
+        card
+    }
+
+    /// Whether the guest has said so, which Linux does before it uses the card.
+    pub fn guest_is_linux(&self) -> bool {
+        self.guest_abilities.load(Ordering::Relaxed) & GUEST_IS_LINUX != 0
     }
 
     fn power_on_config(cfg: &GpupvRenderConfig) -> [u8; END] {
@@ -99,6 +121,10 @@ impl PciDevice for GpupvRenderPci {
             bytes[VERSION..LUID].copy_from_slice(&(val as u32).to_le_bytes());
             return;
         }
+        if usize::from(offset) == LUID && size == 4 {
+            self.guest_abilities.store(val as u32, Ordering::Relaxed);
+            return;
+        }
         for (i, byte) in val.to_le_bytes().into_iter().take(size).enumerate() {
             let pos = usize::from(offset) + i;
             match pos {
@@ -125,7 +151,8 @@ impl PciDevice for GpupvRenderPci {
     fn bar_write(&self, _bar: u8, _offset: u64, _size: usize, _val: u64) {}
 
     fn reset(&self) {
-        *self.config.lock().unwrap() = Self::power_on_config(&self.cfg);
+        *self.config.lock().unwrap() = self.power_on;
+        self.guest_abilities.store(0, Ordering::Relaxed);
     }
 }
 
@@ -192,6 +219,21 @@ mod tests {
         dev.reset();
         assert_eq!(dev.config_read(208, 4), u64::from(cfg.version));
         assert_eq!(dev.config_read(212, 8), cfg.luid);
+    }
+
+    #[test]
+    fn a_guest_says_that_it_is_linux_until_the_reset() {
+        let dev = GpupvRenderPci::with_capability_list(GpupvRenderConfig::default_at(BDF));
+        assert_eq!((dev.config_read(6, 2), dev.config_read(0x34, 1)), (0x10, 0x40));
+        assert_eq!(dev.config_read(0x40, 4), 0);
+        for (written, linux) in [(0, false), (1, true), (2, false), (3, true)] {
+            dev.config_write(212, 4, written);
+            assert_eq!(dev.guest_is_linux(), linux);
+        }
+        assert_eq!(dev.config_read(212, 8), GPUPV_RENDER_DEFAULT_LUID);
+        dev.reset();
+        assert!(!dev.guest_is_linux());
+        assert_eq!((dev.config_read(6, 2), dev.config_read(0x34, 1)), (0x10, 0x40));
     }
 
     #[test]
