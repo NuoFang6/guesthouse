@@ -1,7 +1,7 @@
 //! The case for Windows' jail: the test program runs itself jailed, and from inside it tries what
 //! the jail must allow and what it must refuse.
 
-use guesthouse_jail::windows::{Handles, Jail, applied};
+use guesthouse_jail::windows::{Applied, Handles, Jail, applied};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
@@ -14,15 +14,23 @@ use std::time::Duration;
 
 /// The first argument that makes the program the jailed side.
 const INSIDE: &str = "--inside-the-jail";
+/// What it should find there: every promise, or all but the one that a graphics card can't do with.
+const WHOLE: &str = "whole";
+pub const WITH_WIN32K: &str = "with-win32k";
 const PROFILE: &str = "guesthouse.jail-test";
 const CONNECT_SECONDS: u64 = 3;
 
 pub fn main() {
     let arguments: Vec<String> = env::args().skip(1).collect();
     if arguments.first().map(String::as_str) == Some(INSIDE) {
-        inside(Path::new(&arguments[1]), arguments[2].parse().unwrap());
+        inside(Path::new(&arguments[1]), arguments[2].parse().unwrap(), &arguments[3]);
         return;
     }
+    try_jail(&Jail::new(PROFILE), &[], "windows jail", WHOLE);
+}
+
+/// `first` are the arguments of a program in the jail that starts the one that tries, if it isn't that itself.
+pub fn try_jail(jail: &Jail, first: &[&str], name: &str, kind: &str) {
     let folder = env::temp_dir().join(format!("gh-jail-{}", process::id()));
     fs::create_dir_all(&folder).unwrap();
     fs::write(folder.join("theirs"), "theirs").unwrap();
@@ -43,8 +51,9 @@ pub fn main() {
         stderr: Some(OwnedHandle::from(child_errors)),
     };
     let program = env::current_exe().unwrap();
-    let arguments = [OsStr::new(INSIDE), folder.as_os_str(), OsStr::new(&port)];
-    let jailed = Jail::new(PROFILE).spawn(&program, &arguments, handles).unwrap();
+    let mut arguments: Vec<&OsStr> = first.iter().map(OsStr::new).collect();
+    arguments.extend([OsStr::new(INSIDE), folder.as_os_str(), OsStr::new(&port), OsStr::new(kind)]);
+    let jailed = jail.spawn(&program, &arguments, handles).unwrap();
     to_child
         .write_all(
             b"ping
@@ -59,7 +68,7 @@ pub fn main() {
 
     assert!(!applied().whole(), "the test's own process isn't jailed, so the check can tell");
     let passed = code == 0 && said.contains("pong");
-    println!("windows jail ... {}", if passed { "ok" } else { "FAILED" });
+    println!("{name} ... {}", if passed { "ok" } else { "FAILED" });
     assert!(
         passed,
         "the jailed side exited {code} and said:
@@ -68,12 +77,13 @@ pub fn main() {
 }
 
 #[allow(clippy::disallowed_methods)] // the line is the test's own
-fn inside(folder: &Path, port: u16) {
+fn inside(folder: &Path, port: u16, kind: &str) {
     let mut line = String::new();
     io::stdin().lock().read_line(&mut line).unwrap();
     assert_eq!(line.trim(), "ping", "its own input reaches it");
     let got = applied();
-    assert!(got.whole(), "Windows says the jail is all there: {got:?}");
+    assert_eq!(got.no_win32k_calls, kind == WHOLE);
+    assert!(Applied { no_win32k_calls: true, ..got }.whole(), "Windows says the rest is all there: {got:?}");
 
     assert!(refused(fs::read(folder.join("theirs"))), "a user's file can't be read");
     assert!(refused(fs::read(folder.join("packages"))), "nor one granted to all application packages");

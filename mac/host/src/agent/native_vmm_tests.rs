@@ -891,14 +891,13 @@ fn agent_refuses_native_start_when_kosm_helper_missing_for_nat_sound_or_virtiofs
             .unwrap();
     assert_eq!(ok_reply["ok"], true, "{ok_reply}");
     wait_for_state(&rx, "offline-clean", "running");
-    let offline_args: Vec<String> =
-        fs::read_to_string(store::run_folder(&machines, "offline-clean").join("fake-vmm.args"))
-            .unwrap()
-            .lines()
-            .map(str::to_owned)
-            .collect();
-    assert!(offline_args.windows(2).any(|w| w == ["--no-net", "1"]), "{offline_args:?}");
-    assert!(offline_args.windows(2).any(|w| w == ["--require-sandbox", "1"]), "{offline_args:?}");
+    let offline_args =
+        fs::read_to_string(store::run_folder(&machines, "offline-clean").join("fake-vmm.args")).unwrap();
+    let offline_args: Vec<&str> = offline_args.lines().collect();
+    for pair in [["--no-net", "1"], ["--xhci", "1"], ["--require-sandbox", "1"]] {
+        assert!(offline_args.windows(2).any(|w| w == pair), "missing {pair:?} in {offline_args:?}");
+    }
+    assert!(offline_args.windows(2).any(|w| w[0] == "--camera-sock" && w[1].ends_with("/camera.sock")));
     assert!(
         agent.handle(r#"{"v":1,"id":5,"op":"shutdown","machine":"offline-clean"}"#).contains(r#""ok":true"#)
     );

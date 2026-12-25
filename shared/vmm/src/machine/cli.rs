@@ -3,7 +3,7 @@
 
 use super::{
     BootOrder, DEFAULT_LINUX_PVG_SLOT, DEFAULT_VIRTIO_NET_MTU, DiskController, DiskCowMode, DiskSpec,
-    GuestOs, HypervMode, MachineConfig, NetCard, SmmMode,
+    GpuCardChoice, GuestOs, HypervMode, MachineConfig, NetCard, SmmMode, VideoCard, parse_pci_place,
 };
 use crate::virtio::blk::BlockFlushMode;
 use crate::virtio::net::parse_mac;
@@ -77,6 +77,9 @@ impl MachineConfig {
                 "--cpus" => {
                     let v = next_val("--cpus", &mut iter)?;
                     cfg.cpus = v.parse::<u32>().map_err(|_| format!("invalid --cpus '{v}'"))?;
+                }
+                "--nested" => {
+                    cfg.nested = parse_bool_flag("--nested", &next_val("--nested", &mut iter)?)?;
                 }
                 "--memory-mb" => {
                     let v = next_val("--memory-mb", &mut iter)?;
@@ -209,6 +212,9 @@ impl MachineConfig {
                 "--console-log" => {
                     cfg.console_log = Some(PathBuf::from(next_val("--console-log", &mut iter)?));
                 }
+                "--console-log-leave-out" => {
+                    cfg.console_log_leave_out = Some(next_val("--console-log-leave-out", &mut iter)?);
+                }
                 "--serial-sock" => {
                     cfg.serial_sock = Some(PathBuf::from(next_val("--serial-sock", &mut iter)?));
                 }
@@ -324,6 +330,20 @@ impl MachineConfig {
                 "--net-helper-handles" => {
                     cfg.net_helper_handles = Some(next_val("--net-helper-handles", &mut iter)?);
                 }
+                "--share-port" => {
+                    let v = next_val("--share-port", &mut iter)?;
+                    cfg.share_port = Some(parse_socket_port("--share-port", &v)?);
+                }
+                "--call-port" => {
+                    let v = next_val("--call-port", &mut iter)?;
+                    cfg.call_port = Some(parse_socket_port("--call-port", &v)?);
+                }
+                "--call-handles" => {
+                    cfg.call_handles = Some(next_val("--call-handles", &mut iter)?);
+                }
+                "--share-handles" => {
+                    cfg.share_handles = Some(next_val("--share-handles", &mut iter)?);
+                }
                 "--net-guestfwd" => {
                     let v = next_val("--net-guestfwd", &mut iter)?;
                     cfg.net_guestfwds.push(parse_net_guestfwd(&v)?);
@@ -381,6 +401,7 @@ impl MachineConfig {
                     let number = v.parse().map_err(|e| format!("invalid --frame-memory '{v}': {e}"))?;
                     cfg.frame_memory = Some(number);
                 }
+                "--video" => cfg.video = VideoCard::parse(&next_val("--video", &mut iter)?)?,
                 "--kvm-fd" => {
                     let v = next_val("--kvm-fd", &mut iter)?;
                     cfg.kvm_fd = Some(v.parse::<i32>().map_err(|_| format!("invalid --kvm-fd '{v}'"))?);
@@ -446,6 +467,25 @@ impl MachineConfig {
                 }
                 "--gpupv-vgpu-guid" => {
                     cfg.gpupv_vgpu_guid = Some(next_val("--gpupv-vgpu-guid", &mut iter)?);
+                }
+                "--gpu-card" => {
+                    cfg.gpu_card = Some(GpuCardChoice::parse(&next_val("--gpu-card", &mut iter)?)?);
+                }
+                "--gpu-card-at" => {
+                    let v = next_val("--gpu-card-at", &mut iter)?;
+                    cfg.gpu_card_at = Some(parse_pci_place("--gpu-card-at", &v)?);
+                }
+                "--gpu-starter-handles" => {
+                    cfg.gpu_starter_handles = Some(next_val("--gpu-starter-handles", &mut iter)?);
+                }
+                "--gpu-memory-mb" => {
+                    let v = next_val("--gpu-memory-mb", &mut iter)?;
+                    let mb = v.parse().map_err(|_| format!("invalid --gpu-memory-mb '{v}'"))?;
+                    cfg.gpu_memory_mb = Some(mb);
+                }
+                "--gpu-hold-submissions" => {
+                    let folder = next_val("--gpu-hold-submissions", &mut iter)?;
+                    cfg.gpu_hold_submissions = Some(PathBuf::from(folder));
                 }
                 "--vmbus-mmio-base" => {
                     let v = next_val("--vmbus-mmio-base", &mut iter)?;
@@ -523,6 +563,10 @@ fn parse_bool_flag(flag: &str, v: &str) -> Result<bool, String> {
         "0" | "false" | "off" | "no" => Ok(false),
         other => Err(format!("invalid {flag} '{other}' (expected 0 or 1)")),
     }
+}
+
+fn parse_socket_port(flag: &str, v: &str) -> Result<u32, String> {
+    v.parse().ok().filter(|port| *port != 0).ok_or_else(|| format!("invalid {flag} '{v}'"))
 }
 
 fn parse_u16_hex_or_dec(flag: &str, v: &str) -> Result<u16, String> {
@@ -616,6 +660,8 @@ Options:
   --smbios-oem <str>              Append SMBIOS Type 11 OEM string, e.g. ds=nocloud (repeatable)
   --run-dir <path>                Runtime directory (default for vmm.sock, vmm.pid, console.log)
   --cpus <N>                      Number of vCPUs (1..=64, default: 4)
+  --nested <0|1>                  Let the guest run virtual machines itself (Windows x86_64 and macOS ARM64 HVF
+                                  EL2 hosts only, default: 0). On Windows it can't have --hyperv on then
   --memory-mb <MiB>               Guest RAM size in MiB (default: 2048)
   --ipa-bits <36|40>              Guest IPA width override, macOS only (default: host max up to 40)
   --code <path>                   Read-only UEFI code flash image (edk2-aarch64-code.fd)
@@ -694,6 +740,12 @@ Options:
   --net-host-loopback <0|1>       Allow guest access to host loopback (default: 0)
   --net-restrict <0|1>            Let the guest reach nothing and only answer forwards (Windows, default: 0)
   --net-helper-handles <list>     Handles of a net helper that is running already, by number (Windows)
+  --share-port <port>             Hyper-V socket port where the guest finds the folders shared with it (Windows)
+  --share-handles <list>          Handles of the pipes to a folder server that is running already, by number,
+                                  for one connection each (Windows)
+  --call-port <port>              Hyper-V socket port on which this PC calls the guest (Windows)
+  --call-handles <list>           Handles of the pipes to the program that calls it, by number, for one
+                                  connection each (Windows)
   --net-guestfwd <ip:port:sock>   Forward guest TCP IP:port to host Unix socket (repeatable)
   --audio-rate <hz>               Kosm-Audio sample rate in Hz (default: 48000)
   --audio-channels <N>            Kosm-Audio channel count (1 or 2, default: 2)
@@ -701,10 +753,13 @@ Options:
   --audio-muted <0|1>             Kosm-Audio initial mute state (default: 0)
   --audio-capture <0|1>           Enable Kosm-Audio capture ring (default: 0)
   --console-log <path>            Serial console log file path (up to 16 MiB; on Linux with its newest end, on a Mac appended to)
+  --console-log-leave-out <text>  Leave each line out of that log from where it has this text (x86_64);
+                                  --serial-sock still gets it
   --serial-sock <path>            Interactive PL011 Unix stream socket path (0600, getpeereid); on Windows COM1
                                   on a pipe, by its full name, \\\\.\\pipe\\...
-  --virtio-serial <0|1>           Linux: attach a virtio-serial-pci controller, also without a port (default: 0)
-  --virtio-serial-port <name=sock> Linux: named port on that controller, served on a Unix socket (0600; repeatable)
+  --virtio-serial <0|1>           Attach a virtio-serial-pci controller, also without a port (default: 0); not on a Mac
+  --virtio-serial-port <name=sock> Named port on that controller, served on a Unix socket (0600; repeatable); on
+                                  Windows on a pipe, by its full name; not on a Mac
   --vmm-sock <path>               Control Unix socket path (default: <run-dir>/vmm.sock); on Windows a pipe's
                                   full name, and no default
   --pid-file <path>               PID file path (default: <run-dir>/vmm.pid)
@@ -719,6 +774,9 @@ Options:
   --frame-sock <path>             Linux ramfb guesthouse-frame-socket listener path; on Windows a pipe's full name,
                                   for the firmware's and the boot's picture
   --frame-memory <number>         Handle of the memory that viewers read the picture from (Windows, in a sandbox)
+  --video <firmware|hyperv>       The guest's screen: the firmware's, or beside it one that the guest can change the
+                                  size of. Windows and Linux bring drivers along for hyperv, which is on the VMBus
+                                  and needs --hyperv and --frame-sock (Windows, default: firmware)
   --kvm-fd <fd>                   Pre-opened /dev/kvm file descriptor (>= 3; Linux KVM)
   --ram-fd <fd>                   Pre-opened sealed memfd for guest RAM handover (>= 3; Linux KVM)
   --no-namespaces [0|1]           Skip unprivileged Linux user/net/ipc/uts namespace isolation
@@ -733,6 +791,17 @@ Options:
   --gpupv-render-version <u32>    GPU-PV protocol version for gpupv-render (default: 43)
   --gpupv-render-hostcaps <u32>   GPU-PV host capability mask for gpupv-render (default: 1)
   --gpupv-vgpu-guid <uuid>        Override vGPU instance GUID for gpupv-vgpu and gpupv-render
+  --gpu-card <whose>              Windows: the guest uses the PC's graphics card too: amd | nvidia (only tried on
+                                  one card so far) | standin (no card, for tests). Off unless given. With
+                                  --require-sandbox 1 it takes --gpu-starter-handles
+  --gpu-card-at <place>           Windows: where that card is on the PC's PCI bus, as bus:device.function in hex
+                                  such as 0b:00.0. Needed if the PC has more than one of this maker's
+  --gpu-starter-handles <list>    Windows: handles of the process that starts the guest's programs, which is
+                                  running already, by number
+  --gpu-memory-mb <MiB>           Windows: a value for sharing the card out between machines (1..=1048576, default: 3/4
+                                  of the card's own memory and 1/4 of what it may use of the PC's, or 4096 if that is
+                                  more and no more than half of all)
+  --gpu-hold-submissions <path>   Windows: record the guest's work for the card in this folder, and do none of it
   --vmbus-mmio-base <addr>        VMBus MMIO window guest physical base (default: 0x10000000000)
   --vmbus-mmio-size <bytes>       VMBus MMIO window size in bytes (default: 0x1000000000)
   --nvfwd-sock <path>             Out-of-process guesthouse-nvfwd-worker Unix socket (Linux NVIDIA guest)

@@ -7,12 +7,12 @@
 mod guest;
 
 use super::native_vmm_live::needs::{for_every_container, skipped, vmm_and_kernel};
-use super::native_vmm_live::own_name;
+use super::native_vmm_live::{free_ports, own_name};
 use super::network::{log, problems};
 use super::*;
 use guest::{Do, MIB, NOTHING, Piece, Said};
 use guesthouse_hcs::disk;
-use guesthouse_host_windows::native_vmm::Start;
+use guesthouse_host_windows::native_vmm::{HeldShares, Start};
 use guesthouse_host_windows::snapshots;
 use guesthouse_host_windows::windows::native_vmm::{self, Parts, Running};
 use std::collections::BTreeMap;
@@ -85,7 +85,9 @@ impl Machine {
             sound_helper: None,
             camera_helper: None,
             tpm: files.join("none"),
+            folders: files.join("none"),
             start: Some(start),
+            switch: None,
         };
         let running = Arc::new(Running::with(parts));
         let ends = Ends(Arc::clone(&running));
@@ -93,11 +95,11 @@ impl Machine {
             let running = Arc::clone(&running);
             Box::new(move |settings, sink, stop, ctl| {
                 let settings = BootSettings { jail: false, ..settings.clone() };
-                native_vmm::boot(&settings, sink, stop, ctl, &running)
+                native_vmm::boot(&settings, &HeldShares::default(), sink, stop, ctl, &running)
             })
         };
         let work = Pretend {
-            native_vmm: NativeVmm { available: true, reason: None },
+            native_vmm: platform_stands(HyperV::On).into(),
             linux_installer: Some(files.join("image.iso")),
             boots: Some(boots),
             real_disks: true,
@@ -112,11 +114,14 @@ impl Machine {
         }
 
         let service = Arc::clone(&setup.service);
-        let machine = NewMachine { card: Card::None, size_gb: SIZE_GB, ..new_machine(&setup, &NAME) };
+        let machine = NewMachine { card: Some(Card::None), size_gb: SIZE_GB, ..new_machine(&setup, &NAME) };
         assert_eq!(ask(&service, Request::Create { machine }).last(), Some(&Answer::Done { reason: None }));
         let settings =
             MachineSettings { network: false, vmm_backend: VmmBackend::Native, ..hardware(2048, Card::None) };
         assert_eq!(ask(&service, Request::Change { name: NAME.clone(), settings }), [Answer::Ok]);
+        // Not the one that every first machine gets: another service's test may run on this PC too.
+        let [ssh, _] = free_ports();
+        service.machines().lock().get_mut(NAME.as_str()).unwrap().settings.ssh_port = Some(ssh);
         // What a set-up machine has, in place of what the pretended setup made.
         let disk = service.machines().store.disk(&NAME);
         fs::remove_file(&disk).unwrap();

@@ -4,12 +4,14 @@
 
 #[cfg(windows)]
 mod awake;
+#[cfg(windows)]
+mod carried;
 mod dispatch;
 mod dns_tcp;
 mod dns_udp;
 mod fragments;
 #[cfg(windows)]
-mod given;
+pub(super) mod given;
 mod held;
 #[cfg(unix)]
 mod ping;
@@ -249,6 +251,8 @@ pub(crate) struct NetEngine {
 
     hostfwd_tcp: Vec<HostFwdTcpListener>,
     hostfwd_udp: Vec<HostFwdUdpSocket>,
+    #[cfg(windows)]
+    carried: Option<carried::Carried>,
     /// The TCP forwards wait for a slot, see `pause_forwards`.
     forwards_paused: bool,
     hostfwd_bound_ports: Vec<(u16, bool)>,
@@ -411,6 +415,8 @@ impl NetEngine {
             sockets: SocketSet::new(Vec::new()),
             hostfwd_tcp,
             hostfwd_udp,
+            #[cfg(windows)]
+            carried: None,
             forwards_paused: false,
             hostfwd_bound_ports,
             tcp_conns: HashMap::new(),
@@ -566,6 +572,9 @@ impl NetEngine {
 
             // 1. Flush any deferred RX frames before processing new work.
             self.dev.tx_sink.drain_deferred();
+            self.repeat_what_was_refused();
+            #[cfg(windows)]
+            self.deliver_carried();
 
             // 2. Drain guest TX rings directly into engine dispatch (clear cons_sleeping first).
             self.tx_rings.as_ref().expect("tx_rings present").clear_tx_sleeping();
@@ -716,6 +725,10 @@ impl NetEngine {
             timeout = Some(timeout.map_or(std_d, |cur| cur.min(std_d)));
         }
 
+        if self.dev.tx_sink.repeats.is_waiting() && self.dev.tx_sink.has_space_or_asks_for_it(frame_len) {
+            timeout = Some(Duration::ZERO);
+        }
+
         // Schedule timeout for pending/half-open TCP connections so they are reaped promptly.
         let now_awake = ConnectionInstant::now();
         for conn in self.tcp_conns.values() {
@@ -768,6 +781,7 @@ impl NetEngine {
             }
             self.sockets.remove(conn.smol_handle);
         }
+        self.dev.tx_sink.repeats.clear();
         self.tcp_tuples.clear();
         self.tcp_buf_bytes = 0;
         self.ready_tcp_ids.clear();
@@ -792,10 +806,15 @@ impl NetEngine {
         for u in &mut self.hostfwd_udp {
             u.sessions.clear();
         }
+        #[cfg(windows)]
+        if let Some(carried) = &mut self.carried {
+            carried.forget_all();
+        }
     }
 }
 
 #[cfg(all(test, windows))]
 pub(super) fn test_tcp_client(port: u16) -> io::Result<crate::fd::OwnedFd> {
-    sockets::open_tcp_client(sockets::TcpTarget::V4(Ipv4Addr::LOCALHOST, port), None).map(|(fd, _)| fd)
+    let target = sockets::TcpTarget::V4(Ipv4Addr::LOCALHOST, port);
+    sockets::open_tcp_client(target, None, false).map(|(fd, _)| fd)
 }

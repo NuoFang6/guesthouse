@@ -1,6 +1,7 @@
 //! What runs a machine: Hyper-V, or Guesthouse's own VMM, `guesthouse-vmm`. The second is new, and only
 //! runs a machine whose person turned it on.
 
+use crate::HyperV;
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// What runs a machine, in the word the Linux host has for its own VMM too.
@@ -36,6 +37,14 @@ pub struct NativeVmm {
     /// the app doesn't show it.
     #[serde(default)]
     pub reason: Option<String>,
+    /// Where Windows' feature that it runs on stands, in the cases that Hyper-V's has. It isn't said where a part of
+    /// the VMM isn't installed, as turning the feature on wouldn't help there.
+    #[serde(default, deserialize_with = "crate::hyper_v_or_unsaid", skip_serializing_if = "is_unsaid")]
+    pub platform: HyperV,
+}
+
+fn is_unsaid(platform: &HyperV) -> bool {
+    *platform == HyperV::Unsaid
 }
 
 #[cfg(test)]
@@ -76,5 +85,16 @@ mod tests {
             panic!("a status")
         };
         assert!(!native_vmm.available);
+        assert_eq!(native_vmm.platform, HyperV::Unsaid);
+    }
+
+    #[test]
+    fn where_windows_feature_stands_is_only_sent_where_it_is_known() {
+        let sent = |platform| serde_json::to_value(NativeVmm { platform, ..NativeVmm::default() }).unwrap();
+        assert_eq!(sent(HyperV::Unsaid), json!({"available": false, "reason": null}));
+        assert_eq!(sent(HyperV::Off)["platform"], json!({"state": "off"}));
+        // A case that this version doesn't know.
+        let newer = json!({"available": false, "reason": "x", "platform": {"state": "sideways"}});
+        assert_eq!(serde_json::from_value::<NativeVmm>(newer).unwrap().platform, HyperV::Unsaid);
     }
 }

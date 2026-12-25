@@ -69,6 +69,11 @@ fn main() -> ExitCode {
         return kosm_bus_host::net::run_net_helper().map_or(ExitCode::FAILURE, |()| ExitCode::SUCCESS);
     }
 
+    #[cfg(windows)]
+    if let Some(done) = std::env::args_os().nth(1).and_then(|arg| guesthouse_gpupv::run_as(&arg)) {
+        return done.map_or(ExitCode::FAILURE, |()| ExitCode::SUCCESS);
+    }
+
     let outcome = match MachineConfig::parse_args(std::env::args().skip(1)) {
         Ok(o) => o,
         Err(err) => {

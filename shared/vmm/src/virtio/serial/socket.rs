@@ -60,6 +60,16 @@ impl PortSocket {
         self.client.as_ref().is_some_and(|client| client.gone)
     }
 
+    /// Whether one that is gone keeps the next one out. Here that one waits at the listener, and is seen.
+    pub fn is_overdue(&self) -> bool {
+        false
+    }
+
+    /// Whether nothing of the client's is left to drop. On a Unix socket nothing is dropped.
+    pub fn drop_input(&mut self, _chunk: &mut [u8]) -> bool {
+        true
+    }
+
     /// When a listener that failed is tried again.
     pub fn retry(&self) -> Option<Instant> {
         self.retry

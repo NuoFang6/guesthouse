@@ -5,7 +5,8 @@
 # vdd_settings.xml and sign-and-install.ps1, whose top says what its certificate means. Where Guesthouse
 # Tools has installed the same helper or the same build in C:\Program Files\Guesthouse, signed, the host
 # gives none of it, and this uses the installed one: the driver's folder there is idd\, with its own
-# sign-and-install.ps1 and the release's catalog.
+# sign-and-install.ps1 and the release's catalog. With no-driver.txt beside this script, the guest is on
+# Guesthouse's own VMM, which shows the screen itself, and only the helper is set up.
 $displayFolder = 'C:\Guesthouse\display'
 $installed = Join-Path $env:ProgramFiles 'Guesthouse'
 $installedDriver = Join-Path $installed 'idd'
@@ -113,7 +114,8 @@ function Get-DisplayState {
         "helper task: $(if ($task) { $task.State } else { 'none' }), last result $last, running in: $($helpers -join ', ')"
 }
 
-try { Send-Line "display: $(Install-Display)" } catch { Send-Line "display: driver failed: $($_.Exception.Message)" }
+if (Test-Path -LiteralPath (Join-Path $displayFolder 'no-driver.txt')) { Send-Line 'display: only the helper, as the VMM shows the screen' }
+else { try { Send-Line "display: $(Install-Display)" } catch { Send-Line "display: driver failed: $($_.Exception.Message)" } }
 try { Send-Line "display: $(Set-DisplayHelper)" } catch { Send-Line "display: helper failed: $($_.Exception.Message)" }
 Start-Sleep -Seconds 3
 try { Send-Line "display: $(Get-DisplayState)" } catch { Send-Line "display: state unknown: $($_.Exception.Message)" }

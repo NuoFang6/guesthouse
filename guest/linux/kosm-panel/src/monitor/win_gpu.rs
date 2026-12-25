@@ -1,6 +1,6 @@
 //! The Kosmodrom device page in a Windows guest. ruxnwddm, the display driver, maps it read-only
 //! for a Kosmodrom context of a kernel device of this process's (escape KOSM_OPEN); `gpu` reads the
-//! Mac's GPU word from it. This context never draws and never submits anything. The escapes' private
+//! Mac's GPU word and chip name from it. This context never draws and never submits anything. The escapes' private
 //! data are filled and read here as bytes, at the offsets of `ruxnwddm_escape.h`, so that they are
 //! tested on any system; `DevicePage` sends them on Windows.
 

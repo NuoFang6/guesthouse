@@ -18,9 +18,9 @@ use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_MORE_DATA,
-    ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, LUID, LocalFree, WAIT_OBJECT_0,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING,
+    ERROR_MORE_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED, GetLastError,
+    HANDLE, INVALID_HANDLE_VALUE, LUID, LocalFree, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
@@ -37,7 +37,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+use windows_sys::Win32::System::Pipes::{GetNamedPipeServerProcessId, PeekNamedPipe};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentThread, OpenProcess, OpenProcessToken, OpenThreadToken,
     PROCESS_QUERY_LIMITED_INFORMATION, SetThreadToken, WaitForSingleObject,
@@ -178,11 +178,26 @@ impl SerialPort {
 
     /// The same, for a pipe that others open too: it's tried again until `end` while every place is taken.
     pub fn open_by(pipe: &str, servers: &[Server], end: Instant) -> Result<SerialPort, OpenError> {
+        Self::open_while(&[ERROR_PIPE_BUSY], pipe, servers, end)
+    }
+
+    /// The same, for a pipe that its server may be yet to make.
+    pub fn open_once_there(pipe: &str, servers: &[Server], end: Instant) -> Result<SerialPort, OpenError> {
+        Self::open_while(&[ERROR_PIPE_BUSY, ERROR_FILE_NOT_FOUND], pipe, servers, end)
+    }
+
+    /// Tries again until `end` while Windows says one of `passing`.
+    fn open_while(
+        passing: &[u32],
+        pipe: &str,
+        servers: &[Server],
+        end: Instant,
+    ) -> Result<SerialPort, OpenError> {
+        let passes =
+            |error: &io::Error| error.raw_os_error().is_some_and(|error| passing.contains(&(error as u32)));
         loop {
             match Self::open(pipe, servers) {
-                Err(OpenError::Io(error))
-                    if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) && Instant::now() < end =>
-                {
+                Err(OpenError::Io(error)) if passes(&error) && Instant::now() < end => {
                     std::thread::sleep(TAKEN_POLL);
                 }
                 opened => return opened,
@@ -193,6 +208,15 @@ impl SerialPort {
     /// A pipe that somebody this program trusts opened as [`SerialPort::open`] does, and gave it.
     pub fn from_opened(pipe: OwnedHandle) -> SerialPort {
         SerialPort { pipe: pipe.into() }
+    }
+
+    /// Whether the other end has gone, or has let go of this one. Nothing is read, and nothing waited for.
+    pub fn has_ended(&self) -> bool {
+        // SAFETY: the pipe is open, and nothing is asked for but whether it can be read.
+        let there = unsafe {
+            PeekNamedPipe(self.pipe.as_raw_handle(), null_mut(), 0, null_mut(), null_mut(), null_mut())
+        };
+        there == 0
     }
 
     /// Ends each read and write that waits now on another thread, as an error there. One that starts right

@@ -6,6 +6,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -43,6 +44,28 @@ pub struct VmStatus {
     pub total_vcpus: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_reason: Option<String>,
+}
+
+/// Virtual ACPI AC adapter and battery state reported via `status` and updated via `power_state`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PowerState {
+    pub ac_online: bool,
+    pub battery_present: bool,
+    pub battery_percent: u8,
+    pub charging: bool,
+    pub critical: bool,
+}
+
+impl Default for PowerState {
+    fn default() -> Self {
+        Self {
+            ac_online: true,
+            battery_present: false,
+            battery_percent: 100,
+            charging: false,
+            critical: false,
+        }
+    }
 }
 
 /// Cumulative block-device transfer counters reported by `{"op": "blockstats"}`.
@@ -190,6 +213,17 @@ pub trait VmControlTarget: Send + Sync {
         None
     }
 
+    /// How long ago a key was last pressed through any of the VM's sockets, where that is kept.
+    fn last_key(&self) -> Option<Duration> {
+        None
+    }
+
+    /// Whether the guest's system has written to the serial port, not counting its firmware and what that starts first.
+    /// `None` if the VMM can't tell the two apart.
+    fn system_said(&self) -> Option<bool> {
+        None
+    }
+
     /// Whether the VM has a mouse that moves by steps beside its tablet, which a captured pointer needs.
     fn has_relative_mouse(&self) -> bool {
         false
@@ -266,6 +300,16 @@ pub trait VmControlTarget: Send + Sync {
     /// Detach a previously attached host USB device (`usb_detach` RPC).
     fn usb_detach(&self, _device_id: &str) -> Result<(), String> {
         Err("USB passthrough is not enabled on this machine.".to_string())
+    }
+
+    /// Current virtual ACPI AC/battery power state, if supported by this VM.
+    fn power_state(&self) -> Option<PowerState> {
+        None
+    }
+
+    /// Update virtual ACPI AC/battery power state and notify the guest if it changed (`power_state` RPC).
+    fn set_power_state(&self, _state: PowerState) -> Result<PowerState, String> {
+        Err("power_state is not supported".to_owned())
     }
 }
 

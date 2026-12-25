@@ -5,6 +5,10 @@
 //! another machine's among them, and take the handles that one was given. So each start gets a list of its own.
 //! The program's container is not in it. In its place is a capability that only this start has and that opens
 //! nothing else, as the program couldn't open what is its own otherwise, not even the pipes it makes.
+//!
+//! A program that uses the graphics card for one of a guest's is started from in a container, and can have no
+//! capability that its starter lacks. It has a container that no other start has while it runs, and so its list
+//! names that.
 
 use super::{check, machine, own_token, token_information, wide};
 use std::ffi::OsStr;
@@ -31,15 +35,29 @@ const SE_GROUP_ENABLED: u32 = 4;
 /// The user is named as the owner. Where an elevated program starts this one, the administrators would be that
 /// otherwise, and the program couldn't open its own process: it runs as the user, and is in that group only for
 /// what the group is denied. The owner has an entry, as Windows lets one that has none read the list and
-/// change it.
-fn access_text(user: &str, capability: &str) -> String {
-    format!("O:{user}D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GA;;;{capability})")
+/// change it. `rights` are the program's.
+fn access_text(user: &str, own: &str, rights: &str) -> String {
+    format!("O:{user}D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;{rights};;;{own})")
 }
 
 /// The same for a program that runs as another user than its starter. Windows lets a service name nobody but itself
 /// as the owner, so that user has an entry instead.
 fn access_text_for(user: &str, capability: &str) -> String {
     format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{user})(A;;GA;;;{capability})")
+}
+
+/// The same for a program that runs as a person for whom another started it: the system, whoever started it, and none
+/// of the person's own programs, though they run as the same user.
+///
+/// The person is the owner of the threads that it makes, and Windows would let an owner change the list. The entry for
+/// the owner is there to say that they may only read it.
+fn access_text_for_another(starter: &str) -> String {
+    format!("D:P(A;;GA;;;SY)(A;;GA;;;{starter})(A;;RC;;;OW)")
+}
+
+/// The user that this process runs as.
+pub fn own_user() -> io::Result<String> {
+    user_of(&own_token(TOKEN_QUERY)?)
 }
 
 /// The user of the token.
@@ -49,33 +67,57 @@ fn user_of(token: &OwnedHandle) -> io::Result<String> {
     machine::text(unsafe { (*found.as_ptr().cast::<TOKEN_USER>()).User.Sid })
 }
 
-/// One start's capability, and the access list that names it. Both are freed when dropped.
+/// What only one start has, and the access list that names it. Both are freed when dropped.
 pub struct OwnAccess {
-    capability: PSID,
+    /// A capability, or a container.
+    named: PSID,
     descriptor: PSECURITY_DESCRIPTOR,
 }
 
 impl OwnAccess {
     pub fn new() -> io::Result<Self> {
-        Self::with(&own_token(TOKEN_QUERY)?, access_text)
+        let user = own_user()?;
+        Self::with(|capability| access_text(&user, capability, "GA"))
     }
 
     /// The same for a program that runs as the user of `token`.
     pub fn for_user(token: &OwnedHandle) -> io::Result<Self> {
-        Self::with(token, access_text_for)
+        let user = user_of(token)?;
+        Self::with(|capability| access_text_for(&user, capability))
     }
 
-    fn with(user: &OwnedHandle, access_text: fn(&str, &str) -> String) -> io::Result<Self> {
+    /// For a program that runs as a person for whom `starter`, a SID, starts it.
+    pub fn for_another(starter: &str) -> io::Result<Self> {
+        Self::with(|_| access_text_for_another(starter))
+    }
+
+    /// `text` makes the list, for the capability that it's given.
+    fn with(text: impl FnOnce(&str) -> String) -> io::Result<Self> {
         let mut number = LUID::default();
         // SAFETY: `number` is a place for the answer, which Windows gives once until this PC restarts.
         check(unsafe { AllocateLocallyUniqueId(&mut number) })?;
         // In the form of the capabilities that Windows makes of a name, of which it has none like this one.
         let capability = format!("S-1-15-3-1024-{}-{}-0-0-0-0-0-0", number.LowPart, number.HighPart as u32);
-        let mut own = OwnAccess { capability: null_mut(), descriptor: null_mut() };
-        let text = wide(OsStr::new(&capability))?;
+        Self::listing(&capability, &text(&capability))
+    }
+
+    /// The list that names `sid`, which is for the caller to give to nobody else.
+    pub fn naming(sid: &str) -> io::Result<Self> {
+        Self::with_rights(sid, "GA")
+    }
+
+    /// The same with no more than these rights for `sid`, as Windows writes them in such a list.
+    pub fn with_rights(sid: &str, rights: &str) -> io::Result<Self> {
+        Self::listing(sid, &access_text(&own_user()?, sid, rights))
+    }
+
+    /// `list` in Windows' own words, and `sid` for whoever is to have what it names.
+    fn listing(sid: &str, list: &str) -> io::Result<Self> {
+        let mut own = OwnAccess { named: null_mut(), descriptor: null_mut() };
+        let sid = wide(OsStr::new(sid))?;
         // SAFETY: the text ends in a zero, and `own` has a place for the SID.
-        check(unsafe { ConvertStringSidToSidW(text.as_ptr(), &mut own.capability) })?;
-        let list = wide(OsStr::new(&access_text(&user_of(user)?, &capability)))?;
+        check(unsafe { ConvertStringSidToSidW(sid.as_ptr(), &mut own.named) })?;
+        let list = wide(OsStr::new(list))?;
         // SAFETY: the text ends in a zero, `own` has a place for the descriptor, and its size isn't asked for.
         check(unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -90,7 +132,7 @@ impl OwnAccess {
 
     /// The capability, for the start. It must not outlive this.
     pub fn capability(&self) -> SID_AND_ATTRIBUTES {
-        SID_AND_ATTRIBUTES { Sid: self.capability, Attributes: SE_GROUP_ENABLED }
+        SID_AND_ATTRIBUTES { Sid: self.named, Attributes: SE_GROUP_ENABLED }
     }
 
     /// The list, for the process and its first thread as they are made. It must not outlive this.
@@ -130,7 +172,7 @@ impl Drop for OwnAccess {
     fn drop(&mut self) {
         // SAFETY: both came from calls that say to free them with LocalFree, which takes a null as well.
         unsafe {
-            LocalFree(self.capability);
+            LocalFree(self.named);
             LocalFree(self.descriptor);
         }
     }
@@ -150,7 +192,7 @@ mod tests {
         let token = machine::less_of(&own, WinBuiltinAdministratorsSid).unwrap();
         let user = user_of(&own).unwrap();
         // The check wants a group too, and access in numbers.
-        let list = access_text(&user, "S-1-15-3-1024-1-2-0-0-0-0-0-0");
+        let list = access_text(&user, "S-1-15-3-1024-1-2-0-0-0-0-0-0", "GA");
         let list = list.replace("D:P", "G:SYD:P").replace("GA", "1");
         assert!(may_read(&token, &list).unwrap(), "{list}");
         let administrators = list.replace(&user, "BA");

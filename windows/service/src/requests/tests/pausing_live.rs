@@ -160,6 +160,8 @@ fn goes_on(called: &str, seconds: [u64; 2]) {
         sound_helper: None,
         camera_helper: None,
         tpm: files_at.join("none"),
+        folders: files_at.join("none"),
+        switch: None,
         start: Some(start),
     };
     let running = Arc::new(Running::with(parts));
@@ -170,7 +172,7 @@ fn goes_on(called: &str, seconds: [u64; 2]) {
         let running = Arc::clone(&running);
         Box::new(move |settings, sink, stop, ctl| {
             let settings = BootSettings { jail: false, ..settings.clone() };
-            native_vmm::boot(&settings, sink, stop, ctl, &running)
+            native_vmm::boot(&settings, &HeldShares::default(), sink, stop, ctl, &running)
         })
     };
     let pauses: Box<Pauses> = {
@@ -178,7 +180,7 @@ fn goes_on(called: &str, seconds: [u64; 2]) {
         Box::new(move |id, on, sink| running.pause(id, on, sink))
     };
     let work = Pretend {
-        native_vmm: NativeVmm { available: true, reason: None },
+        native_vmm: platform_stands(HyperV::On).into(),
         linux_installer: Some(files_at.join("image.iso")),
         boots: Some(boots),
         pauses: Some(pauses),
@@ -193,7 +195,7 @@ fn goes_on(called: &str, seconds: [u64; 2]) {
     }
 
     let service = &setup.service;
-    let machine = NewMachine { card: Card::None, ..new_machine(&setup, name) };
+    let machine = NewMachine { card: Some(Card::None), ..new_machine(&setup, name) };
     assert_eq!(ask(service, Request::Create { machine }).last(), Some(&Answer::Done { reason: None }));
     let free = PORTS.map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
     let ports = free.map(|listener| listener.local_addr().unwrap().port());

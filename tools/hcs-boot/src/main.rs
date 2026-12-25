@@ -147,6 +147,7 @@ impl Options {
             edition: self.edition.clone(),
             size_gb: self.size_gb,
             gpu: self.gpu_choice(),
+            room_for: None,
             desktop: self.desktop,
         }
     }
@@ -175,7 +176,6 @@ impl Options {
             // Sharing a folder or the screen, forwarding a port, and bridging are the app's, through the service.
             shares: Vec::new(),
             forwards: Vec::new(),
-            remote_view: false,
             bridge: None,
             // The loopback's port for SSH is the service's, as it keeps each machine's.
             ssh_port: self.ssh_port,

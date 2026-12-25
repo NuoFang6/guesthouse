@@ -81,6 +81,8 @@ fn what_cannot_be_paused_is_refused_with_why() {
     stop(service, "win");
 
     assert_eq!(change(service, native()), [Answer::Ok]);
+    // It can't be given one there, but may have it from before.
+    service.machines().lock().get_mut("win").unwrap().settings.card = Card::Default;
     start_and_run(service, "win");
     assert!(refused_with(&pause(service)).contains("graphics card"));
     let disk = service.machines().store.disk("win");

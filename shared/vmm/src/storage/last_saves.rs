@@ -18,13 +18,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// The app kills a machine 20 s after it has asked for its end.
-const LIMIT: Duration = Duration::from_secs(15);
+use guesthouse_basics::awake::Patience;
+
+/// Whoever runs a machine ends its process a while later than this after it has asked for its end: the app after 20 s,
+/// and Windows' service after 17.
+pub const LIMIT: Duration = Duration::from_secs(15);
 /// What the vCPUs get of that to end by themselves. The disks nobody waits for are saved then anyhow.
 const VCPUS: Duration = Duration::from_secs(3);
-/// How much of that goes by at most without a look. Windows' clock goes on while the PC sleeps, and nothing is saved
-/// then, so no wait counts for more than it was to take.
-const LOOK: Duration = Duration::from_millis(250);
 /// The exit status of a machine that could not save everything: `EX_IOERR` of `sysexits.h`.
 pub const EXIT_NOT_SAVED: i32 = 74;
 
@@ -184,30 +184,14 @@ impl LastSaves {
         }
     }
 
-    /// Waits while `open` holds, for `time` at most. How much of it has gone by.
-    fn wait_within(
-        &self,
-        time: Duration,
-        clock: &impl Fn() -> Instant,
-        open: impl Fn(&State) -> bool,
-    ) -> (MutexGuard<'_, State>, Duration) {
-        let (mut st, mut gone) = (self.state(), Duration::ZERO);
-        while open(&st) && gone < time {
-            let look = LOOK.min(time - gone);
-            let began = clock();
-            st = self.changed.wait_timeout(st, look).unwrap_or_else(|e| e.into_inner()).0;
-            gone += clock().saturating_duration_since(began).min(look);
-        }
-        (st, gone)
-    }
-
     /// An error says what the machine must not wait for any longer.
     fn watch(self: &Arc<Self>, clock: impl Fn() -> Instant) -> Result<(), String> {
-        let (st, gone) = self.wait_within(self.vcpus, &clock, |st| !st.vcpus_ended);
-        drop(st);
+        let mut patience = Patience::by(&clock, self.vcpus);
+        drop(patience.wait_on(&self.changed, self.state(), |st| !st.vcpus_ended));
         self.begin();
-        let time = self.limit.saturating_sub(gone);
-        let (st, _) = self.wait_within(time, &clock, |st| !st.vcpus_ended || st.left != 0);
+        let time = self.limit.saturating_sub(self.vcpus - patience.left());
+        let open = |st: &State| !st.vcpus_ended || st.left != 0;
+        let st = Patience::by(&clock, time).wait_on(&self.changed, self.state(), open);
         if st.vcpus_ended && st.left == 0 {
             // Whoever ends the machine hears in `wait` what could not be saved.
             return Ok(());
@@ -275,9 +259,9 @@ pub(crate) mod tests {
         let saves = LastSaves::within(vec![slow], LONG, LONG);
         let ending = Arc::clone(&saves);
         let ends = thread::spawn(move || {
-            thread::sleep(LOOK * 2);
+            thread::sleep(SOON);
             ending.vcpus_have_ended();
-            thread::sleep(LOOK * 2);
+            thread::sleep(SOON);
             answer.send(()).unwrap();
         });
         // An hour goes by between any two looks, before the vCPUs have ended and after it.

@@ -4,6 +4,7 @@
 
 mod connection;
 mod guest_buffers;
+mod sockets;
 
 use super::proto::{le16, le32, le64};
 use super::*;

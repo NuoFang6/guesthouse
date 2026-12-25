@@ -33,6 +33,8 @@ pub const ALSO_ENDED: &[(&str, &str)] = &[("GuesthouseResize.exe", "the display 
 /// The install folder's folders that hold only this version's files.
 pub const OWN_FOLDERS: &[&str] = &["driver", "Kosmodrom", "media"];
 pub const OWN_PROGRAMS: &[&str] = &[];
+/// Nothing asks whether an install got to its end.
+pub const WHOLE: Option<&str> = None;
 
 /// It keeps nothing of the person's.
 pub const KEEPS_MACHINES: bool = false;

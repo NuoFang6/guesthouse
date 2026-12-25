@@ -98,7 +98,7 @@ impl PciSlotPlan {
         // sits after disks and before removable CD-ROM/USB controllers so adding/removing
         // installation media never shifts GPU PCI BDFs, while preserving every existing BDF
         // identically when unused.
-        let gpupv_render_bdf = if cfg.gpupv_enabled() {
+        let gpupv_render_bdf = if cfg.gpupv_enabled() || cfg.gpu_card.is_some() {
             Some(alloc_from(&mut used_mask, 6, "no free PCI bus 0 slot for gpupv-render")?)
         } else {
             None

@@ -213,6 +213,8 @@ pub const fn intid_to_dt_ppi(intid: u32) -> u32 {
 
 /// ARM PMU virtual overflow PPI INTID (`HV_GIC_INT_PERFORMANCE_MONITOR`, BSA PPI 23).
 pub const INTID_PMU: u32 = 23;
+/// ARM GICv3 virtual CPU interface maintenance PPI INTID (`HV_GIC_INT_MAINTENANCE`, BSA PPI 25).
+pub const INTID_GIC_MAINT: u32 = 25;
 
 /// ARM generic timer PPI INTIDs (BSA / Apple Silicon GICv3).
 pub const INTID_TIMER_NS_EL2: u32 = 26;
@@ -298,6 +300,7 @@ mod tests {
         assert_eq!(TPM_CRB_CTRL_AREA_IPA, 0x090A_0040);
         assert_eq!(TPM_CRB_DATA_BUFFER_IPA, 0x090A_0080);
         assert_eq!(intid_to_dt_ppi(INTID_PMU), 7);
+        assert_eq!(intid_to_dt_ppi(INTID_GIC_MAINT), 9);
         assert_eq!(intid_to_dt_ppi(INTID_TIMER_S_EL1), 13);
         assert_eq!(intid_to_dt_ppi(INTID_TIMER_NS_EL1), 14);
         assert_eq!(intid_to_dt_ppi(INTID_TIMER_VIRT), 11);

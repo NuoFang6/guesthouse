@@ -40,6 +40,13 @@ fn architectural_and_gic_constants_match_sdk_headers() {
     assert_eq!(sys::HV_SYS_REG_ID_AA64ISAR2_EL1, 0xc032);
     assert_eq!(sys::HV_SYS_REG_ID_AA64MMFR3_EL1, 0xc03b);
     assert_eq!(sys::HV_SYS_REG_ID_AA64MMFR4_EL1, 0xc03c);
+    assert_eq!(sys::HV_SYS_REG_SMPRI_EL1, 0xc094);
+    assert_eq!(sys::HV_SYS_REG_SMCR_EL1, 0xc096);
+    assert_eq!(sys::HV_SYS_REG_APIAKEYLO_EL1, 0xc108);
+    assert_eq!(sys::HV_SYS_REG_APGAKEYHI_EL1, 0xc119);
+    assert_eq!(sys::HV_SYS_REG_SCXTNUM_EL1, 0xc687);
+    assert_eq!(sys::HV_SYS_REG_TPIDR2_EL0, 0xde85);
+    assert_eq!(sys::HV_SYS_REG_SCXTNUM_EL0, 0xde87);
 
     assert_eq!(sys::HV_REG_X0, 0);
     assert_eq!(sys::HV_REG_FP, 29);
@@ -84,6 +91,14 @@ fn ffi_struct_layouts_match_arm64_abi() {
 
     assert_eq!(size_of::<sys::hv_simd_fp_uchar16_t>(), 16);
     assert_eq!(align_of::<sys::hv_simd_fp_uchar16_t>(), 16);
+
+    assert_eq!(size_of::<sys::hv_vcpu_sme_state_t>(), 2);
+    assert_eq!(align_of::<sys::hv_vcpu_sme_state_t>(), 1);
+    assert_eq!(offset_of!(sys::hv_vcpu_sme_state_t, streaming_sve_mode_enabled), 0);
+    assert_eq!(offset_of!(sys::hv_vcpu_sme_state_t, za_storage_enabled), 1);
+    let default_sme = sys::hv_vcpu_sme_state_t::default();
+    assert!(!default_sme.streaming_sve_mode_enabled);
+    assert!(!default_sme.za_storage_enabled);
 
     let raw = sys::hv_vcpu_exit_t {
         reason: sys::HV_EXIT_REASON_EXCEPTION,
@@ -135,8 +150,17 @@ fn dlsym_optional_symbols_match_host_macos_version() {
     };
     assert_eq!(rc, 0, "sysctlbyname(kern.osproductversion) failed");
     let version_str = core::str::from_utf8(&buf[..len.saturating_sub(1)]).unwrap_or("");
-    let major: u32 = version_str.split('.').next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let mut parts = version_str.split('.');
+    let major: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let minor: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
 
+    sys::pre_resolve_optional_symbols();
+
+    if (major, minor) >= (15, 2) {
+        assert!(sys::has_sme_symbols(), "expected macOS 15.2+ SME symbols on macOS {version_str}");
+        assert!(sys::has_sme_max_svl_symbol());
+        assert!(sys::has_sme_state_symbols());
+    }
     if major >= 26 {
         assert!(
             sys::has_ipa_granule_symbols(),
@@ -216,6 +240,9 @@ fn fake_hypervisor_memory_regs_gic_and_exits() {
     let qval = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
     vcpu.set_simd_fp_reg(sys::HV_SIMD_FP_REG_Q5, qval).unwrap();
     assert_eq!(vcpu.simd_fp_reg(sys::HV_SIMD_FP_REG_Q5), Ok(qval));
+    let sme = sys::hv_vcpu_sme_state_t { streaming_sve_mode_enabled: true, za_storage_enabled: true };
+    vcpu.set_sme_state(&sme).unwrap();
+    assert_eq!(vcpu.sme_state(), Ok(sme));
     assert_eq!(vcpu.enable_tso(), Ok(true));
     assert_eq!(vcpu.sys_reg(sys::HV_SYS_REG_ACTLR_EL1), Ok(ACTLR_EL1_ENTSO));
 

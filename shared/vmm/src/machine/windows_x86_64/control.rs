@@ -5,8 +5,8 @@
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -19,7 +19,7 @@ use crate::control::held::InputOrder;
 use crate::control::qmp_pipe::{BoundInputPipe, InputPipe};
 use crate::control::{BoundControlServer, ControlServer};
 use crate::devices::AcpiGed;
-use crate::devices::ramfb::{FramePipeRamFbSink, RamFb, RamFbFrameSink, RamFbPublisher};
+use crate::devices::ramfb::{FramePipeSeats, RamFb, RamFbFrameSink, RamFbPublisher};
 use crate::devices::vmbus::{HvShutdown, ShutdownAnswer};
 use crate::machine::disks::pause::flush_disks;
 use crate::machine::input::MachineInputRouter;
@@ -89,9 +89,14 @@ impl Names {
 fn frame_sink(name: &Path, memory: Option<usize>) -> Result<Arc<dyn RamFbFrameSink>, String> {
     let name = name.as_os_str();
     let failed = |e| format!("--frame-sock: {e}");
-    let Some(memory) = memory else { return Ok(Arc::new(FramePipeRamFbSink::bind(name).map_err(failed)?)) };
+    let Some(memory) = memory else { return Ok(Arc::new(FramePipeSeats::bind(name).map_err(failed)?)) };
     let memory = frame_memory(memory).map_err(|e| format!("--frame-memory: {e}"))?;
-    Ok(Arc::new(FramePipeRamFbSink::bind_in_memory(name, memory).map_err(failed)?))
+    let sink = FramePipeSeats::bind_in_memory(name, memory).map_err(failed)?;
+    eprintln!(
+        "guesthouse-vmm: --frame-sock: the pictures go to --frame-memory by the processor, and no Direct3D gets \
+         the guest's memory"
+    );
+    Ok(Arc::new(sink))
 }
 
 /// Dropping it takes the PID file away and closes the pipes, in the order of [`Names`], and waits for the graphics
@@ -124,6 +129,27 @@ impl Doors {
             eprintln!("guesthouse-vmm: the graphics driver doesn't answer, so the machine ends without it");
             leave_thread_behind();
         }
+    }
+}
+
+/// When a key was last pressed, for whoever waits for the guest while a person may be at its firmware's menu.
+#[derive(Default)]
+struct LastKey(Mutex<Option<Instant>>);
+
+impl LastKey {
+    fn pressed(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    }
+
+    /// The keys that are let go don't count, as those of a viewer that closes are too.
+    fn note(&self, events: &[VmmInputEvent]) {
+        if events.iter().any(|event| matches!(event, VmmInputEvent::Key { down: true, .. })) {
+            self.pressed();
+        }
+    }
+
+    fn ago(&self) -> Option<Duration> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).map(|at| at.elapsed())
     }
 }
 
@@ -175,7 +201,10 @@ pub(super) struct WindowsControlTarget {
     ramfb: Option<Arc<RamFb>>,
     com1: Arc<crate::arch::x86_64::Com1Serial>,
     pub(super) net_card: Option<NetCard>,
+    /// Whether the firmware says when a system takes over from it.
+    knows_system: bool,
     input: MachineInputRouter,
+    last_key: LastKey,
     pub(super) sandbox: Arc<OnceLock<SandboxReport>>,
 }
 
@@ -213,7 +242,9 @@ impl WindowsControlTarget {
             ramfb: board.ramfb.clone(),
             com1: Arc::clone(&board.com1),
             net_card: None,
+            knows_system: cfg.uefi_vars.is_some(),
             input: MachineInputRouter::with_com1(None, board.xhci.clone(), Arc::clone(&board.com1)),
+            last_key: LastKey::default(),
             sandbox: Arc::default(),
         }
     }
@@ -335,11 +366,21 @@ impl VmControlTarget for WindowsControlTarget {
     }
 
     fn send_key(&self, qcode: &str) -> Result<(), String> {
+        self.last_key.pressed();
         self.input.send_key(qcode)
     }
 
     fn send_input(&self, events: &[VmmInputEvent]) -> Result<(), String> {
+        self.last_key.note(events);
         self.input.send_input(events)
+    }
+
+    fn last_key(&self) -> Option<Duration> {
+        self.last_key.ago()
+    }
+
+    fn system_said(&self) -> Option<bool> {
+        self.knows_system.then(|| self.com1.system_said())
     }
 
     fn input_order(&self) -> Option<Arc<InputOrder>> {
@@ -418,5 +459,21 @@ impl VmControlTarget for WindowsControlTarget {
         let written = picture.write_bmp(&mut file).and_then(|()| file.flush());
         written.map_err(|e| format!("write '{path}': {e}"))?;
         Ok((picture.width, picture.height))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_key_that_goes_down_counts_as_typed() {
+        let last = LastKey::default();
+        let up = VmmInputEvent::Key { code: 30, down: false };
+        last.note(&[up, VmmInputEvent::Abs { axis: 0, value: 1 }, VmmInputEvent::Sync]);
+        last.note(&[VmmInputEvent::Button { code: 0, down: true }]);
+        assert_eq!(last.ago(), None);
+        last.note(&[VmmInputEvent::Key { code: 30, down: true }, up]);
+        assert!(last.ago().is_some_and(|ago| ago < Duration::from_secs(60)));
     }
 }

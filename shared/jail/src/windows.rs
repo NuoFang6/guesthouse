@@ -21,12 +21,14 @@
 //! text gets out.
 //!
 //! A program that runs a guest gets a little more, see [`machine`], and one that helps it a little less, see
-//! [`helper`]. The one that plays its sound runs as whoever hears it, see [`sound`].
+//! [`helper`]. The one that plays its sound runs as whoever hears it, see [`sound`]. One that serves a user's own files
+//! is in no container, see [`users_files`]. One that uses the graphics card for a guest can make win32k calls, see
+//! [`gpu_program`].
 
 use access::Line;
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::mem::{size_of, zeroed};
+use std::mem::{ManuallyDrop, size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::{Path, PathBuf};
@@ -36,7 +38,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_ALREADY_EXISTS, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
@@ -65,16 +68,22 @@ use windows_sys::Win32::System::Threading::{
 
 mod access;
 mod applied;
+mod desktop;
 mod environment;
 pub mod from_inside;
+mod gpu_copier;
+mod gpu_program;
 mod handed_down;
 mod helper;
 mod machine;
 mod named;
 mod network;
 mod own_access;
+pub mod registry;
 mod sound;
 mod unjailed;
+mod user32;
+mod users_files;
 
 pub use applied::{Applied, applied};
 pub use handed_down::{HandedDown, start_apart};
@@ -82,6 +91,7 @@ pub use named::{name_handles, take_named};
 use own_access::OwnAccess;
 pub use sound::ToPlay;
 pub use unjailed::start_unjailed;
+pub use users_files::{User, make_files_with, token_for_files};
 
 /// Process mitigations, by the bits Windows' SDK gives them in the first word of
 /// `PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY`. Each policy has four bits, and 1 in them is "always on".
@@ -94,6 +104,8 @@ mod mitigation {
     pub const NO_EXTENSION_POINTS: u64 = 1 << 32;
     /// No pages made executable after load, so no code can be written and run.
     pub const NO_DYNAMIC_CODE: u64 = 1 << 36;
+    /// No DLLs but those that Microsoft signed. Not for all, as a program may come with some of its own.
+    pub const ONLY_MICROSOFTS_IMAGES: u64 = 1 << 44;
     /// No fonts but the system's.
     pub const SYSTEM_FONTS_ONLY: u64 = 1 << 48;
     /// No DLLs from a network share.
@@ -153,6 +165,8 @@ struct LetAt {
 enum Runs {
     /// To read what a guest sends.
     Reader,
+    /// To have the graphics card copy a guest's screen, see [`gpu_copier`].
+    GpuCopier,
     /// To run a guest, see [`machine`].
     Machine,
     /// To be a guest's network, see [`network`].
@@ -163,6 +177,12 @@ enum Runs {
     Helper,
     /// To play a machine's sound, see [`sound`].
     Sound,
+    /// To serve a user's own files, see [`users_files`].
+    UsersFiles,
+    /// To start those of the next kind, so many at a time.
+    GpuStarter { most: u32 },
+    /// To use the graphics card for one program of a guest, see [`gpu_program`].
+    GpuProgram,
 }
 
 /// The standard handles a jailed program gets. Each is moved in and closed in the parent once the
@@ -172,6 +192,24 @@ pub struct Handles {
     pub stdin: Option<OwnedHandle>,
     pub stdout: Option<OwnedHandle>,
     pub stderr: Option<OwnedHandle>,
+}
+
+impl Handles {
+    /// Without those that have nothing behind them, which Windows lets no program inherit.
+    fn that_are_open(self) -> Self {
+        let Self { stdin, stdout, stderr } = self;
+        Self { stdin: open(stdin), stdout: open(stdout), stderr: open(stderr) }
+    }
+}
+
+/// This program's own error output, for one that is to write there too. A program without a console, such as a service,
+/// may have none. The standard library has an empty handle for it then, and gives an empty copy of that, not an error.
+pub fn own_stderr() -> Option<OwnedHandle> {
+    open(io::stderr().as_handle().try_clone_to_owned().ok())
+}
+
+fn open(handle: Option<OwnedHandle>) -> Option<OwnedHandle> {
+    handle.filter(|handle| ![null_mut(), INVALID_HANDLE_VALUE].contains(&handle.as_raw_handle()))
 }
 
 /// A program running in a jail. Dropping it stops the program: that closes its job, or ends it where it isn't in one
@@ -273,9 +311,15 @@ impl Jail {
     fn container(&self) -> io::Result<Container> {
         match self.runs {
             Runs::Reader => Container::open(&self.profile),
-            Runs::Machine | Runs::Helper | Runs::Sound | Runs::Network | Runs::NetworkWithThisPc => {
-                Container::derive(&self.profile)
-            }
+            _ => self.container_by_name(),
+        }
+    }
+
+    /// The same without a profile.
+    fn container_by_name(&self) -> io::Result<Container> {
+        match self.runs {
+            Runs::GpuProgram | Runs::GpuCopier => gpu_program::below_own(&self.profile),
+            _ => Container::derive(&self.profile),
         }
     }
 
@@ -300,30 +344,80 @@ impl Jail {
         handles: Handles,
         more: Vec<OwnedHandle>,
     ) -> io::Result<Jailed> {
+        self.start(None, program, arguments, handles, more)
+    }
+
+    /// `user` is the token that the program runs with, for a jail that is a user's.
+    fn start(
+        &self,
+        user: Option<OwnedHandle>,
+        program: &Path,
+        arguments: &[&OsStr],
+        handles: Handles,
+        more: Vec<OwnedHandle>,
+    ) -> io::Result<Jailed> {
+        let own_access = match self.runs {
+            Runs::UsersFiles => OwnAccess::for_another(&own_access::own_user()?)?,
+            Runs::GpuProgram | Runs::GpuCopier => OwnAccess::naming(&machine::text(self.container()?.sid)?)?,
+            _ => self.own_access()?,
+        };
+        self.start_with(own_access, user, program, arguments, handles, more)
+    }
+
+    /// The same with `own_access` for whoever may open the program.
+    fn start_with(
+        &self,
+        own_access: OwnAccess,
+        user: Option<OwnedHandle>,
+        program: &Path,
+        arguments: &[&OsStr],
+        handles: Handles,
+        more: Vec<OwnedHandle>,
+    ) -> io::Result<Jailed> {
         let container = self.container()?;
         self.let_at_files(&container)?;
-        let own_access = self.own_access()?;
+        let mut desktop = None;
         // The program of a machine is one for all of them, installed where Windows lets every container run
         // it. A line for each in its access list would only make that longer.
         let token = match self.runs {
             Runs::Reader => {
-                access::set_for_program(program, &container, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE)
+                let run = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+                access::set_for_program(program, Line::Of(container.bytes(), Some(run)))
                     .map_err(|error| about(program, &error))?;
                 None
             }
-            Runs::Machine => Some(machine::token(&container, &machine::CAPABILITIES, &own_access)?),
-            Runs::Network => Some(machine::token(&container, &network::CAPABILITIES, &own_access)?),
+            Runs::Machine => Some(machine::token(&container, &machine::CAPABILITIES, &[&own_access])?),
+            Runs::Network => Some(machine::token(&container, &network::CAPABILITIES, &[&own_access])?),
             Runs::NetworkWithThisPc => Some(network::token_with_this_pc()?),
-            Runs::Helper => Some(machine::token(&container, &[], &own_access)?),
+            Runs::Helper => Some(machine::token(&container, &[], &[&own_access])?),
+            Runs::UsersFiles => {
+                let nobody = || io::Error::new(io::ErrorKind::InvalidInput, "this jail is for a user");
+                Some(user.ok_or_else(nobody)?)
+            }
             Runs::Sound => Some(self.sounds_token(&container, &sound::CAPABILITIES, &own_access)?),
+            Runs::GpuStarter { .. } => {
+                gpu_program::let_run(program).map_err(|error| about(program, &error))?;
+                let (token, made) = gpu_program::for_starter(&container, &own_access)?;
+                desktop = Some(made);
+                Some(token)
+            }
+            Runs::GpuProgram | Runs::GpuCopier => Some(gpu_program::for_program(&container)?),
         };
+        let others = if let Runs::GpuStarter { most } = self.runs { most } else { 0 };
         // Windows has the processes of a job in the job's own session. One that is started into another session puts
         // itself in a job there (`from_inside::limit_itself`).
         let job = match self.runs {
             Runs::Sound => None,
-            _ => Some(job(self.memory_limit, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?),
+            _ => Some(job(self.memory_limit, 1 + others, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?),
         };
 
+        let (mut more, mut variables) = (more, self.variables.clone());
+        if self.runs == Runs::GpuCopier {
+            let token = gpu_copier::token_with_registry(&container)?;
+            variables.push((registry::VARIABLE.into(), token.as_raw_handle().addr().to_string().into()));
+            more.push(token);
+        }
+        let handles = handles.that_are_open();
         let standard = [&handles.stdin, &handles.stdout, &handles.stderr];
         let handed = HandedDown::new(standard.into_iter().flatten().chain(&more).map(AsHandle::as_handle))?;
 
@@ -335,8 +429,14 @@ impl Jail {
             Reserved: 0,
         };
         let mitigations: u64 = match self.runs {
+            // Windows passes this ban on to every program that one starts, whatever is asked for then.
+            Runs::GpuStarter { .. } | Runs::GpuProgram | Runs::GpuCopier => {
+                mitigation::ALL & !mitigation::NO_WIN32K_CALLS
+            }
             // Windows' libraries for sound don't load without them.
             Runs::Sound => mitigation::ALL & !mitigation::NO_WIN32K_CALLS,
+            // This one needs none but Windows' own.
+            Runs::UsersFiles => mitigation::ALL | mitigation::ONLY_MICROSOFTS_IMAGES,
             _ => mitigation::ALL,
         };
         let child_policy: u32 = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
@@ -356,11 +456,13 @@ impl Jail {
             size_of_val(handed.list()),
         )?;
         attributes.set(PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, &raw const mitigations, size_of::<u64>())?;
-        attributes.set(
-            PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
-            &raw const child_policy,
-            size_of::<u32>(),
-        )?;
+        if others == 0 {
+            attributes.set(
+                PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
+                &raw const child_policy,
+                size_of::<u32>(),
+            )?;
+        }
         attributes.set(
             PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
             &raw const packages_policy,
@@ -375,15 +477,18 @@ impl Jail {
         startup.StartupInfo.hStdOutput = raw(&handles.stdout);
         startup.StartupInfo.hStdError = raw(&handles.stderr);
         startup.lpAttributeList = attributes.list;
-        // Another user's is in another session, which this process has no desktop of.
-        let mut desktop = wide(OsStr::new(sound::DESKTOP))?;
-        if self.user.is_some() {
-            startup.StartupInfo.lpDesktop = desktop.as_mut_ptr();
-        }
+        // Another user's is in another session, which this process has no desktop of. Where none is named, the program
+        // gets its starter's.
+        let mut users_desktop = wide(OsStr::new(sound::DESKTOP))?;
+        startup.StartupInfo.lpDesktop = match &desktop {
+            Some(desktop) => desktop.name(),
+            None if self.user.is_some() => users_desktop.as_mut_ptr(),
+            None => null_mut(),
+        };
 
         let application = wide(program.as_os_str())?;
         let mut command_line = wide(&command_line(program.as_os_str(), arguments))?;
-        let environment = environment::block(&self.variables, self.runs == Runs::Reader)?;
+        let environment = environment::block(&variables, self.runs == Runs::Reader)?;
         // SAFETY: an all-zero PROCESS_INFORMATION is valid for the call to fill.
         let mut started: PROCESS_INFORMATION = unsafe { zeroed() };
         // Suspended, so it's in its job before it runs a single instruction of its own. No console:
@@ -443,6 +548,9 @@ impl Jail {
         // Should anything fail from here on, this ends it.
         let jailed = Jailed { process, job };
         own_access.set_for_what_it_makes(&jailed.process)?;
+        if let Some(desktop) = &desktop {
+            desktop.stays_with(&jailed.process)?;
+        }
         // SAFETY: the thread is open, and suspended once, by CREATE_SUSPENDED.
         if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
             return Err(io::Error::last_os_error());
@@ -460,6 +568,16 @@ impl AsHandle for Jailed {
 }
 
 impl Jailed {
+    /// Its process and its job, for one who hands it on. It runs until the last handle to the job is closed. One that
+    /// is in no job from here is ended, and there is nothing to hand on.
+    pub fn into_parts(mut self) -> Option<(OwnedHandle, OwnedHandle)> {
+        let job = self.job.take()?;
+        let this = ManuallyDrop::new(self);
+        // SAFETY: nothing uses or drops `this` after that, so the handle has one owner. No other field is left in it.
+        let process = unsafe { std::ptr::read(&this.process) };
+        Some((process, job))
+    }
+
     /// Waits for the program to end, and gives its exit code.
     pub fn wait(&self) -> io::Result<u32> {
         self.wait_for(INFINITE)?.ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
@@ -583,15 +701,17 @@ impl Container {
 
 impl Drop for Container {
     fn drop(&mut self) {
-        // SAFETY: the SID came from CreateAppContainerProfile or its derivation, both of which say
-        // to free it with FreeSid.
+        // SAFETY: the SID came from CreateAppContainerProfile, its derivation or AllocateAndInitializeSid, all of
+        // which say to free it with FreeSid.
         unsafe { FreeSid(self.sid) };
     }
 }
 
-/// A job that lets its process start nothing, and keeps it from the desktop: no clipboard, no other windows, no
-/// display settings. With `KILL_ON_JOB_CLOSE` as `more` it stops its process when its last handle closes.
-fn job(memory_limit: usize, more: JOB_OBJECT_LIMIT) -> io::Result<OwnedHandle> {
+/// A job that has room for so many processes. One that is alone in it is kept from what others have on its desktop: no
+/// clipboard, no other windows, no display settings. Where there may be more, each has a job of its own in this one for
+/// that, as Windows takes such limits only in the innermost. Which desktop it is on is settled in `desktop.rs`. With
+/// `KILL_ON_JOB_CLOSE` as `more` it stops its processes when its last handle closes.
+fn job(memory_limit: usize, processes: u32, more: JOB_OBJECT_LIMIT) -> io::Result<OwnedHandle> {
     // SAFETY: no security attributes and no name.
     let handle = unsafe { CreateJobObjectW(null(), null()) };
     if handle.is_null() {
@@ -605,7 +725,7 @@ fn job(memory_limit: usize, more: JOB_OBJECT_LIMIT) -> io::Result<OwnedHandle> {
         | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
         | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
         | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
-    limits.BasicLimitInformation.ActiveProcessLimit = 1;
+    limits.BasicLimitInformation.ActiveProcessLimit = processes;
     limits.ProcessMemoryLimit = memory_limit;
     // SAFETY: the job is open, and the block is the type and size the class names.
     check(unsafe {
@@ -616,6 +736,9 @@ fn job(memory_limit: usize, more: JOB_OBJECT_LIMIT) -> io::Result<OwnedHandle> {
             size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
         )
     })?;
+    if processes > 1 {
+        return Ok(job);
+    }
     let desktop = JOBOBJECT_BASIC_UI_RESTRICTIONS { UIRestrictionsClass: JOB_OBJECT_UILIMIT_ALL };
     // SAFETY: as above.
     check(unsafe {

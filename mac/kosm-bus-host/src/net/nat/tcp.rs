@@ -344,7 +344,8 @@ impl NetEngine {
 
         let expected_unix_uid = matches!(target, TcpTarget::Unix(_)).then(own_uid);
 
-        let (host_fd, connecting) = match open_tcp_client(target, self.reach.interface()) {
+        let among_the_first = self.tcp_conns.len() < TCP_BUF_LARGE_THRESHOLD;
+        let (host_fd, connecting) = match open_tcp_client(target, self.reach.interface(), among_the_first) {
             Ok(pair) => pair,
             Err(err) => {
                 self.note_if_cut(&err);
@@ -848,6 +849,7 @@ impl NetEngine {
     }
 
     pub(super) fn remove_tcp_conn(&mut self, id: usize) {
+        self.dev.tx_sink.repeats.forget(id);
         if let Some(conn) = self.tcp_conns.remove(&id) {
             self.tcp_buf_bytes = self.tcp_buf_bytes.saturating_sub(conn.buf_bytes);
             if let Some(fd) = conn.host_fd.as_ref() {

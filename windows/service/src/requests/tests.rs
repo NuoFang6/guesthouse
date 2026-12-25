@@ -1,8 +1,10 @@
+use super::remote_view::open_relay_at;
 use super::*;
 use crate::requests::stop_all::Stops;
 use crate::waits::{self, wait_until};
 use guesthouse_control::{Machine, SnapshotInfo, System};
 use guesthouse_host_windows::guest_ctl::LineWriter;
+use guesthouse_host_windows::hyper_v::platform_refusal;
 use guesthouse_remote_view_core::ctl_wire::{answer_lines, read_request};
 use std::sync::mpsc::{Sender, channel};
 
@@ -11,6 +13,7 @@ use std::sync::mpsc::{Sender, channel};
 struct Pretend {
     fail_prepare: bool,
     linux_installer: Option<PathBuf>,
+    has_no_card: bool,
     ended: Mutex<Vec<String>>,
     hurried: Mutex<Vec<String>>,
     /// Whether ending a machine takes until this is unset.
@@ -43,15 +46,23 @@ struct Pretend {
     owners: Vec<(PathBuf, String)>,
     profiles: Vec<String>,
     /// Each drive machine readied to be set up (or have the setup taken out).
-    drive_setups: Mutex<Vec<(guesthouse_control::DriveSource, bool)>>,
+    drive_setups: Mutex<Vec<(guesthouse_control::DriveSource, bool, GpuChoice)>>,
     /// The PC's drives, if they aren't `drive::two_drives`.
     drives_now: Mutex<Option<Vec<guesthouse_control::HostDrive>>>,
     /// Run once while a drive's system is looked at, for what comes in between.
     during_check: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Whether this PC has Guesthouse's own VMM. It hasn't, unless a test says.
-    native_vmm: NativeVmm,
+    native_vmm: Mutex<NativeVmm>,
+    /// A Windows that is too old to give its guests Hyper-V's own devices.
+    old_windows: bool,
+    /// The ports that it forwards now.
+    ports_of_its_vmm: Mutex<Vec<u16>>,
     /// Runs its machines for real, where a test says how.
     boots: Option<Box<Boots>>,
+    /// The way to the guest of a machine on the own VMM, where a test has one.
+    ways: Option<Box<Ways>>,
+    /// Whether a remote view's relay is a real one, for this PC alone.
+    relays: bool,
     /// Each machine paused, or let go on, by its ID, and why the VMM won't, where a test says.
     paused: Mutex<Vec<(String, bool)>>,
     keeps: Mutex<Option<String>>,
@@ -59,8 +70,8 @@ struct Pretend {
     pauses: Option<Box<Pauses>>,
 }
 
+type Ways = dyn Fn(&str) -> Option<Through> + Send + Sync;
 type Pauses = dyn Fn(&str, bool, &dyn Sink) -> Result<(), String> + Send + Sync;
-
 type Boots =
     dyn Fn(&BootSettings, Arc<dyn Sink>, Arc<AtomicBool>, GuestCtl) -> Result<(), String> + Send + Sync;
 
@@ -172,7 +183,24 @@ impl LineWriter for Port {
 
 impl Work for Pretend {
     fn native_vmm(&self) -> NativeVmm {
-        self.native_vmm.clone()
+        self.native_vmm.lock().unwrap().clone()
+    }
+
+    /// As the network's double does it for Hyper-V, with the same ends.
+    fn enable_platform(&self, progress: &mut dyn FnMut(u8)) -> Enabled {
+        let enabled = self.net.turn_on("enable_platform", progress);
+        if enabled == Enabled::Done {
+            *self.native_vmm.lock().unwrap() = platform_stands(HyperV::RestartPending);
+        }
+        enabled
+    }
+
+    fn has_hyper_vs_devices(&self) -> bool {
+        !self.old_windows
+    }
+
+    fn ports_of_its_vmm(&self, _: &str) -> Vec<u16> {
+        self.ports_of_its_vmm.lock().unwrap().clone()
     }
 
     fn drives(&self) -> Vec<guesthouse_control::HostDrive> {
@@ -195,10 +223,10 @@ impl Work for Pretend {
         source: &guesthouse_control::DriveSource,
         _: &Path,
         remove: bool,
-        _: &GpuChoice,
+        card: &GpuChoice,
         _: &dyn Sink,
     ) -> Result<(), String> {
-        self.drive_setups.lock().unwrap().push((source.clone(), remove));
+        self.drive_setups.lock().unwrap().push((source.clone(), remove, card.clone()));
         Ok(())
     }
 
@@ -223,15 +251,22 @@ impl Work for Pretend {
     fn boot(
         &self,
         settings: &BootSettings,
+        held: &HeldShares,
         sink: Arc<dyn Sink>,
         stop: Arc<AtomicBool>,
         ctl: GuestCtl,
     ) -> Result<(), String> {
+        // One that isn't held could be another folder by now.
+        assert_eq!(held.folders.len(), settings.shares.len());
         self.booted.lock().unwrap().push(settings.clone());
         if let Some(boots) = &self.boots {
             return boots(settings, sink, stop, ctl);
         }
         sink.console(&format!(r"\\.\pipe\{}-{}-console", settings.name, self.booted.lock().unwrap().len()));
+        // As the own VMM does, whose settings alone have any.
+        let busy = self.net.state.lock().unwrap().busy.clone();
+        let made = settings.forwards.iter().filter(|forward| !busy.contains(&forward.host_port));
+        sink.forwards(&made.copied().collect::<Vec<_>>());
         sink.state(State::Running);
         ctl.attach(Arc::new(Port { remoteman: Arc::clone(&self.remoteman), ctl: ctl.clone() }), true);
         if !self.silent.load(Ordering::SeqCst) {
@@ -240,11 +275,15 @@ impl Work for Pretend {
         while !stop.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(5));
         }
+        sink.forwards(&[]);
         sink.state(State::Off);
         Ok(())
     }
 
     fn cards(&self) -> Vec<CardInfo> {
+        if self.has_no_card {
+            return Vec::new();
+        }
         vec![
             CardInfo { name: "Radeon Graphics".into(), memory_mb: Some(512), default: false },
             CardInfo { name: "NVIDIA GeForce RTX 5090".into(), memory_mb: Some(32 * 1024), default: true },
@@ -347,7 +386,11 @@ impl Work for Pretend {
     /// A relay that's only an entry in the double's calls, made as it opens and as it closes.
     fn open_view(&self, view: &ViewSettings) -> Result<Opened, String> {
         let mut state = self.net.state.lock().unwrap();
-        state.calls.push(format!("open_view {} {}", view.port, view.upstream));
+        let through = if view.through.is_some() { " through" } else { "" };
+        state.calls.push(format!("open_view {} {}{through}", view.port, view.upstream));
+        if self.relays {
+            return open_relay_at(std::net::Ipv4Addr::LOCALHOST, view, Box::new(Unannounced));
+        }
         if state.refuse_view {
             return Err("the port is taken".into());
         }
@@ -356,6 +399,16 @@ impl Work for Pretend {
             .name_taken
             .then(|| "The machine isn't announced on the network: the name is taken.".to_owned());
         Ok(Opened { relay: Box::new(Relay { net: Arc::clone(&self.net.state), port: view.port }), unlisted })
+    }
+
+    fn way_to_view(&self, id: &str) -> Option<Through> {
+        self.ways.as_ref().and_then(|ways| ways(id))
+    }
+
+    /// Never the same twice.
+    fn random(&self, bytes: &mut [u8]) {
+        static NEXT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+        bytes.fill(NEXT.fetch_add(1, Ordering::SeqCst));
     }
 
     fn free_space(&self, _: &Path) -> Result<u64, String> {
@@ -374,6 +427,10 @@ impl Work for Pretend {
         _card: Option<&str>,
     ) -> Result<String, String> {
         Ok(format!(r"\\.\pipe\guesthouse-mcp-{id}"))
+    }
+
+    fn capture_preview(&self, _: &str, _: &str, _: bool, _: Option<&str>) -> Result<(), String> {
+        Ok(())
     }
 }
 
@@ -399,7 +456,11 @@ struct FileDisks {
     fail_set_parent: AtomicBool,
     /// The copies that nobody else may read, by name.
     secrets: Mutex<Vec<String>>,
+    /// Run as a TPM's state is copied, for what comes in between, such as a drive that is full.
+    during_copy: Mutex<Option<Box<DuringCopy>>>,
 }
+
+type DuringCopy = dyn FnOnce() -> Result<(), String> + Send;
 
 impl Disks for FileDisks {
     fn differencing(&self, child: &Path, parent: &Path) -> Result<(), String> {
@@ -453,6 +514,8 @@ impl Disks for FileDisks {
     }
 
     fn copy_secret(&self, from: &Path, to: &Path) -> Result<(), String> {
+        let between = self.during_copy.lock().unwrap().take();
+        between.map_or(Ok(()), |between| between())?;
         self.secrets.lock().unwrap().push(to.file_name().unwrap().to_string_lossy().into_owned());
         fs::copy(from, to).map(drop).map_err(|error| error.to_string())
     }
@@ -528,7 +591,7 @@ fn new_machine(setup: &Setup, name: &str) -> NewMachine {
         memory_mb: 8192,
         processors: 1,
         size_gb: 128,
-        card: Card::Default,
+        card: Some(Card::Default),
         edition: String::new(),
         user: String::new(),
         folder: None,
@@ -538,7 +601,14 @@ fn new_machine(setup: &Setup, name: &str) -> NewMachine {
         desktop: None,
         drive: None,
         distro: None,
+        vmm_backend: VmmBackend::HyperV,
     }
+}
+
+/// What the service says of its own VMM where Windows' feature for it stands so.
+fn platform_stands(platform: HyperV) -> NativeVmm {
+    let reason = platform_refusal(&platform);
+    NativeVmm { available: reason.is_none(), reason, platform }
 }
 
 fn status(service: &Arc<Service<Pretend>>) -> Vec<Machine> {
@@ -715,7 +785,6 @@ fn an_ubuntu_guest_keeps_its_card_but_not_its_size() {
     ask(service, Request::Create { machine: new_machine(&setup, "ubuntu") });
     let change = |hardware| ask(service, Request::Change { name: "ubuntu".into(), settings: hardware });
 
-    assert!(matches!(change(hardware(8192, Card::None)).as_slice(), [Answer::Refused { .. }]));
     assert!(matches!(
         change(hardware(8192, Card::Named("Radeon Graphics".into()))).as_slice(),
         [Answer::Refused { .. }]
@@ -734,7 +803,7 @@ fn a_card_thats_gone_from_the_pc_doesnt_stop_a_change_of_size() {
     let gone = Card::Named("A card taken out".into());
     ask(
         service,
-        Request::Create { machine: NewMachine { card: gone.clone(), ..new_machine(&setup, "win") } },
+        Request::Create { machine: NewMachine { card: Some(gone.clone()), ..new_machine(&setup, "win") } },
     );
     assert_eq!(
         ask(service, Request::Change { name: "win".into(), settings: hardware(16384, gone) }),
@@ -836,19 +905,26 @@ mod create;
 mod deleted_meanwhile;
 mod drive;
 mod drive_setup;
+mod duplicate;
 mod fetch;
 mod hyper_v;
 mod image;
+mod linux_card;
 mod mcp;
+#[cfg(windows)]
+mod move_live;
 mod native_vmm;
 #[cfg(windows)]
 mod native_vmm_live;
 #[cfg(windows)]
 mod native_vmm_live_disks;
+#[cfg(windows)]
+mod native_vmm_view;
 mod nested;
 mod network;
 #[cfg(windows)]
 mod new_machine_live;
+mod own_vmm;
 mod owners;
 mod pairing;
 mod pausing;
@@ -866,6 +942,8 @@ mod shares;
 mod snapshot_labels;
 mod snapshots;
 mod viewer;
+#[cfg(windows)]
+mod window_live;
 use snapshots::{set_up, wait_idle};
 mod start_refusals;
 mod stop_all;

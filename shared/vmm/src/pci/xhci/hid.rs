@@ -25,8 +25,56 @@ const MAX_QUEUED_REPORTS: usize = 64;
 /// The keyboard's. Any batch fits, once the guest has taken what came before it.
 const MAX_QUEUED_KEYS: usize = MAX_INPUT_EVENTS_PER_RPC;
 
+const KEYBOARD_REPORT_DESC: &[u8] = if WINDOW_INPUT { WINDOW_KEYBOARD_DESC } else { BOOT_KEYBOARD_DESC };
+
+/// The boot keyboard below with two things more, by the USB HID Usage Tables: the keys up to the Korean and
+/// Japanese ones, and the media keys. Those are the bits of the second byte, which means nothing to a firmware
+/// that uses the boot protocol.
+#[rustfmt::skip]
+const WINDOW_KEYBOARD_DESC: &[u8] = &[
+    0x05, 0x01, // Usage Page (Generic Desktop)
+    0x09, 0x06, // Usage (Keyboard)
+    0xa1, 0x01, // Collection (Application)
+    0x05, 0x07, //   Usage Page (Keyboard)
+    0x19, 0xe0, //   Usage Minimum (Left Control)
+    0x29, 0xe7, //   Usage Maximum (Right GUI)
+    0x15, 0x00, //   Logical Minimum (0)
+    0x25, 0x01, //   Logical Maximum (1)
+    0x75, 0x01, //   Report Size (1)
+    0x95, 0x08, //   Report Count (8)
+    0x81, 0x02, //   Input (Data,Var,Abs)
+    0x05, 0x0c, //   Usage Page (Consumer)
+    0x09, 0xb5, //   Usage (Scan Next Track)
+    0x09, 0xb6, //   Usage (Scan Previous Track)
+    0x09, 0xb7, //   Usage (Stop)
+    0x09, 0xcd, //   Usage (Play/Pause)
+    0x09, 0xe2, //   Usage (Mute)
+    0x09, 0xe9, //   Usage (Volume Increment)
+    0x09, 0xea, //   Usage (Volume Decrement)
+    0x0a, 0x92, 0x01, // Usage (AL Calculator)
+    0x81, 0x02, //   Input (Data,Var,Abs)
+    0x95, 0x05, //   Report Count (5)
+    0x05, 0x08, //   Usage Page (LEDs)
+    0x19, 0x01, //   Usage Minimum (Num Lock)
+    0x29, 0x05, //   Usage Maximum (Kana)
+    0x91, 0x02, //   Output (Data,Var,Abs)
+    0x95, 0x01, //   Report Count (1)
+    0x75, 0x03, //   Report Size (3)
+    0x91, 0x01, //   Output (Const)
+    0x95, 0x06, //   Report Count (6)
+    0x75, 0x08, //   Report Size (8)
+    0x15, 0x00, //   Logical Minimum (0)
+    0x26, LAST_KEY, 0x00, // Logical Maximum (LANG2)
+    0x05, 0x07, //   Usage Page (Keyboard)
+    0x19, 0x00, //   Usage Minimum (0)
+    0x29, LAST_KEY, // Usage Maximum (LANG2)
+    0x81, 0x00, //   Input (Data,Array)
+    0xc0, // End Collection
+];
+const LAST_KEY: u8 = 0x91;
+
 /// Standard 63-byte USB HID Boot Keyboard report descriptor (8-byte report).
-const KEYBOARD_REPORT_DESC: &[u8] = &[
+const BOOT_KEYBOARD_DESC: &[u8] = &[
     0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00, 0x25, 0x01, 0x75,
     0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x01, 0x95, 0x05, 0x75, 0x01, 0x05, 0x08,
     0x19, 0x01, 0x29, 0x05, 0x91, 0x02, 0x95, 0x01, 0x75, 0x03, 0x91, 0x01, 0x95, 0x06, 0x75, 0x08, 0x15,
@@ -75,9 +123,8 @@ const TABLET_REPORT_DESC: &[u8] = &[
     0xc0, // End Collection
 ];
 
-/// The window of a Linux or Windows host sends the side buttons, the keypad and whole clicks through these
-/// devices. Guests on a Mac keep the devices they had.
-pub(super) const WINDOW_INPUT: bool = cfg!(any(target_os = "linux", windows));
+/// Host windows send the side buttons, keypad, ISO key 86, and whole clicks through these devices.
+pub(super) const WINDOW_INPUT: bool = true;
 const TABLET_BUTTONS: u8 = if WINDOW_INPUT { 5 } else { 3 };
 
 /// Relative USB HID mouse, as QEMU's `usb-mouse` (4 bytes: buttons, x i8, y i8, wheel i8).
@@ -154,7 +201,7 @@ fn build_hid_config_desc(subclass: u8, protocol: u8, report_len: u16, max_pkt: u
         0x03,
         (max_pkt & 0xff) as u8,
         (max_pkt >> 8) as u8,
-        10, // bInterval
+        4, // bInterval (2^(4-1) * 125 us = 1 ms at USB 2.0 High-Speed)
     ]
 }
 
@@ -164,6 +211,8 @@ pub(super) struct UsbHidKeyboard {
     idle: u8,
     protocol: u8,
     modifiers: u8,
+    /// The media keys that are down, in the order of the descriptor.
+    media: u8,
     pressed: BTreeSet<u8>,
     reports: VecDeque<[u8; 8]>,
 }
@@ -175,6 +224,7 @@ impl UsbHidKeyboard {
             idle: 0,
             protocol: 1,
             modifiers: 0,
+            media: 0,
             pressed: BTreeSet::new(),
             reports: VecDeque::new(),
         }
@@ -201,6 +251,12 @@ impl UsbHidKeyboard {
             } else {
                 self.modifiers &= !bit;
             }
+        } else if let Some(bit) = evdev_to_media_bit(evdev) {
+            if down {
+                self.media |= bit;
+            } else {
+                self.media &= !bit;
+            }
         } else if let Some(usage) = evdev_to_hid_usage(evdev) {
             if down {
                 if self.pressed.len() < 6 {
@@ -217,10 +273,10 @@ impl UsbHidKeyboard {
     }
 
     pub(super) fn release_all(&mut self) -> bool {
-        if self.modifiers == 0 && self.pressed.is_empty() {
+        if (self.modifiers, self.media) == (0, 0) && self.pressed.is_empty() {
             return false;
         }
-        self.modifiers = 0;
+        (self.modifiers, self.media) = (0, 0);
         self.pressed.clear();
         self.reports.push_back(self.current_report());
         true
@@ -229,6 +285,10 @@ impl UsbHidKeyboard {
     fn current_report(&self) -> [u8; 8] {
         let mut r = [0u8; 8];
         r[0] = self.modifiers;
+        // Protocol 0 is the boot keyboard's, which has nothing there.
+        if self.protocol != 0 {
+            r[1] = self.media;
+        }
         for (i, &usage) in self.pressed.iter().take(6).enumerate() {
             r[2 + i] = usage;
         }
@@ -245,7 +305,7 @@ impl UsbDevice for UsbHidKeyboard {
         self.config_value = 0;
         self.idle = 0;
         self.protocol = 1;
-        self.modifiers = 0;
+        (self.modifiers, self.media) = (0, 0);
         self.pressed.clear();
         self.reports.clear();
     }
@@ -570,6 +630,13 @@ fn evdev_to_modifier_bit(code: u16) -> Option<u8> {
     }
 }
 
+/// Where [`WINDOW_KEYBOARD_DESC`] has a media key.
+fn evdev_to_media_bit(code: u16) -> Option<u8> {
+    const NEXT_TO_CALCULATOR: [u16; 8] = [163, 165, 166, 164, 113, 115, 114, 140];
+    let at = NEXT_TO_CALCULATOR.iter().position(|key| *key == code).filter(|_| WINDOW_INPUT)?;
+    Some(1 << at)
+}
+
 fn evdev_to_hid_usage(code: u16) -> Option<u8> {
     match code {
         1 => Some(0x29),                           // ESC
@@ -635,7 +702,8 @@ fn evdev_to_hid_usage(code: u16) -> Option<u8> {
     }
 }
 
-/// The keys a window sends beyond those above: the keypad, the 105th key and the ones over the arrows.
+/// The keys a window sends beyond those above: the keypad, the 105th key, the ones over the arrows, F13 to
+/// F24, and those of Brazilian, Japanese and Korean keyboards.
 fn window_key_usage(code: u16) -> Option<u8> {
     match code {
         55 => Some(0x55),                          // Keypad *
@@ -649,11 +717,21 @@ fn window_key_usage(code: u16) -> Option<u8> {
         82 => Some(0x62),                          // Keypad 0
         83 => Some(0x63),                          // Keypad .
         86 => Some(0x64),                          // The key beside the left Shift that ANSI keyboards lack
+        89 => Some(0x87),                          // Ro
+        92 => Some(0x8a),                          // Henkan
+        93 => Some(0x88),                          // Katakana/Hiragana
+        94 => Some(0x8b),                          // Muhenkan
         96 => Some(0x58),                          // Keypad Enter
         98 => Some(0x54),                          // Keypad /
         99 => Some(0x46),                          // PrintScreen
+        117 => Some(0x67),                         // Keypad =
         119 => Some(0x48),                         // Pause
+        121 => Some(0x85),                         // Keypad , (Brazilian)
+        122 => Some(0x90),                         // Hangul
+        123 => Some(LAST_KEY),                     // Hanja
+        124 => Some(0x89),                         // Yen
         127 => Some(0x65),                         // Menu
+        183..=194 => Some((code - 79) as u8),      // F13..F24
         _ => None,
     }
 }
@@ -736,7 +814,6 @@ mod tests {
         tablet.set_button(99, true);
         assert_eq!(next_buttons(&mut tablet), 0);
     }
-    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn each_button_has_its_own_bit_by_either_numbering() {
         // Left, right, middle, back, forward: the order of the bits.
@@ -751,13 +828,13 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn the_keys_of_a_whole_keyboard_have_usages_and_no_two_the_same() {
         // F1 to F12, the letters and digits, the keypad, and the 105th key, which German has < and > on.
         let missing: Vec<u16> = (1..=88)
             .chain(96..=111)
-            .chain([119, 125, 126, 127])
+            .chain([89, 92, 93, 94, 117, 119, 121, 122, 123, 124, 125, 126, 127])
+            .chain(183..=194)
             .filter(|code| ![84, 85, 101].contains(code))
             .filter(|code| evdev_to_hid_usage(*code).is_none() && evdev_to_modifier_bit(*code).is_none())
             .collect();
@@ -765,8 +842,46 @@ mod tests {
         let usages: Vec<u8> = (1..=767).filter_map(evdev_to_hid_usage).collect();
         let different: BTreeSet<u8> = usages.iter().copied().collect();
         assert_eq!(different.len(), usages.len());
-        assert!(usages.iter().all(|usage| *usage <= 0x65), "the descriptor ends there");
+        assert!(usages.iter().all(|usage| *usage <= LAST_KEY), "the descriptor ends there");
         assert_eq!((evdev_to_hid_usage(86), evdev_to_hid_usage(72)), (Some(0x64), Some(0x60)));
+        assert_eq!((evdev_to_hid_usage(183), evdev_to_hid_usage(194)), (Some(0x68), Some(0x73)));
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn a_media_key_is_a_bit_beside_the_keys_and_nothing_to_the_boot_protocol() {
+        let mut keyboard = UsbHidKeyboard::new();
+        for (code, down) in [(164, true), (30, true), (115, true), (164, false)] {
+            keyboard.push_evdev(code, down);
+        }
+        let seen: Vec<[u8; 3]> =
+            keyboard.reports.iter().map(|report| [report[0], report[1], report[2]]).collect();
+        assert_eq!(seen, [[0, 1 << 3, 0], [0, 1 << 3, 4], [0, 1 << 3 | 1 << 5, 4], [0, 1 << 5, 4]]);
+        assert!(keyboard.release_all());
+        assert_eq!(keyboard.current_report(), [0; 8]);
+        keyboard.protocol = 0;
+        keyboard.push_evdev(113, true);
+        assert_eq!(keyboard.current_report(), [0; 8]);
+    }
+
+    /// Each report is as long as the descriptor says, or the guest would find every key in another place.
+    #[test]
+    fn a_keyboards_report_is_as_long_as_its_descriptor_says() {
+        for descriptor in [WINDOW_KEYBOARD_DESC, BOOT_KEYBOARD_DESC] {
+            let (mut rest, mut size, mut count, mut bits) = (descriptor, 0, 0, 0);
+            while let [prefix, after @ ..] = rest {
+                let (data, next) = after.split_at([0, 1, 2, 4][usize::from(prefix & 3)]);
+                let value = data.iter().rev().fold(0u32, |value, byte| value << 8 | u32::from(*byte));
+                match prefix & !3 {
+                    0x74 => size = value,
+                    0x94 => count = value,
+                    0x80 => bits += size * count,
+                    _ => {}
+                }
+                rest = next;
+            }
+            assert_eq!(bits, 64);
+        }
     }
 
     #[test]
@@ -792,5 +907,42 @@ mod tests {
         let reports: Vec<[u8; 4]> = std::iter::from_fn(|| mouse.next_report()).collect();
         assert_eq!(reports.iter().map(|report| i32::from(report[1] as i8)).sum::<i32>(), 1000);
         assert_eq!(reports.last().unwrap()[0], 0, "no button is held at the end");
+    }
+
+    #[test]
+    fn hid_config_descriptors_use_1khz_high_speed_polling_interval() {
+        let get_config = SetupPacket {
+            bm_request_type: 0x80,
+            b_request: REQ_GET_DESCRIPTOR,
+            w_value: u16::from(DESC_CONFIG) << 8,
+            w_index: 0,
+            w_length: 64,
+        };
+        let mut keyboard = UsbHidKeyboard::new();
+        let mut tablet = UsbHidTablet::new();
+        let mut mouse = UsbHidMouse::new();
+        let devices: [(&str, &mut dyn UsbDevice); 3] =
+            [("keyboard", &mut keyboard), ("tablet", &mut tablet), ("mouse", &mut mouse)];
+
+        for (name, dev) in devices {
+            let desc = match dev.handle_control(get_config, &[]) {
+                ControlResult::DataIn(bytes) => bytes,
+                other => panic!("{name}: expected config descriptor DataIn, got {other:?}"),
+            };
+            let mut offset = 0usize;
+            let mut found_interval = None;
+            while offset + 2 <= desc.len() {
+                let len = usize::from(desc[offset]);
+                assert!(len >= 2 && offset + len <= desc.len(), "{name}: malformed descriptor at {offset}");
+                if desc[offset + 1] == DESC_ENDPOINT {
+                    assert_eq!(len, 7, "{name}: endpoint descriptor length");
+                    assert_eq!(desc[offset + 2], 0x81, "{name}: interrupt IN endpoint address");
+                    assert_eq!(desc[offset + 3], 0x03, "{name}: interrupt transfer type");
+                    found_interval = Some(desc[offset + 6]);
+                }
+                offset += len;
+            }
+            assert_eq!(found_interval, Some(4), "{name}: expected bInterval = 4 (1 kHz at High-Speed)");
+        }
     }
 }

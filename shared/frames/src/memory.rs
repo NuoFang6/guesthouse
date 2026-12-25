@@ -13,8 +13,10 @@ use crate::Descriptor;
 pub const PLACE: usize = 128 << 20;
 /// Two rings of three. A viewer may still show a picture of the ring before the last.
 pub const PLACES: usize = 6;
+/// How many may look at the same time, each with as many places: a window, a program and a preview.
+pub const VIEWERS: usize = 3;
 /// All of it. Memory is only taken for what pictures were put in.
-pub const SIZE: usize = PLACE * PLACES;
+pub const SIZE: usize = PLACE * PLACES * VIEWERS;
 
 /// Which bytes of the memory a picture is in, if all of it is in there. `slot` and the descriptor come from
 /// the producer, which a guest may have taken over.
@@ -48,7 +50,8 @@ mod tests {
             assert_eq!(bytes_of(slot, &small), None, "{slot}");
         }
         let largest = picture(7680, 4320, 7680 * 4, 0);
-        assert!(bytes_of(((PLACES - 1) * PLACE) as u64, &largest).is_some_and(|bytes| bytes.len() <= PLACE));
+        let last = ((VIEWERS * PLACES - 1) * PLACE) as u64;
+        assert!(bytes_of(last, &largest).is_some_and(|bytes| bytes.len() <= PLACE));
         for wrong in [
             picture(0, 2, 32, 0),
             picture(4, 0, 32, 0),

@@ -34,7 +34,7 @@ pub mod traits;
 pub mod vcpu;
 pub mod virtio;
 
-pub use acpi::{AcpiBlobs, AcpiConfig, AcpiGicMsiMode, Arm64HypervAcpiConfig};
+pub use acpi::{AcpiBlobs, AcpiCacheGeometry, AcpiConfig, AcpiGicMsiMode, Arm64HypervAcpiConfig};
 pub use control::ControlServer;
 #[cfg(unix)]
 pub use devices::SwtpmBackend;
@@ -60,7 +60,9 @@ pub use layout::IpaLayout;
     all(windows, target_arch = "x86_64")
 ))]
 pub use machine::Machine;
-pub use machine::{CLI_USAGE, CliParseOutcome, DiskController, DiskCowMode, GuestOs, MachineConfig};
+pub use machine::{
+    CLI_USAGE, CliParseOutcome, DiskController, DiskCowMode, GpuCardChoice, GuestOs, MachineConfig,
+};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use mem::HvfStage2Mapper;
 pub use mem::{FakeStage2Mapper, GuestMemory, GuestPhysReader, GuestRamSpan};

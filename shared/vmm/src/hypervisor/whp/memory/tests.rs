@@ -136,7 +136,7 @@ impl Guest {
     }
 
     fn there(&self) -> Vec<Range<u64>> {
-        self.partition.mappings.lock()[0].there()
+        self.partition.mappings.lock().mapped[0].there()
     }
 }
 
@@ -287,6 +287,53 @@ fn pieces_begin_at_multiples_of_their_size() {
 }
 
 #[test]
+fn nothing_else_gets_a_place_in_ram_where_the_guest_has_not_been() {
+    const END: u64 = 5 * MIB;
+    let Some(guest) = guest(1, &STAY, END, 0x8000) else { return };
+    let (partition, mappings) = (&guest.partition, &guest.partition.mappings);
+    let bar = Arc::new(GuestMemory::new_shm(0, MIB as usize).unwrap());
+    let reserve = |at, size| WhpReservation::new(Arc::clone(partition), at, size);
+    // SAFETY: `bar` owns the pages it is passed along with.
+    let map = |at| unsafe {
+        guest.mapper.map_shared_slice(bar.host_ptr(), at, MIB as usize, true, Arc::clone(&bar) as _)
+    };
+    // In a whole piece, in the short one at the end, and over the end.
+    for (at, size) in [(2 * MIB, MIB), (2 * MIB, 2 * MIB), (4 * MIB, MIB), (4 * MIB, 2 * MIB)] {
+        assert_eq!(reserve(at, size).err(), Some(VmmError::Exists), "0x{size:x} at 0x{at:x}");
+        assert_eq!(map(at), Err(VmmError::Exists));
+    }
+    assert_eq!(guest.there(), []);
+    // What follows the RAM stays another's when the guest gets the piece before it, also for more RAM.
+    let _kept = reserve(END, MIB).unwrap();
+    assert_eq!(mappings.access(partition, END - 4, 0), Access::Again);
+    assert_eq!(guest.there(), std::slice::from_ref(&(4 * MIB..END)));
+    assert_eq!(mappings.access(partition, END, 0), Access::ToDo);
+    assert_eq!(map(END), Err(VmmError::Exists));
+    let more = Arc::new(GuestMemory::new_shm(END, 4 * MIB as usize).unwrap());
+    assert_eq!(guest.mapper.map_guest_memory(&more), Err(VmmError::Exists));
+    assert_eq!(mappings.access(partition, END + 2 * MIB, 0), Access::ToDo);
+}
+
+#[test]
+fn the_last_piece_of_ram_leaves_what_a_device_has_after_it() {
+    const END: u64 = 5 * MIB;
+    let code = [load(END - 4), load(END), STAY.to_vec()].concat();
+    let Some(mut guest) = guest(1, &code, END, 0x8000) else { return };
+    let bar = Arc::new(GuestMemory::new_shm(0, MIB as usize).unwrap());
+    // SAFETY: `bar` owns the pages it is passed along with.
+    unsafe {
+        guest
+            .mapper
+            .map_shared_slice(bar.host_ptr(), END, MIB as usize, true, Arc::clone(&bar) as _)
+            .unwrap();
+    }
+    guest.mem.write_u32_le(END - 4, 7).unwrap();
+    bar.write_u32_le(0, 9).unwrap();
+    let seen: Vec<_> = guest.run(2).iter().map(|(_, _, value)| *value).collect();
+    assert_eq!(seen, [7, 9]);
+}
+
+#[test]
 fn a_guest_can_be_given_all_that_is_missing() {
     const FIRST: u64 = 5 * MIB;
     const SECOND: u64 = 9 * MIB;
@@ -305,7 +352,7 @@ fn a_guest_can_be_given_all_that_is_missing() {
 
 /// Windows maps nothing that doesn't begin with a page.
 fn have_ram_refused(guest: &Guest, refused: bool) {
-    let host = &mut guest.partition.mappings.lock()[0].host;
+    let host = &mut guest.partition.mappings.lock().mapped[0].host;
     *host = if refused { *host + 1 } else { *host - 1 };
 }
 
@@ -380,16 +427,16 @@ fn ram_that_was_not_taken_stays_or_is_kept_for_good() {
     guest.mem.write_u32_le(piece.start, 7).unwrap();
     let mappings = &guest.partition.mappings;
     assert_eq!(mappings.access(&guest.partition, piece.start, 0), Access::Again);
-    mappings.lock()[0].not_taken(&piece, true);
+    mappings.lock().mapped[0].not_taken(&piece, true);
     assert_eq!(guest.there(), std::slice::from_ref(&piece));
-    assert!(!mappings.lock()[0].unsure);
-    mappings.lock()[0].not_taken(&piece, false);
+    assert!(!mappings.lock().mapped[0].unsure);
+    mappings.lock().mapped[0].not_taken(&piece, false);
     assert!(guest.there().is_empty());
     // The guest goes on with it.
     assert_eq!(guest.run(1), [(0, 4, 7)]);
     // It may have had more than the table says, so the memory stays.
     assert!(guest.mapper.unmap(0, 16 * MIB as usize).is_err());
-    assert_eq!(guest.partition.mappings.lock().len(), 1);
+    assert_eq!(guest.partition.mappings.lock().mapped.len(), 1);
 }
 
 #[test]

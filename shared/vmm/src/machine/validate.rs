@@ -20,6 +20,42 @@ impl MachineConfig {
         Ok(())
     }
 
+    fn validate_gpu_card(&self) -> Result<(), String> {
+        if self.gpu_card.is_none() {
+            let lost = [
+                ("--gpu-card-at", self.gpu_card_at.is_some()),
+                ("--gpu-starter-handles", self.gpu_starter_handles.is_some()),
+                ("--gpu-hold-submissions", self.gpu_hold_submissions.is_some()),
+                ("--gpu-memory-mb", self.gpu_memory_mb.is_some()),
+            ];
+            return match lost.iter().find(|(_, given)| *given) {
+                Some((name, _)) => Err(format!("{name} needs --gpu-card")),
+                None => Ok(()),
+            };
+        }
+        if !cfg!(windows) {
+            return Err("--gpu-card is only for Windows hosts".to_string());
+        }
+        if self.gpu_memory_mb.is_some_and(|mb| !(1..=1 << 20).contains(&mb)) {
+            return Err("--gpu-memory-mb must be in 1..=1048576".to_string());
+        }
+        if self.hyperv == HypervMode::Off {
+            return Err("--gpu-card requires Hyper-V (cannot be combined with --hyperv off)".to_string());
+        }
+        if self.has_any_gpupv_option() {
+            return Err("--gpu-card can't be combined with --gpupv-* options".to_string());
+        }
+        if self.require_sandbox && self.gpu_starter_handles.is_none() {
+            return Err(
+                "--gpu-card doesn't go with --require-sandbox 1 without --gpu-starter-handles: that takes a \
+                 container, and in one the VMM can start no other program. Whoever starts it there starts the \
+                 one that starts the guest's programs too, and hands it over"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
     /// Validate required fields and numeric ranges before creating a VM.
     pub fn validate(&self) -> Result<(), String> {
         if self.cpus == 0 || self.cpus > 64 {
@@ -73,6 +109,21 @@ impl MachineConfig {
             }
             if self.vars_path.as_os_str().is_empty() {
                 return Err("--vars <vars.fd> is required".to_string());
+            }
+        }
+        if self.nested {
+            if !cfg!(any(
+                all(windows, target_arch = "x86_64"),
+                all(target_os = "macos", target_arch = "aarch64")
+            )) {
+                return Err("--nested is supported on Windows x86_64 and macOS ARM64 hosts only".to_string());
+            }
+            if cfg!(all(windows, target_arch = "x86_64")) && self.hyperv_enabled() {
+                return Err(
+                    "--nested 1 and --hyperv on can't be had together, as Windows then keeps the guest's \
+                            messages to the VMBus to itself"
+                        .to_string(),
+                );
             }
         }
         if self.uefi_vars.is_some() {
@@ -215,6 +266,7 @@ impl MachineConfig {
         if self.has_any_gpupv_option() && self.hyperv == HypervMode::Off {
             return Err("GPU-PV options require Hyper-V (cannot be combined with --hyperv off)".to_string());
         }
+        self.validate_gpu_card()?;
         if let Some(vendor) = self.gpupv_render_vendor
             && (vendor == 0x0000 || vendor == 0xFFFF)
         {
@@ -249,6 +301,18 @@ impl MachineConfig {
             && p.as_os_str().is_empty()
         {
             return Err("--frame-sock path must not be empty".to_string());
+        }
+        if let Some(ref text) = self.console_log_leave_out {
+            if !cfg!(target_arch = "x86_64") {
+                return Err("--console-log-leave-out is only taken on x86_64".to_string());
+            }
+            if self.console_log.is_none() {
+                return Err("--console-log-leave-out requires --console-log <path>".to_string());
+            }
+            // Each byte that the guest writes is compared with it, and a line has none of these ends.
+            if !(1..=64).contains(&text.len()) || !text.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+                return Err("--console-log-leave-out must be 1 to 64 printable ASCII characters".to_string());
+            }
         }
         if self.frame_memory.is_some() {
             if !cfg!(windows) {
@@ -340,12 +404,39 @@ impl MachineConfig {
                 return Err(format!("--net-helper-handles conflicts with {option}"));
             }
         }
+        let shares = (self.share_port.is_some(), self.share_handles.is_some());
+        let calls = (self.call_port.is_some(), self.call_handles.is_some());
+        for (what, (has_port, has_handles)) in [("share", shares), ("call", calls)] {
+            if !has_port && !has_handles {
+                continue;
+            }
+            if !cfg!(windows) {
+                return Err(format!("--{what}-port and --{what}-handles are only taken on Windows"));
+            }
+            if !has_port || !has_handles {
+                return Err(format!("--{what}-port and --{what}-handles need each other"));
+            }
+            if !self.hyperv_enabled() {
+                return Err(format!("--{what}-port is on Hyper-V's VMBus, and needs --hyperv on"));
+            }
+        }
         if self.net_card == NetCard::HyperV {
             if !cfg!(windows) {
                 return Err("--net-card hyperv is only there on Windows yet".to_string());
             }
             if !self.hyperv_enabled() {
                 return Err("--net-card hyperv is on Hyper-V's VMBus, and needs --hyperv on".to_string());
+            }
+        }
+        if self.video == VideoCard::HyperV {
+            if !cfg!(windows) {
+                return Err("--video hyperv is only there on Windows yet".to_string());
+            }
+            if !self.hyperv_enabled() {
+                return Err("--video hyperv is on Hyper-V's VMBus, and needs --hyperv on".to_string());
+            }
+            if self.frame_sock.is_none() {
+                return Err("--video hyperv requires --frame-sock <path>, where its picture goes".to_string());
             }
         }
         if self.no_net && self.kosm_net_active() {

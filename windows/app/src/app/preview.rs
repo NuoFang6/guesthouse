@@ -47,6 +47,7 @@ use guesthouse_ui::ThemeFlavor;
 
 use super::{Account, Form, Kind, Line, Main, Making, Page, Ready, ReportStage, Section};
 use crate::bridge::Status;
+use crate::hyper_v::Feature;
 use crate::log::Log;
 use crate::preferences::WhenOut;
 use crate::remote_view::{Ask, Viewing};
@@ -114,7 +115,7 @@ pub fn stage(main: &mut Main) {
                 named: true,
                 image: r"D:\iso\Win11_25H2_English_x64.iso".to_owned(),
                 // A named card, so the closed list shows a card's memory and its default mark.
-                card: Card::Named("NVIDIA GeForce RTX 5090".to_owned()),
+                card: Some(Card::Named("NVIDIA GeForce RTX 5090".to_owned())),
                 ..Form::default()
             };
             let ended = match state.as_str() {
@@ -308,7 +309,7 @@ fn hyper_v(main: &mut Main, state: &str) {
         return;
     }
     main.section = Section::Network;
-    main.hyper_v_ask = state == "net-ask";
+    main.feature_ask = (state == "net-ask").then_some(Feature::HyperV);
     main.restart_ask = state == "net-restart-ask";
 }
 
@@ -600,6 +601,7 @@ fn status() -> Status {
         address: address.map(str::to_owned),
         remote_view: false,
         remote_port: None,
+        checked_address: address.map(str::to_owned),
         console_pipe: None,
         drive: None,
         needs_owner: false,
@@ -650,7 +652,7 @@ fn status() -> Status {
             ],
             hyper_v: HyperV::On,
         },
-        native_vmm: NativeVmm { available: true, reason: None },
+        native_vmm: NativeVmm { available: true, reason: None, platform: HyperV::On },
     }
 }
 

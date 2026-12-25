@@ -9,7 +9,9 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use guesthouse_basics::awake::Patience;
 
 use super::clock::WhpClock;
 use super::irq::WhpIrqChip;
@@ -127,28 +129,23 @@ impl Shared {
     /// Wait until every processor is at the barrier or gone. Fails when `wanted` no longer holds.
     fn gather<'a>(
         &self,
-        mut state: MutexGuard<'a, State>,
+        state: MutexGuard<'a, State>,
         timeout: Duration,
         what: &str,
         wanted: impl Fn(&State) -> bool,
     ) -> (MutexGuard<'a, State>, Result<(), VmmError>) {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if state.end.is_some() || !wanted(&state) {
-                return (state, Err(VmmError::Busy));
-            }
-            let out = state.still_out();
-            if out.is_empty() {
-                return (state, Ok(()));
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                let err =
-                    format!("processors {out:?} did not stop for a {what} within {} ms", timeout.as_millis());
-                return (state, Err(VmmError::hypervisor(err)));
-            }
-            state = self.changed.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0;
+        let is_over = |state: &State| state.end.is_some() || !wanted(state);
+        let open = |state: &State| !is_over(state) && !state.still_out().is_empty();
+        let state = Patience::new(timeout).wait_on(&self.changed, state, open);
+        if is_over(&state) {
+            return (state, Err(VmmError::Busy));
         }
+        let out = state.still_out();
+        if out.is_empty() {
+            return (state, Ok(()));
+        }
+        let err = format!("processors {out:?} did not stop for a {what} within {} ms", timeout.as_millis());
+        (state, Err(VmmError::hypervisor(err)))
     }
 
     /// Stay at the barrier for as long as it stands. `false` when the VM has ended.
@@ -258,6 +255,11 @@ pub struct WhpVcpuManager {
 }
 
 impl WhpVcpuManager {
+    #[cfg(test)]
+    pub(crate) fn crashes_told(&self) -> (u64, [u64; 5]) {
+        self.shared.partition.crash.told()
+    }
+
     /// Make every processor of the partition. They wait for [`Self::start`]. Without a `vmbus` the guest isn't
     /// told that it may post messages, and a call that does so all the same is one that nobody knows.
     pub fn new(
@@ -469,6 +471,11 @@ impl WhpVcpuManager {
         }
         let ended = state.end.clone();
         ended.unwrap_or_else(|| ExitReason::Fatal("the processors' threads ended without a reason".into()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn partition(&self) -> &WhpPartition {
+        &self.shared.partition
     }
 
     pub fn status(&self) -> VmStatus {

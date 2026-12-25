@@ -4,11 +4,11 @@
 
 use guesthouse_frames_core::input::{
     AXIS_HORIZONTAL, AXIS_VERTICAL, BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE,
-    Input, key_from_scan_code,
+    Input, key_from_scan_code, scan_code_from_key,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, ReleaseCapture, SetCapture,
+    MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW, ReleaseCapture, SetCapture, VK_M,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageTime, MSG, PM_NOREMOVE, PeekMessageW, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
@@ -34,7 +34,28 @@ pub enum Raw {
         axis: u32,
         delta: i32,
     },
+    /// The mouse moved this far, right and down, while the pointer is captured.
+    Moved(i32, i32),
     FocusLost,
+}
+
+/// The key that writes M on the layout in use now, as the bar names the shortcut by its letter. On a French
+/// keyboard it is right of L.
+pub fn m_key() -> u32 {
+    // SAFETY: a plain lookup.
+    key_at(unsafe { MapVirtualKeyW(u32::from(VK_M.0), MAPVK_VK_TO_VSC_EX) })
+}
+
+/// The key with this scan code, as Windows maps a letter to it. A layout without the letter says 0.
+fn key_at(mapped: u32) -> u32 {
+    key_from_scan_code(mapped & 0xff, mapped & 0xff00 == 0xe000).unwrap_or(USUAL_M)
+}
+
+/// Those three keys pressed, and let go of in the other order.
+pub fn ctrl_alt_del() -> impl Iterator<Item = Raw> {
+    let keys = [CTRLS[0], ALTS[0], DELETE];
+    let down = keys.into_iter().map(|code| Raw::Key { code, down: true });
+    down.chain(keys.into_iter().rev().map(|code| Raw::Key { code, down: false }))
 }
 
 /// Where the picture is in the window: the rectangle it's drawn in, and its own size in pixels.
@@ -121,6 +142,15 @@ fn key(message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<Raw> {
     key_from_scan_code(scan, extended).map(|code| Raw::Key { code, down })
 }
 
+/// The letter that a key has on it in this PC's layout, by the guest's number of the key.
+pub(crate) fn letter(code: u32) -> Option<char> {
+    // No letter is among the keys that were added later.
+    let (scan, false) = scan_code_from_key(code)? else { return None };
+    // SAFETY: a plain lookup. A letter's key has the letter's own number.
+    let key = unsafe { MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX) };
+    char::from_u32(key).filter(char::is_ascii_uppercase)
+}
+
 /// Whether this left Ctrl is the one Windows makes up before right Alt on a layout with AltGr: the
 /// right Alt's message is next in the queue, with the same time.
 fn altgr_follows(message: u32) -> bool {
@@ -155,18 +185,41 @@ pub struct Translate {
 /// A wheel's notch in Windows' units.
 const NOTCH: i32 = 120;
 
-/// The keys of the viewer's own shortcut, Ctrl+Alt+Enter (fullscreen), as the guest's key codes.
+/// The keys of the viewer's own shortcuts, Ctrl+Alt+Enter (fullscreen) and Ctrl+Alt+M (the captured mouse, as
+/// on Linux), as the guest's key codes.
 const CTRLS: [u32; 2] = [29, 97];
 const ALTS: [u32; 2] = [56, 100];
 const ENTERS: [u32; 2] = [28, 96];
+/// Where M is on most keyboards.
+const USUAL_M: u32 = 50;
+const DELETE: u32 = 111;
+
+/// Windows tells a window only that this one was let go of.
+const PRINT_SCREEN: u32 = 99;
+/// Korean keyboards say of these two only that they were pressed.
+const HANGUL_AND_HANJA: [u32; 2] = [122, 123];
 
 impl Translate {
     /// Whether `raw` is Enter pressed with a Ctrl and an Alt held: the viewer's fullscreen key,
     /// which the guest never gets (its release then goes nowhere, as its press was never held).
     /// The held keys are the ones the guest got, so the Ctrl Windows makes up for AltGr isn't one.
     pub fn is_fullscreen_key(&self, raw: Raw) -> bool {
+        self.is_shortcut(raw, &ENTERS)
+    }
+
+    /// The same for the key that captures the mouse and lets go of it, which is `m`: [`m_key`].
+    pub fn is_capture_key(&self, raw: Raw, m: u32) -> bool {
+        self.is_shortcut(raw, &[m])
+    }
+
+    fn is_shortcut(&self, raw: Raw, keys: &[u32]) -> bool {
         let held = |codes: [u32; 2]| codes.iter().any(|code| self.held_keys.contains(code));
-        matches!(raw, Raw::Key { code, down: true } if ENTERS.contains(&code)) && held(CTRLS) && held(ALTS)
+        matches!(raw, Raw::Key { code, down: true } if keys.contains(&code)) && held(CTRLS) && held(ALTS)
+    }
+
+    /// The keys that the guest has down.
+    pub(crate) fn held_keys(&self) -> &[u32] {
+        &self.held_keys
     }
 
     pub fn take(&mut self, raw: Raw, place: Option<Place>) -> Vec<Input> {
@@ -182,6 +235,10 @@ impl Translate {
                     return Vec::new();
                 }
                 vec![Input::Button { code, down }]
+            }
+            Raw::Key { code, down: true } if HANGUL_AND_HANJA.contains(&code) => tap(code),
+            Raw::Key { code: PRINT_SCREEN, down: false } if !self.held_keys.contains(&PRINT_SCREEN) => {
+                tap(PRINT_SCREEN)
             }
             Raw::Key { code, down } => {
                 if !hold(&mut self.held_keys, code, down) {
@@ -201,6 +258,8 @@ impl Translate {
                 let steps = if axis == AXIS_VERTICAL { -notches } else { notches };
                 vec![Input::Scroll { axis, steps }]
             }
+            // Not by a place in the picture. The viewer hands it on itself.
+            Raw::Moved(..) => Vec::new(),
             Raw::FocusLost => {
                 let keys = self.held_keys.drain(..).map(|code| Input::Key { code, down: false });
                 let buttons = self.held_buttons.drain(..).map(|code| Input::Button { code, down: false });
@@ -209,6 +268,10 @@ impl Translate {
             }
         }
     }
+}
+
+fn tap(code: u32) -> Vec<Input> {
+    [true, false].map(|down| Input::Key { code, down }).to_vec()
 }
 
 /// Notes a press or a let-go; false when it changes nothing (an up for something not down).
@@ -268,6 +331,54 @@ mod tests {
         assert!(translate.is_fullscreen_key(enter));
         assert!(!translate.is_fullscreen_key(Raw::Key { code: 28, down: false }));
         assert!(translate.take(Raw::Key { code: 28, down: false }, None).is_empty(), "never held");
+    }
+
+    #[test]
+    fn ctrl_alt_m_is_the_viewers_and_altgr_m_is_not() {
+        let mut translate = Translate::default();
+        let m = Raw::Key { code: 50, down: true };
+        translate.take(Raw::Key { code: 100, down: true }, None);
+        assert!(!translate.is_capture_key(m, 50), "AltGr comes without its made-up Ctrl");
+        translate.take(Raw::Key { code: 97, down: true }, None);
+        assert!(translate.is_capture_key(m, 50) && !translate.is_fullscreen_key(m));
+    }
+
+    #[test]
+    fn the_key_that_lets_go_of_the_mouse_is_where_the_layout_has_m() {
+        // The scan codes of M on an American keyboard and on a French one, and none.
+        assert_eq!([0x32, 0x27, 0].map(key_at), [50, 39, 50]);
+        let mut translate = Translate::default();
+        for code in [29, 56] {
+            translate.take(Raw::Key { code, down: true }, None);
+        }
+        let french = key_at(0x27);
+        assert!(translate.is_capture_key(Raw::Key { code: 39, down: true }, french));
+        assert!(!translate.is_capture_key(Raw::Key { code: 50, down: true }, french), "a comma there");
+    }
+
+    #[test]
+    fn keys_that_windows_tells_half_of_are_whole_in_the_guest_and_never_stay_down() {
+        let mut translate = Translate::default();
+        for (code, down) in [(PRINT_SCREEN, false), (122, true), (123, true)] {
+            assert_eq!(translate.take(Raw::Key { code, down }, None), tap(code));
+            assert_eq!(translate.take(Raw::FocusLost, None), vec![]);
+        }
+        assert_eq!(translate.take(Raw::Key { code: 122, down: false }, None), vec![]);
+        // With the Windows key held the hook sees both halves.
+        for down in [true, false] {
+            let key = Raw::Key { code: PRINT_SCREEN, down };
+            assert_eq!(translate.take(key, None), vec![Input::Key { code: PRINT_SCREEN, down }]);
+        }
+    }
+
+    #[test]
+    fn ctrl_alt_del_is_pressed_as_a_whole_and_let_go_of() {
+        let mut translate = Translate::default();
+        let sent: Vec<Input> = ctrl_alt_del().flat_map(|raw| translate.take(raw, None)).collect();
+        let key = |(code, down)| Input::Key { code, down };
+        let wanted = [(29, true), (56, true), (111, true), (111, false), (56, false), (29, false)];
+        assert_eq!(sent, wanted.map(key));
+        assert_eq!(translate.take(Raw::FocusLost, None), vec![]);
     }
 
     #[test]

@@ -42,6 +42,12 @@ pub fn text_line(text: &str) -> String {
     format!("{}\n", guesthouse_basics::json_text::compact(&serde_json::json!({ "text": text })))
 }
 
+/// The line that does so for a guest which then says under `id` when the text is on its clipboard, or that it
+/// can't be ([`wire::TOOK`]).
+pub fn numbered_text_line(text: &str, id: u64) -> String {
+    format!("{}\n", guesthouse_basics::json_text::compact(&serde_json::json!({ "text": text, "id": id })))
+}
+
 /// Reads the next line the guest sent. `Ok(None)` is the end of the stream. A line longer than
 /// `MOST_LINE`, or one that is not UTF-8, is an error with nothing more than the cap held: the
 /// caller drops the connection, and the next one starts clean.

@@ -2409,6 +2409,7 @@ version = "0.24.0"
 dependencies = [
  "guesthouse-backend",
  "guesthouse-messages",
+ "guesthouse-surface-data-core",
  "libc",
  "log",
 ]
@@ -2438,6 +2439,7 @@ dependencies = [
  "guesthouse-core",
  "guesthouse-messages",
  "guesthouse-sensors",
+ "guesthouse-surface-data-core",
  "libc",
  "log",
 ]
@@ -2572,6 +2574,16 @@ name = "guesthouse-firmware-store"
 version = "0.24.0"
 
 [[package]]
+name = "guesthouse-folders"
+version = "0.24.0"
+dependencies = [
+ "guesthouse-jail",
+ "guesthouse-p9",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "guesthouse-frame-socket"
 version = "0.24.0"
 dependencies = [
@@ -2586,6 +2598,17 @@ version = "0.24.0"
 [[package]]
 name = "guesthouse-gpu-worker-proto"
 version = "0.24.0"
+
+[[package]]
+name = "guesthouse-gpupv"
+version = "0.24.0"
+dependencies = [
+ "guesthouse-jail",
+ "guesthouse-messages",
+ "guesthouse-surface-data-core",
+ "windows 0.101.0",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "guesthouse-guest"
@@ -2699,17 +2722,22 @@ version = "0.24.0"
 dependencies = [
  "guesthouse-account-core",
  "guesthouse-answers-core",
+ "guesthouse-basics",
  "guesthouse-control",
  "guesthouse-drive-layout",
  "guesthouse-firmware-store",
+ "guesthouse-folders",
  "guesthouse-frames-core",
  "guesthouse-guest-names-core",
  "guesthouse-hcs",
  "guesthouse-iscsi-target",
  "guesthouse-jail",
  "guesthouse-kosm-bus-host",
+ "guesthouse-mcp-core",
  "guesthouse-nbd-server",
+ "guesthouse-relay",
  "guesthouse-remote-view-core",
+ "guesthouse-screen-windows",
  "guesthouse-serial-words-core",
  "guesthouse-snapshot-core",
  "guesthouse-tpm",
@@ -2979,6 +3007,7 @@ name = "guesthouse-screen-windows"
 version = "0.24.0"
 dependencies = [
  "guesthouse-basics",
+ "guesthouse-clipboard-core",
  "guesthouse-frames-core",
  "guesthouse-hcs",
  "guesthouse-mcp-core",
@@ -3056,6 +3085,13 @@ version = "0.24.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "guesthouse-surface-data-core"
+version = "0.24.0"
+dependencies = [
+ "guesthouse-messages",
 ]
 
 [[package]]
@@ -3143,16 +3179,21 @@ version = "0.24.0"
 name = "guesthouse-vmm"
 version = "0.24.0"
 dependencies = [
+ "guesthouse-basics",
  "guesthouse-drive-layout",
  "guesthouse-firmware-store",
+ "guesthouse-folders",
  "guesthouse-frame-socket",
  "guesthouse-frames-core",
  "guesthouse-gpu-worker-proto",
+ "guesthouse-gpupv",
  "guesthouse-hvf-sys",
  "guesthouse-jail",
  "guesthouse-kosm-bus-host",
  "guesthouse-kosm-bus-proto",
+ "guesthouse-messages",
  "guesthouse-nbd-server",
+ "guesthouse-surface-data-core",
  "guesthouse-tpm",
  "guesthouse-transport",
  "io-uring",

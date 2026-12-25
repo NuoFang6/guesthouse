@@ -3,14 +3,43 @@
 //! but Windows lets nobody outside of the container connect there. It asks whose container it is only when a
 //! socket is bound, so one from outside works.
 
-use super::sockets::{shared_with, take_shared};
+use super::sockets::{open_tcp_listener_at, shared_with, take_shared};
 use super::{HostFwdTcpListener, HostFwdUdpSocket, PreboundHostFwds};
 use crate::NetHostFwd;
 use crate::fd::AsRawFd;
 use std::collections::HashMap;
 use std::io;
+use std::net::Ipv4Addr;
+
+/// Whether `port` can be listened on at `address` now, by listening there as a forward does.
+pub fn can_listen(address: Ipv4Addr, port: u16) -> bool {
+    open_tcp_listener_at(address, port).is_ok()
+}
 
 impl PreboundHostFwds {
+    /// As [`Self::bind`], with the TCP forwards from `ports` listened for at `address`, where other devices may
+    /// reach them. The others stay on `127.0.0.1`.
+    pub(crate) fn bind_for_others(
+        host_fwds: &[NetHostFwd],
+        address: Ipv4Addr,
+        ports: &[u16],
+    ) -> io::Result<Self> {
+        let mut all = Self { tcp: Vec::new(), udp: Vec::new(), bound_ports: Vec::new() };
+        for fwd in host_fwds {
+            if !fwd.udp && ports.contains(&fwd.host_port) {
+                let (fd, port) = open_tcp_listener_at(address, fwd.host_port)?;
+                all.tcp.push(HostFwdTcpListener { fd, guest_port: fwd.guest_port });
+                all.bound_ports.push((port, false));
+            } else {
+                let here = Self::bind(std::slice::from_ref(fwd))?;
+                all.tcp.extend(here.tcp);
+                all.udp.extend(here.udp);
+                all.bound_ports.extend(here.bound_ports);
+            }
+        }
+        Ok(all)
+    }
+
     /// What the process with this id takes the sockets with, in the forwards' order. Each is good for one
     /// socket, and only while this one still has its own.
     pub(crate) fn shared_with(&self, process: u32) -> io::Result<Vec<String>> {

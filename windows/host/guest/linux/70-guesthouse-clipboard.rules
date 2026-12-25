@@ -1,0 +1,2 @@
+# Whoever is signed in at the screen may open the host's clipboard port, and nobody else.
+SUBSYSTEM=="virtio-ports", ATTR{name}=="com.ruxn.guesthouse.clipboard", MODE="0660", TAG+="uaccess"

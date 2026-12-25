@@ -2,6 +2,7 @@
 //! `smoltcp 0.14` device adapter backed by BAR 4 SHM rings and interface/socket builders.
 
 use super::fragments::send_in_pieces;
+use super::thrown::Repeats;
 use super::window::keep_a_step_back;
 use crate::net::dhcp_dns::{ETH_HLEN, GW_IPV4, GW_IPV6_LL, GW_IPV6_ULA, GW_MAC};
 use crate::net::ring::NetRxRings;
@@ -38,6 +39,7 @@ pub(super) struct EgressSink {
     direct_left: usize,
     /// Whether smoltcp had more to send in its last turn than the guest has room for.
     pub(super) kept_back: bool,
+    pub(super) repeats: Repeats,
 }
 
 impl EgressSink {
@@ -51,6 +53,7 @@ impl EgressSink {
             deferred_pool: Vec::with_capacity(DEFERRED_EGRESS_CAP),
             direct_left: 0,
             kept_back: false,
+            repeats: Repeats::default(),
         }
     }
 
@@ -195,6 +198,7 @@ impl TxToken for SmolTxToken<'_> {
         }
         let res = f(&mut self.sink.scratch[..len]);
         keep_a_step_back(&mut self.sink.scratch[..len]);
+        let goes_twice = self.sink.repeats.goes_out(&self.sink.scratch[..len]);
         let q = self.sink.rings.select_rx_queue(&self.sink.scratch[..len]);
         if !self.sink.deferred.is_empty() {
             self.sink.drain_deferred();
@@ -209,6 +213,11 @@ impl TxToken for SmolTxToken<'_> {
             buf.clear();
             buf.extend_from_slice(&self.sink.scratch[..len]);
             self.sink.deferred.push_back(buf);
+        }
+        if goes_twice {
+            let frame = std::mem::take(&mut self.sink.scratch);
+            self.sink.send_piece(&frame[..len]);
+            self.sink.scratch = frame;
         }
         res
     }
@@ -240,11 +249,13 @@ impl Device for SmolShmDevice {
         if sink.deferred.len() >= DEFERRED_BATCH {
             sink.direct_left = DIRECT_FRAMES;
             sink.kept_back = true;
+            sink.repeats.is_one_refused = true;
             return None;
         }
         if sink.direct_left > 0 {
             if !sink.has_space_for(self.mtu + ETH_HLEN) {
                 sink.kept_back = true;
+                sink.repeats.is_one_refused = true;
                 return None;
             }
             sink.direct_left -= 1;

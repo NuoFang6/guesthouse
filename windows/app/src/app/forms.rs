@@ -59,7 +59,8 @@ pub struct Form {
     pub memory_mb: Option<f64>,
     pub processors: Option<f64>,
     pub size_gb: Option<f64>,
-    pub card: Card,
+    /// The card that the person chose, or none while it's left to what runs the machine: see `given_card`.
+    pub card: Option<Card>,
     /// The place in `EDITIONS` of the edition chosen.
     pub edition: usize,
     /// The place in `DESKTOPS` of the desktop chosen.
@@ -67,6 +68,9 @@ pub struct Form {
     /// The guest's administrator. Empty is the service's default.
     pub user: String,
     pub tpm: bool,
+    /// Whether Guesthouse's own VMM runs it, in place of Hyper-V. One that starts from a drive is made for Hyper-V, and
+    /// can be switched once it's there.
+    pub native: bool,
     pub network: bool,
     /// The folder to share, as typed or picked. Empty shares none.
     pub share_folder: String,
@@ -93,11 +97,12 @@ impl Default for Form {
             memory_mb: Some(MEMORY_MB),
             processors: Some(PROCESSORS),
             size_gb: Some(SIZE_GB),
-            card: Card::Default,
+            card: None,
             edition: 0,
             desktop: 0,
             user: String::new(),
             tpm: true,
+            native: false,
             network: true,
             share_folder: String::new(),
             share_read_only: false,
@@ -115,6 +120,16 @@ impl Form {
     /// its own.
     pub fn starts_from_drive(&self) -> bool {
         self.choice == Some(Choice::Drive)
+    }
+
+    /// What runs it. The form has no switch for a machine that starts from this PC's own partitions, so Hyper-V does.
+    pub fn vmm_backend(&self) -> VmmBackend {
+        if self.native && !self.starts_from_drive() { VmmBackend::Native } else { VmmBackend::HyperV }
+    }
+
+    /// The card that it's given. One that the person chose stays, and otherwise it goes with what runs the machine.
+    pub fn given_card(&self) -> Card {
+        self.card.clone().unwrap_or_else(|| Card::by_default(self.vmm_backend()))
     }
 
     /// The desktop chosen, for a Linux guest the form installs; none for any other.
@@ -193,7 +208,7 @@ impl Form {
             memory_mb: whole(self.memory_mb)?,
             processors: u32::try_from(whole(self.processors)?).ok()?,
             size_gb: whole(self.size_gb)?,
-            card: self.card.clone(),
+            card: Some(self.given_card()),
             edition: if windows { EDITIONS.get(self.edition).copied().unwrap_or_default() } else { "" }
                 .to_owned(),
             user: user.to_owned(),
@@ -210,6 +225,7 @@ impl Form {
                 Choice::Distro(distro) => Some(distro),
                 _ => None,
             },
+            vmm_backend: self.vmm_backend(),
         })
     }
 
@@ -261,7 +277,7 @@ impl Form {
             memory_mb: whole(self.memory_mb)?,
             processors: u32::try_from(whole(self.processors)?).ok()?,
             size_gb: whole(self.size_gb)?,
-            card: self.card.clone(),
+            card: Some(self.given_card()),
             edition: String::new(),
             user: String::new(),
             folder: None,
@@ -271,6 +287,7 @@ impl Form {
             desktop: None,
             drive: Some(self.chosen_source(drive)),
             distro: None,
+            vmm_backend: VmmBackend::HyperV,
         })
     }
 
@@ -324,6 +341,8 @@ pub struct Draft {
     pub memory_mb: Option<f64>,
     pub processors: Option<f64>,
     pub card: Card,
+    /// Whether the card goes with what runs the machine, as it's on Auto and the person has chosen none here.
+    pub card_goes_with_vmm: bool,
     pub nvapi_wrapper: bool,
     pub tpm: bool,
     pub nested_virtualization: bool,
@@ -385,6 +404,8 @@ impl Draft {
             memory_mb: Some(machine.memory_mb as f64),
             processors: Some(machine.processors as f64),
             card: machine.chosen_card.clone(),
+            card_goes_with_vmm: machine.vmm_backend == VmmBackend::HyperV
+                && machine.chosen_card == Card::Default,
             nvapi_wrapper: machine.nvapi_wrapper,
             tpm: machine.tpm,
             nested_virtualization: machine.nested_virtualization,
@@ -404,6 +425,23 @@ impl Draft {
             size_gb: machine.size_gb.map(|gb| gb as f64),
             saving: false,
             refused: None,
+        }
+    }
+
+    /// Chooses `card`, which then stays whatever runs the machine.
+    pub(super) fn choose_card(&mut self, card: Card) {
+        self.card = card;
+        self.card_goes_with_vmm = false;
+    }
+
+    /// Has the other VMM run it. A card that nobody chose here goes with that.
+    pub(super) fn change_vmm(&mut self) {
+        self.vmm_backend = match self.vmm_backend {
+            VmmBackend::HyperV => VmmBackend::Native,
+            VmmBackend::Native => VmmBackend::HyperV,
+        };
+        if self.card_goes_with_vmm {
+            self.card = Card::by_default(self.vmm_backend);
         }
     }
 

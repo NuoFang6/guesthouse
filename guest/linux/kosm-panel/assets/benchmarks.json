@@ -1,0 +1,160 @@
+{
+  "format": "kosmodrom-benchmarks",
+  "version": 1,
+  "results": [
+    {
+      "chip": "Apple M6",
+      "guest": "linux",
+      "api": "vulkan",
+      "preset": {
+        "width": 1920,
+        "height": 1080,
+        "asteroids": 200000,
+        "temporal": true
+      },
+      "program_version": "1.89",
+      "driver": "0.1.25",
+      "score": 2084,
+      "fps": 12.46,
+      "median_fps": 12.44,
+      "low_fps": 9.74,
+      "unix": 1798028947,
+      "note": null,
+      "vcpus": 8,
+      "memory_gib": 18,
+      "gpu_cores": 12
+    },
+    {
+      "chip": "Apple M6",
+      "guest": "windows",
+      "api": "direct3d11",
+      "preset": {
+        "width": 1920,
+        "height": 1080,
+        "asteroids": 200000,
+        "temporal": true
+      },
+      "program_version": "1.89",
+      "driver": "0.4.4",
+      "score": 9906,
+      "fps": 59.3,
+      "median_fps": 59.86,
+      "low_fps": 29.79,
+      "unix": 1798031249,
+      "note": "Held back by the guest display's 60 Hz.",
+      "vcpus": 8,
+      "memory_gib": 18,
+      "gpu_cores": 12
+    },
+    {
+      "chip": "Apple M6",
+      "guest": "windows",
+      "api": "direct3d12",
+      "preset": {
+        "width": 1920,
+        "height": 1080,
+        "asteroids": 200000,
+        "temporal": true
+      },
+      "program_version": "1.89",
+      "driver": "0.4.4",
+      "score": 8817,
+      "fps": 52.76,
+      "median_fps": 88.61,
+      "low_fps": 12.38,
+      "unix": 1798031424,
+      "note": "Held back by regular stalls of about 75 ms.",
+      "vcpus": 8,
+      "memory_gib": 18,
+      "gpu_cores": 12
+    },
+    {
+      "chip": "Apple M5",
+      "guest": "linux",
+      "api": "vulkan",
+      "preset": {
+        "width": 1920,
+        "height": 1080,
+        "asteroids": 200000,
+        "temporal": true
+      },
+      "program_version": "1.89",
+      "driver": "0.1.25",
+      "score": 1763,
+      "fps": 10.54,
+      "median_fps": 10.56,
+      "low_fps": 8.0,
+      "unix": 1798049758,
+      "note": "On a Mac without a fan.",
+      "vcpus": 4,
+      "memory_gib": 6,
+      "gpu_cores": 8
+    },
+    {
+      "chip": "Apple M5",
+      "guest": "windows",
+      "api": "direct3d11",
+      "preset": {
+        "width": 1920,
+        "height": 1080,
+        "asteroids": 200000,
+        "temporal": true
+      },
+      "program_version": "1.89",
+      "driver": "0.4.4",
+      "score": 6379,
+      "fps": 38.18,
+      "median_fps": 37.69,
+      "low_fps": 17.62,
+      "unix": 1798048297,
+      "note": "On a Mac without a fan, right after another run.",
+      "vcpus": 4,
+      "memory_gib": 6,
+      "gpu_cores": 8
+    },
+    {
+      "chip": "Apple M5",
+      "guest": "windows",
+      "api": "direct3d12",
+      "preset": {
+        "width": 1920,
+        "height": 1080,
+        "asteroids": 200000,
+        "temporal": true
+      },
+      "program_version": "1.89",
+      "driver": "0.4.4",
+      "score": 10622,
+      "fps": 63.57,
+      "median_fps": 68.63,
+      "low_fps": 15.42,
+      "unix": 1798048105,
+      "note": "On a Mac without a fan.",
+      "vcpus": 4,
+      "memory_gib": 6,
+      "gpu_cores": 8
+    },
+    {
+      "chip": "Apple M5",
+      "guest": "windows",
+      "api": "vulkan",
+      "preset": {
+        "width": 1920,
+        "height": 1080,
+        "asteroids": 200000,
+        "temporal": true
+      },
+      "program_version": "1.89",
+      "driver": "0.4.4",
+      "score": 1350,
+      "fps": 8.07,
+      "median_fps": 8.14,
+      "low_fps": 4.46,
+      "unix": 1798049366,
+      "note": "On a Mac without a fan, in full screen.",
+      "vcpus": 4,
+      "memory_gib": 6,
+      "gpu_cores": 8
+    }
+  ]
+}

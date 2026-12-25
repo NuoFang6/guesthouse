@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Modern `virtio-serial-pci` (`1af4:1043`) with named ports, each served on a Unix socket of its own.
+//! Modern `virtio-serial-pci` (`1af4:1043`) with named ports, each served on a Unix socket of its own, or on a
+//! named pipe on Windows.
 //!
 //! It does for a guest what QEMU's `virtio-serial-pci` with `virtserialport`s on listening sockets does:
 //! Linux' `virtio_console` makes `/dev/virtio-ports/<name>` of a port, and virtio-win's `vioser` makes
@@ -12,11 +13,13 @@
 
 mod config;
 mod control;
+#[cfg(all(test, any(target_os = "linux", windows)))]
+mod driver;
 mod guest;
 #[cfg_attr(windows, path = "serial/socket_windows.rs")]
 mod socket;
-// Only a Linux host has the device. The poller of macOS says nothing of a client that hangs up unless it is
-// watched for reading or writing, which the tests rely on.
+// They work with Unix sockets, and the pipe's are beside it. A Mac has no such device, and its poller says
+// nothing of a client that hangs up unless it is watched for reading or writing, which these rely on.
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
 mod worker;

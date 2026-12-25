@@ -12,9 +12,12 @@ use needs::{built, for_every_container, skipped, vmm_and_kernel};
 use std::fs;
 use std::sync::mpsc::RecvTimeoutError;
 
+mod bridge;
 mod camera;
 mod console;
+mod distro;
 mod ends;
+mod files_disk;
 mod guest;
 mod keeper;
 mod kept;
@@ -22,7 +25,10 @@ pub(super) mod needs;
 mod partitions;
 mod parts;
 mod pausing;
+mod pictures;
 mod plays;
+mod shares;
+mod ssh;
 mod stops;
 mod tpm;
 
@@ -46,13 +52,17 @@ impl Folder {
         fs::write(&batch, format!("@echo off\r\n{script}\r\n")).unwrap();
         Ready {
             name: "guesthouse-test".into(),
+            disk: self.path("m.vhdx"),
+            guest: Guest::Linux,
             to_set_up: None,
             program: PathBuf::from(std::env::var_os("ComSpec").unwrap()),
             keeper: Keeper::Nothing,
             sound: None,
             camera: None,
             network: None,
+            switch: None,
             tpm: None,
+            shares: None,
             partitions: None,
             line: vec!["/d".into(), "/c".into(), batch.into()],
             console_log: self.path("console.log"),
@@ -60,9 +70,12 @@ impl Folder {
             patience: Duration::ZERO,
             second_press_after: LIMIT,
             button_first: false,
+            silence: None,
             restart_pause: Duration::from_millis(10),
             told: Vec::new(),
+            calls: None,
             jail: false,
+            has_clipboard: true,
             _new: None,
         }
     }
@@ -129,7 +142,7 @@ const GUEST_LIMIT: Duration = Duration::from_secs(300);
 const WAITS: &str = "ping -n 900 127.0.0.1 >nul";
 
 /// Waits for what is said to be so, for as long as a busy PC may take.
-fn until(what: &str, is_so: impl Fn() -> bool) {
+fn until(what: &str, mut is_so: impl FnMut() -> bool) {
     let started = Instant::now();
     while !is_so() {
         assert!(started.elapsed() < LIMIT, "{what}");
@@ -177,7 +190,7 @@ fn each_start_of_the_vmm_has_pipes_of_its_own() {
         line.split(' ').filter(|word| word.starts_with(PIPES)).map(str::to_owned).collect()
     };
     let (first, second) = (pipes(&starts[0]), pipes(&starts[1]));
-    assert_eq!((first.len(), second.len()), (3, 3), "{starts:?}");
+    assert_eq!((first.len(), second.len()), (4, 4), "{starts:?}");
     assert!(first.iter().all(|pipe| !second.contains(pipe)), "{starts:?}");
 }
 
@@ -269,7 +282,9 @@ fn a_machine_the_vmm_cannot_run_is_refused_before_anything_starts() {
     let parts = Parts { start: None, ..Parts::in_folder(&folder.0) };
     let watched = Watched { running: Running::with(parts), ..Watched::default() };
     let sink: Arc<dyn Sink> = Arc::<Kept>::clone(&watched.kept);
-    let refused = boot(&settings, sink, Arc::default(), GuestCtl::new(), &watched.running).unwrap_err();
+    let refused =
+        boot(&settings, &HeldShares::default(), sink, Arc::default(), GuestCtl::new(), &watched.running)
+            .unwrap_err();
     assert!(refused.contains("can't run this machine yet"), "{refused}");
     let states = [Event::State(State::Starting), Event::State(State::Off)];
     assert_eq!(watched.log(), states);
@@ -306,10 +321,14 @@ fn a_forward_that_cannot_be_made_is_left_out() {
         sound_helper: None,
         camera_helper: None,
         tpm: folder.path("none"),
+        folders: folder.path("none"),
         start: Some(start),
+        switch: None,
     });
-    let ready = ready(&settings, &running).unwrap();
-    assert_eq!(ready.network.unwrap().forwards, [(ssh, 22), (free, 80)]);
+    let ready = ready(&settings, &HeldShares::default(), &running).unwrap();
+    let network = ready.network.unwrap();
+    assert_eq!(network.forwards, [(ssh, 22), (free, 80)]);
+    assert_eq!(network.for_others, [free], "SSH is for this PC alone");
     let [Event::Note(way), Event::Note(leads), Event::Problem(is_busy), Event::Problem(is_ssh)] =
         &ready.told[..]
     else {
@@ -349,6 +368,18 @@ fn real_with(
     sound_helper: Option<PathBuf>,
     tpm: Option<PathBuf>,
 ) -> Option<Ready> {
+    real_holding(folder, program, settings, &HeldShares::default(), sound_helper, tpm)
+}
+
+/// And with the folders held that it shares.
+fn real_holding(
+    folder: &Folder,
+    program: Vec<u8>,
+    settings: BootSettings,
+    held: &HeldShares,
+    sound_helper: Option<PathBuf>,
+    tpm: Option<PathBuf>,
+) -> Option<Ready> {
     let (vmm, kernel) = vmm_and_kernel()?;
     let initrd = folder.path("initrd");
     if !settings.disk.exists() {
@@ -366,13 +397,10 @@ fn real_with(
     let record = Record { guest, installed: true, ..Record::load(&settings.disk).unwrap() };
     record.save(&settings.disk).unwrap();
     let tpm = tpm.unwrap_or_else(|| folder.path("none"));
-    Some(
-        ready(
-            &settings,
-            &Running::with(Parts { vmm, sound_helper, camera_helper: built(CAMERA_HELPER), tpm, start }),
-        )
-        .unwrap(),
-    )
+    let folders = built(FOLDERS).unwrap_or_else(|| folder.path("none"));
+    let camera_helper = built(CAMERA_HELPER);
+    let parts = Parts { vmm, sound_helper, camera_helper, tpm, folders, start, switch: None };
+    Some(ready(&settings, held, &Running::with(parts)).unwrap())
 }
 
 struct Ends<'a>(&'a Watched, &'a str);
@@ -419,6 +447,26 @@ fn the_real_vmm_runs_a_guest_on_a_raw_disk_to_its_end() {
     assert!(watched.said(&Event::Guest(guest::ON_THE_DISK.trim_end().into())));
     let after = fs::read(folder.path("m.raw")).unwrap();
     assert!(after[guest::WRITES_AT..].starts_with(guest::WRITTEN.as_bytes()));
+}
+
+/// In the jail Windows gives the VMM what a guest with virtual machines needs too. `shared/vmm` has a test in which
+/// a guest runs one.
+#[test]
+fn the_real_vmm_runs_a_guest_that_may_have_virtual_machines() {
+    if let Err(reason) = whp::can_nest() {
+        skipped(&reason);
+        return;
+    }
+    let folder = Folder::new("nested");
+    let settings = BootSettings { nested_virtualization: true, ..real_settings(&folder) };
+    let Some(ready) = real_with(&folder, guest::reads_and_writes(), settings, None, None) else { return };
+    // Together the VMM would refuse them, also on a PC that can give a guest either.
+    for expected in [["--nested", "1"], ["--hyperv", "off"]] {
+        assert!(ready.line.windows(2).any(|words| words == expected), "{:?}", ready.line);
+    }
+    let watched = Watched::default();
+    run_for_a_while(&watched, &ready, || ());
+    assert!(watched.said(&Event::Guest(guest::ON_THE_DISK.trim_end().into())));
 }
 
 /// A guest that never ends by itself and doesn't mind the power button.

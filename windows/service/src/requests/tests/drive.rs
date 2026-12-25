@@ -133,6 +133,8 @@ fn a_machine_from_a_drive_is_made_with_no_disk_and_starts_only_for_an_administra
     for request in [
         Request::Grow { name: "arch".into(), size_gb: 256 },
         Request::Snapshot { name: "arch".into(), label: "a".into() },
+        Request::Move { name: "arch".into(), folder: setup.root.join("elsewhere") },
+        Request::Duplicate { name: "arch".into(), copy: None, folder: None },
     ] {
         assert!(refused(&ask_admin(&setup.service, true, request)).contains("no disk of its own"));
     }

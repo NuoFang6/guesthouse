@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 
+mod calls;
 mod cli;
+mod shares;
 
 use super::*;
 use std::net::Ipv4Addr;
 use std::path::Path;
+
+/// What every host's VMM starts with. The Mac's asks for the firmware and its variables before anything else.
+const WITH_FIRMWARE: [&str; 6] = ["--run-dir", "/tmp/r", "--code", "/fw/code.fd", "--vars", "/vm/vars.fd"];
 
 #[test]
 fn extra_disk_bdf_starts_at_slot_6_and_skips_pvg_slot() {
@@ -57,13 +62,10 @@ fn pci_slot_plan_never_collides_with_any_pvg_slot_in_1_to_31() {
 
 #[test]
 fn hyper_v_s_network_card_is_asked_for_by_name_and_needs_hyper_v() {
-    let parse = |args: &[&str]| {
-        let base = ["--run-dir", "/tmp/r", "--kernel", "/vmlinuz"];
-        match MachineConfig::parse_args(base.iter().chain(args).copied()) {
-            Ok(CliParseOutcome::Run(cfg)) => Ok(*cfg),
-            Ok(_) => panic!("expected Run"),
-            Err(refused) => Err(refused),
-        }
+    let parse = |args: &[&str]| match MachineConfig::parse_args(WITH_FIRMWARE.iter().chain(args).copied()) {
+        Ok(CliParseOutcome::Run(cfg)) => Ok(*cfg),
+        Ok(_) => panic!("expected Run"),
+        Err(refused) => Err(refused),
     };
     assert_eq!(parse(&[]).unwrap().net_card, NetCard::Virtio);
     assert_eq!(parse(&["--net-card", "virtio"]).unwrap().net_card, NetCard::Virtio);
@@ -226,4 +228,26 @@ fn t_rundir_1_refuses_0755_run_dir_enforces_0600_sock_and_shm_cloexec() {
     // SAFETY: `mem.as_raw_fd()` is a live open descriptor.
     let fd_flags = unsafe { libc::fcntl(mem.as_raw_fd(), libc::F_GETFD) };
     assert!(fd_flags >= 0 && (fd_flags & libc::FD_CLOEXEC) != 0, "SHM FD must have FD_CLOEXEC set");
+}
+
+#[test]
+fn hyper_v_s_screen_is_asked_for_by_name_and_needs_hyper_v_and_a_viewer() {
+    let parse = |args: &[&str]| match MachineConfig::parse_args(WITH_FIRMWARE.iter().chain(args).copied()) {
+        Ok(CliParseOutcome::Run(cfg)) => Ok(cfg.video),
+        Ok(_) => panic!("expected Run"),
+        Err(refused) => Err(refused),
+    };
+    let viewer = ["--frame-sock", r"\\.\pipe\LOCAL\f"];
+    assert_eq!(parse(&[]), Ok(VideoCard::Firmware));
+    assert_eq!(parse(&["--video", "firmware"]), Ok(VideoCard::Firmware));
+    assert!(parse(&["--video", "vga"]).unwrap_err().contains("--video"));
+    let asked = [&["--video", "hyperv", "--hyperv", "on"][..], &viewer].concat();
+    if !cfg!(windows) {
+        assert!(parse(&asked).unwrap_err().contains("--video hyperv"));
+        return;
+    }
+    assert_eq!(parse(&asked), Ok(VideoCard::HyperV));
+    assert!(parse(&asked[..4]).unwrap_err().contains("--frame-sock"));
+    let refused = parse(&[&["--video", "hyperv", "--hyperv", "off"][..], &viewer].concat()).unwrap_err();
+    assert!(refused.contains("--hyperv on"), "{refused}");
 }

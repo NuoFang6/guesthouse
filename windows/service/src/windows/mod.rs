@@ -12,6 +12,7 @@ mod scm;
 mod security;
 mod session;
 mod shown;
+mod to_helper;
 pub(crate) mod viewer;
 
 use crate::report_parts::{tail_file, without_refusals};
@@ -23,27 +24,64 @@ use guesthouse_hcs::host;
 use guesthouse_hcs::system::ComputeSystem;
 use guesthouse_host_windows::events::Sink;
 use guesthouse_host_windows::guest_ctl::GuestCtl;
+use guesthouse_host_windows::hyper_v::{Enabled, WindowsFeature};
+use guesthouse_host_windows::native_vmm::HeldShares;
 use guesthouse_host_windows::settings::{BootSettings, PrepareSettings};
+use guesthouse_host_windows::windows::hyper_v::KeptFeature;
 use guesthouse_host_windows::windows::network as host_network;
 use guesthouse_host_windows::windows::{self as host_work, boot, drive_setup, native_vmm, prepare};
+use guesthouse_relay::Through;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use viewer::Machine;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use viewer::{Machine, Native};
 
 /// How much of the service's log and the installer's a report takes: their ends.
 const LOG_TAIL: u64 = 512 * 1024;
 
+/// How long a window that opens waits for a machine that has no VMM now, as its guest restarts.
+const NEXT_VMM: Duration = Duration::from_secs(5);
+
 /// The work itself, as `guesthouse-hcs-boot` does it.
-#[derive(Default)]
 pub struct HostWork {
     network: host_network::RealNetwork,
     /// The machines on Guesthouse's own VMM.
-    native: native_vmm::Running,
+    native: Arc<native_vmm::Running>,
+    /// Windows' feature that it runs on.
+    platform: KeptFeature,
+}
+
+impl Default for HostWork {
+    fn default() -> Self {
+        Self {
+            network: Default::default(),
+            native: Default::default(),
+            platform: KeptFeature::new(WindowsFeature::HypervisorPlatform),
+        }
+    }
+}
+
+impl HostWork {
+    /// The machine if it's on Guesthouse's own VMM. One that will have a VMM soon is waited for, up to `patience`.
+    fn native(&self, id: &str, patience: Duration) -> Option<Native> {
+        let run = self.native.run(id)?;
+        let until = Instant::now() + patience;
+        loop {
+            match self.native.now(&run) {
+                native_vmm::Now::Runs(reach) => {
+                    return Some(Native { reach: *reach, run, running: Arc::clone(&self.native) });
+                }
+                native_vmm::Now::Waits if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                _ => return None,
+            }
+        }
+    }
 }
 
 impl Work for HostWork {
@@ -85,19 +123,44 @@ impl Work for HostWork {
     fn boot(
         &self,
         settings: &BootSettings,
+        held: &HeldShares,
         sink: Arc<dyn Sink>,
         stop: Arc<AtomicBool>,
         ctl: GuestCtl,
     ) -> Result<(), String> {
         if settings.vmm_backend == VmmBackend::Native {
-            return native_vmm::boot(settings, sink, stop, ctl, &self.native);
+            return native_vmm::boot(settings, held, sink, stop, ctl, &self.native);
         }
         console_certificate_before(&settings.name, sink.as_ref());
         boot::boot_with(settings, sink, stop, ctl)
     }
 
+    fn random(&self, bytes: &mut [u8]) {
+        host::random_bytes(bytes);
+    }
+
     fn native_vmm(&self) -> NativeVmm {
-        native_vmm::available()
+        native_vmm::available(&self.platform)
+    }
+
+    fn enable_platform(&self, progress: &mut dyn FnMut(u8)) -> Enabled {
+        self.platform.enable(progress)
+    }
+
+    fn has_hyper_vs_devices(&self) -> bool {
+        guesthouse_hcs::whp::has_hyper_vs_devices()
+    }
+
+    fn ports_of_its_vmm(&self, id: &str) -> Vec<u16> {
+        self.native.ports_for_others(id)
+    }
+
+    fn can_bridge(&self) -> bool {
+        native_vmm::can_bridge()
+    }
+
+    fn no_nesting(&self) -> Option<String> {
+        guesthouse_hcs::whp::can_nest().err()
     }
 
     fn cards(&self) -> Vec<CardInfo> {
@@ -181,6 +244,10 @@ impl Work for HostWork {
         open_relay(view, Box::new(guesthouse_host_windows::announce::DnsSd::new()))
     }
 
+    fn way_to_view(&self, id: &str) -> Option<Through> {
+        self.native.reach(id)?.view
+    }
+
     fn private_folder(&self, folder: &Path) -> Result<(), String> {
         folder::private_folder(folder)
     }
@@ -194,7 +261,8 @@ impl Work for HostWork {
     }
 
     fn open_viewer(&self, id: &str, name: &str, linux: bool, card: Option<&str>) -> Result<(), String> {
-        let opened = viewer::open(Machine { id, name, linux, own_vmm: self.native.reach(id).as_ref() }, card);
+        let native = self.native(id, NEXT_VMM);
+        let opened = viewer::open(Machine { id, name, linux, own_vmm: native.as_ref() }, card);
         log(&format!(
             "{name}'s viewer: {}",
             opened.as_ref().map_or_else(|error| error.as_str(), |()| "started")
@@ -209,8 +277,8 @@ impl Work for HostWork {
         linux: bool,
         card: Option<&str>,
     ) -> Result<String, String> {
-        let opened =
-            mcp_screen::open(Machine { id, name, linux, own_vmm: self.native.reach(id).as_ref() }, card);
+        let native = self.native(id, NEXT_VMM);
+        let opened = mcp_screen::open(Machine { id, name, linux, own_vmm: native.as_ref() }, card);
         log(&format!(
             "{name}'s mcp screen: {}",
             opened.as_ref().map_or_else(|error| error.as_str(), String::as_str)
@@ -219,7 +287,8 @@ impl Work for HostWork {
     }
 
     fn capture_preview(&self, id: &str, name: &str, linux: bool, card: Option<&str>) -> Result<(), String> {
-        viewer::capture_preview(Machine { id, name, linux, own_vmm: self.native.reach(id).as_ref() }, card)
+        let native = self.native(id, Duration::ZERO);
+        viewer::capture_preview(Machine { id, name, linux, own_vmm: native.as_ref() }, card)
     }
 
     fn hurry(&self, id: &str) {
@@ -415,7 +484,9 @@ mod tests {
         let settings =
             BootSettings { vmm_backend: VmmBackend::Native, ..BootSettings::new("guesthouse-test", disk) };
         let (sink, stop) = (Arc::new(Kept::default()), Arc::new(AtomicBool::new(false)));
-        let refused = HostWork::default().boot(&settings, sink, stop, GuestCtl::new()).unwrap_err();
+        let refused = HostWork::default()
+            .boot(&settings, &HeldShares::default(), sink, stop, GuestCtl::new())
+            .unwrap_err();
         assert!(refused.contains("Guesthouse's own VMM isn't ready"), "{refused}");
         let _ = std::fs::remove_dir_all(&folder);
     }

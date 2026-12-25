@@ -58,5 +58,8 @@ mod tests {
                 && USER_DATA.contains("guesthouse-install-finished")
         );
         assert!(INSTALL.1.contains("install.sh"));
+        // It writes to the port that the live system has a login prompt on.
+        let gone = USER_DATA.find("systemctl mask --runtime --now serial-getty@ttyS0.service").unwrap();
+        assert!(gone < USER_DATA.find("guesthouse/arch-install.sh /run").unwrap());
     }
 }

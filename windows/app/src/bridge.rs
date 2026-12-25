@@ -22,6 +22,7 @@ use guesthouse_control::{
 };
 
 use crate::app::Message;
+use crate::hyper_v::Feature;
 use crate::pace::{Batch, Changes};
 use crate::remote_view::{self, Ask};
 use crate::update::{DownloadError, Updater};
@@ -59,6 +60,8 @@ pub enum Job {
     Continue(String),
     Delete(String),
     Account(String),
+    /// Where Remote Desktop reaches the machine.
+    RemoteDesktop(String),
     /// The machine's screen in Guesthouse's own viewer, which the service starts.
     View(String),
     /// What a stopped machine is given at each boot from now on.
@@ -72,6 +75,8 @@ pub enum Job {
     DeleteSnapshot(String, u64),
     /// Move a stopped machine's disks to a folder, or with an empty one back to the service's own.
     Move(String, PathBuf),
+    /// Make another machine out of a stopped one, beside it, by a name that the service finds free.
+    Duplicate(String),
     /// Turn local MCP control (`ruxn-mcp`) on or off for this machine.
     SetAllowMcp(String, bool),
     /// Capture one overwriting guest screen preview JPEG when no live viewer is open.
@@ -88,6 +93,7 @@ impl Job {
             | Job::Continue(name)
             | Job::Delete(name)
             | Job::Account(name)
+            | Job::RemoteDesktop(name)
             | Job::View(name)
             | Job::Change(name, _)
             | Job::Grow(name, _)
@@ -95,6 +101,7 @@ impl Job {
             | Job::Revert(name, _)
             | Job::DeleteSnapshot(name, _)
             | Job::Move(name, _)
+            | Job::Duplicate(name)
             | Job::SetAllowMcp(name, _)
             | Job::CapturePreview(name) => name,
         }
@@ -109,12 +116,14 @@ impl Job {
             Job::Continue(name) => Request::Continue { name },
             Job::Delete(name) => Request::Delete { name },
             Job::Account(name) => Request::Account { name },
+            Job::RemoteDesktop(name) => Request::RemoteDesktop { name },
             Job::View(name) => Request::View { name },
             Job::Grow(name, size_gb) => Request::Grow { name, size_gb },
             Job::Snapshot(name, label) => Request::Snapshot { name, label },
             Job::Revert(name, id) => Request::Revert { name, id },
             Job::DeleteSnapshot(name, id) => Request::DeleteSnapshot { name, id },
             Job::Move(name, folder) => Request::Move { name, folder },
+            Job::Duplicate(name) => Request::Duplicate { name, copy: None, folder: None },
             Job::SetAllowMcp(name, on) => Request::SetAllowMcp { name, on },
             Job::CapturePreview(name) => Request::CapturePreview { name },
         }
@@ -319,14 +328,14 @@ pub fn create(machine: NewMachine, window: Window) {
     }
 }
 
-/// Asks the service to turn Windows' Hyper-V feature on, on a thread of its own as it takes
+/// Asks the service to turn a feature of Windows on, on a thread of its own as it takes
 /// minutes, sending the window how far it has got and then how it ended: `None` when it worked.
-pub fn enable_hyper_v(window: Window) {
+pub fn enable(feature: Feature, window: Window) {
     let failed = window.clone();
-    let spawned = thread::Builder::new().name("hyper-v".into()).spawn(move || {
+    let spawned = thread::Builder::new().name("windows-feature".into()).spawn(move || {
         let mut ended = None;
-        let streamed = client::stream(&Request::EnableHyperV, |answer| match answer {
-            Answer::Event { .. } => window.tell(Message::HyperVNote),
+        let streamed = client::stream(&feature.request(), |answer| match answer {
+            Answer::Event { .. } => window.tell(Message::FeatureNote),
             Answer::Done { reason } => {
                 ended = Some(reason);
                 false
@@ -341,13 +350,14 @@ pub fn enable_hyper_v(window: Window) {
             (Some(reason), _) => reason,
             (None, Err(unreached)) => Some(unreached.words().to_owned()),
             (None, Ok(())) => {
-                Some("The service stopped before it said how turning on Hyper-V ended.".to_owned())
+                Some(format!("The service stopped before it said how turning on {} ended.", feature.name()))
             }
         };
-        let _ = window.tell(Message::HyperVDone(ended));
+        let _ = window.tell(Message::FeatureDone(feature, ended));
     });
     if let Err(error) = spawned {
-        let _ = failed.tell(Message::HyperVDone(Some(format!("The app couldn't ask the service: {error}"))));
+        let why = format!("The app couldn't ask the service: {error}");
+        let _ = failed.tell(Message::FeatureDone(feature, Some(why)));
     }
 }
 

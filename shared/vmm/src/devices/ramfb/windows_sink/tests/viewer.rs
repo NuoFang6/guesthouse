@@ -2,7 +2,7 @@
 //! A viewer without a window. It goes by the rules of the real one, which are `GuestView`'s, and opens what it
 //! gets with Direct3D 11 as that does. Then it looks at the pixels.
 
-use std::ffi::c_void;
+use std::ffi::{OsStr, c_void};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Lines, Read, Write};
 use std::mem::transmute;
@@ -12,9 +12,10 @@ use std::ptr::{null, null_mut};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use guesthouse_frames_core::guest_view::{Change, GuestView};
+use guesthouse_frames_core::guest_view::{Change, CursorPicture, GuestView};
 use guesthouse_frames_core::wire::Reassembly;
 use guesthouse_frames_core::{Format, Frame};
+use guesthouse_gpupv::late::function;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL};
 use windows::Win32::Graphics::Direct3D11::*;
@@ -25,7 +26,7 @@ use windows_sys::Wdk::Foundation::{NtQueryObject, ObjectBasicInformation};
 use windows_sys::Win32::Foundation::GetHandleInformation;
 use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 
-use super::super::super::gpu::{Direct3D, function};
+use super::super::super::gpu::Direct3D;
 use super::super::super::test_card;
 use super::memory::Window;
 use super::*;
@@ -55,7 +56,7 @@ impl Seen {
     }
 
     /// As a file that every program for pictures opens.
-    fn bitmap(&self) -> Vec<u8> {
+    pub(crate) fn bitmap(&self) -> Vec<u8> {
         let size = 54 + self.pixels.len() as u32 * 4;
         let mut file = b"BM".to_vec();
         file.extend([size, 0, 54, 40, self.width].iter().flat_map(|n| n.to_le_bytes()));
@@ -255,6 +256,26 @@ impl Viewer {
                     self.answer();
                 }
                 Change::Frame => return Ok(self.view.next_frame().unwrap()),
+                change => assert_eq!(change, Change::Nothing),
+            }
+        }
+    }
+
+    /// Wait for the guest's pointer, and let the pictures go by that come before it.
+    pub(crate) fn pointer(&mut self, limit: Duration) -> Result<CursorPicture, &'static str> {
+        let until = Instant::now() + limit;
+        loop {
+            let Some(packet) = self.incoming.take().unwrap() else {
+                self.read(until)?;
+                continue;
+            };
+            match self.view.take(packet).unwrap() {
+                Change::Cursor(pointer) => return Ok(pointer),
+                Change::Frame => {
+                    let frame = self.view.next_frame().unwrap();
+                    self.view.shown(frame);
+                    self.answer();
+                }
                 change => assert_eq!(change, Change::Nothing),
             }
         }

@@ -39,6 +39,11 @@ const ESR_SYSREG_CNTV_CVAL_EL0: u32 = encode_esr_sysreg(3, 3, 14, 3, 2);
 const ESR_SYSREG_CNTP_TVAL_EL0: u32 = encode_esr_sysreg(3, 3, 14, 2, 0);
 const ESR_SYSREG_CNTP_CTL_EL0: u32 = encode_esr_sysreg(3, 3, 14, 2, 1);
 const ESR_SYSREG_CNTP_CVAL_EL0: u32 = encode_esr_sysreg(3, 3, 14, 2, 2);
+const ESR_SYSREG_CNTVOFF_EL2: u32 = encode_esr_sysreg(3, 4, 14, 0, 3);
+const ESR_SYSREG_CNTHCTL_EL2: u32 = encode_esr_sysreg(3, 4, 14, 1, 0);
+const ESR_SYSREG_CNTHP_TVAL_EL2: u32 = encode_esr_sysreg(3, 4, 14, 2, 0);
+const ESR_SYSREG_CNTHP_CTL_EL2: u32 = encode_esr_sysreg(3, 4, 14, 2, 1);
+const ESR_SYSREG_CNTHP_CVAL_EL2: u32 = encode_esr_sysreg(3, 4, 14, 2, 2);
 
 struct HvfRegAdapter<'a> {
     vcpu: &'a mut Vcpu,
@@ -62,7 +67,14 @@ impl VcpuRegAccess for HvfRegAdapter<'_> {
             self.vcpu.reg(sys::HV_REG_X0 + u32::from(rn)).map_err(VmmError::from)
         } else {
             let cpsr = self.vcpu.reg(sys::HV_REG_CPSR)?;
-            let sp_reg = if (cpsr & 1) != 0 { sys::HV_SYS_REG_SP_EL1 } else { sys::HV_SYS_REG_SP_EL0 };
+            let el = (cpsr >> 2) & 0x3;
+            let sp_reg = if (cpsr & 1) == 0 {
+                sys::HV_SYS_REG_SP_EL0
+            } else if el == 2 {
+                sys::HV_SYS_REG_SP_EL2
+            } else {
+                sys::HV_SYS_REG_SP_EL1
+            };
             self.vcpu.sys_reg(sp_reg).map_err(VmmError::from)
         }
     }
@@ -72,7 +84,14 @@ impl VcpuRegAccess for HvfRegAdapter<'_> {
             self.vcpu.set_reg(sys::HV_REG_X0 + u32::from(rn), val).map_err(VmmError::from)
         } else {
             let cpsr = self.vcpu.reg(sys::HV_REG_CPSR)?;
-            let sp_reg = if (cpsr & 1) != 0 { sys::HV_SYS_REG_SP_EL1 } else { sys::HV_SYS_REG_SP_EL0 };
+            let el = (cpsr >> 2) & 0x3;
+            let sp_reg = if (cpsr & 1) == 0 {
+                sys::HV_SYS_REG_SP_EL0
+            } else if el == 2 {
+                sys::HV_SYS_REG_SP_EL2
+            } else {
+                sys::HV_SYS_REG_SP_EL1
+            };
             self.vcpu.set_sys_reg(sp_reg, val).map_err(VmmError::from)
         }
     }
@@ -163,7 +182,7 @@ pub(super) fn handle_vcpu_exception(
                 let is_write = (iss & (1 << 6)) != 0;
 
                 if s1ptw {
-                    inject_data_abort_el1(vcpu, exc.virtual_address, is_write)?;
+                    inject_data_abort(vcpu, exc.virtual_address, is_write, shadow)?;
                 } else if isv {
                     shadow.exits.mmio_isv1 += 1;
                     let sas = (iss >> 22) & 0x3;
@@ -187,11 +206,11 @@ pub(super) fn handle_vcpu_exception(
                 } else {
                     shadow.exits.mmio_isv0 += 1;
                     // ISV=0: translate PC VA -> IPA, fetch instruction, and emulate.
-                    let handled = handle_isv0_data_abort(vcpu, exc, is_write, phys, mmio)?;
+                    let handled = handle_isv0_data_abort(vcpu, exc, is_write, shadow.el2, phys, mmio)?;
                     if handled {
                         advance_pc = true;
                     } else {
-                        inject_data_abort_el1(vcpu, exc.virtual_address, is_write)?;
+                        inject_data_abort(vcpu, exc.virtual_address, is_write, shadow)?;
                     }
                 }
             }
@@ -232,15 +251,23 @@ fn handle_isv0_data_abort(
     vcpu: &mut Vcpu,
     exc: VcpuExitException,
     is_write: bool,
+    el2: bool,
     phys: &GuestPhysMap,
     mmio: &MmioRouter,
 ) -> Result<bool, VmmError> {
     let pc_va = vcpu.reg(sys::HV_REG_PC)?;
-    let mmu = Stage1MmuState {
-        sctlr_el1: vcpu.sys_reg(sys::HV_SYS_REG_SCTLR_EL1)?,
-        tcr_el1: vcpu.sys_reg(sys::HV_SYS_REG_TCR_EL1)?,
-        ttbr0_el1: vcpu.sys_reg(sys::HV_SYS_REG_TTBR0_EL1)?,
-        ttbr1_el1: vcpu.sys_reg(sys::HV_SYS_REG_TTBR1_EL1)?,
+    let cpsr = vcpu.reg(sys::HV_REG_CPSR)?;
+    let current_el = (cpsr >> 2) & 0x3;
+    let use_el2 = el2 && super::el2::uses_el2_mmu(true, current_el, vcpu.sys_reg(sys::HV_SYS_REG_HCR_EL2)?);
+    let mmu = if use_el2 {
+        super::el2::stage1_mmu_for_el2(vcpu)?
+    } else {
+        Stage1MmuState {
+            sctlr_el1: vcpu.sys_reg(sys::HV_SYS_REG_SCTLR_EL1)?,
+            tcr_el1: vcpu.sys_reg(sys::HV_SYS_REG_TCR_EL1)?,
+            ttbr0_el1: vcpu.sys_reg(sys::HV_SYS_REG_TTBR0_EL1)?,
+            ttbr1_el1: vcpu.sys_reg(sys::HV_SYS_REG_TTBR1_EL1)?,
+        }
     };
 
     let Some(pc_ipa) = translate_va_to_ipa(&mmu, pc_va, phys) else {
@@ -259,6 +286,22 @@ fn handle_isv0_data_abort(
         Err(crate::isv0::EmulError::Hv(e)) => Err(e),
         Err(_) => Ok(false),
     }
+}
+
+/// Inject a Synchronous External Abort (`DFSC = 0x10`, `FnV = 1`) into guest EL2 or EL1.
+fn inject_data_abort(
+    vcpu: &mut Vcpu,
+    fault_va: u64,
+    is_write: bool,
+    shadow: &VcpuLocalShadow,
+) -> Result<(), HvError> {
+    let cpsr = vcpu.reg(sys::HV_REG_CPSR)?;
+    let current_el = (cpsr >> 2) & 0x3;
+    if shadow.el2 && super::el2::routes_abort_to_el2(true, current_el, vcpu.sys_reg(sys::HV_SYS_REG_HCR_EL2)?)
+    {
+        return super::el2::inject_data_abort_el2(vcpu, fault_va, is_write);
+    }
+    inject_data_abort_el1(vcpu, fault_va, is_write)
 }
 
 /// Inject a Synchronous External Abort (`DFSC = 0x10`, `FnV = 1`) into guest EL1.
@@ -314,6 +357,17 @@ fn handle_sysreg_trap(vcpu: &mut Vcpu, iss: u32, shadow: &mut VcpuLocalShadow) -
             ESR_SYSREG_CNTP_TVAL_EL0 => vcpu.sys_reg(sys::HV_SYS_REG_CNTP_TVAL_EL0).unwrap_or(0),
             ESR_SYSREG_CNTP_CTL_EL0 => vcpu.sys_reg(sys::HV_SYS_REG_CNTP_CTL_EL0).unwrap_or(0),
             ESR_SYSREG_CNTP_CVAL_EL0 => vcpu.sys_reg(sys::HV_SYS_REG_CNTP_CVAL_EL0).unwrap_or(0),
+            ESR_SYSREG_CNTVOFF_EL2 if shadow.el2 => vcpu.sys_reg(sys::HV_SYS_REG_CNTVOFF_EL2).unwrap_or(0),
+            ESR_SYSREG_CNTHCTL_EL2 if shadow.el2 => vcpu.sys_reg(sys::HV_SYS_REG_CNTHCTL_EL2).unwrap_or(0),
+            ESR_SYSREG_CNTHP_TVAL_EL2 if shadow.el2 => {
+                vcpu.sys_reg(sys::HV_SYS_REG_CNTHP_TVAL_EL2).unwrap_or(0)
+            }
+            ESR_SYSREG_CNTHP_CTL_EL2 if shadow.el2 => {
+                vcpu.sys_reg(sys::HV_SYS_REG_CNTHP_CTL_EL2).unwrap_or(0)
+            }
+            ESR_SYSREG_CNTHP_CVAL_EL2 if shadow.el2 => {
+                vcpu.sys_reg(sys::HV_SYS_REG_CNTHP_CVAL_EL2).unwrap_or(0)
+            }
             // PMU, debug, LOR, ID_*, and unknown trapped sysregs: RAZ.
             _ => {
                 shadow.exits.sysreg_unknown += 1;
@@ -353,6 +407,21 @@ fn handle_sysreg_trap(vcpu: &mut Vcpu, iss: u32, shadow: &mut VcpuLocalShadow) -
             }
             ESR_SYSREG_CNTP_CVAL_EL0 => {
                 let _ = vcpu.set_sys_reg(sys::HV_SYS_REG_CNTP_CVAL_EL0, val);
+            }
+            ESR_SYSREG_CNTVOFF_EL2 if shadow.el2 => {
+                let _ = vcpu.set_sys_reg(sys::HV_SYS_REG_CNTVOFF_EL2, val);
+            }
+            ESR_SYSREG_CNTHCTL_EL2 if shadow.el2 => {
+                let _ = vcpu.set_sys_reg(sys::HV_SYS_REG_CNTHCTL_EL2, val);
+            }
+            ESR_SYSREG_CNTHP_TVAL_EL2 if shadow.el2 => {
+                let _ = vcpu.set_sys_reg(sys::HV_SYS_REG_CNTHP_TVAL_EL2, val);
+            }
+            ESR_SYSREG_CNTHP_CTL_EL2 if shadow.el2 => {
+                let _ = vcpu.set_sys_reg(sys::HV_SYS_REG_CNTHP_CTL_EL2, val);
+            }
+            ESR_SYSREG_CNTHP_CVAL_EL2 if shadow.el2 => {
+                let _ = vcpu.set_sys_reg(sys::HV_SYS_REG_CNTHP_CVAL_EL2, val);
             }
             // PMU, OSDLR, LOR, debug, and unknown trapped sysregs: WI.
             _ => {

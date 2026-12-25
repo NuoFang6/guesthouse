@@ -205,7 +205,7 @@ impl Default for SecureBoot {
 /// x86_64 Hyper-V enlightenments and VMBus policy (`--hyperv [auto|on|off]`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum HypervMode {
-    /// Automatically enable Hyper-V and VMBus for `--guest windows` or whenever any `--gpupv-*`
+    /// Automatically enable Hyper-V and VMBus for `--guest windows`, with `--gpu-card`, or whenever any `--gpupv-*`
     /// option is configured; disabled for `--guest linux` otherwise.
     #[default]
     Auto,
@@ -227,6 +227,41 @@ impl HypervMode {
     }
 }
 
+/// Whose graphics card the guest gets to use, on a Windows host (`--gpu-card`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GpuCardChoice {
+    Amd,
+    /// **Doesn't work yet.**
+    Nvidia,
+    /// None. The tests' stand-in for Windows' graphics kernel answers, which draws and computes nothing.
+    StandIn,
+}
+
+impl GpuCardChoice {
+    pub fn parse(v: &str) -> Result<Self, String> {
+        match v {
+            "amd" => Ok(Self::Amd),
+            "nvidia" => Ok(Self::Nvidia),
+            "standin" => Ok(Self::StandIn),
+            other => Err(format!("invalid --gpu-card '{other}' (expected amd, nvidia, or standin)")),
+        }
+    }
+}
+
+/// A place on the PC's PCI bus, as `BUS:DEVICE.FUNCTION` in hex.
+fn parse_pci_place(option: &str, v: &str) -> Result<PciBdf, String> {
+    let number = |digits: &str, most: u8| {
+        let is_hex = !digits.is_empty() && digits.bytes().all(|digit| digit.is_ascii_hexdigit());
+        let number = u8::from_str_radix(digits, 16).ok().filter(|_| is_hex);
+        number.filter(|number| *number <= most)
+    };
+    let place = v.split_once(':').and_then(|(bus, rest)| {
+        let (device, function) = rest.split_once('.')?;
+        Some(PciBdf::new(number(bus, 0xff)?, number(device, 31)?, number(function, 7)?))
+    });
+    place.ok_or_else(|| format!("invalid {option} '{v}' (expected a place on the PCI bus such as 0b:00.0)"))
+}
+
 /// The network card of a guest without Kosm-Net (`--net-card <virtio|hyperv>`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum NetCard {
@@ -243,6 +278,27 @@ impl NetCard {
             "virtio" => Ok(Self::Virtio),
             "hyperv" => Ok(Self::HyperV),
             other => Err(format!("invalid --net-card '{other}' (expected virtio or hyperv)")),
+        }
+    }
+}
+
+/// The screen that a guest's own drivers find (`--video <firmware|hyperv>`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum VideoCard {
+    /// None but the firmware's framebuffer, whose size stays as it is.
+    #[default]
+    Firmware,
+    /// Hyper-V's on its VMBus, whose size the guest can change. On a Windows host alone.
+    HyperV,
+}
+
+impl VideoCard {
+    /// Parse a `--video` value (`"firmware"` or `"hyperv"`).
+    pub fn parse(v: &str) -> Result<Self, String> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "firmware" => Ok(Self::Firmware),
+            "hyperv" => Ok(Self::HyperV),
+            other => Err(format!("invalid --video '{other}' (expected firmware or hyperv)")),
         }
     }
 }
@@ -293,6 +349,8 @@ pub struct MachineConfig {
     pub smbios_oem: Vec<String>,
     pub run_dir: PathBuf,
     pub cpus: u32,
+    /// Whether the guest may run virtual machines itself. A Windows host only, as the others decide it by themselves.
+    pub nested: bool,
     pub memory_mb: u64,
     pub ipa_bits: Option<u32>,
     pub code_path: PathBuf,
@@ -327,8 +385,10 @@ pub struct MachineConfig {
     pub tso: bool,
     pub kosm_bus: Option<String>,
     pub console_log: Option<PathBuf>,
+    /// The console log has no line from where it has this text.
+    pub console_log_leave_out: Option<String>,
     pub serial_sock: Option<PathBuf>,
-    /// `virtio-serial-pci` and its named ports, on Linux.
+    /// `virtio-serial-pci` and its named ports, on Linux and Windows.
     pub virtio_serial: VirtioSerialConfig,
     pub vmm_sock: Option<PathBuf>,
     pub pid_file: Option<PathBuf>,
@@ -373,6 +433,15 @@ pub struct MachineConfig {
     /// The net helper that whoever started this process started for it, as `StartedNetHelper` says it. The VMM
     /// starts none then, which it couldn't in a container. A Windows host only.
     pub net_helper_handles: Option<String>,
+    /// The port that the guest finds its shared folders on, on a Hyper-V socket. A Windows host only.
+    pub share_port: Option<u32>,
+    /// The pipes to the program that serves them, as `name_ends` of `guesthouse-folders` says it. The VMM opens no
+    /// file of a user's itself. A Windows host only.
+    pub share_handles: Option<String>,
+    /// The port that this PC calls the guest on, by a Hyper-V socket, and the pipes to the program that does it, as
+    /// `name_ends` of `guesthouse-folders` says them. A Windows host only.
+    pub call_port: Option<u32>,
+    pub call_handles: Option<String>,
     pub net_guestfwds: Vec<NetGuestFwd>,
     pub audio_rate: u32,
     pub audio_channels: u16,
@@ -393,6 +462,8 @@ pub struct MachineConfig {
     /// Without it a viewer gets a graphics card's textures, which a VMM in a sandbox can't make. A Windows host
     /// only.
     pub frame_memory: Option<usize>,
+    /// The screen beside the firmware's framebuffer (`--video <firmware|hyperv>`).
+    pub video: VideoCard,
     /// Where the VM's window sends its keyboard and pointer, in QMP's words (`--input-sock <path>`, Linux).
     pub input_sock: Option<PathBuf>,
     /// Optional pre-opened `/dev/kvm` descriptor passed by a launcher (`--kvm-fd <fd>`).
@@ -423,6 +494,18 @@ pub struct MachineConfig {
     pub gpupv_render_hostcaps: Option<u32>,
     /// Optional vGPU instance GUID override shared by `gpupv-vgpu` and `gpupv-render` (`--gpupv-vgpu-guid <uuid>`).
     pub gpupv_vgpu_guid: Option<String>,
+    /// The PC's graphics card, for the guest to use too (`--gpu-card <amd|nvidia|standin>`; Windows hosts).
+    pub gpu_card: Option<GpuCardChoice>,
+    /// Where that card is on the PC's PCI bus (`--gpu-card-at <bus:device.function>`). Without it, the PC may have only
+    /// one of this maker's.
+    pub gpu_card_at: Option<PciBdf>,
+    /// The process that starts those of the guest's programs, which whoever started this one has started for it, as
+    /// `VmmsStarter` says it. The VMM starts none then, which it couldn't in a container (`--gpu-starter-handles`).
+    pub gpu_starter_handles: Option<String>,
+    /// The guest's work for the card is recorded in this folder and not done (`--gpu-hold-submissions <path>`).
+    pub gpu_hold_submissions: Option<PathBuf>,
+    /// A value for sharing the card out between machines (`--gpu-memory-mb <MiB>`). Without it, it depends on the card.
+    pub gpu_memory_mb: Option<u64>,
     /// Guest physical base address of the VMBus MMIO window (`--vmbus-mmio-base <hex-or-dec>`).
     pub vmbus_mmio_base: u64,
     /// Guest physical size of the VMBus MMIO window (`--vmbus-mmio-size <hex-or-dec>`).
@@ -456,6 +539,7 @@ impl Default for MachineConfig {
             smbios_oem: Vec::new(),
             run_dir: PathBuf::new(),
             cpus: 4,
+            nested: false,
             memory_mb: 2048,
             ipa_bits: None,
             code_path: PathBuf::new(),
@@ -488,6 +572,7 @@ impl Default for MachineConfig {
             tso: true,
             kosm_bus: None,
             console_log: None,
+            console_log_leave_out: None,
             serial_sock: None,
             virtio_serial: VirtioSerialConfig::default(),
             vmm_sock: None,
@@ -521,6 +606,10 @@ impl Default for MachineConfig {
             net_host_loopback: false,
             net_restrict: false,
             net_helper_handles: None,
+            share_port: None,
+            share_handles: None,
+            call_port: None,
+            call_handles: None,
             net_guestfwds: Vec::new(),
             audio_rate: DEFAULT_AUDIO_RATE,
             audio_channels: DEFAULT_AUDIO_CHANNELS,
@@ -535,6 +624,7 @@ impl Default for MachineConfig {
             disk_cow: DiskCowMode::Off,
             frame_sock: None,
             frame_memory: None,
+            video: VideoCard::default(),
             input_sock: None,
             kvm_fd: None,
             no_namespaces: false,
@@ -550,6 +640,11 @@ impl Default for MachineConfig {
             gpupv_render_version: None,
             gpupv_render_hostcaps: None,
             gpupv_vgpu_guid: None,
+            gpu_card: None,
+            gpu_card_at: None,
+            gpu_starter_handles: None,
+            gpu_hold_submissions: None,
+            gpu_memory_mb: None,
             vmbus_mmio_base: DEFAULT_VMBUS_MMIO_BASE,
             vmbus_mmio_size: DEFAULT_VMBUS_MMIO_SIZE,
             vmbus_mmio_base_explicit: false,
@@ -630,7 +725,11 @@ impl MachineConfig {
         match self.hyperv {
             HypervMode::On => true,
             HypervMode::Off => false,
-            HypervMode::Auto => matches!(self.guest, GuestOs::Windows) || self.has_any_gpupv_option(),
+            HypervMode::Auto => {
+                matches!(self.guest, GuestOs::Windows)
+                    || self.has_any_gpupv_option()
+                    || self.gpu_card.is_some()
+            }
         }
     }
 

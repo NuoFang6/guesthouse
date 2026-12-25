@@ -1,0 +1,18 @@
+[package]
+name = "guesthouse-surface-data-core"
+description = "What a graphics vendor's driver in a Windows guest keeps with a surface, a context, a submission and an escape, read and checked, and what the host answers when the guest's kernel makes a surface itself. Nothing here calls the system, so every host can build on it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file.workspace = true
+
+[features]
+# Private data as a guest's driver would send it, for tests in other crates.
+samples = []
+
+[dependencies]
+guesthouse-messages.workspace = true
+
+[lints]
+workspace = true

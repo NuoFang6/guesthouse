@@ -8,6 +8,7 @@ use guesthouse_frames_core::wire::{Handles, Packet, Reassembly};
 use guesthouse_frames_core::{Format, Hello, Message, Release, Ring};
 
 use super::super::RamFbConfig;
+use super::pointer::Told;
 use super::{RING_SLOTS, Shape};
 use crate::os::{ClientProcess, PipeEnd, RawObject};
 
@@ -46,6 +47,9 @@ pub(super) struct Viewer {
     /// Whether it got that once more after it had stopped changing. A picture may be copied while the guest
     /// draws, and then look half finished.
     pub(super) settled: bool,
+    pub(super) pointer: Told,
+    /// The size of its window, if it said so.
+    pub(super) wanted: Option<(u32, u32)>,
 }
 
 impl Viewer {
@@ -61,6 +65,8 @@ impl Viewer {
             card: None,
             has: None,
             settled: false,
+            pointer: Told::default(),
+            wanted: None,
         }
     }
 
@@ -108,10 +114,12 @@ impl Viewer {
         match (packet, self.formats.is_some()) {
             (Packet::Message(Message::Hello(Hello { formats, .. })), false) => self.formats = Some(formats),
             (Packet::Message(Message::Release(release)), true) => self.gets_back(release),
-            // There is no cursor and nothing to wait for. The size is the guest's own choice here, and keys
-            // go to `--input-sock`. A viewer that serves Linux guests too says all of it anyway.
-            (Packet::Message(Message::CursorWanted | Message::SyncWanted), true)
-            | (Packet::Mode(_) | Packet::Input(_) | Packet::Clipboard(_), true) => {}
+            (Packet::Message(Message::CursorWanted), true) => self.pointer.is_wanted = true,
+            (Packet::Mode(mode), true) => self.wanted = Some((mode.width, mode.height)),
+            // There is nothing to wait for, and keys go to `--input-sock`. A viewer that serves Linux guests too
+            // says all of it anyway.
+            (Packet::Message(Message::SyncWanted), true)
+            | (Packet::Input(_) | Packet::Clipboard(_), true) => {}
             _ => return Err(io::Error::other("a packet that no viewer sends, or not then")),
         }
         Ok(())

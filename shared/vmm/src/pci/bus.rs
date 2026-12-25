@@ -5,6 +5,7 @@
 use crate::layout::{IpaLayout, PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, host_page_size};
 use crate::pci::ecam::{PciEcamDevice, PciMmioWindow};
 use crate::traits::MmioDevice;
+use guesthouse_basics::awake::Patience;
 use std::collections::BTreeMap;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -926,10 +927,22 @@ impl PciBus {
             let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
             guard.devices.values().map(|slot| Arc::clone(&slot.dev)).collect()
         };
-        let deadline = Instant::now() + timeout;
+        let mut patience = Patience::new(timeout);
         devs.iter().try_for_each(|dev| {
-            let left = deadline.saturating_duration_since(Instant::now());
-            dev.wait_quiet(left).map_err(|err| format!("PCI device {:?}: {err}", dev.bdf()))
+            let mut why = String::new();
+            let answer = patience.wait_for(|look| {
+                let began = Instant::now();
+                match dev.wait_quiet(look) {
+                    Ok(()) => Some(Ok(())),
+                    // It didn't wait, so waiting on doesn't change that.
+                    Err(err) if began.elapsed() < look / 2 => Some(Err(err)),
+                    Err(err) => {
+                        why = err;
+                        None
+                    }
+                }
+            });
+            answer.unwrap_or(Err(why)).map_err(|err| format!("PCI device {:?}: {err}", dev.bdf()))
         })
     }
 

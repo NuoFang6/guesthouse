@@ -32,7 +32,7 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
-use windows_sys::Win32::Security::{RevertToSelf, SECURITY_ATTRIBUTES, TOKEN_QUERY};
+use windows_sys::Win32::Security::{RevertToSelf, SECURITY_ATTRIBUTES, TOKEN_DUPLICATE, TOKEN_QUERY};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -416,6 +416,18 @@ impl Connection for Pipe<'_> {
         Ok(Box::new(folder))
     }
 
+    fn user(&mut self) -> Option<Held> {
+        let opened = as_client(self.file, || {
+            let mut token: HANDLE = null_mut();
+            // SAFETY: the thread's token while it impersonates, opened as the service.
+            let done =
+                unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY | TOKEN_DUPLICATE, 1, &mut token) };
+            // SAFETY: a new handle that nothing else owns.
+            (done != 0).then(|| unsafe { OwnedHandle::from_raw_handle(token) })
+        });
+        opened.ok().flatten().map(|token| Box::new(token) as Held)
+    }
+
     fn may_place(&mut self, path: &Path) -> Result<Held, String> {
         let opened = as_client(self.file, || {
             open_folder(path, FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_ADD_SUBDIRECTORY)
@@ -692,6 +704,7 @@ mod tests {
         fn boot(
             &self,
             _: &BootSettings,
+            _: &guesthouse_host_windows::native_vmm::HeldShares,
             _: Arc<dyn Sink>,
             _: Arc<AtomicBool>,
             _: guesthouse_host_windows::guest_ctl::GuestCtl,
@@ -702,6 +715,7 @@ mod tests {
             Vec::new()
         }
         fn end(&self, _: &str) {}
+        fn random(&self, _: &mut [u8]) {}
         fn files_owner(&self, _: &Path) -> Option<String> {
             None
         }

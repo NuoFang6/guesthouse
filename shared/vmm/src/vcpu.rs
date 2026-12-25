@@ -25,8 +25,12 @@ use crate::psci::{ExitReason, PsciCoordinator, VcpuPowerState};
 
 /// Default reset `CPSR` / `PSTATE`: EL1h (`0b0101`) with D, A, I, F interrupts masked (`0x3c5`).
 pub const RESET_CPSR_EL1H: u64 = 0x3c5;
+/// Reset `CPSR` / `PSTATE` for EL2 entry: EL2h (`0b1001`) with D, A, I, F interrupts masked (`0x3c9`).
+pub const RESET_CPSR_EL2H: u64 = 0x3c9;
 /// Apple Silicon / QEMU boot `SCTLR_EL1` (MMU off, caches off, RES1 bits + `SPAN=1`).
 pub const RESET_SCTLR_EL1: u64 = 0x3090_0180;
+/// ARMv8 reset `SCTLR_EL2` (MMU off, caches off, architectural RES1 bits set).
+pub const RESET_SCTLR_EL2: u64 = 0x30c5_0830;
 
 /// Configuration parameters for launching the vCPU thread pool.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +47,8 @@ pub struct VcpuRunConfig {
     pub require_tso: bool,
     /// `ID_AA64MMFR0_EL1.PARange` upper clamp (`1` = 36-bit IPA, `2` = 40-bit IPA).
     pub parange_encoding: u64,
+    /// Boot guest vCPUs at EL2h for nested virtualization (default `false`).
+    pub el2: bool,
 }
 
 impl Default for VcpuRunConfig {
@@ -54,6 +60,7 @@ impl Default for VcpuRunConfig {
             tso: true,
             require_tso: true,
             parange_encoding: crate::layout::IpaLayout::IPA40.parange_encoding,
+            el2: false,
         }
     }
 }

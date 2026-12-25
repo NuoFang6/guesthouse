@@ -1,0 +1,65 @@
+[package]
+name = "guesthouse-gpupv"
+description = "The PC's graphics card for a guest on Guesthouse's own VMM on Windows: one process for each guest program, which checks what the guest's graphics kernel asks and passes it to Windows' own."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file.workspace = true
+
+[features]
+# The screen's copy with no guest, for the tests of the VMM.
+testing = []
+
+[target.'cfg(windows)'.dependencies]
+# To start processes in it, and so that one can say what its jail is. What copies the screen takes a part of its own away
+# once the card's driver has started.
+guesthouse-jail.workspace = true
+guesthouse-messages.workspace = true
+# What the guest's own graphics driver keeps with a surface.
+guesthouse-surface-data-core.workspace = true
+
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.61"
+features = [
+    "Wdk_Foundation",
+    "Wdk_Graphics_Direct3D",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+]
+
+[target.'cfg(windows)'.dev-dependencies]
+guesthouse-surface-data-core = { workspace = true, features = ["samples"] }
+
+# Direct3D, which copies the screen's picture for a guest program that duplicates it.
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.101"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+]
+
+# The tests draw on surfaces as a guest's program does.
+[target.'cfg(windows)'.dev-dependencies.windows]
+version = "0.101"
+features = ["Win32_Graphics_Direct3D11"]
+
+# It starts itself in the copier's jail, and has only a copier's arguments then.
+[[test]]
+name = "released_copier"
+harness = false
+
+[lints]
+workspace = true

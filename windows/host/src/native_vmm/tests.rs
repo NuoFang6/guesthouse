@@ -57,6 +57,8 @@ fn launch(folder: &Folder) -> Launch {
         held: Held::Own,
         tpm: None,
         can_have_hyper_vs_devices: true,
+        can_bridge: false,
+        no_nesting: None,
         has_few_rights: true,
         console_log: folder.0.join("console.log"),
     }
@@ -87,7 +89,8 @@ fn a_machine_the_vmm_can_run_is_put_in_its_words() {
             "--require-sandbox", "1", "--kernel", &path("kernel"), "--initrd", &path("initrd"), "--append", "console=ttyS0 panic=-1",
             "--disk-spec", &spec,
         ];
-        let after = ["--xhci", "1", "--console-log", &path("console.log")];
+        let log = path("console.log");
+        let after = ["--xhci", "1", "--console-log", &log, "--console-log-leave-out", "guesthouse: ctl "];
         [&before, network, &after].concat().into_iter().map(OsString::from).collect()
     };
     let without = plain(disk);
@@ -97,15 +100,32 @@ fn a_machine_the_vmm_can_run_is_put_in_its_words() {
     let web = Forward { host_port: 8080, guest_port: 80 };
     let with = BootSettings { network: true, ssh_port: Some(2201), forwards: vec![web], ..without.clone() };
     let mac = [0x00, 0x15, 0x5d, 0x0a, 0x0b, 0x0c];
-    let network = GuestNetwork { mac, forwards: vec![(2201, 22), (8080, 80)] };
+    let network = GuestNetwork {
+        mac,
+        bridge: None,
+        forwards: vec![(2201, 22), (8080, 80)],
+        for_others: vec![8080],
+        listens_at: Ipv4Addr::UNSPECIFIED,
+    };
     assert_eq!(needed(&with).line, words(&["--mac", "00:15:5D:0A:0B:0C"]));
     assert_eq!(needed(&with).network, Some(network));
     for broken in [None, Some("00-15-5D-0A-0B".into()), Some("00-15-5D-0A-0B-0C-0D".into())] {
         let record = Record { mac: broken, ..linux() };
         assert!(refusal(&with, &record, &launch(&folder)).contains("isn't an address"));
     }
-    // A port leads nowhere without a network.
-    assert_eq!(needed(&BootSettings { network: false, ..with }), needed(&without));
+    // The folders are on the bus of Hyper-V's devices, and its card isn't. Which they are is not the VMM's to know.
+    let share = Share { folder: folder.0.join("of the user's"), read_only: false, slot: 0 };
+    let sharing = needed(&BootSettings { shares: vec![share], ..with.clone() });
+    assert_eq!((sharing.line, sharing.files), (words(&["--mac", "00:15:5D:0A:0B:0C"]), needed(&with).files));
+    // A port leads nowhere without a network, and SSH's does by Hyper-V's sockets, which the VMM hears of later.
+    let offline = BootSettings { network: false, ..with };
+    assert_eq!(needed(&offline), needed(&without));
+    assert_eq!(called(&offline, &linux()), Some(Called::Ssh(2201)));
+    let not_set_up = Record { installed: false, ..linux() };
+    let windows = Record { guest: Guest::Windows, ..linux() };
+    assert_eq!([&not_set_up, &windows].map(|record| called(&offline, record)), [None, Some(Called::Helper)]);
+    let with = BootSettings { network: true, ..offline };
+    assert_eq!([&linux(), &windows].map(|record| called(&with, record)), [None, Some(Called::Helper)]);
 }
 
 /// Snapshots' disks that are there and hold only which one they're made on.
@@ -201,7 +221,7 @@ fn the_vmm_is_let_at_the_machines_own_files_and_at_no_others() {
 #[test]
 fn the_vmm_reads_from_the_words_what_was_meant() {
     use guesthouse_vmm::machine::{BootOrder, NetCard};
-    use guesthouse_vmm::{CliParseOutcome, GuestOs, MachineConfig};
+    use guesthouse_vmm::{CliParseOutcome, DiskController, GuestOs, MachineConfig};
 
     let folder = Folder::new("read");
     let disk = folder.file("m.vhdx", &[0; 512]);
@@ -210,12 +230,12 @@ fn the_vmm_reads_from_the_words_what_was_meant() {
         let needs = needs(settings, record, launch).unwrap();
         let words = needs.line.into_iter().map(|word| word.into_string().unwrap());
         let pipes = pipes();
-        let of_pipes = pipes.words().into_iter().chain(pipes.sound_words()).chain(pipes.camera_words());
+        let of_pipes = pipes.all_words(true, true, true);
         // By its keeper, with made up numbers.
         let network = needs.network.iter().flat_map(|_| ["--net-helper-handles", "section=4"]);
         let tpm = needs.tpm.iter().flat_map(|_| ["--tpm-handles", "requests=12"]);
-        let given = of_pipes.chain(network).chain(tpm).chain(["--frame-memory", "8"]).map(str::to_owned);
-        match MachineConfig::parse_args(words.chain(given)) {
+        let given = network.chain(tpm).chain(["--frame-memory", "8"]).map(str::to_owned);
+        match MachineConfig::parse_args(words.chain(of_pipes).chain(given)) {
             Ok(CliParseOutcome::Run(config)) => config,
             _ => panic!("the VMM doesn't take the words"),
         }
@@ -225,17 +245,27 @@ fn the_vmm_reads_from_the_words_what_was_meant() {
     assert_eq!((config.guest, config.cpus, config.memory_mb), (GuestOs::Linux, 3, 3072));
     let disks: Vec<_> = config.disks.iter().map(|disk| (disk.path.clone(), disk.read_only)).collect();
     assert_eq!(disks, [(disk.clone(), false), (files.clone(), true)]);
+    let on = |config: &MachineConfig| -> Vec<_> {
+        config.disks.iter().map(|disk| disk.effective_controller(config.disk_controller)).collect()
+    };
+    assert_eq!(on(&config), [DiskController::Virtio; 2]);
     assert_eq!(config.kernel, Some(folder.0.join("kernel")));
     assert_eq!(config.initrd, Some(folder.0.join("initrd")));
     assert_eq!(config.append.as_deref(), Some("console=ttyS0 panic=-1"));
     assert_eq!(config.console_log, Some(folder.0.join("console.log")));
+    assert_eq!(config.console_log_leave_out.as_deref(), Some(CHANNEL));
     let pipe = |path: Option<PathBuf>| path.unwrap().into_os_string().into_string().unwrap();
+    let [port] = &config.virtio_serial.ports[..] else { panic!("{:?}", config.virtio_serial) };
+    // The guest's program and its rule for the port know it by this name.
+    assert_eq!(port.name, "com.ruxn.guesthouse.clipboard");
     let read_pipes = Pipes {
         control: pipe(config.vmm_sock),
         frames: pipe(config.frame_sock),
         input: pipe(config.input_sock),
+        serial: pipe(config.serial_sock),
         sound: pipe(config.sound_sock),
         camera: pipe(config.camera_sock),
+        clipboard: pipe(Some(port.socket.clone())),
     };
     assert_eq!(read_pipes, pipes());
     assert_eq!(config.xhci, Some(true));
@@ -250,7 +280,13 @@ fn the_vmm_reads_from_the_words_what_was_meant() {
     assert!(config.hyperv_enabled() && config.net_card == NetCard::Virtio);
     let on_an_old_windows = Launch { can_have_hyper_vs_devices: false, ..launch.clone() };
     assert!(!read(&with, &linux(), &on_an_old_windows).hyperv_enabled());
-    assert!(!config.no_net);
+    assert!(!config.no_net && !config.nested);
+    // The VMM refuses the two together.
+    let nested = BootSettings { nested_virtualization: true, ..with.clone() };
+    let config = read(&nested, &linux(), &launch);
+    assert!(config.nested && !config.hyperv_enabled() && config.net_card == NetCard::Virtio);
+    // So such a guest isn't said to be asked by Hyper-V's shutdown service either.
+    assert!(launch.gives_hyper_vs_devices(&with) && !launch.gives_hyper_vs_devices(&nested));
 
     // With firmware it starts from the first disk. That is the machine's own but for an installer, which has its
     // disc and is on the other, that the guest only reads.
@@ -268,11 +304,13 @@ fn the_vmm_reads_from_the_words_what_was_meant() {
     let disks: Vec<_> = config.disks.iter().map(|disk| (disk.path.clone(), disk.read_only)).collect();
     assert_eq!(disks, [(files, true), (disk, false)]);
 
-    // Windows has drivers for Hyper-V's devices and none for virtio's network card. It has no sshd to lead to.
+    // Windows has drivers for NVMe and for Hyper-V's devices, and none for virtio's disk and network card. It has no
+    // sshd to lead to.
     let windows = Record { guest: Guest::Windows, ..linux() };
     let with = BootSettings { tpm: false, ..with };
     let config = read(&with, &windows, &launch);
     assert_eq!(config.guest, GuestOs::Windows);
+    assert!(on(&config).iter().all(|controller| *controller == DiskController::Nvme), "{:?}", config.disks);
     assert!(config.hyperv_enabled() && config.net_card == NetCard::HyperV);
     assert_eq!((config.no_net, config.mac), (false, [0x00, 0x15, 0x5d, 0x0a, 0x0b, 0x0c]));
     let alone = read(&BootSettings { network: false, ..with.clone() }, &windows, &launch);
@@ -340,9 +378,11 @@ fn what_the_vmm_has_nothing_for_is_refused_by_name() {
         (machine(), windows(), "a TPM"),
         (BootSettings { gpu: GpuChoice::Default, ..machine() }, linux(), "a graphics card"),
         (BootSettings { network: true, bridge, ..machine() }, linux(), "bridged"),
-        (BootSettings { shares: vec![share], ..machine() }, linux(), "shares folders"),
-        (BootSettings { remote_view: true, ..machine() }, linux(), "other devices"),
-        (BootSettings { nested_virtualization: true, ..machine() }, linux(), "virtual machines of its own"),
+        (
+            BootSettings { nested_virtualization: true, ..without_a_tpm() },
+            windows(),
+            "virtual machines of its own, and",
+        ),
         (BootSettings { processors: 65, ..machine() }, linux(), "more than 64 processors"),
     ] {
         let refused = refusal(&settings, &record, &launch(&folder));
@@ -356,6 +396,30 @@ fn what_the_vmm_has_nothing_for_is_refused_by_name() {
     let on_an_old_windows = Launch { can_have_hyper_vs_devices: false, ..launch(&folder) };
     assert!(refusal(&without_a_tpm(), &windows(), &on_an_old_windows).contains("Windows is too old"));
     assert!(needs(&plain, &linux(), &on_an_old_windows).is_ok());
+    let shares = BootSettings { shares: vec![share], ..machine() };
+    assert!(refusal(&shares, &linux(), &on_an_old_windows).contains("its shared folders need"));
+    let nested = BootSettings { nested_virtualization: true, ..without_a_tpm() };
+    let without = Launch { no_nesting: Some("it has no NestedVirtSupport (0x0)".into()), ..launch(&folder) };
+    for record in [linux(), windows()] {
+        let refused = refusal(&nested, &record, &without);
+        assert!(
+            refused.contains("doesn't offer on this PC: it has no NestedVirtSupport (0x0)."),
+            "{refused}"
+        );
+        assert!(!refused.contains("; "), "{refused}");
+        assert!(needs(&without_a_tpm(), &record, &without).is_ok());
+    }
+    // It would start without its folders otherwise.
+    let both = BootSettings { nested_virtualization: true, ..shares.clone() };
+    let refused = refusal(&both, &linux(), &launch(&folder));
+    assert!(
+        refused.contains("then it has no Hyper-V sockets, which its shared folders need. Hyper-V"),
+        "{refused}"
+    );
+    assert!(!refused.contains("; "), "{refused}");
+    for one in [shares, BootSettings { nested_virtualization: true, ..machine() }] {
+        assert!(needs(&one, &linux(), &launch(&folder)).is_ok());
+    }
     let nothing = Launch { start: None, ..launch(&folder) };
     assert!(refusal(&plain, &linux(), &nothing).contains("firmware"));
     let without_a_jail = Launch { has_few_rights: false, ..launch(&folder) };
@@ -368,6 +432,35 @@ fn what_the_vmm_has_nothing_for_is_refused_by_name() {
         let windows = Record { installed, ..windows() };
         assert!(needs(&without_a_tpm(), &windows, &launch(&folder)).is_ok());
     }
+}
+
+/// Whoever chooses the settings is told what the start would refuse them for, and of nothing that isn't theirs.
+#[test]
+fn what_its_settings_lack_the_vmm_for_is_known_before_a_start() {
+    let folder = Folder::new("chosen");
+    let disk = folder.0.join("not-there-yet.vhdx");
+    let plain = plain(disk);
+    for guest in [Guest::Linux, Guest::Windows] {
+        assert_eq!(lacks_for(&plain, guest, true, false, None), [""; 0], "{guest:?}");
+    }
+    let share = Share { folder: folder.0.clone(), read_only: true, slot: 0 };
+    let much = BootSettings { gpu: GpuChoice::Default, shares: vec![share], ..plain.clone() };
+    assert_eq!(lacks_for(&much, Guest::Linux, true, false, None), ["it has a graphics card"]);
+    let on_an_old_windows = lacks_for(&much, Guest::Linux, false, false, None);
+    let [card, folders] = &on_an_old_windows[..] else { panic!("{on_an_old_windows:?}") };
+    assert_eq!(card, "it has a graphics card");
+    assert!(folders.contains("too old") && folders.ends_with("which its shared folders need"), "{folders}");
+    assert!(lacks_for(&plain, Guest::Windows, false, false, None)[0].contains("Windows is too old"));
+    let nested = BootSettings { nested_virtualization: true, ..plain };
+    assert_eq!(lacks_for(&nested, Guest::Linux, true, false, None), [""; 0]);
+    assert!(
+        lacks_for(&nested, Guest::Windows, true, false, None)[0].contains("virtual machines of its own, and")
+    );
+    let sharing = BootSettings { shares: much.shares, ..nested.clone() };
+    let lacks = lacks_for(&sharing, Guest::Linux, true, false, None);
+    assert!(lacks.len() == 1 && lacks[0].ends_with("which its shared folders need"), "{lacks:?}");
+    let on_this_pc = lacks_for(&nested, Guest::Linux, true, false, Some("not here".into()));
+    assert!(on_this_pc[0].ends_with("doesn't offer on this PC: not here"), "{on_this_pc:?}");
 }
 
 /// It would start with an empty TPM or without what its firmware knew. What it's told is what it has, once.
@@ -439,6 +532,25 @@ fn a_machine_as_the_app_makes_it_is_told_everything_that_is_missing() {
         assert!(refused.contains(said), "{refused}");
     }
     assert_eq!(refused.matches("; ").count(), 3, "{refused}");
+}
+
+#[test]
+fn the_guests_clipboard_helper_looks_for_the_port_that_the_vmm_makes() {
+    let [flag, port] = pipes().clipboard_words();
+    let name = port.strip_suffix(r"=\\.\pipe\guesthouse-test-clipboard-7").unwrap();
+    assert_eq!(flag, "--virtio-serial-port");
+    let device = format!("/dev/virtio-ports/{name}");
+    let rule = format!("ATTR{{name}}==\"{name}\"");
+    for (file, said) in [
+        ("clipboard.py", &device),
+        ("guesthouse-clipboard.service", &device),
+        ("70-guesthouse-clipboard.rules", &rule),
+        ("gpu.sh", &device),
+    ] {
+        let path = format!(r"guesthouse\{file}");
+        let (_, text) = crate::guest::linux::FILES.iter().find(|(name, _)| *name == path).unwrap();
+        assert!(text.contains(said.as_str()), "{file} has no {said}");
+    }
 }
 
 #[test]

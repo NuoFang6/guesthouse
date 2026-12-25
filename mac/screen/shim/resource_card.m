@@ -84,9 +84,9 @@ static NSTextField *label(NSString *text, BOOL bold) {
 - (void)layoutInScreen {
     NSRect screen = self.superview.bounds;
     CGFloat width = MIN(320, NSWidth(screen)), height = _fpsLabel.hidden ? 92 : 113;
-    NSPoint pos = _placed ? _preferredOrigin : NSMakePoint(NSMidX(screen) - width / 2, 58);
+    NSPoint pos = _placed ? _preferredOrigin : NSMakePoint(NSMidX(screen) - width / 2, _topInset + 58);
     pos.x = MAX(NSMinX(screen), MIN(pos.x, NSMaxX(screen) - width));
-    pos.y = MAX(NSMinY(screen), MIN(pos.y, NSMaxY(screen) - height));
+    pos.y = MAX(NSMinY(screen) + _topInset, MIN(pos.y, NSMaxY(screen) - height));
     self.frame = NSMakeRect(pos.x, pos.y, width, height);
 }
 

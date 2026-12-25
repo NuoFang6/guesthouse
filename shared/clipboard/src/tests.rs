@@ -439,6 +439,22 @@ mod version_2 {
 }
 
 #[test]
+fn a_guest_that_says_when_a_text_is_there_is_like_any_other_to_a_host_that_does_not_ask() {
+    let hello = r#"{"hello":1,"kinds":["text","took"]}"#;
+    let mut texts = Texts::default();
+    assert_eq!(texts.offered("for the guest"), None);
+    assert_eq!(texts.arrived(hello, true), Some(text_line("for the guest")));
+    let mut session = Session::default();
+    assert_eq!(session.arrived(hello, true), Arrival::Answer(vec![]));
+    for answer in [r#"{"took":1}"#, r#"{"refuse":{"id":1,"why":"it can't"}}"#] {
+        assert_eq!(texts.arrived(answer, true), None);
+        assert_eq!(session.arrived(answer, true), Arrival::Answer(vec![]));
+    }
+    assert_eq!(texts.last_text(), Some("for the guest"));
+    assert_eq!(numbered_text_line("a\nb", 7), "{\"id\":7,\"text\":\"a\\nb\"}\n");
+}
+
+#[test]
 fn files_need_both_capabilities_and_consent_and_do_not_replay() {
     use std::sync::Arc;
     let mut session = Session::default();

@@ -40,7 +40,12 @@ pub const OWN_PROGRAMS: &[&str] = &[
     "guesthouse-kosm-helper.exe",
     "guesthouse-camera-helper.exe",
     "guesthouse-tpm.exe",
+    "guesthouse-folders.exe",
 ];
+/// Written last, with the version, once every file was read back, and deleted before the first one changes. Without it
+/// the service starts no machine on Guesthouse's own VMM, whose programs and firmware have to be of one version
+/// (`is_whole` in `windows/host/src/windows/native_vmm.rs`).
+pub const WHOLE: Option<&str> = Some("installed.txt");
 
 /// It keeps machines in `C:\ProgramData`, which removing it may delete if the person asks.
 pub const KEEPS_MACHINES: bool = true;

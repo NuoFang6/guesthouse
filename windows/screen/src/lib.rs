@@ -10,6 +10,8 @@
 // No Windows in it: the bar's rules and layout, tested anywhere.
 pub mod bar;
 #[cfg(windows)]
+mod clipboard;
+#[cfg(windows)]
 pub mod cursor;
 #[cfg(windows)]
 pub mod d3d;
@@ -32,6 +34,8 @@ pub mod measure;
 #[cfg(windows)]
 pub mod pill;
 pub mod preview;
+#[cfg(windows)]
+pub mod to_helper;
 #[cfg(windows)]
 pub mod vail;
 #[cfg(windows)]

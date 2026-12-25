@@ -4,15 +4,16 @@
 use super::helper::{ANSWER, NetHelperProgram, NetHelperSetup, SharedHandles, read_answer, write_setup};
 use crate::fd::{AsRawFd, OwnedFd, RawFd};
 use crate::shm::{kick_doorbell_fd, new_event};
-use guesthouse_jail::windows::{Handles, start_unjailed};
+use guesthouse_jail::windows::{Handles, own_stderr, start_unjailed};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, PipeReader, PipeWriter, Read};
-use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::null_mut;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{DuplicateHandle, HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::Storage::FileSystem::{FILE_READ_DATA, FILE_WRITE_DATA};
 use windows_sys::Win32::System::Memory::{SECTION_MAP_READ, SECTION_MAP_WRITE};
 use windows_sys::Win32::System::Threading::{
     EVENT_MODIFY_STATE, GetCurrentProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
@@ -20,7 +21,10 @@ use windows_sys::Win32::System::Threading::{
 };
 
 mod for_vmm;
-pub use for_vmm::{NetHelperHandles, StartedNetHelper, start_net_helper};
+pub use for_vmm::{
+    ForOthers, NetHelperHandles, StartedNetHelper, start_bridged_helper, start_net_helper,
+    start_net_helper_for_others,
+};
 
 /// A busy PC takes its time to start a program.
 const START_PATIENCE: Duration = Duration::from_secs(30);
@@ -35,6 +39,10 @@ pub(super) struct Shared {
     pub(super) wake: RawFd,
     pub(super) tx_doorbell: RawFd,
     pub(super) rx_doorbell: RawFd,
+    /// The guest's card on a virtual switch, for one that is bridged onto a network.
+    pub(super) switch_port: Option<RawFd>,
+    /// The helper's ends of the pipes for datagrams, if it is to have any: the one it reads, and the other.
+    pub(super) datagrams: Option<[RawFd; 2]>,
 }
 
 /// A running net helper, which ends when this is dropped.
@@ -119,12 +127,25 @@ fn introduce(
     let reset = OwnedFd::Handle(new_event()?);
     let give = |fd: RawFd, rights| Ok::<_, io::Error>(duplicate(fd.handle(), process, rights)? as usize);
     const LISTEN: u32 = SYNCHRONIZATION_SYNCHRONIZE | EVENT_MODIFY_STATE;
+    let [for_guest, from_guest] = match shared.datagrams {
+        Some([from, to]) => [
+            give(from, FILE_READ_DATA | SYNCHRONIZATION_SYNCHRONIZE)?,
+            give(to, FILE_WRITE_DATA | SYNCHRONIZATION_SYNCHRONIZE)?,
+        ],
+        None => [0, 0],
+    };
     let handles = SharedHandles {
         section: give(shared.section, SECTION_MAP_READ | SECTION_MAP_WRITE)?,
         wake: give(shared.wake, EVENT_MODIFY_STATE)?,
         tx_doorbell: give(shared.tx_doorbell, LISTEN)?,
         rx_doorbell: give(shared.rx_doorbell, LISTEN)?,
         reset: give(reset.as_raw_fd(), LISTEN)?,
+        switch_port: shared
+            .switch_port
+            .map(|port| give(port, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZATION_SYNCHRONIZE))
+            .transpose()?,
+        for_guest,
+        from_guest,
     };
 
     // On a thread of its own, as neither pipe has a time limit. If time runs out, the helper is ended,
@@ -155,12 +176,8 @@ impl NetHelperClient {
     ) -> io::Result<Self> {
         let (its_input, input) = io::pipe()?;
         let (output, its_output) = io::pipe()?;
-        let handles = Handles {
-            stdin: Some(its_input.into()),
-            stdout: Some(its_output.into()),
-            // A program without a console has none.
-            stderr: io::stderr().as_handle().try_clone_to_owned().ok(),
-        };
+        let handles =
+            Handles { stdin: Some(its_input.into()), stdout: Some(its_output.into()), stderr: own_stderr() };
         let arguments: Vec<&OsStr> = program.arguments.iter().map(OsString::as_os_str).collect();
         let owned = start_unjailed(&program.path, &arguments, handles)
             .map_err(|err| io::Error::new(err.kind(), format!("starting the net helper: {err}")))?;

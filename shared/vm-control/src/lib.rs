@@ -5,6 +5,7 @@
 //! the VM, so a host leaves out what it has no way to do, and that answers as not supported.
 
 use std::io;
+use std::time::Duration;
 
 #[derive(Debug)]
 pub enum Stop {
@@ -74,6 +75,17 @@ pub trait VmmControl: Send + Sync {
         Err(unsupported(&format!("press {qcode} in a running VM")))
     }
 
+    /// How long ago a person last pressed a key in the VM, if one ever did and the VMM says so.
+    fn last_key(&self) -> io::Result<Option<Duration>> {
+        Ok(None)
+    }
+
+    /// Whether the guest's own system has written to the serial port. What its firmware and a boot loader show there
+    /// doesn't count. `None` if the VMM can't tell.
+    fn system_said(&self) -> io::Result<Option<bool>> {
+        Ok(None)
+    }
+
     /// Total bytes written to the main system drive (`hd`), if reported.
     fn bytes_written(&self) -> io::Result<Option<u64>> {
         Ok(None)
@@ -137,6 +149,8 @@ mod tests {
         assert!(vm.audio_mixer(Some((50, false))).is_err());
         assert_eq!(vm.bytes_written().unwrap(), None, "a count nobody keeps isn't zero");
         assert_eq!(vm.disc_bytes_read().unwrap(), None);
+        assert_eq!(vm.last_key().unwrap(), None);
+        assert_eq!(vm.system_said().unwrap(), None);
     }
 
     #[test]

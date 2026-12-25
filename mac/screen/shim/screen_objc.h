@@ -64,6 +64,7 @@ static inline NSPasteboard *GHSessionBoard(void) { return NSPasteboard.generalPa
 void GHToggleFullscreen(NSWindow *window, NSString * _Nullable monitor);
 
 @interface GHResourceCard : NSGlassEffectView
+@property (nonatomic) CGFloat topInset;
 - (instancetype)initWithClose:(void (^)(void))close;
 - (void)layoutInScreen;
 - (void)setReadings:(NSArray<NSString *> *)values fps:(int)fps;
@@ -135,6 +136,7 @@ void GHAppsApplicationActiveChanged(BOOL active, GHScreenCallbacks cb);
 @property (nonatomic, strong) NSTextField *viewerLabel;
 - (instancetype)initWithTitle:(nullable NSString *)title callbacks:(GHScreenCallbacks)cb;
 - (void)refreshDirectDisplaySnapshot;
+- (void)invalidateWindowResources;
 - (void)readDirectDisplayStateForPictureWidth:(uint32_t)picW height:(uint32_t)picH outState:(GHDirectDisplayState *)outState;
 @end
 

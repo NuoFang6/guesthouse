@@ -13,7 +13,7 @@ impl Main {
             || self.snapshot_ask.is_some()
             || self.bridge_ask
             || self.install_ask
-            || self.hyper_v_ask
+            || self.feature_ask.is_some()
             || self.restart_ask
             || self.viewing.as_ref().is_some_and(|viewing| viewing.removing.is_some())
     }

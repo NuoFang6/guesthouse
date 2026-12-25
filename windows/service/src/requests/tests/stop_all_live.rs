@@ -4,10 +4,10 @@
 
 use super::native_vmm_live::build::{WAITING, initrd, waits};
 use super::native_vmm_live::needs::{for_every_container, vmm_and_kernel};
-use super::native_vmm_live::own_name;
+use super::native_vmm_live::{free_ports, own_name};
 use super::network::{log, problems};
 use super::*;
-use crate::requests::stop_all::{GRACE, HURRY_AFTER, Stops, UNMAKE_WAIT};
+use crate::requests::stop_all::{GRACE, HURRY_AFTER, LAST_WRITES, Stops, UNMAKE_WAIT};
 use guesthouse_host_windows::native_vmm::Start;
 use guesthouse_host_windows::record::Record;
 use guesthouse_host_windows::windows::native_vmm::{self, Parts, Running};
@@ -28,16 +28,14 @@ impl Drop for Ends {
 #[ignore = "it takes a minute, as the service's stop does"]
 fn a_guest_that_does_not_go_is_asked_hurried_and_ended_in_time() {
     let Some((ended, whole)) = stops("stop-live", NO_SERVICE, false) else { return };
-    assert!(ended.is_some_and(|ended| is_around(ended, GRACE)), "{ended:?}");
-    assert!(whole < GRACE + UNMAKE_WAIT, "{whole:?}");
+    assert!(ended.is_none() && is_told_to_end(whole), "{ended:?}, {whole:?}");
 }
 
 #[test]
 #[ignore = "it takes a minute, as the service's stop does"]
 fn a_paused_guest_goes_on_and_is_asked_hurried_and_ended_in_time() {
     let Some((ended, whole)) = stops("stop-paused-live", NO_SERVICE, true) else { return };
-    assert!(ended.is_some_and(|ended| is_around(ended, GRACE)), "{ended:?}");
-    assert!(whole < GRACE + UNMAKE_WAIT, "{whole:?}");
+    assert!(ended.is_none() && is_told_to_end(whole), "{ended:?}, {whole:?}");
 }
 
 #[test]
@@ -45,6 +43,11 @@ fn a_paused_guest_goes_on_and_is_asked_hurried_and_ended_in_time() {
 fn a_guest_that_ignores_its_button_goes_when_hyper_vs_service_asks_it() {
     let Some((ended, whole)) = stops("goes-live", "", false) else { return };
     assert!(ended.is_none() && is_around(whole, HURRY_AFTER), "{ended:?}, {whole:?}");
+}
+
+/// Whether the VMM was told to end once the guest's time was over and did so by itself.
+fn is_told_to_end(whole: Duration) -> bool {
+    whole >= GRACE && whole < GRACE + LAST_WRITES
 }
 
 fn is_around(at: Duration, plan: Duration) -> bool {
@@ -60,8 +63,15 @@ fn stops(test: &str, append: &str, paused: bool) -> Option<(Option<Duration>, Du
         initrd: files.join("initrd"),
         append: format!("console=ttyS0 panic=-1 quiet{append}"),
     };
-    let parts =
-        Parts { vmm, sound_helper: None, camera_helper: None, tpm: files.join("none"), start: Some(start) };
+    let parts = Parts {
+        vmm,
+        sound_helper: None,
+        camera_helper: None,
+        tpm: files.join("none"),
+        folders: files.join("none"),
+        switch: None,
+        start: Some(start),
+    };
     let running = Arc::new(Running::with(parts));
     let name = &own_name(test);
     let id = vm_id(name);
@@ -70,7 +80,7 @@ fn stops(test: &str, append: &str, paused: bool) -> Option<(Option<Duration>, Du
         let running = Arc::clone(&running);
         Box::new(move |settings, sink, stop, ctl| {
             let settings = BootSettings { jail: false, ..settings.clone() };
-            native_vmm::boot(&settings, sink, stop, ctl, &running)
+            native_vmm::boot(&settings, &HeldShares::default(), sink, stop, ctl, &running)
         })
     };
     let pauses: Box<Pauses> = {
@@ -78,7 +88,7 @@ fn stops(test: &str, append: &str, paused: bool) -> Option<(Option<Duration>, Du
         Box::new(move |id, on, sink| running.pause(id, on, sink))
     };
     let work = Pretend {
-        native_vmm: NativeVmm { available: true, reason: None },
+        native_vmm: platform_stands(HyperV::On).into(),
         linux_installer: Some(files.join("image.iso")),
         boots: Some(boots),
         pauses: Some(pauses),
@@ -94,11 +104,14 @@ fn stops(test: &str, append: &str, paused: bool) -> Option<(Option<Duration>, Du
     }
 
     let service = &setup.service;
-    let machine = NewMachine { card: Card::None, ..new_machine(&setup, name) };
+    let machine = NewMachine { card: Some(Card::None), ..new_machine(&setup, name) };
     assert_eq!(ask(service, Request::Create { machine }).last(), Some(&Answer::Done { reason: None }));
     let settings =
         MachineSettings { network: false, vmm_backend: VmmBackend::Native, ..hardware(2048, Card::None) };
     assert_eq!(ask(service, Request::Change { name: name.clone(), settings }), [Answer::Ok]);
+    // Not the one that every first machine gets: another service's test may run on this PC too.
+    let [ssh, _] = free_ports();
+    service.machines().lock().get_mut(name.as_str()).unwrap().settings.ssh_port = Some(ssh);
     // What a set-up machine has, in place of what the pretended setup made.
     let disk = service.machines().store.disk(name);
     fs::remove_file(&disk).unwrap();

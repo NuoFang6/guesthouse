@@ -127,8 +127,7 @@ void gh_screen_ui_destroy(GHScreenUI *ui) {
         [v.fastInput stop];
         [v.pillView invalidateTimers];
         if (v.motionMonitor) { [NSEvent removeMonitor:v.motionMonitor]; v.motionMonitor = nil; }
-        [v.displayLink invalidate];
-        v.displayLink = nil;
+        [v invalidateWindowResources];
         [w close];
     };
     if ([NSThread isMainThread]) {

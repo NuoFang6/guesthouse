@@ -3,11 +3,15 @@
 
 mod channel;
 mod gpadl;
+#[cfg(windows)]
+pub mod hvsock;
+pub mod hvvideo;
 #[cfg(any(target_os = "linux", windows))]
 pub mod netvsp;
 mod proto;
 mod ring;
 pub mod shutdown;
+mod sockets;
 pub mod synic;
 #[cfg(test)]
 mod tests;
@@ -15,7 +19,7 @@ mod tests;
 pub(crate) use tests::check_resampled_offers;
 pub mod timesync;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -312,6 +316,15 @@ pub trait VmbusDevice: Send + Sync {
     fn on_reset(&self) {
         self.on_close();
     }
+    /// Whether this is the host's end of a Hyper-V socket, for one connection at a time. The guest isn't offered it
+    /// before it asks for a connection to the service that is its class.
+    fn is_socket(&self) -> bool {
+        false
+    }
+    /// Whether a socket can take a connection that the guest asks for now.
+    fn is_ready(&self) -> bool {
+        true
+    }
 }
 
 /// In-memory [`VmbusChannelTransport`] test helper for unit-testing [`VmbusDevice`] backends
@@ -327,6 +340,7 @@ pub struct InMemoryVmbusChannel {
     host_to_guest: Mutex<VecDeque<VmbusPacket>>,
     host_to_guest_bytes: Mutex<usize>,
     guest_notifies: Mutex<u64>,
+    buffers: Mutex<HashMap<u32, GuestBuffer>>,
 }
 
 impl InMemoryVmbusChannel {
@@ -342,7 +356,13 @@ impl InMemoryVmbusChannel {
             host_to_guest: Mutex::new(VecDeque::new()),
             host_to_guest_bytes: Mutex::new(0),
             guest_notifies: Mutex::new(0),
+            buffers: Mutex::default(),
         })
+    }
+
+    /// The guest lends the device this by that handle.
+    pub fn lend(&self, handle: u32, buffer: GuestBuffer) {
+        self.buffers.lock().unwrap().insert(handle, buffer);
     }
 
     pub fn handle(self: &Arc<Self>) -> VmbusChannelHandle {
@@ -370,6 +390,10 @@ impl InMemoryVmbusChannel {
 }
 
 impl VmbusChannelTransport for InMemoryVmbusChannel {
+    fn guest_buffer(&self, handle: u32) -> Option<GuestBuffer> {
+        self.buffers.lock().unwrap().get(&handle).cloned()
+    }
+
     fn channel_id(&self) -> u32 {
         self.channel_id
     }
@@ -471,6 +495,7 @@ impl Bus {
         self.pending.clear();
         for offer in &mut self.offers {
             offer.offered = false;
+            offer.rescinded = false;
             if let Some(binding) = offer.open.take() {
                 binding.close(self.worker.as_ref(), reset);
             } else if reset {
@@ -514,7 +539,7 @@ impl VmbusBridge {
         if bus.offers.len() >= MAX_PENDING - 1 {
             return Err(VmmError::NoResources);
         }
-        bus.offers.push(Offer { device, offered: false, open: None });
+        bus.offers.push(Offer::new(device));
         Ok(bus.offers.len() as u32)
     }
 

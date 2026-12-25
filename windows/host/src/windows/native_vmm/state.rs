@@ -26,6 +26,13 @@ pub(super) fn tpm_of(disk: &Path) -> Result<Option<Tpm>, String> {
     }
 }
 
+/// Makes the state of a new TPM, with no keys, at `path`, where nothing may be yet.
+pub(super) fn make_tpm(path: &Path) -> Result<(), String> {
+    let id = new_id()?.0.to_le_bytes();
+    state::make(path, Kind::Full, &id, b"", create_secret)
+        .map_err(|error| format!("The machine's TPM couldn't be made ({}): {error}", path.display()))
+}
+
 /// Makes what a machine that never ran has from its first start on. The variables come last and in one step, as a
 /// machine that has them has run.
 #[allow(clippy::disallowed_methods)] // the host's own files beside the machine's disk
@@ -33,10 +40,7 @@ pub(super) fn make(disk: &Path, guest: Guest, firmware: &Firmware) -> Result<(),
     // Even one whose TPM is off: a state that isn't there is always one that was lost. One that is there is from
     // a start that was cut short here, and no guest has seen it.
     if guest == Guest::Windows && tpm_of(disk)?.is_none() {
-        let path = tpm_state(disk);
-        let id = new_id()?.0.to_le_bytes();
-        state::make(&path, Kind::Full, &id, b"", create_secret)
-            .map_err(|error| format!("The machine's TPM couldn't be made ({}): {error}", path.display()))?;
+        make_tpm(&tpm_state(disk))?;
     }
     let path = variables(disk);
     let new = path.with_extension("new");

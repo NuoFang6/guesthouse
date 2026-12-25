@@ -27,6 +27,7 @@ const FORMAT_X8R8G8B8: u32 = 22;
 const FORMAT_NONE: u32 = 0;
 
 // Offsets in the record.
+const RECORD_KIND: usize = 4;
 const RECORD_WIDTH: usize = 8;
 const RECORD_HEIGHT: usize = 12;
 const RECORD_PITCH: usize = 20;
@@ -60,6 +61,11 @@ impl StandardRecord {
         })
     }
 
+    /// Whether these bytes are the record of a staging surface, which only processors reach.
+    pub fn is_staging(private: &[u8]) -> bool {
+        Self::parse(private).is_some() && u32_at(private, RECORD_KIND) == Ok(KIND_STAGING)
+    }
+
     /// The bytes one row-exact copy of the surface needs. Two 32-bit numbers can't overflow this.
     pub fn exact_size(&self) -> u64 {
         u64::from(self.height) * u64::from(self.pitch)
@@ -89,6 +95,18 @@ impl StandardSurface {
     /// The daemon's own record of this surface.
     pub fn record(&self) -> StandardRecord {
         StandardRecord { width: self.width, height: self.height, pitch: self.pitch, refresh: self.refresh }
+    }
+
+    /// That record as the guest gets it.
+    pub fn record_data(&self) -> Vec<u8> {
+        // A staging surface's description has the pitch in the place of a format.
+        let format = if self.kind == KIND_STAGING { self.pitch } else { self.format };
+        let mut out = MAGIC.to_vec();
+        for field in [self.kind, self.width, self.height, format, self.pitch, self.refresh.0, self.refresh.1]
+        {
+            put_u32(&mut out, field);
+        }
+        out
     }
 }
 
@@ -148,7 +166,6 @@ impl DescribeStandard {
 
     /// Answers with a vendor's private data for the allocation, or with the daemon's own record.
     pub fn answer(&self, vendor_data: Option<&[u8]>, out: &mut Vec<u8>) {
-        let surface = &self.surface;
         let size = vendor_data.map_or(RECORD_SIZE, |data| data.len() as u32);
         put_u32(out, Status::SUCCESS.0);
         put_u32(out, size);
@@ -157,16 +174,7 @@ impl DescribeStandard {
         if self.allocation_data >= size {
             match vendor_data {
                 Some(data) => out.extend_from_slice(data),
-                None => {
-                    out.extend_from_slice(MAGIC);
-                    let refresh = surface.refresh;
-                    for field in [surface.kind, surface.width, surface.height, self.fields[2], surface.pitch]
-                    {
-                        put_u32(out, field);
-                    }
-                    put_u32(out, refresh.0);
-                    put_u32(out, refresh.1);
-                }
+                None => out.extend_from_slice(&self.surface.record_data()),
             }
         }
         let data = u64::from(self.allocation_data) + u64::from(self.resource_data);
@@ -198,6 +206,17 @@ mod tests {
         describe(&request(KIND_SHADOW, 0, [100, 50, 0, 0, 0, 0]), &mut out).unwrap();
         assert_eq!(out.len(), 40);
         assert_eq!(u32_at(&out, 4), Ok(RECORD_SIZE));
+    }
+
+    #[test]
+    fn the_record_has_the_third_field_of_the_answer() {
+        for kind in [KIND_SHARED_PRIMARY, KIND_SHADOW, KIND_STAGING, KIND_GDI] {
+            let mut out = Vec::new();
+            describe(&request(kind, 32, [100, 50, 21, 144, 1, 0]), &mut out).unwrap();
+            let record = &out[36..68];
+            assert_eq!(&record[..4], MAGIC, "kind {kind}");
+            assert_eq!(u32_at(record, 16), u32_at(&out, 12 + 2 * 4), "kind {kind}");
+        }
     }
 
     #[test]

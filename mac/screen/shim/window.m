@@ -109,7 +109,7 @@ bool gh_screen_test_drag_boundary(void) {
     uint32_t _ddSafeH;
 }
 
-- (void)dealloc {
+- (void)invalidateWindowResources {
     [_displayLink invalidate];
     _displayLink = nil;
     for (id obs in _windowObservers) {
@@ -119,6 +119,28 @@ bool gh_screen_test_drag_boundary(void) {
     if (_hoverMonitor) {
         [NSEvent removeMonitor:_hoverMonitor];
         _hoverMonitor = nil;
+    }
+}
+
+- (void)dealloc {
+    for (id obs in _windowObservers) {
+        [NSNotificationCenter.defaultCenter removeObserver:obs];
+    }
+    [_windowObservers removeAllObjects];
+    CADisplayLink *dl = _displayLink;
+    _displayLink = nil;
+    id hm = _hoverMonitor;
+    _hoverMonitor = nil;
+    if (dl || hm) {
+        void (^releaseMain)(void) = ^{
+            [dl invalidate];
+            if (hm) [NSEvent removeMonitor:hm];
+        };
+        if ([NSThread isMainThread]) {
+            releaseMain();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), releaseMain);
+        }
     }
 }
 
@@ -188,12 +210,18 @@ bool gh_screen_test_drag_boundary(void) {
     CGFloat safePtsH = scr ? MAX(0.0, scr.frame.size.height - insets.top - insets.bottom) : 0.0;
     uint32_t safeW = scr ? (uint32_t)llround(safePtsW * scale) : 0;
     uint32_t safeH = scr ? (uint32_t)llround(safePtsH * scale) : 0;
+    CGFloat curEdr = scr ? scr.maximumExtendedDynamicRangeColorComponentValue : 1.0;
+    CGFloat potEdr = scr ? scr.maximumPotentialExtendedDynamicRangeColorComponentValue : 1.0;
+    float edrHeadroom = (isfinite(curEdr) && curEdr >= 1.0) ? (float)curEdr : 1.0f;
+    float edrPotential = (isfinite(potEdr) && potEdr >= 1.0) ? (float)potEdr : 1.0f;
 
     os_unfair_lock_lock(&_ddLock);
     _ddCache.fullscreen = fs;
     _ddCache.metal_active = metalActive;
     _ddCache.opaque = opaque;
     _ddCache.edr_active = edr;
+    _ddCache.edr_headroom = edrHeadroom;
+    _ddCache.edr_potential = edrPotential;
     _ddCache.visible_overlays = overlays;
     _ddCache.drawables = drawables;
     _ddCache.vsync = vsync;
@@ -427,7 +455,14 @@ bool gh_screen_test_drag_boundary(void) {
     });
     watch(NSWindowDidChangeScreenNotification, ^(GHScreenView *v) {
         if (v.displayLink && v.window) [v refreshDisplayLinkRate:v.displayLink forWindow:v.window];
-        [v refreshDirectDisplaySnapshot];
+        [v updateLayerGeometry];
+        [v.pillView layoutPanels];
+        [v.fastInput updateGeometry];
+        [v emitSizeSettled];
+    });
+    watch(NSWindowDidChangeScreenProfileNotification, ^(GHScreenView *v) {
+        if (v.displayLink && v.window) [v refreshDisplayLinkRate:v.displayLink forWindow:v.window];
+        [v updateLayerGeometry];
         [v.fastInput updateGeometry];
         [v emitSizeSettled];
     });
@@ -441,7 +476,8 @@ bool gh_screen_test_drag_boundary(void) {
                         GHScreenView *v = weakSelf;
                         if (!v) return;
                         if (v.displayLink && v.window) [v refreshDisplayLinkRate:v.displayLink forWindow:v.window];
-                        [v refreshDirectDisplaySnapshot];
+                        [v updateLayerGeometry];
+                        [v.pillView layoutPanels];
                         [v.fastInput updateGeometry];
                         [v emitSizeSettled];
                     }];
@@ -504,6 +540,10 @@ bool gh_screen_test_drag_boundary(void) {
 - (void)viewDidChangeBackingProperties {
     [super viewDidChangeBackingProperties];
     [self updateLayerGeometry];
+    [self.fastInput updateGeometry];
+    if (self.window != nil) {
+        [self emitSizeSettled];
+    }
 }
 
 - (void)layout {
