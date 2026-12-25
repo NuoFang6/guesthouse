@@ -1,34 +1,47 @@
 //! The Mac's GPU, as far as it works for this machine: Kosmodrom's device page, which every guest
 //! can map read-only, carries a word the Mac's graphics process writes about once a second (the
 //! protocol's "optional GPU usage": the share of the last second in which Metal worked on this
-//! machine's submissions). The number is the Mac's own measurement; when it is not there, the
-//! reason is said and no number is made up.
+//! machine's submissions), and Metal's GPU name in `kosm_caps.name`. Nothing here is made up: when
+//! a measurement or name is missing, the reason is said in words.
 
 use super::model::Gpu;
 use std::time::{Duration, Instant};
 
-/// The device page's bytes this reader needs: up to the end of the GPU word.
-pub const PAGE_BYTES: usize = 280;
 const PAGE_MAGIC: u32 = 0x3152_4b4b;
 const GPU_TAG: u64 = 0x3155_5047;
 const GPU_WORD_AT: usize = 272;
+/// The bytes `sample` needs: up to the end of the GPU word.
+const GPU_BYTES: usize = GPU_WORD_AT + 8;
+/// `kosm_caps.name`: 64 bytes, NUL padded, at byte 512 of `kosm_device_page`.
+const CHIP_NAME_AT: usize = 512;
+const CHIP_NAME_BYTES: usize = 64;
+/// The device page's bytes the page readers copy: up to the end of `kosm_caps.name`.
+pub const PAGE_BYTES: usize = CHIP_NAME_AT + CHIP_NAME_BYTES;
 const UNAVAILABLE: u64 = 0xffff;
 /// A sample older than this is no longer the Mac's present state.
 const STALE: Duration = Duration::from_secs(3);
 
+fn word32(page: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(page[at..at + 4].try_into().expect("four bytes"))
+}
+
+fn check_header(page: &[u8]) -> Result<(), &'static str> {
+    if word32(page, 0) != PAGE_MAGIC || word32(page, 4) >> 16 != 1 {
+        return Err("the Kosmodrom device is not up");
+    }
+    if word32(page, 12) != 1 {
+        return Err("the Mac's graphics process is not running");
+    }
+    Ok(())
+}
+
 /// What a copy of the device page says: the helper's start count, the sample's number, and the
 /// share in percent. `Err` says why there is none.
 pub fn sample(page: &[u8]) -> Result<(u32, u16, f32), &'static str> {
-    if page.len() < PAGE_BYTES {
+    if page.len() < GPU_BYTES {
         return Err("the Kosmodrom device page could not be read");
     }
-    let word32 = |at: usize| u32::from_le_bytes(page[at..at + 4].try_into().expect("four bytes"));
-    if word32(0) != PAGE_MAGIC || word32(4) >> 16 != 1 {
-        return Err("the Kosmodrom device is not up");
-    }
-    if word32(12) != 1 {
-        return Err("the Mac's graphics process is not running");
-    }
+    check_header(page)?;
     let word = u64::from_le_bytes(page[GPU_WORD_AT..GPU_WORD_AT + 8].try_into().expect("eight bytes"));
     if word >> 32 != GPU_TAG {
         return Err("this Guesthouse on the Mac is older than the GPU report");
@@ -40,7 +53,44 @@ pub fn sample(page: &[u8]) -> Result<(u32, u16, f32), &'static str> {
     if hundredths > 10000 {
         return Err("the Mac's report is not a share");
     }
-    Ok((word32(8), (word >> 16) as u16, hundredths as f32 / 100.0))
+    Ok((word32(page, 8), (word >> 16) as u16, hundredths as f32 / 100.0))
+}
+
+/// Metal's name of the Mac's GPU (`kosm_caps.name`), read from a copy of the device page.
+pub fn chip(page: &[u8]) -> Result<String, &'static str> {
+    if page.len() < PAGE_BYTES {
+        return Err("the Kosmodrom device page is too short for the chip name");
+    }
+    check_header(page)?;
+    let field = &page[CHIP_NAME_AT..CHIP_NAME_AT + CHIP_NAME_BYTES];
+    let end = field.iter().position(|b| *b == 0).unwrap_or(field.len());
+    let text = std::str::from_utf8(&field[..end])
+        .map_err(|_| "the Kosmodrom device page has a chip name that is not UTF-8")?;
+    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return Err("the Kosmodrom device page has no chip name");
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Metal's name of the Mac's GPU, read once from this guest's Kosmodrom device page.
+#[cfg(unix)]
+pub fn read_chip() -> Result<String, &'static str> {
+    let page = linux::DevicePage::open().ok_or("no Kosmodrom device page could be mapped")?;
+    chip(&page.read())
+}
+
+/// Metal's name of the Mac's GPU, read once from this guest's Kosmodrom device page.
+#[cfg(windows)]
+pub fn read_chip() -> Result<String, &'static str> {
+    let page = match super::win_gpu::DevicePage::open() {
+        Some(Ok(page)) => page,
+        Some(Err(why)) => return Err(why),
+        None => return Err("no Kosmodrom graphics adapter was found"),
+    };
+    let copy = page.read().ok_or("the Kosmodrom device page could not be read")?;
+    chip(&copy)
 }
 
 /// Follows the samples: a number is only good while new ones keep coming.
@@ -185,5 +235,50 @@ mod tests {
         let stale = start + Duration::from_secs(4);
         assert!(matches!(follower.take(&page(GPU_TAG, 1, 1000, 1), stale), Gpu::Unreported(_)));
         assert_eq!(follower.take(&page(GPU_TAG, 2, 2000, 1), stale), Gpu::Busy(20.0));
+    }
+
+    #[test]
+    fn the_chip_name_is_read_and_checked() {
+        // Made-up device pages for testing the parser.
+        let mut p = page(GPU_TAG, 1, 2500, 1);
+        let name = b"Apple M5";
+        p[CHIP_NAME_AT..CHIP_NAME_AT + name.len()].copy_from_slice(name);
+        assert_eq!(chip(&p), Ok("Apple M5".to_owned()));
+
+        // Control characters inside the name are dropped.
+        let mut ctrl = page(GPU_TAG, 1, 2500, 1);
+        let dirty = b"Apple\x07 M5\n";
+        ctrl[CHIP_NAME_AT..CHIP_NAME_AT + dirty.len()].copy_from_slice(dirty);
+        assert_eq!(chip(&ctrl), Ok("Apple M5".to_owned()));
+
+        // Empty name (all NULs) and control-only name are refused.
+        let empty = page(GPU_TAG, 1, 2500, 1);
+        assert!(chip(&empty).unwrap_err().contains("no chip name"));
+        let mut only_ctrl = page(GPU_TAG, 1, 2500, 1);
+        only_ctrl[CHIP_NAME_AT..CHIP_NAME_AT + 3].copy_from_slice(b"\x01\t ");
+        assert!(chip(&only_ctrl).unwrap_err().contains("no chip name"));
+
+        // 64 bytes with no NUL terminator reads all 64 bytes safely.
+        let mut full = page(GPU_TAG, 1, 2500, 1);
+        full[CHIP_NAME_AT..CHIP_NAME_AT + CHIP_NAME_BYTES].fill(b'M');
+        assert_eq!(chip(&full), Ok("M".repeat(CHIP_NAME_BYTES)));
+
+        // Non-UTF-8 bytes are refused.
+        let mut bad_utf8 = page(GPU_TAG, 1, 2500, 1);
+        bad_utf8[CHIP_NAME_AT..CHIP_NAME_AT + 2].copy_from_slice(&[0xff, 0xfe]);
+        assert!(chip(&bad_utf8).unwrap_err().contains("UTF-8"));
+
+        // Helper gone or wrong magic is refused as in `sample`.
+        let mut gone = page(GPU_TAG, 1, 2500, 2);
+        gone[CHIP_NAME_AT..CHIP_NAME_AT + name.len()].copy_from_slice(name);
+        assert!(chip(&gone).unwrap_err().contains("not running"));
+        let mut bad_magic = p.clone();
+        bad_magic[0..4].fill(0);
+        assert!(chip(&bad_magic).unwrap_err().contains("not up"));
+
+        // A page that only reaches the GPU word fails `chip` in words, while `sample` keeps working.
+        let short = &p[..GPU_BYTES];
+        assert!(chip(short).unwrap_err().contains("too short"));
+        assert_eq!(sample(short), Ok((7, 1, 25.0)));
     }
 }

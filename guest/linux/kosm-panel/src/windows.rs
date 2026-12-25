@@ -2,8 +2,9 @@
 //! video mode, then hand display changes to the Settings pages that own those choices.
 
 use crate::monitor::page::Monitor;
+use crate::performance::page::Performance;
 use crate::tabs;
-use crate::window::{TITLE, palette};
+use crate::window::{FirstPage, TITLE, palette};
 use gpui::{
     AnyElement, AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div, px,
 };
@@ -120,15 +121,17 @@ fn probe() -> Result<Vec<Adapter>, String> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Graphics,
+    Performance,
     Monitor,
 }
 
 impl Tab {
-    const ALL: [Tab; 2] = [Tab::Graphics, Tab::Monitor];
+    const ALL: [Tab; 3] = [Tab::Graphics, Tab::Performance, Tab::Monitor];
 
     fn label(self) -> &'static str {
         match self {
             Tab::Graphics => "Graphics",
+            Tab::Performance => "Performance",
             Tab::Monitor => "Monitor",
         }
     }
@@ -137,6 +140,8 @@ impl Tab {
 pub struct Panel {
     backdrop: BackdropMode,
     tab: Tab,
+    /// The Performance page, a view of its own.
+    performance: Entity<Performance>,
     /// The Monitor page, a view of its own.
     monitor: Entity<Monitor>,
     devices: Option<Result<Vec<Adapter>, String>>,
@@ -145,31 +150,58 @@ pub struct Panel {
 }
 
 impl Panel {
-    /// The window's view, on the Monitor page when it was asked for.
-    pub fn new(backdrop: BackdropMode, monitor_first: bool, cx: &mut Context<Self>) -> Self {
+    /// The window's view, opening on the page asked for on the command line.
+    pub fn new(backdrop: BackdropMode, first: FirstPage, cx: &mut Context<Self>) -> Self {
+        let performance = cx.new(|cx| Performance::new(backdrop, cx));
+        cx.observe(&performance, |_, _, cx| cx.notify()).detach();
         let monitor = cx.new(|cx| Monitor::new(backdrop, cx));
-        monitor.update(cx, |monitor, cx| monitor.set_visible(monitor_first, cx));
-        let tab = if monitor_first { Tab::Monitor } else { Tab::Graphics };
-        let mut panel = Self { backdrop, tab, monitor, devices: None, refreshing: false, launch_error: None };
-        panel.refresh(cx);
+        let tab = match first {
+            FirstPage::Default => Tab::Graphics,
+            FirstPage::Performance => Tab::Performance,
+            FirstPage::Monitor => Tab::Monitor,
+        };
+        performance.update(cx, |perf, cx| perf.set_visible(tab == Tab::Performance, cx));
+        monitor.update(cx, |monitor, cx| monitor.set_visible(tab == Tab::Monitor, cx));
+        let mut panel = Self {
+            backdrop,
+            tab,
+            performance,
+            monitor,
+            devices: None,
+            refreshing: false,
+            launch_error: None,
+        };
+        panel.refresh_devices(cx);
         panel
     }
 
     fn show(&mut self, tab: Tab, cx: &mut Context<Self>) {
         self.tab = tab;
+        self.performance.update(cx, |perf, cx| perf.set_visible(tab == Tab::Performance, cx));
         self.monitor.update(cx, |monitor, cx| monitor.set_visible(tab == Tab::Monitor, cx));
         cx.notify();
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.tab == Tab::Performance {
+            if !self.performance.read(cx).can_refresh() {
+                return;
+            }
+            self.performance.update(cx, |perf, cx| perf.refresh(cx));
+            return;
+        }
+        if self.tab == Tab::Monitor {
+            self.monitor.update(cx, |monitor, cx| monitor.look_at_driver(cx));
+        }
+        self.refresh_devices(cx);
+    }
+
+    fn refresh_devices(&mut self, cx: &mut Context<Self>) {
         if self.refreshing {
             return;
         }
         self.refreshing = true;
         self.launch_error = None;
-        if self.tab == Tab::Monitor {
-            self.monitor.update(cx, |monitor, cx| monitor.look_at_driver(cx));
-        }
         cx.spawn(async move |this, cx| {
             let devices = cx.background_executor().spawn(async { probe() }).await;
             let _ = this.update(cx, |panel, cx| {
@@ -180,6 +212,11 @@ impl Panel {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Stops any benchmark running on the Performance page before the window closes.
+    pub fn stop_benchmark(&mut self, cx: &mut Context<Self>) {
+        self.performance.update(cx, |perf, _| perf.stop_run_now());
     }
 
     fn open_settings(&mut self, uri: &'static str, cx: &mut Context<Self>) {
@@ -263,14 +300,20 @@ impl Render for Panel {
         let header = div().flex_shrink_0().child(setup::titlebar(TITLE, &p)).child(strip);
         let parts = match self.tab {
             Tab::Graphics => self.graphics(&p, cx),
+            Tab::Performance => vec![self.performance.clone().into_any_element()],
             Tab::Monitor => vec![self.monitor.clone().into_any_element()],
         };
-        let body = div().flex().flex_col().gap(px(14.0)).children(parts);
+        let body = div().flex_shrink_0().flex().flex_col().gap(px(14.0)).children(parts);
+        let (refresh_label, refresh_enabled) = if self.tab == Tab::Performance {
+            ("Look again", self.performance.read(cx).can_refresh())
+        } else {
+            (if self.refreshing { "Reading…" } else { "Look again" }, !self.refreshing)
+        };
         let refresh = button(
             "refresh-devices",
-            if self.refreshing { "Reading…" } else { "Look again" },
+            refresh_label,
             false,
-            !self.refreshing,
+            refresh_enabled,
             &p,
             cx.listener(|panel, _, _, cx| panel.refresh(cx)),
         );
@@ -292,7 +335,8 @@ pub(crate) fn driver_summary() -> (Option<String>, String, bool) {
     let Some(adapter) = adapters.iter().find(|a| ready(a)).or(adapters.first()) else {
         return (None, "No Kosmodrom adapter found".into(), false);
     };
-    let version = match (service(adapter), adapter.driver.as_deref()) {
+    let driver_ver = adapter.driver.as_deref().map(str::trim).filter(|v| !v.is_empty());
+    let version = match (service(adapter), driver_ver) {
         (Some(service), Some(version)) => Some(format!("{service} {version}")),
         (service, _) => service,
     };
