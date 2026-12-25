@@ -1,6 +1,6 @@
 //! NVIDIA's driver.
 //!
-//! What is here is what the Linux host has, where a card has seen it. On a Windows host NVIDIA doesn't work yet.
+//! What is here is what the Linux host has, and the Windows host uses it too.
 
 pub mod allocation;
 mod layout;

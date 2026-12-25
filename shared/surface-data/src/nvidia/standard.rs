@@ -34,16 +34,18 @@ const HEAP: usize = 0x8A;
 const HEAP_VALUE: u32 = 0x7810_0000;
 /// A word that starts with the bytes per pixel, and says when the surface is tiled.
 const PIXEL_ATTRIBUTES: u32 = 4;
-const TILED: u32 = 0x2_0000;
+pub(super) const TILED: u32 = 0x2_0000;
 const ATTRIBUTES_PRIMARY: u32 = 0x8;
+/// How wide a block is: `1 <<` this many GOBs. A screen's are one wide.
+pub(super) const BLOCKS_WIDE: usize = 0x126;
 /// How many blocks deep the surface is, after the block sizes and counts across and down.
-const BLOCKS_DEEP: usize = 0x13A;
+pub(super) const BLOCKS_DEEP: usize = 0x13A;
 /// The whole size again, after the block counts.
 const TILED_SIZE: usize = 0x146;
 const KIND: usize = 0x1E6;
 
 /// The guest's colour formats a primary can have, by the WDK's numbers, with the driver's own.
-const COLOURS: [(u32, u8); 2] = [(21, 0x07), (22, 0x09)];
+pub(super) const COLOURS: [(u32, u8); 2] = [(21, 0x07), (22, 0x09)];
 const PIXEL_BYTES: u32 = 4;
 /// Rows of a tiled surface start on this many bytes.
 const PITCH_ALIGN: u32 = 128;
