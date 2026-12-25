@@ -355,7 +355,9 @@ impl Agent {
             }),
         };
         agent.adopt_running();
-        agent.resume_installs();
+        if !for_one_start {
+            agent.resume_installs();
+        }
         agent
     }
 
@@ -671,5 +673,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+#[cfg(test)]
+mod install_tests;
 #[cfg(test)]
 mod native_vmm_tests;

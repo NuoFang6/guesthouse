@@ -21,8 +21,10 @@ use crate::protocol::{Secret, install_event_line};
 use crate::store;
 use crate::tools::{self, Places, Tool};
 use guesthouse_basics::clock::{Clock, RealClock};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -525,6 +527,10 @@ impl Agent {
         };
         let config = &self.shared.config;
         let machines = config.machines.clone();
+        let run_dir = store::run_folder(&machines, id);
+        let Some(_install_lock) = acquire_install_lock(&run_dir, id) else {
+            return;
+        };
         let support = machines.parent().map(Path::to_path_buf).unwrap_or_else(|| machines.clone());
         let exe = std::env::current_exe().and_then(fs::canonicalize).ok();
         let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -582,6 +588,42 @@ impl Agent {
             runner.run(&mut steps);
         }
     }
+}
+
+/// Holds an exclusive non-blocking flock on `<run_dir>/install.lock` so two agent processes
+/// never run install steps for the same machine concurrently.
+fn acquire_install_lock(run_dir: &Path, id: &str) -> Option<File> {
+    if let Err(err) = store::make_run_folder_private(run_dir) {
+        eprintln!("guesthouse-agent: {id}: cannot prepare run folder for install lock: {err}");
+        return None;
+    }
+    let lock_path = run_dir.join("install.lock");
+    let file = match OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&lock_path)
+    {
+        Ok(file) => file,
+        Err(err) => {
+            eprintln!("guesthouse-agent: {id}: cannot open install lock: {err}");
+            return None;
+        }
+    };
+    // SAFETY: `file` owns a valid open descriptor for the duration of the flock call.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            eprintln!("guesthouse-agent: {id}: another process holds install.lock; skipping install run");
+        } else {
+            eprintln!("guesthouse-agent: {id}: cannot lock install.lock: {err}");
+        }
+        return None;
+    }
+    Some(file)
 }
 
 /// The desktop: what was asked for with this agent, or what the install record kept, or weston.
