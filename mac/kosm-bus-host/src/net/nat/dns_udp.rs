@@ -44,6 +44,8 @@ pub(super) struct Question {
     asked: Vec<SocketAddr>,
     /// Whether this query has already triggered an immediate wake/roam DNS refresh.
     refreshed_on_err: bool,
+    /// Whether that refresh changed the upstream server list (grants one extra retry).
+    refreshed_changed: bool,
 }
 
 /// A question that one server has.
@@ -172,6 +174,7 @@ impl NetEngine {
             query: payload.to_vec(),
             asked: Vec::new(),
             refreshed_on_err: false,
+            refreshed_changed: false,
         });
     }
 
@@ -203,12 +206,11 @@ impl NetEngine {
     /// Sends a question to the next server that can be reached. The guest is told when there is none and no
     /// other server has the question.
     fn ask_dns(&mut self, mut question: Question) {
-        let mut refreshed_changed = false;
         if !question.refreshed_on_err && (self.upstream_dns.is_empty() || self.all_servers_silent()) {
             question.refreshed_on_err = true;
-            refreshed_changed = self.refresh_upstream_dns_now();
+            question.refreshed_changed |= self.refresh_upstream_dns_now();
         }
-        while question.asked.len() < MOST_SERVERS + usize::from(refreshed_changed)
+        while question.asked.len() < MOST_SERVERS + usize::from(question.refreshed_changed)
             && let Some(upstream) = next_server(&self.upstream_dns, &self.dns_silent, &question.asked)
         {
             question.asked.push(upstream);
@@ -220,7 +222,7 @@ impl NetEngine {
                 Err(err) => {
                     if !question.refreshed_on_err && is_route_unreachable(&err) {
                         question.refreshed_on_err = true;
-                        refreshed_changed = self.refresh_upstream_dns_now();
+                        question.refreshed_changed |= self.refresh_upstream_dns_now();
                     }
                     continue;
                 }
@@ -229,7 +231,7 @@ impl NetEngine {
                 self.note_if_cut(&err);
                 if !question.refreshed_on_err && is_route_unreachable(&err) {
                     question.refreshed_on_err = true;
-                    refreshed_changed = self.refresh_upstream_dns_now();
+                    question.refreshed_changed |= self.refresh_upstream_dns_now();
                 }
                 continue;
             }
@@ -394,5 +396,54 @@ mod wake_tests {
             assert!(is_route_unreachable(&std::io::Error::from_raw_os_error(libc::EHOSTUNREACH)));
             assert!(!is_route_unreachable(&std::io::Error::from_raw_os_error(libc::EACCES)));
         }
+    }
+
+    #[test]
+    fn refreshed_changed_persists_across_pass_on_dns_retry() {
+        let old: SocketAddr = "192.0.2.53:53".parse().unwrap();
+        let tried1: SocketAddr = "198.51.100.1:53".parse().unwrap();
+        let tried2: SocketAddr = "198.51.100.2:53".parse().unwrap();
+        let extra = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        extra.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let extra_addr = extra.local_addr().unwrap();
+
+        let mut nat = Nat::new(false);
+        nat.engine.apply_test_overrides(Vec::new(), Some(vec![tried1, tried2, extra_addr]));
+        let query = vec![0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0, 1, 0, 1];
+        let q = Question {
+            id: 1,
+            tx_id: 0x1234,
+            guest_ip: "10.0.2.15".parse().unwrap(),
+            guest_port: 50000,
+            query: query.clone(),
+            asked: vec![old, tried1, tried2],
+            refreshed_on_err: true,
+            refreshed_changed: true,
+        };
+        let stub = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let entry_fd = crate::fd::OwnedFd::from(stub);
+        let id = nat.engine.alloc_id();
+        nat.engine.dns_pending.insert(
+            id,
+            DnsUdpEntry {
+                id,
+                fd: entry_fd,
+                upstream: tried2,
+                question: q.id,
+                tx_id: q.tx_id,
+                guest_ip: q.guest_ip,
+                guest_port: q.guest_port,
+                created: ConnectionInstant::now()
+                    .checked_sub(DNS_PATIENCE + Duration::from_millis(10))
+                    .unwrap_or_else(ConnectionInstant::now),
+                to_pass_on: Some(q),
+            },
+        );
+
+        nat.engine.pass_on_dns();
+
+        let mut buf = [0u8; 64];
+        let (n, _) = extra.recv_from(&mut buf).expect("fourth server should be retried after refresh");
+        assert_eq!(&buf[..n], &query[..]);
     }
 }
