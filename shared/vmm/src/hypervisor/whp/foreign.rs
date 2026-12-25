@@ -89,5 +89,24 @@ impl WhpForeignMemory {
     }
 }
 
+/// Reads what a processor finds at `at`, which may be another process's memory. This process can't get to that itself.
+/// Says whether there is any.
+pub(super) fn read_as_guest(partition: &WhpPartition, processor: u32, at: u64, into: &mut [u8]) -> bool {
+    /// Windows takes no more at once.
+    const MOST: usize = 16;
+    if partition.lost_memory.get().is_none() || into.len() > MOST {
+        return false;
+    }
+    let Ok(api) = card_api() else { return false };
+    let how = WHV_ACCESS_GPA_CONTROLS {
+        Anonymous: WHV_ACCESS_GPA_CONTROLS_0 { CacheType: WHvCacheTypeWriteBack, Reserved: 0 },
+    };
+    // SAFETY: Windows writes no more than the length it's given, and the processor isn't running meanwhile.
+    let result = unsafe {
+        (api.read)(partition.handle, processor, at, how, into.as_mut_ptr().cast(), into.len() as u32)
+    };
+    result >= 0
+}
+
 #[cfg(test)]
 mod tests;
