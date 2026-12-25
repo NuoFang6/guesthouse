@@ -7,6 +7,8 @@ use super::{Agent, Status, clock, lock};
 use crate::control::Stop;
 use crate::state::Event;
 use crate::store;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,9 +19,15 @@ const WILL_SLEEP: u32 = 0xe000_0280;
 const CANCELLED: u32 = 0xe000_0290;
 const DID_WAKE: u32 = 0xe000_0300;
 
-// One normal QMP handshake (2 s) plus a second to drain disks, shared by all
-// machines. Well short of IOKit's 30 s. No retry loop on this path.
-const BUDGET: Duration = Duration::from_secs(3);
+// Room for vCPU parking (2 s) plus disk and NVRAM flush, shared by all
+// machines. Still well short of IOKit's 30 s. No retry loop on this path.
+const BUDGET: Duration = Duration::from_secs(5);
+
+// IOKit/pwr_mgt/IOPMLib.h: prevent idle system sleep without forcing the display awake.
+const PREVENT_USER_IDLE_SYSTEM_SLEEP: &str = "PreventUserIdleSystemSleep";
+const IOPM_ASSERTION_LEVEL_ON: u32 = 255;
+// CoreFoundation/CFString.h: kCFStringEncodingUTF8.
+const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
 trait PowerNotice {
     fn message(&self) -> u32;
@@ -35,6 +43,95 @@ struct SystemNotice {
 #[link(name = "IOKit", kind = "framework")]
 unsafe extern "C" {
     fn IOAllowPowerChange(root: u32, token: isize) -> i32;
+    fn IOPMAssertionCreateWithName(
+        assertion_type: *const c_void,
+        assertion_level: u32,
+        assertion_name: *const c_void,
+        assertion_id: *mut u32,
+    ) -> i32;
+    fn IOPMAssertionRelease(assertion_id: u32) -> i32;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFStringCreateWithBytes(
+        alloc: *const c_void,
+        bytes: *const u8,
+        num_bytes: isize,
+        encoding: u32,
+        is_external_representation: u8,
+    ) -> *const c_void;
+    fn CFRelease(cf: *const c_void);
+}
+
+/// Best-effort IOKit power assertion that prevents idle system sleep while held.
+#[must_use]
+pub(crate) struct SleepInhibit(Option<u32>);
+
+impl SleepInhibit {
+    pub(crate) fn acquire(reason: &str) -> Self {
+        let assertion_type = cf_string(PREVENT_USER_IDLE_SYSTEM_SLEEP);
+        let assertion_name = cf_string(reason);
+        if assertion_type.is_null() || assertion_name.is_null() {
+            if !assertion_name.is_null() {
+                // SAFETY: `assertion_name` was created by `CFStringCreateWithBytes`.
+                unsafe { CFRelease(assertion_name) };
+            }
+            if !assertion_type.is_null() {
+                // SAFETY: `assertion_type` was created by `CFStringCreateWithBytes`.
+                unsafe { CFRelease(assertion_type) };
+            }
+            log_inhibit_failure_once("CFStringCreateWithBytes returned null");
+            return Self(None);
+        }
+
+        let mut id: u32 = 0;
+        // SAFETY: both CFStrings are valid non-null references and `id` is a valid out pointer.
+        let result = unsafe {
+            IOPMAssertionCreateWithName(assertion_type, IOPM_ASSERTION_LEVEL_ON, assertion_name, &mut id)
+        };
+        // SAFETY: both CFStrings were created by `CFStringCreateWithBytes` and are no longer needed.
+        unsafe {
+            CFRelease(assertion_name);
+            CFRelease(assertion_type);
+        }
+
+        if result == 0 {
+            Self(Some(id))
+        } else {
+            log_inhibit_failure_once(&format!("IOPMAssertionCreateWithName failed ({result:#x})"));
+            Self(None)
+        }
+    }
+}
+
+impl Drop for SleepInhibit {
+    fn drop(&mut self) {
+        if let Some(id) = self.0.take() {
+            // SAFETY: `id` was returned by a successful `IOPMAssertionCreateWithName`.
+            let _ = unsafe { IOPMAssertionRelease(id) };
+        }
+    }
+}
+
+fn cf_string(text: &str) -> *const c_void {
+    // SAFETY: `text` is valid UTF-8 for `text.len()` bytes; a null allocator uses kCFAllocatorDefault.
+    unsafe {
+        CFStringCreateWithBytes(
+            std::ptr::null(),
+            text.as_ptr(),
+            text.len() as isize,
+            CF_STRING_ENCODING_UTF8,
+            0,
+        )
+    }
+}
+
+fn log_inhibit_failure_once(detail: &str) {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        eprintln!("guesthouse-agent: could not inhibit idle sleep: {detail}");
+    }
 }
 
 impl PowerNotice for SystemNotice {
@@ -196,3 +293,20 @@ impl Agent {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod sleep_inhibit_tests {
+    use super::*;
+
+    #[test]
+    fn sleep_budget_is_five_seconds() {
+        assert_eq!(BUDGET, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn sleep_inhibit_acquires_and_releases_on_drop() {
+        let guard = SleepInhibit::acquire("Guesthouse unit test");
+        assert!(guard.0.is_some());
+        drop(guard);
+    }
+}
