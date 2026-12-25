@@ -311,6 +311,12 @@ fn command_args_emits_full_windows_11_arm64_contract() {
     );
     assert_absent(&args, &["--smbios-oem", "--tpm-builtin", "--ram-swap-mb", "--fw-cfg"]);
 
+    // Opt-in Windows TSO emits `--tso=1` without Linux FEX `--fw-cfg` entries.
+    let tso_win = Launch { tso: true, ..win.clone() };
+    let tso_args = command_args_with_env(&tso_win, run_dir, None, svc, env_32g(Default::default()));
+    assert_flags(&tso_args, "--guest=windows --tso=1 --balloon=0");
+    assert_absent(&tso_args, &["--fw-cfg"]);
+
     // Builtin TPM override switches from --tpm-socket to --tpm-builtin 1.
     let builtin_args = command_args_with_env(
         &win,

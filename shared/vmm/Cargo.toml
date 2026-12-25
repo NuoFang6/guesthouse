@@ -40,6 +40,9 @@ guesthouse-firmware-store = { path = "../../windows/firmware" }
 guesthouse-folders = { path = "../../windows/folders" }
 # The packets of the guest's picture, and the graphics card that copies it.
 guesthouse-frames-core.workspace = true
+guesthouse-gpupv.workspace = true
+guesthouse-jail = { path = "../jail" }
+guesthouse-messages.workspace = true
 # As on Linux. The service serves the partitions here.
 guesthouse-nbd-server = { path = "../nbd-server" }
 windows = { version = "0.101", features = [
@@ -70,6 +73,7 @@ features = [
     "Win32_System_Memory",
     "Win32_System_Performance",
     "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ]
@@ -100,10 +104,26 @@ tempfile = "3"
 [target.'cfg(windows)'.dev-dependencies]
 guesthouse-drive-layout = { path = "../drive-layout" }
 
-# Has Windows itself make and read disks for the tests.
+# Private data as a guest's graphics driver would send it.
+[target.'cfg(windows)'.dev-dependencies.guesthouse-surface-data-core]
+workspace = true
+features = ["samples"]
+
+# The screen's copy with no guest, and cards that Direct3D doesn't know.
+[target.'cfg(windows)'.dev-dependencies.guesthouse-gpupv]
+workspace = true
+features = ["testing"]
+
+# Has Windows itself make and read disks for the tests, and makes surfaces for them.
 [target.'cfg(windows)'.dev-dependencies.windows-sys]
 version = "0.61"
-features = ["Wdk_Foundation", "Win32_Storage_Vhd", "Win32_System_ProcessStatus"]
+features = [
+    "Wdk_Foundation",
+    "Wdk_Graphics_Direct3D",
+    "Win32_Storage_Vhd",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_ProcessStatus",
+]
 
 # The viewer in the tests opens the pictures as the real one does.
 [target.'cfg(windows)'.dev-dependencies.windows]

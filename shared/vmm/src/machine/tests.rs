@@ -8,6 +8,9 @@ use super::*;
 use std::net::Ipv4Addr;
 use std::path::Path;
 
+/// What every host's VMM starts with. The Mac's asks for the firmware and its variables before anything else.
+const WITH_FIRMWARE: [&str; 6] = ["--run-dir", "/tmp/r", "--code", "/fw/code.fd", "--vars", "/vm/vars.fd"];
+
 #[test]
 fn extra_disk_bdf_starts_at_slot_6_and_skips_pvg_slot() {
     // Linux default Profil B slot 0x10.
@@ -59,13 +62,10 @@ fn pci_slot_plan_never_collides_with_any_pvg_slot_in_1_to_31() {
 
 #[test]
 fn hyper_v_s_network_card_is_asked_for_by_name_and_needs_hyper_v() {
-    let parse = |args: &[&str]| {
-        let base = ["--run-dir", "/tmp/r", "--code", "/fw/code.fd", "--vars", "/vm/vars.fd"];
-        match MachineConfig::parse_args(base.iter().chain(args).copied()) {
-            Ok(CliParseOutcome::Run(cfg)) => Ok(*cfg),
-            Ok(_) => panic!("expected Run"),
-            Err(refused) => Err(refused),
-        }
+    let parse = |args: &[&str]| match MachineConfig::parse_args(WITH_FIRMWARE.iter().chain(args).copied()) {
+        Ok(CliParseOutcome::Run(cfg)) => Ok(*cfg),
+        Ok(_) => panic!("expected Run"),
+        Err(refused) => Err(refused),
     };
     assert_eq!(parse(&[]).unwrap().net_card, NetCard::Virtio);
     assert_eq!(parse(&["--net-card", "virtio"]).unwrap().net_card, NetCard::Virtio);
@@ -232,13 +232,10 @@ fn t_rundir_1_refuses_0755_run_dir_enforces_0600_sock_and_shm_cloexec() {
 
 #[test]
 fn hyper_v_s_screen_is_asked_for_by_name_and_needs_hyper_v_and_a_viewer() {
-    let parse = |args: &[&str]| {
-        let base = ["--run-dir", "/tmp/r", "--kernel", "/vmlinuz"];
-        match MachineConfig::parse_args(base.iter().chain(args).copied()) {
-            Ok(CliParseOutcome::Run(cfg)) => Ok(cfg.video),
-            Ok(_) => panic!("expected Run"),
-            Err(refused) => Err(refused),
-        }
+    let parse = |args: &[&str]| match MachineConfig::parse_args(WITH_FIRMWARE.iter().chain(args).copied()) {
+        Ok(CliParseOutcome::Run(cfg)) => Ok(cfg.video),
+        Ok(_) => panic!("expected Run"),
+        Err(refused) => Err(refused),
     };
     let viewer = ["--frame-sock", r"\\.\pipe\LOCAL\f"];
     assert_eq!(parse(&[]), Ok(VideoCard::Firmware));

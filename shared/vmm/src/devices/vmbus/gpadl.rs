@@ -205,6 +205,23 @@ impl GuestBuffer {
         self.0.pages.len() * PAGE
     }
 
+    /// The numbers of its pages in the guest's memory, unless the guest has them back.
+    pub fn page_numbers(&self) -> Option<Vec<u64>> {
+        let lent = self.0.lent.read().unwrap();
+        lent.then(|| self.0.pages.iter().map(|page| page / PAGE as u64).collect())
+    }
+
+    #[cfg(test)]
+    pub fn of(mem: &Arc<GuestMemory>, numbers: &[u64]) -> Self {
+        let pages = numbers.iter().map(|number| number * PAGE as u64).collect();
+        Self(Arc::new(Gpadl { mem: mem.clone(), pages, whole_pages: true, lent: RwLock::new(true) }))
+    }
+
+    #[cfg(test)]
+    pub fn take_back(&self) {
+        *self.0.lent.write().unwrap() = false;
+    }
+
     fn check(&self, lent: bool, offset: usize, len: usize) -> Result<(), VmmError> {
         if !lent {
             return Err(VmmError::bad_argument("the guest has taken this buffer back"));

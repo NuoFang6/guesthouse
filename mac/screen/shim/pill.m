@@ -215,6 +215,21 @@
     _fullscreenBtn.accessibilityLabel = _fullscreenBtn.toolTip;
     _minBtn.toolTip = fullscreen ? @"Hide Viewer" : @"Minimize";
     _minBtn.accessibilityLabel = _minBtn.toolTip;
+    [self layoutPanels];
+}
+
+- (CGFloat)topNotchInset {
+    if (!_isFullscreen) return 0;
+    NSWindow *win = self.window;
+    NSScreen *scr = win.screen;
+    if (!win || !scr) return 0;
+    if (@available(macOS 12.0, *)) {
+        CGFloat safeTop = scr.safeAreaInsets.top;
+        if (safeTop <= 0) return 0;
+        CGFloat overlap = NSMaxY(win.frame) - (NSMaxY(scr.frame) - safeTop);
+        return overlap > 0 ? ceil(overlap) : 0;
+    }
+    return 0;
 }
 
 - (void)invalidateTimers {
@@ -232,7 +247,8 @@
 
 - (BOOL)inRevealArea:(NSPoint)p {
     CGFloat w = NSWidth(self.superview.bounds);
-    return p.y >= 0 && p.y <= 64 && p.x >= w / 3 && p.x <= 2 * w / 3;
+    CGFloat topInset = [self topNotchInset];
+    return p.y >= topInset && p.y <= topInset + 64 && p.x >= w / 3 && p.x <= 2 * w / 3;
 }
 
 - (void)updatePointer:(NSPoint)p inside:(BOOL)inside pointerLocked:(BOOL)locked {
@@ -322,7 +338,9 @@
     CGFloat caption = MIN(desired, MAX(0, screen - 289));
     if (_captionWidth.constant != caption) _captionWidth.constant = caption;
     CGFloat capsuleWidth = MIN(screen, 269 + caption);
-    self.frame = NSMakeRect(round((screen - capsuleWidth) / 2), 8, capsuleWidth, 40);
+    CGFloat topInset = [self topNotchInset];
+    self.frame = NSMakeRect(round((screen - capsuleWidth) / 2), topInset + 8, capsuleWidth, 40);
+    _card.topInset = topInset;
     [_card layoutInScreen];
     NSRect speaker = [_speakerBtn convertRect:_speakerBtn.bounds toView:self.superview];
     CGFloat width = MIN(196, NSWidth(self.superview.bounds));

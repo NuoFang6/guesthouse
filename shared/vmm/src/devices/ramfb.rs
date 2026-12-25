@@ -599,7 +599,7 @@ pub use linux_sink::FrameSocketRamFbSink;
 #[cfg(windows)]
 mod cards;
 #[cfg(windows)]
-mod gpu;
+pub(crate) mod gpu;
 #[cfg(windows)]
 mod memory;
 #[cfg(all(windows, test))]

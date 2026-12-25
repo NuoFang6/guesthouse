@@ -317,7 +317,7 @@ fn a_linux_machine_starts_largest_first_and_then_at_its_window_s_last_mode() {
 }
 
 #[test]
-fn only_a_linux_machine_whose_file_says_tso_true_asks_for_x86_ordering() {
+fn only_a_linux_or_windows_machine_whose_file_says_tso_true_asks_for_x86_ordering() {
     let store = scratch();
     let machines = store.join("Machines");
     for (id, kind, tso) in [
@@ -325,6 +325,9 @@ fn only_a_linux_machine_whose_file_says_tso_true_asks_for_x86_ordering() {
         ("off", "linux", r#", "tso": false"#),
         ("none", "linux", ""),
         ("win", "windows", r#", "tso": true"#),
+        ("win-off", "windows", r#", "tso": false"#),
+        ("win-none", "windows", ""),
+        ("other", "macos", r#", "tso": true"#),
     ] {
         add_machine(
             &machines,
@@ -335,11 +338,17 @@ fn only_a_linux_machine_whose_file_says_tso_true_asks_for_x86_ordering() {
             ),
         );
     }
-    let tso = |id: &str| find(&machines, id).unwrap().launch.unwrap().tso;
-    assert!(tso("on"));
-    assert!(!tso("off"));
-    assert!(!tso("none"));
-    assert!(!tso("win"));
+    let tso = |id: &str| {
+        let m = find(&machines, id).unwrap();
+        (m.tso, m.launch.unwrap().tso)
+    };
+    assert_eq!(tso("on"), (true, true));
+    assert_eq!(tso("off"), (false, false));
+    assert_eq!(tso("none"), (false, false));
+    assert_eq!(tso("win"), (true, true));
+    assert_eq!(tso("win-off"), (false, false));
+    assert_eq!(tso("win-none"), (false, false));
+    assert_eq!(tso("other"), (false, false));
 }
 
 #[test]
@@ -372,10 +381,10 @@ fn only_a_linux_machine_whose_file_says_memory_give_back_true_gets_the_balloon()
 }
 
 #[test]
-fn the_two_linux_switches_are_written_read_back_and_refused_for_windows() {
+fn tso_works_for_linux_and_windows_while_memory_give_back_is_linux_only() {
     let store = scratch();
     let machines = store.join("Machines");
-    for (id, kind) in [("lin", "linux"), ("win", "windows")] {
+    for (id, kind) in [("lin", "linux"), ("win", "windows"), ("other", "macos")] {
         add_machine(
             &machines,
             id,
@@ -401,10 +410,23 @@ fn the_two_linux_switches_are_written_read_back_and_refused_for_windows() {
         serde_json::from_str(&fs::read_to_string(machines.join("lin").join(MACHINE_FILE)).unwrap()).unwrap();
     assert_eq!((file["tso"].as_bool(), file["memory_give_back"].as_bool()), (Some(false), Some(true)));
     assert_eq!(file["sound"], false, "every other setting stays");
-    assert!(set_tso(&machines, "win", Some(true)).unwrap_err().contains("Linux"));
-    assert!(set_memory_give_back(&machines, "win", true).is_err());
+
+    assert_eq!(both("win"), ((false, false), (false, false)), "off by default for Windows");
+    assert_eq!(find(&machines, "win").unwrap().tso_choice, None);
+    set_tso(&machines, "win", Some(true)).unwrap();
+    assert_eq!(both("win"), ((true, true), (false, false)));
+    assert_eq!(find(&machines, "win").unwrap().tso_choice, Some(true));
+    set_tso(&machines, "win", Some(false)).unwrap();
+    assert_eq!(both("win"), ((false, false), (false, false)));
+    assert_eq!(find(&machines, "win").unwrap().tso_choice, Some(false));
+    set_tso(&machines, "win", None).unwrap();
+    assert_eq!(both("win"), ((false, false), (false, false)));
+    assert_eq!(find(&machines, "win").unwrap().tso_choice, None);
+    assert!(set_memory_give_back(&machines, "win", true).unwrap_err().contains("Linux"));
     let win = fs::read_to_string(machines.join("win").join(MACHINE_FILE)).unwrap();
-    assert!(!win.contains("tso") && !win.contains("memory_give_back"), "nothing written for Windows");
+    assert!(!win.contains("tso") && !win.contains("memory_give_back"), "tso cleared and balloon refused");
+
+    assert!(set_tso(&machines, "other", Some(true)).unwrap_err().contains("Linux or Windows"));
     assert!(set_tso(&machines, "nobody", Some(true)).is_err());
 }
 

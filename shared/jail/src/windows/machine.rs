@@ -73,7 +73,7 @@ impl Jail {
     /// The container's SID, for the access list of something that only it is to be let at. It has that whether
     /// Windows was told of the container yet or not.
     pub fn sid(&self) -> io::Result<String> {
-        text(Container::derive(&self.profile)?.sid)
+        text(self.container_by_name()?.sid)
     }
 
     /// The name by which the pipe that the program makes as `\\.\pipe\LOCAL\<name>` is opened from outside.
@@ -120,14 +120,15 @@ pub(super) fn less_of(own: &OwnedHandle, group: WELL_KNOWN_SID_TYPE) -> io::Resu
     Ok(unsafe { OwnedHandle::from_raw_handle(less) })
 }
 
-/// This process's token with as little left of the user as the machine's files need, in the container.
+/// This process's token with as little left of the user as the machine's files need, in the container. `more` are
+/// capabilities that Windows has no name for.
 pub(super) fn token(
     container: &Container,
     capabilities: &[&str],
-    own_access: &OwnAccess,
+    more: &[&OwnAccess],
 ) -> io::Result<OwnedHandle> {
     let own = own_token(TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY)?;
-    token_of(&own, container, capabilities, own_access)
+    token_of(&own, container, capabilities, more)
 }
 
 /// The same of any user's token.
@@ -135,16 +136,23 @@ pub(super) fn token_of(
     user: &OwnedHandle,
     container: &Container,
     capabilities: &[&str],
-    own_access: &OwnAccess,
+    more: &[&OwnAccess],
 ) -> io::Result<OwnedHandle> {
-    let create_app_container_token = look_up(c"CreateAppContainerToken")?;
     let less = less_of(user, NOT_ITS_GROUP)?;
     let named = capabilities.iter().map(|name| Capability::named(name)).collect::<io::Result<Vec<_>>>()?;
-    let mut capabilities: Vec<_> = named
-        .iter()
-        .map(|capability| SID_AND_ATTRIBUTES { Sid: capability.sid(), Attributes: SE_GROUP_ENABLED })
-        .chain([own_access.capability()])
-        .collect();
+    let mut capabilities: Vec<_> =
+        named.iter().map(Capability::enabled).chain(more.iter().map(|more| more.capability())).collect();
+    contained(&less, container, &mut capabilities)
+}
+
+/// The token in the container. Where it's in one already, the new one has to be below that, and can have no
+/// capability that it lacks.
+pub(super) fn contained(
+    token: &OwnedHandle,
+    container: &Container,
+    capabilities: &mut [SID_AND_ATTRIBUTES],
+) -> io::Result<OwnedHandle> {
+    let create_app_container_token = look_up(c"CreateAppContainerToken")?;
     let capabilities = SECURITY_CAPABILITIES {
         AppContainerSid: container.sid,
         Capabilities: capabilities.as_mut_ptr(),
@@ -153,7 +161,7 @@ pub(super) fn token_of(
     };
     let mut contained: HANDLE = null_mut();
     // SAFETY: the token is open, the SIDs outlive the call, and `contained` is a place for a handle.
-    check(unsafe { create_app_container_token(less.as_raw_handle(), &capabilities, &mut contained) })?;
+    check(unsafe { create_app_container_token(token.as_raw_handle(), &capabilities, &mut contained) })?;
     // SAFETY: CreateAppContainerToken gave the handle to this process, to own.
     Ok(unsafe { OwnedHandle::from_raw_handle(contained) })
 }
@@ -174,13 +182,13 @@ pub(super) fn groups(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io:
 
 /// The SIDs Windows makes of a capability's name: some for a token's groups, which only services look at, and
 /// some for its capabilities. There is one of each for one name.
-struct Capability {
+pub(super) struct Capability {
     groups: (*mut PSID, u32),
     sids: (*mut PSID, u32),
 }
 
 impl Capability {
-    fn named(name: &str) -> io::Result<Self> {
+    pub(super) fn named(name: &str) -> io::Result<Self> {
         let name = wide(OsStr::new(name))?;
         let mut found = Capability { groups: (null_mut(), 0), sids: (null_mut(), 0) };
         // SAFETY: the name ends in a zero, and the rest are places for the two lists and their lengths.
@@ -194,6 +202,11 @@ impl Capability {
             )
         })?;
         if found.sids.1 == 0 { Err(io::Error::other("Windows knows no such capability")) } else { Ok(found) }
+    }
+
+    /// For a start. It must not outlive this.
+    pub(super) fn enabled(&self) -> SID_AND_ATTRIBUTES {
+        SID_AND_ATTRIBUTES { Sid: self.sid(), Attributes: SE_GROUP_ENABLED }
     }
 
     fn sid(&self) -> PSID {

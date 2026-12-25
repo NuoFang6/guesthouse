@@ -9,6 +9,10 @@ pub mod fw_cfg;
 pub mod ged;
 #[cfg(target_os = "linux")]
 pub mod gpupv;
+#[cfg(any(target_os = "linux", windows))]
+pub mod gpupv_ids;
+#[cfg(windows)]
+pub mod gpupv_windows;
 pub mod log_writer;
 pub mod pl011;
 pub mod pl031;

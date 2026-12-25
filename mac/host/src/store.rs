@@ -179,9 +179,10 @@ struct Settings {
     on_close: OnClose,
     #[serde(default)]
     remote_port: Option<u16>,
-    /// A Linux machine's processors in x86's memory ordering, which FEX's x86 programs then run
-    /// without ordering of their own. Without the key nobody chose, and it is off (`tso_on`). The
-    /// app's Processor & Memory card and `guesthouse-vm set` write it (`set_tso`).
+    /// A Linux or Windows machine's processors in x86's memory ordering (`--tso 1`). Linux also
+    /// receives `TSO_FILE` over `fw-cfg` so FEX can drop its own ordering. Without the key nobody
+    /// chose, and it is off (`tso_on`). The app's Processor & Memory card (Linux) and
+    /// `guesthouse-vm set` (Linux or Windows) write it (`set_tso`).
     #[serde(default)]
     tso: Option<bool>,
     /// Ask for a larger MTU on the private link between a Linux guest and QEMU.
@@ -261,7 +262,8 @@ struct Settings {
 
 impl Settings {
     fn tso_on(&self) -> bool {
-        self.kind == crate::launch::LINUX && self.tso.unwrap_or(false)
+        matches!(self.kind.as_str(), crate::launch::LINUX | crate::launch::WINDOWS)
+            && self.tso.unwrap_or(false)
     }
 }
 
@@ -309,7 +311,8 @@ pub struct Machine {
     /// Paravirtual host-swap size in MiB for a Linux machine (`host_swap_mb`), when configured.
     #[serde(default)]
     pub host_swap_mb: Option<u64>,
-    /// Whether a Linux machine's processors run in x86's memory ordering from its next start (`tso`).
+    /// Whether a Linux or Windows machine's processors run in x86's memory ordering from its next
+    /// start (`tso`).
     pub tso: bool,
     /// What was chosen for it, `None` for auto. `tso` is what comes of that.
     #[serde(skip)]
@@ -462,7 +465,9 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
     let nested = settings.kind == crate::launch::LINUX && settings.nested;
     let host_swap_mb =
         if settings.kind == crate::launch::LINUX { settings.host_swap_mb.filter(|&mb| mb > 0) } else { None };
-    let tso_choice = settings.tso.filter(|_| settings.kind == crate::launch::LINUX);
+    let tso_choice = settings
+        .tso
+        .filter(|_| matches!(settings.kind.as_str(), crate::launch::LINUX | crate::launch::WINDOWS));
     let system_disk_virtio = settings.kind == crate::launch::LINUX && settings.system_disk_virtio;
     let shared_folder = settings.shared_folder.filter(|path| !path.is_empty());
     let virtiofs_folder = shared_folder

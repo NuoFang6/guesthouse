@@ -187,6 +187,12 @@ impl<'a> AmlCursor<'a> {
             0x60..=0x6F => {
                 self.take(); // Local / Arg
             }
+            0x88 => {
+                self.take(); // IndexOp / DefIndex
+                self.parse_term_arg();
+                self.parse_term_arg();
+                self.parse_target();
+            }
             _ => {
                 let _ = self.read_namestring();
             }

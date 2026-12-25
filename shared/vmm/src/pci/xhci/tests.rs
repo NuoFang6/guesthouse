@@ -858,5 +858,73 @@ fn invalid_guest_buffers_fail_in_and_out_without_partial_success() {
     }
 }
 
+#[test]
+fn mfindex_advances_wraps_freezes_and_resets() {
+    use super::{MFINDEX_MASK, XhciState};
+    use std::time::{Duration, Instant};
+
+    let mut st = XhciState::new(None, None, None, false);
+    let t0 = Instant::now();
+    assert_eq!(st.mfindex_at(t0), 0);
+    assert_eq!(st.mfindex_at(t0 + Duration::from_micros(500)), 0);
+
+    st.start_mfindex(t0);
+    assert_eq!(st.mfindex_at(t0), 0);
+    assert_eq!(st.mfindex_at(t0 + Duration::from_micros(124)), 0);
+    assert_eq!(st.mfindex_at(t0 + Duration::from_micros(125)), 1);
+    assert_eq!(st.mfindex_at(t0 + Duration::from_micros(250)), 2);
+    assert_eq!(st.mfindex_at(t0 + Duration::from_micros(u64::from(MFINDEX_MASK) * 125)), MFINDEX_MASK);
+    assert_eq!(st.mfindex_at(t0 + Duration::from_micros(0x4000 * 125)), 0);
+
+    st.hard_reset();
+    assert_eq!(st.mfindex_at(t0 + Duration::from_micros(250)), 0);
+
+    st.start_mfindex(t0);
+    st.stop_mfindex(t0 + Duration::from_micros(70));
+    let t1 = t0 + Duration::from_millis(10);
+    assert_eq!(st.mfindex_at(t1), 0);
+
+    st.start_mfindex(t1);
+    assert_eq!(st.mfindex_at(t1 + Duration::from_micros(54)), 0);
+    assert_eq!(st.mfindex_at(t1 + Duration::from_micros(60)), 1);
+    st.stop_mfindex(t1 + Duration::from_micros(60));
+    assert_eq!(st.mfindex_at(t1 + Duration::from_secs(1)), 1);
+
+    st.hard_reset();
+    assert_eq!(st.mfindex_at(t1 + Duration::from_secs(1)), 0);
+}
+
+#[test]
+fn rt_mfindex_register_tracks_run_halt_and_hcrst() {
+    use super::MFINDEX_MASK;
+    use std::time::{Duration, Instant};
+
+    let mem = Arc::new(GuestMemory::new(0x100000).unwrap());
+    let irq = Arc::new(FakeIrqSink::new());
+    let xhci = XhciPci::new(XhciConfig::default(), mem, irq).unwrap();
+
+    assert_eq!(xhci.bar_read(0, RT_MFINDEX, 4), 0);
+    std::thread::sleep(Duration::from_millis(1));
+    assert_eq!(xhci.bar_read(0, RT_MFINDEX, 4), 0);
+
+    xhci.bar_write(0, OP_USBCMD, 4, u64::from(USBCMD_RS));
+    let deadline = Instant::now() + Duration::from_millis(20);
+    let mut running = xhci.bar_read(0, RT_MFINDEX, 4);
+    while running == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_micros(200));
+        running = xhci.bar_read(0, RT_MFINDEX, 4);
+    }
+    assert!(running > 0 && running <= u64::from(MFINDEX_MASK));
+
+    xhci.bar_write(0, OP_USBCMD, 4, 0);
+    let frozen = xhci.bar_read(0, RT_MFINDEX, 4);
+    assert!(frozen <= u64::from(MFINDEX_MASK));
+    std::thread::sleep(Duration::from_millis(2));
+    assert_eq!(xhci.bar_read(0, RT_MFINDEX, 4), frozen);
+
+    xhci.bar_write(0, OP_USBCMD, 4, u64::from(USBCMD_HCRST));
+    assert_eq!(xhci.bar_read(0, RT_MFINDEX, 4), 0);
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod passthrough;

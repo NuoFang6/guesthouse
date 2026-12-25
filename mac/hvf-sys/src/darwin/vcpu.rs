@@ -141,6 +141,20 @@ impl Vcpu {
         })
     }
 
+    /// Read the current SME PSTATE (`PSTATE.SM` and `PSTATE.ZA`) (macOS 15.2+).
+    pub fn sme_state(&self) -> Result<sys::hv_vcpu_sme_state_t> {
+        let mut state = sys::hv_vcpu_sme_state_t::default();
+        // SAFETY: owning thread and writable local; returns `HV_UNSUPPORTED` when unavailable.
+        HvError::from_raw(unsafe { sys::hv_vcpu_get_sme_state(self.id, &mut state) })?;
+        Ok(state)
+    }
+
+    /// Set the SME PSTATE (`PSTATE.SM` and `PSTATE.ZA`) (macOS 15.2+).
+    pub fn set_sme_state(&mut self, state: &sys::hv_vcpu_sme_state_t) -> Result<()> {
+        // SAFETY: owning thread and valid pointer; returns `HV_UNSUPPORTED` when unavailable.
+        HvError::from_raw(unsafe { sys::hv_vcpu_set_sme_state(self.id, state) })
+    }
+
     /// Read an ARM64 system register (`HV_SYS_REG_*`).
     pub fn sys_reg(&self, reg: sys::hv_sys_reg_t) -> Result<u64> {
         let mut val = 0u64;

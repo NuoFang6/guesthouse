@@ -1,7 +1,8 @@
-//! The window's pages, in the shared window's pieces: Status (what the guest is), Monitor (how a
-//! running 3D program draws: `monitor::page`), Programs (graphics.conf's lines) and x86-64 programs
-//! (FEX's rule, Plasma's Steam switch, FEX's Vulkan thunk for single programs). The line along the
-//! bottom says how the last thing went, beside the page's buttons.
+//! The window's pages, in the shared window's pieces: Status (what the guest is), Performance
+//! (supported graphics APIs and GravityMark: `performance::page`), Monitor (how a running 3D
+//! program draws: `monitor::page`), Programs (graphics.conf's lines) and x86-64 programs (FEX's
+//! rule, Plasma's Steam switch, FEX's Vulkan thunk for single programs). The line along the bottom
+//! says how the last thing went, beside the page's buttons.
 
 use crate::conf::Route;
 use crate::fex::{self, Rule};
@@ -34,16 +35,18 @@ pub fn build(panel: &Panel, p: &Palette, parts: &mut Parts, footer: &mut Parts, 
     );
     match panel.tab {
         Tab::Status => status(panel, p, parts),
+        Tab::Performance => parts.push(panel.performance.clone().into_any_element()),
         Tab::Monitor => parts.push(panel.monitor.clone().into_any_element()),
         Tab::Programs => programs(panel, p, parts, footer, cx),
         Tab::X86 => x86(panel, p, parts, cx),
     }
     if panel.tab != Tab::Programs {
+        let enabled = panel.tab != Tab::Performance || panel.performance.read(cx).can_refresh();
         footer.push(button(
             "look-again",
             "Look again",
             false,
-            true,
+            enabled,
             p,
             cx.listener(|panel, _, _, cx| panel.refresh(cx)),
         ));

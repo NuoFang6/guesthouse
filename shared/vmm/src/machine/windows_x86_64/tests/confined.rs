@@ -20,6 +20,7 @@ use crate::storage::{BlockFlushMode, open_raw_backend};
 use crate::virtio::HelperNetCard;
 use guesthouse_jail::windows::{Handles, Jail, Jailed};
 
+mod handed_starter;
 mod handed_tpm;
 mod killed;
 mod partitions;
@@ -197,6 +198,17 @@ fn child() {
             assert_eq!(end, ExitReason::PowerOff, "{log}");
             println!("left and found {:?}.\n{}", tpm::left_and_found(&log), tpm::about_the_tpm(&log));
         }
+        "graphics card" if applied().contained() => {
+            let mut cfg =
+                MachineConfig { cpus: 1, memory_mb: 64, kernel: kernel(), ..MachineConfig::default() };
+            gpu_card::with_the_stand_in(&mut cfg);
+            let refused = WindowsMachine::new(&cfg).err().expect("a process was started from in a container");
+            assert!(refused.contains("in a container the VMM can start no other program"), "{refused}");
+            confine();
+        }
+        "graphics card" => gpu_card::uses_the_card_twice(place, gpu_card::with_the_stand_in),
+        handed_starter::USES_IT => handed_starter::child(place),
+        handed_starter::LOSES_IT => handed_starter::child_that_loses_the_card(place),
         "handed tpm" => handed_tpm::child(place, true),
         "handed tpm, waits" => handed_tpm::child(place, false),
         "firmware" => {
@@ -418,6 +430,13 @@ fn a_confined_machine_has_the_full_tpm_that_was_started_before() {
         assert!(said.contains(&expected), "the first start: {first}. {said}");
     }
     passes_in_a_child("full tpm", folder.path(), Start::Contained);
+}
+
+/// The same for the process that starts those of the guest's programs. They start after the VMM has confined itself,
+/// and more of them after the guest restarts.
+#[test]
+fn a_confined_machine_s_guest_uses_the_graphics_card() {
+    boots_in_a_child("graphics card", &[Start::Plain, Start::Contained]);
 }
 
 fn firmware_in_a_child(start: Start) {

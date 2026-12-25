@@ -10,10 +10,15 @@ license-file.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 guesthouse-backend.workspace = true
 guesthouse-messages.workspace = true
+# What the guest's driver keeps with a surface, which the Windows host reads too.
+guesthouse-surface-data-core.workspace = true
 # The facade, as in the core.
 log = "0.4"
 # ioctl and mmap, which the standard library does not offer. Same as the NVIDIA backend.
 libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+guesthouse-surface-data-core = { workspace = true, features = ["samples"] }
 
 [[bin]]
 # The standalone proof: opens the iGPU, allocates, maps, submits a tiny copy, and reads the result

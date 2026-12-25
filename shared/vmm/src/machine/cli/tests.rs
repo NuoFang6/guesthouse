@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use super::*;
 use crate::machine::{SecureBoot, resolve_smm_enabled};
+use crate::pci::PciBdf;
 
 #[test]
 fn smm_mode_cli_parsing_and_resolve_smm_enabled_matrix() {
@@ -654,8 +655,14 @@ fn a_guest_with_vms_of_its_own_has_no_vmbus() {
             let refused = parse(&[&["--nested", "1"], &with_a_bus[..]].concat()).unwrap_err();
             assert!(refused.contains("--hyperv on"), "{refused}");
         }
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        assert_eq!(parse(&["--nested", "1"]), Ok(true));
     } else {
-        assert!(parse(&["--nested", "1"]).unwrap_err().contains("Windows hosts only"));
+        assert!(
+            parse(&["--nested", "1"])
+                .unwrap_err()
+                .contains("--nested is supported on Windows x86_64 and macOS ARM64 hosts only")
+        );
     }
 }
 
@@ -683,5 +690,72 @@ fn the_variables_are_either_in_a_flash_or_outside_of_the_guest() {
     for option in decided.chunks(2) {
         let flash = ["--code", "/fw/code.fd", "--vars", "/vm/other.fd"];
         assert!(parse(&[&flash, option].concat()).unwrap_err().contains("need --uefi-vars"));
+    }
+}
+
+#[test]
+fn the_pcs_graphics_card_is_off_unless_it_is_asked_for() {
+    use crate::machine::GpuCardChoice;
+
+    let with = |options: &[&str]| {
+        let plain = ["--code", "/fw/OVMF_CODE.fd", "--vars", "/vm/OVMF_VARS.fd"];
+        match MachineConfig::parse_args(plain.iter().chain(options)) {
+            Ok(CliParseOutcome::Run(cfg)) => Ok(cfg),
+            Ok(_) => panic!("expected Run"),
+            Err(refused) => Err(refused),
+        }
+    };
+    let plain = with(&["--guest", "linux"]).unwrap();
+    assert!(plain.gpu_card.is_none() && plain.gpu_hold_submissions.is_none() && !plain.hyperv_enabled());
+    // The one that has hardly been tried has a note where it's chosen.
+    assert!(CLI_USAGE.contains("nvidia (only tried on"));
+
+    for (name, choice) in
+        [("amd", GpuCardChoice::Amd), ("nvidia", GpuCardChoice::Nvidia), ("standin", GpuCardChoice::StandIn)]
+    {
+        let asked = with(&["--guest", "linux", "--gpu-card", name, "--gpu-hold-submissions", "/held"]);
+        if cfg!(windows) {
+            let cfg = asked.unwrap();
+            assert_eq!(cfg.gpu_card, Some(choice));
+            assert_eq!(cfg.gpu_hold_submissions.as_deref(), Some(Path::new("/held")));
+            assert!(cfg.hyperv_enabled());
+        } else {
+            assert!(asked.unwrap_err().contains("only for Windows hosts"));
+        }
+    }
+    let refused: [(&[&str], &str); 7] = [
+        (&["--gpu-card", "intel"], "expected amd, nvidia, or standin"),
+        (&["--gpu-card"], "--gpu-card"),
+        (&["--gpu-hold-submissions", "/held"], "needs --gpu-card"),
+        (&["--gpu-memory-mb", "64"], "needs --gpu-card"),
+        (&["--gpu-starter-handles", "asks=4"], "needs --gpu-card"),
+        (&["--gpu-card-at", "0b:00.0"], "needs --gpu-card"),
+        (&["--gpu-card", "amd", "--gpu-memory-mb", "lots"], "invalid --gpu-memory-mb"),
+    ];
+    for (options, why) in refused {
+        let said = with(options).unwrap_err();
+        assert!(said.contains(why), "{said}");
+    }
+    for place in ["", "0b", "0b:00", "0b:20.0", "0b:00.8", "100:00.0", "0b:+1.0", "0000:0b:00.0", "0b:00.0 "]
+    {
+        let said = with(&["--gpu-card", "amd", "--gpu-card-at", place]).unwrap_err();
+        assert!(said.contains("invalid --gpu-card-at"), "{said}");
+    }
+    if cfg!(windows) {
+        for more in [
+            &["--hyperv", "off"][..],
+            &["--gpupv-render-version", "40"],
+            &["--gpu-memory-mb", "0"],
+            &["--gpu-memory-mb", "99999999999"],
+            &["--require-sandbox", "1"],
+        ] {
+            let options = [&["--gpu-card", "amd"][..], more].concat();
+            assert!(with(&options).unwrap_err().contains("--gpu-"));
+        }
+        let placed = with(&["--gpu-card", "amd", "--gpu-card-at", "0B:1f.7"]).unwrap();
+        assert_eq!(placed.gpu_card_at, Some(PciBdf::new(11, 31, 7)));
+        // Whoever starts it in a container has started what starts the programs.
+        let handed = ["--gpu-card", "amd", "--gpu-starter-handles", "asks=4", "--require-sandbox", "1"];
+        assert_eq!(with(&handed).unwrap().gpu_starter_handles.as_deref(), Some("asks=4"));
     }
 }

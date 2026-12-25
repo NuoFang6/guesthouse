@@ -3,7 +3,7 @@
 
 use super::{
     BootOrder, DEFAULT_LINUX_PVG_SLOT, DEFAULT_VIRTIO_NET_MTU, DiskController, DiskCowMode, DiskSpec,
-    GuestOs, HypervMode, MachineConfig, NetCard, SmmMode, VideoCard,
+    GpuCardChoice, GuestOs, HypervMode, MachineConfig, NetCard, SmmMode, VideoCard, parse_pci_place,
 };
 use crate::virtio::blk::BlockFlushMode;
 use crate::virtio::net::parse_mac;
@@ -468,6 +468,25 @@ impl MachineConfig {
                 "--gpupv-vgpu-guid" => {
                     cfg.gpupv_vgpu_guid = Some(next_val("--gpupv-vgpu-guid", &mut iter)?);
                 }
+                "--gpu-card" => {
+                    cfg.gpu_card = Some(GpuCardChoice::parse(&next_val("--gpu-card", &mut iter)?)?);
+                }
+                "--gpu-card-at" => {
+                    let v = next_val("--gpu-card-at", &mut iter)?;
+                    cfg.gpu_card_at = Some(parse_pci_place("--gpu-card-at", &v)?);
+                }
+                "--gpu-starter-handles" => {
+                    cfg.gpu_starter_handles = Some(next_val("--gpu-starter-handles", &mut iter)?);
+                }
+                "--gpu-memory-mb" => {
+                    let v = next_val("--gpu-memory-mb", &mut iter)?;
+                    let mb = v.parse().map_err(|_| format!("invalid --gpu-memory-mb '{v}'"))?;
+                    cfg.gpu_memory_mb = Some(mb);
+                }
+                "--gpu-hold-submissions" => {
+                    let folder = next_val("--gpu-hold-submissions", &mut iter)?;
+                    cfg.gpu_hold_submissions = Some(PathBuf::from(folder));
+                }
                 "--vmbus-mmio-base" => {
                     let v = next_val("--vmbus-mmio-base", &mut iter)?;
                     cfg.vmbus_mmio_base = parse_u64_hex_or_dec("--vmbus-mmio-base", &v)?;
@@ -641,8 +660,8 @@ Options:
   --smbios-oem <str>              Append SMBIOS Type 11 OEM string, e.g. ds=nocloud (repeatable)
   --run-dir <path>                Runtime directory (default for vmm.sock, vmm.pid, console.log)
   --cpus <N>                      Number of vCPUs (1..=64, default: 4)
-  --nested <0|1>                  Let the guest run virtual machines itself (Windows hosts only, default: 0). It
-                                  can't have --hyperv on then
+  --nested <0|1>                  Let the guest run virtual machines itself (Windows x86_64 and macOS ARM64 HVF
+                                  EL2 hosts only, default: 0). On Windows it can't have --hyperv on then
   --memory-mb <MiB>               Guest RAM size in MiB (default: 2048)
   --ipa-bits <36|40>              Guest IPA width override, macOS only (default: host max up to 40)
   --code <path>                   Read-only UEFI code flash image (edk2-aarch64-code.fd)
@@ -772,6 +791,17 @@ Options:
   --gpupv-render-version <u32>    GPU-PV protocol version for gpupv-render (default: 43)
   --gpupv-render-hostcaps <u32>   GPU-PV host capability mask for gpupv-render (default: 1)
   --gpupv-vgpu-guid <uuid>        Override vGPU instance GUID for gpupv-vgpu and gpupv-render
+  --gpu-card <whose>              Windows: the guest uses the PC's graphics card too: amd | nvidia (only tried on
+                                  one card so far) | standin (no card, for tests). Off unless given. With
+                                  --require-sandbox 1 it takes --gpu-starter-handles
+  --gpu-card-at <place>           Windows: where that card is on the PC's PCI bus, as bus:device.function in hex
+                                  such as 0b:00.0. Needed if the PC has more than one of this maker's
+  --gpu-starter-handles <list>    Windows: handles of the process that starts the guest's programs, which is
+                                  running already, by number
+  --gpu-memory-mb <MiB>           Windows: a value for sharing the card out between machines (1..=1048576, default: 3/4
+                                  of the card's own memory and 1/4 of what it may use of the PC's, or 4096 if that is
+                                  more and no more than half of all)
+  --gpu-hold-submissions <path>   Windows: record the guest's work for the card in this folder, and do none of it
   --vmbus-mmio-base <addr>        VMBus MMIO window guest physical base (default: 0x10000000000)
   --vmbus-mmio-size <bytes>       VMBus MMIO window size in bytes (default: 0x1000000000)
   --nvfwd-sock <path>             Out-of-process guesthouse-nvfwd-worker Unix socket (Linux NVIDIA guest)

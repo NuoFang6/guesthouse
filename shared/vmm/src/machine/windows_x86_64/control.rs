@@ -91,7 +91,12 @@ fn frame_sink(name: &Path, memory: Option<usize>) -> Result<Arc<dyn RamFbFrameSi
     let failed = |e| format!("--frame-sock: {e}");
     let Some(memory) = memory else { return Ok(Arc::new(FramePipeSeats::bind(name).map_err(failed)?)) };
     let memory = frame_memory(memory).map_err(|e| format!("--frame-memory: {e}"))?;
-    Ok(Arc::new(FramePipeSeats::bind_in_memory(name, memory).map_err(failed)?))
+    let sink = FramePipeSeats::bind_in_memory(name, memory).map_err(failed)?;
+    eprintln!(
+        "guesthouse-vmm: --frame-sock: the pictures go to --frame-memory by the processor, and no Direct3D gets \
+         the guest's memory"
+    );
+    Ok(Arc::new(sink))
 }
 
 /// Dropping it takes the PID file away and closes the pipes, in the order of [`Names`], and waits for the graphics

@@ -48,8 +48,8 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
                              system-disk-virtio, vmm, tpm, secure-boot,
                              remote-desktop, ssh, allow-mcp, disk-flush, pause-on-sleep
   set MACHINE tso on|off|auto
-                             a Linux VM's processors in x86's memory ordering, for
-                             FEX, from its next start (auto is off)
+                             a Linux or Windows VM's processors in x86's memory
+                             ordering, from its next start (auto is off)
   set MACHINE nested on|off|default
                              opt-in nested virtualization for a Linux VM, from its
                              next start (default is off)
@@ -908,36 +908,29 @@ mod tests {
                 "disk": "main.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd", "future": 17
             });
             fs::write(folder.join(store::MACHINE_FILE), settings.to_string()).unwrap();
-        }
-        let file = machines.join("linux").join(store::MACHINE_FILE);
-        let set = |value| run_str(&machines, &["set", "linux", "tso", value]);
-        let check = |mode: &str, saved: Option<bool>| {
-            let json: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-            assert_eq!(json["future"], 17);
-            assert_eq!(json.get("tso"), saved.map(serde_json::Value::Bool).as_ref());
-            let shown = run_str(&machines, &["show", "linux"]).unwrap();
-            assert!(shown.contains(&format!("TSO:             {mode}\n")));
-            let command = run_str(&machines, &["command", "linux"]).unwrap();
-            let enabled = saved == Some(true);
-            assert!(command.contains(&format!("--tso \\\n  {}", u8::from(enabled))));
-            assert_eq!(command.contains("opt/com.ruxn.guesthouse/tso=1"), enabled);
-        };
-        check("auto (off)", None);
-        set("on").unwrap();
-        assert!(matches!(set("maybe"), Err(Problem::Usage(_))));
-        check("on", Some(true));
-        set("off").unwrap();
-        check("off", Some(false));
-        set("on").unwrap();
-        set("auto").unwrap();
-        check("auto (off)", None);
-
-        assert!(!run_str(&machines, &["show", "windows"]).unwrap().contains("TSO:"));
-        for mode in ["on", "off", "auto"] {
-            assert!(matches!(
-                run_str(&machines, &["set", "windows", "tso", mode]),
-                Err(Problem::Failed(msg)) if msg.contains("Linux")
-            ));
+            let file = folder.join(store::MACHINE_FILE);
+            let set = |value| run_str(&machines, &["set", kind, "tso", value]);
+            let check = |mode: &str, saved: Option<bool>| {
+                let json: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+                assert_eq!(json["future"], 17);
+                assert_eq!(json.get("tso"), saved.map(serde_json::Value::Bool).as_ref());
+                let shown = run_str(&machines, &["show", kind]).unwrap();
+                assert!(shown.contains(&format!("TSO:             {mode}\n")));
+                assert_eq!(shown.contains("System disk:"), kind == "linux");
+                let command = run_str(&machines, &["command", kind]).unwrap();
+                let enabled = saved == Some(true);
+                assert!(command.contains(&format!("--tso \\\n  {}", u8::from(enabled))));
+                assert_eq!(command.contains("opt/com.ruxn.guesthouse/tso=1"), kind == "linux" && enabled);
+            };
+            check("auto (off)", None);
+            set("on").unwrap();
+            assert!(matches!(set("maybe"), Err(Problem::Usage(_))));
+            check("on", Some(true));
+            set("off").unwrap();
+            check("off", Some(false));
+            set("on").unwrap();
+            set("auto").unwrap();
+            check("auto (off)", None);
         }
     }
 

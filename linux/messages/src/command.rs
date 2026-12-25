@@ -71,6 +71,7 @@ commands! {
     FlushDevice = 42,
     FlushAdapter = 43,
     DescribeNode = 44,
+    SetGuestPageList = 45,
     IsSyncObjectSignaled = 46,
     QueryStatistics = 48,
     ChangeVideoMemoryReservation = 49,

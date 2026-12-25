@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Apple Silicon `Hypervisor.framework` backend (`cfg(all(target_os = "macos", target_arch = "aarch64"))`).
 
+mod el2;
 pub(crate) mod exit;
 mod gic;
 mod run;
@@ -14,10 +15,7 @@ pub use stage2::HvfStage2Mapper;
 /// or dyld filesystem probe can occur after entering Seatbelt `(deny default)`.
 pub fn preresolve_hvf_symbols() {
     let _ = guesthouse_hvf_sys::VmConfig::max_ipa_size();
-    let _ = guesthouse_hvf_sys::sys::has_ipa_granule_symbols();
-    let _ = guesthouse_hvf_sys::sys::has_wfi_time_symbol();
-    let _ = guesthouse_hvf_sys::sys::has_invalidate_tlb_symbol();
-    let _ = guesthouse_hvf_sys::sys::has_serror_symbols();
+    guesthouse_hvf_sys::sys::pre_resolve_optional_symbols();
 }
 
 /// Force immediate exit of the given HVF vCPU handle IDs (`hv_vcpus_exit`).

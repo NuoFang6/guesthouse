@@ -1,0 +1,71 @@
+//! Where things are in an allocation's private data, by the guest driver's branch.
+
+/// Where things are in the guest driver's private data for an allocation.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AllocationLayout {
+    /// The first bytes of data in this format.
+    pub magic: &'static [u8; 4],
+    /// Where the data says how long it is, as the guest's driver wrote it.
+    pub own_length: usize,
+    pub size: usize,
+    /// A size, for when the others are empty.
+    pub fallback_size: usize,
+    pub whole_size: usize,
+    pub asked_size: usize,
+    pub size_limit: usize,
+    pub total_size: usize,
+    pub segments: usize,
+    pub attributes: usize,
+    pub width: usize,
+    pub height: usize,
+    pub depth: usize,
+    pub mip_levels: usize,
+    pub array_layers: usize,
+    pub format: usize,
+    pub colour: usize,
+    pub refresh: usize,
+    pub samples: usize,
+    pub pitch: usize,
+    pub tiling: usize,
+    pub columns: usize,
+    pub rows: usize,
+    pub answer_width: usize,
+    pub answer_height: usize,
+    pub answer_pitch: usize,
+    pub answer_attributes: usize,
+    pub answer_attributes_2: usize,
+    pub depth_bits: usize,
+}
+
+/// Branch 617.
+pub const ALLOCATION_617: AllocationLayout = AllocationLayout {
+    magic: b"ADVN",
+    own_length: 0x08,
+    size: 0x1CA,
+    fallback_size: 0x70,
+    whole_size: 0xCE,
+    asked_size: 0x116,
+    size_limit: 0xD6,
+    total_size: 0x112,
+    segments: 0x72,
+    attributes: 0x122,
+    width: 0x30,
+    height: 0x34,
+    depth: 0x38,
+    mip_levels: 0x3C,
+    array_layers: 0x40,
+    format: 0x20,
+    colour: 0x28,
+    refresh: 0x50,
+    samples: 0x58,
+    pitch: 0x10E,
+    tiling: 0x12A,
+    columns: 0x132,
+    rows: 0x136,
+    answer_width: 0xC2,
+    answer_height: 0xC6,
+    answer_pitch: 0xCA,
+    answer_attributes: 0xDE,
+    answer_attributes_2: 0x10A,
+    depth_bits: 0x11E,
+};

@@ -70,6 +70,9 @@ pub fn dispatch_rpc_with_fd(
             if !sandbox_reasons.is_empty() {
                 reply["sandbox_reasons"] = json!(sandbox_reasons);
             }
+            if let Some(power) = target.power_state() {
+                reply["power_state"] = json!(power);
+            }
             (reply, false)
         }
         "stop" => {
@@ -155,6 +158,168 @@ pub fn dispatch_rpc_with_fd(
             Some(device_id) => ok_or_err(target.usb_detach(device_id)),
             None => (json!({"ok": false, "error": "missing 'device_id' field"}), false),
         },
+        "power_state" => {
+            let mut next = target.power_state().unwrap_or_default();
+            if let Some(v) = req.get("ac_online") {
+                let Some(b) = v.as_bool() else {
+                    return (json!({"ok": false, "error": "invalid 'ac_online' field"}), false);
+                };
+                next.ac_online = b;
+            }
+            if let Some(v) = req.get("battery_present") {
+                let Some(b) = v.as_bool() else {
+                    return (json!({"ok": false, "error": "invalid 'battery_present' field"}), false);
+                };
+                next.battery_present = b;
+            }
+            if let Some(v) = req.get("battery_percent") {
+                let Some(pct) = v.as_u64().filter(|&n| n <= 100).map(|n| n as u8) else {
+                    return (
+                        json!({"ok": false, "error": "invalid 'battery_percent' field (expected integer 0..=100)"}),
+                        false,
+                    );
+                };
+                next.battery_percent = pct;
+            }
+            if let Some(v) = req.get("charging") {
+                let Some(b) = v.as_bool() else {
+                    return (json!({"ok": false, "error": "invalid 'charging' field"}), false);
+                };
+                next.charging = b;
+            }
+            if let Some(v) = req.get("critical") {
+                let Some(b) = v.as_bool() else {
+                    return (json!({"ok": false, "error": "invalid 'critical' field"}), false);
+                };
+                next.critical = b;
+            }
+            match target.set_power_state(next) {
+                Ok(updated) => (json!({"ok": true, "power_state": updated}), false),
+                Err(err) => (json!({"ok": false, "error": err}), false),
+            }
+        }
         other => (json!({"ok": false, "error": format!("unknown op: {other}")}), false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::traits::{AccelStats, BlockStats, PowerState, VmStatus};
+
+    struct MockTarget {
+        power: Option<Mutex<PowerState>>,
+    }
+
+    impl VmControlTarget for MockTarget {
+        fn status(&self) -> VmStatus {
+            VmStatus { running: true, paused: false, online_vcpus: 2, total_vcpus: 2, exit_reason: None }
+        }
+        fn stop(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn cont(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn powerdown(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn reset(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn quit(&self) {}
+        fn send_key(&self, _qcode: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn block_stats(&self) -> BlockStats {
+            BlockStats::default()
+        }
+        fn audio_mixer(&self, _desired: Option<(u8, bool)>) -> Result<(u8, bool), String> {
+            Ok((255, false))
+        }
+        fn accel_stats(&self) -> AccelStats {
+            AccelStats::default()
+        }
+        fn power_state(&self) -> Option<PowerState> {
+            self.power.as_ref().map(|m| *m.lock().unwrap())
+        }
+        fn set_power_state(&self, mut state: PowerState) -> Result<PowerState, String> {
+            let Some(ref m) = self.power else {
+                return Err("power_state is not supported".to_owned());
+            };
+            state.battery_percent = state.battery_percent.min(100);
+            if !state.battery_present {
+                state.battery_percent = 100;
+                state.charging = false;
+                state.critical = false;
+            }
+            let mut guard = m.lock().unwrap();
+            *guard = state;
+            Ok(state)
+        }
+    }
+
+    #[test]
+    fn power_state_rpc_validates_partial_updates_and_status_inclusion() {
+        let unsupported = MockTarget { power: None };
+        let (st_no_power, quit) = dispatch_rpc(&json!({"op": "status"}), &unsupported);
+        assert!(!quit);
+        assert_eq!(st_no_power["ok"], true);
+        assert!(st_no_power.get("power_state").is_none());
+
+        let (err_reply, _) = dispatch_rpc(&json!({"op": "power_state", "ac_online": false}), &unsupported);
+        assert_eq!(err_reply["ok"], false);
+
+        let target = MockTarget { power: Some(Mutex::new(PowerState::default())) };
+        let (st, _) = dispatch_rpc(&json!({"op": "status"}), &target);
+        assert_eq!(st["ok"], true);
+        assert_eq!(st["power_state"], json!(PowerState::default()));
+
+        // Partial update overrides only specified fields.
+        let (rep, quit) = dispatch_rpc(
+            &json!({"op": "power_state", "ac_online": false, "battery_present": true, "battery_percent": 65}),
+            &target,
+        );
+        assert!(!quit);
+        assert_eq!(rep["ok"], true);
+        assert_eq!(
+            rep["power_state"],
+            json!({
+                "ac_online": false,
+                "battery_present": true,
+                "battery_percent": 65,
+                "charging": false,
+                "critical": false
+            })
+        );
+
+        // Second partial update preserves prior fields (ac_online=false, battery_present=true, battery_percent=65).
+        let (rep2, _) = dispatch_rpc(&json!({"op": "power_state", "critical": true}), &target);
+        assert_eq!(rep2["ok"], true);
+        assert_eq!(rep2["power_state"]["battery_percent"], 65);
+        assert_eq!(rep2["power_state"]["ac_online"], false);
+        assert_eq!(rep2["power_state"]["critical"], true);
+
+        // Status reflects updated power_state.
+        let (st2, _) = dispatch_rpc(&json!({"op": "status"}), &target);
+        assert_eq!(st2["power_state"], rep2["power_state"]);
+
+        // Strict validation rejects invalid types and out-of-range battery_percent.
+        for bad in [
+            json!({"op": "power_state", "battery_percent": 101}),
+            json!({"op": "power_state", "battery_percent": -1}),
+            json!({"op": "power_state", "battery_percent": 50.5}),
+            json!({"op": "power_state", "battery_percent": "50"}),
+            json!({"op": "power_state", "ac_online": "true"}),
+            json!({"op": "power_state", "battery_present": 1}),
+            json!({"op": "power_state", "charging": null}),
+            json!({"op": "power_state", "critical": "false"}),
+        ] {
+            let (bad_rep, quit) = dispatch_rpc(&bad, &target);
+            assert!(!quit);
+            assert_eq!(bad_rep["ok"], false, "expected rejection for {bad}");
+        }
     }
 }

@@ -262,7 +262,7 @@ void guesthouse_input_pointer(GuesthouseInput *input, double x, double y,
                               double view_width, double view_height,
                               double picture_width, double picture_height);
 
-/* Button `number` (0 left, 1 right, 2 middle) went down or up. */
+/* Button `number` (0 left, 1 right, 2 middle, 3 side, 4 extra) went down or up. */
 void guesthouse_input_button(GuesthouseInput *input, uint32_t number, bool down);
 
 /* A scroll, in points when `precise` (a trackpad) and in lines when not (a mouse wheel).

@@ -1,14 +1,24 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Linux processor and memory switches applied at the next boot.
+//! Processor and memory switches applied at the next boot (`tso` for Linux or Windows, the rest Linux-only).
 
 use super::{find, update_settings_json};
 use std::path::Path;
 
-/// Turns a Linux machine's x86 memory ordering (`tso`) on or off, or with `None` leaves it to the
-/// default, which is off. Read when the machine starts, so it counts from the next start; a machine
-/// of another kind has no such switch.
+/// Turns a Linux or Windows machine's x86 memory ordering (`tso`) on or off, or with `None` leaves
+/// it to the default, which is off. Read when the machine starts, so it counts from the next start;
+/// a machine of another kind has no such switch.
 pub fn set_tso(machines: &Path, id: &str, on: Option<bool>) -> Result<(), String> {
-    set_linux_switch(machines, id, "tso", on)
+    if !matches!(find(machines, id)?.kind.as_str(), crate::launch::LINUX | crate::launch::WINDOWS) {
+        return Err("Only a Linux or Windows machine has this setting.".into());
+    }
+    update_settings_json(machines, id, |settings| {
+        if let Some(on) = on {
+            settings["tso"] = on.into();
+        } else if let Some(fields) = settings.as_object_mut() {
+            fields.remove("tso");
+        }
+        Ok(())
+    })
 }
 
 /// Turns a Linux machine's giving of its free memory back to the Mac (`memory_give_back`) on or

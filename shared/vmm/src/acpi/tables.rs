@@ -11,9 +11,9 @@ use crate::acpi::{AcpiBlobs, AcpiConfig, AcpiGicMsiMode};
 pub use crate::arch::aarch64::hyperv::HYPERV_ARM64_VENDOR_ID as HYPERVISOR_VENDOR_ID_MSHV;
 use crate::arch::aarch64::kvm_layout::arm64_kvm_mpidr;
 use crate::layout::{
-    GICD_BASE, GICM_BASE, GICR_BASE, GICR_SIZE, GICR_STRIDE, INTID_PL011, INTID_PMU, INTID_TIMER_NS_EL1,
-    INTID_TIMER_NS_EL2, INTID_TIMER_S_EL1, INTID_TIMER_VIRT, MSI_INTID_BASE, MSI_INTID_COUNT, PL011_BASE,
-    PL011_SIZE, TPM_CRB_CTRL_AREA_IPA,
+    GICD_BASE, GICM_BASE, GICR_BASE, GICR_SIZE, GICR_STRIDE, INTID_GIC_MAINT, INTID_PL011, INTID_PMU,
+    INTID_TIMER_NS_EL1, INTID_TIMER_NS_EL2, INTID_TIMER_S_EL1, INTID_TIMER_VIRT, MSI_INTID_BASE,
+    MSI_INTID_COUNT, PL011_BASE, PL011_SIZE, TPM_CRB_CTRL_AREA_IPA,
 };
 
 /// 6-byte ACPI OEM identifier shared across RSDP and SDT headers.
@@ -152,8 +152,9 @@ fn append_fadt(blob: &mut Vec<u8>, linker: &mut BiosLinker, dsdt_offset: u32, cf
     push_gas(blob, GAS_SYSTEM_MEMORY, 0, 0, 0, 0);
     // Offset 128 (1B): RESET_VALUE.
     blob.push(0);
-    // Offset 129 (2B): ARM_BOOT_ARCH = PSCI_COMPLIANT | PSCI_USE_HVC.
-    let arm_boot_arch = FADT_ARM_PSCI_COMPLIANT | FADT_ARM_PSCI_USE_HVC;
+    // Offset 129 (2B): ARM_BOOT_ARCH = PSCI_COMPLIANT (SMC when EL2 is enabled, else | PSCI_USE_HVC).
+    let arm_boot_arch =
+        if cfg.el2 { FADT_ARM_PSCI_COMPLIANT } else { FADT_ARM_PSCI_COMPLIANT | FADT_ARM_PSCI_USE_HVC };
     blob.extend_from_slice(&arm_boot_arch.to_le_bytes());
     // Offset 131 (1B): FADT Minor Version = 4 (ACPI 6.4).
     blob.push(4);
@@ -211,7 +212,9 @@ fn append_madt(blob: &mut Vec<u8>, linker: &mut BiosLinker, cfg: &AcpiConfig) ->
     //   discovers each redistributor via `GICR_TYPER.Affinity_Value` rather than hardcoded offsets.
     // - `Performance Interrupt GSIV` = `INTID_PMU` (23), matching `ID_AA64DFR0_EL1.PMUVer = 1`
     //   and `HV_GIC_INT_PERFORMANCE_MONITOR`.
-    // - `VGIC Maintenance IRQ` = `0` because EL2 nested virtualization is disabled.
+    // - `VGIC Maintenance IRQ` = `INTID_GIC_MAINT` (25) when EL2 nested virtualization is enabled,
+    //   else `0`.
+    let vgic_maint_irq = if cfg.el2 { INTID_GIC_MAINT } else { 0 };
     for cpu in 0..cfg.num_cpus {
         let gicc_start = blob.len();
         blob.push(MADT_TYPE_GICC);
@@ -226,7 +229,7 @@ fn append_madt(blob: &mut Vec<u8>, linker: &mut BiosLinker, cfg: &AcpiConfig) ->
         blob.extend_from_slice(&0u64.to_le_bytes()); // Physical Base Address (GICv2 only)
         blob.extend_from_slice(&0u64.to_le_bytes()); // GICV
         blob.extend_from_slice(&0u64.to_le_bytes()); // GICH
-        blob.extend_from_slice(&0u32.to_le_bytes()); // VGIC Maintenance IRQ (0: EL2 disabled)
+        blob.extend_from_slice(&vgic_maint_irq.to_le_bytes()); // VGIC Maintenance IRQ
         blob.extend_from_slice(&0u64.to_le_bytes()); // GICR Base Address (0: Type 0x0E discovery)
         let mpidr = match cfg.gic_msi {
             AcpiGicMsiMode::MsiFrame => u64::from(cpu),
@@ -365,21 +368,44 @@ fn push_pptt_proc(
     off
 }
 
+fn pptt_cache_desc(size: u32, line_size: u16, preferred_ways: u8, attributes: u8) -> PpttCacheDesc {
+    assert!(
+        line_size > 0 && line_size.is_power_of_two(),
+        "PPTT cache line_size {line_size} must be a non-zero power of two"
+    );
+    let line_u32 = u32::from(line_size);
+    assert!(
+        size > 0 && size.is_multiple_of(line_u32),
+        "PPTT cache size {size} must be non-zero and a multiple of line_size {line_size}"
+    );
+    let total_lines = size / line_u32;
+    let candidates = [preferred_ways, 20, 16, 12, 10, 8, 6, 4, 2, 1];
+    let associativity = candidates
+        .into_iter()
+        .find(|&ways| {
+            ways > 0
+                && total_lines.is_multiple_of(u32::from(ways))
+                && (total_lines / u32::from(ways)).is_power_of_two()
+        })
+        .or_else(|| {
+            candidates.into_iter().find(|&ways| ways > 0 && total_lines.is_multiple_of(u32::from(ways)))
+        })
+        .unwrap_or(1);
+    let sets = total_lines / u32::from(associativity);
+    debug_assert_eq!(size, sets * u32::from(associativity) * line_u32);
+    PpttCacheDesc { size, sets, associativity, attributes, line_size }
+}
+
 fn append_pptt(blob: &mut Vec<u8>, linker: &mut BiosLinker, cfg: &AcpiConfig) -> u32 {
     let start = begin_table(blob, b"PPTT", 2);
     let pptt_start = start as usize;
 
-    // Shared 2 MiB L2 unified cache (2048 sets * 16 ways * 64 B line).
-    let l2_desc = PpttCacheDesc {
-        size: 2 * 1024 * 1024,
-        sets: 2048,
-        associativity: 16,
-        attributes: PPTT_CACHE_ATTR_UNIFIED_WB,
-        line_size: 64,
-    };
+    // Shared L2 unified cache derived from host/configured cache geometry.
+    let l2_desc = pptt_cache_desc(cfg.cache.l2_bytes, cfg.cache.line_size, 16, PPTT_CACHE_ATTR_UNIFIED_WB);
     let l2_off = push_pptt_cache(blob, pptt_start, 0, &l2_desc);
 
     // Single Socket / Physical Package node referencing the shared L2 cache.
+    // Keep `PPTT_PROC_IDENTICAL_IMPL` homogeneous for unpinned HVF vCPUs.
     let pkg_off = push_pptt_proc(
         blob,
         pptt_start,
@@ -389,22 +415,9 @@ fn append_pptt(blob: &mut Vec<u8>, linker: &mut BiosLinker, cfg: &AcpiConfig) ->
         &[l2_off],
     );
 
-    // Per-CPU private 64 KiB L1D + 64 KiB L1I caches (256 sets * 4 ways * 64 B line)
-    // and leaf core hierarchy node.
-    let l1d_desc = PpttCacheDesc {
-        size: 64 * 1024,
-        sets: 256,
-        associativity: 4,
-        attributes: PPTT_CACHE_ATTR_DATA_WB,
-        line_size: 64,
-    };
-    let l1i_desc = PpttCacheDesc {
-        size: 64 * 1024,
-        sets: 256,
-        associativity: 4,
-        attributes: PPTT_CACHE_ATTR_INSTR_WB,
-        line_size: 64,
-    };
+    // Per-CPU private L1D + L1I caches and homogeneous leaf core hierarchy nodes.
+    let l1d_desc = pptt_cache_desc(cfg.cache.l1d_bytes, cfg.cache.line_size, 4, PPTT_CACHE_ATTR_DATA_WB);
+    let l1i_desc = pptt_cache_desc(cfg.cache.l1i_bytes, cfg.cache.line_size, 4, PPTT_CACHE_ATTR_INSTR_WB);
     for cpu in 0..cfg.num_cpus {
         let l1d_off = push_pptt_cache(blob, pptt_start, 0, &l1d_desc);
         let l1i_off = push_pptt_cache(blob, pptt_start, 0, &l1i_desc);

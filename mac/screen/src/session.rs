@@ -117,6 +117,7 @@ pub struct ScreenSession {
     share: Mutex<ShareStatus>,
     refused_reason: Mutex<Option<String>>,
     settled: Mutex<Option<(f64, f64, i32, f64)>>,
+    last_wanted: Mutex<Option<WantedScreen>>,
     size_not_taken: AtomicBool,
     was_alive: AtomicBool,
     did_auto_fullscreen: AtomicBool,
@@ -280,6 +281,7 @@ impl ScreenSession {
                 share: Mutex::new(ShareStatus::default()),
                 refused_reason: Mutex::new(None),
                 settled: Mutex::new(None),
+                last_wanted: Mutex::new(None),
                 size_not_taken: AtomicBool::new(false),
                 was_alive: AtomicBool::new(false),
                 did_auto_fullscreen: AtomicBool::new(false),
@@ -655,12 +657,14 @@ impl ScreenSession {
             };
             let dd_line = if self.print_stats {
                 Some(format!(
-                    "direct_display ready={} fullscreen={} metal={} opaque={} edr={} scale_1to1={} overlays={} drawables={} vsync={} metal_cursor={}",
+                    "direct_display ready={} fullscreen={} metal={} opaque={} edr={} edr_headroom={:.2} edr_potential={:.2} scale_1to1={} overlays={} drawables={} vsync={} metal_cursor={}",
                     u8::from(dd.ready),
                     u8::from(dd.fullscreen),
                     u8::from(dd.metal_active),
                     u8::from(dd.opaque),
                     u8::from(dd.edr_active),
+                    dd.edr_headroom,
+                    dd.edr_potential,
                     u8::from(dd.scale_1to1),
                     dd.visible_overlays,
                     dd.drawables,
@@ -678,6 +682,9 @@ impl ScreenSession {
                 st_txt.push_str(&format!("\n{w} × {h}"));
             } else {
                 st_txt.push_str("\nNo picture");
+            }
+            if dd.edr_active || dd.edr_potential > 1.01 {
+                st_txt.push_str(&format!("\nEDR {:.2}/{:.2}", dd.edr_headroom, dd.edr_potential));
             }
             let suite = ScreenPrefs::shared_suite().map(cstr);
             let sp = suite.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
@@ -719,6 +726,8 @@ impl ScreenSession {
                 dd_state.metal_active,
                 dd_state.opaque,
                 dd_state.edr_active,
+                dd_state.edr_headroom,
+                dd_state.edr_potential,
                 dd_state.scale_1to1,
                 dd_state.visible_overlays,
                 dd_state.drawables,
@@ -832,7 +841,7 @@ impl ScreenSession {
                 Some(m) => guesthouse_core::screen_size::tell(&m, core_w).is_err(),
                 None => false,
             };
-            me.size_not_taken.store(not_taken, Ordering::Relaxed);
+            callbacks::record_wanted_result(&me, &wanted, not_taken);
             let ctx = Arc::into_raw(Arc::clone(&me)) as *mut c_void;
             unsafe { gh_screen_dispatch_main_async(Some(cb_refresh_ui), ctx) };
         });
@@ -964,5 +973,26 @@ impl AgentEvents for SessionAgentEvents {
         if let Some(s) = self.weak.upgrade() {
             s.refresh_ui();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dedups_wanted_screen_unless_changed_or_not_taken() {
+        let mut last = None;
+        let base = WantedScreen::wanted(1280.0, 760.0, true, 60);
+        assert!(should_send_wanted_screen(&mut last, &base, false));
+        assert!(!should_send_wanted_screen(&mut last, &base, false));
+        assert!(should_send_wanted_screen(&mut last, &base, true));
+        assert!(!should_send_wanted_screen(&mut last, &base, false));
+        let scale_changed = WantedScreen::wanted(1280.0, 760.0, false, 60);
+        assert!(should_send_wanted_screen(&mut last, &scale_changed, false));
+        let size_changed = WantedScreen::wanted(1440.0, 900.0, false, 60);
+        assert!(should_send_wanted_screen(&mut last, &size_changed, false));
+        let hz_changed = WantedScreen::wanted(1440.0, 900.0, false, 120);
+        assert!(should_send_wanted_screen(&mut last, &hz_changed, false));
     }
 }

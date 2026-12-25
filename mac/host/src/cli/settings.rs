@@ -54,8 +54,10 @@ pub fn show(machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
     writeln!(out, "Cores:           {}", machine.cores)?;
     writeln!(out, "RAM:             {} MiB", machine.memory_mb)?;
     writeln!(out, "Disk flush:      {}", machine.disk_flush.name())?;
-    if machine.kind == crate::launch::LINUX {
+    if matches!(machine.kind.as_str(), crate::launch::LINUX | crate::launch::WINDOWS) {
         writeln!(out, "TSO:             {}", machine.tso_choice.map_or("auto (off)", on_off))?;
+    }
+    if machine.kind == crate::launch::LINUX {
         if machine.nested {
             writeln!(out, "Nested:          on")?;
         }

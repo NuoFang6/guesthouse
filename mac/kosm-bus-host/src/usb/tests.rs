@@ -114,6 +114,18 @@ impl UsbHostBackend for MockBackend {
 }
 
 #[test]
+fn iokit_device_speed_maps_super_plus_by2() {
+    assert_eq!(UsbDeviceSpeed::from_iokit(0), UsbDeviceSpeed::Low);
+    assert_eq!(UsbDeviceSpeed::from_iokit(1), UsbDeviceSpeed::Full);
+    assert_eq!(UsbDeviceSpeed::from_iokit(2), UsbDeviceSpeed::High);
+    assert_eq!(UsbDeviceSpeed::from_iokit(3), UsbDeviceSpeed::Super);
+    assert_eq!(UsbDeviceSpeed::from_iokit(4), UsbDeviceSpeed::Super);
+    // kUSBDeviceSpeedSuperPlusBy2 (USB 3.2 Gen 2x2 / USB4 20 Gbps).
+    assert_eq!(UsbDeviceSpeed::from_iokit(5), UsbDeviceSpeed::Super);
+    assert_eq!(UsbDeviceSpeed::from_iokit(255), UsbDeviceSpeed::High);
+}
+
+#[test]
 fn proto_roundtrip_and_oversize_frame_rejection() {
     let req = UsbRequest::Control { handle: 7, setup: [0x80, 6, 0, 1, 0, 0, 18, 0], data_out: vec![1, 2, 3] };
     let enc = req.encode().unwrap();

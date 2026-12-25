@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-use super::osmose_drop_uses_desktop;
+use super::{apply_wanted_result, osmose_drop_uses_desktop};
+use crate::sizing::WantedScreen;
 use guesthouse_window_cells_core::{Caption, Cell, Layout, Model, Point, Rect, Size, State};
 
 fn cell(id: &str, cls: &str, focus: bool) -> Cell {
@@ -47,4 +48,19 @@ fn osmose_drop_targets_desktop_only_for_non_explorer_windows() {
     assert!(!osmose_drop_uses_desktop(true, false, legacy_explorer.cells(), &legacy_ids));
     assert!(!osmose_drop_uses_desktop(true, false, unfocused.cells(), &unfocused_ids));
     assert!(osmose_drop_uses_desktop(true, false, notepad.cells(), &notepad_ids));
+}
+
+#[test]
+fn stale_wanted_result_does_not_overwrite_newer_success() {
+    let wanted_a = WantedScreen::wanted(1280.0, 720.0, true, 60);
+    let wanted_b = WantedScreen::wanted(1440.0, 900.0, true, 120);
+    let mut last = Some(wanted_b.clone());
+
+    // Late failure for A must not match or clear B.
+    assert!(!apply_wanted_result(&mut last, &wanted_a, true));
+    assert_eq!(last.as_ref(), Some(&wanted_b));
+
+    // Failure for current B matches and clears last.
+    assert!(apply_wanted_result(&mut last, &wanted_b, true));
+    assert_eq!(last, None);
 }

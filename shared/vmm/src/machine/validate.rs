@@ -20,6 +20,42 @@ impl MachineConfig {
         Ok(())
     }
 
+    fn validate_gpu_card(&self) -> Result<(), String> {
+        if self.gpu_card.is_none() {
+            let lost = [
+                ("--gpu-card-at", self.gpu_card_at.is_some()),
+                ("--gpu-starter-handles", self.gpu_starter_handles.is_some()),
+                ("--gpu-hold-submissions", self.gpu_hold_submissions.is_some()),
+                ("--gpu-memory-mb", self.gpu_memory_mb.is_some()),
+            ];
+            return match lost.iter().find(|(_, given)| *given) {
+                Some((name, _)) => Err(format!("{name} needs --gpu-card")),
+                None => Ok(()),
+            };
+        }
+        if !cfg!(windows) {
+            return Err("--gpu-card is only for Windows hosts".to_string());
+        }
+        if self.gpu_memory_mb.is_some_and(|mb| !(1..=1 << 20).contains(&mb)) {
+            return Err("--gpu-memory-mb must be in 1..=1048576".to_string());
+        }
+        if self.hyperv == HypervMode::Off {
+            return Err("--gpu-card requires Hyper-V (cannot be combined with --hyperv off)".to_string());
+        }
+        if self.has_any_gpupv_option() {
+            return Err("--gpu-card can't be combined with --gpupv-* options".to_string());
+        }
+        if self.require_sandbox && self.gpu_starter_handles.is_none() {
+            return Err(
+                "--gpu-card doesn't go with --require-sandbox 1 without --gpu-starter-handles: that takes a \
+                 container, and in one the VMM can start no other program. Whoever starts it there starts the \
+                 one that starts the guest's programs too, and hands it over"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
     /// Validate required fields and numeric ranges before creating a VM.
     pub fn validate(&self) -> Result<(), String> {
         if self.cpus == 0 || self.cpus > 64 {
@@ -76,10 +112,13 @@ impl MachineConfig {
             }
         }
         if self.nested {
-            if !cfg!(windows) {
-                return Err("--nested is there on Windows hosts only".to_string());
+            if !cfg!(any(
+                all(windows, target_arch = "x86_64"),
+                all(target_os = "macos", target_arch = "aarch64")
+            )) {
+                return Err("--nested is supported on Windows x86_64 and macOS ARM64 hosts only".to_string());
             }
-            if self.hyperv_enabled() {
+            if cfg!(all(windows, target_arch = "x86_64")) && self.hyperv_enabled() {
                 return Err(
                     "--nested 1 and --hyperv on can't be had together, as Windows then keeps the guest's \
                             messages to the VMBus to itself"
@@ -227,6 +266,7 @@ impl MachineConfig {
         if self.has_any_gpupv_option() && self.hyperv == HypervMode::Off {
             return Err("GPU-PV options require Hyper-V (cannot be combined with --hyperv off)".to_string());
         }
+        self.validate_gpu_card()?;
         if let Some(vendor) = self.gpupv_render_vendor
             && (vendor == 0x0000 || vendor == 0xFFFF)
         {

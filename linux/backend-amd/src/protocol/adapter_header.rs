@@ -13,10 +13,8 @@
 use super::bytes::{index_xor_sum, put_dword, put_word};
 use crate::info::DeviceInfo;
 use crate::ioctl::AMD_VENDOR;
+pub use guesthouse_surface_data_core::amd::adapter::HEADER_SIZE;
 use std::sync::OnceLock;
-
-/// The header's size, which is also the shortest buffer the query takes.
-pub const HEADER_SIZE: usize = 0x960;
 
 const VERSION: usize = 0x000;
 /// 2.0, major in the high half.

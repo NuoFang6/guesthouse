@@ -514,6 +514,7 @@ impl Agent {
         let agent = self.clone();
         let id = id.to_string();
         thread::spawn(move || {
+            let _sleep_guard = super::power::SleepInhibit::acquire("Guesthouse machine install");
             agent.run_install(&id, cancel, tools);
             lock(&agent.shared.slots).entry(id).or_default().install.running = false;
         });

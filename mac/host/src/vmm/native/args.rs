@@ -290,6 +290,8 @@ pub(crate) fn command_args_with_env(
         push("--boot-order", if launch.disk_first { "hd,cd" } else { "cd,hd" }.to_owned());
     }
     if windows
+        || linux
+        || !kosm_services.input
         || launch.installer.is_some()
         || launch.disc.is_some()
         || launch.answer_disc.is_some()
@@ -364,7 +366,7 @@ pub(crate) fn command_args_with_env(
         }
     }
 
-    push("--tso", bool01(linux && launch.tso));
+    push("--tso", bool01((linux || windows) && launch.tso));
     push("--balloon", bool01(linux && launch.memory_give_back));
     if (linux && launch.nested) || env_flag_enabled(env.nested_env) {
         push("--nested", "1".to_owned());

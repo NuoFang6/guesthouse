@@ -321,6 +321,7 @@ fn on_became_showing(s: &ScreenSession) {
     if s.apps.load(Ordering::Acquire) {
         return;
     }
+    *s.last_wanted.lock().unwrap() = None;
     s.refresh_ui();
     let (mut w, mut h, mut hz, mut scale) = (0.0, 0.0, 60, 2.0);
     unsafe { gh_screen_ui_query_view_metrics(s.ui, &mut w, &mut h, &mut hz, &mut scale) };
@@ -342,6 +343,35 @@ fn on_became_showing(s: &ScreenSession) {
         .unwrap_or_default();
         unsafe { gh_screen_ui_enter_fullscreen(s.ui, cstr(&mon).as_ptr()) };
     }
+}
+
+pub(super) fn should_send_wanted_screen(
+    last: &mut Option<WantedScreen>,
+    wanted: &WantedScreen,
+    size_not_taken: bool,
+) -> bool {
+    if !size_not_taken && last.as_ref() == Some(wanted) {
+        return false;
+    }
+    *last = Some(wanted.clone());
+    true
+}
+
+pub(super) fn record_wanted_result(s: &ScreenSession, wanted: &WantedScreen, not_taken: bool) {
+    let mut last = s.last_wanted.lock().unwrap();
+    if apply_wanted_result(&mut last, wanted, not_taken) {
+        s.size_not_taken.store(not_taken, Ordering::Release);
+    }
+}
+
+fn apply_wanted_result(last: &mut Option<WantedScreen>, w: &WantedScreen, fail: bool) -> bool {
+    if last.as_ref() != Some(w) {
+        return false;
+    }
+    if fail {
+        *last = None;
+    }
+    true
 }
 
 fn send_settled_or_fixed(s: &ScreenSession, w: f64, h: f64, hz: i32, scale: f64) {
@@ -383,6 +413,11 @@ fn send_settled_or_fixed(s: &ScreenSession, w: f64, h: f64, hz: i32, scale: f64)
     };
 
     if let Some(wanted) = wanted {
+        let mut last = s.last_wanted.lock().unwrap();
+        if !should_send_wanted_screen(&mut last, &wanted, s.size_not_taken.load(Ordering::Acquire)) {
+            return;
+        }
+        drop(last);
         let arc_s = unsafe { Arc::from_raw(s as *const ScreenSession) };
         let cloned = Arc::clone(&arc_s);
         std::mem::forget(arc_s);
@@ -391,6 +426,7 @@ fn send_settled_or_fixed(s: &ScreenSession, w: f64, h: f64, hz: i32, scale: f64)
 }
 
 fn clear_to_waiting(s: &ScreenSession) {
+    *s.last_wanted.lock().unwrap() = None;
     let mut extra = Vec::new();
     {
         let mut m = s.metal.0.lock().unwrap();

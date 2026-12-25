@@ -1,5 +1,5 @@
 use super::*;
-use crate::windows::Jail;
+use crate::windows::{Container, Jail};
 use std::fs;
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -236,7 +236,7 @@ fn a_link_leads_to_no_other_file() {
     assert!(refused.to_string().contains("hard link"), "{refused}");
     assert_eq!(list(&theirs), before);
     // A program is found where Windows finds it.
-    set_for_program(&junction.join("secret"), &container, READ).unwrap();
+    set_for_program(&junction.join("secret"), Line::Of(container.bytes(), Some(READ))).unwrap();
     assert_ne!(list(&theirs), before);
     // Taking something away does no harm to the other file.
     set(&hard, Line::Of(container.bytes(), None)).unwrap();
@@ -327,4 +327,34 @@ fn a_broken_or_a_full_list_is_refused() {
     });
     assert!(full.unwrap().to_string().contains("full"));
     assert!(list.len() > (64 << 10) - 100);
+}
+
+/// Whoever denied it may have had a reason, and Windows' own lines say more than what is asked for here.
+#[test]
+fn what_a_list_says_of_a_group_stays() {
+    let folder = Folder::new();
+    let file = folder.file("program");
+    let (group, run) = (&[1, 2, 0, 0, 0, 0, 0, 15, 2, 0, 0, 0, 2, 0, 0, 0], 0x1200a9);
+    let allow = || set(&file, Line::AlsoOf(group, run)).map(|()| list(&file));
+    let theirs = "(A;;FA;;;WD)";
+    let ours = "(A;;0x1200a9;;;S-1-15-2-2)";
+    for (before, after) in [
+        (theirs.to_owned(), format!("{ours}{theirs}")),
+        (format!("{ours}{theirs}"), format!("{ours}{theirs}")),
+        (format!("{theirs}(A;;FA;;;S-1-15-2-2)"), format!("{theirs}(A;;FA;;;S-1-15-2-2)")),
+        // It has too little, or can't write, which it isn't to have anyway.
+        (format!("{theirs}(A;;FR;;;S-1-15-2-2)"), format!("{ours}{theirs}(A;;FR;;;S-1-15-2-2)")),
+        (format!("(D;;DC;;;S-1-15-2-2){theirs}"), format!("(D;;DC;;;S-1-15-2-2){ours}{theirs}")),
+    ] {
+        give_list(&file, &format!("D:P{before}"));
+        for _ in 0..2 {
+            assert_eq!(allow().unwrap(), format!("D:P{after}"), "{before}");
+        }
+    }
+    for denied in ["P(D;;FX;;;S-1-15-2-2)(A;;FA;;;WD)", "AIAR(A;;FA;;;WD)(D;ID;FA;;;S-1-15-2-2)"] {
+        give_list(&file, &format!("D:{denied}"));
+        let before = list(&file);
+        assert!(allow().unwrap_err().to_string().contains("denies it"), "{denied}");
+        assert_eq!(list(&file), before);
+    }
 }

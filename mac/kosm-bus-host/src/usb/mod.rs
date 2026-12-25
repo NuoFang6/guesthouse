@@ -49,7 +49,7 @@ impl UsbDeviceSpeed {
         match v {
             0 => Self::Low,
             1 => Self::Full,
-            3 | 4 => Self::Super,
+            3..=5 => Self::Super,
             _ => Self::High,
         }
     }

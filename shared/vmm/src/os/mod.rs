@@ -44,10 +44,10 @@ pub(crate) use windows::pipe_tests;
 pub use windows::{
     ClientProcess, PipeEnd, WakePipe, advise_anon_reclaim, advise_anon_reuse, advise_guest_ram, call_handles,
     configure_disk_nocache, create_secret, discard_guest_ram, end_if_thread_was_left_behind, frame_memory,
-    has_ram_to_spare, is_signed_by, leave_thread_behind, local_time_offset_secs, make_removable,
-    map_guest_ram, net_helper_handles, new_notify_event, on_console_end, pipe_end, reflink_file,
-    remove_opened, security, serve_pipe, serve_unbuffered_pipe, set_sparse, share_handles, signal_event,
-    take_event, tpm_handles, unmap_guest_ram,
+    gpu_starter_handles, has_ram_to_spare, is_signed_by, leave_thread_behind, local_time_offset_secs,
+    make_removable, map_guest_ram, net_helper_handles, new_notify_event, on_console_end, pipe_end,
+    reflink_file, remove_opened, security, serve_pipe, serve_unbuffered_pipe, set_sparse, share_handles,
+    signal_event, take_event, tpm_handles, unmap_guest_ram,
 };
 
 use std::fs::File;
@@ -235,6 +235,20 @@ pub fn current_thread_cpu_ns() -> u64 {
 #[inline]
 pub fn apply_vcpu_thread_qos() -> bool {
     imp::apply_vcpu_thread_qos()
+}
+
+/// Query host CPU cache geometry for ACPI `PPTT` table generation.
+#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+#[inline]
+pub(crate) fn host_cache_geometry() -> crate::acpi::AcpiCacheGeometry {
+    #[cfg(target_os = "macos")]
+    {
+        imp::host_cache_geometry()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        crate::acpi::AcpiCacheGeometry::default()
+    }
 }
 
 #[cfg(test)]
