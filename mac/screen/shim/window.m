@@ -105,6 +105,43 @@ bool gh_screen_test_drag_boundary(void) {
     uint32_t _ddDrawableH;
     uint32_t _ddScreenW;
     uint32_t _ddScreenH;
+    uint32_t _ddSafeW;
+    uint32_t _ddSafeH;
+}
+
+- (void)invalidateWindowResources {
+    [_displayLink invalidate];
+    _displayLink = nil;
+    for (id obs in _windowObservers) {
+        [NSNotificationCenter.defaultCenter removeObserver:obs];
+    }
+    [_windowObservers removeAllObjects];
+    if (_hoverMonitor) {
+        [NSEvent removeMonitor:_hoverMonitor];
+        _hoverMonitor = nil;
+    }
+}
+
+- (void)dealloc {
+    for (id obs in _windowObservers) {
+        [NSNotificationCenter.defaultCenter removeObserver:obs];
+    }
+    [_windowObservers removeAllObjects];
+    CADisplayLink *dl = _displayLink;
+    _displayLink = nil;
+    id hm = _hoverMonitor;
+    _hoverMonitor = nil;
+    if (dl || hm) {
+        void (^releaseMain)(void) = ^{
+            [dl invalidate];
+            if (hm) [NSEvent removeMonitor:hm];
+        };
+        if ([NSThread isMainThread]) {
+            releaseMain();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), releaseMain);
+        }
+    }
 }
 
 - (instancetype)initWithTitle:(NSString *)title callbacks:(GHScreenCallbacks)cb {
@@ -163,6 +200,16 @@ bool gh_screen_test_drag_boundary(void) {
     CGFloat scale = win ? win.backingScaleFactor : (scr ? scr.backingScaleFactor : 1.0);
     uint32_t sw = scr ? (uint32_t)llround(scr.frame.size.width * scale) : 0;
     uint32_t sh = scr ? (uint32_t)llround(scr.frame.size.height * scale) : 0;
+    NSEdgeInsets insets = NSEdgeInsetsZero;
+    if (scr) {
+        if (@available(macOS 12.0, *)) {
+            insets = scr.safeAreaInsets;
+        }
+    }
+    CGFloat safePtsW = scr ? MAX(0.0, scr.frame.size.width - insets.left - insets.right) : 0.0;
+    CGFloat safePtsH = scr ? MAX(0.0, scr.frame.size.height - insets.top - insets.bottom) : 0.0;
+    uint32_t safeW = scr ? (uint32_t)llround(safePtsW * scale) : 0;
+    uint32_t safeH = scr ? (uint32_t)llround(safePtsH * scale) : 0;
     CGFloat curEdr = scr ? scr.maximumExtendedDynamicRangeColorComponentValue : 1.0;
     CGFloat potEdr = scr ? scr.maximumPotentialExtendedDynamicRangeColorComponentValue : 1.0;
     float edrHeadroom = (isfinite(curEdr) && curEdr >= 1.0) ? (float)curEdr : 1.0f;
@@ -183,6 +230,8 @@ bool gh_screen_test_drag_boundary(void) {
     _ddDrawableH = dh;
     _ddScreenW = sw;
     _ddScreenH = sh;
+    _ddSafeW = safeW;
+    _ddSafeH = safeH;
     os_unfair_lock_unlock(&_ddLock);
 }
 
@@ -192,9 +241,12 @@ bool gh_screen_test_drag_boundary(void) {
     GHDirectDisplayState st = _ddCache;
     uint32_t dw = _ddDrawableW, dh = _ddDrawableH;
     uint32_t sw = _ddScreenW, sh = _ddScreenH;
+    uint32_t safeW = _ddSafeW, safeH = _ddSafeH;
     os_unfair_lock_unlock(&_ddLock);
     bool picMatches = (picW > 0 && picH > 0 && dw == picW && dh == picH);
-    bool screenMatches = (!st.fullscreen || (sw > 0 && sh > 0 && dw == sw && dh == sh));
+    bool matchesFull = (sw > 0 && sh > 0 && dw == sw && dh == sh);
+    bool matchesSafe = (safeW > 0 && safeH > 0 && dw == safeW && dh == safeH);
+    bool screenMatches = (!st.fullscreen || matchesFull || matchesSafe);
     st.scale_1to1 = picMatches && screenMatches;
     st.ready = st.fullscreen && st.metal_active && st.opaque && st.visible_overlays == 0 && st.scale_1to1;
     *outState = st;
@@ -404,6 +456,7 @@ bool gh_screen_test_drag_boundary(void) {
     watch(NSWindowDidChangeScreenNotification, ^(GHScreenView *v) {
         if (v.displayLink && v.window) [v refreshDisplayLinkRate:v.displayLink forWindow:v.window];
         [v updateLayerGeometry];
+        [v.pillView layoutPanels];
         [v.fastInput updateGeometry];
         [v emitSizeSettled];
     });
@@ -413,6 +466,23 @@ bool gh_screen_test_drag_boundary(void) {
         [v.fastInput updateGeometry];
         [v emitSizeSettled];
     });
+    {
+        id token = [NSNotificationCenter.defaultCenter
+            addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                        object:NSApp
+                         queue:NSOperationQueue.mainQueue
+                    usingBlock:^(NSNotification *n) {
+                        (void)n;
+                        GHScreenView *v = weakSelf;
+                        if (!v) return;
+                        if (v.displayLink && v.window) [v refreshDisplayLinkRate:v.displayLink forWindow:v.window];
+                        [v updateLayerGeometry];
+                        [v.pillView layoutPanels];
+                        [v.fastInput updateGeometry];
+                        [v emitSizeSettled];
+                    }];
+        [_windowObservers addObject:token];
+    }
     watch(NSWindowDidEnterFullScreenNotification, ^(GHScreenView *v) {
         v.isFullscreen = YES;
         [v.pillView setFullscreen:YES];

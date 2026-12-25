@@ -136,6 +136,7 @@ void GHAppsApplicationActiveChanged(BOOL active, GHScreenCallbacks cb);
 @property (nonatomic, strong) NSTextField *viewerLabel;
 - (instancetype)initWithTitle:(nullable NSString *)title callbacks:(GHScreenCallbacks)cb;
 - (void)refreshDirectDisplaySnapshot;
+- (void)invalidateWindowResources;
 - (void)readDirectDisplayStateForPictureWidth:(uint32_t)picW height:(uint32_t)picH outState:(GHDirectDisplayState *)outState;
 @end
 

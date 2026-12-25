@@ -203,6 +203,30 @@ pub fn without_private_fields(text: &str) -> String {
     serde_json::to_string_pretty(&serde_json::Value::Object(fields)).unwrap_or_default() + "\n"
 }
 
+/// Formats Apple Silicon performance core tiers (e.g. `2 Super, 4 Performance, 6 Efficiency`).
+fn format_core_tiers<F>(sysctl: F) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let n: usize = sysctl("hw.nperflevels")?.trim().parse().ok()?;
+    if n == 0 {
+        return None;
+    }
+    let mut tiers = Vec::new();
+    for i in 0..n.min(8) {
+        let name = sysctl(&format!("hw.perflevel{i}.name")).map(|s| s.trim().to_owned()).unwrap_or_default();
+        let count = sysctl(&format!("hw.perflevel{i}.physicalcpu"))
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&c| c > 0);
+        if let Some(count) = count {
+            if !name.is_empty() {
+                tiers.push(format!("{count} {name}"));
+            }
+        }
+    }
+    (!tiers.is_empty()).then(|| tiers.join(", "))
+}
+
 /// The Mac, as the facts say it: its model, chip, system, memory and processors, and the app's and
 /// the core's versions. No serial number, no hardware UUID and no names.
 fn facts(request: &Request) -> String {
@@ -217,6 +241,9 @@ fn facts(request: &Request) -> String {
     line("Model", ask("/usr/sbin/sysctl", &["-n", "hw.model"]));
     line("Chip", ask("/usr/sbin/sysctl", &["-n", "machdep.cpu.brand_string"]));
     line("Processors", ask("/usr/sbin/sysctl", &["-n", "hw.ncpu"]));
+    if let Some(tiers) = format_core_tiers(|key| run_limited("/usr/sbin/sysctl", &["-n", key])) {
+        line("Core tiers", tiers);
+    }
     line("Memory", format!("{} GB", memory / (1 << 30)));
     line("macOS", ask("/usr/bin/sw_vers", &["-productVersion"]));
     line("macOS build", ask("/usr/bin/sw_vers", &["-buildVersion"]));
@@ -338,6 +365,35 @@ mod crash_names {
         }
         for name in ["mediaanalysisd-2026-12-12-101010.ips", "guesthouse-agent-2026-12-12-101010.diag"] {
             assert!(!is_ours(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn core_tiers_formats_perflevels_and_skips_when_missing_or_zero() {
+        let tiers = super::format_core_tiers(|key| match key {
+            "hw.nperflevels" => Some("3\n".to_owned()),
+            "hw.perflevel0.name" => Some("Super\n".to_owned()),
+            "hw.perflevel0.physicalcpu" => Some("2\n".to_owned()),
+            "hw.perflevel1.name" => Some("Performance\n".to_owned()),
+            "hw.perflevel1.physicalcpu" => Some("4\n".to_owned()),
+            "hw.perflevel2.name" => Some("Efficiency\n".to_owned()),
+            "hw.perflevel2.physicalcpu" => Some("6\n".to_owned()),
+            _ => None,
+        });
+        assert_eq!(tiers.as_deref(), Some("2 Super, 4 Performance, 6 Efficiency"));
+        assert_eq!(super::format_core_tiers(|_| None), None);
+        assert_eq!(super::format_core_tiers(|_| Some("0\n".to_owned())), None);
+    }
+
+    #[test]
+    fn facts_includes_core_tiers_when_host_reports_perflevels() {
+        let out = super::facts(&super::Request::default());
+        assert!(out.contains("Processors:"));
+        if super::run_limited("/usr/sbin/sysctl", &["-n", "hw.nperflevels"])
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .is_some_and(|n| n > 0)
+        {
+            assert!(out.contains("Core tiers:"), "expected Core tiers line in:\n{out}");
         }
     }
 }
