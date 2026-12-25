@@ -7,6 +7,7 @@ use crate::firmware::{format_of, settings_format};
 use crate::guest_memory::WINDOW_GIB;
 use crate::share::Access;
 use crate::text::qemu_value;
+use guesthouse_daemon::guest_memory::{WINDOW_SIZE, window_base};
 use guesthouse_daemon::handover::Part;
 use std::path::{Path, PathBuf};
 
@@ -20,8 +21,6 @@ const NO_NESTED_VIRTUALIZATION: &str = ",-svm,-vmx";
 const VGPU_INSTANCE: &str = "7a1e2f30-4c55-4d6e-9f10-0123456789ab";
 /// The guest's graphics kernel looks for this fixed instance on the global channel.
 const GLOBAL_INSTANCE: &str = "711dad3a-73ce-468b-90a9-ede6906841b2";
-const VMBUS_WINDOW_BASE: &str = "0x10000000000";
-const VMBUS_WINDOW_SIZE: &str = "0x1000000000";
 /// Bit 0 makes the guest list the pages the GPU maps instead of using a GPADL.
 const HOST_CAPABILITIES: u32 = 1;
 /// The interface version the render device tells the guest, which is the newest whose questions
@@ -223,6 +222,8 @@ impl VmPlan {
     }
 
     fn gpu_arguments(&self) -> Vec<String> {
+        // KVM must be able to map the entire window at the same GPA the daemon uses.
+        let window_base = window_base();
         let disc = self.driver_disc.as_ref().or(self.tools_disc.as_ref());
         let tools = disc.map_or_else(String::new, |path| path.display().to_string());
         let mut arguments = Vec::new();
@@ -240,7 +241,7 @@ impl VmPlan {
             "-device",
             "ide-cd,bus=ahci.2,drive=cd1",
             "-device",
-            &format!("vmbus-bridge,mmio-base={VMBUS_WINDOW_BASE},mmio-size={VMBUS_WINDOW_SIZE}"),
+            &format!("vmbus-bridge,mmio-base={window_base:#x},mmio-size={WINDOW_SIZE:#x}"),
             // Windows keeps its clock on the host's through this. OpenGL needs the two close.
             "-device",
             "hv-timesync",
@@ -254,7 +255,7 @@ impl VmPlan {
             ),
             "-device",
             &format!(
-                "gpupv-global,chardev=gpg,instanceid={GLOBAL_INSTANCE},iomem=gpio,iomem-base={VMBUS_WINDOW_BASE}"
+                "gpupv-global,chardev=gpg,instanceid={GLOBAL_INSTANCE},iomem=gpio,iomem-base={window_base:#x}"
             ),
             "-chardev",
             &self.client_socket("gpv", VGPU_SOCKET),
