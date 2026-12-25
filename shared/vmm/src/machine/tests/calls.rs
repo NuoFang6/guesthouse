@@ -3,10 +3,7 @@ use super::super::*;
 
 #[test]
 fn calls_to_the_guest_need_a_port_and_pipes_and_the_vmbus() {
-    let parse = |more: &[&str]| {
-        let args = ["--run-dir", "/tmp/r", "--kernel", "/vmlinuz"];
-        MachineConfig::parse_args(args.iter().chain(more).copied())
-    };
+    let parse = |more: &[&str]| MachineConfig::parse_args(super::WITH_FIRMWARE.iter().chain(more).copied());
     let (port, pipes, bus) =
         (["--call-port", "22"], ["--call-handles", "from=4,to=8;from=12,to=16"], ["--hyperv", "on"]);
     for wrong in ["0", "-1", "4294967296", "p"] {

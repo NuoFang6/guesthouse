@@ -927,8 +927,8 @@ fn cli_parser_validates_ipa_bits_override_and_ram_ceiling() {
 #[test]
 fn a_net_helper_that_runs_already_was_told_what_the_guest_may_reach() {
     let parse = |more: &[&str]| {
-        let args = ["--run-dir", "/tmp/r", "--kernel", "/vmlinuz", "--net-helper-handles", "section=4"];
-        MachineConfig::parse_args(args.iter().chain(more).copied())
+        let args = ["--net-helper-handles", "section=4"];
+        MachineConfig::parse_args(super::WITH_FIRMWARE.iter().chain(&args).chain(more).copied())
     };
     if !cfg!(windows) {
         assert!(parse(&[]).err().unwrap().contains("only taken on Windows"));
@@ -948,8 +948,8 @@ fn a_net_helper_that_runs_already_was_told_what_the_guest_may_reach() {
 #[test]
 fn memory_for_pictures_is_a_handle_s_number_beside_the_pipe_that_tells_of_them() {
     let parse = |more: &[&str]| {
-        let args = ["--run-dir", "/tmp/r", "--kernel", "/vmlinuz", "--frame-memory"];
-        MachineConfig::parse_args(args.iter().chain(more).copied())
+        let args = super::WITH_FIRMWARE.iter().chain(&["--frame-memory"]);
+        MachineConfig::parse_args(args.chain(more).copied())
     };
     let sock = ["284", "--frame-sock", r"\\.\pipe\LOCAL\f"];
     assert!(parse(&["memory"]).err().unwrap().contains("invalid --frame-memory 'memory'"));
@@ -982,8 +982,8 @@ fn the_console_log_leaves_out_a_text_of_one_line() {
 
 #[test]
 fn a_guest_is_kept_to_its_host_only_where_the_vmm_starts_the_network() {
-    let args = ["--run-dir", "/tmp/r", "--kernel", "/vmlinuz", "--net-restrict", "1"];
-    let parsed = MachineConfig::parse_args(args);
+    let args = super::WITH_FIRMWARE.iter().chain(&["--net-restrict", "1"]);
+    let parsed = MachineConfig::parse_args(args.copied());
     if cfg!(windows) {
         let CliParseOutcome::Run(cfg) = parsed.unwrap() else { panic!("expected Run") };
         assert!(cfg.net_restrict && !MachineConfig::default().net_restrict);
