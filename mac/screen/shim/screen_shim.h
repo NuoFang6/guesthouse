@@ -120,6 +120,8 @@ typedef struct {
     bool vsync;
     bool metal_cursor;
     bool ready;
+    float edr_headroom;
+    float edr_potential;
 } GHDirectDisplayState;
 
 void gh_screen_ui_direct_display_state(GHScreenUI *ui, uint32_t pic_w, uint32_t pic_h, GHDirectDisplayState *out);
