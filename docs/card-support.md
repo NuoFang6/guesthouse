@@ -25,9 +25,11 @@ On a Windows host's own VMM (`--gpu-card nvidia`) one NVIDIA card has been tried
 
 #### Memory Clock Speeds
 
-During [remote view](remote-view.md) on Linux, Guesthouse raises NVIDIA memory clocks to reduce encode latency (avoiding 20-40 ms stalls). Disable this in the VM's advanced settings (`Full Memory Clock While Viewed`) or with `guesthouse-vm set NAME stream-clocks off`.
+During [remote view](remote-view.md) on Linux, Guesthouse raises NVIDIA memory clocks to reduce encode latency (avoiding 20-40 ms stalls). Disable this in the VM's advanced settings (`Full Memory Clock While Viewed`) or with `guesthouse-vm set NAME stream-clocks off`. This should be disabled if you manage the clock speeds yourself.
 
 Clock locking uses a privileged helper installed at `/usr/local/libexec/guesthouse/guesthouse-clock-helper` (or `/run/wrappers/bin` on NixOS).
+
+The drawback to having this enabled is power cost.
 
 | Card | Enabled | Disabled |
 |---|---|---|
@@ -138,15 +140,36 @@ Target Windows guest driver: `32.0.101.9175` (`gfx_win_101.9175.exe`). Lunar Lak
 
 ### Intel Debugging
 
-1. Download Intel driver `32.0.101.9175` (`gfx_win_101.9175.exe`).
-2. Create a Windows guest with that installer selected.
-3. Capture host logs when reporting issues (see [`intel-debugging.md`](intel-debugging.md)).
+For a quick summary on testing and reporting Guesthouse on an Intel card, you can do the following:
+
+1. Download Intel's graphics driver `32.0.101.9175` for Arc from Intel's site, specifically `gfx_win_101.9175.exe`.
+2. Create a new Windows guest in Guesthouse and select the downloaded driver for the GPU. Let it install Windows and the graphics driver.
+3. After it's done, start the virtual machine and let it sit for 1-2 minutes. If the GPU fails, the guest falls back to software rendering.
+4. Open a terminal and run the following, where `MACHINE` is the name of the guest's folder in `~/.local/share/guesthouse/machines` or your chosen folder:
+
+   ```sh
+   # This makes the guest run a series of tests, attempting to use all APIs (OpenGL, OpenCL, Vulkan, Direct3D), and run dxdiag
+   # It can take up to 15 minutes to complete
+   ~/.local/lib/guesthouse/current/guesthouse-task dxdiag MACHINE
+   ```
+
+5. Once done, four files are in `test-report` in the machine's folder: `api-check.txt`, `dxdiag.txt`, `daemon.out` and `intel-probe.txt`.
+6. Open a [report](https://github.com/ruxnlabs/guesthouse/issues/new/choose) with all four files.
+
+If the terminal reports that the agent failed, the guest has likely frozen or stopped responding. In this case, find `daemon.out` in `$XDG_RUNTIME_DIR/guesthouse/run` (usually `/run/user/1000/guesthouse/run`) and attach it with `api-check.txt` instead.
+
+For extended debugging information and testing, see [Extended Intel Debugging](intel-debugging.md), and specifically [Trying it](intel-debugging.md#trying-it).
 
 ### Intel Compatibility
 
 | API / Feature | Status |
 |---|---|
 | Desktop | Experimental |
+| HDR | Unknown |
+| Direct3D 11 | Works |
+| Direct3D 12 | Works |
+| Vulkan | Works |
+| OpenGL | Unknown |
 | OpenCL | Works |
 | Hardware Video Decode | Unknown |
 
