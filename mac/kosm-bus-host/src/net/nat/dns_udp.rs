@@ -420,8 +420,7 @@ mod wake_tests {
             refreshed_on_err: true,
             refreshed_changed: true,
         };
-        let stub = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let entry_fd = crate::fd::OwnedFd::from(stub);
+        let entry_fd = open_udp_client(false, None).unwrap();
         let id = nat.engine.alloc_id();
         nat.engine.dns_pending.insert(
             id,
