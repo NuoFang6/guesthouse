@@ -323,6 +323,7 @@ fn run_worker(spec: WorkerSpec, shared: Arc<RunShared>) {
     let started = Instant::now();
     let mut cancelled: Option<Instant> = None;
     let mut next_cancel_check = Instant::now();
+    let mut last_stderr_len: u64 = 0;
 
     loop {
         if shared.is_stopped() {
@@ -353,9 +354,13 @@ fn run_worker(spec: WorkerSpec, shared: Arc<RunShared>) {
                     return;
                 }
                 if cancelled.is_none() && Instant::now() >= next_cancel_check {
-                    let stderr = read_capped_log(&paths.stderr, MAX_LOG_BYTES);
-                    if stderr_canceled(&stderr) {
-                        cancelled = Some(Instant::now());
+                    let stderr_len = fs::metadata(&paths.stderr).map(|m| m.len()).unwrap_or(0);
+                    if stderr_len != last_stderr_len {
+                        last_stderr_len = stderr_len;
+                        let stderr = read_capped_log(&paths.stderr, MAX_LOG_BYTES);
+                        if stderr_canceled(&stderr) {
+                            cancelled = Some(Instant::now());
+                        }
                     }
                     next_cancel_check = Instant::now() + CANCEL_CHECK_INTERVAL;
                 }

@@ -21,7 +21,7 @@ const POLL_RUN_EVERY: Duration = Duration::from_millis(500);
 
 impl Performance {
     pub(super) fn start_run(&mut self, cx: &mut Context<Self>) {
-        if self.is_running() || self.look.is_looking() {
+        if self.is_running() || self.forgetting || self.look.is_looking() {
             return;
         }
         let Some(Some(install)) = self.install.clone() else { return };
@@ -34,7 +34,7 @@ impl Performance {
     }
 
     pub(super) fn start_run_all(&mut self, cx: &mut Context<Self>) {
-        if self.is_running() || self.look.is_looking() {
+        if self.is_running() || self.forgetting || self.look.is_looking() {
             return;
         }
         let Some(Some(install)) = self.install.clone() else { return };

@@ -60,6 +60,7 @@ pub struct Performance {
     pub(super) run_info: Option<String>,
     pub(super) warning: Option<String>,
     pub(super) confirm_forget: bool,
+    pub(super) forgetting: bool,
     copied: bool,
     copy_generation: u64,
 }
@@ -87,6 +88,7 @@ impl Performance {
             run_info: None,
             warning: None,
             confirm_forget: false,
+            forgetting: false,
             copied: false,
             copy_generation: 0,
         }
@@ -100,7 +102,7 @@ impl Performance {
 
     /// Whether "Look again" is enabled right now (neither a benchmark nor a look is running).
     pub fn can_refresh(&self) -> bool {
-        self.look.can_refresh(self.is_running())
+        !self.forgetting && self.look.can_refresh(self.is_running())
     }
 
     /// Loads once when the page is first shown; leaving the page leaves any active run going.
@@ -122,6 +124,9 @@ impl Performance {
     /// Re-reads system facts, graphics API support, GravityMark installation and saved results
     /// off the window's thread. Does nothing while a look or benchmark is already running.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.forgetting {
+            return;
+        }
         let Some(tokens) = self.look.begin(self.is_running()) else {
             return;
         };
@@ -255,7 +260,7 @@ impl Performance {
     }
 
     fn forget_click(&mut self, cx: &mut Context<Self>) {
-        if self.is_running() {
+        if self.is_running() || self.forgetting {
             return;
         }
         if !self.confirm_forget {
@@ -264,6 +269,7 @@ impl Performance {
             return;
         }
         self.confirm_forget = false;
+        self.forgetting = true;
         self.warning = None;
         // Any in-flight look's saved results are now stale and must not overwrite the forget.
         self.look.invalidate_results();
@@ -279,6 +285,7 @@ impl Performance {
                 })
                 .await;
             let _ = this.update(cx, |perf, cx| {
+                perf.forgetting = false;
                 match gone {
                     Ok(()) => {
                         perf.results.clear();
@@ -408,7 +415,7 @@ impl Render for Performance {
             let on_copy: OnClick = Box::new(cx.listener(|perf, _, _, cx| perf.copy_results(cx)));
             let forget = (!self.results.is_empty()).then(|| {
                 let on_forget: OnClick = Box::new(cx.listener(|perf, _, _, cx| perf.forget_click(cx)));
-                (self.confirm_forget, !self.is_running(), on_forget)
+                (self.confirm_forget, !self.is_running() && !self.forgetting, on_forget)
             });
             parts.push(cards::bottom_actions(forget, can_copy, self.copied, on_copy, &p));
         }
