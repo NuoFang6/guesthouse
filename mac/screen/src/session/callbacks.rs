@@ -358,13 +358,20 @@ pub(super) fn should_send_wanted_screen(
 }
 
 pub(super) fn record_wanted_result(s: &ScreenSession, wanted: &WantedScreen, not_taken: bool) {
-    s.size_not_taken.store(not_taken, Ordering::Release);
-    if not_taken {
-        let mut last = s.last_wanted.lock().unwrap();
-        if last.as_ref() == Some(wanted) {
-            *last = None;
-        }
+    let mut last = s.last_wanted.lock().unwrap();
+    if apply_wanted_result(&mut last, wanted, not_taken) {
+        s.size_not_taken.store(not_taken, Ordering::Release);
     }
+}
+
+fn apply_wanted_result(last: &mut Option<WantedScreen>, w: &WantedScreen, fail: bool) -> bool {
+    if last.as_ref() != Some(w) {
+        return false;
+    }
+    if fail {
+        *last = None;
+    }
+    true
 }
 
 fn send_settled_or_fixed(s: &ScreenSession, w: f64, h: f64, hz: i32, scale: f64) {
