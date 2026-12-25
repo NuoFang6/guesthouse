@@ -251,6 +251,7 @@ mod tests {
             };
             state.battery_percent = state.battery_percent.min(100);
             if !state.battery_present {
+                state.battery_percent = 100;
                 state.charging = false;
                 state.critical = false;
             }

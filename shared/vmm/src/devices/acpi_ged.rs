@@ -35,6 +35,7 @@ const REG_BPRE: u64 = 0x10;
 fn normalize_power_state(mut state: PowerState) -> PowerState {
     state.battery_percent = state.battery_percent.min(100);
     if !state.battery_present {
+        state.battery_percent = 100;
         state.charging = false;
         state.critical = false;
     }
@@ -381,5 +382,24 @@ mod tests {
         };
         assert_eq!(ged.set_power_state(discharging_crit), discharging_crit);
         assert_eq!(ged.read(0x08, 4), 0x05);
+        assert_eq!(ged.read(0x00, 4), u64::from(ACPI_GED_EVT_POWER_STATUS));
+        let _ = irq.take_events();
+
+        // Partial transition to absent battery normalizes battery_percent to 100 so a follow-up
+        // AC-only default update does not emit a spurious status IRQ.
+        let removed = PowerState {
+            ac_online: true,
+            battery_present: false,
+            battery_percent: 42,
+            charging: false,
+            critical: false,
+        };
+        assert_eq!(ged.set_power_state(removed), PowerState::default());
+        assert_eq!(ged.read(0x0C, 4), 10_000);
+        assert_eq!(ged.read(0x00, 4), u64::from(ACPI_GED_EVT_POWER_STATUS | ACPI_GED_EVT_BATTERY_PRESENCE));
+        let _ = irq.take_events();
+        assert_eq!(ged.set_power_state(PowerState::default()), PowerState::default());
+        assert_eq!(ged.pending_events(), 0);
+        assert!(irq.take_events().is_empty());
     }
 }
