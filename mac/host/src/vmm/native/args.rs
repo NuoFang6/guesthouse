@@ -360,7 +360,7 @@ pub(crate) fn command_args_with_env(
         }
     }
 
-    push("--tso", bool01(linux && launch.tso));
+    push("--tso", bool01((linux || windows) && launch.tso));
     push("--balloon", bool01(linux && launch.memory_give_back));
     if launch.manual_linux {
         push("--serial-sock", run_dir.join("serial.sock").display().to_string());
