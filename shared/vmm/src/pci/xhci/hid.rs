@@ -123,9 +123,8 @@ const TABLET_REPORT_DESC: &[u8] = &[
     0xc0, // End Collection
 ];
 
-/// The window of a Linux or Windows host sends the side buttons, the keypad and whole clicks through these
-/// devices. Guests on a Mac keep the devices they had.
-pub(super) const WINDOW_INPUT: bool = cfg!(any(target_os = "linux", windows));
+/// Host windows send the side buttons, keypad, ISO key 86, and whole clicks through these devices.
+pub(super) const WINDOW_INPUT: bool = true;
 const TABLET_BUTTONS: u8 = if WINDOW_INPUT { 5 } else { 3 };
 
 /// Relative USB HID mouse, as QEMU's `usb-mouse` (4 bytes: buttons, x i8, y i8, wheel i8).
@@ -815,7 +814,6 @@ mod tests {
         tablet.set_button(99, true);
         assert_eq!(next_buttons(&mut tablet), 0);
     }
-    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn each_button_has_its_own_bit_by_either_numbering() {
         // Left, right, middle, back, forward: the order of the bits.
@@ -830,7 +828,6 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn the_keys_of_a_whole_keyboard_have_usages_and_no_two_the_same() {
         // F1 to F12, the letters and digits, the keypad, and the 105th key, which German has < and > on.
