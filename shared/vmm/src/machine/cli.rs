@@ -660,8 +660,8 @@ Options:
   --smbios-oem <str>              Append SMBIOS Type 11 OEM string, e.g. ds=nocloud (repeatable)
   --run-dir <path>                Runtime directory (default for vmm.sock, vmm.pid, console.log)
   --cpus <N>                      Number of vCPUs (1..=64, default: 4)
-  --nested <0|1>                  Let the guest run virtual machines itself (Windows hosts only, default: 0). It
-                                  can't have --hyperv on then
+  --nested <0|1>                  Let the guest run virtual machines itself (Windows x86_64 and macOS ARM64 HVF
+                                  EL2 hosts only, default: 0). On Windows it can't have --hyperv on then
   --memory-mb <MiB>               Guest RAM size in MiB (default: 2048)
   --ipa-bits <36|40>              Guest IPA width override, macOS only (default: host max up to 40)
   --code <path>                   Read-only UEFI code flash image (edk2-aarch64-code.fd)

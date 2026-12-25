@@ -655,8 +655,14 @@ fn a_guest_with_vms_of_its_own_has_no_vmbus() {
             let refused = parse(&[&["--nested", "1"], &with_a_bus[..]].concat()).unwrap_err();
             assert!(refused.contains("--hyperv on"), "{refused}");
         }
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        assert_eq!(parse(&["--nested", "1"]), Ok(true));
     } else {
-        assert!(parse(&["--nested", "1"]).unwrap_err().contains("Windows hosts only"));
+        assert!(
+            parse(&["--nested", "1"])
+                .unwrap_err()
+                .contains("--nested is supported on Windows x86_64 and macOS ARM64 hosts only")
+        );
     }
 }
 

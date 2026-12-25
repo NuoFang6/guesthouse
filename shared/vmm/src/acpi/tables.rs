@@ -11,9 +11,9 @@ use crate::acpi::{AcpiBlobs, AcpiConfig, AcpiGicMsiMode};
 pub use crate::arch::aarch64::hyperv::HYPERV_ARM64_VENDOR_ID as HYPERVISOR_VENDOR_ID_MSHV;
 use crate::arch::aarch64::kvm_layout::arm64_kvm_mpidr;
 use crate::layout::{
-    GICD_BASE, GICM_BASE, GICR_BASE, GICR_SIZE, GICR_STRIDE, INTID_PL011, INTID_PMU, INTID_TIMER_NS_EL1,
-    INTID_TIMER_NS_EL2, INTID_TIMER_S_EL1, INTID_TIMER_VIRT, MSI_INTID_BASE, MSI_INTID_COUNT, PL011_BASE,
-    PL011_SIZE, TPM_CRB_CTRL_AREA_IPA,
+    GICD_BASE, GICM_BASE, GICR_BASE, GICR_SIZE, GICR_STRIDE, INTID_GIC_MAINT, INTID_PL011, INTID_PMU,
+    INTID_TIMER_NS_EL1, INTID_TIMER_NS_EL2, INTID_TIMER_S_EL1, INTID_TIMER_VIRT, MSI_INTID_BASE,
+    MSI_INTID_COUNT, PL011_BASE, PL011_SIZE, TPM_CRB_CTRL_AREA_IPA,
 };
 
 /// 6-byte ACPI OEM identifier shared across RSDP and SDT headers.
@@ -152,8 +152,9 @@ fn append_fadt(blob: &mut Vec<u8>, linker: &mut BiosLinker, dsdt_offset: u32, cf
     push_gas(blob, GAS_SYSTEM_MEMORY, 0, 0, 0, 0);
     // Offset 128 (1B): RESET_VALUE.
     blob.push(0);
-    // Offset 129 (2B): ARM_BOOT_ARCH = PSCI_COMPLIANT | PSCI_USE_HVC.
-    let arm_boot_arch = FADT_ARM_PSCI_COMPLIANT | FADT_ARM_PSCI_USE_HVC;
+    // Offset 129 (2B): ARM_BOOT_ARCH = PSCI_COMPLIANT (SMC when EL2 is enabled, else | PSCI_USE_HVC).
+    let arm_boot_arch =
+        if cfg.el2 { FADT_ARM_PSCI_COMPLIANT } else { FADT_ARM_PSCI_COMPLIANT | FADT_ARM_PSCI_USE_HVC };
     blob.extend_from_slice(&arm_boot_arch.to_le_bytes());
     // Offset 131 (1B): FADT Minor Version = 4 (ACPI 6.4).
     blob.push(4);
@@ -211,7 +212,9 @@ fn append_madt(blob: &mut Vec<u8>, linker: &mut BiosLinker, cfg: &AcpiConfig) ->
     //   discovers each redistributor via `GICR_TYPER.Affinity_Value` rather than hardcoded offsets.
     // - `Performance Interrupt GSIV` = `INTID_PMU` (23), matching `ID_AA64DFR0_EL1.PMUVer = 1`
     //   and `HV_GIC_INT_PERFORMANCE_MONITOR`.
-    // - `VGIC Maintenance IRQ` = `0` because EL2 nested virtualization is disabled.
+    // - `VGIC Maintenance IRQ` = `INTID_GIC_MAINT` (25) when EL2 nested virtualization is enabled,
+    //   else `0`.
+    let vgic_maint_irq = if cfg.el2 { INTID_GIC_MAINT } else { 0 };
     for cpu in 0..cfg.num_cpus {
         let gicc_start = blob.len();
         blob.push(MADT_TYPE_GICC);
@@ -226,7 +229,7 @@ fn append_madt(blob: &mut Vec<u8>, linker: &mut BiosLinker, cfg: &AcpiConfig) ->
         blob.extend_from_slice(&0u64.to_le_bytes()); // Physical Base Address (GICv2 only)
         blob.extend_from_slice(&0u64.to_le_bytes()); // GICV
         blob.extend_from_slice(&0u64.to_le_bytes()); // GICH
-        blob.extend_from_slice(&0u32.to_le_bytes()); // VGIC Maintenance IRQ (0: EL2 disabled)
+        blob.extend_from_slice(&vgic_maint_irq.to_le_bytes()); // VGIC Maintenance IRQ
         blob.extend_from_slice(&0u64.to_le_bytes()); // GICR Base Address (0: Type 0x0E discovery)
         let mpidr = match cfg.gic_msi {
             AcpiGicMsiMode::MsiFrame => u64::from(cpu),

@@ -110,6 +110,16 @@ impl Machine {
         vm_cfg
             .set_ipa_size(ipa_layout.ipa_bits)
             .map_err(|e| format!("set_ipa_size({}): {e}", ipa_layout.ipa_bits))?;
+        if cfg.nested {
+            let supported =
+                VmConfig::el2_supported().map_err(|e| format!("hv_vm_config_get_el2_supported: {e}"))?;
+            if !supported {
+                return Err(
+                    "--nested 1 requires HVF EL2 support, which is not available on this Mac".to_string()
+                );
+            }
+            vm_cfg.set_el2_enabled(true).map_err(|e| format!("set_el2_enabled(true): {e}"))?;
+        }
         let vm = Arc::new(Vm::create(Some(&vm_cfg)).map_err(|e| format!("hv_vm_create: {e}"))?);
 
         // 2. Create in-kernel GICv3 controller.
@@ -167,6 +177,7 @@ impl Machine {
             bootargs: None,
             kaslr_seed: Some(u64::from_le_bytes(kaslr_bytes)),
             ipa_layout,
+            el2: cfg.nested,
         })?;
         mem.write_bytes(DTB_GPA, &dtb).ok_or_else(|| "failed to write DTB into guest RAM".to_string())?;
 
@@ -203,6 +214,7 @@ impl Machine {
                 ram_size: ram_size as u64,
                 tpm_enabled,
                 ipa_layout,
+                el2: cfg.nested,
                 cache: crate::os::host_cache_geometry(),
                 ..AcpiConfig::default()
             });
@@ -648,6 +660,7 @@ impl Machine {
                 tso: cfg.tso,
                 require_tso: cfg.tso,
                 parange_encoding: ipa_layout.parange_encoding,
+                el2: cfg.nested,
             },
             phys,
             mmio,
