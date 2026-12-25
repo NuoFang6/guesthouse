@@ -19,7 +19,7 @@ Target Windows guest driver: `617.42`. Linux guests use the host driver through 
 
 Linux hosts need `/dev/nvidiactl`, `nvidia-smi` on `PATH`, and host driver branch 615 (`615.78.08` or later) or branch 620 (`620.70.06` or later). Turing (`GTX 1650`) and newer desktop, workstation, and mobile GPUs are supported; older architectures unsupported by `nvidia-open` are not targeted.
 
-On a Windows host's own VMM (`--gpu-card nvidia`) NVIDIA cards don't work yet.
+On a Windows host's own VMM (`--gpu-card nvidia`) one NVIDIA card has been tried so far, an RTX 5080 with driver 621.47. See [The PC's graphics card](windows-host.md#the-pcs-graphics-card).
 
 ### NVIDIA Caveats
 
