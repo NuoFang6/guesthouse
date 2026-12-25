@@ -41,8 +41,8 @@ impl Change {
 }
 
 enum Of {
-    /// It goes with this memory, which has what it counts for, by this number.
-    Memory(Weak<Memory>, u64),
+    /// It goes with this memory, which has what it counts for, by this number. The last is which allocation it is.
+    Memory(Weak<Memory>, u64, u32),
     /// Nothing is behind it, or it isn't known what, so it stays until the program gives it back.
     Bare(Cost),
 }
@@ -63,7 +63,7 @@ impl Run {
 
     fn has_memory(&self) -> bool {
         match &self.of {
-            Of::Memory(memory, _) => memory.strong_count() > 0,
+            Of::Memory(memory, ..) => memory.strong_count() > 0,
             Of::Bare(_) => true,
         }
     }
@@ -100,7 +100,7 @@ impl Runs {
         &mut self,
         at: u64,
         bytes: u64,
-        memory: Option<&Arc<Memory>>,
+        memory: Option<(&Arc<Memory>, u32)>,
         cost: Cost,
         spare: Taken,
         change: &Arc<Change>,
@@ -153,6 +153,16 @@ impl Runs {
         Some((address - at, run.end - at, run.has_memory()))
     }
 
+    /// Which allocation all of these addresses lead to, and its memory. None if they aren't all in one run.
+    pub fn allocation_at(&self, address: u64, bytes: u64) -> Option<(u32, Arc<Memory>)> {
+        let end = address.checked_add(bytes)?;
+        let (_, run) = self.known.range(..=address).next_back().filter(|(_, run)| end <= run.end)?;
+        match &run.of {
+            Of::Memory(memory, _, allocation) => Some((*allocation, memory.upgrade()?)),
+            Of::Bare(_) => None,
+        }
+    }
+
     /// Whether what put it there isn't seen to be done.
     pub fn is_awaited(&self, address: u64) -> bool {
         let run = self.known.range(..=address).next_back().filter(|(_, run)| address < run.end);
@@ -187,10 +197,10 @@ impl Runs {
         let Run { of, by, on, .. } = run;
         let (memory, cost) = match of {
             Of::Bare(cost) => (None, Some(cost)),
-            Of::Memory(memory, number) => {
+            Of::Memory(memory, number, allocation) => {
                 let memory = memory.upgrade();
                 let cost = memory.as_ref().and_then(|memory| lock(&memory.runs).remove(&number));
-                (memory, cost)
+                (memory.map(|memory| (memory, allocation)), cost)
             }
         };
         // Without a cost its memory is gone, and the run with it.
@@ -202,7 +212,8 @@ impl Runs {
                 && let Some(one) = ones.next()
             {
                 let cost = [one, tables.split_off(tables_for(piece.end - piece.start))];
-                left.push((piece.start, self.run(piece.end, memory.as_ref(), cost, (by.clone(), on))));
+                let memory = memory.as_ref().map(|(memory, allocation)| (memory, *allocation));
+                left.push((piece.start, self.run(piece.end, memory, cost, (by.clone(), on))));
             }
         }
         if left.is_empty() {
@@ -216,15 +227,15 @@ impl Runs {
     fn run(
         &mut self,
         end: u64,
-        memory: Option<&Arc<Memory>>,
+        memory: Option<(&Arc<Memory>, u32)>,
         cost: Cost,
         (by, on): (Weak<Change>, u64),
     ) -> Run {
         let of = match memory {
-            Some(memory) => {
+            Some((memory, allocation)) => {
                 self.last_number += 1;
                 lock(&memory.runs).insert(self.last_number, cost);
-                Of::Memory(Arc::downgrade(memory), self.last_number)
+                Of::Memory(Arc::downgrade(memory), self.last_number, allocation)
             }
             None => Of::Bare(cost),
         };

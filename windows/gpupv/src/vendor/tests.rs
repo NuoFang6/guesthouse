@@ -26,7 +26,7 @@ fn a_vendor_is_known_by_its_number_on_the_bus() {
 #[test]
 fn only_the_vendor_that_doesnt_work_yet_is_called_that() {
     assert_eq!(Vendor::Amd.caution(), "");
-    assert_eq!(Vendor::Nvidia.caution(), " (doesn't work yet)");
+    assert_eq!(Vendor::Nvidia.caution(), " (only tried on one card so far)");
 }
 
 #[test]
@@ -76,7 +76,7 @@ fn amds_private_data_is_checked_and_gives_the_size() {
     assert!(amd.allocation(&[], &nothing_odd).is_err());
     assert!(amd.context(&[0xff; 0x40], &nothing_odd).is_err());
     assert!(amd.submission(&[0xff; 0x40], 0, &nothing_odd).is_err());
-    assert!(amd.hardware_queue(&[], &|_| true).is_err());
+    assert!(amd.hardware_queue(&[], &nothing_odd).is_err());
 }
 
 fn nothing_odd(what: String) {
@@ -159,12 +159,12 @@ fn a_contexts_other_flags_and_data_are_written_down() {
     let mut data = vec![0; 0x40];
     put_dword(&mut data, 0, 0x40);
     let amd = Amd::default();
-    assert_eq!(amd.context(&data, &nothing_odd), Ok(()));
+    assert_eq!(amd.context(&data, &nothing_odd), Ok(&[][..]));
     put_dword(&mut data, 0x04, 1 << 5);
     put_dword(&mut data, 0x14, 1 << 3);
     put_dword(&mut data, 0x20, 0x1234);
     let said = std::cell::RefCell::new(Vec::new());
-    assert_eq!(amd.context(&data, &|what| said.borrow_mut().push(what)), Ok(()));
+    assert_eq!(amd.context(&data, &|what| said.borrow_mut().push(what)), Ok(&[][..]));
     let expected = [
         "a context's private flags 0x20",
         "a context's private session flags 0x8",
@@ -209,11 +209,98 @@ fn the_records_that_come_with_work_have_a_limit() {
 }
 
 #[test]
-fn no_escape_of_nvidias_is_passed_on() {
-    let mut data = [0x11; 64];
-    let Escape::Refused(why) = Nvidia.escape(&mut data) else { panic!("it was answered") };
-    assert!(why.contains("not yet tested"), "{why}");
-    assert_eq!(data, [0x11; 64]);
+fn the_forms_of_nvidias_data_are_noted() {
+    let said = std::cell::RefCell::new(Vec::new());
+    let odd = |what: String| said.borrow_mut().push(what);
+    let mut data = vec![0; 0x24A];
+    data[..4].copy_from_slice(b"ADVN");
+    put_dword(&mut data, 4, 0x1_0004);
+    put_dword(&mut data, 8, 0x24A);
+    assert_eq!(Nvidia.allocation(&data, &odd), Ok(None));
+    // It's noted, and refused as well.
+    let refused = Err("its private data doesn't begin as NVIDIA's does".into());
+    assert_eq!(Nvidia.context(&[7; 12], &odd), refused);
+    assert_eq!(Nvidia.submission(&[], 0, &odd), Ok(()));
+    // Work comes in any length, so lengths near each other make one line.
+    for length in [0x101, 0x1FF, 0x200] {
+        assert_eq!(Nvidia.queue_submission(&vec![1; length], &odd), Ok(()));
+    }
+    let of_work = "private data of a queue's work, up to 512 bytes, without the usual mark";
+    let expected = [
+        "private data of an allocation, 586 bytes, version 0x10004, 586 bytes by its own word",
+        "private data of a context, 12 bytes, without the usual mark",
+        of_work,
+        of_work,
+        of_work,
+    ];
+    assert_eq!(said.take(), expected);
+    Nvidia.driver_protection(0, &nothing_odd);
+    Nvidia.driver_protection(0x300, &odd);
+    assert_eq!(said.take(), ["the driver's own word on addresses, with the bits 0x300"]);
+}
+
+/// Where they are is enough to look for them. What they are isn't for the log.
+#[test]
+fn what_looks_like_an_address_in_a_queues_data_is_noted_by_its_place() {
+    let said = std::cell::RefCell::new(Vec::new());
+    let odd = |what: String| said.borrow_mut().push(what);
+    let mut data = vec![0; 0x44];
+    data[0x1C..0x24].copy_from_slice(&0x7FF6_1234_5000u64.to_le_bytes());
+    // Too high for an address, and too low for one that isn't just a number.
+    data[0x28..0x30].copy_from_slice(&u64::MAX.to_le_bytes());
+    data[0x30..0x38].copy_from_slice(&0xFFFF_FFF0u64.to_le_bytes());
+    let why = Nvidia.hardware_queue(&data, &odd).unwrap_err();
+    assert_eq!(why, "where data of 68 bytes names an allocation isn't known");
+    let said = said.take();
+    assert_eq!(said.len(), 2);
+    assert_eq!(said[1], "what may be addresses in the private data of a hardware queue, at 0x1c");
+}
+
+#[test]
+fn a_queues_data_says_where_its_ring_is() {
+    let said = std::cell::RefCell::new(Vec::new());
+    let odd = |what: String| said.borrow_mut().push(what);
+    let with = |address: u64, bytes: u32, named: u32| {
+        let mut data = vec![0; 180];
+        data[..4].copy_from_slice(b"ADVN");
+        put_dword(&mut data, 4, 0x10000);
+        put_dword(&mut data, 8, 180);
+        data[0x18..0x20].copy_from_slice(&address.to_le_bytes());
+        put_dword(&mut data, 0x20, bytes);
+        put_dword(&mut data, 0x24, named);
+        data
+    };
+    let look = |address, bytes, named| Nvidia.hardware_queue(&with(address, bytes, named), &odd);
+    let ring = Ring { named_at: 0x24, address: 0x2_0000_0008, bytes: 0x2000 };
+    assert_eq!(look(0x2_0000_0008, 0x2000, 0x4000_0040), Ok(ring));
+    assert_eq!(said.take().len(), 2, "its form, and where an address is");
+    for (address, bytes, named) in [(0, 0x2000, 1), (0x2_0000_0008, 0, 1), (0x2_0000_0008, 0x2000, 0)] {
+        assert_eq!(look(address, bytes, named), Err("it doesn't say where its ring is".into()));
+    }
+    // As long, and still in another form: the mark, the version, and its own word on its length.
+    for (at, value) in [(0, 0), (4, 0x10001), (8, 176)] {
+        let mut data = with(0x2_0000_0008, 0x2000, 1);
+        put_dword(&mut data, at, value);
+        let why = Nvidia.hardware_queue(&data, &odd).unwrap_err();
+        assert!(why.contains("form that isn't known"), "{why}");
+    }
+}
+
+/// Our own description of a surface is for the guest's own pages, which the card's driver never gets.
+#[test]
+fn nvidias_driver_does_not_get_our_own_description() {
+    use guesthouse_messages::standard::StandardSurface;
+    let surface = StandardSurface {
+        kind: 2,
+        width: 640,
+        height: 480,
+        format: 21,
+        pitch: 2560,
+        refresh: (60, 1),
+        source: 0,
+    };
+    let why = Nvidia.allocation(&surface.record_data(), &nothing_odd).unwrap_err();
+    assert!(why.contains("our own"), "{why}");
 }
 
 #[test]

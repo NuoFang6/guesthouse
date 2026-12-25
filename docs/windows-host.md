@@ -600,11 +600,11 @@ A running machine can be paused, and goes on where it was with Continue (`window
 
 ### The PC's graphics card
 
-With `--gpu-card amd` a guest on Guesthouse's own VMM uses the PC's AMD card too, for Direct3D and calculations, while the PC goes on using it. The guest runs AMD's own driver, and its screen goes through the same framebuffer as without a card. The card copies each picture to the PC's memory, and the processor writes it to the surface that the guest's kernel reads, which takes some of its time. The guest goes on once that is done. It's off unless you give the option, and the app doesn't use it yet.
+With `--gpu-card amd` or `--gpu-card nvidia` a guest on Guesthouse's own VMM uses the PC's card too, for Direct3D and calculations, while the PC goes on using it. The guest runs the card maker's own driver, and its screen goes through the same framebuffer as without a card. The card copies each picture to the PC's memory, and the processor writes it to the surface that the guest's kernel reads, which takes some of its time. The guest goes on once that is done. It's off unless you give the option, and the app doesn't use it yet.
 
 | Option | What it does |
 |---|---|
-| `--gpu-card amd` | The guest uses the PC's AMD card. `nvidia` is there too, but **doesn't work yet**: on the one card it was tried on, the guest's driver didn't start. `standin` is no card at all, for the tests |
+| `--gpu-card amd` | The guest uses the PC's AMD card. `nvidia` is for an NVIDIA card, of which only one has been tried so far. `standin` is no card at all, for the tests |
 | `--gpu-card-at 0b:00.0` | Where the card is on the PC's PCI bus, as bus, device and function in hex. Needed if the PC has more than one of this maker's, and without it the VMM says where they are |
 | `--gpu-memory-mb N` | A value for sharing the card out between machines. Without it that's three quarters of the card's own memory and a quarter of what the card may use of the PC's. On a card with little of its own it's 4 GiB, or half of all if that is less |
 | `--gpu-starter-handles LIST` | For whoever starts the VMM in a container: the handles, by number, of the process that starts the guest's programs, which is running already. `--require-sandbox 1` needs it |
@@ -616,7 +616,11 @@ Before the guest runs, one process in the same jail opens the card and ends. If 
 
 The guest needs the files of the driver that the PC has, in the same version: a Windows guest in `C:\Windows\System32\HostDriverStore\FileRepository`, a Linux guest in `/usr/lib/wsl/drivers`, each in the folder that the driver has in the PC's own driver store. The VMM doesn't put them there. Without them a Windows guest shows the card with error 43.
 
-Windows 11 guests have been tried on the AMD graphics in a processor, with the desktop and a 3D benchmark. Two faults are known. In some of the pictures that were taken of the guest's screen while the benchmark moved, a straight line goes across, as if the parts above and below it were from two pictures. And Microsoft Edge's graphics process ends on Edge's own page about graphics, `edge://gpu`, and starts again. NVIDIA doesn't work yet. Not tried yet: an AMD card of its own, two cards of one maker, a game or anything else that keeps the card busy for long, OpenGL, Vulkan, and video.
+Windows 11 guests have been tried on the AMD graphics in a processor, with the desktop and a 3D benchmark. Two faults are known. In some of the pictures that were taken of the guest's screen while the benchmark moved, a straight line goes across, as if the parts above and below it were from two pictures. And Microsoft Edge's graphics process ends on Edge's own page about graphics, `edge://gpu`, and starts again.
+
+Of NVIDIA's cards an RTX 5080 has been tried, with driver 621.47 and a Windows 11 guest at 800x600: the desktop, small programs that draw with Direct3D 11 and 12, one of them with 32 bits, and a 3D benchmark with 32 bits for 90 seconds. What a program needs to give the card work is only made with data in the forms that this driver has, so with another version it may be refused. Then the log says so. At some sizes of the screen, such as 1680x1050 or 1360x768, the guest's picture may not be copied. Calculations, 32-bit Direct3D 9, browsers and Linux guests haven't been tried on NVIDIA.
+
+Not tried yet on either: an AMD card of its own, two cards of one maker, a game or anything else that keeps the card busy for long, OpenGL, Vulkan, and video.
 
 How it's locked up:
 
@@ -626,7 +630,7 @@ How it's locked up:
 - The card's driver and the graphics part of Windows take part in what a guest draws. What that means is in [Security](security.md).
 - That process reads the guest's messages. What they name is looked up among what the program has before Windows gets it, and a message that isn't known is refused.
 - The process that starts them is jailed as well, and never sees what a guest sends.
-- One more process copies the guest's screen and does nothing else. It gets the surfaces of the screen and a buffer, and the process of the guest's kernel takes the picture from there. It has the same jail. AMD's driver reads its settings in the registry as it starts, so one thread of that process may read there until the driver has started, which is before anything of the guest's gets to it.
+- One more process copies the guest's screen and does nothing else. It gets the surfaces of the screen and a buffer, and the process of the guest's kernel takes the picture from there. It has the same jail. AMD's driver reads its settings in the registry as it starts, and NVIDIA's has Windows check the signature of its own files. So one thread of that process may read the registry until the driver has started, which is before anything of the guest's gets to it.
 - The VMM confines itself before the guest runs, as it does without a card.
 
 Its limits:

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use guesthouse_messages::Status;
 use guesthouse_messages::standard::StandardRecord;
-use guesthouse_surface_data_core::amd;
+use guesthouse_surface_data_core::{amd, nvidia};
 use windows_sys::Wdk::Graphics::Direct3D::{
     D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL, D3DKMT_MEMORY_SEGMENT_GROUP_NON_LOCAL,
 };
@@ -24,7 +24,7 @@ use crate::copier::wire::{bytes_in_rows, is_direct3ds};
 use crate::driver::{Driver, OpenedResource, PagingQueue, Share, SharedKind};
 use crate::late;
 use crate::picture::bounds::Size;
-use crate::picture::describe::{InRows, described, in_rows, row_length};
+use crate::picture::describe::{InRows, described, in_rows, layout_in_words, row_length};
 use crate::picture::events::{Event, wait_for_any};
 use crate::picture::pages::PIXEL;
 
@@ -99,6 +99,11 @@ impl Measure {
     pub fn of_warp(luid: crate::Luid) -> Result<Self, String> {
         let (driver, adapter) = software(luid)?;
         Self::new(driver, adapter, None)
+    }
+
+    /// And not of Windows' renderer.
+    pub fn is_of_a_card(&self) -> bool {
+        self.vendor.is_some()
     }
 
     /// What it saw at the last surface.
@@ -275,8 +280,16 @@ fn by_pixels(vendor: Option<Vendor>, data: &[u8], (_, height): Size) -> u64 {
 }
 
 fn said(vendor: Option<Vendor>, data: &[u8]) -> String {
-    if vendor != Some(Vendor::Amd) || StandardRecord::parse(data).is_some() {
+    if StandardRecord::parse(data).is_some() {
         return "nothing more".into();
+    }
+    match vendor {
+        None => return "nothing more".into(),
+        Some(Vendor::Nvidia) => {
+            let layout = layout_in_words(Vendor::Nvidia, data);
+            return layout.unwrap_or_else(|| "nothing that can be read".into());
+        }
+        Some(Vendor::Amd) => {}
     }
     match amd::allocation::parse(data) {
         Ok(read) => {
@@ -320,8 +333,9 @@ fn needed(vendor: Option<Vendor>, data: &[u8], size: Size) -> Result<u64, String
     if let Some(record) = StandardRecord::parse(data) {
         return Ok(record.exact_size().max(of_pixels));
     }
-    if vendor != Vendor::Amd {
-        return Ok(of_pixels);
+    if vendor == Vendor::Nvidia {
+        let rows = nvidia::allocation::rows(data).ok_or("the driver's data has a form that isn't known")?;
+        return Ok(rows.bytes(u64::from(width) * PIXEL as u64)?.max(of_pixels));
     }
     let read = amd::allocation::parse(data).map_err(|refused| refused.0.to_owned())?;
     let surface = read.surfaces.first().ok_or("the driver's data has no surface")?;

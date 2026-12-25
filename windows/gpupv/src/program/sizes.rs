@@ -2,8 +2,8 @@
 //!
 //! Windows is asked for addresses of single pages, and says no to one that the allocation doesn't have.
 //!
-//! This is for a card whose private data doesn't say the size here, as NVIDIA's, where it's **not yet tested**. It is
-//! right to the page with the renderer that comes with Windows.
+//! This is for a card whose private data doesn't say the size here, as NVIDIA's. It is right to the page with
+//! the renderer that comes with Windows.
 
 use std::os::windows::io::{AsHandle, AsRawHandle};
 use std::time::Duration;
@@ -18,11 +18,13 @@ use super::addresses::PENDING;
 use super::paging::done_at;
 use crate::Vendor;
 use crate::driver::{Driver, MapAddresses};
-use crate::objects::Device;
+use crate::objects::{Device, lock};
 use crate::waits::Event;
 
 /// How long one answer may take. The card has next to nothing to do for it.
 const LIMIT: Duration = Duration::from_secs(5);
+/// How many sizes the log has of a program. All programs share its room.
+pub(super) const MOST_SIZES: usize = 4;
 /// No allocation has so many pages.
 const FAR: u64 = 1 << 36;
 
@@ -45,7 +47,15 @@ impl Session {
         let (queue, fence) = self.own_queue(device).ok()?;
         let asking =
             Asking { driver: &self.driver, adapter: self.card.adapter, device: device.handle, queue, fence };
-        asking.size(allocation, guess)
+        let size = asking.size(allocation, guess);
+        let mut sizes = lock(&self.sizes);
+        if sizes.len() < MOST_SIZES && sizes.insert((size, guess)) {
+            let size = size.map_or("no size".into(), |size| format!("{size:#x} bytes"));
+            self.say(format_args!(
+                "an allocation has {size}, asked page by page, and the processor sees {guess:#x} there"
+            ));
+        }
+        size
     }
 }
 
@@ -65,7 +75,7 @@ impl Asking<'_> {
         find_end(guess, |page| self.has_page(allocation, page)).map(|pages| pages * PAGE_SIZE)
     }
 
-    fn has_page(&self, allocation: u32, first_page: u64) -> Option<bool> {
+    pub(crate) fn has_page(&self, allocation: u32, first_page: u64) -> Option<bool> {
         // For reading only, wherever there is room.
         let ask = MapAddresses {
             paging_queue: self.queue,

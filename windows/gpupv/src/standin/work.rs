@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use guesthouse_messages::Status;
 use guesthouse_messages::sync::{KIND_CPU_NOTIFICATION, KIND_MONITORED_FENCE, KIND_MUTEX, KIND_SEMAPHORE};
+use guesthouse_messages::wire::{u32_at, u64_at};
 use guesthouse_surface_data_core::amd;
 use windows_sys::Wdk::Graphics::Direct3D as d3d;
-use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE};
 use windows_sys::Win32::System::Threading::SetEvent;
 
 use super::pages::{Cell, PAGE, Section};
@@ -165,8 +166,55 @@ impl State {
             self.wrong("a context's private data that the driver can't read".into());
             return Err(INVALID);
         }
+        // Without data NVIDIA's driver makes one only for signals and waits.
+        if self.vendor == Vendor::Nvidia && private.is_empty() && flags & 0x8 == 0 {
+            return Err(Status(0xC000_0001));
+        }
+        if self.vendor == Vendor::Nvidia
+            && private.is_empty()
+            && block.ClientHint == d3d::D3DKMT_CLIENTHINT_CDD
+        {
+            return Err(Status(0xC000_0017));
+        }
+        if self.vendor == Vendor::Nvidia && !private.is_empty() {
+            if let Err(why) = self.look_at_names(private) {
+                self.wrong(why);
+                return Err(INVALID);
+            }
+            // SAFETY: the data is longer than this. It's the driver's own answer.
+            unsafe { block.pPrivateDriverData.cast::<u32>().add(8).write_unaligned(0x600D) };
+        }
         block.hContext = self.add(Object::Context { device: block.hDevice });
         DONE
+    }
+
+    /// NVIDIA's driver looks up events in the process that it's in, so they have to be there.
+    fn look_at_names(&mut self, private: &[u8]) -> Result<(), String> {
+        let word =
+            |at| u32_at(private, at).map_err(|_| "a context's private data that is too short".to_string());
+        match (word(4)?, private.len()) {
+            (0x10000, 3204) => {}
+            (0x10004, 3573) => return Ok(()),
+            (version, bytes) => {
+                return Err(format!("a context's private data of version {version:#x}, {bytes} bytes"));
+            }
+        }
+        if word(0xC40)? != std::process::id() {
+            return Err("a context that names another program".into());
+        }
+        self.events = 0;
+        for at in [0xC48, 0xC50, 0xC58] {
+            let event =
+                u64_at(private, at).map_err(|_| "a context without a place for its events".to_string())?;
+            let mut flags = 0;
+            let handle = std::ptr::with_exposed_provenance_mut(event as usize);
+            // SAFETY: Windows checks the handle, and there is a place for the answer.
+            if event != 0 && unsafe { GetHandleInformation(handle, &raw mut flags) } == 0 {
+                return Err("a context that names an event which isn't there".into());
+            }
+            self.events += usize::from(event != 0);
+        }
+        Ok(())
     }
 
     /// Whether the card isn't through with what a device's contexts and queues were given.
@@ -286,17 +334,20 @@ impl State {
         let device = self.context(block.hHwContext)?;
         // SAFETY: a number, however it's read.
         let flags = unsafe { block.Flags.Anonymous.Value };
-        if flags != 0 || self.vendor == Vendor::Amd {
+        if flags & !0x6 != 0 || self.vendor == Vendor::Amd {
             self.wrong(format!("a hardware queue with flags {flags:#x}"));
         }
+        self.queue_flags = flags;
         let size = block.PrivateDriverDataSize;
         // SAFETY: the caller's word.
         let private = unsafe { list(block.pPrivateDriverData.cast::<u8>(), size) };
         // As NVIDIA's, it names an allocation by the handle that this process has for it.
-        let named = private.and_then(|private| private.first_chunk()).map(|bytes| u32::from_le_bytes(*bytes));
+        let at = if size == 180 { 0x24 } else { 0 };
+        let named = private.and_then(|private| u32_at(private, at).ok());
         if !matches!(named.and_then(|named| self.objects.get(&named)), Some(Object::Allocation(_))) {
             return Err(INVALID);
         }
+        self.queue_named = named.unwrap_or_default();
         let gap = self.fences.take_row(GAP).map_err(|_| Status::NO_MEMORY)?;
         let gap = gap.iter().map(|cell| cell.address).collect();
         let (fence, cell) = self.plain_fence(device)?;

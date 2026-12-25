@@ -15,6 +15,7 @@ mod health;
 mod held;
 mod models;
 mod notes;
+mod own;
 mod paging;
 mod points;
 mod questions;
@@ -22,7 +23,9 @@ mod runs;
 mod screenless;
 mod shared;
 pub(crate) mod sizes;
+mod staging;
 mod stands;
+mod start;
 pub(crate) mod sync;
 mod trail;
 mod updates;
@@ -135,7 +138,7 @@ const ESCAPE_ALIGN: u64 = 8;
 const MOST_LINES: u32 = 500;
 
 /// And this many of what is said once, so that they leave room for the others.
-const MOST_ODD: usize = 64;
+const MOST_ODD: usize = 200;
 
 /// What all of a program's threads use. The picture's part sees it as [`Gpu`].
 pub struct Session {
@@ -161,6 +164,10 @@ pub struct Session {
     tally: Mutex<paging::Tally>,
     /// What [`Session::say_once`] has said.
     odd: Mutex<BTreeSet<String>>,
+    /// Sizes that the log has, with how much the processor sees there.
+    sizes: Mutex<BTreeSet<(Option<u64>, u64)>>,
+    start: start::Start,
+    own: own::Own,
     pen: Arc<notes::Pen>,
 }
 
@@ -210,6 +217,9 @@ impl Program {
             flushes: AtomicU32::new(0),
             tally: Mutex::default(),
             odd: Mutex::default(),
+            sizes: Mutex::default(),
+            start: start::Start::of(program),
+            own: own::Own::default(),
             pen: Arc::new(notes::Pen::new(program)),
         });
         let picture = start_picture(Arc::clone(&session) as Arc<dyn Gpu>);
@@ -221,6 +231,14 @@ impl Program {
     pub fn answer(&mut self, asked: &Asked<'_>, give: impl FnOnce(Answered) + Send + 'static) {
         let Some(header) = MessageHeader::parse(asked.message) else {
             return give(Answered::status(Status::NOT_SUPPORTED));
+        };
+        let asks = self.session.start.asks(header.command, asked.message);
+        let session = Arc::clone(&self.session);
+        let give = move |answered: Answered| {
+            if let Some(asks) = asks {
+                session.start.note(format!("{asks}, {} back", answered.bytes.len()));
+            }
+            give(answered);
         };
         let refuse = |failure: Failure| self.session.refused(header.command, asked.message, failure);
         match header.command {
@@ -460,6 +478,7 @@ impl Session {
     /// Gives everything back. Each device is looked at before its contexts go and after, as when it goes alone.
     fn clear(&self, objects: &mut Objects) {
         self.look_at_devices(objects);
+        self.look_at_events();
         self.say_tally();
         let devices: Vec<u32> = objects.devices.keys().copied().collect();
         for device in devices {
@@ -471,6 +490,8 @@ impl Session {
             objects.forget_what_is_on(own.handle);
             self.look_at(objects, &own);
         }
+        // Once more, for what the driver has signaled as they went.
+        self.look_at_events();
         // Allocations in the guest's memory, which are on no device of Windows'.
         objects.allocations.clear();
         objects.resources.clear();

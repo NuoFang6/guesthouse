@@ -50,18 +50,26 @@ pub fn is_direct3ds(data: &[u8]) -> bool {
     data.len() <= MOST_DATA && data.iter().any(|byte| *byte != 0)
 }
 
-/// Asks for what Direct3D writes about memory for a picture in such rows. It makes some for that, and nobody else gets
-/// to see it.
+/// Asks for what Direct3D writes about memory for such a picture. It makes some for that, and nobody else gets to see
+/// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Model {
     pub number: u64,
     pub size: Size,
-    pub pitch: u32,
+    /// How far its rows are apart. `None` for a picture that lies as Direct3D and the card's driver want it.
+    pub pitch: Option<u32>,
 }
 
 impl Model {
     pub fn is_right(&self) -> bool {
-        bytes_in_rows(self.size, self.pitch).is_some()
+        let (width, height) = self.size;
+        match self.pitch {
+            Some(pitch) => bytes_in_rows(self.size, pitch).is_some(),
+            None => {
+                has_right_sides(self.size)
+                    && u64::from(width) * u64::from(height) * PIXEL as u64 <= MOST_BYTES
+            }
+        }
     }
 }
 
@@ -73,7 +81,7 @@ pub struct Order {
     /// Of the whole surface, as the guest has it.
     pub size: Size,
     pub part: Rectangle,
-    /// How far its rows are apart, if it was made with a [`Model`]. Direct3D knows how others lie.
+    /// How far its rows are apart, if it was made with the [`Model`] for such rows. Direct3D knows how others lie.
     pub pitch: Option<u32>,
     /// How many milliseconds the guest still waits for it. What takes longer is refused before the card gets it.
     pub within: u32,
@@ -172,7 +180,7 @@ impl Word {
             Self::Prepare => words(&[Self::PREPARE], &[], ""),
             Self::Begun { number } => words(&[Self::BEGUN], &[*number], ""),
             Self::Model(Model { number, size, pitch }) => {
-                words(&[Self::MODEL, size.0, size.1, *pitch], &[*number], "")
+                words(&[Self::MODEL, size.0, size.1, pitch.unwrap_or(0)], &[*number], "")
             }
             Self::Modelled { number, data } => {
                 let mut bytes = words(&[Self::MODELLED], &[*number], "");
@@ -251,7 +259,7 @@ impl Word {
             Self::MODEL => {
                 is_long(4, 1)?;
                 let size = (short(1)?, short(2)?);
-                Self::Model(Model { number: long(4, 0)?, size, pitch: short(3)? })
+                Self::Model(Model { number: long(4, 0)?, size, pitch: short(3).filter(|pitch| *pitch != 0) })
             }
             Self::MODELLED => {
                 let data = bytes.get(12..).filter(|data| data.len() <= MOST_DATA)?.to_vec();

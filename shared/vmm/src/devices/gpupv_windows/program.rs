@@ -162,6 +162,22 @@ struct Asking {
     over: bool,
 }
 
+impl Asking {
+    /// What the process was given and hasn't answered, the oldest first. If it ended by a fault, one of these is
+    /// most likely why.
+    fn at_work(&self) -> String {
+        const MOST: usize = 4;
+        let mut open: Vec<_> = self.open.iter().filter(|(number, _)| **number < self.given).collect();
+        open.sort_unstable_by_key(|(number, _)| **number);
+        let first: Vec<_> = open.iter().take(MOST).map(|(_, asked)| format!("{:?}", asked.command)).collect();
+        match open.len().saturating_sub(MOST) {
+            _ if first.is_empty() => String::new(),
+            0 => format!(", at work on {}", first.join(", ")),
+            more => format!(", at work on {} and {more} more", first.join(", ")),
+        }
+    }
+}
+
 pub struct Program {
     id: ProgramId,
     is_32_bit: bool,
@@ -575,7 +591,7 @@ impl Program {
         // Nothing of it may be left once this is through, and Windows takes its time for one that was killed.
         while !process.ends_within(Duration::from_secs(1)) {}
         if let Ok(code @ 1..) = process.code() {
-            self.say(format_args!("its process ended with {code:#x}"));
+            self.say(format_args!("its process ended with {code:#x}{}", lock(&self.asking).at_work()));
         }
     }
 
@@ -873,4 +889,32 @@ fn cut_loose(pipes: &[Pipe]) {
 fn section_of(memory: &GuestMemory) -> BorrowedHandle<'_> {
     // SAFETY: the guest's memory has its section open for as long as it is there itself.
     unsafe { BorrowedHandle::borrow_raw(memory.as_raw_object() as _) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_process_that_ends_was_at_work_on_what_it_had_not_answered() {
+        let mut asking = Asking::default();
+        assert_eq!(asking.at_work(), "");
+        let commands =
+            [Command::CreateContext, Command::CreateDevice, Command::Evict, Command::CreateContext];
+        for (number, command) in (0..).zip(commands.into_iter().cycle().take(6)) {
+            let (bytes, reply) = (Arc::default(), Reply::unwanted());
+            asking
+                .open
+                .insert(number, Asked { command, bytes, names: None, share_by: None, asks: None, reply });
+        }
+        assert_eq!(asking.at_work(), "", "it has got none of them yet");
+        asking.given = 2;
+        assert_eq!(asking.at_work(), ", at work on CreateContext, CreateDevice");
+        asking.open.remove(&0);
+        asking.given = 6;
+        assert_eq!(
+            asking.at_work(),
+            ", at work on CreateDevice, Evict, CreateContext, CreateContext and 1 more"
+        );
+    }
 }

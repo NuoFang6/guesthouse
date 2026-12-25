@@ -5,7 +5,7 @@ use std::os::windows::io::{BorrowedHandle, IntoRawHandle};
 use std::sync::Arc;
 
 use guesthouse_messages::Status;
-use guesthouse_surface_data_core::amd;
+use guesthouse_surface_data_core::{amd, nvidia};
 use windows_sys::Wdk::Graphics::Direct3D as d3d;
 
 use super::pages::{PAGE, Pages, Section};
@@ -135,7 +135,8 @@ impl State {
         Ok(allocation)
     }
 
-    /// As long as its private data says. NVIDIA's has the number in a place of the tests' own.
+    /// As long as its private data says. NVIDIA's has the number in a place of the tests' own, if it describes no
+    /// picture.
     fn size_of(&mut self, private: &[u8]) -> Result<usize, Status> {
         let said = match self.vendor {
             // As the driver for this generation does it. The first is for a card that hasn't one.
@@ -143,7 +144,10 @@ impl State {
                 amd::allocation::parse(private).ok().map(|read| read.size)
             }
             Vendor::Amd => amd::allocation::parse_plain(private).ok().map(|read| read.size),
-            Vendor::Nvidia => private.first_chunk().map(|bytes| u64::from_le_bytes(*bytes)),
+            Vendor::Nvidia => match nvidia::allocation::rows(private) {
+                Some(rows) => rows.bytes(0).ok(),
+                None => private.first_chunk().map(|bytes| u64::from_le_bytes(*bytes)),
+            },
         };
         let Some(size) = said else {
             // The VMM checks AMD's before it gets here.

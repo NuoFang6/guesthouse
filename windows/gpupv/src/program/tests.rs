@@ -5,6 +5,7 @@ mod faults;
 mod leftovers;
 mod limits;
 mod memory;
+mod names;
 mod next;
 mod paging;
 mod pending;
@@ -13,7 +14,9 @@ mod refusals;
 mod rows;
 mod seen;
 mod sharing;
+mod staging;
 mod stands;
+mod start;
 mod work;
 
 use std::collections::HashMap;
@@ -274,10 +277,24 @@ impl Guest {
     }
 
     fn context(&mut self, device: u32) -> u32 {
-        let answer = self.ask(&create_context(device, &context_data()));
+        let answer = self.ask(&create_context(device, &self.context_data()));
         let context = u32_at(&answer, HEADER_SIZE).unwrap();
         assert_ne!(context, 0);
         context
+    }
+
+    /// As the vendor's driver would have it.
+    fn context_data(&self) -> Vec<u8> {
+        match self.program.session.card.vendor {
+            Vendor::Amd => context_data(),
+            Vendor::Nvidia => names::nvidias_context(0x10000, 3204),
+        }
+    }
+
+    /// What the log has once for each kind, without the lines that each context has.
+    fn odd(&self) -> Vec<String> {
+        let odd = lock(&self.program.session.odd);
+        odd.iter().filter(|line| !line.starts_with("a context on engine ")).cloned().collect()
     }
 
     /// An allocation without a resource.

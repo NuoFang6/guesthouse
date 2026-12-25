@@ -10,7 +10,8 @@ fn all() -> Vec<Word> {
         Word::Forget { surface: 7 },
         Word::Copy(copy),
         Word::Copy(Order { pitch: Some(3328), ..copy }),
-        Word::Model(Model { number: 6, size: (800, 600), pitch: 3328 }),
+        Word::Model(Model { number: 6, size: (800, 600), pitch: Some(3328) }),
+        Word::Model(Model { number: 7, size: (800, 600), pitch: None }),
         Word::Modelled { number: 6, data: vec![7; MOST_DATA] },
         Word::Begun { number: 6 },
         Word::Buffer { handle: 0x28, bytes: 1 << 33 },
@@ -111,7 +112,7 @@ fn a_picture_in_rows_has_whole_ones_that_a_card_can_copy() {
         ((u32::MAX, u32::MAX), 0xFFFF_FF00),
     ] {
         assert_eq!(bytes_in_rows(size, pitch), None, "{size:?} {pitch}");
-        assert!(!Model { number: 1, size, pitch }.is_right());
+        assert!(!Model { number: 1, size, pitch: Some(pitch) }.is_right());
         let part = Rectangle { left: 0, top: 0, right: 1, bottom: 1 };
         let order = Order { number: 1, surface: 1, size, part, pitch: Some(pitch), within: 1 };
         assert_eq!(order.bytes(), None);

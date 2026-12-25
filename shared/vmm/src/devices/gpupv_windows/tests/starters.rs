@@ -18,7 +18,8 @@ const FAULTY: &str = "programs-of-a-faulty-card";
 const SILENT: &str = "programs-of-a-silent-card";
 /// The same, but it doesn't come back from the question.
 const STUCK: &str = "programs-of-a-stuck-card";
-/// Each process has much more of the card's memory than it has asked for.
+/// Each process has much more of the card's memory than it has asked for. Not from the first moment, as one may take
+/// longer to start than the VMM puts up with that.
 const FULL: &str = "programs-of-a-full-card";
 
 /// So often it's asked for a process' memory before anything happens. That is for each of them twice a second, and by
@@ -47,8 +48,8 @@ impl counts::Card for Card {
     }
 
     fn memory_of(&self, _: BorrowedHandle<'_>) -> Result<u64, String> {
-        self.asked.fetch_add(1, Ordering::Relaxed);
-        Ok(if self.is == FULL { 9 << 30 } else { 0 })
+        let is_ill = self.asked.fetch_add(1, Ordering::Relaxed) >= HEALTHY;
+        Ok(if self.is == FULL && is_ill { 9 << 30 } else { 0 })
     }
 }
 
@@ -156,11 +157,11 @@ fn a_program_with_more_of_the_cards_memory_than_it_asked_for_is_ended() {
     let until = Instant::now() + PATIENCE;
     let mut seen = None;
     while guest.status(one, &Message::new(Command::DestroyDevice).u32(0, 0)) != Status::UNSUCCESSFUL {
-        seen = seen.or(common.starter.memory_of(number));
+        seen = seen.or(common.starter.memory_of(number).flatten().filter(|&bytes| bytes != 0));
         assert!(Instant::now() < until, "device {device:#x} is still there");
         thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(seen, Some(Some(9 << 30)));
+    assert_eq!(seen, Some(9 << 30));
     assert!(!common.brake.is_on());
     guest.end(one);
     guest.is_at_rest();

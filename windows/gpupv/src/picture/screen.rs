@@ -35,6 +35,7 @@ use super::direct3d::keeper::Trouble;
 use super::log::Log;
 use super::request::{self, Request};
 use super::{Gpu, Picture, Reply};
+use crate::Vendor;
 
 /// The picture's part in a program's process.
 pub struct Screen {
@@ -70,6 +71,12 @@ impl Screen {
     }
 }
 
+/// While work is held back, NVIDIA's driver isn't given a shared primary, the one surface whose data we write in the
+/// driver's own form. Nothing is ever drawn on it then.
+fn is_kept_back(vendor: Vendor, surface: &StandardSurface, may_work: bool) -> bool {
+    vendor == Vendor::Nvidia && surface.is_shared_primary() && !may_work
+}
+
 impl Picture for Screen {
     fn describe(&mut self, surface: &StandardSurface) -> Option<Vec<u8>> {
         let vendor = self.gpu.vendor();
@@ -79,7 +86,8 @@ impl Picture for Screen {
         {
             copier.prepare();
         }
-        let data = describe(vendor, surface);
+        let is_kept_back = is_kept_back(vendor, surface, self.gpu.may_work());
+        let data = if is_kept_back { None } else { describe(vendor, surface) };
         let StandardSurface { kind, width, height, format, .. } = surface;
         let answer = data.as_ref().map_or("refused".into(), |data| {
             let rows = row_length(vendor, data).unwrap_or(0);

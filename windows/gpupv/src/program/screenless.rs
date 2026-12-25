@@ -26,7 +26,7 @@ pub(super) fn answer(kind: i32, vendor: Vendor) -> Option<Vec<u8>> {
         d3d::KMTQAITYPE_WDDM_1_2_CAPS | d3d::KMTQAITYPE_WDDM_1_2_CAPS_RENDER => {
             let words = match vendor {
                 Vendor::Amd => [0; 3],
-                // Not yet tested here. A Linux host says this, as a real install reported it.
+                // A Linux host says this too, as a real install reported it.
                 Vendor::Nvidia => [400, 200, 0x1DF],
             };
             words.into_iter().for_each(|word| put_u32(&mut out, word));
@@ -34,7 +34,7 @@ pub(super) fn answer(kind: i32, vendor: Vendor) -> Option<Vec<u8>> {
         d3d::KMTQAITYPE_WDDM_1_3_CAPS | d3d::KMTQAITYPE_WDDM_1_3_CAPS_RENDER => {
             let flags = match vendor {
                 Vendor::Amd => 0,
-                // Not yet tested here, as above.
+                // As above.
                 Vendor::Nvidia => 0x30,
             };
             put_u32(&mut out, flags);

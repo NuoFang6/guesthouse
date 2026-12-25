@@ -228,6 +228,7 @@ impl Session {
         } else {
             self.driver.query(self.card.adapter, kind, &mut data).unwrap_or_else(|failure| failure)
         };
+        self.start.note(format!("question {kind}, {} bytes: Windows says {:#x}", ask.size, status.0));
         let status = if status.0 as i32 >= 0 && kind == d3d::KMTQAITYPE_UMDRIVERPRIVATE {
             self.tell_of_virtual_machine(&mut data, status)
         } else {
@@ -282,7 +283,7 @@ impl Session {
                 if self.card.vendor == Vendor::Nvidia {
                     self.say(format_args!(
                         "NVIDIA's driver isn't told that it is in a virtual machine, as where to say it isn't \
-                         known (not yet tested)"
+                         known"
                     ));
                 }
                 status
@@ -353,7 +354,12 @@ impl Session {
     /// An engine as the host has it, with the status in the last word of the room the guest has for it.
     pub(super) fn describe_node(&self, asked: &Asked<'_>, out: &mut Answered) -> Handled {
         const ANSWER: usize = 0x50;
-        let engine = engine(&self.driver, self.card.adapter, node_of(asked.message)?);
+        let node = node_of(asked.message)?;
+        let mut engine = engine(&self.driver, self.card.adapter, node);
+        self.start.note_engine(node, engine.as_deref());
+        if let Some(engine) = &mut engine {
+            self.rules.engine(engine);
+        }
         let status = if engine.is_some() { Status::SUCCESS } else { Status::INVALID_PARAMETER };
         out.bytes.extend_from_slice(&engine.unwrap_or_default());
         out.bytes.resize(ANSWER, 0);
@@ -411,6 +417,7 @@ impl Session {
     }
 
     fn new_device(&self, flags: u32) -> Result<Arc<Device>, Failure> {
+        self.start.is_over();
         let taken = self.take(Goods::Devices, 1)?;
         let handle = self.driver.create_device(self.card.adapter, flags)?;
         Ok(Arc::new(Device {
@@ -524,9 +531,22 @@ impl Session {
         }
         if flags & WINDOWS_OWN != 0 {
             self.translate_handle(&data)?;
-        } else if let Escape::Refused(why) = self.rules.escape(&mut data) {
-            self.say(format_args!("a driver escape of {} bytes was refused: {why}", data.len()));
-            return Err(NOT_SUPPORTED);
+        } else {
+            let answer = self.rules.escape(&mut data);
+            let bytes = data.len();
+            // Programs ask for the same ones over and over.
+            match answer {
+                Escape::Answered => {}
+                Escape::Declined(what) => {
+                    self.say_once(format!(
+                        "a driver escape of {bytes} bytes got the driver's own no: {what}"
+                    ));
+                }
+                Escape::Refused(why) => {
+                    self.say_once(format!("a driver escape of {bytes} bytes was refused: {why}"));
+                    return Err(NOT_SUPPORTED);
+                }
+            }
         }
         pad_to(&mut data, align_up(escape.size as u64, ESCAPE_ALIGN) as usize);
         Ok(Answered { bytes: data, ..Answered::default() })

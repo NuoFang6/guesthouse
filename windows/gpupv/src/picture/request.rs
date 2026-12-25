@@ -18,7 +18,7 @@ use guesthouse_messages::Status;
 use guesthouse_messages::queue::CopyToStaging;
 
 use super::bounds::{Size, is_inside_both};
-use super::describe::{InRows, LONGEST_SIDE, described, in_rows};
+use super::describe::{InRows, LONGEST_SIDE, described, in_rows, rows_of_record};
 use super::log::Log;
 use super::pages::Target;
 use super::{Backing, Gpu, Held, Part};
@@ -38,7 +38,7 @@ pub enum Request {
 pub enum Onto {
     /// The guest's own pages.
     Pages(Target),
-    /// A surface on the card that the processor reaches.
+    /// A surface that the processor reaches in one piece, on the card or not.
     Rows(InRows),
 }
 
@@ -81,6 +81,11 @@ pub fn read(gpu: &dyn Gpu, log: &Log, copy: &CopyToStaging) -> Result<Request, S
     if size.0 > LONGEST_SIDE || size.1 > LONGEST_SIDE || !is_inside_both(&from, to, size, target_size) {
         return Err(Status::INVALID_PARAMETER);
     }
+    // Whatever the picture is of, a copy is work for the card.
+    if !gpu.may_work() {
+        log.note("a picture isn't copied, as the guest's work is only written down".into());
+        return Err(Status::NOT_SUPPORTED);
+    }
     let on_card = |held: &Held| matches!(held.backing, Backing::Host { .. });
     // A program's driver may have nothing to say either, and only a screen's surface is a primary.
     let of_screen = source.primary && copy.private_size == 0;
@@ -95,15 +100,19 @@ pub fn read(gpu: &dyn Gpu, log: &Log, copy: &CopyToStaging) -> Result<Request, S
             let why = format!("its {width}x{height} don't fit in {bytes:#x} bytes");
             return refused(Status::INVALID_PARAMETER, why);
         }
-        if !gpu.may_work() {
-            return refused(Status::NOT_SUPPORTED, "the guest's work is only written down".into());
-        }
-        let pages = match Target::new(gpu, &target, target_size) {
-            Ok(pages) => pages,
+        let onto = match target.backing {
+            Backing::Plain { .. } => rows_of_record(&target.private_data)
+                .filter(|rows| rows.size == target_size)
+                .map(Onto::Rows)
+                .ok_or_else(|| "its rows make no sense".into()),
+            _ => Target::new(gpu, &target, target_size).map(Onto::Pages),
+        };
+        let onto = match onto {
+            Ok(onto) => onto,
             Err(why) => return refused(Status::INVALID_PARAMETER, why),
         };
         let part = Part { queue: copy.context, source, target, from, to };
-        return Ok(Request::Screen(Desktop { part, whole: size, target: Onto::Pages(pages) }));
+        return Ok(Request::Screen(Desktop { part, whole: size, target: onto }));
     }
 
     let what = if of_screen { "the screen's picture for a program" } else { "a window's picture" };
@@ -134,13 +143,6 @@ pub fn read(gpu: &dyn Gpu, log: &Log, copy: &CopyToStaging) -> Result<Request, S
     let is_kernels = of_screen && target.runtime_data.is_empty();
     let part = Part { queue: copy.context, source, target, from, to };
     if let Some(rows) = rows.filter(|_| is_kernels) {
-        if !gpu.may_work() {
-            log.note_of(
-                format!("{what} held"),
-                &format!("{about}: isn't copied, as the guest's work is only written down"),
-            );
-            return Err(Status::NOT_SUPPORTED);
-        }
         return Ok(Request::Screen(Desktop { part, whole: size, target: Onto::Rows(rows) }));
     }
     Ok(Request::Copy(Copy { part, what, about }))

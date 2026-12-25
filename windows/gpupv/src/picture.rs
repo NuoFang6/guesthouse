@@ -36,7 +36,7 @@ mod screen;
 mod standin;
 pub mod wire;
 
-pub(crate) use describe::{InRows, described, in_rows, layout_in_words};
+pub(crate) use describe::{InRows, described, in_blocks, in_rows, layout_in_words, rows_of_record};
 #[cfg(any(test, feature = "testing"))]
 pub use direct3d::alone;
 
@@ -256,6 +256,8 @@ pub enum Backing {
     /// In memory that the guest brought: the addresses of its pages of 4 KiB, in order, each found to be the
     /// guest's memory. Empty until the guest has named them all.
     Guest { pages: Arc<[u64]> },
+    /// In memory of this process, for the guest's processor alone. The number is ours, and Windows doesn't know it.
+    Plain { allocation: u32 },
 }
 
 impl fmt::Debug for Surface {
@@ -263,6 +265,7 @@ impl fmt::Debug for Surface {
         let place = match &self.backing {
             Backing::Host { allocation, .. } => format!("the card's {allocation:#x}"),
             Backing::Guest { pages } => format!("{} of the guest's pages", pages.len()),
+            Backing::Plain { allocation } => format!("{allocation:#x} for the guest's processor"),
         };
         write!(f, "{:#x} bytes in {place}, primary: {}", self.bytes, self.primary)
     }

@@ -39,18 +39,40 @@ impl Direct3D {
     /// Makes a buffer that others can open.
     pub fn shared_buffer(&self, bytes: u64) -> Result<(ID3D12Resource, OwnedHandle), NotRead> {
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-        let (desc, state) = (buffer_of(bytes), D3D12_RESOURCE_STATE_COMMON);
-        let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: Windows reads the descriptions during the calls. The handle is a new one that nothing else owns.
-        let shared = unsafe {
-            let flags = D3D12_HEAP_FLAG_SHARED;
-            let begun = self.device.CreateCommittedResource(&heap, flags, &desc, state, None, &mut buffer);
-            begun.and_then(|()| made(buffer)).and_then(|buffer| {
-                let handle = self.device.CreateSharedHandle(&buffer, None, GENERIC_ALL.0, PCWSTR::null())?;
-                Ok((buffer, OwnedHandle::from_raw_handle(handle.0)))
-            })
+        self.share(&heap, &buffer_of(bytes)).map_err(|e| self.not("Direct3D makes no buffer to share", &e))
+    }
+
+    /// Makes a picture that others can open. It lies as Direct3D and the card's driver want it.
+    pub fn shared_picture(&self, (width, height): Size) -> Result<(ID3D12Resource, OwnedHandle), NotRead> {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: width.into(),
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: FORMAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+            ..Default::default()
         };
-        shared.map_err(|e| self.not("Direct3D makes no buffer to share", &e))
+        self.share(&heap, &desc).map_err(|e| self.not("Direct3D makes no picture to share", &e))
+    }
+
+    fn share(
+        &self,
+        heap: &D3D12_HEAP_PROPERTIES,
+        desc: &D3D12_RESOURCE_DESC,
+    ) -> windows::core::Result<(ID3D12Resource, OwnedHandle)> {
+        let (flags, state) = (D3D12_HEAP_FLAG_SHARED, D3D12_RESOURCE_STATE_COMMON);
+        let mut new: Option<ID3D12Resource> = None;
+        // SAFETY: Windows reads the descriptions during the calls. The handle is a new one that nothing else owns.
+        unsafe {
+            self.device.CreateCommittedResource(heap, flags, desc, state, None, &mut new)?;
+            let new = made(new)?;
+            let handle = self.device.CreateSharedHandle(&new, None, GENERIC_ALL.0, PCWSTR::null())?;
+            Ok((new, OwnedHandle::from_raw_handle(handle.0)))
+        }
     }
 
     /// Opens what has to be a buffer of exactly as many bytes as the picture has in such rows. That there is as much

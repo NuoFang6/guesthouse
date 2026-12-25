@@ -17,6 +17,7 @@ use windows_sys::core::HRESULT;
 
 use super::api::{Aligned, check};
 use super::cpuid::host_is_amd;
+use super::foreign::read_as_guest;
 use super::irq::WhpIrqChip;
 use super::memory::Access;
 use super::msr;
@@ -529,6 +530,9 @@ unsafe extern "system" fn on_memory(
                 Some(value) => data = value.to_le_bytes(),
                 None if vcpu.mem.read_bytes(access.GpaAddress, &mut data[..size]).is_some() => {}
                 None if mapped.read(access.GpaAddress, &mut data[..size]) => {}
+                // The memory of a program on the graphics card. A guest gets here with an instruction that would also
+                // write, where it may only read. If it read anything else, it would try again without end.
+                None if read_as_guest(&vcpu.partition, vcpu.index, access.GpaAddress, &mut data[..size]) => {}
                 None => data = [0xff; 8],
             }
             access.Data[..size].copy_from_slice(&data[..size]);

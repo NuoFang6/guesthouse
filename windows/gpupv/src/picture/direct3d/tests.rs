@@ -78,7 +78,7 @@ impl Desktop {
     fn in_pages(&self) -> Vec<u32> {
         let pages = match staging(Vendor::Amd, SCREEN).backing {
             Backing::Guest { pages } => pages,
-            Backing::Host { .. } => unreachable!(),
+            _ => unreachable!(),
         };
         let view = View::of(self.guest.device.guest_memory().unwrap()).unwrap();
         let pixel = |at: usize| {

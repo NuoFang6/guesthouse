@@ -12,7 +12,7 @@
 //!
 //! After the first thing that isn't right the card gets nothing more.
 
-use std::os::windows::io::{AsHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, BorrowedHandle, OwnedHandle};
 use std::sync::Arc;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
@@ -20,8 +20,6 @@ use std::time::{Duration, Instant};
 use guesthouse_messages::Status;
 use guesthouse_messages::address::PAGE_SIZE;
 use guesthouse_messages::standard::StandardSurface;
-use windows::Win32::Foundation::GENERIC_ALL;
-use windows::core::PCWSTR;
 use windows_sys::Win32::System::Threading::SetEvent;
 
 use super::super::copies::{Copies, Work};
@@ -336,35 +334,19 @@ impl Drawing {
     fn with(direct3d: Direct3D, size: (u32, u32)) -> std::result::Result<Self, String> {
         let (width, height) = size;
         let pitch = (width as usize * PIXEL).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT as usize);
-        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: width.into(),
-            Height: height,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: DRAWN,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
-            ..Default::default()
-        };
-        let (shared, state) = (D3D12_HEAP_FLAG_SHARED, D3D12_RESOURCE_STATE_COMMON);
-        let mut texture: Option<ID3D12Resource> = None;
-        // SAFETY: Windows reads the descriptions during the calls. The handle is a new one that nothing else owns.
-        let made = unsafe {
-            (|| {
-                direct3d.device.CreateCommittedResource(&heap, shared, &desc, state, None, &mut texture)?;
-                let texture = made(texture.take())?;
-                let handle =
-                    direct3d.device.CreateSharedHandle(&texture, None, GENERIC_ALL.0, PCWSTR::null())?;
-                let handle = OwnedHandle::from_raw_handle(handle.0);
-                let buffer = direct3d.buffer(D3D12_HEAP_TYPE_UPLOAD, pitch * height as usize)?;
-                Ok((texture, handle, buffer))
-            })()
-        };
-        let (texture, handle, buffer) =
-            made.map_err(|e: windows::core::Error| format!("no surface to copy: {e}"))?;
+        let (texture, handle) = direct3d.shared_picture(size).map_err(NotRead::why)?;
+        let buffer = direct3d.buffer(D3D12_HEAP_TYPE_UPLOAD, pitch * height as usize);
+        let buffer = buffer.map_err(|e| format!("nothing to draw from: {e}"))?;
         Ok(Self { direct3d, target: texture, rows: None, handle, buffer, size, pitch })
+    }
+
+    /// Has it draw on another surface of the same size from now on.
+    #[cfg(test)]
+    pub fn turn_to(&mut self, surface: BorrowedHandle<'_>) -> std::result::Result<(), String> {
+        let opened = self.direct3d.open_handle(surface).map_err(NotRead::why)?;
+        assert_eq!((opened.size, self.rows), (self.size, None));
+        self.target = opened.surface;
+        Ok(())
     }
 
     /// Puts this picture on it. After an error it may not be called again.

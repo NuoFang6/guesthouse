@@ -35,7 +35,9 @@ pub const MEMORY: (u64, u64) = (1 << 30, 1 << 32);
 pub const USED: [u64; 2] = [3 << 20, 1 << 20];
 const FIRST_HANDLE: u32 = 0x4000_0000;
 const HANDLE_STEP: u32 = 0x40;
-const ENGINES: u32 = 3;
+pub const ENGINES: u32 = 3;
+/// What NVIDIA's say of who schedules their work. Made up, but not zero.
+pub const ENGINES_FLAGS: u32 = 0x21;
 const PENDING: Status = Status(0x103);
 /// A renderer in software and a virtual display that says it's the card, before the card.
 const NO_CARDS: u32 = 2;
@@ -155,6 +157,12 @@ struct State {
     mixes_up_kinds: bool,
     /// A call that should have destroyed something was made to fail.
     kept_something: bool,
+    /// How many events the last context of NVIDIA's names.
+    events: usize,
+    /// Those of the last hardware queue.
+    queue_flags: u32,
+    /// The allocation that its data named.
+    queue_named: u32,
     /// Addresses that are set aside, and their lengths.
     reserved: BTreeMap<u64, u64>,
     /// Those that the card reads zeroes from, and their lengths.
@@ -218,6 +226,9 @@ impl Standin {
             is_silent: false,
             mixes_up_kinds: false,
             kept_something: false,
+            events: 0,
+            queue_flags: 0,
+            queue_named: 0,
             reserved: BTreeMap::new(),
             zeroes: Vec::new(),
             next_address: 0x2_0000_0000,
@@ -301,6 +312,21 @@ impl Standin {
         let state = lock(&self.inner.state);
         let objects = state.objects.values().filter(|object| !matches!(object, Object::Adapter(_)));
         objects.map(Object::name).chain(state.reserved.iter().map(|_| "addresses")).collect()
+    }
+
+    /// How many events the last context of NVIDIA's names.
+    pub fn events(&self) -> usize {
+        lock(&self.inner.state).events
+    }
+
+    /// The flags of the last hardware queue.
+    pub fn queue_flags(&self) -> u32 {
+        lock(&self.inner.state).queue_flags
+    }
+
+    /// The allocation that the data of the last hardware queue named.
+    pub fn queue_named(&self) -> u32 {
+        lock(&self.inner.state).queue_named
     }
 
     /// How many cards are open, of all that it lists.
@@ -507,6 +533,7 @@ impl State {
             data.get_mut(..sizes.len()).ok_or(INVALID)?.copy_from_slice(&sizes);
             return DONE;
         }
+        let asked_first = data.first_chunk().map(|word| u32::from_le_bytes(*word));
         let mut put = |at: usize, value: u32| {
             data.get_mut(at..at + 4).map(|place| place.copy_from_slice(&value.to_le_bytes())).ok_or(INVALID)
         };
@@ -539,11 +566,18 @@ impl State {
             // Not several that act as one.
             d3d::KMTQAITYPE_PHYSICALADAPTERCOUNT => put(0, 1)?,
             d3d::KMTQAITYPE_NODEMETADATA => {
-                let node = u32::from_le_bytes(data.first_chunk().copied().ok_or(INVALID)?);
+                let node = asked_first.ok_or(INVALID)?;
                 if node >= ENGINES {
                     return Err(INVALID);
                 }
-                data.get_mut(4..8).ok_or(INVALID)?.copy_from_slice(&(node + 1).to_le_bytes());
+                put(4, node + 1)?;
+                // NVIDIA's, as a card that schedules the work itself, with an engine that has no page tables of its own.
+                let is_nvidias = self.vendor == Vendor::Nvidia;
+                put(72, if is_nvidias { ENGINES_FLAGS } else { 0 })?;
+                let can_page = !is_nvidias || node + 1 < ENGINES;
+                data.get_mut(76..78)
+                    .ok_or(INVALID)?
+                    .copy_from_slice(&[u8::from(can_page), u8::from(!can_page)]);
             }
             d3d::KMTQAITYPE_UMDRIVERPRIVATE => return self.describe_driver(data),
             d3d::KMTQAITYPE_QUERYREGISTRY => {

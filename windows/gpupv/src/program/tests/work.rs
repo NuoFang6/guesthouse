@@ -6,9 +6,32 @@ use crate::waits::Event;
 use std::os::windows::io::{AsHandle, AsRawHandle};
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
-/// The private data for a hardware queue as the stand-in's NVIDIA driver has it: an allocation by its handle.
-fn queue_data(allocation: u32) -> Vec<u8> {
-    [allocation.to_le_bytes(), [0; 4]].concat()
+/// A guest's Windows has numbers of its own for allocations, which no message has.
+const GUESTS: u32 = 0x4000_07C0;
+
+/// The private data for a hardware queue, as long as NVIDIA's, with a ring of so many bytes at an address, and the
+/// guest's number of the allocation that has it.
+fn queue_data(address: u64, bytes: u32, named: u32) -> Vec<u8> {
+    let mut data = vec![0; 180];
+    data[..4].copy_from_slice(b"ADVN");
+    set_u32(&mut data, 4, 0x10000);
+    set_u32(&mut data, 8, 180);
+    data[0x18..0x20].copy_from_slice(&address.to_le_bytes());
+    set_u32(&mut data, 0x20, bytes);
+    set_u32(&mut data, 0x24, named);
+    data
+}
+
+fn mapped(guest: &mut Guest, device: u32, allocation: u32) -> u64 {
+    let address = u64_at(&guest.ask(&super::memory::map_whole(device, allocation)), 0).unwrap();
+    assert_ne!(address, 0);
+    address
+}
+
+/// With a ring at the start of this allocation.
+fn data_with_ring(guest: &mut Guest, context: u32, allocation: u32) -> Vec<u8> {
+    let device = lock(&guest.program.session.objects).contexts[&context].device.handle;
+    queue_data(mapped(guest, device, allocation), 0x1000, GUESTS)
 }
 
 fn create_queue(context: u32, private: &[u8]) -> Message {
@@ -23,9 +46,12 @@ pub struct Queue {
 }
 
 pub fn queue(guest: &mut Guest, context: u32, allocation: u32) -> Queue {
-    let answer = guest.ask(&create_queue(context, &queue_data(allocation)));
+    let data = data_with_ring(guest, context, allocation);
+    let answer = guest.ask(&create_queue(context, &data));
     assert_eq!(status_at(&answer, 0x18), Status::SUCCESS);
     assert_eq!(u32_at(&answer, 0x48), Ok(0x600D), "the driver's own answer comes along");
+    assert_eq!(guest.standin.queue_named(), allocation, "the host's own number");
+    assert_eq!(u32_at(&answer, 0x68), Ok(GUESTS), "the guest doesn't see that");
     let number = |at| u32_at(&answer, at).unwrap();
     Queue { handle: number(0x1C), fence: number(0x20), at: u64_at(&answer, 0x28).unwrap() }
 }
@@ -212,6 +238,24 @@ fn windows_sets_the_event_of_such_an_object_each_time() {
     driver.close_adapter(adapter);
 }
 
+/// As the guest's kernel makes one for its screen. NVIDIA's driver doesn't make it as it was asked for.
+#[test]
+fn a_context_without_data_signals_and_waits() {
+    for vendor in [Vendor::Amd, Vendor::Nvidia] {
+        let mut guest = Guest::new(vendor);
+        let device = guest.device();
+        const FOR_A_SCREEN: u32 = 2;
+        let context = guest.ask(&create_context(device, &[]).u32(20, FOR_A_SCREEN));
+        let context = u32_at(&context, 24).unwrap();
+        assert_ne!(context, 0, "{vendor:?}");
+        let fence = guest.fence(device);
+        assert_eq!(guest.status(&signal(0, &[context], &[fence.handle], &[1])), Status::SUCCESS);
+        assert_eq!(guest.status(&wait_on_cpu(device, &[fence.handle], &[1], 3)), Status::SUCCESS);
+        assert_eq!(guest.heard(), Notice::WakeEvent { event: 3, release: 1 });
+        guest.finish();
+    }
+}
+
 #[test]
 fn a_frame_and_an_event_are_told_when_the_context_gets_there() {
     let mut guest = Guest::new(Vendor::Amd);
@@ -305,7 +349,6 @@ fn what_fills_up_a_page_for_a_queue_goes_with_it() {
     guest.finish();
 }
 
-/// Not yet tested on a card.
 #[test]
 fn a_hardware_queue_has_a_fence_at_the_start_of_a_page() {
     let mut guest = Guest::new(Vendor::Nvidia);
@@ -334,13 +377,63 @@ fn a_hardware_queue_has_a_fence_at_the_start_of_a_page() {
     guest.finish();
 }
 
+/// The time limit stays on.
+/// A guest's Windows names the screen's surfaces that work writes. On the host they are none, so Windows isn't told.
 #[test]
-fn a_hardware_queue_is_refused_on_amd_and_with_a_strange_handle() {
+fn a_queues_work_may_name_surfaces_of_a_screen() {
+    let mut guest = Guest::new(Vendor::Nvidia);
+    let (device, other) = (guest.device(), guest.device());
+    let context = guest.context(device);
+    let ring = guest.allocation(device, 0x10000);
+    let queue = queue(&mut guest, context, ring);
+    let (surface, anothers) = (guest.allocation(device, 0x10000), guest.allocation(other, 0x10000));
+    let naming = |surfaces: &[u32]| {
+        let work = Message::new(Command::SubmitToHardwareQueue).u32(0, queue.handle).u64(8, 1);
+        let work = work.u64(16, 0x1000).u32(24, 0x100).u32(28, 4).u32(40, surfaces.len() as u32).u64(48, 0);
+        work.then_u32(surfaces).then(b"abcd")
+    };
+    for (surfaces, status) in [
+        (&[anothers][..], Status::INVALID_PARAMETER),
+        (&[surface, 0x1234], Status::INVALID_PARAMETER),
+        (&[surface; 17], Status::INVALID_PARAMETER),
+    ] {
+        assert_eq!(guest.status(&naming(surfaces)), status, "{surfaces:x?}");
+    }
+    assert_eq!(guest.standin.submitted().len(), 0);
+    assert_eq!(guest.status(&naming(&[surface; 16])), Status::SUCCESS);
+    assert_eq!(guest.standin.submitted()[0].private_data, b"abcd");
+    guest.finish();
+}
+
+#[test]
+fn the_driver_hears_which_signals_leave_a_hardware_queue_out() {
+    const FLAGS: usize = 0x24;
+    let mut guest = Guest::new(Vendor::Nvidia);
+    let device = guest.device();
+    let context = guest.context(device);
+    let allocation = guest.allocation(device, 0x1000);
+    let data = data_with_ring(&mut guest, context, allocation);
+    let mut make = |flags| {
+        let answer = guest.ask(&create_queue(context, &data).u32(FLAGS, flags));
+        (status_at(&answer, 0x18), guest.standin.queue_flags())
+    };
+    for (asked, told) in [(0x6, 0x6), (0, 0), (0x7, 0x6), (0x1, 0), (0x2, 0x2), (0x4, 0x4)] {
+        assert_eq!(make(asked), (Status::SUCCESS, told), "{asked:#x}");
+    }
+    for flags in [0x8, 0x10, 0x20, 0x40, 0x80, 1 << 31, 0xE] {
+        assert_eq!(make(flags), (Status::NOT_SUPPORTED, 0x4), "{flags:#x}");
+    }
+    guest.finish();
+}
+
+#[test]
+fn a_hardware_queue_is_refused_on_amd_and_without_its_ring() {
     let mut guest = Guest::new(Vendor::Amd);
     let device = guest.device();
     let context = guest.context(device);
     let allocation = guest.allocation(device, 0x1000);
-    let answer = guest.ask(&create_queue(context, &queue_data(allocation)));
+    let data = data_with_ring(&mut guest, context, allocation);
+    let answer = guest.ask(&create_queue(context, &data));
     assert_eq!((status_at(&answer, 0x18), u32_at(&answer, 0x1C)), (Status::NOT_SUPPORTED, Ok(0)));
     assert!(!guest.standin.calls().contains(&Call::CreateHardwareQueue));
     guest.finish();
@@ -348,8 +441,121 @@ fn a_hardware_queue_is_refused_on_amd_and_with_a_strange_handle() {
     let mut guest = Guest::new(Vendor::Nvidia);
     let device = guest.device();
     let context = guest.context(device);
-    let answer = guest.ask(&create_queue(context, &queue_data(0x99)));
-    assert_eq!(status_at(&answer, 0x18), Status::INVALID_PARAMETER, "the driver itself says so");
+    let (allocation, others) = (guest.allocation(device, 0x2000), guest.device());
+    let others = guest.allocation(others, 0x2000);
+    let at = mapped(&mut guest, device, allocation);
+    let elsewhere = {
+        let device = lock(&guest.program.session.objects).allocations[&others].device;
+        mapped(&mut guest, device, others)
+    };
+    let refused = |guest: &mut Guest, data: &[u8]| {
+        let answer = guest.ask(&create_queue(context, data));
+        assert_eq!(status_at(&answer, 0x18), Status::NOT_SUPPORTED);
+        assert!(!guest.standin.calls().contains(&Call::CreateHardwareQueue));
+    };
+    // It's the address that counts, and never the guest's number, even if that is one of ours.
+    refused(&mut guest, &queue_data(0, 0x1000, allocation));
+    refused(&mut guest, &queue_data(at, 0, allocation));
+    refused(&mut guest, &queue_data(at, 0x1000, 0));
+    refused(&mut guest, &queue_data(at + 0x100_0000, 0x1000, allocation));
+    refused(&mut guest, &queue_data(u64::MAX, 0x1000, allocation));
+    refused(&mut guest, &queue_data(elsewhere, 0x1000, allocation));
+    // All of the ring has to be in there.
+    refused(&mut guest, &queue_data(at + 0x1000, 0x1001, GUESTS));
+    // Where data of another length names it isn't known.
+    refused(&mut guest, &[0x99, 0, 0, 0, 0, 0, 0, 0]);
+    // The end of it will do.
+    let answer = guest.ask(&create_queue(context, &queue_data(at + 0x1000, 0x1000, others)));
+    assert_eq!(status_at(&answer, 0x18), Status::SUCCESS);
+    assert_eq!((guest.standin.queue_named(), u32_at(&answer, 0x68)), (allocation, Ok(others)));
+    guest.finish();
+}
+
+/// A ring is found by where its allocation is now, in what is left of a run too.
+#[test]
+fn a_ring_is_found_after_something_else_was_mapped_beside_it() {
+    let mut guest = Guest::new(Vendor::Nvidia);
+    let device = guest.device();
+    let context = guest.context(device);
+    let (first, second) = (guest.allocation(device, 0x3000), guest.allocation(device, 0x1000));
+    let at = mapped(&mut guest, device, first);
+    let over = super::memory::Map {
+        queue: 0,
+        base: at + 0x1000,
+        allocation: second,
+        first_page: 0,
+        pages: 1,
+        protection: 1,
+    };
+    assert_eq!(u64_at(&guest.ask(&over.message().u32(0x68, device)), 0), Ok(at + 0x1000));
+    for (address, its) in [(at, first), (at + 0x1000, second), (at + 0x2000, first)] {
+        let answer = guest.ask(&create_queue(context, &queue_data(address, 0x1000, GUESTS)));
+        assert_eq!((status_at(&answer, 0x18), guest.standin.queue_named()), (Status::SUCCESS, its));
+    }
+    let answer = guest.ask(&create_queue(context, &queue_data(at, 0x2000, GUESTS)));
+    assert_eq!(status_at(&answer, 0x18), Status::NOT_SUPPORTED, "it's in two allocations");
+    guest.finish();
+}
+
+#[test]
+fn a_hardware_queue_is_refused_once_the_memory_of_its_ring_is_gone() {
+    let mut guest = Guest::new(Vendor::Nvidia);
+    let device = guest.device();
+    let context = guest.context(device);
+    let allocation = guest.allocation(device, 0x1000);
+    let data = data_with_ring(&mut guest, context, allocation);
+    assert_eq!(guest.status(&destroy_allocations(device, 0, &[allocation])), Status::SUCCESS);
+    let answer = guest.ask(&create_queue(context, &data));
+    assert_eq!(status_at(&answer, 0x18), Status::NOT_SUPPORTED);
+    guest.finish();
+}
+
+/// Its number is one of ours.
+#[test]
+fn a_hardware_queue_is_refused_with_an_allocation_in_the_guests_memory() {
+    use guesthouse_messages::standard::StandardSurface;
+    const GUEST_BACKED: u32 = 0x20020;
+    let mut guest = Guest::with_memory(Vendor::Nvidia, 0, Some(super::memory::guest_memory(0x10_0000)));
+    let device = guest.device();
+    let context = guest.context(device);
+    let surface =
+        StandardSurface { kind: 3, width: 64, height: 64, format: 0, pitch: 256, refresh: (0, 0), source: 0 };
+    let data = surface.record_data();
+    let answer =
+        guest.ask(&create_allocations(device, 0, super::picture::NEW_RESOURCE | GUEST_BACKED, &[&data]));
+    let Entry { handle, .. } = entry(&answer, 0);
+    assert_ne!(handle, 0);
+    let data = data_with_ring(&mut guest, context, handle);
+    let answer = guest.ask(&create_queue(context, &data));
+    assert_eq!(status_at(&answer, 0x18), Status::NOT_SUPPORTED);
+    assert!(!guest.standin.calls().contains(&Call::CreateHardwareQueue));
+    guest.finish();
+}
+
+/// The first runs on a card only look at what the guest's driver would have there.
+#[test]
+fn while_work_is_held_back_nvidias_driver_gets_no_queue_and_no_shared_primary() {
+    let mut guest = Guest::made(Vendor::Nvidia, 0x40, None, Limits { hold_work: true });
+    let device = guest.device();
+    let context = guest.context(device);
+    let allocation = guest.allocation(device, 0x1000);
+    let data = data_with_ring(&mut guest, context, allocation);
+    let answer = guest.ask(&create_queue(context, &data));
+    assert_eq!((status_at(&answer, 0x18), u32_at(&answer, 0x1C)), (Status::NOT_SUPPORTED, Ok(0)));
+    assert!(!guest.standin.calls().contains(&Call::CreateHardwareQueue));
+    let said = lock(&guest.program.session.odd).clone();
+    for line in [
+        "the allocation of a hardware queue's ring has another number in the guest",
+        "a hardware queue was refused, as work is held back",
+    ] {
+        assert!(said.contains(line), "{said:?}");
+    }
+    let ask = |kind: u32| {
+        let ask = Message::new(Command::DescribeStandardAllocation).u32(0, kind).u32(4, 1024).u32(8, 0);
+        ask.u32(16, 640).u32(20, 480).u32(24, 21).u32(28, 60).u32(32, 1).u32(36, 0)
+    };
+    assert_ne!(guest.status(&ask(1)), Status::SUCCESS);
+    assert_eq!(guest.status(&ask(3)), Status::SUCCESS, "the driver never sees that one");
     guest.finish();
 }
 

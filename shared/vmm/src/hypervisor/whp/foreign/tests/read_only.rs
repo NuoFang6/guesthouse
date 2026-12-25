@@ -35,6 +35,21 @@ const WRITES: [u8; 25] = [
     0xf4,                               // hlt
 ];
 
+/// Reads eight bytes as a 32-bit program does if they have to be of one moment: with an instruction that writes the
+/// same back.
+#[rustfmt::skip]
+const READS_BY_WRITING: [u8; 31] = [
+    0x66, 0xa1, 0x00, 0x00,             // mov eax, [0]
+    0x66, 0x8b, 0x16, 0x04, 0x00,       // mov edx, [4]
+    0x66, 0x89, 0xc3,                   // mov ebx, eax
+    0x66, 0x89, 0xd1,                   // mov ecx, edx
+    0xf0, 0x0f, 0xc7, 0x0e, 0x00, 0x00, // lock cmpxchg8b [0]
+    0x66, 0xe7, 0x10,                   // out 0x10, eax
+    0x66, 0x89, 0xd0,                   // mov eax, edx
+    0x66, 0xe7, 0x10,                   // out 0x10, eax
+    0xf4,                               // hlt
+];
+
 #[track_caller]
 pub(super) fn done(ok: bool) {
     assert!(ok, "{}", std::io::Error::last_os_error());
@@ -192,6 +207,28 @@ fn shown(process: &Process, address: u64, between: impl FnOnce()) -> Option<[u32
     view.unmap(AT, PAGE as u64).unwrap();
     let seen = guest.ports.seen();
     Some([seen[0].2 as u32, seen[1].2 as u32])
+}
+
+/// A card's driver may read a fence like that, and it has to get what is there.
+#[test]
+fn a_guest_reads_with_an_instruction_that_writes() {
+    const FENCE: [u32; 2] = [0x89ab_cdef, 0x0123_4567];
+    let process = Process::new();
+    let memory = section(INVALID_HANDLE_VALUE, PAGE_READWRITE, SIZE);
+    let ours = View::of(&memory, FILE_MAP_WRITE);
+    ours.write(&FENCE.map(u32::to_le_bytes).concat());
+    let there = process.view(&to_read(&memory), 0, PAGE_READONLY);
+
+    let Some(mut guest) = guest(&READS_BY_WRITING, AT) else { return };
+    let missed: std::sync::Arc<Missed> = std::sync::Arc::default();
+    let to_tell: std::sync::Weak<Missed> = std::sync::Arc::downgrade(&missed);
+    guest.partition.set_lost_memory(to_tell);
+    let view = WhpForeignMemory::new(std::sync::Arc::clone(&guest.partition)).unwrap();
+    view.map(process.0.as_handle(), there, AT, PAGE as u64, true).unwrap();
+    guest.run_until_port_writes(2);
+    view.unmap(AT, PAGE as u64).unwrap();
+    assert_eq!(guest.ports.seen().iter().map(|seen| seen.2 as u32).collect::<Vec<_>>(), FENCE);
+    assert_eq!((ours.read(), process.read(there + 4)), (FENCE[0], FENCE[1]));
 }
 
 #[test]

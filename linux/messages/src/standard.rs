@@ -27,6 +27,7 @@ const FORMAT_X8R8G8B8: u32 = 22;
 const FORMAT_NONE: u32 = 0;
 
 // Offsets in the record.
+const RECORD_KIND: usize = 4;
 const RECORD_WIDTH: usize = 8;
 const RECORD_HEIGHT: usize = 12;
 const RECORD_PITCH: usize = 20;
@@ -58,6 +59,11 @@ impl StandardRecord {
             pitch: field(RECORD_PITCH)?,
             refresh: (field(RECORD_REFRESH).unwrap_or(0), field(RECORD_REFRESH + 4).unwrap_or(0)),
         })
+    }
+
+    /// Whether these bytes are the record of a staging surface, which only processors reach.
+    pub fn is_staging(private: &[u8]) -> bool {
+        Self::parse(private).is_some() && u32_at(private, RECORD_KIND) == Ok(KIND_STAGING)
     }
 
     /// The bytes one row-exact copy of the surface needs. Two 32-bit numbers can't overflow this.

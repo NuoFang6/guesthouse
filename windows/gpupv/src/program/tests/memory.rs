@@ -9,7 +9,7 @@ use crate::program::addresses::is_set_aside;
 const PENDING: Status = Status(0x103);
 const NEW_RESOURCE: u32 = 1;
 
-fn lock_message(device: u32, allocation: u32) -> Message {
+pub fn lock_message(device: u32, allocation: u32) -> Message {
     Message::new(Command::LockForCpu).u32(0, device).u32(4, allocation).u64(8, 0)
 }
 
@@ -395,6 +395,22 @@ fn addresses_are_set_aside_mapped_and_given_back_at_the_end() {
     guest.finish();
 }
 
+#[test]
+fn the_log_has_the_first_reservations_with_an_nvidia_card() {
+    for (vendor, first, most) in [(Vendor::Nvidia, 2, 8), (Vendor::Amd, 0, 0)] {
+        let mut guest = Guest::new(vendor);
+        let told = |guest: &Guest| lock(&guest.program.session.objects).reservations_told;
+        let base = u64_at(&guest.ask(&reserve(0, 0x10_0000)), 0).unwrap();
+        assert_ne!(base, 0);
+        // One that Windows refuses counts too.
+        assert_eq!(u64_at(&guest.ask(&reserve(base, 0x1_0000)), 0), Ok(0));
+        assert_eq!(told(&guest), first, "{vendor:?}");
+        (0..20).for_each(|_| drop(guest.ask(&reserve(base, 0x1_0000))));
+        assert_eq!(told(&guest), most, "{vendor:?}");
+        guest.finish();
+    }
+}
+
 /// Direct3D takes a queue's fence back and then the queue, as it does with a fence of its own.
 #[test]
 fn a_queues_own_fence_goes_with_the_queue() {
@@ -510,11 +526,11 @@ fn a_change_of_addresses_gets_to_the_driver_with_nothing_that_was_not_read() {
         [copy, 0x10_0000, 0x4000, 0x20_0000, rest, rest, rest, rest],
     ];
     assert_eq!(guest.status(&update(device, context, fence, &operations)), Status::SUCCESS);
-    assert_eq!(lock(&guest.program.session.odd).len(), 3, "each kind is said once");
+    assert_eq!(guest.odd().len(), 3, "each kind is said once");
     let with = |protection, word| [protected, 0x10_0000, 0x4000, allocation, 0, 0, protection, word];
     assert_eq!(guest.status(&update(device, context, fence, &[with(0b11, 0)])), Status::SUCCESS);
     assert_eq!(guest.status(&update(device, context, fence, &[with(0b11, 0x300)])), Status::SUCCESS);
-    let odd = lock(&guest.program.session.odd).clone();
+    let odd = guest.odd();
     assert!(odd.iter().any(|line| line.contains("0x300")) && odd.len() == 4, "{odd:?}");
     let done = guest.standin.calls().iter().filter(|call| **call == Call::UpdateAddresses).count();
     // The fifth bit is for the kernel alone, and after it come those that Windows keeps for itself.
@@ -560,7 +576,7 @@ fn a_surface_in_the_guests_memory_never_gets_to_the_driver() {
     let session = Arc::clone(&guest.program.session);
     let pages = |held: Option<crate::picture::Held>| match &held.unwrap().backing {
         Backing::Guest { pages } => pages.to_vec(),
-        Backing::Host { .. } => panic!("it's in the guest"),
+        _ => panic!("it's in the guest"),
     };
     assert_eq!(guest.status(&set_pages(device, handle, 0, &[5, 0x10_0001])), Status::SUCCESS);
     assert!(pages(session.hold(handle)).is_empty(), "not all of them are known");
@@ -659,7 +675,7 @@ fn a_list_of_a_surfaces_pages_has_to_be_all_of_them() {
     let session = Arc::clone(&guest.program.session);
     let pages = || match &session.hold(handle).unwrap().backing {
         Backing::Guest { pages } => pages.to_vec(),
-        Backing::Host { .. } => panic!("it's in the guest"),
+        _ => panic!("it's in the guest"),
     };
     assert!(pages().is_empty());
     assert_eq!(guest.status(&list(&[5, 0x10_0001, 7])), Status::SUCCESS);

@@ -12,7 +12,7 @@ use guesthouse_gpupv::{ProgramId, SURFACE_NOTE};
 /// Lines in the log at once, and how long until there may be one more. That is for all of a guest's programs together.
 ///
 /// Lines that begin with [`SURFACE_NOTE`] have as many of their own, so that neither kind takes the other's.
-const MOST_LINES: u32 = 600;
+const MOST_LINES: u32 = 2000;
 const A_LINE_EVERY: Duration = Duration::from_secs(10);
 /// In characters, and as much of a line that a process writes for the log. The rest of a longer one is left out.
 const LONGEST: usize = 1000;

@@ -4,6 +4,9 @@
 //!
 //! Direct3D has to start in the copier and make a buffer, on Windows' own renderer and never on a card. With
 //! `GUESTHOUSE_RELEASED` it's that program, a `guesthouse-vmm.exe`, and not this one.
+//!
+//! Only with `GUESTHOUSE_GPU_CARD=nvidia` and `GUESTHOUSE_GPU_STEP=copier` it's the PC's own card, and
+//! `GUESTHOUSE_GPU_LOG` names a file that isn't there yet. The copier makes two pictures then, and copies nothing.
 
 #[cfg(windows)]
 fn main() {
@@ -17,7 +20,7 @@ fn main() {}
 mod windows {
     use std::ffi::{OsStr, OsString};
     use std::fs::File;
-    use std::io::{self, Read};
+    use std::io::{self, Read, Write};
     use std::os::windows::io::{AsHandle, OwnedHandle};
     use std::path::Path;
     use std::thread;
@@ -54,6 +57,7 @@ mod windows {
                 Windows::load().map(drop)
             }
             STARTS => start_a_program(),
+            _ if std::env::var_os("GUESTHOUSE_GPU_CARD").is_some() => on_the_card(),
             _ => {
                 direct3d_starts_in_the_copiers_jail();
                 a_guests_program_finds_windows_calls();
@@ -72,12 +76,45 @@ mod windows {
         }
     }
 
+    /// The one step that a card is used for.
+    fn on_the_card() -> io::Result<()> {
+        let given = |name: &str| std::env::var(name).unwrap_or_default();
+        assert_eq!([given("GUESTHOUSE_GPU_CARD"), given("GUESTHOUSE_GPU_STEP")], ["nvidia", "copier"]);
+        let mut log = File::create_new(given("GUESTHOUSE_GPU_LOG"))?;
+        let which = Which { kernel: Kernel::Windows, vendor: Vendor::Nvidia, at: None };
+        writeln!(log, "to do: the copier in its jail, and Direct3D in that")?;
+        log.sync_all()?;
+        let (answers, errors) = ask_a_copier(which, Screen::Card(Vendor::Nvidia, None), None);
+        writeln!(log, "{answers:?}\n{errors}")?;
+        let Ok((Some(Word::Ready(_)), Some(Word::Modelled { number: 7, data }))) = &answers else {
+            return Err(io::Error::other(format!("{answers:?}: {errors}")));
+        };
+        assert!(is_direct3ds(data), "{data:?}");
+        writeln!(log, "this step is done")?;
+        println!("this step is done");
+        log.sync_all()
+    }
+
+    type Answers = io::Result<(Option<Word>, Option<Word>)>;
+
     /// By the program's own launcher and starter, as for a guest.
     fn direct3d_starts_in_the_copiers_jail() {
+        let which = Which { kernel: Kernel::StandIn, vendor: Vendor::Amd, at: None };
+        for pitch in [Some(3328), None] {
+            let (answers, errors) = ask_a_copier(which, Screen::Warp, pitch);
+            let Ok((Some(Word::Ready(name)), Some(Word::Modelled { number: 7, data }))) = &answers else {
+                panic!("{answers:?}: {errors}")
+            };
+            assert!(is_direct3ds(data), "{data:?}");
+            println!("the released copier starts Direct3D in its jail, on {name} ... ok");
+        }
+    }
+
+    /// What it answers to its start and to being asked for a model, and what it says besides.
+    fn ask_a_copier(which: Which, screen: Screen, pitch: Option<u32>) -> (Answers, String) {
         let own = std::env::current_exe().unwrap();
         let program = std::env::var_os("GUESTHOUSE_RELEASED").unwrap_or(own.into());
-        let which = Which { kernel: Kernel::StandIn, vendor: Vendor::Amd, at: None };
-        let machine = u128::from(std::process::id()) << 64;
+        let machine = u128::from(std::process::id()) << 64 | u128::from(pitch.unwrap_or(0));
         let launched = launch(Path::new(&program), &[OsString::from(GPU_LAUNCHER)], machine, which);
         let mut starter = launched.and_then(|starter| starter.once_met()).unwrap();
         send(&mut starter.asks, &ask_for_copier()).unwrap();
@@ -95,19 +132,14 @@ mod windows {
 
         let answers = (|| {
             wait_for_hello(&mut from, HELLO)?;
-            Word::Start(Screen::Warp).send(&mut to)?;
+            Word::Start(screen).send(&mut to)?;
             let ready = Word::read(&mut from)?;
-            Word::Model(Model { number: 7, size: (800, 600), pitch: 3328 }).send(&mut to)?;
+            Word::Model(Model { number: 7, size: (800, 600), pitch }).send(&mut to)?;
             io::Result::Ok((ready, Word::read(&mut from)?))
         })();
         // Its sign to end.
         drop(to);
-        let errors = errors.join().unwrap();
-        let Ok((Some(Word::Ready(name)), Some(Word::Modelled { number: 7, data }))) = &answers else {
-            panic!("{answers:?}: {errors}")
-        };
-        assert!(is_direct3ds(data), "{data:?}");
-        println!("the released copier starts Direct3D in its jail, on {name} ... ok");
+        (answers, errors.join().unwrap())
     }
 
     /// Without the registry. None of the calls is made.

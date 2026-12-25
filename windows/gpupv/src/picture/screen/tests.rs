@@ -26,6 +26,28 @@ fn it_is_the_same_with_the_other_vendors_data() {
     guest.whole(1);
 }
 
+/// Everything else is described as always.
+#[test]
+fn only_nvidias_shared_primary_is_kept_back_and_only_with_the_work() {
+    let surface = |kind| StandardSurface {
+        kind,
+        width: 640,
+        height: 480,
+        format: 21,
+        pitch: 2560,
+        refresh: (60, 1),
+        source: 0,
+    };
+    for vendor in [Vendor::Amd, Vendor::Nvidia] {
+        for kind in 1..=4 {
+            for may_work in [true, false] {
+                let expected = (vendor, kind, may_work) == (Vendor::Nvidia, 1, false);
+                assert_eq!(is_kept_back(vendor, &surface(kind), may_work), expected, "{vendor:?} {kind}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_surface_that_is_not_the_guests_own_is_refused() {
     let mut guest = Guest::new();

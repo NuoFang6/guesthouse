@@ -131,10 +131,20 @@ type Advise = unsafe extern "system" fn(
     u32,
 ) -> HRESULT;
 
+type ReadGpa = unsafe extern "system" fn(
+    WHV_PARTITION_HANDLE,
+    u32,
+    u64,
+    WHV_ACCESS_GPA_CONTROLS,
+    *mut c_void,
+    u32,
+) -> HRESULT;
+
 /// What only a graphics card's memory needs. Older versions of Windows lack it, and run every other guest.
 pub(super) struct CardApi {
     pub(super) map_from: MapFrom,
     pub(super) advise: Advise,
+    pub(super) read: ReadGpa,
 }
 
 pub(super) fn card_api() -> Result<&'static CardApi, VmmError> {
@@ -149,6 +159,7 @@ pub(super) fn card_api() -> Result<&'static CardApi, VmmError> {
                     c"WHvMapGpaRange2",
                 )?),
                 advise: std::mem::transmute::<*const c_void, Advise>(symbol(platform, c"WHvAdviseGpaRange")?),
+                read: std::mem::transmute::<*const c_void, ReadGpa>(symbol(platform, c"WHvReadGpaRange")?),
             })
         }
     };

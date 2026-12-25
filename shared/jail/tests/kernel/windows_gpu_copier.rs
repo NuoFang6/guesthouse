@@ -11,7 +11,10 @@ use std::ptr::{null, null_mut};
 use std::sync::mpsc::channel;
 use std::thread;
 use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
-use windows_sys::Win32::Security::{TOKEN_IMPERSONATE, TOKEN_QUERY};
+use windows_sys::Win32::Security::Cryptography::{
+    CRYPT_VERIFYCONTEXT, CryptAcquireContextW, CryptReleaseContext, PROV_RSA_FULL,
+};
+use windows_sys::Win32::Security::{TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, RegCloseKey,
     RegOpenKeyExW,
@@ -61,7 +64,8 @@ pub fn inside(arguments: &[String]) {
     match what {
         "reads" => {
             let with_it = with_registry(|| {
-                assert!(token_refused(), "the token on the thread opens");
+                assert!(token_refused(), "the token on the thread opens for more than a look");
+                assert!(has_cryptography(), "Windows' cryptography, which NVIDIA's driver starts with");
                 (reads(), thread::spawn(reads).join().unwrap())
             });
             assert_eq!(with_it.unwrap(), (true, false), "on this thread and on another");
@@ -166,10 +170,27 @@ fn put_on_the_token() -> bool {
     unsafe { SetThreadToken(null(), std::ptr::with_exposed_provenance_mut(number)) != 0 }
 }
 
+/// For anything but to be asked what it is.
 fn token_refused() -> bool {
-    let mut token: HANDLE = null_mut();
-    // SAFETY: this thread's handle needs no closing, and `token` is a place for one.
-    unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY | TOKEN_IMPERSONATE, 0, &mut token) == 0 }
+    /// Each right that a token has beside those named below: to change it, to read and write its access list, and to own it.
+    const OTHERS: [u32; 7] = [0x1, 0x20, 0x40, 0x80, 0x2_0000, 0x4_0000, 0x8_0000];
+    let named = [TOKEN_IMPERSONATE, TOKEN_DUPLICATE, TOKEN_QUERY | TOKEN_IMPERSONATE];
+    named.into_iter().chain(OTHERS).all(|access| {
+        let mut token: HANDLE = null_mut();
+        // SAFETY: this thread's handle needs no closing, and `token` is a place for one.
+        unsafe { OpenThreadToken(GetCurrentThread(), access, 0, &mut token) == 0 }
+    })
+}
+
+/// Windows' older one, which looks at the thread's token first, and reads the registry.
+fn has_cryptography() -> bool {
+    let mut provider = 0;
+    // SAFETY: `provider` is a place for its number, and Windows chooses what isn't named.
+    unsafe {
+        let there =
+            CryptAcquireContextW(&mut provider, null(), null(), PROV_RSA_FULL, CRYPT_VERIFYCONTEXT) != 0;
+        there && CryptReleaseContext(provider, 0) != 0
+    }
 }
 
 /// Its number is in the program's variable.

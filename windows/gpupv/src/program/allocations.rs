@@ -16,6 +16,7 @@ use guesthouse_messages::wire::{U32List, set_u64, u32_at};
 use guesthouse_messages::{Command, HEADER_SIZE, Status};
 
 use super::notes::{Described, Flags, wish_in_words};
+use super::staging::is_staging;
 use super::trail::Happened;
 use super::{Answered, Asked, Failure, Handled, INVALID, NOT_SUPPORTED, Session, Sharing};
 use crate::driver::{Locked, NewAllocation, NewAllocations, Share, SharedKind};
@@ -49,7 +50,7 @@ const NEEDS_NO_ZEROES: u32 = 0x4_0000;
 /// An allocation has a priority of its own. The message has no room for which, so it gets the usual one.
 const OWN_PRIORITY: u32 = 0x4;
 
-/// The numbers of what the guest's kernel has in the guest's own memory, which Windows knows nothing of. The
+/// The numbers of what the guest's kernel has outside of the card's memory, which Windows knows nothing of. The
 /// guest keeps a table by them, so they are small, and apart from Windows' own.
 const GUEST_NUMBERS: std::ops::Range<u32> = 0x0200_0000..0x0300_0000;
 const NUMBER_STEP: u32 = 0x40;
@@ -105,6 +106,10 @@ impl Session {
         }
         if across_cards {
             self.say_once("memory for two cards is made as shared memory".into());
+        }
+        if is_staging(&entries) {
+            let place = (u32_at(m, HEADER_SIZE + 4)?, ask.flags & (SHARED | SHARED_BY_HANDLE | ACROSS_CARDS));
+            return self.create_staging(objects, &device, &entries[0], place, out);
         }
         let mut sizes = Vec::with_capacity(entries.len());
         for entry in &entries {
@@ -186,9 +191,9 @@ impl Session {
         if let Some(Err(status)) = &with_model {
             self.say(format_args!("a screen's surface isn't made with that: {:#x}", status.0));
         }
-        let (made, rows) = match (with_model, &model) {
-            (Some(Ok(made)), Some(model)) => (Ok(made), Some(model.pitch)),
-            _ => (make(to_be_shown, runtime_data), None),
+        let (made, rows, is_for_copier) = match (with_model, &model) {
+            (Some(Ok(made)), Some(model)) => (Ok(made), model.pitch, true),
+            _ => (make(to_be_shown, runtime_data), None, false),
         };
         if is_screen {
             let how = made.as_ref().map_or_else(|status| format!("{:#x}", status.0), |_| "made".into());
@@ -206,7 +211,7 @@ impl Session {
         let stated = sizes;
         let of_each = made.each.iter().zip(&stated);
         let (pieces, sizes): (Vec<Piece>, Vec<Option<u64>>) =
-            of_each.map(|(&(handle, _), &size)| self.piece(&device, handle, size, rows.is_none())).unzip();
+            of_each.map(|(&(handle, _), &size)| self.piece(&device, handle, size, !is_for_copier)).unzip();
         // From here on each piece of memory gives itself back if something fails.
         let mut memories = memories(&device, if new { made.resource } else { 0 }, parent, pieces, taken);
         self.all_known("made", &sizes, made.each.iter().map(|(_, private)| private.len()), None)?;
@@ -286,7 +291,7 @@ impl Session {
         sizes: &[Option<u64>],
         descriptions: impl Iterator<Item = usize>,
     ) -> Result<Vec<[Taken; 3]>, Failure> {
-        // Where the driver's data doesn't say how much it is, as with NVIDIA's (not yet tested), there has to be
+        // Where the driver's data doesn't say how much it is, as with NVIDIA's, there has to be
         // some left before it's made.
         if sizes.contains(&None) && !self.purse.has_left(Goods::Memory) {
             self.say(format_args!(
@@ -337,7 +342,7 @@ impl Session {
     }
 
     /// Fills in an allocation's part of the answer. Its private data follows the whole table.
-    fn describe_entry(
+    pub(super) fn describe_entry(
         &self,
         index: usize,
         handle: u32,
@@ -384,7 +389,7 @@ impl Session {
     /// Memory whose size nobody knows would be on nobody's account, so the guest gets none. The log says why, and how much
     /// private data there was, but not what is in it.
     ///
-    /// With an NVIDIA card this is **not yet tested**. If Windows has no addresses there for an allocation, not even for its
+    /// If Windows has no addresses there for an allocation, not even for its
     /// first page, that is refused too.
     fn all_known(
         &self,
@@ -410,7 +415,7 @@ impl Session {
         new.sort_unstable_by_key(|one| one.address);
         let mut there = objects.allocations.values().filter_map(|one| match &one.memory {
             Backed::Host { memory, place } => memory.each[*place].locked,
-            Backed::Guest { .. } => None,
+            Backed::Guest { .. } | Backed::Plain { .. } => None,
         });
         let among_them = new.array_windows().any(|[one, next]| one.is_in_the_way_of(next));
         if among_them || there.any(|old| new.iter().any(|new| new.is_in_the_way_of(&old))) {
@@ -592,7 +597,19 @@ impl Session {
 
     pub(super) fn lock_for_cpu(&self, objects: &mut Objects, m: &[u8], out: &mut Answered) -> Handled {
         let device = objects.device(first_handle(m)?)?.handle;
-        let (_, memory, place) = objects.host_allocation(locked_allocation(m)?, device)?;
+        let allocation = locked_allocation(m)?;
+        if let Some(plain) = objects.plain(allocation, device) {
+            let mut shown = lock(&plain.shown);
+            if shown.is_none() {
+                let bytes = usize::try_from(plain.bytes).map_err(|_| INVALID)?;
+                let first = plain.view.at(0, bytes).ok_or(INVALID)?;
+                *shown = Shown::new(&self.link, first.expose_provenance(), plain.bytes, true);
+            }
+            let at = shown.as_ref().ok_or(Status::NO_MEMORY)?.at();
+            lock_answer(Status::SUCCESS, at, &mut out.bytes);
+            return Ok(());
+        }
+        let (_, memory, place) = objects.host_allocation(allocation, device)?;
         let piece = &memory.each[place];
         let Some(locked) = piece.locked else {
             self.say_once("the guest's processor asks for a surface that it can't reach".into());
@@ -796,11 +813,11 @@ fn places(memories: Vec<Memory>) -> Vec<(Arc<Memory>, usize)> {
 }
 
 impl Allocation {
-    /// `None` if the guest brought it.
-    pub(super) fn host_memory(&self) -> Option<&Arc<Memory>> {
+    /// `None` if Windows' graphics know nothing of it.
+    pub fn host_memory(&self) -> Option<&Arc<Memory>> {
         match &self.memory {
             Backed::Host { memory, .. } => Some(memory),
-            Backed::Guest { .. } => None,
+            Backed::Guest { .. } | Backed::Plain { .. } => None,
         }
     }
 }
@@ -826,8 +843,8 @@ impl Objects {
         in_guest.map(|one| one.surface.bytes).fold(0, u64::saturating_add)
     }
 
-    /// A number that nothing in the guest's memory has now.
-    fn guest_number(&mut self) -> Option<u32> {
+    /// A number that nothing else has now.
+    pub(super) fn guest_number(&mut self) -> Option<u32> {
         let count = (GUEST_NUMBERS.end - GUEST_NUMBERS.start) / NUMBER_STEP;
         let from = self.next_guest_backed;
         let place = (0..count).map(|step| (from + step) % count).find(|place| {

@@ -113,12 +113,13 @@ impl Direct3D {
         unsafe {
             let factory: IDXGIFactory4 = named("CreateDXGIFactory1", late::factory())?;
             let card: IDXGIAdapter1 = named("EnumAdapterByLuid", factory.EnumAdapterByLuid(luid))?;
-            // The tests here never draw on a card of the PC's.
+            // The tests here never draw on a card of the PC's, but for the one step that is asked for by its name.
             #[cfg(test)]
             assert!(
-                card.GetDesc1().unwrap().Flags
-                    & windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32
-                    != 0
+                std::env::var("GUESTHOUSE_GPU_STEP").is_ok_and(|step| step == "screen")
+                    || card.GetDesc1().unwrap().Flags
+                        & windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32
+                        != 0
             );
             let device: ID3D12Device = named("D3D12CreateDevice", late::device(&card))?;
             let kind = D3D12_COMMAND_LIST_TYPE_COPY;
@@ -325,6 +326,13 @@ impl Direct3D {
             self.is_broken = true;
             e.to_string()
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn luid(&self) -> Luid {
+        // SAFETY: it only says a number.
+        let LUID { LowPart: low, HighPart: high } = unsafe { self.device.GetAdapterLuid() };
+        Luid { low, high }
     }
 
     fn open_any(&self, handle: BorrowedHandle<'_>) -> Result<ID3D12Resource> {
