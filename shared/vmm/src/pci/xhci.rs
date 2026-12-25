@@ -52,10 +52,15 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use storage::UsbMassStorageCdrom;
 use trb::{ErdpSplit, EventRing, RingCursor, Trb};
 pub(crate) use usb_stick::StickImage;
 use usb_stick::UsbMassStorageStick;
+
+const MFINDEX_MASK: u32 = 0x3fff;
+const MFINDEX_PERIOD_US: u64 = 125;
+const MFINDEX_WRAP_US: u64 = (MFINDEX_MASK as u64 + 1) * MFINDEX_PERIOD_US;
 
 /// Configuration for creating an [`XhciPci`] controller.
 #[derive(Clone, Debug)]
@@ -163,6 +168,8 @@ struct XhciState {
     cmd_cursor: RingCursor,
     dcbaap: u64,
     config: u32,
+    mfindex_elapsed_us: u64,
+    mfindex_started_at: Option<Instant>,
     ports: [PortState; MAX_PORTS],
     slots: [SlotState; MAX_SLOTS],
     event_ring: EventRing,
@@ -214,6 +221,8 @@ impl XhciState {
             cmd_cursor: RingCursor::default(),
             dcbaap: 0,
             config: MAX_SLOTS as u32,
+            mfindex_elapsed_us: 0,
+            mfindex_started_at: None,
             ports,
             slots: std::array::from_fn(|_| SlotState::default()),
             event_ring: EventRing::default(),
@@ -236,6 +245,28 @@ impl XhciState {
         port_count(self.mouse.is_some(), MORE_USB2_PORTS)
     }
 
+    fn mfindex_at(&self, now: Instant) -> u32 {
+        let running_us = self
+            .mfindex_started_at
+            .map_or(0u128, |started| now.saturating_duration_since(started).as_micros());
+        let total_us = (u128::from(self.mfindex_elapsed_us) + running_us) % u128::from(MFINDEX_WRAP_US);
+        ((total_us / u128::from(MFINDEX_PERIOD_US)) as u32) & MFINDEX_MASK
+    }
+
+    fn start_mfindex(&mut self, now: Instant) {
+        if self.mfindex_started_at.is_none() {
+            self.mfindex_started_at = Some(now);
+        }
+    }
+
+    fn stop_mfindex(&mut self, now: Instant) {
+        if let Some(started) = self.mfindex_started_at.take() {
+            self.mfindex_elapsed_us = ((u128::from(self.mfindex_elapsed_us)
+                + now.saturating_duration_since(started).as_micros())
+                % u128::from(MFINDEX_WRAP_US)) as u64;
+        }
+    }
+
     fn hard_reset(&mut self) {
         self.usbcmd = 0;
         self.usbsts = USBSTS_HCH;
@@ -244,6 +275,8 @@ impl XhciState {
         self.cmd_cursor = RingCursor::default();
         self.dcbaap = 0;
         self.config = MAX_SLOTS as u32;
+        self.mfindex_elapsed_us = 0;
+        self.mfindex_started_at = None;
         self.event_ring.reset();
         for p in &mut self.ports {
             p.reset_keep_device();
@@ -314,6 +347,7 @@ impl XhciState {
 
     fn halt_controller(&mut self, mem: &GuestMemory) {
         self.usbsts |= USBSTS_HCH;
+        self.stop_mfindex(Instant::now());
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let retired = self.worker.cancel_all(true);
