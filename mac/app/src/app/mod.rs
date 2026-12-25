@@ -394,17 +394,18 @@ impl App {
                     e.install.as_ref().map(|i| i.guest),
                     e.is_running(),
                     e.is_busy(),
+                    e.is_installing(),
                 )
             })
             .collect();
         let worker = thread::Builder::new().name("machine-cache".into()).spawn(move || {
             let mut drivers = HashMap::new();
             let mut sec = HashMap::new();
-            for (id, folder_str, supported, check_tools, guest, running, busy) in items {
+            for (id, folder_str, supported, check_tools, guest, running, busy, installing) in items {
                 let m_folder = std::path::Path::new(&folder_str);
                 if supported {
                     let run_dir = store::run_folder(&machines_dir, &id);
-                    if running {
+                    if running && !installing {
                         let sock = guest_channel::socket_path(&machines_dir, &id);
                         if sock.exists() {
                             let _ = guest_channel::sync_driver_version_with_timeout(

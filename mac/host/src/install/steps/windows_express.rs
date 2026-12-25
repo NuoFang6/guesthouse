@@ -129,15 +129,35 @@ impl RealSteps<'_> {
             return Err(repair("The Windows network driver is not active"));
         }
         let began = self.control.now_ms();
+        let mut last_error: Option<String> = None;
         loop {
             if !progress(Report::Fraction(0.95)) {
                 return Ok(false);
             }
-            if let Ok(version) = self.control.windows_helper(&self.setup.id)
-                && version >= guest_channel::WINDOWS_HELPER_VERSION
-            {
-                guest_channel::record_helper(&self.folder(), version);
-                return Ok(true);
+            match self.control.windows_helper(&self.setup.id) {
+                Ok(version) if version >= guest_channel::WINDOWS_HELPER_VERSION => {
+                    guest_channel::record_helper(&self.folder(), version);
+                    return Ok(true);
+                }
+                Ok(version) => {
+                    let detail = format!(
+                        "helper version {version} is older than required {}",
+                        guest_channel::WINDOWS_HELPER_VERSION
+                    );
+                    if last_error.as_deref() != Some(detail.as_str()) {
+                        eprintln!(
+                            "verify_express({}): Guesthouse Tools check failed: {detail}",
+                            self.setup.id
+                        );
+                        last_error = Some(detail);
+                    }
+                }
+                Err(why) => {
+                    if last_error.as_deref() != Some(why.as_str()) {
+                        eprintln!("verify_express({}): Guesthouse Tools check failed: {why}", self.setup.id);
+                        last_error = Some(why);
+                    }
+                }
             }
             if self.control.now_ms().saturating_sub(began) >= 60_000 {
                 return Err(StepError::coded(

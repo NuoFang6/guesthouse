@@ -677,6 +677,9 @@ impl RealSteps<'_> {
     /// installed is worth keeping. A guest set up from a cloud image has no installer to fill an
     /// empty disk: its fresh disk is the image, which its first start then sets up.
     fn fresh_disk(&mut self) -> Result<(), StepError> {
+        if !matches!(self.control.machine_state(&self.setup.id).0.as_str(), "off" | "failed") {
+            return Err(StepError::new("Cannot erase the disk while the machine is running."));
+        }
         let folder = self.folder();
         let disk = self.disk_path();
         let size = self.setup.disk_gb * 1024 * 1024 * 1024;
@@ -706,11 +709,17 @@ impl RealSteps<'_> {
 
     fn install_system_from_answers(&mut self, express: bool, progress: Progress) -> Result<Ended, StepError> {
         let prepared = express && setting(&self.folder(), "answer_disc").is_some();
+        let already_running =
+            !matches!(self.control.machine_state(&self.setup.id).0.as_str(), "off" | "failed");
         // A failed launch leaves the DVD attached. It is safe to answer its boot
         // prompt again only on a fresh start with a provably unwritten sparse disk.
-        let boot_disc = !express || self.can_boot_express_disc(prepared)?;
+        let boot_disc =
+            (!already_running && !express) || (express && self.can_boot_express_disc(prepared)?);
         if prepared {
             self.resume_windows()?;
+        } else if already_running && !express {
+            // Rejoin an already-running non-express install (for example after an agent
+            // restart) without truncating its disk or spawning a second VM.
         } else {
             // MakeDisk already made a blank disk and variables. Never truncate an Express
             // disk or reset its boot order when rejoining Windows Setup.

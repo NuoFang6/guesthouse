@@ -52,6 +52,7 @@ struct BridgedChannel {
     ch: u32,
     layout: StreamChannelLayout,
     listener: UnixStreamListener,
+    listener_paused: bool,
     client: Option<OwnedFd>,
     read_paused: bool,
     write_armed: bool,
@@ -133,6 +134,7 @@ impl StreamService {
                 ch,
                 layout: STREAM_CHANNEL_LAYOUTS[ch as usize],
                 listener,
+                listener_paused: false,
                 client: None,
                 read_paused: false,
                 write_armed: false,
@@ -523,6 +525,10 @@ fn set_bridged_host_conn(
     callbacks.raise_msix(u32::from(layout.msix_vector));
 }
 
+fn queues_clients(ch: u32) -> bool {
+    ch == KOSM_STREAM_CH_AGENT
+}
+
 fn disconnect_client(
     kq: &Poller,
     bc: &mut BridgedChannel,
@@ -540,6 +546,10 @@ fn disconnect_client(
         drop(old);
         set_bridged_host_conn(shm, epochs, &bc.layout, false, callbacks);
     }
+    if bc.listener_paused && kq.add_read(bc.listener.as_raw_fd(), TAG_LISTENER_BASE + bc.ch as usize).is_ok()
+    {
+        bc.listener_paused = false;
+    }
 }
 
 fn accept_bridged_clients(
@@ -550,6 +560,28 @@ fn accept_bridged_clients(
     scratch: &mut [u8],
     callbacks: &HostCallbacks,
 ) {
+    if queues_clients(bc.ch) {
+        if bc.client.is_some() {
+            return;
+        }
+        if let Ok(Some(client_fd)) = bc.listener.accept_nonblocking()
+            && kq.add_read(client_fd.as_raw_fd(), TAG_CLIENT_BASE + bc.ch as usize).is_ok()
+        {
+            kq.disable_read(bc.listener.as_raw_fd(), TAG_LISTENER_BASE + bc.ch as usize);
+            bc.listener_paused = true;
+            bc.client = Some(client_fd);
+            bc.read_paused = false;
+            bc.write_armed = false;
+            set_bridged_host_conn(shm, epochs, &bc.layout, true, callbacks);
+            // Immediately flush any guest TX bytes queued before the host client connected,
+            // and pull any bytes already written by the client on connect.
+            pump_tx(kq, bc, epochs, shm, scratch, callbacks);
+            if bc.client.is_some() {
+                pump_rx(kq, bc, epochs, shm, scratch, callbacks);
+            }
+        }
+        return;
+    }
     while let Ok(Some(client_fd)) = bc.listener.accept_nonblocking() {
         disconnect_client(kq, bc, epochs, shm, callbacks);
         if kq.add_read(client_fd.as_raw_fd(), TAG_CLIENT_BASE + bc.ch as usize).is_ok() {

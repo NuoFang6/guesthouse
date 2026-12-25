@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 #![allow(clippy::field_reassign_with_default)]
 mod express;
+mod resume_guard;
 mod windows_iso;
 
 use super::*;

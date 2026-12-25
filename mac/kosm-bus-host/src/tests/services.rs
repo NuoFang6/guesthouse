@@ -607,3 +607,90 @@ fn fs_net_audio_config_ffi_slices_and_audio_mixer() {
         kosm_bus_host_destroy(host);
     }
 }
+
+#[test]
+fn agent_sock_queues_concurrent_clients_without_disconnecting() {
+    let dir = TempRunDir::new("agent-queue");
+    let msix = MsixRecorder::new();
+    let host = Arc::new(make_host(
+        dir.path(),
+        KOSM_BUS_HOST_SVC_STREAM,
+        Arc::clone(&msix),
+        Arc::new(AtomicU64::new(0)),
+    ));
+
+    let stream_slice = host
+        .slices()
+        .iter()
+        .find(|s| s.service_id == KOSM_BUS_SVC_STREAM && s.bar4_offset == KOSM_BUS_BAR4_STREAM_OFFSET)
+        .expect("stream slice");
+    let view = MappedView::map_fd(stream_slice.fd, stream_slice.size as usize);
+    let tx_hdr = view.ring_hdr(KOSM_STREAM_AGENT_TX_OFFSET as usize);
+    let rx_hdr = view.ring_hdr(KOSM_STREAM_AGENT_RX_OFFSET as usize);
+    let tx_db_off = u64::from(doorbell_offset(KOSM_BUS_SVC_STREAM, KOSM_STREAM_CH_AGENT * 2).unwrap());
+    let rx_db_off = u64::from(doorbell_offset(KOSM_BUS_SVC_STREAM, KOSM_STREAM_CH_AGENT * 2 + 1).unwrap());
+
+    let sock_path = dir.path().join(KOSM_STREAM_AGENT_SOCK);
+    let mut client1 = UnixStream::connect(&sock_path).expect("connect client1");
+    client1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    client1.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+    client1.write_all(b"req1\n").expect("client1 write");
+
+    let req1 = guest_stream_read_exact(
+        &view,
+        KOSM_STREAM_AGENT_RX_OFFSET as usize,
+        KOSM_STREAM_AGENT_RX_DATA_SIZE as usize,
+        5,
+        || host.mmio_write(rx_db_off, 1, 4),
+    );
+    assert_eq!(&req1, b"req1\n");
+    assert_eq!(tx_hdr.svc_state_load_u32(KOSM_STREAM_STATE_HOST_CONN_OFF, Ordering::Acquire), 1);
+
+    let mut client2 = UnixStream::connect(&sock_path).expect("connect client2");
+    client2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    client2.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+    client2.write_all(b"req2\n").expect("client2 write");
+
+    // Give kosm-stream a chance to accept client2 if the listener were still armed.
+    thread::sleep(Duration::from_millis(30));
+
+    guest_stream_write_all(
+        &view,
+        KOSM_STREAM_AGENT_TX_OFFSET as usize,
+        KOSM_STREAM_AGENT_TX_DATA_SIZE as usize,
+        b"rep1\n",
+        || host.mmio_write(tx_db_off, 1, 4),
+    );
+    let mut rep1 = [0u8; 5];
+    client1.read_exact(&mut rep1).expect("client1 must stay connected and receive rep1");
+    assert_eq!(&rep1, b"rep1\n");
+    drop(client1);
+
+    let req2 = guest_stream_read_exact(
+        &view,
+        KOSM_STREAM_AGENT_RX_OFFSET as usize,
+        KOSM_STREAM_AGENT_RX_DATA_SIZE as usize,
+        5,
+        || host.mmio_write(rx_db_off, 1, 4),
+    );
+    assert_eq!(&req2, b"req2\n");
+
+    guest_stream_write_all(
+        &view,
+        KOSM_STREAM_AGENT_TX_OFFSET as usize,
+        KOSM_STREAM_AGENT_TX_DATA_SIZE as usize,
+        b"rep2\n",
+        || host.mmio_write(tx_db_off, 1, 4),
+    );
+    let mut rep2 = [0u8; 5];
+    client2.read_exact(&mut rep2).expect("client2 should be served after client1 disconnects");
+    assert_eq!(&rep2, b"rep2\n");
+    drop(client2);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while tx_hdr.svc_state_load_u32(KOSM_STREAM_STATE_HOST_CONN_OFF, Ordering::Acquire) != 0 {
+        assert!(Instant::now() < deadline, "host_connected did not clear after both clients disconnected");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(rx_hdr.svc_state_load_u32(KOSM_STREAM_STATE_HOST_CONN_OFF, Ordering::Acquire), 0);
+}
