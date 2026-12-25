@@ -17,6 +17,8 @@ use crate::picture::alone::{Drawing, warp};
 use crate::picture::direct3d::Direct3D;
 use crate::picture::pages::{View, section};
 
+mod on_a_card;
+
 const REAL: Size = (208, 112);
 const SAID: Size = (208 * 16, 112 * 16);
 
@@ -80,6 +82,13 @@ fn is_alone(test: &str) -> bool {
 
 fn check(measure: &mut Measure, surface: BorrowedHandle<'_>, size: Size) -> Result<Measured, Not> {
     measure.check(surface, size, None, Instant::now() + PATIENCE)
+}
+
+#[test]
+fn a_surface_with_less_memory_than_direct3d_takes_is_refused() {
+    let has_room = |there, taken| crate::copier::has_room(there, taken).is_ok();
+    assert!(has_room(0x20_0000, 0x20_0000) && has_room(0x20_0000, 0x1e_7800));
+    assert!(!has_room(0x1f_4000, 0x20_0000) && !has_room(0x1f_0000, 0x20_0000));
 }
 
 /// Its data says a larger size than its memory has.
@@ -362,6 +371,37 @@ fn the_drivers_data_has_to_have_room_for_its_own_layout() {
 }
 
 #[test]
+fn nvidias_data_has_to_have_room_for_its_own_layout_too() {
+    use guesthouse_surface_data_core::nvidia::ALLOCATION_617 as AT;
+    let surface = StandardSurface {
+        kind: 1,
+        width: 1920,
+        height: 1080,
+        format: 21,
+        pitch: 7680,
+        refresh: (60, 1),
+        source: 0,
+    };
+    let data = crate::picture::describe::describe(Vendor::Nvidia, &surface).unwrap();
+    let needed = |data: &[u8]| needed(Some(Vendor::Nvidia), data, (1920, 1080));
+    let changed = |mut data: Vec<u8>, at: usize, value: u32| {
+        data[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        data
+    };
+    let with = |at, value| changed(data.clone(), at, value);
+    assert_eq!(needed(&data), Ok(7680 * 1152), "whole blocks");
+    let no_blocks = with(AT.columns, 0);
+    assert!(needed(&no_blocks).unwrap_err().contains("isn't known"), "tiled, and without blocks");
+    assert_eq!(needed(&changed(no_blocks, AT.depth_bits, 4)), Ok(7680 * 1080), "rows in order");
+    assert!(needed(&with(AT.pitch, 7000)).unwrap_err().contains("for a row of"));
+    assert!(needed(&with(AT.rows, 8)).unwrap_err().contains("too few"));
+    assert!(needed(&with(AT.tiling, 6)).unwrap_err().contains("aren't known"));
+    assert!(needed(&with(AT.width, 1921)).unwrap_err().contains("says 1921x1080"));
+    // A newer driver's data may be longer, and its numbers in other places.
+    assert!(needed(&[&data[..], &[0; 8]].concat()).unwrap_err().contains("isn't known"));
+}
+
+#[test]
 fn a_tiled_picture_has_whole_tiles() {
     let needed = |size: Size, pitch, tiling| {
         let surface = Surface { pitch, ..surface(size.0, size.1, tiling) };
@@ -432,7 +472,7 @@ fn modelled_as(size: Size, pitch: u32, data: impl Fn(Vec<u8>) -> Vec<u8>) -> Mod
     let pixels = crate::picture::alone::picture(size, 1);
     drawing.draw(&pixels).unwrap();
     let mut copier = copier_with(Measure::of_warp(warp().unwrap()).unwrap(), Vec::new());
-    let model = copier.model(&Model { number: 1, size, pitch }).unwrap();
+    let model = copier.model(&Model { number: 1, size, pitch: Some(pitch) }).unwrap();
     let (driver, adapter) = software(warp().unwrap()).unwrap();
     let device = driver.create_device(adapter, 0).unwrap();
     let made = made_of(&driver, device, drawing.handle.as_handle(), |_| data(model.clone()));

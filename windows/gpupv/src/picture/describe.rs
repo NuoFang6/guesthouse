@@ -6,6 +6,7 @@
 //! `nvidia::standard` of `guesthouse-surface-data-core`.
 
 use guesthouse_messages::standard::{StandardRecord, StandardSurface};
+use guesthouse_surface_data_core::nvidia::allocation::Blocks;
 use guesthouse_surface_data_core::{REFRESH_NOT_SPECIFIED, Surface, amd, nvidia};
 
 use super::bounds::Size;
@@ -23,7 +24,8 @@ pub enum Data {
     /// there for AMD's.
     #[cfg_attr(not(test), expect(dead_code, reason = "the other choice, which only the tests use"))]
     Programs,
-    /// By our own record, which no driver knows. For a surface in the guest's own pages, which no driver gets.
+    /// By our own record, which no driver knows. For a surface that no driver gets: in the guest's own pages, or for its
+    /// processor alone (`program/staging.rs`).
     Ours,
     /// Not at all: the guest hears that it isn't supported, and has no such surface.
     Refused,
@@ -35,7 +37,8 @@ struct Choices {
     shared_primary: Data,
     /// What the guest's processor draws on, in the card's memory.
     shadow: Data,
-    /// What a finished picture is copied to for a display with no card. In the guest's pages.
+    /// What a finished picture is copied to for a display with no card. In the guest's pages, or in memory of the
+    /// process where no driver would know it.
     staging: Data,
     /// What GDI draws on, or a program's own memory for the card to reach.
     gdi: Data,
@@ -50,7 +53,7 @@ const AMD: Choices = Choices {
     gdi: Data::Vendors,
 };
 
-/// Not yet tested. The same as on a Linux host, where the driver's data is known for a shared primary alone.
+/// The same as on a Linux host, where the driver's data is known for a shared primary alone.
 const NVIDIA: Choices =
     Choices { shared_primary: Data::Vendors, shadow: Data::Ours, staging: Data::Ours, gdi: Data::Ours };
 
@@ -126,7 +129,9 @@ pub fn described(vendor: Vendor, private_data: &[u8]) -> Option<Surface> {
 
 /// How a program's surface lies in its memory by its private data, for the log.
 pub fn layout_in_words(vendor: Vendor, private_data: &[u8]) -> Option<String> {
-    let Vendor::Amd = vendor else { return None };
+    if vendor == Vendor::Nvidia {
+        return nvidias_layout_in_words(private_data);
+    }
     let read = amd::allocation::parse(private_data).ok()?;
     let first = read.surfaces.first()?;
     let written = amd::allocation::written_tile_swizzle(private_data)?;
@@ -143,6 +148,19 @@ pub fn layout_in_words(vendor: Vendor, private_data: &[u8]) -> Option<String> {
     ))
 }
 
+/// `None` if the data isn't in the known form, as a newer driver's may not be.
+fn nvidias_layout_in_words(private_data: &[u8]) -> Option<String> {
+    let surface = nvidia::allocation::described(private_data)?;
+    let rows = nvidia::allocation::rows(private_data)?;
+    let lies = match rows.blocks {
+        None => "one after the other".into(),
+        Some(Blocks { high, across, down }) => format!("in {across} by {down} blocks of height {high}"),
+    };
+    let bytes = rows.bytes(0).map_or_else(|why| why, |bytes| format!("{bytes:#x} bytes"));
+    let (width, height, pitch) = (surface.width, surface.height, rows.pitch);
+    Some(format!("{width}x{height}, rows {pitch} apart, {lies}, {bytes} by its data"))
+}
+
 /// How many bytes there are from one row to the next, for a surface that the guest's kernel had described. Its
 /// processor goes by the same number, which it got with the answer.
 pub fn row_length(vendor: Vendor, private_data: &[u8]) -> Option<u32> {
@@ -151,7 +169,7 @@ pub fn row_length(vendor: Vendor, private_data: &[u8]) -> Option<u32> {
     }
     match vendor {
         Vendor::Amd => Some(amd::allocation::parse(private_data).ok()?.surfaces.first()?.pitch),
-        // Not yet tested. A staging surface has our own record there.
+        // A staging surface has our own record there.
         Vendor::Nvidia => None,
     }
 }
@@ -164,13 +182,24 @@ pub struct InRows {
     pub pitch: u32,
 }
 
-/// `None` for a surface that lies in another way, or where its driver's data doesn't say. That is so for all of NVIDIA's,
-/// not yet tested.
+/// The same for one with our own record. The guest has had that in its hands, so it's looked at like anything else of the
+/// guest's.
+pub fn rows_of_record(private_data: &[u8]) -> Option<InRows> {
+    let StandardRecord { width, height, pitch, .. } = StandardRecord::parse(private_data)?;
+    let has_sides = [width, height].iter().all(|side| (1..=LONGEST_SIDE).contains(side));
+    let has_pixels = has_sides && pitch >= width * 4 && pitch.is_multiple_of(4);
+    // No row of ours is longer than the longest one's.
+    (has_pixels && pitch <= LONGEST_SIDE * 4).then_some(InRows { size: (width, height), pitch })
+}
+
+/// `None` for a surface that lies in another way, or where its driver's data doesn't say. With NVIDIA's this is not yet
+/// tested on a card. Its data doesn't say how much memory there is, so that is for the copier to find out, which it does
+/// before Direct3D gets a surface.
 pub fn in_rows(vendor: Vendor, private_data: &[u8]) -> Option<InRows> {
     // AMD's numbers for such pixels. In the second the fourth byte means nothing.
     const FORMATS: [u32; 2] = [21, 22];
-    if vendor != Vendor::Amd {
-        return None;
+    if vendor == Vendor::Nvidia {
+        return nvidias_in_rows(private_data);
     }
     let read = amd::allocation::parse(private_data).ok()?;
     let &[surface] = read.surfaces.as_slice() else { return None };
@@ -180,6 +209,27 @@ pub fn in_rows(vendor: Vendor, private_data: &[u8]) -> Option<InRows> {
     let has_pixels = u64::from(pitch) >= u64::from(width) * 4 && pitch.is_multiple_of(4);
     let has_room = u64::from(pitch) * u64::from(height) <= read.size;
     (is_plain && has_sides && has_pixels && has_room).then_some(InRows { size: (width, height), pitch })
+}
+
+/// The size of a picture that lies in blocks which only the card's driver reads. AMD's are left to whoever made them.
+pub fn in_blocks(vendor: Vendor, private_data: &[u8]) -> Option<Size> {
+    if vendor != Vendor::Nvidia || !nvidia::allocation::has_blue_first(private_data) {
+        return None;
+    }
+    let surface = nvidia::allocation::described(private_data)?;
+    nvidia::allocation::rows(private_data)?.blocks?;
+    let size = (surface.width, surface.height);
+    [size.0, size.1].iter().all(|side| (1..=LONGEST_SIDE).contains(side)).then_some(size)
+}
+
+fn nvidias_in_rows(private_data: &[u8]) -> Option<InRows> {
+    let surface = nvidia::allocation::described(private_data)?;
+    let rows = nvidia::allocation::rows(private_data)?;
+    let (width, height, pitch) = (surface.width, surface.height, rows.pitch);
+    let is_plain = rows.blocks.is_none() && nvidia::allocation::has_blue_first(private_data);
+    let has_sides = [width, height].iter().all(|side| (1..=LONGEST_SIDE).contains(side));
+    let has_pixels = u64::from(pitch) >= u64::from(width) * 4 && pitch.is_multiple_of(4);
+    (is_plain && has_sides && has_pixels).then_some(InRows { size: (width, height), pitch })
 }
 
 #[cfg(test)]
@@ -233,6 +283,81 @@ mod tests {
         ] {
             assert_eq!(of(vec![wrong], 1 << 30), None, "{wrong:?}");
         }
+    }
+
+    #[test]
+    fn the_log_says_how_nvidias_surfaces_lie() {
+        let mut data = describe(Vendor::Nvidia, &surface(SHARED_PRIMARY, 1920, 1080)).unwrap();
+        let said = layout_in_words(Vendor::Nvidia, &data).unwrap();
+        assert_eq!(
+            said,
+            "1920x1080, rows 7680 apart, in 120 by 9 blocks of height 4, 0x870000 bytes by its data"
+        );
+        data[nvidia::ALLOCATION_617.columns..][..4].fill(0);
+        assert_eq!(layout_in_words(Vendor::Nvidia, &data), None, "tiled, and without blocks");
+        data[nvidia::ALLOCATION_617.depth_bits..][..4].copy_from_slice(&4u32.to_le_bytes());
+        let said = layout_in_words(Vendor::Nvidia, &data).unwrap();
+        assert!(said.contains("one after the other, 0x7e9000 bytes"), "{said}");
+        data.push(0);
+        assert_eq!(layout_in_words(Vendor::Nvidia, &data), None);
+    }
+
+    #[test]
+    fn nvidias_surfaces_can_have_their_rows_in_order_too() {
+        let at = &nvidia::ALLOCATION_617;
+        let tiled = describe(Vendor::Nvidia, &surface(SHARED_PRIMARY, 1920, 1080)).unwrap();
+        assert_eq!(in_rows(Vendor::Nvidia, &tiled), None, "it's tiled");
+        assert!(in_blocks(Vendor::Nvidia, &tiled).is_some());
+        assert_eq!(in_blocks(Vendor::Amd, &tiled), None);
+        assert_eq!(in_blocks(Vendor::Nvidia, &tiled[1..]), None);
+        let with = |changes: &[(usize, u32)]| {
+            let mut data = tiled.clone();
+            changes.iter().for_each(|&(at, value)| data[at..at + 4].copy_from_slice(&value.to_le_bytes()));
+            in_rows(Vendor::Nvidia, &data)
+        };
+        let (no_blocks, not_tiled) = ((at.columns, 0), (at.depth_bits, 4));
+        assert_eq!(with(&[no_blocks]), None, "it says that it's tiled");
+        assert_eq!(with(&[no_blocks, not_tiled]), Some(InRows { size: (1920, 1080), pitch: 7680 }));
+        assert_eq!(
+            with(&[no_blocks, not_tiled, (at.pitch, 8192)]),
+            Some(InRows { size: (1920, 1080), pitch: 8192 })
+        );
+        for wrong in [
+            (at.pitch, 7676),
+            (at.pitch, 7682),
+            (at.pitch, 0),
+            (at.width, 0),
+            (at.height, LONGEST_SIDE + 1),
+            // Colours that nobody has looked into.
+            (at.colour, 0),
+            (at.colour, 0x0A),
+            // Another form of the data.
+            (at.own_length, 1),
+        ] {
+            assert_eq!(with(&[no_blocks, not_tiled, wrong]), None, "{wrong:?}");
+        }
+    }
+
+    /// The guest may have changed our record.
+    #[test]
+    fn a_record_of_ours_is_looked_at_before_it_counts() {
+        let of = |width, height, pitch| {
+            rows_of_record(&StandardSurface { pitch, ..surface(STAGING, width, height) }.record_data())
+        };
+        assert_eq!(of(800, 600, 3328), Some(InRows { size: (800, 600), pitch: 3328 }));
+        assert_eq!(of(LONGEST_SIDE, LONGEST_SIDE, LONGEST_SIDE * 4).unwrap().pitch, 65536);
+        for (width, height, pitch) in [
+            (0, 600, 3328),
+            (800, 0, 3328),
+            (800, 600, 3196),
+            (800, 600, 3330),
+            (800, 600, LONGEST_SIDE * 4 + 4),
+            (LONGEST_SIDE + 1, 1, LONGEST_SIDE * 4),
+            (0x4000_0000, 1, 0),
+        ] {
+            assert_eq!(of(width, height, pitch), None, "{width}x{height} in {pitch}");
+        }
+        assert_eq!(rows_of_record(&[]), None);
     }
 
     #[test]

@@ -3,6 +3,8 @@
 //! Each block is made here from its fields, so nothing of a guest's reaches Windows only because it was in
 //! the message. Whether a handle may be used is for the caller to say.
 
+#[cfg(test)]
+mod card_sizes;
 mod memory;
 mod shared;
 #[cfg(test)]

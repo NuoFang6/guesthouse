@@ -2,7 +2,7 @@
 //! The PC's graphics card for the guest, on Windows. What a guest program asks of it is done in a process of
 //! its own (`windows/gpupv`). Here is what the programs of a guest share.
 //!
-//! An AMD card is what this was made for. An NVIDIA card is let through, but **doesn't work yet**.
+//! This is for AMD's and NVIDIA's cards. Of NVIDIA's only one has been tried.
 
 mod accounts;
 mod block;

@@ -217,7 +217,7 @@ impl Gpu for StandIn {
         }
         let number = |held: &Held| match held.backing {
             Backing::Host { allocation, .. } => allocation,
-            Backing::Guest { .. } => panic!("a surface in the guest's pages"),
+            Backing::Guest { .. } | Backing::Plain { .. } => panic!("it isn't on the card"),
         };
         let Rectangle { left, top, right, bottom } = part.from;
         let area = [left, top, right, bottom, part.to.0, part.to.1];

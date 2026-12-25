@@ -249,8 +249,6 @@ impl Starter {
         thread::Builder::new().name("resets".into()).spawn(look).map(drop)
     }
 
-    /// Doesn't work yet with an NVIDIA card.
-    ///
     /// The process that copies the screen gives the card work too, so it doesn't start either while nobody counts the
     /// resets, and ends with the programs.
     fn start(&mut self, what: What) -> io::Result<FromStarter> {

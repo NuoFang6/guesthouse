@@ -528,9 +528,9 @@ fn a_model_is_passed_on_only_if_it_can_be_one() {
         host.model(model);
         heard.recv_timeout(Duration::from_secs(10)).expect("an answer")
     };
-    let good = Model { number: 7, size: (4, 4), pitch: 256 };
+    let good = Model { number: 7, size: (4, 4), pitch: Some(256) };
     assert_eq!(asked(good), Word::Modelled { number: 7, data: vec![1; 100] });
-    let word = asked(Model { number: 8, pitch: 255, ..good });
+    let word = asked(Model { number: 8, pitch: Some(255), ..good });
     assert!(matches!(word, Word::NotCopied { number: 8, kind: NotMade::Refused, .. }), "{word:?}");
     let word = asked(Model { number: 9, size: (5, 4), ..good });
     assert!(matches!(word, Word::NotCopied { number: 9, kind: NotMade::Failed, .. }), "{word:?}");

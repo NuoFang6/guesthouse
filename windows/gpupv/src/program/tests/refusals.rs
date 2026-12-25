@@ -24,7 +24,7 @@ fn everything(vendor: Vendor) -> Everything {
         // Before the lock, as what the guest sees stays on the card.
         ("eviction", on(Command::Evict).u32(0, device).u32(4, 0).u32(8, 1).then_u32(&[allocation])),
         ("lock", on(Command::LockForCpu).u32(0, device).u32(4, allocation)),
-        ("context", create_context(device, &context_data())),
+        ("context", create_context(device, &guest.context_data())),
         ("priority", on(Command::SetContextPriority).u32(0, context).u32(4, 1).u32(8, 1)),
         ("work", submit(context, &empty_work())),
         ("fence", create_fence(device, 0, 0)),
@@ -238,6 +238,50 @@ fn no_escape_gets_past_here() {
     }
 }
 
+/// The driver's own no is for NVIDIA's guests alone. The same question from one of AMD's comes back as it was sent, and
+/// AMD's own questions get the answers they always got.
+#[test]
+fn only_nvidias_driver_hears_its_own_no() {
+    use crate::vendor::amd::private_data;
+    let escape = |data: &[u8]| {
+        let size = data.len() as u32;
+        Message::new(Command::DriverEscape).u32(8, 0).u32(12, 0).u32(16, size).u32(20, 0).then(data)
+    };
+    let mut asked = vec![0x11; 0x34];
+    set_u32(&mut asked, 0x10, 0x0100_0152);
+    let mut no = asked.clone();
+    [(0x08, 0x30), (0x14, 1), (0x2C, -23i32 as u32)]
+        .iter()
+        .for_each(|&(at, value)| set_u32(&mut no, at, value));
+    // The answer is padded.
+    no.resize(0x38, 0);
+    asked.resize(0x38, 0);
+
+    let mut guest = Guest::new(Vendor::Nvidia);
+    let calls = guest.standin.calls().len();
+    (0..3).for_each(|_| assert_eq!(guest.ask(&escape(&asked[..0x34])), no));
+    let said = lock(&guest.program.session.odd).clone();
+    assert_eq!(said.iter().filter(|line| line.contains("the driver's own no")).count(), 1, "{said:?}");
+    assert_eq!(guest.standin.calls().len(), calls);
+    guest.finish();
+
+    let mut guest = Guest::new(Vendor::Amd);
+    let calls = guest.standin.calls().len();
+    assert_eq!(guest.ask(&escape(&asked[..0x34])), asked);
+    let mut own = vec![0; 0x90];
+    [(0, 0x80), (4, 0x0001_0000), (8, 0x0600_7703)]
+        .iter()
+        .for_each(|&(at, value)| set_u32(&mut own, at, value));
+    let mut answer = own.clone();
+    assert!(private_data::escape::answer(&mut answer).is_ok());
+    assert_ne!(answer, own);
+    assert_eq!(guest.ask(&escape(&own)), answer);
+    let said = lock(&guest.program.session.odd).clone();
+    assert!(!said.iter().any(|line| line.contains("the driver's own no")), "{said:?}");
+    assert_eq!(guest.standin.calls().len(), calls);
+    guest.finish();
+}
+
 #[test]
 fn a_full_window_and_a_failing_driver_leave_nothing_behind() {
     let mut guest = Guest::new(Vendor::Amd);
@@ -369,7 +413,10 @@ fn a_resources_own_driver_data_has_a_limit_and_is_said_once() {
             let status = guest.status(&message);
             let calls = guest.standin.calls();
             let made = calls.iter().filter(|call| **call == Call::CreateAllocation).count();
-            (status, made, lock(&guest.program.session.odd).len())
+            // NVIDIA's rules say the form of the allocation's data besides, which is something else.
+            let odd = lock(&guest.program.session.odd);
+            let said = odd.iter().filter(|what| !what.contains("private data of an allocation, "));
+            (status, made, said.count())
         };
         assert_eq!(make(NEW, 0), (Status::SUCCESS, 1, 0));
         assert_eq!(make(NEW, 16), (Status::SUCCESS, 2, 1));
@@ -389,7 +436,7 @@ fn a_kind_of_program_that_nobody_knows_is_not_named_to_the_driver() {
     for (hint, is_said) in [(0, 0), (12, 0), (20, 0), (21, 1), (21, 1), (u32::MAX, 2)] {
         let answer = guest.ask(&create_context(device, &context_data()).u32(20, hint));
         assert_ne!(u32_at(&answer, HEADER_SIZE), Ok(0), "{hint}");
-        assert_eq!(lock(&guest.program.session.odd).len(), is_said, "{hint}");
+        assert_eq!(guest.odd().len(), is_said, "{hint}");
     }
     guest.finish();
 }

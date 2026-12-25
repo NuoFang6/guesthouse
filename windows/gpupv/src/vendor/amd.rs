@@ -11,7 +11,7 @@ use private_data::allocation::{self, Form};
 use private_data::bytes::{dword, index_xor_sum, put_dword};
 use private_data::command_data::Unread;
 
-use super::{Escape, Odd, Rules, Told, Why, within_limits};
+use super::{Escape, Named, Odd, Ring, Rules, Told, Why, within_limits};
 
 /// The setting by which AMD's OpenGL driver shows a window through DXGI. Without it the guest has each picture
 /// copied to a staging surface, which isn't written here. The Linux host answers the same
@@ -116,7 +116,7 @@ impl Rules for Amd {
         Ok(Some(read.size))
     }
 
-    fn context(&self, private: &[u8], odd: Odd<'_>) -> Result<(), Why> {
+    fn context(&self, private: &[u8], odd: Odd<'_>) -> Result<&'static [Named], Why> {
         within_limits(private)?;
         private_data::context::check(private).map_err(|refused| Why::from(refused.0))?;
         // Flags and places beyond the usual ones are noted in the log.
@@ -130,7 +130,7 @@ impl Rules for Amd {
         if !unknown.places.is_empty() {
             odd(format!("a context's private data at {}, {} bytes long", unknown.places, private.len()));
         }
-        Ok(())
+        Ok(&[])
     }
 
     fn driver_protection(&self, word: u64, odd: Odd<'_>) {
@@ -167,11 +167,11 @@ impl Rules for Amd {
 
     /// The private data of AMD's hardware queues has addresses of the guest program's own memory in it, which
     /// mean something else in our process.
-    fn hardware_queue(&self, _private: &[u8], _owned: &dyn Fn(u32) -> bool) -> Result<(), Why> {
+    fn hardware_queue(&self, _private: &[u8], _odd: Odd<'_>) -> Result<Ring, Why> {
         Err("AMD's hardware queues name memory of the guest program".into())
     }
 
-    fn queue_submission(&self, _private: &[u8]) -> Result<(), Why> {
+    fn queue_submission(&self, _private: &[u8], _odd: Odd<'_>) -> Result<(), Why> {
         Err("there are no hardware queues on AMD".into())
     }
 

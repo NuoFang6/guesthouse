@@ -9,7 +9,7 @@ use std::borrow::Cow;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Vendor {
     Amd,
-    /// Doesn't work yet.
+    /// Only tried on one card so far.
     Nvidia,
 }
 
@@ -33,11 +33,11 @@ impl Vendor {
         }
     }
 
-    /// What to add wherever the card is named to the user, for one that doesn't work yet.
+    /// What to add wherever the card is named to the user, for one that has hardly been tried.
     pub fn caution(self) -> &'static str {
         match self {
             Self::Amd => "",
-            Self::Nvidia => " (doesn't work yet)",
+            Self::Nvidia => " (only tried on one card so far)",
         }
     }
 
@@ -57,6 +57,22 @@ pub type Why = Cow<'static, str>;
 /// program.
 pub type Odd<'a> = &'a dyn Fn(String);
 
+/// What private data names by a number that Windows gives each program for itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Names {
+    /// The program itself, by its number of 32 bits.
+    Program,
+    /// An event, by its handle of 64 bits. Which of those that a context names.
+    Event(usize),
+}
+
+/// Where it does that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Named {
+    pub at: usize,
+    pub what: Names,
+}
+
 /// Whether the guest's driver hears that it is in a virtual machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Told {
@@ -72,7 +88,19 @@ pub enum Told {
 pub enum Escape {
     /// The answer is in the data. It may say that the escape failed.
     Answered,
+    /// The answer is in the data, and says no in the driver's own form. This is what was asked for, for the log.
+    Declined(Why),
     Refused(Why),
+}
+
+/// The ring of a new hardware queue. The private data also names its allocation, by the number that the guest's Windows
+/// has for that, and the host's has another. So the driver gets ours, of the allocation that the addresses lead to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ring {
+    /// Where the data names the allocation, by 32 bits.
+    pub named_at: usize,
+    pub address: u64,
+    pub bytes: u64,
 }
 
 /// What a vendor's private data must look like before the vendor's driver on the host sees it, and the answers
@@ -85,6 +113,9 @@ pub trait Rules: Send + Sync {
     fn setting(&self, _name: &str, _value_type: u32) -> Option<Vec<u8>> {
         None
     }
+
+    /// What the guest's kernel hears of an engine as it starts the card, if that isn't for it as Windows has it here.
+    fn engine(&self, _description: &mut [u8]) {}
 
     /// Checks an allocation's private data. Gives its size if that is in there.
     fn allocation(&self, private: &[u8], odd: Odd<'_>) -> Result<Option<u64>, Why>;
@@ -104,7 +135,15 @@ pub trait Rules: Send + Sync {
         Ok(())
     }
 
-    fn context(&self, private: &[u8], odd: Odd<'_>) -> Result<(), Why>;
+    /// Checks a new context's private data, and says where it names something of its program's. The driver gets ours in
+    /// place of that.
+    fn context(&self, private: &[u8], odd: Odd<'_>) -> Result<&'static [Named], Why>;
+
+    /// Flags that a context gets besides the guest's where its program has no data for the driver. With these it's also not
+    /// said for which kind of program it is.
+    fn flags_without_data(&self) -> u32 {
+        0
+    }
 
     /// Looks at the driver's own word on addresses, which comes with a mapping or a reservation. It is only about
     /// addresses of this one program, which Windows keeps apart from others'.
@@ -119,11 +158,10 @@ pub trait Rules: Send + Sync {
         Vec::new()
     }
 
-    /// Checks a new hardware queue's private data. `owned` says whether a handle is one of this program's
-    /// allocations.
-    fn hardware_queue(&self, private: &[u8], owned: &dyn Fn(u32) -> bool) -> Result<(), Why>;
+    /// Checks a new hardware queue's private data, and says where its ring is.
+    fn hardware_queue(&self, private: &[u8], odd: Odd<'_>) -> Result<Ring, Why>;
 
-    fn queue_submission(&self, private: &[u8]) -> Result<(), Why>;
+    fn queue_submission(&self, private: &[u8], odd: Odd<'_>) -> Result<(), Why>;
 
     /// Answers a driver's private escape. None is passed on.
     fn escape(&self, data: &mut [u8]) -> Escape;

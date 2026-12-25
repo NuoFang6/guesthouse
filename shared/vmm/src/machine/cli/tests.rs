@@ -701,8 +701,8 @@ fn the_pcs_graphics_card_is_off_unless_it_is_asked_for() {
     };
     let plain = with(&["--guest", "linux"]).unwrap();
     assert!(plain.gpu_card.is_none() && plain.gpu_hold_submissions.is_none() && !plain.hyperv_enabled());
-    // The one that doesn't work yet has a note where it's chosen.
-    assert!(CLI_USAGE.contains("nvidia (doesn't work"));
+    // The one that has hardly been tried has a note where it's chosen.
+    assert!(CLI_USAGE.contains("nvidia (only tried on"));
 
     for (name, choice) in
         [("amd", GpuCardChoice::Amd), ("nvidia", GpuCardChoice::Nvidia), ("standin", GpuCardChoice::StandIn)]

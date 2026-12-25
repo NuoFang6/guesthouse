@@ -671,3 +671,22 @@ fn runs_with_nothing_behind_them_count_too() {
     assert_eq!(used(&guest, Goods::Addresses), 3);
     guest.finish();
 }
+
+/// Each size once, and not so many that nothing else has room.
+#[test]
+fn the_log_has_the_sizes_that_were_found() {
+    use crate::program::sizes::MOST_SIZES;
+    let mut guest = Guest::new(Vendor::Nvidia);
+    let device = guest.device();
+    for _ in 0..2 {
+        guest.allocation(device, 0x3000);
+        assert_eq!(*lock(&guest.program.session.sizes), [(Some(0x3000), 0x3000)].into());
+    }
+    for pages in 4..MOST_SIZES as u64 + 10 {
+        guest.allocation(device, pages * 0x1000);
+    }
+    assert_eq!(lock(&guest.program.session.sizes).len(), MOST_SIZES);
+    let said = guest.program.session.lines.load(Ordering::Relaxed) as usize;
+    assert!((MOST_SIZES..MOST_SIZES + 10).contains(&said), "{said}");
+    guest.finish();
+}

@@ -4,6 +4,7 @@
 use std::os::windows::io::{AsHandle, OwnedHandle};
 
 use guesthouse_messages::allocation::PRIMARY;
+use guesthouse_messages::standard::StandardSurface;
 
 use super::picture::{NEW_RESOURCE, SHARED_PRIMARY, SIDES, STAGING, copy, description, surface};
 use super::*;
@@ -108,14 +109,14 @@ impl Desktop {
         self.guest.finish();
     }
 
-    fn made(&mut self, kind: u32, flags: u32) -> u32 {
+    pub fn made(&mut self, kind: u32, flags: u32) -> u32 {
         let private = description(&mut self.guest, kind);
         let answer = self.guest.ask(&surface(self.device, NEW_RESOURCE, flags, &private));
         assert_eq!(status_at(&answer, 0), Status::SUCCESS);
         entry(&answer, 0).handle
     }
 
-    fn copy(&mut self, source: u32, target: u32) -> Status {
+    pub fn copy(&mut self, source: u32, target: u32) -> Status {
         self.guest.status(&copy(self.device, self.context, source, target))
     }
 
@@ -146,7 +147,7 @@ fn the_kernel_finds_the_screens_picture_on_its_surface_on_the_card() {
     // It's asked to be ready again and again, as each question for a surface may be the first.
     heard.dedup();
     let [Heard::Prepare, Heard::Model(model), Heard::Prepare] = heard[..] else { panic!("{heard:?}") };
-    assert_eq!((model.size, model.pitch), (SIDES, of_source.pitch));
+    assert_eq!((model.size, model.pitch), (SIDES, Some(of_source.pitch)));
     let session = Arc::clone(&desktop.guest.program.session);
     let held = session.hold(source).unwrap();
     assert_eq!(
@@ -174,6 +175,24 @@ fn the_kernel_finds_the_screens_picture_on_its_surface_on_the_card() {
     assert_eq!((first.surface, first.size, first.pitch), (1, SIDES, Some(of_source.pitch)));
     assert_eq!(second, Order { number: second.number, ..first });
     assert_ne!(first.number, second.number);
+    desktop.finish();
+}
+
+/// NVIDIA's lies in blocks, and then the model is for a picture that lies as Direct3D wants it.
+#[test]
+fn a_screens_surface_in_blocks_has_a_model_without_rows() {
+    let mut desktop = Desktop::of(Guest::made(Vendor::Nvidia, 0x40, None, Limits::default()));
+    let private = of_a_window(Vendor::Nvidia);
+    let answer = desktop.guest.ask(&surface(desktop.device, NEW_RESOURCE, PRIMARY, &private));
+    assert_eq!(status_at(&answer, 0), Status::SUCCESS);
+    let models: Vec<_> =
+        desktop.heard().into_iter().filter(|heard| matches!(heard, Heard::Model(_))).collect();
+    let [Heard::Model(model)] = models[..] else { panic!("{models:?}") };
+    assert_eq!((model.size, model.pitch), (SIDES, None));
+    let session = Arc::clone(&desktop.guest.program.session);
+    let held = session.hold(entry(&answer, 0).handle).unwrap();
+    assert_eq!((held.rows, held.runtime_data.len()), (None, 0), "the guest isn't told of it");
+    drop((held, session));
     desktop.finish();
 }
 
@@ -247,6 +266,45 @@ fn a_screens_surface_is_made_as_asked_if_there_is_no_model_for_it() {
         assert_eq!(models, asked);
     }
     desktop.finish();
+}
+
+/// What a program's own driver says of a window, by either maker.
+fn of_a_window(vendor: Vendor) -> Vec<u8> {
+    let (width, height) = SIDES;
+    if vendor == Vendor::Amd {
+        let surfaces = vec![amd::allocation::sample::surface(width, height, 0)];
+        return amd::allocation::sample::Builder { surfaces, size: 0x40_0000, ..Default::default() }.build();
+    }
+    let (kind, format, refresh) = (SHARED_PRIMARY, 21, (60, 1));
+    let like = StandardSurface { kind, width, height, format, pitch: 0, refresh, source: 0 };
+    crate::picture::describe::describe(vendor, &like).unwrap()
+}
+
+/// A window's picture is none of the kernel's, and goes to the card by another way than the screen's.
+#[test]
+fn held_work_has_no_copies_of_windows() {
+    for vendor in [Vendor::Amd, Vendor::Nvidia] {
+        for hold_work in [false, true] {
+            let mut desktop = Desktop::of(Guest::made(vendor, 0x40, None, Limits { hold_work }));
+            let private = of_a_window(vendor);
+            let [source, target] = [0; 2].map(|_| {
+                let answer = desktop.guest.ask(&surface(desktop.device, NEW_RESOURCE, 0, &private));
+                assert_eq!(status_at(&answer, 0), Status::SUCCESS, "{vendor:?}");
+                entry(&answer, 0).handle
+            });
+            // Nothing here can really copy it. But that is only found out once the card is asked to say when it's
+            // through with the picture.
+            let begins = |desktop: &Desktop| {
+                let calls = desktop.guest.standin.calls();
+                calls.into_iter().filter(|call| *call == Call::SignalFromGpu).count()
+            };
+            let before = begins(&desktop);
+            assert_eq!(desktop.copy(source, target), Status::NOT_SUPPORTED);
+            assert_eq!(begins(&desktop) - before, usize::from(!hold_work), "{vendor:?}, held: {hold_work}");
+            assert_eq!(desktop.heard(), []);
+            desktop.finish();
+        }
+    }
 }
 
 /// Where the guest's work is only written down the card gets no copy either.

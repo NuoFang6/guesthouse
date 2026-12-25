@@ -24,6 +24,7 @@ use crate::fences::at_page_start;
 use crate::goods::{Goods, Taken};
 use crate::objects::{Allocation, Backlog, Changer, Device, Engine, Objects, PagingQueue, lock};
 use crate::picture::Reply;
+use crate::vendor::Vendor;
 use crate::waits::Event;
 
 /// Where a program's addresses end. No card of today reaches further.
@@ -163,9 +164,9 @@ impl Session {
         out.set_status(Status::SUCCESS)
     }
 
-    /// Those of a list that Windows made. The rest are in the guest's own memory, and always there.
+    /// Those of a list that Windows made. The rest no card reaches, and they are always there.
     fn of_the_cards(&self, objects: &Objects, named: U32List<'_>, device: u32) -> Result<Vec<u32>, Failure> {
-        let is_the_cards = |handle: &u32| !objects.is_in_guest(*handle, device);
+        let is_the_cards = |handle: &u32| !objects.is_not_the_cards(*handle, device);
         Ok(objects.host_allocations(named.iter().filter(is_the_cards), device)?)
     }
 
@@ -310,7 +311,13 @@ impl Session {
     pub(super) fn reserve_addresses(&self, objects: &mut Objects, m: &[u8], out: &mut Answered) -> Handled {
         /// No access, zeroes, or nothing said yet.
         const LAST_KIND: u64 = 2;
+        /// Whose addresses they are to be: the adapter's handle, by Microsoft's public headers.
+        const HANDLE: usize = HEADER_SIZE;
+        /// With an NVIDIA card the log has the first ones of a program, also those that work. All programs share its
+        /// room.
+        const MOST_TOLD: u32 = 8;
         let ask = ReserveRequest::parse(m)?;
+        let handle = u32_at(m, HANDLE)?;
         let (kind, driver_protection) = ReserveRequest::protections(m).ok_or(Malformed)?;
         // The upper half of that field is padding.
         let kind = kind & u64::from(u32::MAX);
@@ -328,7 +335,13 @@ impl Session {
             driver_protection,
         };
         let taken = self.room_to_set_aside(ask.size)?;
-        let address = self.driver.reserve_addresses(self.card.adapter, &reserve).inspect_err(|_| {
+        let reserved = self.driver.reserve_addresses(self.card.adapter, &reserve);
+        if self.card.vendor == Vendor::Nvidia && objects.reservations_told < MOST_TOLD {
+            objects.reservations_told += 1;
+            let status = reserved.err().unwrap_or(Status::SUCCESS);
+            self.say(format_args!("{}", reservation_in_words(&ask, kind, handle, status)));
+        }
+        let address = reserved.inspect_err(|_| {
             let has = if is_set_aside(objects, ask.base, ask.size) {
                 ", which it has set aside already"
             } else {
@@ -377,7 +390,7 @@ impl Session {
         let bytes = ask.pages.checked_mul(PAGE_SIZE).ok_or(INVALID)?;
         check_choice(ask.address, ask.lowest, ask.limit, bytes)?;
         self.check_protection(protection)?;
-        if objects.is_in_guest(ask.allocation, device) {
+        if objects.is_not_the_cards(ask.allocation, device) {
             return self.map_nowhere(objects, ask, bytes, queue);
         }
         self.rules.driver_protection(driver_protection, &|what| self.passed_on(what));
@@ -409,14 +422,15 @@ impl Session {
             let mapped = Mapped { address, first_page: ask.first_page, bytes, who, protection };
             self.note_place(objects, ask.allocation, &mapped);
             let memory = objects.allocations.get(&ask.allocation).and_then(Allocation::host_memory);
+            let memory = memory.map(|memory| (memory, ask.allocation));
             objects.runs.add(address, bytes, memory, cost, spare, change);
         }
         Ok(Paged { status, fence_value, result: address, is_ours: false })
     }
 
-    /// For a surface in the guest's own pages, of which the card's driver knows nothing. The picture's part copies to
-    /// it, so the card never has to, but the guest's kernel wants an address and gives up without. Nothing can be
-    /// reached by this one.
+    /// For a surface in the guest's own pages or for its processor alone, of which the card's driver knows nothing. The
+    /// picture's part copies to it, so the card never has to, but the guest's kernel wants an address and gives up
+    /// without. Nothing can be reached by this one.
     fn map_nowhere(
         &self,
         objects: &mut Objects,
@@ -440,7 +454,7 @@ impl Session {
                 run
             }
         };
-        self.say(format_args!("a surface in the guest's own pages got an address with nothing behind it"));
+        self.say(format_args!("a surface that the card doesn't see got an address with nothing behind it"));
         Ok(Paged { result: run.result + offset, ..run })
     }
 
@@ -560,6 +574,7 @@ impl Session {
                     let mapped = Mapped { address, first_page, bytes: size, who, protection };
                     self.note_place(objects, allocation, &mapped);
                     let memory = objects.allocations.get(&allocation).and_then(Allocation::host_memory);
+                    let memory = memory.map(|memory| (memory, allocation));
                     objects.runs.add(address, size, memory, cost, spare, &all);
                 }
                 // Nobody says what it leads to, so it counts until something else is there.
@@ -616,6 +631,15 @@ impl Session {
     }
 }
 
+/// Where the addresses are to be, as it was asked for, and not where they came to be.
+fn reservation_in_words(ask: &ReserveRequest, kind: u64, handle: u32, status: Status) -> String {
+    format!(
+        "asks for {:#x} bytes of addresses of kind {kind} at {:#x} or from {:#x} to {:#x}, with the handle \
+         {handle:#x}: {:#x}",
+        ask.size, ask.base, ask.lowest, ask.limit, status.0
+    )
+}
+
 /// A paging queue has this mapping to do, unless it did it at once or not at all.
 fn queue_change(backlog: &Mutex<Backlog>, paged: Option<&Paged>, change: Arc<Change>) {
     let paged = paged.filter(|paged| paged.status.0 as i32 >= 0);
@@ -624,5 +648,20 @@ fn queue_change(backlog: &Mutex<Backlog>, paged: Option<&Paged>, change: Arc<Cha
         let mut backlog = lock(backlog);
         backlog.add_change(change);
         backlog.close(value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reservation_in_the_log_says_what_was_asked_for() {
+        let ask = ReserveRequest { base: 0x2_0000_0000, lowest: 0, limit: 0, size: 1 << 32 };
+        assert_eq!(
+            reservation_in_words(&ask, 0, 0x4000_0000, Status::INVALID_PARAMETER),
+            "asks for 0x100000000 bytes of addresses of kind 0 at 0x200000000 or from 0x0 to 0x0, with the \
+             handle 0x40000000: 0xc000000d"
+        );
     }
 }

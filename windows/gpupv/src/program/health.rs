@@ -47,6 +47,7 @@ impl Health {
         };
         session.look_at_devices(&objects);
         session.look_at_paging(&objects);
+        session.look_at_events();
         true
     }
 }

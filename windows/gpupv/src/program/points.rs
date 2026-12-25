@@ -13,7 +13,7 @@ use super::backlog::EACH;
 use super::sync::{BY_HANDLE, NO_GPU_ACCESS};
 use crate::driver::{Until, read_shared};
 use crate::goods::Goods;
-use crate::objects::{Backed, Engine, Memory, Objects, Points, Refused, SyncObject, lock};
+use crate::objects::{Backed, Engine, Memory, Objects, Plain, Points, Refused, SyncObject, lock};
 use crate::picture::pages::{Rows, write_in_one_piece};
 use crate::picture::{Backing, Copier, Gpu, Held, InRows, MOST_TOLD, Point, Stand};
 use crate::{Luid, ProgramId, Vendor};
@@ -38,6 +38,7 @@ impl Gpu for Session {
         Some(match &allocation.memory {
             Backed::Host { memory, .. } => Held::new(surface, Arc::clone(memory) as _),
             Backed::Guest { .. } => Held::new(surface, Arc::new(())),
+            Backed::Plain { memory } => Held::new(surface, Arc::clone(memory) as _),
         })
     }
 
@@ -49,6 +50,13 @@ impl Gpu for Session {
     }
 
     fn read_start(&self, held: &Held, into: &mut [u8]) -> usize {
+        if let Some(plain) = held.keeps::<Plain>() {
+            let count = into.len().min(usize::try_from(plain.bytes).unwrap_or(usize::MAX));
+            let Some(first) = plain.view.at(0, count) else { return 0 };
+            // SAFETY: the view has that many bytes, and stays for as long as `held` keeps it.
+            unsafe { read_shared(first.expose_provenance(), &mut into[..count]) };
+            return count;
+        }
         let (Backing::Host { allocation, .. }, Some(memory)) = (&held.backing, held.keeps::<Memory>()) else {
             return 0;
         };
@@ -76,6 +84,15 @@ impl Gpu for Session {
         part: &Rectangle,
         to: (i32, i32),
     ) -> Result<(), String> {
+        if let Some(plain) = held.keeps::<Plain>() {
+            // Nothing is written past the surface, whatever else is on its last page.
+            let there = plain.bytes.min(held.bytes);
+            let first = usize::try_from(there).ok().and_then(|bytes| plain.view.at(0, bytes));
+            let first = first.ok_or("its memory is smaller than it says")?;
+            // SAFETY: the view has that many bytes, and stays for as long as `held` keeps it. The rows are the caller's,
+            // and in no allocation.
+            return unsafe { write_in_one_piece((first, there), into, rows, part, to) };
+        }
         let (Backing::Host { allocation, .. }, Some(memory)) = (&held.backing, held.keeps::<Memory>()) else {
             return Err("it isn't on the card".into());
         };

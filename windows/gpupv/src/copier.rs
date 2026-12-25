@@ -104,8 +104,22 @@ pub(crate) fn start(screen: Screen) -> Result<Started, String> {
             (luid, Measure::of_warp(luid)?, "no card but Windows' renderer".into())
         }
     };
-    let direct3d = Direct3D::on(luid).map_err(|e| format!("Direct3D doesn't start: {e}"))?;
+    let direct3d =
+        Direct3D::on(luid).map_err(|e| format!("Direct3D doesn't start, with {}: {e}", drivers_parts()))?;
     Ok(Started { direct3d, measure, name })
+}
+
+/// Which parts of a driver this process has, as an error of Direct3D's doesn't say how far it came.
+fn drivers_parts() -> String {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    let parts = ["nvldumdx.dll", "nvwgf2umx.dll", "nvgpucomp64.dll", "amdxc64.dll", "d3d10warp.dll"];
+    let is_here = |name: &&str| {
+        let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: the name ends in a zero, and nothing is done with the handle.
+        !unsafe { GetModuleHandleW(name.as_ptr()) }.is_null()
+    };
+    let here: Vec<_> = parts.into_iter().filter(is_here).collect();
+    if here.is_empty() { "no part of a driver".into() } else { here.join(", ") }
 }
 
 fn own(handle: u64) -> OwnedHandle {
@@ -198,12 +212,18 @@ pub(crate) fn serve(
 }
 
 impl Copier {
-    /// What Direct3D writes about a buffer that has just enough room for such a picture. It makes one for that.
+    /// What Direct3D writes about such a picture, or about a buffer that has just enough room for one in rows. It makes
+    /// one for that.
     fn model(&self, model: &Model) -> Result<Vec<u8>, (NotMade, String)> {
         let refused = |why: String| (NotMade::Refused, why);
-        let bytes = bytes_in_rows(model.size, model.pitch);
-        let bytes = bytes.ok_or_else(|| refused("no card copies a picture in such rows".into()))?;
-        let (_buffer, handle) = self.direct3d.shared_buffer(bytes).map_err(not_read)?;
+        if !model.is_right() {
+            return Err(refused("no card copies such a picture".into()));
+        }
+        let made = match model.pitch.and_then(|pitch| bytes_in_rows(model.size, pitch)) {
+            Some(bytes) => self.direct3d.shared_buffer(bytes),
+            None => self.direct3d.shared_picture(model.size),
+        };
+        let (_made, handle) = made.map_err(not_read)?;
         let data = self.measure.direct3ds_data(handle.as_handle()).map_err(|not| match not {
             Not::Failed(why) if self.direct3d.is_lost() => (NotMade::Failed, why),
             Not::Ever(why) | Not::Now(why) | Not::Failed(why) => refused(why),
@@ -227,6 +247,7 @@ impl Copier {
         };
         if is_new {
             let handle = surface.handle.as_handle();
+            let is_card = self.measure.is_of_a_card();
             let measured = self.measure.check(handle, order.size, order.pitch, until);
             let is_told = self.told < MOST_TOLD;
             self.told += u32::from(is_told);
@@ -238,7 +259,7 @@ impl Copier {
             }
             // Direct3D only gets a surface that is as it's said to be.
             let opened = match measured {
-                Ok(measured) => open(&self.direct3d, handle, order).map(|(known, taken)| {
+                Ok(measured) => open(&self.direct3d, handle, order).and_then(|(known, taken)| {
                     let Measured { there, needed, by_pixels } = measured;
                     if is_told {
                         eprintln!(
@@ -246,7 +267,11 @@ impl Copier {
                              {needed:#x}, or {by_pixels:#x} if that counts pixels, and Direct3D would take {taken:#x}"
                         );
                     }
-                    known
+                    // Direct3D's number may be more than the surface needs, and never less. Windows' renderer takes less.
+                    if is_card {
+                        has_room(there, taken)?;
+                    }
+                    Ok(known)
                 }),
                 Err(Not::Ever(why)) => Err(NotRead::Refused(why)),
                 Err(Not::Now(why)) => return Err((NotMade::Refused, why)),
@@ -312,6 +337,16 @@ fn not_read(why: NotRead) -> (NotMade, String) {
         NotRead::Refused(why) => (NotMade::Refused, why),
         NotRead::Failed(why) => (NotMade::Failed, why),
     }
+}
+
+/// The card copies as Direct3D wants such a picture to lie, whatever the surface's data says of that.
+fn has_room(there: u64, taken: u64) -> Result<(), NotRead> {
+    if there >= taken {
+        return Ok(());
+    }
+    Err(NotRead::Refused(format!(
+        "it has {there:#x} bytes of memory, and one of Direct3D's takes {taken:#x}"
+    )))
 }
 
 /// Has Direct3D open a surface that was measured, and says how much memory it would take for one like that.

@@ -36,7 +36,7 @@ impl Process {
         }));
         let FromProgram::Ready { card: text, own, shared } = process.next() else { panic!("it isn't ready") };
         assert_eq!((own, shared), crate::standin::MEMORY);
-        assert_eq!(text.contains("doesn't work yet"), vendor == Vendor::Nvidia, "{text}");
+        assert_eq!(text.contains("only tried on one card"), vendor == Vendor::Nvidia, "{text}");
         process
     }
 

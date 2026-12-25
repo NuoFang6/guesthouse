@@ -15,6 +15,7 @@ use crate::fences::Fillers;
 use crate::goods::Taken;
 use crate::link::{Offer, Shown, Use};
 use crate::picture::Surface;
+use crate::picture::pages::View;
 use crate::program::{Change, Cost, Mapped, Noted, Order, Runs, Told, Trail};
 use crate::waits::Bell;
 
@@ -412,6 +413,20 @@ pub enum Backed {
     Guest {
         pages: Vec<Option<u64>>,
     },
+    /// Memory of this process, for the guest's processor. Windows' graphics know nothing of it either.
+    Plain {
+        memory: Arc<Plain>,
+    },
+}
+
+pub struct Plain {
+    /// The guest's, which goes before the memory does.
+    pub shown: Mutex<Option<Shown>>,
+    pub view: View,
+    /// Whole pages, all of them in the view.
+    pub bytes: u64,
+    /// Its place on the program's account. A copy may keep the memory longer than the surface is there.
+    pub taken: Taken,
 }
 
 /// Why something isn't done.
@@ -443,6 +458,8 @@ pub struct Objects {
     pub held: usize,
     /// Addresses that are set aside, which outlive the device they were made with.
     pub reserved: BTreeMap<u64, (u64, Vec<Taken>)>,
+    /// How many wishes for such addresses the log has.
+    pub reservations_told: u32,
     /// Runs of addresses with nothing behind them, and how long each is: the card reads zeros there, and what it
     /// writes is dropped. They stay until the program ends, as the card may still have work that names one when its
     /// surface is gone. Nothing but another such surface gets it then.
@@ -627,14 +644,20 @@ impl Objects {
         let allocation = self.allocations.get(&handle).filter(|one| one.device == device).ok_or(NOT_OURS)?;
         match &allocation.memory {
             Backed::Host { memory, place } => Ok((allocation, memory, *place)),
-            Backed::Guest { .. } => Err(Refused(Status::NOT_SUPPORTED)),
+            Backed::Guest { .. } | Backed::Plain { .. } => Err(Refused(Status::NOT_SUPPORTED)),
         }
     }
 
-    /// Whether it's an allocation on this device that is in the guest's own memory.
-    pub fn is_in_guest(&self, handle: u32, device: u32) -> bool {
+    /// Whether it's an allocation on this device that Windows' graphics know nothing of.
+    pub fn is_not_the_cards(&self, handle: u32, device: u32) -> bool {
         let allocation = self.allocations.get(&handle).filter(|one| one.device == device);
-        allocation.is_some_and(|one| matches!(one.memory, Backed::Guest { .. }))
+        allocation.is_some_and(|one| one.host_memory().is_none())
+    }
+
+    /// One that is this process's own memory, on this device.
+    pub fn plain(&self, handle: u32, device: u32) -> Option<&Plain> {
+        let allocation = self.allocations.get(&handle).filter(|one| one.device == device)?;
+        if let Backed::Plain { memory } = &allocation.memory { Some(memory) } else { None }
     }
 
     /// Whether the guest has this allocation's memory in its own.

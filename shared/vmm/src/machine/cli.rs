@@ -791,9 +791,9 @@ Options:
   --gpupv-render-version <u32>    GPU-PV protocol version for gpupv-render (default: 43)
   --gpupv-render-hostcaps <u32>   GPU-PV host capability mask for gpupv-render (default: 1)
   --gpupv-vgpu-guid <uuid>        Override vGPU instance GUID for gpupv-vgpu and gpupv-render
-  --gpu-card <whose>              Windows: the guest uses the PC's graphics card too: amd | nvidia (doesn't work
-                                  yet) | standin (no card, for tests). Off unless given. With --require-sandbox 1 it
-                                  takes --gpu-starter-handles
+  --gpu-card <whose>              Windows: the guest uses the PC's graphics card too: amd | nvidia (only tried on
+                                  one card so far) | standin (no card, for tests). Off unless given. With
+                                  --require-sandbox 1 it takes --gpu-starter-handles
   --gpu-card-at <place>           Windows: where that card is on the PC's PCI bus, as bus:device.function in hex
                                   such as 0b:00.0. Needed if the PC has more than one of this maker's
   --gpu-starter-handles <list>    Windows: handles of the process that starts the guest's programs, which is
