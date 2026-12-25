@@ -13,8 +13,9 @@ pub use gic::{Gic, GicConfig, GicState};
 pub use vcpu::{Vcpu, VcpuConfig};
 
 impl Capabilities {
-    /// Query host hypervisor limits, EL2 support, and macOS 26/27 optional API presence.
+    /// Query host hypervisor limits, EL2 support, and macOS 15.2/26/27 optional API presence.
     pub fn query() -> Result<Self> {
+        sys::pre_resolve_optional_symbols();
         let max_vcpu_count = Vm::max_vcpu_count()?;
         let default_ipa_size = VmConfig::default_ipa_size()?;
         let max_ipa_size = VmConfig::max_ipa_size()?;
@@ -101,6 +102,15 @@ impl VmConfig {
         // SAFETY: `supported` is a valid writable local.
         HvError::from_raw(unsafe { sys::hv_vm_config_get_el2_supported(&mut supported) })?;
         Ok(supported)
+    }
+
+    /// Query the maximum SME Streaming Vector Length (SVL) in bytes supported by this host
+    /// (macOS 15.2+; returns `HvError::Unsupported` earlier or when SME is unavailable).
+    pub fn sme_max_svl_bytes() -> Result<usize> {
+        let mut bytes = 0usize;
+        // SAFETY: `bytes` is a valid writable local.
+        HvError::from_raw(unsafe { sys::hv_sme_config_get_max_svl_bytes(&mut bytes) })?;
+        Ok(bytes)
     }
 
     /// Query whether EL2 is enabled on this configuration.

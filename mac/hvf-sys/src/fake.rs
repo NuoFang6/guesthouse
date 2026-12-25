@@ -55,6 +55,7 @@ pub struct FakeVcpu {
     id: u64,
     regs: BTreeMap<sys::hv_reg_t, u64>,
     simd_regs: BTreeMap<sys::hv_simd_fp_reg_t, [u8; 16]>,
+    sme_state: sys::hv_vcpu_sme_state_t,
     sys_regs: BTreeMap<sys::hv_sys_reg_t, u64>,
     vtimer_mask: bool,
     vtimer_offset: u64,
@@ -76,6 +77,7 @@ impl FakeVcpu {
             id,
             regs: BTreeMap::new(),
             simd_regs: BTreeMap::new(),
+            sme_state: sys::hv_vcpu_sme_state_t::default(),
             sys_regs: BTreeMap::new(),
             vtimer_mask: false,
             vtimer_offset: 0,
@@ -133,6 +135,17 @@ impl FakeVcpu {
             return Err(HvError::BadArgument);
         }
         self.simd_regs.insert(reg, value);
+        Ok(())
+    }
+
+    /// Read the simulated SME PSTATE (`PSTATE.SM` and `PSTATE.ZA`).
+    pub fn sme_state(&self) -> Result<sys::hv_vcpu_sme_state_t> {
+        Ok(self.sme_state)
+    }
+
+    /// Set the simulated SME PSTATE (`PSTATE.SM` and `PSTATE.ZA`).
+    pub fn set_sme_state(&mut self, state: &sys::hv_vcpu_sme_state_t) -> Result<()> {
+        self.sme_state = *state;
         Ok(())
     }
 
