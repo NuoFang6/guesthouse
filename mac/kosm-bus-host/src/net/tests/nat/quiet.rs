@@ -169,6 +169,8 @@ fn a_connection_that_ends_while_the_ring_is_full_ends_in_the_guest_too() {
 
     // The host has nothing to say on this one, and the guest has yet to close its own side.
     let mut quiet = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    // Now, as macOS refuses it once both ends have closed.
+    quiet.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     quiet.shutdown(std::net::Shutdown::Write).unwrap();
     while sockets.get::<tcp::Socket>(*ends).state() != TcpState::CloseWait {
         in_time("the host's end never came");
@@ -189,7 +191,6 @@ fn a_connection_that_ends_while_the_ring_is_full_ends_in_the_guest_too() {
     sockets.get_mut::<tcp::Socket>(*ends).close();
     turn(&mut sockets, false);
     assert_eq!(sockets.get::<tcp::Socket>(*ends).state(), TcpState::LastAck);
-    quiet.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     assert_eq!(quiet.read(&mut [0; 1]).unwrap(), 0, "the guest's end came to the host");
     thread::sleep(Duration::from_millis(300));
 
