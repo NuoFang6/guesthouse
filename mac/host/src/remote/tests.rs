@@ -12,6 +12,7 @@ fn launch() -> Launch {
         tso: false,
         large_mtu: false,
         memory_give_back: false,
+        nested: false,
         host_swap_mb: 0,
         kosm_input: false,
         kosm_bus: false,

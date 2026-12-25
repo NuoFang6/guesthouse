@@ -22,6 +22,8 @@ struct DiskSpecArg<'a> {
 pub const VMM_ACPI_ENV: &str = "GUESTHOUSE_VMM_ACPI";
 /// Environment variable selecting `guesthouse-vmm`'s built-in TPM 2.0 backend instead of `swtpm` (`1` enables).
 pub const VMM_TPM_BUILTIN_ENV: &str = "GUESTHOUSE_VMM_TPM_BUILTIN";
+/// Environment variable enabling nested virtualization on native `guesthouse-vmm` (`1` enables).
+pub const VMM_NESTED_ENV: &str = "GUESTHOUSE_VMM_NESTED";
 /// Debug-only environment variable controlling Seatbelt confinement (`off` disables in debug builds).
 const JAIL_ENV: &str = "GUESTHOUSE_JAIL";
 /// Profil B PCI slot (`00:06.0`/`00:06.1`) used by Windows (`ruxnwddm`) on native `guesthouse-vmm`.
@@ -108,6 +110,7 @@ pub(crate) struct NativeArgsEnv<'a> {
     pub hostmem_env: Option<&'a str>,
     pub acpi_env: Option<&'a str>,
     pub tpm_builtin_env: Option<&'a str>,
+    pub nested_env: Option<&'a str>,
     pub jail_env: Option<&'a str>,
     pub helpers: NativeHelperSockets<'a>,
 }
@@ -135,6 +138,7 @@ pub fn command_args_with_helpers(
     let hostmem_env = dev_env(launch::HOSTMEM_ENV);
     let acpi_env = dev_env(VMM_ACPI_ENV);
     let tpm_builtin_env = dev_env(VMM_TPM_BUILTIN_ENV);
+    let nested_env = dev_env(VMM_NESTED_ENV);
     let jail_env = dev_env(JAIL_ENV);
     command_args_with_env(
         launch,
@@ -146,6 +150,7 @@ pub fn command_args_with_helpers(
             hostmem_env: hostmem_env.as_deref(),
             acpi_env: acpi_env.as_deref(),
             tpm_builtin_env: tpm_builtin_env.as_deref(),
+            nested_env: nested_env.as_deref(),
             jail_env: jail_env.as_deref(),
             helpers,
         },
@@ -171,6 +176,7 @@ pub(crate) fn command_args_with_host_ram(
             hostmem_env,
             acpi_env: None,
             tpm_builtin_env: None,
+            nested_env: None,
             jail_env: None,
             helpers: NativeHelperSockets::default(),
         },
@@ -362,6 +368,9 @@ pub(crate) fn command_args_with_env(
 
     push("--tso", bool01((linux || windows) && launch.tso));
     push("--balloon", bool01(linux && launch.memory_give_back));
+    if (linux && launch.nested) || env_flag_enabled(env.nested_env) {
+        push("--nested", "1".to_owned());
+    }
     if launch.manual_linux {
         push("--serial-sock", run_dir.join("serial.sock").display().to_string());
     } else {

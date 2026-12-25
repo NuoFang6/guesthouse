@@ -454,6 +454,7 @@ mod tests {
             sound: false,
             sound_on: false,
             tso: false,
+            nested: false,
             large_mtu: false,
             memory_give_back: false,
             host_swap_mb: 0,
