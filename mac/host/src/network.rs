@@ -13,6 +13,7 @@ use std::ffi::CStr;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
+use std::sync::OnceLock;
 
 pub use guesthouse_settings_core::linux_host::{CONTROL_MAC, interface_name_problem, mac_problem, read_mac};
 
@@ -172,7 +173,87 @@ pub fn new_mac<'a>(taken: impl IntoIterator<Item = &'a str> + Clone) -> String {
     }
 }
 
-/// Lists active non-loopback ethernet/Wi-Fi/bridge interface names on this Mac (`en*`, `bridge*`).
+type VmnetCopySharedList = unsafe extern "C" fn() -> *mut libc::c_void;
+
+unsafe extern "C" {
+    fn xpc_array_get_count(xarray: *mut libc::c_void) -> usize;
+    fn xpc_array_get_string(xarray: *mut libc::c_void, index: usize) -> *const libc::c_char;
+    fn xpc_release(object: *mut libc::c_void);
+}
+
+/// Queries `vmnet_copy_shared_interface_list()` (which returns a retained `xpc_object_t` array of
+/// interface names usable with `VMNET_BRIDGED_MODE`) via `dlopen`/`dlsym`.
+///
+/// Returns `None` if `vmnet.framework` is unavailable or returns a null/empty list so callers can
+/// fall back to the `getifaddrs` candidates.
+fn vmnet_bridgable_interfaces() -> Option<HashSet<String>> {
+    static COPY_LIST: OnceLock<Option<VmnetCopySharedList>> = OnceLock::new();
+    let copy_list = (*COPY_LIST.get_or_init(|| {
+        // SAFETY: static NUL-terminated path; keep the Apple framework loaded for the process
+        // lifetime rather than `dlclose`-ing it.
+        let handle = unsafe {
+            libc::dlopen(
+                c"/System/Library/Frameworks/vmnet.framework/vmnet".as_ptr(),
+                libc::RTLD_LAZY | libc::RTLD_LOCAL,
+            )
+        };
+        if handle.is_null() {
+            return None;
+        }
+        // SAFETY: `handle` is a valid handle returned by `dlopen`.
+        let sym = unsafe { libc::dlsym(handle, c"vmnet_copy_shared_interface_list".as_ptr()) };
+        if sym.is_null() {
+            return None;
+        }
+        // SAFETY: `<vmnet/vmnet.h>` declares `xpc_object_t __nullable vmnet_copy_shared_interface_list(void)`.
+        Some(unsafe { std::mem::transmute::<*mut libc::c_void, VmnetCopySharedList>(sym) })
+    }))?;
+
+    // SAFETY: `copy_list` returns a retained XPC array of C strings, or null.
+    let list = unsafe { copy_list() };
+    if list.is_null() {
+        return None;
+    }
+    struct XpcGuard(*mut libc::c_void);
+    impl Drop for XpcGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a non-null retained XPC object from `vmnet_copy_shared_interface_list`.
+            unsafe { xpc_release(self.0) };
+        }
+    }
+    let _guard = XpcGuard(list);
+
+    // SAFETY: `list` is a non-null XPC array returned by `vmnet_copy_shared_interface_list`.
+    let count = unsafe { xpc_array_get_count(list) };
+    let mut allowed = HashSet::with_capacity(count);
+    for i in 0..count {
+        // SAFETY: `i < count`; the returned pointer stays valid while `list` is alive.
+        let ptr = unsafe { xpc_array_get_string(list, i) };
+        if !ptr.is_null()
+            && let Ok(name) = unsafe { CStr::from_ptr(ptr) }.to_str()
+            && !name.is_empty()
+        {
+            allowed.insert(name.to_owned());
+        }
+    }
+    (!allowed.is_empty()).then_some(allowed)
+}
+
+fn filter_bridgable_interfaces(
+    candidates: BTreeSet<String>,
+    vmnet_allowed: Option<&HashSet<String>>,
+) -> Vec<String> {
+    if let Some(allowed) = vmnet_allowed
+        && !allowed.is_empty()
+    {
+        return candidates.into_iter().filter(|name| allowed.contains(name)).collect();
+    }
+    candidates.into_iter().collect()
+}
+
+/// Lists active non-loopback ethernet/Wi-Fi/bridge interface names on this Mac (`en*`, `bridge*`),
+/// intersected with `vmnet_copy_shared_interface_list()` when non-empty so non-bridgable
+/// Thunderbolt/virtual bridge interfaces are excluded.
 pub fn list_host_interfaces() -> Vec<String> {
     struct Guard(*mut libc::ifaddrs);
     impl Drop for Guard {
@@ -209,7 +290,8 @@ pub fn list_host_interfaces() -> Vec<String> {
         }
         cur = ifa.ifa_next;
     }
-    names.into_iter().collect()
+    let vmnet_allowed = vmnet_bridgable_interfaces();
+    filter_bridgable_interfaces(names, vmnet_allowed.as_ref())
 }
 
 /// Saves validated network settings for stopped machine `id`.
@@ -374,5 +456,27 @@ mod tests {
         let bridged = store::find(&machines, "win").unwrap().network;
         assert_eq!(bridged.mode, NetworkMode::Bridged);
         assert_eq!(bridged.bridge_interface.as_deref(), Some("en0"));
+    }
+
+    #[test]
+    fn filter_bridgable_interfaces_intersects_vmnet_list_and_falls_back_when_empty() {
+        let candidates: BTreeSet<String> =
+            ["bridge0", "en0", "en1", "en2"].into_iter().map(str::to_owned).collect();
+        let allowed: HashSet<String> = ["en0", "en7"].into_iter().map(str::to_owned).collect();
+        assert_eq!(filter_bridgable_interfaces(candidates.clone(), Some(&allowed)), vec!["en0"]);
+
+        let empty = HashSet::new();
+        assert_eq!(
+            filter_bridgable_interfaces(candidates.clone(), Some(&empty)),
+            vec!["bridge0", "en0", "en1", "en2"]
+        );
+        assert_eq!(filter_bridgable_interfaces(candidates, None), vec!["bridge0", "en0", "en1", "en2"]);
+
+        let host_ifaces = list_host_interfaces();
+        if let Some(vmnet) = vmnet_bridgable_interfaces() {
+            for iface in &host_ifaces {
+                assert!(vmnet.contains(iface), "{iface} not in vmnet shared list {vmnet:?}");
+            }
+        }
     }
 }
