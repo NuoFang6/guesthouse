@@ -46,6 +46,28 @@ pub struct VmStatus {
     pub exit_reason: Option<String>,
 }
 
+/// Virtual ACPI AC adapter and battery state reported via `status` and updated via `power_state`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PowerState {
+    pub ac_online: bool,
+    pub battery_present: bool,
+    pub battery_percent: u8,
+    pub charging: bool,
+    pub critical: bool,
+}
+
+impl Default for PowerState {
+    fn default() -> Self {
+        Self {
+            ac_online: true,
+            battery_present: false,
+            battery_percent: 100,
+            charging: false,
+            critical: false,
+        }
+    }
+}
+
 /// Cumulative block-device transfer counters reported by `{"op": "blockstats"}`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockStats {
@@ -278,6 +300,16 @@ pub trait VmControlTarget: Send + Sync {
     /// Detach a previously attached host USB device (`usb_detach` RPC).
     fn usb_detach(&self, _device_id: &str) -> Result<(), String> {
         Err("USB passthrough is not enabled on this machine.".to_string())
+    }
+
+    /// Current virtual ACPI AC/battery power state, if supported by this VM.
+    fn power_state(&self) -> Option<PowerState> {
+        None
+    }
+
+    /// Update virtual ACPI AC/battery power state and notify the guest if it changed (`power_state` RPC).
+    fn set_power_state(&self, _state: PowerState) -> Result<PowerState, String> {
+        Err("power_state is not supported".to_owned())
     }
 }
 
